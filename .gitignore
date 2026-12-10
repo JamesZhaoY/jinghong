@@ -1,0 +1,14 @@
+__pycache__/
+*.py[cod]
+.venv/
+.pytest_cache/
+.env
+.env.*
+!.env.example
+data/*
+!data/.gitkeep
+*.log
+*.db
+*.db-wal
+*.db-shm
+.DS_Store

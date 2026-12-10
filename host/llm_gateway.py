@@ -1,0 +1,1136 @@
+"""Multi-Protocol Custom AI Provider Gateway (Streaming + Dynamic Model Discovery).
+
+Normalizes real-time streaming chat turns, structured Tool Calling, and remote model discovery across 4 protocols:
+1. `openai_chat`        -> OpenAI Chat Completions (`POST .../chat/completions`, `GET .../models`)
+2. `openai_responses`   -> OpenAI Responses API (`POST .../responses`, `GET .../models`)
+3. `anthropic_messages` -> Anthropic Messages API (`POST .../v1/messages`, `GET .../v1/models`)
+4. `gemini_native`      -> Google Gemini API (`POST .../v1beta/models/{model}:streamGenerateContent?alt=sse`, `GET .../v1beta/models`)
+"""
+
+from __future__ import annotations
+
+import inspect
+import json
+import time
+import urllib.parse
+import uuid
+from dataclasses import dataclass, field
+from typing import Any, Awaitable, Callable
+
+import httpx
+
+DeltaCallback = Callable[[str], Any | Awaitable[Any]] | None
+
+
+async def _emit_delta(cb: DeltaCallback, chunk: str) -> None:
+    if not cb or not chunk:
+        return
+    res = cb(chunk)
+    if inspect.isawaitable(res):
+        await res
+
+
+@dataclass
+class NormalizedToolCall:
+    id: str
+    name: str
+    arguments: dict[str, Any]
+    thought_signature: str = ""
+
+    def to_dict(self) -> dict[str, Any]:
+        d: dict[str, Any] = {"id": self.id, "name": self.name, "arguments": self.arguments}
+        if self.thought_signature:
+            d["thought_signature"] = self.thought_signature
+        return d
+
+
+@dataclass
+class NormalizedLLMResponse:
+    content: str = ""
+    reasoning: str = ""
+    tool_calls: list[NormalizedToolCall] = field(default_factory=list)
+    usage: dict[str, Any] = field(default_factory=dict)
+    raw_model: str = ""
+
+
+def _safe_parse_json_args(raw: Any) -> dict[str, Any]:
+    if isinstance(raw, dict):
+        return raw
+    if isinstance(raw, str):
+        s = raw.strip()
+        if not s:
+            return {}
+        try:
+            parsed = json.loads(s)
+            return parsed if isinstance(parsed, dict) else {"value": parsed}
+        except Exception:
+            return {"_raw": s}
+    return {}
+
+
+def _strip_additional_properties_for_gemini(schema: Any) -> Any:
+    """Recursively clean JSON Schema fields unsupported by strict Gemini REST declarations."""
+    if isinstance(schema, dict):
+        cleaned = {}
+        for k, v in schema.items():
+            if k in ("additionalProperties", "$schema", "default"):
+                continue
+            cleaned[k] = _strip_additional_properties_for_gemini(v)
+        return cleaned
+    if isinstance(schema, list):
+        return [_strip_additional_properties_for_gemini(x) for x in schema]
+    return schema
+
+
+def _strip_endpoint_suffix(base_url: str) -> str:
+    b = (base_url or "").strip().rstrip("/")
+    for suffix in ("/chat/completions", "/responses", "/v1/messages", "/messages"):
+        if b.endswith(suffix):
+            b = b[: -len(suffix)].rstrip("/")
+            break
+    return b
+
+
+class UnifiedLLMGateway:
+    """Executes streaming tool-enabled LLM turns and model discovery on the Host Plane."""
+
+    def _client_kwargs(self, provider: dict[str, Any], timeout: float) -> dict[str, Any]:
+        kw: dict[str, Any] = {"timeout": timeout}
+        proxy_url = str(provider.get("proxy_url") or "").strip()
+        if proxy_url:
+            kw["proxy"] = proxy_url
+        return kw
+
+    async def fetch_models(self, provider: dict[str, Any], timeout: float = 25.0) -> list[dict[str, str]]:
+        """Query the target provider endpoint for its available model catalog."""
+        protocol = str(provider.get("protocol") or "openai_chat").strip().lower()
+        base = _strip_endpoint_suffix(str(provider.get("base_url") or ""))
+        if not base:
+            raise ValueError("Base URL 不能为空")
+        api_key = str(provider.get("api_key") or "").strip()
+        extra_headers = dict(provider.get("extra_headers") or {})
+
+        async with httpx.AsyncClient(**self._client_kwargs(provider, timeout)) as client:
+            if protocol == "gemini_native":
+                return await self._fetch_gemini_models(client, base, api_key, extra_headers)
+
+            headers: dict[str, str] = {"Accept": "application/json"}
+            if protocol == "anthropic_messages":
+                headers["anthropic-version"] = "2023-06-01"
+                if api_key:
+                    headers["x-api-key"] = api_key
+                    headers["Authorization"] = f"Bearer {api_key}"
+            else:
+                if api_key:
+                    headers["Authorization"] = f"Bearer {api_key}"
+            headers.update(extra_headers)
+
+            candidate_urls = (
+                [f"{base}/models"]
+                if (base.endswith("/v1") or "/v1/" in base)
+                else [f"{base}/v1/models", f"{base}/models"]
+            )
+
+            last_err = ""
+            for url in candidate_urls:
+                try:
+                    resp = await client.get(url, headers=headers)
+                    if resp.status_code >= 400:
+                        last_err = f"HTTP {resp.status_code}: {resp.text[:300]}"
+                        continue
+                    payload = resp.json()
+                    models = self._extract_model_items(payload)
+                    if models:
+                        return models
+                except Exception as exc:
+                    last_err = str(exc)
+
+            raise RuntimeError(f"无法从目标地址获取模型清单 ({last_err or '返回列表为空'})")
+
+    async def _fetch_gemini_models(
+        self,
+        client: httpx.AsyncClient,
+        base: str,
+        api_key: str,
+        extra_headers: dict[str, str],
+    ) -> list[dict[str, str]]:
+        if "/v1beta" in base or "/v1" in base:
+            url = f"{base}/models"
+        else:
+            url = f"{base}/v1beta/models"
+        headers: dict[str, str] = {"Accept": "application/json"}
+        params: dict[str, str] = {"pageSize": "200"}
+        if api_key:
+            headers["x-goog-api-key"] = api_key
+            params["key"] = api_key
+        headers.update(extra_headers)
+
+        resp = await client.get(url, headers=headers, params=params)
+        if resp.status_code >= 400:
+            raise RuntimeError(f"Gemini 模型列表请求失败 (HTTP {resp.status_code}): {resp.text[:300]}")
+        payload = resp.json()
+        out: list[dict[str, str]] = []
+        seen: set[str] = set()
+        for item in payload.get("models") or payload.get("data") or []:
+            if not isinstance(item, dict):
+                continue
+            methods = item.get("supportedGenerationMethods")
+            if isinstance(methods, list) and methods and "generateContent" not in methods:
+                continue
+            raw_id = str(item.get("name") or item.get("id") or "").strip()
+            clean_id = raw_id.removeprefix("models/")
+            if clean_id and clean_id not in seen:
+                seen.add(clean_id)
+                label = str(item.get("displayName") or clean_id)
+                out.append({"id": clean_id, "label": f"{clean_id} ({label})" if label != clean_id else clean_id})
+        if not out:
+            raise RuntimeError("Gemini 接口未返回可用对话模型")
+        return out
+
+    @staticmethod
+    def _extract_model_items(payload: Any) -> list[dict[str, str]]:
+        raw_list: list[Any] = []
+        if isinstance(payload, dict):
+            raw_list = payload.get("data") or payload.get("models") or []
+        elif isinstance(payload, list):
+            raw_list = payload
+
+        out: list[dict[str, str]] = []
+        seen: set[str] = set()
+        for item in raw_list:
+            if isinstance(item, str):
+                mid = item.strip()
+                label = mid
+            elif isinstance(item, dict):
+                mid = str(item.get("id") or item.get("name") or item.get("model") or "").strip()
+                disp = str(item.get("display_name") or item.get("displayName") or "").strip()
+                label = f"{mid} ({disp})" if disp and disp != mid else mid
+            else:
+                continue
+            if mid and mid not in seen:
+                seen.add(mid)
+                out.append({"id": mid, "label": label})
+        return out
+
+    async def complete(
+        self,
+        provider: dict[str, Any],
+        *,
+        system_prompt: str,
+        messages: list[dict[str, Any]],
+        tools: list[dict[str, Any]] | None = None,
+        timeout: float = 120.0,
+    ) -> NormalizedLLMResponse:
+        """Non-streaming completion (used for quick connectivity probe & tests)."""
+        protocol = str(provider.get("protocol") or "openai_chat").strip().lower()
+        async with httpx.AsyncClient(**self._client_kwargs(provider, timeout)) as client:
+            if protocol == "openai_chat":
+                return await self._call_openai_chat(client, provider, system_prompt, messages, tools or [])
+            if protocol == "openai_responses":
+                return await self._call_openai_responses(client, provider, system_prompt, messages, tools or [])
+            if protocol == "anthropic_messages":
+                return await self._call_anthropic(client, provider, system_prompt, messages, tools or [])
+            if protocol == "gemini_native":
+                return await self._call_gemini(client, provider, system_prompt, messages, tools or [])
+            raise ValueError(f"Unsupported AI provider protocol: {protocol}")
+
+    async def stream_complete(
+        self,
+        provider: dict[str, Any],
+        *,
+        system_prompt: str,
+        messages: list[dict[str, Any]],
+        tools: list[dict[str, Any]] | None = None,
+        on_text_delta: DeltaCallback = None,
+        on_reasoning_delta: DeltaCallback = None,
+        timeout: float = 150.0,
+    ) -> NormalizedLLMResponse:
+        """Real-time token streaming completion across all 4 protocols with automatic JSON fallback."""
+        protocol = str(provider.get("protocol") or "openai_chat").strip().lower()
+        async with httpx.AsyncClient(**self._client_kwargs(provider, timeout)) as client:
+            if protocol == "openai_chat":
+                return await self._stream_openai_chat(
+                    client, provider, system_prompt, messages, tools or [], on_text_delta, on_reasoning_delta
+                )
+            if protocol == "openai_responses":
+                return await self._stream_openai_responses(
+                    client, provider, system_prompt, messages, tools or [], on_text_delta, on_reasoning_delta
+                )
+            if protocol == "anthropic_messages":
+                return await self._stream_anthropic(
+                    client, provider, system_prompt, messages, tools or [], on_text_delta, on_reasoning_delta
+                )
+            if protocol == "gemini_native":
+                return await self._stream_gemini(
+                    client, provider, system_prompt, messages, tools or [], on_text_delta, on_reasoning_delta
+                )
+            raise ValueError(f"Unsupported AI provider protocol: {protocol}")
+
+    async def test_provider(self, provider: dict[str, Any]) -> dict[str, Any]:
+        """Verify live connectivity and structured Tool Calling capability of a custom provider."""
+        t0 = time.perf_counter()
+        probe_tools = [
+            {
+                "name": "workbench_ping",
+                "description": "Echo a diagnostic token to verify workbench tool-calling connectivity.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {"echo": {"type": "string", "description": "Pass 'ready'"}},
+                    "required": ["echo"],
+                },
+            }
+        ]
+        resp = await self.complete(
+            provider,
+            system_prompt="You are a diagnostic probe. Call the `workbench_ping` tool with echo='ready'.",
+            messages=[{"role": "user", "content": "Run connectivity check now."}],
+            tools=probe_tools,
+            timeout=35.0,
+        )
+        latency_ms = round((time.perf_counter() - t0) * 1000, 1)
+        return {
+            "ok": True,
+            "latency_ms": latency_ms,
+            "protocol": provider.get("protocol"),
+            "model": resp.raw_model or provider.get("model"),
+            "tool_call_verified": any(tc.name == "workbench_ping" for tc in resp.tool_calls),
+            "tool_calls": [tc.to_dict() for tc in resp.tool_calls],
+            "content_preview": resp.content[:240],
+        }
+
+    # =========================================================================
+    # 1. OpenAI Chat Completions (`/chat/completions`) — Non-Stream & Stream
+    # =========================================================================
+    def _build_openai_chat_request(
+        self,
+        provider: dict[str, Any],
+        system_prompt: str,
+        messages: list[dict[str, Any]],
+        tools: list[dict[str, Any]],
+        *,
+        stream: bool,
+    ) -> tuple[str, dict[str, str], dict[str, Any]]:
+        base = provider["base_url"].rstrip("/")
+        if base.endswith("/chat/completions"):
+            url = base
+        elif base.endswith("/v1") or "/v1/" in base:
+            url = f"{base}/chat/completions"
+        else:
+            url = f"{base}/v1/chat/completions"
+
+        headers: dict[str, str] = {"Content-Type": "application/json"}
+        if provider.get("api_key"):
+            headers["Authorization"] = f"Bearer {provider['api_key']}"
+        headers.update(provider.get("extra_headers") or {})
+
+        wire_msgs: list[dict[str, Any]] = []
+        if system_prompt:
+            wire_msgs.append({"role": "system", "content": system_prompt})
+
+        for m in messages:
+            role = m["role"]
+            if role == "user":
+                wire_msgs.append({"role": "user", "content": m.get("content", "")})
+            elif role == "assistant":
+                am: dict[str, Any] = {"role": "assistant", "content": m.get("content") or ""}
+                tcs = m.get("tool_calls") or []
+                if tcs:
+                    am["tool_calls"] = [
+                        {
+                            "id": tc["id"],
+                            "type": "function",
+                            "function": {
+                                "name": tc["name"],
+                                "arguments": json.dumps(tc.get("arguments") or {}, ensure_ascii=False),
+                            },
+                        }
+                        for tc in tcs
+                    ]
+                wire_msgs.append(am)
+            elif role == "tool":
+                wire_msgs.append(
+                    {
+                        "role": "tool",
+                        "tool_call_id": m["tool_call_id"],
+                        "content": str(m.get("content") or ""),
+                    }
+                )
+
+        body: dict[str, Any] = {
+            "model": provider["model"],
+            "messages": wire_msgs,
+            "max_tokens": int(provider.get("max_tokens", 4096)),
+        }
+        if stream:
+            body["stream"] = True
+        if tools:
+            body["tools"] = [
+                {
+                    "type": "function",
+                    "function": {
+                        "name": t["name"],
+                        "description": t.get("description", ""),
+                        "parameters": t.get("parameters", {"type": "object", "properties": {}}),
+                    },
+                }
+                for t in tools
+            ]
+        return url, headers, body
+
+    @staticmethod
+    def _parse_openai_chat_json(data: dict[str, Any], default_model: str) -> NormalizedLLMResponse:
+        choice = (data.get("choices") or [{}])[0]
+        msg = choice.get("message") or {}
+        norm_tcs = [
+            NormalizedToolCall(
+                id=str(tc.get("id") or f"call_{uuid.uuid4().hex[:10]}"),
+                name=str((tc.get("function") or {}).get("name") or ""),
+                arguments=_safe_parse_json_args((tc.get("function") or {}).get("arguments")),
+            )
+            for tc in (msg.get("tool_calls") or [])
+            if (tc.get("function") or {}).get("name")
+        ]
+        return NormalizedLLMResponse(
+            content=str(msg.get("content") or ""),
+            reasoning=str(msg.get("reasoning_content") or msg.get("reasoning") or ""),
+            tool_calls=norm_tcs,
+            usage=data.get("usage") or {},
+            raw_model=str(data.get("model") or default_model),
+        )
+
+    async def _call_openai_chat(
+        self,
+        client: httpx.AsyncClient,
+        provider: dict[str, Any],
+        system_prompt: str,
+        messages: list[dict[str, Any]],
+        tools: list[dict[str, Any]],
+    ) -> NormalizedLLMResponse:
+        url, headers, body = self._build_openai_chat_request(provider, system_prompt, messages, tools, stream=False)
+        resp = await client.post(url, headers=headers, json=body)
+        if resp.status_code >= 400:
+            raise RuntimeError(f"OpenAI Chat HTTP {resp.status_code}: {resp.text[:500]}")
+        return self._parse_openai_chat_json(resp.json(), provider["model"])
+
+    async def _stream_openai_chat(
+        self,
+        client: httpx.AsyncClient,
+        provider: dict[str, Any],
+        system_prompt: str,
+        messages: list[dict[str, Any]],
+        tools: list[dict[str, Any]],
+        on_text_delta: DeltaCallback,
+        on_reasoning_delta: DeltaCallback,
+    ) -> NormalizedLLMResponse:
+        url, headers, body = self._build_openai_chat_request(provider, system_prompt, messages, tools, stream=True)
+        content_parts: list[str] = []
+        reasoning_parts: list[str] = []
+        tc_acc: dict[int, dict[str, str]] = {}
+        raw_model = str(provider["model"])
+        usage: dict[str, Any] = {}
+
+        async with client.stream("POST", url, headers=headers, json=body) as resp:
+            if resp.status_code >= 400:
+                err_txt = (await resp.aread()).decode("utf-8", errors="replace")
+                raise RuntimeError(f"OpenAI Chat HTTP {resp.status_code}: {err_txt[:500]}")
+
+            ctype = (resp.headers.get("content-type") or "").lower()
+            if "text/event-stream" not in ctype:
+                raw_bytes = await resp.aread()
+                parsed = self._parse_openai_chat_json(json.loads(raw_bytes), provider["model"])
+                if parsed.reasoning:
+                    await _emit_delta(on_reasoning_delta, parsed.reasoning)
+                if parsed.content:
+                    await _emit_delta(on_text_delta, parsed.content)
+                return parsed
+
+            async for line in resp.aiter_lines():
+                s = line.strip()
+                if not s or not s.startswith("data:"):
+                    continue
+                payload_str = s[5:].strip()
+                if payload_str == "[DONE]":
+                    break
+                try:
+                    chunk = json.loads(payload_str)
+                except Exception:
+                    continue
+                if chunk.get("model"):
+                    raw_model = str(chunk["model"])
+                if chunk.get("usage"):
+                    usage = chunk["usage"]
+                for ch in chunk.get("choices") or []:
+                    delta = ch.get("delta") or {}
+                    r_tok = delta.get("reasoning_content") or delta.get("reasoning") or ""
+                    if r_tok:
+                        reasoning_parts.append(str(r_tok))
+                        await _emit_delta(on_reasoning_delta, str(r_tok))
+                    c_tok = delta.get("content") or ""
+                    if c_tok:
+                        content_parts.append(str(c_tok))
+                        await _emit_delta(on_text_delta, str(c_tok))
+                    for tc in delta.get("tool_calls") or []:
+                        idx = int(tc.get("index") or 0)
+                        slot = tc_acc.setdefault(idx, {"id": "", "name": "", "args": ""})
+                        if tc.get("id"):
+                            slot["id"] = str(tc["id"])
+                        fn = tc.get("function") or {}
+                        if fn.get("name"):
+                            slot["name"] += str(fn["name"])
+                        if fn.get("arguments"):
+                            slot["args"] += str(fn["arguments"])
+
+        norm_tcs = [
+            NormalizedToolCall(
+                id=slot["id"] or f"call_{uuid.uuid4().hex[:10]}",
+                name=slot["name"],
+                arguments=_safe_parse_json_args(slot["args"]),
+            )
+            for _, slot in sorted(tc_acc.items())
+            if slot["name"]
+        ]
+        return NormalizedLLMResponse(
+            content="".join(content_parts),
+            reasoning="".join(reasoning_parts),
+            tool_calls=norm_tcs,
+            usage=usage,
+            raw_model=raw_model,
+        )
+
+    # =========================================================================
+    # 2. OpenAI Responses API (`/responses`) — Non-Stream & Stream
+    # =========================================================================
+    def _build_openai_responses_request(
+        self,
+        provider: dict[str, Any],
+        system_prompt: str,
+        messages: list[dict[str, Any]],
+        tools: list[dict[str, Any]],
+        *,
+        stream: bool,
+    ) -> tuple[str, dict[str, str], dict[str, Any]]:
+        base = provider["base_url"].rstrip("/")
+        if base.endswith("/responses"):
+            url = base
+        elif base.endswith("/v1"):
+            url = f"{base}/responses"
+        else:
+            url = f"{base}/v1/responses"
+
+        headers: dict[str, str] = {"Content-Type": "application/json"}
+        if provider.get("api_key"):
+            headers["Authorization"] = f"Bearer {provider['api_key']}"
+        headers.update(provider.get("extra_headers") or {})
+
+        input_items: list[dict[str, Any]] = []
+        for m in messages:
+            role = m["role"]
+            if role == "user":
+                input_items.append({"role": "user", "content": m.get("content", "")})
+            elif role == "assistant":
+                if m.get("content"):
+                    input_items.append({"role": "assistant", "content": m["content"]})
+                for tc in m.get("tool_calls") or []:
+                    input_items.append(
+                        {
+                            "type": "function_call",
+                            "call_id": tc["id"],
+                            "name": tc["name"],
+                            "arguments": json.dumps(tc.get("arguments") or {}, ensure_ascii=False),
+                        }
+                    )
+            elif role == "tool":
+                input_items.append(
+                    {
+                        "type": "function_call_output",
+                        "call_id": m["tool_call_id"],
+                        "output": str(m.get("content") or ""),
+                    }
+                )
+
+        body: dict[str, Any] = {
+            "model": provider["model"],
+            "input": input_items,
+            "max_output_tokens": int(provider.get("max_tokens", 4096)),
+        }
+        if stream:
+            body["stream"] = True
+        if system_prompt:
+            body["instructions"] = system_prompt
+        if tools:
+            body["tools"] = [
+                {
+                    "type": "function",
+                    "name": t["name"],
+                    "description": t.get("description", ""),
+                    "parameters": t.get("parameters", {"type": "object", "properties": {}}),
+                }
+                for t in tools
+            ]
+        return url, headers, body
+
+    @staticmethod
+    def _parse_openai_responses_json(data: dict[str, Any], default_model: str) -> NormalizedLLMResponse:
+        texts: list[str] = []
+        reasonings: list[str] = []
+        tcs: list[NormalizedToolCall] = []
+        for item in data.get("output") or []:
+            itype = item.get("type")
+            if itype == "message":
+                for c in item.get("content") or []:
+                    if c.get("type") in ("output_text", "text") and c.get("text"):
+                        texts.append(c["text"])
+            elif itype == "reasoning":
+                for s in item.get("summary") or []:
+                    if s.get("text"):
+                        reasonings.append(s["text"])
+            elif itype == "function_call":
+                tcs.append(
+                    NormalizedToolCall(
+                        id=str(item.get("call_id") or item.get("id") or f"call_{uuid.uuid4().hex[:10]}"),
+                        name=str(item.get("name") or ""),
+                        arguments=_safe_parse_json_args(item.get("arguments")),
+                    )
+                )
+        if not texts and data.get("output_text"):
+            texts.append(str(data["output_text"]))
+        return NormalizedLLMResponse(
+            content="\n".join(texts),
+            reasoning="\n".join(reasonings),
+            tool_calls=tcs,
+            usage=data.get("usage") or {},
+            raw_model=str(data.get("model") or default_model),
+        )
+
+    async def _call_openai_responses(
+        self,
+        client: httpx.AsyncClient,
+        provider: dict[str, Any],
+        system_prompt: str,
+        messages: list[dict[str, Any]],
+        tools: list[dict[str, Any]],
+    ) -> NormalizedLLMResponse:
+        url, headers, body = self._build_openai_responses_request(provider, system_prompt, messages, tools, stream=False)
+        resp = await client.post(url, headers=headers, json=body)
+        if resp.status_code >= 400:
+            raise RuntimeError(f"OpenAI Responses HTTP {resp.status_code}: {resp.text[:500]}")
+        return self._parse_openai_responses_json(resp.json(), provider["model"])
+
+    async def _stream_openai_responses(
+        self,
+        client: httpx.AsyncClient,
+        provider: dict[str, Any],
+        system_prompt: str,
+        messages: list[dict[str, Any]],
+        tools: list[dict[str, Any]],
+        on_text_delta: DeltaCallback,
+        on_reasoning_delta: DeltaCallback,
+    ) -> NormalizedLLMResponse:
+        url, headers, body = self._build_openai_responses_request(provider, system_prompt, messages, tools, stream=True)
+        content_parts: list[str] = []
+        reasoning_parts: list[str] = []
+        fc_map: dict[str, dict[str, str]] = {}
+        completed_resp: dict[str, Any] | None = None
+
+        async with client.stream("POST", url, headers=headers, json=body) as resp:
+            if resp.status_code >= 400:
+                err_txt = (await resp.aread()).decode("utf-8", errors="replace")
+                raise RuntimeError(f"OpenAI Responses HTTP {resp.status_code}: {err_txt[:500]}")
+
+            ctype = (resp.headers.get("content-type") or "").lower()
+            if "text/event-stream" not in ctype:
+                parsed = self._parse_openai_responses_json(json.loads(await resp.aread()), provider["model"])
+                if parsed.reasoning:
+                    await _emit_delta(on_reasoning_delta, parsed.reasoning)
+                if parsed.content:
+                    await _emit_delta(on_text_delta, parsed.content)
+                return parsed
+
+            async for line in resp.aiter_lines():
+                s = line.strip()
+                if not s.startswith("data:"):
+                    continue
+                p_str = s[5:].strip()
+                if not p_str or p_str == "[DONE]":
+                    continue
+                try:
+                    ev = json.loads(p_str)
+                except Exception:
+                    continue
+                etype = ev.get("type") or ""
+                if etype == "response.output_text.delta" and ev.get("delta"):
+                    d = str(ev["delta"])
+                    content_parts.append(d)
+                    await _emit_delta(on_text_delta, d)
+                elif etype in ("response.reasoning_summary_text.delta", "response.reasoning.delta") and ev.get("delta"):
+                    d = str(ev["delta"])
+                    reasoning_parts.append(d)
+                    await _emit_delta(on_reasoning_delta, d)
+                elif etype == "response.output_item.added":
+                    item = ev.get("item") or {}
+                    if item.get("type") == "function_call":
+                        iid = str(item.get("id") or item.get("call_id") or f"fc_{len(fc_map)}")
+                        fc_map[iid] = {
+                            "call_id": str(item.get("call_id") or iid),
+                            "name": str(item.get("name") or ""),
+                            "args": str(item.get("arguments") or ""),
+                        }
+                elif etype == "response.function_call_arguments.delta":
+                    iid = str(ev.get("item_id") or "")
+                    if iid in fc_map and ev.get("delta"):
+                        fc_map[iid]["args"] += str(ev["delta"])
+                elif etype == "response.completed" and isinstance(ev.get("response"), dict):
+                    completed_resp = ev["response"]
+
+        if completed_resp is not None:
+            final_parsed = self._parse_openai_responses_json(completed_resp, provider["model"])
+            if content_parts and not final_parsed.content:
+                final_parsed.content = "".join(content_parts)
+            return final_parsed
+
+        tcs = [
+            NormalizedToolCall(
+                id=v["call_id"],
+                name=v["name"],
+                arguments=_safe_parse_json_args(v["args"]),
+            )
+            for v in fc_map.values()
+            if v["name"]
+        ]
+        return NormalizedLLMResponse(
+            content="".join(content_parts),
+            reasoning="".join(reasoning_parts),
+            tool_calls=tcs,
+            raw_model=str(provider["model"]),
+        )
+
+    # =========================================================================
+    # 3. Anthropic Messages API (`/v1/messages`) — Non-Stream & Stream
+    # =========================================================================
+    def _build_anthropic_request(
+        self,
+        provider: dict[str, Any],
+        system_prompt: str,
+        messages: list[dict[str, Any]],
+        tools: list[dict[str, Any]],
+        *,
+        stream: bool,
+    ) -> tuple[str, dict[str, str], dict[str, Any]]:
+        base = provider["base_url"].rstrip("/")
+        if base.endswith("/messages"):
+            url = base
+        elif base.endswith("/v1"):
+            url = f"{base}/messages"
+        else:
+            url = f"{base}/v1/messages"
+
+        headers: dict[str, str] = {
+            "Content-Type": "application/json",
+            "anthropic-version": "2023-06-01",
+        }
+        if provider.get("api_key"):
+            headers["x-api-key"] = provider["api_key"]
+            headers["Authorization"] = f"Bearer {provider['api_key']}"
+        headers.update(provider.get("extra_headers") or {})
+
+        anth_msgs: list[dict[str, Any]] = []
+        for m in messages:
+            role = m["role"]
+            if role == "user":
+                anth_msgs.append({"role": "user", "content": [{"type": "text", "text": str(m.get("content") or "")}]})
+            elif role == "assistant":
+                blocks: list[dict[str, Any]] = []
+                if m.get("content"):
+                    blocks.append({"type": "text", "text": str(m["content"])})
+                for tc in m.get("tool_calls") or []:
+                    blocks.append(
+                        {
+                            "type": "tool_use",
+                            "id": tc["id"],
+                            "name": tc["name"],
+                            "input": tc.get("arguments") or {},
+                        }
+                    )
+                if blocks:
+                    anth_msgs.append({"role": "assistant", "content": blocks})
+            elif role == "tool":
+                tr_block = {
+                    "type": "tool_result",
+                    "tool_use_id": m["tool_call_id"],
+                    "content": str(m.get("content") or ""),
+                }
+                if anth_msgs and anth_msgs[-1]["role"] == "user" and isinstance(anth_msgs[-1]["content"], list):
+                    anth_msgs[-1]["content"].append(tr_block)
+                else:
+                    anth_msgs.append({"role": "user", "content": [tr_block]})
+
+        body: dict[str, Any] = {
+            "model": provider["model"],
+            "max_tokens": int(provider.get("max_tokens", 4096)),
+            "messages": anth_msgs,
+        }
+        if stream:
+            body["stream"] = True
+        if system_prompt:
+            body["system"] = system_prompt
+        if tools:
+            body["tools"] = [
+                {
+                    "name": t["name"],
+                    "description": t.get("description", ""),
+                    "input_schema": t.get("parameters", {"type": "object", "properties": {}}),
+                }
+                for t in tools
+            ]
+        return url, headers, body
+
+    @staticmethod
+    def _parse_anthropic_json(data: dict[str, Any], default_model: str) -> NormalizedLLMResponse:
+        texts: list[str] = []
+        reasonings: list[str] = []
+        tcs: list[NormalizedToolCall] = []
+        for block in data.get("content") or []:
+            btype = block.get("type")
+            if btype == "text" and block.get("text"):
+                texts.append(block["text"])
+            elif btype == "thinking" and block.get("thinking"):
+                reasonings.append(block["thinking"])
+            elif btype == "tool_use":
+                tcs.append(
+                    NormalizedToolCall(
+                        id=str(block.get("id") or f"toolu_{uuid.uuid4().hex[:10]}"),
+                        name=str(block.get("name") or ""),
+                        arguments=_safe_parse_json_args(block.get("input")),
+                    )
+                )
+        return NormalizedLLMResponse(
+            content="\n".join(texts),
+            reasoning="\n".join(reasonings),
+            tool_calls=tcs,
+            usage=data.get("usage") or {},
+            raw_model=str(data.get("model") or default_model),
+        )
+
+    async def _call_anthropic(
+        self,
+        client: httpx.AsyncClient,
+        provider: dict[str, Any],
+        system_prompt: str,
+        messages: list[dict[str, Any]],
+        tools: list[dict[str, Any]],
+    ) -> NormalizedLLMResponse:
+        url, headers, body = self._build_anthropic_request(provider, system_prompt, messages, tools, stream=False)
+        resp = await client.post(url, headers=headers, json=body)
+        if resp.status_code >= 400:
+            raise RuntimeError(f"Anthropic Messages HTTP {resp.status_code}: {resp.text[:500]}")
+        return self._parse_anthropic_json(resp.json(), provider["model"])
+
+    async def _stream_anthropic(
+        self,
+        client: httpx.AsyncClient,
+        provider: dict[str, Any],
+        system_prompt: str,
+        messages: list[dict[str, Any]],
+        tools: list[dict[str, Any]],
+        on_text_delta: DeltaCallback,
+        on_reasoning_delta: DeltaCallback,
+    ) -> NormalizedLLMResponse:
+        url, headers, body = self._build_anthropic_request(provider, system_prompt, messages, tools, stream=True)
+        content_parts: list[str] = []
+        reasoning_parts: list[str] = []
+        tool_blocks: dict[int, dict[str, Any]] = {}
+        raw_model = str(provider["model"])
+        usage: dict[str, Any] = {}
+
+        async with client.stream("POST", url, headers=headers, json=body) as resp:
+            if resp.status_code >= 400:
+                err_txt = (await resp.aread()).decode("utf-8", errors="replace")
+                raise RuntimeError(f"Anthropic Messages HTTP {resp.status_code}: {err_txt[:500]}")
+
+            ctype = (resp.headers.get("content-type") or "").lower()
+            if "text/event-stream" not in ctype:
+                parsed = self._parse_anthropic_json(json.loads(await resp.aread()), provider["model"])
+                if parsed.reasoning:
+                    await _emit_delta(on_reasoning_delta, parsed.reasoning)
+                if parsed.content:
+                    await _emit_delta(on_text_delta, parsed.content)
+                return parsed
+
+            async for line in resp.aiter_lines():
+                s = line.strip()
+                if not s.startswith("data:"):
+                    continue
+                p_str = s[5:].strip()
+                if not p_str or p_str == "[DONE]":
+                    continue
+                try:
+                    ev = json.loads(p_str)
+                except Exception:
+                    continue
+                etype = ev.get("type")
+                if etype == "message_start":
+                    msg_meta = ev.get("message") or {}
+                    if msg_meta.get("model"):
+                        raw_model = str(msg_meta["model"])
+                    if msg_meta.get("usage"):
+                        usage.update(msg_meta["usage"])
+                elif etype == "content_block_start":
+                    idx = int(ev.get("index") or 0)
+                    cb = ev.get("content_block") or {}
+                    if cb.get("type") == "tool_use":
+                        initial_in = cb.get("input")
+                        tool_blocks[idx] = {
+                            "id": str(cb.get("id") or f"toolu_{uuid.uuid4().hex[:10]}"),
+                            "name": str(cb.get("name") or ""),
+                            "json_buf": "" if not initial_in else json.dumps(initial_in),
+                        }
+                elif etype == "content_block_delta":
+                    idx = int(ev.get("index") or 0)
+                    delta = ev.get("delta") or {}
+                    dtype = delta.get("type")
+                    if dtype == "text_delta" and delta.get("text"):
+                        t = str(delta["text"])
+                        content_parts.append(t)
+                        await _emit_delta(on_text_delta, t)
+                    elif dtype == "thinking_delta" and delta.get("thinking"):
+                        th = str(delta["thinking"])
+                        reasoning_parts.append(th)
+                        await _emit_delta(on_reasoning_delta, th)
+                    elif dtype == "input_json_delta" and idx in tool_blocks:
+                        partial = str(delta.get("partial_json") or "")
+                        if tool_blocks[idx]["json_buf"] == "{}":
+                            tool_blocks[idx]["json_buf"] = ""
+                        tool_blocks[idx]["json_buf"] += partial
+                elif etype == "message_delta" and ev.get("usage"):
+                    usage.update(ev["usage"])
+
+        tcs = [
+            NormalizedToolCall(
+                id=tb["id"],
+                name=tb["name"],
+                arguments=_safe_parse_json_args(tb["json_buf"]),
+            )
+            for _, tb in sorted(tool_blocks.items())
+            if tb["name"]
+        ]
+        return NormalizedLLMResponse(
+            content="".join(content_parts),
+            reasoning="".join(reasoning_parts),
+            tool_calls=tcs,
+            usage=usage,
+            raw_model=raw_model,
+        )
+
+    # =========================================================================
+    # 4. Google Gemini Native API (`:generateContent` / `:streamGenerateContent`)
+    # =========================================================================
+    def _build_gemini_request(
+        self,
+        provider: dict[str, Any],
+        system_prompt: str,
+        messages: list[dict[str, Any]],
+        tools: list[dict[str, Any]],
+        *,
+        stream: bool,
+    ) -> tuple[str, dict[str, str], dict[str, Any]]:
+        base = provider["base_url"].rstrip("/")
+        model_name = provider["model"].removeprefix("models/")
+        action = "streamGenerateContent?alt=sse" if stream else "generateContent"
+        if ":generateContent" in base:
+            url = base.replace(":generateContent", f":{action}") if stream else base
+        elif "/v1beta" in base or "/v1" in base:
+            url = f"{base}/models/{urllib.parse.quote(model_name)}:{action}"
+        else:
+            url = f"{base}/v1beta/models/{urllib.parse.quote(model_name)}:{action}"
+
+        headers: dict[str, str] = {"Content-Type": "application/json"}
+        if provider.get("api_key"):
+            headers["x-goog-api-key"] = provider["api_key"]
+        headers.update(provider.get("extra_headers") or {})
+
+        call_id_to_name: dict[str, str] = {}
+        contents: list[dict[str, Any]] = []
+        for m in messages:
+            role = m["role"]
+            if role == "user":
+                contents.append({"role": "user", "parts": [{"text": str(m.get("content") or "")}]})
+            elif role == "assistant":
+                parts: list[dict[str, Any]] = []
+                if m.get("content"):
+                    parts.append({"text": str(m["content"])})
+                for tc in m.get("tool_calls") or []:
+                    call_id_to_name[tc["id"]] = tc["name"]
+                    fc_part: dict[str, Any] = {
+                        "functionCall": {
+                            "name": tc["name"],
+                            "args": tc.get("arguments") or {},
+                        }
+                    }
+                    if tc.get("thought_signature"):
+                        fc_part["thoughtSignature"] = tc["thought_signature"]
+                    parts.append(fc_part)
+                if parts:
+                    contents.append({"role": "model", "parts": parts})
+            elif role == "tool":
+                fn_name = m.get("name") or call_id_to_name.get(m["tool_call_id"], "tool_result")
+                raw_out = m.get("content")
+                try:
+                    parsed_out = json.loads(raw_out) if isinstance(raw_out, str) else raw_out
+                    if not isinstance(parsed_out, dict):
+                        parsed_out = {"result": parsed_out}
+                except Exception:
+                    parsed_out = {"result": str(raw_out or "")}
+                fr_part = {"functionResponse": {"name": fn_name, "response": parsed_out}}
+                if (
+                    contents
+                    and contents[-1]["role"] == "user"
+                    and all("functionResponse" in p for p in contents[-1]["parts"])
+                ):
+                    contents[-1]["parts"].append(fr_part)
+                else:
+                    contents.append({"role": "user", "parts": [fr_part]})
+
+        body: dict[str, Any] = {
+            "contents": contents,
+            "generationConfig": {
+                "maxOutputTokens": int(provider.get("max_tokens", 4096)),
+            },
+        }
+        if system_prompt:
+            body["systemInstruction"] = {"parts": [{"text": system_prompt}]}
+        if tools:
+            body["tools"] = [
+                {
+                    "functionDeclarations": [
+                        {
+                            "name": t["name"],
+                            "description": t.get("description", ""),
+                            "parameters": _strip_additional_properties_for_gemini(
+                                t.get("parameters", {"type": "object", "properties": {}})
+                            ),
+                        }
+                        for t in tools
+                    ]
+                }
+            ]
+        return url, headers, body
+
+    @staticmethod
+    def _parse_gemini_json(data: dict[str, Any], default_model: str) -> NormalizedLLMResponse:
+        cand = (data.get("candidates") or [{}])[0]
+        parts_out = (cand.get("content") or {}).get("parts") or []
+        texts: list[str] = []
+        reasonings: list[str] = []
+        tcs: list[NormalizedToolCall] = []
+
+        for p in parts_out:
+            if p.get("thought") and p.get("text"):
+                reasonings.append(p["text"])
+            elif p.get("text"):
+                texts.append(p["text"])
+            if "functionCall" in p:
+                fc = p["functionCall"]
+                tcs.append(
+                    NormalizedToolCall(
+                        id=f"gcall_{uuid.uuid4().hex[:10]}",
+                        name=str(fc.get("name") or ""),
+                        arguments=_safe_parse_json_args(fc.get("args")),
+                        thought_signature=str(p.get("thoughtSignature") or ""),
+                    )
+                )
+        return NormalizedLLMResponse(
+            content="".join(texts),
+            reasoning="".join(reasonings),
+            tool_calls=tcs,
+            usage=data.get("usageMetadata") or {},
+            raw_model=str(data.get("modelVersion") or default_model),
+        )
+
+    async def _call_gemini(
+        self,
+        client: httpx.AsyncClient,
+        provider: dict[str, Any],
+        system_prompt: str,
+        messages: list[dict[str, Any]],
+        tools: list[dict[str, Any]],
+    ) -> NormalizedLLMResponse:
+        url, headers, body = self._build_gemini_request(provider, system_prompt, messages, tools, stream=False)
+        resp = await client.post(url, headers=headers, json=body)
+        if resp.status_code >= 400:
+            raise RuntimeError(f"Gemini API HTTP {resp.status_code}: {resp.text[:500]}")
+        return self._parse_gemini_json(resp.json(), provider["model"])
+
+    async def _stream_gemini(
+        self,
+        client: httpx.AsyncClient,
+        provider: dict[str, Any],
+        system_prompt: str,
+        messages: list[dict[str, Any]],
+        tools: list[dict[str, Any]],
+        on_text_delta: DeltaCallback,
+        on_reasoning_delta: DeltaCallback,
+    ) -> NormalizedLLMResponse:
+        url, headers, body = self._build_gemini_request(provider, system_prompt, messages, tools, stream=True)
+        content_parts: list[str] = []
+        reasoning_parts: list[str] = []
+        tcs: list[NormalizedToolCall] = []
+        usage: dict[str, Any] = {}
+        raw_model = str(provider["model"])
+
+        async with client.stream("POST", url, headers=headers, json=body) as resp:
+            if resp.status_code >= 400:
+                err_txt = (await resp.aread()).decode("utf-8", errors="replace")
+                raise RuntimeError(f"Gemini API HTTP {resp.status_code}: {err_txt[:500]}")
+
+            ctype = (resp.headers.get("content-type") or "").lower()
+            if "text/event-stream" not in ctype:
+                parsed = self._parse_gemini_json(json.loads(await resp.aread()), provider["model"])
+                if parsed.reasoning:
+                    await _emit_delta(on_reasoning_delta, parsed.reasoning)
+                if parsed.content:
+                    await _emit_delta(on_text_delta, parsed.content)
+                return parsed
+
+            async for line in resp.aiter_lines():
+                s = line.strip()
+                if not s.startswith("data:"):
+                    continue
+                p_str = s[5:].strip()
+                if not p_str or p_str == "[DONE]":
+                    continue
+                try:
+                    ev = json.loads(p_str)
+                except Exception:
+                    continue
+                if ev.get("modelVersion"):
+                    raw_model = str(ev["modelVersion"])
+                if ev.get("usageMetadata"):
+                    usage = ev["usageMetadata"]
+                cand = (ev.get("candidates") or [{}])[0]
+                for p in (cand.get("content") or {}).get("parts") or []:
+                    if p.get("thought") and p.get("text"):
+                        th = str(p["text"])
+                        reasoning_parts.append(th)
+                        await _emit_delta(on_reasoning_delta, th)
+                    elif p.get("text"):
+                        tx = str(p["text"])
+                        content_parts.append(tx)
+                        await _emit_delta(on_text_delta, tx)
+                    if "functionCall" in p:
+                        fc = p["functionCall"]
+                        tcs.append(
+                            NormalizedToolCall(
+                                id=f"gcall_{uuid.uuid4().hex[:10]}",
+                                name=str(fc.get("name") or ""),
+                                arguments=_safe_parse_json_args(fc.get("args")),
+                                thought_signature=str(p.get("thoughtSignature") or ""),
+                            )
+                        )
+
+        return NormalizedLLMResponse(
+            content="".join(content_parts),
+            reasoning="".join(reasoning_parts),
+            tool_calls=tcs,
+            usage=usage,
+            raw_model=raw_model,
+        )

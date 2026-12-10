@@ -1,0 +1,320 @@
+"""Docker Sandbox & Gateway Lifecycle Manager + GhostProxies Dynamic Session Coordinator."""
+
+from __future__ import annotations
+
+import asyncio
+import os
+import secrets
+import uuid
+from pathlib import Path
+from typing import Any
+
+import httpx
+
+from .state_db import PROJECT_ROOT, HostStateStore
+
+GHOSTPROXIES_GATEWAY_HOST = "gate.ghostproxies.net"
+GHOSTPROXIES_SOCKS_PORT = 1080
+GHOSTPROXIES_STATS_URL = "https://ghostproxies.net/api/stats"
+
+
+def build_ghostproxies_socks5h_url(gp_key: str, region: str = "any", session_id: str = "") -> str:
+    """Build sticky or rotating GhostProxies SOCKS5h URL (`socks5h://res-<region>[-sid-<id>]:<key>@gate.ghostproxies.net:1080`)."""
+    reg = (region or "any").strip().lower().replace("res-", "")
+    username = f"res-{reg}"
+    if session_id:
+        clean_sid = "".join(ch for ch in session_id if ch.isalnum())[:16]
+        if clean_sid:
+            username = f"{username}-sid-{clean_sid}"
+    return f"socks5h://{username}:{gp_key.strip()}@{GHOSTPROXIES_GATEWAY_HOST}:{GHOSTPROXIES_SOCKS_PORT}"
+
+
+class DockerSandboxManager:
+    """Controls `compose.yaml` services and communicates with `proxy-gateway` on `127.0.0.1:10001`."""
+
+    def __init__(self, store: HostStateStore, gateway_url: str = "http://127.0.0.1:10001") -> None:
+        self.store = store
+        self.gateway_url = gateway_url.rstrip("/")
+        self.token_file = self.store.data_dir / ".internal_token"
+        self.internal_token = self._load_or_create_token()
+
+    def _load_or_create_token(self) -> str:
+        env_tok = os.environ.get("WORKBENCH_INTERNAL_TOKEN", "").strip()
+        if env_tok:
+            return env_tok
+        if self.token_file.exists():
+            tok = self.token_file.read_text(encoding="utf-8").strip()
+            if len(tok) >= 24:
+                os.chmod(self.token_file, 0o600)
+                return tok
+        tok = f"awb_{secrets.token_urlsafe(32)}"
+        fd = os.open(str(self.token_file), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(tok)
+        return tok
+
+    @property
+    def auth_headers(self) -> dict[str, str]:
+        return {"X-Workbench-Token": self.internal_token}
+
+    async def compose_up(self, build: bool = False) -> dict[str, Any]:
+        env = dict(os.environ)
+        env["WORKBENCH_INTERNAL_TOKEN"] = self.internal_token
+        cmd = ["docker", "compose", "-f", str(PROJECT_ROOT / "compose.yaml"), "up", "-d"]
+        if build:
+            cmd.append("--build")
+        proc = await asyncio.create_subprocess_exec(
+            *cmd,
+            cwd=str(PROJECT_ROOT),
+            env=env,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+        )
+        stdout, stderr = await proc.communicate()
+        return {
+            "exit_code": proc.returncode,
+            "stdout": stdout.decode("utf-8", errors="replace")[-4000:],
+            "stderr": stderr.decode("utf-8", errors="replace")[-4000:],
+        }
+
+    async def compose_down(self) -> dict[str, Any]:
+        env = dict(os.environ)
+        env["WORKBENCH_INTERNAL_TOKEN"] = self.internal_token
+        proc = await asyncio.create_subprocess_exec(
+            "docker",
+            "compose",
+            "-f",
+            str(PROJECT_ROOT / "compose.yaml"),
+            "down",
+            cwd=str(PROJECT_ROOT),
+            env=env,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+        )
+        stdout, stderr = await proc.communicate()
+        return {
+            "exit_code": proc.returncode,
+            "stdout": stdout.decode("utf-8", errors="replace")[-4000:],
+            "stderr": stderr.decode("utf-8", errors="replace")[-4000:],
+        }
+
+    async def health(self) -> dict[str, Any]:
+        try:
+            async with httpx.AsyncClient(timeout=5.0) as client:
+                r = await client.get(f"{self.gateway_url}/health", headers=self.auth_headers)
+                if r.status_code == 200:
+                    return {"online": True, **r.json()}
+                return {"online": False, "status_code": r.status_code, "detail": r.text[:300]}
+        except Exception as exc:
+            return {"online": False, "error": str(exc)}
+
+    async def gateway_request(
+        self,
+        method: str,
+        path: str,
+        *,
+        json_body: dict[str, Any] | None = None,
+        params: dict[str, Any] | None = None,
+        timeout: float = 120.0,
+    ) -> dict[str, Any]:
+        url = f"{self.gateway_url}/{path.lstrip('/')}"
+        async with httpx.AsyncClient(timeout=timeout) as client:
+            resp = await client.request(
+                method,
+                url,
+                headers=self.auth_headers,
+                json=json_body,
+                params=params,
+            )
+            if resp.status_code >= 400:
+                try:
+                    detail = resp.json().get("detail", resp.text)
+                except Exception:
+                    detail = resp.text
+                raise RuntimeError(f"Gateway/Sandbox error ({resp.status_code}): {detail}")
+            return resp.json()
+
+    async def sandbox_rpc(
+        self,
+        method: str,
+        subpath: str,
+        *,
+        json_body: dict[str, Any] | None = None,
+        params: dict[str, Any] | None = None,
+        timeout: float = 150.0,
+    ) -> dict[str, Any]:
+        return await self.gateway_request(
+            method,
+            f"sandbox-rpc/{subpath.lstrip('/')}",
+            json_body=json_body,
+            params=params,
+            timeout=timeout,
+        )
+
+    # --- GhostProxies Verification & Slot Allocation ---
+    async def check_proxy_entry(self, proxy_id: str) -> dict[str, Any]:
+        """Validate a GhostProxies `gp_*` key (`/api/stats` + `:1080` SOCKS5h exit IP) or custom proxy URL."""
+        entry, secret = self.store.get_proxy_secret(proxy_id)
+        if not entry or not secret:
+            raise KeyError(f"Proxy entry not found: {proxy_id}")
+
+        quota_gb: float | None = None
+        plan_name = ""
+
+        # Step 1: If GhostProxies key, query /api/stats for real quota & key validity
+        if entry["kind"] == "ghostproxies_key":
+            try:
+                async with httpx.AsyncClient(timeout=12.0) as client:
+                    r = await client.get(
+                        GHOSTPROXIES_STATS_URL,
+                        headers={"Authorization": f"Bearer {secret}", "X-API-Key": secret},
+                    )
+                    if r.status_code == 200:
+                        st = r.json()
+                        plan_name = str(st.get("plan") or st.get("tier") or "free")
+                        rem = st.get("remaining_gb") or st.get("remainingGb")
+                        if rem is None and st.get("limit_bytes") is not None:
+                            used = float(st.get("used_bytes") or 0)
+                            rem = max(0.0, (float(st["limit_bytes"]) - used) / (1024**3))
+                        if rem is not None:
+                            quota_gb = round(float(rem), 4)
+            except Exception:
+                pass
+
+        # Step 2: Test actual exit tunnel via Slot 16 (dedicated health-check slot)
+        upstream_url = (
+            build_ghostproxies_socks5h_url(secret, region=entry["region_default"], session_id=uuid.uuid4().hex[:8])
+            if entry["kind"] == "ghostproxies_key"
+            else secret
+        )
+        # Convert host localhost proxy references (e.g. 127.0.0.1:7897 Clash) so container gateway can reach host
+        upstream_for_container = upstream_url.replace("://127.0.0.1:", "://host.docker.internal:").replace(
+            "://localhost:", "://host.docker.internal:"
+        )
+
+        try:
+            await self.gateway_request(
+                "POST",
+                "slots/16/configure",
+                json_body={
+                    "mode": "ghostproxies" if entry["kind"] == "ghostproxies_key" else "custom_proxy",
+                    "upstream_url": upstream_for_container,
+                    "label": f"healthcheck:{entry['label']}",
+                    "region": entry["region_default"],
+                    "key_id": proxy_id,
+                    "reset_counters": True,
+                    "probe_geoip": False,
+                },
+                timeout=15.0,
+            )
+            probe_res = await self.gateway_request("POST", "slots/16/probe", timeout=20.0)
+            geo = probe_res.get("geo_profile", {})
+            self.store.update_proxy_health(
+                proxy_id,
+                status="active",
+                quota_remaining_gb=quota_gb,
+                plan_name=plan_name,
+                last_exit_ip=geo.get("ip", ""),
+                last_country=geo.get("country_code", ""),
+                last_latency_ms=geo.get("latency_ms"),
+                last_error="",
+            )
+            await self.gateway_request("POST", "slots/16/release", timeout=10.0)
+            return {"ok": True, "geo_profile": geo, "quota_remaining_gb": quota_gb, "plan": plan_name}
+        except Exception as exc:
+            err = str(exc)
+            # Keep status active-warning if /api/stats succeeded (gateway sync lag tolerance)
+            st_flag = "active" if (quota_gb is not None and quota_gb > 0) else "error"
+            self.store.update_proxy_health(
+                proxy_id,
+                status=st_flag,
+                quota_remaining_gb=quota_gb,
+                plan_name=plan_name,
+                last_error=err,
+            )
+            try:
+                await self.gateway_request("POST", "slots/16/release", timeout=5.0)
+            except Exception:
+                pass
+            return {"ok": False, "error": err, "quota_remaining_gb": quota_gb}
+
+    async def allocate_working_slot(
+        self,
+        *,
+        slot_id: int = 1,
+        proxy_id: str = "",
+        region: str = "",
+        sticky_session: str = "",
+        allow_direct_fallback: bool | None = None,
+    ) -> dict[str, Any]:
+        """Configure a gateway proxy slot, probe its exit GeoIP, and return aligned Camoufox parameters."""
+        settings = self.store.get_settings()
+        reg = region or settings.get("default_proxy_region") or "any"
+        sid = sticky_session or uuid.uuid4().hex[:10]
+
+        if proxy_id:
+            entry, secret = self.store.get_proxy_secret(proxy_id)
+        else:
+            entry, secret = self.store.pick_usable_proxy()
+
+        if entry and secret:
+            mode = "ghostproxies" if entry["kind"] == "ghostproxies_key" else "custom_proxy"
+            raw_upstream = (
+                build_ghostproxies_socks5h_url(secret, region=reg, session_id=sid)
+                if mode == "ghostproxies"
+                else secret
+            )
+            upstream_url = raw_upstream.replace("://127.0.0.1:", "://host.docker.internal:").replace(
+                "://localhost:", "://host.docker.internal:"
+            )
+            res = await self.gateway_request(
+                "POST",
+                f"slots/{slot_id}/configure",
+                json_body={
+                    "mode": mode,
+                    "upstream_url": upstream_url,
+                    "label": entry["label"],
+                    "region": reg,
+                    "session_id": sid,
+                    "key_id": entry["id"],
+                    "reset_counters": True,
+                    "probe_geoip": True,
+                },
+                timeout=25.0,
+            )
+            slot_info = res["slot"]
+            geo = slot_info.get("geo_profile") or {}
+            if geo.get("ip"):
+                self.store.update_proxy_health(
+                    entry["id"],
+                    status="active",
+                    last_exit_ip=geo.get("ip", ""),
+                    last_country=geo.get("country_code", ""),
+                    last_latency_ms=geo.get("latency_ms"),
+                    last_error="",
+                )
+            return res
+
+        use_direct = (
+            allow_direct_fallback
+            if allow_direct_fallback is not None
+            else bool(settings.get("allow_direct_egress_fallback", False))
+        )
+        if use_direct:
+            return await self.gateway_request(
+                "POST",
+                f"slots/{slot_id}/configure",
+                json_body={
+                    "mode": "direct_egress",
+                    "label": "Direct Egress (SSRF-Filtered Testing)",
+                    "region": "direct",
+                    "session_id": sid,
+                    "reset_counters": True,
+                    "probe_geoip": True,
+                },
+                timeout=20.0,
+            )
+
+        raise RuntimeError(
+            "代理池中暂无可用 GhostProxies Key 或自定义代理（且未开启直连调试回退）。请先在「动态代理池」导入 gp_* Key 或开启直连测试模式。"
+        )

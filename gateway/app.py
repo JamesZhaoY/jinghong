@@ -1,0 +1,229 @@
+"""Gateway FastAPI service: manages proxy slots and bridges Host Supervisor to air-gapped Sandbox."""
+
+from __future__ import annotations
+
+import asyncio
+import hmac
+import os
+from contextlib import asynccontextmanager
+from typing import Any
+
+import httpx
+import websockets
+from fastapi import Depends, FastAPI, Header, HTTPException, Request, Response, WebSocket, WebSocketDisconnect
+from pydantic import BaseModel
+
+from .proxy_pool_server import LocalProxyPoolServer
+
+INTERNAL_TOKEN = os.environ.get("WORKBENCH_INTERNAL_TOKEN", "autowb-local-dev-token")
+SANDBOX_RPC_URL = os.environ.get("SANDBOX_RPC_URL", "http://sandbox:9500").rstrip("/")
+SANDBOX_NOVNC_HTTP = os.environ.get("SANDBOX_NOVNC_HTTP", "http://sandbox:6080").rstrip("/")
+SANDBOX_NOVNC_WS = os.environ.get("SANDBOX_NOVNC_WS", "ws://sandbox:6080").rstrip("/")
+
+proxy_pool = LocalProxyPoolServer(
+    bind_host=os.environ.get("PROXY_SLOT_HOST", "0.0.0.0"),
+    advertise_host=os.environ.get("PROXY_SLOT_ADVERTISE_HOST", "proxy-gateway"),
+    base_port=int(os.environ.get("PROXY_SLOT_BASE_PORT", "19001")),
+    slot_count=int(os.environ.get("PROXY_SLOT_COUNT", "16")),
+)
+
+
+def verify_internal_token(x_workbench_token: str = Header(default="")) -> None:
+    if not x_workbench_token or not hmac.compare_digest(x_workbench_token, INTERNAL_TOKEN):
+        raise HTTPException(status_code=401, detail="Unauthorized gateway request")
+
+
+@asynccontextmanager
+async def lifespan(_app: FastAPI):
+    await proxy_pool.start()
+    yield
+    await proxy_pool.stop()
+
+
+app = FastAPI(title="Auto-workbench Proxy Gateway", lifespan=lifespan)
+
+
+class SlotConfigRequest(BaseModel):
+    mode: str  # disabled | ghostproxies | custom_proxy | direct_egress
+    upstream_url: str = ""
+    label: str = ""
+    region: str = "any"
+    session_id: str = ""
+    key_id: str = ""
+    quota_limit_bytes: int = 0
+    reset_counters: bool = False
+    probe_geoip: bool = False
+
+
+@app.get("/health", dependencies=[Depends(verify_internal_token)])
+async def health() -> dict[str, Any]:
+    sandbox_ok = False
+    sandbox_detail: Any = None
+    try:
+        async with httpx.AsyncClient(timeout=4.0) as client:
+            r = await client.get(
+                f"{SANDBOX_RPC_URL}/health",
+                headers={"X-Workbench-Token": INTERNAL_TOKEN},
+            )
+            sandbox_ok = r.status_code == 200
+            sandbox_detail = r.json() if sandbox_ok else {"status_code": r.status_code}
+    except Exception as exc:
+        sandbox_detail = {"error": str(exc)}
+
+    return {
+        "gateway": "ok",
+        "slot_count": proxy_pool.slot_count,
+        "active_slots": sum(1 for s in proxy_pool.slots.values() if s.mode != "disabled"),
+        "sandbox_reachable": sandbox_ok,
+        "sandbox": sandbox_detail,
+    }
+
+
+@app.get("/slots", dependencies=[Depends(verify_internal_token)])
+async def list_slots() -> dict[str, Any]:
+    return {"slots": [s.to_public_dict() for s in proxy_pool.slots.values()]}
+
+
+@app.post("/slots/{slot_id}/configure", dependencies=[Depends(verify_internal_token)])
+async def configure_slot(slot_id: int, req: SlotConfigRequest) -> dict[str, Any]:
+    try:
+        slot = proxy_pool.configure_slot(
+            slot_id,
+            mode=req.mode,
+            upstream_url=req.upstream_url,
+            label=req.label,
+            region=req.region,
+            session_id=req.session_id,
+            key_id=req.key_id,
+            quota_limit_bytes=req.quota_limit_bytes,
+            reset_counters=req.reset_counters,
+        )
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+    geo_error = ""
+    if req.probe_geoip and req.mode != "disabled":
+        try:
+            await proxy_pool.probe_slot_geoip(slot_id)
+        except Exception as exc:
+            geo_error = str(exc)
+
+    return {"slot": slot.to_public_dict(), "geo_error": geo_error}
+
+
+@app.post("/slots/{slot_id}/probe", dependencies=[Depends(verify_internal_token)])
+async def probe_slot(slot_id: int) -> dict[str, Any]:
+    try:
+        geo = await proxy_pool.probe_slot_geoip(slot_id)
+        return {"slot": proxy_pool.slots[slot_id].to_public_dict(), "geo_profile": geo}
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except Exception as exc:
+        raise HTTPException(status_code=502, detail=str(exc)) from exc
+
+
+@app.post("/slots/{slot_id}/release", dependencies=[Depends(verify_internal_token)])
+async def release_slot(slot_id: int) -> dict[str, Any]:
+    try:
+        slot = proxy_pool.release_slot(slot_id)
+        return {"slot": slot.to_public_dict()}
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+
+@app.api_route(
+    "/sandbox-rpc/{subpath:path}",
+    methods=["GET", "POST", "PUT", "DELETE"],
+    dependencies=[Depends(verify_internal_token)],
+)
+async def forward_sandbox_rpc(subpath: str, request: Request) -> Response:
+    url = f"{SANDBOX_RPC_URL}/{subpath}"
+    if request.url.query:
+        url = f"{url}?{request.url.query}"
+    body = await request.body()
+    headers = {
+        "Content-Type": request.headers.get("Content-Type", "application/json"),
+        "X-Workbench-Token": INTERNAL_TOKEN,
+    }
+    try:
+        async with httpx.AsyncClient(timeout=180.0) as client:
+            resp = await client.request(request.method, url, content=body, headers=headers)
+        return Response(
+            content=resp.content,
+            status_code=resp.status_code,
+            media_type=resp.headers.get("content-type", "application/json"),
+        )
+    except Exception as exc:
+        raise HTTPException(status_code=502, detail=f"Sandbox RPC unreachable: {exc}") from exc
+
+
+@app.get("/novnc/{subpath:path}", dependencies=[Depends(verify_internal_token)])
+async def forward_novnc_http(subpath: str, request: Request) -> Response:
+    target_path = subpath or "vnc.html"
+    url = f"{SANDBOX_NOVNC_HTTP}/{target_path}"
+    if request.url.query:
+        url = f"{url}?{request.url.query}"
+    async with httpx.AsyncClient(timeout=15.0) as client:
+        resp = await client.get(url)
+    return Response(
+        content=resp.content,
+        status_code=resp.status_code,
+        media_type=resp.headers.get("content-type"),
+    )
+
+
+@app.websocket("/novnc-ws")
+async def forward_novnc_ws(ws: WebSocket) -> None:
+    token = ws.query_params.get("token", "") or ws.headers.get("x-workbench-token", "")
+    if not token or not hmac.compare_digest(token, INTERNAL_TOKEN):
+        await ws.close(code=1008)
+        return
+
+    subprotocols = ws.headers.get("sec-websocket-protocol", "")
+    offered = [p.strip() for p in subprotocols.split(",") if p.strip()]
+    chosen = "binary" if "binary" in offered else (offered[0] if offered else None)
+    await ws.accept(subprotocol=chosen)
+
+    upstream_url = f"{SANDBOX_NOVNC_WS}/websockify"
+    ws_kwargs: dict[str, Any] = {"max_size": None}
+    if chosen:
+        ws_kwargs["subprotocols"] = [chosen]
+
+    try:
+        async with websockets.connect(upstream_url, **ws_kwargs) as upstream:
+            async def client_to_upstream() -> None:
+                try:
+                    while True:
+                        msg = await ws.receive()
+                        if msg.get("type") == "websocket.disconnect":
+                            break
+                        if msg.get("bytes") is not None:
+                            await upstream.send(msg["bytes"])
+                        elif msg.get("text") is not None:
+                            await upstream.send(msg["text"])
+                except WebSocketDisconnect:
+                    pass
+
+            async def upstream_to_client() -> None:
+                try:
+                    async for data in upstream:
+                        if isinstance(data, bytes):
+                            await ws.send_bytes(data)
+                        else:
+                            await ws.send_text(data)
+                except Exception:
+                    pass
+
+            done, pending = await asyncio.wait(
+                [asyncio.create_task(client_to_upstream()), asyncio.create_task(upstream_to_client())],
+                return_when=asyncio.FIRST_COMPLETED,
+            )
+            for task in pending:
+                task.cancel()
+            for task in done:
+                _ = task.exception() if not task.cancelled() else None
+    except Exception:
+        try:
+            await ws.close()
+        except Exception:
+            pass

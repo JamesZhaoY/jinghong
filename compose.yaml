@@ -1,0 +1,60 @@
+services:
+  sandbox:
+    build:
+      context: .
+      dockerfile: docker/Dockerfile.sandbox
+    image: autoworkbench/sandbox:v1
+    container_name: autoworkbench-sandbox
+    restart: unless-stopped
+    networks:
+      - sandbox_net
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    shm_size: "1gb"
+    volumes:
+      - ./data/sandbox_root:/sandbox:rw
+    environment:
+      DISPLAY: ":99"
+      SANDBOX_ROOT: "/sandbox"
+      REA_WABT_BIN_DIRECTORY: "/usr/bin"
+      PROXY_BROKER_HOST: "proxy-gateway"
+      WORKBENCH_INTERNAL_TOKEN: "${WORKBENCH_INTERNAL_TOKEN:-autowb-local-dev-token}"
+
+  proxy-gateway:
+    build:
+      context: .
+      dockerfile: docker/Dockerfile.gateway
+    image: autoworkbench/gateway:v1
+    container_name: autoworkbench-gateway
+    restart: unless-stopped
+    depends_on:
+      - sandbox
+    networks:
+      - sandbox_net
+      - egress_net
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    ports:
+      - "127.0.0.1:10001:10001"
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    environment:
+      SANDBOX_RPC_URL: "http://sandbox:9500"
+      SANDBOX_NOVNC_HTTP: "http://sandbox:6080"
+      SANDBOX_NOVNC_WS: "ws://sandbox:6080"
+      PROXY_SLOT_HOST: "0.0.0.0"
+      PROXY_SLOT_ADVERTISE_HOST: "proxy-gateway"
+      PROXY_SLOT_BASE_PORT: "19001"
+      PROXY_SLOT_COUNT: "16"
+      WORKBENCH_INTERNAL_TOKEN: "${WORKBENCH_INTERNAL_TOKEN:-autowb-local-dev-token}"
+
+networks:
+  sandbox_net:
+    driver: bridge
+    internal: true
+  egress_net:
+    driver: bridge
