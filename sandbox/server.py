@@ -16,6 +16,7 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
 from .camoufox_driver import CamoufoxSessionPool, get_camoufox_runtime_info, normalize_session_id, session_matches_scope
+from . import captcha_frame_driver
 from .code_runner import abort_active_python_procs, run_python_script
 from .path_guard import SANDBOX_ROOT, SandboxBoundaryError, resolve_sandbox_path
 from .protocol_client import ProtocolHttpSessionPool
@@ -80,6 +81,13 @@ class BrowserGotoRequest(BaseModel):
 class BrowserClickRequest(BaseModel):
     session_id: str = ""
     target: str
+
+
+class BrowserCaptchaDriverRequest(BaseModel):
+    session_id: str = ""
+    action: str = "probe"  # probe | apply | read_commands
+    commands: list[dict[str, Any]] = Field(default_factory=list)
+    level: int = 1
 
 
 class BrowserTypeRequest(BaseModel):
@@ -408,6 +416,41 @@ async def browser_screenshot(
         )
     except HTTPException:
         raise
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=str(exc)) from exc
+
+
+@app.post("/browser/captcha-driver", dependencies=[Depends(verify_token)])
+async def browser_captcha_driver(req: BrowserCaptchaDriverRequest) -> dict[str, Any]:
+    """Controlled iframe driver for verification widgets.
+
+    `probe` reads the live challenge (instruction text, tile boxes, cropped grid image);
+    `apply` runs one whitelisted command batch from the request body or from the
+    per-session commands.json, then re-probes so the caller can verify the result.
+    """
+    sid = normalize_session_id(req.session_id)
+    action = (req.action or "probe").strip().lower()
+    try:
+        mgr = await camoufox_pool.get_or_create(sid)
+        page = await mgr._require_page()
+        if action == "probe":
+            return await _run_cancellable(
+                captcha_frame_driver.probe(page, sid, level=max(1, req.level)), session_id=sid
+            )
+        if action == "read_commands":
+            commands = await captcha_frame_driver.read_commands(sid)
+            return {"ok": True, "commands": commands}
+        if action == "apply":
+            commands = req.commands or await captcha_frame_driver.read_commands(sid)
+            return await _run_cancellable(
+                captcha_frame_driver.apply(page, sid, commands, level=max(1, req.level)),
+                session_id=sid,
+            )
+        raise HTTPException(status_code=400, detail=f"未知动作: {action}")
+    except HTTPException:
+        raise
+    except captcha_frame_driver.CaptchaDriverError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
     except Exception as exc:
         raise HTTPException(status_code=500, detail=str(exc)) from exc
 

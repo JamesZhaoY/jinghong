@@ -52,6 +52,26 @@ def _encode_jpeg_b64(raw: bytes, max_side: int) -> tuple[str, str, int, int]:
     return base64.b64encode(raw).decode("ascii"), "image/jpeg", width, height
 
 
+def _display_in_use(display_num: int) -> bool:
+    """Detect an X display owned by any process, including an unlinked-but-listening socket.
+
+    Xvfb binds both a filesystem socket and an abstract socket; a crashed server can leave
+    the abstract name held while the file is gone, so checking the path alone is not enough.
+    """
+    if Path(f"/tmp/.X{display_num}-lock").exists():
+        return True
+    names = {f"/tmp/.X11-unix/X{display_num}", f"@/tmp/.X11-unix/X{display_num}"}
+    try:
+        with open("/proc/net/unix", encoding="utf-8") as fh:
+            for line in fh:
+                parts = line.split()
+                if len(parts) >= 8 and parts[7] in names:
+                    return True
+    except OSError:
+        pass
+    return Path(f"/tmp/.X11-unix/X{display_num}").exists()
+
+
 def get_camoufox_runtime_info() -> dict[str, Any]:
     """Check whether the Camoufox browser binary is present on the mounted cache volume without triggering network fetch."""
     pin = load_pin()
@@ -942,7 +962,9 @@ class CamoufoxSessionPool:
         if sid == "default":
             return _SessionDisplay(99, 5900, managed=False)
         for d in self._display_pool:
-            if d not in self._used_displays:
+            # Another process (e.g. a one-off driver script) may already own this display;
+            # its lock file lives on disk even though our in-process bookkeeping is fresh.
+            if d not in self._used_displays and not _display_in_use(d):
                 self._used_displays.add(d)
                 return _SessionDisplay(d, 5900 + (d - 99), managed=True)
         raise RuntimeError(f"并发浏览器实例已达上限（最多 {len(self._display_pool)} 个独立会话显示槽位）")
