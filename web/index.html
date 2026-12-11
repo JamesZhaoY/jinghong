@@ -93,7 +93,7 @@
     <div class="side-top">
       <div class="brand">
         <b>jinghong</b>
-        <button type="button" class="brand-ver" id="brandVerBadge" title="点击检查 jinghong 版本更新">v1.0.0</button>
+        <button type="button" class="brand-ver" id="brandVerBadge" title="点击检查 jinghong 版本更新">v1.0.1</button>
         <span class="spacer"></span>
         <button type="button" class="side-collapse-btn" id="btnCollapseSidebar" title="隐藏会话菜单栏 (⌘B)" aria-label="隐藏会话菜单栏">
           <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
@@ -247,6 +247,7 @@
         <!-- Right Pure Adaptive Live Browser Stage (Hidden by default; single centered power button when off, full adaptive screen when on) -->
         <aside class="stage-outer hidden" id="liveStageOuter">
           <div class="stage-viewport" id="stageVncPane">
+            <div class="stage-instance-bar hidden" id="stageInstanceBar" role="tablist" aria-label="切换当前会话的浏览器实例"></div>
             <iframe id="novncFrame" src="about:blank" title="Camoufox Live Stage" allow="fullscreen; clipboard-read; clipboard-write"></iframe>
             <div class="stage-power-gate" id="stagePowerGate">
               <button type="button" class="power-on-btn" id="btnPowerOnBrowser" aria-label="启动实时浏览器" title="启动实时浏览器">
@@ -482,7 +483,7 @@
               <div class="rt-meta">
                 <div class="row">
                   <span class="tag ok" id="appVerStateTag">已安装</span>
-                  <span class="k">当前</span><code id="appCurVer">v1.0.0</code>
+                  <span class="k">当前</span><code id="appCurVer">v1.0.1</code>
                   <span class="tag upd hidden" id="appUpdBadge">可更新 → <b id="appLatestVer"></b></span>
                 </div>
                 <div class="row">

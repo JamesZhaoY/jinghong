@@ -12,6 +12,7 @@ import shutil
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any
+from urllib.parse import quote
 
 import httpx
 import websockets
@@ -186,10 +187,16 @@ class RuntimeInstallPayload(BaseModel):
 
 
 class BrowserStartPayload(BaseModel):
-    use_slot_id: int = 1
+    session_id: str = ""
+    use_slot_id: int = 0
     use_proxy: bool = True
     capture_id: str = ""
     block_heavy_media: bool = False
+
+
+class BrowserSessionPayload(BaseModel):
+    session_id: str = ""
+    include_children: bool = False
 
 
 class EventHub:
@@ -548,16 +555,18 @@ def create_workbench_app(data_dir: Path | None = None) -> FastAPI:
     @app.post("/api/browser/start")
     async def browser_start(payload: BrowserStartPayload) -> dict[str, Any]:
         try:
+            sid = (payload.session_id or "").strip()
+            slot_id = payload.use_slot_id or orchestrator.get_slot_id_for_session(sid)
             proxy_url = ""
             geo_profile: dict[str, Any] = {}
             if payload.use_proxy:
                 slots_res = await docker_mgr.gateway_request("GET", "slots", timeout=5.0)
                 slot = next(
-                    (s for s in slots_res.get("slots", []) if s["slot_id"] == payload.use_slot_id),
+                    (s for s in slots_res.get("slots", []) if s["slot_id"] == slot_id),
                     None,
                 )
                 if not slot or slot["mode"] == "disabled":
-                    alloc = await docker_mgr.allocate_working_slot(slot_id=payload.use_slot_id)
+                    alloc = await docker_mgr.allocate_working_slot(slot_id=slot_id)
                     slot = alloc["slot"]
                 proxy_url = slot.get("proxy_url", "")
                 geo_profile = slot.get("geo_profile") or {}
@@ -565,11 +574,24 @@ def create_workbench_app(data_dir: Path | None = None) -> FastAPI:
                 "POST",
                 "browser/start",
                 json_body={
+                    "session_id": sid,
                     "proxy_url": proxy_url,
                     "geo_profile": geo_profile,
-                    "capture_id": payload.capture_id,
+                    "capture_id": payload.capture_id or sid,
                     "block_heavy_media": payload.block_heavy_media,
                 },
+            )
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.post("/api/browser/close")
+    async def browser_close(payload: BrowserSessionPayload) -> dict[str, Any]:
+        try:
+            sid = (payload.session_id or "").strip()
+            return await docker_mgr.sandbox_rpc(
+                "POST",
+                "browser/close",
+                json_body={"session_id": sid, "include_children": payload.include_children},
             )
         except Exception as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
@@ -861,7 +883,9 @@ def create_workbench_app(data_dir: Path | None = None) -> FastAPI:
         await ws.accept(subprotocol=chosen)
 
         gw_ws_url = docker_mgr.gateway_url.replace("http://", "ws://").replace("https://", "wss://")
-        target_ws = f"{gw_ws_url}/novnc-ws?token={docker_mgr.internal_token}"
+        session_id = ws.query_params.get("session_id", "").strip()
+        sid_qs = f"&session_id={quote(session_id, safe='')}" if session_id else ""
+        target_ws = f"{gw_ws_url}/novnc-ws?token={docker_mgr.internal_token}{sid_qs}"
         ws_kwargs: dict[str, Any] = {"max_size": None}
         if "proxy" in inspect.signature(websockets.connect).parameters:
             ws_kwargs["proxy"] = None
@@ -987,7 +1011,9 @@ def create_workbench_app(data_dir: Path | None = None) -> FastAPI:
       retryBtn.style.display = 'none';
       msgEl.textContent = '正在连接高清实时画面...';
       const proto = location.protocol === 'https:' ? 'wss' : 'ws';
-      const wsUrl = `${proto}://${location.host}/novnc/websockify`;
+      const sid = new URLSearchParams(location.search).get('session_id') || '';
+      const wsQs = sid ? `?session_id=${encodeURIComponent(sid)}` : '';
+      const wsUrl = `${proto}://${location.host}/novnc/websockify${wsQs}`;
       rfb = new RFB(screenEl, wsUrl, { wsProtocols: ['binary'] });
       rfb.qualityLevel = 9;
       rfb.compressionLevel = 2;

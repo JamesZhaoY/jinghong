@@ -1,6 +1,6 @@
 [project]
 name = "jinghong"
-version = "1.0.0"
+version = "1.0.1"
 description = "Air-gapped Docker AI workbench for stealth browser automation & reverse engineering (Camoufox + REA + Multi-Protocol Proxy Pool + Built-in Dual Mailbox + Multi-Protocol Streaming LLM)"
 license = { file = "LICENSE" }
 requires-python = ">=3.11"

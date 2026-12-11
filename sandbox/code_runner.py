@@ -11,7 +11,7 @@ from typing import Any
 
 from .path_guard import SANDBOX_ROOT, resolve_sandbox_path
 
-ACTIVE_PYTHON_PROCS: set[asyncio.subprocess.Process] = set()
+ACTIVE_PYTHON_PROCS: dict[asyncio.subprocess.Process, str] = {}
 
 
 def _kill_process_group(proc: asyncio.subprocess.Process) -> None:
@@ -26,9 +26,14 @@ def _kill_process_group(proc: asyncio.subprocess.Process) -> None:
             pass
 
 
-async def abort_active_python_procs() -> int:
-    """Immediately kill all active Python script subprocess groups in /sandbox."""
-    procs = list(ACTIVE_PYTHON_PROCS)
+async def abort_active_python_procs(session_id: str = "") -> int:
+    """Immediately kill active Python script subprocess groups (scoped by session_id or child prefix if given)."""
+    target_sid = (session_id or "").strip()
+    procs = [
+        proc
+        for proc, sid in list(ACTIVE_PYTHON_PROCS.items())
+        if not target_sid or sid == target_sid or sid.startswith(f"{target_sid}__")
+    ]
     killed = 0
     for proc in procs:
         if proc.returncode is None:
@@ -39,7 +44,7 @@ async def abort_active_python_procs() -> int:
             await asyncio.wait_for(proc.wait(), timeout=2.0)
         except Exception:
             pass
-        ACTIVE_PYTHON_PROCS.discard(proc)
+        ACTIVE_PYTHON_PROCS.pop(proc, None)
     return killed
 
 
@@ -50,6 +55,7 @@ async def run_python_script(
     args: list[str] | None = None,
     proxy_url: str = "",
     timeout_sec: float = 60.0,
+    session_id: str = "",
 ) -> dict[str, Any]:
     """Execute Python code inside `/sandbox/workspace` without access to host filesystem or secrets."""
     workspace_dir = resolve_sandbox_path(SANDBOX_ROOT / "workspace")
@@ -90,7 +96,7 @@ async def run_python_script(
         stderr=asyncio.subprocess.PIPE,
         start_new_session=True,
     )
-    ACTIVE_PYTHON_PROCS.add(proc)
+    ACTIVE_PYTHON_PROCS[proc] = (session_id or "").strip()
     timed_out = False
     try:
         stdout, stderr = await asyncio.wait_for(proc.communicate(), timeout=min(max(timeout_sec, 1.0), 300.0))
@@ -106,7 +112,7 @@ async def run_python_script(
             pass
         raise
     finally:
-        ACTIVE_PYTHON_PROCS.discard(proc)
+        ACTIVE_PYTHON_PROCS.pop(proc, None)
 
     return {
         "script_path": str(target_file),

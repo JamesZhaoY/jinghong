@@ -7,6 +7,7 @@ import hmac
 import os
 from contextlib import asynccontextmanager
 from typing import Any
+from urllib.parse import quote
 
 import httpx
 import websockets
@@ -184,7 +185,9 @@ async def forward_novnc_ws(ws: WebSocket) -> None:
     chosen = "binary" if "binary" in offered else (offered[0] if offered else None)
     await ws.accept(subprotocol=chosen)
 
-    upstream_url = f"{SANDBOX_NOVNC_WS}/websockify"
+    session_id = ws.query_params.get("session_id", "").strip()
+    qs = f"?session_id={quote(session_id, safe='')}" if session_id else ""
+    upstream_url = f"{SANDBOX_NOVNC_WS}/websockify{qs}"
     ws_kwargs: dict[str, Any] = {"max_size": None}
     if chosen:
         ws_kwargs["subprotocols"] = [chosen]

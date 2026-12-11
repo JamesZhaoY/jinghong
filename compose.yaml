@@ -14,7 +14,8 @@ services:
       - ALL
     security_opt:
       - no-new-privileges:true
-    shm_size: "1gb"
+    mem_limit: "${SANDBOX_MEM_LIMIT:-4g}"
+    shm_size: "${SANDBOX_SHM_SIZE:-4gb}"
     volumes:
       - ./data/sandbox_root:/sandbox:rw
       - ./data/rea_env:/opt/rea:ro
@@ -22,6 +23,7 @@ services:
     environment:
       DISPLAY: ":99"
       SANDBOX_ROOT: "/sandbox"
+      SANDBOX_MAX_BROWSERS: "${SANDBOX_MAX_BROWSERS:-8}"
       REA_HOME: "/opt/rea"
       XDG_CACHE_HOME: "/opt/camoufox-cache"
       REA_WABT_BIN_DIRECTORY: "/usr/bin"

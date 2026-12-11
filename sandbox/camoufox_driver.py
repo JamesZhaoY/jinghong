@@ -6,7 +6,9 @@ import asyncio
 import base64
 import hashlib
 import json
+import os
 import re
+import signal
 import time
 from datetime import datetime, timezone
 from pathlib import Path
@@ -299,10 +301,191 @@ class LiveArtifactCollector:
         return manifest_doc
 
 
-class CamoufoxManager:
-    """Controls a live Camoufox instance on DISPLAY=:99 with dynamic proxy & GeoIP alignment."""
+def normalize_session_id(session_id: str | None) -> str:
+    raw = (session_id or "").strip()
+    if not raw:
+        return "default"
+    cleaned = re.sub(r"[^A-Za-z0-9_.-]+", "_", raw).strip("._-")[:64]
+    return cleaned or "default"
 
-    def __init__(self) -> None:
+
+def session_matches_scope(candidate: str, scope_id: str) -> bool:
+    """Match an exact session key or any child browser instance (`<run_id>__<browser_id>`)."""
+    scope = normalize_session_id(scope_id)
+    cand = normalize_session_id(candidate)
+    return cand == scope or cand.startswith(f"{scope}__")
+
+
+_XVFB_BOOT_LOCK = asyncio.Lock()
+
+
+class _SessionDisplay:
+    """Isolated Xvfb + Fluxbox + x11vnc display stack dedicated to a single browser session."""
+
+    def __init__(self, display_num: int, vnc_port: int, *, managed: bool = True) -> None:
+        self.display_num = display_num
+        self.vnc_port = vnc_port
+        self.managed = managed
+        self._lock = asyncio.Lock()
+        self._xvfb_proc: asyncio.subprocess.Process | None = None
+        self._wm_proc: asyncio.subprocess.Process | None = None
+        self._vnc_proc: asyncio.subprocess.Process | None = None
+
+    @property
+    def display_str(self) -> str:
+        return f":{self.display_num}"
+
+    @property
+    def is_ready(self) -> bool:
+        if not self.managed:
+            return True
+        return (
+            self._xvfb_proc is not None
+            and self._xvfb_proc.returncode is None
+            and self._vnc_proc is not None
+            and self._vnc_proc.returncode is None
+        )
+
+    async def ensure_started(self) -> None:
+        if not self.managed:
+            return
+        async with self._lock:
+            if self.is_ready:
+                return
+            await self._stop_unlocked()
+
+            d_num = self.display_num
+            d_str = self.display_str
+            screen_res = os.environ.get("SCREEN_RES", "1440x900x24")
+            async with _XVFB_BOOT_LOCK:
+                Path("/tmp/.X11-unix").mkdir(parents=True, exist_ok=True)
+                for p in (Path(f"/tmp/.X{d_num}-lock"), Path(f"/tmp/.X11-unix/X{d_num}")):
+                    try:
+                        p.unlink(missing_ok=True)
+                    except Exception:
+                        pass
+
+                self._xvfb_proc = await asyncio.create_subprocess_exec(
+                    "Xvfb",
+                    d_str,
+                    "-screen",
+                    "0",
+                    screen_res,
+                    "-dpi",
+                    "96",
+                    "-ac",
+                    "+extension",
+                    "GLX",
+                    "+render",
+                    "-noreset",
+                    stdout=asyncio.subprocess.DEVNULL,
+                    stderr=asyncio.subprocess.DEVNULL,
+                    start_new_session=True,
+                )
+                sock_path = Path(f"/tmp/.X11-unix/X{d_num}")
+                for _ in range(30):
+                    if sock_path.exists():
+                        break
+                    if self._xvfb_proc.returncode is not None:
+                        raise RuntimeError(f"Xvfb failed to start on {d_str} (rc={self._xvfb_proc.returncode})")
+                    await asyncio.sleep(0.15)
+                if not sock_path.exists():
+                    await self._stop_unlocked()
+                    raise RuntimeError(f"Timed out waiting for Xvfb socket on {d_str}")
+
+            wm_env = dict(os.environ)
+            wm_env["DISPLAY"] = d_str
+            self._wm_proc = await asyncio.create_subprocess_exec(
+                "fluxbox",
+                "-display",
+                d_str,
+                env=wm_env,
+                stdout=asyncio.subprocess.DEVNULL,
+                stderr=asyncio.subprocess.DEVNULL,
+                start_new_session=True,
+            )
+            self._vnc_proc = await asyncio.create_subprocess_exec(
+                "x11vnc",
+                "-display",
+                d_str,
+                "-forever",
+                "-shared",
+                "-nopw",
+                "-rfbport",
+                str(self.vnc_port),
+                "-localhost",
+                "-xkb",
+                "-noxdamage",
+                env=wm_env,
+                stdout=asyncio.subprocess.DEVNULL,
+                stderr=asyncio.subprocess.DEVNULL,
+                start_new_session=True,
+            )
+
+            # Wait briefly until x11vnc listens on localhost:<vnc_port>
+            for _ in range(25):
+                try:
+                    _, writer = await asyncio.wait_for(
+                        asyncio.open_connection("127.0.0.1", self.vnc_port), timeout=0.3
+                    )
+                    writer.close()
+                    try:
+                        await writer.wait_closed()
+                    except Exception:
+                        pass
+                    break
+                except Exception:
+                    if self._vnc_proc.returncode is not None:
+                        break
+                    await asyncio.sleep(0.15)
+
+    async def stop(self) -> None:
+        if not self.managed:
+            return
+        async with self._lock:
+            await self._stop_unlocked()
+
+    async def _stop_unlocked(self) -> None:
+        for proc in (self._vnc_proc, self._wm_proc, self._xvfb_proc):
+            if proc is not None and proc.returncode is None:
+                try:
+                    os.killpg(proc.pid, signal.SIGTERM)
+                except Exception:
+                    try:
+                        proc.terminate()
+                    except Exception:
+                        pass
+                try:
+                    await asyncio.wait_for(proc.wait(), timeout=2.0)
+                except Exception:
+                    try:
+                        os.killpg(proc.pid, signal.SIGKILL)
+                    except Exception:
+                        try:
+                            proc.kill()
+                        except Exception:
+                            pass
+                    try:
+                        await asyncio.wait_for(proc.wait(), timeout=1.0)
+                    except Exception:
+                        pass
+        self._vnc_proc = None
+        self._wm_proc = None
+        self._xvfb_proc = None
+        d_num = self.display_num
+        for p in (Path(f"/tmp/.X{d_num}-lock"), Path(f"/tmp/.X11-unix/X{d_num}")):
+            try:
+                p.unlink(missing_ok=True)
+            except Exception:
+                pass
+
+
+class CamoufoxManager:
+    """Controls an isolated live Camoufox browser process on its own virtual display with GeoIP alignment."""
+
+    def __init__(self, session_id: str = "default", display: _SessionDisplay | None = None) -> None:
+        self.session_id = normalize_session_id(session_id)
+        self.display = display or _SessionDisplay(99, 5900, managed=False)
         self._lock = asyncio.Lock()
         self._camoufox_cm: Any = None
         self._browser: Browser | None = None
@@ -312,17 +495,25 @@ class CamoufoxManager:
         self._element_refs: dict[str, str] = {}
         self._current_config: dict[str, Any] = {}
         self._last_title: str = ""
+        self.last_active_at: float = time.time()
+
+    def touch(self) -> None:
+        self.last_active_at = time.time()
 
     def status(self) -> dict[str, Any]:
         running = self._page is not None and not self._page.is_closed()
         return {
+            "session_id": self.session_id,
             "running": running,
+            "display": self.display.display_str,
+            "vnc_port": self.display.vnc_port,
             "current_url": self._page.url if running else "",
             "current_title": self._last_title if running else "",
             "screen_resolution": "1440x900",
             "capture_id": self._collector.capture_id if self._collector else "",
             "har_entries": len(self._collector.entries) if self._collector else 0,
             "bundle_assets": len(self._collector.saved_assets) if self._collector else 0,
+            "last_active_at": self.last_active_at,
             "config": self._current_config,
         }
 
@@ -335,10 +526,12 @@ class CamoufoxManager:
         block_heavy_media: bool = False,
     ) -> dict[str, Any]:
         async with self._lock:
+            self.touch()
             rt = get_camoufox_runtime_info()
             if not rt["installed"]:
                 raise RuntimeError("Camoufox 浏览器尚未初始化，请先在「系统设置 → 运行时环境」点击初始化。")
             await self._close_unlocked()
+            await self.display.ensure_started()
             geo = geo_profile or {}
             locale = str(geo.get("locale") or "en-US")
             timezone_id = str(geo.get("timezone") or "America/New_York")
@@ -366,6 +559,7 @@ class CamoufoxManager:
                 "firefox_user_prefs": ff_prefs,
                 "locale": locale,
                 "config": camou_cfg,
+                "virtual_display": self.display.display_str,
                 "i_know_what_im_doing": True,
             }
             if proxy_url:
@@ -396,7 +590,7 @@ class CamoufoxManager:
                 self._browser = None
                 self._context = launched_obj
 
-            cid = capture_id or f"session_{int(time.time())}"
+            cid = capture_id or f"{self.session_id}_{int(time.time())}"
             self._collector = LiveArtifactCollector(cid)
             self._collector.attach(self._context)
 
@@ -408,6 +602,9 @@ class CamoufoxManager:
             self._element_refs.clear()
             self._last_title = ""
             self._current_config = {
+                "session_id": self.session_id,
+                "display": self.display.display_str,
+                "vnc_port": self.display.vnc_port,
                 "proxy_url": proxy_url,
                 "locale": locale,
                 "timezone_id": timezone_id,
@@ -435,12 +632,11 @@ class CamoufoxManager:
 
         await context.route("**/*", _handler)
 
-    async def close(self) -> None:
+    async def close(self, *, stop_display: bool = False) -> None:
         async with self._lock:
-            rt = get_camoufox_runtime_info()
-            if not rt["installed"]:
-                raise RuntimeError("Camoufox 浏览器尚未初始化，请先在「系统设置 → 运行时环境」点击初始化。")
             await self._close_unlocked()
+            if stop_display:
+                await self.display.stop()
 
     async def _close_unlocked(self) -> None:
         if self._collector is not None:
@@ -466,6 +662,7 @@ class CamoufoxManager:
         self._last_title = ""
 
     async def _require_page(self) -> Page:
+        self.touch()
         if self._page is None or self._page.is_closed():
             await self.start_or_reset_session()
         assert self._page is not None
@@ -586,6 +783,8 @@ class CamoufoxManager:
                     break
 
         return {
+            "session_id": self.session_id,
+            "display": self.display.display_str,
             "url": url,
             "title": title,
             "human_verification_required": bool(challenge_reason),
@@ -688,3 +887,138 @@ class CamoufoxManager:
             return True
         except Exception:
             return False
+
+
+class CamoufoxSessionPool:
+    """Manages one dedicated Camoufox OS process + isolated Xvfb/x11vnc display per conversation session."""
+
+    def __init__(self, *, max_sessions: int | None = None) -> None:
+        self.max_sessions = max(1, min(int(max_sessions or os.environ.get("SANDBOX_MAX_BROWSERS", "8")), 16))
+        self._pool_lock = asyncio.Lock()
+        self.sessions: dict[str, CamoufoxManager] = {}
+        self._display_pool = list(range(100, 116))  # :100..:115 -> VNC 5901..5916; :99/5900 reserved for 'default'
+        self._used_displays: set[int] = set()
+
+    def _allocate_display_for(self, sid: str) -> _SessionDisplay:
+        if sid == "default":
+            return _SessionDisplay(99, 5900, managed=False)
+        for d in self._display_pool:
+            if d not in self._used_displays:
+                self._used_displays.add(d)
+                return _SessionDisplay(d, 5900 + (d - 99), managed=True)
+        raise RuntimeError(f"并发浏览器实例已达上限（最多 {len(self._display_pool)} 个独立会话显示槽位）")
+
+    def _release_display(self, disp: _SessionDisplay) -> None:
+        if disp.managed:
+            self._used_displays.discard(disp.display_num)
+
+    async def get_or_create(self, session_id: str = "") -> CamoufoxManager:
+        sid = normalize_session_id(session_id)
+        async with self._pool_lock:
+            existing = self.sessions.get(sid)
+            if existing is not None:
+                existing.touch()
+                return existing
+
+            # Evict the oldest idle session if we reached max concurrent browser processes
+            if len(self.sessions) >= self.max_sessions:
+                oldest_sid = min(self.sessions.keys(), key=lambda k: self.sessions[k].last_active_at)
+                victim = self.sessions.pop(oldest_sid, None)
+                if victim is not None:
+                    try:
+                        await victim.close(stop_display=True)
+                    finally:
+                        self._release_display(victim.display)
+
+            disp = self._allocate_display_for(sid)
+            mgr = CamoufoxManager(session_id=sid, display=disp)
+            self.sessions[sid] = mgr
+            return mgr
+
+    def get_existing(self, session_id: str = "") -> CamoufoxManager | None:
+        sid = normalize_session_id(session_id)
+        return self.sessions.get(sid)
+
+    def get_vnc_port(self, session_id: str = "") -> int:
+        sid = normalize_session_id(session_id)
+        mgr = self.sessions.get(sid)
+        if mgr is not None and mgr.display.is_ready:
+            return mgr.display.vnc_port
+        return 5900
+
+    def status(self, session_id: str = "") -> dict[str, Any]:
+        sid = normalize_session_id(session_id)
+        mgr = self.sessions.get(sid)
+        if mgr is not None:
+            return mgr.status()
+        return {
+            "session_id": sid,
+            "running": False,
+            "display": ":99" if sid == "default" else "",
+            "vnc_port": 5900 if sid == "default" else 0,
+            "current_url": "",
+            "current_title": "",
+            "screen_resolution": "1440x900",
+            "capture_id": "",
+            "har_entries": 0,
+            "bundle_assets": 0,
+            "last_active_at": 0.0,
+            "config": {},
+        }
+
+    def all_sessions_status(self) -> dict[str, dict[str, Any]]:
+        return {sid: mgr.status() for sid, mgr in self.sessions.items()}
+
+    def summary_status(self) -> dict[str, Any]:
+        running_mgrs = [m for m in self.sessions.values() if m.status()["running"]]
+        if running_mgrs:
+            latest = max(running_mgrs, key=lambda m: m.last_active_at)
+            base = latest.status()
+        else:
+            base = self.status("default")
+        base["active_sessions_count"] = len(running_mgrs)
+        return base
+
+    async def close_session(self, session_id: str = "", *, include_children: bool = False) -> list[str]:
+        sid = normalize_session_id(session_id)
+        async with self._pool_lock:
+            if include_children:
+                target_keys = [k for k in list(self.sessions.keys()) if session_matches_scope(k, sid)]
+            else:
+                target_keys = [sid] if sid in self.sessions else []
+            mgrs = [(k, self.sessions.pop(k)) for k in target_keys]
+        closed_keys: list[str] = []
+        for k, mgr in mgrs:
+            try:
+                await mgr.close(stop_display=True)
+            finally:
+                self._release_display(mgr.display)
+            closed_keys.append(k)
+        return closed_keys
+
+    async def close_all(self) -> None:
+        async with self._pool_lock:
+            mgrs = list(self.sessions.values())
+            self.sessions.clear()
+        for mgr in mgrs:
+            try:
+                await mgr.close(stop_display=True)
+            except Exception:
+                pass
+            finally:
+                self._release_display(mgr.display)
+
+    async def abort_inflight_navigation(self, session_id: str = "") -> bool:
+        raw = (session_id or "").strip()
+        if raw:
+            stopped = False
+            for k, mgr in list(self.sessions.items()):
+                if session_matches_scope(k, raw):
+                    if await mgr.abort_inflight_navigation():
+                        stopped = True
+            return stopped
+        stopped = False
+        for mgr in list(self.sessions.values()):
+            if await mgr.abort_inflight_navigation():
+                stopped = True
+        return stopped

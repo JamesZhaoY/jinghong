@@ -2,8 +2,11 @@ const state = {
   currentView: "workspace",
   currentRunId: "",
   vncConnected: false,
+  vncSessionId: "",
+  selectedBrowserKey: "",
   liveStageOpen: false,
   browserRunning: false,
+  browserSessions: {},
   sandboxOnline: false,
   activeSettingsTab: "providers",
   currentSpaceDir: "",
@@ -39,6 +42,9 @@ const state = {
   pendingStepCards: {},
   streamingBubbles: {},
   streamingReasonings: {},
+  loadRunSeq: 0,
+  loadingRunId: "",
+  bufferedRunEvents: [],
   runStats: { steps: 0, tools: 0, startedAt: 0, endedAt: 0, running: false },
   runtimeData: { app: null, camoufox: null, rea: null },
   runtimeLogCleared: false,
@@ -320,6 +326,7 @@ function scheduleBubbleMarkdown(bubble, immediate = false) {
 const TOOL_GLYPHS = {
   proxy_allocate_slot: "⇄",
   browser_open_session: "◉",
+  browser_close_session: "✕",
   browser_goto: "↗",
   browser_snapshot: "◎",
   browser_click: "⊹",
@@ -341,6 +348,8 @@ function describeToolCall(toolName, rawArgs) {
     target = a.region && a.region !== "any" ? `region=${String(a.region).toUpperCase()}` : "auto";
   } else if (toolName === "browser_open_session") {
     target = a.capture_id ? String(a.capture_id) : "1440×900";
+  } else if (toolName === "browser_close_session") {
+    target = a.browser_id ? String(a.browser_id) : "default";
   } else if (toolName === "browser_goto") {
     target = a.url || "";
   } else if (toolName === "browser_click") {
@@ -374,6 +383,11 @@ function describeToolCall(toolName, rawArgs) {
     target = `${a.action || "fs"} · ${a.path || "/sandbox"}`;
   } else if (toolName === "sandbox_run_python") {
     target = a.script_path || "inline.py";
+  }
+
+  if (a.browser_id && String(a.browser_id).trim() && String(a.browser_id).trim() !== "default" && toolName !== "browser_close_session") {
+    const bidTag = `[${String(a.browser_id).trim()}]`;
+    target = target ? `${bidTag} ${target}` : bidTag;
   }
 
   const glyph = TOOL_GLYPHS[toolName] || (toolName.startsWith("rea_") ? "⟨⟩" : "⚙");
@@ -690,7 +704,7 @@ function updateRuntimeFootIndicator(readyCount, totalCount, updatesCount) {
 
 function renderAppVersionCard(appInfo) {
   if (!appInfo) return;
-  const cur = appInfo.current_version ? `v${String(appInfo.current_version).replace(/^v/i, "")}` : "v1.0.0";
+  const cur = appInfo.current_version ? `v${String(appInfo.current_version).replace(/^v/i, "")}` : "v1.0.1";
   const hasUpd = Boolean(appInfo.update_available && appInfo.latest_version);
   const relUrl = appInfo.release_url || appInfo.releases_url || "https://github.com/JamesZhaoY/jinghong/releases";
   const repoLabel = `${appInfo.repo || "JamesZhaoY/jinghong"}/releases`;
@@ -1021,31 +1035,112 @@ $("btnRuntimePrimaryAction").addEventListener("click", async () => {
   }
 });
 
-// --- Pure Power-On Live Browser Stage (Hidden by default; single centered power button when off) ---
-function connectNoVnc() {
-  $("novncFrame").src = "/novnc/viewer.html";
+// --- Pure Power-On Live Browser Stage (Per-Session & Multi-Instance Camoufox Display) ---
+function activeRunBaseSessionId() {
+  return state.currentRunId || "default";
+}
+
+function getRunningBrowsersForActiveRun() {
+  const base = activeRunBaseSessionId();
+  const sessions = state.browserSessions || {};
+  const list = [];
+  Object.entries(sessions).forEach(([key, info]) => {
+    if (!info || !info.running) return;
+    if (key === base || key.startsWith(`${base}__`)) {
+      const label = key === base ? "default" : key.slice(base.length + 2);
+      list.push({ key, label, info });
+    }
+  });
+  list.sort((a, b) => {
+    if (a.key === base) return -1;
+    if (b.key === base) return 1;
+    return a.label.localeCompare(b.label);
+  });
+  return list;
+}
+
+function activeBrowserSessionId() {
+  const base = activeRunBaseSessionId();
+  const running = getRunningBrowsersForActiveRun();
+  if (running.length > 0) {
+    const matched = running.find((item) => item.key === state.selectedBrowserKey);
+    return matched ? matched.key : running[0].key;
+  }
+  return base;
+}
+
+function renderStageInstanceBar(runningList, selectedKey) {
+  const bar = $("stageInstanceBar");
+  if (!bar) return;
+  if (!state.liveStageOpen || runningList.length <= 1) {
+    bar.classList.add("hidden");
+    return;
+  }
+  bar.innerHTML = runningList
+    .map(
+      (item) =>
+        `<button type="button" class="stage-inst-btn ${item.key === selectedKey ? "on" : ""}" data-browser-key="${esc(item.key)}" title="${esc(item.info.display || "")} · ${esc(item.info.current_url || "空闲")}">` +
+        `<i class="dot ok"></i><span>${esc(item.label)}</span></button>`
+    )
+    .join("");
+  bar.classList.remove("hidden");
+}
+
+$("stageInstanceBar").addEventListener("click", (e) => {
+  const btn = e.target.closest("[data-browser-key]");
+  if (!btn) return;
+  const key = btn.dataset.browserKey || "";
+  if (!key) return;
+  state.selectedBrowserKey = key;
+  syncActiveSessionBrowserState();
+});
+
+function connectNoVnc(sid = activeBrowserSessionId()) {
+  const qs = sid ? `?session_id=${encodeURIComponent(sid)}` : "";
+  $("novncFrame").src = `/novnc/viewer.html${qs}`;
   state.vncConnected = true;
+  state.vncSessionId = sid;
 }
 
 function disconnectNoVnc() {
   $("novncFrame").src = "about:blank";
   state.vncConnected = false;
+  state.vncSessionId = "";
 }
 
 function syncStagePowerState() {
+  const runningList = getRunningBrowsersForActiveRun();
+  const sid = activeBrowserSessionId();
   const isReady = Boolean(state.sandboxOnline && state.browserRunning);
   $("stagePowerGate").classList.toggle("hidden", isReady);
   $("liveStageDot").className = `dot ${state.hitlWaiting ? "warn" : isReady ? "ok" : ""}`;
+  renderStageInstanceBar(runningList, sid);
 
   if (state.liveStageOpen) {
-    if (isReady && !state.vncConnected) {
-      connectNoVnc();
-    } else if (!isReady && state.vncConnected) {
+    if (isReady) {
+      if (!state.vncConnected || state.vncSessionId !== sid) {
+        connectNoVnc(sid);
+      }
+    } else if (state.vncConnected) {
       disconnectNoVnc();
     }
   } else if (state.vncConnected) {
     disconnectNoVnc();
   }
+}
+
+function syncActiveSessionBrowserState() {
+  const runningList = getRunningBrowsersForActiveRun();
+  if (runningList.length > 0) {
+    if (!runningList.some((item) => item.key === state.selectedBrowserKey)) {
+      state.selectedBrowserKey = runningList[0].key;
+    }
+    state.browserRunning = Boolean(state.sandboxOnline);
+  } else {
+    state.selectedBrowserKey = "";
+    state.browserRunning = false;
+  }
+  syncStagePowerState();
 }
 
 function setLiveStageOpen(open) {
@@ -1071,14 +1166,16 @@ $("btnPowerOnBrowser").addEventListener("click", async () => {
       if (up.exit_code !== 0) throw new Error(up.stderr || "沙盒容器启动失败");
       state.sandboxOnline = true;
     }
+    const sid = activeBrowserSessionId();
     const r = await api("/api/browser/start", {
       method: "POST",
-      body: { use_slot_id: 1, use_proxy: true, block_heavy_media: $("chkBlockMedia").checked },
+      body: { session_id: sid, use_slot_id: 0, use_proxy: true, block_heavy_media: $("chkBlockMedia").checked },
     });
+    state.browserSessions[sid] = r;
     state.browserRunning = true;
     setLiveStageOpen(true);
-    syncStagePowerState();
-    toast(`实时浏览器已开机 (${r.capture_id})`);
+    syncActiveSessionBrowserState();
+    toast(`实时浏览器已开机 (${r.display || ":99"} · ${r.capture_id})`);
     refreshSystemStatus();
   } catch (e) {
     toast(e.message, true);
@@ -1121,8 +1218,10 @@ $("btnPowerOnBrowser").addEventListener("click", async () => {
 })();
 
 function applyBrowserSnapshotToStage(b) {
-  state.browserRunning = Boolean(b && (b.running ?? b.url));
-  syncStagePowerState();
+  const sid = (b && b.session_id) ? String(b.session_id) : activeBrowserSessionId();
+  const isRunning = Boolean(b && (b.running ?? b.url));
+  state.browserSessions[sid] = { ...(state.browserSessions[sid] || {}), ...(b || {}), running: isRunning };
+  syncActiveSessionBrowserState();
 }
 
 // --- Global System Status ---
@@ -1134,10 +1233,18 @@ async function refreshSystemStatus() {
     $("dockerDot").className = `rail-dot ${online ? "ok" : "warn"}`;
     $("dockerVal").textContent = online ? "运行中" : "未启动";
 
-    const b = st.docker?.sandbox?.browser;
+    const sessionsMap = st.docker?.sandbox?.browser_sessions;
     if (online) {
-      applyBrowserSnapshotToStage(b || { running: false });
+      if (sessionsMap && typeof sessionsMap === "object") {
+        state.browserSessions = sessionsMap;
+      } else if (st.docker?.sandbox?.browser) {
+        state.browserSessions = { default: st.docker.sandbox.browser };
+      } else {
+        state.browserSessions = {};
+      }
+      syncActiveSessionBrowserState();
     } else {
+      state.browserSessions = {};
       state.browserRunning = false;
       syncStagePowerState();
     }
@@ -1590,9 +1697,29 @@ async function resumeHuman(note) {
 
 const CHEV_SVG = `<svg class="tool-chev" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m9 6 6 6-6 6"/></svg>`;
 
+function generateClientRunId() {
+  if (window.crypto && typeof window.crypto.getRandomValues === "function") {
+    const bytes = new Uint8Array(5);
+    window.crypto.getRandomValues(bytes);
+    return "run_" + Array.from(bytes, (b) => b.toString(16).padStart(2, "0")).join("");
+  }
+  return "run_" + Math.random().toString(16).slice(2, 12).padEnd(10, "0");
+}
+
 function renderAgentEvent(ev, isReplay = false) {
-  if (state.currentRunId && ev.run_id && ev.run_id !== state.currentRunId) return;
-  if (ev.run_id) state.currentRunId = ev.run_id;
+  if (!ev || !ev.run_id) return;
+  // Strictly isolate events per session: never let a background run hijack an empty new-task canvas or another run
+  if (!state.currentRunId || ev.run_id !== state.currentRunId) {
+    if (!isReplay && (ev.kind === "status_change" || ev.kind === "error" || ev.kind === "waiting_for_human")) {
+      refreshRecentRuns();
+    }
+    return;
+  }
+  // If we are mid-fetch for this run, buffer live WebSocket events until history replay finishes
+  if (!isReplay && state.loadingRunId && state.loadingRunId === ev.run_id) {
+    state.bufferedRunEvents.push(ev);
+    return;
+  }
   if (ev.ts && !state.runStats.startedAt) state.runStats.startedAt = ev.ts;
   if (ev.ts) state.runStats.endedAt = ev.ts;
   const col = ensureStreamCol();
@@ -1800,10 +1927,17 @@ function renderAgentEvent(ev, isReplay = false) {
     }
 
     if (!isReplay && ev.tool && ev.tool.startsWith("browser_") && summary.parsed && !summary.isError && !summary.isAborted) {
-      applyBrowserSnapshotToStage({
-        running: true,
-        url: summary.parsed.url || summary.parsed.current_url,
-      });
+      if (ev.tool === "browser_close_session") {
+        if (summary.parsed.session_id) delete state.browserSessions[summary.parsed.session_id];
+        syncActiveSessionBrowserState();
+      } else {
+        applyBrowserSnapshotToStage({
+          session_id: summary.parsed.session_id || "",
+          running: true,
+          url: summary.parsed.url || summary.parsed.current_url,
+          display: summary.parsed.display,
+        });
+      }
     }
     if (!isReplay) refreshSystemStatus();
     maybeScrollChat(false);
@@ -1895,10 +2029,19 @@ async function sendPrompt() {
     return;
   }
   const isNewRun = !state.currentRunId;
+  const savedPendingFolder = state.pendingFolderId || "";
+  const targetRunId = isNewRun ? generateClientRunId() : state.currentRunId;
   $("agentPromptInput").value = "";
   autoResizeComposer();
   state.stickToBottom = true;
   if (isNewRun) {
+    // Bind targetRunId BEFORE the request so only this new session's live events can render on the canvas
+    state.loadRunSeq += 1;
+    state.loadingRunId = "";
+    state.bufferedRunEvents = [];
+    state.currentRunId = targetRunId;
+    resetChatState();
+    syncActiveSessionBrowserState();
     state.runStats = { steps: 0, tools: 0, startedAt: Date.now() / 1000, endedAt: 0, running: true };
   }
   try {
@@ -1907,30 +2050,39 @@ async function sendPrompt() {
       body: {
         prompt,
         provider_id: $("studioProviderSelect").value,
-        run_id: state.currentRunId,
-        folder_id: isNewRun ? state.pendingFolderId : "",
+        run_id: targetRunId,
+        folder_id: isNewRun ? savedPendingFolder : "",
       },
     });
-    state.currentRunId = res.run_id;
+    if (state.currentRunId === targetRunId) {
+      state.currentRunId = res.run_id;
+    }
     if (isNewRun) {
-      const assignedFolder = res.folder_id || state.pendingFolderId || "";
+      const assignedFolder = res.folder_id || savedPendingFolder || "";
       state.pendingFolderId = "";
       if (assignedFolder) {
         state.expandedFolders.add(assignedFolder);
         saveExpandedFolders();
       }
       state.showingArchivedRuns = false;
-      updateActiveRunHeaderMeta({
-        title: res.title,
-        is_pinned: false,
-        is_archived: false,
-        folder_id: assignedFolder,
-      });
-    } else {
+      if (state.currentRunId === res.run_id) {
+        updateActiveRunHeaderMeta({
+          title: res.title,
+          is_pinned: false,
+          is_archived: false,
+          folder_id: assignedFolder,
+        });
+      }
+    } else if (state.currentRunId === res.run_id) {
       updateActiveRunHeaderMeta({ title: res.title });
     }
     refreshRecentRuns();
   } catch (e) {
+    if (isNewRun && state.currentRunId === targetRunId) {
+      resetToEmptyWorkspace(savedPendingFolder);
+      $("agentPromptInput").value = prompt;
+      autoResizeComposer();
+    }
     toast(e.message, true);
   }
 }
@@ -1945,6 +2097,12 @@ $("agentPromptInput").addEventListener("keydown", (e) => {
 });
 
 function resetChatState() {
+  Object.values(state.streamingBubbles || {}).forEach((bubble) => {
+    if (bubble && bubble._raf) {
+      cancelAnimationFrame(bubble._raf);
+      bubble._raf = 0;
+    }
+  });
   state.activeAssistantTurn = null;
   state.pendingStepCards = {};
   state.streamingBubbles = {};
@@ -2003,9 +2161,13 @@ function updateActiveRunHeaderMeta(meta = {}) {
 }
 
 function resetToEmptyWorkspace(targetFolderId = "") {
+  state.loadRunSeq += 1;
+  state.loadingRunId = "";
+  state.bufferedRunEvents = [];
   state.currentRunId = "";
   state.pendingFolderId = String(targetFolderId || "");
   resetChatState();
+  syncActiveSessionBrowserState();
   updateActiveRunHeaderMeta();
   $("chatStream").innerHTML = INITIAL_EMPTY_HTML;
   setRunStatePill("idle");
@@ -2901,10 +3063,26 @@ $("activeRunArchivedBadge").addEventListener("click", async () => {
 
 window.loadRun = async (rid) => {
   const preserveRenamingId = state.renamingRunId === rid ? rid : "";
+  const reqSeq = ++state.loadRunSeq;
+  state.loadingRunId = rid;
+  state.bufferedRunEvents = [];
   state.currentRunId = rid;
   resetChatState();
+  syncActiveSessionBrowserState();
   switchView("workspace");
-  const data = await api(`/api/agent/runs/${encodeURIComponent(rid)}`);
+  let data;
+  try {
+    data = await api(`/api/agent/runs/${encodeURIComponent(rid)}`);
+  } catch (e) {
+    if (reqSeq === state.loadRunSeq) {
+      state.loadingRunId = "";
+      state.bufferedRunEvents = [];
+    }
+    throw e;
+  }
+  // Ignore stale async response if user already switched to another session or clicked New Task
+  if (reqSeq !== state.loadRunSeq || state.currentRunId !== rid) return;
+
   updateActiveRunHeaderMeta({
     title: data.title,
     is_pinned: Boolean(data.is_pinned),
@@ -2912,7 +3090,12 @@ window.loadRun = async (rid) => {
     folder_id: String(data.folder_id || ""),
   });
   $("chatStream").innerHTML = "";
-  (data.events || []).forEach((ev) => renderAgentEvent(ev, true));
+  const replayed = data.events || [];
+  let lastReplayedTs = 0;
+  replayed.forEach((ev) => {
+    if (ev && ev.ts) lastReplayedTs = Math.max(lastReplayedTs, Number(ev.ts) || 0);
+    renderAgentEvent(ev, true);
+  });
   state.runStats.running = data.status === "running";
   updateThreadSubbar();
   if (data.status !== "running") {
@@ -2931,9 +3114,23 @@ window.loadRun = async (rid) => {
     const dotCls = data.status === "completed" ? "ok" : data.status === "waiting_for_human" ? "warn" : data.status === "error" ? "err" : "";
     setComposerStatus(dotCls, stLabels[data.status] || `状态：${data.status}`);
   } else {
+    $("btnStopRun").classList.remove("hidden");
     setRunStatePill("running");
     setComposerStatus("ok", "任务执行中…");
   }
+
+  // Flush any live WebSocket events for THIS run that arrived while history was fetching
+  const pending = state.bufferedRunEvents;
+  state.loadingRunId = "";
+  state.bufferedRunEvents = [];
+  pending.forEach((ev) => {
+    if (!ev || ev.run_id !== rid) return;
+    const isDelta = ev.kind === "assistant_delta" || ev.kind === "reasoning_delta";
+    if (isDelta || (Number(ev.ts) || 0) > lastReplayedTs) {
+      renderAgentEvent(ev, false);
+    }
+  });
+
   maybeScrollChat(true);
   if (preserveRenamingId) state.renamingRunId = preserveRenamingId;
   refreshRecentRuns();

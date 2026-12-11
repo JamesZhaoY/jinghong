@@ -12,7 +12,7 @@ import httpx
 
 APP_NAME = "jinghong"
 DEFAULT_GITHUB_REPO = "JamesZhaoY/jinghong"
-DEFAULT_VERSION = "1.0.0"
+DEFAULT_VERSION = "1.0.1"
 
 _SEMVER_RE = re.compile(r"^v?(\d+)(?:\.(\d+))?(?:\.(\d+))?(.*)$")
 
