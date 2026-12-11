@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import shutil
 import time
 from typing import Any
 
@@ -12,6 +13,16 @@ from .path_guard import SANDBOX_ROOT, resolve_sandbox_path
 
 _PATH_FIELDS_SINGLE = ("input_path", "capture_path", "path", "output_directory", "save_path", "binary_path")
 _PATH_FIELDS_LIST = ("glue_paths", "candidate_paths", "rule_paths", "additional_paths")
+REA_HOME = os.environ.get("REA_HOME", "/opt/rea")
+
+
+def resolve_rea_bin() -> str:
+    """Locate the on-demand installed REA wrapper, falling back to PATH."""
+    for base in (REA_HOME, str(SANDBOX_ROOT / ".rea")):
+        wrapper = os.path.join(base, "bin", "rea")
+        if os.path.isfile(wrapper) and os.access(wrapper, os.X_OK):
+            return wrapper
+    return shutil.which("rea") or ""
 
 
 class ReaMcpClient:
@@ -27,10 +38,13 @@ class ReaMcpClient:
     async def ensure_started(self) -> None:
         if self._proc is not None and self._proc.returncode is None:
             return
+        rea_bin = resolve_rea_bin()
+        if not rea_bin:
+            raise RuntimeError("REA 运行时尚未安装，请在「系统设置 → 运行时环境」中初始化。")
         env = dict(os.environ)
         env.setdefault("REA_WABT_BIN_DIRECTORY", "/usr/bin")
         self._proc = await asyncio.create_subprocess_exec(
-            "rea",
+            rea_bin,
             "--mcp",
             stdin=asyncio.subprocess.PIPE,
             stdout=asyncio.subprocess.PIPE,
@@ -44,7 +58,7 @@ class ReaMcpClient:
             {
                 "protocolVersion": "2024-11-05",
                 "capabilities": {},
-                "clientInfo": {"name": "auto-workbench-sandbox", "version": "1.0.0"},
+                "clientInfo": {"name": "jinghong-sandbox", "version": "1.0.0"},
             },
         )
         _ = init_res
@@ -206,9 +220,12 @@ class ReaMcpClient:
         if not safe_har.is_file():
             raise FileNotFoundError(f"HAR capture not found: {safe_har}")
         safe_out.parent.mkdir(parents=True, exist_ok=True)
+        rea_bin = resolve_rea_bin()
+        if not rea_bin:
+            raise RuntimeError("REA 运行时尚未安装，请在「系统设置 → 运行时环境」中初始化。")
 
         proc = await asyncio.create_subprocess_exec(
-            "rea",
+            rea_bin,
             "environment-build",
             str(safe_har),
             str(safe_out),

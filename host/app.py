@@ -1,4 +1,4 @@
-"""Auto-workbench Host Supervisor & Web Console Server (listens on 127.0.0.1:10000)."""
+"""jinghong Host Supervisor & Web Console Server (listens on 127.0.0.1:10000)."""
 
 from __future__ import annotations
 
@@ -8,6 +8,7 @@ import inspect
 import json
 import mimetypes
 import os
+import shutil
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any
@@ -20,9 +21,12 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
 from .agent_orchestrator import AgentOrchestrator
+from .app_updater import AppReleaseChecker
+from .camoufox_provisioner import CamoufoxProvisioner
 from .docker_manager import DockerSandboxManager
 from .llm_gateway import UnifiedLLMGateway
 from .maildesk_bridge import MaildeskScopedGateway
+from .rea_provisioner import ReaProvisioner
 from .state_db import PROJECT_ROOT, HostStateStore
 
 WEB_DIR = PROJECT_ROOT / "web"
@@ -146,13 +150,14 @@ class MailQueryPayload(BaseModel):
 
 class ICloudAliasPayload(BaseModel):
     account_id: str
-    label: str = "Auto-workbench"
+    label: str = "jinghong"
 
 
 class AgentStartPayload(BaseModel):
     prompt: str
     provider_id: str = ""
     run_id: str = ""
+    folder_id: str = ""
     max_steps: int = 20
 
 
@@ -164,6 +169,16 @@ class AgentRunPatchPayload(BaseModel):
     title: str | None = None
     is_pinned: bool | None = None
     is_archived: bool | None = None
+    folder_id: str | None = None
+
+
+class AgentFolderPayload(BaseModel):
+    name: str
+
+
+class RuntimeInstallPayload(BaseModel):
+    version: str = ""
+    mode: str = "install"
 
 
 class BrowserStartPayload(BaseModel):
@@ -171,32 +186,6 @@ class BrowserStartPayload(BaseModel):
     use_proxy: bool = True
     capture_id: str = ""
     block_heavy_media: bool = False
-
-
-class BrowserGotoPayload(BaseModel):
-    url: str
-
-
-class ReaCallPayload(BaseModel):
-    tool_name: str
-    arguments: dict[str, Any] = Field(default_factory=dict)
-
-
-class ReaBuildEnvPayload(BaseModel):
-    har_path: str
-    output_dir: str
-
-
-class SandboxWritePayload(BaseModel):
-    path: str
-    content: str
-
-
-class SandboxExecPayload(BaseModel):
-    code: str = ""
-    script_path: str = ""
-    proxy_url: str = ""
-
 
 
 class EventHub:
@@ -236,6 +225,9 @@ def create_workbench_app(data_dir: Path | None = None) -> FastAPI:
         llm_gw=llm_gw,
         event_broadcaster=hub.emit,
     )
+    rea_provisioner = ReaProvisioner(store.data_dir)
+    camoufox_provisioner = CamoufoxProvisioner(store.data_dir, docker_mgr=docker_mgr)
+    app_updater = AppReleaseChecker(PROJECT_ROOT)
 
     @asynccontextmanager
     async def lifespan(_app: FastAPI):
@@ -243,25 +235,42 @@ def create_workbench_app(data_dir: Path | None = None) -> FastAPI:
         orchestrator.recover_interrupted_runs()
         yield
 
-    app = FastAPI(title="Auto-workbench Web Console (V1)", lifespan=lifespan)
+    app = FastAPI(title="jinghong Web Console", lifespan=lifespan)
     app.state.store = store
     app.state.docker_mgr = docker_mgr
     app.state.mail_gw = mail_gw
     app.state.llm_gw = llm_gw
     app.state.orchestrator = orchestrator
+    app.state.rea_provisioner = rea_provisioner
+    app.state.camoufox_provisioner = camoufox_provisioner
+    app.state.app_updater = app_updater
 
     # --- System & Docker Lifecycle ---
     @app.get("/api/system/status")
     async def system_status() -> dict[str, Any]:
         docker_st = await docker_mgr.health()
         mail_counts = mail_gw.count_by_kind()
+        cf_st, rea_st = await asyncio.gather(
+            camoufox_provisioner.status_async(),
+            rea_provisioner.status_async(),
+        )
         return {
-            "workbench": "Auto-workbench V1",
+            "workbench": "jinghong",
+            "app": app_updater.status(),
             "docker": docker_st,
             "mail_counts": mail_counts,
             "maildesk_cached_accounts": mail_counts["total"],
             "providers_count": len(store.list_providers()),
             "proxies_count": len(store.list_proxies()),
+            "runtimes": {
+                "camoufox_installed": bool(cf_st.get("installed")),
+                "camoufox_update_available": bool(cf_st.get("update_available")),
+                "rea_installed": bool(rea_st.get("installed")),
+                "rea_update_available": bool(rea_st.get("update_available")),
+                "ready_count": int(bool(cf_st.get("installed"))) + int(bool(rea_st.get("installed"))),
+                "total_count": 2,
+                "updates_count": int(bool(cf_st.get("update_available"))) + int(bool(rea_st.get("update_available"))),
+            },
             "settings": store.get_settings(),
         }
 
@@ -273,13 +282,63 @@ def create_workbench_app(data_dir: Path | None = None) -> FastAPI:
     async def docker_up(build: bool = False) -> dict[str, Any]:
         return await docker_mgr.compose_up(build=build)
 
-    @app.post("/api/system/docker/down")
-    async def docker_down() -> dict[str, Any]:
-        return await docker_mgr.compose_down()
+    # --- On-Demand Runtimes (Camoufox Browser + REA, persisted in data/ volumes, never baked into images) ---
+    @app.get("/api/system/camoufox/status")
+    async def camoufox_status() -> dict[str, Any]:
+        return await camoufox_provisioner.status_async()
 
-    @app.get("/api/system/audit-logs")
-    async def get_audit_logs(limit: int = 80) -> dict[str, Any]:
-        return {"logs": store.list_audit_logs(limit=limit)}
+    @app.post("/api/system/camoufox/install")
+    async def camoufox_install(payload: RuntimeInstallPayload | None = None) -> dict[str, Any]:
+        ver = payload.version if payload else ""
+        mode = payload.mode if payload else "install"
+        return camoufox_provisioner.start_install(version_tag=ver, mode=mode)
+
+    @app.post("/api/system/camoufox/repair")
+    async def camoufox_repair() -> dict[str, Any]:
+        return await camoufox_provisioner.repair_async()
+
+    @app.get("/api/system/rea/status")
+    async def rea_status() -> dict[str, Any]:
+        return await rea_provisioner.status_async()
+
+    @app.post("/api/system/rea/install")
+    async def rea_install(payload: RuntimeInstallPayload | None = None) -> dict[str, Any]:
+        ver = payload.version if payload else ""
+        mode = payload.mode if payload else "install"
+        return rea_provisioner.start_install(target_version=ver, mode=mode)
+
+    @app.post("/api/system/rea/repair")
+    async def rea_repair() -> dict[str, Any]:
+        return await rea_provisioner.repair_async()
+
+    @app.get("/api/system/app/version")
+    async def app_version() -> dict[str, Any]:
+        return app_updater.status()
+
+    @app.post("/api/system/app/check-update")
+    async def app_check_update() -> dict[str, Any]:
+        return await app_updater.check_update_async()
+
+    @app.post("/api/system/runtimes/check-updates")
+    async def runtimes_check_updates() -> dict[str, Any]:
+        app_st, cf, rea = await asyncio.gather(
+            app_updater.check_update_async(),
+            camoufox_provisioner.check_update_async(),
+            rea_provisioner.check_update_async(),
+        )
+        return {"app": app_st, "camoufox": cf, "rea": rea}
+
+    @app.get("/api/system/rea/log")
+    async def rea_log() -> dict[str, Any]:
+        st = await rea_provisioner.status_async()
+        return {
+            "phase": st["phase"],
+            "running": st["running"],
+            "message": st["message"],
+            "installed": st["installed"],
+            "version": st["version"],
+            "log": st["log"],
+        }
 
     # --- Custom AI Providers ---
     @app.get("/api/providers")
@@ -322,11 +381,6 @@ def create_workbench_app(data_dir: Path | None = None) -> FastAPI:
             return {"count": len(models), "models": models}
         except Exception as exc:
             raise HTTPException(status_code=502, detail=str(exc)) from exc
-
-    @app.post("/api/providers/{provider_id}/default")
-    async def make_default_provider(provider_id: str) -> dict[str, Any]:
-        store.set_default_provider(provider_id)
-        return {"ok": True}
 
     @app.post("/api/providers/{provider_id}/test")
     async def test_provider(provider_id: str) -> dict[str, Any]:
@@ -401,7 +455,6 @@ def create_workbench_app(data_dir: Path | None = None) -> FastAPI:
 
     # --- Built-in Dual-Mailbox Manager (Microsoft Graph OAuth2 + iCloud IMAP / Pickup / Prime) ---
     @app.get("/api/mail/accounts")
-    @app.get("/api/maildesk/accounts")
     async def mail_list_accounts(
         search: str = "", source: str = "", limit: int = 100, offset: int = 0
     ) -> dict[str, Any]:
@@ -455,24 +508,13 @@ def create_workbench_app(data_dir: Path | None = None) -> FastAPI:
             raise HTTPException(status_code=502, detail=str(exc)) from exc
 
     @app.post("/api/mail/icloud/prime/create")
-    @app.post("/api/maildesk/icloud/alias")
     async def mail_icloud_create_alias(payload: ICloudAliasPayload) -> dict[str, Any]:
         try:
             return await mail_gw.create_icloud_alias(payload.account_id, label=payload.label)
         except Exception as exc:
             raise HTTPException(status_code=502, detail=str(exc)) from exc
 
-    @app.post("/api/maildesk/sync")
-    async def maildesk_sync() -> dict[str, Any]:
-        return await mail_gw.sync_accounts()
-
-    @app.get("/api/mail/leases")
-    @app.get("/api/maildesk/leases")
-    async def mail_leases() -> dict[str, Any]:
-        return {"leases": mail_gw.list_leases()}
-
     @app.post("/api/mail/lease")
-    @app.post("/api/maildesk/lease")
     async def mail_lease(payload: MailLeasePayload) -> dict[str, Any]:
         try:
             return await mail_gw.lease_address(
@@ -485,7 +527,6 @@ def create_workbench_app(data_dir: Path | None = None) -> FastAPI:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     @app.post("/api/mail/messages")
-    @app.post("/api/maildesk/messages")
     async def mail_messages(payload: MailQueryPayload) -> dict[str, Any]:
         try:
             msgs = await mail_gw.fetch_messages(
@@ -499,14 +540,7 @@ def create_workbench_app(data_dir: Path | None = None) -> FastAPI:
         except Exception as exc:
             raise HTTPException(status_code=502, detail=str(exc)) from exc
 
-    # --- Direct Camoufox & REA & Sandbox VFS Controls for Web Console ---
-    @app.get("/api/browser/status")
-    async def browser_status() -> dict[str, Any]:
-        try:
-            return await docker_mgr.sandbox_rpc("GET", "browser/status", timeout=8.0)
-        except Exception as exc:
-            raise HTTPException(status_code=502, detail=str(exc)) from exc
-
+    # --- Live Browser Power-On & Sandbox Workspace Explorer ---
     @app.post("/api/browser/start")
     async def browser_start(payload: BrowserStartPayload) -> dict[str, Any]:
         try:
@@ -535,85 +569,6 @@ def create_workbench_app(data_dir: Path | None = None) -> FastAPI:
             )
         except Exception as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
-
-    @app.post("/api/browser/goto")
-    async def browser_goto(payload: BrowserGotoPayload) -> dict[str, Any]:
-        try:
-            return await docker_mgr.sandbox_rpc("POST", "browser/goto", json_body={"url": payload.url})
-        except Exception as exc:
-            raise HTTPException(status_code=502, detail=str(exc)) from exc
-
-    @app.post("/api/browser/back")
-    async def browser_back() -> dict[str, Any]:
-        try:
-            return await docker_mgr.sandbox_rpc("POST", "browser/back")
-        except Exception as exc:
-            raise HTTPException(status_code=502, detail=str(exc)) from exc
-
-    @app.post("/api/browser/forward")
-    async def browser_forward() -> dict[str, Any]:
-        try:
-            return await docker_mgr.sandbox_rpc("POST", "browser/forward")
-        except Exception as exc:
-            raise HTTPException(status_code=502, detail=str(exc)) from exc
-
-    @app.post("/api/browser/reload")
-    async def browser_reload() -> dict[str, Any]:
-        try:
-            return await docker_mgr.sandbox_rpc("POST", "browser/reload")
-        except Exception as exc:
-            raise HTTPException(status_code=502, detail=str(exc)) from exc
-
-    @app.post("/api/browser/export-artifacts")
-    async def browser_export() -> dict[str, Any]:
-        try:
-            return await docker_mgr.sandbox_rpc("POST", "browser/export-artifacts")
-        except Exception as exc:
-            raise HTTPException(status_code=502, detail=str(exc)) from exc
-
-    @app.post("/api/browser/close")
-    async def browser_close() -> dict[str, Any]:
-        try:
-            return await docker_mgr.sandbox_rpc("POST", "browser/close")
-        except Exception as exc:
-            raise HTTPException(status_code=502, detail=str(exc)) from exc
-
-    @app.get("/api/rea/tools")
-    async def rea_tools(keyword: str = "") -> dict[str, Any]:
-        try:
-            return await docker_mgr.sandbox_rpc("GET", "rea/tools", params={"keyword": keyword})
-        except Exception as exc:
-            raise HTTPException(status_code=502, detail=str(exc)) from exc
-
-    @app.get("/api/rea/ledger")
-    async def rea_ledger() -> dict[str, Any]:
-        try:
-            return await docker_mgr.sandbox_rpc("GET", "rea/ledger")
-        except Exception as exc:
-            raise HTTPException(status_code=502, detail=str(exc)) from exc
-
-    @app.post("/api/rea/call")
-    async def rea_call(payload: ReaCallPayload) -> dict[str, Any]:
-        try:
-            return await docker_mgr.sandbox_rpc(
-                "POST",
-                "rea/call",
-                json_body={"tool_name": payload.tool_name, "arguments": payload.arguments},
-                timeout=180.0,
-            )
-        except Exception as exc:
-            raise HTTPException(status_code=502, detail=str(exc)) from exc
-
-    @app.post("/api/rea/environment-build")
-    async def rea_build_env(payload: ReaBuildEnvPayload) -> dict[str, Any]:
-        try:
-            return await docker_mgr.sandbox_rpc(
-                "POST",
-                "rea/environment-build",
-                json_body={"har_path": payload.har_path, "output_dir": payload.output_dir},
-            )
-        except Exception as exc:
-            raise HTTPException(status_code=502, detail=str(exc)) from exc
 
     @app.get("/api/sandbox/fs/list")
     async def sandbox_fs_list(path: str = "") -> dict[str, Any]:
@@ -727,37 +682,75 @@ def create_workbench_app(data_dir: Path | None = None) -> FastAPI:
             "content": chunk.decode("utf-8", errors="replace"),
         }
 
-    @app.post("/api/sandbox/fs/write")
-    async def sandbox_fs_write(payload: SandboxWritePayload) -> dict[str, Any]:
+    @app.get("/api/sandbox/fs/download")
+    async def sandbox_fs_download(path: str) -> FileResponse:
+        """Stream a file inside `/sandbox` as an attachment download (strictly sandboxed)."""
         try:
-            return await docker_mgr.sandbox_rpc(
-                "POST", "fs/write", json_body={"path": payload.path, "content": payload.content}
-            )
-        except Exception as exc:
-            raise HTTPException(status_code=400, detail=str(exc)) from exc
+            target, _ = _resolve_sandbox_host_path(store, path, allow_root=False)
+        except ValueError as exc:
+            raise HTTPException(status_code=403, detail=str(exc)) from exc
+        if not target.is_file():
+            raise HTTPException(status_code=404, detail=f"文件不存在: {path}")
+        mime = mimetypes.guess_type(target.name)[0] or "application/octet-stream"
+        return FileResponse(path=str(target), filename=target.name, media_type=mime)
 
-    @app.post("/api/sandbox/exec")
-    async def sandbox_exec(payload: SandboxExecPayload) -> dict[str, Any]:
+    @app.delete("/api/sandbox/fs/delete")
+    async def sandbox_fs_delete(path: str) -> dict[str, Any]:
+        """Delete a file or non-root subdirectory inside `/sandbox` (strictly sandboxed)."""
         try:
-            return await docker_mgr.sandbox_rpc(
-                "POST",
-                "exec/python",
-                json_body={
-                    "code": payload.code,
-                    "script_path": payload.script_path,
-                    "proxy_url": payload.proxy_url,
-                },
-            )
-        except Exception as exc:
-            raise HTTPException(status_code=500, detail=str(exc)) from exc
+            target, rel_path = _resolve_sandbox_host_path(store, path, allow_root=False)
+        except ValueError as exc:
+            raise HTTPException(status_code=403, detail=str(exc)) from exc
+        if rel_path in ("", ".", "workspace", "artifacts"):
+            raise HTTPException(status_code=400, detail="不允许删除沙盒核心根目录")
+        if not target.exists() and not target.is_symlink():
+            raise HTTPException(status_code=404, detail=f"路径不存在: {path}")
+
+        is_dir = target.is_dir() and not target.is_symlink()
+        if is_dir:
+            shutil.rmtree(target)
+        else:
+            target.unlink()
+
+        sb_path = f"/sandbox/{rel_path}"
+        store.log_audit("sandbox_fs", "delete", {"path": sb_path, "was_dir": is_dir})
+        return {"deleted": True, "path": sb_path, "rel_path": rel_path, "was_dir": is_dir}
 
     # --- AI Agent Core Endpoints ---
+    @app.get("/api/agent/folders")
+    async def agent_list_folders() -> dict[str, Any]:
+        return {"folders": store.list_run_folders()}
+
+    @app.post("/api/agent/folders")
+    async def agent_create_folder(payload: AgentFolderPayload) -> dict[str, Any]:
+        try:
+            return {"folder": store.create_run_folder(payload.name)}
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.patch("/api/agent/folders/{folder_id}")
+    async def agent_rename_folder(folder_id: str, payload: AgentFolderPayload) -> dict[str, Any]:
+        try:
+            updated = store.rename_run_folder(folder_id, payload.name)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        if not updated:
+            raise HTTPException(status_code=404, detail="Folder not found")
+        return {"folder": updated}
+
+    @app.delete("/api/agent/folders/{folder_id}")
+    async def agent_delete_folder(folder_id: str) -> dict[str, Any]:
+        if not store.delete_run_folder(folder_id):
+            raise HTTPException(status_code=404, detail="Folder not found")
+        return {"deleted": True, "id": folder_id}
+
     @app.get("/api/agent/runs")
     async def agent_runs(archived: bool = False, search: str = "", limit: int = 60) -> dict[str, Any]:
         safe_limit = max(1, min(limit, 200))
         return {
             "runs": store.list_agent_runs(archived=archived, search=search, limit=safe_limit),
             "counts": store.count_agent_runs(),
+            "folders": store.list_run_folders(),
         }
 
     @app.get("/api/agent/runs/{run_id}")
@@ -772,6 +765,7 @@ def create_workbench_app(data_dir: Path | None = None) -> FastAPI:
                 "status": active.status,
                 "is_pinned": bool(saved.get("is_pinned", False)) if saved else False,
                 "is_archived": bool(saved.get("is_archived", False)) if saved else False,
+                "folder_id": str(saved.get("folder_id") or active.folder_id) if saved else active.folder_id,
                 "messages": active.messages,
                 "events": active.events,
             }
@@ -787,6 +781,7 @@ def create_workbench_app(data_dir: Path | None = None) -> FastAPI:
                 title=payload.title,
                 is_pinned=payload.is_pinned,
                 is_archived=payload.is_archived,
+                folder_id=payload.folder_id,
             )
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
@@ -801,6 +796,7 @@ def create_workbench_app(data_dir: Path | None = None) -> FastAPI:
                 prompt=payload.prompt,
                 provider_id=payload.provider_id,
                 run_id=payload.run_id,
+                folder_id=payload.folder_id,
                 max_steps=payload.max_steps,
             )
         except Exception as exc:
@@ -825,13 +821,6 @@ def create_workbench_app(data_dir: Path | None = None) -> FastAPI:
         if not orchestrator.delete_run(run_id):
             raise HTTPException(status_code=404, detail="Run not found")
         return {"deleted": True, "run_id": run_id}
-
-    @app.post("/api/agent/runs/{run_id}/crystallize")
-    async def agent_crystallize(run_id: str) -> dict[str, Any]:
-        try:
-            return await orchestrator.crystallize_run_to_script(run_id)
-        except Exception as exc:
-            raise HTTPException(status_code=500, detail=str(exc)) from exc
 
     # --- Live Event Bus WebSocket ---
     @app.websocket("/ws/events")

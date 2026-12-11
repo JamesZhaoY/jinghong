@@ -40,7 +40,7 @@ async def lifespan(_app: FastAPI):
     await proxy_pool.stop()
 
 
-app = FastAPI(title="Auto-workbench Proxy Gateway", lifespan=lifespan)
+app = FastAPI(title="jinghong Proxy Gateway", lifespan=lifespan)
 
 
 class SlotConfigRequest(BaseModel):

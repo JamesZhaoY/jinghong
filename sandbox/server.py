@@ -2,18 +2,21 @@
 
 from __future__ import annotations
 
+import asyncio
 import hmac
 import os
 from contextlib import asynccontextmanager
+from pathlib import Path
 from typing import Any
 
-from fastapi import Depends, FastAPI, Header, HTTPException
+from fastapi import Depends, FastAPI, Header, HTTPException, WebSocket
+from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
-from .camoufox_driver import CamoufoxManager
+from .camoufox_driver import CamoufoxManager, get_camoufox_runtime_info
 from .code_runner import run_python_script
 from .path_guard import SANDBOX_ROOT, SandboxBoundaryError, resolve_sandbox_path
-from .rea_client import ReaMcpClient
+from .rea_client import ReaMcpClient, resolve_rea_bin
 
 INTERNAL_TOKEN = os.environ.get("WORKBENCH_INTERNAL_TOKEN", "autowb-local-dev-token")
 
@@ -35,7 +38,7 @@ async def lifespan(_app: FastAPI):
     await rea_client.stop()
 
 
-app = FastAPI(title="Auto-workbench Air-Gapped Sandbox Runtime", lifespan=lifespan)
+app = FastAPI(title="jinghong Air-Gapped Sandbox Runtime", lifespan=lifespan)
 
 
 class BrowserStartRequest(BaseModel):
@@ -95,12 +98,77 @@ class ExecPythonRequest(BaseModel):
 
 @app.get("/health", dependencies=[Depends(verify_token)])
 async def health() -> dict[str, Any]:
+    cf_info = get_camoufox_runtime_info()
     return {
         "status": "ok",
         "sandbox_root": str(SANDBOX_ROOT),
         "browser": camoufox_mgr.status(),
+        "camoufox_installed": cf_info["installed"],
+        "camoufox_pin": cf_info["pin"],
         "rea_evidence_count": len(rea_client.evidence_ledger),
+        "rea_installed": bool(resolve_rea_bin()),
     }
+
+
+# --- Native Python 3.12 noVNC Static Assets & WebSocket<->VNC Bridge (replaces Debian novnc/websockify/nodejs18/python3-numpy) ---
+NOVNC_DIR = Path(os.environ.get("NOVNC_WEB_DIR", "/opt/novnc"))
+if NOVNC_DIR.exists():
+    app.mount("/novnc", StaticFiles(directory=str(NOVNC_DIR)), name="novnc")
+
+
+@app.websocket("/websockify")
+async def vnc_websockify_bridge(ws: WebSocket) -> None:
+    subprotocols = ws.headers.get("sec-websocket-protocol", "")
+    offered = [p.strip() for p in subprotocols.split(",") if p.strip()]
+    chosen = "binary" if "binary" in offered else (offered[0] if offered else None)
+    await ws.accept(subprotocol=chosen)
+    try:
+        reader, writer = await asyncio.open_connection("127.0.0.1", 5900)
+    except Exception:
+        await ws.close(code=1011)
+        return
+
+    async def ws_to_tcp() -> None:
+        try:
+            while True:
+                msg = await ws.receive()
+                if msg.get("type") == "websocket.disconnect":
+                    break
+                data = msg.get("bytes")
+                if data is None and msg.get("text") is not None:
+                    data = msg["text"].encode("latin1")
+                if data:
+                    writer.write(data)
+                    await writer.drain()
+        except Exception:
+            pass
+
+    async def tcp_to_ws() -> None:
+        try:
+            while True:
+                chunk = await reader.read(65536)
+                if not chunk:
+                    break
+                await ws.send_bytes(chunk)
+        except Exception:
+            pass
+
+    t1 = asyncio.create_task(ws_to_tcp())
+    t2 = asyncio.create_task(tcp_to_ws())
+    try:
+        _, pending = await asyncio.wait([t1, t2], return_when=asyncio.FIRST_COMPLETED)
+        for t in pending:
+            t.cancel()
+    finally:
+        writer.close()
+        try:
+            await writer.wait_closed()
+        except Exception:
+            pass
+        try:
+            await ws.close()
+        except Exception:
+            pass
 
 
 # --- Camoufox Browser Endpoints ---
@@ -122,40 +190,10 @@ async def browser_start(req: BrowserStartRequest) -> dict[str, Any]:
         raise HTTPException(status_code=500, detail=str(exc)) from exc
 
 
-@app.post("/browser/close", dependencies=[Depends(verify_token)])
-async def browser_close() -> dict[str, Any]:
-    await camoufox_mgr.close()
-    return {"closed": True}
-
-
 @app.post("/browser/goto", dependencies=[Depends(verify_token)])
 async def browser_goto(req: BrowserGotoRequest) -> dict[str, Any]:
     try:
         return await camoufox_mgr.goto(req.url, wait_until=req.wait_until)
-    except Exception as exc:
-        raise HTTPException(status_code=500, detail=str(exc)) from exc
-
-
-@app.post("/browser/back", dependencies=[Depends(verify_token)])
-async def browser_back() -> dict[str, Any]:
-    try:
-        return await camoufox_mgr.go_back()
-    except Exception as exc:
-        raise HTTPException(status_code=500, detail=str(exc)) from exc
-
-
-@app.post("/browser/forward", dependencies=[Depends(verify_token)])
-async def browser_forward() -> dict[str, Any]:
-    try:
-        return await camoufox_mgr.go_forward()
-    except Exception as exc:
-        raise HTTPException(status_code=500, detail=str(exc)) from exc
-
-
-@app.post("/browser/reload", dependencies=[Depends(verify_token)])
-async def browser_reload() -> dict[str, Any]:
-    try:
-        return await camoufox_mgr.reload()
     except Exception as exc:
         raise HTTPException(status_code=500, detail=str(exc)) from exc
 
@@ -206,14 +244,6 @@ async def browser_scroll(req: BrowserScrollRequest) -> dict[str, Any]:
         raise HTTPException(status_code=500, detail=str(exc)) from exc
 
 
-@app.post("/browser/screenshot", dependencies=[Depends(verify_token)])
-async def browser_screenshot() -> dict[str, Any]:
-    try:
-        return await camoufox_mgr.screenshot()
-    except Exception as exc:
-        raise HTTPException(status_code=500, detail=str(exc)) from exc
-
-
 @app.post("/browser/export-artifacts", dependencies=[Depends(verify_token)])
 async def browser_export_artifacts() -> dict[str, Any]:
     try:
@@ -223,25 +253,6 @@ async def browser_export_artifacts() -> dict[str, Any]:
 
 
 # --- REA Reverse Engineering Endpoints ---
-@app.get("/rea/tools", dependencies=[Depends(verify_token)])
-async def rea_list_tools(keyword: str = "") -> dict[str, Any]:
-    tools = await rea_client.list_tools(keyword=keyword)
-    return {"count": len(tools), "tools": tools}
-
-
-@app.get("/rea/schema/{tool_name}", dependencies=[Depends(verify_token)])
-async def rea_tool_schema(tool_name: str) -> dict[str, Any]:
-    try:
-        return await rea_client.get_tool_schema(tool_name)
-    except KeyError as exc:
-        raise HTTPException(status_code=404, detail=str(exc)) from exc
-
-
-@app.get("/rea/ledger", dependencies=[Depends(verify_token)])
-async def rea_ledger() -> dict[str, Any]:
-    return {"ledger": list(reversed(rea_client.evidence_ledger))}
-
-
 @app.post("/rea/call", dependencies=[Depends(verify_token)])
 async def rea_call(req: ReaCallRequest) -> dict[str, Any]:
     try:

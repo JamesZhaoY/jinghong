@@ -1,10 +1,12 @@
+name: jinghong
+
 services:
   sandbox:
     build:
       context: .
       dockerfile: docker/Dockerfile.sandbox
-    image: autoworkbench/sandbox:v1
-    container_name: autoworkbench-sandbox
+    image: jinghong/sandbox:v1
+    container_name: jinghong-sandbox
     restart: unless-stopped
     networks:
       - sandbox_net
@@ -15,9 +17,13 @@ services:
     shm_size: "1gb"
     volumes:
       - ./data/sandbox_root:/sandbox:rw
+      - ./data/rea_env:/opt/rea:ro
+      - ./data/camoufox_cache:/opt/camoufox-cache:rw
     environment:
       DISPLAY: ":99"
       SANDBOX_ROOT: "/sandbox"
+      REA_HOME: "/opt/rea"
+      XDG_CACHE_HOME: "/opt/camoufox-cache"
       REA_WABT_BIN_DIRECTORY: "/usr/bin"
       PROXY_BROKER_HOST: "proxy-gateway"
       WORKBENCH_INTERNAL_TOKEN: "${WORKBENCH_INTERNAL_TOKEN:-autowb-local-dev-token}"
@@ -26,8 +32,8 @@ services:
     build:
       context: .
       dockerfile: docker/Dockerfile.gateway
-    image: autoworkbench/gateway:v1
-    container_name: autoworkbench-gateway
+    image: jinghong/gateway:v1
+    container_name: jinghong-gateway
     restart: unless-stopped
     depends_on:
       - sandbox
@@ -42,8 +48,8 @@ services:
       - no-new-privileges:true
     environment:
       SANDBOX_RPC_URL: "http://sandbox:9500"
-      SANDBOX_NOVNC_HTTP: "http://sandbox:6080"
-      SANDBOX_NOVNC_WS: "ws://sandbox:6080"
+      SANDBOX_NOVNC_HTTP: "http://sandbox:9500/novnc"
+      SANDBOX_NOVNC_WS: "ws://sandbox:9500"
       PROXY_SLOT_HOST: "0.0.0.0"
       PROXY_SLOT_ADVERTISE_HOST: "proxy-gateway"
       PROXY_SLOT_BASE_PORT: "19001"
@@ -54,8 +60,8 @@ services:
     build:
       context: .
       dockerfile: docker/Dockerfile.web
-    image: autoworkbench/web:v1
-    container_name: autoworkbench-web
+    image: jinghong/web:v1
+    container_name: jinghong-web
     restart: unless-stopped
     depends_on:
       - proxy-gateway
@@ -76,6 +82,8 @@ services:
       WORKBENCH_DATA_DIR: "/app/data"
       WORKBENCH_GATEWAY_URL: "http://proxy-gateway:10001"
       WORKBENCH_INTERNAL_TOKEN: "${WORKBENCH_INTERNAL_TOKEN:-autowb-local-dev-token}"
+      JINGHONG_GITHUB_REPO: "${JINGHONG_GITHUB_REPO:-JamesZhaoY/jinghong}"
+      JINGHONG_GITHUB_TOKEN: "${JINGHONG_GITHUB_TOKEN:-}"
 
 networks:
   sandbox_net:

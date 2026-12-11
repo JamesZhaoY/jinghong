@@ -6,13 +6,14 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
 RUN apt-get update && apt-get install -y --no-install-recommends \
     ca-certificates \
     tini \
-    && rm -rf /var/lib/apt/lists/*
+    && rm -rf /var/lib/apt/lists/* /usr/share/doc/* /usr/share/man/* /usr/share/info/*
 
 RUN groupadd -g 1000 gateway && useradd -m -u 1000 -g 1000 -s /bin/bash gateway
 
 WORKDIR /app
 COPY docker/requirements-gateway.txt /tmp/requirements-gateway.txt
-RUN pip install --no-cache-dir -r /tmp/requirements-gateway.txt && rm -f /tmp/requirements-gateway.txt
+RUN pip install --no-cache-dir -r /tmp/requirements-gateway.txt \
+    && rm -f /tmp/requirements-gateway.txt
 
 COPY --chown=gateway:gateway gateway /app/gateway
 

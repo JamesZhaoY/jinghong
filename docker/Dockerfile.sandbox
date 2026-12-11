@@ -1,40 +1,36 @@
-FROM node:22-bookworm-slim AS node_runtime
+# Stage 1: Extract only static noVNC JS core (~700KB) without pulling Debian nodejs18/python3-numpy/websockify
+FROM debian:bookworm-slim AS novnc_assets
 
+RUN apt-get update && apt-get install -y --no-install-recommends novnc \
+    && mkdir -p /opt/novnc \
+    && cp -r /usr/share/novnc/core /usr/share/novnc/vendor /opt/novnc/ \
+    && rm -rf /var/lib/apt/lists/*
+
+# Stage 2: Ultra-slim air-gapped Sandbox runtime (Xvfb/Fluxbox/x11vnc + Playwright + Camoufox library)
+# Both Camoufox browser binary (/opt/camoufox-cache) and REA (/opt/rea) are provisioned on demand
+# into persistent host volumes so rebuilding this image never re-downloads 1GB+ artifacts.
 FROM python:3.12-slim-bookworm
-
-ARG WITH_HEAVY_BINARY_TOOLS=false
 
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
     DISPLAY=:99 \
+    NOVNC_WEB_DIR=/opt/novnc \
+    XDG_CACHE_HOME=/opt/camoufox-cache \
     REA_WABT_BIN_DIRECTORY=/usr/bin
 
-# Copy Node.js 22 LTS from official image
-COPY --from=node_runtime /usr/local/bin/node /usr/local/bin/node
-COPY --from=node_runtime /usr/local/lib/node_modules /usr/local/lib/node_modules
-RUN ln -sf ../lib/node_modules/npm/bin/npm-cli.js /usr/local/bin/npm \
-    && ln -sf ../lib/node_modules/npm/bin/npx-cli.js /usr/local/bin/npx \
-    && node --version && npm --version
+# Copy lightweight static noVNC core assets
+COPY --from=novnc_assets /opt/novnc /opt/novnc
 
-# Install Xvfb, Fluxbox, x11vnc, noVNC/websockify, Firefox/Camoufox GTK3 runtime libs, and REA Web/WASM tools
+# Install minimal Xvfb/Fluxbox/x11vnc, Firefox/Camoufox GTK3 runtime libs, wabt & sqlite3
 RUN apt-get update && apt-get install -y --no-install-recommends \
     tini \
     xvfb \
     fluxbox \
     x11vnc \
-    novnc \
-    websockify \
     wabt \
     sqlite3 \
-    yara \
-    file \
-    binutils \
-    unzip \
-    curl \
     ca-certificates \
     procps \
-    fonts-wqy-zenhei \
-    fonts-liberation \
     libgtk-3-0 \
     libdbus-glib-1-2 \
     libxt6 \
@@ -60,26 +56,19 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     libgbm1 \
     libpango-1.0-0 \
     libcairo2 \
-    && rm -rf /var/lib/apt/lists/*
+    && rm -rf /var/lib/apt/lists/* /usr/share/doc/* /usr/share/man/* /usr/share/info/*
 
-# Pre-install REA (Reverse Engineer Anything) CLI + MCP server globally for offline air-gapped use
-RUN npm install -g rea-agents@7.1.0 && npm cache clean --force && rea --version
-
-# Create unprivileged sandbox user (uid=1000)
+# Create unprivileged sandbox user (uid=1000) and mount points
 RUN groupadd -g 1000 sandbox \
     && useradd -m -u 1000 -g 1000 -s /bin/bash sandbox \
-    && mkdir -p /sandbox /app \
-    && chown -R sandbox:sandbox /sandbox /app /home/sandbox
+    && mkdir -p /sandbox /app /opt/camoufox-cache /opt/rea \
+    && chown -R sandbox:sandbox /sandbox /app /opt/camoufox-cache /opt/rea /home/sandbox
 
 WORKDIR /app
 COPY docker/requirements-sandbox.txt /tmp/requirements-sandbox.txt
-RUN pip install --no-cache-dir -r /tmp/requirements-sandbox.txt && rm -f /tmp/requirements-sandbox.txt
-
-# Pre-fetch Camoufox browser binary, GeoIP AIO & fpgen model into shared cache readable by sandbox user
-ENV XDG_CACHE_HOME=/opt/camoufox-cache
-RUN mkdir -p /opt/camoufox-cache \
-    && python -m camoufox fetch \
-    && chown -R sandbox:sandbox /opt/camoufox-cache \
+RUN pip install --no-cache-dir -r /tmp/requirements-sandbox.txt \
+    && rm -f /tmp/requirements-sandbox.txt \
+    && python -c "from camoufox.fpgen_model import ensure_fpgen_model; ensure_fpgen_model()" \
     && chmod -R a+rX /usr/local/lib/python3.12/site-packages/fpgen
 
 USER sandbox
@@ -89,5 +78,5 @@ COPY --chown=sandbox:sandbox sandbox /app/sandbox
 COPY --chown=sandbox:sandbox docker/entrypoint-sandbox.sh /app/entrypoint.sh
 RUN chmod +x /app/entrypoint.sh
 
-EXPOSE 6080 9500
+EXPOSE 9500
 ENTRYPOINT ["/usr/bin/tini", "--", "/app/entrypoint.sh"]

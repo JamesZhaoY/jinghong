@@ -52,9 +52,10 @@ def test_sandbox_path_guard_blocks_traversal_and_symlinks(tmp_path: Path, monkey
 def test_strict_sandbox_only_isolation_and_pure_docker_compose(tmp_path: Path) -> None:
     store = HostStateStore(data_dir=tmp_path / "wb_data")
 
-    # Secrets file must be 0600 and no mounts folder is created inside sandbox_root
+    # Secrets file & indexed mail vault must be 0600 and no mounts folder is created inside sandbox_root
     mode_bits = os.stat(store.secrets_path).st_mode & 0o777
     assert mode_bits == 0o600
+    assert (os.stat(store.mail_vault_path).st_mode & 0o777) == 0o600
     assert not (store.sandbox_root / "mounts").exists()
     assert not (PROJECT_ROOT / "host" / "mount_broker.py").exists()
 
@@ -62,25 +63,43 @@ def test_strict_sandbox_only_isolation_and_pure_docker_compose(tmp_path: Path) -
     tool_names = {t["name"] for t in get_workbench_tools_schema()}
     assert "request_host_directory_access" not in tool_names
 
-    # Pure Docker 3-container compose must expose :10000 on workbench and keep sandbox_net internal
+    # Pure Docker 3-container compose must expose :10000 on workbench, keep sandbox_net internal, and share /opt/rea:ro
     compose_txt = (PROJECT_ROOT / "compose.yaml").read_text(encoding="utf-8")
-    assert "autoworkbench-web" in compose_txt
-    assert "autoworkbench-gateway" in compose_txt
-    assert "autoworkbench-sandbox" in compose_txt
+    assert "jinghong-web" in compose_txt
+    assert "jinghong-gateway" in compose_txt
+    assert "jinghong-sandbox" in compose_txt
     assert ":10000" in compose_txt
     assert "internal: true" in compose_txt
     assert "docker.sock" not in compose_txt
+    assert "./data/rea_env:/opt/rea:ro" in compose_txt
+    assert 'REA_HOME: "/opt/rea"' in compose_txt
+    assert "./data/camoufox_cache:/opt/camoufox-cache:rw" in compose_txt
 
-    # Web app must NOT expose any /api/mounts endpoints or mount modals
+    # Guard against broken Playwright node symlink, build-time camoufox fetch, and unused /opt/node in web image
+    sb_df = (PROJECT_ROOT / "docker" / "Dockerfile.sandbox").read_text(encoding="utf-8")
+    web_df = (PROJECT_ROOT / "docker" / "Dockerfile.web").read_text(encoding="utf-8")
+    assert "ln -sf /usr/local/bin/node" not in sb_df
+    assert "camoufox fetch" not in sb_df
+    assert "/opt/node" not in web_df
+
+    # Web app must NOT expose any /api/mounts endpoints or mount modals, and must expose on-demand Camoufox + REA status
     app = create_workbench_app(data_dir=tmp_path / "wb_api")
     client = TestClient(app)
     assert client.get("/api/mounts").status_code == 404
     assert client.post("/api/mounts/request", json={"host_path": "/tmp"}).status_code == 404
+    rea_st = client.get("/api/system/rea/status")
+    assert rea_st.status_code == 200
+    assert rea_st.json()["home"] == "/opt/rea"
+    cf_st = client.get("/api/system/camoufox/status")
+    assert cf_st.status_code == 200
+    assert cf_st.json()["home"] == "/opt/camoufox-cache"
     idx_html = client.get("/").text
     assert "mountModal" not in idx_html
     assert "newMountModal" not in idx_html
     assert "btnOpenMountModal" not in idx_html
     assert 'data-root="mounts"' not in idx_html
+    assert "stage-top" not in idx_html
+    assert "thread-subbar" not in idx_html
 
 
 def test_ssrf_guard_and_ghostproxies_url_builder() -> None:
@@ -235,7 +254,30 @@ def test_web_console_api_endpoints_and_secret_masking(tmp_path: Path) -> None:
 
     idx = client.get("/")
     assert idx.status_code == 200
-    assert "Auto-workbench" in idx.text
+    assert "jinghong" in idx.text
+    assert "/static/assets/camoufox-avatar.png" in idx.text
+    assert "/static/assets/rea-avatar.png" in idx.text
+    assert "https://github.com/JamesZhaoY/jinghong/releases" in idx.text
+    assert "环境就绪" in idx.text
+    assert 'id="sessionSidebar"' in idx.text
+    assert 'id="btnNewFolder"' in idx.text
+    assert "<title>jinghong</title>" in idx.text
+    assert "/static/assets/logo.svg" in idx.text
+    assert 'id="sidebarSplitter"' in idx.text
+    assert 'id="btnToggleSidebar"' in idx.text
+    assert 'id="btnCopyFilePath"' in idx.text
+    assert 'id="btnDownloadSpaceFile"' in idx.text
+    assert 'id="btnDeleteSpaceFile"' in idx.text
+    assert 'class="side-foot"' not in idx.text
+
+    logo_res = client.get("/static/assets/logo.svg")
+    assert logo_res.status_code == 200
+    assert "<svg" in logo_res.text
+
+    ver_res = client.get("/api/system/app/version")
+    assert ver_res.status_code == 200
+    assert ver_res.json()["name"] == "jinghong"
+    assert ver_res.json()["releases_url"] == "https://github.com/JamesZhaoY/jinghong/releases"
 
     # Save provider & verify raw API key is NEVER leaked back over HTTP
     p_res = client.post(
@@ -307,6 +349,25 @@ def test_web_console_api_endpoints_and_secret_masking(tmp_path: Path) -> None:
     assert rd_res.json()["kind"] == "text"
     assert rd_res.json()["content"] == "sandbox-file-content-123"
     assert client.get("/api/sandbox/fs/read?path=../../etc/passwd").status_code == 403
+
+    # Verify Workspace safe download endpoint
+    dl_res = client.get("/api/sandbox/fs/download?path=workspace/hello.txt")
+    assert dl_res.status_code == 200
+    assert dl_res.content == b"sandbox-file-content-123"
+    assert "attachment" in dl_res.headers.get("content-disposition", "").lower()
+    assert client.get("/api/sandbox/fs/download?path=../../etc/passwd").status_code == 403
+    assert client.get("/api/sandbox/fs/download?path=workspace").status_code == 404
+
+    # Verify Workspace safe delete endpoint (blocks core roots & traversal, deletes regular files)
+    assert client.delete("/api/sandbox/fs/delete?path=workspace").status_code == 400
+    assert client.delete("/api/sandbox/fs/delete?path=artifacts").status_code == 400
+    assert client.delete("/api/sandbox/fs/delete?path=../../etc/passwd").status_code == 403
+    del_file = client.delete("/api/sandbox/fs/delete?path=workspace/hello.txt")
+    assert del_file.status_code == 200
+    assert del_file.json()["deleted"] is True
+    assert del_file.json()["path"] == "/sandbox/workspace/hello.txt"
+    assert not sample_file.exists()
+    assert client.delete("/api/sandbox/fs/delete?path=workspace/hello.txt").status_code == 404
 
     # Verify conversation lifecycle: rename, pin ordering, archive/unarchive, search, active sync & deletion
     import time as _time
@@ -383,6 +444,27 @@ def test_web_console_api_endpoints_and_secret_masking(tmp_path: Path) -> None:
     assert unarch_res.status_code == 200
     assert unarch_res.json()["run"]["is_archived"] is False
     assert any(r["id"] == "run_older_1" for r in client.get("/api/agent/runs").json()["runs"])
+
+    # Conversation folder lifecycle: create -> rename -> move run in -> delete folder (keeps run)
+    f_res = client.post("/api/agent/folders", json={"name": "逆向研究"})
+    assert f_res.status_code == 200
+    folder = f_res.json()["folder"]
+    assert folder["name"] == "逆向研究"
+    fid = folder["id"]
+
+    f_ren = client.patch(f"/api/agent/folders/{fid}", json={"name": "核心逆向"})
+    assert f_ren.status_code == 200
+    assert f_ren.json()["folder"]["name"] == "核心逆向"
+
+    mv_res = client.patch("/api/agent/runs/run_older_1", json={"folder_id": fid})
+    assert mv_res.status_code == 200
+    assert mv_res.json()["run"]["folder_id"] == fid
+    listed = client.get("/api/agent/runs").json()
+    assert any(f["id"] == fid and f["run_count"] == 1 for f in listed["folders"])
+
+    f_del = client.delete(f"/api/agent/folders/{fid}")
+    assert f_del.status_code == 200
+    assert client.get("/api/agent/runs/run_older_1").json()["folder_id"] == ""
 
     # Delete conversations
     for rid in ("run_older_1", "run_newer_2"):
@@ -634,4 +716,25 @@ async def test_multi_protocol_proxy_pool_and_builtin_dual_mailboxes(tmp_path: Pa
         ic_msgs = await app.state.mail_gw.fetch_messages("hide_pickup_2@icloud.com", include_sanitized_body=True)
         assert len(ic_msgs) == 1
         assert ic_msgs[0]["primary_code"] == "518293"
+
+    # Verify Maildesk accounts.json batch import into indexed 0600 mail_vault.db
+    json_imp = client.post(
+        "/api/mail/import",
+        json={
+            "raw_text": json.dumps(
+                [
+                    {
+                        "email": "bulk_ms@hotmail.com",
+                        "client": "9e5f94bc-e8a4-4e73-b8be-63364c29d753",
+                        "refreshToken": "M.C510_TEST_TOKEN_XYZ",
+                    }
+                ]
+            )
+        },
+    )
+    assert json_imp.status_code == 200
+    assert json_imp.json()["imported"] == 1
+    _, bulk_cred = store.get_mailbox_credential("bulk_ms@hotmail.com")
+    assert bulk_cred["client_id"] == "9e5f94bc-e8a4-4e73-b8be-63364c29d753"
+    assert bulk_cred["refresh_token"] == "M.C510_TEST_TOKEN_XYZ"
 

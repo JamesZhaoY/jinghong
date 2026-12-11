@@ -164,6 +164,7 @@ class HostStateStore:
         self.data_dir = (data_dir or DATA_DIR).resolve()
         self.sandbox_root = self.data_dir / "sandbox_root"
         self.db_path = self.data_dir / "host_state.db"
+        self.mail_vault_path = self.data_dir / "mail_vault.db"
         self.secrets_path = self.data_dir / "secrets.json"
         self._lock = threading.RLock()
 
@@ -173,6 +174,7 @@ class HostStateStore:
 
         self._init_secrets_file()
         self._init_db()
+        self._init_mail_vault()
 
     def _init_secrets_file(self) -> None:
         if not self.secrets_path.exists():
@@ -220,6 +222,61 @@ class HostStateStore:
         conn.execute("PRAGMA journal_mode=WAL;")
         conn.execute("PRAGMA foreign_keys=ON;")
         return conn
+
+    def _connect_mail_vault(self) -> sqlite3.Connection:
+        if not self.mail_vault_path.exists():
+            fd = os.open(str(self.mail_vault_path), os.O_WRONLY | os.O_CREAT, 0o600)
+            os.close(fd)
+        conn = sqlite3.connect(str(self.mail_vault_path), timeout=15.0, check_same_thread=False)
+        conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA journal_mode=WAL;")
+        return conn
+
+    def _init_mail_vault(self) -> None:
+        with self._lock:
+            with self._connect_mail_vault() as vconn:
+                vconn.execute(
+                    """
+                    CREATE TABLE IF NOT EXISTS mail_credentials (
+                        email TEXT PRIMARY KEY,
+                        kind TEXT NOT NULL,
+                        cred_json TEXT NOT NULL,
+                        updated_at REAL NOT NULL
+                    );
+                    """
+                )
+            os.chmod(self.mail_vault_path, 0o600)
+
+            # One-time migration of legacy mail_credentials from secrets.json into indexed mail_vault.db
+            secrets = self._read_secrets()
+            legacy_creds = secrets.get("mail_credentials")
+            if isinstance(legacy_creds, dict) and legacy_creds:
+                now = time.time()
+                rows = [
+                    (
+                        str(addr).strip().lower(),
+                        str(cred.get("kind") or "microsoft"),
+                        json.dumps(cred, ensure_ascii=False),
+                        now,
+                    )
+                    for addr, cred in legacy_creds.items()
+                    if isinstance(cred, dict) and str(addr).strip()
+                ]
+                if rows:
+                    with self._connect_mail_vault() as vconn:
+                        vconn.executemany(
+                            """
+                            INSERT INTO mail_credentials (email, kind, cred_json, updated_at)
+                            VALUES (?, ?, ?, ?)
+                            ON CONFLICT(email) DO UPDATE SET
+                                kind=excluded.kind,
+                                cred_json=excluded.cred_json,
+                                updated_at=excluded.updated_at
+                            """,
+                            rows,
+                        )
+                secrets["mail_credentials"] = {}
+                self._write_secrets(secrets)
 
     def _init_db(self) -> None:
         with self._lock, self._connect() as conn:
@@ -291,6 +348,14 @@ class HostStateStore:
                     detail_json TEXT NOT NULL
                 );
 
+                CREATE TABLE IF NOT EXISTS run_folders (
+                    id TEXT PRIMARY KEY,
+                    name TEXT NOT NULL,
+                    sort_order INTEGER NOT NULL DEFAULT 0,
+                    created_at REAL NOT NULL,
+                    updated_at REAL NOT NULL
+                );
+
                 CREATE TABLE IF NOT EXISTS agent_runs (
                     id TEXT PRIMARY KEY,
                     title TEXT NOT NULL,
@@ -300,6 +365,7 @@ class HostStateStore:
                     updated_at REAL NOT NULL,
                     is_pinned INTEGER NOT NULL DEFAULT 0,
                     is_archived INTEGER NOT NULL DEFAULT 0,
+                    folder_id TEXT NOT NULL DEFAULT '',
                     messages_json TEXT NOT NULL DEFAULT '[]',
                     events_json TEXT NOT NULL DEFAULT '[]'
                 );
@@ -331,6 +397,8 @@ class HostStateStore:
                 conn.execute("ALTER TABLE agent_runs ADD COLUMN is_pinned INTEGER NOT NULL DEFAULT 0")
             if "is_archived" not in run_cols:
                 conn.execute("ALTER TABLE agent_runs ADD COLUMN is_archived INTEGER NOT NULL DEFAULT 0")
+            if "folder_id" not in run_cols:
+                conn.execute("ALTER TABLE agent_runs ADD COLUMN folder_id TEXT NOT NULL DEFAULT ''")
 
     def log_audit(self, category: str, action: str, detail: dict[str, Any]) -> None:
         with self._lock, self._connect() as conn:
@@ -338,22 +406,6 @@ class HostStateStore:
                 "INSERT INTO audit_logs (ts, category, action, detail_json) VALUES (?, ?, ?, ?)",
                 (time.time(), category, action, json.dumps(detail, ensure_ascii=False)),
             )
-
-    def list_audit_logs(self, limit: int = 100) -> list[dict[str, Any]]:
-        with self._lock, self._connect() as conn:
-            rows = conn.execute(
-                "SELECT id, ts, category, action, detail_json FROM audit_logs ORDER BY id DESC LIMIT ?",
-                (limit,),
-            ).fetchall()
-        out = []
-        for r in rows:
-            d = dict(r)
-            try:
-                d["detail"] = json.loads(d.pop("detail_json"))
-            except Exception:
-                d["detail"] = {}
-            out.append(d)
-        return out
 
     # --- AI Providers CRUD ---
     def upsert_provider(
@@ -455,11 +507,6 @@ class HostStateStore:
         if include_secret:
             item["api_key"] = raw_key
         return item
-
-    def set_default_provider(self, provider_id: str) -> None:
-        with self._lock, self._connect() as conn:
-            conn.execute("UPDATE ai_providers SET is_default = 0")
-            conn.execute("UPDATE ai_providers SET is_default = 1 WHERE id = ?", (provider_id,))
 
     def delete_provider(self, provider_id: str) -> bool:
         with self._lock:
@@ -656,7 +703,6 @@ class HostStateStore:
     # --- Settings ---
     def get_settings(self) -> dict[str, Any]:
         defaults = {
-            "maildesk_base_url": os.environ.get("MAILDESK_BASE_URL", ""),
             "icloud_prime_url": os.environ.get("ICLOUD_PRIME_URL", "http://127.0.0.1:8081"),
             "allow_direct_egress_fallback": True,
             "default_proxy_region": "any",
@@ -676,7 +722,6 @@ class HostStateStore:
             secrets = self._read_secrets()
             cur = secrets.get("settings", {})
             for k in (
-                "maildesk_base_url",
                 "icloud_prime_url",
                 "allow_direct_egress_fallback",
                 "default_proxy_region",
@@ -726,14 +771,21 @@ class HostStateStore:
                 "imap_port": port,
                 "updated_at": time.time(),
             }
-            # Also register the master address itself as a directly readable mailbox
-            secrets["mail_credentials"][addr] = {
-                "kind": "icloud_imap",
-                "master_email": addr,
-                "imap_host": host,
-                "imap_port": port,
-            }
             self._write_secrets(secrets)
+            # Also register the master address itself as a directly readable mailbox
+            self.upsert_mailbox_credentials(
+                [
+                    (
+                        addr,
+                        {
+                            "kind": "icloud_imap",
+                            "master_email": addr,
+                            "imap_host": host,
+                            "imap_port": port,
+                        },
+                    )
+                ]
+            )
 
             with self._connect() as conn:
                 conn.execute(
@@ -780,6 +832,89 @@ class HostStateStore:
             self._write_secrets(secrets)
         return existed
 
+    def upsert_mailbox_credentials(self, items: list[tuple[str, dict[str, Any]]]) -> int:
+        if not items:
+            return 0
+        now = time.time()
+        rows = [
+            (
+                addr.strip().lower(),
+                str(cred.get("kind") or "microsoft"),
+                json.dumps(cred, ensure_ascii=False),
+                now,
+            )
+            for addr, cred in items
+            if addr.strip()
+        ]
+        if not rows:
+            return 0
+        with self._lock, self._connect_mail_vault() as vconn:
+            vconn.executemany(
+                """
+                INSERT INTO mail_credentials (email, kind, cred_json, updated_at)
+                VALUES (?, ?, ?, ?)
+                ON CONFLICT(email) DO UPDATE SET
+                    kind=excluded.kind,
+                    cred_json=excluded.cred_json,
+                    updated_at=excluded.updated_at
+                """,
+                rows,
+            )
+        return len(rows)
+
+    def import_maildesk_accounts_records(self, records: list[dict[str, Any]]) -> dict[str, Any]:
+        """Fast atomic import of graph-maildesk `accounts.json` records into indexed 0600 vault + mail_accounts."""
+        now = time.time()
+        cred_items: list[tuple[str, dict[str, Any]]] = []
+        db_rows: list[tuple[str, str, str, str, str, int, float]] = []
+        skipped = 0
+
+        for row in records:
+            if not isinstance(row, dict):
+                skipped += 1
+                continue
+            email_addr = str(row.get("email") or "").strip().lower()
+            client_id = str(row.get("client") or row.get("client_id") or "").strip().lower()
+            refresh_tok = str(row.get("refreshToken") or row.get("refresh_token") or "").strip()
+            if not _EMAIL_BASIC_RE.match(email_addr) or not client_id or not refresh_tok:
+                skipped += 1
+                continue
+            cred_items.append(
+                (
+                    email_addr,
+                    {
+                        "kind": "microsoft",
+                        "client_id": client_id,
+                        "refresh_token": refresh_tok,
+                    },
+                )
+            )
+            db_rows.append((email_addr, "hotmail", "microsoft", "", "", 1, now))
+
+        with self._lock:
+            self.upsert_mailbox_credentials(cred_items)
+            if db_rows:
+                with self._connect() as conn:
+                    conn.executemany(
+                        """
+                        INSERT INTO mail_accounts (
+                            email, source, kind, master_email, label, status, last_error, has_token, synced_at
+                        )
+                        VALUES (?, ?, ?, ?, ?, 'ready', '', ?, ?)
+                        ON CONFLICT(email) DO UPDATE SET
+                            source=excluded.source,
+                            kind=excluded.kind,
+                            status='ready',
+                            last_error='',
+                            has_token=1,
+                            synced_at=excluded.synced_at
+                        """,
+                        db_rows,
+                    )
+
+        self.log_audit("mail_vault", "import_maildesk_json", {"imported": len(db_rows), "skipped": skipped})
+        return {"imported": len(db_rows), "skipped": skipped}
+
     def import_mailboxes_bulk(
         self,
         raw_text: str,
@@ -788,12 +923,23 @@ class HostStateStore:
         icloud_master_email: str = "",
     ) -> dict[str, Any]:
         """Import Microsoft Graph OAuth2 records and iCloud Hide-My-Email / IMAP / Pickup mailboxes:
+        - Maildesk JSON array: `[{"email", "client", "refreshToken"}, ...]`
         - Microsoft 4-part: `email----password----client_id----refresh_token`
         - Microsoft 3-part: `email----client_id----refresh_token`
         - iCloud Pickup URL: `alias@icloud.com----https://.../api/pickup/<64hex>`
         - iCloud Standalone IMAP: `alias@icloud.com----master@icloud.com----app_password` or `master@icloud.com----app_password`
         - iCloud Alias bound to saved master: `alias@icloud.com` (with `icloud_master_email` selected)
         """
+        stripped = (raw_text or "").strip()
+        if stripped.startswith("["):
+            try:
+                parsed = json.loads(stripped)
+                if isinstance(parsed, list):
+                    res = self.import_maildesk_accounts_records(parsed)
+                    return {"imported": res["imported"], "invalid_lines": []}
+            except Exception:
+                pass
+
         added_or_updated = 0
         invalid_lines: list[int] = []
         now = time.time()
@@ -802,7 +948,8 @@ class HostStateStore:
         with self._lock:
             secrets = self._read_secrets()
             masters = secrets["icloud_masters"]
-            creds = secrets["mail_credentials"]
+            masters_dirty = False
+            cred_items: list[tuple[str, dict[str, Any]]] = []
             db_rows: list[tuple[str, str, str, str, str, int, float]] = []
 
             for idx, raw_line in enumerate((raw_text or "").splitlines(), start=1):
@@ -820,32 +967,47 @@ class HostStateStore:
                 if len(parts) >= 4 and _UUID_CLIENT_RE.match(parts[2]) and parts[3]:
                     client_id = parts[2].lower()
                     refresh_tok = "----".join(parts[3:]).strip()
-                    creds[email_addr] = {
-                        "kind": "microsoft",
-                        "client_id": client_id,
-                        "refresh_token": refresh_tok,
-                    }
+                    cred_items.append(
+                        (
+                            email_addr,
+                            {
+                                "kind": "microsoft",
+                                "client_id": client_id,
+                                "refresh_token": refresh_tok,
+                            },
+                        )
+                    )
                     db_rows.append((email_addr, "hotmail", "microsoft", "", "", 1, now))
                     added_or_updated += 1
                     continue
 
                 # Case B: Microsoft 3-part (email----client_id----refresh_token)
                 if len(parts) == 3 and _UUID_CLIENT_RE.match(parts[1]) and parts[2]:
-                    creds[email_addr] = {
-                        "kind": "microsoft",
-                        "client_id": parts[1].lower(),
-                        "refresh_token": parts[2],
-                    }
+                    cred_items.append(
+                        (
+                            email_addr,
+                            {
+                                "kind": "microsoft",
+                                "client_id": parts[1].lower(),
+                                "refresh_token": parts[2],
+                            },
+                        )
+                    )
                     db_rows.append((email_addr, "hotmail", "microsoft", "", "", 1, now))
                     added_or_updated += 1
                     continue
 
                 # Case C: iCloud Pickup URL (alias----http(s)://.../api/pickup/...)
                 if len(parts) == 2 and parts[1].startswith(("http://", "https://")):
-                    creds[email_addr] = {
-                        "kind": "icloud_pickup",
-                        "pickup_url": parts[1],
-                    }
+                    cred_items.append(
+                        (
+                            email_addr,
+                            {
+                                "kind": "icloud_pickup",
+                                "pickup_url": parts[1],
+                            },
+                        )
+                    )
                     db_rows.append((email_addr, "icloud", "icloud_pickup", "", "固定取件链接", 1, now))
                     added_or_updated += 1
                     continue
@@ -861,10 +1023,16 @@ class HostStateStore:
                         "imap_port": int(masters.get(m_addr, {}).get("imap_port", 993)),
                         "updated_at": now,
                     }
-                    creds[email_addr] = {
-                        "kind": "icloud_imap",
-                        "master_email": m_addr,
-                    }
+                    masters_dirty = True
+                    cred_items.append(
+                        (
+                            email_addr,
+                            {
+                                "kind": "icloud_imap",
+                                "master_email": m_addr,
+                            },
+                        )
+                    )
                     db_rows.append((email_addr, "icloud", "icloud_imap", m_addr, "iCloud 隐藏邮箱", 1, now))
                     added_or_updated += 1
                     continue
@@ -879,10 +1047,16 @@ class HostStateStore:
                         "imap_port": int(masters.get(email_addr, {}).get("imap_port", 993)),
                         "updated_at": now,
                     }
-                    creds[email_addr] = {
-                        "kind": "icloud_imap",
-                        "master_email": email_addr,
-                    }
+                    masters_dirty = True
+                    cred_items.append(
+                        (
+                            email_addr,
+                            {
+                                "kind": "icloud_imap",
+                                "master_email": email_addr,
+                            },
+                        )
+                    )
                     db_rows.append((email_addr, "icloud", "icloud_imap", email_addr, "iCloud 邮箱", 1, now))
                     added_or_updated += 1
                     continue
@@ -893,10 +1067,15 @@ class HostStateStore:
                     if not chosen_master and len(masters) == 1:
                         chosen_master = next(iter(masters.keys()))
                     if chosen_master and chosen_master in masters:
-                        creds[email_addr] = {
-                            "kind": "icloud_imap",
-                            "master_email": chosen_master,
-                        }
+                        cred_items.append(
+                            (
+                                email_addr,
+                                {
+                                    "kind": "icloud_imap",
+                                    "master_email": chosen_master,
+                                },
+                            )
+                        )
                         db_rows.append(
                             (email_addr, "icloud", "icloud_imap", chosen_master, "iCloud 隐藏邮箱", 1, now)
                         )
@@ -908,7 +1087,10 @@ class HostStateStore:
 
                 invalid_lines.append(idx)
 
-            self._write_secrets(secrets)
+            if masters_dirty:
+                self._write_secrets(secrets)
+            if cred_items:
+                self.upsert_mailbox_credentials(cred_items)
             if db_rows:
                 with self._connect() as conn:
                     conn.executemany(
@@ -935,31 +1117,41 @@ class HostStateStore:
 
     def get_mailbox_credential(self, email: str) -> tuple[dict[str, Any] | None, dict[str, Any]]:
         addr = email.strip().lower()
-        with self._lock, self._connect() as conn:
-            row = conn.execute("SELECT * FROM mail_accounts WHERE email = ?", (addr,)).fetchone()
-        if not row:
-            return None, {}
-        meta = dict(row)
-        secrets = self._read_secrets()
-        cred = dict(secrets.get("mail_credentials", {}).get(addr) or {})
+        with self._lock:
+            with self._connect() as conn:
+                row = conn.execute("SELECT * FROM mail_accounts WHERE email = ?", (addr,)).fetchone()
+            if not row:
+                return None, {}
+            meta = dict(row)
+            with self._connect_mail_vault() as vconn:
+                vrow = vconn.execute("SELECT cred_json FROM mail_credentials WHERE email = ?", (addr,)).fetchone()
+        cred: dict[str, Any] = json.loads(vrow["cred_json"]) if vrow else {}
         m_email = cred.get("master_email") or meta.get("master_email") or ""
-        if m_email and m_email in secrets.get("icloud_masters", {}):
-            m_info = secrets["icloud_masters"][m_email]
-            cred.setdefault("app_password", m_info.get("app_password", ""))
-            cred.setdefault("imap_host", m_info.get("imap_host", "imap.mail.me.com"))
-            cred.setdefault("imap_port", m_info.get("imap_port", 993))
+        if m_email:
+            masters = self._read_secrets().get("icloud_masters", {})
+            if m_email in masters:
+                m_info = masters[m_email]
+                cred.setdefault("app_password", m_info.get("app_password", ""))
+                cred.setdefault("imap_host", m_info.get("imap_host", "imap.mail.me.com"))
+                cred.setdefault("imap_port", m_info.get("imap_port", 993))
         return meta, cred
 
     def update_microsoft_refresh_token(self, email: str, new_refresh_token: str) -> None:
         addr = email.strip().lower()
-        if not new_refresh_token.strip():
+        new_rt = new_refresh_token.strip()
+        if not new_rt:
             return
-        with self._lock:
-            secrets = self._read_secrets()
-            cred = secrets["mail_credentials"].get(addr)
+        with self._lock, self._connect_mail_vault() as vconn:
+            vrow = vconn.execute("SELECT kind, cred_json FROM mail_credentials WHERE email = ?", (addr,)).fetchone()
+            if not vrow:
+                return
+            cred = json.loads(vrow["cred_json"])
             if isinstance(cred, dict):
-                cred["refresh_token"] = new_refresh_token.strip()
-                self._write_secrets(secrets)
+                cred["refresh_token"] = new_rt
+                vconn.execute(
+                    "UPDATE mail_credentials SET cred_json = ?, updated_at = ? WHERE email = ?",
+                    (json.dumps(cred, ensure_ascii=False), time.time(), addr),
+                )
 
     def update_mailbox_status(self, email: str, *, status: str, last_error: str = "") -> None:
         addr = email.strip().lower()
@@ -972,12 +1164,95 @@ class HostStateStore:
     def delete_mailbox(self, email: str) -> bool:
         addr = email.strip().lower()
         with self._lock:
-            secrets = self._read_secrets()
-            secrets["mail_credentials"].pop(addr, None)
-            self._write_secrets(secrets)
+            with self._connect_mail_vault() as vconn:
+                vconn.execute("DELETE FROM mail_credentials WHERE email = ?", (addr,))
             with self._connect() as conn:
                 cur = conn.execute("DELETE FROM mail_accounts WHERE email = ?", (addr,))
                 return cur.rowcount > 0
+
+    # --- Conversation Folders ---
+    def list_run_folders(self) -> list[dict[str, Any]]:
+        with self._lock, self._connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT
+                    f.id, f.name, f.sort_order, f.created_at, f.updated_at,
+                    COALESCE(SUM(CASE WHEN r.is_archived = 0 THEN 1 ELSE 0 END), 0) AS run_count
+                FROM run_folders f
+                LEFT JOIN agent_runs r ON r.folder_id = f.id
+                GROUP BY f.id
+                ORDER BY f.sort_order ASC, f.created_at ASC
+                """
+            ).fetchall()
+        return [
+            {
+                "id": r["id"],
+                "name": r["name"],
+                "sort_order": int(r["sort_order"]),
+                "created_at": r["created_at"],
+                "updated_at": r["updated_at"],
+                "run_count": int(r["run_count"] or 0),
+            }
+            for r in rows
+        ]
+
+    def create_run_folder(self, name: str) -> dict[str, Any]:
+        cleaned = (name or "").strip()[:60]
+        if not cleaned:
+            raise ValueError("目录名称不能为空")
+        fid = f"fld_{uuid.uuid4().hex[:8]}"
+        now = time.time()
+        with self._lock, self._connect() as conn:
+            max_ord = conn.execute("SELECT COALESCE(MAX(sort_order), -1) FROM run_folders").fetchone()[0]
+            conn.execute(
+                "INSERT INTO run_folders (id, name, sort_order, created_at, updated_at) VALUES (?, ?, ?, ?, ?)",
+                (fid, cleaned, int(max_ord) + 1, now, now),
+            )
+        self.log_audit("run_folder", "create", {"folder_id": fid, "name": cleaned})
+        return {
+            "id": fid,
+            "name": cleaned,
+            "sort_order": int(max_ord) + 1,
+            "created_at": now,
+            "updated_at": now,
+            "run_count": 0,
+        }
+
+    def rename_run_folder(self, folder_id: str, name: str) -> dict[str, Any] | None:
+        cleaned = (name or "").strip()[:60]
+        if not cleaned:
+            raise ValueError("目录名称不能为空")
+        now = time.time()
+        with self._lock, self._connect() as conn:
+            cur = conn.execute(
+                "UPDATE run_folders SET name = ?, updated_at = ? WHERE id = ?",
+                (cleaned, now, folder_id),
+            )
+            if cur.rowcount == 0:
+                return None
+            row = conn.execute(
+                """
+                SELECT
+                    f.id, f.name, f.sort_order, f.created_at, f.updated_at,
+                    COALESCE(SUM(CASE WHEN r.is_archived = 0 THEN 1 ELSE 0 END), 0) AS run_count
+                FROM run_folders f
+                LEFT JOIN agent_runs r ON r.folder_id = f.id
+                WHERE f.id = ?
+                GROUP BY f.id
+                """,
+                (folder_id,),
+            ).fetchone()
+        self.log_audit("run_folder", "rename", {"folder_id": folder_id, "name": cleaned})
+        return dict(row) if row else None
+
+    def delete_run_folder(self, folder_id: str) -> bool:
+        with self._lock, self._connect() as conn:
+            conn.execute("UPDATE agent_runs SET folder_id = '' WHERE folder_id = ?", (folder_id,))
+            cur = conn.execute("DELETE FROM run_folders WHERE id = ?", (folder_id,))
+            deleted = cur.rowcount > 0
+        if deleted:
+            self.log_audit("run_folder", "delete", {"folder_id": folder_id})
+        return deleted
 
     # --- Agent Run Persistence ---
     def save_agent_run(
@@ -989,13 +1264,19 @@ class HostStateStore:
         status: str,
         messages: list[dict[str, Any]],
         events: list[dict[str, Any]],
+        folder_id: str | None = None,
     ) -> None:
         now = time.time()
+        clean_folder = (folder_id or "").strip()
         with self._lock, self._connect() as conn:
+            if clean_folder:
+                exists = conn.execute("SELECT 1 FROM run_folders WHERE id = ?", (clean_folder,)).fetchone()
+                if not exists:
+                    clean_folder = ""
             conn.execute(
                 """
-                INSERT INTO agent_runs (id, title, provider_id, status, created_at, updated_at, messages_json, events_json)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                INSERT INTO agent_runs (id, title, provider_id, status, created_at, updated_at, folder_id, messages_json, events_json)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(id) DO UPDATE SET
                     status=excluded.status,
                     updated_at=excluded.updated_at,
@@ -1009,6 +1290,7 @@ class HostStateStore:
                     status,
                     now,
                     now,
+                    clean_folder,
                     json.dumps(messages, ensure_ascii=False),
                     json.dumps(events[-300:], ensure_ascii=False),
                 ),
@@ -1019,6 +1301,7 @@ class HostStateStore:
         d = dict(row)
         d["is_pinned"] = bool(d.get("is_pinned", 0))
         d["is_archived"] = bool(d.get("is_archived", 0))
+        d["folder_id"] = str(d.get("folder_id") or "")
         return d
 
     def list_agent_runs(
@@ -1043,7 +1326,7 @@ class HostStateStore:
         with self._lock, self._connect() as conn:
             rows = conn.execute(
                 f"""
-                SELECT id, title, provider_id, status, created_at, updated_at, is_pinned, is_archived
+                SELECT id, title, provider_id, status, created_at, updated_at, is_pinned, is_archived, folder_id
                 FROM agent_runs
                 {where_sql}
                 ORDER BY is_pinned DESC, updated_at DESC
@@ -1087,6 +1370,7 @@ class HostStateStore:
         title: str | None = None,
         is_pinned: bool | None = None,
         is_archived: bool | None = None,
+        folder_id: str | None = None,
     ) -> dict[str, Any] | None:
         cleaned_title: str | None = None
         if title is not None:
@@ -1096,7 +1380,7 @@ class HostStateStore:
 
         with self._lock, self._connect() as conn:
             row = conn.execute(
-                "SELECT id, title, provider_id, status, created_at, updated_at, is_pinned, is_archived FROM agent_runs WHERE id = ?",
+                "SELECT id, title, provider_id, status, created_at, updated_at, is_pinned, is_archived, folder_id FROM agent_runs WHERE id = ?",
                 (run_id,),
             ).fetchone()
             if not row:
@@ -1105,6 +1389,14 @@ class HostStateStore:
             next_title = cleaned_title if cleaned_title is not None else row["title"]
             next_pinned = int(bool(is_pinned)) if is_pinned is not None else int(row["is_pinned"])
             next_archived = int(bool(is_archived)) if is_archived is not None else int(row["is_archived"])
+            next_folder = str(row["folder_id"] or "")
+            if folder_id is not None:
+                cand = folder_id.strip()
+                if cand:
+                    exists = conn.execute("SELECT 1 FROM run_folders WHERE id = ?", (cand,)).fetchone()
+                    if not exists:
+                        raise ValueError("目标目录不存在")
+                next_folder = cand
 
             if is_archived is True and is_pinned is None:
                 next_pinned = 0
@@ -1112,11 +1404,11 @@ class HostStateStore:
                 next_archived = 0
 
             conn.execute(
-                "UPDATE agent_runs SET title = ?, is_pinned = ?, is_archived = ? WHERE id = ?",
-                (next_title, next_pinned, next_archived, run_id),
+                "UPDATE agent_runs SET title = ?, is_pinned = ?, is_archived = ?, folder_id = ? WHERE id = ?",
+                (next_title, next_pinned, next_archived, next_folder, run_id),
             )
             updated = conn.execute(
-                "SELECT id, title, provider_id, status, created_at, updated_at, is_pinned, is_archived FROM agent_runs WHERE id = ?",
+                "SELECT id, title, provider_id, status, created_at, updated_at, is_pinned, is_archived, folder_id FROM agent_runs WHERE id = ?",
                 (run_id,),
             ).fetchone()
 
@@ -1129,6 +1421,7 @@ class HostStateStore:
                 "title": result["title"],
                 "is_pinned": result["is_pinned"],
                 "is_archived": result["is_archived"],
+                "folder_id": result["folder_id"],
             },
         )
         return result

@@ -14,7 +14,34 @@ from typing import Any
 from urllib.parse import parse_qsl, urlsplit
 
 from camoufox.async_api import AsyncCamoufox
+from camoufox.browser_pin import load_pin
+from camoufox.pkgman import camoufox_path
 from playwright.async_api import Browser, BrowserContext, Page, Request, Response
+
+
+def get_camoufox_runtime_info() -> dict[str, Any]:
+    """Check whether the Camoufox browser binary is present on the mounted cache volume without triggering network fetch."""
+    pin = load_pin()
+    pin_info: dict[str, str] = {}
+    if pin is not None:
+        pin_info = {
+            "tag": pin.tag,
+            "repo": pin.repo,
+            "repo_name": pin.repo_name,
+            "version": pin.version,
+            "build": pin.build,
+            "spec": pin.spec,
+        }
+    installed = False
+    resolved_path = ""
+    try:
+        p = camoufox_path(download_if_missing=False)
+        if p and Path(p).exists():
+            installed = True
+            resolved_path = str(p)
+    except Exception:
+        installed = False
+    return {"installed": installed, "path": resolved_path, "pin": pin_info}
 
 from .path_guard import SANDBOX_ROOT, resolve_sandbox_path
 
@@ -240,7 +267,7 @@ class LiveArtifactCollector:
         har_doc = {
             "log": {
                 "version": "1.2",
-                "creator": {"name": "Auto-workbench Camoufox Collector", "version": "1.0.0"},
+                "creator": {"name": "jinghong Camoufox Collector", "version": "1.0.0"},
                 "pages": [
                     {
                         "startedDateTime": _iso_now(self.started_at),
@@ -308,6 +335,9 @@ class CamoufoxManager:
         block_heavy_media: bool = False,
     ) -> dict[str, Any]:
         async with self._lock:
+            rt = get_camoufox_runtime_info()
+            if not rt["installed"]:
+                raise RuntimeError("Camoufox 浏览器尚未初始化，请先在「系统设置 → 运行时环境」点击初始化。")
             await self._close_unlocked()
             geo = geo_profile or {}
             locale = str(geo.get("locale") or "en-US")
@@ -322,30 +352,28 @@ class CamoufoxManager:
                 "browser.tabs.inTitlebar": 1,
             }
 
+            camou_cfg: dict[str, Any] = {"timezone": timezone_id}
+            if geo.get("latitude") is not None and geo.get("longitude") is not None:
+                camou_cfg["geolocation:latitude"] = float(geo["latitude"])
+                camou_cfg["geolocation:longitude"] = float(geo["longitude"])
+                camou_cfg["geolocation:accuracy"] = 50.0
+
             launch_kwargs: dict[str, Any] = {
+                "os": "windows",
                 "headless": False,
                 "humanize": True,
                 "window": (1440, 900),
                 "firefox_user_prefs": ff_prefs,
                 "locale": locale,
+                "config": camou_cfg,
+                "i_know_what_im_doing": True,
             }
             if proxy_url:
                 launch_kwargs["proxy"] = {"server": proxy_url}
 
-            # Try launching with offline GeoIP fingerprint injection if exit_ip is known
-            launched_obj: Any = None
-            if exit_ip:
-                try:
-                    cm = AsyncCamoufox(**launch_kwargs, geoip=exit_ip)
-                    launched_obj = await cm.__aenter__()
-                    self._camoufox_cm = cm
-                except Exception:
-                    launched_obj = None
-
-            if launched_obj is None:
-                cm = AsyncCamoufox(**launch_kwargs)
-                launched_obj = await cm.__aenter__()
-                self._camoufox_cm = cm
+            cm = AsyncCamoufox(**launch_kwargs)
+            launched_obj: Any = await cm.__aenter__()
+            self._camoufox_cm = cm
 
             ctx_kwargs: dict[str, Any] = {
                 "locale": locale,
@@ -409,6 +437,9 @@ class CamoufoxManager:
 
     async def close(self) -> None:
         async with self._lock:
+            rt = get_camoufox_runtime_info()
+            if not rt["installed"]:
+                raise RuntimeError("Camoufox 浏览器尚未初始化，请先在「系统设置 → 运行时环境」点击初始化。")
             await self._close_unlocked()
 
     async def _close_unlocked(self) -> None:
@@ -444,30 +475,6 @@ class CamoufoxManager:
         page = await self._require_page()
         resp = await page.goto(url, wait_until=wait_until, timeout=45000)
         await asyncio.sleep(0.6)
-        snap = await self.snapshot()
-        snap["http_status"] = resp.status if resp else None
-        return snap
-
-    async def go_back(self) -> dict[str, Any]:
-        page = await self._require_page()
-        resp = await page.go_back(wait_until="domcontentloaded", timeout=25000)
-        await asyncio.sleep(0.4)
-        snap = await self.snapshot()
-        snap["http_status"] = resp.status if resp else None
-        return snap
-
-    async def go_forward(self) -> dict[str, Any]:
-        page = await self._require_page()
-        resp = await page.go_forward(wait_until="domcontentloaded", timeout=25000)
-        await asyncio.sleep(0.4)
-        snap = await self.snapshot()
-        snap["http_status"] = resp.status if resp else None
-        return snap
-
-    async def reload(self) -> dict[str, Any]:
-        page = await self._require_page()
-        resp = await page.reload(wait_until="domcontentloaded", timeout=30000)
-        await asyncio.sleep(0.4)
         snap = await self.snapshot()
         snap["http_status"] = resp.status if resp else None
         return snap
@@ -652,21 +659,6 @@ class CamoufoxManager:
         await page.mouse.wheel(0, delta_y)
         await asyncio.sleep(0.3)
         return await self.snapshot()
-
-    async def screenshot(self, full_page: bool = False) -> dict[str, Any]:
-        page = await self._require_page()
-        png = await page.screenshot(full_page=full_page, type="png")
-        saved_path = ""
-        if self._collector is not None:
-            fname = f"shot_{int(time.time() * 1000)}.png"
-            dest = self._collector.screenshots_dir / fname
-            dest.write_bytes(png)
-            saved_path = str(dest)
-        return {
-            "url": page.url,
-            "saved_path": saved_path,
-            "base64_png": base64.b64encode(png).decode("ascii"),
-        }
 
     async def export_artifacts(self) -> dict[str, Any]:
         if self._collector is None:

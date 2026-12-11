@@ -6,7 +6,6 @@ import asyncio
 import os
 import secrets
 import uuid
-from pathlib import Path
 from typing import Any
 
 import httpx
@@ -79,34 +78,6 @@ class DockerSandboxManager:
             cmd.append("--build")
         proc = await asyncio.create_subprocess_exec(
             *cmd,
-            cwd=str(PROJECT_ROOT),
-            env=env,
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.PIPE,
-        )
-        stdout, stderr = await proc.communicate()
-        return {
-            "exit_code": proc.returncode,
-            "stdout": stdout.decode("utf-8", errors="replace")[-4000:],
-            "stderr": stderr.decode("utf-8", errors="replace")[-4000:],
-        }
-
-    async def compose_down(self) -> dict[str, Any]:
-        if self.in_docker:
-            return {
-                "exit_code": 1,
-                "stdout": "",
-                "stderr": "当前为纯 Docker 容器部署模式，请在宿主机执行 `docker compose down` 或 `./stop.sh`。",
-            }
-
-        env = dict(os.environ)
-        env["WORKBENCH_INTERNAL_TOKEN"] = self.internal_token
-        proc = await asyncio.create_subprocess_exec(
-            "docker",
-            "compose",
-            "-f",
-            str(PROJECT_ROOT / "compose.yaml"),
-            "down",
             cwd=str(PROJECT_ROOT),
             env=env,
             stdout=asyncio.subprocess.PIPE,

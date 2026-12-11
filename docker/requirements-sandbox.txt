@@ -1,7 +1,7 @@
 fastapi>=0.115.0
-uvicorn[standard]>=0.32.0
-camoufox[geoip]>=0.4.11
+uvicorn>=0.32.0
+websockets>=13.1
+camoufox>=0.4.11
 playwright>=1.49.0
 pydantic>=2.9.0
 httpx>=0.28.0
-psutil>=6.1.0

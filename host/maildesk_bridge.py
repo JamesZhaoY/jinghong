@@ -235,16 +235,8 @@ class MaildeskScopedGateway:
         )
 
     @property
-    def base_url(self) -> str:
-        return self._docker_host_url(str(self.store.get_settings().get("maildesk_base_url") or ""))
-
-    @property
     def icloud_prime_url(self) -> str:
         return self._docker_host_url(str(self.store.get_settings().get("icloud_prime_url") or "http://127.0.0.1:8081"))
-
-    def count_cached_accounts(self) -> int:
-        with self.store._lock, self.store._connect() as conn:
-            return int(conn.execute("SELECT COUNT(*) FROM mail_accounts").fetchone()[0])
 
     def count_by_kind(self) -> dict[str, int]:
         with self.store._lock, self.store._connect() as conn:
@@ -287,64 +279,6 @@ class MaildeskScopedGateway:
             "counts": self.count_by_kind(),
             "icloud_masters": self.store.list_icloud_masters(),
             "accounts": [dict(r) for r in rows],
-        }
-
-    # --- Optional Legacy Maildesk (:7777) Address Sync (Not required; native import is primary) ---
-    async def sync_accounts(self) -> dict[str, Any]:
-        if not self.base_url:
-            return {
-                "online": True,
-                "mode": "native",
-                "cached_accounts": self.count_cached_accounts(),
-            }
-        try:
-            async with httpx.AsyncClient(timeout=8.0, trust_env=False) as client:
-                resp = await client.get(f"{self.base_url}/api/accounts")
-                resp.raise_for_status()
-                payload = resp.json()
-        except Exception as exc:
-            return {
-                "online": False,
-                "base_url": self.base_url,
-                "error": str(exc),
-                "cached_accounts": self.count_cached_accounts(),
-            }
-
-        raw_accounts = payload.get("accounts", [])
-        now = time.time()
-        records: list[tuple[str, str, str, str, int, float]] = []
-        for item in raw_accounts:
-            if isinstance(item, str):
-                email_addr = item.strip().lower()
-                has_tok = 1
-            elif isinstance(item, dict):
-                email_addr = str(item.get("email") or item.get("address") or "").strip().lower()
-                has_tok = 1 if (item.get("hasToken", True) and item.get("clientId", True)) else 0
-            else:
-                continue
-            if email_addr and "@" in email_addr:
-                records.append((email_addr, "hotmail", "maildesk_bridge", "外部邮桌同步", has_tok, now))
-
-        with self.store._lock, self.store._connect() as conn:
-            for email_addr, src, kind, lbl, has_tok, ts in records:
-                # Never overwrite a locally imported full-credential mailbox with an address-only bridge entry
-                existing = conn.execute("SELECT kind FROM mail_accounts WHERE email = ?", (email_addr,)).fetchone()
-                if existing and existing["kind"] in ("microsoft", "icloud_imap", "icloud_pickup", "icloud_prime"):
-                    continue
-                conn.execute(
-                    """
-                    INSERT INTO mail_accounts (email, source, kind, label, status, has_token, synced_at)
-                    VALUES (?, ?, ?, ?, 'address_only', ?, ?)
-                    ON CONFLICT(email) DO UPDATE SET synced_at=excluded.synced_at
-                    """,
-                    (email_addr, src, kind, lbl, has_tok, ts),
-                )
-
-        return {
-            "online": True,
-            "base_url": self.base_url,
-            "synced_count": len(records),
-            "cached_accounts": self.count_cached_accounts(),
         }
 
     # --- Optional iCloud Prime Integration (List Accounts, Sync Hide-My-Email Aliases, Create Alias) ---
@@ -397,8 +331,7 @@ class MaildeskScopedGateway:
         now = time.time()
         synced = 0
         with self.store._lock:
-            secrets = self.store._read_secrets()
-            creds = secrets["mail_credentials"]
+            cred_items: list[tuple[str, dict[str, Any]]] = []
             db_rows = []
             for row in aliases:
                 if not row.get("active", True):
@@ -409,15 +342,20 @@ class MaildeskScopedGateway:
                 p_url = str(row.get("pickup_url") or "").strip()
                 if p_url and p_url.startswith("/"):
                     p_url = f"{self.icloud_prime_url}{p_url}"
-                creds[addr] = {
-                    "kind": "icloud_prime",
-                    "prime_account_id": acc_id,
-                    "pickup_url": p_url,
-                }
+                cred_items.append(
+                    (
+                        addr,
+                        {
+                            "kind": "icloud_prime",
+                            "prime_account_id": acc_id,
+                            "pickup_url": p_url,
+                        },
+                    )
+                )
                 lbl = str(row.get("label") or "iCloud 隐藏邮箱")[:60]
                 db_rows.append((addr, "icloud", "icloud_prime", acc_id, lbl, 1, now))
                 synced += 1
-            self.store._write_secrets(secrets)
+            self.store.upsert_mailbox_credentials(cred_items)
             if db_rows:
                 with self.store._connect() as conn:
                     conn.executemany(
@@ -437,7 +375,7 @@ class MaildeskScopedGateway:
                     )
         return {"account_id": acc_id, "synced": synced}
 
-    async def create_icloud_alias(self, account_id: str, label: str = "Auto-workbench") -> dict[str, Any]:
+    async def create_icloud_alias(self, account_id: str, label: str = "jinghong") -> dict[str, Any]:
         acc_id = account_id.strip()
         if not acc_id:
             raise ValueError("请选择 iCloud Prime 账号")
@@ -460,13 +398,18 @@ class MaildeskScopedGateway:
 
         if addr:
             with self.store._lock:
-                secrets = self.store._read_secrets()
-                secrets["mail_credentials"][addr] = {
-                    "kind": "icloud_prime",
-                    "prime_account_id": acc_id,
-                    "pickup_url": p_url,
-                }
-                self.store._write_secrets(secrets)
+                self.store.upsert_mailbox_credentials(
+                    [
+                        (
+                            addr,
+                            {
+                                "kind": "icloud_prime",
+                                "prime_account_id": acc_id,
+                                "pickup_url": p_url,
+                            },
+                        )
+                    ]
+                )
                 with self.store._connect() as conn:
                     conn.execute(
                         """
@@ -536,11 +479,6 @@ class MaildeskScopedGateway:
 
         self.store.log_audit("mailbox", "lease", {"lease_id": lease_id, "email": chosen_email, "scope": scope})
         return {"lease_id": lease_id, "email": chosen_email, "target_scope": scope}
-
-    def list_leases(self, limit: int = 50) -> list[dict[str, Any]]:
-        with self.store._lock, self.store._connect() as conn:
-            rows = conn.execute("SELECT * FROM mail_leases ORDER BY leased_at DESC LIMIT ?", (limit,)).fetchall()
-        return [dict(r) for r in rows]
 
     # --- Engine 1: Native Microsoft Graph OAuth2 Token Exchange & Mail Reading ---
     async def _get_microsoft_access_token(
@@ -864,56 +802,6 @@ class MaildeskScopedGateway:
         self.store.update_mailbox_status(email_addr, status="active", last_error="")
         return out
 
-    # --- Legacy Bridge Fallback (only used if an address was synced from :7777 without local credentials) ---
-    async def _fetch_via_legacy_maildesk(
-        self,
-        email_addr: str,
-        *,
-        folders: tuple[str, ...],
-        top: int,
-        include_sanitized_body: bool,
-    ) -> list[dict[str, Any]]:
-        if not self.base_url:
-            raise RuntimeError(f"本地未找到邮箱 {email_addr} 的凭据，请在「邮箱管理」中导入该账号")
-        collected: list[dict[str, Any]] = []
-        seen_ids: set[str] = set()
-        async with httpx.AsyncClient(timeout=20.0, trust_env=False) as client:
-            for folder in folders:
-                g_url = build_graph_folder_url(folder=folder, top=top, include_body=True)
-                resp = await client.post(f"{self.base_url}/api/mail", json={"email": email_addr, "url": g_url})
-                if resp.status_code != 200:
-                    raise RuntimeError(f"外部邮桌返回错误 ({resp.status_code}): {resp.text[:240]}")
-                data = resp.json()
-                for msg in data.get("value", []) if isinstance(data, dict) else []:
-                    mid = str(msg.get("id") or "")
-                    if mid in seen_ids:
-                        continue
-                    seen_ids.add(mid)
-                    subj = str(msg.get("subject") or "")
-                    from_addr = ((msg.get("from") or {}).get("emailAddress") or {}).get("address") or ""
-                    recv_str = str(msg.get("receivedDateTime") or "")
-                    recv_ts = 0.0
-                    if recv_str:
-                        try:
-                            recv_ts = datetime.fromisoformat(recv_str.replace("Z", "+00:00")).timestamp()
-                        except Exception:
-                            recv_ts = 0.0
-                    body_obj = msg.get("body") or {}
-                    collected.append(
-                        _build_normalized_message(
-                            msg_id=mid,
-                            folder=folder,
-                            subject=subj,
-                            from_addr=from_addr,
-                            received_at=recv_str,
-                            received_epoch=recv_ts,
-                            raw_content=str(body_obj.get("content") or ""),
-                            preview=str(msg.get("bodyPreview") or ""),
-                            include_sanitized_body=include_sanitized_body,
-                        )
-                    )
-        return collected
-
     # --- Unified Message Dispatcher ---
     async def fetch_messages(
         self,
@@ -967,12 +855,7 @@ class MaildeskScopedGateway:
                 include_sanitized_body=include_sanitized_body,
             )
         else:
-            collected = await self._fetch_via_legacy_maildesk(
-                addr,
-                folders=folders,
-                top=top,
-                include_sanitized_body=include_sanitized_body,
-            )
+            raise RuntimeError(f"本地未找到邮箱 {addr} 的有效凭据，请在「邮箱管理」中导入该账号")
 
         filtered: list[dict[str, Any]] = []
         for item in collected:

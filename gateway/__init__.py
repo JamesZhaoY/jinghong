@@ -1,1 +1,1 @@
-"""Auto-workbench Network Gateway & Dynamic Proxy Broker."""
+"""jinghong Network Gateway & Dynamic Proxy Broker."""

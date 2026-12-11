@@ -54,8 +54,5 @@ fluxbox -display "${DISPLAY}" >/tmp/fluxbox.log 2>&1 &
 echo "[sandbox] Starting x11vnc on 127.0.0.1:5900..."
 x11vnc -display "${DISPLAY}" -forever -shared -nopw -rfbport 5900 -localhost -xkb -noxdamage >/tmp/x11vnc.log 2>&1 &
 
-echo "[sandbox] Starting websockify + noVNC on 0.0.0.0:6080..."
-websockify --web /usr/share/novnc 0.0.0.0:6080 127.0.0.1:5900 >/tmp/websockify.log 2>&1 &
-
-echo "[sandbox] Starting Sandbox RPC API on 0.0.0.0:9500..."
+echo "[sandbox] Starting Sandbox RPC + native noVNC/WebSockify bridge on 0.0.0.0:9500..."
 exec uvicorn sandbox.server:app --host 0.0.0.0 --port 9500 --log-level info

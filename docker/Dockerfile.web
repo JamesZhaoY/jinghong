@@ -8,17 +8,19 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
 RUN apt-get update && apt-get install -y --no-install-recommends \
     ca-certificates \
     tini \
-    && rm -rf /var/lib/apt/lists/*
+    && rm -rf /var/lib/apt/lists/* /usr/share/doc/* /usr/share/man/* /usr/share/info/*
 
 RUN groupadd -g 1000 workbench \
     && useradd -m -u 1000 -g 1000 -s /bin/bash workbench \
-    && mkdir -p /app/data/sandbox_root/workspace/scripts /app/data/sandbox_root/artifacts \
+    && mkdir -p /app/data/sandbox_root/workspace/scripts /app/data/sandbox_root/artifacts /app/data/rea_env \
     && chown -R workbench:workbench /app
 
 WORKDIR /app
-COPY requirements-host.txt /tmp/requirements-host.txt
-RUN pip install --no-cache-dir -r /tmp/requirements-host.txt && rm -f /tmp/requirements-host.txt
+COPY docker/requirements-web.txt /tmp/requirements-web.txt
+RUN pip install --no-cache-dir -r /tmp/requirements-web.txt \
+    && rm -f /tmp/requirements-web.txt
 
+COPY --chown=workbench:workbench VERSION /app/VERSION
 COPY --chown=workbench:workbench host /app/host
 COPY --chown=workbench:workbench web /app/web
 

@@ -8,7 +8,9 @@ PORT="${WORKBENCH_PORT:-10000}"
 BIND="${WORKBENCH_BIND:-127.0.0.1}"
 
 mkdir -p data/sandbox_root/workspace/scripts \
-         data/sandbox_root/artifacts
+         data/sandbox_root/artifacts \
+         data/rea_env \
+         data/camoufox_cache
 
 # Persist a stable random internal HMAC token in .env so direct `docker compose up` also shares it
 ENV_FILE="${ROOT_DIR}/.env"
@@ -23,6 +25,6 @@ if [ ! -f "${ENV_FILE}" ]; then
   printf 'WORKBENCH_INTERNAL_TOKEN=%s\nWORKBENCH_BIND=%s\nWORKBENCH_PORT=%s\n' "${TOKEN_VAL}" "${BIND}" "${PORT}" > "${ENV_FILE}"
 fi
 
-echo "[Auto-workbench] Starting pure Docker 3-container stack (sandbox + proxy-gateway + workbench)..."
+echo "[jinghong] Starting pure Docker 3-container stack (sandbox + proxy-gateway + workbench)..."
 docker compose -f compose.yaml up -d --build
-echo "[Auto-workbench] Web Console is ready at http://${BIND}:${PORT}"
+echo "[jinghong] Web Console is ready at http://${BIND}:${PORT}"
