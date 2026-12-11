@@ -753,7 +753,8 @@ class CamoufoxManager:
 
         self._element_refs = {item["ref"]: item["selector"] for item in probed.get("interactive", [])}
 
-        # Passive human verification gate detection (never solve or click; pause for human in noVNC)
+        # Passive human verification gate detection (read-only marker; orchestrator guides the model to
+        # self-solve first and only escalate to a human via browser_wait_for_human when unavoidable).
         challenge_reason = ""
         title_low = (title or "").strip().lower()
         if any(t in title_low for t in _CHALLENGE_TITLES):
