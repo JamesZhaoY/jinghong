@@ -158,7 +158,7 @@ class AgentStartPayload(BaseModel):
     provider_id: str = ""
     run_id: str = ""
     folder_id: str = ""
-    max_steps: int = 20
+    max_steps: int = 0
 
 
 class AgentResumePayload(BaseModel):
@@ -170,6 +170,10 @@ class AgentRunPatchPayload(BaseModel):
     is_pinned: bool | None = None
     is_archived: bool | None = None
     folder_id: str | None = None
+
+
+class AgentAutoTitlePayload(BaseModel):
+    provider_id: str = ""
 
 
 class AgentFolderPayload(BaseModel):
@@ -789,6 +793,18 @@ def create_workbench_app(data_dir: Path | None = None) -> FastAPI:
             raise HTTPException(status_code=404, detail="Run not found")
         return {"run": updated}
 
+    @app.post("/api/agent/runs/{run_id}/auto-title")
+    async def agent_auto_title_run(run_id: str, payload: AgentAutoTitlePayload | None = None) -> dict[str, Any]:
+        try:
+            return await orchestrator.auto_title_run(
+                run_id,
+                provider_id=(payload.provider_id if payload else ""),
+            )
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail="Run not found") from exc
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
     @app.post("/api/agent/start")
     async def agent_start(payload: AgentStartPayload) -> dict[str, Any]:
         try:
@@ -812,13 +828,13 @@ def create_workbench_app(data_dir: Path | None = None) -> FastAPI:
     @app.post("/api/agent/runs/{run_id}/stop")
     async def agent_stop(run_id: str) -> dict[str, Any]:
         try:
-            return orchestrator.stop_run(run_id)
+            return await orchestrator.stop_run(run_id)
         except KeyError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
 
     @app.delete("/api/agent/runs/{run_id}")
     async def agent_delete_run(run_id: str) -> dict[str, Any]:
-        if not orchestrator.delete_run(run_id):
+        if not await orchestrator.delete_run(run_id):
             raise HTTPException(status_code=404, detail="Run not found")
         return {"deleted": True, "run_id": run_id}
 

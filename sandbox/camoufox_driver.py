@@ -603,11 +603,20 @@ class CamoufoxManager:
             t = t[1:]
         return self._element_refs.get(t, target)
 
+    @staticmethod
+    async def _scroll_to_center(loc: Any) -> None:
+        """Scroll target to viewport center so sticky top headers / bottom bars do not intercept pointer events."""
+        try:
+            await loc.evaluate("el => el.scrollIntoView({block: 'center', inline: 'center', behavior: 'instant'})")
+            await asyncio.sleep(0.15)
+        except Exception:
+            await loc.scroll_into_view_if_needed(timeout=10000)
+
     async def click(self, target: str) -> dict[str, Any]:
         page = await self._require_page()
         selector = self._resolve_selector(target)
         loc = page.locator(selector).first
-        await loc.scroll_into_view_if_needed(timeout=10000)
+        await self._scroll_to_center(loc)
         await loc.click(timeout=15000)
         await asyncio.sleep(0.5)
         return await self.snapshot()
@@ -625,8 +634,12 @@ class CamoufoxManager:
         page = await self._require_page()
         selector = self._resolve_selector(target)
         loc = page.locator(selector).first
-        await loc.scroll_into_view_if_needed(timeout=10000)
-        await loc.click(timeout=10000)
+        await self._scroll_to_center(loc)
+        try:
+            await loc.click(timeout=6000)
+        except Exception:
+            # Sticky headers or decorative wrappers can intercept pointer click on an editable input
+            await loc.focus(timeout=4000)
         if clear:
             await loc.fill("")
         if sequential:
@@ -664,3 +677,14 @@ class CamoufoxManager:
         if self._collector is None:
             raise RuntimeError("No active Camoufox collector session")
         return await self._collector.flush_to_disk()
+
+    async def abort_inflight_navigation(self) -> bool:
+        """Stop any in-progress page load inside Camoufox without closing the browser session."""
+        page = self._page
+        if page is None or page.is_closed():
+            return False
+        try:
+            await asyncio.wait_for(page.evaluate("() => { try { window.stop(); } catch (e) {} }"), timeout=1.5)
+            return True
+        except Exception:
+            return False

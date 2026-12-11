@@ -6,6 +6,7 @@ import asyncio
 import json
 import os
 import shutil
+import signal
 import time
 from typing import Any
 
@@ -32,6 +33,8 @@ class ReaMcpClient:
         self._proc: asyncio.subprocess.Process | None = None
         self._io_lock = asyncio.Lock()
         self._req_id = 0
+        self._busy_rpc = False
+        self._active_env_procs: set[asyncio.subprocess.Process] = set()
         self._tools_cache: dict[str, dict[str, Any]] = {}
         self.evidence_ledger: list[dict[str, Any]] = []
 
@@ -71,10 +74,42 @@ class ReaMcpClient:
         if self._proc is not None and self._proc.returncode is None:
             self._proc.terminate()
             try:
-                await asyncio.wait_for(self._proc.wait(), timeout=5.0)
+                await asyncio.wait_for(self._proc.wait(), timeout=3.0)
             except asyncio.TimeoutError:
                 self._proc.kill()
+                try:
+                    await asyncio.wait_for(self._proc.wait(), timeout=1.0)
+                except Exception:
+                    pass
         self._proc = None
+        self._busy_rpc = False
+
+    async def abort_active(self) -> dict[str, Any]:
+        """Kill any running `rea environment-build` subprocesses and reset `rea --mcp` if an RPC was interrupted."""
+        killed_env = 0
+        procs = list(self._active_env_procs)
+        for proc in procs:
+            if proc.returncode is None:
+                try:
+                    os.killpg(proc.pid, signal.SIGKILL)
+                except Exception:
+                    try:
+                        proc.kill()
+                    except Exception:
+                        pass
+                killed_env += 1
+        for proc in procs:
+            try:
+                await asyncio.wait_for(proc.wait(), timeout=2.0)
+            except Exception:
+                pass
+            self._active_env_procs.discard(proc)
+
+        reset_mcp = False
+        if self._busy_rpc:
+            await self.stop()
+            reset_mcp = True
+        return {"killed_env_procs": killed_env, "reset_mcp": reset_mcp}
 
     async def _notify_raw(self, method: str, params: dict[str, Any]) -> None:
         assert self._proc and self._proc.stdin
@@ -90,23 +125,31 @@ class ReaMcpClient:
         self._proc.stdin.write(payload.encode("utf-8"))
         await self._proc.stdin.drain()
 
-        while True:
-            line = await asyncio.wait_for(self._proc.stdout.readline(), timeout=timeout)
-            if not line:
-                stderr_tail = ""
-                if self._proc.stderr:
-                    try:
-                        stderr_tail = (await asyncio.wait_for(self._proc.stderr.read(4096), timeout=1.0)).decode(
-                            "utf-8", errors="replace"
-                        )
-                    except Exception:
-                        pass
-                raise RuntimeError(f"REA MCP process exited unexpectedly. {stderr_tail}")
-            msg = json.loads(line.decode("utf-8", errors="replace"))
-            if msg.get("id") == rid:
-                if "error" in msg:
-                    raise RuntimeError(f"REA RPC error: {json.dumps(msg['error'], ensure_ascii=False)}")
-                return msg.get("result", {})
+        self._busy_rpc = True
+        try:
+            while True:
+                line = await asyncio.wait_for(self._proc.stdout.readline(), timeout=timeout)
+                if not line:
+                    stderr_tail = ""
+                    if self._proc.stderr:
+                        try:
+                            stderr_tail = (await asyncio.wait_for(self._proc.stderr.read(4096), timeout=1.0)).decode(
+                                "utf-8", errors="replace"
+                            )
+                        except Exception:
+                            pass
+                    raise RuntimeError(f"REA MCP process exited unexpectedly. {stderr_tail}")
+                msg = json.loads(line.decode("utf-8", errors="replace"))
+                if msg.get("id") == rid:
+                    if "error" in msg:
+                        raise RuntimeError(f"REA RPC error: {json.dumps(msg['error'], ensure_ascii=False)}")
+                    return msg.get("result", {})
+        except asyncio.CancelledError:
+            # Reset MCP stdio child so a cancelled mid-flight response cannot desync future JSON-RPC calls
+            await self.stop()
+            raise
+        finally:
+            self._busy_rpc = False
 
     def _sanitize_arguments(self, tool_name: str, arguments: dict[str, Any]) -> dict[str, Any]:
         args = dict(arguments or {})
@@ -233,8 +276,27 @@ class ReaMcpClient:
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
             cwd=str(SANDBOX_ROOT),
+            start_new_session=True,
         )
-        stdout, stderr = await asyncio.wait_for(proc.communicate(), timeout=120.0)
+        self._active_env_procs.add(proc)
+        try:
+            stdout, stderr = await asyncio.wait_for(proc.communicate(), timeout=120.0)
+        except (asyncio.CancelledError, asyncio.TimeoutError):
+            if proc.returncode is None:
+                try:
+                    os.killpg(proc.pid, signal.SIGKILL)
+                except Exception:
+                    try:
+                        proc.kill()
+                    except Exception:
+                        pass
+            try:
+                await asyncio.wait_for(proc.wait(), timeout=2.0)
+            except Exception:
+                pass
+            raise
+        finally:
+            self._active_env_procs.discard(proc)
         out_txt = stdout.decode("utf-8", errors="replace").strip()
         err_txt = stderr.decode("utf-8", errors="replace").strip()
         parsed: Any = out_txt

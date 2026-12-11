@@ -14,7 +14,7 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
 from .camoufox_driver import CamoufoxManager, get_camoufox_runtime_info
-from .code_runner import run_python_script
+from .code_runner import abort_active_python_procs, run_python_script
 from .path_guard import SANDBOX_ROOT, SandboxBoundaryError, resolve_sandbox_path
 from .rea_client import ReaMcpClient, resolve_rea_bin
 
@@ -22,6 +22,19 @@ INTERNAL_TOKEN = os.environ.get("WORKBENCH_INTERNAL_TOKEN", "autowb-local-dev-to
 
 camoufox_mgr = CamoufoxManager()
 rea_client = ReaMcpClient()
+_active_action_tasks: set[asyncio.Task[Any]] = set()
+
+
+async def _run_cancellable(coro: Any) -> Any:
+    """Track an in-flight sandbox action task so POST /abort can immediately cancel it."""
+    task = asyncio.create_task(coro)
+    _active_action_tasks.add(task)
+    try:
+        return await task
+    except asyncio.CancelledError as exc:
+        raise HTTPException(status_code=499, detail="Sandbox action aborted by user") from exc
+    finally:
+        _active_action_tasks.discard(task)
 
 
 def verify_token(x_workbench_token: str = Header(default="")) -> None:
@@ -171,6 +184,30 @@ async def vnc_websockify_bridge(ws: WebSocket) -> None:
             pass
 
 
+@app.post("/abort", dependencies=[Depends(verify_token)])
+async def abort_inflight_actions() -> dict[str, Any]:
+    """Synchronously abort all in-flight browser, REA, and Python script actions inside the sandbox."""
+    tasks = list(_active_action_tasks)
+    for t in tasks:
+        if not t.done():
+            t.cancel()
+    killed_python = await abort_active_python_procs()
+    rea_aborted = await rea_client.abort_active()
+    browser_stopped = await camoufox_mgr.abort_inflight_navigation()
+    if tasks:
+        try:
+            await asyncio.wait_for(asyncio.gather(*tasks, return_exceptions=True), timeout=2.5)
+        except asyncio.TimeoutError:
+            pass
+    return {
+        "ok": True,
+        "cancelled_tasks": len(tasks),
+        "killed_python": killed_python,
+        "rea_aborted": rea_aborted,
+        "browser_stopped_loading": browser_stopped,
+    }
+
+
 # --- Camoufox Browser Endpoints ---
 @app.get("/browser/status", dependencies=[Depends(verify_token)])
 async def browser_status() -> dict[str, Any]:
@@ -180,12 +217,16 @@ async def browser_status() -> dict[str, Any]:
 @app.post("/browser/start", dependencies=[Depends(verify_token)])
 async def browser_start(req: BrowserStartRequest) -> dict[str, Any]:
     try:
-        return await camoufox_mgr.start_or_reset_session(
-            proxy_url=req.proxy_url,
-            geo_profile=req.geo_profile,
-            capture_id=req.capture_id,
-            block_heavy_media=req.block_heavy_media,
+        return await _run_cancellable(
+            camoufox_mgr.start_or_reset_session(
+                proxy_url=req.proxy_url,
+                geo_profile=req.geo_profile,
+                capture_id=req.capture_id,
+                block_heavy_media=req.block_heavy_media,
+            )
         )
+    except HTTPException:
+        raise
     except Exception as exc:
         raise HTTPException(status_code=500, detail=str(exc)) from exc
 
@@ -193,7 +234,9 @@ async def browser_start(req: BrowserStartRequest) -> dict[str, Any]:
 @app.post("/browser/goto", dependencies=[Depends(verify_token)])
 async def browser_goto(req: BrowserGotoRequest) -> dict[str, Any]:
     try:
-        return await camoufox_mgr.goto(req.url, wait_until=req.wait_until)
+        return await _run_cancellable(camoufox_mgr.goto(req.url, wait_until=req.wait_until))
+    except HTTPException:
+        raise
     except Exception as exc:
         raise HTTPException(status_code=500, detail=str(exc)) from exc
 
@@ -201,7 +244,9 @@ async def browser_goto(req: BrowserGotoRequest) -> dict[str, Any]:
 @app.get("/browser/snapshot", dependencies=[Depends(verify_token)])
 async def browser_snapshot() -> dict[str, Any]:
     try:
-        return await camoufox_mgr.snapshot()
+        return await _run_cancellable(camoufox_mgr.snapshot())
+    except HTTPException:
+        raise
     except Exception as exc:
         raise HTTPException(status_code=500, detail=str(exc)) from exc
 
@@ -209,7 +254,9 @@ async def browser_snapshot() -> dict[str, Any]:
 @app.post("/browser/click", dependencies=[Depends(verify_token)])
 async def browser_click(req: BrowserClickRequest) -> dict[str, Any]:
     try:
-        return await camoufox_mgr.click(req.target)
+        return await _run_cancellable(camoufox_mgr.click(req.target))
+    except HTTPException:
+        raise
     except Exception as exc:
         raise HTTPException(status_code=500, detail=str(exc)) from exc
 
@@ -217,13 +264,17 @@ async def browser_click(req: BrowserClickRequest) -> dict[str, Any]:
 @app.post("/browser/type", dependencies=[Depends(verify_token)])
 async def browser_type(req: BrowserTypeRequest) -> dict[str, Any]:
     try:
-        return await camoufox_mgr.type_text(
-            req.target,
-            req.text,
-            clear=req.clear,
-            sequential=req.sequential,
-            press_enter=req.press_enter,
+        return await _run_cancellable(
+            camoufox_mgr.type_text(
+                req.target,
+                req.text,
+                clear=req.clear,
+                sequential=req.sequential,
+                press_enter=req.press_enter,
+            )
         )
+    except HTTPException:
+        raise
     except Exception as exc:
         raise HTTPException(status_code=500, detail=str(exc)) from exc
 
@@ -231,7 +282,9 @@ async def browser_type(req: BrowserTypeRequest) -> dict[str, Any]:
 @app.post("/browser/press", dependencies=[Depends(verify_token)])
 async def browser_press(req: BrowserKeyRequest) -> dict[str, Any]:
     try:
-        return await camoufox_mgr.press_key(req.key)
+        return await _run_cancellable(camoufox_mgr.press_key(req.key))
+    except HTTPException:
+        raise
     except Exception as exc:
         raise HTTPException(status_code=500, detail=str(exc)) from exc
 
@@ -239,7 +292,9 @@ async def browser_press(req: BrowserKeyRequest) -> dict[str, Any]:
 @app.post("/browser/scroll", dependencies=[Depends(verify_token)])
 async def browser_scroll(req: BrowserScrollRequest) -> dict[str, Any]:
     try:
-        return await camoufox_mgr.scroll(req.delta_y)
+        return await _run_cancellable(camoufox_mgr.scroll(req.delta_y))
+    except HTTPException:
+        raise
     except Exception as exc:
         raise HTTPException(status_code=500, detail=str(exc)) from exc
 
@@ -247,7 +302,9 @@ async def browser_scroll(req: BrowserScrollRequest) -> dict[str, Any]:
 @app.post("/browser/export-artifacts", dependencies=[Depends(verify_token)])
 async def browser_export_artifacts() -> dict[str, Any]:
     try:
-        return await camoufox_mgr.export_artifacts()
+        return await _run_cancellable(camoufox_mgr.export_artifacts())
+    except HTTPException:
+        raise
     except Exception as exc:
         raise HTTPException(status_code=500, detail=str(exc)) from exc
 
@@ -256,7 +313,9 @@ async def browser_export_artifacts() -> dict[str, Any]:
 @app.post("/rea/call", dependencies=[Depends(verify_token)])
 async def rea_call(req: ReaCallRequest) -> dict[str, Any]:
     try:
-        return await rea_client.call_tool(req.tool_name, req.arguments)
+        return await _run_cancellable(rea_client.call_tool(req.tool_name, req.arguments))
+    except HTTPException:
+        raise
     except SandboxBoundaryError as exc:
         raise HTTPException(status_code=403, detail=str(exc)) from exc
     except KeyError as exc:
@@ -268,7 +327,9 @@ async def rea_call(req: ReaCallRequest) -> dict[str, Any]:
 @app.post("/rea/environment-build", dependencies=[Depends(verify_token)])
 async def rea_env_build(req: ReaEnvBuildRequest) -> dict[str, Any]:
     try:
-        return await rea_client.build_environment_from_har(req.har_path, req.output_dir)
+        return await _run_cancellable(rea_client.build_environment_from_har(req.har_path, req.output_dir))
+    except HTTPException:
+        raise
     except SandboxBoundaryError as exc:
         raise HTTPException(status_code=403, detail=str(exc)) from exc
     except Exception as exc:
@@ -346,13 +407,17 @@ async def fs_write(req: FsWriteRequest) -> dict[str, Any]:
 @app.post("/exec/python", dependencies=[Depends(verify_token)])
 async def exec_python(req: ExecPythonRequest) -> dict[str, Any]:
     try:
-        return await run_python_script(
-            code=req.code,
-            script_path=req.script_path,
-            args=req.args,
-            proxy_url=req.proxy_url,
-            timeout_sec=req.timeout_sec,
+        return await _run_cancellable(
+            run_python_script(
+                code=req.code,
+                script_path=req.script_path,
+                args=req.args,
+                proxy_url=req.proxy_url,
+                timeout_sec=req.timeout_sec,
+            )
         )
+    except HTTPException:
+        raise
     except SandboxBoundaryError as exc:
         raise HTTPException(status_code=403, detail=str(exc)) from exc
     except Exception as exc:

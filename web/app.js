@@ -390,8 +390,11 @@ function parseToolResultSummary(toolName, rawPreview) {
   if (!parsed || typeof parsed !== "object") {
     return { isError: false, badge: "", pretty: txt, isJson: false };
   }
+  if (parsed.aborted) {
+    return { isError: false, isAborted: true, badge: "已中止", pretty: JSON.stringify(parsed, null, 2), isJson: true, parsed };
+  }
   if (parsed.error) {
-    return { isError: true, badge: "err", pretty: JSON.stringify(parsed, null, 2), isJson: true };
+    return { isError: true, isAborted: false, badge: "err", pretty: JSON.stringify(parsed, null, 2), isJson: true, parsed };
   }
 
   let badge = "ok";
@@ -446,7 +449,7 @@ function updateDocumentTitle() {
     document.title = "系统设置 · jinghong";
   } else if (state.currentRunId) {
     const t = ($("activeRunTitle")?.textContent || "").trim();
-    document.title = t && t !== "新研究任务" ? `${t} · jinghong` : "jinghong";
+    document.title = t && t !== "新任务" ? `${t} · jinghong` : "jinghong";
   } else {
     document.title = "jinghong";
   }
@@ -1169,6 +1172,26 @@ async function refreshSystemStatus() {
   }
 }
 
+function applyRunMetaUpdate(data) {
+  if (!data || !data.run_id) return;
+  const rid = String(data.run_id);
+  const nextTitle = typeof data.title === "string" ? data.title.trim() : "";
+  if (!nextTitle) return;
+  const existing = state.runsList.find((r) => r.id === rid);
+  if (existing) {
+    existing.title = nextTitle;
+    if (state.renamingRunId !== rid) renderRecentRunsList();
+  } else {
+    refreshRecentRuns();
+  }
+  if (state.currentRunId === rid) {
+    const inp = $("activeRunTitleInput");
+    if (!inp || inp.classList.contains("hidden")) {
+      updateActiveRunHeaderMeta({ title: nextTitle });
+    }
+  }
+}
+
 // --- WebSocket Live Events ---
 function connectEventSocket() {
   const proto = location.protocol === "https:" ? "wss:" : "ws:";
@@ -1178,6 +1201,8 @@ function connectEventSocket() {
       const msg = JSON.parse(ev.data);
       if (msg.event === "agent_event") {
         renderAgentEvent(msg.data);
+      } else if (msg.event === "run_meta_updated") {
+        applyRunMetaUpdate(msg.data);
       }
     } catch (_) {}
   };
@@ -1744,8 +1769,8 @@ function renderAgentEvent(ev, isReplay = false) {
 
     if (existing) {
       const ico = existing.querySelector(".tool-ico");
-      ico.className = `tool-ico ${summary.isError ? "err" : "ok"}`;
-      ico.textContent = summary.isError ? "!" : existing.dataset.glyph || "✓";
+      ico.className = `tool-ico ${summary.isError ? "err" : summary.isAborted ? "" : "ok"}`;
+      ico.textContent = summary.isError ? "!" : summary.isAborted ? "■" : existing.dataset.glyph || "✓";
       const badgeEl = existing.querySelector(".tool-badge");
       badgeEl.className = `tool-badge${summary.isError ? " err" : ""}`;
       badgeEl.textContent = summary.badge;
@@ -1762,7 +1787,7 @@ function renderAgentEvent(ev, isReplay = false) {
       card.className = "tool";
       card.innerHTML = `
         <div class="tool-h">
-          <span class="tool-ico ${summary.isError ? "err" : "ok"}">${summary.isError ? "!" : esc(meta.glyph)}</span>
+          <span class="tool-ico ${summary.isError ? "err" : summary.isAborted ? "" : "ok"}">${summary.isError ? "!" : summary.isAborted ? "■" : esc(meta.glyph)}</span>
           <span class="tool-name">${esc(meta.name)}</span>
           <span class="tool-arg"></span>
           <span class="tool-badge${summary.isError ? " err" : ""}">${esc(summary.badge)}</span>
@@ -1774,7 +1799,7 @@ function renderAgentEvent(ev, isReplay = false) {
       grp.appendChild(card);
     }
 
-    if (!isReplay && ev.tool && ev.tool.startsWith("browser_") && summary.parsed && !summary.isError) {
+    if (!isReplay && ev.tool && ev.tool.startsWith("browser_") && summary.parsed && !summary.isError && !summary.isAborted) {
       applyBrowserSnapshotToStage({
         running: true,
         url: summary.parsed.url || summary.parsed.current_url,
@@ -1806,15 +1831,28 @@ function renderAgentEvent(ev, isReplay = false) {
       stopped: "已手动停止当前任务",
       running: "任务执行中…",
     };
+    const rawNote = typeof ev.note === "string" ? ev.note.trim() : "";
+    const isStepCap = /max_steps|最大执行步数|步数上限/i.test(rawNote);
     setRunStatePill(ev.status);
     setComposerStatus(
-      ev.status === "completed" || ev.status === "running" ? "ok" : "",
-      labelMap[ev.status] || `状态：${ev.status}`
+      isStepCap ? "warn" : ev.status === "completed" || ev.status === "running" ? "ok" : "",
+      rawNote || labelMap[ev.status] || `状态：${ev.status}`
     );
+    if (rawNote) {
+      const turn = ensureAssistantTurn(ev);
+      const notice = document.createElement("div");
+      notice.className = "turn-error-card";
+      notice.textContent = isStepCap
+        ? `提示：${rawNote}`
+        : `状态说明：${rawNote}`;
+      appendNodeToTurn(turn, notice);
+      maybeScrollChat(false);
+    }
     if (ev.status === "completed" || ev.status === "stopped") {
       state.runStats.running = false;
       updateThreadSubbar();
       $("btnStopRun").classList.add("hidden");
+      if (ev.status === "stopped") finalizeAbortedFrontendState();
       exitHitlWaiting();
       if (!isReplay) refreshRecentRuns();
     }
@@ -1928,7 +1966,7 @@ function updateActiveRunHeaderMeta(meta = {}) {
   const folderBadge = $("activeRunFolderBadge");
   if (!state.currentRunId) {
     state.currentRunMeta = { is_pinned: false, is_archived: false, folder_id: state.pendingFolderId || "" };
-    $("activeRunTitle").textContent = "新研究任务";
+    $("activeRunTitle").textContent = "新任务";
     $("activeRunTitle").classList.remove("editable", "hidden");
     $("activeRunTitleInput").classList.add("hidden");
     $("btnRenameActiveRun").classList.add("hidden");
@@ -1982,10 +2020,36 @@ $("btnNewRun").addEventListener("click", () => {
   $("agentPromptInput").focus();
 });
 
+function finalizeAbortedFrontendState() {
+  Object.entries(state.pendingStepCards || {}).forEach(([tcId, card]) => {
+    const ico = card.querySelector(".tool-ico");
+    if (ico) {
+      ico.className = "tool-ico";
+      ico.textContent = "■";
+    }
+    const badgeEl = card.querySelector(".tool-badge");
+    if (badgeEl && !badgeEl.textContent) {
+      badgeEl.className = "tool-badge";
+      badgeEl.textContent = "已中止";
+    }
+    const durEl = card.querySelector(".tool-dur");
+    if (durEl && durEl.textContent === "执行中") {
+      durEl.textContent = "已中止";
+    }
+    delete state.pendingStepCards[tcId];
+  });
+  Object.entries(state.streamingBubbles || {}).forEach(([mid, bubble]) => {
+    bubble.classList.remove("streaming");
+    scheduleBubbleMarkdown(bubble, true);
+    delete state.streamingBubbles[mid];
+  });
+}
+
 $("btnStopRun").addEventListener("click", async () => {
   if (!state.currentRunId) return;
   const btn = $("btnStopRun");
   btn.disabled = true;
+  setComposerStatus("warn", "正在中止当前会话及沙盒动作…");
   try {
     await api(`/api/agent/runs/${encodeURIComponent(state.currentRunId)}/stop`, { method: "POST" });
   } catch (e) {
@@ -1996,9 +2060,10 @@ $("btnStopRun").addEventListener("click", async () => {
     state.runStats.running = false;
     updateThreadSubbar();
     if (state.activeAssistantTurn) hideTurnThinking(state.activeAssistantTurn);
+    finalizeAbortedFrontendState();
     exitHitlWaiting();
     setRunStatePill("stopped");
-    setComposerStatus("", "已手动停止当前任务");
+    setComposerStatus("", "已停止当前会话及进行中的动作");
     refreshRecentRuns();
   }
 });
@@ -2712,6 +2777,27 @@ $("recentRunsList").addEventListener("scroll", () => {
 $("ctxRunRename").addEventListener("click", () => {
   const rid = state.contextMenuRunId;
   if (rid) startSidebarRunRename(rid);
+});
+
+$("ctxRunAutoTitle").addEventListener("click", async () => {
+  const rid = state.contextMenuRunId;
+  closeRunContextMenu();
+  if (!rid) return;
+  toast("正在为会话生成名称…");
+  try {
+    const res = await api(`/api/agent/runs/${encodeURIComponent(rid)}/auto-title`, {
+      method: "POST",
+      body: { provider_id: $("studioProviderSelect").value || "" },
+    });
+    const updated = res.run;
+    if (updated && updated.title) {
+      applyRunMetaUpdate({ run_id: rid, title: updated.title });
+      toast(`已自动命名：${updated.title}`);
+      await refreshRecentRuns();
+    }
+  } catch (e) {
+    toast(e.message, true);
+  }
 });
 
 $("ctxRunPin").addEventListener("click", async () => {
@@ -3864,7 +3950,7 @@ function buildCmdItems() {
     { g: "跳转", name: "工作空间", k: "F", run: () => switchView("space") },
     { g: "跳转", name: "邮箱管理", k: "M", run: () => switchView("mail") },
     { g: "跳转", name: "系统设置", k: ",", run: () => switchView("settings") },
-    { g: "操作", name: "新建研究任务", k: "", run: () => $("btnNewRun").click() },
+    { g: "操作", name: "新建任务", k: "", run: () => $("btnNewRun").click() },
     {
       g: "操作",
       name: "新建会话目录",

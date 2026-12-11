@@ -102,7 +102,7 @@
         </button>
       </div>
       <button type="button" class="new-task" id="btnNewRun">
-        <span>＋ 新建研究任务</span>
+        <span>＋ 新建任务</span>
         <kbd>⌘K</kbd>
       </button>
       <div class="side-search">
@@ -151,7 +151,7 @@
               </button>
               <span class="crumb">工作台</span>
               <span class="crumb-sep">/</span>
-              <span class="t-title" id="activeRunTitle" title="双击重命名当前会话">新研究任务</span>
+              <span class="t-title" id="activeRunTitle" title="双击重命名当前会话">新任务</span>
               <input type="text" class="t-title-input hidden" id="activeRunTitleInput" maxlength="120" />
               <span class="pill folder-pill hidden" id="activeRunFolderBadge"></span>
               <span class="pill pin hidden" id="activeRunPinnedBadge">置顶</span>
@@ -765,6 +765,7 @@
   <!-- ================= Floating Context Menu for Conversations ================= -->
   <div id="runContextMenu" class="menu hidden" role="menu">
     <button type="button" id="ctxRunRename">重命名</button>
+    <button type="button" id="ctxRunAutoTitle">智能命名</button>
     <button type="button" id="ctxRunPin"><span id="ctxRunPinLabel">置顶会话</span></button>
     <button type="button" id="ctxRunArchive"><span id="ctxRunArchiveLabel">归档会话</span></button>
     <button type="button" id="ctxRunCopyId">复制会话 ID</button>

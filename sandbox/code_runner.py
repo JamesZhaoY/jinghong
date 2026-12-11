@@ -4,11 +4,43 @@ from __future__ import annotations
 
 import asyncio
 import os
+import signal
 import sys
 import time
 from typing import Any
 
 from .path_guard import SANDBOX_ROOT, resolve_sandbox_path
+
+ACTIVE_PYTHON_PROCS: set[asyncio.subprocess.Process] = set()
+
+
+def _kill_process_group(proc: asyncio.subprocess.Process) -> None:
+    if proc.returncode is not None:
+        return
+    try:
+        os.killpg(proc.pid, signal.SIGKILL)
+    except Exception:
+        try:
+            proc.kill()
+        except Exception:
+            pass
+
+
+async def abort_active_python_procs() -> int:
+    """Immediately kill all active Python script subprocess groups in /sandbox."""
+    procs = list(ACTIVE_PYTHON_PROCS)
+    killed = 0
+    for proc in procs:
+        if proc.returncode is None:
+            _kill_process_group(proc)
+            killed += 1
+    for proc in procs:
+        try:
+            await asyncio.wait_for(proc.wait(), timeout=2.0)
+        except Exception:
+            pass
+        ACTIVE_PYTHON_PROCS.discard(proc)
+    return killed
 
 
 async def run_python_script(
@@ -56,14 +88,25 @@ async def run_python_script(
         env=clean_env,
         stdout=asyncio.subprocess.PIPE,
         stderr=asyncio.subprocess.PIPE,
+        start_new_session=True,
     )
+    ACTIVE_PYTHON_PROCS.add(proc)
     timed_out = False
     try:
         stdout, stderr = await asyncio.wait_for(proc.communicate(), timeout=min(max(timeout_sec, 1.0), 300.0))
     except asyncio.TimeoutError:
         timed_out = True
-        proc.kill()
+        _kill_process_group(proc)
         stdout, stderr = await proc.communicate()
+    except asyncio.CancelledError:
+        _kill_process_group(proc)
+        try:
+            await asyncio.wait_for(proc.wait(), timeout=2.0)
+        except Exception:
+            pass
+        raise
+    finally:
+        ACTIVE_PYTHON_PROCS.discard(proc)
 
     return {
         "script_path": str(target_file),

@@ -10,8 +10,9 @@ import threading
 import time
 import urllib.parse
 import uuid
+from contextlib import contextmanager
 from pathlib import Path
-from typing import Any
+from typing import Any, Iterator
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 DATA_DIR = Path(os.environ.get("WORKBENCH_DATA_DIR", str(PROJECT_ROOT / "data"))).resolve()
@@ -216,24 +217,51 @@ class HostStateStore:
             os.replace(str(tmp), str(self.secrets_path))
             os.chmod(self.secrets_path, 0o600)
 
-    def _connect(self) -> sqlite3.Connection:
+    @staticmethod
+    def _configure_sqlite_journal(db_path: Path) -> None:
+        """Switch to rollback DELETE journal once on init (avoids Docker VirtioFS WAL -shm/mmap disk I/O errors)."""
+        conn = sqlite3.connect(str(db_path), timeout=15.0, check_same_thread=False)
+        try:
+            conn.execute("PRAGMA busy_timeout=15000;")
+            conn.execute("PRAGMA journal_mode=DELETE;")
+            conn.execute("PRAGMA synchronous=NORMAL;")
+        finally:
+            conn.close()
+
+    @contextmanager
+    def _connect(self) -> Iterator[sqlite3.Connection]:
         conn = sqlite3.connect(str(self.db_path), timeout=15.0, check_same_thread=False)
         conn.row_factory = sqlite3.Row
-        conn.execute("PRAGMA journal_mode=WAL;")
-        conn.execute("PRAGMA foreign_keys=ON;")
-        return conn
+        try:
+            conn.execute("PRAGMA busy_timeout=15000;")
+            conn.execute("PRAGMA foreign_keys=ON;")
+            conn.execute("PRAGMA temp_store=MEMORY;")
+            with conn:
+                yield conn
+        finally:
+            conn.close()
 
-    def _connect_mail_vault(self) -> sqlite3.Connection:
+    @contextmanager
+    def _connect_mail_vault(self) -> Iterator[sqlite3.Connection]:
         if not self.mail_vault_path.exists():
             fd = os.open(str(self.mail_vault_path), os.O_WRONLY | os.O_CREAT, 0o600)
             os.close(fd)
         conn = sqlite3.connect(str(self.mail_vault_path), timeout=15.0, check_same_thread=False)
         conn.row_factory = sqlite3.Row
-        conn.execute("PRAGMA journal_mode=WAL;")
-        return conn
+        try:
+            conn.execute("PRAGMA busy_timeout=15000;")
+            conn.execute("PRAGMA temp_store=MEMORY;")
+            with conn:
+                yield conn
+        finally:
+            conn.close()
 
     def _init_mail_vault(self) -> None:
         with self._lock:
+            if not self.mail_vault_path.exists():
+                fd = os.open(str(self.mail_vault_path), os.O_WRONLY | os.O_CREAT, 0o600)
+                os.close(fd)
+            self._configure_sqlite_journal(self.mail_vault_path)
             with self._connect_mail_vault() as vconn:
                 vconn.execute(
                     """
@@ -279,6 +307,8 @@ class HostStateStore:
                 self._write_secrets(secrets)
 
     def _init_db(self) -> None:
+        with self._lock:
+            self._configure_sqlite_journal(self.db_path)
         with self._lock, self._connect() as conn:
             conn.executescript(
                 """
