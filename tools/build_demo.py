@@ -95,6 +95,9 @@ def _read(path: Path) -> str:
 
 def _patch_index(html: str) -> str:
     """Rewrite the SPA's absolute paths so it can be served from a Pages sub-path."""
+    # `/static/assets/x` is copied to `assets/x` by this build, so the more specific rule
+    # must run first — otherwise the general `/static/` rule doubles the `assets/` segment.
+    html = html.replace('="/static/assets/', '="assets/')
     html = html.replace('href="/static/', 'href="assets/')
     html = html.replace('src="/static/', 'src="assets/')
     html = html.replace('href="/manifest.webmanifest"', 'href="manifest.webmanifest"')
