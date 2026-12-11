@@ -886,6 +886,10 @@
         <input type="checkbox" id="provDefault" checked />
         <span>设为默认 AI 引擎</span>
       </label>
+      <label class="opt-check">
+        <input type="checkbox" id="provVision" />
+        <span>视觉辅助模型（遇到验证码时截图交由它识别，仅取第一个勾选的供应商）</span>
+      </label>
       <div class="dialog-foot">
         <button type="button" class="btn" onclick="document.getElementById('providerModal').classList.add('hidden')">取消</button>
         <button type="button" class="btn primary" id="btnSaveProvider">保存供应商</button>

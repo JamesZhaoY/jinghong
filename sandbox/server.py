@@ -396,6 +396,22 @@ async def browser_snapshot(session_id: str = "") -> dict[str, Any]:
         raise HTTPException(status_code=500, detail=str(exc)) from exc
 
 
+@app.get("/browser/screenshot", dependencies=[Depends(verify_token)])
+async def browser_screenshot(
+    session_id: str = "", full_page: bool = False, quality: int = 72
+) -> dict[str, Any]:
+    sid = normalize_session_id(session_id)
+    try:
+        mgr = await camoufox_pool.get_or_create(sid)
+        return await _run_cancellable(
+            mgr.screenshot(full_page=full_page, quality=quality), session_id=sid
+        )
+    except HTTPException:
+        raise
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=str(exc)) from exc
+
+
 @app.post("/browser/click", dependencies=[Depends(verify_token)])
 async def browser_click(req: BrowserClickRequest) -> dict[str, Any]:
     sid = normalize_session_id(req.session_id)

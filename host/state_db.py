@@ -326,6 +326,7 @@ class HostStateStore:
                     proxy_url TEXT NOT NULL DEFAULT '',
                     temperature REAL NOT NULL DEFAULT 0.2,
                     max_tokens INTEGER NOT NULL DEFAULT 4096,
+                    is_vision INTEGER NOT NULL DEFAULT 0,
                     is_default INTEGER NOT NULL DEFAULT 0,
                     created_at REAL NOT NULL
                 );
@@ -448,6 +449,10 @@ class HostStateStore:
             if "usage_json" not in run_cols:
                 conn.execute("ALTER TABLE agent_runs ADD COLUMN usage_json TEXT NOT NULL DEFAULT '{}'")
 
+            prov_cols = {r["name"] for r in conn.execute("PRAGMA table_info(ai_providers)").fetchall()}
+            if "is_vision" not in prov_cols:
+                conn.execute("ALTER TABLE ai_providers ADD COLUMN is_vision INTEGER NOT NULL DEFAULT 0")
+
     def log_audit(self, category: str, action: str, detail: dict[str, Any]) -> None:
         with self._lock, self._connect() as conn:
             conn.execute(
@@ -468,6 +473,7 @@ class HostStateStore:
         proxy_url: str = "",
         max_tokens: int = 4096,
         is_default: bool = False,
+        is_vision: bool = False,
         provider_id: str = "",
     ) -> dict[str, Any]:
         pid = provider_id or f"prov_{uuid.uuid4().hex[:10]}"
@@ -491,8 +497,8 @@ class HostStateStore:
                     """
                     INSERT INTO ai_providers (
                         id, name, protocol, base_url, model, extra_headers_json,
-                        proxy_url, temperature, max_tokens, is_default, created_at
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        proxy_url, temperature, max_tokens, is_vision, is_default, created_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     ON CONFLICT(id) DO UPDATE SET
                         name=excluded.name,
                         protocol=excluded.protocol,
@@ -502,6 +508,7 @@ class HostStateStore:
                         proxy_url=excluded.proxy_url,
                         temperature=excluded.temperature,
                         max_tokens=excluded.max_tokens,
+                        is_vision=excluded.is_vision,
                         is_default=CASE WHEN excluded.is_default=1 THEN 1 ELSE ai_providers.is_default END
                     """,
                     (
@@ -514,6 +521,7 @@ class HostStateStore:
                         proxy_url.strip(),
                         0.0,
                         int(max_tokens),
+                        1 if is_vision else 0,
                         make_def,
                         now,
                     ),
@@ -548,6 +556,7 @@ class HostStateStore:
         item = dict(row)
         item.pop("temperature", None)
         item["is_default"] = bool(item["is_default"])
+        item["is_vision"] = bool(item.get("is_vision", 0))
         item["extra_headers"] = json.loads(item.pop("extra_headers_json", "{}") or "{}")
         raw_key = self._read_secrets().get("providers", {}).get(item["id"], "")
         item["has_api_key"] = bool(raw_key)
@@ -555,6 +564,16 @@ class HostStateStore:
         if include_secret:
             item["api_key"] = raw_key
         return item
+
+    def get_vision_provider(self, *, include_secret: bool = True) -> dict[str, Any] | None:
+        """Return the designated auxiliary vision provider, or None when the operator has not set one."""
+        with self._lock, self._connect() as conn:
+            row = conn.execute(
+                "SELECT id FROM ai_providers WHERE is_vision = 1 ORDER BY created_at ASC LIMIT 1"
+            ).fetchone()
+        if not row:
+            return None
+        return self.get_provider(str(row["id"]), include_secret=include_secret)
 
     def delete_provider(self, provider_id: str) -> bool:
         with self._lock:

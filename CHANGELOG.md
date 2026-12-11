@@ -3,6 +3,27 @@
 本文件记录 `jinghong` 的版本变更。每次发布同时在 GitHub Releases 打标签，
 应用内的「版本与环境 → 更新记录」会读取本文件。
 
+## v1.2.3 · 2026-12-11
+
+**验证码视觉辅助模型：遇到人机验证先截图交给多模态模型读题**
+
+### 新增
+
+- **视觉辅助模型**：系统设置 → AI 供应商新增「视觉辅助模型」勾选（`ai_providers.is_vision`，
+  旧库自动迁移），对多个供应商勾选时取最早创建的一条。
+- **`vision_solve_captcha` 工具**：出现文字/算术图片验证码、图形宫格、图标或滑块题时，
+  沙盒截取当前页面（`GET /browser/screenshot`，JPEG）交给视觉模型识别，返回
+  `ANSWER` + `STEPS` 纯文本；视觉模型不持有工具，点击/输入/拖拽仍由主引擎执行并重新快照校验。
+- **四协议原生图片输入**：`vision_complete` 按 `openai_chat` / `openai_responses` /
+  `anthropic_messages` / `gemini_native` 各自的原生图片块发送，不走文本转述。
+
+### 变更
+
+- **内置提示词改为三级顺序**：可勾选的验证控件自行勾选 → 需要读图的先调 `vision_solve_captcha`
+  → 仅当未配置视觉模型、答案套不上或属于页面外硬阻塞（外部 2FA / 扫码 / 支付）才
+  `browser_wait_for_human`；批量注册/验证流程同步该策略，用于降低验证环节的拒绝率。
+- 工具总数 21 → 23（新增 `vision_solve_captcha` 与文档中的 `result_read`），README 提示词清单同步。
+
 ## v1.2.2 · 2026-12-11
 
 **会话切换提速与 Windows 热更新修复**
