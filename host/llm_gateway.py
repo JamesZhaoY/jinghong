@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import inspect
 import json
+import os
 import time
 import urllib.parse
 import uuid
@@ -82,8 +83,20 @@ def _strip_additional_properties_for_gemini(schema: Any) -> Any:
     return schema
 
 
+def _resolve_docker_host_url(url: str) -> str:
+    s = (url or "").strip()
+    if not s or os.environ.get("WORKBENCH_IN_DOCKER") != "1":
+        return s
+    return (
+        s.replace("://127.0.0.1:", "://host.docker.internal:")
+        .replace("://localhost:", "://host.docker.internal:")
+        .replace("@127.0.0.1:", "@host.docker.internal:")
+        .replace("@localhost:", "@host.docker.internal:")
+    )
+
+
 def _strip_endpoint_suffix(base_url: str) -> str:
-    b = (base_url or "").strip().rstrip("/")
+    b = _resolve_docker_host_url(base_url).rstrip("/")
     for suffix in ("/chat/completions", "/responses", "/v1/messages", "/messages"):
         if b.endswith(suffix):
             b = b[: -len(suffix)].rstrip("/")
@@ -92,11 +105,18 @@ def _strip_endpoint_suffix(base_url: str) -> str:
 
 
 class UnifiedLLMGateway:
-    """Executes streaming tool-enabled LLM turns and model discovery on the Host Plane."""
+    """Executes streaming tool-enabled LLM turns and model discovery on the Control Plane."""
+
+    def _normalize_provider(self, provider: dict[str, Any]) -> dict[str, Any]:
+        return {
+            **provider,
+            "base_url": _resolve_docker_host_url(str(provider.get("base_url") or "")),
+            "proxy_url": _resolve_docker_host_url(str(provider.get("proxy_url") or "")),
+        }
 
     def _client_kwargs(self, provider: dict[str, Any], timeout: float) -> dict[str, Any]:
         kw: dict[str, Any] = {"timeout": timeout}
-        proxy_url = str(provider.get("proxy_url") or "").strip()
+        proxy_url = _resolve_docker_host_url(str(provider.get("proxy_url") or ""))
         if proxy_url:
             kw["proxy"] = proxy_url
         return kw
@@ -222,16 +242,17 @@ class UnifiedLLMGateway:
         timeout: float = 120.0,
     ) -> NormalizedLLMResponse:
         """Non-streaming completion (used for quick connectivity probe & tests)."""
-        protocol = str(provider.get("protocol") or "openai_chat").strip().lower()
-        async with httpx.AsyncClient(**self._client_kwargs(provider, timeout)) as client:
+        prov = self._normalize_provider(provider)
+        protocol = str(prov.get("protocol") or "openai_chat").strip().lower()
+        async with httpx.AsyncClient(**self._client_kwargs(prov, timeout)) as client:
             if protocol == "openai_chat":
-                return await self._call_openai_chat(client, provider, system_prompt, messages, tools or [])
+                return await self._call_openai_chat(client, prov, system_prompt, messages, tools or [])
             if protocol == "openai_responses":
-                return await self._call_openai_responses(client, provider, system_prompt, messages, tools or [])
+                return await self._call_openai_responses(client, prov, system_prompt, messages, tools or [])
             if protocol == "anthropic_messages":
-                return await self._call_anthropic(client, provider, system_prompt, messages, tools or [])
+                return await self._call_anthropic(client, prov, system_prompt, messages, tools or [])
             if protocol == "gemini_native":
-                return await self._call_gemini(client, provider, system_prompt, messages, tools or [])
+                return await self._call_gemini(client, prov, system_prompt, messages, tools or [])
             raise ValueError(f"Unsupported AI provider protocol: {protocol}")
 
     async def stream_complete(
@@ -246,23 +267,24 @@ class UnifiedLLMGateway:
         timeout: float = 150.0,
     ) -> NormalizedLLMResponse:
         """Real-time token streaming completion across all 4 protocols with automatic JSON fallback."""
-        protocol = str(provider.get("protocol") or "openai_chat").strip().lower()
-        async with httpx.AsyncClient(**self._client_kwargs(provider, timeout)) as client:
+        prov = self._normalize_provider(provider)
+        protocol = str(prov.get("protocol") or "openai_chat").strip().lower()
+        async with httpx.AsyncClient(**self._client_kwargs(prov, timeout)) as client:
             if protocol == "openai_chat":
                 return await self._stream_openai_chat(
-                    client, provider, system_prompt, messages, tools or [], on_text_delta, on_reasoning_delta
+                    client, prov, system_prompt, messages, tools or [], on_text_delta, on_reasoning_delta
                 )
             if protocol == "openai_responses":
                 return await self._stream_openai_responses(
-                    client, provider, system_prompt, messages, tools or [], on_text_delta, on_reasoning_delta
+                    client, prov, system_prompt, messages, tools or [], on_text_delta, on_reasoning_delta
                 )
             if protocol == "anthropic_messages":
                 return await self._stream_anthropic(
-                    client, provider, system_prompt, messages, tools or [], on_text_delta, on_reasoning_delta
+                    client, prov, system_prompt, messages, tools or [], on_text_delta, on_reasoning_delta
                 )
             if protocol == "gemini_native":
                 return await self._stream_gemini(
-                    client, provider, system_prompt, messages, tools or [], on_text_delta, on_reasoning_delta
+                    client, prov, system_prompt, messages, tools or [], on_text_delta, on_reasoning_delta
                 )
             raise ValueError(f"Unsupported AI provider protocol: {protocol}")
 
@@ -327,12 +349,20 @@ class UnifiedLLMGateway:
         if system_prompt:
             wire_msgs.append({"role": "system", "content": system_prompt})
 
-        for m in messages:
+        last_user_idx = -1
+        for idx, m in enumerate(messages):
+            if m.get("role") == "user":
+                last_user_idx = idx
+
+        for idx, m in enumerate(messages):
             role = m["role"]
             if role == "user":
                 wire_msgs.append({"role": "user", "content": m.get("content", "")})
             elif role == "assistant":
                 am: dict[str, Any] = {"role": "assistant", "content": m.get("content") or ""}
+                # Preserve reasoning_content within the active user turn for DeepSeek thinking-mode tool loops
+                if idx > last_user_idx and m.get("reasoning"):
+                    am["reasoning_content"] = str(m["reasoning"])
                 tcs = m.get("tool_calls") or []
                 if tcs:
                     am["tool_calls"] = [
@@ -359,7 +389,7 @@ class UnifiedLLMGateway:
         body: dict[str, Any] = {
             "model": provider["model"],
             "messages": wire_msgs,
-            "max_tokens": int(provider.get("max_tokens", 4096)),
+            "max_tokens": max(int(provider.get("max_tokens", 8192)), 8192),
         }
         if stream:
             body["stream"] = True

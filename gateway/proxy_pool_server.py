@@ -12,6 +12,7 @@ from dataclasses import dataclass, field
 from typing import Any
 
 import httpx
+from python_socks import ProxyType
 from python_socks.async_.asyncio import Proxy
 
 # Country code -> primary BCP-47 locale mapping for Camoufox alignment
@@ -250,6 +251,7 @@ class LocalProxyPoolServer:
 
         probes = [
             ("ipwhois", "https://ipwho.is/"),
+            ("ipinfo", "https://ipinfo.io/json"),
             (
                 "ipapi",
                 "http://ip-api.com/json/?fields=status,message,country,countryCode,regionName,city,lat,lon,timezone,isp,org,hosting,query",
@@ -312,6 +314,24 @@ class LocalProxyPoolServer:
                 "latency_ms": latency_ms,
                 "source": "ip-api.com",
             }
+        if kind == "ipinfo" and data.get("ip"):
+            cc = str(data.get("country") or "US").upper()
+            loc_parts = str(data.get("loc") or "37.7749,-122.4194").split(",")
+            lat = float(loc_parts[0]) if len(loc_parts) == 2 else 37.7749
+            lon = float(loc_parts[1]) if len(loc_parts) == 2 else -122.4194
+            return {
+                "ip": data["ip"],
+                "country": cc,
+                "country_code": cc,
+                "city": data.get("city", ""),
+                "timezone": data.get("timezone") or "America/New_York",
+                "latitude": lat,
+                "longitude": lon,
+                "locale": _infer_locale(cc),
+                "isp": data.get("org", ""),
+                "latency_ms": latency_ms,
+                "source": "ipinfo.io",
+            }
         if kind == "ipify" and data.get("ip"):
             return {
                 "ip": data["ip"],
@@ -356,11 +376,20 @@ class LocalProxyPoolServer:
         scheme = parsed.scheme.lower()
 
         if scheme in ("socks5", "socks5h", "socks4", "socks4a"):
-            rdns = scheme in ("socks5h", "socks4a") or True
-            normalized = urllib.parse.urlunsplit(
-                ("socks5" if scheme.startswith("socks5") else "socks4", parsed.netloc, parsed.path, "", "")
+            rdns = scheme in ("socks5h", "socks4a")
+            ptype = ProxyType.SOCKS5 if scheme.startswith("socks5") else ProxyType.SOCKS4
+            p_host = parsed.hostname or ""
+            p_port = parsed.port or 1080
+            user = urllib.parse.unquote(parsed.username) if parsed.username is not None else None
+            pwd = urllib.parse.unquote(parsed.password) if parsed.password is not None else None
+            proxy = Proxy(
+                proxy_type=ptype,
+                host=p_host,
+                port=p_port,
+                username=user,
+                password=pwd,
+                rdns=rdns,
             )
-            proxy = Proxy.from_url(normalized, rdns=rdns)
             sock = await proxy.connect(dest_host=dest_host, dest_port=dest_port, timeout=15.0)
             return await asyncio.open_connection(sock=sock)
 
@@ -439,20 +468,52 @@ class LocalProxyPoolServer:
                     return
                 host = parsed_url.hostname
                 port = parsed_url.port or (443 if parsed_url.scheme == "https" else 80)
-                rel_path = urllib.parse.urlunsplit(("", "", parsed_url.path or "/", parsed_url.query, ""))
+                if is_ssrf_blocked_host(host):
+                    raise PermissionError(f"SSRF Guard blocked target host: {host}")
 
-                up_reader, upstream_writer = await self._open_upstream(slot, host, port)
-                filtered_headers = [f"{method} {rel_path} {version}"]
-                for hline in lines[1:]:
-                    low = hline.lower()
-                    if low.startswith("proxy-connection:") or low.startswith("proxy-authorization:"):
-                        continue
-                    filtered_headers.append(hline)
-                rebuilt = ("\r\n".join(filtered_headers) + "\r\n\r\n").encode("latin-1")
-                upstream_writer.write(rebuilt)
-                slot.bytes_up += len(rebuilt)
-                await upstream_writer.drain()
-                await self._relay_bidirectional(slot, client_reader, client_writer, up_reader, upstream_writer)
+                up_parsed = urllib.parse.urlsplit(slot.upstream_url) if slot.upstream_url else None
+                up_scheme = up_parsed.scheme.lower() if up_parsed else ""
+
+                # Standard HTTP/HTTPS upstream proxy: forward absolute-URI HTTP request directly
+                if slot.mode not in ("disabled", "direct_egress") and up_parsed and up_scheme in ("http", "https"):
+                    p_host = up_parsed.hostname or ""
+                    p_port = up_parsed.port or (443 if up_scheme == "https" else 80)
+                    ssl_ctx = True if up_scheme == "https" else None
+                    up_reader, upstream_writer = await asyncio.wait_for(
+                        asyncio.open_connection(p_host, p_port, ssl=ssl_ctx),
+                        timeout=15.0,
+                    )
+                    forwarded_headers = [f"{method} {target} {version}"]
+                    for hline in lines[1:]:
+                        low = hline.lower()
+                        if low.startswith("proxy-connection:") or low.startswith("proxy-authorization:"):
+                            continue
+                        forwarded_headers.append(hline)
+                    if up_parsed.username is not None or up_parsed.password is not None:
+                        u_str = urllib.parse.unquote(up_parsed.username or "")
+                        p_str = urllib.parse.unquote(up_parsed.password or "")
+                        b64_tok = base64.b64encode(f"{u_str}:{p_str}".encode()).decode()
+                        forwarded_headers.append(f"Proxy-Authorization: Basic {b64_tok}")
+                    forwarded_headers.append("Connection: close")
+                    rebuilt = ("\r\n".join(forwarded_headers) + "\r\n\r\n").encode("latin-1")
+                    upstream_writer.write(rebuilt)
+                    slot.bytes_up += len(rebuilt)
+                    await upstream_writer.drain()
+                    await self._relay_bidirectional(slot, client_reader, client_writer, up_reader, upstream_writer)
+                else:
+                    rel_path = urllib.parse.urlunsplit(("", "", parsed_url.path or "/", parsed_url.query, ""))
+                    up_reader, upstream_writer = await self._open_upstream(slot, host, port)
+                    filtered_headers = [f"{method} {rel_path} {version}"]
+                    for hline in lines[1:]:
+                        low = hline.lower()
+                        if low.startswith("proxy-connection:") or low.startswith("proxy-authorization:"):
+                            continue
+                        filtered_headers.append(hline)
+                    rebuilt = ("\r\n".join(filtered_headers) + "\r\n\r\n").encode("latin-1")
+                    upstream_writer.write(rebuilt)
+                    slot.bytes_up += len(rebuilt)
+                    await upstream_writer.drain()
+                    await self._relay_bidirectional(slot, client_reader, client_writer, up_reader, upstream_writer)
 
         except PermissionError as exc:
             slot.last_error = str(exc)

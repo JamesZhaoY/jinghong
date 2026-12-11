@@ -2,27 +2,44 @@
 set -euo pipefail
 
 export DISPLAY="${DISPLAY:-:99}"
+export SCREEN_RES="${SCREEN_RES:-1440x900x24}"
 export HOME="${HOME:-/home/sandbox}"
 export SANDBOX_ROOT="${SANDBOX_ROOT:-/sandbox}"
 
 mkdir -p "${SANDBOX_ROOT}/workspace" \
          "${SANDBOX_ROOT}/workspace/scripts" \
          "${SANDBOX_ROOT}/artifacts" \
-         "${SANDBOX_ROOT}/mounts" \
          "${HOME}/.fluxbox"
 
 # Clean stale Xvfb lock files if container restarted cleanly
 rm -f /tmp/.X99-lock /tmp/.X11-unix/X99 2>/dev/null || true
 
-# Configure Fluxbox to start cleanly without toolbar clutter and maximize windows nicely
+# Configure Fluxbox for borderless 100% maximized browser windows and dark studio backdrop
 cat > "${HOME}/.fluxbox/init" <<'EOF'
 session.screen0.toolbar.visible: false
 session.screen0.workspaces: 1
-session.screen0.defaultDeco: NORMAL
+session.screen0.defaultDeco: NONE
+session.screen0.focusNewWindows: true
+session.appsFile: ~/.fluxbox/apps
+session.styleOverlay: ~/.fluxbox/overlay
 EOF
 
-echo "[sandbox] Starting Xvfb on ${DISPLAY} (1920x1080x24)..."
-Xvfb "${DISPLAY}" -screen 0 1920x1080x24 -ac +extension GLX +render -noreset >/tmp/xvfb.log 2>&1 &
+cat > "${HOME}/.fluxbox/overlay" <<'EOF'
+background: flat
+background.color: #0f0f12
+EOF
+
+cat > "${HOME}/.fluxbox/apps" <<'EOF'
+[app] (name=.*)
+  [Deco]        {NONE}
+  [Position]    (UPPERLEFT) {0 0}
+  [Dimensions]  {100% 100%}
+  [Maximized]   {yes}
+[end]
+EOF
+
+echo "[sandbox] Starting Xvfb on ${DISPLAY} (${SCREEN_RES})..."
+Xvfb "${DISPLAY}" -screen 0 "${SCREEN_RES}" -dpi 96 -ac +extension GLX +render -noreset >/tmp/xvfb.log 2>&1 &
 
 for _ in $(seq 1 30); do
     if [ -S "/tmp/.X11-unix/X99" ]; then

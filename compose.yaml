@@ -36,8 +36,6 @@ services:
       - egress_net
     extra_hosts:
       - "host.docker.internal:host-gateway"
-    ports:
-      - "127.0.0.1:10001:10001"
     cap_drop:
       - ALL
     security_opt:
@@ -50,6 +48,33 @@ services:
       PROXY_SLOT_ADVERTISE_HOST: "proxy-gateway"
       PROXY_SLOT_BASE_PORT: "19001"
       PROXY_SLOT_COUNT: "16"
+      WORKBENCH_INTERNAL_TOKEN: "${WORKBENCH_INTERNAL_TOKEN:-autowb-local-dev-token}"
+
+  workbench:
+    build:
+      context: .
+      dockerfile: docker/Dockerfile.web
+    image: autoworkbench/web:v1
+    container_name: autoworkbench-web
+    restart: unless-stopped
+    depends_on:
+      - proxy-gateway
+    networks:
+      - egress_net
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    ports:
+      - "${WORKBENCH_BIND:-127.0.0.1}:${WORKBENCH_PORT:-10000}:10000"
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    volumes:
+      - ./data:/app/data:rw
+    environment:
+      WORKBENCH_IN_DOCKER: "1"
+      WORKBENCH_DATA_DIR: "/app/data"
+      WORKBENCH_GATEWAY_URL: "http://proxy-gateway:10001"
       WORKBENCH_INTERNAL_TOKEN: "${WORKBENCH_INTERNAL_TOKEN:-autowb-local-dev-token}"
 
 networks:

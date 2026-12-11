@@ -27,35 +27,48 @@
         <button class="sb-item active" data-view="workspace">
           <span class="sb-item-left"><span class="nav-dot"></span><span>工作台</span></span>
         </button>
-        <button class="sb-item" data-view="rea">
-          <span class="sb-item-left"><span class="nav-dot"></span><span>逆向分析</span></span>
+        <button class="sb-item" data-view="space">
+          <span class="sb-item-left"><span class="nav-dot"></span><span>工作空间</span></span>
         </button>
-        <button class="sb-item" data-view="resources">
-          <span class="sb-item-left"><span class="nav-dot"></span><span>代理与邮桌</span></span>
+        <button class="sb-item" data-view="mail">
+          <span class="sb-item-left"><span class="nav-dot"></span><span>邮箱管理</span></span>
         </button>
         <button class="sb-item" data-view="settings">
-          <span class="sb-item-left"><span class="nav-dot"></span><span>沙盒与模型</span></span>
-          <span id="mountBadge" class="alert-count hidden">0</span>
+          <span class="sb-item-left"><span class="nav-dot"></span><span>系统设置</span></span>
         </button>
       </nav>
 
       <div class="recent-section">
-        <div class="section-caption">最近会话</div>
+        <div class="recent-head">
+          <div class="recent-tabs">
+            <button type="button" class="recent-tab active" id="btnShowActiveRuns">最近会话</button>
+            <button type="button" class="recent-tab" id="btnShowArchivedRuns">归档</button>
+          </div>
+          <button type="button" class="recent-search-toggle" id="btnToggleRunSearch" title="搜索会话" aria-label="搜索会话">
+            <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+              <circle cx="11" cy="11" r="8" />
+              <path d="m21 21-4.3-4.3" />
+            </svg>
+          </button>
+        </div>
+        <div class="recent-search-wrap hidden" id="recentSearchWrap">
+          <input type="text" id="recentSearchInput" class="recent-search-input" placeholder="搜索会话标题..." />
+        </div>
         <div class="recent-list" id="recentRunsList"></div>
       </div>
     </div>
 
     <div class="sb-footer">
-      <div class="status-row" id="dockerStatusRow" title="点击刷新容器状态" style="cursor:pointer;">
+      <div class="status-row" id="dockerStatusRow" title="查看沙盒工作空间" style="cursor:pointer;">
         <span class="status-label"><span class="dot" id="dockerDot"></span><span>Docker 沙盒</span></span>
         <span class="status-val" id="dockerVal">检测中</span>
       </div>
-      <div class="status-row">
-        <span class="status-label"><span class="dot" id="proxyDot"></span><span>动态出口</span></span>
+      <div class="status-row" id="proxyStatusRow" title="查看代理池配置" style="cursor:pointer;">
+        <span class="status-label"><span class="dot" id="proxyDot"></span><span>代理出口</span></span>
         <span class="status-val" id="proxyVal">未分配</span>
       </div>
-      <div class="status-row">
-        <span class="status-label"><span class="dot" id="mailDot"></span><span>邮桌 :7777</span></span>
+      <div class="status-row" id="mailStatusRow" title="查看内置邮箱管理" style="cursor:pointer;">
+        <span class="status-label"><span class="dot" id="mailDot"></span><span>内置邮箱</span></span>
         <span class="status-val" id="mailVal">0 就绪</span>
       </div>
     </div>
@@ -67,9 +80,20 @@
     <section class="view-pane active" id="view-workspace">
       <div class="workspace-layout" id="workspaceLayout">
         <!-- AI Conversation Thread (Full centered by default; left column when Live Stage is opened) -->
-        <div class="thread-pane">
+        <div class="thread-pane" id="threadPane">
           <div class="thread-header">
-            <span class="thread-title" id="activeRunTitle">新研究任务</span>
+            <div class="thread-title-group">
+              <span class="thread-title" id="activeRunTitle" title="双击重命名当前会话">新研究任务</span>
+              <input type="text" class="thread-title-input hidden" id="activeRunTitleInput" maxlength="120" />
+              <span class="run-meta-badge pinned hidden" id="activeRunPinnedBadge">置顶</span>
+              <button type="button" class="run-meta-badge archived hidden" id="activeRunArchivedBadge" title="点击恢复至最近会话">已归档 · 恢复</button>
+              <button type="button" class="icon-ghost-btn hidden" id="btnRenameActiveRun" title="重命名会话" aria-label="重命名会话">
+                <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+                  <path d="M12 20h9" />
+                  <path d="M16.5 3.5a2.12 2.12 0 0 1 3 3L7 19l-4 1 1-4Z" />
+                </svg>
+              </button>
+            </div>
             <div class="row-actions">
               <select id="studioProviderSelect" class="quiet-select"></select>
               <button class="btn btn-ghost btn-sm" id="btnCrystallize" title="将当前探索步骤导出为 Python 脚本">固化脚本</button>
@@ -81,22 +105,28 @@
           </div>
 
           <div class="chat-stream" id="chatStream">
-            <div class="empty-state">
-              <h3>开始新的自动化与逆向任务</h3>
-              <p>所有浏览器实例、脚本及分析工具均运行在无公网默认路由的独立沙盒容器中。需要观察或接管浏览器时，点击右上角「实时画面」即可展开。</p>
+            <div class="empty-state" id="defaultEmptyState">
+              <div class="empty-hero-badge">Air-Gapped Sandbox · Camoufox 1440×900 · Dynamic Proxy</div>
+              <h3>开始新的自动化任务</h3>
+              <p>所有浏览器实例与脚本均运行在无公网默认路由的独立沙盒容器中。需要观察或接管浏览器时，点击右上角「实时画面」即可展开视口。</p>
               <div class="prompt-suggestions">
-                <button class="suggestion-card" data-prompt="分配一条动态代理槽位并启动 Camoufox 打开 https://example.com ，导出 HAR 流量和前端产物，然后调用 REA 分析捕获的 HAR 网络记录。">
-                  分配动态代理启动 Camoufox，录制 HAR 流量并调用 REA 执行协议分析
+                <button class="suggestion-card" data-prompt="分配一条动态代理槽位并启动 Camoufox 打开 https://example.com ，采集页面结构快照并汇报当前状态。">
+                  <span class="sug-title">动态代理 + Camoufox 隐身浏览器巡检</span>
+                  <span class="sug-desc">自动对齐出口 GeoIP 指纹启动浏览器并访问目标网页</span>
                 </button>
-                <button class="suggestion-card" data-prompt="从本机邮桌 7777 租用一个未占用的邮箱地址，并检查当前沙盒 /sandbox 目录结构。">
-                  从本机 :7777 邮桌安全租用隔离邮箱，并校验沙盒目录边界
+                <button class="suggestion-card" data-prompt="从工作台内置邮箱库中租用一个可用邮箱地址，并检查当前沙盒 /sandbox 目录结构。">
+                  <span class="sug-title">内置邮箱隔离租约与沙盒边界校验</span>
+                  <span class="sug-desc">从工作台托管邮箱池安全分配邮箱，并巡检沙盒虚拟目录隔离状态</span>
                 </button>
-                <button class="suggestion-card" data-prompt="列出沙盒内已采集的 /sandbox/artifacts 目录，若存在 web_bundle 或 network.har，调用 REA 进行摘要级逆向分析并汇报 Evidence ID。">
-                  扫描沙盒内已采集的前端 Bundle 与 HAR 包，生成 REA 证据摘要
+                <button class="suggestion-card" data-prompt="在沙盒内执行一段 Python 脚本，验证沙盒 UID 权限与默认公网直连阻断状态。">
+                  <span class="sug-title">沙盒网络隔离与 Python 执行环境自检</span>
+                  <span class="sug-desc">在独立容器内运行测试脚本，验证零宿主机泄露与内网隔离边界</span>
                 </button>
               </div>
             </div>
           </div>
+
+          <button type="button" class="scroll-bottom-pill hidden" id="btnScrollBottom">↓ 回到底部</button>
 
           <!-- Compact Human-in-the-Loop Prompt -->
           <div class="hitl-wrap hidden" id="hitlBanner">
@@ -114,10 +144,11 @@
           <!-- Floating Composer -->
           <div class="composer-wrap">
             <div class="composer-box">
-              <textarea id="agentPromptInput" rows="2" placeholder="输入下一步研究或逆向指令 (⌘ + Enter 发送)..."></textarea>
+              <textarea id="agentPromptInput" rows="1" placeholder="输入下一步网页自动化或沙盒指令（Enter 发送，Shift + Enter 换行）..."></textarea>
               <div class="composer-foot">
-                <span class="composer-status" id="runStatusText">探索与逆向模式 · 空闲</span>
+                <span class="composer-status" id="runStatusText">就绪 · 空闲</span>
                 <div class="row-actions">
+                  <span class="composer-kbd-hint">Enter 发送 · ⇧Enter 换行</span>
                   <button class="btn btn-danger-ghost hidden" id="btnStopRun">停止</button>
                   <button class="btn btn-primary btn-sm" id="btnSendPrompt">发送 ↵</button>
                 </div>
@@ -126,252 +157,153 @@
           </div>
         </div>
 
-        <!-- Right Immersive Browser & Inspector Stage (Hidden by default until user clicks 实时画面) -->
+        <!-- Draggable Split Resize Handle -->
+        <div class="stage-splitter hidden" id="stageSplitter" title="拖拽调整会话与实时屏幕宽度（双击恢复默认比例）">
+          <div class="splitter-grip"></div>
+        </div>
+
+        <!-- Right Pure Adaptive Live Browser Stage (Zero extra controls; centered power button when off, full adaptive screen when on) -->
         <div class="stage-outer hidden" id="liveStageOuter">
-          <div class="stage-card">
-            <div class="stage-toolbar">
-              <div class="row-actions">
-                <button class="btn btn-ghost btn-sm" id="btnStartCamoufox" title="对齐代理指纹并启动/重置浏览器">启动浏览器</button>
-              </div>
-
-              <form class="url-bar-form" id="directUrlForm">
-                <input type="text" id="directUrlInput" class="url-pill-input" value="https://example.com" placeholder="输入网址回车访问..." />
-              </form>
-
-              <div class="row-actions">
-                <button class="btn btn-ghost btn-sm" id="btnFlushArtifacts" title="落盘 HAR 流量与前端 JS/WASM 至沙盒">保存产物</button>
-                <div class="segmented">
-                  <button type="button" class="seg-btn active" data-stage="vnc">画面</button>
-                  <button type="button" class="seg-btn" data-stage="evidence">证据</button>
-                </div>
-                <button class="btn btn-ghost btn-sm" id="btnCloseLiveStage" title="收起实时画面">收起 ✕</button>
-              </div>
-            </div>
-
-            <div class="stage-viewport" id="stageVncPane">
-              <iframe id="novncFrame" src="about:blank" title="Camoufox Live Stage"></iframe>
-              <div class="vnc-placeholder" id="vncOverlay">
-                <p>沙盒容器在线后可实时查看并接管 Camoufox 桌面</p>
-                <button class="btn btn-primary btn-sm" id="btnConnectVncNow">连接实时画面</button>
-              </div>
-              <div class="floating-hud" id="browserCaptureMeta">Camoufox (:99 noVNC) · 待命</div>
-            </div>
-
-            <div class="card-body hidden" id="stageEvidencePane" style="display:flex;flex-direction:column;gap:12px;">
-              <div class="row-actions" style="justify-content:space-between;">
-                <span class="muted" style="color:var(--text-secondary);">当前会话留存 REA 证据链</span>
-                <button class="btn btn-sm" id="btnStageRefreshLedger">刷新证据</button>
-              </div>
-              <pre class="code-viewer" id="stageEvidencePre">在工作台中录制产物并运行 REA 分析后，证据摘要将在此实时同步。</pre>
+          <div class="stage-viewport" id="stageVncPane">
+            <iframe id="novncFrame" src="about:blank" title="Camoufox Live Stage" allow="fullscreen; clipboard-read; clipboard-write"></iframe>
+            <div class="stage-power-gate" id="stagePowerGate">
+              <button type="button" class="power-on-btn" id="btnPowerOnBrowser" aria-label="启动实时浏览器" title="启动实时浏览器">
+                <svg width="26" height="26" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+                  <path d="M12 2v10" />
+                  <path d="M18.4 6.6a9 9 0 1 1-12.77.04" />
+                </svg>
+              </button>
             </div>
           </div>
         </div>
       </div>
     </section>
 
-    <!-- VIEW 2: REA LAB -->
-    <section class="view-pane" id="view-rea">
-      <div class="page-container">
-        <div class="page-header">
-          <div class="page-title-group">
-            <h2>逆向分析</h2>
-            <p>基于沙盒离线归档的 HAR 流量包与 JS / SourceMap / WASM 构建产物执行 REA 证据级分析</p>
+    <!-- VIEW 2: SANDBOX WORKSPACE EXPLORER (/sandbox Directories & File Content Viewer) -->
+    <section class="view-pane" id="view-space">
+      <div class="space-container">
+        <div class="space-header">
+          <div class="space-title-group">
+            <h2>工作空间</h2>
+            <div class="space-breadcrumbs" id="spaceBreadcrumbs"></div>
           </div>
           <div class="row-actions">
-            <select id="reaArtifactSelect" class="select" style="width:260px;"></select>
-            <button class="btn" id="btnReaInspectHar">分析 HAR</button>
-            <button class="btn" id="btnReaAnalyzeJs">静态逆向 JS</button>
-            <button class="btn btn-primary" id="btnReaBuildEnv">导出 AgentEnv</button>
+            <button type="button" class="btn btn-ghost btn-sm" id="btnSpaceRefresh">刷新</button>
           </div>
         </div>
 
-        <div class="stat-grid">
-          <div class="stat-card">
-            <span class="stat-label">已归档捕获会话</span>
-            <span class="stat-value" id="statArtifactsCount">0</span>
-            <span class="stat-sub">存储于 /sandbox/artifacts</span>
+        <div class="space-explorer-grid">
+          <!-- Left: Current Sandbox Working Directories & File List -->
+          <div class="surface-card space-tree-card">
+            <div class="space-roots-bar" id="spaceQuickRoots">
+              <button type="button" class="root-chip active" data-root="">/sandbox</button>
+              <button type="button" class="root-chip" data-root="workspace">workspace</button>
+              <button type="button" class="root-chip" data-root="artifacts">artifacts</button>
+            </div>
+            <div class="space-file-list" id="sandboxFilesList"></div>
           </div>
-          <div class="stat-card">
-            <span class="stat-label">REA 分析引擎</span>
-            <span class="stat-value" id="statReaToolsCount">285 工具</span>
-            <span class="stat-sub">rea-agents@7.1.0 · Summary-First 护栏</span>
-          </div>
-          <div class="stat-card">
-            <span class="stat-label">当前会话留存证据</span>
-            <span class="stat-value" id="statLedgerCount">0 份</span>
-            <span class="stat-sub">支持 parent_evidence_id 分页调阅</span>
-          </div>
-        </div>
 
-        <div class="split-grid">
-          <div class="surface-card">
-            <div class="card-head">
-              <h3>证据台账 (Evidence Ledger)</h3>
-              <button class="btn btn-ghost btn-sm" id="btnRefreshRea">刷新</button>
-            </div>
-            <div class="clean-table-wrap">
-              <table class="clean-table">
-                <thead>
-                  <tr><th>分析工具</th><th>Evidence ID</th><th>操作</th></tr>
-                </thead>
-                <tbody id="reaLedgerBody"></tbody>
-              </table>
-            </div>
-            <details style="border-top:1px solid var(--border-subtle);padding:12px 18px;">
-              <summary style="cursor:pointer;font-size:12px;color:var(--text-secondary);">高级：调用任意 REA MCP 工具</summary>
-              <div style="display:flex;flex-direction:column;gap:8px;margin-top:10px;">
-                <input type="text" id="reaToolSearch" class="input" placeholder="输入关键词过滤工具名..." />
-                <select id="reaToolSelect" class="select"></select>
-                <textarea id="reaArgsInput" class="code-area" rows="4">{"detail": "summary"}</textarea>
-                <button class="btn btn-primary btn-sm" id="btnCallReaCustom">运行工具</button>
+          <!-- Right: Read-Only File Content Viewer -->
+          <div class="surface-card space-viewer-card">
+            <div class="card-head space-viewer-head">
+              <div class="viewer-file-title">
+                <span class="viewer-path mono" id="viewerFilePath">未选择文件</span>
+                <span class="viewer-meta" id="viewerFileMeta"></span>
               </div>
-            </details>
-          </div>
-
-          <div class="surface-card">
-            <div class="card-head">
-              <h3>结构化证据输出</h3>
+              <div class="row-actions">
+                <button type="button" class="btn btn-ghost btn-sm hidden" id="btnFormatJson">格式化 JSON</button>
+                <button type="button" class="btn btn-ghost btn-sm hidden" id="btnToggleMdPreview">预览排版</button>
+                <button type="button" class="btn btn-sm hidden" id="btnCopyFileContent">复制内容</button>
+              </div>
             </div>
-            <div class="card-body" style="display:flex;">
-              <pre class="code-viewer" id="reaOutputPre">选择顶部已采集的产物目录，点击「静态逆向 JS」或「分析 HAR」查看结构化证据结果。</pre>
+            <div class="space-viewer-body" id="spaceViewerBody">
+              <div class="viewer-empty">
+                <p>在左侧点击沙盒工作目录中的文件即可查看内容</p>
+              </div>
             </div>
           </div>
         </div>
       </div>
     </section>
 
-    <!-- VIEW 3: RESOURCES (PROXIES & MAILDESK :7777) -->
-    <section class="view-pane" id="view-resources">
-      <div class="page-container">
-        <div class="page-header">
-          <div class="segmented" id="resSegBar">
-            <button class="seg-btn active" data-res="proxies">动态代理池 (GhostProxies)</button>
-            <button class="seg-btn" data-res="maildesk">本机邮桌 (:7777)</button>
+    <!-- VIEW 3: BUILT-IN DUAL-MAILBOX MANAGER (MICROSOFT GRAPH + ICLOUD MAIL / HIDE-MY-EMAIL) -->
+    <section class="view-pane" id="view-mail">
+      <div class="space-container">
+        <div class="space-header">
+          <div class="space-title-group">
+            <h2>邮箱管理</h2>
+            <div class="segmented" id="mailSourceFilterBar">
+              <button type="button" class="seg-btn active" data-mail-src="" id="mailTabAll">全部 (0)</button>
+              <button type="button" class="seg-btn" data-mail-src="microsoft" id="mailTabMs">Hotmail / Outlook (0)</button>
+              <button type="button" class="seg-btn" data-mail-src="icloud" id="mailTabIcloud">iCloud / 隐藏邮箱 (0)</button>
+            </div>
           </div>
-
-          <div class="row-actions" id="proxyTopActions">
-            <button class="btn" id="btnRotateSlot1">轮换当前出口 IP</button>
-            <button class="btn btn-primary" id="btnOpenProxyModal">+ 导入代理密钥</button>
-          </div>
-
-          <div class="row-actions hidden" id="mailTopActions">
-            <button class="btn" id="btnSyncMaildesk">同步邮桌索引</button>
-            <button class="btn btn-primary" id="btnLeaseMail">+ 安全租用邮箱</button>
+          <div class="row-actions">
+            <button type="button" class="btn btn-sm" id="btnOpenICloudConfigModal">iCloud 主账号 / Prime</button>
+            <button type="button" class="btn btn-primary btn-sm" id="btnOpenMailImportModal">+ 导入邮箱</button>
           </div>
         </div>
 
-        <div class="stat-grid">
-          <div class="stat-card">
-            <span class="stat-label">当前工作出口 (#1 :19001)</span>
-            <span class="stat-value" id="statActiveExitIp">未分配</span>
-            <span class="stat-sub" id="statActiveExitGeo">HTTP CONNECT → SOCKS5h 远端解析</span>
-          </div>
-          <div class="stat-card">
-            <span class="stat-label">代理密钥储备</span>
-            <span class="stat-value" id="statProxyCount">0 可用</span>
-            <span class="stat-sub">支持 gp_* 密钥与自定义 SOCKS5h/HTTP</span>
-          </div>
-          <div class="stat-card">
-            <span class="stat-label">本机邮桌桥接 (:7777)</span>
-            <span class="stat-value" id="statMailPoolCount">0 账号</span>
-            <span class="stat-sub">SQLite 独占租约锁 · 防提示词注入清洗</span>
-          </div>
-        </div>
-
-        <!-- Sub-view A: Proxies -->
-        <div id="resPaneProxies" style="display:flex;flex-direction:column;gap:16px;flex:1;">
-          <div class="row-actions" style="justify-content:space-between;padding:0 4px;">
-            <div class="row-actions" style="gap:18px;color:var(--text-secondary);font-size:12px;">
-              <label style="display:flex;align-items:center;gap:6px;cursor:pointer;">
-                <input type="checkbox" id="chkDirectFallback" />
-                <span>无代理时允许直连测试回退 (仍启用 SSRF 宿主机/内网拦截)</span>
-              </label>
-              <label style="display:flex;align-items:center;gap:6px;cursor:pointer;">
-                <input type="checkbox" id="chkBlockMedia" />
-                <span>默认阻断音视频与统计脚本以节省住宅流量</span>
-              </label>
+        <div class="mail-manager-grid">
+          <!-- Left: Managed Mailbox Accounts & Aliases -->
+          <div class="surface-card mail-accounts-card">
+            <div class="card-head" style="padding:10px 12px;gap:8px;">
+              <input type="text" id="mailSearchInput" class="input" style="padding:6px 10px;" placeholder="搜索邮箱、主账号或备注..." />
+              <button type="button" class="btn btn-ghost btn-sm" id="btnRefreshMailList">刷新</button>
             </div>
+            <div class="mail-account-list" id="mailAccountsList"></div>
           </div>
 
-          <div class="surface-card" style="flex:1;">
-            <div class="card-head">
-              <h3>活跃代理槽位与已导入密钥</h3>
-              <button class="btn btn-ghost btn-sm" id="btnRefreshProxies">刷新</button>
-            </div>
-            <div class="clean-table-wrap">
-              <table class="clean-table">
-                <thead>
-                  <tr>
-                    <th>标识 / 掩码</th>
-                    <th>通道类型</th>
-                    <th>出口 IP 与对齐时区</th>
-                    <th>状态 / 剩余额度</th>
-                    <th>操作</th>
-                  </tr>
-                </thead>
-                <tbody id="proxiesTableBody"></tbody>
-              </table>
-            </div>
-          </div>
-        </div>
-
-        <!-- Sub-view B: Maildesk -->
-        <div id="resPaneMaildesk" class="split-grid hidden">
-          <div class="surface-card">
-            <div class="card-head">
-              <h3>已租用隔离邮箱</h3>
-              <div class="row-actions">
-                <input type="text" id="maildeskUrlInput" class="input" style="width:175px;padding:4px 8px;font-size:11.5px;" value="http://127.0.0.1:7777" />
-                <button class="btn btn-sm" id="btnSaveMaildeskUrl">保存</button>
+          <!-- Right: Native Inbox + JunkEmail Pickup & OTP Extractor -->
+          <div class="surface-card mail-reader-card">
+            <div class="card-head" style="flex-wrap:wrap;gap:8px;">
+              <div class="row-actions" style="flex:1;min-width:240px;">
+                <input type="text" id="mailQueryAddress" class="input mono" style="flex:1;padding:6px 10px;" placeholder="选择左侧邮箱或输入已导入邮箱地址..." />
+                <input type="text" id="mailKeywordInput" class="input" style="width:150px;padding:6px 10px;" placeholder="主题关键词(可选)" />
+                <select id="mailTopSelect" class="select" style="width:86px;padding:6px 8px;">
+                  <option value="5">5 封</option>
+                  <option value="10" selected>10 封</option>
+                  <option value="20">20 封</option>
+                </select>
+                <button type="button" class="btn btn-primary btn-sm" id="btnFetchMailNow">立即取件</button>
               </div>
             </div>
-            <div class="clean-table-wrap">
-              <table class="clean-table">
-                <thead>
-                  <tr><th>邮箱地址</th><th>提取验证码</th><th>操作</th></tr>
-                </thead>
-                <tbody id="mailLeasesBody"></tbody>
-              </table>
-            </div>
-          </div>
-
-          <div class="surface-card">
-            <div class="card-head">
-              <h3>收件箱 + 垃圾箱取件提取</h3>
-              <div class="row-actions">
-                <input type="text" id="mailQueryAddress" class="input" style="width:220px;padding:5px 9px;" placeholder="输入邮桌邮箱..." />
-                <button class="btn btn-primary btn-sm" id="btnFetchMailNow">查询邮件</button>
+            <div class="card-body mail-messages-pane" id="mailMessagesList">
+              <div class="viewer-empty">
+                <p>内置双引擎直连取件（无需启动外部邮桌服务）：支持 Hotmail/Outlook (Graph OAuth2) 与 iCloud 邮箱/隐藏邮箱 (IMAP 应用专用密码 · 固定取件链接 · Prime)。点击左侧任意邮箱即可收取收件箱与垃圾箱邮件并提取验证码。</p>
               </div>
-            </div>
-            <div class="card-body" id="mailMessagesList" style="display:flex;flex-direction:column;gap:12px;">
-              <div style="color:var(--text-muted);">选择左侧租用邮箱或输入地址后点击「查询邮件」，系统将自动提取验证码并剥离恶意 HTML。</div>
             </div>
           </div>
         </div>
       </div>
     </section>
 
-    <!-- VIEW 4: SANDBOX SECURITY & AI PROVIDERS -->
+    <!-- VIEW 4: UNIFIED SYSTEM SETTINGS (MODEL · MULTI-PROTOCOL PROXY POOL) -->
     <section class="view-pane" id="view-settings">
       <div class="page-container">
         <div class="page-header">
           <div class="segmented" id="setSegBar">
-            <button class="seg-btn active" data-set="providers">自定义 AI 供应商</button>
-            <button class="seg-btn" data-set="mounts">宿主机目录授权</button>
-            <button class="seg-btn" data-set="vfs">沙盒文件与脚本</button>
-            <button class="seg-btn" data-set="audit">容器与安全审计</button>
+            <button class="seg-btn active" data-set="providers">模型配置</button>
+            <button class="seg-btn" data-set="proxies">代理配置</button>
           </div>
 
-          <div class="row-actions">
-            <button class="btn" id="btnOpenMountModal">+ 授权宿主机目录</button>
+          <!-- Context-sensitive header actions -->
+          <div class="row-actions" id="setActionsProviders">
             <button class="btn btn-primary" id="btnOpenProviderModal">+ 添加 AI 供应商</button>
+          </div>
+
+          <div class="row-actions hidden" id="setActionsProxies">
+            <button class="btn btn-sm" id="btnBatchCheckProxies">批量测活</button>
+            <button class="btn btn-sm" id="btnRotateSlot1">切换下一节点</button>
+            <button class="btn btn-danger-ghost" id="btnClearFailedProxies">清理失效</button>
+            <button class="btn btn-primary" id="btnOpenProxyModal">+ 导入自定义代理池</button>
           </div>
         </div>
 
-        <!-- Sub-pane 1: AI Providers -->
+        <!-- Tab 1: Model Configuration (AI Providers) -->
         <div id="setPaneProviders" class="surface-card" style="flex:1;">
           <div class="card-head">
-            <h3>多协议自定义 AI 模型供应商（密钥 0600 权限仅驻留宿主机，不进入沙盒）</h3>
+            <h3>多协议自定义 AI 模型供应商（密钥以 0600 权限仅驻留宿主机，不进入沙盒）</h3>
             <span id="providerTestBanner" style="font-size:12px;color:var(--text-secondary);"></span>
           </div>
           <div class="clean-table-wrap">
@@ -384,119 +316,92 @@
           </div>
         </div>
 
-        <!-- Sub-pane 2: Host Directory Mounts -->
-        <div id="setPaneMounts" class="surface-card hidden" style="flex:1;">
-          <div class="card-head">
-            <h3>宿主机外部目录访问授权记录（硬黑名单永久拒绝 ~/.ssh · ~/.gemini · .maildesk · /etc）</h3>
-            <button class="btn btn-ghost btn-sm" id="btnRefreshMounts">刷新</button>
+        <!-- Tab 2: Vendor-Neutral Multi-Protocol Proxy Pool -->
+        <div id="setPaneProxies" class="settings-stack hidden">
+          <div class="stat-grid stat-grid-2">
+            <div class="stat-card">
+              <span class="stat-label">当前活动出口 (#1 :19001)</span>
+              <span class="stat-value" id="statActiveExitIp">未分配</span>
+              <span class="stat-sub" id="statActiveExitGeo">支持 HTTP · HTTPS · SOCKS5 · SOCKS5h · SOCKS4 自动桥接</span>
+            </div>
+            <div class="stat-card">
+              <span class="stat-label">自定义代理池节点</span>
+              <span class="stat-value" id="statProxyCount">0 可用</span>
+              <span class="stat-sub">自动探测出口 GeoIP 时区并与 Camoufox 浏览器指纹对齐</span>
+            </div>
           </div>
-          <div class="clean-table-wrap">
-            <table class="clean-table">
-              <thead>
-                <tr><th>状态</th><th>模式</th><th>宿主机路径 → 沙盒投递路径</th><th>文件统计</th><th>操作</th></tr>
-              </thead>
-              <tbody id="mountsTableBody"></tbody>
-            </table>
-          </div>
-        </div>
 
-        <!-- Sub-pane 3: Sandbox VFS & Python Runner -->
-        <div id="setPaneVfs" class="split-grid hidden">
-          <div class="surface-card">
+          <div class="row-actions" style="gap:20px;padding:0 4px;color:var(--text-secondary);font-size:12px;flex-wrap:wrap;">
+            <label style="display:flex;align-items:center;gap:8px;">
+              <span>池调度策略：</span>
+              <select id="selProxyStrategy" class="select" style="width:170px;padding:4px 8px;font-size:12px;">
+                <option value="round_robin">顺序轮换 (Round-Robin)</option>
+                <option value="random">随机抽取 (Random)</option>
+              </select>
+            </label>
+            <label style="display:flex;align-items:center;gap:6px;cursor:pointer;">
+              <input type="checkbox" id="chkDirectFallback" />
+              <span>无代理时允许直连出站（仍启用宿主机与私网 SSRF 安全隔离）</span>
+            </label>
+            <label style="display:flex;align-items:center;gap:6px;cursor:pointer;">
+              <input type="checkbox" id="chkBlockMedia" />
+              <span>浏览器默认阻断音视频与追踪脚本</span>
+            </label>
+          </div>
+
+          <div class="surface-card" style="flex:1;min-height:300px;">
             <div class="card-head">
-              <h3>沙盒文件系统 (/sandbox)</h3>
-              <div class="row-actions">
-                <input type="text" id="sandboxPathInput" class="input" style="width:150px;padding:4px 8px;" placeholder="如 workspace" />
-                <button class="btn btn-sm" id="btnBrowseSandbox">浏览</button>
-              </div>
+              <h3>自定义代理池列表</h3>
+              <button class="btn btn-ghost btn-sm" id="btnRefreshProxies">刷新</button>
             </div>
             <div class="clean-table-wrap">
               <table class="clean-table">
                 <thead>
-                  <tr><th>名称</th><th>大小</th><th>操作</th></tr>
+                  <tr>
+                    <th>节点标识 / 掩码</th>
+                    <th>代理协议</th>
+                    <th>探测出口 IP 与区域</th>
+                    <th>状态 / 延迟</th>
+                    <th>操作</th>
+                  </tr>
                 </thead>
-                <tbody id="sandboxFilesBody"></tbody>
+                <tbody id="proxiesTableBody"></tbody>
               </table>
             </div>
-          </div>
-
-          <div class="surface-card">
-            <div class="card-head">
-              <input type="text" id="sandboxEditPath" class="input" style="width:280px;padding:5px 9px;" value="workspace/scripts/demo_airgap.py" />
-              <div class="row-actions">
-                <button class="btn btn-sm" id="btnSaveSandboxFile">保存</button>
-                <button class="btn btn-primary btn-sm" id="btnRunSandboxPy">沙盒运行 Python</button>
-              </div>
-            </div>
-            <div class="card-body" style="display:flex;flex-direction:column;gap:12px;">
-              <textarea id="sandboxEditor" class="code-area" rows="8">import os, socket
-print("Sandbox UID:", os.getuid(), "Visible /sandbox:", os.listdir("/sandbox"))
-try:
-    socket.create_connection(("1.1.1.1", 80), timeout=2)
-except Exception as e:
-    print("Direct internet blocked by internal airgap:", type(e).__name__, e)
-</textarea>
-              <pre class="code-viewer" id="sandboxExecOut">输出将显示在此处...</pre>
-            </div>
-          </div>
-        </div>
-
-        <!-- Sub-pane 4: Docker & Security Audit -->
-        <div id="setPaneAudit" class="surface-card hidden" style="flex:1;">
-          <div class="card-head">
-            <h3>双容器集群控制与不可篡改安全审计日志</h3>
-            <div class="row-actions">
-              <button class="btn btn-sm" id="btnDockerUp">启动容器组</button>
-              <button class="btn btn-danger-ghost" id="btnDockerDown">停止容器组</button>
-              <button class="btn btn-ghost btn-sm" id="btnRefreshAudit">刷新</button>
-            </div>
-          </div>
-          <div class="clean-table-wrap">
-            <table class="clean-table">
-              <thead>
-                <tr><th>时间</th><th>安全模块</th><th>事件</th><th>审计详情</th></tr>
-              </thead>
-              <tbody id="auditTableBody"></tbody>
-            </table>
           </div>
         </div>
       </div>
     </section>
   </main>
 
-  <!-- MODAL 1: HOST DIRECTORY SECURITY APPROVAL PROMPT -->
-  <div id="mountModal" class="modal-backdrop hidden">
-    <div class="dialog-card">
-      <div class="dialog-badge"><span class="dot danger"></span><span>沙盒边界安全确认</span></div>
-      <h3>允许沙盒访问此宿主机目录？</h3>
-      <p class="dialog-desc">AI 引擎申请读取外部目录。未经您的批准，沙盒容器无法读取宿主机任何外部字节。</p>
-      <div class="kv-list" id="mountModalDetails"></div>
-      <div class="dialog-foot">
-        <button class="btn" id="btnDenyMount">拒绝</button>
-        <button class="btn btn-primary" id="btnApproveMount">批准并安全投递</button>
-      </div>
-    </div>
-  </div>
-
-  <!-- MODAL 2: IMPORT GHOSTPROXIES KEYS -->
+  <!-- MODAL 1: IMPORT MULTI-PROTOCOL CUSTOM PROXY POOL -->
   <div id="proxyModal" class="modal-backdrop hidden">
-    <div class="dialog-card">
-      <h3>导入 GhostProxies 密钥或代理</h3>
-      <p class="dialog-desc">支持粘贴裸 <code>gp_*</code> Key、四段式注册台账行（<code>邮箱----密码----gp_key----时间</code>）或 <code>socks5h://</code> 代理地址。</p>
-      <div class="field">
-        <label>代理记录（每行一条）</label>
-        <textarea id="proxyImportText" class="code-area" rows="5" placeholder="gp_xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"></textarea>
+    <div class="dialog-card" style="width:540px;">
+      <h3>导入自定义多协议代理池</h3>
+      <p class="dialog-desc">支持直接带协议前缀（<code>http://</code> · <code>https://</code> · <code>socks5://</code> · <code>socks5h://</code> · <code>socks4://</code>），或使用无前缀格式 <code>IP:端口</code>、<code>IP:端口:账号:密码</code>、<code>账号:密码@IP:端口</code>（可在行尾加 <code>#备注</code>）。</p>
+      <div class="row-actions">
+        <div class="field" style="flex:1;">
+          <label>无前缀行默认协议</label>
+          <select id="proxyDefaultProtocol" class="select">
+            <option value="socks5h" selected>SOCKS5h (远端 DNS 解析)</option>
+            <option value="socks5">SOCKS5</option>
+            <option value="http">HTTP</option>
+            <option value="https">HTTPS (TLS 代理)</option>
+            <option value="socks4">SOCKS4</option>
+            <option value="socks4a">SOCKS4a</option>
+          </select>
+        </div>
+        <div class="field">
+          <label>从文件加载</label>
+          <label class="btn" style="display:inline-flex;align-items:center;cursor:pointer;">
+            <span>选择 TXT 文件</span>
+            <input type="file" id="proxyFileInput" accept=".txt,.csv,text/plain" class="hidden" />
+          </label>
+        </div>
       </div>
       <div class="field">
-        <label>默认出口区域</label>
-        <select id="proxyDefaultRegion" class="select">
-          <option value="any">Global (res-any)</option>
-          <option value="us">美国 (res-us)</option>
-          <option value="gb">英国 (res-gb)</option>
-          <option value="sg">新加坡 (res-sg)</option>
-          <option value="jp">日本 (res-jp)</option>
-          <option value="de">德国 (res-de)</option>
-        </select>
+        <label>代理节点列表（每行一条）</label>
+        <textarea id="proxyImportText" class="code-area" rows="6" placeholder="socks5h://user:pass@1.2.3.4:1080 # 美西住宅&#10;http://127.0.0.1:7897 # 本地代理&#10;198.51.100.12:8080:myuser:mypwd"></textarea>
       </div>
       <div class="dialog-foot">
         <button class="btn" onclick="document.getElementById('proxyModal').classList.add('hidden')">取消</button>
@@ -562,41 +467,101 @@ except Exception as e:
     </div>
   </div>
 
-  <!-- MODAL 4: MANUAL HOST DIRECTORY GRANT -->
-  <div id="newMountModal" class="modal-backdrop hidden">
-    <div class="dialog-card">
-      <h3>手动授权宿主机目录至沙盒</h3>
-      <p class="dialog-desc">系统将自动剥离软链接并投递至 <code>/sandbox/mounts/&lt;grant_id&gt;</code>，到期自动清理。</p>
-      <div class="field">
-        <label>宿主机文件或目录绝对路径</label>
-        <input type="text" id="mountHostPath" class="input" placeholder="/Users/.../sample_dir" />
+  <!-- MODAL 3: IMPORT BUILT-IN MAILBOXES (HOTMAIL/OUTLOOK GRAPH + ICLOUD ALIASES/PICKUP) -->
+  <div id="mailImportModal" class="modal-backdrop hidden">
+    <div class="dialog-card" style="width:560px;">
+      <h3>批量导入邮箱账号</h3>
+      <p class="dialog-desc">凭据以 <code>0600</code> 权限保存在本机工作台，原生直连取件，无需外部邮桌服务。支持同批混贴以下格式：</p>
+      <div class="kv-list" style="font-size:11.5px;gap:6px;padding:10px 12px;">
+        <div><strong>1. Hotmail / Outlook (OAuth2)：</strong><code class="mono">邮箱----密码----Client_ID----Refresh_Token</code></div>
+        <div><strong>2. iCloud 隐藏邮箱（绑定已配主账号）：</strong><code class="mono">alias@icloud.com</code>（每行一个）</div>
+        <div><strong>3. iCloud 独立 IMAP：</strong><code class="mono">别名或主邮箱----主邮箱@icloud.com----应用专用密码</code></div>
+        <div><strong>4. iCloud 固定取件链接：</strong><code class="mono">alias@icloud.com----https://.../api/pickup/...</code></div>
       </div>
       <div class="row-actions">
         <div class="field" style="flex:1;">
-          <label>权限模式</label>
-          <select id="mountMode" class="select">
-            <option value="ro">只读锁定 (ro · 0444)</option>
-            <option value="rw">读写副本 (rw · 手动回写)</option>
+          <label>单地址行默认归属 iCloud 主账号（可选）</label>
+          <select id="mailImportMasterSelect" class="select">
+            <option value="">自动匹配已保存的 iCloud 主账号</option>
           </select>
         </div>
-        <div class="field" style="flex:1;">
-          <label>有效时长</label>
-          <select id="mountTtl" class="select">
-            <option value="1800">30 分钟</option>
-            <option value="3600" selected>1 小时</option>
-            <option value="14400">4 小时</option>
-          </select>
+        <div class="field">
+          <label>从文件加载</label>
+          <label class="btn" style="display:inline-flex;align-items:center;cursor:pointer;">
+            <span>选择 TXT 文件</span>
+            <input type="file" id="mailFileInput" accept=".txt,.csv,text/plain" class="hidden" />
+          </label>
         </div>
       </div>
       <div class="field">
-        <label>用途备注</label>
-        <input type="text" id="mountReason" class="input" value="手动投递分析样本" />
+        <label>邮箱记录（每行一条）</label>
+        <textarea id="mailImportText" class="code-area" rows="6" placeholder="demo@hotmail.com----pwd----9e5f94bc-e8a4-4e73-b8be-63364c29d753----M.C510_...&#10;hide_alias_01@icloud.com"></textarea>
       </div>
       <div class="dialog-foot">
-        <button class="btn" onclick="document.getElementById('newMountModal').classList.add('hidden')">取消</button>
-        <button class="btn btn-primary" id="btnCreateMount">确认投递</button>
+        <button class="btn" onclick="document.getElementById('mailImportModal').classList.add('hidden')">取消</button>
+        <button class="btn btn-primary" id="btnConfirmMailImport">确认导入</button>
       </div>
     </div>
+  </div>
+
+  <!-- MODAL 6: ICLOUD MASTER IMAP ACCOUNT & OPTIONAL ICLOUD PRIME GATEWAY -->
+  <div id="icloudConfigModal" class="modal-backdrop hidden">
+    <div class="dialog-card" style="width:560px;max-height:88vh;overflow-y:auto;">
+      <h3>iCloud 收件主账号与隐藏邮箱配置</h3>
+      <p class="dialog-desc">配置 Apple 应用专用密码后，工作台可直接通过官方 IMAP SSL (<code>imap.mail.me.com:993</code>) 原生读取主邮箱及其名下所有隐藏邮箱别名的完整邮件正文。</p>
+
+      <div class="kv-list" style="gap:10px;">
+        <div style="font-weight:600;font-size:12.5px;color:var(--text-primary);">原生 IMAP 收件主账号（零外部服务依赖）</div>
+        <div class="row-actions">
+          <input type="text" id="icMasterEmail" class="input" style="flex:1;" placeholder="接收转发的 iCloud 主邮箱 (xxx@icloud.com)" />
+          <input type="password" id="icMasterPwd" class="input" style="flex:1;" placeholder="应用专用密码 (xxxx-xxxx-xxxx-xxxx)" />
+        </div>
+        <div class="row-actions" style="justify-content:space-between;">
+          <input type="text" id="icMasterHost" class="input mono" style="width:220px;font-size:12px;" value="imap.mail.me.com" placeholder="IMAP 服务器" />
+          <button type="button" class="btn btn-primary btn-sm" id="btnSaveICloudMaster">保存 IMAP 主账号</button>
+        </div>
+        <div id="icMastersSavedList" style="display:flex;flex-direction:column;gap:6px;"></div>
+      </div>
+
+      <details class="kv-list" style="gap:10px;">
+        <summary style="cursor:pointer;font-size:12.5px;font-weight:500;color:var(--text-secondary);">可选扩展：连接 iCloud Prime 服务在线生成 / 同步隐藏邮箱别名</summary>
+        <div style="display:flex;flex-direction:column;gap:10px;margin-top:10px;">
+          <div class="row-actions">
+            <input type="text" id="icPrimeUrlInput" class="input mono" style="flex:1;" placeholder="http://127.0.0.1:8081" />
+            <input type="password" id="icPrimeTokenInput" class="input" style="flex:1;" placeholder="Bearer Token (本机免密可留空)" />
+            <button type="button" class="btn btn-sm" id="btnSaveICloudPrimeCfg">连接</button>
+          </div>
+          <div class="row-actions">
+            <select id="icPrimeAccountSelect" class="select" style="flex:1;">
+              <option value="">点击「连接」拉取 iCloud Prime 账号</option>
+            </select>
+            <button type="button" class="btn btn-sm" id="btnSyncPrimeAliases">同步全部别名</button>
+            <button type="button" class="btn btn-primary btn-sm" id="btnCreatePrimeAlias">+ 生成新别名</button>
+          </div>
+        </div>
+      </details>
+
+      <div class="dialog-foot">
+        <button class="btn" onclick="document.getElementById('icloudConfigModal').classList.add('hidden')">完成</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- FLOATING CONTEXT MENU FOR CONVERSATION MANAGEMENT -->
+  <div id="runContextMenu" class="ctx-menu hidden" role="menu">
+    <button type="button" class="ctx-menu-item" id="ctxRunRename">
+      <span>重命名</span>
+    </button>
+    <button type="button" class="ctx-menu-item" id="ctxRunPin">
+      <span id="ctxRunPinLabel">置顶会话</span>
+    </button>
+    <button type="button" class="ctx-menu-item" id="ctxRunArchive">
+      <span id="ctxRunArchiveLabel">归档会话</span>
+    </button>
+    <div class="ctx-menu-sep"></div>
+    <button type="button" class="ctx-menu-item danger" id="ctxRunDelete">
+      <span>删除会话</span>
+    </button>
   </div>
 
   <div id="toast" class="toast hidden"></div>

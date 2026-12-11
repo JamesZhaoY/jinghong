@@ -284,11 +284,15 @@ class CamoufoxManager:
         self._collector: LiveArtifactCollector | None = None
         self._element_refs: dict[str, str] = {}
         self._current_config: dict[str, Any] = {}
+        self._last_title: str = ""
 
     def status(self) -> dict[str, Any]:
+        running = self._page is not None and not self._page.is_closed()
         return {
-            "running": self._page is not None and not self._page.is_closed(),
-            "current_url": self._page.url if (self._page and not self._page.is_closed()) else "",
+            "running": running,
+            "current_url": self._page.url if running else "",
+            "current_title": self._last_title if running else "",
+            "screen_resolution": "1440x900",
             "capture_id": self._collector.capture_id if self._collector else "",
             "har_entries": len(self._collector.entries) if self._collector else 0,
             "bundle_assets": len(self._collector.saved_assets) if self._collector else 0,
@@ -315,12 +319,13 @@ class CamoufoxManager:
                 "media.peerconnection.ice.default_address_only": True,
                 "network.dns.disablePrefetch": True,
                 "intl.accept_languages": f"{locale},en",
+                "browser.tabs.inTitlebar": 1,
             }
 
             launch_kwargs: dict[str, Any] = {
                 "headless": False,
                 "humanize": True,
-                "window": (1400, 880),
+                "window": (1440, 900),
                 "firefox_user_prefs": ff_prefs,
                 "locale": locale,
             }
@@ -346,7 +351,7 @@ class CamoufoxManager:
                 "locale": locale,
                 "timezone_id": timezone_id,
                 "ignore_https_errors": True,
-                "viewport": {"width": 1366, "height": 800},
+                "no_viewport": True,
             }
             if proxy_url:
                 ctx_kwargs["proxy"] = {"server": proxy_url}
@@ -373,6 +378,7 @@ class CamoufoxManager:
             self._page = await self._context.new_page()
             self._page.set_default_timeout(30000)
             self._element_refs.clear()
+            self._last_title = ""
             self._current_config = {
                 "proxy_url": proxy_url,
                 "locale": locale,
@@ -426,6 +432,7 @@ class CamoufoxManager:
         self._browser = None
         self._page = None
         self._element_refs.clear()
+        self._last_title = ""
 
     async def _require_page(self) -> Page:
         if self._page is None or self._page.is_closed():
@@ -441,10 +448,35 @@ class CamoufoxManager:
         snap["http_status"] = resp.status if resp else None
         return snap
 
+    async def go_back(self) -> dict[str, Any]:
+        page = await self._require_page()
+        resp = await page.go_back(wait_until="domcontentloaded", timeout=25000)
+        await asyncio.sleep(0.4)
+        snap = await self.snapshot()
+        snap["http_status"] = resp.status if resp else None
+        return snap
+
+    async def go_forward(self) -> dict[str, Any]:
+        page = await self._require_page()
+        resp = await page.go_forward(wait_until="domcontentloaded", timeout=25000)
+        await asyncio.sleep(0.4)
+        snap = await self.snapshot()
+        snap["http_status"] = resp.status if resp else None
+        return snap
+
+    async def reload(self) -> dict[str, Any]:
+        page = await self._require_page()
+        resp = await page.reload(wait_until="domcontentloaded", timeout=30000)
+        await asyncio.sleep(0.4)
+        snap = await self.snapshot()
+        snap["http_status"] = resp.status if resp else None
+        return snap
+
     async def snapshot(self) -> dict[str, Any]:
         """Return compact accessibility tree, interactive element refs, and passive challenge detection."""
         page = await self._require_page()
         title = await page.title()
+        self._last_title = title or ""
         url = page.url
 
         try:

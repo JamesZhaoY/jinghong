@@ -28,7 +28,7 @@ def verify_token(x_workbench_token: str = Header(default="")) -> None:
 
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
-    for sub in ("workspace", "workspace/scripts", "artifacts", "mounts"):
+    for sub in ("workspace", "workspace/scripts", "artifacts"):
         (SANDBOX_ROOT / sub).mkdir(parents=True, exist_ok=True)
     yield
     await camoufox_mgr.close()
@@ -132,6 +132,30 @@ async def browser_close() -> dict[str, Any]:
 async def browser_goto(req: BrowserGotoRequest) -> dict[str, Any]:
     try:
         return await camoufox_mgr.goto(req.url, wait_until=req.wait_until)
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=str(exc)) from exc
+
+
+@app.post("/browser/back", dependencies=[Depends(verify_token)])
+async def browser_back() -> dict[str, Any]:
+    try:
+        return await camoufox_mgr.go_back()
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=str(exc)) from exc
+
+
+@app.post("/browser/forward", dependencies=[Depends(verify_token)])
+async def browser_forward() -> dict[str, Any]:
+    try:
+        return await camoufox_mgr.go_forward()
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=str(exc)) from exc
+
+
+@app.post("/browser/reload", dependencies=[Depends(verify_token)])
+async def browser_reload() -> dict[str, Any]:
+    try:
+        return await camoufox_mgr.reload()
     except Exception as exc:
         raise HTTPException(status_code=500, detail=str(exc)) from exc
 
@@ -301,9 +325,6 @@ async def fs_write(req: FsWriteRequest) -> dict[str, Any]:
         parent = resolve_sandbox_path(os.path.dirname(str(raw_p)) or SANDBOX_ROOT)
         parent.mkdir(parents=True, exist_ok=True)
         target = resolve_sandbox_path(os.path.join(str(parent), os.path.basename(str(raw_p))), allow_root=False)
-        # Forbid writing directly into read-only mount projections unless rw
-        if str(target).startswith(str(SANDBOX_ROOT / "mounts") + os.sep) and target.exists() and not os.access(target, os.W_OK):
-            raise SandboxBoundaryError("Target is inside a read-only mounted directory")
     except SandboxBoundaryError as exc:
         raise HTTPException(status_code=403, detail=str(exc)) from exc
 

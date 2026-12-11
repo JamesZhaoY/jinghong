@@ -30,11 +30,13 @@ def build_ghostproxies_socks5h_url(gp_key: str, region: str = "any", session_id:
 
 
 class DockerSandboxManager:
-    """Controls `compose.yaml` services and communicates with `proxy-gateway` on `127.0.0.1:10001`."""
+    """Communicates with `proxy-gateway` (either `http://proxy-gateway:10001` in Docker or `127.0.0.1:10001`)."""
 
-    def __init__(self, store: HostStateStore, gateway_url: str = "http://127.0.0.1:10001") -> None:
+    def __init__(self, store: HostStateStore, gateway_url: str | None = None) -> None:
         self.store = store
-        self.gateway_url = gateway_url.rstrip("/")
+        resolved_gw = gateway_url or os.environ.get("WORKBENCH_GATEWAY_URL") or "http://127.0.0.1:10001"
+        self.gateway_url = resolved_gw.rstrip("/")
+        self.in_docker = os.environ.get("WORKBENCH_IN_DOCKER") == "1"
         self.token_file = self.store.data_dir / ".internal_token"
         self.internal_token = self._load_or_create_token()
 
@@ -58,6 +60,18 @@ class DockerSandboxManager:
         return {"X-Workbench-Token": self.internal_token}
 
     async def compose_up(self, build: bool = False) -> dict[str, Any]:
+        if self.in_docker:
+            for _ in range(20):
+                st = await self.health()
+                if st.get("online") and st.get("sandbox_reachable"):
+                    return {"exit_code": 0, "stdout": "Sandbox container ready", "stderr": ""}
+                await asyncio.sleep(0.5)
+            return {
+                "exit_code": 1,
+                "stdout": "",
+                "stderr": "沙盒容器暂未就绪，请检查 docker compose 容器组是否已全部启动。",
+            }
+
         env = dict(os.environ)
         env["WORKBENCH_INTERNAL_TOKEN"] = self.internal_token
         cmd = ["docker", "compose", "-f", str(PROJECT_ROOT / "compose.yaml"), "up", "-d"]
@@ -78,6 +92,13 @@ class DockerSandboxManager:
         }
 
     async def compose_down(self) -> dict[str, Any]:
+        if self.in_docker:
+            return {
+                "exit_code": 1,
+                "stdout": "",
+                "stderr": "当前为纯 Docker 容器部署模式，请在宿主机执行 `docker compose down` 或 `./stop.sh`。",
+            }
+
         env = dict(os.environ)
         env["WORKBENCH_INTERNAL_TOKEN"] = self.internal_token
         proc = await asyncio.create_subprocess_exec(
@@ -100,7 +121,7 @@ class DockerSandboxManager:
 
     async def health(self) -> dict[str, Any]:
         try:
-            async with httpx.AsyncClient(timeout=5.0) as client:
+            async with httpx.AsyncClient(timeout=5.0, trust_env=False) as client:
                 r = await client.get(f"{self.gateway_url}/health", headers=self.auth_headers)
                 if r.status_code == 200:
                     return {"online": True, **r.json()}
@@ -118,7 +139,7 @@ class DockerSandboxManager:
         timeout: float = 120.0,
     ) -> dict[str, Any]:
         url = f"{self.gateway_url}/{path.lstrip('/')}"
-        async with httpx.AsyncClient(timeout=timeout) as client:
+        async with httpx.AsyncClient(timeout=timeout, trust_env=False) as client:
             resp = await client.request(
                 method,
                 url,
@@ -188,8 +209,11 @@ class DockerSandboxManager:
             else secret
         )
         # Convert host localhost proxy references (e.g. 127.0.0.1:7897 Clash) so container gateway can reach host
-        upstream_for_container = upstream_url.replace("://127.0.0.1:", "://host.docker.internal:").replace(
-            "://localhost:", "://host.docker.internal:"
+        upstream_for_container = (
+            upstream_url.replace("://127.0.0.1:", "://host.docker.internal:")
+            .replace("://localhost:", "://host.docker.internal:")
+            .replace("@127.0.0.1:", "@host.docker.internal:")
+            .replace("@localhost:", "@host.docker.internal:")
         )
 
         try:
@@ -254,8 +278,12 @@ class DockerSandboxManager:
 
         if proxy_id:
             entry, secret = self.store.get_proxy_secret(proxy_id)
+            if entry:
+                self.store.mark_proxy_used(entry["id"])
         else:
-            entry, secret = self.store.pick_usable_proxy()
+            entry, secret = self.store.pick_usable_proxy(
+                strategy=str(settings.get("proxy_rotation_strategy") or "round_robin")
+            )
 
         if entry and secret:
             mode = "ghostproxies" if entry["kind"] == "ghostproxies_key" else "custom_proxy"
@@ -264,8 +292,11 @@ class DockerSandboxManager:
                 if mode == "ghostproxies"
                 else secret
             )
-            upstream_url = raw_upstream.replace("://127.0.0.1:", "://host.docker.internal:").replace(
-                "://localhost:", "://host.docker.internal:"
+            upstream_url = (
+                raw_upstream.replace("://127.0.0.1:", "://host.docker.internal:")
+                .replace("://localhost:", "://host.docker.internal:")
+                .replace("@127.0.0.1:", "@host.docker.internal:")
+                .replace("@localhost:", "@host.docker.internal:")
             )
             res = await self.gateway_request(
                 "POST",
@@ -316,5 +347,19 @@ class DockerSandboxManager:
             )
 
         raise RuntimeError(
-            "代理池中暂无可用 GhostProxies Key 或自定义代理（且未开启直连调试回退）。请先在「动态代理池」导入 gp_* Key 或开启直连测试模式。"
+            "代理池中暂无可用代理节点（且未开启无代理直连模式）。请先在「系统设置 → 代理配置」中导入代理池或开启无代理直连模式。"
         )
+
+    async def check_proxies_batch(self, limit: int = 20) -> dict[str, Any]:
+        entries = self.store.list_proxies()[: max(1, min(limit, 50))]
+        ok_count = 0
+        fail_count = 0
+        results: list[dict[str, Any]] = []
+        for item in entries:
+            res = await self.check_proxy_entry(item["id"])
+            if res.get("ok"):
+                ok_count += 1
+            else:
+                fail_count += 1
+            results.append({"id": item["id"], **res})
+        return {"checked": len(results), "ok_count": ok_count, "fail_count": fail_count, "results": results}

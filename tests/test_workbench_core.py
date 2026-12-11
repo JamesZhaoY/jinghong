@@ -12,6 +12,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 from gateway.proxy_pool_server import is_ssrf_blocked_host, is_ssrf_blocked_ip
+from host.agent_orchestrator import get_workbench_tools_schema
 from host.app import create_workbench_app
 from host.docker_manager import build_ghostproxies_socks5h_url
 from host.llm_gateway import UnifiedLLMGateway
@@ -20,8 +21,7 @@ from host.maildesk_bridge import (
     extract_verification_artifacts,
     strip_and_sanitize_email_html,
 )
-from host.mount_broker import HostAccessDeniedError, HostMountBroker
-from host.state_db import HostStateStore
+from host.state_db import PROJECT_ROOT, HostStateStore
 from sandbox import path_guard
 
 
@@ -49,56 +49,38 @@ def test_sandbox_path_guard_blocks_traversal_and_symlinks(tmp_path: Path, monkey
         path_guard.resolve_sandbox_path("workspace/escape_link")
 
 
-def test_mount_broker_enforces_blacklist_approval_and_ro_staging(tmp_path: Path) -> None:
+def test_strict_sandbox_only_isolation_and_pure_docker_compose(tmp_path: Path) -> None:
     store = HostStateStore(data_dir=tmp_path / "wb_data")
-    broker = HostMountBroker(store=store)
 
-    # Secrets file must be 0600
+    # Secrets file must be 0600 and no mounts folder is created inside sandbox_root
     mode_bits = os.stat(store.secrets_path).st_mode & 0o777
     assert mode_bits == 0o600
+    assert not (store.sandbox_root / "mounts").exists()
+    assert not (PROJECT_ROOT / "host" / "mount_broker.py").exists()
 
-    # Block internal data dir & system / credential dirs
-    with pytest.raises(HostAccessDeniedError):
-        broker.request_access(host_path=str(store.data_dir), requested_by="user_ui", auto_approve=True)
+    # AI tool schema must NOT expose any host directory mount/access capability
+    tool_names = {t["name"] for t in get_workbench_tools_schema()}
+    assert "request_host_directory_access" not in tool_names
 
-    with pytest.raises(HostAccessDeniedError):
-        broker.request_access(host_path="/etc", requested_by="user_ui", auto_approve=True)
+    # Pure Docker 3-container compose must expose :10000 on workbench and keep sandbox_net internal
+    compose_txt = (PROJECT_ROOT / "compose.yaml").read_text(encoding="utf-8")
+    assert "autoworkbench-web" in compose_txt
+    assert "autoworkbench-gateway" in compose_txt
+    assert "autoworkbench-sandbox" in compose_txt
+    assert ":10000" in compose_txt
+    assert "internal: true" in compose_txt
+    assert "docker.sock" not in compose_txt
 
-    fake_dot_ssh = tmp_path / ".ssh"
-    fake_dot_ssh.mkdir()
-    with pytest.raises(HostAccessDeniedError):
-        broker.request_access(host_path=str(fake_dot_ssh), requested_by="user_ui", auto_approve=True)
-
-    # AI request MUST stay pending even if auto_approve=True is passed!
-    sample_dir = tmp_path / "sample_project"
-    sample_dir.mkdir()
-    (sample_dir / "app.js").write_text("console.log('hello');", encoding="utf-8")
-    outside_secret = tmp_path / "host_only.txt"
-    outside_secret.write_text("secret", encoding="utf-8")
-    (sample_dir / "bad_symlink.txt").symlink_to(outside_secret)
-
-    grant = broker.request_access(
-        host_path=str(sample_dir),
-        mode="ro",
-        reason="REA inspect sample",
-        requested_by="ai_agent",
-        auto_approve=True,
-    )
-    assert grant["status"] == "pending"
-    staged_dir = store.sandbox_root / grant["sandbox_rel_path"]
-    assert not staged_dir.exists()
-
-    # Human approves -> staged safely WITHOUT symlinks and locked read-only (0444)
-    approved = broker.approve_grant(grant["id"])
-    assert approved["status"] == "approved"
-    assert (staged_dir / "app.js").is_file()
-    assert not (staged_dir / "bad_symlink.txt").exists()
-    assert (os.stat(staged_dir / "app.js").st_mode & 0o222) == 0
-
-    # Revoke cleans up immediately
-    revoked = broker.revoke_grant(grant["id"])
-    assert revoked["status"] == "revoked"
-    assert not staged_dir.exists()
+    # Web app must NOT expose any /api/mounts endpoints or mount modals
+    app = create_workbench_app(data_dir=tmp_path / "wb_api")
+    client = TestClient(app)
+    assert client.get("/api/mounts").status_code == 404
+    assert client.post("/api/mounts/request", json={"host_path": "/tmp"}).status_code == 404
+    idx_html = client.get("/").text
+    assert "mountModal" not in idx_html
+    assert "newMountModal" not in idx_html
+    assert "btnOpenMountModal" not in idx_html
+    assert 'data-root="mounts"' not in idx_html
 
 
 def test_ssrf_guard_and_ghostproxies_url_builder() -> None:
@@ -287,9 +269,149 @@ def test_web_console_api_endpoints_and_secret_masking(tmp_path: Path) -> None:
     # Verify Temperature parameter is completely removed from HTML and provider responses
     assert "provTemp" not in idx.text
     assert "temperature" not in prov
-    # Verify Live Stage is hidden by default until opened by user
+    # Verify Live Stage is hidden by default with single centered power button & no extra stage toolbar
     assert 'class="stage-outer hidden" id="liveStageOuter"' in idx.text
+    assert "btnPowerOnBrowser" in idx.text
+    assert "stage-toolbar" not in idx.text
+    assert "directUrlForm" not in idx.text
     assert "btnFetchModels" in idx.text
+    assert "btnScrollBottom" in idx.text
+
+    # Verify standalone REA menu, Python runner & audit log UI are removed; Workspace is primary menu
+    assert 'data-view="rea"' not in idx.text
+    assert 'id="view-rea"' not in idx.text
+    assert 'data-view="space"' in idx.text
+    assert 'id="view-space"' in idx.text
+    assert "btnRunSandboxPy" not in idx.text
+    assert "auditTableBody" not in idx.text
+    assert 'data-set="sandbox"' not in idx.text
+    assert 'data-set="providers"' in idx.text
+    assert 'data-set="proxies"' in idx.text
+
+    # Guard against any missing DOM IDs referenced by $("...") in web/app.js
+    import re
+    js_src = (Path(__file__).resolve().parent.parent / "web" / "app.js").read_text(encoding="utf-8")
+    html_ids = set(re.findall(r'id="([^"]+)"', idx.text))
+    js_ids = set(re.findall(r'\$\(\s*"([^"]+)"\s*\)', js_src))
+    assert not (js_ids - html_ids), f"Missing HTML IDs referenced in app.js: {js_ids - html_ids}"
+
+    # Verify Workspace file explorer list & read endpoints + traversal block
+    sample_file = app.state.store.sandbox_root / "workspace" / "hello.txt"
+    sample_file.write_text("sandbox-file-content-123", encoding="utf-8")
+    ls_res = client.get("/api/sandbox/fs/list?path=workspace")
+    assert ls_res.status_code == 200
+    assert any(e["name"] == "hello.txt" for e in ls_res.json()["entries"])
+
+    rd_res = client.get("/api/sandbox/fs/read?path=workspace/hello.txt")
+    assert rd_res.status_code == 200
+    assert rd_res.json()["kind"] == "text"
+    assert rd_res.json()["content"] == "sandbox-file-content-123"
+    assert client.get("/api/sandbox/fs/read?path=../../etc/passwd").status_code == 403
+
+    # Verify conversation lifecycle: rename, pin ordering, archive/unarchive, search, active sync & deletion
+    import time as _time
+
+    app.state.store.save_agent_run(
+        "run_older_1",
+        title="早期巡检任务",
+        provider_id=prov["id"],
+        status="completed",
+        messages=[{"role": "user", "content": "older"}],
+        events=[],
+    )
+    _time.sleep(0.01)
+    app.state.store.save_agent_run(
+        "run_newer_2",
+        title="最新注册自动化",
+        provider_id=prov["id"],
+        status="completed",
+        messages=[{"role": "user", "content": "newer"}],
+        events=[],
+    )
+
+    # Default ordering: newest first
+    init_list = client.get("/api/agent/runs").json()
+    assert [r["id"] for r in init_list["runs"][:2]] == ["run_newer_2", "run_older_1"]
+    assert init_list["counts"] == {"active": 2, "archived": 0, "pinned": 0}
+
+    # Empty title rename -> 400; missing run -> 404
+    assert client.patch("/api/agent/runs/run_older_1", json={"title": "   "}).status_code == 400
+    assert client.patch("/api/agent/runs/run_nonexistent", json={"title": "ok"}).status_code == 404
+
+    # Rename + Pin older conversation -> floats to top above newer unpinned conversation
+    pin_res = client.patch("/api/agent/runs/run_older_1", json={"title": "置顶核心逆向会话", "is_pinned": True})
+    assert pin_res.status_code == 200
+    assert pin_res.json()["run"]["title"] == "置顶核心逆向会话"
+    assert pin_res.json()["run"]["is_pinned"] is True
+
+    after_pin = client.get("/api/agent/runs").json()
+    assert [r["id"] for r in after_pin["runs"][:2]] == ["run_older_1", "run_newer_2"]
+    assert after_pin["counts"]["pinned"] == 1
+
+    # Subsequent event persistence must NOT overwrite custom title or is_pinned
+    app.state.store.save_agent_run(
+        "run_older_1",
+        title="不应覆盖旧标题",
+        provider_id=prov["id"],
+        status="completed",
+        messages=[{"role": "user", "content": "older"}, {"role": "assistant", "content": "done"}],
+        events=[],
+    )
+    fetched_pinned = client.get("/api/agent/runs/run_older_1").json()
+    assert fetched_pinned["title"] == "置顶核心逆向会话"
+    assert fetched_pinned["is_pinned"] is True
+
+    # Keyword search filter
+    searched = client.get("/api/agent/runs?search=核心逆向").json()["runs"]
+    assert [r["id"] for r in searched] == ["run_older_1"]
+
+    # Archive pinned conversation -> moves to archived tab and clears is_pinned
+    arch_res = client.patch("/api/agent/runs/run_older_1", json={"is_archived": True})
+    assert arch_res.status_code == 200
+    assert arch_res.json()["run"]["is_archived"] is True
+    assert arch_res.json()["run"]["is_pinned"] is False
+
+    active_after_arch = client.get("/api/agent/runs?archived=false").json()
+    assert all(r["id"] != "run_older_1" for r in active_after_arch["runs"])
+    assert active_after_arch["counts"] == {"active": 1, "archived": 1, "pinned": 0}
+
+    archived_list = client.get("/api/agent/runs?archived=true").json()["runs"]
+    assert [r["id"] for r in archived_list] == ["run_older_1"]
+
+    # Unarchive restores to active list
+    unarch_res = client.patch("/api/agent/runs/run_older_1", json={"is_archived": False})
+    assert unarch_res.status_code == 200
+    assert unarch_res.json()["run"]["is_archived"] is False
+    assert any(r["id"] == "run_older_1" for r in client.get("/api/agent/runs").json()["runs"])
+
+    # Delete conversations
+    for rid in ("run_older_1", "run_newer_2"):
+        del_res = client.delete(f"/api/agent/runs/{rid}")
+        assert del_res.status_code == 200
+        assert del_res.json()["deleted"] is True
+
+    runs_after = client.get("/api/agent/runs").json()["runs"]
+    assert all(r["id"] not in ("run_older_1", "run_newer_2") for r in runs_after)
+    assert client.delete("/api/agent/runs/run_older_1").status_code == 404
+
+    # Verify stopping an orphaned SQLite 'running' session succeeds (never 404s)
+    app.state.store.save_agent_run(
+        "run_orphan_step2",
+        title="孤儿运行态测试",
+        provider_id=prov["id"],
+        status="running",
+        messages=[{"role": "user", "content": "write script"}],
+        events=[{"ts": 1.0, "run_id": "run_orphan_step2", "kind": "thinking", "step": 2}],
+    )
+    stop_res = client.post("/api/agent/runs/run_orphan_step2/stop")
+    assert stop_res.status_code == 200
+    assert stop_res.json()["status"] == "stopped"
+    assert client.get("/api/agent/runs/run_orphan_step2").json()["status"] == "stopped"
+
+    viewer = client.get("/novnc/viewer.html")
+    assert viewer.status_code == 200
+    assert "rfb.qualityLevel = 9;" in viewer.text
+    assert "rfb.scaleViewport = scaleMode === 'fit';" in viewer.text
 
 
 @pytest.mark.asyncio
@@ -371,4 +493,145 @@ async def test_sse_streaming_and_remote_model_discovery(tmp_path: Path) -> None:
             {"protocol": "gemini_native", "base_url": "https://generativelanguage.googleapis.com", "api_key": "k"}
         )
         assert [m["id"] for m in gm_models] == ["gemini-2.5-pro"]
+
+
+@pytest.mark.asyncio
+async def test_multi_protocol_proxy_pool_and_builtin_dual_mailboxes(tmp_path: Path) -> None:
+    app = create_workbench_app(data_dir=tmp_path / "mail_proxy_data")
+    client = TestClient(app)
+    store: HostStateStore = app.state.store
+
+    # 1. Verify primary Mailbox Manager view exists and vendor-locked maildesk tab is removed
+    idx_html = client.get("/").text
+    assert 'data-view="mail"' in idx_html
+    assert 'id="view-mail"' in idx_html
+    assert 'data-set="maildesk"' not in idx_html
+
+    # 2. Import multi-protocol custom proxy pool (HTTP, HTTPS, SOCKS5, SOCKS4, host:port:user:pass, bare host:port)
+    px_imp = client.post(
+        "/api/proxies/import",
+        json={
+            "default_protocol": "http",
+            "raw_text": "\n".join(
+                [
+                    "http://u1:p1@198.51.100.1:8080 # HTTP node",
+                    "https://u2:p2@198.51.100.2:8443",
+                    "socks5://u3:p3@198.51.100.3:1080",
+                    "socks4://198.51.100.4:1080",
+                    "198.51.100.5:3128:myuser:myp@ss:word",
+                    "198.51.100.6:8888",
+                ]
+            ),
+        },
+    )
+    assert px_imp.status_code == 200
+    assert px_imp.json()["added"] == 6
+
+    listed_px = client.get("/api/proxies").json()["proxies"]
+    protocols = {p["protocol"] for p in listed_px}
+    assert {"http", "https", "socks5", "socks4"}.issubset(protocols)
+
+    # Verify round-robin rotation walks across distinct nodes instead of sticking to node #1
+    picked_ids = []
+    for _ in range(3):
+        entry, secret = store.pick_usable_proxy(strategy="round_robin")
+        assert entry is not None and secret
+        picked_ids.append(entry["id"])
+    assert len(set(picked_ids)) == 3
+
+    # 3. Built-in Mailbox Type 1 (Microsoft Hotmail/Outlook 4-part OAuth2 record) + Type 2 (iCloud IMAP & Pickup URL)
+    m_res = client.post(
+        "/api/mail/icloud/masters",
+        json={"email": "master_box@icloud.com", "app_password": "abcd-efgh-ijkl-mnop"},
+    )
+    assert m_res.status_code == 200
+    assert "app_password" not in json.dumps(m_res.json())
+
+    mail_imp = client.post(
+        "/api/mail/import",
+        json={
+            "icloud_master_email": "master_box@icloud.com",
+            "raw_text": "\n".join(
+                [
+                    "alice_test@hotmail.com----UnusedPwd----9e5f94bc-e8a4-4e73-b8be-63364c29d753----rt_initial_token_123",
+                    "hide_alias_1@icloud.com",
+                    "hide_pickup_2@icloud.com----https://icloud-prime.example.com/api/pickup/0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+                ]
+            ),
+        },
+    )
+    assert mail_imp.status_code == 200
+    assert mail_imp.json()["imported"] == 3
+
+    acc_data = client.get("/api/mail/accounts").json()
+    assert acc_data["counts"]["microsoft"] == 1
+    assert acc_data["counts"]["icloud"] == 3  # master + 2 aliases
+
+    # Scoped leasing by provider type without any external Maildesk :7777 running
+    ms_lease = client.post("/api/mail/lease", json={"target_scope": "site_a", "provider": "microsoft"}).json()
+    assert ms_lease["email"] == "alice_test@hotmail.com"
+    ic_lease = client.post("/api/mail/lease", json={"target_scope": "site_a", "provider": "icloud"}).json()
+    assert ic_lease["email"].endswith("@icloud.com")
+
+    # Verify native Microsoft OAuth2 token rotation + Graph message pickup + OTP extraction
+    with (
+        patch("httpx.AsyncClient.post", new_callable=AsyncMock) as mock_ms_post,
+        patch("httpx.AsyncClient.get", new_callable=AsyncMock) as mock_get,
+    ):
+        mock_ms_post.return_value = httpx.Response(
+            200,
+            json={
+                "access_token": "ms_access_xyz",
+                "refresh_token": "rt_rotated_token_456",
+                "expires_in": 3600,
+            },
+        )
+        mock_get.side_effect = [
+            httpx.Response(
+                200,
+                json={
+                    "value": [
+                        {
+                            "id": "m_inbox_1",
+                            "subject": "Your verification code",
+                            "from": {"emailAddress": {"address": "noreply@service.io"}},
+                            "receivedDateTime": "2026-12-11T01:20:00Z",
+                            "bodyPreview": "Your verification code is 739104",
+                            "body": {"content": "<p>Your verification code is <b>739104</b></p>"},
+                        }
+                    ]
+                },
+            ),
+            httpx.Response(200, json={"value": []}),
+        ]
+        ms_msgs = await app.state.mail_gw.fetch_messages("alice_test@hotmail.com", include_sanitized_body=True)
+        assert len(ms_msgs) == 1
+        assert ms_msgs[0]["primary_code"] == "739104"
+        _, updated_cred = store.get_mailbox_credential("alice_test@hotmail.com")
+        assert updated_cred["refresh_token"] == "rt_rotated_token_456"
+
+    # Verify native iCloud fixed pickup URL message reading + OTP extraction
+    with patch("httpx.AsyncClient.get", new_callable=AsyncMock) as mock_ic_get:
+        mock_ic_get.return_value = httpx.Response(
+            200,
+            json={
+                "success": True,
+                "data": {
+                    "messages": [
+                        {
+                            "id": "INBOX:88",
+                            "folder": "INBOX",
+                            "subject": "Apple Hide My Email OTP",
+                            "from": "Auth <auth@app.dev>",
+                            "date": "2026-12-11T01:25:00Z",
+                            "preview": "Security code: 518293",
+                            "body": "Security code: 518293",
+                        }
+                    ]
+                },
+            },
+        )
+        ic_msgs = await app.state.mail_gw.fetch_messages("hide_pickup_2@icloud.com", include_sanitized_body=True)
+        assert len(ic_msgs) == 1
+        assert ic_msgs[0]["primary_code"] == "518293"
 

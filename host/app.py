@@ -3,8 +3,11 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import inspect
 import json
+import mimetypes
+import os
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any
@@ -20,10 +23,56 @@ from .agent_orchestrator import AgentOrchestrator
 from .docker_manager import DockerSandboxManager
 from .llm_gateway import UnifiedLLMGateway
 from .maildesk_bridge import MaildeskScopedGateway
-from .mount_broker import HostAccessDeniedError, HostMountBroker
 from .state_db import PROJECT_ROOT, HostStateStore
 
 WEB_DIR = PROJECT_ROOT / "web"
+_IMAGE_EXTS = {".png", ".jpg", ".jpeg", ".gif", ".webp", ".svg"}
+
+
+def _resolve_sandbox_host_path(
+    store: HostStateStore, raw_path: str, *, allow_root: bool = True
+) -> tuple[Path, str]:
+    """Strictly resolve a relative or `/sandbox/...` path inside `store.sandbox_root` without symlink escape."""
+    root = store.sandbox_root.resolve()
+    raw = (raw_path or "").strip()
+    if raw in ("", ".", "/", "/sandbox"):
+        sub = ""
+    elif raw.startswith("/sandbox/"):
+        sub = raw[len("/sandbox/") :]
+    elif raw.startswith("/"):
+        raise ValueError(f"禁止访问沙盒外部路径: {raw}")
+    else:
+        sub = raw
+
+    cur = root
+    clean_parts: list[str] = []
+    for seg in sub.split("/"):
+        if seg in ("", "."):
+            continue
+        if seg == "..":
+            raise ValueError("禁止上级目录越界访问 (..)")
+        cur = cur / seg
+        if cur.is_symlink():
+            raise ValueError(f"禁止访问沙盒软链接: {seg}")
+        clean_parts.append(seg)
+
+    resolved = cur.resolve()
+    if resolved != root and not str(resolved).startswith(str(root) + os.sep):
+        raise ValueError("沙盒目录边界校验失败")
+    if not allow_root and resolved == root:
+        raise ValueError("请选择具体文件而非根目录")
+    return resolved, "/".join(clean_parts)
+
+
+def _format_hex_preview(data: bytes, max_len: int = 1024) -> str:
+    sample = data[:max_len]
+    lines: list[str] = []
+    for offset in range(0, len(sample), 16):
+        chunk = sample[offset : offset + 16]
+        hex_cols = " ".join(f"{b:02x}" for b in chunk)
+        ascii_cols = "".join(chr(b) if 32 <= b <= 126 else "." for b in chunk)
+        lines.append(f"{offset:08x}  {hex_cols:<47}  |{ascii_cols}|")
+    return "\n".join(lines)
 
 
 # --- Module-Level Request Models (required for FastAPI + postponed annotations) ---
@@ -52,6 +101,11 @@ class ProviderFetchModelsPayload(BaseModel):
 class ProxyImportPayload(BaseModel):
     raw_text: str
     region_default: str = "any"
+    default_protocol: str = "socks5h"
+
+
+class ProxyClearPayload(BaseModel):
+    only_failed: bool = True
 
 
 class ProxyAllocatePayload(BaseModel):
@@ -62,22 +116,29 @@ class ProxyAllocatePayload(BaseModel):
     allow_direct_fallback: bool | None = None
 
 
-class MountRequestPayload(BaseModel):
-    host_path: str
-    mode: str = "ro"
-    reason: str = "手动从 Web 控制台授权"
-    ttl_seconds: int = 3600
-    auto_approve: bool = True
+class MailImportPayload(BaseModel):
+    raw_text: str
+    default_kind: str = "auto"
+    icloud_master_email: str = ""
+
+
+class ICloudMasterPayload(BaseModel):
+    email: str
+    app_password: str = ""
+    imap_host: str = "imap.mail.me.com"
+    imap_port: int = 993
 
 
 class MailLeasePayload(BaseModel):
     target_scope: str = "manual"
     strategy: str = "cursor"
     specific_email: str = ""
+    provider: str = "any"
 
 
 class MailQueryPayload(BaseModel):
     email: str
+    top: int = 10
     subject_keyword: str = ""
     sender_keyword: str = ""
     include_sanitized_body: bool = True
@@ -85,6 +146,7 @@ class MailQueryPayload(BaseModel):
 
 class ICloudAliasPayload(BaseModel):
     account_id: str
+    label: str = "Auto-workbench"
 
 
 class AgentStartPayload(BaseModel):
@@ -96,6 +158,12 @@ class AgentStartPayload(BaseModel):
 
 class AgentResumePayload(BaseModel):
     note: str = ""
+
+
+class AgentRunPatchPayload(BaseModel):
+    title: str | None = None
+    is_pinned: bool | None = None
+    is_archived: bool | None = None
 
 
 class BrowserStartPayload(BaseModel):
@@ -132,7 +200,7 @@ class SandboxExecPayload(BaseModel):
 
 
 class EventHub:
-    """Broadcasts live agent, mount-approval, and system events to connected Web Console tabs."""
+    """Broadcasts live agent and system events to connected Web Console tabs."""
 
     def __init__(self) -> None:
         self.clients: set[WebSocket] = set()
@@ -160,13 +228,11 @@ def create_workbench_app(data_dir: Path | None = None) -> FastAPI:
     hub = EventHub()
     docker_mgr = DockerSandboxManager(store=store)
     mail_gw = MaildeskScopedGateway(store=store)
-    mount_broker = HostMountBroker(store=store, event_callback=hub.emit)
     llm_gw = UnifiedLLMGateway()
     orchestrator = AgentOrchestrator(
         store=store,
         docker_mgr=docker_mgr,
         mail_gw=mail_gw,
-        mount_broker=mount_broker,
         llm_gw=llm_gw,
         event_broadcaster=hub.emit,
     )
@@ -174,24 +240,13 @@ def create_workbench_app(data_dir: Path | None = None) -> FastAPI:
     @asynccontextmanager
     async def lifespan(_app: FastAPI):
         hub.bind_loop(asyncio.get_running_loop())
-
-        async def _expiry_cleaner() -> None:
-            while True:
-                await asyncio.sleep(30)
-                try:
-                    mount_broker.cleanup_expired()
-                except Exception:
-                    pass
-
-        cleaner_task = asyncio.create_task(_expiry_cleaner())
+        orchestrator.recover_interrupted_runs()
         yield
-        cleaner_task.cancel()
 
     app = FastAPI(title="Auto-workbench Web Console (V1)", lifespan=lifespan)
     app.state.store = store
     app.state.docker_mgr = docker_mgr
     app.state.mail_gw = mail_gw
-    app.state.mount_broker = mount_broker
     app.state.llm_gw = llm_gw
     app.state.orchestrator = orchestrator
 
@@ -199,15 +254,14 @@ def create_workbench_app(data_dir: Path | None = None) -> FastAPI:
     @app.get("/api/system/status")
     async def system_status() -> dict[str, Any]:
         docker_st = await docker_mgr.health()
-        pending_mounts = [g for g in mount_broker.list_grants() if g["status"] == "pending"]
+        mail_counts = mail_gw.count_by_kind()
         return {
             "workbench": "Auto-workbench V1",
             "docker": docker_st,
-            "maildesk_base_url": mail_gw.base_url,
-            "maildesk_cached_accounts": mail_gw.count_cached_accounts(),
+            "mail_counts": mail_counts,
+            "maildesk_cached_accounts": mail_counts["total"],
             "providers_count": len(store.list_providers()),
             "proxies_count": len(store.list_proxies()),
-            "pending_mounts": pending_mounts,
             "settings": store.get_settings(),
         }
 
@@ -288,7 +342,7 @@ def create_workbench_app(data_dir: Path | None = None) -> FastAPI:
     async def remove_provider(provider_id: str) -> dict[str, Any]:
         return {"deleted": store.delete_provider(provider_id)}
 
-    # --- GhostProxies & Dynamic Proxy Pool ---
+    # --- Multi-Protocol Custom Proxy Pool ---
     @app.get("/api/proxies")
     async def list_proxies() -> dict[str, Any]:
         slots: list[dict[str, Any]] = []
@@ -297,11 +351,27 @@ def create_workbench_app(data_dir: Path | None = None) -> FastAPI:
             slots = s_res.get("slots", [])
         except Exception:
             slots = []
-        return {"proxies": store.list_proxies(), "slots": slots}
+        return {"proxies": store.list_proxies(), "slots": slots, "settings": store.get_settings()}
 
     @app.post("/api/proxies/import")
     async def import_proxies(payload: ProxyImportPayload) -> dict[str, Any]:
-        return store.add_proxy_entries_bulk(payload.raw_text, region_default=payload.region_default)
+        return store.add_proxy_entries_bulk(
+            payload.raw_text,
+            region_default=payload.region_default,
+            default_protocol=payload.default_protocol,
+        )
+
+    @app.post("/api/proxies/check-batch")
+    async def check_proxies_batch(limit: int = 20) -> dict[str, Any]:
+        try:
+            return await docker_mgr.check_proxies_batch(limit=limit)
+        except Exception as exc:
+            raise HTTPException(status_code=502, detail=str(exc)) from exc
+
+    @app.post("/api/proxies/clear")
+    async def clear_proxies(payload: ProxyClearPayload) -> dict[str, Any]:
+        removed = store.clear_proxies(only_failed=payload.only_failed)
+        return {"removed": removed}
 
     @app.post("/api/proxies/{proxy_id}/check")
     async def check_proxy(proxy_id: str) -> dict[str, Any]:
@@ -329,35 +399,98 @@ def create_workbench_app(data_dir: Path | None = None) -> FastAPI:
     async def remove_proxy(proxy_id: str) -> dict[str, Any]:
         return {"deleted": store.delete_proxy(proxy_id)}
 
-    # --- Maildesk (127.0.0.1:7777) Scoped Bridge ---
+    # --- Built-in Dual-Mailbox Manager (Microsoft Graph OAuth2 + iCloud IMAP / Pickup / Prime) ---
+    @app.get("/api/mail/accounts")
+    @app.get("/api/maildesk/accounts")
+    async def mail_list_accounts(
+        search: str = "", source: str = "", limit: int = 100, offset: int = 0
+    ) -> dict[str, Any]:
+        return mail_gw.list_cached_accounts(search=search, source=source, limit=limit, offset=offset)
+
+    @app.post("/api/mail/import")
+    async def mail_import_accounts(payload: MailImportPayload) -> dict[str, Any]:
+        return store.import_mailboxes_bulk(
+            payload.raw_text,
+            default_kind=payload.default_kind,
+            icloud_master_email=payload.icloud_master_email,
+        )
+
+    @app.delete("/api/mail/accounts/{email:path}")
+    async def mail_delete_account(email: str) -> dict[str, Any]:
+        return {"deleted": store.delete_mailbox(email)}
+
+    @app.get("/api/mail/icloud/masters")
+    async def mail_list_icloud_masters() -> dict[str, Any]:
+        return {"masters": store.list_icloud_masters()}
+
+    @app.post("/api/mail/icloud/masters")
+    async def mail_save_icloud_master(payload: ICloudMasterPayload) -> dict[str, Any]:
+        try:
+            master = store.upsert_icloud_master(
+                email=payload.email,
+                app_password=payload.app_password,
+                imap_host=payload.imap_host,
+                imap_port=payload.imap_port,
+            )
+            return {"master": master}
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.delete("/api/mail/icloud/masters/{email:path}")
+    async def mail_delete_icloud_master(email: str) -> dict[str, Any]:
+        return {"deleted": store.delete_icloud_master(email)}
+
+    @app.get("/api/mail/icloud/prime/accounts")
+    async def mail_icloud_prime_accounts() -> dict[str, Any]:
+        try:
+            return {"accounts": await mail_gw.list_icloud_prime_accounts()}
+        except Exception as exc:
+            raise HTTPException(status_code=502, detail=str(exc)) from exc
+
+    @app.post("/api/mail/icloud/prime/sync")
+    async def mail_icloud_prime_sync(payload: ICloudAliasPayload) -> dict[str, Any]:
+        try:
+            return await mail_gw.sync_icloud_prime_aliases(payload.account_id)
+        except Exception as exc:
+            raise HTTPException(status_code=502, detail=str(exc)) from exc
+
+    @app.post("/api/mail/icloud/prime/create")
+    @app.post("/api/maildesk/icloud/alias")
+    async def mail_icloud_create_alias(payload: ICloudAliasPayload) -> dict[str, Any]:
+        try:
+            return await mail_gw.create_icloud_alias(payload.account_id, label=payload.label)
+        except Exception as exc:
+            raise HTTPException(status_code=502, detail=str(exc)) from exc
+
     @app.post("/api/maildesk/sync")
     async def maildesk_sync() -> dict[str, Any]:
         return await mail_gw.sync_accounts()
 
-    @app.get("/api/maildesk/accounts")
-    async def maildesk_accounts(search: str = "", limit: int = 50, offset: int = 0) -> dict[str, Any]:
-        return mail_gw.list_cached_accounts(search=search, limit=limit, offset=offset)
-
+    @app.get("/api/mail/leases")
     @app.get("/api/maildesk/leases")
-    async def maildesk_leases() -> dict[str, Any]:
+    async def mail_leases() -> dict[str, Any]:
         return {"leases": mail_gw.list_leases()}
 
+    @app.post("/api/mail/lease")
     @app.post("/api/maildesk/lease")
-    async def maildesk_lease(payload: MailLeasePayload) -> dict[str, Any]:
+    async def mail_lease(payload: MailLeasePayload) -> dict[str, Any]:
         try:
             return await mail_gw.lease_address(
                 target_scope=payload.target_scope,
                 strategy=payload.strategy,
                 specific_email=payload.specific_email,
+                provider=payload.provider,
             )
         except Exception as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
+    @app.post("/api/mail/messages")
     @app.post("/api/maildesk/messages")
-    async def maildesk_messages(payload: MailQueryPayload) -> dict[str, Any]:
+    async def mail_messages(payload: MailQueryPayload) -> dict[str, Any]:
         try:
             msgs = await mail_gw.fetch_messages(
                 payload.email,
+                top=min(max(payload.top, 1), 30),
                 subject_keyword=payload.subject_keyword,
                 sender_keyword=payload.sender_keyword,
                 include_sanitized_body=payload.include_sanitized_body,
@@ -365,65 +498,6 @@ def create_workbench_app(data_dir: Path | None = None) -> FastAPI:
             return {"email": payload.email, "messages": msgs}
         except Exception as exc:
             raise HTTPException(status_code=502, detail=str(exc)) from exc
-
-    @app.post("/api/maildesk/icloud/alias")
-    async def maildesk_icloud_alias(payload: ICloudAliasPayload) -> dict[str, Any]:
-        try:
-            return await mail_gw.create_icloud_alias(payload.account_id)
-        except Exception as exc:
-            raise HTTPException(status_code=502, detail=str(exc)) from exc
-
-    # --- Host External Directory Mount Broker ---
-    @app.get("/api/mounts")
-    async def list_mounts() -> dict[str, Any]:
-        return {"grants": mount_broker.list_grants()}
-
-    @app.post("/api/mounts/request")
-    async def create_mount_request(payload: MountRequestPayload) -> dict[str, Any]:
-        try:
-            grant = mount_broker.request_access(
-                host_path=payload.host_path,
-                mode=payload.mode,
-                reason=payload.reason,
-                requested_by="user_ui",
-                ttl_seconds=payload.ttl_seconds,
-                auto_approve=payload.auto_approve,
-            )
-            return {"grant": grant}
-        except (HostAccessDeniedError, FileNotFoundError, ValueError) as exc:
-            raise HTTPException(status_code=403, detail=str(exc)) from exc
-
-    @app.post("/api/mounts/{grant_id}/approve")
-    async def approve_mount(grant_id: str) -> dict[str, Any]:
-        try:
-            grant = mount_broker.approve_grant(grant_id)
-            orchestrator.notify_mount_decision(grant_id)
-            return {"grant": grant}
-        except (HostAccessDeniedError, FileNotFoundError, KeyError, ValueError) as exc:
-            raise HTTPException(status_code=400, detail=str(exc)) from exc
-
-    @app.post("/api/mounts/{grant_id}/deny")
-    async def deny_mount(grant_id: str) -> dict[str, Any]:
-        try:
-            grant = mount_broker.deny_grant(grant_id)
-            orchestrator.notify_mount_decision(grant_id)
-            return {"grant": grant}
-        except KeyError as exc:
-            raise HTTPException(status_code=404, detail=str(exc)) from exc
-
-    @app.post("/api/mounts/{grant_id}/revoke")
-    async def revoke_mount(grant_id: str) -> dict[str, Any]:
-        try:
-            return {"grant": mount_broker.revoke_grant(grant_id)}
-        except KeyError as exc:
-            raise HTTPException(status_code=404, detail=str(exc)) from exc
-
-    @app.post("/api/mounts/{grant_id}/sync-back")
-    async def sync_back_mount(grant_id: str) -> dict[str, Any]:
-        try:
-            return mount_broker.sync_back_rw_grant(grant_id)
-        except Exception as exc:
-            raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     # --- Direct Camoufox & REA & Sandbox VFS Controls for Web Console ---
     @app.get("/api/browser/status")
@@ -466,6 +540,27 @@ def create_workbench_app(data_dir: Path | None = None) -> FastAPI:
     async def browser_goto(payload: BrowserGotoPayload) -> dict[str, Any]:
         try:
             return await docker_mgr.sandbox_rpc("POST", "browser/goto", json_body={"url": payload.url})
+        except Exception as exc:
+            raise HTTPException(status_code=502, detail=str(exc)) from exc
+
+    @app.post("/api/browser/back")
+    async def browser_back() -> dict[str, Any]:
+        try:
+            return await docker_mgr.sandbox_rpc("POST", "browser/back")
+        except Exception as exc:
+            raise HTTPException(status_code=502, detail=str(exc)) from exc
+
+    @app.post("/api/browser/forward")
+    async def browser_forward() -> dict[str, Any]:
+        try:
+            return await docker_mgr.sandbox_rpc("POST", "browser/forward")
+        except Exception as exc:
+            raise HTTPException(status_code=502, detail=str(exc)) from exc
+
+    @app.post("/api/browser/reload")
+    async def browser_reload() -> dict[str, Any]:
+        try:
+            return await docker_mgr.sandbox_rpc("POST", "browser/reload")
         except Exception as exc:
             raise HTTPException(status_code=502, detail=str(exc)) from exc
 
@@ -523,16 +618,114 @@ def create_workbench_app(data_dir: Path | None = None) -> FastAPI:
     @app.get("/api/sandbox/fs/list")
     async def sandbox_fs_list(path: str = "") -> dict[str, Any]:
         try:
-            return await docker_mgr.sandbox_rpc("GET", "fs/list", params={"path": path})
-        except Exception as exc:
-            raise HTTPException(status_code=400, detail=str(exc)) from exc
+            target, rel_path = _resolve_sandbox_host_path(store, path, allow_root=True)
+        except ValueError as exc:
+            raise HTTPException(status_code=403, detail=str(exc)) from exc
+        if not target.exists():
+            raise HTTPException(status_code=404, detail=f"目录不存在: {path}")
+        if target.is_file():
+            st = target.stat()
+            sb_path = f"/sandbox/{rel_path}"
+            return {
+                "path": sb_path,
+                "rel_path": rel_path,
+                "parent_rel_path": "/".join(rel_path.split("/")[:-1]),
+                "is_dir": False,
+                "entries": [
+                    {
+                        "name": target.name,
+                        "path": sb_path,
+                        "rel_path": rel_path,
+                        "is_dir": False,
+                        "size": st.st_size,
+                        "mtime": st.st_mtime,
+                    }
+                ],
+            }
+
+        entries: list[dict[str, Any]] = []
+        for child in sorted(target.iterdir(), key=lambda p: (not p.is_dir(), p.name.lower())):
+            if child.name == ".DS_Store" or child.is_symlink():
+                continue
+            try:
+                st = child.stat()
+                c_rel = f"{rel_path}/{child.name}" if rel_path else child.name
+                entries.append(
+                    {
+                        "name": child.name,
+                        "path": f"/sandbox/{c_rel}",
+                        "rel_path": c_rel,
+                        "is_dir": child.is_dir(),
+                        "size": st.st_size,
+                        "mtime": st.st_mtime,
+                    }
+                )
+            except OSError:
+                continue
+
+        parent_rel = None if not rel_path else ("/".join(rel_path.split("/")[:-1]) if "/" in rel_path else "")
+        return {
+            "path": f"/sandbox/{rel_path}" if rel_path else "/sandbox",
+            "rel_path": rel_path,
+            "parent_rel_path": parent_rel,
+            "is_dir": True,
+            "entries": entries,
+        }
 
     @app.get("/api/sandbox/fs/read")
-    async def sandbox_fs_read(path: str) -> dict[str, Any]:
+    async def sandbox_fs_read(path: str, max_bytes: int = 262144) -> dict[str, Any]:
         try:
-            return await docker_mgr.sandbox_rpc("GET", "fs/read", params={"path": path})
-        except Exception as exc:
-            raise HTTPException(status_code=400, detail=str(exc)) from exc
+            target, rel_path = _resolve_sandbox_host_path(store, path, allow_root=False)
+        except ValueError as exc:
+            raise HTTPException(status_code=403, detail=str(exc)) from exc
+        if not target.is_file():
+            raise HTTPException(status_code=404, detail=f"文件不存在: {path}")
+
+        size = target.stat().st_size
+        ext = target.suffix.lower()
+        sb_path = f"/sandbox/{rel_path}"
+
+        if ext in _IMAGE_EXTS and size <= 8 * 1024 * 1024:
+            mime = mimetypes.guess_type(target.name)[0] or "image/png"
+            b64 = base64.b64encode(target.read_bytes()).decode("ascii")
+            return {
+                "kind": "image",
+                "path": sb_path,
+                "rel_path": rel_path,
+                "name": target.name,
+                "ext": ext,
+                "size": size,
+                "truncated": False,
+                "mime_type": mime,
+                "data_url": f"data:{mime};base64,{b64}",
+                "content": "",
+            }
+
+        with target.open("rb") as f:
+            chunk = f.read(max(1024, min(max_bytes, 1048576)))
+
+        if b"\x00" in chunk[:4096]:
+            return {
+                "kind": "binary",
+                "path": sb_path,
+                "rel_path": rel_path,
+                "name": target.name,
+                "ext": ext,
+                "size": size,
+                "truncated": size > 1024,
+                "content": _format_hex_preview(chunk, max_len=1024),
+            }
+
+        return {
+            "kind": "text",
+            "path": sb_path,
+            "rel_path": rel_path,
+            "name": target.name,
+            "ext": ext,
+            "size": size,
+            "truncated": size > len(chunk),
+            "content": chunk.decode("utf-8", errors="replace"),
+        }
 
     @app.post("/api/sandbox/fs/write")
     async def sandbox_fs_write(payload: SandboxWritePayload) -> dict[str, Any]:
@@ -560,11 +753,16 @@ def create_workbench_app(data_dir: Path | None = None) -> FastAPI:
 
     # --- AI Agent Core Endpoints ---
     @app.get("/api/agent/runs")
-    async def agent_runs() -> dict[str, Any]:
-        return {"runs": store.list_agent_runs()}
+    async def agent_runs(archived: bool = False, search: str = "", limit: int = 60) -> dict[str, Any]:
+        safe_limit = max(1, min(limit, 200))
+        return {
+            "runs": store.list_agent_runs(archived=archived, search=search, limit=safe_limit),
+            "counts": store.count_agent_runs(),
+        }
 
     @app.get("/api/agent/runs/{run_id}")
     async def agent_get_run(run_id: str) -> dict[str, Any]:
+        saved = store.get_agent_run(run_id)
         active = orchestrator.active_runs.get(run_id)
         if active:
             return {
@@ -572,13 +770,29 @@ def create_workbench_app(data_dir: Path | None = None) -> FastAPI:
                 "title": active.title,
                 "provider_id": active.provider_id,
                 "status": active.status,
+                "is_pinned": bool(saved.get("is_pinned", False)) if saved else False,
+                "is_archived": bool(saved.get("is_archived", False)) if saved else False,
                 "messages": active.messages,
                 "events": active.events,
             }
-        saved = store.get_agent_run(run_id)
         if not saved:
             raise HTTPException(status_code=404, detail="Run not found")
         return saved
+
+    @app.patch("/api/agent/runs/{run_id}")
+    async def agent_patch_run(run_id: str, payload: AgentRunPatchPayload) -> dict[str, Any]:
+        try:
+            updated = orchestrator.update_run_meta(
+                run_id,
+                title=payload.title,
+                is_pinned=payload.is_pinned,
+                is_archived=payload.is_archived,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        if not updated:
+            raise HTTPException(status_code=404, detail="Run not found")
+        return {"run": updated}
 
     @app.post("/api/agent/start")
     async def agent_start(payload: AgentStartPayload) -> dict[str, Any]:
@@ -605,6 +819,12 @@ def create_workbench_app(data_dir: Path | None = None) -> FastAPI:
             return orchestrator.stop_run(run_id)
         except KeyError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+    @app.delete("/api/agent/runs/{run_id}")
+    async def agent_delete_run(run_id: str) -> dict[str, Any]:
+        if not orchestrator.delete_run(run_id):
+            raise HTTPException(status_code=404, detail="Run not found")
+        return {"deleted": True, "run_id": run_id}
 
     @app.post("/api/agent/runs/{run_id}/crystallize")
     async def agent_crystallize(run_id: str) -> dict[str, Any]:
@@ -690,52 +910,123 @@ def create_workbench_app(data_dir: Path | None = None) -> FastAPI:
   <meta charset="utf-8" />
   <title>Camoufox Live Stage</title>
   <style>
-    html, body { margin: 0; padding: 0; width: 100%; height: 100%; background: #09090b; overflow: hidden; font-family: -apple-system, sans-serif; }
-    #screen { width: 100%; height: 100%; display: flex; align-items: center; justify-content: center; }
+    html, body {
+      margin: 0; padding: 0; width: 100%; height: 100%;
+      background: #0f0f12; overflow: hidden;
+      font-family: -apple-system, BlinkMacSystemFont, "Inter", "PingFang SC", sans-serif;
+      -webkit-font-smoothing: antialiased;
+    }
+    #screen {
+      width: 100%; height: 100%;
+      display: flex; align-items: center; justify-content: center;
+      overflow: hidden; background: #0f0f12;
+    }
+    #screen.native-mode {
+      display: block;
+      overflow: auto;
+    }
+    #screen canvas {
+      outline: none;
+      image-rendering: auto;
+    }
     #banner {
       position: fixed; top: 12px; left: 50%; transform: translateX(-50%);
-      background: rgba(21, 21, 25, 0.92); border: 1px solid #25252d; color: #9898a6;
-      padding: 6px 14px; border-radius: 99px; font-size: 12px; display: flex; align-items: center; gap: 10px;
-      z-index: 20; backdrop-filter: blur(6px); transition: opacity 0.25s;
+      background: rgba(21, 21, 25, 0.94); border: 1px solid #2a2a35; color: #c4c4d0;
+      padding: 6px 14px; border-radius: 99px; font-size: 12px;
+      display: flex; align-items: center; gap: 10px;
+      z-index: 20; backdrop-filter: blur(8px);
+      box-shadow: 0 8px 24px rgba(0, 0, 0, 0.45);
+      transition: opacity 0.22s ease;
     }
     #banner.hidden { opacity: 0; pointer-events: none; }
     #retryBtn {
-      background: #f4f4f6; color: #09090b; border: none; border-radius: 5px;
-      padding: 3px 9px; font-size: 11.5px; font-weight: 500; cursor: pointer; display: none;
+      background: #f4f4f6; color: #09090b; border: none; border-radius: 6px;
+      padding: 3px 10px; font-size: 11.5px; font-weight: 500; cursor: pointer; display: none;
     }
+    #retryBtn:hover { background: #dcdce2; }
   </style>
   <script type="module">
     import RFB from './core/rfb.js';
     let rfb = null;
+    let scaleMode = 'fit';
+    let autoRetryTimer = null;
+    const screenEl = document.getElementById('screen');
     const banner = document.getElementById('banner');
     const msgEl = document.getElementById('msg');
     const retryBtn = document.getElementById('retryBtn');
 
+    function applyScaleMode(mode) {
+      scaleMode = mode === 'native' ? 'native' : 'fit';
+      screenEl.classList.toggle('native-mode', scaleMode === 'native');
+      if (rfb) {
+        rfb.scaleViewport = scaleMode === 'fit';
+        rfb.clipViewport = false;
+      }
+    }
+
+    function notifyParent(payload) {
+      try {
+        if (window.parent && window.parent !== window) {
+          window.parent.postMessage({ source: 'autowb_novnc', ...payload }, '*');
+        }
+      } catch (_) {}
+    }
+
     function connect() {
+      clearTimeout(autoRetryTimer);
+      if (rfb) {
+        try { rfb.disconnect(); } catch (_) {}
+        rfb = null;
+      }
       banner.classList.remove('hidden');
       retryBtn.style.display = 'none';
-      msgEl.textContent = '正在连接实时桌面...';
+      msgEl.textContent = '正在连接高清实时画面...';
       const proto = location.protocol === 'https:' ? 'wss' : 'ws';
       const wsUrl = `${proto}://${location.host}/novnc/websockify`;
-      rfb = new RFB(document.getElementById('screen'), wsUrl);
-      rfb.scaleViewport = true;
-      rfb.background = '#09090b';
+      rfb = new RFB(screenEl, wsUrl, { wsProtocols: ['binary'] });
+      rfb.qualityLevel = 9;
+      rfb.compressionLevel = 2;
+      rfb.scaleViewport = scaleMode === 'fit';
+      rfb.clipViewport = false;
+      rfb.background = '#0f0f12';
+      rfb.focusOnClick = true;
+
       rfb.addEventListener('connect', () => {
-        msgEl.textContent = '实时桌面已连接';
-        setTimeout(() => banner.classList.add('hidden'), 1200);
+        banner.classList.add('hidden');
+        notifyParent({ type: 'novnc_state', state: 'connected', scaleMode });
       });
+
       rfb.addEventListener('disconnect', (e) => {
         banner.classList.remove('hidden');
-        msgEl.textContent = e.detail.clean ? '实时连接已关闭' : '画面连接中断，请点击重连';
-        retryBtn.style.display = 'inline-block';
+        notifyParent({ type: 'novnc_state', state: 'disconnected', clean: Boolean(e.detail?.clean) });
+        if (e.detail && e.detail.clean) {
+          msgEl.textContent = '实时画面连接已关闭';
+          retryBtn.style.display = 'inline-block';
+        } else {
+          msgEl.textContent = '连接中断，正在尝试自动重连...';
+          retryBtn.style.display = 'inline-block';
+          autoRetryTimer = setTimeout(connect, 2200);
+        }
       });
     }
+
+    window.addEventListener('message', (ev) => {
+      const d = ev.data || {};
+      if (d.type === 'setScaleMode') {
+        applyScaleMode(d.mode);
+      } else if (d.type === 'reconnect') {
+        connect();
+      } else if (d.type === 'focus' && rfb) {
+        rfb.focus();
+      }
+    });
+
     retryBtn.addEventListener('click', connect);
     connect();
   </script>
 </head>
 <body>
-  <div id="banner"><span id="msg">正在连接实时桌面...</span><button id="retryBtn">重新连接</button></div>
+  <div id="banner"><span id="msg">正在连接高清实时画面...</span><button id="retryBtn">立即重连</button></div>
   <div id="screen"></div>
 </body>
 </html>"""
@@ -747,7 +1038,7 @@ def create_workbench_app(data_dir: Path | None = None) -> FastAPI:
         if request.url.query:
             url = f"{url}?{request.url.query}"
         try:
-            async with httpx.AsyncClient(timeout=15.0) as client:
+            async with httpx.AsyncClient(timeout=15.0, trust_env=False) as client:
                 resp = await client.get(url, headers=docker_mgr.auth_headers)
             return Response(
                 content=resp.content,
@@ -757,13 +1048,42 @@ def create_workbench_app(data_dir: Path | None = None) -> FastAPI:
         except Exception as exc:
             raise HTTPException(status_code=502, detail=f"Sandbox noVNC not running yet: {exc}") from exc
 
-    # --- Static Web Console SPA ---
+    # --- Static Web Console SPA (with automatic cache-busting & no-store headers) ---
+    @app.middleware("http")
+    async def disable_spa_stale_cache(request: Request, call_next):
+        resp = await call_next(request)
+        p = request.url.path
+        if p == "/" or p.startswith("/static/"):
+            resp.headers["Cache-Control"] = "no-cache, no-store, must-revalidate"
+            resp.headers["Pragma"] = "no-cache"
+            resp.headers["Expires"] = "0"
+        return resp
+
     if WEB_DIR.exists():
         app.mount("/static", StaticFiles(directory=str(WEB_DIR)), name="static")
 
     @app.get("/")
-    async def serve_index() -> FileResponse:
-        return FileResponse(str(WEB_DIR / "index.html"))
+    async def serve_index() -> Response:
+        index_path = WEB_DIR / "index.html"
+        raw_html = index_path.read_text(encoding="utf-8")
+        ver_parts = []
+        for fname in ("styles.css", "app.js"):
+            fp = WEB_DIR / fname
+            if fp.exists():
+                ver_parts.append(str(fp.stat().st_mtime_ns))
+        ver = str(abs(hash("-".join(ver_parts))))[:10] if ver_parts else "1"
+        versioned = raw_html.replace('href="/static/styles.css"', f'href="/static/styles.css?v={ver}"').replace(
+            'src="/static/app.js"', f'src="/static/app.js?v={ver}"'
+        )
+        return Response(
+            content=versioned,
+            media_type="text/html; charset=utf-8",
+            headers={
+                "Cache-Control": "no-cache, no-store, must-revalidate",
+                "Pragma": "no-cache",
+                "Expires": "0",
+            },
+        )
 
     return app
 
