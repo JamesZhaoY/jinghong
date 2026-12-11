@@ -5,7 +5,10 @@ from __future__ import annotations
 import asyncio
 import hmac
 import os
+import signal
+import time
 from contextlib import asynccontextmanager
+from pathlib import Path
 from typing import Any
 from urllib.parse import quote
 
@@ -56,6 +59,17 @@ class SlotConfigRequest(BaseModel):
     probe_geoip: bool = False
 
 
+def _gateway_runtime_info() -> dict[str, Any]:
+    code_root = Path(os.environ.get("JINGHONG_CODE_ROOT") or Path(__file__).resolve().parent.parent)
+    ver_file = code_root / "VERSION"
+    version = ver_file.read_text(encoding="utf-8").strip().lstrip("v") if ver_file.is_file() else ""
+    return {
+        "version": version,
+        "code_root": str(code_root),
+        "reload_supported": bool(os.environ.get("JINGHONG_RELOAD_FLAG", "").strip()),
+    }
+
+
 @app.get("/health", dependencies=[Depends(verify_internal_token)])
 async def health() -> dict[str, Any]:
     sandbox_ok = False
@@ -71,12 +85,37 @@ async def health() -> dict[str, Any]:
     except Exception as exc:
         sandbox_detail = {"error": str(exc)}
 
+    rt = _gateway_runtime_info()
     return {
         "gateway": "ok",
+        "version": rt["version"],
+        "code_root": rt["code_root"],
+        "reload_supported": rt["reload_supported"],
         "slot_count": proxy_pool.slot_count,
         "active_slots": sum(1 for s in proxy_pool.slots.values() if s.mode != "disabled"),
         "sandbox_reachable": sandbox_ok,
         "sandbox": sandbox_detail,
+    }
+
+
+@app.post("/internal/reload", dependencies=[Depends(verify_internal_token)])
+async def internal_reload() -> dict[str, Any]:
+    flag_raw = os.environ.get("JINGHONG_RELOAD_FLAG", "").strip()
+    if not flag_raw:
+        raise HTTPException(
+            status_code=409,
+            detail="Gateway reload supervisor not enabled; rebuild Docker base image once.",
+        )
+    Path(flag_raw).write_text(f"gateway:{time.time()}\n", encoding="utf-8")
+    loop = asyncio.get_running_loop()
+    loop.call_later(0.35, lambda: os.kill(os.getpid(), signal.SIGTERM))
+    rt = _gateway_runtime_info()
+    return {
+        "ok": True,
+        "service": "proxy-gateway",
+        "reloading": True,
+        "previous_version": rt["version"],
+        "previous_code_root": rt["code_root"],
     }
 
 

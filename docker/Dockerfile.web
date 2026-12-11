@@ -12,7 +12,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 
 RUN groupadd -g 1000 workbench \
     && useradd -m -u 1000 -g 1000 -s /bin/bash workbench \
-    && mkdir -p /app/data/sandbox_root/workspace/scripts /app/data/sandbox_root/artifacts /app/data/rea_env \
+    && mkdir -p /app/data/sandbox_root/workspace/scripts /app/data/sandbox_root/artifacts /app/data/rea_env /app/data/app_runtime \
     && chown -R workbench:workbench /app
 
 WORKDIR /app
@@ -20,12 +20,20 @@ COPY docker/requirements-web.txt /tmp/requirements-web.txt
 RUN pip install --no-cache-dir -r /tmp/requirements-web.txt \
     && rm -f /tmp/requirements-web.txt
 
+COPY compose.yaml /tmp/_jh_fp/compose.yaml
+COPY docker /tmp/_jh_fp/docker
+RUN python3 /tmp/_jh_fp/docker/gen_fingerprint.py /tmp/_jh_fp /app/.docker-fingerprint.json \
+    && chown workbench:workbench /app/.docker-fingerprint.json \
+    && rm -rf /tmp/_jh_fp
+
 COPY --chown=workbench:workbench VERSION /app/VERSION
+COPY --chown=workbench:workbench docker/run-service.sh /app/run-service.sh
 COPY --chown=workbench:workbench host /app/host
 COPY --chown=workbench:workbench web /app/web
+RUN chmod +x /app/run-service.sh
 
 USER workbench
 EXPOSE 10000
 
 ENTRYPOINT ["/usr/bin/tini", "--"]
-CMD ["uvicorn", "host.app:app", "--host", "0.0.0.0", "--port", "10000"]
+CMD ["/app/run-service.sh", "host", "host.app:app", "0.0.0.0", "10000"]

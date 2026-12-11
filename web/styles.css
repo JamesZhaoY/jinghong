@@ -3173,6 +3173,23 @@ html[data-theme="light"] .rt-name .glyph.app-glyph {
   overflow-y: auto;
 }
 
+.rt-docker-warn {
+  margin-top: 4px;
+  padding: 7px 10px;
+  border-radius: 7px;
+  border: 1px solid color-mix(in srgb, var(--warn) 42%, var(--line));
+  background: color-mix(in srgb, var(--warn) 10%, var(--bg));
+  font-size: 11px;
+  line-height: 1.5;
+  color: var(--tx-2);
+}
+
+.rt-docker-warn code {
+  font-family: var(--mono);
+  font-size: 10.5px;
+  color: var(--tx);
+}
+
 .rt-name .glyph svg {
   width: 15px;
   height: 15px;

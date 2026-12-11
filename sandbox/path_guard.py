@@ -3,9 +3,25 @@
 from __future__ import annotations
 
 import os
+import re
 from pathlib import Path
 
 SANDBOX_ROOT = Path(os.environ.get("SANDBOX_ROOT", "/sandbox")).resolve()
+
+
+def normalize_session_id(session_id: str | None) -> str:
+    raw = (session_id or "").strip()
+    if not raw:
+        return "default"
+    cleaned = re.sub(r"[^A-Za-z0-9_.-]+", "_", raw).strip("._-")[:64]
+    return cleaned or "default"
+
+
+def session_matches_scope(candidate: str, scope_id: str) -> bool:
+    """Match an exact session key or any child browser instance (`<run_id>__<browser_id>`)."""
+    scope = normalize_session_id(scope_id)
+    cand = normalize_session_id(candidate)
+    return cand == scope or cand.startswith(f"{scope}__")
 
 
 class SandboxBoundaryError(PermissionError):

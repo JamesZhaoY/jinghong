@@ -61,8 +61,8 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 # Create unprivileged sandbox user (uid=1000) and mount points
 RUN groupadd -g 1000 sandbox \
     && useradd -m -u 1000 -g 1000 -s /bin/bash sandbox \
-    && mkdir -p /sandbox /app /opt/camoufox-cache /opt/rea \
-    && chown -R sandbox:sandbox /sandbox /app /opt/camoufox-cache /opt/rea /home/sandbox
+    && mkdir -p /sandbox /app /opt/camoufox-cache /opt/rea /opt/jinghong-runtime \
+    && chown -R sandbox:sandbox /sandbox /app /opt/camoufox-cache /opt/rea /opt/jinghong-runtime /home/sandbox
 
 WORKDIR /app
 COPY docker/requirements-sandbox.txt /tmp/requirements-sandbox.txt
@@ -71,12 +71,20 @@ RUN pip install --no-cache-dir -r /tmp/requirements-sandbox.txt \
     && python -c "from camoufox.fpgen_model import ensure_fpgen_model; ensure_fpgen_model()" \
     && chmod -R a+rX /usr/local/lib/python3.12/site-packages/fpgen
 
+COPY compose.yaml /tmp/_jh_fp/compose.yaml
+COPY docker /tmp/_jh_fp/docker
+RUN python3 /tmp/_jh_fp/docker/gen_fingerprint.py /tmp/_jh_fp /app/.docker-fingerprint.json \
+    && chown sandbox:sandbox /app/.docker-fingerprint.json \
+    && rm -rf /tmp/_jh_fp
+
 USER sandbox
 ENV HOME=/home/sandbox
 
+COPY --chown=sandbox:sandbox VERSION /app/VERSION
+COPY --chown=sandbox:sandbox docker/run-service.sh /app/run-service.sh
 COPY --chown=sandbox:sandbox sandbox /app/sandbox
 COPY --chown=sandbox:sandbox docker/entrypoint-sandbox.sh /app/entrypoint.sh
-RUN chmod +x /app/entrypoint.sh
+RUN chmod +x /app/entrypoint.sh /app/run-service.sh
 
 EXPOSE 9500
 ENTRYPOINT ["/usr/bin/tini", "--", "/app/entrypoint.sh"]

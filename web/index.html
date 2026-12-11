@@ -93,7 +93,7 @@
     <div class="side-top">
       <div class="brand">
         <b>jinghong</b>
-        <button type="button" class="brand-ver" id="brandVerBadge" title="点击检查 jinghong 版本更新">v1.0.1</button>
+        <button type="button" class="brand-ver" id="brandVerBadge" title="点击检查 jinghong 版本更新">v1.0.2</button>
         <span class="spacer"></span>
         <button type="button" class="side-collapse-btn" id="btnCollapseSidebar" title="隐藏会话菜单栏 (⌘B)" aria-label="隐藏会话菜单栏">
           <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
@@ -459,8 +459,7 @@
             <i class="dot" id="rtDot"></i>
             <div class="rt-sum"><b id="rtCount">--</b><span id="rtCountLabel">检测中</span></div>
             <div class="rt-note">
-              镜像不内置浏览器与逆向引擎，启动后按需下载到 <code>data/</code> 持久卷；
-              此处同时检查已安装版本与上游最新发布，可原地更新。
+              除调整 Docker / 依赖配置外，<code>jinghong</code> 自身更新、Camoufox 与 REA 均持久化于 <code>data/</code> 卷，可在软件内原地热更新，无需重新打包镜像。
             </div>
             <span class="spacer"></span>
             <span class="rt-lastcheck" id="rtLastCheck">尚未检查</span>
@@ -469,7 +468,7 @@
 
           <div class="card">
             <div class="card-h">
-              <span>产品版本 <em>GitHub Releases · JamesZhaoY/jinghong</em></span>
+              <span>产品版本 <em>GitHub Releases · 免重打镜像热更新 · JamesZhaoY/jinghong</em></span>
               <span class="rt-upd-badge hidden" id="appUpdHeaderBadge">有新版本</span>
             </div>
 
@@ -483,19 +482,25 @@
               <div class="rt-meta">
                 <div class="row">
                   <span class="tag ok" id="appVerStateTag">已安装</span>
-                  <span class="k">当前</span><code id="appCurVer">v1.0.1</code>
+                  <span class="k">当前</span><code id="appCurVer">v1.0.2</code>
+                  <span class="tag" id="appRuntimeModeTag">镜像内置</span>
                   <span class="tag upd hidden" id="appUpdBadge">可更新 → <b id="appLatestVer"></b></span>
+                  <span class="tag hidden" id="appHotBadge"></span>
                 </div>
                 <div class="row">
                   <span class="k">发布页</span>
                   <a class="rt-link" id="appRepoLink" href="https://github.com/JamesZhaoY/jinghong/releases" target="_blank" rel="noopener noreferrer">github.com/JamesZhaoY/jinghong/releases</a>
                   <span class="k" id="appVerSub"></span>
                 </div>
+                <div class="rt-docker-warn hidden" id="appDockerWarn"></div>
                 <div class="rt-release-notes hidden" id="appReleaseNotes"></div>
+                <div class="bar hidden" id="appProgressBar"><i id="appProgressFill" style="width:0%"></i></div>
               </div>
               <div class="rt-ops">
+                <button type="button" class="btn ghost sm hidden" id="btnRollbackApp">回滚</button>
                 <button type="button" class="btn ghost sm" id="btnCheckAppUpdate">检查版本</button>
-                <a class="btn sm" id="appReleaseBtn" href="https://github.com/JamesZhaoY/jinghong/releases" target="_blank" rel="noopener noreferrer">前往 Release ↗</a>
+                <button type="button" class="btn sm upd-btn hidden" id="btnApplyAppUpdate">立即更新</button>
+                <a class="btn ghost sm" id="appReleaseBtn" href="https://github.com/JamesZhaoY/jinghong/releases" target="_blank" rel="noopener noreferrer">Release ↗</a>
               </div>
             </div>
           </div>

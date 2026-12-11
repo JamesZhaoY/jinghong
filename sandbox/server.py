@@ -5,6 +5,8 @@ from __future__ import annotations
 import asyncio
 import hmac
 import os
+import signal
+import time
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any
@@ -16,11 +18,13 @@ from pydantic import BaseModel, Field
 from .camoufox_driver import CamoufoxSessionPool, get_camoufox_runtime_info, normalize_session_id, session_matches_scope
 from .code_runner import abort_active_python_procs, run_python_script
 from .path_guard import SANDBOX_ROOT, SandboxBoundaryError, resolve_sandbox_path
+from .protocol_client import ProtocolHttpSessionPool
 from .rea_client import ReaMcpClient, resolve_rea_bin
 
 INTERNAL_TOKEN = os.environ.get("WORKBENCH_INTERNAL_TOKEN", "autowb-local-dev-token")
 
 camoufox_pool = CamoufoxSessionPool()
+protocol_pool = ProtocolHttpSessionPool()
 rea_client = ReaMcpClient()
 _active_action_tasks: dict[asyncio.Task[Any], str] = {}
 
@@ -128,11 +132,42 @@ class ExecPythonRequest(BaseModel):
     timeout_sec: float = 60.0
 
 
+class ProtocolHttpRequest(BaseModel):
+    session_id: str = ""
+    method: str = "GET"
+    url: str
+    headers: dict[str, str] = Field(default_factory=dict)
+    params: dict[str, Any] = Field(default_factory=dict)
+    json_body: Any = None
+    body: str | None = None
+    cookies: dict[str, str] = Field(default_factory=dict)
+    reset_cookies: bool = False
+    proxy_url: str = ""
+    follow_redirects: bool = True
+    save_to_path: str = ""
+    timeout_sec: float = 25.0
+
+
+def _sandbox_runtime_info() -> dict[str, Any]:
+    code_root = Path(os.environ.get("JINGHONG_CODE_ROOT") or Path(__file__).resolve().parent.parent)
+    ver_file = code_root / "VERSION"
+    version = ver_file.read_text(encoding="utf-8").strip().lstrip("v") if ver_file.is_file() else ""
+    return {
+        "version": version,
+        "code_root": str(code_root),
+        "reload_supported": bool(os.environ.get("JINGHONG_RELOAD_FLAG", "").strip()),
+    }
+
+
 @app.get("/health", dependencies=[Depends(verify_token)])
 async def health() -> dict[str, Any]:
     cf_info = get_camoufox_runtime_info()
+    rt = _sandbox_runtime_info()
     return {
         "status": "ok",
+        "version": rt["version"],
+        "code_root": rt["code_root"],
+        "reload_supported": rt["reload_supported"],
         "sandbox_root": str(SANDBOX_ROOT),
         "browser": camoufox_pool.summary_status(),
         "browser_sessions": camoufox_pool.all_sessions_status(),
@@ -140,6 +175,27 @@ async def health() -> dict[str, Any]:
         "camoufox_pin": cf_info["pin"],
         "rea_evidence_count": len(rea_client.evidence_ledger),
         "rea_installed": bool(resolve_rea_bin()),
+    }
+
+
+@app.post("/internal/reload", dependencies=[Depends(verify_token)])
+async def internal_reload() -> dict[str, Any]:
+    flag_raw = os.environ.get("JINGHONG_RELOAD_FLAG", "").strip()
+    if not flag_raw:
+        raise HTTPException(
+            status_code=409,
+            detail="Sandbox reload supervisor not enabled; rebuild Docker base image once.",
+        )
+    Path(flag_raw).write_text(f"sandbox:{time.time()}\n", encoding="utf-8")
+    loop = asyncio.get_running_loop()
+    loop.call_later(0.35, lambda: os.kill(os.getpid(), signal.SIGTERM))
+    rt = _sandbox_runtime_info()
+    return {
+        "ok": True,
+        "service": "sandbox",
+        "reloading": True,
+        "previous_version": rt["version"],
+        "previous_code_root": rt["code_root"],
     }
 
 
@@ -274,7 +330,46 @@ async def browser_close(req: BrowserSessionRequest | None = None) -> dict[str, A
     sid = normalize_session_id(req.session_id if req else "")
     include_children = bool(req.include_children) if req else False
     closed_keys = await camoufox_pool.close_session(sid, include_children=include_children)
-    return {"closed": bool(closed_keys), "closed_sessions": closed_keys, "session_id": sid}
+    cleared_jars = protocol_pool.clear_session(sid, include_children=include_children)
+    return {
+        "closed": bool(closed_keys or cleared_jars),
+        "closed_sessions": closed_keys,
+        "cleared_cookie_jars": cleared_jars,
+        "session_id": sid,
+    }
+
+
+# --- Protocol-First HTTP Probing & Asset Fetching ---
+@app.post("/protocol/request", dependencies=[Depends(verify_token)])
+async def protocol_request(req: ProtocolHttpRequest) -> dict[str, Any]:
+    sid = normalize_session_id(req.session_id)
+    try:
+        return await _run_cancellable(
+            protocol_pool.request(
+                session_id=sid,
+                method=req.method,
+                url=req.url,
+                headers=req.headers or None,
+                params=req.params or None,
+                json_body=req.json_body,
+                body=req.body,
+                cookies=req.cookies or None,
+                reset_cookies=req.reset_cookies,
+                proxy_url=req.proxy_url,
+                follow_redirects=req.follow_redirects,
+                save_to_path=req.save_to_path,
+                timeout_sec=req.timeout_sec,
+            ),
+            session_id=sid,
+        )
+    except HTTPException:
+        raise
+    except SandboxBoundaryError as exc:
+        raise HTTPException(status_code=403, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=str(exc)) from exc
 
 
 @app.post("/browser/goto", dependencies=[Depends(verify_token)])

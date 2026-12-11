@@ -186,6 +186,15 @@ class RuntimeInstallPayload(BaseModel):
     mode: str = "install"
 
 
+class AppUpdatePayload(BaseModel):
+    tag: str = ""
+    force: bool = False
+
+
+class AppRollbackPayload(BaseModel):
+    force: bool = False
+
+
 class BrowserStartPayload(BaseModel):
     session_id: str = ""
     use_slot_id: int = 0
@@ -238,7 +247,12 @@ def create_workbench_app(data_dir: Path | None = None) -> FastAPI:
     )
     rea_provisioner = ReaProvisioner(store.data_dir)
     camoufox_provisioner = CamoufoxProvisioner(store.data_dir, docker_mgr=docker_mgr)
-    app_updater = AppReleaseChecker(PROJECT_ROOT)
+    app_updater = AppReleaseChecker(
+        PROJECT_ROOT,
+        data_dir=store.data_dir,
+        docker_mgr=docker_mgr,
+        orchestrator=orchestrator,
+    )
 
     @asynccontextmanager
     async def lifespan(_app: FastAPI):
@@ -329,6 +343,23 @@ def create_workbench_app(data_dir: Path | None = None) -> FastAPI:
     @app.post("/api/system/app/check-update")
     async def app_check_update() -> dict[str, Any]:
         return await app_updater.check_update_async()
+
+    @app.post("/api/system/app/update")
+    async def app_apply_update(payload: AppUpdatePayload | None = None) -> dict[str, Any]:
+        tag = payload.tag if payload else ""
+        force = payload.force if payload else False
+        try:
+            return app_updater.start_update(tag=tag, force=force)
+        except RuntimeError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+
+    @app.post("/api/system/app/rollback")
+    async def app_rollback(payload: AppRollbackPayload | None = None) -> dict[str, Any]:
+        force = payload.force if payload else False
+        try:
+            return app_updater.start_rollback(force=force)
+        except RuntimeError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
 
     @app.post("/api/system/runtimes/check-updates")
     async def runtimes_check_updates() -> dict[str, Any]:

@@ -8,17 +8,29 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     tini \
     && rm -rf /var/lib/apt/lists/* /usr/share/doc/* /usr/share/man/* /usr/share/info/*
 
-RUN groupadd -g 1000 gateway && useradd -m -u 1000 -g 1000 -s /bin/bash gateway
+RUN groupadd -g 1000 gateway \
+    && useradd -m -u 1000 -g 1000 -s /bin/bash gateway \
+    && mkdir -p /app /opt/jinghong-runtime \
+    && chown -R gateway:gateway /app /opt/jinghong-runtime
 
 WORKDIR /app
 COPY docker/requirements-gateway.txt /tmp/requirements-gateway.txt
 RUN pip install --no-cache-dir -r /tmp/requirements-gateway.txt \
     && rm -f /tmp/requirements-gateway.txt
 
+COPY compose.yaml /tmp/_jh_fp/compose.yaml
+COPY docker /tmp/_jh_fp/docker
+RUN python3 /tmp/_jh_fp/docker/gen_fingerprint.py /tmp/_jh_fp /app/.docker-fingerprint.json \
+    && chown gateway:gateway /app/.docker-fingerprint.json \
+    && rm -rf /tmp/_jh_fp
+
+COPY --chown=gateway:gateway VERSION /app/VERSION
+COPY --chown=gateway:gateway docker/run-service.sh /app/run-service.sh
 COPY --chown=gateway:gateway gateway /app/gateway
+RUN chmod +x /app/run-service.sh
 
 USER gateway
 EXPOSE 10001 19001-19016
 
 ENTRYPOINT ["/usr/bin/tini", "--"]
-CMD ["uvicorn", "gateway.app:app", "--host", "0.0.0.0", "--port", "10001"]
+CMD ["/app/run-service.sh", "gateway", "gateway.app:app", "0.0.0.0", "10001"]

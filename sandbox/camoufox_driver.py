@@ -45,7 +45,7 @@ def get_camoufox_runtime_info() -> dict[str, Any]:
         installed = False
     return {"installed": installed, "path": resolved_path, "pin": pin_info}
 
-from .path_guard import SANDBOX_ROOT, resolve_sandbox_path
+from .path_guard import SANDBOX_ROOT, normalize_session_id, resolve_sandbox_path, session_matches_scope
 
 _ANALYTICS_BLOCK_HOSTS = (
     "google-analytics.com",
@@ -299,21 +299,6 @@ class LiveArtifactCollector:
         m_tmp.write_text(json.dumps(manifest_doc, ensure_ascii=False, indent=2), encoding="utf-8")
         m_tmp.replace(self.manifest_path)
         return manifest_doc
-
-
-def normalize_session_id(session_id: str | None) -> str:
-    raw = (session_id or "").strip()
-    if not raw:
-        return "default"
-    cleaned = re.sub(r"[^A-Za-z0-9_.-]+", "_", raw).strip("._-")[:64]
-    return cleaned or "default"
-
-
-def session_matches_scope(candidate: str, scope_id: str) -> bool:
-    """Match an exact session key or any child browser instance (`<run_id>__<browser_id>`)."""
-    scope = normalize_session_id(scope_id)
-    cand = normalize_session_id(candidate)
-    return cand == scope or cand.startswith(f"{scope}__")
 
 
 _XVFB_BOOT_LOCK = asyncio.Lock()

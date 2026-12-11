@@ -325,6 +325,7 @@ function scheduleBubbleMarkdown(bubble, immediate = false) {
 // --- Semantic Tool Presentation (Prototype .tool aesthetic) ---
 const TOOL_GLYPHS = {
   proxy_allocate_slot: "⇄",
+  protocol_http_request: "⚡",
   browser_open_session: "◉",
   browser_close_session: "✕",
   browser_goto: "↗",
@@ -346,6 +347,9 @@ function describeToolCall(toolName, rawArgs) {
   let target = "";
   if (toolName === "proxy_allocate_slot") {
     target = a.region && a.region !== "any" ? `region=${String(a.region).toUpperCase()}` : "auto";
+  } else if (toolName === "protocol_http_request") {
+    const m = String(a.method || "GET").toUpperCase();
+    target = `${m} ${a.url || ""}`.trim();
   } else if (toolName === "browser_open_session") {
     target = a.capture_id ? String(a.capture_id) : "1440×900";
   } else if (toolName === "browser_close_session") {
@@ -415,6 +419,12 @@ function parseToolResultSummary(toolName, rawPreview) {
   if (toolName === "proxy_allocate_slot") {
     const g = parsed.slot?.geo_profile || {};
     badge = g.ip ? `${g.country_code ? g.country_code + " " : ""}${g.ip}` : parsed.slot?.mode || "ok";
+  } else if (toolName === "protocol_http_request") {
+    if (parsed.fallback_recommended === "browser") {
+      badge = `${parsed.status_code || ""} · 建议降级浏览器`.trim();
+    } else if (parsed.status_code !== undefined) {
+      badge = `HTTP ${parsed.status_code}`;
+    }
   } else if (toolName === "browser_open_session") {
     badge = parsed.capture_id || "ready";
   } else if (toolName === "browser_goto") {
@@ -702,12 +712,68 @@ function updateRuntimeFootIndicator(readyCount, totalCount, updatesCount) {
   $("rtFootVal").textContent = `${readyCount}/${totalCount}${updatesCount > 0 ? " ↑" : ""}`;
 }
 
+let _appReloadWaitActive = false;
+
+function waitForAppReloadComplete(prevVersion = "", prevReleaseId = "") {
+  if (_appReloadWaitActive) return;
+  _appReloadWaitActive = true;
+  let sawRestartOrChange = false;
+  let attempts = 0;
+
+  const pollReload = async () => {
+    attempts += 1;
+    if (attempts > 45) {
+      _appReloadWaitActive = false;
+      toast("等待服务重载超时，请手动刷新页面确认版本", true);
+      refreshReaStatus();
+      return;
+    }
+    try {
+      const resp = await fetch("/api/system/app/version", { cache: "no-store" });
+      if (!resp.ok) {
+        sawRestartOrChange = true;
+        setTimeout(pollReload, 1000);
+        return;
+      }
+      const info = await resp.json();
+      const changed =
+        (prevReleaseId && info.active_release_id !== prevReleaseId) ||
+        (prevVersion && info.current_version !== prevVersion) ||
+        (!prevReleaseId && info.runtime_mode === "overlay");
+      if (info.phase === "reloading" || info.running) {
+        renderAppVersionCard(info);
+        setTimeout(pollReload, 900);
+        return;
+      }
+      if (changed || sawRestartOrChange) {
+        _appReloadWaitActive = false;
+        const verLabel = info.current_version ? `v${String(info.current_version).replace(/^v/i, "")}` : "";
+        toast(`jinghong 已切换至 ${verLabel || "目标版本"}，正在刷新页面…`);
+        setTimeout(() => window.location.reload(), 650);
+        return;
+      }
+      setTimeout(pollReload, 1000);
+    } catch (_) {
+      // Expected brief disconnect while workbench uvicorn reloads
+      sawRestartOrChange = true;
+      setTimeout(pollReload, 1000);
+    }
+  };
+
+  setTimeout(pollReload, 900);
+}
+
 function renderAppVersionCard(appInfo) {
   if (!appInfo) return;
-  const cur = appInfo.current_version ? `v${String(appInfo.current_version).replace(/^v/i, "")}` : "v1.0.1";
+  const cur = appInfo.current_version ? `v${String(appInfo.current_version).replace(/^v/i, "")}` : "v1.0.2";
   const hasUpd = Boolean(appInfo.update_available && appInfo.latest_version);
   const relUrl = appInfo.release_url || appInfo.releases_url || "https://github.com/JamesZhaoY/jinghong/releases";
   const repoLabel = `${appInfo.repo || "JamesZhaoY/jinghong"}/releases`;
+  const isBusy = Boolean(appInfo.running || appInfo.phase === "reloading");
+  const needDockerRebuild = Boolean(appInfo.docker_rebuild_required);
+  const supReady = Boolean(appInfo.reload_supervisor_ready);
+  const canHot = Boolean(appInfo.can_hot_update);
+  const isOverlay = appInfo.runtime_mode === "overlay";
 
   const brandBtn = $("brandVerBadge");
   if (brandBtn) {
@@ -719,6 +785,7 @@ function renderAppVersionCard(appInfo) {
   }
 
   $("rtApp").classList.toggle("has-upd", hasUpd);
+  $("rtApp").classList.toggle("err", appInfo.phase === "error");
   $("appCurVer").textContent = cur;
   $("appRepoLink").href = appInfo.releases_url || relUrl;
   $("appRepoLink").textContent = `github.com/${repoLabel}`;
@@ -726,8 +793,41 @@ function renderAppVersionCard(appInfo) {
   $("appUpdBadge").classList.toggle("hidden", !hasUpd);
   $("appLatestVer").textContent = appInfo.latest_version ? `v${String(appInfo.latest_version).replace(/^v/i, "")}` : "";
 
+  const modeTag = $("appRuntimeModeTag");
+  modeTag.textContent = isOverlay ? "热更新运行" : "镜像内置";
+  modeTag.className = isOverlay ? "tag a" : "tag";
+
+  const hotBadge = $("appHotBadge");
+  if (hasUpd && needDockerRebuild) {
+    hotBadge.className = "tag warn";
+    hotBadge.textContent = "需重建镜像";
+    hotBadge.classList.remove("hidden");
+  } else if (hasUpd && supReady) {
+    hotBadge.className = "tag ok";
+    hotBadge.textContent = "支持在线热更新";
+    hotBadge.classList.remove("hidden");
+  } else if (hasUpd && !supReady) {
+    hotBadge.className = "tag warn";
+    hotBadge.textContent = "需先升级底座";
+    hotBadge.classList.remove("hidden");
+  } else {
+    hotBadge.classList.add("hidden");
+  }
+
   const tagEl = $("appVerStateTag");
-  if (hasUpd) {
+  if (appInfo.phase === "reloading") {
+    tagEl.className = "tag warn";
+    tagEl.textContent = "正在重载";
+  } else if (appInfo.phase === "rolling_back") {
+    tagEl.className = "tag warn";
+    tagEl.textContent = "回滚中";
+  } else if (appInfo.running || appInfo.phase === "updating") {
+    tagEl.className = "tag warn";
+    tagEl.textContent = "更新中";
+  } else if (appInfo.phase === "error") {
+    tagEl.className = "tag err";
+    tagEl.textContent = "更新受阻";
+  } else if (hasUpd) {
     tagEl.className = "tag upd";
     tagEl.textContent = "有新版本";
   } else if (appInfo.last_checked_at && !appInfo.check_error) {
@@ -738,14 +838,35 @@ function renderAppVersionCard(appInfo) {
     tagEl.textContent = "已安装";
   }
 
-  if (appInfo.check_error) {
+  if (isBusy && appInfo.message) {
+    $("appVerSub").textContent = `· ${appInfo.message}`;
+  } else if (appInfo.phase === "error" && appInfo.message) {
+    $("appVerSub").textContent = `· ${appInfo.message}`;
+  } else if (appInfo.check_error) {
     $("appVerSub").textContent = `· ${appInfo.check_error}`;
   } else if (appInfo.latest_tag && hasUpd) {
     $("appVerSub").textContent = `· 最新发布 ${appInfo.release_name || appInfo.latest_tag}`;
   } else if (appInfo.last_checked_at) {
     $("appVerSub").textContent = `· ${fmtRelativeCheck(appInfo.last_checked_at)}`;
   } else {
-    $("appVerSub").textContent = "";
+    $("appVerSub").textContent = isOverlay && appInfo.image_version ? `· 镜像基线 v${appInfo.image_version}` : "";
+  }
+
+  const warnEl = $("appDockerWarn");
+  const rebuildCmd = appInfo.docker_rebuild_command || "git pull && docker compose up -d --build";
+  if (needDockerRebuild) {
+    const filesTxt = (appInfo.changed_docker_files || []).join("、");
+    warnEl.innerHTML =
+      `检测到 Docker / 依赖配置变更` +
+      (filesTxt ? `（<code>${esc(filesTxt)}</code>）` : "") +
+      `，无法跳过镜像打包；请在宿主机执行 <code>${esc(rebuildCmd)}</code> 完成更新。`;
+    warnEl.classList.remove("hidden");
+  } else if (hasUpd && !supReady) {
+    warnEl.innerHTML =
+      `当前容器尚未启用热重载引导，请先在宿主机执行一次 <code>${esc(rebuildCmd)}</code> 升级底座；升级后所有非 Docker 变更均可在软件内一键热更新。`;
+    warnEl.classList.remove("hidden");
+  } else {
+    warnEl.classList.add("hidden");
   }
 
   const notesEl = $("appReleaseNotes");
@@ -756,15 +877,49 @@ function renderAppVersionCard(appInfo) {
     notesEl.classList.add("hidden");
   }
 
+  const progBar = $("appProgressBar");
+  const progFill = $("appProgressFill");
+  if (isBusy) {
+    progBar.classList.remove("hidden");
+    progFill.style.width = `${Math.max(5, Math.min(100, Number(appInfo.progress || 0)))}%`;
+  } else {
+    progBar.classList.add("hidden");
+    progFill.style.width = "0%";
+  }
+
+  const applyBtn = $("btnApplyAppUpdate");
+  const showApply = hasUpd && canHot;
+  applyBtn.classList.toggle("hidden", !showApply && !isBusy);
+  applyBtn.disabled = isBusy || !canHot;
+  applyBtn.textContent =
+    appInfo.phase === "reloading"
+      ? "重载中…"
+      : isBusy
+        ? `${Number(appInfo.progress || 0)}%`
+        : "立即更新";
+
+  const rbBtn = $("btnRollbackApp");
+  const showRb = Boolean(appInfo.can_rollback && supReady);
+  rbBtn.classList.toggle("hidden", !showRb);
+  rbBtn.disabled = isBusy;
+  rbBtn.title = appInfo.rollback_target_version ? `回滚至 v${appInfo.rollback_target_version}` : "回滚上一版本";
+
+  $("btnCheckAppUpdate").disabled = isBusy;
+
   const relBtn = $("appReleaseBtn");
   relBtn.href = relUrl;
-  relBtn.textContent = hasUpd ? "下载新版本 ↗" : "前往 Release ↗";
-  relBtn.classList.toggle("upd-btn", hasUpd);
+  relBtn.textContent = hasUpd && !canHot ? "前往 Release ↗" : "Release ↗";
+  relBtn.classList.toggle("upd-btn", hasUpd && !canHot);
+
+  if (appInfo.phase === "reloading") {
+    waitForAppReloadComplete(appInfo.current_version || "", appInfo.active_release_id || "");
+  }
 }
 
 function renderRuntimeSummary(cf, rea, appInfo = null) {
   const ready = Number(Boolean(cf.installed)) + Number(Boolean(rea.installed));
-  const busy = Boolean(cf.running || rea.running);
+  const appBusy = Boolean(appInfo && (appInfo.running || appInfo.phase === "reloading"));
+  const busy = Boolean(appBusy || cf.running || rea.running);
   const updCount =
     Number(Boolean(cf.installed && !cf.running && cf.update_available)) +
     Number(Boolean(rea.installed && !rea.running && rea.update_available));
@@ -812,13 +967,16 @@ function renderRuntimeSummary(cf, rea, appInfo = null) {
     $("reaLogView").scrollTop = $("reaLogView").scrollHeight;
     $("reaLogHint").textContent = busy
       ? "实时日志"
-      : cf.phase === "error" || rea.phase === "error"
+      : appInfo?.phase === "error" || cf.phase === "error" || rea.phase === "error"
         ? "存在异常"
         : "最新记录";
   } else if (!state.runtimeLogCleared) {
     const defaultLines = [];
     if (appInfo) {
-      defaultLines.push(`[jinghong] 当前版本 v${appInfo.current_version} · Release 源 github.com/${appInfo.repo}/releases`);
+      const modeDesc = appInfo.runtime_mode === "overlay" ? "热更新覆盖卷" : "镜像基线";
+      defaultLines.push(
+        `[jinghong] 当前版本 v${appInfo.current_version}（${modeDesc}）· Release 源 github.com/${appInfo.repo}/releases`
+      );
     }
     if (cf.installed) {
       defaultLines.push(`[camoufox] 已命中持久化缓存 ${cf.version}（${fmtBytes(cf.size_bytes)}），重建镜像自动加载`);
@@ -851,11 +1009,12 @@ async function refreshReaStatus() {
     renderRuntimeCard("rea", rea);
     renderRuntimeSummary(cf, rea, appInfo);
 
-    if (cf.running || rea.running) {
+    if (appInfo?.running || appInfo?.phase === "reloading" || cf.running || rea.running) {
       clearTimeout(_runtimePollTimer);
-      _runtimePollTimer = setTimeout(refreshReaStatus, 1400);
+      _runtimePollTimer = setTimeout(refreshReaStatus, 1000);
     }
   } catch (e) {
+    if (_appReloadWaitActive) return;
     $("rtCountLabel").textContent = "不可用";
     $("reaLogHint").textContent = e.message;
   }
@@ -874,8 +1033,12 @@ async function triggerCheckAppUpdate() {
     if (state.runtimeData.camoufox && state.runtimeData.rea) {
       renderRuntimeSummary(state.runtimeData.camoufox, state.runtimeData.rea, appInfo);
     }
-    if (appInfo.update_available) {
-      toast(`发现 jinghong 新版本 v${appInfo.latest_version}，可前往 GitHub Releases 下载`);
+    if (appInfo.update_available && appInfo.docker_rebuild_required) {
+      toast(`发现新版本 v${appInfo.latest_version}（含 Docker 配置变更，需重建镜像）`);
+    } else if (appInfo.update_available && appInfo.can_hot_update) {
+      toast(`发现新版本 v${appInfo.latest_version}，可点击「立即更新」在线热更新`);
+    } else if (appInfo.update_available) {
+      toast(`发现 jinghong 新版本 v${appInfo.latest_version}`);
     } else if (appInfo.check_error) {
       toast(appInfo.check_error);
     } else {
@@ -889,7 +1052,48 @@ async function triggerCheckAppUpdate() {
   }
 }
 
+async function triggerApplyAppUpdate() {
+  const appInfo = state.runtimeData.app || {};
+  const tag = appInfo.latest_tag || "";
+  state.runtimeLogCleared = false;
+  try {
+    const res = await api("/api/system/app/update", {
+      method: "POST",
+      body: { tag, force: false },
+    });
+    state.runtimeData.app = res;
+    renderAppVersionCard(res);
+    toast(`开始在线热更新 jinghong ${tag || ""}（无需重打镜像）`);
+    refreshReaStatus();
+  } catch (e) {
+    toast(e.message, true);
+    refreshReaStatus();
+  }
+}
+
+async function triggerRollbackApp() {
+  const appInfo = state.runtimeData.app || {};
+  const targetVer = appInfo.rollback_target_version ? `v${appInfo.rollback_target_version}` : "上一版本";
+  if (!window.confirm(`确认回滚 jinghong 至 ${targetVer} 并热重载沙盒、网关与控制台服务吗？`)) return;
+  state.runtimeLogCleared = false;
+  try {
+    const res = await api("/api/system/app/rollback", {
+      method: "POST",
+      body: { force: false },
+    });
+    state.runtimeData.app = res;
+    renderAppVersionCard(res);
+    toast(`正在回滚至 ${targetVer}…`);
+    refreshReaStatus();
+  } catch (e) {
+    toast(e.message, true);
+    refreshReaStatus();
+  }
+}
+
 $("btnCheckAppUpdate").addEventListener("click", triggerCheckAppUpdate);
+$("btnApplyAppUpdate").addEventListener("click", triggerApplyAppUpdate);
+$("btnRollbackApp").addEventListener("click", triggerRollbackApp);
 
 async function triggerCheckRuntimeUpdates() {
   const btn = $("btnRefreshRea");
