@@ -1,0 +1,81 @@
+# Optional HTTPS reverse proxy. Not started unless you run:
+#   docker compose --profile https up -d
+#
+# Plain HTTP on http://<lan-ip>:10000 works without this file at all.
+#
+# Without a domain, Caddy issues on-demand certs from its local CA for whatever LAN IP
+# or *.local hostname a device uses, so IP access works on any address. Those certs are
+# self-signed, so each device must install the root CA once — inherent to TLS without a
+# public domain, not a setup bug. Download it from http://<ip>/caddy-root.crt.
+#
+# To use a public domain instead: change `https://:443` below to your domain and delete
+# the `tls internal { ... }` block. Caddy will then obtain a real Let's Encrypt
+# certificate for it and no device needs the root CA.
+
+{
+	admin off
+	skip_install_trust
+	# We redirect HTTP->HTTPS ourselves so /caddy-root.crt stays downloadable over
+	# plain HTTP for the first-trust bootstrap.
+	auto_https disable_redirects
+
+	# Guard for on-demand issuance: only private/LAN addresses and *.local hostnames
+	# are approved, so nobody who can reach :443 can mint certificates for arbitrary
+	# names.
+	on_demand_tls {
+		ask http://workbench:10000/api/tls/allow
+	}
+}
+
+(console_proxy) {
+	reverse_proxy workbench:10000 {
+		header_up X-Forwarded-Proto {scheme}
+		header_up X-Real-IP {remote_host}
+		# noVNC streams raw framebuffer bytes: never buffer or time out early.
+		flush_interval -1
+		transport http {
+			read_timeout 1h
+			write_timeout 1h
+			dial_timeout 10s
+		}
+	}
+}
+
+(security_headers) {
+	header {
+		Strict-Transport-Security "max-age=31536000"
+		X-Content-Type-Options "nosniff"
+		X-Frame-Options "SAMEORIGIN"
+		Referrer-Policy "same-origin"
+		-Server
+	}
+}
+
+:80 {
+	handle /caddy-root.crt {
+		root * /data/caddy/pki/authorities/local
+		rewrite * /root.crt
+		file_server
+	}
+	handle {
+		redir https://{host}{uri} permanent
+	}
+}
+
+# Catch-all TLS listener: any LAN IP or *.local hostname lands here.
+# For a public domain, replace this address with the domain and drop the tls block.
+https://:443 {
+	tls internal {
+		on_demand
+	}
+
+	encode zstd gzip
+	import security_headers
+	import console_proxy
+
+	log {
+		output stderr
+		format console
+		level WARN
+	}
+}

@@ -93,10 +93,20 @@ async function copyText(text) {
 async function api(path, options = {}) {
   const opts = {
     method: options.method || "GET",
-    headers: { "Content-Type": "application/json", ...(options.headers || {}) },
+    credentials: "same-origin",
+    headers: {
+      "Content-Type": "application/json",
+      "X-Requested-With": "jinghong",
+      ...(options.headers || {}),
+    },
   };
   if (options.body !== undefined) opts.body = JSON.stringify(options.body);
   const resp = await fetch(path, opts);
+  if (resp.status === 401) {
+    const nxt = location.pathname + location.search;
+    location.replace("/login" + (nxt && nxt !== "/" ? "?next=" + encodeURIComponent(nxt) : ""));
+    throw new Error("会话已过期，正在跳转登录…");
+  }
   const data = await resp.json().catch(() => ({}));
   if (!resp.ok) throw new Error(data.detail || data.error || `HTTP ${resp.status}`);
   return data;
@@ -187,6 +197,34 @@ function splitTableRow(line) {
   return trimmed.split("|").map((c) => c.trim());
 }
 
+function buildMarkdownList(items, start, baseIndent) {
+  // Walk the flat item list, grouping children by indentation. Returns rendered HTML plus
+  // the index where this level's items end, so callers can resume from the parent level.
+  const tag = items[start].ordered ? "ol" : "ul";
+  const chunks = [];
+  let i = start;
+  while (i < items.length && items[i].indent >= baseIndent) {
+    if (items[i].indent > baseIndent) {
+      const child = buildMarkdownList(items, i, items[i].indent);
+      chunks.push(child.html);
+      i = child.next;
+      continue;
+    }
+    const it = items[i];
+    let inner = renderInlineMarkdown(it.text);
+    if (it.cont.length) inner += `<br />${it.cont.map(renderInlineMarkdown).join("<br />")}`;
+    i += 1;
+    // Children that immediately follow become a nested list inside this <li>.
+    if (i < items.length && items[i].indent > baseIndent) {
+      const child = buildMarkdownList(items, i, items[i].indent);
+      inner += child.html;
+      i = child.next;
+    }
+    chunks.push(`<li>${inner}</li>`);
+  }
+  return { html: `<${tag} class="md-list">${chunks.join("")}</${tag}>`, next: i };
+}
+
 function renderMarkdown(rawText) {
   const src = String(rawText ?? "").replace(/\r\n/g, "\n");
   if (!src.trim()) return "";
@@ -268,16 +306,32 @@ function renderMarkdown(rawText) {
 
     const listMatch = line.match(/^(\s*)([-*+]|\d+\.)\s+(.*)$/);
     if (listMatch) {
-      const isOrdered = /\d+\./.test(listMatch[2]);
-      const tag = isOrdered ? "ol" : "ul";
+      // Collect the whole list block first so nesting and continuation lines survive.
       const items = [];
       while (i < lines.length) {
-        const m = lines[i].match(/^(\s*)([-*+]|\d+\.)\s+(.*)$/);
-        if (!m) break;
-        items.push(`<li>${renderInlineMarkdown(m[3])}</li>`);
-        i += 1;
+        const cur = lines[i];
+        const m = cur.match(/^(\s*)([-*+]|\d+\.)\s+(.*)$/);
+        if (m) {
+          items.push({
+            indent: m[1].replace(/\t/g, "  ").length,
+            ordered: /\d+\./.test(m[2]),
+            text: m[3],
+            cont: [],
+          });
+          i += 1;
+          continue;
+        }
+        // A deeper-indented plain line continues the item above it (markdown lazy continuation).
+        const prev = items[items.length - 1];
+        if (prev && cur.trim() && /^ {2,}\S/.test(cur) && !/^ {0,3}(?:```|~~~|#{1,4}\s)/.test(cur)) {
+          prev.cont.push(cur.trim());
+          i += 1;
+          continue;
+        }
+        break;
       }
-      out.push(`<${tag} class="md-list">${items.join("")}</${tag}>`);
+      const baseIndent = Math.min(...items.map((it) => it.indent));
+      out.push(buildMarkdownList(items, 0, baseIndent).html);
       continue;
     }
 
@@ -480,12 +534,20 @@ function updateDocumentTitle() {
 }
 
 function syncSidebarVisibility() {
+  if (window.matchMedia("(max-width: 820px)").matches) {
+    const open = document.body.classList.contains("mobile-sidebar-open");
+    $("sessionSidebar").classList.toggle("hidden", !(open && state.currentView === "workspace"));
+    $("sidebarSplitter").classList.add("hidden");
+    syncMobileNav();
+    return;
+  }
   const inWorkspace = state.currentView === "workspace";
   const show = inWorkspace && !state.sidebarCollapsed;
   $("sessionSidebar").classList.toggle("hidden", !show);
   $("sidebarSplitter").classList.toggle("hidden", !show);
   $("btnToggleSidebar").classList.toggle("is-collapsed", state.sidebarCollapsed);
   $("btnToggleSidebar").title = state.sidebarCollapsed ? "展开会话菜单栏 (⌘B)" : "隐藏会话菜单栏 (⌘B)";
+  syncMobileNav();
 }
 
 function setSidebarCollapsed(collapsed) {
@@ -548,6 +610,7 @@ $("btnCollapseSidebar").addEventListener("click", () => setSidebarCollapsed(true
 
 function switchView(viewName) {
   state.currentView = viewName;
+  if (window.matchMedia("(max-width: 820px)").matches) closeMobileSidebar();
   document.body.dataset.view = viewName;
   syncSidebarVisibility();
   updateDocumentTitle();
@@ -572,8 +635,82 @@ document.querySelectorAll(".sb-item[data-view]").forEach((btn) => {
   btn.addEventListener("click", () => switchView(btn.dataset.view));
 });
 
+// --- Mobile: sidebar as an off-canvas drawer + bottom nav wiring ---
+const mobileMq = window.matchMedia("(max-width: 820px)");
+
+function isMobileLayout() {
+  return mobileMq.matches;
+}
+
+function openMobileSidebar() {
+  document.body.classList.add("mobile-sidebar-open");
+  $("mobileScrim").classList.add("show");
+  $("sessionSidebar").classList.remove("hidden");
+  $("sidebarSplitter").classList.add("hidden");
+}
+
+function closeMobileSidebar() {
+  document.body.classList.remove("mobile-sidebar-open");
+  $("mobileScrim").classList.remove("show");
+  if (isMobileLayout()) {
+    $("sessionSidebar").classList.add("hidden");
+    $("sidebarSplitter").classList.add("hidden");
+  }
+}
+
+$("mnavSessions")?.addEventListener("click", () => {
+  if (!isMobileLayout()) {
+    setSidebarCollapsed(!state.sidebarCollapsed);
+    return;
+  }
+  if (document.body.classList.contains("mobile-sidebar-open")) closeMobileSidebar();
+  else {
+    if (state.currentView !== "workspace") switchView("workspace");
+    openMobileSidebar();
+  }
+});
+$("mobileScrim")?.addEventListener("click", closeMobileSidebar);
+
+// On a phone, picking a conversation closes the drawer.
+$("recentRunsList")?.addEventListener("click", (e) => {
+  if (isMobileLayout() && e.target.closest(".run-item, [data-run-id]")) closeMobileSidebar();
+});
+
+// Swipe-left anywhere on the drawer closes it.
+(() => {
+  let startX = 0;
+  let tracking = false;
+  $("sessionSidebar")?.addEventListener("touchstart", (e) => {
+    tracking = isMobileLayout() && e.touches.length === 1;
+    startX = tracking ? e.touches[0].clientX : 0;
+  }, { passive: true });
+  $("sessionSidebar")?.addEventListener("touchend", (e) => {
+    if (!tracking) return;
+    tracking = false;
+    const dx = (e.changedTouches[0]?.clientX || 0) - startX;
+    if (dx < -55) closeMobileSidebar();
+  }, { passive: true });
+})();
+
+mobileMq.addEventListener("change", () => {
+  if (!isMobileLayout()) {
+    closeMobileSidebar();
+    syncSidebarVisibility();
+  } else {
+    $("sessionSidebar").classList.add("hidden");
+    $("sidebarSplitter").classList.add("hidden");
+  }
+  syncMobileNav();
+});
+
+function syncMobileNav() {
+  document.querySelectorAll("#mobileNav [data-view]").forEach((b) => {
+    b.classList.toggle("active", b.dataset.view === state.currentView);
+  });
+}
+
 function switchSettingsTab(target) {
-  const valid = ["providers", "proxies", "rea"].includes(target) ? target : "providers";
+  const valid = ["providers", "proxies", "rea", "security"].includes(target) ? target : "providers";
   state.activeSettingsTab = valid;
   document.querySelectorAll("#setSegBar [data-set]").forEach((b) => {
     b.classList.toggle("on", b.dataset.set === valid);
@@ -582,9 +719,15 @@ function switchSettingsTab(target) {
   $("setPaneProviders").classList.toggle("hidden", valid !== "providers");
   $("setPaneProxies").classList.toggle("hidden", valid !== "proxies");
   $("setPaneRea").classList.toggle("hidden", valid !== "rea");
+  $("setPaneSecurity").classList.toggle("hidden", valid !== "security");
 
   $("setActionsProviders").classList.toggle("hidden", valid !== "providers");
   $("setActionsProxies").classList.toggle("hidden", valid !== "proxies");
+  $("setActionsSecurity").classList.toggle("hidden", valid !== "security");
+  if (valid === "security") {
+    refreshAuthSessions();
+    syncSecurityPosture();
+  }
   $("setActionsRea").classList.toggle("hidden", valid !== "rea");
 
   if (valid === "providers") refreshProviders();
@@ -996,7 +1139,74 @@ function renderRuntimeSummary(cf, rea, appInfo = null) {
   }
 }
 
+const _changelogState = { loaded: false, loading: false, collapsed: false };
+
+function renderChangelogEntry(entry, isLatest, isCurrent) {
+  const ver = esc(entry.version || "");
+  const badges = [];
+  if (isLatest) badges.push('<span class="cl-badge">最新</span>');
+  if (isCurrent) badges.push('<span class="cl-badge">当前版本</span>');
+  const dateHtml = entry.date ? `<span class="cl-date">${esc(entry.date)}</span>` : "";
+  const headHtml = entry.headline ? `<div class="cl-headline">${esc(entry.headline)}</div>` : "";
+  return (
+    `<div class="cl-entry">` +
+      `<div class="cl-entry-head">` +
+        `<span class="cl-ver${isLatest ? " cl-latest" : ""}">${ver}</span>` +
+        badges.join("") +
+        dateHtml +
+      `</div>` +
+      headHtml +
+      `<div class="cl-md">${renderMarkdown(entry.body || "")}</div>` +
+    `</div>`
+  );
+}
+
+async function loadChangelog(force = false) {
+  const body = $("changelogBody");
+  if (!body) return;
+  if (_changelogState.loading) return;
+  if (_changelogState.loaded && !force) return;
+  _changelogState.loading = true;
+  if (!_changelogState.loaded) body.innerHTML = '<div class="changelog-empty">加载中…</div>';
+  try {
+    const data = await api("/api/system/changelog");
+    const entries = Array.isArray(data.entries) ? data.entries : [];
+    if (!entries.length) {
+      body.innerHTML = '<div class="changelog-empty">暂无更新记录</div>';
+      _changelogState.loaded = true;
+      return;
+    }
+    const currentVer = String(data.current || "").replace(/^v/, "");
+    body.innerHTML = entries
+      .map((entry, idx) =>
+        renderChangelogEntry(
+          entry,
+          idx === 0,
+          String(entry.version || "").replace(/^v/, "") === currentVer
+        )
+      )
+      .join("");
+    _changelogState.loaded = true;
+  } catch (e) {
+    body.innerHTML = `<div class="changelog-empty">更新记录加载失败：${esc(e.message || "未知错误")}</div>`;
+  } finally {
+    _changelogState.loading = false;
+  }
+}
+
+function toggleChangelog() {
+  const body = $("changelogBody");
+  const btn = $("btnToggleChangelog");
+  if (!body) return;
+  _changelogState.collapsed = !_changelogState.collapsed;
+  body.classList.toggle("collapsed", _changelogState.collapsed);
+  if (btn) btn.textContent = _changelogState.collapsed ? "展开" : "收起";
+}
+
+$("btnToggleChangelog")?.addEventListener("click", toggleChangelog);
+
 async function refreshReaStatus() {
+  loadChangelog();
   try {
     const [appInfo, cf, rea] = await Promise.all([
       api("/api/system/app/version"),
@@ -1517,7 +1727,14 @@ function connectEventSocket() {
       }
     } catch (_) {}
   };
-  ws.onclose = () => setTimeout(connectEventSocket, 2500);
+  ws.onclose = (ev) => {
+    if (ev && ev.code === 4401) {
+      const nxt = location.pathname + location.search;
+      location.replace("/login" + (nxt && nxt !== "/" ? "?next=" + encodeURIComponent(nxt) : ""));
+      return;
+    }
+    setTimeout(connectEventSocket, 2500);
+  };
 }
 
 // --- Live Thread Subbar (Real Step Progress, Tool Counter & Elapsed Duration) ---
@@ -2975,6 +3192,32 @@ $("btnShowArchivedRuns").addEventListener("click", () => {
 });
 
 let _runSearchTimer = null;
+// Browsers and password managers sometimes autofill the saved console username into
+// plain text inputs despite `autocomplete="off"`. A value appearing here before the
+// user typed anything would silently filter the session list, so drain it once on load.
+(function clearAutofilledFilters() {
+  const fields = ["recentSearchInput", "mailSearchInput", "mailKeywordInput", "mailQueryAddress", "cmdIn"];
+  const drain = () => {
+    fields.forEach((id) => {
+      const el = $(id);
+      if (el && el.value && !el.dataset.userTyped) el.value = "";
+    });
+    state.runSearchQuery = $("recentSearchInput")?.value || "";
+  };
+  // After the browser's own autofill pass, and again once the document is idle.
+  setTimeout(drain, 120);
+  window.addEventListener("load", () => setTimeout(drain, 250));
+  fields.forEach((id) => {
+    const el = $(id);
+    if (!el) return;
+    ["input", "keydown", "paste"].forEach((ev) =>
+      el.addEventListener(ev, () => {
+        el.dataset.userTyped = "1";
+      }, { once: true })
+    );
+  });
+})();
+
 $("recentSearchInput").addEventListener("input", () => {
   state.runSearchQuery = $("recentSearchInput").value;
   clearTimeout(_runSearchTimer);
@@ -4559,6 +4802,205 @@ document.addEventListener("keydown", (e) => {
     switchView(viewMap[e.key]);
   }
 });
+
+// --- Account security (sessions, password, logout) ---
+function fmtSessionAge(tsSec) {
+  if (!tsSec) return "—";
+  const diff = Math.max(0, Math.floor(Date.now() / 1000 - tsSec));
+  if (diff < 60) return "刚刚";
+  if (diff < 3600) return `${Math.floor(diff / 60)} 分钟前`;
+  if (diff < 86400) return `${Math.floor(diff / 3600)} 小时前`;
+  return `${Math.floor(diff / 86400)} 天前`;
+}
+
+function fmtUserAgent(ua) {
+  const raw = String(ua || "").trim();
+  if (!raw) return "未知客户端";
+  const isMobile = /Android|iPhone|iPad|Mobile|HarmonyOS/i.test(raw);
+  const os = /iPhone|iPad/.test(raw) ? "iOS"
+    : /Android/.test(raw) ? "Android"
+    : /Windows/.test(raw) ? "Windows"
+    : /Mac OS X/.test(raw) ? "macOS"
+    : /Linux/.test(raw) ? "Linux"
+    : "未知系统";
+  const browser = /Edg\//.test(raw) ? "Edge"
+    : /Firefox\//.test(raw) ? "Firefox"
+    : /Chrome\//.test(raw) ? "Chrome"
+    : /Safari\//.test(raw) ? "Safari"
+    : "浏览器";
+  return `${browser} · ${os}${isMobile ? " · 移动端" : ""}`;
+}
+
+async function refreshAuthSessions() {
+  const tbody = $("sessionRows");
+  if (!tbody) return;
+  try {
+    const data = await api("/api/auth/sessions", { cache: "no-store" });
+    const rows = data.sessions || [];
+    const current = data.current_id || "";
+    const countEl = $("secSessionCount");
+    if (countEl) countEl.textContent = String(rows.length);
+    const meta = $("secSessionMeta");
+    if (meta) meta.textContent = `服务端会话表 · ${rows.length} 个有效 · 注销即刻失效`;
+    if (!rows.length) {
+      tbody.innerHTML = '<tr><td colspan="5" class="sec-empty">暂无有效会话</td></tr>';
+      return;
+    }
+    tbody.innerHTML = rows
+      .map((s) => {
+        const isMe = s.id === current;
+        const ua = fmtUserAgent(s.ua);
+        const [browser, os, mobile] = ua.split(" · ");
+        return `<tr>
+          <td><span class="sec-sid">${esc(s.id)}</span>${isMe ? ' <span class="tag ok">当前</span>' : ""}</td>
+          <td class="sec-ip">${esc(s.ip || "—")}</td>
+          <td>
+            <span class="sec-client">${esc(browser || "未知")}
+              <span class="sec-client-tag">${esc(os || "—")}</span>
+              ${mobile ? `<span class="sec-client-tag">移动端</span>` : ""}
+            </span>
+          </td>
+          <td>${esc(fmtSessionAge(s.last_seen_at))}</td>
+          <td>${isMe ? "" : `<button type="button" class="btn ghost sm sec-revoke" data-revoke="${esc(s.id)}">踢下线</button>`}</td>
+        </tr>`;
+      })
+      .join("");
+    tbody.querySelectorAll("[data-revoke]").forEach((btn) => {
+      btn.addEventListener("click", async () => {
+        btn.disabled = true;
+        try {
+          await api("/api/auth/sessions/revoke", { method: "POST", body: { session_id: btn.dataset.revoke } });
+          toast("会话已注销");
+          refreshAuthSessions();
+        } catch (err) {
+          toast(err.message, true);
+          btn.disabled = false;
+        }
+      });
+    });
+  } catch (err) {
+    tbody.innerHTML = `<tr><td colspan="5" class="sec-empty" style="color:var(--err);">${esc(err.message)}</td></tr>`;
+  }
+}
+
+// --- Security tab: posture strip, password strength, reveal toggles ---
+function scorePassword(pw) {
+  if (!pw) return 0;
+  let score = 0;
+  if (pw.length >= 8) score++;
+  if (pw.length >= 12) score++;
+  if (/[a-z]/.test(pw) && /[A-Z]/.test(pw)) score++;
+  if (/\d/.test(pw) && /[^A-Za-z0-9]/.test(pw)) score++;
+  // A long passphrase shouldn't be penalised for lacking symbols.
+  if (pw.length >= 16) score = Math.max(score, 3);
+  return Math.min(4, score);
+}
+
+function syncPasswordStrength() {
+  const el = $("pwdStrength");
+  if (!el) return;
+  const pw = $("pwdNew").value;
+  const score = scorePassword(pw);
+  el.dataset.level = String(score);
+  const labels = ["至少 8 位字符", "强度偏弱", "一般", "较强", "很强"];
+  $("pwdStrengthLabel").textContent = pw ? labels[score] : labels[0];
+
+  const confirmEl = $("pwdMatchHint");
+  const confirm = $("pwdNew2").value;
+  if (!confirm) {
+    confirmEl.classList.add("hidden");
+  } else if (confirm === pw) {
+    confirmEl.textContent = "两次输入一致";
+    confirmEl.classList.remove("hidden");
+    confirmEl.classList.add("ok");
+  } else {
+    confirmEl.textContent = "两次输入不一致";
+    confirmEl.classList.remove("hidden", "ok");
+  }
+}
+
+function syncSecurityPosture() {
+  const https = location.protocol === "https:";
+  const dot = $("secHttpsDot");
+  const text = $("secHttpsText");
+  if (!dot || !text) return;
+  // LAN deployments run over plain HTTP by default, so a warning here would be noise.
+  dot.className = "dot " + (https ? "ok" : "");
+  text.innerHTML = https
+    ? "传输已加密 <b class=\"mono\">HTTPS</b>"
+    : "局域网 <b class=\"mono\">HTTP</b> · 仅限可信网络";
+  const shield = $("secShieldIcon");
+  if (shield) shield.classList.remove("warn");
+}
+
+$("pwdNew")?.addEventListener("input", syncPasswordStrength);
+$("pwdNew2")?.addEventListener("input", syncPasswordStrength);
+
+document.querySelectorAll(".sec-peek").forEach((btn) => {
+  btn.addEventListener("click", () => {
+    const input = $(btn.dataset.peek);
+    if (!input) return;
+    input.type = input.type === "password" ? "text" : "password";
+    input.focus();
+  });
+});
+
+fetch("/api/auth/session", { credentials: "same-origin", cache: "no-store" })
+  .then((r) => r.json())
+  .then((d) => {
+    if (d && d.username) $("secAccountName").textContent = d.username;
+  })
+  .catch(() => {});
+
+syncSecurityPosture();
+
+async function doLogout() {
+  try {
+    await fetch("/api/auth/logout", {
+      method: "POST",
+      credentials: "same-origin",
+      headers: { "X-Requested-With": "jinghong" },
+    });
+  } catch (e) {
+    /* navigate anyway — the server-side session may already be gone */
+  }
+  location.replace("/login");
+}
+
+$("pwdForm")?.addEventListener("submit", async (e) => {
+  e.preventDefault();
+  const oldPwd = $("pwdOld").value;
+  const newPwd = $("pwdNew").value;
+  const again = $("pwdNew2").value;
+  const hint = $("pwdHint");
+  hint.classList.add("hidden");
+  if (newPwd.length < 8) return toast("新密码至少需要 8 位", true);
+  if (newPwd !== again) return toast("两次输入的新密码不一致", true);
+  try {
+    await api("/api/auth/password", { method: "POST", body: { old_password: oldPwd, new_password: newPwd } });
+    $("pwdOld").value = $("pwdNew").value = $("pwdNew2").value = "";
+    syncPasswordStrength();
+    hint.classList.remove("hidden");
+    setTimeout(() => hint.classList.add("hidden"), 4000);
+    toast("密码已更新");
+  } catch (err) {
+    toast(err.message, true);
+  }
+});
+
+$("btnRefreshSessions")?.addEventListener("click", refreshAuthSessions);
+
+$("btnRevokeOtherSessions")?.addEventListener("click", async () => {
+  try {
+    const data = await api("/api/auth/sessions/revoke-others", { method: "POST" });
+    toast(`已注销 ${data.revoked || 0} 个其他会话`);
+    refreshAuthSessions();
+  } catch (err) {
+    toast(err.message, true);
+  }
+});
+
+$("btnLogoutAll")?.addEventListener("click", doLogout);
 
 // --- Init ---
 connectEventSocket();

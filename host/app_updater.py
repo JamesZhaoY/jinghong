@@ -29,7 +29,7 @@ import httpx
 
 APP_NAME = "jinghong"
 DEFAULT_GITHUB_REPO = "JamesZhaoY/jinghong"
-DEFAULT_VERSION = "1.0.2"
+DEFAULT_VERSION = "1.1.0"
 DOCKER_REBUILD_CMD = "git pull && docker compose up -d --build"
 
 DOCKER_CONFIG_FILES = (
@@ -55,7 +55,7 @@ _REQUIRED_RUNTIME_FILES = (
 )
 
 _ALLOWED_EXTRACT_PREFIXES = ("host/", "web/", "gateway/", "sandbox/", "docker/")
-_ALLOWED_EXTRACT_EXACT = {"VERSION", "compose.yaml"}
+_ALLOWED_EXTRACT_EXACT = {"VERSION", "compose.yaml", "CHANGELOG.md"}
 
 _SEMVER_RE = re.compile(r"^v?(\d+)(?:\.(\d+))?(?:\.(\d+))?(.*)$")
 
@@ -174,6 +174,7 @@ def extract_release_tarball(tar_bytes: bytes, dest_dir: Path) -> Path:
             "docker",
             "VERSION",
             "compose.yaml",
+            "CHANGELOG.md",
         )
 
         extracted_count = 0

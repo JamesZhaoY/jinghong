@@ -187,6 +187,8 @@ class HostStateStore:
                     "mail_credentials": {},
                     "icloud_masters": {},
                     "icloud_prime_token": "",
+                    "auth": {},
+                    "session_secret": "",
                 }
             )
         else:
@@ -206,6 +208,8 @@ class HostStateStore:
             data.setdefault("mail_credentials", {})
             data.setdefault("icloud_masters", {})
             data.setdefault("icloud_prime_token", "")
+            data.setdefault("auth", {})
+            data.setdefault("session_secret", "")
             return data
 
     def _write_secrets(self, payload: dict[str, Any]) -> None:
@@ -385,6 +389,17 @@ class HostStateStore:
                     created_at REAL NOT NULL,
                     updated_at REAL NOT NULL
                 );
+
+                CREATE TABLE IF NOT EXISTS auth_sessions (
+                    sid_hash TEXT PRIMARY KEY,
+                    created_at REAL NOT NULL,
+                    last_seen_at REAL NOT NULL,
+                    expires_at REAL NOT NULL,
+                    ua TEXT NOT NULL DEFAULT '',
+                    ip TEXT NOT NULL DEFAULT '',
+                    revoked INTEGER NOT NULL DEFAULT 0
+                );
+                CREATE INDEX IF NOT EXISTS idx_auth_sessions_expiry ON auth_sessions(expires_at);
 
                 CREATE TABLE IF NOT EXISTS agent_runs (
                     id TEXT PRIMARY KEY,

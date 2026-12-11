@@ -17,18 +17,21 @@ from urllib.parse import quote
 import httpx
 import websockets
 from fastapi import FastAPI, HTTPException, Request, Response, WebSocket, WebSocketDisconnect
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, JSONResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
 from .agent_orchestrator import AgentOrchestrator
 from .app_updater import AppReleaseChecker
+from .auth import AuthManager, FAILURE_DELAY, auth_disabled, client_key, request_ip
 from .camoufox_provisioner import CamoufoxProvisioner
+from .changelog import read_changelog
 from .docker_manager import DockerSandboxManager
 from .llm_gateway import UnifiedLLMGateway
 from .maildesk_bridge import MaildeskScopedGateway
 from .rea_provisioner import ReaProvisioner
 from .state_db import PROJECT_ROOT, HostStateStore
+from .tls_policy import allow_domain
 
 WEB_DIR = PROJECT_ROOT / "web"
 _IMAGE_EXTS = {".png", ".jpg", ".jpeg", ".gif", ".webp", ".svg"}
@@ -208,6 +211,26 @@ class BrowserSessionPayload(BaseModel):
     include_children: bool = False
 
 
+class LoginPayload(BaseModel):
+    username: str = ""
+    password: str = ""
+    remember: bool = False
+
+
+class SetupPayload(BaseModel):
+    username: str = "admin"
+    password: str = ""
+
+
+class PasswordChangePayload(BaseModel):
+    old_password: str = ""
+    new_password: str = ""
+
+
+class SessionRevokePayload(BaseModel):
+    session_id: str = ""
+
+
 class EventHub:
     """Broadcasts live agent and system events to connected Web Console tabs."""
 
@@ -253,6 +276,7 @@ def create_workbench_app(data_dir: Path | None = None) -> FastAPI:
         docker_mgr=docker_mgr,
         orchestrator=orchestrator,
     )
+    auth = AuthManager(store)
 
     @asynccontextmanager
     async def lifespan(_app: FastAPI):
@@ -269,6 +293,124 @@ def create_workbench_app(data_dir: Path | None = None) -> FastAPI:
     app.state.rea_provisioner = rea_provisioner
     app.state.camoufox_provisioner = camoufox_provisioner
     app.state.app_updater = app_updater
+    app.state.auth = auth
+
+    # --- Authentication (session cookie issued by /api/auth/login) ---
+    def _secure(request: Request) -> bool:
+        return AuthManager.is_secure_request(
+            request.url.scheme, request.headers.get("x-forwarded-proto", "")
+        )
+
+    def _set_session_cookie(response: Response, sid: str, remember: bool, secure: bool) -> None:
+        max_age = 30 * 24 * 3600 if remember else 7 * 24 * 3600
+        response.headers.append(
+            "Set-Cookie", auth.build_cookie(sid, max_age=max_age, secure=secure)
+        )
+
+    @app.get("/api/auth/session")
+    async def auth_session(request: Request) -> dict[str, Any]:
+        sid = auth.sid_from_cookie(request.headers.get("cookie", ""))
+        if auth_disabled():
+            return {"authenticated": True, "auth_disabled": True, "username": auth.username()}
+        return {
+            "authenticated": bool(sid) and auth.validate_session(sid),
+            "auth_disabled": False,
+            "needs_setup": not auth.has_account(),
+            "username": auth.username(),
+        }
+
+    @app.post("/api/auth/setup")
+    async def auth_setup(payload: SetupPayload, request: Request) -> dict[str, Any]:
+        if auth.has_account():
+            raise HTTPException(status_code=409, detail="管理员账号已存在")
+        try:
+            auth.set_account(payload.username, payload.password)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        sid = auth.create_session(ua=request.headers.get("user-agent", ""), ip=request_ip(request))
+        resp = JSONResponse({"authenticated": True, "username": auth.username()})
+        _set_session_cookie(resp, sid, False, _secure(request))
+        return resp
+
+    @app.post("/api/auth/login")
+    async def auth_login(payload: LoginPayload, request: Request) -> Response:
+        if not auth.has_account():
+            return JSONResponse(
+                {"detail": "尚未设置管理员密码", "needs_setup": True}, status_code=428
+            )
+        key = client_key(request)
+        try:
+            ok = auth.check_login(
+                payload.username or auth.username(), payload.password, key
+            )
+        except PermissionError as exc:
+            raise HTTPException(status_code=429, detail=str(exc)) from exc
+        if not ok:
+            # Constant-ish delay so a failure costs the same regardless of which
+            # field was wrong; the check itself runs in the threadpool.
+            await asyncio.sleep(FAILURE_DELAY)
+            raise HTTPException(status_code=401, detail="用户名或密码错误")
+        sid = auth.create_session(
+            ua=request.headers.get("user-agent", ""),
+            ip=request_ip(request),
+            remember=payload.remember,
+        )
+        resp = JSONResponse({"authenticated": True, "username": auth.username()})
+        _set_session_cookie(resp, sid, payload.remember, _secure(request))
+        return resp
+
+    @app.get("/api/tls/allow")
+    async def tls_allow(domain: str = "") -> Response:
+        """Caddy's `ask` hook for on-demand TLS: 2xx approves, 4xx rejects."""
+        ok, host = allow_domain(domain)
+        if not ok:
+            return JSONResponse(
+                {"allow": False, "domain": host, "reason": "仅允许私有地址或 *.local 主机名"},
+                status_code=403,
+            )
+        return JSONResponse({"allow": True, "domain": host})
+
+    @app.post("/api/auth/logout")
+    async def auth_logout(request: Request) -> Response:
+        sid = auth.sid_from_cookie(request.headers.get("cookie", ""))
+        if sid:
+            auth.revoke_session(sid)
+        resp = JSONResponse({"ok": True})
+        resp.headers.append("Set-Cookie", auth.clear_cookie(secure=_secure(request)))
+        return resp
+
+    @app.get("/api/auth/sessions")
+    async def auth_sessions(request: Request) -> dict[str, Any]:
+        current = auth.sid_from_cookie(request.headers.get("cookie", ""))
+        current_id = ""
+        if current:
+            import hashlib as _hl
+
+            current_id = _hl.sha256(current.encode("utf-8")).hexdigest()[:12]
+        return {"sessions": auth.list_sessions(), "current_id": current_id}
+
+    @app.post("/api/auth/sessions/revoke")
+    async def auth_revoke_session(payload: SessionRevokePayload, request: Request) -> dict[str, Any]:
+        if not payload.session_id:
+            raise HTTPException(status_code=400, detail="缺少会话标识")
+        try:
+            removed = auth.revoke_by_prefix(payload.session_id)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        return {"revoked": removed}
+
+    @app.post("/api/auth/sessions/revoke-others")
+    async def auth_revoke_others(request: Request) -> dict[str, Any]:
+        current = auth.sid_from_cookie(request.headers.get("cookie", ""))
+        return {"revoked": auth.revoke_others(current)}
+
+    @app.post("/api/auth/password")
+    async def auth_change_password(payload: PasswordChangePayload) -> dict[str, Any]:
+        try:
+            auth.change_password(payload.old_password, payload.new_password)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        return {"ok": True}
 
     # --- System & Docker Lifecycle ---
     @app.get("/api/system/status")
@@ -339,6 +481,17 @@ def create_workbench_app(data_dir: Path | None = None) -> FastAPI:
     @app.get("/api/system/app/version")
     async def app_version() -> dict[str, Any]:
         return app_updater.status()
+
+    @app.get("/api/system/changelog")
+    async def system_changelog() -> dict[str, Any]:
+        st = app_updater.status()
+        # Prefer the active code root so a hot-updated release ships its own changelog.
+        root = Path(st.get("active_code_root") or PROJECT_ROOT)
+        data = read_changelog(root)
+        if not data["available"] and root != PROJECT_ROOT:
+            data = read_changelog(PROJECT_ROOT)
+        data["current"] = st.get("current_version", "")
+        return data
 
     @app.post("/api/system/app/check-update")
     async def app_check_update() -> dict[str, Any]:
@@ -894,6 +1047,10 @@ def create_workbench_app(data_dir: Path | None = None) -> FastAPI:
     # --- Live Event Bus WebSocket ---
     @app.websocket("/ws/events")
     async def ws_events(ws: WebSocket) -> None:
+        sid = auth.sid_from_cookie(ws.headers.get("cookie", ""))
+        if not (sid and auth.validate_session(sid)):
+            await ws.close(code=4401)
+            return
         await ws.accept()
         hub.clients.add(ws)
         try:
@@ -908,6 +1065,10 @@ def create_workbench_app(data_dir: Path | None = None) -> FastAPI:
     @app.websocket("/novnc/websockify")
     @app.websocket("/websockify")
     async def proxy_novnc_websocket(ws: WebSocket) -> None:
+        sid = auth.sid_from_cookie(ws.headers.get("cookie", ""))
+        if not (sid and auth.validate_session(sid)):
+            await ws.close(code=4401)
+            return
         subprotocols = ws.headers.get("sec-websocket-protocol", "")
         offered = [p.strip() for p in subprotocols.split(",") if p.strip()]
         chosen = "binary" if "binary" in offered else (offered[0] if offered else None)
@@ -1110,6 +1271,49 @@ def create_workbench_app(data_dir: Path | None = None) -> FastAPI:
         except Exception as exc:
             raise HTTPException(status_code=502, detail=f"Sandbox noVNC not running yet: {exc}") from exc
 
+    # --- Session gate: everything except PUBLIC paths requires a valid cookie ---
+    @app.middleware("http")
+    async def require_session(request: Request, call_next):
+        path = request.url.path
+        if auth.is_public(path):
+            return await call_next(request)
+
+        sid = auth.sid_from_cookie(request.headers.get("cookie", ""))
+        if sid and auth.validate_session(sid):
+            return await call_next(request)
+
+        wants_html = "text/html" in (request.headers.get("accept") or "")
+        # Page routes redirect to /login; API and asset routes answer 401 JSON so the
+        # SPA's fetch() handler can react. Unknown non-API GETs count as page loads.
+        is_api = path.startswith("/api/") or path.startswith("/ws/")
+        is_asset = path.startswith("/static/") or path.startswith("/novnc/")
+        unauthorized = JSONResponse(
+            {"detail": "未登录", "authenticated": False, "login_url": "/login"},
+            status_code=401,
+        )
+        if is_api or is_asset:
+            return unauthorized
+        if wants_html or request.method in ("GET", "HEAD"):
+            nxt = request.url.path + (f"?{request.url.query}" if request.url.query else "")
+            target = "/login" + (f"?next={quote(nxt, safe='')}" if nxt and nxt != "/" else "")
+            return RedirectResponse(url=target, status_code=302)
+        return unauthorized
+
+    @app.get("/login")
+    async def serve_login() -> Response:
+        login_path = WEB_DIR / "login.html"
+        if not login_path.exists():
+            return Response(content="login.html missing", media_type="text/plain", status_code=500)
+        return Response(
+            content=login_path.read_text(encoding="utf-8"),
+            media_type="text/html; charset=utf-8",
+            headers={
+                "Cache-Control": "no-cache, no-store, must-revalidate",
+                "Pragma": "no-cache",
+                "Expires": "0",
+            },
+        )
+
     # --- Static Web Console SPA (with automatic cache-busting & no-store headers) ---
     @app.middleware("http")
     async def disable_spa_stale_cache(request: Request, call_next):
@@ -1123,6 +1327,17 @@ def create_workbench_app(data_dir: Path | None = None) -> FastAPI:
 
     if WEB_DIR.exists():
         app.mount("/static", StaticFiles(directory=str(WEB_DIR)), name="static")
+
+    @app.get("/manifest.webmanifest")
+    async def serve_manifest() -> Response:
+        mf = WEB_DIR / "manifest.webmanifest"
+        if not mf.exists():
+            raise HTTPException(status_code=404, detail="manifest missing")
+        return Response(
+            content=mf.read_text(encoding="utf-8"),
+            media_type="application/manifest+json",
+            headers={"Cache-Control": "no-cache"},
+        )
 
     @app.get("/")
     async def serve_index() -> Response:

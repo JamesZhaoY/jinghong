@@ -1,0 +1,391 @@
+<!DOCTYPE html>
+<html lang="zh-CN" data-theme="dark">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+<meta name="theme-color" content="#08090c" />
+<meta name="apple-mobile-web-app-capable" content="yes" />
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+<title>登录 · jinghong</title>
+<link rel="icon" type="image/svg+xml" href="/static/assets/logo.svg" />
+<link rel="apple-touch-icon" href="/static/assets/logo.svg" />
+<style>
+  :root {
+    --bg: #08090c;
+    --bg-panel: #0d0f14;
+    --bg-elev: #12151c;
+    --bg-subtle: #171b24;
+    --line: rgba(255, 255, 255, 0.065);
+    --line-strong: rgba(255, 255, 255, 0.11);
+    --tx: #e9ecf2;
+    --tx-2: #9aa3b2;
+    --tx-3: #5f6776;
+    --accent: #6d7cff;
+    --accent-soft: rgba(109, 124, 255, 0.14);
+    --ok: #35d39b;
+    --err: #f2606d;
+    --r-s: 7px;
+    --r-m: 10px;
+    --r-l: 14px;
+    --shadow: 0 18px 50px rgba(0, 0, 0, 0.45);
+    --sans: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif;
+    --mono: "SF Mono", "JetBrains Mono", ui-monospace, Menlo, Consolas, monospace;
+  }
+  :root[data-theme="light"] {
+    --bg: #f3f4f7;
+    --bg-panel: #ffffff;
+    --bg-elev: #ffffff;
+    --bg-subtle: #f1f2f6;
+    --line: rgba(12, 16, 26, 0.075);
+    --line-strong: rgba(12, 16, 26, 0.13);
+    --tx: #151823;
+    --tx-2: #5a6272;
+    --tx-3: #8b93a3;
+    --accent: #4f5bd5;
+    --accent-soft: rgba(79, 91, 213, 0.09);
+    --err: #d33d4c;
+    --shadow: 0 18px 44px rgba(20, 26, 40, 0.12);
+  }
+  * { box-sizing: border-box; }
+  html, body { height: 100%; }
+  body {
+    margin: 0;
+    min-height: 100dvh;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    padding: 24px 16px calc(24px + env(safe-area-inset-bottom));
+    background:
+      radial-gradient(900px 520px at 50% -12%, rgba(109, 124, 255, 0.13), transparent 70%),
+      var(--bg);
+    color: var(--tx);
+    font-family: var(--sans);
+    font-size: 14px;
+    line-height: 1.5;
+    -webkit-font-smoothing: antialiased;
+    -webkit-text-size-adjust: 100%;
+  }
+  .card {
+    width: 100%;
+    max-width: 384px;
+    background: color-mix(in srgb, var(--bg-panel) 88%, transparent);
+    border: 1px solid var(--line-strong);
+    border-radius: 18px;
+    box-shadow: var(--shadow);
+    padding: 30px 28px 24px;
+    backdrop-filter: blur(14px);
+  }
+  /* This page is standalone and does not load styles.css, so it needs its own
+     visibility utilities — otherwise `class="hidden"` silently does nothing. */
+  [hidden],
+  .hidden {
+    display: none !important;
+  }
+  .brand { display: flex; align-items: center; gap: 10px; margin-bottom: 22px; }
+  .brand img { width: 30px; height: 30px; border-radius: 8px; }
+  .brand b { font-size: 16px; letter-spacing: 0.2px; }
+  .brand span { margin-left: auto; font: 11px var(--mono); color: var(--tx-3); }
+  h1 { margin: 0 0 6px; font-size: 19px; font-weight: 600; letter-spacing: 0.2px; }
+  .sub { margin: 0 0 20px; color: var(--tx-2); font-size: 12.5px; }
+  label { display: block; font-size: 12px; color: var(--tx-2); margin-bottom: 6px; }
+  .field { margin-bottom: 14px; }
+  .input-wrap { position: relative; display: flex; }
+  input[type="text"], input[type="password"] {
+    width: 100%;
+    height: 44px;
+    padding: 0 44px 0 13px;
+    background: var(--bg-subtle);
+    border: 1px solid var(--line);
+    border-radius: var(--r-m);
+    color: var(--tx);
+    /* 16px keeps iOS Safari from zooming the page on focus */
+    font-size: 16px;
+    font-family: inherit;
+    outline: none;
+    transition: border-color 0.14s, background 0.14s;
+    -webkit-appearance: none;
+  }
+  input::placeholder { color: var(--tx-3); font-size: 14px; }
+  input:focus { border-color: var(--accent); background: var(--bg-elev); }
+  input:disabled { opacity: 0.6; }
+  .peek {
+    position: absolute;
+    right: 4px;
+    top: 4px;
+    width: 36px;
+    height: 36px;
+    display: grid;
+    place-items: center;
+    border: 0;
+    border-radius: var(--r-s);
+    background: transparent;
+    color: var(--tx-3);
+    cursor: pointer;
+  }
+  .peek:hover { color: var(--tx); background: var(--bg-hover, rgba(255,255,255,0.06)); }
+  .peek svg { width: 17px; height: 17px; }
+  .row { display: flex; align-items: center; gap: 8px; margin: 4px 0 18px; }
+  .row label { margin: 0; font-size: 12.5px; color: var(--tx-2); cursor: pointer; }
+  .row input[type="checkbox"] {
+    width: 16px; height: 16px; accent-color: var(--accent); margin: 0; cursor: pointer;
+  }
+  .btn {
+    width: 100%;
+    height: 44px;
+    border: 0;
+    border-radius: var(--r-m);
+    background: var(--accent);
+    color: #fff;
+    font-size: 14px;
+    font-weight: 560;
+    letter-spacing: 0.3px;
+    cursor: pointer;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 8px;
+    transition: filter 0.14s, opacity 0.14s;
+  }
+  .btn:hover:not(:disabled) { filter: brightness(1.08); }
+  .btn:disabled { opacity: 0.65; cursor: default; }
+  .spinner {
+    width: 15px; height: 15px; border-radius: 50%;
+    border: 2px solid rgba(255, 255, 255, 0.35);
+    border-top-color: #fff;
+    animation: spin 0.7s linear infinite;
+  }
+  @keyframes spin { to { transform: rotate(360deg); } }
+  .msg {
+    display: none;
+    margin: 0 0 14px;
+    padding: 10px 12px;
+    border-radius: var(--r-m);
+    font-size: 12.5px;
+    background: rgba(242, 96, 109, 0.1);
+    border: 1px solid rgba(242, 96, 109, 0.32);
+    color: var(--err);
+  }
+  .msg.show { display: block; }
+  .msg.info {
+    background: var(--accent-soft);
+    border-color: rgba(109, 124, 255, 0.35);
+    color: var(--tx);
+  }
+  .foot {
+    margin-top: 18px;
+    padding-top: 14px;
+    border-top: 1px solid var(--line);
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    font-size: 11px;
+    color: var(--tx-3);
+  }
+  .foot .dot { width: 6px; height: 6px; border-radius: 50%; background: var(--ok); }
+  @media (max-width: 420px) {
+    body { align-items: flex-start; padding-top: calc(40px + env(safe-area-inset-top)); }
+    .card { padding: 24px 20px 20px; border-radius: 16px; }
+    h1 { font-size: 17.5px; }
+  }
+</style>
+</head>
+<body>
+<main class="card">
+  <div class="brand">
+    <img src="/static/assets/logo.svg" alt="" />
+    <b>jinghong</b>
+    <span id="verLabel">v1.0.2</span>
+  </div>
+
+  <h1 id="title">登录控制台</h1>
+  <p class="sub" id="subtitle">需要身份验证才能访问工作台</p>
+
+  <p class="msg" id="msg" role="alert" aria-live="polite"></p>
+
+  <form id="loginForm" autocomplete="on" novalidate>
+    <div class="field" id="userField">
+      <label for="username">用户名</label>
+      <div class="input-wrap">
+        <input type="text" id="username" name="username" autocomplete="username"
+               autocapitalize="none" autocorrect="off" spellcheck="false" placeholder="admin" />
+      </div>
+    </div>
+
+    <div class="field">
+      <label for="password">密码</label>
+      <div class="input-wrap">
+        <input type="password" id="password" name="password" autocomplete="current-password"
+               placeholder="输入访问密码" required />
+        <button type="button" class="peek" id="btnPeek" aria-label="显示密码" tabindex="-1">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M2.5 12S6 5.5 12 5.5 21.5 12 21.5 12 18 18.5 12 18.5 2.5 12 2.5 12Z" />
+            <circle cx="12" cy="12" r="3" />
+          </svg>
+        </button>
+      </div>
+    </div>
+
+    <div class="field hidden" id="confirmField">
+      <label for="confirm">确认密码</label>
+      <div class="input-wrap">
+        <input type="password" id="confirm" name="confirm" autocomplete="new-password" placeholder="再次输入密码" />
+      </div>
+    </div>
+
+    <div class="row" id="rememberRow">
+      <input type="checkbox" id="remember" name="remember" />
+      <label for="remember">在此设备上保持登录 30 天</label>
+    </div>
+
+    <button type="submit" class="btn" id="btnSubmit">
+      <span class="spinner hidden" id="spin"></span>
+      <span id="btnLabel">登录</span>
+    </button>
+  </form>
+
+  <div class="foot">
+    <span class="dot" id="connDot"></span>
+    <span id="connText">正在检测连接</span>
+  </div>
+</main>
+
+<script>
+(function () {
+  "use strict";
+
+  const $ = (id) => document.getElementById(id);
+  const form = $("loginForm");
+  const msg = $("msg");
+  const spin = $("spin");
+  const btn = $("btnSubmit");
+  const btnLabel = $("btnLabel");
+  const isSetup = new URLSearchParams(location.search).get("setup") === "1";
+  let mode = "login";
+  let alreadyNavigating = false;
+
+  function nextTarget() {
+    const raw = new URLSearchParams(location.search).get("next") || "/";
+    if (!raw.startsWith("/") || raw.startsWith("//") || raw.includes("\\")) return "/";
+    return raw;
+  }
+
+  function showMsg(text, kind) {
+    msg.textContent = text;
+    msg.className = "msg show" + (kind === "info" ? " info" : "");
+  }
+  function hideMsg() {
+    msg.className = "msg";
+    msg.textContent = "";
+  }
+  function busy(on) {
+    btn.disabled = on;
+    spin.classList.toggle("hidden", !on);
+    btnLabel.textContent = on ? (mode === "setup" ? "创建中…" : "验证中…") : (mode === "setup" ? "设置密码并登录" : "登录");
+    [$("username"), $("password"), $("confirm")].forEach((el) => { if (el) el.disabled = on; });
+  }
+
+  function applyMode(next) {
+    mode = next;
+    const setup = next === "setup";
+    $("confirmField").classList.toggle("hidden", !setup);
+    $("confirm").required = setup;
+    $("rememberRow").classList.toggle("hidden", setup);
+    $("password").setAttribute("autocomplete", setup ? "new-password" : "current-password");
+    $("title").textContent = setup ? "设置管理员密码" : "登录控制台";
+    $("subtitle").textContent = setup
+      ? "首次使用，请设置一个至少 8 位的访问密码"
+      : "需要身份验证才能访问工作台";
+    btnLabel.textContent = setup ? "设置密码并登录" : "登录";
+    $("userField").classList.toggle("hidden", false);
+    hideMsg();
+    $("password").focus();
+  }
+
+  // Ask the server whether an account exists yet.
+  fetch("/api/auth/session", { credentials: "same-origin", cache: "no-store" })
+    .then((r) => r.json())
+    .then((data) => {
+      if (data && data.auth_disabled) { location.replace(nextTarget()); return; }
+      if (data && data.authenticated) { location.replace(nextTarget()); return; }
+      if (data && data.needs_setup) { applyMode("setup"); }
+      else { applyMode(isSetup ? "login" : "login"); }
+      if (data && data.username) $("username").value = data.username;
+    })
+    .catch(() => { applyMode("login"); });
+
+  // Theme follows the console's saved preference so the transition feels continuous.
+  try {
+    const t = localStorage.getItem("awb.theme");
+    if (t === "light" || t === "dark") document.documentElement.dataset.theme = t;
+  } catch (e) {}
+
+  // Report the connection honestly: LAN deployments are HTTP by default.
+  (function () {
+    const secure = location.protocol === "https:";
+    const dot = document.getElementById("connDot");
+    const text = document.getElementById("connText");
+    dot.style.background = secure ? "var(--ok)" : "var(--tx-3)";
+    text.textContent = secure
+      ? "HTTPS 加密连接 · 会话存储在服务端"
+      : "局域网 HTTP 连接 · 会话存储在服务端";
+  })();
+
+  $("btnPeek").addEventListener("click", () => {
+    const el = $("password");
+    const showing = el.type === "text";
+    el.type = showing ? "password" : "text";
+    el.focus();
+  });
+
+  form.addEventListener("submit", async (e) => {
+    e.preventDefault();
+    hideMsg();
+    const password = $("password").value;
+    const username = ($("username").value || "").trim() || "admin";
+
+    if (mode === "setup") {
+      if (password.length < 8) { showMsg("密码至少需要 8 位"); return; }
+      if (password !== $("confirm").value) { showMsg("两次输入的密码不一致"); return; }
+    } else if (!password) {
+      showMsg("请输入密码");
+      return;
+    }
+
+    busy(true);
+    try {
+      const url = mode === "setup" ? "/api/auth/setup" : "/api/auth/login";
+      const body = mode === "setup"
+        ? { username, password }
+        : { username, password, remember: $("remember").checked };
+      const resp = await fetch(url, {
+        method: "POST",
+        credentials: "same-origin",
+        headers: { "Content-Type": "application/json", "X-Requested-With": "jinghong" },
+        body: JSON.stringify(body),
+      });
+      const data = await resp.json().catch(() => ({}));
+      if (resp.ok) {
+        // Keep the spinner running through the navigation so the button does not
+        // flicker back to "登录" for a frame; finally only clears it on failure.
+        alreadyNavigating = true;
+        location.replace(nextTarget());
+        return;
+      }
+      if (resp.status === 428 && data.needs_setup) {
+        applyMode("setup");
+        showMsg("尚未设置管理员密码，请先设置", "info");
+        return;
+      }
+      const detail = data.detail || (resp.status === 401 ? "用户名或密码错误" : `请求失败 (${resp.status})`);
+      showMsg(typeof detail === "string" ? detail : "登录失败");
+      $("password").select();
+    } catch (err) {
+      showMsg("网络错误，无法连接服务器");
+    } finally {
+      if (!alreadyNavigating) busy(false);
+    }
+  });
+})();
+</script>
+</body>
+</html>

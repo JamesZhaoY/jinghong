@@ -27,6 +27,7 @@ RUN python3 /tmp/_jh_fp/docker/gen_fingerprint.py /tmp/_jh_fp /app/.docker-finge
     && rm -rf /tmp/_jh_fp
 
 COPY --chown=workbench:workbench VERSION /app/VERSION
+COPY --chown=workbench:workbench CHANGELOG.md /app/CHANGELOG.md
 COPY --chown=workbench:workbench docker/run-service.sh /app/run-service.sh
 COPY --chown=workbench:workbench host /app/host
 COPY --chown=workbench:workbench web /app/web

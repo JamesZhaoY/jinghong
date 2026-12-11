@@ -6,6 +6,11 @@
   <title>jinghong</title>
   <link rel="icon" type="image/svg+xml" href="/static/assets/logo.svg" />
   <link rel="apple-touch-icon" href="/static/assets/logo.svg" />
+  <link rel="manifest" href="/manifest.webmanifest" />
+  <meta name="theme-color" content="#08090c" />
+  <meta name="apple-mobile-web-app-capable" content="yes" />
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+  <meta name="apple-mobile-web-app-title" content="jinghong" />
   <link rel="stylesheet" href="/static/styles.css" />
 </head>
 <body>
@@ -88,6 +93,42 @@
     </div>
   </nav>
 
+  <!-- ================= Mobile bottom navigation (shown ≤820px, replaces the rail) ================= -->
+  <div class="mobile-scrim" id="mobileScrim" aria-hidden="true"></div>
+
+  <nav class="mobile-nav" id="mobileNav" aria-label="移动端导航">
+    <button type="button" class="mnav-btn sb-item active" data-view="workspace" aria-label="工作台">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">
+        <path d="M4 5.5h16M4 12h10M4 18.5h13" />
+      </svg>
+      <span>工作台</span>
+    </button>
+    <button type="button" class="mnav-btn" id="mnavSessions" aria-label="会话列表">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">
+        <rect x="3" y="4" width="18" height="16" rx="2.5" /><path d="M9 4v16" />
+      </svg>
+      <span>会话</span>
+    </button>
+    <button type="button" class="mnav-btn sb-item" data-view="space" aria-label="工作空间">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">
+        <path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2Z" />
+      </svg>
+      <span>文件</span>
+    </button>
+    <button type="button" class="mnav-btn sb-item" data-view="mail" aria-label="邮箱管理">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">
+        <rect x="3" y="5" width="18" height="14" rx="2" /><path d="m3.5 6.5 8.5 6 8.5-6" />
+      </svg>
+      <span>邮箱</span>
+    </button>
+    <button type="button" class="mnav-btn sb-item" data-view="settings" aria-label="系统设置">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">
+        <path d="M4 7h9M17 7h3M4 12h3M11 12h9M4 17h9M17 17h3" /><circle cx="15" cy="7" r="2" /><circle cx="9" cy="12" r="2" /><circle cx="15" cy="17" r="2" />
+      </svg>
+      <span>设置</span>
+    </button>
+  </nav>
+
   <!-- ================= Sidebar: 268px session & folder list (Workbench only) ================= -->
   <aside class="sidebar" id="sessionSidebar">
     <div class="side-top">
@@ -109,7 +150,19 @@
         <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
           <circle cx="11" cy="11" r="7.5" /><path d="m20.5 20.5-4-4" />
         </svg>
-        <input type="text" id="recentSearchInput" placeholder="搜索会话" />
+        <!-- autocomplete=off + the decoy name keep Chrome and password managers from
+             autofilling the saved console username into this session filter. -->
+        <input
+          type="text"
+          id="recentSearchInput"
+          placeholder="搜索会话"
+          autocomplete="off"
+          autocorrect="off"
+          autocapitalize="off"
+          spellcheck="false"
+          name="session-filter"
+          data-form-type="other"
+        />
       </div>
       <div class="side-tabs">
         <button type="button" class="side-tab active" id="btnShowActiveRuns">最近会话</button>
@@ -124,7 +177,7 @@
         </button>
       </div>
       <div class="new-folder-row hidden" id="newFolderRow">
-        <input type="text" id="newFolderInput" class="inline-input" maxlength="60" placeholder="输入目录名称，回车创建…" />
+        <input type="text" id="newFolderInput" class="inline-input" maxlength="60" placeholder="输入目录名称，回车创建…" autocomplete="off" name="folder-name" data-form-type="other" />
         <button type="button" class="btn primary sm" id="btnConfirmNewFolder">创建</button>
         <button type="button" class="btn ghost sm" id="btnCancelNewFolder" title="取消">×</button>
       </div>
@@ -152,7 +205,7 @@
               <span class="crumb">工作台</span>
               <span class="crumb-sep">/</span>
               <span class="t-title" id="activeRunTitle" title="双击重命名当前会话">新任务</span>
-              <input type="text" class="t-title-input hidden" id="activeRunTitleInput" maxlength="120" />
+              <input type="text" class="t-title-input hidden" id="activeRunTitleInput" maxlength="120" autocomplete="off" name="run-title" data-form-type="other" />
               <span class="pill folder-pill hidden" id="activeRunFolderBadge"></span>
               <span class="pill pin hidden" id="activeRunPinnedBadge">置顶</span>
               <button type="button" class="pill archived hidden" id="activeRunArchivedBadge" title="点击恢复至最近会话">已归档 · 恢复</button>
@@ -321,7 +374,7 @@
         <div class="mail-grid">
           <div class="card">
             <div class="card-h">
-              <input type="text" id="mailSearchInput" class="inline-input" placeholder="搜索邮箱、主账号或备注" />
+              <input type="text" id="mailSearchInput" class="inline-input" placeholder="搜索邮箱、主账号或备注" autocomplete="off" name="mail-filter" data-form-type="other" />
               <button type="button" class="btn ghost sm" id="btnRefreshMailList">刷新</button>
             </div>
             <div class="accs" id="mailAccountsList"></div>
@@ -329,8 +382,8 @@
 
           <div class="card">
             <div class="card-h mail-reader-bar">
-              <input type="text" id="mailQueryAddress" class="inline-input mono" placeholder="选择左侧邮箱或输入已导入邮箱地址" />
-              <input type="text" id="mailKeywordInput" class="inline-input mail-kw-input" placeholder="主题关键词" />
+              <input type="text" id="mailQueryAddress" class="inline-input mono" placeholder="选择左侧邮箱或输入已导入邮箱地址" autocomplete="off" name="mail-address" data-form-type="other" />
+              <input type="text" id="mailKeywordInput" class="inline-input mail-kw-input" placeholder="主题关键词" autocomplete="off" name="mail-keyword" data-form-type="other" />
               <select id="mailTopSelect" class="select-quiet" aria-label="拉取数量">
                 <option value="5">5 封</option>
                 <option value="10" selected>10 封</option>
@@ -355,6 +408,7 @@
             <button type="button" class="on" data-set="providers">模型配置</button>
             <button type="button" data-set="proxies">代理配置</button>
             <button type="button" data-set="rea">版本与环境</button>
+            <button type="button" data-set="security">账户安全</button>
           </div>
           <span class="spacer"></span>
 
@@ -371,6 +425,11 @@
 
           <div class="row-actions hidden" id="setActionsRea">
             <button type="button" class="btn primary sm" id="btnRuntimePrimaryAction">检查更新</button>
+          </div>
+
+          <div class="row-actions hidden" id="setActionsSecurity">
+            <button type="button" class="btn ghost sm" id="btnRevokeOtherSessions">退出其他设备</button>
+            <button type="button" class="btn danger sm" id="btnLogoutAll">退出登录</button>
           </div>
         </div>
 
@@ -575,6 +634,156 @@
             </div>
             <pre class="log" id="reaLogView"></pre>
           </div>
+
+          <!-- Changelog -->
+          <div class="card" id="changelogCard">
+            <div class="card-h">
+              <span>更新记录 <em>CHANGELOG.md · 随版本发布</em></span>
+              <div class="sec-card-actions">
+                <button type="button" class="btn ghost sm" id="btnToggleChangelog">收起</button>
+                <a class="btn ghost sm" id="changelogRepoLink" href="https://github.com/JamesZhaoY/jinghong/blob/main/CHANGELOG.md" target="_blank" rel="noopener noreferrer">完整记录 ↗</a>
+              </div>
+            </div>
+            <div class="changelog-body" id="changelogBody">
+              <div class="changelog-empty">加载中…</div>
+            </div>
+          </div>
+        </div>
+
+        <!-- Tab 4: Account Security -->
+        <div class="settings-stack hidden" id="setPaneSecurity">
+          <!-- Security posture strip -->
+          <div class="sec-strip">
+            <div class="sec-shield" id="secShieldIcon" aria-hidden="true">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">
+                <path d="M12 3 5 6v6c0 4.5 3 7.8 7 9 4-1.2 7-4.5 7-9V6l-7-3Z" /><path d="m9 12 2 2 4-4" />
+              </svg>
+            </div>
+            <div class="sec-strip-main">
+              <div class="sec-strip-title">
+                <b>控制台访问受保护</b>
+                <span class="tag ok">已启用登录</span>
+              </div>
+              <div class="sec-facts">
+                <span class="sec-fact"><i class="dot ok"></i>密码 <b class="mono">scrypt</b> 加盐哈希</span>
+                <span class="sec-fact"><i class="dot ok"></i>Cookie <b class="mono">HttpOnly</b> · SameSite</span>
+                <span class="sec-fact" id="secHttpsFact"><i class="dot" id="secHttpsDot"></i><span id="secHttpsText">传输加密检测中</span></span>
+                <span class="sec-fact"><i class="dot ok"></i>会话存储于服务端</span>
+              </div>
+            </div>
+            <div class="sec-strip-stats">
+              <div class="sec-stat">
+                <b id="secSessionCount">—</b>
+                <span>有效会话</span>
+              </div>
+              <div class="sec-stat">
+                <b id="secAccountName" class="sec-account">admin</b>
+                <span>当前账户</span>
+              </div>
+            </div>
+          </div>
+
+          <div class="sec-grid">
+            <!-- Password -->
+            <div class="card sec-card">
+              <div class="card-h">
+                <span>修改密码</span>
+                <em>scrypt · 0600 secrets.json</em>
+              </div>
+              <form id="pwdForm" autocomplete="off" class="sec-form">
+                <div class="field">
+                  <label for="pwdOld">当前密码</label>
+                  <div class="sec-input-wrap">
+                    <input type="password" id="pwdOld" autocomplete="current-password" class="input sec-input" placeholder="输入当前密码" />
+                    <button type="button" class="sec-peek" data-peek="pwdOld" aria-label="显示密码" tabindex="-1">
+                      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">
+                        <path d="M2.5 12S6 5.5 12 5.5 21.5 12 21.5 12 18 18.5 12 18.5 2.5 12 2.5 12Z" /><circle cx="12" cy="12" r="3" />
+                      </svg>
+                    </button>
+                  </div>
+                </div>
+                <div class="field">
+                  <label for="pwdNew">新密码</label>
+                  <div class="sec-input-wrap">
+                    <input type="password" id="pwdNew" autocomplete="new-password" class="input sec-input" placeholder="至少 8 位" />
+                    <button type="button" class="sec-peek" data-peek="pwdNew" aria-label="显示密码" tabindex="-1">
+                      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">
+                        <path d="M2.5 12S6 5.5 12 5.5 21.5 12 21.5 12 18 18.5 12 18.5 2.5 12 2.5 12Z" /><circle cx="12" cy="12" r="3" />
+                      </svg>
+                    </button>
+                  </div>
+                  <div class="sec-strength" id="pwdStrength">
+                    <div class="sec-strength-bars"><i></i><i></i><i></i><i></i></div>
+                    <span id="pwdStrengthLabel">至少 8 位字符</span>
+                  </div>
+                </div>
+                <div class="field">
+                  <label for="pwdNew2">确认新密码</label>
+                  <div class="sec-input-wrap">
+                    <input type="password" id="pwdNew2" autocomplete="new-password" class="input sec-input" placeholder="再次输入新密码" />
+                    <button type="button" class="sec-peek" data-peek="pwdNew2" aria-label="显示密码" tabindex="-1">
+                      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">
+                        <path d="M2.5 12S6 5.5 12 5.5 21.5 12 21.5 12 18 18.5 12 18.5 2.5 12 2.5 12Z" /><circle cx="12" cy="12" r="3" />
+                      </svg>
+                    </button>
+                  </div>
+                  <span class="sec-match hidden" id="pwdMatchHint"></span>
+                </div>
+                <div class="sec-form-actions">
+                  <span class="sec-saved hidden" id="pwdHint">
+                    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m5 12.5 4.5 4.5L19 7" /></svg>
+                    已更新
+                  </span>
+                  <button type="submit" class="btn primary sm" id="btnSavePassword">保存新密码</button>
+                </div>
+              </form>
+            </div>
+
+            <!-- Guidance -->
+            <div class="card sec-card sec-card-tips">
+              <div class="card-h">
+                <span>安全建议</span>
+              </div>
+              <ul class="sec-tips">
+                <li>
+                  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><rect x="4" y="10" width="16" height="10" rx="2" /><path d="M8 10V7a4 4 0 0 1 8 0v3" /></svg>
+                  <div><b>使用 12 位以上强密码</b><span>控制台可驱动浏览器、读写沙盒文件并调用你的 AI 密钥。</span></div>
+                </li>
+                <li>
+                  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M3 3l18 18" /><path d="M10.6 5.1A9.9 9.9 0 0 1 12 5c6 0 9.5 7 9.5 7a17 17 0 0 1-3.3 4.1" /><path d="M6.4 6.4A17.2 17.2 0 0 0 2.5 12S6 19 12 19a9.6 9.6 0 0 0 4.3-1" /></svg>
+                  <div><b>不要在公网开放端口</b><span>外网访问请走 Tailscale 或 Cloudflare Tunnel，不要做端口转发。</span></div>
+                </li>
+                <li>
+                  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><rect x="5" y="2" width="14" height="20" rx="3" /><path d="M11 18h2" /></svg>
+                  <div><b>公共设备用完即退出</b><span>会话在服务端登记，退出后 Cookie 立即失效，不依赖浏览器清理。</span></div>
+                </li>
+                <li>
+                  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3 5 6v6c0 4.5 3 7.8 7 9 4-1.2 7-4.5 7-9V6l-7-3Z" /></svg>
+                  <div><b>定期检查登录会话</b><span>发现不认识的 IP 或客户端时，直接踢下线。</span></div>
+                </li>
+              </ul>
+            </div>
+          </div>
+
+          <!-- Sessions -->
+          <div class="card">
+            <div class="card-h">
+              <span>登录会话 <em id="secSessionMeta">服务端会话表 · 注销即刻失效</em></span>
+              <div class="sec-card-actions">
+                <button type="button" class="btn ghost sm" id="btnRefreshSessions">刷新</button>
+              </div>
+            </div>
+            <div class="table-wrap">
+              <table class="sec-table">
+                <thead>
+                  <tr><th>会话</th><th>IP</th><th>客户端</th><th>最近活跃</th><th></th></tr>
+                </thead>
+                <tbody id="sessionRows">
+                  <tr><td colspan="5" class="sec-empty">加载中…</td></tr>
+                </tbody>
+              </table>
+            </div>
+          </div>
         </div>
       </div>
     </section>
@@ -583,7 +792,7 @@
   <!-- ================= Command Palette (⌘K) ================= -->
   <div class="cmd-backdrop hidden" id="cmdBack">
     <div class="cmd" role="dialog" aria-label="命令面板">
-      <input class="cmd-in" id="cmdIn" placeholder="搜索会话、跳转视图或执行命令…" />
+      <input class="cmd-in" id="cmdIn" placeholder="搜索会话、跳转视图或执行命令…" autocomplete="off" name="command-palette" data-form-type="other" />
       <div class="cmd-list" id="cmdList"></div>
       <div class="cmd-foot">
         <span><kbd>↑↓</kbd> 选择</span>
@@ -637,7 +846,7 @@
       <div class="row-actions">
         <div class="field" style="flex:1;">
           <label>显示名称</label>
-          <input type="text" id="provName" class="input" placeholder="如：Claude 网关 / OpenAI / Gemini" />
+          <input type="text" id="provName" class="input" placeholder="如：Claude 网关 / OpenAI / Gemini" autocomplete="off" name="provider-name" data-form-type="other" />
         </div>
         <div class="field" style="flex:1;">
           <label>协议类型</label>
@@ -651,22 +860,22 @@
       </div>
       <div class="field">
         <label>Base URL（支持本地网关如 http://127.0.0.1:8787 或官方地址）</label>
-        <input type="text" id="provBaseUrl" class="input mono" placeholder="https://api.openai.com/v1" />
+        <input type="text" id="provBaseUrl" class="input mono" placeholder="https://api.openai.com/v1" autocomplete="off" name="provider-url" data-form-type="other" />
       </div>
       <div class="row-actions">
         <div class="field" style="flex:1;">
           <label>API Key（编辑时留空则保留原密钥）</label>
-          <input type="password" id="provApiKey" class="input mono" placeholder="sk-..." />
+          <input type="password" id="provApiKey" class="input mono" placeholder="sk-..." autocomplete="off" data-form-type="other" />
         </div>
         <div class="field" style="flex:1;">
           <label>可选出站代理（直连留空）</label>
-          <input type="text" id="provProxy" class="input mono" placeholder="留空直连" />
+          <input type="text" id="provProxy" class="input mono" placeholder="留空直连" autocomplete="off" name="provider-proxy" data-form-type="other" />
         </div>
       </div>
       <div class="field">
         <label>模型 ID（可手动输入，或点击右侧从目标接口实时拉取清单）</label>
         <div class="row-actions">
-          <input type="text" id="provModel" class="input mono" style="flex:1;" placeholder="claude-sonnet-4-5 / gpt-4.1 / gemini-2.5-pro" />
+          <input type="text" id="provModel" class="input mono" style="flex:1;" placeholder="claude-sonnet-4-5 / gpt-4.1 / gemini-2.5-pro" autocomplete="off" name="provider-model" data-form-type="other" />
           <button type="button" class="btn" id="btnFetchModels">获取模型清单</button>
         </div>
         <div id="fetchedModelsRow" class="hidden" style="margin-top:6px;">
@@ -730,11 +939,11 @@
       <div class="kv-list">
         <div style="font-weight:600;color:var(--tx);">原生 IMAP 收件主账号（零外部服务依赖）</div>
         <div class="row-actions">
-          <input type="text" id="icMasterEmail" class="input" style="flex:1;" placeholder="接收转发的 iCloud 主邮箱 (xxx@icloud.com)" />
-          <input type="password" id="icMasterPwd" class="input" style="flex:1;" placeholder="应用专用密码 (xxxx-xxxx-xxxx-xxxx)" />
+          <input type="text" id="icMasterEmail" class="input" style="flex:1;" placeholder="接收转发的 iCloud 主邮箱 (xxx@icloud.com)" autocomplete="off" name="imap-email" data-form-type="other" />
+          <input type="password" id="icMasterPwd" class="input" style="flex:1;" placeholder="应用专用密码 (xxxx-xxxx-xxxx-xxxx)" autocomplete="off" data-form-type="other" />
         </div>
         <div class="row-actions" style="justify-content:space-between;">
-          <input type="text" id="icMasterHost" class="input mono" style="width:220px;" value="imap.mail.me.com" placeholder="IMAP 服务器" />
+          <input type="text" id="icMasterHost" class="input mono" style="width:220px;" value="imap.mail.me.com" placeholder="IMAP 服务器" autocomplete="off" name="imap-host" data-form-type="other" />
           <button type="button" class="btn primary sm" id="btnSaveICloudMaster">保存 IMAP 主账号</button>
         </div>
         <div id="icMastersSavedList" class="ic-master-list"></div>
@@ -748,8 +957,8 @@
         </summary>
         <div style="display:flex;flex-direction:column;gap:10px;margin-top:10px;">
           <div class="row-actions">
-            <input type="text" id="icPrimeUrlInput" class="input mono" style="flex:1;" placeholder="http://127.0.0.1:8081" />
-            <input type="password" id="icPrimeTokenInput" class="input" style="flex:1;" placeholder="Bearer Token (本机免密可留空)" />
+            <input type="text" id="icPrimeUrlInput" class="input mono" style="flex:1;" placeholder="http://127.0.0.1:8081" autocomplete="off" name="prime-url" data-form-type="other" />
+            <input type="password" id="icPrimeTokenInput" class="input" style="flex:1;" placeholder="Bearer Token (本机免密可留空)" autocomplete="off" data-form-type="other" />
             <button type="button" class="btn sm" id="btnSaveICloudPrimeCfg">连接</button>
           </div>
           <div class="row-actions">

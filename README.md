@@ -21,7 +21,7 @@
 ## 核心特性
 
 1. **纯 Docker 三容器一键启动与严格沙盒隔离 (`compose.yaml`)**
-   - **`jinghong-web` (`127.0.0.1:10000`)**：Web 控制台与 AI 编排控制面，持有 `0600` 密钥库与 SQLite 会话状态（`./data`），不挂载 `docker.sock`。
+   - **`jinghong-web` (`0.0.0.0:10000`)**：Web 控制台与 AI 编排控制面，持有 `0600` 密钥库与 SQLite 会话状态（`./data`），不挂载 `docker.sock`。
    - **`jinghong-sandbox`（纯内网隔离）**：运行于 `internal: true` Docker 隔离网络，无默认公网网卡路由、无法直连宿主机回环服务、`cap_drop: [ALL]`、以非特权用户 (`uid=1000`) 运行。所有工作文件、脚本与抓包产物严格限定在沙盒内部空间 `/sandbox`（`./data/sandbox_root`）内。
    - **`jinghong-gateway`**：多协议代理池与沙盒内部通信桥接网关，内置私网 SSRF 阻断防护。
 
@@ -92,7 +92,7 @@ flowchart LR
 
 | 容器 | 镜像 | 所属网络 | 权限与安全加固 | 核心职责 |
 | :--- | :--- | :--- | :--- | :--- |
-| `jinghong-web` | `jinghong/web:v1` | `egress_net` | `cap_drop: [ALL]`、`no-new-privileges`、无 `docker.sock`、仅绑定 `127.0.0.1:10000` | Web 控制台静态与 API 服务、AI 编排状态机、多协议 LLM 网关、内置双引擎邮箱、Camoufox/REA 运行时下载器、SQLite 与 `0600` 密钥库 |
+| `jinghong-web` | `jinghong/web:v1` | `egress_net` | `cap_drop: [ALL]`、`no-new-privileges`、无 `docker.sock`、默认绑定 `0.0.0.0:10000`（可改回 `127.0.0.1`） | Web 控制台静态与 API 服务、AI 编排状态机、多协议 LLM 网关、内置双引擎邮箱、Camoufox/REA 运行时下载器、SQLite 与 `0600` 密钥库 |
 | `jinghong-gateway` | `jinghong/gateway:v1` | `egress_net` + `sandbox_net` | `cap_drop: [ALL]`、`no-new-privileges`、私网/回环 SSRF 拦截 | 桥接 `workbench` 与 `sandbox` 的 HTTP RPC 与 noVNC WebSocket；托管 16 路本地代理槽位（`:19001–19016`）并按需探测出口 GeoIP |
 | `jinghong-sandbox` | `jinghong/sandbox:v1` | 仅 `sandbox_net`（`internal: true`） | `cap_drop: [ALL]`、`no-new-privileges`、非特权 `uid=1000`、`mem_limit: 4g`、`shm_size: 4gb`、无公网默认路由 | 每会话/多实例独立 `Xvfb + Fluxbox + x11vnc` 与 Camoufox 隐身浏览器进程、HAR 1.2 & JS/WASM 产物采集、REA MCP 常驻逆向引擎、受限 `/sandbox` 文件与 Python 执行 |
 
@@ -325,7 +325,7 @@ cd jinghong
 docker compose up -d --build
 ```
 
-启动完成后打开浏览器访问：**http://127.0.0.1:10000**
+启动完成后打开浏览器访问：**http://localhost:10000**（局域网设备用 `http://<本机IP>:10000`）
 
 停止全部容器：
 
@@ -333,6 +333,72 @@ docker compose up -d --build
 ./stop.sh
 # 或 docker compose down
 ```
+
+---
+
+## 登录鉴权与手机访问
+
+控制台现在需要登录才能访问。首次打开会要求设置管理员密码（至少 8 位），
+也可以用环境变量在启动时预设：
+
+```ini
+JINGHONG_ADMIN_USERNAME=admin
+JINGHONG_ADMIN_PASSWORD=<你的密码>
+```
+
+- 密码用 `hashlib.scrypt` 加盐哈希，只存在宿主浏览器卷里的 `data/secrets.json`（0600），
+  不进 SQLite、不进沙盒、不进日志。
+- 会话是服务端会话表（`auth_sessions`），Cookie 为 `HttpOnly + SameSite=Lax`，经 HTTPS 时再加 `Secure`。
+  注销或「退出其他设备」后服务端立即失效，不依赖浏览器删 Cookie。
+- `/api/*`、`/ws/events`、`/novnc/*` 全部受保护 —— 沙盒浏览器画面不会再被同网段的人直接接管。
+- 同一 IP 15 分钟内 10 次登录失败会锁定 15 分钟。
+
+### 忘记密码
+
+```powershell
+docker exec jinghong-web python -m host.auth reset-password 新密码
+```
+
+### 手机 / 局域网访问
+
+**直接用 IP 就行，不需要任何配置：**
+
+```text
+http://192.168.1.5:10000
+```
+
+控制台默认监听 `0.0.0.0:10000`，同一局域网内的手机、平板、其他电脑打开上面这个地址即可。
+把 `<IP>` 换成本机的局域网地址（`ipconfig` 里「IPv4 地址」那一行）。
+
+首次打开要求设置管理员密码，之后正常登录。
+
+> 只想让本机访问的话，在 `.env` 里设 `WORKBENCH_BIND=127.0.0.1`。
+
+### 需要 HTTPS 时（可选）
+
+局域网内明文 HTTP 意味着同网段的人能嗅探到密码。如果你不放心，或者要用**公网域名**，
+再启用 Caddy 反代：
+
+```powershell
+docker compose --profile https up -d
+```
+
+两种用法：
+
+- **有公网域名** —— 编辑 `docker/caddy/Caddyfile`，把 `https://:443` 改成你的域名、
+  删掉 `tls internal` 块，Caddy 自动申请 Let's Encrypt 证书，零警告。
+- **没有域名、但想要 TLS** —— 直接 `https://<IP>/` 也能用，Caddy 会为该 IP 自签证书。
+  代价是**每台设备要装一次根证书**（浏览器打开 `http://<IP>/caddy-root.crt` 下载，
+  按 [docker/caddy/README.md](docker/caddy/README.md) 安装）。这就是无域名 TLS 的固有成本，
+  不是配置问题。
+
+不启用这个 profile 时，Caddy 容器不会启动，80/443 端口也不会被占用。
+
+> ⚠️ 不要把端口直接映射到公网。这套工作台能驱动浏览器、读写沙盒文件、使用你的 AI 供应商密钥。
+> 外网使用请走 Tailscale 或 Cloudflare Tunnel。
+
+界面在 ≤820px 宽度下会自动切换为移动端布局：图标栏变为底部导航、会话侧栏变为抽屉、
+实时画面变为上下堆叠，弹窗变为底部抽屉。可「添加到主屏幕」以全屏方式使用。
 
 ---
 

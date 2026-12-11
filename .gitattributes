@@ -1,0 +1,21 @@
+# Normalize line endings so shell scripts keep a valid `#!` inside Linux images.
+# A CRLF `#!/usr/bin/env bash` fails at runtime with "bash\r: No such file or directory".
+* text=auto eol=lf
+
+*.sh   text eol=lf
+*.py   text eol=lf
+*.js   text eol=lf
+*.css  text eol=lf
+*.html text eol=lf
+*.md   text eol=lf
+*.yaml text eol=lf
+*.yml  text eol=lf
+VERSION text eol=lf
+
+*.png  binary
+*.jpg  binary
+*.jpeg binary
+*.gif  binary
+*.ico  binary
+*.woff binary
+*.woff2 binary
