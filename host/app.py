@@ -978,6 +978,7 @@ def create_workbench_app(data_dir: Path | None = None) -> FastAPI:
                 "folder_id": str(saved.get("folder_id") or active.folder_id) if saved else active.folder_id,
                 "messages": active.messages,
                 "events": active.events,
+                "usage": dict(active.usage_totals),
             }
         if not saved:
             raise HTTPException(status_code=404, detail="Run not found")

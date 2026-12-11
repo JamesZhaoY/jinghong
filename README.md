@@ -16,6 +16,26 @@
   <img src="https://img.shields.io/badge/Sandbox-Air--Gapped%20Internal%20Net-0d0f14?style=flat-square" alt="Air-Gapped Sandbox" />
 </p>
 
+<p align="center">
+  <a href="https://jameszhaoy.github.io/jinghong/"><img src="https://img.shields.io/badge/%E5%9C%A8%E7%BA%BF%E6%BC%94%E7%A4%BA-GitHub%20Pages-6d7cff?style=flat-square" alt="Live Demo" /></a>
+</p>
+
+---
+
+## 在线演示
+
+**<https://jameszhaoy.github.io/jinghong/>**
+
+无需 Docker、无需配置、无需登录，打开即可看到完整的控制台界面：四个视图、会话目录与拖拽、
+代理池、邮箱取件、账户安全、版本与运行时、更新记录，以及一段完整的任务执行回放
+（工具卡片、深度推理、流式回复、用量统计）。
+
+这是一个**纯静态页面**，所有接口由页面内的 mock 提供，不会连接 Docker、代理、邮箱或任何模型，
+也不会向任何服务器发送数据。它由 `tools/build_demo.py` 在 CI 中从 `web/` 直接生成部署，
+与真实界面同源，不存在第二份 UI。
+
+> 演示页只是界面预览。真正的隔离、代理对齐、热更新等能力需要在本地用 Docker 启动。
+
 ---
 
 ## 核心特性

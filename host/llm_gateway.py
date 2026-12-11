@@ -52,6 +52,12 @@ class NormalizedLLMResponse:
     tool_calls: list[NormalizedToolCall] = field(default_factory=list)
     usage: dict[str, Any] = field(default_factory=dict)
     raw_model: str = ""
+    # Why the model stopped: "stop", "length", "tool_calls", "content_filter", ...
+    # A turn that ends on "length" looks identical to a finished answer unless this is
+    # surfaced, so it is kept even when the content is empty.
+    finish_reason: str = ""
+    # Set when the model produced no tool calls and no usable text — a silent dead end.
+    empty_turn: bool = False
 
 
 def _safe_parse_json_args(raw: Any) -> dict[str, Any]:
@@ -102,6 +108,19 @@ def _strip_endpoint_suffix(base_url: str) -> str:
             b = b[: -len(suffix)].rstrip("/")
             break
     return b
+
+
+def _wants_stream_usage(provider: dict[str, Any]) -> bool:
+    """Whether the provider should be asked to report token usage on streamed responses.
+
+    Defaults to on; a provider can turn it off when its endpoint rejects `stream_options`.
+    """
+    raw = provider.get("stream_usage")
+    if raw is None or raw == "":
+        return True
+    if isinstance(raw, bool):
+        return raw
+    return str(raw).strip().lower() not in ("0", "false", "no", "off")
 
 
 class UnifiedLLMGateway:
@@ -393,6 +412,11 @@ class UnifiedLLMGateway:
         }
         if stream:
             body["stream"] = True
+            # OpenAI-compatible endpoints omit usage from streamed responses unless asked.
+            # Without this the last frame carries no token counts and run cost is unknowable.
+            # Providers that reject unknown fields can opt out with `stream_usage = false`.
+            if _wants_stream_usage(provider):
+                body["stream_options"] = {"include_usage": True}
         if tools:
             body["tools"] = [
                 {
@@ -458,6 +482,7 @@ class UnifiedLLMGateway:
         tc_acc: dict[int, dict[str, str]] = {}
         raw_model = str(provider["model"])
         usage: dict[str, Any] = {}
+        finish_reason = ""
 
         async with client.stream("POST", url, headers=headers, json=body) as resp:
             if resp.status_code >= 400:
@@ -490,6 +515,9 @@ class UnifiedLLMGateway:
                 if chunk.get("usage"):
                     usage = chunk["usage"]
                 for ch in chunk.get("choices") or []:
+                    fr = ch.get("finish_reason")
+                    if fr:
+                        finish_reason = str(fr)
                     delta = ch.get("delta") or {}
                     r_tok = delta.get("reasoning_content") or delta.get("reasoning") or ""
                     if r_tok:
@@ -525,6 +553,8 @@ class UnifiedLLMGateway:
             tool_calls=norm_tcs,
             usage=usage,
             raw_model=raw_model,
+            finish_reason=finish_reason,
+            empty_turn=not norm_tcs and not "".join(content_parts).strip(),
         )
 
     # =========================================================================

@@ -412,7 +412,8 @@ class HostStateStore:
                     is_archived INTEGER NOT NULL DEFAULT 0,
                     folder_id TEXT NOT NULL DEFAULT '',
                     messages_json TEXT NOT NULL DEFAULT '[]',
-                    events_json TEXT NOT NULL DEFAULT '[]'
+                    events_json TEXT NOT NULL DEFAULT '[]',
+                    usage_json TEXT NOT NULL DEFAULT '{}'
                 );
                 """
             )
@@ -444,6 +445,8 @@ class HostStateStore:
                 conn.execute("ALTER TABLE agent_runs ADD COLUMN is_archived INTEGER NOT NULL DEFAULT 0")
             if "folder_id" not in run_cols:
                 conn.execute("ALTER TABLE agent_runs ADD COLUMN folder_id TEXT NOT NULL DEFAULT ''")
+            if "usage_json" not in run_cols:
+                conn.execute("ALTER TABLE agent_runs ADD COLUMN usage_json TEXT NOT NULL DEFAULT '{}'")
 
     def log_audit(self, category: str, action: str, detail: dict[str, Any]) -> None:
         with self._lock, self._connect() as conn:
@@ -1310,6 +1313,7 @@ class HostStateStore:
         messages: list[dict[str, Any]],
         events: list[dict[str, Any]],
         folder_id: str | None = None,
+        usage: dict[str, Any] | None = None,
     ) -> None:
         now = time.time()
         clean_folder = (folder_id or "").strip()
@@ -1320,13 +1324,14 @@ class HostStateStore:
                     clean_folder = ""
             conn.execute(
                 """
-                INSERT INTO agent_runs (id, title, provider_id, status, created_at, updated_at, folder_id, messages_json, events_json)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                INSERT INTO agent_runs (id, title, provider_id, status, created_at, updated_at, folder_id, messages_json, events_json, usage_json)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(id) DO UPDATE SET
                     status=excluded.status,
                     updated_at=excluded.updated_at,
                     messages_json=excluded.messages_json,
-                    events_json=excluded.events_json
+                    events_json=excluded.events_json,
+                    usage_json=excluded.usage_json
                 """,
                 (
                     run_id,
@@ -1338,6 +1343,7 @@ class HostStateStore:
                     clean_folder,
                     json.dumps(messages, ensure_ascii=False),
                     json.dumps(events[-300:], ensure_ascii=False),
+                    json.dumps(usage or {}, ensure_ascii=False),
                 ),
             )
 
@@ -1406,6 +1412,10 @@ class HostStateStore:
         d = self._format_run_row(row)
         d["messages"] = json.loads(d.pop("messages_json", "[]"))
         d["events"] = json.loads(d.pop("events_json", "[]"))
+        try:
+            d["usage"] = json.loads(d.pop("usage_json", "{}") or "{}")
+        except (TypeError, ValueError):
+            d["usage"] = {}
         return d
 
     def update_agent_run_meta(

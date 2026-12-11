@@ -14,3 +14,9 @@ data/*
 .DS_Store
 design/
 tests/
+
+# Generated demo site (built by tools/build_demo.py; deployed from CI, not committed)
+site/
+# Local headless-browser scratch from tools/demo/drive.js
+.chrome-profile/
+.shot*.png

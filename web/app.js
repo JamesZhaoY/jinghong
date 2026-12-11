@@ -1753,7 +1753,26 @@ function updateThreadSubbar() {
     Array.from({ length: totalBars }, (_, idx) => `<i${idx < filled ? ' class="done"' : ""}></i>`).join("");
   const endTs = s.running ? Date.now() / 1000 : s.endedAt || s.startedAt;
   const dur = s.startedAt ? fmtDuration(Math.max(0, endTs - s.startedAt)) : "";
-  $("threadMetaCounter").textContent = dur ? `${s.tools} 次工具调用 · ${dur}` : `${s.tools} 次工具调用`;
+  const parts = [`${s.tools} 次工具调用`];
+  if (dur) parts.push(dur);
+  const usageText = fmtUsageTotals(s.usage);
+  if (usageText) parts.push(usageText);
+  $("threadMetaCounter").textContent = parts.join(" · ");
+}
+
+function fmtTokens(n) {
+  const v = Math.max(0, Math.round(Number(n) || 0));
+  if (v >= 1_000_000) return `${(v / 1_000_000).toFixed(2)}M`;
+  if (v >= 1000) return `${(v / 1000).toFixed(1)}k`;
+  return String(v);
+}
+
+function fmtUsageTotals(usage) {
+  if (!usage || !usage.calls) return "";
+  const p = Number(usage.prompt_tokens || 0);
+  const c = Number(usage.completion_tokens || 0);
+  if (!p && !c) return `${usage.calls} 次调用 · 用量未上报`;
+  return `↑${fmtTokens(p)} ↓${fmtTokens(c)}`;
 }
 
 setInterval(() => {
@@ -2169,6 +2188,12 @@ function renderAgentEvent(ev, isReplay = false) {
     return;
   }
 
+  if (ev.kind === "usage") {
+    if (ev.totals) state.runStats.usage = ev.totals;
+    updateThreadSubbar();
+    return;
+  }
+
   if (ev.kind === "thinking") {
     state.runStats.steps = Math.max(state.runStats.steps, Number(ev.step || 1));
     state.runStats.running = true;
@@ -2396,10 +2421,15 @@ function renderAgentEvent(ev, isReplay = false) {
     if (rawNote) {
       const turn = ensureAssistantTurn(ev);
       const notice = document.createElement("div");
-      notice.className = "turn-error-card";
+      // A completed run is not an error: only a step-cap or a hard stop deserves the
+      // error styling; a normal completion reads better as a quiet note.
+      const isError = isStepCap || ev.status === "stopped" || ev.status === "error";
+      notice.className = isError ? "turn-error-card" : "turn-note-card";
       notice.textContent = isStepCap
         ? `提示：${rawNote}`
-        : `状态说明：${rawNote}`;
+        : isError
+          ? `状态说明：${rawNote}`
+          : rawNote;
       appendNodeToTurn(turn, notice);
       maybeScrollChat(false);
     }
@@ -2463,7 +2493,7 @@ async function sendPrompt() {
     state.currentRunId = targetRunId;
     resetChatState();
     syncActiveSessionBrowserState();
-    state.runStats = { steps: 0, tools: 0, startedAt: Date.now() / 1000, endedAt: 0, running: true };
+    state.runStats = { steps: 0, tools: 0, startedAt: Date.now() / 1000, endedAt: 0, running: true, usage: null };
   }
   try {
     const res = await api("/api/agent/start", {
@@ -2528,7 +2558,7 @@ function resetChatState() {
   state.pendingStepCards = {};
   state.streamingBubbles = {};
   state.streamingReasonings = {};
-  state.runStats = { steps: 0, tools: 0, startedAt: 0, endedAt: 0, running: false };
+  state.runStats = { steps: 0, tools: 0, startedAt: 0, endedAt: 0, running: false, usage: null };
   state.stickToBottom = true;
   $("btnScrollBottom").classList.add("hidden");
   updateThreadSubbar();
@@ -3192,30 +3222,52 @@ $("btnShowArchivedRuns").addEventListener("click", () => {
 });
 
 let _runSearchTimer = null;
-// Browsers and password managers sometimes autofill the saved console username into
-// plain text inputs despite `autocomplete="off"`. A value appearing here before the
-// user typed anything would silently filter the session list, so drain it once on load.
-(function clearAutofilledFilters() {
+// Chrome's password manager and extension password managers fill plain text inputs
+// regardless of `autocomplete="off"`, and they do it asynchronously — often well after
+// `load`, so a one-shot cleanup misses it. Two defenses, both needed:
+//   1. `readonly` until the field is focused. Autofill skips readonly inputs entirely,
+//      which is the only reliable way to stop it rather than to clean up after it.
+//   2. A drain interval for the first few seconds that undoes anything that still lands,
+//      and drops the value from the filter state so it cannot silently filter the list.
+(function hardenFilterInputs() {
   const fields = ["recentSearchInput", "mailSearchInput", "mailKeywordInput", "mailQueryAddress", "cmdIn"];
+
+  fields.forEach((id) => {
+    const el = $(id);
+    if (!el) return;
+    el.setAttribute("readonly", "readonly");
+    const unlock = () => {
+      el.removeAttribute("readonly");
+      el.dataset.userTyped = "1";
+    };
+    el.addEventListener("focus", unlock, { once: true });
+    el.addEventListener("pointerdown", unlock, { once: true });
+    el.addEventListener("keydown", unlock, { once: true });
+  });
+
+  const syncSearchState = () => {
+    const el = $("recentSearchInput");
+    if (el && !el.dataset.userTyped) state.runSearchQuery = "";
+  };
+
   const drain = () => {
     fields.forEach((id) => {
       const el = $(id);
       if (el && el.value && !el.dataset.userTyped) el.value = "";
     });
-    state.runSearchQuery = $("recentSearchInput")?.value || "";
+    syncSearchState();
   };
-  // After the browser's own autofill pass, and again once the document is idle.
+
+  drain();
   setTimeout(drain, 120);
-  window.addEventListener("load", () => setTimeout(drain, 250));
-  fields.forEach((id) => {
-    const el = $(id);
-    if (!el) return;
-    ["input", "keydown", "paste"].forEach((ev) =>
-      el.addEventListener(ev, () => {
-        el.dataset.userTyped = "1";
-      }, { once: true })
-    );
-  });
+  window.addEventListener("load", () => setTimeout(drain, 300));
+
+  let ticks = 0;
+  const timer = setInterval(() => {
+    ticks += 1;
+    drain();
+    if (ticks >= 15) clearInterval(timer);
+  }, 400);
 })();
 
 $("recentSearchInput").addEventListener("input", () => {
@@ -3544,6 +3596,9 @@ window.loadRun = async (rid) => {
     renderAgentEvent(ev, true);
   });
   state.runStats.running = data.status === "running";
+  // Usage is persisted with the run, so a reopened session shows its cumulative cost even
+  // when the `usage` events have already scrolled out of the retained event window.
+  if (data.usage && typeof data.usage === "object") state.runStats.usage = data.usage;
   updateThreadSubbar();
   if (data.status !== "running") {
     if (state.activeAssistantTurn) hideTurnThinking(state.activeAssistantTurn);
