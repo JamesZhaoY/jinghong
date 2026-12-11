@@ -4172,6 +4172,7 @@ $("btnOpenProviderModal").addEventListener("click", () => {
   $("provModel").value = "";
   $("provApiKey").value = "";
   $("provProxy").value = "";
+  $("provVision").checked = false;
   $("fetchedModelsRow").classList.add("hidden");
   $("providerModal").classList.remove("hidden");
 });
@@ -4188,7 +4189,7 @@ function renderProvidersTable() {
             : `<span class="tag">未测试</span>`;
           return `
             <tr>
-              <td class="name">${esc(p.name)} ${p.is_default ? `<span class="tag a">默认</span>` : ""}</td>
+              <td class="name">${esc(p.name)} ${p.is_default ? `<span class="tag a">默认</span>` : ""} ${p.is_vision ? `<span class="tag ok">视觉</span>` : ""}</td>
               <td><span class="tag">${esc(p.protocol)}</span></td>
               <td>
                 <div class="mono" style="color:var(--tx);">${esc(p.model)}</div>
@@ -4231,6 +4232,7 @@ window.editProv = (id) => {
   $("provApiKey").value = "";
   $("provProxy").value = p.proxy_url || "";
   $("provDefault").checked = p.is_default;
+  $("provVision").checked = !!p.is_vision;
   $("fetchedModelsRow").classList.add("hidden");
   $("providerModal").classList.remove("hidden");
 };
@@ -4313,6 +4315,7 @@ $("btnSaveProvider").addEventListener("click", async () => {
         api_key: $("provApiKey").value,
         proxy_url: $("provProxy").value.trim(),
         is_default: $("provDefault").checked,
+        is_vision: $("provVision").checked,
       },
     });
     $("providerModal").classList.add("hidden");

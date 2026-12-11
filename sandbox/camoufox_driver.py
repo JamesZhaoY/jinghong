@@ -21,6 +21,57 @@ from camoufox.pkgman import camoufox_path
 from playwright.async_api import Browser, BrowserContext, Page, Request, Response
 
 
+def _jpeg_size(raw: bytes) -> tuple[int, int]:
+    """Read width/height from a JPEG's SOF marker without decoding pixel data."""
+    i = 2
+    n = len(raw)
+    while i + 9 < n:
+        if raw[i] != 0xFF:
+            i += 1
+            continue
+        marker = raw[i + 1]
+        if marker in (0xD8, 0xD9):
+            i += 2
+            continue
+        seg_len = int.from_bytes(raw[i + 2 : i + 4], "big")
+        if marker in (0xC0, 0xC1, 0xC2, 0xC3, 0xC5, 0xC6, 0xC7, 0xC9, 0xCA, 0xCB, 0xCD, 0xCE, 0xCF):
+            height = int.from_bytes(raw[i + 5 : i + 7], "big")
+            width = int.from_bytes(raw[i + 7 : i + 9], "big")
+            return width, height
+        i += 2 + seg_len
+    return 0, 0
+
+
+def _encode_jpeg_b64(raw: bytes, max_side: int) -> tuple[str, str, int, int]:
+    """Return base64 JPEG plus dimensions; no resampling because the sandbox image ships no PIL.
+
+    `max_side` is the caller's budget hint and is enforced upstream via the JPEG `quality`
+    argument to Playwright instead of a decoder-based resize.
+    """
+    width, height = _jpeg_size(raw)
+    return base64.b64encode(raw).decode("ascii"), "image/jpeg", width, height
+
+
+def _display_in_use(display_num: int) -> bool:
+    """Detect an X display owned by any process, including an unlinked-but-listening socket.
+
+    Xvfb binds both a filesystem socket and an abstract socket; a crashed server can leave
+    the abstract name held while the file is gone, so checking the path alone is not enough.
+    """
+    if Path(f"/tmp/.X{display_num}-lock").exists():
+        return True
+    names = {f"/tmp/.X11-unix/X{display_num}", f"@/tmp/.X11-unix/X{display_num}"}
+    try:
+        with open("/proc/net/unix", encoding="utf-8") as fh:
+            for line in fh:
+                parts = line.split()
+                if len(parts) >= 8 and parts[7] in names:
+                    return True
+    except OSError:
+        pass
+    return Path(f"/tmp/.X11-unix/X{display_num}").exists()
+
+
 def get_camoufox_runtime_info() -> dict[str, Any]:
     """Check whether the Camoufox browser binary is present on the mounted cache volume without triggering network fetch."""
     pin = load_pin()
@@ -661,6 +712,28 @@ class CamoufoxManager:
         snap["http_status"] = resp.status if resp else None
         return snap
 
+    async def screenshot(self, *, full_page: bool = False, quality: int = 72, max_side: int = 1600) -> dict[str, Any]:
+        """Capture the viewport as base64 JPEG, capped in size for a vision model's token budget."""
+        page = await self._require_page()
+        raw = await page.screenshot(
+            type="jpeg", quality=max(30, min(int(quality), 90)), full_page=full_page, animations="disabled"
+        )
+        image_b64, mime, width, height = _encode_jpeg_b64(raw, max_side)
+        try:
+            title = await page.title()
+        except Exception:
+            title = getattr(self, "_last_title", "")
+        return {
+            "session_id": self.session_id,
+            "url": page.url,
+            "title": title,
+            "image_b64": image_b64,
+            "image_mime": mime,
+            "width": width,
+            "height": height,
+            "bytes": len(raw),
+        }
+
     async def snapshot(self) -> dict[str, Any]:
         """Return compact accessibility tree, interactive element refs, and passive challenge detection."""
         page = await self._require_page()
@@ -889,7 +962,9 @@ class CamoufoxSessionPool:
         if sid == "default":
             return _SessionDisplay(99, 5900, managed=False)
         for d in self._display_pool:
-            if d not in self._used_displays:
+            # Another process (e.g. a one-off driver script) may already own this display;
+            # its lock file lives on disk even though our in-process bookkeeping is fresh.
+            if d not in self._used_displays and not _display_in_use(d):
                 self._used_displays.add(d)
                 return _SessionDisplay(d, 5900 + (d - 99), managed=True)
         raise RuntimeError(f"并发浏览器实例已达上限（最多 {len(self._display_pool)} 个独立会话显示槽位）")

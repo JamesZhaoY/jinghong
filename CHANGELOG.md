@@ -3,6 +3,82 @@
 本文件记录 `jinghong` 的版本变更。每次发布同时在 GitHub Releases 打标签，
 应用内的「版本与环境 → 更新记录」会读取本文件。
 
+## v1.2.5 · 2026-12-12
+
+**统一密码生成器：注册/改密不再让模型手拼随机串**
+
+### 新增
+
+- **`password_generate` 工具**（`host/password_gen.py`）：宿主侧用 `secrets` 生成，
+  支持复杂度预设（`low` 10 位 / `medium` 14 位 / `high` 18 位 / `paranoid` 24 位 /
+  `custom`）、显式长度 6–128、位置格式模板（`A` 大写、`a` 小写、`9` 数字、`!` 符号，
+  如 `Aa99!!!!`）、逐类最低数量开关、自定义符号集、排除易混字符
+  （`O/0/o、I/l/1、|` 等）、首字符必须字母、相邻重复上限，以及一次生成 1–10 个
+  互不相同的密码。
+- **`check_password_policy()`**：按站方规则（最小长度、必须含某类字符、符号白名单）
+  校验密码，便于在提交前发现不合规。
+
+### 变更
+
+- 内置提示词第 5 条新增硬约束：任何注册、改密、建号场景的密码都必须由
+  `password_generate` 产生，禁止模型自拟、复用或把明文写死进脚本；批量流程每个
+  case 取唯一密码并随结果记录。工具总数 24 → 25。
+
+### 修复
+
+- 排除易混字符时只过滤了总字符池，各字符类别仍从原始常量取字符，导致仍可能生成
+  含 `0/1/O` 的密码；现在类别池与模板槽位一并过滤。
+
+## v1.2.4 · 2026-12-12
+
+**受控验证码驱动：iframe 内直接读题，宫格验证不再卡超时**
+
+### 新增
+
+- **`captcha_driver` 工具**：直接在 reCAPTCHA / hCaptcha / Turnstile 的 iframe 上读取
+  题目文字与图块坐标，配合 `/sandbox/workspace/captcha/<session>/` 下的命令文件
+  （`commands.json` / `result.json`）执行白名单动作。`solve` 模式自带
+  「读题 → 视觉判图 → 点击 → 复验」循环，默认 4 轮，可调至 8 轮。
+- **沙盒路由** `POST /browser/captcha-driver`（`sandbox/captcha_frame_driver.py`）：
+  `probe` 只读、`apply` 执行批次、`read_commands` 读命令文件。白名单仅允许
+  点图块 / 点复选框 / 提交 / 重载 / 语音 / 输入 / 按键 / 等待，坐标点击被限制在挑战
+  iframe 内，单轮上限 12 条。
+
+### 修复
+
+- **宫格验证超时**：整页截图送视觉模型单次约 60–90 秒，服务端 90 秒读超时被触发时
+  异常信息为空串，表现为工具返回 `{"error": ""}`。改为裁切宫格图后单次约 3–4 秒，
+  判图超时同时放宽到 180 秒。
+- **显示号撞车**：显示槽位分配现在同时检查 `/tmp/.X<n>-lock` 与 `/proc/net/unix`，
+  避免与其它进程残留的 Xvfb 抽象 socket 冲突导致 `Xvfb failed to start`。
+
+### 变更
+
+- 内置提示词规则 4 改为四级顺序：可勾选的验证控件自行勾选 → iframe 挑战走
+  `captcha_driver` → 非 iframe 视觉题走 `vision_solve_captcha` → 最后才
+  `browser_wait_for_human`。工具总数 23 → 24。
+
+## v1.2.3 · 2026-12-11
+
+**验证码视觉辅助模型：遇到人机验证先截图交给多模态模型读题**
+
+### 新增
+
+- **视觉辅助模型**：系统设置 → AI 供应商新增「视觉辅助模型」勾选（`ai_providers.is_vision`，
+  旧库自动迁移），对多个供应商勾选时取最早创建的一条。
+- **`vision_solve_captcha` 工具**：出现文字/算术图片验证码、图形宫格、图标或滑块题时，
+  沙盒截取当前页面（`GET /browser/screenshot`，JPEG）交给视觉模型识别，返回
+  `ANSWER` + `STEPS` 纯文本；视觉模型不持有工具，点击/输入/拖拽仍由主引擎执行并重新快照校验。
+- **四协议原生图片输入**：`vision_complete` 按 `openai_chat` / `openai_responses` /
+  `anthropic_messages` / `gemini_native` 各自的原生图片块发送，不走文本转述。
+
+### 变更
+
+- **内置提示词改为三级顺序**：可勾选的验证控件自行勾选 → 需要读图的先调 `vision_solve_captcha`
+  → 仅当未配置视觉模型、答案套不上或属于页面外硬阻塞（外部 2FA / 扫码 / 支付）才
+  `browser_wait_for_human`；批量注册/验证流程同步该策略，用于降低验证环节的拒绝率。
+- 工具总数 21 → 23（新增 `vision_solve_captcha` 与文档中的 `result_read`），README 提示词清单同步。
+
 ## v1.2.2 · 2026-12-11
 
 **会话切换提速与 Windows 热更新修复**

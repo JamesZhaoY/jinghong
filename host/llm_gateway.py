@@ -339,6 +339,98 @@ class UnifiedLLMGateway:
             "content_preview": resp.content[:240],
         }
 
+    async def vision_complete(
+        self,
+        provider: dict[str, Any],
+        *,
+        system_prompt: str,
+        user_prompt: str,
+        image_b64: str,
+        image_mime: str = "image/png",
+        timeout: float = 90.0,
+    ) -> NormalizedLLMResponse:
+        """Send one image plus a prompt to a vision-capable model, in that provider's native wire format.
+
+        Used by the auxiliary vision model to read CAPTCHA / challenge widgets from a browser
+        screenshot. Deliberately tool-free: the reply is plain text, not a tool call.
+        """
+        prov = self._normalize_provider(provider)
+        protocol = str(prov.get("protocol") or "openai_chat").strip().lower()
+        mime = (image_mime or "image/png").strip()
+        b64 = str(image_b64 or "").strip()
+        if not b64:
+            raise ValueError("缺少图片数据")
+
+        async with httpx.AsyncClient(**self._client_kwargs(prov, timeout)) as client:
+            if protocol == "openai_chat":
+                url, headers, body = self._build_openai_chat_request(
+                    prov, system_prompt, [{"role": "user", "content": user_prompt}], [], stream=False
+                )
+                last = next(m for m in body["messages"] if m["role"] == "user")
+                last["content"] = [
+                    {"type": "text", "text": user_prompt},
+                    {"type": "image_url", "image_url": {"url": f"data:{mime};base64,{b64}"}},
+                ]
+                resp = await client.post(url, headers=headers, json=body)
+                resp.raise_for_status()
+                return self._parse_openai_chat_json(resp.json(), str(prov.get("model") or ""))
+
+            if protocol == "openai_responses":
+                url, headers, body = self._build_openai_responses_request(
+                    prov, system_prompt, [{"role": "user", "content": user_prompt}], [], stream=False
+                )
+                body["input"] = [
+                    {
+                        "role": "user",
+                        "content": [
+                            {"type": "input_text", "text": user_prompt},
+                            {"type": "input_image", "image_url": f"data:{mime};base64,{b64}"},
+                        ],
+                    }
+                ]
+                resp = await client.post(url, headers=headers, json=body)
+                resp.raise_for_status()
+                return self._parse_openai_responses_json(resp.json(), str(prov.get("model") or ""))
+
+            if protocol == "anthropic_messages":
+                url, headers, body = self._build_anthropic_request(
+                    prov, system_prompt, [{"role": "user", "content": user_prompt}], [], stream=False
+                )
+                body["messages"] = [
+                    {
+                        "role": "user",
+                        "content": [
+                            {
+                                "type": "image",
+                                "source": {"type": "base64", "media_type": mime, "data": b64},
+                            },
+                            {"type": "text", "text": user_prompt},
+                        ],
+                    }
+                ]
+                resp = await client.post(url, headers=headers, json=body)
+                resp.raise_for_status()
+                return self._parse_anthropic_json(resp.json(), str(prov.get("model") or ""))
+
+            if protocol == "gemini_native":
+                url, headers, body = self._build_gemini_request(
+                    prov, system_prompt, [{"role": "user", "content": user_prompt}], [], stream=False
+                )
+                body["contents"] = [
+                    {
+                        "role": "user",
+                        "parts": [
+                            {"text": user_prompt},
+                            {"inlineData": {"mimeType": mime, "data": b64}},
+                        ],
+                    }
+                ]
+                resp = await client.post(url, headers=headers, json=body)
+                resp.raise_for_status()
+                return self._parse_gemini_json(resp.json(), str(prov.get("model") or ""))
+
+            raise ValueError(f"Unsupported AI provider protocol: {protocol}")
+
     # =========================================================================
     # 1. OpenAI Chat Completions (`/chat/completions`) — Non-Stream & Stream
     # =========================================================================

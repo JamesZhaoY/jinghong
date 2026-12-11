@@ -95,6 +95,7 @@ class ProviderPayload(BaseModel):
     proxy_url: str = ""
     max_tokens: int = 4096
     is_default: bool = False
+    is_vision: bool = False
 
 
 class ProviderFetchModelsPayload(BaseModel):
@@ -553,6 +554,7 @@ def create_workbench_app(data_dir: Path | None = None) -> FastAPI:
             proxy_url=payload.proxy_url,
             max_tokens=payload.max_tokens,
             is_default=payload.is_default,
+            is_vision=payload.is_vision,
         )
         return {"provider": item}
 
