@@ -10,7 +10,7 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/JamesZhaoY/jinghong/releases"><img src="https://img.shields.io/github/v/release/JamesZhaoY/jinghong?include_prereleases&style=flat-square&color=6d7cff" alt="Latest Release" /></a>
+  <a href="https://github.com/JamesZhaoY/jinghong/releases"><img src="https://img.shields.io/github/v/release/JamesZhaoY/jinghong?style=flat-square&color=6d7cff" alt="Latest Release" /></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-35d39b?style=flat-square" alt="MIT License" /></a>
   <img src="https://img.shields.io/badge/Docker-3--Container%20Isolated-35d39b?style=flat-square" alt="Docker 3-Container" />
   <img src="https://img.shields.io/badge/Sandbox-Air--Gapped%20Internal%20Net-0d0f14?style=flat-square" alt="Air-Gapped Sandbox" />
