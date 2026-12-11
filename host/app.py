@@ -964,22 +964,25 @@ def create_workbench_app(data_dir: Path | None = None) -> FastAPI:
         }
 
     @app.get("/api/agent/runs/{run_id}")
-    async def agent_get_run(run_id: str) -> dict[str, Any]:
-        saved = store.get_agent_run(run_id)
+    async def agent_get_run(run_id: str, include_messages: bool = False) -> dict[str, Any]:
         active = orchestrator.active_runs.get(run_id)
+        saved_meta = store.get_agent_run_meta(run_id) if active else None
         if active:
-            return {
+            result = {
                 "id": active.run_id,
                 "title": active.title,
                 "provider_id": active.provider_id,
                 "status": active.status,
-                "is_pinned": bool(saved.get("is_pinned", False)) if saved else False,
-                "is_archived": bool(saved.get("is_archived", False)) if saved else False,
-                "folder_id": str(saved.get("folder_id") or active.folder_id) if saved else active.folder_id,
-                "messages": active.messages,
+                "is_pinned": bool(saved_meta.get("is_pinned", False)) if saved_meta else False,
+                "is_archived": bool(saved_meta.get("is_archived", False)) if saved_meta else False,
+                "folder_id": str(saved_meta.get("folder_id") or active.folder_id) if saved_meta else active.folder_id,
                 "events": active.events,
                 "usage": dict(active.usage_totals),
             }
+            if include_messages:
+                result["messages"] = active.messages
+            return result
+        saved = store.get_agent_run(run_id, include_messages=include_messages)
         if not saved:
             raise HTTPException(status_code=404, detail="Run not found")
         return saved

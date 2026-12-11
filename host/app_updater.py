@@ -29,7 +29,7 @@ import httpx
 
 APP_NAME = "jinghong"
 DEFAULT_GITHUB_REPO = "JamesZhaoY/jinghong"
-DEFAULT_VERSION = "1.2.1"
+DEFAULT_VERSION = "1.2.2"
 DOCKER_REBUILD_CMD = "git pull && docker compose up -d --build"
 
 DOCKER_CONFIG_FILES = (
@@ -241,6 +241,20 @@ def verify_python_syntax(stage_dir: Path) -> int:
     return checked
 
 
+def _make_runtime_link(rel_target: str, link_path: Path, base_dir: Path) -> None:
+    """Create `link_path` -> `rel_target` as a symlink (POSIX) or directory junction (Windows).
+
+    Windows lacks the relative-symlink privilege for ordinary users (WinError 1314) unless
+    Developer Mode or an elevated shell is used; a directory junction needs no extra privileges.
+    """
+    if os.name == "nt":
+        import _winapi
+
+        _winapi.CreateJunction(str((base_dir / rel_target).resolve()), str(link_path))
+    else:
+        os.symlink(rel_target, link_path)
+
+
 class AppReleaseChecker:
     """Checks GitHub Releases and performs zero-rebuild in-app hot updates & rollbacks for jinghong."""
 
@@ -396,8 +410,12 @@ class AppReleaseChecker:
                 self.current_link.unlink(missing_ok=True)
             return
         rel_target = f"releases/{target_release_id}"
+        # `os.replace` cannot atomically overwrite an existing directory junction on Windows, so
+        # remove a stale `current` first (on POSIX this is still an atomic symlink flip).
+        if self.current_link.exists() or self.current_link.is_symlink():
+            self.current_link.unlink(missing_ok=True)
         tmp_link = self.runtime_dir / f".current.{uuid.uuid4().hex[:8]}"
-        os.symlink(rel_target, tmp_link)
+        _make_runtime_link(rel_target, tmp_link, base_dir=self.runtime_dir)
         os.replace(tmp_link, self.current_link)
 
     def _prune_old_releases(self, keep_ids: set[str], *, max_keep: int = 3) -> None:

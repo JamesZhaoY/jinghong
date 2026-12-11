@@ -3625,13 +3625,22 @@ window.loadRun = async (rid) => {
   const pending = state.bufferedRunEvents;
   state.loadingRunId = "";
   state.bufferedRunEvents = [];
+  const coalesced = [];
   pending.forEach((ev) => {
     if (!ev || ev.run_id !== rid) return;
     const isDelta = ev.kind === "assistant_delta" || ev.kind === "reasoning_delta";
-    if (isDelta || (Number(ev.ts) || 0) > lastReplayedTs) {
-      renderAgentEvent(ev, false);
+    if (!isDelta && (Number(ev.ts) || 0) <= lastReplayedTs) return;
+    const prev = coalesced[coalesced.length - 1];
+    if (
+      isDelta && prev && prev.kind === ev.kind && prev.msg_id === ev.msg_id
+    ) {
+      prev.delta = (prev.delta || "") + (ev.delta || "");
+      prev.ts = ev.ts;
+      return;
     }
+    coalesced.push({ ...ev });
   });
+  coalesced.forEach((ev) => renderAgentEvent(ev, false));
 
   maybeScrollChat(true);
   if (preserveRenamingId) state.renamingRunId = preserveRenamingId;

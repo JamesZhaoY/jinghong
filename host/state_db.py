@@ -1404,13 +1404,26 @@ class HostStateStore:
             "pinned": int(row["pinned_cnt"] if row else 0),
         }
 
-    def get_agent_run(self, run_id: str) -> dict[str, Any] | None:
+    def get_agent_run_meta(self, run_id: str) -> dict[str, Any] | None:
         with self._lock, self._connect() as conn:
-            row = conn.execute("SELECT * FROM agent_runs WHERE id = ?", (run_id,)).fetchone()
+            row = conn.execute(
+                "SELECT id, title, provider_id, status, created_at, updated_at, is_pinned, is_archived, folder_id FROM agent_runs WHERE id = ?",
+                (run_id,),
+            ).fetchone()
+        return self._format_run_row(row) if row else None
+
+    def get_agent_run(self, run_id: str, *, include_messages: bool = True) -> dict[str, Any] | None:
+        message_column = ", messages_json" if include_messages else ""
+        with self._lock, self._connect() as conn:
+            row = conn.execute(
+                f"SELECT id, title, provider_id, status, created_at, updated_at, is_pinned, is_archived, folder_id, events_json, usage_json{message_column} FROM agent_runs WHERE id = ?",
+                (run_id,),
+            ).fetchone()
         if not row:
             return None
         d = self._format_run_row(row)
-        d["messages"] = json.loads(d.pop("messages_json", "[]"))
+        if include_messages:
+            d["messages"] = json.loads(d.pop("messages_json", "[]"))
         d["events"] = json.loads(d.pop("events_json", "[]"))
         try:
             d["usage"] = json.loads(d.pop("usage_json", "{}") or "{}")

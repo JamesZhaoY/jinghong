@@ -517,6 +517,7 @@ class ActiveRunState:
     active_tools: dict[str, dict[str, Any]] = field(default_factory=dict)
     task: asyncio.Task[Any] | None = None
     title_task: asyncio.Task[Any] | None = None
+    last_persisted_at: float = 0.0
     # Token accounting across every LLM turn of this run. `usage` normalizes the four
     # protocols' differing field names; `calls` counts completed turns.
     usage_totals: dict[str, int] = field(
@@ -705,14 +706,9 @@ class AgentOrchestrator:
                 },
             )
 
-    def _record_event(self, run: ActiveRunState, kind: str, payload: dict[str, Any]) -> None:
+    def _persist_run(self, run: ActiveRunState) -> None:
         if run.deleted:
             return
-        entry = {"ts": time.time(), "run_id": run.run_id, "kind": kind, **payload}
-        run.events.append(entry)
-        if len(run.events) > 600:
-            run.events = run.events[-400:]
-        self._broadcast("agent_event", entry)
         self.store.save_agent_run(
             run.run_id,
             title=run.title,
@@ -723,6 +719,28 @@ class AgentOrchestrator:
             folder_id=run.folder_id,
             usage=dict(run.usage_totals),
         )
+        run.last_persisted_at = time.monotonic()
+
+    def _record_event(self, run: ActiveRunState, kind: str, payload: dict[str, Any]) -> None:
+        if run.deleted:
+            return
+        entry = {"ts": time.time(), "run_id": run.run_id, "kind": kind, **payload}
+        run.events.append(entry)
+        if len(run.events) > 600:
+            run.events = run.events[-400:]
+        self._broadcast("agent_event", entry)
+        # Full message history is expensive to JSON-encode and write. Persist the first
+        # event promptly, then bound synchronous writes during a busy stream. Terminal
+        # and human-handoff events always flush so a reload sees the final state.
+        force_flush = kind in {
+            "user_message",
+            "status_change",
+            "error",
+            "waiting_for_human",
+            "human_resumed",
+        }
+        if force_flush or time.monotonic() - run.last_persisted_at >= 0.5:
+            self._persist_run(run)
 
     async def start_or_continue_run(
         self,
