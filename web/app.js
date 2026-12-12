@@ -600,7 +600,6 @@ function syncSidebarStrip() {
   setText("ctxRunCount", runs.length);
   setText("ctxRunningCount", running);
   setText("ctxPendingCount", pending);
-  setText("ctxSandboxState", state.sandboxOnline ? "沙盒在线" : "沙盒离线");
 }
 
 function setSidebarCollapsed(collapsed) {
@@ -627,7 +626,8 @@ function applySidebarWidth(px) {
 })();
 
 $("btnToggleSidebar").addEventListener("click", () => setSidebarCollapsed(!state.sidebarCollapsed));
-$("btnCollapseSidebar").addEventListener("click", () => setSidebarCollapsed(true));
+// doLogout is defined with the other auth handlers further down; the arrow defers the lookup.
+$("btnLogoutRail")?.addEventListener("click", () => doLogout());
 
 (() => {
   const splitter = $("sidebarSplitter");
@@ -1065,7 +1065,8 @@ function waitForAppReloadComplete(prevVersion = "", prevReleaseId = "") {
 
 function renderAppVersionCard(appInfo) {
   if (!appInfo) return;
-  const cur = appInfo.current_version ? `v${String(appInfo.current_version).replace(/^v/i, "")}` : "v1.0.2";
+  // Server-side stamping already put the real version in the shell; never invent one here.
+  const cur = appInfo.current_version ? `v${String(appInfo.current_version).replace(/^v/i, "")}` : "";
   const hasUpd = Boolean(appInfo.update_available && appInfo.latest_version);
   const relUrl = appInfo.release_url || appInfo.releases_url || "https://github.com/JamesZhaoY/jinghong/releases";
   const repoLabel = `${appInfo.repo || "JamesZhaoY/jinghong"}/releases`;
@@ -1076,7 +1077,7 @@ function renderAppVersionCard(appInfo) {
   const isOverlay = appInfo.runtime_mode === "overlay";
 
   document.querySelectorAll("[data-brand-ver]").forEach((brandBtn) => {
-    brandBtn.textContent = hasUpd ? `${cur} ↑` : cur;
+    if (cur) brandBtn.textContent = hasUpd ? `${cur} ↑` : cur;
     brandBtn.classList.toggle("has-upd", hasUpd);
     brandBtn.title = hasUpd
       ? `发现新版本 v${appInfo.latest_version}，点击前往版本与环境`
@@ -1085,7 +1086,7 @@ function renderAppVersionCard(appInfo) {
 
   $("rtApp").classList.toggle("has-upd", hasUpd);
   $("rtApp").classList.toggle("err", appInfo.phase === "error");
-  $("appCurVer").textContent = cur;
+  if (cur) $("appCurVer").textContent = cur;
   $("appRepoLink").href = appInfo.releases_url || relUrl;
   $("appRepoLink").textContent = `github.com/${repoLabel}`;
   $("appUpdHeaderBadge").classList.toggle("hidden", !hasUpd);
@@ -3110,16 +3111,42 @@ function classifyRunGroup(run) {
   return "更早";
 }
 
-function describeRunSub(run) {
-  const stMap = {
-    running: "执行中",
-    waiting_for_human: "等待人工",
-    completed: "已完成",
-    stopped: "已停止",
-    error: "异常",
-  };
-  const label = stMap[run.status] || run.status || "就绪";
-  const t = run.updated_at ? fmtTime(run.updated_at) : "";
+// Time stamps only read correctly inside their own group: "12:49" under 今天 is fine, but the
+// same string under 更早 is ambiguous, so each group carries just enough date context.
+function fmtRunWhen(run, group) {
+  const ts = Number(run.updated_at || run.created_at || 0);
+  if (!ts) return "";
+  const d = new Date(ts * 1000);
+  const hhmm = d.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+  const md = `${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
+  const ymd = `${d.getFullYear()}-${md}`;
+  if (group === "昨天") return `昨天 ${hhmm}`;
+  if (group === "7 天内") return `${md} ${hhmm}`;
+  if (group === "更早") return ymd;
+  // 今天 / 置顶 / 未知分组：按实际日期补齐，避免跨天时只剩一个时间点。
+  const now = new Date();
+  const startToday = new Date(now.getFullYear(), now.getMonth(), now.getDate()).getTime();
+  if (ts >= startToday) return hhmm;
+  if (ts >= startToday - 86400000) return `昨天 ${hhmm}`;
+  if (ts >= startToday - 6 * 86400000) return `${md} ${hhmm}`;
+  if (d.getFullYear() === now.getFullYear()) return `${md} ${hhmm}`;
+  return ymd;
+}
+
+const RUN_STATE_LABELS = {
+  running: "执行中",
+  waiting_for_human: "等待人工",
+  completed: "已完成",
+  stopped: "已停止",
+  error: "异常",
+};
+
+function describeRunSub(run, group) {
+  const t = fmtRunWhen(run, group);
+  const status = run.status || "";
+  // Repeating "已完成" on every finished row buries the rows that actually need attention.
+  if (status === "completed" || status === "stopped" || !status) return t || RUN_STATE_LABELS[status] || "就绪";
+  const label = RUN_STATE_LABELS[status] || status;
   return t ? `${label} · ${t}` : label;
 }
 
@@ -3135,7 +3162,7 @@ const PIN_SVG = `<span class="sess-pin" title="已置顶"><svg width="11" height
 const FOLDER_CHEV_SVG = `<svg class="folder-chev" width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m9 6 6 6-6 6"/></svg>`;
 const SIDE_FOLDER_SVG = `<svg class="folder-ico" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2Z"/></svg>`;
 
-function renderSessItemHtml(r) {
+function renderSessItemHtml(r, group = "") {
   if (state.renamingRunId === r.id) {
     return `
       <div class="sess active" data-run-id="${esc(r.id)}">
@@ -3155,7 +3182,7 @@ function renderSessItemHtml(r) {
       <i class="sess-dot"></i>
       <div class="sess-main">
         <div class="sess-title">${r.is_pinned ? PIN_SVG : ""}<span class="sess-title-text">${esc(r.title)}</span></div>
-        <div class="sess-sub">${esc(describeRunSub(r))}</div>
+        <div class="sess-sub">${esc(describeRunSub(r, group || classifyRunGroup(r)))}</div>
       </div>
       <button type="button" class="sess-more" data-menu-run="${esc(r.id)}" aria-label="更多操作">⋯</button>
     </div>`;
@@ -3171,6 +3198,8 @@ function renderRecentRunsList() {
   $("btnShowArchivedRuns").classList.toggle("active", state.showingArchivedRuns);
   const archivedCount = $("sideArchivedCount");
   if (archivedCount) archivedCount.textContent = String(state.runCounts.archived || 0);
+  const activeCount = $("sideActiveCount");
+  if (activeCount) activeCount.textContent = String(state.runCounts.active || 0);
   $("btnNewFolder").classList.toggle("hidden", state.showingArchivedRuns);
   syncSidebarStrip();
 
@@ -3232,7 +3261,7 @@ function renderRecentRunsList() {
               </span>
             </div>
             <div class="folder-body">
-              ${fRuns.length ? fRuns.map(renderSessItemHtml).join("") : `<div class="folder-empty">拖拽或右键会话移入此目录</div>`}
+              ${fRuns.length ? fRuns.map((r) => renderSessItemHtml(r, classifyRunGroup(r))).join("") : `<div class="folder-empty">拖拽或右键会话移入此目录</div>`}
             </div>
           </div>`);
       });
@@ -3254,7 +3283,7 @@ function renderRecentRunsList() {
     const items = grouped.get(g);
     if (!items || !items.length) return;
     ungroupedHtml.push(`<div class="group-label">${g} <span>${items.length}</span></div>`);
-    items.forEach((r) => ungroupedHtml.push(renderSessItemHtml(r)));
+    items.forEach((r) => ungroupedHtml.push(renderSessItemHtml(r, g)));
   });
 
   if (ungroupedHtml.length) {
@@ -3888,7 +3917,7 @@ async function refreshProxies() {
                 : `<span class="tag">${esc(p.status || "待测")}</span>`;
             const latency = p.last_latency_ms ? `${Math.round(p.last_latency_ms)}ms` : "—";
             return `
-              <tr>
+              <tr data-proxy-row>
                 <td>
                   <div class="name mono">${esc(p.label)}</div>
                   <div class="mono" style="font-size:10.5px;color:var(--tx-3);">${esc(p.masked_value)}</div>
@@ -3961,11 +3990,28 @@ $("btnImportProxies").addEventListener("click", async () => {
 
 $("btnBatchCheckProxies").addEventListener("click", async () => {
   const btn = $("btnBatchCheckProxies");
+  const poolTotal = $("proxiesTableBody")?.querySelectorAll("tr[data-proxy-row]").length || 0;
   btn.disabled = true;
-  btn.textContent = "测活中…";
+  btn.textContent = "测活中 0/?";
   try {
-    const r = await api("/api/proxies/check-batch?limit=20", { method: "POST" });
-    toast(`批量测活完成：可用 ${r.ok_count} · 失败 ${r.fail_count}`);
+    await api("/api/proxies/check-batch?limit=0&concurrency=6", { method: "POST" });
+    let status = null;
+    for (let i = 0; i < 1200; i += 1) {
+      await new Promise((r) => setTimeout(r, 1500));
+      status = await api("/api/proxies/check-batch/status");
+      const done = Number(status.checked || 0);
+      const total = Number(status.total || 0) || poolTotal;
+      btn.textContent = `测活中 ${done}/${total || "?"}`;
+      if (!status.running) break;
+    }
+    if (status?.error) throw new Error(status.error);
+    const done = Number(status?.checked || 0);
+    const total = Number(status?.total || done) || poolTotal;
+    toast(
+      done < poolTotal || done < total
+        ? `批量测活完成：已测 ${done}/${Math.max(total, poolTotal)} · 可用 ${status?.ok_count || 0} · 失败 ${status?.fail_count || 0}`
+        : `批量测活完成：共 ${done} 个 · 可用 ${status?.ok_count || 0} · 失败 ${status?.fail_count || 0}`,
+    );
     refreshProxies();
   } catch (e) {
     toast(e.message, true);

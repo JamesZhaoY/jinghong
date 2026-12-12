@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import os
 import secrets
+import time
 import uuid
 from typing import Any
 
@@ -38,6 +39,8 @@ class DockerSandboxManager:
         self.in_docker = os.environ.get("WORKBENCH_IN_DOCKER") == "1"
         self.token_file = self.store.data_dir / ".internal_token"
         self.internal_token = self._load_or_create_token()
+        self._probe_job: dict[str, Any] = {"running": False, "started_at": 0.0}
+        self._probe_total = 0
 
     def _load_or_create_token(self) -> str:
         env_tok = os.environ.get("WORKBENCH_INTERNAL_TOKEN", "").strip()
@@ -144,7 +147,7 @@ class DockerSandboxManager:
         )
 
     # --- GhostProxies Verification & Slot Allocation ---
-    async def check_proxy_entry(self, proxy_id: str) -> dict[str, Any]:
+    async def check_proxy_entry(self, proxy_id: str, slot_id: int = 16) -> dict[str, Any]:
         """Validate a GhostProxies `gp_*` key (`/api/stats` + `:1080` SOCKS5h exit IP) or custom proxy URL."""
         entry, secret = self.store.get_proxy_secret(proxy_id)
         if not entry or not secret:
@@ -173,7 +176,8 @@ class DockerSandboxManager:
             except Exception:
                 pass
 
-        # Step 2: Test actual exit tunnel via Slot 16 (dedicated health-check slot)
+        # Step 2: Test the actual exit tunnel through a dedicated health-check slot.
+        # Batch probing spreads work across several spare slots (see `check_proxies_batch`).
         upstream_url = (
             build_ghostproxies_socks5h_url(secret, region=entry["region_default"], session_id=uuid.uuid4().hex[:8])
             if entry["kind"] == "ghostproxies_key"
@@ -190,7 +194,7 @@ class DockerSandboxManager:
         try:
             await self.gateway_request(
                 "POST",
-                "slots/16/configure",
+                f"slots/{slot_id}/configure",
                 json_body={
                     "mode": "ghostproxies" if entry["kind"] == "ghostproxies_key" else "custom_proxy",
                     "upstream_url": upstream_for_container,
@@ -202,7 +206,7 @@ class DockerSandboxManager:
                 },
                 timeout=15.0,
             )
-            probe_res = await self.gateway_request("POST", "slots/16/probe", timeout=20.0)
+            probe_res = await self.gateway_request("POST", f"slots/{slot_id}/probe", timeout=20.0)
             geo = probe_res.get("geo_profile", {})
             self.store.update_proxy_health(
                 proxy_id,
@@ -214,7 +218,7 @@ class DockerSandboxManager:
                 last_latency_ms=geo.get("latency_ms"),
                 last_error="",
             )
-            await self.gateway_request("POST", "slots/16/release", timeout=10.0)
+            await self.gateway_request("POST", f"slots/{slot_id}/release", timeout=10.0)
             return {"ok": True, "geo_profile": geo, "quota_remaining_gb": quota_gb, "plan": plan_name}
         except Exception as exc:
             err = str(exc)
@@ -228,7 +232,7 @@ class DockerSandboxManager:
                 last_error=err,
             )
             try:
-                await self.gateway_request("POST", "slots/16/release", timeout=5.0)
+                await self.gateway_request("POST", f"slots/{slot_id}/release", timeout=5.0)
             except Exception:
                 pass
             return {"ok": False, "error": err, "quota_remaining_gb": quota_gb}
@@ -321,16 +325,167 @@ class DockerSandboxManager:
             "代理池中暂无可用代理节点（且未开启无代理直连模式）。请先在「系统设置 → 代理配置」中导入代理池或开启无代理直连模式。"
         )
 
-    async def check_proxies_batch(self, limit: int = 20) -> dict[str, Any]:
-        entries = self.store.list_proxies()[: max(1, min(limit, 50))]
+    async def _slots_in_use(self, total_slots: int = 16) -> set[int]:
+        """Proxy slots currently bound to a live session or an active browser."""
+        used: set[int] = set()
+        try:
+            res = await self.gateway_request("GET", "slots", timeout=4.0)
+        except Exception:
+            return used
+        for slot in res.get("slots", []):
+            try:
+                sid = int(slot.get("slot_id"))
+            except (TypeError, ValueError):
+                continue
+            mode = str(slot.get("mode") or "disabled")
+            if slot.get("session_id") or mode not in ("", "disabled", "off"):
+                used.add(sid)
+        return used
+
+    async def _health_check_slots(self, concurrency: int, total_slots: int = 16) -> list[int]:
+        """Pick spare slots for health checks, preferring the top of the range.
+
+        Conversations claim slots from 1 upward, so the highest ones are the most likely to be
+        idle. A slot a live session owns is never reused for probing.
+        """
+        busy = await self._slots_in_use(total_slots)
+        spare = [sid for sid in range(total_slots, 0, -1) if sid not in busy]
+        if not spare:
+            return [total_slots]
+        return spare[: max(1, min(concurrency, total_slots))]
+
+    async def check_proxies_batch(
+        self,
+        limit: int = 0,
+        *,
+        concurrency: int = 6,
+        only_untested: bool = False,
+    ) -> dict[str, Any]:
+        """Probe many proxies in parallel instead of serially on a single health-check slot.
+
+        History order (newest first) is kept, but untested and errored nodes are promoted so a
+        second run never re-checks only the healthy head of the list and claims it covered all.
+        """
+        all_entries = self.store.list_proxies()
+        if only_untested:
+            pending = [e for e in all_entries if (e.get("status") or "unchecked") != "active"]
+            if pending:
+                all_entries = pending
+        priority = {"unchecked": 0, "error": 1, "disabled": 2, "active": 3}
+        ordered = sorted(all_entries, key=lambda e: priority.get(e.get("status") or "unchecked", 1))
+        entries = ordered if limit <= 0 else ordered[:limit]
+        total = len(entries)
+        if not total:
+            return {"checked": 0, "total": 0, "ok_count": 0, "fail_count": 0, "results": []}
+
+        worker_count = max(1, min(concurrency, total))
+        slots = await self._health_check_slots(worker_count)
+        queue: asyncio.Queue[tuple[int, dict[str, Any]]] = asyncio.Queue()
+        for idx, item in enumerate(entries):
+            queue.put_nowait((idx, item))
+
+        results: list[dict[str, Any] | None] = [None] * total
+        finished_count = 0
         ok_count = 0
-        fail_count = 0
-        results: list[dict[str, Any]] = []
-        for item in entries:
-            res = await self.check_proxy_entry(item["id"])
-            if res.get("ok"):
-                ok_count += 1
-            else:
-                fail_count += 1
-            results.append({"id": item["id"], **res})
-        return {"checked": len(results), "ok_count": ok_count, "fail_count": fail_count, "results": results}
+
+        async def worker(slot_id: int) -> None:
+            nonlocal finished_count, ok_count
+            while True:
+                try:
+                    idx, item = queue.get_nowait()
+                except asyncio.QueueEmpty:
+                    return
+                try:
+                    res = await self.check_proxy_entry(item["id"], slot_id=slot_id)
+                except Exception as exc:  # one bad node must not abort the whole sweep
+                    res = {"ok": False, "error": str(exc)}
+                results[idx] = {"id": item["id"], "label": item.get("label", ""), **res}
+                finished_count += 1
+                if res.get("ok"):
+                    ok_count += 1
+                self._probe_job.update(
+                    checked=finished_count,
+                    ok_count=ok_count,
+                    fail_count=finished_count - ok_count,
+                    current=item.get("label") or item["id"],
+                )
+
+        await asyncio.gather(*(worker(slot_id) for slot_id in slots), return_exceptions=True)
+
+        finished = [r for r in results if r]
+        return {
+            "checked": len(finished),
+            "total": total,
+            "ok_count": ok_count,
+            "fail_count": len(finished) - ok_count,
+            "slots": slots,
+            "results": finished,
+        }
+
+    def proxy_batch_status(self) -> dict[str, Any]:
+        """Progress of the running (or last) batch sweep, safe to poll from the UI."""
+        job = self._probe_job
+        return {
+            "running": bool(job.get("running")),
+            "total": int(job.get("total") or 0),
+            "checked": int(job.get("checked") or 0),
+            "ok_count": int(job.get("ok_count") or 0),
+            "fail_count": int(job.get("fail_count") or 0),
+            "current": str(job.get("current") or ""),
+            "slots": list(job.get("slots") or []),
+            "started_at": float(job.get("started_at") or 0.0),
+            "finished_at": float(job.get("finished_at") or 0.0),
+            "error": str(job.get("error") or ""),
+        }
+
+    async def start_proxy_batch(
+        self,
+        limit: int = 0,
+        *,
+        concurrency: int = 6,
+        only_untested: bool = False,
+    ) -> dict[str, Any]:
+        """Start a sweep in the background and return immediately.
+
+        A pool with hundreds of nodes takes minutes, so the HTTP request must not block on it;
+        the UI polls `proxy_batch_status` instead.
+        """
+        if self._probe_job.get("running"):
+            return self.proxy_batch_status()
+        total_pool = len(self.store.list_proxies())
+        self._probe_job = {
+            "running": True,
+            "total": 0,
+            "checked": 0,
+            "ok_count": 0,
+            "fail_count": 0,
+            "current": "",
+            "slots": [],
+            "started_at": time.time(),
+            "finished_at": 0.0,
+            "error": "",
+            "pool": total_pool,
+        }
+
+        async def runner() -> None:
+            try:
+                res = await self.check_proxies_batch(
+                    limit=limit,
+                    concurrency=concurrency,
+                    only_untested=only_untested,
+                )
+                self._probe_job.update(
+                    total=res.get("total", 0),
+                    checked=res.get("checked", 0),
+                    ok_count=res.get("ok_count", 0),
+                    fail_count=res.get("fail_count", 0),
+                    slots=res.get("slots", []),
+                    current="",
+                )
+            except Exception as exc:
+                self._probe_job["error"] = str(exc)
+            finally:
+                self._probe_job.update(running=False, finished_at=time.time())
+
+        asyncio.create_task(runner())
+        return self.proxy_batch_status()

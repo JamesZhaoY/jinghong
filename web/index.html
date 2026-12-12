@@ -19,7 +19,7 @@
     <div class="logo" title="jinghong">
       <img class="logo-img" src="/static/assets/logo.svg" alt="jinghong" />
     </div>
-    <button type="button" class="brand-ver rail-ver" id="brandVerBadge" data-brand-ver title="点击检查版本更新">v1.3.0</button>
+    <button type="button" class="brand-ver rail-ver" id="brandVerBadge" data-brand-ver title="点击检查版本更新">__APP_VERSION__</button>
 
     <div class="rail-nav">
       <button type="button" class="rail-btn sb-item active" data-view="workspace" aria-label="工作台">
@@ -91,6 +91,13 @@
         </svg>
         <span class="tip">切换主题 <kbd>⌘J</kbd></span>
       </button>
+
+      <button type="button" class="rail-btn rail-btn-danger" id="btnLogoutRail" aria-label="退出登录">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">
+          <path d="M15 4h3a2 2 0 0 1 2 2v12a2 2 0 0 1-2 2h-3" /><path d="M10 8l-4 4 4 4M6 12h9" />
+        </svg>
+        <span class="tip">退出登录</span>
+      </button>
     </div>
   </nav>
 
@@ -134,22 +141,14 @@
   <aside class="sidebar" id="sessionSidebar">
     <div class="side-top">
       <div class="brand">
-        <button type="button" class="brand-ver brand-ver-mobile" data-brand-ver title="点击检查版本更新">v1.3.0</button>
+        <button type="button" class="brand-ver brand-ver-mobile" data-brand-ver title="点击检查版本更新">__APP_VERSION__</button>
         <span class="spacer"></span>
-        <button type="button" class="side-collapse-btn" id="btnCollapseSidebar" title="隐藏会话菜单栏 (⌘B)" aria-label="隐藏会话菜单栏">
-          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
-            <rect x="3" y="4" width="18" height="16" rx="2" /><path d="M9 4v16" /><path d="m15 10-2 2 2 2" />
-          </svg>
-        </button>
       </div>
-
       <div class="side-group" id="sideWorkspace">
         <div class="ctx-strip" id="ctxWorkspace">
           <span><b id="ctxRunCount">0</b>会话</span>
           <span><b id="ctxRunningCount">0</b>运行</span>
           <span><b id="ctxPendingCount">0</b>待处理</span>
-          <span class="grow"></span>
-          <span class="mono" id="ctxSandboxState">px --</span>
         </div>
         <div class="cmd-panel">
           <button type="button" class="cmd-row" id="btnNewRun">
@@ -588,7 +587,7 @@
               <div class="rt-meta">
                 <div class="row">
                   <span class="tag ok" id="appVerStateTag">已安装</span>
-                  <span class="k">当前</span><code id="appCurVer">v1.0.2</code>
+                  <span class="k">当前</span><code id="appCurVer">__APP_VERSION__</code>
                   <span class="tag" id="appRuntimeModeTag">镜像内置</span>
                   <span class="tag upd hidden" id="appUpdBadge">可更新 → <b id="appLatestVer"></b></span>
                   <span class="tag hidden" id="appHotBadge"></span>
