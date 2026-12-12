@@ -894,9 +894,11 @@ document.querySelectorAll("#setSegBar [data-set]").forEach((btn) => {
   btn.addEventListener("click", () => switchSettingsTab(btn.dataset.set));
 });
 
-$("brandVerBadge").addEventListener("click", () => {
-  switchView("settings");
-  switchSettingsTab("rea");
+document.querySelectorAll("[data-brand-ver]").forEach((badge) => {
+  badge.addEventListener("click", () => {
+    switchView("settings");
+    switchSettingsTab("rea");
+  });
 });
 $("dockerStatusRow").addEventListener("click", () => switchView("space"));
 $("rtFootStatus").addEventListener("click", () => {
@@ -1073,14 +1075,13 @@ function renderAppVersionCard(appInfo) {
   const canHot = Boolean(appInfo.can_hot_update);
   const isOverlay = appInfo.runtime_mode === "overlay";
 
-  const brandBtn = $("brandVerBadge");
-  if (brandBtn) {
+  document.querySelectorAll("[data-brand-ver]").forEach((brandBtn) => {
     brandBtn.textContent = hasUpd ? `${cur} ↑` : cur;
     brandBtn.classList.toggle("has-upd", hasUpd);
     brandBtn.title = hasUpd
       ? `发现新版本 v${appInfo.latest_version}，点击前往版本与环境`
       : `jinghong ${cur} · 点击检查仓库 Release 更新`;
-  }
+  });
 
   $("rtApp").classList.toggle("has-upd", hasUpd);
   $("rtApp").classList.toggle("err", appInfo.phase === "error");

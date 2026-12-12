@@ -4235,6 +4235,8 @@ html[data-theme="light"] .cmd-backdrop {
   .rail {
     display: none;
   }
+  /* rail 隐藏后，版本入口迁到侧栏顶部与抽屉品牌行 */
+  .brand-ver-mobile { display: inline-flex; align-items: center; margin-right: auto; }
 
   .mobile-nav {
     display: grid;
@@ -4542,9 +4544,6 @@ html[data-theme="light"] .cmd-backdrop {
 }
 
 @media (max-width: 480px) {
-  .brand b {
-    font-size: 15px;
-  }
   .hero-badge {
     font-size: 10.5px;
   }
@@ -4635,7 +4634,20 @@ body:not(.embedded-chat) .pane-only,
 
 /* ---------- rail：34 徽标 / 40×38 图标槽 / 左 3px 激活槽 ---------- */
 .rail { background: var(--bg-rail); padding: 14px 0 12px; gap: 4px; }
-.logo { width: 34px; height: 34px; border-radius: 9px; margin-bottom: 14px; }
+.logo { width: 34px; height: 34px; border-radius: 9px; margin-bottom: 6px; }
+.rail-ver {
+  flex: none;
+  max-width: 52px;
+  margin-bottom: 6px;
+  padding: 1px 4px;
+  border-radius: 4px;
+  font: 500 9px/1.5 var(--mono);
+  letter-spacing: 0;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: clip;
+}
+.rail-ver.has-upd { padding-inline: 3px; }
 .rail-btn { width: 40px; height: 38px; border-radius: 6px; }
 .rail-btn:hover,
 .rail-btn.active { background: var(--bg-hover); }
@@ -4647,9 +4659,9 @@ body:not(.embedded-chat) .pane-only,
 /* ---------- sidebar：更沉的侧栏面 ---------- */
 .sidebar { background: var(--bg-side); }
 .side-top { padding: 14px 12px 8px; display: flex; flex-direction: column; gap: 8px; }
-.brand { margin-bottom: 2px; padding: 0 2px; gap: 7px; }
-.brand b { font-size: 13.5px; font-weight: 600; letter-spacing: -0.005em; }
-.brand-ver { font-size: 9.5px; border-radius: 4px; padding: 1px 5px; }
+.brand { margin-bottom: 2px; padding: 0 2px; gap: 7px; min-height: 26px; justify-content: flex-end; }
+@media (min-width: 821px) { .brand-ver-mobile { display: none; } }
+.brand-ver-mobile { font-size: 9.5px; border-radius: 4px; padding: 1px 5px; }
 .side-collapse-btn,
 .sidebar-toggle-btn { width: 26px; height: 26px; border-radius: 6px; color: var(--tx-4); }
 .side-collapse-btn:hover,
