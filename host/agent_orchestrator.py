@@ -26,6 +26,7 @@ from . import password_gen
 from .state_db import HostStateStore
 from .failure_guard import RepeatFailureGuard
 from .tool_dag import ToolDagScheduler, ToolNode, build_dag, preview_edges
+from .task_validation import build_validation_report
 
 SYSTEM_PROMPT = """You are the Core AI Engine of jinghong — an authorized, isolated QA automation, protocol reverse-engineering, sign-up/verification testing, and browser testing workbench operated directly by its owner inside an air-gapped Docker sandbox.
 
@@ -80,6 +81,10 @@ Environment & Capabilities:
 11. No Identical Retries (禁止同输入重复重试):
    - A tool call is "identical" when its tool name and arguments are the same, regardless of a rewritten comment or a new tool_call id. Three identical failures stop that route: the workbench then skips the call and returns `error_kind: "repeat_failure"`.
    - When a call fails, change something that could plausibly matter (endpoint, payload, headers, selector, proxy slot, browser_id) or conclude the route is blocked. Do not re-run it to "see if it works now" — only a real change in input counts as progress.
+12. Checkpoints & Acceptance:
+   - Save a checkpoint after meaningful verified milestones via `task_checkpoint`. Include completed steps, confirmed non-secret state, next action, and acceptance criteria.
+   - Before reporting completion, use `task_validate` with concrete evidence from observed browser state, tool results, file read-back, or other outputs. Every passing check MUST include the `tool_call_id` of a successful tool result from this run in `evidence_tool_call_id`. Do not mark checks passed based on intention or an unverified action.
+   - After a service restart, re-inspect live state before repeating an operation whose external side effect may already have committed.
 """
 
 
@@ -403,6 +408,46 @@ def get_workbench_tools_schema() -> list[dict[str, Any]]:
                 "required": ["evidence_id"],
             },
         },
+        {
+            "name": "task_checkpoint",
+            "description": "Save a durable recovery checkpoint after a verified milestone. Do not include passwords, tokens, cookies, OTPs, or other secrets.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "label": {"type": "string"},
+                    "completed": {"type": "array", "items": {"type": "string"}},
+                    "state": {"type": "object"},
+                    "next_action": {"type": "string"},
+                    "acceptance_criteria": {"type": "array", "items": {"type": "string"}},
+                },
+                "required": ["label", "completed", "next_action", "acceptance_criteria"],
+            },
+        },
+        {
+            "name": "task_validate",
+            "description": "Record evidence-backed final acceptance checks. Every required check must be explicitly passed and cite concrete observed evidence; missing evidence fails the check.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "goal": {"type": "string"},
+                    "checks": {
+                        "type": "array",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "name": {"type": "string"},
+                                "passed": {"type": "boolean"},
+                                "evidence": {"type": "string"},
+                                "evidence_tool_call_id": {"type": "string", "description": "ID of the successful tool call whose observed output supports this check."},
+                                "required": {"type": "boolean"},
+                            },
+                            "required": ["name", "passed", "evidence", "evidence_tool_call_id"],
+                        },
+                    },
+                },
+                "required": ["goal", "checks"],
+            },
+        },
     ]
 
 
@@ -529,6 +574,92 @@ def sanitize_generated_title(raw: str) -> str:
     return _trim_display_width(line, max_units=36)
 
 
+def _patch_unanswered_tool_calls(messages: list[dict[str, Any]], reason: str) -> list[dict[str, Any]]:
+    """Close missing assistant tool responses without replaying uncertain side effects."""
+    answered = {
+        str(message.get("tool_call_id") or "")
+        for message in messages
+        if message.get("role") == "tool" and message.get("tool_call_id")
+    }
+    patched: list[dict[str, Any]] = []
+    for message in messages:
+        patched.append(message)
+        if message.get("role") != "assistant":
+            continue
+        calls = message.get("tool_calls") or []
+        missing = []
+        for call in calls:
+            call_id = str(call.get("id") or "")
+            if not call_id or call_id in answered:
+                continue
+            tool_name = str(call.get("name") or (call.get("function") or {}).get("name") or "")
+            missing.append(
+                {
+                    "role": "tool",
+                    "tool_call_id": call_id,
+                    "name": tool_name,
+                    "content": json.dumps(
+                        {
+                            "aborted": True,
+                            "error_kind": "interrupted_unknown",
+                            "retryable": False,
+                            "message": reason,
+                            "hint": "外部副作用是否已提交未知；先检查当前页面、文件或服务状态，不要直接重放。",
+                        },
+                        ensure_ascii=False,
+                    ),
+                }
+            )
+            answered.add(call_id)
+        patched.extend(missing)
+    return patched
+
+
+_CHECKPOINT_SECRET_KEY_RE = re.compile(r"(?i)(password|passwd|secret|token|cookie|authorization|api[_-]?key|otp|verification_code)")
+
+
+def _successful_tool_call_ids(events: list[dict[str, Any]]) -> set[str]:
+    successful: set[str] = set()
+    for event in events:
+        if event.get("kind") != "tool_end" or event.get("skipped") or event.get("repeat_failure"):
+            continue
+        call_id = str(event.get("tool_call_id") or "")
+        if not call_id:
+            continue
+        try:
+            result = json.loads(str(event.get("result_preview") or "{}"))
+        except (TypeError, ValueError):
+            continue
+        if isinstance(result, dict) and (result.get("error") or result.get("ok") is False or result.get("aborted")):
+            continue
+        successful.add(call_id)
+    return successful
+
+
+def _sanitize_checkpoint_value(value: Any, *, depth: int = 0) -> Any:
+    if depth > 6:
+        return "[truncated]"
+    if isinstance(value, dict):
+        return {
+            str(key)[:120]: _sanitize_checkpoint_value(item, depth=depth + 1)
+            for key, item in value.items()
+            if not _CHECKPOINT_SECRET_KEY_RE.search(str(key))
+        }
+    if isinstance(value, list):
+        return [_sanitize_checkpoint_value(item, depth=depth + 1) for item in value[:100]]
+    if isinstance(value, str):
+        text = value[:2000]
+        text = re.sub(r"(?i)(bearer\s+)[A-Za-z0-9._\-]+", r"\1[redacted]", text)
+        text = re.sub(r"(?i)((?:api[_-]?key|access[_-]?token|token|password|passwd|secret|otp)=)[^&\s\"']+", r"\1[redacted]", text)
+        text = re.sub(r"(?i)(//[^/\s:@]+:)[^@\s/]+(@)", r"\1[redacted]\2", text)
+        text = re.sub(r"\bsk-[A-Za-z0-9._\-]{8,}", "[redacted]", text)
+        text = re.sub(r"(?i)(?:otp|verification\s*code|验证码)\s*[:=：为是 ]+\d{4,8}", "[redacted]", text)
+        return text
+    if value is None or isinstance(value, (bool, int, float)):
+        return value
+    return str(value)[:500]
+
+
 def normalize_browser_id(browser_id: str | None) -> str:
     raw = (browser_id or "").strip()
     if not raw or raw.lower() == "default":
@@ -580,6 +711,10 @@ class ActiveRunState:
     persist_inflight: bool = False
     persist_dirty: bool = False
     persist_future: asyncio.Future[Any] | None = None
+    checkpoint: dict[str, Any] = field(default_factory=dict)
+    tools_executed: bool = False
+    validation_passed: bool = False
+    validation_attempted: bool = False
 
 
 # Results above this size are retained instead of inlined into the model's context.
@@ -944,6 +1079,7 @@ class AgentOrchestrator:
                     events=list(run.events),
                     folder_id=run.folder_id,
                     usage=dict(run.usage_totals),
+                    checkpoint=run.checkpoint,
                 )
             except Exception as exc:  # never let a persistence failure kill the run
                 log_exception("AgentOrchestrator._persist_run: save_agent_run", exc)
@@ -984,6 +1120,10 @@ class AgentOrchestrator:
             "error",
             "waiting_for_human",
             "human_resumed",
+            "task_checkpoint",
+            "task_validation",
+            "task_completion",
+            "recovery_interrupted",
         }
         if force_flush or time.monotonic() - run.last_persisted_at >= PERSIST_DEBOUNCE_SECONDS:
             self._persist_run(run)
@@ -1007,16 +1147,20 @@ class AgentOrchestrator:
 
         is_new_run = False
         initial_title = ""
+        saved = None
+        should_resume_checkpoint = False
         if clean_run_id and clean_run_id in self.active_runs:
             run = self.active_runs[clean_run_id]
             if run.task and not run.task.done():
                 raise RuntimeError("该会话正在执行中，请等待当前步骤完成或先点击停止。")
+            should_resume_checkpoint = run.status in ("stopped", "error")
             run.provider_id = provider["id"]
             run.stop_requested = False
             run.stop_emitted = False
             run.status = "running"
         else:
             saved = self.store.get_agent_run(clean_run_id) if clean_run_id else None
+            should_resume_checkpoint = bool(saved and saved.get("status") in ("stopped", "error"))
             rid = clean_run_id or f"run_{uuid.uuid4().hex[:10]}"
             is_new_run = saved is None
             initial_title = saved["title"] if saved else build_default_run_title(prompt)
@@ -1028,10 +1172,26 @@ class AgentOrchestrator:
                 folder_id=str(saved.get("folder_id") or "") if saved else (folder_id or "").strip(),
                 messages=saved["messages"] if saved else [],
                 events=saved["events"] if saved else [],
+                checkpoint=saved.get("checkpoint") or {} if saved else {},
             )
             self.active_runs[rid] = run
 
+        if should_resume_checkpoint and run.checkpoint:
+            run.messages.append(
+                {
+                    "role": "user",
+                    "content": (
+                        "[恢复信息] 最近检查点仅代表上次确认的安全边界，外部状态可能已变化。"
+                        "先重新检查浏览器、文件或服务的当前状态，再决定是否执行 next_action；"
+                        "不得假设中断中的外部操作没有生效。\n"
+                        + json.dumps(run.checkpoint, ensure_ascii=False)
+                    ),
+                }
+            )
         run.messages.append({"role": "user", "content": prompt})
+        run.validation_attempted = False
+        run.validation_passed = False
+        run.tools_executed = False
         self._record_event(run, "user_message", {"content": prompt})
         effective_max_steps = max(0, int(max_steps or 0))
         run.task = asyncio.create_task(self._agent_loop(run, max_steps=effective_max_steps))
@@ -1145,28 +1305,35 @@ class AgentOrchestrator:
     def recover_interrupted_runs(self) -> int:
         """Mark any runs left in running/waiting states from a previous process exit as stopped."""
         recovered = 0
-        for row in self.store.list_agent_runs(include_all=True, limit=100):
-            if row["status"] in ("running", "waiting_for_human") and row["id"] not in self.active_runs:
+        rows = self.store.list_interrupted_agent_runs()
+        for row in rows:
+            if row["id"] not in self.active_runs:
                 full = self.store.get_agent_run(row["id"])
                 if not full:
                     continue
+                messages = _patch_unanswered_tool_calls(
+                    list(full.get("messages") or []),
+                    "服务重启时工具调用未完成；该操作是否产生外部副作用未知。",
+                )
                 evs = list(full.get("events") or [])
                 evs.append(
                     {
                         "ts": time.time(),
                         "run_id": row["id"],
-                        "kind": "status_change",
+                        "kind": "recovery_interrupted",
                         "status": "stopped",
-                        "note": "服务进程已重载，中断的步骤已自动收敛为停止状态",
+                        "note": "服务重启导致任务中断；未自动重放操作。外部副作用状态未知，继续前请检查实时状态。",
                     }
                 )
+                evs.append({"ts": time.time(), "run_id": row["id"], "kind": "status_change", "status": "stopped"})
                 self.store.save_agent_run(
                     row["id"],
                     title=full["title"],
                     provider_id=full["provider_id"],
                     status="stopped",
-                    messages=full.get("messages") or [],
+                    messages=messages,
                     events=evs,
+                    checkpoint=full.get("checkpoint") or {},
                 )
                 recovered += 1
         return recovered
@@ -1193,37 +1360,10 @@ class AgentOrchestrator:
                 )
             run.active_tools.clear()
 
-        # Ensure protocol validity across OpenAI / Anthropic / Gemini: every assistant tool_call must have a tool response
-        answered_ids: set[str] = set()
-        last_assistant_idx = -1
-        for idx in range(len(run.messages) - 1, -1, -1):
-            role = run.messages[idx].get("role")
-            if role == "tool":
-                tid = str(run.messages[idx].get("tool_call_id") or "")
-                if tid:
-                    answered_ids.add(tid)
-                continue
-            if role == "assistant":
-                last_assistant_idx = idx
-            break
-        if last_assistant_idx >= 0:
-            tcs = run.messages[last_assistant_idx].get("tool_calls") or []
-            for tc_dict in tcs:
-                tid = str(tc_dict.get("id") or "")
-                tname = str(tc_dict.get("name") or (tc_dict.get("function") or {}).get("name") or "")
-                if tid and tid not in answered_ids:
-                    run.messages.append(
-                        {
-                            "role": "tool",
-                            "tool_call_id": tid,
-                            "name": tname,
-                            "content": json.dumps(
-                                {"aborted": True, "message": "Operation aborted by user"},
-                                ensure_ascii=False,
-                            ),
-                        }
-                    )
-                    answered_ids.add(tid)
+        run.messages = _patch_unanswered_tool_calls(
+            run.messages,
+            "操作已中止；如果调用已到达外部服务，其副作用状态未知。先检查实时状态，不要直接重放。",
+        )
 
         run.status = "stopped"
         if not run.stop_emitted:
@@ -1477,7 +1617,16 @@ class AgentOrchestrator:
                         )
                         self._record_event(run, "status_change", {"status": "stopped"})
                         return
-                    run.status = "completed"
+                    run.status = "error" if run.validation_attempted and not run.validation_passed else "completed"
+                    self._record_event(
+                        run,
+                        "task_completion",
+                        {
+                            "status": run.status,
+                            "validation": "passed" if run.validation_passed else "failed" if run.validation_attempted else "not_run",
+                            "note": "验收检查已通过。" if run.validation_passed else "验收未通过，不能将任务标记为完成。" if run.validation_attempted else "执行已结束，但本次未记录证据化验收；请人工核对结果。",
+                        },
+                    )
                     # Ending on plain text is legitimate, but it is also how a run stops
                     # when the model narrates a next step instead of taking it. Say so, so
                     # the operator can resume rather than assume the work is done.
@@ -1485,8 +1634,12 @@ class AgentOrchestrator:
                         run,
                         "status_change",
                         {
-                            "status": "completed",
-                            "note": "模型以文字回复结束了本轮；若目标尚未达成，输入「继续」即可从当前进度续跑。",
+                            "status": run.status,
+                            "note": (
+                                "验收未通过，不能将任务标记为完成。"
+                                if run.status == "error"
+                                else "模型以文字回复结束了本轮；若目标尚未达成，输入「继续」即可从当前进度续跑。"
+                            ),
                         },
                     )
                     return
@@ -1534,6 +1687,10 @@ class AgentOrchestrator:
                     t0 = time.perf_counter()
                     run.active_tools[tc_obj.id] = {"name": tc_obj.name, "step": step_idx, "started_at": t0}
                     try:
+                        if run.validation_passed and tc_obj.name != "task_validate":
+                            run.validation_passed = False
+                            run.validation_attempted = False
+                        run.tools_executed = True
                         if "_raw" in tc_obj.arguments and len(tc_obj.arguments) == 1:
                             t_res: Any = {
                                 "error": "Tool call JSON arguments were truncated (likely hit max_tokens). Split large file writes into smaller chunks or increase max_tokens.",
@@ -1565,7 +1722,7 @@ class AgentOrchestrator:
                             {
                                 "step": step_idx,
                                 "tool": tc_obj.name,
-                                "kind": breaker.kind,
+                                "failure_kind": breaker.kind,
                                 "attempts": breaker.count,
                                 "tripped": True,
                             },
@@ -1613,7 +1770,10 @@ class AgentOrchestrator:
                         isinstance(outcome, tuple)
                         and len(outcome) > 1
                         and isinstance(outcome[1], dict)
-                        and bool(outcome[1].get("error"))
+                        and (
+                            bool(outcome[1].get("error"))
+                            or outcome[1].get("ok") is False
+                        )
                     ),
                 ).run()
                 if run.stop_requested:
@@ -1685,7 +1845,15 @@ class AgentOrchestrator:
                     )
 
             if run.status == "running" and max_steps > 0:
-                run.status = "completed"
+                run.status = "error" if run.validation_attempted and not run.validation_passed else "completed"
+                self._record_event(
+                    run,
+                    "task_completion",
+                    {
+                        "status": run.status,
+                        "validation": "passed" if run.validation_passed else "failed" if run.validation_attempted else "not_run",
+                    },
+                )
                 self._record_event(
                     run,
                     "status_change",
@@ -2272,5 +2440,55 @@ class AgentOrchestrator:
                 )
             except (KeyError, ValueError) as exc:
                 return {"error": str(exc)}
+
+        if name == "task_checkpoint":
+            checkpoint = {
+                "label": str(args.get("label") or "检查点")[:120],
+                "completed": [
+                    str(_sanitize_checkpoint_value(item))[:500]
+                    for item in (args.get("completed") or [])[:30]
+                ],
+                "state": _sanitize_checkpoint_value(args.get("state") if isinstance(args.get("state"), dict) else {}),
+                "next_action": str(_sanitize_checkpoint_value(args.get("next_action") or ""))[:1000],
+                "acceptance_criteria": [
+                    str(_sanitize_checkpoint_value(item))[:500]
+                    for item in (args.get("acceptance_criteria") or [])[:30]
+                ],
+                "saved_at": time.time(),
+            }
+            if len(json.dumps(checkpoint, ensure_ascii=False)) > 16_000:
+                return {"error": "检查点超过 16KB，请缩短 state 和条目内容。", "ok": False}
+            run.checkpoint = checkpoint
+            self._record_event(run, "task_checkpoint", {"checkpoint": checkpoint})
+            try:
+                await asyncio.to_thread(
+                    self.store.save_agent_run,
+                    run.run_id,
+                    title=run.title,
+                    provider_id=run.provider_id,
+                    status=run.status,
+                    messages=list(run.messages),
+                    events=list(run.events),
+                    folder_id=run.folder_id,
+                    usage=dict(run.usage_totals),
+                    checkpoint=checkpoint,
+                )
+            except Exception as exc:
+                log_exception("AgentOrchestrator.task_checkpoint: durable save", exc)
+                return {"ok": False, "error": "无法将检查点写入持久化存储。"}
+            if not self.store.update_agent_run_checkpoint(run.run_id, checkpoint):
+                raise KeyError(f"Run not found while saving checkpoint: {run.run_id}")
+            return {"ok": True, "checkpoint": checkpoint, "saved": True}
+
+        if name == "task_validate":
+            report = build_validation_report(
+                args.get("goal"),
+                args.get("checks"),
+                successful_tool_call_ids=_successful_tool_call_ids(run.events),
+            )
+            run.validation_attempted = True
+            run.validation_passed = bool(report.get("ok"))
+            self._record_event(run, "task_validation", {"report": report})
+            return report
 
         raise ValueError(f"Unknown workbench tool: {name}")

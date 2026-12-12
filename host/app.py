@@ -1049,6 +1049,7 @@ def create_workbench_app(data_dir: Path | None = None) -> FastAPI:
                 "folder_id": str(saved_meta.get("folder_id") or active.folder_id) if saved_meta else active.folder_id,
                 "events": active.events,
                 "usage": dict(active.usage_totals),
+                "checkpoint": active.checkpoint,
             }
             if include_messages:
                 result["messages"] = active.messages

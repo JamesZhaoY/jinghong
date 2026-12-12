@@ -412,13 +412,21 @@ function syncActiveSessionBrowserState() {
 }
 function setLiveStageOpen(open) {
   state.liveStageOpen = Boolean(open);
-  $("workspaceLayout").classList.toggle("stage-open", state.liveStageOpen);
+  $("workspaceLayout").classList.remove("stage-open");
   $("liveStageOuter").classList.toggle("hidden", !state.liveStageOpen);
-  $("stageSplitter").classList.toggle("hidden", !state.liveStageOpen);
-  $("liveStageBtnLabel").textContent = state.liveStageOpen ? "收起画面" : "实时画面";
+  $("inspectorScreen").hidden = !state.liveStageOpen;
+  $("inspectorTools").hidden = state.liveStageOpen;
+  $("btnInspectorTools").classList.toggle("active", !state.liveStageOpen);
+  $("btnInspectorScreen").classList.toggle("active", state.liveStageOpen);
+  $("btnInspectorTools").setAttribute("aria-selected", String(!state.liveStageOpen));
+  $("btnInspectorScreen").setAttribute("aria-selected", String(state.liveStageOpen));
+  $("stageSplitter").classList.add("hidden");
+  $("liveStageBtnLabel").textContent = "实时画面";
   syncStagePowerState();
 }
 $("btnToggleLiveStage").addEventListener("click", () => setLiveStageOpen(!state.liveStageOpen));
+$("btnInspectorTools").addEventListener("click", () => setLiveStageOpen(false));
+$("btnInspectorScreen").addEventListener("click", () => setLiveStageOpen(true));
 $("btnOpenStageFromHitl").addEventListener("click", () => setLiveStageOpen(true));
 $("btnPowerOnBrowser").addEventListener("click", async () => {
   const btn = $("btnPowerOnBrowser");

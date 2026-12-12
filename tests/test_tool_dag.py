@@ -105,6 +105,22 @@ def test_proxy_and_browser_work_share_browser_resource() -> None:
     assert nodes[1].depends_on == ["a"]
 
 
+def test_checkpoint_and_validation_are_ordering_barriers() -> None:
+    nodes = build_dag(
+        [
+            FakeCall("a", "browser_snapshot", {"browser_id": "b1"}),
+            FakeCall("checkpoint", "task_checkpoint", {}),
+            FakeCall("b", "browser_goto", {"browser_id": "b2"}),
+            FakeCall("validate", "task_validate", {}),
+            FakeCall("c", "sandbox_fs", {"path": "report.csv"}),
+        ]
+    )
+    assert nodes[1].depends_on == ["a"]
+    assert "checkpoint" in nodes[2].depends_on
+    assert set(nodes[3].depends_on) >= {"a", "checkpoint", "b"}
+    assert nodes[4].depends_on == ["validate"]
+
+
 def test_resource_keys_cover_vision_mail_and_python() -> None:
     assert resource_keys("vision_solve_captcha", {}) == ("browser:default", "vision")
     assert resource_keys("captcha_driver", {}) == ("browser:default", "vision")

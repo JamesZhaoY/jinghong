@@ -247,6 +247,10 @@
               <button type="button" class="btn ghost sm pane-only" id="btnClosePane" aria-label="关闭分窗" title="关闭分窗，不停止任务">×</button>
             </div>
             <div class="t-head-right">
+              <button type="button" class="btn sm chat-find-toggle" id="btnToggleChatFind" title="在当前会话中查找 (⌘F)" aria-label="在当前会话中查找">
+                <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="10.8" cy="10.8" r="6.5"/><path d="m15.6 15.6 4.1 4.1"/></svg>
+                <span>查找</span>
+              </button>
               <span class="pill" id="runStatePill"><i class="dot" id="runStateDot"></i><span id="runStateLabel">空闲</span></span>
               <select id="studioProviderSelect" class="select-quiet" aria-label="模型"></select>
               <button type="button" class="btn sm" id="btnNewWindow" title="在当前页面增加一个对话分窗">
@@ -264,6 +268,15 @@
               </button>
             </div>
           </header>
+
+          <div class="chat-findbar hidden" id="chatFindbar" role="search" aria-label="在当前会话中查找">
+            <svg class="chat-find-icon" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="10.8" cy="10.8" r="6.5"/><path d="m15.6 15.6 4.1 4.1"/></svg>
+            <input type="search" id="chatFindInput" placeholder="查找本会话中的消息和工具…" autocomplete="off" aria-label="查找本会话中的消息和工具" />
+            <span class="chat-find-count" id="chatFindCount" aria-live="polite"></span>
+            <button type="button" class="chat-find-nav" id="btnChatFindPrev" aria-label="上一个结果" title="上一个结果 (Shift+Enter)">↑</button>
+            <button type="button" class="chat-find-nav" id="btnChatFindNext" aria-label="下一个结果" title="下一个结果 (Enter)">↓</button>
+            <button type="button" class="chat-find-close" id="btnCloseChatFind" aria-label="关闭查找" title="关闭 (Esc)">×</button>
+          </div>
 
           <div class="subbar hidden" id="threadSubbar">
             <div class="steps" id="threadSteps"><em>流程</em><i></i><i></i><i></i><i></i><i></i></div>
@@ -342,7 +355,20 @@
           <i></i>
         </div>
 
-        <!-- Right Pure Adaptive Live Browser Stage (Hidden by default; single centered power button when off, full adaptive screen when on) -->
+        <aside class="run-inspector" id="runInspector" aria-label="会话执行记录">
+          <header class="inspector-head">
+            <div><b>会话记录</b><span id="inspectorRunMeta">工具调用 · 0</span></div>
+            <div class="inspector-tabs" role="tablist" aria-label="会话记录面板">
+              <button type="button" class="inspector-tab active" id="btnInspectorTools" role="tab" aria-selected="true">工具</button>
+              <button type="button" class="inspector-tab" id="btnInspectorScreen" role="tab" aria-selected="false">实时画面</button>
+            </div>
+          </header>
+          <div class="inspector-tools" id="inspectorTools" role="tabpanel">
+            <div class="inspector-empty" id="inspectorEmpty">发送消息后，工具调用会按轮次记录在这里。</div>
+            <div class="inspector-log" id="inspectorLog"></div>
+          </div>
+          <!-- Right Live Browser Stage, shown in the inspector's screen tab -->
+          <div class="inspector-screen" id="inspectorScreen" role="tabpanel" hidden>
         <aside class="stage-outer hidden" id="liveStageOuter">
           <div class="stage-viewport" id="stageVncPane">
             <div class="stage-instance-bar hidden" id="stageInstanceBar" role="tablist" aria-label="切换当前会话的浏览器实例"></div>
@@ -355,6 +381,8 @@
                 </svg>
               </button>
             </div>
+          </div>
+        </aside>
           </div>
         </aside>
       </div>

@@ -150,6 +150,7 @@ def build_dag(tool_calls: Sequence[Any]) -> list[ToolNode]:
     nodes: list[ToolNode] = []
     last_holder: dict[str, str] = {}
     by_id: dict[str, ToolNode] = {}
+    last_barrier = ""
 
     for idx, call in enumerate(tool_calls):
         raw_args = dict(getattr(call, "arguments", None) or {})
@@ -167,6 +168,8 @@ def build_dag(tool_calls: Sequence[Any]) -> list[ToolNode]:
         node.keys = resource_keys(node.tool, raw_args)
 
         dependencies = list(explicit)
+        if last_barrier and last_barrier not in dependencies:
+            dependencies.append(last_barrier)
         for key in node.keys:
             holder = last_holder.get(key)
             if holder and holder not in dependencies:
@@ -175,6 +178,11 @@ def build_dag(tool_calls: Sequence[Any]) -> list[ToolNode]:
 
         for key in node.keys:
             last_holder[key] = node.id
+        if node.tool in {"task_checkpoint", "task_validate"}:
+            for prior in nodes:
+                if prior.id != node.id and prior.id not in node.depends_on:
+                    node.depends_on.append(prior.id)
+            last_barrier = node.id
         nodes.append(node)
         by_id[node.id] = node
 

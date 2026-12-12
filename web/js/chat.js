@@ -311,7 +311,7 @@ function parseToolResultSummary(toolName, rawPreview) {
   if (parsed.aborted) {
     return { isError: false, isAborted: true, badge: "已中止", parsed };
   }
-  if (parsed.error) {
+  if (parsed.error || parsed.ok === false) {
     return { isError: true, isAborted: false, badge: "err", parsed };
   }
 
@@ -353,6 +353,79 @@ function parseToolResultSummary(toolName, rawPreview) {
   return { isError: false, badge, parsed };
 }
 const toolDetails = new WeakMap();
+const stepPlanCards = new Map();
+
+function planKey(runId, step) {
+  return `${runId}:${step}`;
+}
+
+function setPlanNodeState(runId, step, callId, status, detail = "") {
+  const card = stepPlanCards.get(planKey(runId, step));
+  if (!card) return;
+  const row = Array.from(card.querySelectorAll("[data-call-id]")).find((item) => item.dataset.callId === String(callId));
+  if (!row) return;
+  row.dataset.state = status;
+  const stateEl = row.querySelector(".plan-node-state");
+  if (stateEl) stateEl.textContent = detail || ({ queued: "等待", running: "执行中", success: "完成", error: "失败", skipped: "跳过" }[status] || status);
+}
+
+function renderToolPlan(ev) {
+  const turn = ensureAssistantTurn(ev);
+  hideTurnThinking(turn);
+  const key = planKey(ev.run_id, ev.step);
+  let card = stepPlanCards.get(key);
+  if (card?.isConnected) return;
+
+  const edges = Array.isArray(ev.edges) ? ev.edges : [];
+  card = document.createElement("section");
+  card.className = "execution-plan";
+  card.setAttribute("aria-label", `步骤 ${ev.step ?? "—"} 执行计划`);
+  const rows = edges.map((node) => {
+    const parents = Array.isArray(node.depends_on) ? node.depends_on : [];
+    const resources = Array.isArray(node.resources) ? node.resources : [];
+    const policy = node.policy === "all_settled" ? "失败后仍运行" : "依赖成功后运行";
+    const dependencyLabel = parents.length ? `依赖 ${esc(parents.join(", "))} · ${policy}` : "无前置依赖 · 可立即运行";
+    return `<div class="plan-node" data-call-id="${esc(node.id || "")}" data-state="queued">
+      <span class="plan-node-dot"></span>
+      <span class="plan-node-main"><b>${esc(describeToolCall(String(node.tool || ""), {}).name)}</b>
+        <small>${dependencyLabel}</small>
+        ${resources.length ? `<small>资源：${esc(resources.join(" · "))}</small>` : ""}
+      </span>
+      <span class="plan-node-state">等待</span>
+    </div>`;
+  }).join("");
+  card.innerHTML = `<div class="plan-head"><span>执行计划</span><span>步骤 #${esc(ev.step ?? "—")} · ${edges.length} 个调用</span></div><div class="plan-nodes">${rows || '<small class="plan-empty">没有可展示的依赖关系</small>'}</div>`;
+  appendExecutionNode(ev, turn, card);
+  stepPlanCards.set(key, card);
+  if (stepPlanCards.size > 120) {
+    for (const [oldKey, oldCard] of stepPlanCards) {
+      if (!oldCard.isConnected) stepPlanCards.delete(oldKey);
+      if (stepPlanCards.size <= 100) break;
+    }
+  }
+}
+
+function renderRunDiagnostic(ev, title, summary, detail, tone = "") {
+  const turn = ensureAssistantTurn(ev);
+  hideTurnThinking(turn);
+  const card = document.createElement("section");
+  card.className = `run-diagnostic${tone ? ` ${tone}` : ""}`;
+  const heading = document.createElement("div");
+  heading.className = "run-diagnostic-head";
+  const label = document.createElement("b");
+  label.textContent = title;
+  const meta = document.createElement("span");
+  meta.textContent = summary;
+  heading.append(label, meta);
+  card.appendChild(heading);
+  if (detail) {
+    const body = document.createElement("pre");
+    body.textContent = detail;
+    card.appendChild(body);
+  }
+  appendExecutionNode(ev, turn, card);
+}
+
 function renderToolDetails(card) {
   const details = toolDetails.get(card);
   if (!details) return;
@@ -393,6 +466,121 @@ function maybeScrollChat(force = false, behavior = "auto") {
     $("btnScrollBottom").classList.remove("hidden");
   }
 }
+const chatFind = { query: "", results: [], index: -1 };
+function clearChatFindMarks() {
+  document.querySelectorAll(".chat-find-target").forEach((node) => node.classList.remove("chat-find-target"));
+  document.querySelectorAll(".chat-find-hit").forEach((node) => {
+    node.replaceWith(document.createTextNode(node.textContent || ""));
+  });
+}
+function highlightChatFindText(root, query) {
+  if (!root || !query) return;
+  const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT, {
+    acceptNode(node) {
+      if (!node.nodeValue?.toLowerCase().includes(query.toLowerCase())) return NodeFilter.FILTER_REJECT;
+      if (node.parentElement?.closest("button,script,style,textarea,input,.chat-find-hit")) return NodeFilter.FILTER_REJECT;
+      return NodeFilter.FILTER_ACCEPT;
+    },
+  });
+  const nodes = [];
+  while (walker.nextNode()) nodes.push(walker.currentNode);
+  const lowerQuery = query.toLowerCase();
+  for (const node of nodes) {
+    const text = node.nodeValue || "";
+    const lower = text.toLowerCase();
+    const fragment = document.createDocumentFragment();
+    let cursor = 0;
+    let at = lower.indexOf(lowerQuery);
+    while (at >= 0) {
+      if (at > cursor) fragment.appendChild(document.createTextNode(text.slice(cursor, at)));
+      const mark = document.createElement("mark");
+      mark.className = "chat-find-hit";
+      mark.textContent = text.slice(at, at + query.length);
+      fragment.appendChild(mark);
+      cursor = at + query.length;
+      at = lower.indexOf(lowerQuery, cursor);
+    }
+    if (cursor < text.length) fragment.appendChild(document.createTextNode(text.slice(cursor)));
+    node.replaceWith(fragment);
+  }
+}
+function activateChatFindResult(nextIndex) {
+  if (!chatFind.results.length) return;
+  chatFind.index = (nextIndex + chatFind.results.length) % chatFind.results.length;
+  const target = chatFind.results[chatFind.index];
+  document.querySelectorAll(".chat-find-hit.current").forEach((node) => node.classList.remove("current"));
+  target.root.classList.add("chat-find-target");
+  const mark = target.root.querySelector(".chat-find-hit");
+  if (mark) mark.classList.add("current");
+  target.root.scrollIntoView({ behavior: "smooth", block: "center" });
+  const group = target.root.matches(".execution-group") ? target.root : target.root.querySelector(".execution-group");
+  if (group) group.open = true;
+  const tool = target.root.querySelector(".tool-group.folded");
+  if (tool && tool.textContent.toLowerCase().includes(chatFind.query.toLowerCase())) {
+    tool.classList.add("wide");
+    updateToolGroupFold(tool);
+  }
+  $("chatFindCount").textContent = `${chatFind.index + 1} / ${chatFind.results.length}`;
+}
+function searchChatTurns() {
+  const query = $("chatFindInput").value.trim();
+  clearChatFindMarks();
+  chatFind.query = query;
+  chatFind.results = [];
+  chatFind.index = -1;
+  const turns = [...$("chatStream").querySelectorAll(".col > .turn")];
+  if (query) {
+    for (const turn of turns) {
+      if (!turn.textContent.toLowerCase().includes(query.toLowerCase())) continue;
+      highlightChatFindText(turn, query);
+      chatFind.results.push({ root: turn });
+    }
+    for (const group of [...($("inspectorLog")?.querySelectorAll(":scope > .execution-group") || [])]) {
+      if (!group.textContent.toLowerCase().includes(query.toLowerCase())) continue;
+      highlightChatFindText(group, query);
+      chatFind.results.push({ root: group });
+    }
+  }
+  const count = $("chatFindCount");
+  count.textContent = query ? (chatFind.results.length ? `共 ${chatFind.results.length} 处` : "无结果") : "";
+  $("btnChatFindPrev").disabled = chatFind.results.length < 2;
+  $("btnChatFindNext").disabled = chatFind.results.length < 2;
+  if (chatFind.results.length) activateChatFindResult(0);
+}
+function openChatFind() {
+  $("chatFindbar").classList.remove("hidden");
+  $("chatFindInput").focus();
+  $("chatFindInput").select();
+}
+function closeChatFind() {
+  $("chatFindbar").classList.add("hidden");
+  clearChatFindMarks();
+  chatFind.results = [];
+  chatFind.index = -1;
+  $("chatFindCount").textContent = "";
+  $("chatFindInput").value = "";
+  $("btnToggleChatFind").focus();
+}
+$("btnToggleChatFind").addEventListener("click", openChatFind);
+$("btnCloseChatFind").addEventListener("click", closeChatFind);
+$("btnChatFindPrev").addEventListener("click", () => activateChatFindResult(chatFind.index - 1));
+$("btnChatFindNext").addEventListener("click", () => activateChatFindResult(chatFind.index + 1));
+$("chatFindInput").addEventListener("input", searchChatTurns);
+$("chatFindInput").addEventListener("keydown", (event) => {
+  if (event.key === "Enter") {
+    event.preventDefault();
+    activateChatFindResult(chatFind.index + (event.shiftKey ? -1 : 1));
+  } else if (event.key === "Escape") {
+    event.preventDefault();
+    closeChatFind();
+  }
+});
+document.addEventListener("keydown", (event) => {
+  if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === "f" && !event.altKey) {
+    event.preventDefault();
+    if ($("chatFindbar").classList.contains("hidden")) openChatFind(); else $("chatFindInput").focus();
+  }
+});
 $("btnScrollBottom").addEventListener("click", () => maybeScrollChat(true));
 $("chatStream").addEventListener("click", async (e) => {
   const sug = e.target.closest(".suggestion-card");
@@ -451,6 +639,20 @@ $("chatStream").addEventListener("click", async (e) => {
       assistantCopyBtn.textContent = "已复制 ✓";
       setTimeout(() => (assistantCopyBtn.textContent = "复制回复"), 1500);
     }
+  }
+});
+$("inspectorLog").addEventListener("click", (e) => {
+  const toolHead = e.target.closest(".tool-h");
+  if (toolHead) {
+    const card = toolHead.parentElement;
+    if (card.classList.toggle("open")) renderToolDetails(card);
+    return;
+  }
+  const foldBar = e.target.closest(".tool-fold");
+  if (foldBar) {
+    const group = foldBar.parentElement;
+    group.classList.toggle("wide");
+    updateToolGroupFold(group);
   }
 });
 
@@ -524,6 +726,78 @@ function hideTurnThinking(turn) {
   if (!turn) return;
   turn.thinkingEl.classList.add("hidden");
 }
+function createExecutionGroup(ev, userTurn) {
+  const runId = String(ev.run_id || state.currentRunId || "");
+  const group = document.createElement("details");
+  group.className = "execution-group";
+  group.open = true;
+  group.dataset.runId = runId;
+  const promptText = userTurn?.el?.querySelector(".msg-user")?.textContent?.trim() || "Сообщение";
+  group.innerHTML = `
+    <summary class="execution-summary">
+      <span class="execution-mark">↗</span>
+      <span class="execution-copy"><b></b><small class="execution-current">正在规划</small></span>
+      <span class="execution-count">0 步</span>
+      <span class="execution-status running"><i></i><span>运行中</span></span>
+      <span class="execution-chevron">⌄</span>
+    </summary>
+    <div class="execution-body"><div class="execution-meta">由本次提问触发 <span>·</span> <span class="execution-progress">等待工具调用</span> <span>·</span> <span class="execution-duration">运行中</span></div><div class="execution-content"></div></div>`;
+  group.querySelector(".execution-copy b").textContent = promptText.length > 52 ? `${promptText.slice(0, 52)}…` : promptText;
+  const body = group.querySelector(".execution-content");
+  const entry = { runId, el: group, body, turn: userTurn, startedAt: Date.parse(ev.ts || "") || Date.now(), count: 0, complete: 0 };
+  $("inspectorEmpty")?.classList.add("hidden");
+  $("inspectorLog")?.appendChild(group);
+  updateInspectorMeta();
+  state.activeExecutionGroup = entry;
+  state.executionGroups.set(runId, entry);
+  return entry;
+}
+function updateInspectorMeta() {
+  const groups = [...($("inspectorLog")?.querySelectorAll(":scope > .execution-group") || [])];
+  const calls = groups.reduce((sum, group) => sum + Number(group.querySelector(".execution-count")?.textContent.match(/\d+/)?.[0] || 0), 0);
+  if ($("inspectorRunMeta")) $("inspectorRunMeta").textContent = `工具调用 · ${calls}`;
+  $("inspectorEmpty")?.classList.toggle("hidden", groups.length > 0);
+}
+function getExecutionGroup(ev, turn) {
+  const runId = String(ev?.run_id || state.currentRunId || "");
+  const active = state.activeExecutionGroup;
+  if (active && active.el.isConnected && (!runId || active.runId === runId)) return active;
+  const existing = state.executionGroups.get(runId);
+  if (existing?.el.isConnected) {
+    state.activeExecutionGroup = existing;
+    return existing;
+  }
+  const userTurn = turn?.el?.previousElementSibling;
+  if (userTurn?.querySelector(".msg-user")) return createExecutionGroup(ev, { el: userTurn, bodyEl: userTurn.querySelector(".t-body") });
+  return null;
+}
+function appendExecutionNode(ev, turn, node) {
+  const group = getExecutionGroup(ev, turn);
+  if (!group) return appendNodeToTurn(turn, node);
+  group.body.appendChild(node);
+  if (node.matches?.(".tool[data-tool]")) {
+    group.count += 1;
+    group.el.querySelector(".execution-count").textContent = `${group.count} 步`;
+    updateInspectorMeta();
+    group.el.querySelector(".execution-current").textContent = node.querySelector(".tool-name")?.textContent || "正在执行";
+  }
+  return group;
+}
+function updateExecutionGroup(ev, status = "running") {
+  const group = getExecutionGroup(ev, null);
+  if (!group) return;
+  const statusEl = group.el.querySelector(".execution-status");
+  statusEl.className = `execution-status ${status}`;
+  const labels = { running: "运行中", completed: "已完成", error: "有失败", stopped: "已停止" };
+  statusEl.querySelector("span").textContent = labels[status] || status;
+  group.el.querySelector(".execution-progress").textContent = `${group.complete} / ${group.count} 步已返回`;
+  if (status !== "running") {
+    group.el.querySelector(".execution-current").textContent = status === "completed" ? "执行完成" : status === "error" ? "执行异常" : "执行已停止";
+    group.el.querySelector(".execution-duration").textContent = `耗时 ${Math.max(0, Math.round((Date.now() - group.startedAt) / 1000))} 秒`;
+    if (group.runId === String(ev?.run_id || state.currentRunId || "")) state.activeExecutionGroup = null;
+    group.el.open = false;
+  }
+}
 function appendNodeToTurn(turn, node) {
   if (turn.thinkingEl.parentElement === turn.bodyEl) {
     turn.bodyEl.insertBefore(node, turn.thinkingEl);
@@ -532,13 +806,14 @@ function appendNodeToTurn(turn, node) {
   }
 }
 function ensureToolGroup(turn) {
-  const last = turn.thinkingEl.previousElementSibling;
+  const parent = getExecutionGroup({}, turn)?.body || turn.bodyEl;
+  const last = parent.lastElementChild;
   if (last && last.classList.contains("tool-group")) {
     return last;
   }
   const grp = document.createElement("div");
   grp.className = "tool-group";
-  appendNodeToTurn(turn, grp);
+  parent.appendChild(grp);
   return grp;
 }
 
@@ -781,7 +1056,49 @@ function applyAgentEvent(ev, isReplay) {
   if (ev.ts) state.runStats.endedAt = ev.ts;
   const col = ensureStreamCol();
 
+  if (ev.kind === "tool_plan") {
+    renderToolPlan(ev);
+    maybeScrollChat(false);
+    return;
+  }
+
+  if (ev.kind === "failure_breaker" || (ev.tripped && ev.attempts && ev.tool)) {
+    renderRunDiagnostic(
+      ev,
+      "重复失败熔断",
+      `${ev.tool || "工具"} · ${ev.failure_kind || ev.error_kind || (ev.kind === "failure_breaker" ? "failure" : ev.kind)} · ${ev.attempts || "多"} 次`,
+      "相同输入已被停止，避免继续执行无效重试。请查看失败调用详情并调整方案。",
+      "warn"
+    );
+    maybeScrollChat(false);
+    return;
+  }
+
+  if (ev.kind === "task_checkpoint") {
+    const checkpoint = ev.checkpoint || {};
+    const detail = [
+      ...(Array.isArray(checkpoint.completed) ? checkpoint.completed.map((item) => `已完成：${item}`) : []),
+      checkpoint.next_action ? `下一步：${checkpoint.next_action}` : "",
+      ...(Array.isArray(checkpoint.acceptance_criteria) ? checkpoint.acceptance_criteria.map((item) => `验收：${item}`) : []),
+    ].filter(Boolean).join("\n");
+    renderRunDiagnostic(ev, "恢复检查点", checkpoint.label || "阶段进度已保存", detail, "checkpoint");
+    maybeScrollChat(false);
+    return;
+  }
+
+  if (ev.kind === "task_validation") {
+    const report = ev.report || {};
+    const checks = Array.isArray(report.checks) ? report.checks : [];
+    const detail = checks.map((check) => `${check.passed ? "✓" : "✕"} ${check.name || "验收项"}${check.evidence ? ` — ${check.evidence}` : " — 缺少证据"}`).join("\n");
+    renderRunDiagnostic(ev, "结果验收", report.ok ? "通过" : "未通过", `${report.goal || ""}${report.goal && detail ? "\n" : ""}${detail}`, report.ok ? "success" : "error");
+    maybeScrollChat(false);
+    return;
+  }
+
   if (ev.kind === "user_message") {
+    if (state.activeExecutionGroup?.el?.isConnected) {
+      updateExecutionGroup({ run_id: state.activeExecutionGroup.runId }, "completed");
+    }
     if (state.activeAssistantTurn) {
       hideTurnThinking(state.activeAssistantTurn);
       state.activeAssistantTurn = null;
@@ -801,6 +1118,8 @@ function applyAgentEvent(ev, isReplay) {
     `;
     row.querySelector(".msg-user").textContent = ev.content || "";
     col.appendChild(row);
+    const group = createExecutionGroup(ev, { el: row, bodyEl: row.querySelector(".t-body") });
+    state.runUserTurns.set(String(ev.run_id || state.currentRunId || ""), { el: row, bodyEl: row.querySelector(".t-body"), group });
     maybeScrollChat(true);
     return;
   }
@@ -841,7 +1160,7 @@ function applyAgentEvent(ev, isReplay) {
         </div>
         <div class="tool-b"><pre class="code"></pre></div>
       `;
-      appendNodeToTurn(turn, card);
+  appendNodeToTurn(turn, card);
       state.streamingReasonings[mid] = card;
     }
     card.querySelector(".code").textContent += ev.delta || "";
@@ -923,6 +1242,7 @@ function applyAgentEvent(ev, isReplay) {
     const turn = ensureAssistantTurn(ev);
     hideTurnThinking(turn);
     const meta = describeToolCall(ev.tool, ev.arguments);
+    setPlanNodeState(ev.run_id, ev.step, ev.tool_call_id, "running");
     setComposerStatus("ok", `执行：${meta.name}…`);
     const grp = ensureToolGroup(turn);
     const card = document.createElement("div");
@@ -942,6 +1262,14 @@ function applyAgentEvent(ev, isReplay) {
       <div class="tool-b"><pre class="code"></pre></div>
     `;
     grp.appendChild(card);
+    const execution = getExecutionGroup(ev, turn);
+    if (execution) {
+      execution.count += 1;
+      execution.el.querySelector(".execution-count").textContent = `${execution.count} 步`;
+      execution.el.querySelector(".execution-current").textContent = meta.name;
+      execution.el.querySelector(".execution-progress").textContent = `${execution.complete} / ${execution.count} 步已返回`;
+    }
+    updateExecutionGroup(ev, "running");
     updateToolGroupFold(grp);
     state.pendingStepCards[ev.tool_call_id] = card;
     maybeScrollChat(false);
@@ -955,6 +1283,11 @@ function applyAgentEvent(ev, isReplay) {
     const durText =
       ev.duration_ms >= 1000 ? `${(ev.duration_ms / 1000).toFixed(1)}s` : `${Math.round(ev.duration_ms || 0)}ms`;
     const summary = parseToolResultSummary(ev.tool, ev.result_preview);
+    let planState = ev.skipped ? "skipped" : summary.isError ? "error" : summary.isAborted ? "skipped" : "success";
+    let planDetail = planState === "skipped" ? "跳过" : planState === "error" ? "失败" : "完成";
+    if (ev.repeat_failure) planDetail = "熔断跳过";
+    else if (ev.skipped && summary.parsed?.error_kind === "upstream_cancelled") planDetail = "依赖失败";
+    setPlanNodeState(ev.run_id, ev.step, ev.tool_call_id, planState, planDetail);
 
     if (existing) {
       const ico = existing.querySelector(".tool-ico");
@@ -966,6 +1299,12 @@ function applyAgentEvent(ev, isReplay) {
       existing.querySelector(".tool-dur").textContent = durText;
       toolDetails.get(existing).result = summary;
       if (existing.classList.contains("open")) renderToolDetails(existing);
+      const execution = getExecutionGroup(ev, turn);
+      if (execution) {
+        execution.complete = Math.min(execution.count, execution.complete + 1);
+        execution.el.querySelector(".execution-progress").textContent = `${execution.complete} / ${execution.count} 步已返回`;
+        execution.el.querySelector(".execution-current").textContent = `${describeToolCall(ev.tool, {}).name} · ${summary.isError ? "失败" : "完成"}`;
+      }
       delete state.pendingStepCards[ev.tool_call_id];
     } else {
       state.runStats.tools += 1;
@@ -987,6 +1326,18 @@ function applyAgentEvent(ev, isReplay) {
       `;
       toolDetails.set(card, { result: summary });
       grp.appendChild(card);
+      const execution = getExecutionGroup(ev, turn);
+      if (execution) {
+        execution.count += 1;
+        execution.complete += 1;
+        execution.el.querySelector(".execution-count").textContent = `${execution.count} 步`;
+        execution.el.querySelector(".execution-progress").textContent = `${execution.complete} / ${execution.count} 步已返回`;
+        execution.el.querySelector(".execution-current").textContent = `${meta.name} · ${summary.isError ? "失败" : "完成"}`;
+        if (summary.isError) {
+          execution.el.querySelector(".execution-status").className = "execution-status error";
+          execution.el.querySelector(".execution-status span").textContent = "有失败";
+        }
+      }
       updateToolGroupFold(grp);
     }
 
@@ -1032,6 +1383,7 @@ function applyAgentEvent(ev, isReplay) {
     const rawNote = typeof ev.note === "string" ? ev.note.trim() : "";
     const isStepCap = /max_steps|最大执行步数|步数上限/i.test(rawNote);
     setRunStatePill(ev.status);
+    if (["completed", "stopped", "error"].includes(ev.status)) updateExecutionGroup(ev, ev.status === "completed" ? "completed" : ev.status);
     setComposerStatus(
       isStepCap ? "warn" : ev.status === "completed" || ev.status === "running" ? "ok" : "",
       rawNote || labelMap[ev.status] || `状态：${ev.status}`
@@ -1062,6 +1414,26 @@ function applyAgentEvent(ev, isReplay) {
     return;
   }
 
+  if (ev.kind === "task_completion") {
+    const report = ev.validation === "passed" ? "验收通过" : ev.validation === "failed" ? "验收未通过" : "未执行验收";
+    renderRunDiagnostic(
+      ev,
+      ev.status === "completed" ? "任务执行结束" : "任务未通过验收",
+      report,
+      ev.note || "",
+      ev.status === "completed" && ev.validation === "passed" ? "success" : ev.status === "error" ? "error" : "warn"
+    );
+    updateExecutionGroup(ev, ev.status === "completed" ? "completed" : "error");
+    maybeScrollChat(false);
+    return;
+  }
+
+  if (ev.kind === "recovery_interrupted") {
+    renderRunDiagnostic(ev, "服务重启恢复提示", "外部操作状态未知", ev.note || "继续前请检查当前状态。", "warn");
+    maybeScrollChat(false);
+    return;
+  }
+
   if (ev.kind === "error") {
     state.runStats.running = false;
     updateThreadSubbar();
@@ -1076,7 +1448,8 @@ function applyAgentEvent(ev, isReplay) {
       hint.textContent = ev.hint;
       div.appendChild(hint);
     }
-    appendNodeToTurn(turn, div);
+    appendExecutionNode(ev, turn, div);
+    updateExecutionGroup(ev, "error");
     $("btnStopRun").classList.add("hidden");
     setRunStatePill("error");
     setComposerStatus("err", "执行异常中止");
@@ -1176,6 +1549,12 @@ function resetChatState() {
     }
   });
   state.activeAssistantTurn = null;
+  state.activeExecutionGroup = null;
+  state.executionGroups.clear();
+  state.runUserTurns.clear();
+  stepPlanCards.clear();
+  $("inspectorLog").innerHTML = "";
+  updateInspectorMeta();
   state.pendingStepCards = {};
   state.streamingBubbles = {};
   state.streamingReasonings = {};
