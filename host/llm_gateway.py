@@ -134,8 +134,14 @@ async def _stream_with_retry(
     stack = contextlib.AsyncExitStack()
     try:
         for attempt in range(1, attempts + 1):
+            # Bind the stream context manager to a local for the whole attempt. Letting
+            # `client.stream(...)` be a temporary would drop the only reference to it as
+            # soon as `__aenter__` returns; the garbage collector then finalizes it
+            # mid-stream and the connection dies with `httpx.ReadError('')` a few frames
+            # in. That looks like a provider failure but is purely a lifetime bug.
+            stream_cm = client.stream("POST", url, headers=headers, json=body)
             try:
-                resp = await client.stream("POST", url, headers=headers, json=body).__aenter__()
+                resp = await stream_cm.__aenter__()
             except _RETRYABLE_EXC as exc:
                 last_exc = exc
                 if attempt >= attempts:
@@ -147,7 +153,8 @@ async def _stream_with_retry(
                 continue
 
             if resp.status_code < 400:
-                stack.push_async_callback(resp.aclose)
+                # Close the response *and* exit the stream context, in that order.
+                stack.push_async_callback(stream_cm.__aexit__, None, None, None)
                 break
 
             if resp.status_code in _RETRYABLE_STATUS and attempt < attempts:
@@ -155,12 +162,12 @@ async def _stream_with_retry(
                     "%s: stream attempt %d/%d got HTTP %d, retrying", label, attempt, attempts, resp.status_code
                 )
                 delay = _retry_delay(attempt, base_delay, resp)
-                await resp.aclose()
+                await stream_cm.__aexit__(None, None, None)
                 await asyncio_sleep(delay)
                 continue
 
             err_txt = (await resp.aread()).decode("utf-8", errors="replace")
-            await resp.aclose()
+            await stream_cm.__aexit__(None, None, None)
             raise RuntimeError(f"{label} HTTP {resp.status_code}: {err_txt[:500]}")
         else:
             raise RuntimeError(f"{label} stream failed after {attempts} attempts: {last_exc}")

@@ -1501,7 +1501,18 @@ class AgentOrchestrator:
                 self._finalize_aborted_turn(run)
                 return
             run.status = "error"
-            self._record_event(run, "error", {"error": str(exc)})
+            # Several httpx failures (notably `ReadError` from a dropped stream) carry an
+            # empty message, which surfaced as a bare `{"error": ""}` with nothing to act
+            # on. Always name the exception type so the operator has something to search.
+            message = str(exc).strip() or type(exc).__name__
+            payload: dict[str, Any] = {"error": message, "error_type": f"{type(exc).__module__}.{type(exc).__name__}"}
+            if not str(exc).strip():
+                payload["hint"] = (
+                    "该异常本身没有携带消息。常见于上游流式连接被中断："
+                    "检查供应商地址/密钥是否有效、是否被中间网关截断，"
+                    "或换用非流式（stream_usage=false）后重试。"
+                )
+            self._record_event(run, "error", payload)
         finally:
             # A run in a terminal state no longer needs its proxy slots. `waiting_for_human`
             # is NOT terminal — the run resumes and must keep the same egress IP.
