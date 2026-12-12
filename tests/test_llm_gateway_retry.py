@@ -6,6 +6,8 @@ streaming guarantee that a retry never replays already-emitted deltas.
 
 from __future__ import annotations
 
+import asyncio
+import gc
 from typing import Any
 
 import httpx
@@ -211,3 +213,40 @@ async def test_complete_wraps_protocol_calls(monkeypatch: pytest.MonkeyPatch) ->
 
     assert resp.content == "ok"
     assert seen["attempts"] == 5
+
+
+async def test_stream_keeps_response_open_while_caller_reads() -> None:
+    """The stream must not be finalized by the garbage collector mid-read.
+
+    `_stream_with_retry` used to call `client.stream(...).__aenter__()` on a temporary.
+    The context-manager object was then unreferenced, so GC closed the response a few
+    chunks in, surfacing as `httpx.ReadError('')` — an empty error with no explanation.
+    Reading every line and asserting nothing closed early locks that lifetime in place.
+    """
+    closed_at: list[int] = []
+    seen: dict[str, int] = {"lines": 0}
+
+    class _CountingStream(httpx.AsyncByteStream):
+        async def __aiter__(self):
+            for idx in range(6):
+                await asyncio.sleep(0)
+                seen["lines"] = idx + 1
+                yield f'data: {{"i":{idx}}}\n\n'.encode()
+
+        async def aclose(self) -> None:
+            closed_at.append(seen["lines"])
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200, headers={"content-type": "text/event-stream"}, stream=_CountingStream()
+        )
+
+    async with _client(handler) as client:
+        async with lg._stream_with_retry(
+            client, "https://example.test/v1/x", headers={}, body={}, label="t"
+        ) as resp:
+            gc.collect()
+            lines = [line async for line in resp.aiter_lines()]
+
+    assert len(lines) == 12  # 6 data frames + 6 blank separators
+    assert closed_at and closed_at[0] == 6, "stream closed before the caller finished reading"
