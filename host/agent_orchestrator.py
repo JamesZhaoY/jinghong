@@ -24,6 +24,8 @@ from .log_utils import log_exception
 from .maildesk_bridge import MaildeskScopedGateway
 from . import password_gen
 from .state_db import HostStateStore
+from .failure_guard import RepeatFailureGuard
+from .tool_dag import ToolDagScheduler, ToolNode, build_dag, preview_edges
 
 SYSTEM_PROMPT = """You are the Core AI Engine of jinghong — an authorized, isolated QA automation, protocol reverse-engineering, sign-up/verification testing, and browser testing workbench operated directly by its owner inside an air-gapped Docker sandbox.
 
@@ -70,6 +72,14 @@ Environment & Capabilities:
    - A single reply is capped by the provider's `max_tokens`. Anything longer than a short summary — a full document, a big table, per-case records, generated code — MUST be written to a file under `/sandbox/workspace` via `sandbox_fs`, in chunks of roughly 100-200 lines per call, appending until complete.
    - Never try to emit a finished long document in one text reply. If you catch yourself writing "现在生成正式文档" followed by the whole document, stop and switch to chunked file writes instead; then answer with the file path and a one-paragraph summary.
    - If a reply was cut off by `finish_reason=length`, do NOT re-emit the same content. Continue from where it stopped, using chunked writes.
+10. Parallel Tool Calls Within One Turn (同轮多工具):
+   - Emit independent work in the SAME turn and let the scheduler run it concurrently. Calls that touch the same `browser_id`, the same file path, the same proxy slot or the same mailbox are automatically serialized in the order you wrote them, so there is no need to split them across turns.
+   - To force an ordering the scheduler cannot infer, add `"_depends_on": ["<earlier tool_call id>"]` to the dependent call. Use `"_join": "all_settled"` on a step that must still run when a sibling failed (e.g. writing a final summary after a partially failed batch, or exporting evidence after a timeout).
+   - Never invent ids: only reference tool call ids from the same turn. Both directive keys are stripped before the tool sees its arguments.
+   - A failed call cancels only the calls that depend on it; unrelated calls in the same turn still complete.
+11. No Identical Retries (禁止同输入重复重试):
+   - A tool call is "identical" when its tool name and arguments are the same, regardless of a rewritten comment or a new tool_call id. Three identical failures stop that route: the workbench then skips the call and returns `error_kind: "repeat_failure"`.
+   - When a call fails, change something that could plausibly matter (endpoint, payload, headers, selector, proxy slot, browser_id) or conclude the route is blocked. Do not re-run it to "see if it works now" — only a real change in input counts as progress.
 """
 
 
@@ -519,21 +529,6 @@ def sanitize_generated_title(raw: str) -> str:
     return _trim_display_width(line, max_units=36)
 
 
-_BROWSER_OR_PROXY_TOOLS = {
-    "proxy_allocate_slot",
-    "protocol_http_request",
-    "browser_open_session",
-    "browser_close_session",
-    "browser_goto",
-    "browser_snapshot",
-    "browser_click",
-    "browser_type",
-    "browser_press_key",
-    "browser_scroll",
-    "browser_export_artifacts",
-}
-
-
 def normalize_browser_id(browser_id: str | None) -> str:
     raw = (browser_id or "").strip()
     if not raw or raw.lower() == "default":
@@ -548,22 +543,6 @@ def make_browser_session_key(run_id: str, browser_id: str | None = "") -> str:
     return rid if bid == "default" else f"{rid}__{bid}"
 
 
-def _can_run_tools_in_parallel(tool_calls: list[Any]) -> bool:
-    """Allow true parallel execution when a turn invokes tools across distinct browser_ids without conflicts."""
-    if len(tool_calls) <= 1:
-        return False
-    seen_bids: set[str] = set()
-    for tc in tool_calls:
-        if tc.name == "browser_wait_for_human":
-            return False
-        if tc.name in _BROWSER_OR_PROXY_TOOLS:
-            bid = normalize_browser_id(str((tc.arguments or {}).get("browser_id") or ""))
-            if bid in seen_bids:
-                return False
-            seen_bids.add(bid)
-    return len(seen_bids) >= 2
-
-
 @dataclass
 class ActiveRunState:
     run_id: str
@@ -573,7 +552,6 @@ class ActiveRunState:
     folder_id: str = ""
     messages: list[dict[str, Any]] = field(default_factory=list)
     events: list[dict[str, Any]] = field(default_factory=list)
-    action_trace: list[dict[str, Any]] = field(default_factory=list)
     active_slot: dict[str, Any] = field(default_factory=dict)
     browser_slots: dict[str, dict[str, Any]] = field(default_factory=dict)
     human_resume_event: asyncio.Event = field(default_factory=asyncio.Event)
@@ -594,10 +572,23 @@ class ActiveRunState:
     usage_totals: dict[str, int] = field(
         default_factory=lambda: {"prompt_tokens": 0, "completion_tokens": 0, "cached_tokens": 0, "calls": 0}
     )
+    # Counts identical failed calls so a wall the model keeps walking into stops costing
+    # another full turn. Scoped per run, not per orchestrator: two conversations that
+    # fail the same way are separate problems.
+    failure_guard: RepeatFailureGuard = field(default_factory=RepeatFailureGuard)
+    # Background persistence bookkeeping (see AgentOrchestrator._persist_run).
+    persist_inflight: bool = False
+    persist_dirty: bool = False
+    persist_future: asyncio.Future[Any] | None = None
 
 
 # Results above this size are retained instead of inlined into the model's context.
 TOOL_RESULT_INLINE_LIMIT = 18000
+
+# Minimum seconds between background persistence passes of a live run. A long run
+# serializes to several megabytes, so write frequency — not write size — is what the
+# debounce controls; human-facing events bypass it and flush immediately.
+PERSIST_DEBOUNCE_SECONDS = 1.0
 
 # Character budget for the message history sent to the model each turn. Roughly 4 chars per
 # token, so this is about 150k tokens. It is the conservative fallback used when the active
@@ -921,19 +912,57 @@ class AgentOrchestrator:
             )
 
     def _persist_run(self, run: ActiveRunState) -> None:
+        """Snapshot the run and hand the SQLite write to a worker thread.
+
+        The payload can reach several megabytes on a long run, and `json.dumps` plus the
+        write used to run on the event loop every 0.5 s (~12 ms for 5.7 MB), stalling
+        WebSocket pushes and sandbox RPC. Copying is cheap relative to serialization, so
+        the loop only pays for the copy; one write per run is in flight at a time and the
+        latest state wins, which keeps an old snapshot from overwriting a newer one.
+        """
         if run.deleted:
             return
-        self.store.save_agent_run(
-            run.run_id,
-            title=run.title,
-            provider_id=run.provider_id,
-            status=run.status,
-            messages=run.messages,
-            events=run.events,
-            folder_id=run.folder_id,
-            usage=dict(run.usage_totals),
-        )
         run.last_persisted_at = time.monotonic()
+        if run.persist_inflight:
+            # A write is already in flight. It re-reads the live state right before
+            # writing, so the newest snapshot is persisted without queueing up more work.
+            run.persist_dirty = True
+            return
+
+        run.persist_inflight = True
+
+        def _write() -> None:
+            try:
+                # Snapshot inside the worker: building it takes only a copy, and doing it
+                # here means a pause in the loop cannot make us persist stale state.
+                self.store.save_agent_run(
+                    run.run_id,
+                    title=run.title,
+                    provider_id=run.provider_id,
+                    status=run.status,
+                    messages=list(run.messages),
+                    events=list(run.events),
+                    folder_id=run.folder_id,
+                    usage=dict(run.usage_totals),
+                )
+            except Exception as exc:  # never let a persistence failure kill the run
+                log_exception("AgentOrchestrator._persist_run: save_agent_run", exc)
+            finally:
+                run.persist_inflight = False
+                # State changed while we were writing: schedule one more pass so the
+                # final persisted row is current, not the snapshot we happen to hold.
+                if run.persist_dirty and not run.deleted:
+                    run.persist_dirty = False
+                    # No running loop in this worker thread, so the follow-up write runs
+                    # inline here — which is exactly where we want the extra work to land.
+                    self._persist_run(run)
+
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            _write()  # no loop (tests / shutdown): stay synchronous rather than drop data
+            return
+        run.persist_future = loop.run_in_executor(None, _write)
 
     def _record_event(self, run: ActiveRunState, kind: str, payload: dict[str, Any]) -> None:
         if run.deleted:
@@ -941,7 +970,10 @@ class AgentOrchestrator:
         entry = {"ts": time.time(), "run_id": run.run_id, "kind": kind, **payload}
         run.events.append(entry)
         if len(run.events) > 600:
-            run.events = run.events[-400:]
+            # Trim in place: a worker thread may be iterating this list to persist a
+            # snapshot, and rebinding the attribute would leave it walking a list the
+            # loop no longer owns. `del` on a live list is atomic under the GIL.
+            del run.events[: len(run.events) - 400]
         self._broadcast("agent_event", entry)
         # Full message history is expensive to JSON-encode and write. Persist the first
         # event promptly, then bound synchronous writes during a busy stream. Terminal
@@ -953,7 +985,7 @@ class AgentOrchestrator:
             "waiting_for_human",
             "human_resumed",
         }
-        if force_flush or time.monotonic() - run.last_persisted_at >= 0.5:
+        if force_flush or time.monotonic() - run.last_persisted_at >= PERSIST_DEBOUNCE_SECONDS:
             self._persist_run(run)
 
     async def start_or_continue_run(
@@ -1292,6 +1324,11 @@ class AgentOrchestrator:
                 run.task.cancel()
             if run.title_task and not run.title_task.done():
                 run.title_task.cancel()
+            if run.persist_future is not None and not run.persist_future.done():
+                try:
+                    await asyncio.shield(run.persist_future)
+                except Exception as exc:
+                    log_exception("AgentOrchestrator.delete_run: await persistence", exc)
             if was_running:
                 try:
                     await self.docker_mgr.sandbox_rpc(
@@ -1454,9 +1491,41 @@ class AgentOrchestrator:
                     )
                     return
 
+                tripped_this_turn: list[bool] = []
+
                 async def _run_one_tool_call(tc_obj: Any) -> tuple[Any, Any, str]:
                     if run.stop_requested:
                         raise asyncio.CancelledError()
+                    # Already-proven dead end: skip the call instead of spending another
+                    # turn on it, and tell the model exactly which route is blocked.
+                    if run.failure_guard.is_suppressed(tc_obj.name, tc_obj.arguments):
+                        verdict = {
+                            "error": (
+                                f"{tc_obj.name} 用与之前完全相同的参数已连续失败 "
+                                f"{run.failure_guard.repeat_count(tc_obj.name, tc_obj.arguments)} 次，"
+                                "本次直接跳过、未下发给沙盒。"
+                            ),
+                            "error_kind": "repeat_failure",
+                            "retryable": False,
+                            "hint": (
+                                "同输入再试不会成功。请改变输入（不同接口/参数/代理槽位/选择器），"
+                                "或先记录阻塞点并调用 browser_wait_for_human。"
+                            ),
+                        }
+                        self._record_event(
+                            run,
+                            "tool_end",
+                            {
+                                "step": step_idx,
+                                "tool_call_id": tc_obj.id,
+                                "tool": tc_obj.name,
+                                "duration_ms": 0,
+                                "result_preview": json.dumps(verdict, ensure_ascii=False)[:1200],
+                                "skipped": True,
+                                "repeat_failure": True,
+                            },
+                        )
+                        return tc_obj, verdict, json.dumps(verdict, ensure_ascii=False)
                     self._record_event(
                         run,
                         "tool_start",
@@ -1487,6 +1556,20 @@ class AgentOrchestrator:
                             run.active_tools.pop(tc_obj.id, None)
 
                     dur_ms = round((time.perf_counter() - t0) * 1000, 1)
+                    breaker = run.failure_guard.observe(tc_obj.name, tc_obj.arguments, t_res)
+                    if breaker.tripped:
+                        tripped_this_turn.append(True)
+                        self._record_event(
+                            run,
+                            "failure_breaker",
+                            {
+                                "step": step_idx,
+                                "tool": tc_obj.name,
+                                "kind": breaker.kind,
+                                "attempts": breaker.count,
+                                "tripped": True,
+                            },
+                        )
                     ser = self._shape_tool_result(run, tc_obj.name, t_res)
                     self._record_event(
                         run,
@@ -1501,47 +1584,105 @@ class AgentOrchestrator:
                     )
                     return tc_obj, t_res, ser
 
-                if _can_run_tools_in_parallel(llm_resp.tool_calls):
-                    batch_outputs = await asyncio.gather(*[_run_one_tool_call(tc) for tc in llm_resp.tool_calls])
-                    for tc_obj, tool_result, serialized in batch_outputs:
+                # Order the turn's calls by resource conflict instead of all-or-nothing:
+                # independent calls run concurrently, calls touching the same browser /
+                # file / slot serialize, and a failed branch only cancels its descendants.
+                dag_nodes = build_dag(llm_resp.tool_calls)
+                calls_by_id = {str(tc.id): tc for tc in llm_resp.tool_calls}
+                if len(dag_nodes) > 1:
+                    self._record_event(
+                        run,
+                        "tool_plan",
+                        {"step": step_idx, "edges": preview_edges(dag_nodes)},
+                    )
+
+                async def _run_dag_node(node: ToolNode) -> tuple[Any, Any, str]:
+                    call = calls_by_id.get(node.id)
+                    if call is None:
+                        raise RuntimeError(f"Unknown tool call id in DAG: {node.id}")
+                    # The DAG carries the stripped arguments; the tool must not see
+                    # `_depends_on` / `_join`, so run the copy the scheduler holds.
+                    call.arguments = node.arguments
+                    return await _run_one_tool_call(call)
+
+                settled = await ToolDagScheduler(
+                    dag_nodes,
+                    _run_dag_node,
+                    is_cancelled=lambda: run.stop_requested,
+                    is_success=lambda outcome: not (
+                        isinstance(outcome, tuple)
+                        and len(outcome) > 1
+                        and isinstance(outcome[1], dict)
+                        and bool(outcome[1].get("error"))
+                    ),
+                ).run()
+                if run.stop_requested:
+                    raise asyncio.CancelledError()
+
+                for node in settled:
+                    call = calls_by_id[node.id]
+                    if node.result is not None:
+                        _tc, tool_result, serialized = node.result
+                    else:
+                        # Keep the assistant/tool pairing intact: every tool_call needs a
+                        # tool message, including the ones the DAG had to cancel.
+                        tool_result = {
+                            "error": str(node.error) if node.error else "依赖的步骤失败或被取消，本次调用未执行。",
+                            "error_kind": "upstream_cancelled",
+                            "retryable": False,
+                            "hint": "同一批次里有前置步骤失败/被取消；请根据那个错误的提示调整后重试。",
+                        }
+                        serialized = json.dumps(tool_result, ensure_ascii=False)
+                        self._record_event(
+                            run,
+                            "tool_end",
+                            {
+                                "step": step_idx,
+                                "tool_call_id": call.id,
+                                "tool": call.name,
+                                "duration_ms": 0,
+                                "result_preview": serialized[:1200],
+                                "skipped": True,
+                            },
+                        )
+                    run.messages.append(
+                        {
+                            "role": "tool",
+                            "tool_call_id": call.id,
+                            "name": call.name,
+                            "content": serialized,
+                        }
+                    )
+                    # If a snapshot reports a human-verification gate, surface a soft hint so the model
+                    # self-solves first (see SYSTEM PROMPT rule 4) instead of force-pausing. Unsolvable
+                    # challenges are escalated by the model itself via browser_wait_for_human.
+                    if isinstance(tool_result, dict) and tool_result.get("human_verification_required"):
+                        reason = str(tool_result.get("verification_reason") or "检测到人机验证关卡")
                         run.messages.append(
                             {
-                                "role": "tool",
-                                "tool_call_id": tc_obj.id,
-                                "name": tc_obj.name,
-                                "content": serialized,
+                                "role": "user",
+                                "content": f"[提示] 页面出现人机验证（{reason}）。请先自行尝试解决（勾选验证控件/可读的内联验证，或拦截页重载后重新快照）；确属无法自行完成（不可解的 Turnstile/hCaptcha/reCAPTCHA 交互网格、外部短信/2FA、QR/Passkey、支付）再调用 browser_wait_for_human 请求人工。",
                             }
                         )
-                        # If a snapshot reports a human-verification gate, surface a soft hint so the model
-                        # self-solves first (see SYSTEM PROMPT rule 4) instead of force-pausing. Unsolvable
-                        # challenges are escalated by the model itself via browser_wait_for_human.
-                        if isinstance(tool_result, dict) and tool_result.get("human_verification_required"):
-                            reason = str(tool_result.get("verification_reason") or "检测到人机验证关卡")
-                            run.messages.append(
-                                {
-                                    "role": "user",
-                                    "content": f"[提示] 页面出现人机验证（{reason}）。请先自行尝试解决（勾选验证控件/可读的内联验证，或拦截页重载后重新快照）；确属无法自行完成（不可解的 Turnstile/hCaptcha/reCAPTCHA 交互网格、外部短信/2FA、QR/Passkey、支付）再调用 browser_wait_for_human 请求人工。",
-                                }
-                            )
-                else:
-                    for tc in llm_resp.tool_calls:
-                        tc_obj, tool_result, serialized = await _run_one_tool_call(tc)
-                        run.messages.append(
-                            {
-                                "role": "tool",
-                                "tool_call_id": tc_obj.id,
-                                "name": tc_obj.name,
-                                "content": serialized,
-                            }
-                        )
-                        if isinstance(tool_result, dict) and tool_result.get("human_verification_required"):
-                            reason = str(tool_result.get("verification_reason") or "检测到人机验证关卡")
-                            run.messages.append(
-                                {
-                                    "role": "user",
-                                    "content": f"[提示] 页面出现人机验证（{reason}）。请先自行尝试解决（勾选验证控件/可读的内联验证，或拦截页重载后重新快照）；确属无法自行完成（不可解的 Turnstile/hCaptcha/reCAPTCHA 交互网格、外部短信/2FA、QR/Passkey、支付）再调用 browser_wait_for_human 请求人工。",
-                                }
-                            )
+
+                if tripped_this_turn:
+                    # Say it once per turn, not once per call: the model needs the route
+                    # ledger, and repeating it inside every tool message just wastes context.
+                    blocked = "、".join(
+                        f"{row['tool']}({row['kind']} × {row['count']})"
+                        for row in run.failure_guard.summary()
+                        if row["suppressed"]
+                    )
+                    run.messages.append(
+                        {
+                            "role": "user",
+                            "content": (
+                                f"[熔断] 以下调用已用相同输入反复失败并被停止：{blocked}。"
+                                "不要再重复这些输入；换路线、换参数，或把当前阻塞点写成结论后调用 "
+                                "browser_wait_for_human 请求人工。"
+                            ),
+                        }
+                    )
 
             if run.status == "running" and max_steps > 0:
                 run.status = "completed"
@@ -1865,7 +2006,6 @@ class AgentOrchestrator:
         return {"ok": True, "tiles": indices, "raw": text[:300]}
 
     async def _execute_tool(self, run: ActiveRunState, name: str, args: dict[str, Any]) -> Any:
-        run.action_trace.append({"ts": time.time(), "tool": name, "args": args})
         bid = normalize_browser_id(str(args.get("browser_id") or ""))
         sid = make_browser_session_key(run.run_id, bid)
         slot_id = self.get_slot_id_for_session(sid)

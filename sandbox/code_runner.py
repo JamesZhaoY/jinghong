@@ -11,6 +11,7 @@ import time
 from pathlib import Path
 from typing import Any
 
+from .log_utils import log_exception
 from .path_guard import SANDBOX_ROOT, resolve_output_path, resolve_sandbox_path, session_tmp_dir
 
 ACTIVE_PYTHON_PROCS: dict[asyncio.subprocess.Process, str] = {}
@@ -21,11 +22,12 @@ def _kill_process_group(proc: asyncio.subprocess.Process) -> None:
         return
     try:
         os.killpg(proc.pid, signal.SIGKILL)
-    except Exception:
+    except Exception as exc:
+        log_exception("_kill_process_group: killpg", exc)
         try:
             proc.kill()
-        except Exception:
-            pass
+        except Exception as exc2:
+            log_exception("_kill_process_group: kill fallback", exc2)
 
 
 async def abort_active_python_procs(session_id: str = "") -> int:
@@ -44,8 +46,10 @@ async def abort_active_python_procs(session_id: str = "") -> int:
     for proc in procs:
         try:
             await asyncio.wait_for(proc.wait(), timeout=2.0)
-        except Exception:
-            pass
+        except Exception as exc:
+            # Still dropped from ACTIVE_PYTHON_PROCS below: an unreapable child cannot
+            # be tracked, but it can hold CPU.
+            log_exception("abort_active_python_procs: reap", exc)
         ACTIVE_PYTHON_PROCS.pop(proc, None)
     return killed
 
@@ -114,8 +118,8 @@ async def run_python_script(
         _kill_process_group(proc)
         try:
             await asyncio.wait_for(proc.wait(), timeout=2.0)
-        except Exception:
-            pass
+        except Exception as exc:
+            log_exception("run_python_script: reap after cancel", exc)
         raise
     finally:
         ACTIVE_PYTHON_PROCS.pop(proc, None)

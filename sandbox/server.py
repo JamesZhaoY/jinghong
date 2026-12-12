@@ -18,6 +18,7 @@ from pydantic import BaseModel, Field
 from .camoufox_driver import CamoufoxSessionPool, get_camoufox_runtime_info, normalize_session_id, session_matches_scope
 from . import captcha_frame_driver
 from .code_runner import abort_active_python_procs, run_python_script
+from .log_utils import log_exception
 from .path_guard import (
     SANDBOX_ROOT,
     SandboxBoundaryError,
@@ -232,7 +233,9 @@ async def vnc_websockify_bridge(ws: WebSocket) -> None:
     vnc_port = camoufox_pool.get_vnc_port(session_id)
     try:
         reader, writer = await asyncio.open_connection("127.0.0.1", vnc_port)
-    except Exception:
+    except Exception as exc:
+        # A dead VNC display is the usual cause; the client only sees 1011 without this.
+        log_exception(f"vnc_websockify_bridge: connect 127.0.0.1:{vnc_port}", exc)
         await ws.close(code=1011)
         return
 
@@ -248,8 +251,9 @@ async def vnc_websockify_bridge(ws: WebSocket) -> None:
                 if data:
                     writer.write(data)
                     await writer.drain()
-        except Exception:
-            pass
+        except Exception as exc:
+            # Normal when the browser-side socket closes first during teardown.
+            log_exception("vnc_websockify_bridge: ws_to_tcp", exc)
 
     async def tcp_to_ws() -> None:
         try:
@@ -258,8 +262,8 @@ async def vnc_websockify_bridge(ws: WebSocket) -> None:
                 if not chunk:
                     break
                 await ws.send_bytes(chunk)
-        except Exception:
-            pass
+        except Exception as exc:
+            log_exception("vnc_websockify_bridge: tcp_to_ws", exc)
 
     t1 = asyncio.create_task(ws_to_tcp())
     t2 = asyncio.create_task(tcp_to_ws())
@@ -271,12 +275,12 @@ async def vnc_websockify_bridge(ws: WebSocket) -> None:
         writer.close()
         try:
             await writer.wait_closed()
-        except Exception:
-            pass
+        except Exception as exc:
+            log_exception("vnc_websockify_bridge: writer.wait_closed", exc)
         try:
             await ws.close()
-        except Exception:
-            pass
+        except Exception as exc:
+            log_exception("vnc_websockify_bridge: ws.close", exc)
 
 
 @app.post("/abort", dependencies=[Depends(verify_token)])
