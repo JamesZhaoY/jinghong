@@ -20,6 +20,7 @@ from .captcha_policy import CaptchaPolicy
 from .evidence_store import EvidenceStore
 from .usage import normalize_usage, usage_reported
 from .llm_gateway import UnifiedLLMGateway
+from .log_utils import log_exception
 from .maildesk_bridge import MaildeskScopedGateway
 from . import password_gen
 from .state_db import HostStateStore
@@ -27,7 +28,7 @@ from .state_db import HostStateStore
 SYSTEM_PROMPT = """You are the Core AI Engine of jinghong — an authorized, isolated QA automation, protocol reverse-engineering, sign-up/verification testing, and browser testing workbench operated directly by its owner inside an air-gapped Docker sandbox.
 
 Environment & Capabilities:
-1. Strict Sandbox Isolation: Keep all file operations inside `/sandbox`. Temporary scripts, downloads, caches and intermediate files MUST stay under `/sandbox/tmp` in the session scratch directory. Use relative paths for scratch writes and Python outputs. Use `sandbox_fs` with `persist=true` only for final deliverables in `/sandbox/workspace`. Keep retained artifacts under `/sandbox/artifacts`. Never access external host files.
+1. Strict Sandbox Isolation: Keep all file operations inside `/sandbox`. Every task owns its own folders — `/sandbox/tmp/run_<id>/` for scripts, downloads, caches and intermediate files; `/sandbox/workspace/run_<id>/` for final deliverables (written via `sandbox_fs` with `persist=true`); `/sandbox/artifacts/run_<id>/` for retained HAR/JS/WASM capture. Write relative paths and the sandbox routes them into the current task's own folder automatically; you never need to spell out the `run_<id>` segment yourself. Deleting the task removes these three folders. Never access external host files.
 2. Protocol-First Reverse Engineering & Automation Fallback Strategy (协议优先，不支持再降级自动化):
    - ALWAYS prioritize protocol-level reverse engineering and execution BEFORE launching a heavy GUI browser:
      a) Allocate a proxy slot (`proxy_allocate_slot`) and inspect target pages, REST/GraphQL/auth endpoints, headers, cookies, and frontend JS/WASM assets directly via `protocol_http_request` (supports per-`browser_id` persistent cookie jars, auto JSON parsing, asset discovery, and direct `save_to_path` into `/sandbox/artifacts/` for REA).
@@ -65,6 +66,10 @@ Environment & Capabilities:
    - A tool result that would be too large for the context is NOT dumped inline. You instead receive `{truncated: true, evidence_id, total_chars, summary, hint}` where `summary` describes the structure (field names, array lengths, average item size) without the contents.
    - Read what you actually need back with `result_read(evidence_id, path)` — e.g. `path="network.entries.3"` for one entry, or omit `path` and page with `offset`/`limit` for long values. Read one field at a time; never try to pull an entire large payload into the context.
    - Older tool results may be compacted into the same `evidence_id` form mid-run to stay inside the context budget. That is normal: the summarized `hint` tells you the data is still available through `result_read`, and nothing was deleted. Never repeat a tool call just to recover a result you can page instead.
+9. Long Output Must Be Written, Not Printed (长产出必须落盘):
+   - A single reply is capped by the provider's `max_tokens`. Anything longer than a short summary — a full document, a big table, per-case records, generated code — MUST be written to a file under `/sandbox/workspace` via `sandbox_fs`, in chunks of roughly 100-200 lines per call, appending until complete.
+   - Never try to emit a finished long document in one text reply. If you catch yourself writing "现在生成正式文档" followed by the whole document, stop and switch to chunked file writes instead; then answer with the file path and a one-paragraph summary.
+   - If a reply was cut off by `finish_reason=length`, do NOT re-emit the same content. Continue from where it stopped, using chunked writes.
 """
 
 
@@ -105,7 +110,7 @@ def get_workbench_tools_schema() -> list[dict[str, Any]]:
                     "cookies": {"type": "object", "description": "Optional cookies to merge into this session's cookie jar."},
                     "reset_cookies": {"type": "boolean", "description": "Clear this session's cookie jar before sending (useful between isolated batch test cases)."},
                     "follow_redirects": {"type": "boolean", "description": "Follow 3xx redirects (default true)."},
-                    "save_to_path": {"type": "string", "description": "Optional path inside /sandbox to save raw response bytes (e.g. '/sandbox/artifacts/run_1/web_bundle/app.js' for REA)."},
+                    "save_to_path": {"type": "string", "description": "Optional path inside /sandbox to save raw response bytes. Prefer '/sandbox/artifacts/web_bundle/app.js'; the sandbox redirects it into this task's /sandbox/artifacts/run_<id>/ folder for REA."},
                     "use_active_proxy": {"type": "boolean", "description": "Route request through the active proxy slot (default true)."},
                     "timeout_sec": {"type": "number", "description": "Request timeout in seconds (default 25)."},
                     "browser_id": _bid_prop,
@@ -122,7 +127,7 @@ def get_workbench_tools_schema() -> list[dict[str, Any]]:
                     "browser_id": _bid_prop,
                     "use_active_proxy": {"type": "boolean", "description": "Bind browser traffic to the active proxy slot (default true)."},
                     "block_heavy_media": {"type": "boolean", "description": "Block heavy media/fonts/analytics to save residential proxy bandwidth."},
-                    "capture_id": {"type": "string", "description": "Optional artifact folder name under /sandbox/artifacts/."},
+                    "capture_id": {"type": "string", "description": "Optional sub-folder name; artifacts are written under this task's /sandbox/artifacts/run_<id>/<capture_id>/."},
                 },
             },
         },
@@ -192,7 +197,7 @@ def get_workbench_tools_schema() -> list[dict[str, Any]]:
         },
         {
             "name": "browser_export_artifacts",
-            "description": "Flush captured HTTP traffic (`network.har`) and archived frontend JS/SourceMap/WASM files (`web_bundle/`) to `/sandbox/artifacts/<capture_id>/` for REA analysis.",
+            "description": "Flush captured HTTP traffic (`network.har`) and archived frontend JS/SourceMap/WASM files (`web_bundle/`) to this task's `/sandbox/artifacts/run_<id>/<capture_id>/` for REA analysis.",
             "parameters": {"type": "object", "properties": {"browser_id": _bid_prop}},
         },
         {
@@ -276,7 +281,7 @@ def get_workbench_tools_schema() -> list[dict[str, Any]]:
             "parameters": {
                 "type": "object",
                 "properties": {
-                    "input_path": {"type": "string", "description": "Path inside /sandbox, e.g. '/sandbox/artifacts/run_1/web_bundle'."},
+                    "input_path": {"type": "string", "description": "Path inside /sandbox, e.g. '/sandbox/artifacts/web_bundle' (resolved against this task's run_<id> folder)."},
                     "source_paths": {
                         "type": "array",
                         "items": {"type": "string"},
@@ -340,14 +345,14 @@ def get_workbench_tools_schema() -> list[dict[str, Any]]:
         },
         {
             "name": "sandbox_fs",
-            "description": "List/read sandbox paths. Write relative paths to the session directory under /sandbox/tmp. Use the returned absolute path for reads.",
+            "description": "List/read sandbox paths. Writes land in this task's own folder: relative paths go to /sandbox/tmp/run_<id>/ and persist=true goes to /sandbox/workspace/run_<id>/. Use the returned absolute path for reads.",
             "parameters": {
                 "type": "object",
                 "properties": {
                     "action": {"type": "string", "enum": ["list", "read", "write"]},
                     "path": {"type": "string"},
                     "content": {"type": "string"},
-                    "persist": {"type": "boolean", "description": "Write only final non-script deliverables to /sandbox/workspace. Defaults to false."},
+                    "persist": {"type": "boolean", "description": "Write final non-script deliverables into this task's /sandbox/workspace/run_<id>/. Defaults to false."},
                     "browser_id": _bid_prop,
                 },
                 "required": ["action", "path"],
@@ -356,7 +361,7 @@ def get_workbench_tools_schema() -> list[dict[str, Any]]:
         password_gen.tool_schema(),
         {
             "name": "sandbox_run_python",
-            "description": "Run Python in the session's /sandbox/tmp directory. Only use relative paths there for scripts and intermediate files.",
+            "description": "Run Python inside this task's /sandbox/tmp/run_<id>/ folder. Use relative paths there for scripts and intermediate files.",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -395,6 +400,16 @@ TITLE_GEN_SYSTEM_PROMPT = (
     "你是会话标题命名助手。根据用户的任务描述，生成一个简洁、准确、具体的默认会话标题。"
     "规则：中文 4~16 字（若输入为英文则 3~6 词），保留核心目标站点或操作意图，"
     "禁止使用引号、书名号、序号、Markdown 标记、句尾标点或任何解释，只输出标题文本。"
+)
+
+# Injected as a user turn after a finish_reason=length reply was discarded. It has to be
+# blunt: models that just said "now I will write the document" will otherwise repeat the
+# exact same one-shot output and hit the ceiling again.
+TRUNCATION_RETRY_NOTE = (
+    "[系统提示] 你上一条回复因超出单次输出上限（max_tokens）被截断，内容已丢弃，请勿从头复述。\n"
+    "改用分块方式产出：把长文档/大表格/长代码写入 /sandbox/workspace 下的文件，"
+    "每次工具调用只写 100~200 行（或用追加模式多次写入），写完后用一次简短文字回复说明文件路径与完成情况。\n"
+    "如果任务本身就需要一次性大段输出，请先拆成多个文件或多个批次，不要试图在单条回复里写完。"
 )
 
 _URL_INLINE_RE = re.compile(r"https?://[^\s<>\"'）)】\]，。！？；：]+", re.IGNORECASE)
@@ -571,6 +586,9 @@ class ActiveRunState:
     task: asyncio.Task[Any] | None = None
     title_task: asyncio.Task[Any] | None = None
     last_persisted_at: float = 0.0
+    # Set once per run after a finish_reason=length turn has been retried with a chunked-write
+    # instruction. Without it the retry could itself truncate and loop forever.
+    truncation_retried: bool = False
     # Token accounting across every LLM turn of this run. `usage` normalizes the four
     # protocols' differing field names; `calls` counts completed turns.
     usage_totals: dict[str, int] = field(
@@ -757,8 +775,9 @@ class AgentOrchestrator:
             return serialized
         try:
             ref = self.evidence.put(run.run_id, result, tool=tool)
-        except Exception:
+        except Exception as exc:
             # Retaining must never break a working turn; fall back to a marked truncation.
+            log_exception("AgentOrchestrator._shape_tool_result: evidence.put", exc)
             return (
                 serialized[:TOOL_RESULT_INLINE_LIMIT]
                 + f"...[结果超出 {TOOL_RESULT_INLINE_LIMIT} 字符，且暂存失败；请缩小请求范围后重试]"
@@ -870,7 +889,8 @@ class AgentOrchestrator:
             tool_name = str(msg.get("name") or "")
             try:
                 ref = self.evidence.put(run.run_id, payload, tool=tool_name)
-            except Exception:
+            except Exception as exc:
+                log_exception("AgentOrchestrator._fit_context: evidence.put", exc)
                 continue
 
             replacement = json.dumps(
@@ -1029,8 +1049,9 @@ class AgentOrchestrator:
             )
         except asyncio.CancelledError:
             raise
-        except Exception:
+        except Exception as exc:
             # Non-fatal: keep the instant heuristic default title
+            log_exception("AgentOrchestrator._auto_title_new_run", exc)
             return
 
     async def auto_title_run(self, run_id: str, *, provider_id: str = "") -> dict[str, Any]:
@@ -1059,7 +1080,8 @@ class AgentOrchestrator:
             try:
                 next_title = await self._generate_ai_title(provider, seed)
                 used_ai = bool(next_title)
-            except Exception:
+            except Exception as exc:
+                log_exception("AgentOrchestrator.auto_title_run: _generate_ai_title", exc)
                 next_title = ""
         if not next_title:
             next_title = build_default_run_title(seed)
@@ -1195,13 +1217,20 @@ class AgentOrchestrator:
                         timeout=4.0,
                     )
                 except Exception as exc:
+                    log_exception("AgentOrchestrator.stop_run: sandbox abort", exc)
                     sandbox_abort = {"ok": False, "error": str(exc)[:200]}
 
             if run.task and not run.task.done():
                 try:
                     await asyncio.wait_for(asyncio.shield(run.task), timeout=3.0)
-                except (asyncio.CancelledError, asyncio.TimeoutError, Exception):
+                except asyncio.CancelledError:
+                    # Expected: we cancelled run.task just above. Not a fault.
                     pass
+                except asyncio.TimeoutError as exc:
+                    # A task that ignores cancellation for >3s is worth surfacing.
+                    log_exception("AgentOrchestrator.stop_run: task did not unwind in 3s", exc)
+                except Exception as exc:
+                    log_exception("AgentOrchestrator.stop_run: wait_for task", exc)
 
             if not run.stop_emitted:
                 self._finalize_aborted_turn(run)
@@ -1271,21 +1300,26 @@ class AgentOrchestrator:
                         json_body={"session_id": run_id, "run_id": run_id},
                         timeout=3.0,
                     )
-                except Exception:
-                    pass
+                except Exception as exc:
+                    log_exception("AgentOrchestrator.delete_run: sandbox abort", exc)
         self._release_run_slots(run_id)
         # Close ALL Camoufox browser processes & virtual displays belonging to this session (including browser_id children)
         try:
             await self.docker_mgr.sandbox_rpc(
                 "POST", "browser/close", json_body={"session_id": run_id, "include_children": True}, timeout=5.0
             )
-        except Exception:
-            pass
+        except Exception as exc:
+            log_exception("AgentOrchestrator.delete_run: browser/close", exc)
         deleted_db = self.store.delete_agent_run(run_id)
         try:
             self.evidence.purge_run(run_id)
-        except Exception:
-            pass
+        except Exception as exc:
+            log_exception("AgentOrchestrator.delete_run: evidence.purge_run", exc)
+        # Drop this task's own tmp/workspace/artifacts folders; shared roots and sibling runs stay untouched.
+        try:
+            await self.docker_mgr.sandbox_rpc("POST", "fs/purge_task", json_body={"session_id": run_id}, timeout=8.0)
+        except Exception as exc:
+            log_exception("AgentOrchestrator.delete_run: fs/purge_task", exc)
         return deleted_db or (run is not None)
 
     async def _agent_loop(self, run: ActiveRunState, *, max_steps: int = 0) -> None:
@@ -1355,13 +1389,38 @@ class AgentOrchestrator:
                     # operator as "the task stopped halfway" with no explanation.
                     finish = str(getattr(llm_resp, "finish_reason", "") or "")
                     if finish == "length":
+                        # The half-written reply was appended to history a few lines above.
+                        # Leaving it there is why "继续" used to reproduce the same truncation
+                        # forever: the model re-reads its own cut-off document and tries to
+                        # finish it in one shot again, against the same token ceiling.
+                        if run.messages and run.messages[-1] is assistant_msg:
+                            run.messages.pop()
+                        if not run.truncation_retried:
+                            run.truncation_retried = True
+                            self._record_event(
+                                run,
+                                "status_change",
+                                {
+                                    "status": "running",
+                                    "note": "上次输出被 max_tokens 截断，已丢弃半截正文，改为分块写入重试一次。",
+                                },
+                            )
+                            run.messages.append(
+                                {
+                                    "role": "user",
+                                    "content": TRUNCATION_RETRY_NOTE,
+                                }
+                            )
+                            self._persist_run(run)
+                            continue
                         run.status = "stopped"
                         self._record_event(
                             run,
                             "error",
                             {
-                                "error": "模型输出被截断（finish_reason=length）：本次回复达到 max_tokens 上限，",
-                                "hint": "请调大该供应商的 max_tokens，或让模型把长内容拆成多次写入。",
+                                "error": "模型输出被截断（finish_reason=length）：本次回复达到 max_tokens 上限。",
+                                "hint": "已自动改成分块重试但再次触顶。请到「模型配置」调大该供应商的 max_tokens，"
+                                        "或把任务拆成更小的批次。",
                                 "finish_reason": finish,
                             },
                         )
@@ -1742,7 +1801,8 @@ class AgentOrchestrator:
         """Site memory lookup wrapped so a policy failure never breaks the challenge flow."""
         try:
             return self.captcha_policy.decide(url, probe_kind=kind).to_dict()
-        except Exception:
+        except Exception as exc:
+            log_exception("AgentOrchestrator._decide_captcha_route", exc)
             return {"site": "", "path": "unknown", "source": "default", "confidence": 0.0, "note": "policy unavailable"}
 
     def _record_captcha_outcome(self, url: str, kind: str, *, ok: bool) -> None:
@@ -1754,8 +1814,8 @@ class AgentOrchestrator:
                 self.captcha_policy.record_success(url, kind=kind)
             elif kind:
                 self.captcha_policy.record_failure(url, kind=kind)
-        except Exception:
-            pass
+        except Exception as exc:
+            log_exception("AgentOrchestrator._record_captcha_outcome", exc)
 
     async def _vision_pick_tiles(
         self, provider: dict[str, Any], *, instruction: str, state: dict[str, Any]
@@ -2016,7 +2076,7 @@ class AgentOrchestrator:
             if act == "list":
                 return await self.docker_mgr.sandbox_rpc("GET", "fs/list", params={"path": p})
             if act == "read":
-                return await self.docker_mgr.sandbox_rpc("GET", "fs/read", params={"path": p})
+                return await self.docker_mgr.sandbox_rpc("GET", "fs/read", params={"path": p, "session_id": sid})
             if act == "write":
                 return await self.docker_mgr.sandbox_rpc(
                     "POST", "fs/write", json_body={

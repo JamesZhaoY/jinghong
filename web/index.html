@@ -14,6 +14,7 @@
   <link rel="stylesheet" href="/static/styles.css" />
 </head>
 <body>
+  <div id="connBanner" class="conn-banner hidden" role="status" aria-live="polite"><span id="connBannerText"></span></div>
   <!-- ================= Rail: 56px icon navigation ================= -->
   <nav class="rail" aria-label="主导航">
     <div class="logo" title="jinghong">
@@ -849,7 +850,7 @@
   </div>
 
   <!-- ================= MODAL 1: IMPORT MULTI-PROTOCOL PROXY POOL ================= -->
-  <div id="proxyModal" class="modal-backdrop hidden">
+  <div id="proxyModal" class="modal-backdrop hidden" role="dialog" aria-modal="true" tabindex="-1">
     <div class="dialog-card" style="width:540px;">
       <h3>导入自定义多协议代理池</h3>
       <p class="dialog-desc">支持直接带协议前缀（<code>http://</code> · <code>https://</code> · <code>socks5://</code> · <code>socks5h://</code> · <code>socks4://</code>），或使用无前缀格式 <code>IP:端口</code>、<code>IP:端口:账号:密码</code>、<code>账号:密码@IP:端口</code>（可在行尾加 <code>#备注</code>）。</p>
@@ -885,7 +886,7 @@
   </div>
 
   <!-- ================= MODAL 2: ADD / EDIT CUSTOM AI PROVIDER ================= -->
-  <div id="providerModal" class="modal-backdrop hidden">
+  <div id="providerModal" class="modal-backdrop hidden" role="dialog" aria-modal="true" tabindex="-1">
     <div class="dialog-card" style="width:520px;">
       <h3>配置自定义 AI 供应商</h3>
       <input type="hidden" id="provId" value="" />
@@ -936,6 +937,11 @@
         <input type="checkbox" id="provVision" />
         <span>视觉辅助模型（遇到验证码时截图交由它识别，仅取第一个勾选的供应商）</span>
       </label>
+      <div class="field">
+        <label for="provMaxTokens">单次输出上限 max_tokens（留空使用协议默认值；OpenAI Chat 最低 8192）</label>
+        <input type="number" id="provMaxTokens" class="input mono" min="1024" max="65536" step="1024"
+               placeholder="8192" autocomplete="off" inputmode="numeric" />
+      </div>
       <div class="dialog-foot">
         <button type="button" class="btn" onclick="document.getElementById('providerModal').classList.add('hidden')">取消</button>
         <button type="button" class="btn primary" id="btnSaveProvider">保存供应商</button>
@@ -944,7 +950,7 @@
   </div>
 
   <!-- ================= MODAL 3: IMPORT BUILT-IN MAILBOXES ================= -->
-  <div id="mailImportModal" class="modal-backdrop hidden">
+  <div id="mailImportModal" class="modal-backdrop hidden" role="dialog" aria-modal="true" tabindex="-1">
     <div class="dialog-card" style="width:560px;">
       <h3>批量导入邮箱账号</h3>
       <p class="dialog-desc">凭据以 <code>0600</code> 权限保存在本机工作台，原生直连取件，无需外部邮桌服务。支持同批混贴以下格式：</p>
@@ -981,7 +987,7 @@
   </div>
 
   <!-- ================= MODAL 4: ICLOUD MASTER IMAP & OPTIONAL PRIME ================= -->
-  <div id="icloudConfigModal" class="modal-backdrop hidden">
+  <div id="icloudConfigModal" class="modal-backdrop hidden" role="dialog" aria-modal="true" tabindex="-1">
     <div class="dialog-card" style="width:560px;max-height:88vh;overflow-y:auto;">
       <h3>iCloud 收件主账号与隐藏邮箱配置</h3>
       <p class="dialog-desc">配置 Apple 应用专用密码后，工作台可直接通过官方 IMAP SSL (<code>imap.mail.me.com:993</code>) 原生读取主邮箱及其名下所有隐藏邮箱别名的完整邮件正文。</p>
@@ -1066,14 +1072,16 @@
   </div>
 
   <!-- ================= Confirm Delete Modal (Workspace Files) ================= -->
-  <div id="confirmDeleteModal" class="modal-backdrop hidden">
+  <div id="confirmDeleteModal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="confirmDeleteTitle" tabindex="-1">
     <div class="dialog-card" style="width:420px;">
       <h3 id="confirmDeleteTitle">确认删除文件</h3>
-      <select class="hidden" id="cleanupScope" aria-label="清理范围">
-        <option value="tmp">仅临时文件（tmp）</option>
-        <option value="workspace">仅工作成果（workspace）</option>
-        <option value="both">临时文件和工作成果</option>
-      </select>
+      <div class="hidden" id="cleanupScopeRow">
+        <select class="select" id="cleanupScope" aria-label="清理范围" style="width:100%;">
+          <option value="tmp">仅临时文件（tmp）</option>
+          <option value="workspace">仅工作成果（workspace）</option>
+          <option value="both">临时文件和工作成果</option>
+        </select>
+      </div>
       <p class="dialog-desc" id="confirmDeleteDesc">确定要删除沙盒工作区内的以下项目吗？此操作无法撤销。</p>
       <div class="kv-list mono" id="confirmDeletePath" style="color:var(--tx);word-break:break-all;"></div>
       <div class="dialog-foot">

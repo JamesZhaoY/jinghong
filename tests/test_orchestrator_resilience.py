@@ -157,3 +157,75 @@ def test_fit_context_uses_model_budget(tmp_path: Path) -> None:
     orc._fit_context(run, model="gpt-4o")
     assert len(run.messages[0]["content"]) < len(big)
     assert '"truncated": true' in run.messages[0]["content"]
+
+
+# --- Output truncation: drop the half-written reply, retry once with chunked writes ------
+
+
+def _make_loop_orchestrator(tmp_path: Path) -> AgentOrchestrator:
+    """Orchestrator whose store tolerates persistence, for driving `_agent_loop` directly."""
+
+    class _Store:
+        def __init__(self) -> None:
+            self.data_dir = tmp_path / "data"
+            self.data_dir.mkdir(parents=True, exist_ok=True)
+            self.saved: list[dict[str, Any]] = []
+
+        def get_provider(self, *_a: Any, **_k: Any) -> dict[str, Any]:
+            return {"id": "p1", "model": "test-model", "protocol": "openai_chat", "max_tokens": 4096}
+
+        def get_settings(self) -> dict[str, Any]:
+            return {}
+
+        def save_agent_run(self, run_id: str, **kwargs: Any) -> None:
+            self.saved.append({"run_id": run_id, **kwargs})
+
+    return AgentOrchestrator(
+        store=_Store(),  # type: ignore[arg-type]
+        docker_mgr=AsyncMock(),
+        mail_gw=AsyncMock(),
+        llm_gw=AsyncMock(),
+        event_broadcaster=lambda *_a, **_k: None,
+    )
+
+
+@pytest.mark.asyncio
+async def test_length_truncation_drops_partial_reply_and_retries_once(tmp_path: Path) -> None:
+    from host.llm_gateway import NormalizedLLMResponse
+
+    orc = _make_loop_orchestrator(tmp_path)
+    truncated = NormalizedLLMResponse(content="正文写到一半就断了", finish_reason="length")
+    finished = NormalizedLLMResponse(content="已分块写入 /sandbox/workspace/doc.md", finish_reason="stop")
+    orc.llm_gw.stream_complete = AsyncMock(side_effect=[truncated, finished])
+
+    run = ActiveRunState(run_id="run_trunc", title="t", provider_id="p1")
+    run.messages.append({"role": "user", "content": "生成正式文档"})
+    await orc._agent_loop(run)
+
+    # The half-written assistant turn must not survive into the retry's context.
+    assert all(m.get("content") != "正文写到一半就断了" for m in run.messages)
+    second_call = orc.llm_gw.stream_complete.await_args_list[-1]
+    sent = second_call.kwargs["messages"]
+    retry_note = [m for m in sent if m.get("role") == "user" and "max_tokens" in str(m.get("content"))]
+    assert retry_note, "retry turn must instruct the model to switch to chunked writes"
+    assert run.status == "completed"
+    assert run.truncation_retried is True
+    assert orc.llm_gw.stream_complete.await_count == 2
+
+
+@pytest.mark.asyncio
+async def test_second_truncation_stops_with_hint(tmp_path: Path) -> None:
+    from host.llm_gateway import NormalizedLLMResponse
+
+    orc = _make_loop_orchestrator(tmp_path)
+    trunc = NormalizedLLMResponse(content="又断了", finish_reason="length")
+    orc.llm_gw.stream_complete = AsyncMock(side_effect=[trunc, trunc])
+
+    run = ActiveRunState(run_id="run_trunc2", title="t", provider_id="p1")
+    run.messages.append({"role": "user", "content": "生成正式文档"})
+    await orc._agent_loop(run)
+
+    assert run.status == "stopped"
+    assert orc.llm_gw.stream_complete.await_count == 2
+    errors = [e for e in run.events if e.get("kind") == "error"]
+    assert errors and errors[-1]["finish_reason"] == "length" and errors[-1].get("hint")

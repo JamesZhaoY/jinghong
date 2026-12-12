@@ -325,7 +325,7 @@ class HostStateStore:
                     extra_headers_json TEXT NOT NULL DEFAULT '{}',
                     proxy_url TEXT NOT NULL DEFAULT '',
                     temperature REAL NOT NULL DEFAULT 0.2,
-                    max_tokens INTEGER NOT NULL DEFAULT 4096,
+                    max_tokens INTEGER NOT NULL DEFAULT 8192,
                     is_vision INTEGER NOT NULL DEFAULT 0,
                     is_default INTEGER NOT NULL DEFAULT 0,
                     created_at REAL NOT NULL
@@ -416,6 +416,9 @@ class HostStateStore:
                     events_json TEXT NOT NULL DEFAULT '[]',
                     usage_json TEXT NOT NULL DEFAULT '{}'
                 );
+                DROP INDEX IF EXISTS idx_agent_runs_list;
+                CREATE INDEX IF NOT EXISTS idx_agent_runs_list
+                    ON agent_runs(is_archived, is_pinned DESC, updated_at DESC);
                 """
             )
             # Idempotent schema migrations for existing SQLite databases
@@ -471,7 +474,7 @@ class HostStateStore:
         api_key: str = "",
         extra_headers: dict[str, str] | None = None,
         proxy_url: str = "",
-        max_tokens: int = 4096,
+        max_tokens: int = 0,
         is_default: bool = False,
         is_vision: bool = False,
         provider_id: str = "",
@@ -479,6 +482,15 @@ class HostStateStore:
         pid = provider_id or f"prov_{uuid.uuid4().hex[:10]}"
         now = time.time()
         headers_json = json.dumps(extra_headers or {}, ensure_ascii=False)
+
+        # 0 means "not specified": keep whatever the row already holds so editing a provider
+        # without touching the field cannot silently reset its output budget; brand-new rows
+        # fall back to the shared default.
+        requested_max = int(max_tokens or 0)
+        if requested_max <= 0:
+            existing = self.get_provider(pid) if provider_id else None
+            requested_max = int((existing or {}).get("max_tokens") or 0) or 8192
+        requested_max = max(1024, min(65536, requested_max))
 
         with self._lock:
             secrets = self._read_secrets()
@@ -520,7 +532,7 @@ class HostStateStore:
                         headers_json,
                         proxy_url.strip(),
                         0.0,
-                        int(max_tokens),
+                        requested_max,
                         1 if is_vision else 0,
                         make_def,
                         now,
