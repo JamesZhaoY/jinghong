@@ -29,7 +29,7 @@ import httpx
 
 APP_NAME = "jinghong"
 DEFAULT_GITHUB_REPO = "JamesZhaoY/jinghong"
-DEFAULT_VERSION = "1.3.2"
+DEFAULT_VERSION = "1.3.4"
 DOCKER_REBUILD_CMD = "git pull && docker compose up -d --build"
 
 DOCKER_CONFIG_FILES = (

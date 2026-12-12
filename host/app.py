@@ -22,7 +22,7 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
 from .agent_orchestrator import AgentOrchestrator
-from .app_updater import AppReleaseChecker
+from .app_updater import AppReleaseChecker, read_app_version
 from .auth import AuthManager, FAILURE_DELAY, auth_disabled, client_key, request_ip
 from .camoufox_provisioner import CamoufoxProvisioner
 from .changelog import read_changelog
@@ -644,11 +644,24 @@ def create_workbench_app(data_dir: Path | None = None) -> FastAPI:
         )
 
     @app.post("/api/proxies/check-batch")
-    async def check_proxies_batch(limit: int = 20) -> dict[str, Any]:
+    async def check_proxies_batch(
+        limit: int = 0,
+        concurrency: int = 6,
+        only_untested: bool = False,
+    ) -> dict[str, Any]:
+        """Kick off a background sweep over the pool (`limit=0` means every node)."""
         try:
-            return await docker_mgr.check_proxies_batch(limit=limit)
+            return await docker_mgr.start_proxy_batch(
+                limit=max(0, limit),
+                concurrency=max(1, min(concurrency, 16)),
+                only_untested=only_untested,
+            )
         except Exception as exc:
             raise HTTPException(status_code=502, detail=str(exc)) from exc
+
+    @app.get("/api/proxies/check-batch/status")
+    async def check_proxies_batch_status() -> dict[str, Any]:
+        return docker_mgr.proxy_batch_status()
 
     @app.post("/api/proxies/clear")
     async def clear_proxies(payload: ProxyClearPayload) -> dict[str, Any]:
@@ -1364,8 +1377,10 @@ def create_workbench_app(data_dir: Path | None = None) -> FastAPI:
         login_path = WEB_DIR / "login.html"
         if not login_path.exists():
             return Response(content="login.html missing", media_type="text/plain", status_code=500)
+        # Stamp the real version at serve time so the login page never shows a stale hardcoded one.
+        html = login_path.read_text(encoding="utf-8").replace("__APP_VERSION__", f"v{read_app_version()}")
         return Response(
-            content=login_path.read_text(encoding="utf-8"),
+            content=html,
             media_type="text/html; charset=utf-8",
             headers={
                 "Cache-Control": "no-cache, no-store, must-revalidate",
@@ -1412,6 +1427,8 @@ def create_workbench_app(data_dir: Path | None = None) -> FastAPI:
         versioned = raw_html.replace('href="/static/styles.css"', f'href="/static/styles.css?v={ver}"').replace(
             'src="/static/app.js"', f'src="/static/app.js?v={ver}"'
         )
+        # Stamp the real version into the shell so no view renders a hardcoded release number.
+        versioned = versioned.replace("__APP_VERSION__", f"v{read_app_version()}")
         return Response(
             content=versioned,
             media_type="text/html; charset=utf-8",
