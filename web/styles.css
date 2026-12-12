@@ -1135,10 +1135,10 @@ kbd {
 
 .run-inspector {
   display: flex;
-  flex: 0 0 360px;
-  width: 360px;
-  min-width: 300px;
-  max-width: 480px;
+  flex: 0 0 clamp(320px, 30vw, 560px);
+  width: clamp(320px, 30vw, 560px);
+  min-width: 280px;
+  max-width: 42vw;
   flex-direction: column;
   min-height: 0;
   border-left: 1px solid var(--line);
@@ -1155,7 +1155,15 @@ kbd {
 .inspector-tools,.inspector-screen { flex: 1; min-height: 0; overflow: auto; }
 .inspector-empty { padding: 24px 16px; color: var(--tx-3); font-size: 11px; line-height: 1.6; text-align: center; }
 .inspector-log { padding: 10px; }
-.inspector-log > .execution-group { margin: 0 0 8px; border-radius: 8px; }
+.inspector-log > .execution-group { margin: 0 0 8px; border-radius: 8px; overflow: clip; }
+.inspector-log > .execution-group[open] > .execution-summary {
+  position: sticky;
+  top: 0;
+  z-index: 2;
+  background: var(--bg-panel);
+  box-shadow: 0 1px 0 var(--line);
+}
+.inspector-log > .execution-group[open] > .execution-summary:hover { background: var(--bg-hover); }
 .inspector-log .execution-summary { min-height: 52px; padding: 8px 9px; gap: 7px; }
 .inspector-log .execution-copy b { font-size: 10.5px; line-height: 1.4; }
 .inspector-log .execution-current { max-width: 170px; font-size: 9px; }
