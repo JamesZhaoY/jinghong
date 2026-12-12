@@ -7,7 +7,7 @@ cd "${ROOT_DIR}"
 PORT="${WORKBENCH_PORT:-10000}"
 BIND="${WORKBENCH_BIND:-127.0.0.1}"
 
-mkdir -p data/sandbox_root/workspace/scripts \
+mkdir -p data/sandbox_root/workspace data/sandbox_root/tmp \
          data/sandbox_root/artifacts \
          data/rea_env \
          data/camoufox_cache

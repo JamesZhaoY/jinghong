@@ -11,7 +11,7 @@ import os
 import shutil
 from contextlib import asynccontextmanager
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 from urllib.parse import quote
 
 import httpx
@@ -158,6 +158,36 @@ class ICloudAliasPayload(BaseModel):
     label: str = "jinghong"
 
 
+class WorkspaceCleanupPayload(BaseModel):
+    scope: Literal["tmp", "workspace", "both"]
+    confirm: Literal[True]
+
+
+def _clear_workspace(store: HostStateStore, scope: str) -> int:
+    names = ("tmp", "workspace") if scope == "both" else (scope,)
+    roots = []
+    for name in names:
+        if name not in {"tmp", "workspace"}:
+            raise ValueError("无效的清理范围")
+        root, _ = _resolve_sandbox_host_path(store, name, allow_root=False)
+        root.mkdir(exist_ok=True)
+        roots.append(root)
+    removed = 0
+    for root in roots:
+        directory = os.open(root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        try:
+            with os.scandir(directory) as entries:
+                for entry in entries:
+                    if entry.is_dir(follow_symlinks=False):
+                        shutil.rmtree(entry.name, dir_fd=directory)
+                    else:
+                        os.unlink(entry.name, dir_fd=directory)
+                    removed += 1
+        finally:
+            os.close(directory)
+    return removed
+
+
 class AgentStartPayload(BaseModel):
     prompt: str
     provider_id: str = ""
@@ -258,6 +288,7 @@ class EventHub:
 
 def create_workbench_app(data_dir: Path | None = None) -> FastAPI:
     store = HostStateStore(data_dir=data_dir)
+    cleanup_lock = asyncio.Lock()
     hub = EventHub()
     docker_mgr = DockerSandboxManager(store=store)
     mail_gw = MaildeskScopedGateway(store=store)
@@ -906,6 +937,27 @@ def create_workbench_app(data_dir: Path | None = None) -> FastAPI:
         mime = mimetypes.guess_type(target.name)[0] or "application/octet-stream"
         return FileResponse(path=str(target), filename=target.name, media_type=mime)
 
+    @app.post("/api/sandbox/fs/cleanup")
+    async def sandbox_fs_cleanup(payload: WorkspaceCleanupPayload) -> dict[str, Any]:
+        if cleanup_lock.locked():
+            raise HTTPException(status_code=409, detail="工作空间正在清理中")
+        async with cleanup_lock:
+            if any(
+                run.status in {"running", "waiting_for_human"} or (run.task and not run.task.done())
+                for run in orchestrator.active_runs.values()
+            ):
+                raise HTTPException(status_code=409, detail="仍有任务在执行或等待人工处理，请结束任务后再清理")
+            try:
+                removed = await asyncio.to_thread(_clear_workspace, store, payload.scope)
+            except ValueError as exc:
+                raise HTTPException(status_code=403, detail=str(exc)) from exc
+            except OSError as exc:
+                store.log_audit("sandbox_fs", "cleanup_failed", {"scope": payload.scope, "errno": exc.errno})
+                raise HTTPException(status_code=500, detail="清理未全部完成，请刷新检查文件及权限") from exc
+            result = {"scope": payload.scope, "removed": removed}
+            store.log_audit("sandbox_fs", "cleanup", result)
+            return result
+
     @app.delete("/api/sandbox/fs/delete")
     async def sandbox_fs_delete(path: str) -> dict[str, Any]:
         """Delete a file or non-root subdirectory inside `/sandbox` (strictly sandboxed)."""
@@ -913,7 +965,7 @@ def create_workbench_app(data_dir: Path | None = None) -> FastAPI:
             target, rel_path = _resolve_sandbox_host_path(store, path, allow_root=False)
         except ValueError as exc:
             raise HTTPException(status_code=403, detail=str(exc)) from exc
-        if rel_path in ("", ".", "workspace", "artifacts"):
+        if rel_path in ("", ".", "workspace", "tmp", "artifacts"):
             raise HTTPException(status_code=400, detail="不允许删除沙盒核心根目录")
         if not target.exists() and not target.is_symlink():
             raise HTTPException(status_code=404, detail=f"路径不存在: {path}")
@@ -1019,6 +1071,8 @@ def create_workbench_app(data_dir: Path | None = None) -> FastAPI:
 
     @app.post("/api/agent/start")
     async def agent_start(payload: AgentStartPayload) -> dict[str, Any]:
+        if cleanup_lock.locked():
+            raise HTTPException(status_code=409, detail="工作空间正在清理中，请稍后重试")
         try:
             return await orchestrator.start_or_continue_run(
                 prompt=payload.prompt,

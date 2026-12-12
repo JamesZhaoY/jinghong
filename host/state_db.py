@@ -170,7 +170,7 @@ class HostStateStore:
         self._lock = threading.RLock()
 
         self.data_dir.mkdir(parents=True, exist_ok=True)
-        for sub in ("workspace", "workspace/scripts", "artifacts"):
+        for sub in ("workspace", "tmp", "artifacts"):
             (self.sandbox_root / sub).mkdir(parents=True, exist_ok=True)
 
         self._init_secrets_file()

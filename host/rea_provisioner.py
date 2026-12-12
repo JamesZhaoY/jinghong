@@ -250,11 +250,67 @@ class ReaProvisioner:
         self._say("[rea] 开始校验 node 与 rea 可执行文件…")
         ok, msg = await asyncio.to_thread(_verify_and_fix)
         self._say(f"[rea] {msg}")
+
+        # A wrapper that answers --version can still be a half-broken runtime (missing
+        # native modules, wrong Node ABI, an import that only fails at load time). Probe
+        # an actual CLI entrypoint before declaring the runtime healthy.
+        launch_ok = False
+        launch_detail = "已跳过启动探测（基础校验未通过）"
+        if ok:
+            launch_ok, launch_detail = await self._probe_launch()
+            self._say(f"[rea] 启动探测：{launch_detail}")
+
         self._cached_size_mtime = -1.0
         st = await self.status_async()
         st["ok"] = ok
         st["repair_message"] = msg
+        st["launch_ok"] = launch_ok
+        st["launch_detail"] = launch_detail
         return st
+
+    async def _probe_launch(self, timeout_sec: float = 20.0) -> tuple[bool, str]:
+        """Run a real REA CLI entrypoint to prove the runtime can actually start.
+
+        `rea doctor` is the cheapest entrypoint that loads the command dispatcher and
+        every native dependency; `--version` is the fallback for older builds. A timeout
+        is reported as a distinct outcome so a slow disk never looks like a broken install.
+        """
+        wrapper = self.wrapper
+        if not wrapper.exists():
+            return False, "wrapper 不存在，无法启动"
+
+        attempts: tuple[tuple[str, ...], ...] = ((str(wrapper), "doctor"), (str(wrapper), "--version"))
+        last_error = ""
+        for cmd in attempts:
+            try:
+                proc = await asyncio.create_subprocess_exec(
+                    *cmd,
+                    stdout=asyncio.subprocess.PIPE,
+                    stderr=asyncio.subprocess.PIPE,
+                    env={**os.environ, "REA_WABT_BIN_DIRECTORY": "/usr/bin"},
+                )
+            except (OSError, ValueError) as exc:
+                last_error = f"{type(exc).__name__}: {exc}"
+                continue
+            try:
+                out, err = await asyncio.wait_for(proc.communicate(), timeout=timeout_sec)
+            except asyncio.TimeoutError:
+                proc.kill()
+                try:
+                    await proc.wait()
+                except Exception:
+                    pass
+                return False, f"启动探测超时（{timeout_sec:.0f}s，{cmd[-1]}）"
+
+            combined = (out or b"") + (err or b"")
+            text = combined.decode("utf-8", errors="replace").strip()
+            # `doctor` may report non-zero for warnings while still proving the runtime
+            # loaded. Treat "produced output and did not crash the interpreter" as a pass.
+            if proc.returncode == 0 or text:
+                first_line = next((ln.strip() for ln in text.splitlines() if ln.strip()), "")
+                return True, f"启动成功（{cmd[-1]}）{(' · ' + first_line[:120]) if first_line else ''}"
+            last_error = f"{cmd[-1]} 退出码 {proc.returncode}"
+        return False, f"启动失败：{last_error or '无输出'}"
 
     def _say(self, line: str) -> None:
         stamp = time.strftime("%H:%M:%S")

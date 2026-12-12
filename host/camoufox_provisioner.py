@@ -288,11 +288,72 @@ class CamoufoxProvisioner:
         self._say("[camoufox] 开始校验 config.json 与二进制权限…")
         ok, msg = await asyncio.to_thread(_verify_and_fix)
         self._say(f"[camoufox] {msg}")
+
+        # Files and permissions can be intact while the browser still refuses to launch
+        # (missing shared library, stale X display, corrupt profile). Ask the sandbox to
+        # start a throwaway session and close it immediately. This never touches the host
+        # process tree: the browser only ever runs inside the sandbox container.
+        launch_ok = False
+        launch_detail = "已跳过启动探测（基础校验未通过）"
+        if ok:
+            launch_ok, launch_detail = await self._probe_launch()
+            self._say(f"[camoufox] 启动探测：{launch_detail}")
+
         self._cached_size_mtime = -1.0
         st = await self.status_async()
         st["ok"] = ok
         st["repair_message"] = msg
+        st["launch_ok"] = launch_ok
+        st["launch_detail"] = launch_detail
         return st
+
+    async def _probe_launch(self, timeout_sec: float = 20.0) -> tuple[bool, str]:
+        """Start a disposable sandbox browser session to prove Camoufox actually launches.
+
+        Uses a dedicated session id so a probe can never disturb an operator's live
+        session. The probe session is always closed, even when startup fails.
+        """
+        if self.docker_mgr is None:
+            return False, "未接入沙箱管理器，无法探测启动"
+
+        probe_sid = f"selfcheck_{uuid.uuid4().hex[:8]}"
+        try:
+            # No proxy, no capture: the probe must not consume a proxy slot or write artifacts.
+            await asyncio.wait_for(
+                self.docker_mgr.sandbox_rpc(
+                    "POST",
+                    "browser/start",
+                    json_body={
+                        "session_id": probe_sid,
+                        "proxy_url": "",
+                        "geo_profile": {},
+                        "capture_id": "",
+                        "block_heavy_media": True,
+                    },
+                    timeout=timeout_sec,
+                ),
+                timeout=timeout_sec,
+            )
+            return True, "启动成功（沙箱临时会话已就绪）"
+        except asyncio.TimeoutError:
+            return False, f"启动探测超时（{timeout_sec:.0f}s，浏览器未在时限内就绪）"
+        except Exception as exc:
+            detail = str(exc).strip() or type(exc).__name__
+            return False, f"启动失败：{detail[:300]}"
+        finally:
+            # Always release the probe session and its resources.
+            try:
+                await asyncio.wait_for(
+                    self.docker_mgr.sandbox_rpc(
+                        "POST",
+                        "browser/close",
+                        json_body={"session_id": probe_sid, "include_children": True},
+                        timeout=10.0,
+                    ),
+                    timeout=10.0,
+                )
+            except Exception:
+                self._say(f"[camoufox] 探测会话 {probe_sid} 清理超时，已忽略")
 
     def _say(self, line: str) -> None:
         stamp = time.strftime("%H:%M:%S")

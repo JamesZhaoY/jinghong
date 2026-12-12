@@ -53,3 +53,39 @@ def resolve_sandbox_path(raw_path: str | Path, *, allow_root: bool = True) -> Pa
             f"Access denied: path '{raw_path}' resolves outside sandbox boundary ({root_real})"
         )
     return Path(resolved)
+
+
+def session_tmp_dir(session_id: str) -> Path:
+    directory = SANDBOX_ROOT / "tmp" / normalize_session_id(session_id)
+    if resolve_sandbox_path(directory) != directory:
+        raise SandboxBoundaryError("临时目录不能使用软链接")
+    directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+    return directory
+
+
+def resolve_output_path(raw_path: str, session_id: str, *, persist: bool = False) -> Path:
+    path = Path(raw_path)
+    if not path.name or ".." in path.parts:
+        raise SandboxBoundaryError("请指定不含 .. 的文件路径")
+    if path.is_absolute():
+        if not path.is_relative_to(SANDBOX_ROOT):
+            raise SandboxBoundaryError("禁止写入沙箱以外的路径")
+        path = path.relative_to(SANDBOX_ROOT)
+    if persist:
+        if path.suffix.lower() in {".py", ".pyw", ".pyc", ".sh", ".bash", ".js", ".mjs"}:
+            raise SandboxBoundaryError("运行脚本只能写入临时目录")
+        root = SANDBOX_ROOT / "workspace"
+        if path.parts[:1] == ("workspace",):
+            path = path.relative_to("workspace")
+    else:
+        root = session_tmp_dir(session_id)
+        if path.parts[:1] == ("tmp",):
+            path = path.relative_to("tmp")
+            if path.parts[:1] == (root.name,):
+                path = path.relative_to(root.name)
+        elif path.parts[:1] in {("workspace",), ("artifacts",)}:
+            raise SandboxBoundaryError("过程文件只能写入 tmp；保存最终成果请指定 persist=true")
+    target = root / path
+    if target == root or resolve_sandbox_path(target) != target:
+        raise SandboxBoundaryError("禁止通过软链接写入或覆盖根目录")
+    return target

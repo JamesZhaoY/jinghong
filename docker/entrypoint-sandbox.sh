@@ -7,7 +7,7 @@ export HOME="${HOME:-/home/sandbox}"
 export SANDBOX_ROOT="${SANDBOX_ROOT:-/sandbox}"
 
 mkdir -p "${SANDBOX_ROOT}/workspace" \
-         "${SANDBOX_ROOT}/workspace/scripts" \
+         "${SANDBOX_ROOT}/tmp" \
          "${SANDBOX_ROOT}/artifacts" \
          "${HOME}/.fluxbox"
 

@@ -18,7 +18,7 @@ from pydantic import BaseModel, Field
 from .camoufox_driver import CamoufoxSessionPool, get_camoufox_runtime_info, normalize_session_id, session_matches_scope
 from . import captcha_frame_driver
 from .code_runner import abort_active_python_procs, run_python_script
-from .path_guard import SANDBOX_ROOT, SandboxBoundaryError, resolve_sandbox_path
+from .path_guard import SANDBOX_ROOT, SandboxBoundaryError, resolve_output_path, resolve_sandbox_path
 from .protocol_client import ProtocolHttpSessionPool
 from .rea_client import ReaMcpClient, resolve_rea_bin
 
@@ -49,7 +49,7 @@ def verify_token(x_workbench_token: str = Header(default="")) -> None:
 
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
-    for sub in ("workspace", "workspace/scripts", "artifacts"):
+    for sub in ("workspace", "tmp", "artifacts"):
         (SANDBOX_ROOT / sub).mkdir(parents=True, exist_ok=True)
     yield
     await camoufox_pool.close_all()
@@ -129,6 +129,8 @@ class ReaEnvBuildRequest(BaseModel):
 class FsWriteRequest(BaseModel):
     path: str
     content: str
+    session_id: str = ""
+    persist: bool = False
 
 
 class ExecPythonRequest(BaseModel):
@@ -615,11 +617,8 @@ async def fs_read(path: str, max_bytes: int = 131072) -> dict[str, Any]:
 @app.post("/fs/write", dependencies=[Depends(verify_token)])
 async def fs_write(req: FsWriteRequest) -> dict[str, Any]:
     try:
-        # Resolve parent first in case target file does not exist yet
-        raw_p = SANDBOX_ROOT / req.path.lstrip("/") if not req.path.startswith("/sandbox") else req.path
-        parent = resolve_sandbox_path(os.path.dirname(str(raw_p)) or SANDBOX_ROOT)
-        parent.mkdir(parents=True, exist_ok=True)
-        target = resolve_sandbox_path(os.path.join(str(parent), os.path.basename(str(raw_p))), allow_root=False)
+        target = resolve_output_path(req.path, req.session_id, persist=req.persist)
+        target.parent.mkdir(parents=True, exist_ok=True)
     except SandboxBoundaryError as exc:
         raise HTTPException(status_code=403, detail=str(exc)) from exc
 

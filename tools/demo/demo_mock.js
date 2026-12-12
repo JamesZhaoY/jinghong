@@ -256,12 +256,16 @@
 
   const workspaceTree = {
     "": [
-      { name: "scripts", is_dir: true, size: 0 },
+      { name: "tmp", is_dir: true, size: 0 },
+      { name: "workspace", is_dir: true, size: 0 },
       { name: "artifacts", is_dir: true, size: 0 },
+    ],
+    workspace: [
       { name: "results.json", is_dir: false, size: 4821 },
       { name: "notes.md", is_dir: false, size: 1240 },
     ],
-    scripts: [
+    tmp: [{ name: "demo", is_dir: true, size: 0 }],
+    "tmp/demo": [
       { name: "case_flow.py", is_dir: false, size: 6120 },
       { name: "extract_sign.py", is_dir: false, size: 3480 },
     ],
@@ -459,7 +463,7 @@
       },
       {
         name: "sandbox_run_python",
-        args: { script_path: "/sandbox/workspace/scripts/extract_sign.py" },
+        args: { script_path: "/sandbox/tmp/demo/extract_sign.py" },
         result: { exit_code: 0, stdout: "sign(demo)=7c31a90be4d2\n" },
         dur: 3980,
       },
@@ -905,6 +909,18 @@
     }
     if (route === "/api/sandbox/fs/read") {
       return jsonResponse({ content: "// 演示文件，内容不存在于真实沙盒。\n", path: body.path || "", size: 0 });
+    }
+    if (route === "/api/sandbox/fs/cleanup") {
+      if (!body.confirm || !["tmp", "workspace", "both"].includes(body.scope)) return jsonResponse({ detail: "清理范围无效" }, 400);
+      let removed = 0;
+      for (const name of body.scope === "both" ? ["tmp", "workspace"] : [body.scope]) {
+        removed += workspaceTree[name].length;
+        workspaceTree[name] = [];
+        for (const key of Object.keys(workspaceTree)) {
+          if (key.startsWith(`${name}/`)) delete workspaceTree[key];
+        }
+      }
+      return jsonResponse({ removed });
     }
     if (route === "/api/sandbox/fs/delete") return jsonResponse({ ok: true });
     if (route === "/api/browser/start") return jsonResponse({ ok: true, note: "演示环境不会启动浏览器。" });

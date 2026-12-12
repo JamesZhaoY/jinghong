@@ -5,9 +5,9 @@ through a command file, and the driver only ever performs a small whitelisted se
 actions inside the verification iframes (reCAPTCHA anchor/bframe, hCaptcha, Turnstile).
 
 Exchange format, one round trip per challenge step:
-    /sandbox/workspace/captcha/<session>/commands.json   <- written by the orchestrator
-    /sandbox/workspace/captcha/<session>/result.json     <- written here
-    /sandbox/workspace/captcha/<session>/grid-<n>.jpg    <- current grid, for the vision model
+    /sandbox/tmp/<session>/captcha/commands.json   <- written by the orchestrator
+    /sandbox/tmp/<session>/captcha/result.json     <- written here
+    /sandbox/tmp/<session>/captcha/grid-<n>.jpg    <- current grid, for the vision model
 
 Kept deliberately dependency-free: Playwright handles the cross-origin iframes, and the
 driver reads only what those iframes expose (instruction text, tile boxes, checkbox state).
@@ -24,8 +24,7 @@ from typing import Any
 from playwright.async_api import Locator, Page
 
 from .camoufox_driver import _jpeg_size
-
-CAPTCHA_ROOT = Path("/sandbox/workspace/captcha")
+from .path_guard import resolve_output_path
 
 ANCHOR_SELECTOR = "iframe[src*='recaptcha/api2/anchor']"
 BFRAME_SELECTOR = "iframe[src*='recaptcha/api2/bframe']"
@@ -60,8 +59,7 @@ class CaptchaDriverError(ValueError):
 
 
 def _session_dir(session_id: str) -> Path:
-    safe = "".join(ch for ch in session_id if ch.isalnum() or ch in "._-") or "default"
-    path = CAPTCHA_ROOT / safe[:64]
+    path = resolve_output_path("captcha", session_id)
     path.mkdir(parents=True, exist_ok=True)
     return path
 
