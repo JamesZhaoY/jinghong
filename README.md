@@ -126,7 +126,7 @@ jinghong/
 ├── docker/                       # 极简三镜像 Dockerfile、依赖清单、指纹工具与热重载启动器
 ├── host/                         # 控制面核心（jinghong-web）
 │   ├── app.py                    # FastAPI 路由、WebSocket 事件总线、沙盒文件安全预览/下载/删除
-│   ├── agent_orchestrator.py     # AI 编排引擎、25 个工具 Schema、HITL 状态机、两阶段自动命名
+│   ├── agent_orchestrator.py     # AI 编排引擎、27 个工具 Schema、HITL 状态机、两阶段自动命名
 │   ├── llm_gateway.py            # 四协议统一流式 LLM 网关、模型拉取与连通性探测
 │   ├── maildesk_bridge.py        # 内置 Microsoft Graph OAuth2 + iCloud IMAP/Prime 双引擎邮箱
 │   ├── state_db.py               # SQLite 会话/目录/代理/邮箱索引与 0600 凭据库
@@ -208,7 +208,7 @@ jinghong/
 | **1. 核心主系统提示词** `SYSTEM_PROMPT` | `host/agent_orchestrator.py` | 每次工作台会话调用 LLM | 定义沙盒隔离、协议优先逆向与自动化兜底策略、多实例 Camoufox、极简 HITL 边界、内置邮箱防注入、REA 协同与协议优先批量测试 7 条核心规则 |
 | **2. 会话自动命名提示词** `TITLE_GEN_SYSTEM_PROMPT` | `host/agent_orchestrator.py` | 新建会话后台命名 / 点击「智能命名」 | 将用户任务描述浓缩为 4~16 字简洁会话标题（无引号/标点/解释） |
 | **3. 供应商连通性探测提示词** `test_provider` | `host/llm_gateway.py` | 系统设置中点击「测试连通性」 | 验证目标模型连通性与结构化 Tool Calling 能力（调用 `workbench_ping`） |
-| **4. 25 个内置工具 Schema 描述** `get_workbench_tools_schema` | `host/agent_orchestrator.py` | 随主系统提示词同轮下发 | 通过函数名、用途说明与参数约束引导模型编排代理、协议直连探测、多实例浏览器、视觉验证码辅助、受控验证码驱动、统一密码生成、邮箱、REA 与沙盒工具 |
+| **4. 27 个内置工具 Schema 描述** `get_workbench_tools_schema` | `host/agent_orchestrator.py` | 随主系统提示词同轮下发 | 引导模型编排代理、协议/浏览器、视觉辅助、邮箱、REA、沙盒工具，并提供持久化检查点和证据化验收 |
 | **5. 人工接管恢复通知**（合成 `user` 消息） | `host/agent_orchestrator.py` | 被动检测人机关卡并由人工在 noVNC 恢复后 | 注入 `[系统通知：人工已在 noVNC 完成页面交互/验证...]` 引导模型先调用 `browser_snapshot` |
 | **6. 工具截断恢复提示** | `host/agent_orchestrator.py` | 工具参数 JSON 截断或返回超 18,000 字符时 | 提示模型将大文件分块写入、调大 `max_tokens` 或使用分页读取 |
 | **7. 邮件防注入边界标签** | `host/maildesk_bridge.py` | 邮箱取件返回正文给模型前 | 用 `<UNTRUSTED_EMAIL_DATA>...</UNTRUSTED_EMAIL_DATA>` 隔离不可信邮件文本 |
@@ -334,7 +334,7 @@ Environment & Capabilities:
 
 ---
 
-### 5. 25 个内置工具 Schema 清单（`get_workbench_tools_schema`）
+### 5. 27 个内置工具 Schema 清单（`get_workbench_tools_schema`）
 
 位置：`host/agent_orchestrator.py`
 

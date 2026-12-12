@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import threading
 from pathlib import Path
 from typing import Any
 from unittest.mock import AsyncMock
@@ -229,3 +230,45 @@ async def test_second_truncation_stops_with_hint(tmp_path: Path) -> None:
     assert orc.llm_gw.stream_complete.await_count == 2
     errors = [e for e in run.events if e.get("kind") == "error"]
     assert errors and errors[-1]["finish_reason"] == "length" and errors[-1].get("hint")
+
+
+@pytest.mark.asyncio
+async def test_delete_run_waits_for_inflight_persistence_before_deleting_row(tmp_path: Path) -> None:
+    class _Store:
+        def __init__(self) -> None:
+            self.data_dir = tmp_path / "data-delete-race"
+            self.data_dir.mkdir(parents=True, exist_ok=True)
+            self.saved = threading.Event()
+            self.release_save = threading.Event()
+            self.operations: list[str] = []
+
+        def save_agent_run(self, _run_id: str, **_kwargs: Any) -> None:
+            self.saved.set()
+            self.release_save.wait(timeout=5)
+            self.operations.append("save")
+
+        def delete_agent_run(self, _run_id: str) -> bool:
+            self.operations.append("delete")
+            return True
+
+    store = _Store()
+    orc = AgentOrchestrator(
+        store=store,  # type: ignore[arg-type]
+        docker_mgr=AsyncMock(),
+        mail_gw=AsyncMock(),
+        llm_gw=AsyncMock(),
+        event_broadcaster=lambda *_a, **_k: None,
+    )
+    orc.evidence = type("Evidence", (), {"purge_run": lambda *_a: None})()
+    run = ActiveRunState(run_id="run_delete", title="t", provider_id="p1")
+    orc.active_runs[run.run_id] = run
+
+    orc._persist_run(run)
+    assert await asyncio.to_thread(store.saved.wait, 2)
+    delete_task = asyncio.create_task(orc.delete_run(run.run_id))
+    await asyncio.sleep(0.05)
+    assert "delete" not in store.operations
+
+    store.release_save.set()
+    assert await delete_task is True
+    assert store.operations == ["save", "delete"]

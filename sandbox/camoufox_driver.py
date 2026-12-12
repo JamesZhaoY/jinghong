@@ -20,6 +20,8 @@ from camoufox.browser_pin import load_pin
 from camoufox.pkgman import camoufox_path
 from playwright.async_api import Browser, BrowserContext, Page, Request, Response
 
+from .log_utils import log_exception
+
 
 def _jpeg_size(raw: bytes) -> tuple[int, int]:
     """Read width/height from a JPEG's SOF marker without decoding pixel data."""
@@ -410,6 +412,8 @@ class _SessionDisplay:
                     try:
                         p.unlink(missing_ok=True)
                     except Exception:
+                        # A stale display socket we could not unlink only matters if Xvfb
+                        # then fails to start, which is reported by the launch below.
                         pass
 
                 self._xvfb_proc = await asyncio.create_subprocess_exec(
@@ -478,8 +482,9 @@ class _SessionDisplay:
                     writer.close()
                     try:
                         await writer.wait_closed()
-                    except Exception:
-                        pass
+                    except Exception as exc:
+                        # The probe already succeeded; a close error cannot change that.
+                        log_exception("_SessionDisplay.start: socket wait_closed", exc)
                     break
                 except Exception:
                     if self._vnc_proc.returncode is not None:
@@ -497,25 +502,30 @@ class _SessionDisplay:
             if proc is not None and proc.returncode is None:
                 try:
                     os.killpg(proc.pid, signal.SIGTERM)
-                except Exception:
+                except Exception as exc:
+                    log_exception("_SessionDisplay._stop_unlocked: killpg SIGTERM", exc)
                     try:
                         proc.terminate()
-                    except Exception:
-                        pass
+                    except Exception as exc2:
+                        # Both signals failed; the SIGKILL branch below still runs.
+                        log_exception("_SessionDisplay._stop_unlocked: terminate fallback", exc2)
                 try:
                     await asyncio.wait_for(proc.wait(), timeout=2.0)
                 except Exception:
                     try:
                         os.killpg(proc.pid, signal.SIGKILL)
-                    except Exception:
+                    except Exception as exc:
+                        log_exception("_SessionDisplay._stop_unlocked: killpg SIGKILL", exc)
                         try:
                             proc.kill()
-                        except Exception:
-                            pass
+                        except Exception as exc2:
+                            log_exception("_SessionDisplay._stop_unlocked: kill fallback", exc2)
                     try:
                         await asyncio.wait_for(proc.wait(), timeout=1.0)
-                    except Exception:
-                        pass
+                    except Exception as exc:
+                        # The pid is likely a zombie the container will reap; nothing else
+                        # to try, but the display could still be held.
+                        log_exception("_SessionDisplay._stop_unlocked: reap after SIGKILL", exc)
         self._vnc_proc = None
         self._wm_proc = None
         self._xvfb_proc = None
@@ -523,8 +533,9 @@ class _SessionDisplay:
         for p in (Path(f"/tmp/.X{d_num}-lock"), Path(f"/tmp/.X11-unix/X{d_num}")):
             try:
                 p.unlink(missing_ok=True)
-            except Exception:
-                pass
+            except Exception as exc:
+                # Leaves the display number marked in use for the next session.
+                log_exception("_SessionDisplay._stop_unlocked: unlink lock", exc)
 
 
 class CamoufoxManager:
@@ -674,8 +685,10 @@ class CamoufoxManager:
                     await route.abort()
                     return
                 await route.continue_()
-            except Exception:
-                pass
+            except Exception as exc:
+                # The request may have been cancelled by navigation; without a trace a
+                # blocked load looks like a network failure.
+                log_exception("CamoufoxManager._install_request_routing: route handler", exc)
 
         await context.route("**/*", _handler)
 
@@ -689,19 +702,20 @@ class CamoufoxManager:
         if self._collector is not None:
             try:
                 await self._collector.flush_to_disk()
-            except Exception:
-                pass
+            except Exception as exc:
+                # HAR/artifact loss is silent evidence loss; always worth a line.
+                log_exception("CamoufoxManager._close_unlocked: flush_to_disk", exc)
         if self._context is not None:
             try:
                 await self._context.close()
-            except Exception:
-                pass
+            except Exception as exc:
+                log_exception("CamoufoxManager._close_unlocked: context.close", exc)
             self._context = None
         if self._camoufox_cm is not None:
             try:
                 await self._camoufox_cm.__aexit__(None, None, None)
-            except Exception:
-                pass
+            except Exception as exc:
+                log_exception("CamoufoxManager._close_unlocked: camoufox __aexit__", exc)
             self._camoufox_cm = None
         self._browser = None
         self._page = None
@@ -923,6 +937,8 @@ class CamoufoxManager:
                 await loc.fill("")
                 await loc.press_sequentially(text, delay=45)
         except Exception:
+            # Best-effort readback for React controlled inputs; the fill above already
+            # happened, and a failed verify must not fail the type action.
             pass
 
         if press_enter:
@@ -1075,8 +1091,9 @@ class CamoufoxSessionPool:
         for mgr in mgrs:
             try:
                 await mgr.close(stop_display=True)
-            except Exception:
-                pass
+            except Exception as exc:
+                # One stuck browser must not block closing the rest of the pool.
+                log_exception("CamoufoxSessionPool.close_all: mgr.close", exc)
             finally:
                 self._release_display(mgr.display)
 

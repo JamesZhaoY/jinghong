@@ -10,6 +10,7 @@ import signal
 import time
 from typing import Any
 
+from .log_utils import log_exception
 from .path_guard import SANDBOX_ROOT, resolve_sandbox_path
 
 _PATH_FIELDS_SINGLE = ("input_path", "capture_path", "path", "output_directory", "save_path", "binary_path")
@@ -79,8 +80,10 @@ class ReaMcpClient:
                 self._proc.kill()
                 try:
                     await asyncio.wait_for(self._proc.wait(), timeout=1.0)
-                except Exception:
-                    pass
+                except Exception as exc:
+                    # The child ignored SIGKILL or is a zombie; the MCP session is reset
+                    # either way, but a leaked pid would exhaust the container.
+                    log_exception("ReaMcpClient.stop: reap after kill", exc)
         self._proc = None
         self._busy_rpc = False
 
@@ -92,17 +95,18 @@ class ReaMcpClient:
             if proc.returncode is None:
                 try:
                     os.killpg(proc.pid, signal.SIGKILL)
-                except Exception:
+                except Exception as exc:
+                    log_exception("ReaMcpClient.abort_active: killpg", exc)
                     try:
                         proc.kill()
-                    except Exception:
-                        pass
+                    except Exception as exc2:
+                        log_exception("ReaMcpClient.abort_active: kill fallback", exc2)
                 killed_env += 1
         for proc in procs:
             try:
                 await asyncio.wait_for(proc.wait(), timeout=2.0)
-            except Exception:
-                pass
+            except Exception as exc:
+                log_exception("ReaMcpClient.abort_active: reap env proc", exc)
             self._active_env_procs.discard(proc)
 
         reset_mcp = False
@@ -136,8 +140,10 @@ class ReaMcpClient:
                             stderr_tail = (await asyncio.wait_for(self._proc.stderr.read(4096), timeout=1.0)).decode(
                                 "utf-8", errors="replace"
                             )
-                        except Exception:
-                            pass
+                        except Exception as exc:
+                            # Losing the stderr tail makes the crash reason unreadable;
+                            # note it so an empty "exited unexpectedly" is explainable.
+                            log_exception("ReaMcpClient._rpc: read stderr tail", exc)
                     raise RuntimeError(f"REA MCP process exited unexpectedly. {stderr_tail}")
                 msg = json.loads(line.decode("utf-8", errors="replace"))
                 if msg.get("id") == rid:
@@ -217,6 +223,8 @@ class ReaMcpClient:
                     try:
                         parsed_payload = json.loads(txt)
                     except Exception:
+                        # MCP text blocks are not always JSON (plain status messages);
+                        # falling through to the text-only result is the intended path.
                         pass
 
         is_error = bool(raw_res.get("isError", False))
@@ -285,15 +293,16 @@ class ReaMcpClient:
             if proc.returncode is None:
                 try:
                     os.killpg(proc.pid, signal.SIGKILL)
-                except Exception:
+                except Exception as exc:
+                    log_exception("ReaMcpClient.run_environment_build: killpg", exc)
                     try:
                         proc.kill()
-                    except Exception:
-                        pass
+                    except Exception as exc2:
+                        log_exception("ReaMcpClient.run_environment_build: kill fallback", exc2)
             try:
                 await asyncio.wait_for(proc.wait(), timeout=2.0)
-            except Exception:
-                pass
+            except Exception as exc:
+                log_exception("ReaMcpClient.run_environment_build: reap", exc)
             raise
         finally:
             self._active_env_procs.discard(proc)
@@ -303,6 +312,7 @@ class ReaMcpClient:
         try:
             parsed = json.loads(out_txt)
         except Exception:
+            # `rea environment-build` may print non-JSON; the raw text is returned below.
             pass
         return {
             "exit_code": proc.returncode,

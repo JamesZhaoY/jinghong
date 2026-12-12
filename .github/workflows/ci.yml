@@ -1,0 +1,67 @@
+name: CI
+
+on:
+  push:
+    branches: [main, dev]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  static:
+    name: Static checks
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      # Fatal errors only (undefined names, unused imports, syntax). Expanding into
+      # style rules is a separate decision; this job exists to catch the class of bug
+      # that only surfaced when a missing import broke a page at runtime.
+      - name: ruff
+        run: |
+          pip install --quiet ruff==0.8.4
+          ruff check host sandbox tests --select=F,E9
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+
+      # Each UI module is loaded as an ES module by the browser; `--check` parses
+      # without executing, so a typo or bad import fails here instead of in the tab.
+      - name: node --check
+        run: |
+          for f in web/app.js web/js/*.js; do
+            echo "checking $f"
+            node --check "$f"
+          done
+
+  tests:
+    name: Pytest
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install fastapi httpx pytest pytest-asyncio websockets
+
+      # test_workbench_core.py is local-only scratch (gitignored residue) and is not
+      # part of the suite.
+      - name: Run tests
+        run: python -m pytest tests/ --ignore=tests/test_workbench_core.py -q

@@ -414,7 +414,8 @@ class HostStateStore:
                     folder_id TEXT NOT NULL DEFAULT '',
                     messages_json TEXT NOT NULL DEFAULT '[]',
                     events_json TEXT NOT NULL DEFAULT '[]',
-                    usage_json TEXT NOT NULL DEFAULT '{}'
+                    usage_json TEXT NOT NULL DEFAULT '{}',
+                    checkpoint_json TEXT NOT NULL DEFAULT '{}'
                 );
                 DROP INDEX IF EXISTS idx_agent_runs_list;
                 CREATE INDEX IF NOT EXISTS idx_agent_runs_list
@@ -451,6 +452,8 @@ class HostStateStore:
                 conn.execute("ALTER TABLE agent_runs ADD COLUMN folder_id TEXT NOT NULL DEFAULT ''")
             if "usage_json" not in run_cols:
                 conn.execute("ALTER TABLE agent_runs ADD COLUMN usage_json TEXT NOT NULL DEFAULT '{}'")
+            if "checkpoint_json" not in run_cols:
+                conn.execute("ALTER TABLE agent_runs ADD COLUMN checkpoint_json TEXT NOT NULL DEFAULT '{}'")
 
             prov_cols = {r["name"] for r in conn.execute("PRAGMA table_info(ai_providers)").fetchall()}
             if "is_vision" not in prov_cols:
@@ -1345,6 +1348,7 @@ class HostStateStore:
         events: list[dict[str, Any]],
         folder_id: str | None = None,
         usage: dict[str, Any] | None = None,
+        checkpoint: dict[str, Any] | None = None,
     ) -> None:
         now = time.time()
         clean_folder = (folder_id or "").strip()
@@ -1355,14 +1359,15 @@ class HostStateStore:
                     clean_folder = ""
             conn.execute(
                 """
-                INSERT INTO agent_runs (id, title, provider_id, status, created_at, updated_at, folder_id, messages_json, events_json, usage_json)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                INSERT INTO agent_runs (id, title, provider_id, status, created_at, updated_at, folder_id, messages_json, events_json, usage_json, checkpoint_json)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(id) DO UPDATE SET
                     status=excluded.status,
                     updated_at=excluded.updated_at,
                     messages_json=excluded.messages_json,
                     events_json=excluded.events_json,
-                    usage_json=excluded.usage_json
+                    usage_json=excluded.usage_json,
+                    checkpoint_json=CASE WHEN excluded.checkpoint_json = '{}' THEN agent_runs.checkpoint_json ELSE excluded.checkpoint_json END
                 """,
                 (
                     run_id,
@@ -1375,8 +1380,24 @@ class HostStateStore:
                     json.dumps(messages, ensure_ascii=False),
                     json.dumps(events[-300:], ensure_ascii=False),
                     json.dumps(usage or {}, ensure_ascii=False),
+                    json.dumps(checkpoint or {}, ensure_ascii=False),
                 ),
             )
+
+    def update_agent_run_checkpoint(self, run_id: str, checkpoint: dict[str, Any]) -> bool:
+        with self._lock, self._connect() as conn:
+            cur = conn.execute(
+                "UPDATE agent_runs SET checkpoint_json = ?, updated_at = ? WHERE id = ?",
+                (json.dumps(checkpoint, ensure_ascii=False), time.time(), run_id),
+            )
+            return cur.rowcount > 0
+
+    def list_interrupted_agent_runs(self) -> list[dict[str, Any]]:
+        with self._lock, self._connect() as conn:
+            rows = conn.execute(
+                "SELECT id, title, provider_id, status FROM agent_runs WHERE status IN ('running', 'waiting_for_human')"
+            ).fetchall()
+        return [dict(row) for row in rows]
 
     @staticmethod
     def _format_run_row(row: Any) -> dict[str, Any]:
@@ -1447,7 +1468,7 @@ class HostStateStore:
         message_column = ", messages_json" if include_messages else ""
         with self._lock, self._connect() as conn:
             row = conn.execute(
-                f"SELECT id, title, provider_id, status, created_at, updated_at, is_pinned, is_archived, folder_id, events_json, usage_json{message_column} FROM agent_runs WHERE id = ?",
+                f"SELECT id, title, provider_id, status, created_at, updated_at, is_pinned, is_archived, folder_id, events_json, usage_json, checkpoint_json{message_column} FROM agent_runs WHERE id = ?",
                 (run_id,),
             ).fetchone()
         if not row:
@@ -1460,6 +1481,10 @@ class HostStateStore:
             d["usage"] = json.loads(d.pop("usage_json", "{}") or "{}")
         except (TypeError, ValueError):
             d["usage"] = {}
+        try:
+            d["checkpoint"] = json.loads(d.pop("checkpoint_json", "{}") or "{}")
+        except (TypeError, ValueError):
+            d["checkpoint"] = {}
         return d
 
     def update_agent_run_meta(
