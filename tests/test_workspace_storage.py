@@ -13,11 +13,11 @@ def test_session_outputs(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Non
     root = tmp_path.resolve()
     monkeypatch.setattr(path_guard, "SANDBOX_ROOT", root)
     first = path_guard.resolve_output_path("sample.py", "first")
-    assert first == root / "tmp/first/sample.py"
+    assert first == root / "tmp/run_first/sample.py"
     assert path_guard.resolve_output_path(str(first), "first") == first
     assert path_guard.resolve_output_path("sample.py", "second") != first
-    assert path_guard.resolve_output_path("result.txt", "first", persist=True) == root / "workspace/result.txt"
-    (root / "tmp/first/link").symlink_to(root)
+    assert path_guard.resolve_output_path("result.txt", "first", persist=True) == root / "workspace/run_first/result.txt"
+    (root / "tmp/run_first/link").symlink_to(root)
     for filename in ("link/bad", "../bad", "workspace/bad.py", "/outside"):
         with pytest.raises(path_guard.SandboxBoundaryError):
             path_guard.resolve_output_path(filename, "first")

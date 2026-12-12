@@ -18,7 +18,14 @@ from pydantic import BaseModel, Field
 from .camoufox_driver import CamoufoxSessionPool, get_camoufox_runtime_info, normalize_session_id, session_matches_scope
 from . import captcha_frame_driver
 from .code_runner import abort_active_python_procs, run_python_script
-from .path_guard import SANDBOX_ROOT, SandboxBoundaryError, resolve_output_path, resolve_sandbox_path
+from .path_guard import (
+    SANDBOX_ROOT,
+    SandboxBoundaryError,
+    purge_task_dirs,
+    resolve_output_path,
+    resolve_sandbox_path,
+    resolve_task_path,
+)
 from .protocol_client import ProtocolHttpSessionPool
 from .rea_client import ReaMcpClient, resolve_rea_bin
 
@@ -597,9 +604,13 @@ async def fs_list(path: str = "") -> dict[str, Any]:
 
 
 @app.get("/fs/read", dependencies=[Depends(verify_token)])
-async def fs_read(path: str, max_bytes: int = 131072) -> dict[str, Any]:
+async def fs_read(path: str, max_bytes: int = 131072, session_id: str = "") -> dict[str, Any]:
     try:
-        target = resolve_sandbox_path(path, allow_root=False)
+        target = (
+            resolve_task_path(path, session_id)
+            if session_id.strip()
+            else resolve_sandbox_path(path, allow_root=False)
+        )
     except SandboxBoundaryError as exc:
         raise HTTPException(status_code=403, detail=str(exc)) from exc
     if not target.is_file():
@@ -612,6 +623,20 @@ async def fs_read(path: str, max_bytes: int = 131072) -> dict[str, Any]:
         "truncated": truncated,
         "content": raw[:max_bytes].decode("utf-8", errors="replace"),
     }
+
+
+class TaskPurgeRequest(BaseModel):
+    session_id: str
+
+
+@app.post("/fs/purge_task", dependencies=[Depends(verify_token)])
+async def fs_purge_task(req: TaskPurgeRequest) -> dict[str, Any]:
+    """Remove this task's own folders (and only those) after the conversation is deleted."""
+    try:
+        removed = await asyncio.to_thread(purge_task_dirs, req.session_id)
+    except SandboxBoundaryError as exc:
+        raise HTTPException(status_code=403, detail=str(exc)) from exc
+    return {"session_id": req.session_id, "removed": removed}
 
 
 @app.post("/fs/write", dependencies=[Depends(verify_token)])

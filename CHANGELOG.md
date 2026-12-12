@@ -3,6 +3,42 @@
 本文件记录 `jinghong` 的版本变更。每次发布同时在 GitHub Releases 打标签，
 应用内的「版本与环境 → 更新记录」会读取本文件。
 
+## v1.3.5 · 2026-12-12
+
+**沙盒文件按任务隔离 + 删除即清理**
+
+### 新增
+
+- **每个任务独占沙盒目录**：`/sandbox/tmp`、`workspace`、`artifacts` 下都按
+  `run_<会话 id>` 再分一层。模型仍然只写 `probe.py`、`workspace/report.json`
+  这类朴素路径，归位由沙盒自动完成，不需要它知道会话 id。
+- **删除任务自动清理**：删除会话时调用 `POST /fs/purge_task`，只删本任务那一层
+  的 `tmp` / `workspace` / `artifacts`，公共根目录与其它任务互不影响。以 `/` 开头
+  的 id、`..` 越界、被替换成软链接的桶都会被拒绝。
+- **采集文件同样按任务归位**：Camoufox 的 `network.har` 与 `web_bundle/` 落到
+  `artifacts/run_<id>/<capture_id>/`，`protocol_http_request` 的 `save_to_path`
+  也走同一套路由，不再散落在公共 artifacts 根下。
+
+### 修复
+
+- **长产出触发截断死循环**：模型返回 `finish_reason=length` 时会重复同一段输出，
+  现在保留已生成的部分并自动重试一次，同时在系统提示词里要求长文档必须落盘。
+- **读取兼容旧目录**：`resolve_task_path` 先找本任务目录，找不到再回落到旧的扁平
+  位置，升级前的历史文件仍然读得到。
+
+### 优化
+
+- **`max_tokens` 可配置**：供应商弹窗新增输入框，默认 8192，钳制 1024–65536，
+  四条协议统一生效；留空表示新建用默认值、编辑时保留原值。
+- **前端按模块拆分**：`web/app.js` 从 5700 行拆成 `web/js/{core,shell,settings,chat,sessions,workspace,init}.js`。
+- **工具调用卡片压缩**：单组超过 8 张卡片时折叠为摘要条，保留最近 3 张，长会话
+  不再被历史工具调用撑开。
+- **异常不再静默**：新增 `host/log_utils.py`，后台任务与请求处理器里原本的
+  `except: pass` 统一走 `log_exception`，写日志前对 token、密码、Authorization
+  做脱敏。
+- **连接与主题**：WebSocket 断线改为 1s→30s 指数退避重连，60s 无心跳自动重建；
+  主题默认跟随系统 `prefers-color-scheme`。
+
 ## v1.3.4 · 2026-12-12
 
 **代理池全量测活 + 版本号单一来源 + 侧栏收尾**

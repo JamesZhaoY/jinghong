@@ -229,11 +229,6 @@ pre,
   background: color-mix(in srgb, var(--err) 10%, transparent);
 }
 
-.rail-btn svg {
-  width: 18px;
-  height: 18px;
-}
-
 .rail-btn .tip {
   position: absolute;
   left: calc(100% + 12px);
@@ -417,10 +412,6 @@ body.is-resizing-sidebar iframe {
   pointer-events: none !important;
 }
 
-.side-top {
-  padding: 15px 14px 8px;
-}
-
 .brand {
   display: flex;
   align-items: center;
@@ -545,16 +536,6 @@ kbd {
   padding: 3px 8px;
   border-radius: 6px;
   transition: color 0.12s, background 0.12s;
-}
-
-.side-tab:hover {
-  color: var(--tx);
-  background: var(--bg-subtle);
-}
-
-.side-tab.active {
-  color: var(--tx);
-  background: var(--bg-subtle);
 }
 
 .side-new-folder-btn {
@@ -732,13 +713,6 @@ kbd {
   font-size: 11px;
 }
 
-.side-list {
-  flex: 1;
-  min-height: 0;
-  overflow-y: auto;
-  padding: 2px 8px 10px;
-}
-
 .group-label {
   display: flex;
   align-items: center;
@@ -752,10 +726,6 @@ kbd {
   opacity: 0.85;
 }
 
-.group-label:first-child {
-  padding-top: 6px;
-}
-
 .sess {
   display: flex;
   gap: 9px;
@@ -764,16 +734,6 @@ kbd {
   border-radius: var(--r-s);
   cursor: pointer;
   transition: background 0.12s;
-}
-
-.sess:hover,
-.sess.menu-open {
-  background: var(--bg-subtle);
-}
-
-.sess.active {
-  background: var(--bg-subtle);
-  box-shadow: inset 0 0 0 1px var(--line-strong);
 }
 
 .sess-dot {
@@ -788,18 +748,6 @@ kbd {
 .sess.running .sess-dot {
   background: var(--accent);
   box-shadow: 0 0 0 3px var(--accent-soft);
-}
-
-.sess.waiting .sess-dot {
-  background: var(--warn);
-}
-
-.sess.done .sess-dot {
-  background: var(--ok);
-}
-
-.sess.error .sess-dot {
-  background: var(--err);
 }
 
 .sess-main {
@@ -829,11 +777,6 @@ kbd {
   flex: none;
   display: inline-flex;
   align-items: center;
-}
-
-.sess.active .sess-title {
-  color: var(--tx);
-  font-weight: 550;
 }
 
 .sess-sub {
@@ -1027,14 +970,6 @@ kbd {
   background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='10' height='10' fill='none' stroke='%23888' stroke-width='1.8'%3E%3Cpath d='M2 4l3 3 3-3'/%3E%3C/svg%3E");
 }
 
-.select-quiet::-ms-expand {
-  display: none;
-}
-
-.select-quiet::picker-icon {
-  display: none;
-}
-
 .workspace-layout.stage-open .crumb,
 .workspace-layout.stage-open .crumb-sep {
   display: none;
@@ -1085,13 +1020,6 @@ kbd {
 .btn.ghost:hover {
   background: var(--bg-subtle);
   color: var(--tx);
-}
-
-.btn.primary {
-  background: var(--accent);
-  border-color: transparent;
-  color: #ffffff;
-  box-shadow: 0 4px 14px rgba(109, 124, 255, 0.28);
 }
 
 .btn.primary:hover {
@@ -1641,8 +1569,41 @@ kbd {
 .tool-group {
   display: flex;
   flex-direction: column;
-  gap: 6px;
+  gap: 4px;
   margin: 6px 0 8px;
+}
+
+/* Long runs fold their older calls behind one row. The newest three always stay visible so
+   the current step is never hidden. */
+.tool-group.folded:not(.wide) > .tool:nth-last-child(n + 4) {
+  display: none;
+}
+
+.tool-fold {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  width: 100%;
+  padding: 5px 11px;
+  border: 1px dashed var(--line-strong);
+  border-radius: var(--r-s);
+  background: transparent;
+  color: var(--tx-3);
+  font-family: var(--sans);
+  font-size: 11px;
+  text-align: left;
+  cursor: pointer;
+  transition: background 0.12s, color 0.12s;
+}
+
+.tool-fold:hover {
+  background: var(--bg-subtle);
+  color: var(--tx-2);
+}
+
+.tool-fold:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
 }
 
 .tool {
@@ -1660,8 +1621,8 @@ kbd {
 .tool-h {
   display: flex;
   align-items: center;
-  gap: 9px;
-  padding: 8px 11px;
+  gap: 8px;
+  padding: 5px 10px;
   cursor: pointer;
   font-size: 12px;
   transition: background 0.12s;
@@ -1673,9 +1634,9 @@ kbd {
 }
 
 .tool-ico {
-  width: 20px;
-  height: 20px;
-  border-radius: 6px;
+  width: 18px;
+  height: 18px;
+  border-radius: 5px;
   display: grid;
   place-items: center;
   flex: none;
@@ -1802,6 +1763,14 @@ html[data-theme="light"] .code .s { color: #147a4f; }
   font-size: 12px;
   white-space: pre-wrap;
   word-break: break-word;
+}
+
+/* Secondary line inside an error card: the actionable "what to do" hint. */
+.turn-error-hint {
+  margin-top: 6px;
+  padding-top: 6px;
+  border-top: 1px solid var(--line);
+  color: var(--tx-2);
 }
 
 /* A neutral note about how a run ended — a completed run is not an error. */
@@ -3529,10 +3498,6 @@ html[data-theme="light"] .cmd-backdrop {
   outline: none;
 }
 
-.cmd-in::placeholder {
-  color: var(--tx-3);
-}
-
 .cmd-list {
   padding: 6px;
   max-height: min(48vh, 420px);
@@ -3556,11 +3521,6 @@ html[data-theme="light"] .cmd-backdrop {
   font-size: 12.5px;
   color: var(--tx-2);
   cursor: pointer;
-}
-
-.cmd-item.on {
-  background: var(--bg-subtle);
-  color: var(--tx);
 }
 
 .cmd-item kbd {
@@ -3607,15 +3567,6 @@ html[data-theme="light"] .cmd-backdrop {
   gap: 8px;
 }
 
-.menu button:hover {
-  background: var(--bg-subtle);
-  color: var(--tx);
-}
-
-.menu button.d {
-  color: var(--err);
-}
-
 .menu hr {
   border: 0;
   border-top: 1px solid var(--line);
@@ -3653,14 +3604,6 @@ html[data-theme="light"] .cmd-backdrop {
     radial-gradient(520px 120px at 0% 0%, rgba(109, 124, 255, 0.09), transparent 72%),
     var(--bg-panel);
   flex-wrap: wrap;
-}
-
-.sec-strip-main {
-  flex: 1 1 240px;
-  min-width: 0;
-  display: flex;
-  flex-direction: column;
-  gap: 8px;
 }
 
 .sec-shield {
@@ -5339,3 +5282,51 @@ html[data-theme="light"] .dd-pop {
 .dd.has-x { padding-right: calc(var(--x-pad) + 18px) !important; }
 .dd > .ctl-x { right: 4px; }
 .dd.has-x.show-x > .dd-btn > svg { opacity: 0; }
+
+/* ---------- 实时连接断开横幅（跟随主题变量） ---------- */
+.conn-banner {
+  position: fixed;
+  inset: 0 0 auto 0;
+  z-index: 950;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  height: 28px;
+  padding: 0 12px;
+  border-bottom: 1px solid var(--line-strong);
+  background: var(--bg-panel);
+  color: var(--tx-2);
+  font-size: 12px;
+  line-height: 1;
+  letter-spacing: 0.01em;
+  text-align: center;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  pointer-events: none;
+  opacity: 0;
+  transform: translateY(-4px);
+  transition: opacity 220ms var(--ease), transform 220ms var(--ease);
+}
+.conn-banner.show {
+  opacity: 1;
+  transform: translateY(0);
+}
+.conn-banner #connBannerText {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+/* ============ Modal focus visibility (appended; overrides via specificity only) ============ */
+/* 只在弹窗内统一焦点环：:where() 保持 0 特异性，不压过 .dd-btn/.ctl-x 等自绘控件的专属样式。 */
+:where(.modal-backdrop) :focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+  border-radius: 6px;
+}
+
+/* 弹窗容器自身作为无可聚焦元素时的兜底焦点，不画整屏外框。 */
+:where(.modal-backdrop):focus-visible {
+  outline: none;
+}

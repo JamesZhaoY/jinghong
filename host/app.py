@@ -28,6 +28,7 @@ from .camoufox_provisioner import CamoufoxProvisioner
 from .changelog import read_changelog
 from .docker_manager import DockerSandboxManager
 from .llm_gateway import UnifiedLLMGateway
+from .log_utils import log_exception
 from .maildesk_bridge import MaildeskScopedGateway
 from .rea_provisioner import ReaProvisioner
 from .state_db import PROJECT_ROOT, HostStateStore
@@ -93,7 +94,8 @@ class ProviderPayload(BaseModel):
     api_key: str = ""
     extra_headers: dict[str, str] = Field(default_factory=dict)
     proxy_url: str = ""
-    max_tokens: int = 4096
+    # 0 = 未指定：新建走默认值，编辑时保留原值（见 StateStore.upsert_provider）。
+    max_tokens: int = 0
     is_default: bool = False
     is_vision: bool = False
 
@@ -282,8 +284,9 @@ class EventHub:
     async def _safe_send(self, ws: WebSocket, msg: str) -> None:
         try:
             await ws.send_text(msg)
-        except Exception:
+        except Exception as exc:
             self.clients.discard(ws)
+            log_exception("EventHub._safe_send: ws.send_text", exc)
 
 
 def create_workbench_app(data_dir: Path | None = None) -> FastAPI:
@@ -631,7 +634,8 @@ def create_workbench_app(data_dir: Path | None = None) -> FastAPI:
         try:
             s_res = await docker_mgr.gateway_request("GET", "slots", timeout=4.0)
             slots = s_res.get("slots", [])
-        except Exception:
+        except Exception as exc:
+            log_exception("list_proxies: gateway slots", exc)
             slots = []
         return {"proxies": store.list_proxies(), "slots": slots, "settings": store.get_settings()}
 
@@ -1131,8 +1135,9 @@ def create_workbench_app(data_dir: Path | None = None) -> FastAPI:
                 _ = await ws.receive_text()
         except WebSocketDisconnect:
             hub.clients.discard(ws)
-        except Exception:
+        except Exception as exc:
             hub.clients.discard(ws)
+            log_exception("ws_events: receive loop", exc)
 
     # --- Embedded noVNC HTTP + WebSocket Reverse Proxy on Single Port (:10000) ---
     @app.websocket("/novnc/websockify")
@@ -1171,6 +1176,8 @@ def create_workbench_app(data_dir: Path | None = None) -> FastAPI:
                                 await upstream.send(msg["text"])
                     except WebSocketDisconnect:
                         pass
+                    except Exception as exc:
+                        log_exception("proxy_novnc_websocket: client->upstream relay", exc)
 
                 async def u2c() -> None:
                     try:
@@ -1179,8 +1186,8 @@ def create_workbench_app(data_dir: Path | None = None) -> FastAPI:
                                 await ws.send_bytes(data)
                             else:
                                 await ws.send_text(data)
-                    except Exception:
-                        pass
+                    except Exception as exc:
+                        log_exception("proxy_novnc_websocket: upstream->client relay", exc)
 
                 done, pending = await asyncio.wait(
                     [asyncio.create_task(c2u()), asyncio.create_task(u2c())],
@@ -1190,11 +1197,12 @@ def create_workbench_app(data_dir: Path | None = None) -> FastAPI:
                     task.cancel()
                 for task in done:
                     _ = task.exception() if not task.cancelled() else None
-        except Exception:
+        except Exception as exc:
+            log_exception("proxy_novnc_websocket: upstream connect/relay", exc)
             try:
                 await ws.close()
-            except Exception:
-                pass
+            except Exception as close_exc:
+                log_exception("proxy_novnc_websocket: ws.close", close_exc)
 
     @app.get("/novnc/viewer.html")
     async def serve_clean_novnc_viewer() -> Response:

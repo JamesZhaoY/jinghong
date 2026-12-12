@@ -10,7 +10,12 @@ from urllib.parse import urlsplit
 
 import httpx
 
-from .path_guard import normalize_session_id, resolve_sandbox_path, session_matches_scope
+from .path_guard import (
+    normalize_session_id,
+    resolve_artifact_target,
+    resolve_sandbox_path,
+    session_matches_scope,
+)
 
 _DEFAULT_UA = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:136.0) "
@@ -110,7 +115,8 @@ class ProtocolHttpSessionPool:
 
         safe_save_target: Path | None = None
         if save_to_path and save_to_path.strip():
-            safe_save_target = resolve_sandbox_path(save_to_path.strip(), allow_root=False)
+            # Keep protocol pulls inside this task's artifact folder, mirroring the browser HAR layout.
+            safe_save_target = resolve_artifact_target(save_to_path.strip(), sid)
             safe_save_target.parent.mkdir(parents=True, exist_ok=True)
             safe_save_target = resolve_sandbox_path(safe_save_target, allow_root=False)
 

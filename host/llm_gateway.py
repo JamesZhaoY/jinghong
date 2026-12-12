@@ -37,6 +37,25 @@ DEFAULT_MAX_ATTEMPTS = 3
 DEFAULT_BASE_DELAY = 0.5
 MAX_DELAY = 8.0
 
+# Output budget used when a provider row predates the max_tokens column or holds 0/garbage.
+# 4096 was too small for "write the finished document in one turn" tasks: the model hits the
+# ceiling mid-sentence, and the half-written reply poisons the next turn. All four protocol
+# paths share this floor so behaviour does not silently differ by protocol.
+DEFAULT_MAX_TOKENS = 8192
+MIN_MAX_TOKENS = 1024
+MAX_MAX_TOKENS = 65536
+
+
+def resolve_max_tokens(provider: dict[str, Any], *, fallback: int = DEFAULT_MAX_TOKENS) -> int:
+    """Read the provider's output cap, clamping junk and out-of-range values into a sane band."""
+    try:
+        value = int(provider.get("max_tokens") or 0)
+    except (TypeError, ValueError):
+        value = 0
+    if value <= 0:
+        value = fallback
+    return max(MIN_MAX_TOKENS, min(MAX_MAX_TOKENS, value))
+
 
 def _retry_delay(attempt: int, base_delay: float, resp: httpx.Response | None = None) -> float:
     """Backoff for the given (1-based) attempt, honoring Retry-After when present."""
@@ -671,7 +690,7 @@ class UnifiedLLMGateway:
         body: dict[str, Any] = {
             "model": provider["model"],
             "messages": wire_msgs,
-            "max_tokens": max(int(provider.get("max_tokens", 8192)), 8192),
+            "max_tokens": resolve_max_tokens(provider),
         }
         if stream:
             body["stream"] = True
@@ -884,7 +903,7 @@ class UnifiedLLMGateway:
         body: dict[str, Any] = {
             "model": provider["model"],
             "input": input_items,
-            "max_output_tokens": int(provider.get("max_tokens", 4096)),
+            "max_output_tokens": resolve_max_tokens(provider),
         }
         if stream:
             body["stream"] = True
@@ -1115,7 +1134,7 @@ class UnifiedLLMGateway:
 
         body: dict[str, Any] = {
             "model": provider["model"],
-            "max_tokens": int(provider.get("max_tokens", 4096)),
+            "max_tokens": resolve_max_tokens(provider),
             "messages": anth_msgs,
         }
         if stream:
@@ -1358,7 +1377,7 @@ class UnifiedLLMGateway:
         body: dict[str, Any] = {
             "contents": contents,
             "generationConfig": {
-                "maxOutputTokens": int(provider.get("max_tokens", 4096)),
+                "maxOutputTokens": resolve_max_tokens(provider),
             },
         }
         if system_prompt:

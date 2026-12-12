@@ -96,7 +96,13 @@ def get_camoufox_runtime_info() -> dict[str, Any]:
         installed = False
     return {"installed": installed, "path": resolved_path, "pin": pin_info}
 
-from .path_guard import SANDBOX_ROOT, normalize_session_id, resolve_sandbox_path, session_matches_scope
+from .path_guard import (
+    SANDBOX_ROOT,
+    normalize_session_id,
+    resolve_sandbox_path,
+    session_artifact_dir,
+    session_matches_scope,
+)
 
 _ANALYTICS_BLOCK_HOSTS = (
     "google-analytics.com",
@@ -180,9 +186,14 @@ def _safe_rel_asset_path(url: str, content_type: str) -> Path | None:
 class LiveArtifactCollector:
     """Incrementally records valid HAR 1.2 traffic and archives JS/SourceMap/WASM files for REA."""
 
-    def __init__(self, capture_id: str) -> None:
+    def __init__(self, capture_id: str, session_id: str = "") -> None:
         self.capture_id = re.sub(r"[^a-zA-Z0-9._-]", "_", capture_id or f"run_{int(time.time())}")
-        self.base_dir = resolve_sandbox_path(SANDBOX_ROOT / "artifacts" / self.capture_id)
+        self.session_id = normalize_session_id(session_id) if session_id else ""
+        if self.session_id:
+            # Artifacts live under this task's own folder: /sandbox/artifacts/run_<id>/<capture_id>/
+            self.base_dir = session_artifact_dir(self.session_id, self.capture_id)
+        else:
+            self.base_dir = resolve_sandbox_path(SANDBOX_ROOT / "artifacts" / self.capture_id)
         self.bundle_dir = self.base_dir / "web_bundle"
         self.screenshots_dir = self.base_dir / "screenshots"
         self.har_path = self.base_dir / "network.har"
@@ -627,7 +638,7 @@ class CamoufoxManager:
                 self._context = launched_obj
 
             cid = capture_id or f"{self.session_id}_{int(time.time())}"
-            self._collector = LiveArtifactCollector(cid)
+            self._collector = LiveArtifactCollector(cid, self.session_id)
             self._collector.attach(self._context)
 
             if block_heavy_media:
