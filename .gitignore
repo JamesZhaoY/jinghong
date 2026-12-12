@@ -13,7 +13,9 @@ data/*
 *.db-shm
 .DS_Store
 design/
-tests/
+# Local scratch test that predates the session gate; not shipped. Everything else
+# under tests/ is tracked.
+tests/test_workbench_core.py
 
 # Generated demo site (built by tools/build_demo.py; deployed from CI, not committed)
 site/

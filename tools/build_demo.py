@@ -84,6 +84,7 @@ _ENDPOINTS = [
     "POST /api/mail/icloud/prime/sync",
     "GET /api/sandbox/fs/list",
     "GET /api/sandbox/fs/read",
+    "POST /api/sandbox/fs/cleanup",
     "POST /api/sandbox/fs/delete",
     "POST /api/browser/start",
 ]

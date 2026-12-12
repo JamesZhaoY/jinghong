@@ -189,6 +189,14 @@ jinghong/
 
 ---
 
+## 多窗口对话与工作空间清理
+
+- 点击工作台顶部的「新建窗口」或在 `⌘K` / `Ctrl+K` 中选择同名操作，在当前页面添加可对话的分窗。每页最多六个会话，共用实时连接，分别输入、选择模型和接收回复。右键侧栏会话选择「在本页分窗打开」可载入历史对话。刷新页面会恢复各分窗的会话，不保留未发送的草稿。
+- 点击标题栏「独立打开」或右键选择「在独立窗口打开」，仅在新的浏览器窗口打开该会话。关闭分窗不会停止正在运行的任务。同一会话正在执行时请等待回复完成，需并行对话时选择不同会话。
+- 临时脚本、相对路径输出、Python 临时文件及中间数据放在 `/sandbox/tmp/<会话实例>/`。`sandbox_fs` 写入默认使用此目录；读取时使用写入返回的路径。最终成果需显式使用 `persist=true` 写入 `/sandbox/workspace`。旧工作区文件不会自动迁移。
+- Python 运行器只执行当前实例临时目录内的脚本。Linux amd64/arm64 沙箱使用 Landlock 限制进程及子进程的文件写入，要求 ABI ≥ 3；如果内核或容器策略不支持，拒绝执行并返回错误。需要同时更新控制面及沙箱。
+- 「工作空间 → 清理工作空间」默认仅清空 `tmp`，也可选择 `workspace` 或两者。清理覆盖所有会话，无法撤销；请先下载重要文件。存在运行中或等待人工的任务时禁止批量清理。会话记录、`artifacts` 和根目录保留。
+
 ## 内置提示词清单
 
 整个项目中共有 **4 处调用大模型**（主工作台对话编排、会话自动命名、AI 供应商连通性探测、验证码视觉辅助识别），所有内置提示词、工具引导 Schema 及注入给模型的指令均整理如下：
@@ -216,7 +224,7 @@ jinghong/
 You are the Core AI Engine of jinghong — an authorized, isolated QA automation, protocol reverse-engineering, sign-up/verification testing, and browser testing workbench operated directly by its owner inside an air-gapped Docker sandbox.
 
 Environment & Capabilities:
-1. Strict Sandbox Isolation: All browser artifacts, scripts, downloads, and REA analyses live strictly inside `/sandbox` (`/sandbox/workspace` and `/sandbox/artifacts`). You have ZERO access to any external host filesystem or host mount capability—keep all file operations exclusively inside `/sandbox`.
+1. Strict Sandbox Isolation: Keep all file operations inside `/sandbox`. Temporary scripts, downloads, caches and intermediate files MUST stay under `/sandbox/tmp` in the session scratch directory. Use relative paths for scratch writes and Python outputs. Use `sandbox_fs` with `persist=true` only for final deliverables in `/sandbox/workspace`. Keep retained artifacts under `/sandbox/artifacts`. Never access external host files.
 2. Protocol-First Reverse Engineering & Automation Fallback Strategy (协议优先，不支持再降级自动化):
    - ALWAYS prioritize protocol-level reverse engineering and execution BEFORE launching a heavy GUI browser:
      a) Allocate a proxy slot (`proxy_allocate_slot`) and inspect target pages, REST/GraphQL/auth endpoints, headers, cookies, and frontend JS/WASM assets directly via `protocol_http_request` (supports per-`browser_id` persistent cookie jars, auto JSON parsing, asset discovery, and direct `save_to_path` into `/sandbox/artifacts/` for REA).
@@ -291,7 +299,7 @@ Environment & Capabilities:
 
 **为什么需要它**：整页截图送视觉模型单次约 60–90 秒，只要多轮就会触发超时。iframe 内的题目文字和图块坐标本来就能通过 DOM 直接读到，裁切后的宫格图只有几百 KB，视觉模型判图实测 3–4 秒。
 
-**命令文件协议**（都在 `/sandbox/workspace/captcha/<session>/` 下）：
+**命令文件协议**（都在 `/sandbox/tmp/<session>/captcha/` 下）：
 
 | 文件 | 方向 | 说明 |
 | :--- | :--- | :--- |
@@ -345,7 +353,7 @@ Environment & Capabilities:
 | | `browser_export_artifacts` | 将录制的 `network.har` 与 `web_bundle/` 刷盘至 `/sandbox/artifacts/<capture_id>/` |
 | | `browser_wait_for_human` | 最后手段的人工暂停工具：仅在视觉辅助模型不可用/无法解出、外部 2FA、扫码/通行密钥或支付等硬阻塞时调用 |
 | | `vision_solve_captcha` | **验证码视觉辅助**：对当前页面截图并交由系统设置中勾选的视觉模型识别文字/算术验证码、图形宫格、图标或滑块题，返回 `ANSWER` + `STEPS` 纯文本；模型自身不点击，由主引擎执行操作并重新快照校验 |
-| | `captcha_driver` | **受控验证码驱动**：直接在 reCAPTCHA / hCaptcha / Turnstile 的 iframe 上读题目文字与图块坐标（比整页截图快一个量级），配合 `/sandbox/workspace/captcha/` 下的命令文件执行白名单动作（点图块 / 点复选框 / 提交 / 重载 / 语音 / 输入 / 等待），`solve` 模式自带「读题 → 视觉判图 → 点击 → 复验」循环 |
+| | `captcha_driver` | 过程文件存放在 `/sandbox/tmp/<session>/captcha/` |
 | **内置邮箱 (2)** | `mail_lease_address` | 从内置邮箱库租用一个未使用地址（支持 `any` / `microsoft` / `icloud` 及游标/随机策略） |
 | | `mail_wait_verification` | 同步轮询收件箱与垃圾箱，确定性提取 OTP 验证码与验证链接 |
 | **REA 逆向 (5)** | `rea_analyze_js_bundle` | 对 `/sandbox` 内 `web_bundle` 或 `.asar` 执行 summary-first JS 应用逆向分析 |
@@ -354,7 +362,7 @@ Environment & Capabilities:
 | | `rea_call_any_tool` | 调用 REA 暴露的任意 MCP 工具（如 `trace_application_feature`、`inspect_wasm_artifact`、`open_binary` 等） |
 | | `rea_build_agent_env` | 基于 `.har` 抓包通过 `rea environment-build` 构建可复用 AgentEnv MCP 包 |
 | **沙盒空间 (2)** | `sandbox_fs` | 严格限定在 `/sandbox` 内的目录列举、文件读取与写入 |
-| | `sandbox_run_python` | 在断网 `/sandbox/workspace` 内执行 Python 脚本（可选经由当前代理槽位出网） |
+| | `sandbox_run_python` | 在 `/sandbox/tmp/<session>/` 内执行 Python 脚本，禁止写入其他目录 |
 | **密码生成 (1)** | `password_generate` | **统一密码入口**：按复杂度预设 / 长度 / 格式模板 / 字符类别要求生成强密码，支持排除易混字符与批量唯一密码 |
 | **大结果回读 (1)** | `result_read` | 对已截断并保留为 `evidence_id` 的工具结果按路径分页读取所需字段 |
 

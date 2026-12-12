@@ -129,7 +129,7 @@
     </button>
   </nav>
 
-  <!-- ================= Sidebar: 268px session & folder list (Workbench only) ================= -->
+  <!-- ================= Sidebar: 268px command surface + session list ================= -->
   <aside class="sidebar" id="sessionSidebar">
     <div class="side-top">
       <div class="brand">
@@ -142,38 +142,57 @@
           </svg>
         </button>
       </div>
-      <button type="button" class="new-task" id="btnNewRun">
-        <span>＋ 新建任务</span>
-        <kbd>⌘K</kbd>
-      </button>
-      <div class="side-search">
-        <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-          <circle cx="11" cy="11" r="7.5" /><path d="m20.5 20.5-4-4" />
-        </svg>
-        <!-- autocomplete=off + the decoy name keep Chrome and password managers from
-             autofilling the saved console username into this session filter. -->
-        <input
-          type="text"
-          id="recentSearchInput"
-          placeholder="搜索会话"
-          autocomplete="off"
-          autocorrect="off"
-          autocapitalize="off"
-          spellcheck="false"
-          name="session-filter"
-          data-form-type="other"
-        />
+
+      <div class="side-group" id="sideWorkspace">
+        <div class="ctx-strip" id="ctxWorkspace">
+          <span><b id="ctxRunCount">0</b>会话</span>
+          <span><b id="ctxRunningCount">0</b>运行</span>
+          <span><b id="ctxPendingCount">0</b>待处理</span>
+          <span class="grow"></span>
+          <span class="mono" id="ctxSandboxState">px --</span>
+        </div>
+        <div class="cmd-panel">
+          <button type="button" class="cmd-row" id="btnNewRun">
+            <span class="cmd-glyph">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+                <path d="M12 6v12M6 12h12" />
+              </svg>
+            </span>
+            <span class="cmd-label">新建任务</span>
+            <kbd>⌘K</kbd>
+          </button>
+          <div class="cmd-split"></div>
+          <label class="cmd-row search-row">
+            <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+              <circle cx="11" cy="11" r="7.5" /><path d="m20.5 20.5-4-4" />
+            </svg>
+            <!-- autocomplete=off + the decoy name keep Chrome and password managers from
+                 autofilling the saved console username into this session filter. -->
+            <input
+              type="text"
+              id="recentSearchInput"
+              placeholder="搜索会话、目录"
+              autocomplete="off"
+              autocorrect="off"
+              autocapitalize="off"
+              spellcheck="false"
+              name="session-filter"
+              data-form-type="other"
+            />
+            <kbd>⌘F</kbd>
+          </label>
+        </div>
       </div>
+
       <div class="side-tabs">
-        <button type="button" class="side-tab active" id="btnShowActiveRuns">最近会话</button>
-        <button type="button" class="side-tab" id="btnShowArchivedRuns">归档</button>
+        <button type="button" class="side-tab active" id="btnShowActiveRuns" role="tab" aria-selected="true">活跃<span class="n" id="sideActiveCount">0</span></button>
+        <button type="button" class="side-tab" id="btnShowArchivedRuns" role="tab" aria-selected="false">归档<span class="n" id="sideArchivedCount">0</span></button>
         <span class="spacer"></span>
-        <button type="button" class="side-new-folder-btn" id="btnNewFolder" title="新建会话目录">
+        <button type="button" class="side-new-folder-btn" id="btnNewFolder" title="新建会话目录" aria-label="新建会话目录">
           <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
             <path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2Z" />
             <path d="M12 10v6M9 13h6" />
           </svg>
-          <span>新建目录</span>
         </button>
       </div>
       <div class="new-folder-row hidden" id="newFolderRow">
@@ -204,6 +223,9 @@
               </button>
               <span class="crumb">工作台</span>
               <span class="crumb-sep">/</span>
+              <select id="paneRunSelect" class="select-quiet pane-only" aria-label="切换分窗会话">
+                <option value="">＋ 新对话</option>
+              </select>
               <span class="t-title" id="activeRunTitle" title="双击重命名当前会话">新任务</span>
               <input type="text" class="t-title-input hidden" id="activeRunTitleInput" maxlength="120" autocomplete="off" name="run-title" data-form-type="other" />
               <span class="pill folder-pill hidden" id="activeRunFolderBadge"></span>
@@ -215,11 +237,29 @@
                 </svg>
               </button>
             </div>
+            <div class="window-actions">
+              <button type="button" class="btn ghost sm" id="btnDetachWindow" title="在独立浏览器窗口打开当前会话">
+                <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <path d="M14 4h6v6M20 4l-9 9M10 5H5a1 1 0 0 0-1 1v13a1 1 0 0 0 1 1h13a1 1 0 0 0 1-1v-5"/>
+                </svg>
+                独立打开
+              </button>
+              <button type="button" class="btn ghost sm pane-only" id="btnClosePane" aria-label="关闭分窗" title="关闭分窗，不停止任务">×</button>
+            </div>
             <div class="t-head-right">
               <span class="pill" id="runStatePill"><i class="dot" id="runStateDot"></i><span id="runStateLabel">空闲</span></span>
               <select id="studioProviderSelect" class="select-quiet" aria-label="模型"></select>
-              <button type="button" class="btn sm" id="btnToggleLiveStage">
+              <button type="button" class="btn sm" id="btnNewWindow" title="在当前页面增加一个对话分窗">
+                <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true">
+                  <rect x="3" y="5" width="18" height="15" rx="2"/><path d="M3 9h18M12 12v5M9.5 14.5h5"/>
+                </svg>
+                新建窗口
+              </button>
+              <button type="button" class="btn sm" id="btnToggleLiveStage" title="实时画面 · 查看并接管沙盒浏览器" aria-label="实时画面">
                 <i class="dot" id="liveStageDot"></i>
+                <svg class="stage-ico" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <rect x="3" y="4" width="18" height="13" rx="2" /><path d="M8.5 21h7M12 17v4" />
+                </svg>
                 <span id="liveStageBtnLabel">实时画面</span>
               </button>
             </div>
@@ -297,6 +337,11 @@
           <div class="splitter-grip"></div>
         </div>
 
+        <!-- 2:1 master/detail splitter, only shown when chat panes are open -->
+        <div class="pane-split hidden" id="paneSplit" role="separator" aria-orientation="vertical" aria-label="调整主窗格与分窗宽度" tabindex="0" title="拖拽调整主窗格与分窗宽度（双击复位）">
+          <i></i>
+        </div>
+
         <!-- Right Pure Adaptive Live Browser Stage (Hidden by default; single centered power button when off, full adaptive screen when on) -->
         <aside class="stage-outer hidden" id="liveStageOuter">
           <div class="stage-viewport" id="stageVncPane">
@@ -323,6 +368,7 @@
           <div class="crumbs" id="spaceBreadcrumbs"></div>
           <span class="spacer"></span>
           <span class="tag ok">沙盒隔离</span>
+          <button type="button" class="btn danger sm" id="btnCleanupSpace">清理工作空间</button>
           <button type="button" class="btn sm" id="btnSpaceRefresh">刷新</button>
         </div>
 
@@ -331,6 +377,7 @@
             <div class="roots" id="spaceQuickRoots">
               <button type="button" class="chip on" data-root="">/sandbox</button>
               <button type="button" class="chip" data-root="workspace">workspace</button>
+              <button type="button" class="chip" data-root="tmp">tmp</button>
               <button type="button" class="chip" data-root="artifacts">artifacts</button>
             </div>
             <div class="files" id="sandboxFilesList"></div>
@@ -983,30 +1030,51 @@
 
   <!-- ================= Floating Context Menu for Conversations ================= -->
   <div id="runContextMenu" class="menu hidden" role="menu">
-    <button type="button" id="ctxRunRename">重命名</button>
-    <button type="button" id="ctxRunAutoTitle">智能命名</button>
-    <button type="button" id="ctxRunPin"><span id="ctxRunPinLabel">置顶会话</span></button>
-    <button type="button" id="ctxRunArchive"><span id="ctxRunArchiveLabel">归档会话</span></button>
-    <button type="button" id="ctxRunCopyId">复制会话 ID</button>
-    <hr />
+    <div class="mh-head">
+      <span class="mh-body">
+        <b id="ctxRunTitle">会话</b>
+        <small id="ctxRunPath">workspace</small>
+      </span>
+      <span class="mh-note">右键菜单</span>
+    </div>
+    <div class="mh">会话</div>
+    <button type="button" id="ctxRunSplit"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4.5" width="13" height="15" rx="2" /><path d="M16 9h4.5c.3 0 .5.2.5.5v10.5" /></svg><span class="lbl">在本页分窗打开</span></button>
+    <button type="button" id="ctxRunDetach"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M13.5 4.5h6v6M19.5 4.5 11 13" /><path d="M18 14.5v4a2 2 0 0 1-2 2H5.5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h4" /></svg><span class="lbl">独立窗口打开</span></button>
+    <button type="button" id="ctxRunRename"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M4 19.5h4.2L19 8.7a2 2 0 0 0 0-2.8l-.9-.9a2 2 0 0 0-2.8 0L4.5 15.9z" /><path d="m13.8 6.6 3.6 3.6" /></svg><span class="lbl">重命名</span><kbd>F2</kbd></button>
+    <button type="button" id="ctxRunAutoTitle"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3.2 13.8 9l5.8 1.8-5.8 1.8L12 18.4l-1.8-5.8L4.4 10.8 10.2 9z" /></svg><span class="lbl">智能命名</span></button>
+    <button type="button" id="ctxRunPin"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M9.2 3.9h5.6M12 4v6.2M8.4 10.2h7.2l1.5 4.1H6.9z" /><path d="M12 14.3V20" /></svg><span class="lbl" id="ctxRunPinLabel">置顶会话</span></button>
+    <button type="button" id="ctxRunArchive"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><rect x="3.5" y="4.5" width="17" height="4.5" rx="1.4" /><path d="M5 9v9.5c0 .9.7 1.6 1.6 1.6h10.8c.9 0 1.6-.7 1.6-1.6V9" /><path d="M10 13h4" /></svg><span class="lbl" id="ctxRunArchiveLabel">归档会话</span></button>
+    <button type="button" id="ctxRunCopyId"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><rect x="8.8" y="8.8" width="10.7" height="10.7" rx="1.8" /><path d="M15.4 5.9v-.4a1.6 1.6 0 0 0-1.6-1.6H5.9a1.6 1.6 0 0 0-1.6 1.6v7.9c0 .9.7 1.6 1.6 1.6h.4" /></svg><span class="lbl">复制会话 ID</span></button>
+    <div class="mh">整理</div>
     <div class="menu-label">移动到目录</div>
     <div id="ctxMoveFolderList"></div>
-    <hr />
-    <button type="button" class="d" id="ctxRunDelete">删除会话</button>
+    <button type="button" class="d" id="ctxRunDelete"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M4.8 6.8h14.4M9.5 6.8V5.2c0-.6.5-1.2 1.1-1.2h2.8c.6 0 1.1.6 1.1 1.2v1.6" /><path d="M6.4 6.8 7.3 19c.1.9.8 1.6 1.7 1.6h6c.9 0 1.6-.7 1.7-1.6l.9-12.2" /></svg><span class="lbl">删除会话</span><kbd>⌫</kbd></button>
   </div>
 
   <!-- ================= Floating Context Menu for Folders ================= -->
   <div id="folderContextMenu" class="menu hidden" role="menu">
-    <button type="button" id="ctxFolderNewRun">在此目录新建任务</button>
-    <button type="button" id="ctxFolderRename">重命名目录</button>
-    <hr />
-    <button type="button" class="d" id="ctxFolderDelete">删除目录（保留会话）</button>
+    <div class="mh-head">
+      <span class="mh-body">
+        <b id="ctxFolderTitle">目录</b>
+        <small>folder</small>
+      </span>
+      <span class="mh-note">右键菜单</span>
+    </div>
+    <div class="mh">目录</div>
+    <button type="button" id="ctxFolderNewRun"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M12 6v12M6 12h12" /></svg><span class="lbl">在此目录新建任务</span></button>
+    <button type="button" id="ctxFolderRename"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M4 19.5h4.2L19 8.7a2 2 0 0 0 0-2.8l-.9-.9a2 2 0 0 0-2.8 0L4.5 15.9z" /><path d="m13.8 6.6 3.6 3.6" /></svg><span class="lbl">重命名目录</span></button>
+    <button type="button" class="d" id="ctxFolderDelete"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M4.8 6.8h14.4M9.5 6.8V5.2c0-.6.5-1.2 1.1-1.2h2.8c.6 0 1.1.6 1.1 1.2v1.6" /><path d="M6.4 6.8 7.3 19c.1.9.8 1.6 1.7 1.6h6c.9 0 1.6-.7 1.7-1.6l.9-12.2" /></svg><span class="lbl">删除目录（保留会话）</span></button>
   </div>
 
   <!-- ================= Confirm Delete Modal (Workspace Files) ================= -->
   <div id="confirmDeleteModal" class="modal-backdrop hidden">
     <div class="dialog-card" style="width:420px;">
       <h3 id="confirmDeleteTitle">确认删除文件</h3>
+      <select class="hidden" id="cleanupScope" aria-label="清理范围">
+        <option value="tmp">仅临时文件（tmp）</option>
+        <option value="workspace">仅工作成果（workspace）</option>
+        <option value="both">临时文件和工作成果</option>
+      </select>
       <p class="dialog-desc" id="confirmDeleteDesc">确定要删除沙盒工作区内的以下项目吗？此操作无法撤销。</p>
       <div class="kv-list mono" id="confirmDeletePath" style="color:var(--tx);word-break:break-all;"></div>
       <div class="dialog-foot">

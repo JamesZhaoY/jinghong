@@ -3,6 +3,49 @@
 本文件记录 `jinghong` 的版本变更。每次发布同时在 GitHub Releases 打标签，
 应用内的「版本与环境 → 更新记录」会读取本文件。
 
+## v1.3.0 · 2026-12-12
+
+**长任务韧性：网络抖动不再中断会话、验证码走快路径、工作空间可回收**
+
+### 新增
+
+- **LLM 调用自动重试**（`host/llm_gateway.py`）：四大协议（OpenAI Chat / Responses、
+  Anthropic Messages、Gemini Native）的 `complete` / `stream_complete` /
+  `vision_complete` 统一接入重试。`429`、`500/502/503/504`、连接超时与传输错误
+  按指数退避 + 抖动重试，默认 3 次尝试、基础 0.5 秒、上限 8 秒；响应带
+  `Retry-After` 时优先遵循。`400/401/403/404/422` 等确定性错误不重试。
+  流式请求只在首个数据块到达前重试——一旦开始输出就不再重放，避免重复文本。
+- **站点级验证码快路径**（`host/captcha_policy.py`）：按「主机 + sitekey」记住每个站点
+  实际出现的挑战类型与成功/失败次数，持久化到 `data/captcha_policy.json`。
+  `direct` 类（Turnstile / hCaptcha / reCAPTCHA 复选框）直接点击即可通过，
+  **不再调用视觉模型**；只有宫格、文字、滑块等需要读图的挑战才进入视觉判图。
+  连续 3 次失败或超过 7 天未命中会自动降级为重新探测。`captcha_driver` 的返回体新增
+  `routing` 字段，说明本次走了哪条路、依据是实时探测还是历史。
+- **`JINGHONG_MAX_SLOTS` 环境变量**：代理槽位上限由固定 16 改为可配置（默认 16）。
+
+### 变更
+
+- **工具错误结构化**（`host/agent_orchestrator.py`）：工具异常不再折叠成一行字符串，
+  改为返回 `error_kind`（`retryable` / `fatal` / `needs_human` / `config`）、
+  `retryable` 布尔值与 `hint`，让模型能区分「稍后重试」「改参数」「转人工」
+  「去查配置」。原 `error` 字段保留，向后兼容。
+- **上下文预算按模型自适应**：内置常见模型的上下文窗口表，预算取窗口的 60%，
+  未知模型回落到原来的 60 万字符，不会比旧版更激进。
+- **代理槽位回收**：会话进入 `completed` / `stopped` / `error` 且不再持有浏览器时
+  释放槽位，避免长跑后分配器漂移到哈希兜底、两个会话抢同一出口 IP。
+  等待人工的会话刻意保留槽位，因为 `cf_clearance` 等状态强绑定 IP。
+- **验证码链路不再强制要求视觉模型**：未配置视觉模型时，裸复选框类挑战仍可自行通过。
+
+### 修复
+
+- **运行时自检只看文件存在**：REA 与 Camoufox 的「修复」现在会真实启动一次
+  （REA 跑 `doctor`，Camoufox 起一个临时会话再关闭），暴露缺动态库、显示号损坏
+  这类只在真正运行时才发作的问题，结果通过 `launch_ok` / `launch_detail` 返回。
+- **验证码分类漏项**：驱动实际返回的 `recaptcha_grid` / `recaptcha_challenge`
+  未纳入策略表，导致宫格站点全部落入「未知」；成功记录也改用真实挑战类型而非空值。
+- **归档计数选择器失效**：`web/app.js` 用 `getElementById("btnShowArchivedRuns .n")`
+  取元素，带空格的选择器永远返回 `null`，归档数量不更新。
+
 ## v1.2.5 · 2026-12-12
 
 **统一密码生成器：注册/改密不再让模型手拼随机串**

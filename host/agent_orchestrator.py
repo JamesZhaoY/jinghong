@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 import re
 import time
 import uuid
@@ -12,7 +13,10 @@ from pathlib import Path
 from typing import Any, Callable
 from urllib.parse import urlsplit
 
+import httpx
+
 from .docker_manager import DockerSandboxManager
+from .captcha_policy import CaptchaPolicy
 from .evidence_store import EvidenceStore
 from .usage import normalize_usage, usage_reported
 from .llm_gateway import UnifiedLLMGateway
@@ -23,7 +27,7 @@ from .state_db import HostStateStore
 SYSTEM_PROMPT = """You are the Core AI Engine of jinghong — an authorized, isolated QA automation, protocol reverse-engineering, sign-up/verification testing, and browser testing workbench operated directly by its owner inside an air-gapped Docker sandbox.
 
 Environment & Capabilities:
-1. Strict Sandbox Isolation: All browser artifacts, scripts, downloads, and REA analyses live strictly inside `/sandbox` (`/sandbox/workspace` and `/sandbox/artifacts`). You have ZERO access to any external host filesystem or host mount capability—keep all file operations exclusively inside `/sandbox`.
+1. Strict Sandbox Isolation: Keep all file operations inside `/sandbox`. Temporary scripts, downloads, caches and intermediate files MUST stay under `/sandbox/tmp` in the session scratch directory. Use relative paths for scratch writes and Python outputs. Use `sandbox_fs` with `persist=true` only for final deliverables in `/sandbox/workspace`. Keep retained artifacts under `/sandbox/artifacts`. Never access external host files.
 2. Protocol-First Reverse Engineering & Automation Fallback Strategy (协议优先，不支持再降级自动化):
    - ALWAYS prioritize protocol-level reverse engineering and execution BEFORE launching a heavy GUI browser:
      a) Allocate a proxy slot (`proxy_allocate_slot`) and inspect target pages, REST/GraphQL/auth endpoints, headers, cookies, and frontend JS/WASM assets directly via `protocol_http_request` (supports per-`browser_id` persistent cookie jars, auto JSON parsing, asset discovery, and direct `save_to_path` into `/sandbox/artifacts/` for REA).
@@ -336,13 +340,15 @@ def get_workbench_tools_schema() -> list[dict[str, Any]]:
         },
         {
             "name": "sandbox_fs",
-            "description": "List, read, or write files strictly inside `/sandbox` (`/sandbox/workspace`, `/sandbox/artifacts`).",
+            "description": "List/read sandbox paths. Write relative paths to the session directory under /sandbox/tmp. Use the returned absolute path for reads.",
             "parameters": {
                 "type": "object",
                 "properties": {
                     "action": {"type": "string", "enum": ["list", "read", "write"]},
                     "path": {"type": "string"},
                     "content": {"type": "string"},
+                    "persist": {"type": "boolean", "description": "Write only final non-script deliverables to /sandbox/workspace. Defaults to false."},
+                    "browser_id": _bid_prop,
                 },
                 "required": ["action", "path"],
             },
@@ -350,7 +356,7 @@ def get_workbench_tools_schema() -> list[dict[str, Any]]:
         password_gen.tool_schema(),
         {
             "name": "sandbox_run_python",
-            "description": "Execute a Python script inside the air-gapped `/sandbox/workspace` (optionally routed through the active proxy slot).",
+            "description": "Run Python in the session's /sandbox/tmp directory. Only use relative paths there for scripts and intermediate files.",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -576,13 +582,59 @@ class ActiveRunState:
 TOOL_RESULT_INLINE_LIMIT = 18000
 
 # Character budget for the message history sent to the model each turn. Roughly 4 chars per
-# token, so this is about 150k tokens — below the window of every model the app supports,
-# with room for the system prompt and tool schemas.
+# token, so this is about 150k tokens. It is the conservative fallback used when the active
+# model is unknown or unlisted in MODEL_CONTEXT_WINDOWS; `_fit_context` derives a tighter
+# per-model budget from the table below whenever the model is recognised.
 CONTEXT_CHAR_BUDGET = 600_000
 
 # When over budget, compress old tool results down to at most this many characters before
 # replacing them with a retained-evidence reference.
 CONTEXT_COMPRESS_KEEP_CHARS = 1200
+
+# Fraction of the model's real context window that the raw message history may occupy. The
+# remaining headroom absorbs the system prompt, tool schemas, and the model's own output.
+CONTEXT_BUDGET_HEADROOM = 0.6
+
+# Approximate chars-per-token for mixed English/CJK chat history. Deliberately conservative.
+CONTEXT_CHARS_PER_TOKEN = 4
+
+# Known context windows, matched case-insensitively as substrings of the provider's model id.
+# Order matters: the first match wins, so keep more specific ids above broader families.
+MODEL_CONTEXT_WINDOWS: tuple[tuple[str, int], ...] = (
+    ("gemini-1.5-pro", 2_000_000),
+    ("gemini-2", 1_000_000),
+    ("gemini", 1_000_000),
+    ("claude", 200_000),
+    ("gpt-4.1", 1_000_000),
+    ("gpt-4o", 128_000),
+    ("gpt-4-turbo", 128_000),
+    ("gpt-3.5", 16_385),
+    ("o1", 200_000),
+    ("o3", 200_000),
+    ("o4", 200_000),
+    ("qwen", 128_000),
+    ("deepseek", 128_000),
+    ("glm", 128_000),
+    ("kimi", 128_000),
+)
+
+# Maximum number of concurrent proxy slots. Each slot is an isolated egress IP / cookie jar,
+# so two sessions sharing one slot would corrupt IP-bound state (e.g. `cf_clearance`).
+MAX_SLOTS = max(1, int(os.environ.get("JINGHONG_MAX_SLOTS", "16") or "16"))
+
+
+def context_char_budget_for_model(model: str) -> int:
+    """Derive the per-turn character budget from the model's real context window.
+
+    Falls back to the conservative module default when the model id is empty or unmatched,
+    so an unrecognised provider never gets a *larger* budget than the old fixed constant.
+    """
+    mid = (model or "").strip().lower()
+    if mid:
+        for needle, window in MODEL_CONTEXT_WINDOWS:
+            if needle in mid:
+                return int(window * CONTEXT_CHARS_PER_TOKEN * CONTEXT_BUDGET_HEADROOM)
+    return CONTEXT_CHAR_BUDGET
 
 
 class AgentOrchestrator:
@@ -605,9 +657,12 @@ class AgentOrchestrator:
         self.active_runs: dict[str, ActiveRunState] = {}
         self._session_slots: dict[str, int] = {}
         self.evidence = EvidenceStore(Path(store.data_dir) / "tool_evidence")
+        # Site-scoped routing memory: remembers which kind of challenge a host serves so the
+        # cheap `direct` path can skip the vision model on repeat visits. Best-effort only.
+        self.captcha_policy = CaptchaPolicy(Path(store.data_dir) / "captcha_policy.json")
 
     def get_slot_id_for_session(self, session_id: str) -> int:
-        """Assign each conversation its own dedicated proxy slot (1..16) so concurrent browsers never overwrite each other."""
+        """Assign each conversation its own dedicated proxy slot (1..MAX_SLOTS) so concurrent browsers never overwrite each other."""
         sid = (session_id or "").strip()
         if not sid or sid == "default":
             return 1
@@ -620,18 +675,38 @@ class AgentOrchestrator:
             if other_sid.split("__", 1)[0] in self.active_runs
         }
         used_all = set(self._session_slots.values())
-        for candidate in range(1, 17):
+        for candidate in range(1, MAX_SLOTS + 1):
             if candidate not in used_all:
                 self._session_slots[sid] = candidate
                 return candidate
-        for candidate in range(1, 17):
+        for candidate in range(1, MAX_SLOTS + 1):
             if candidate not in used_by_active:
                 self._session_slots[sid] = candidate
                 return candidate
-        # Deterministic fallback when all 16 slots are simultaneously active
-        chosen = (abs(hash(sid)) % 16) + 1
+        # Deterministic fallback when all slots are simultaneously active
+        chosen = (abs(hash(sid)) % MAX_SLOTS) + 1
         self._session_slots[sid] = chosen
         return chosen
+
+    def _release_run_slots(self, run_id: str) -> int:
+        """Release every proxy slot held by a run and its `browser_id` children.
+
+        Slots are IP-bound: leaving them assigned after a run finishes makes the allocator
+        drift toward the `hash % MAX_SLOTS` fallback, at which point two live sessions share
+        one egress IP. Called when a run reaches a terminal state, and by `delete_run`.
+        """
+        rid = (run_id or "").strip()
+        if not rid:
+            return 0
+        prefix = f"{rid}__"
+        released = [
+            key
+            for key in list(self._session_slots.keys())
+            if key == rid or key.startswith(prefix)
+        ]
+        for key in released:
+            self._session_slots.pop(key, None)
+        return len(released)
 
     def _accumulate_usage(self, run: ActiveRunState, raw_usage: dict[str, Any] | None, *, step: int) -> None:
         """Fold one turn's token usage into the run totals and push the new totals to the UI.
@@ -690,7 +765,77 @@ class AgentOrchestrator:
             )
         return json.dumps(ref, ensure_ascii=False)
 
-    def _fit_context(self, run: ActiveRunState) -> None:
+    @staticmethod
+    def _classify_tool_error(tool: str, exc: BaseException) -> dict[str, Any]:
+        """Turn a bare tool exception into a retry decision the model can act on.
+
+        Returns the structured error payload used as the tool's result: the original
+        message (so existing readers of ``result["error"]`` keep working) plus a
+        ``retryable`` flag and a short ``hint`` telling the model what to do next.
+        """
+        message = str(exc) or type(exc).__name__
+        low = message.lower()
+        name = type(exc).__name__
+
+        # Errors that will never succeed on a retry with the same arguments.
+        if isinstance(exc, (KeyError, TypeError, ValueError, AssertionError)):
+            kind = "fatal"
+        # Explicit human gates surface as text from the sandbox / challenge drivers.
+        elif any(
+            marker in low
+            for marker in (
+                "wait_for_human",
+                "human_verification",
+                "needs_human",
+                "captcha",
+                "2fa",
+                "sms",
+                "passkey",
+            )
+        ):
+            kind = "needs_human"
+        # Missing provider / credentials / unreachable service: fix config, not timing.
+        elif any(
+            marker in low
+            for marker in (
+                "not configured",
+                "no provider",
+                "未配置",
+                "缺少密钥",
+                "api key",
+                "unauthorized",
+                "forbidden",
+                "connection refused",
+                "name or service not known",
+                "nodename nor servname",
+            )
+        ):
+            kind = "config"
+        # Timeouts, transport errors, and sandbox 5xx are transient.
+        elif isinstance(exc, (TimeoutError, asyncio.TimeoutError, httpx.TimeoutException, httpx.TransportError)):
+            kind = "retryable"
+        elif any(marker in low for marker in (" 500", " 502", " 503", " 504", "timed out", "timeout")):
+            kind = "retryable"
+        else:
+            # Unknown failures are treated as transient so a flaky tool does not abort a run.
+            kind = "retryable"
+
+        hints = {
+            "retryable": "暂时性失败，稍等片刻后用相同参数重试通常即可成功。",
+            "fatal": "参数或工具用法有误，重试相同调用不会成功；请修正参数后再调用。",
+            "needs_human": "该步骤需要人工介入（人机验证/外部 2FA/短信/支付），请调用 browser_wait_for_human。",
+            "config": "环境或配置缺失（供应商/密钥/服务不可达），请提示操作者检查设置。",
+        }
+        return {
+            "error": message,
+            "tool": tool,
+            "error_kind": kind,
+            "exception": name,
+            "retryable": kind == "retryable",
+            "hint": hints[kind],
+        }
+
+    def _fit_context(self, run: ActiveRunState, model: str = "") -> None:
         """Keep the message history sent to the model inside a character budget.
 
         Old tool results dominate the growth: each can be up to TOOL_RESULT_INLINE_LIMIT
@@ -701,12 +846,13 @@ class AgentOrchestrator:
         assistant `tool_calls` entry keeps its matching `tool` message, because all four
         protocols reject a tool call without a response.
         """
+        budget = context_char_budget_for_model(model)
         total = sum(len(str(m.get("content") or "")) for m in run.messages)
-        if total <= CONTEXT_CHAR_BUDGET:
+        if total <= budget:
             return
 
         for idx, msg in enumerate(run.messages):
-            if total <= CONTEXT_CHAR_BUDGET:
+            if total <= budget:
                 break
             if msg.get("role") != "tool":
                 continue
@@ -742,13 +888,14 @@ class AgentOrchestrator:
             msg["content"] = replacement
             total += len(replacement) - len(content)
 
-        if total > CONTEXT_CHAR_BUDGET:
+        if total > budget:
             self._record_event(
                 run,
                 "context_notice",
                 {
                     "chars": total,
-                    "budget": CONTEXT_CHAR_BUDGET,
+                    "budget": budget,
+                    "model": model or "",
                     "note": "历史中非工具类内容仍然超出预算，模型可能收到过长上下文。",
                 },
             )
@@ -1126,8 +1273,7 @@ class AgentOrchestrator:
                     )
                 except Exception:
                     pass
-        for skey in [k for k in list(self._session_slots.keys()) if k == run_id or k.startswith(f"{run_id}__")]:
-            self._session_slots.pop(skey, None)
+        self._release_run_slots(run_id)
         # Close ALL Camoufox browser processes & virtual displays belonging to this session (including browser_id children)
         try:
             await self.docker_mgr.sandbox_rpc(
@@ -1175,7 +1321,7 @@ class AgentOrchestrator:
                         {"ts": time.time(), "run_id": run.run_id, "kind": "reasoning_delta", "step": s_idx, "msg_id": mid, "delta": delta},
                     )
 
-                self._fit_context(run)
+                self._fit_context(run, model=str(provider.get("model") or ""))
 
                 llm_resp = await self.llm_gw.stream_complete(
                     provider,
@@ -1271,7 +1417,7 @@ class AgentOrchestrator:
                             except Exception as tool_exc:
                                 if run.stop_requested:
                                     raise asyncio.CancelledError() from tool_exc
-                                t_res = {"error": str(tool_exc)}
+                                t_res = self._classify_tool_error(tc_obj.name, tool_exc)
 
                         if run.stop_requested:
                             raise asyncio.CancelledError()
@@ -1356,6 +1502,15 @@ class AgentOrchestrator:
                 return
             run.status = "error"
             self._record_event(run, "error", {"error": str(exc)})
+        finally:
+            # A run in a terminal state no longer needs its proxy slots. `waiting_for_human`
+            # is NOT terminal — the run resumes and must keep the same egress IP.
+            # BUT: a completed run often leaves its Camoufox sessions open for the next
+            # turn. Releasing the slot then would let a new run reuse the same egress IP
+            # while those browsers are still alive, corrupting IP-bound state such as
+            # `cf_clearance`. Only release once the run truly holds no live browser.
+            if run.status in ("completed", "stopped", "error") and not run.browser_slots:
+                self._release_run_slots(run.run_id)
 
     async def _pause_for_human(self, run: ActiveRunState, reason: str) -> dict[str, Any]:
         run.status = "waiting_for_human"
@@ -1460,15 +1615,15 @@ class AgentOrchestrator:
                 res["grid"] = f"{shot.get('width')}x{shot.get('height')} px"
             return res
 
+        # The vision provider is resolved lazily: a `direct` challenge (a bare checkbox or a
+        # non-interactive widget) needs only a click, so it must not be blocked by a missing
+        # vision model. Only the grid/text paths below require one.
         provider = self.store.get_vision_provider(include_secret=True)
-        if not provider:
-            return {
-                "ok": False,
-                "reason": "no_vision_provider",
-                "message": "captcha_driver 需要视觉模型判图。请在系统设置中勾选「视觉辅助模型」。",
-            }
         max_rounds = max(1, min(int(args.get("max_rounds") or 4), 8))
         rounds: list[dict[str, Any]] = []
+        routing: dict[str, Any] = {}
+        page_url = ""
+        last_kind = ""
         for round_no in range(1, max_rounds + 1):
             try:
                 state = await self.docker_mgr.sandbox_rpc(
@@ -1477,34 +1632,66 @@ class AgentOrchestrator:
                     timeout=90.0,
                 )
             except Exception as exc:
-                return {"ok": False, "reason": "driver_error", "message": str(exc)[:400], "rounds": rounds}
+                self._record_captcha_outcome(page_url, "", ok=False)
+                return {"ok": False, "reason": "driver_error", "message": str(exc)[:400], "rounds": rounds, "routing": routing}
 
+            page_url = page_url or str(state.get("url") or "")
             kind = str(state.get("kind") or "none")
             if kind == "none":
                 rounds.append({"round": round_no, "kind": kind, "result": "challenge gone"})
-                return {"ok": True, "solved": True, "rounds": rounds}
+                # Remember the kind that actually cleared, not the now-empty probe, so the
+                # next visit on this host can take the shortcut.
+                self._record_captcha_outcome(page_url, last_kind, ok=True)
+                return {"ok": True, "solved": True, "rounds": rounds, "routing": routing}
 
+            last_kind = kind
             tiles = state.get("tiles") or []
             shot = state.get("shot") or {}
-            if kind == "recaptcha_anchor" or (kind in {"hcaptcha", "turnstile"}):
+            # Ask the site memory which path this host usually serves, then let the live probe
+            # override it: a driver that just reported `turnstile` is authoritative even if
+            # history said `grid`.
+            decision = self._decide_captcha_route(page_url, kind)
+            routing = decision
+            if decision.get("path") == "direct":
+                commands = [
+                    {
+                        "action": "click_anchor" if kind == "recaptcha_anchor" else "click_point",
+                        "x": 28,
+                        "y": 28,
+                    }
+                ]
+                kind_note = f"fast path: clicked {kind} without vision"
+            elif kind == "recaptcha_anchor" or kind in {"hcaptcha", "turnstile"}:
+                # Direct kinds reached here only when history disagreed; still avoid vision.
                 commands = [{"action": "click_anchor" if kind == "recaptcha_anchor" else "click_point", "x": 28, "y": 28}]
                 kind_note = "clicked the checkbox anchor"
             elif tiles:
+                if not provider:
+                    return {
+                        "ok": False,
+                        "reason": "no_vision_provider",
+                        "message": "该挑战需要视觉模型判图。请在系统设置中勾选「视觉辅助模型」。",
+                        "rounds": rounds,
+                        "routing": routing,
+                    }
                 picked = await self._vision_pick_tiles(
                     provider, instruction=str(state.get("instruction") or ""), state=state
                 )
                 if not picked.get("ok"):
                     rounds.append({"round": round_no, "kind": kind, "result": picked})
-                    return {"ok": False, "reason": picked.get("reason"), "rounds": rounds}
+                    self._record_captcha_outcome(page_url, kind, ok=False)
+                    return {"ok": False, "reason": picked.get("reason"), "rounds": rounds, "routing": routing}
                 indices = picked["tiles"]
                 commands = [{"action": "click_tile", "index": i} for i in indices] + [{"action": "click_submit"}]
                 kind_note = f"clicked tiles {indices} and submitted"
             else:
                 rounds.append({"round": round_no, "kind": kind, "result": "challenge without tiles; needs manual read"})
+                self._record_captcha_outcome(page_url, kind, ok=False)
                 return {
                     "ok": False,
                     "reason": "unstructured_challenge",
                     "rounds": rounds,
+                    "routing": routing,
                     "grid": f"{shot.get('width')}x{shot.get('height')} px" if shot else "",
                     "message": "该挑战没有可点选的图块（可能是滑块或文字题），请改用 vision_solve_captcha 或 browser_wait_for_human。",
                 }
@@ -1516,7 +1703,8 @@ class AgentOrchestrator:
                     timeout=90.0,
                 )
             except Exception as exc:
-                return {"ok": False, "reason": "driver_error", "message": str(exc)[:400], "rounds": rounds}
+                self._record_captcha_outcome(page_url, kind, ok=False)
+                return {"ok": False, "reason": "driver_error", "message": str(exc)[:400], "rounds": rounds, "routing": routing}
             rounds.append(
                 {
                     "round": round_no,
@@ -1528,14 +1716,35 @@ class AgentOrchestrator:
                 }
             )
             if not applied.get("ok"):
-                return {"ok": False, "reason": "command_failed", "rounds": rounds}
+                self._record_captcha_outcome(page_url, kind, ok=False)
+                return {"ok": False, "reason": "command_failed", "rounds": rounds, "routing": routing}
 
         return {
             "ok": False,
             "reason": "max_rounds",
             "rounds": rounds,
+            "routing": routing,
             "message": f"连续 {max_rounds} 轮仍未通过，建议 browser_wait_for_human 或换代理/IP 重试。",
         }
+
+    def _decide_captcha_route(self, url: str, kind: str) -> dict[str, Any]:
+        """Site memory lookup wrapped so a policy failure never breaks the challenge flow."""
+        try:
+            return self.captcha_policy.decide(url, probe_kind=kind).to_dict()
+        except Exception:
+            return {"site": "", "path": "unknown", "source": "default", "confidence": 0.0, "note": "policy unavailable"}
+
+    def _record_captcha_outcome(self, url: str, kind: str, *, ok: bool) -> None:
+        """Remember how a challenge ended so the next visit on this host can take a shortcut."""
+        if not url:
+            return
+        try:
+            if ok:
+                self.captcha_policy.record_success(url, kind=kind)
+            elif kind:
+                self.captcha_policy.record_failure(url, kind=kind)
+        except Exception:
+            pass
 
     async def _vision_pick_tiles(
         self, provider: dict[str, Any], *, instruction: str, state: dict[str, Any]
@@ -1799,7 +2008,10 @@ class AgentOrchestrator:
                 return await self.docker_mgr.sandbox_rpc("GET", "fs/read", params={"path": p})
             if act == "write":
                 return await self.docker_mgr.sandbox_rpc(
-                    "POST", "fs/write", json_body={"path": p, "content": str(args.get("content") or "")}
+                    "POST", "fs/write", json_body={
+                        "path": p, "content": str(args.get("content") or ""),
+                        "session_id": sid, "persist": args.get("persist") is True,
+                    }
                 )
             raise ValueError(f"Unknown sandbox_fs action: {act}")
 

@@ -9,9 +9,12 @@ Normalizes real-time streaming chat turns, structured Tool Calling, and remote m
 
 from __future__ import annotations
 
+import contextlib
 import inspect
 import json
+import logging
 import os
+import random
 import time
 import urllib.parse
 import uuid
@@ -21,6 +24,152 @@ from typing import Any, Awaitable, Callable
 import httpx
 
 DeltaCallback = Callable[[str], Any | Awaitable[Any]] | None
+
+logger = logging.getLogger(__name__)
+
+# Transient status codes worth retrying. Everything else in the 4xx/5xx space is
+# either a bug in the request (400/422), a credential problem (401/403), or a
+# condition a retry cannot fix.
+_RETRYABLE_STATUS = frozenset({429, 500, 502, 503, 504})
+_RETRYABLE_EXC = (httpx.TimeoutException, httpx.TransportError)
+
+DEFAULT_MAX_ATTEMPTS = 3
+DEFAULT_BASE_DELAY = 0.5
+MAX_DELAY = 8.0
+
+
+def _retry_delay(attempt: int, base_delay: float, resp: httpx.Response | None = None) -> float:
+    """Backoff for the given (1-based) attempt, honoring Retry-After when present."""
+    if resp is not None:
+        raw = (resp.headers.get("retry-after") or "").strip()
+        if raw:
+            wait: float | None = None
+            try:
+                wait = float(raw)
+            except ValueError:
+                try:
+                    from email.utils import parsedate_to_datetime
+
+                    wait = parsedate_to_datetime(raw).timestamp() - time.time()
+                except Exception:
+                    wait = None
+            if wait is not None:
+                return max(0.0, min(wait, MAX_DELAY))
+    # Exponential with jitter, capped. attempt=1 -> ~base_delay, attempt=2 -> ~2x, ...
+    return min(base_delay * (2 ** (attempt - 1)) * (0.5 + random.random() / 2), MAX_DELAY)
+
+
+async def _post_with_retry(
+    client: httpx.AsyncClient,
+    url: str,
+    *,
+    headers: dict[str, str],
+    body: Any,
+    label: str,
+    max_attempts: int = DEFAULT_MAX_ATTEMPTS,
+    base_delay: float = DEFAULT_BASE_DELAY,
+) -> httpx.Response:
+    """POST with retry on transient failures; raises RuntimeError on a non-retryable status.
+
+    Returns the (successful) response with its body already read, so the caller can
+    parse JSON without worrying about the connection being retried underneath it.
+    """
+    attempts = max(1, int(max_attempts))
+    last_exc: BaseException | None = None
+    for attempt in range(1, attempts + 1):
+        resp: httpx.Response | None = None
+        try:
+            resp = await client.post(url, headers=headers, json=body)
+        except _RETRYABLE_EXC as exc:
+            last_exc = exc
+            if attempt >= attempts:
+                raise
+            logger.warning("%s: attempt %d/%d failed (%s), retrying", label, attempt, attempts, type(exc).__name__)
+            await asyncio_sleep(_retry_delay(attempt, base_delay))
+            continue
+
+        if resp.status_code < 400:
+            return resp
+
+        if resp.status_code in _RETRYABLE_STATUS and attempt < attempts:
+            logger.warning(
+                "%s: attempt %d/%d got HTTP %d, retrying", label, attempt, attempts, resp.status_code
+            )
+            await asyncio_sleep(_retry_delay(attempt, base_delay, resp))
+            continue
+
+        raise RuntimeError(f"{label} HTTP {resp.status_code}: {resp.text[:500]}")
+
+    # Unreachable in practice: every loop branch either returns, raises, or sleeps.
+    raise RuntimeError(f"{label} failed after {attempts} attempts: {last_exc}")
+
+
+async def asyncio_sleep(delay: float) -> None:
+    """Indirection so tests can patch the sleeper without monkeypatching asyncio."""
+    import asyncio
+
+    await asyncio.sleep(delay)
+
+
+@contextlib.asynccontextmanager
+async def _stream_with_retry(
+    client: httpx.AsyncClient,
+    url: str,
+    *,
+    headers: dict[str, str],
+    body: Any,
+    label: str,
+    max_attempts: int = DEFAULT_MAX_ATTEMPTS,
+    base_delay: float = DEFAULT_BASE_DELAY,
+):
+    """Open a streaming response, retrying only before the caller starts consuming it.
+
+    Yields an open `httpx.Response`. Retries cover connection failures and transient
+    statuses on the initial response. Once this context manager yields, the caller
+    owns the response: an error mid-stream propagates and is never retried (a retry
+    would replay already-emitted deltas).
+    """
+    attempts = max(1, int(max_attempts))
+    last_exc: BaseException | None = None
+    stack = contextlib.AsyncExitStack()
+    try:
+        for attempt in range(1, attempts + 1):
+            try:
+                resp = await client.stream("POST", url, headers=headers, json=body).__aenter__()
+            except _RETRYABLE_EXC as exc:
+                last_exc = exc
+                if attempt >= attempts:
+                    raise
+                logger.warning(
+                    "%s: stream attempt %d/%d failed (%s), retrying", label, attempt, attempts, type(exc).__name__
+                )
+                await asyncio_sleep(_retry_delay(attempt, base_delay))
+                continue
+
+            if resp.status_code < 400:
+                stack.push_async_callback(resp.aclose)
+                break
+
+            if resp.status_code in _RETRYABLE_STATUS and attempt < attempts:
+                logger.warning(
+                    "%s: stream attempt %d/%d got HTTP %d, retrying", label, attempt, attempts, resp.status_code
+                )
+                delay = _retry_delay(attempt, base_delay, resp)
+                await resp.aclose()
+                await asyncio_sleep(delay)
+                continue
+
+            err_txt = (await resp.aread()).decode("utf-8", errors="replace")
+            await resp.aclose()
+            raise RuntimeError(f"{label} HTTP {resp.status_code}: {err_txt[:500]}")
+        else:
+            raise RuntimeError(f"{label} stream failed after {attempts} attempts: {last_exc}")
+
+        # The response stays open for the caller; the finally below closes it. Nothing
+        # here catches errors raised while the caller consumes the stream.
+        yield resp
+    finally:
+        await stack.aclose()
 
 
 async def _emit_delta(cb: DeltaCallback, chunk: str) -> None:
@@ -259,19 +408,24 @@ class UnifiedLLMGateway:
         messages: list[dict[str, Any]],
         tools: list[dict[str, Any]] | None = None,
         timeout: float = 120.0,
+        max_attempts: int = DEFAULT_MAX_ATTEMPTS,
+        base_delay: float = DEFAULT_BASE_DELAY,
     ) -> NormalizedLLMResponse:
         """Non-streaming completion (used for quick connectivity probe & tests)."""
         prov = self._normalize_provider(provider)
         protocol = str(prov.get("protocol") or "openai_chat").strip().lower()
+        retry_kw = {"max_attempts": max_attempts, "base_delay": base_delay}
         async with httpx.AsyncClient(**self._client_kwargs(prov, timeout)) as client:
             if protocol == "openai_chat":
-                return await self._call_openai_chat(client, prov, system_prompt, messages, tools or [])
+                return await self._call_openai_chat(client, prov, system_prompt, messages, tools or [], **retry_kw)
             if protocol == "openai_responses":
-                return await self._call_openai_responses(client, prov, system_prompt, messages, tools or [])
+                return await self._call_openai_responses(
+                    client, prov, system_prompt, messages, tools or [], **retry_kw
+                )
             if protocol == "anthropic_messages":
-                return await self._call_anthropic(client, prov, system_prompt, messages, tools or [])
+                return await self._call_anthropic(client, prov, system_prompt, messages, tools or [], **retry_kw)
             if protocol == "gemini_native":
-                return await self._call_gemini(client, prov, system_prompt, messages, tools or [])
+                return await self._call_gemini(client, prov, system_prompt, messages, tools or [], **retry_kw)
             raise ValueError(f"Unsupported AI provider protocol: {protocol}")
 
     async def stream_complete(
@@ -284,26 +438,29 @@ class UnifiedLLMGateway:
         on_text_delta: DeltaCallback = None,
         on_reasoning_delta: DeltaCallback = None,
         timeout: float = 150.0,
+        max_attempts: int = DEFAULT_MAX_ATTEMPTS,
+        base_delay: float = DEFAULT_BASE_DELAY,
     ) -> NormalizedLLMResponse:
         """Real-time token streaming completion across all 4 protocols with automatic JSON fallback."""
         prov = self._normalize_provider(provider)
         protocol = str(prov.get("protocol") or "openai_chat").strip().lower()
+        retry_kw = {"max_attempts": max_attempts, "base_delay": base_delay}
         async with httpx.AsyncClient(**self._client_kwargs(prov, timeout)) as client:
             if protocol == "openai_chat":
                 return await self._stream_openai_chat(
-                    client, prov, system_prompt, messages, tools or [], on_text_delta, on_reasoning_delta
+                    client, prov, system_prompt, messages, tools or [], on_text_delta, on_reasoning_delta, **retry_kw
                 )
             if protocol == "openai_responses":
                 return await self._stream_openai_responses(
-                    client, prov, system_prompt, messages, tools or [], on_text_delta, on_reasoning_delta
+                    client, prov, system_prompt, messages, tools or [], on_text_delta, on_reasoning_delta, **retry_kw
                 )
             if protocol == "anthropic_messages":
                 return await self._stream_anthropic(
-                    client, prov, system_prompt, messages, tools or [], on_text_delta, on_reasoning_delta
+                    client, prov, system_prompt, messages, tools or [], on_text_delta, on_reasoning_delta, **retry_kw
                 )
             if protocol == "gemini_native":
                 return await self._stream_gemini(
-                    client, prov, system_prompt, messages, tools or [], on_text_delta, on_reasoning_delta
+                    client, prov, system_prompt, messages, tools or [], on_text_delta, on_reasoning_delta, **retry_kw
                 )
             raise ValueError(f"Unsupported AI provider protocol: {protocol}")
 
@@ -348,6 +505,8 @@ class UnifiedLLMGateway:
         image_b64: str,
         image_mime: str = "image/png",
         timeout: float = 90.0,
+        max_attempts: int = DEFAULT_MAX_ATTEMPTS,
+        base_delay: float = DEFAULT_BASE_DELAY,
     ) -> NormalizedLLMResponse:
         """Send one image plus a prompt to a vision-capable model, in that provider's native wire format.
 
@@ -360,6 +519,7 @@ class UnifiedLLMGateway:
         b64 = str(image_b64 or "").strip()
         if not b64:
             raise ValueError("缺少图片数据")
+        retry_kw = {"label": "Vision", "max_attempts": max_attempts, "base_delay": base_delay}
 
         async with httpx.AsyncClient(**self._client_kwargs(prov, timeout)) as client:
             if protocol == "openai_chat":
@@ -371,8 +531,9 @@ class UnifiedLLMGateway:
                     {"type": "text", "text": user_prompt},
                     {"type": "image_url", "image_url": {"url": f"data:{mime};base64,{b64}"}},
                 ]
-                resp = await client.post(url, headers=headers, json=body)
-                resp.raise_for_status()
+                resp = await _post_with_retry(
+                    client, url, headers=headers, body=body, **{**retry_kw, "label": "Vision (OpenAI Chat)"}
+                )
                 return self._parse_openai_chat_json(resp.json(), str(prov.get("model") or ""))
 
             if protocol == "openai_responses":
@@ -388,8 +549,9 @@ class UnifiedLLMGateway:
                         ],
                     }
                 ]
-                resp = await client.post(url, headers=headers, json=body)
-                resp.raise_for_status()
+                resp = await _post_with_retry(
+                    client, url, headers=headers, body=body, **{**retry_kw, "label": "Vision (OpenAI Responses)"}
+                )
                 return self._parse_openai_responses_json(resp.json(), str(prov.get("model") or ""))
 
             if protocol == "anthropic_messages":
@@ -408,8 +570,9 @@ class UnifiedLLMGateway:
                         ],
                     }
                 ]
-                resp = await client.post(url, headers=headers, json=body)
-                resp.raise_for_status()
+                resp = await _post_with_retry(
+                    client, url, headers=headers, body=body, **{**retry_kw, "label": "Vision (Anthropic)"}
+                )
                 return self._parse_anthropic_json(resp.json(), str(prov.get("model") or ""))
 
             if protocol == "gemini_native":
@@ -425,8 +588,9 @@ class UnifiedLLMGateway:
                         ],
                     }
                 ]
-                resp = await client.post(url, headers=headers, json=body)
-                resp.raise_for_status()
+                resp = await _post_with_retry(
+                    client, url, headers=headers, body=body, **{**retry_kw, "label": "Vision (Gemini)"}
+                )
                 return self._parse_gemini_json(resp.json(), str(prov.get("model") or ""))
 
             raise ValueError(f"Unsupported AI provider protocol: {protocol}")
@@ -551,11 +715,20 @@ class UnifiedLLMGateway:
         system_prompt: str,
         messages: list[dict[str, Any]],
         tools: list[dict[str, Any]],
+        *,
+        max_attempts: int = DEFAULT_MAX_ATTEMPTS,
+        base_delay: float = DEFAULT_BASE_DELAY,
     ) -> NormalizedLLMResponse:
         url, headers, body = self._build_openai_chat_request(provider, system_prompt, messages, tools, stream=False)
-        resp = await client.post(url, headers=headers, json=body)
-        if resp.status_code >= 400:
-            raise RuntimeError(f"OpenAI Chat HTTP {resp.status_code}: {resp.text[:500]}")
+        resp = await _post_with_retry(
+            client,
+            url,
+            headers=headers,
+            body=body,
+            label="OpenAI Chat",
+            max_attempts=max_attempts,
+            base_delay=base_delay,
+        )
         return self._parse_openai_chat_json(resp.json(), provider["model"])
 
     async def _stream_openai_chat(
@@ -567,6 +740,9 @@ class UnifiedLLMGateway:
         tools: list[dict[str, Any]],
         on_text_delta: DeltaCallback,
         on_reasoning_delta: DeltaCallback,
+        *,
+        max_attempts: int = DEFAULT_MAX_ATTEMPTS,
+        base_delay: float = DEFAULT_BASE_DELAY,
     ) -> NormalizedLLMResponse:
         url, headers, body = self._build_openai_chat_request(provider, system_prompt, messages, tools, stream=True)
         content_parts: list[str] = []
@@ -576,11 +752,9 @@ class UnifiedLLMGateway:
         usage: dict[str, Any] = {}
         finish_reason = ""
 
-        async with client.stream("POST", url, headers=headers, json=body) as resp:
-            if resp.status_code >= 400:
-                err_txt = (await resp.aread()).decode("utf-8", errors="replace")
-                raise RuntimeError(f"OpenAI Chat HTTP {resp.status_code}: {err_txt[:500]}")
-
+        async with _stream_with_retry(
+            client, url, headers=headers, body=body, label="OpenAI Chat", max_attempts=max_attempts, base_delay=base_delay
+        ) as resp:
             ctype = (resp.headers.get("content-type") or "").lower()
             if "text/event-stream" not in ctype:
                 raw_bytes = await resp.aread()
@@ -761,11 +935,20 @@ class UnifiedLLMGateway:
         system_prompt: str,
         messages: list[dict[str, Any]],
         tools: list[dict[str, Any]],
+        *,
+        max_attempts: int = DEFAULT_MAX_ATTEMPTS,
+        base_delay: float = DEFAULT_BASE_DELAY,
     ) -> NormalizedLLMResponse:
         url, headers, body = self._build_openai_responses_request(provider, system_prompt, messages, tools, stream=False)
-        resp = await client.post(url, headers=headers, json=body)
-        if resp.status_code >= 400:
-            raise RuntimeError(f"OpenAI Responses HTTP {resp.status_code}: {resp.text[:500]}")
+        resp = await _post_with_retry(
+            client,
+            url,
+            headers=headers,
+            body=body,
+            label="OpenAI Responses",
+            max_attempts=max_attempts,
+            base_delay=base_delay,
+        )
         return self._parse_openai_responses_json(resp.json(), provider["model"])
 
     async def _stream_openai_responses(
@@ -777,6 +960,9 @@ class UnifiedLLMGateway:
         tools: list[dict[str, Any]],
         on_text_delta: DeltaCallback,
         on_reasoning_delta: DeltaCallback,
+        *,
+        max_attempts: int = DEFAULT_MAX_ATTEMPTS,
+        base_delay: float = DEFAULT_BASE_DELAY,
     ) -> NormalizedLLMResponse:
         url, headers, body = self._build_openai_responses_request(provider, system_prompt, messages, tools, stream=True)
         content_parts: list[str] = []
@@ -784,11 +970,15 @@ class UnifiedLLMGateway:
         fc_map: dict[str, dict[str, str]] = {}
         completed_resp: dict[str, Any] | None = None
 
-        async with client.stream("POST", url, headers=headers, json=body) as resp:
-            if resp.status_code >= 400:
-                err_txt = (await resp.aread()).decode("utf-8", errors="replace")
-                raise RuntimeError(f"OpenAI Responses HTTP {resp.status_code}: {err_txt[:500]}")
-
+        async with _stream_with_retry(
+            client,
+            url,
+            headers=headers,
+            body=body,
+            label="OpenAI Responses",
+            max_attempts=max_attempts,
+            base_delay=base_delay,
+        ) as resp:
             ctype = (resp.headers.get("content-type") or "").lower()
             if "text/event-stream" not in ctype:
                 parsed = self._parse_openai_responses_json(json.loads(await resp.aread()), provider["model"])
@@ -970,11 +1160,20 @@ class UnifiedLLMGateway:
         system_prompt: str,
         messages: list[dict[str, Any]],
         tools: list[dict[str, Any]],
+        *,
+        max_attempts: int = DEFAULT_MAX_ATTEMPTS,
+        base_delay: float = DEFAULT_BASE_DELAY,
     ) -> NormalizedLLMResponse:
         url, headers, body = self._build_anthropic_request(provider, system_prompt, messages, tools, stream=False)
-        resp = await client.post(url, headers=headers, json=body)
-        if resp.status_code >= 400:
-            raise RuntimeError(f"Anthropic Messages HTTP {resp.status_code}: {resp.text[:500]}")
+        resp = await _post_with_retry(
+            client,
+            url,
+            headers=headers,
+            body=body,
+            label="Anthropic Messages",
+            max_attempts=max_attempts,
+            base_delay=base_delay,
+        )
         return self._parse_anthropic_json(resp.json(), provider["model"])
 
     async def _stream_anthropic(
@@ -986,6 +1185,9 @@ class UnifiedLLMGateway:
         tools: list[dict[str, Any]],
         on_text_delta: DeltaCallback,
         on_reasoning_delta: DeltaCallback,
+        *,
+        max_attempts: int = DEFAULT_MAX_ATTEMPTS,
+        base_delay: float = DEFAULT_BASE_DELAY,
     ) -> NormalizedLLMResponse:
         url, headers, body = self._build_anthropic_request(provider, system_prompt, messages, tools, stream=True)
         content_parts: list[str] = []
@@ -994,11 +1196,15 @@ class UnifiedLLMGateway:
         raw_model = str(provider["model"])
         usage: dict[str, Any] = {}
 
-        async with client.stream("POST", url, headers=headers, json=body) as resp:
-            if resp.status_code >= 400:
-                err_txt = (await resp.aread()).decode("utf-8", errors="replace")
-                raise RuntimeError(f"Anthropic Messages HTTP {resp.status_code}: {err_txt[:500]}")
-
+        async with _stream_with_retry(
+            client,
+            url,
+            headers=headers,
+            body=body,
+            label="Anthropic Messages",
+            max_attempts=max_attempts,
+            base_delay=base_delay,
+        ) as resp:
             ctype = (resp.headers.get("content-type") or "").lower()
             if "text/event-stream" not in ctype:
                 parsed = self._parse_anthropic_json(json.loads(await resp.aread()), provider["model"])
@@ -1205,11 +1411,20 @@ class UnifiedLLMGateway:
         system_prompt: str,
         messages: list[dict[str, Any]],
         tools: list[dict[str, Any]],
+        *,
+        max_attempts: int = DEFAULT_MAX_ATTEMPTS,
+        base_delay: float = DEFAULT_BASE_DELAY,
     ) -> NormalizedLLMResponse:
         url, headers, body = self._build_gemini_request(provider, system_prompt, messages, tools, stream=False)
-        resp = await client.post(url, headers=headers, json=body)
-        if resp.status_code >= 400:
-            raise RuntimeError(f"Gemini API HTTP {resp.status_code}: {resp.text[:500]}")
+        resp = await _post_with_retry(
+            client,
+            url,
+            headers=headers,
+            body=body,
+            label="Gemini API",
+            max_attempts=max_attempts,
+            base_delay=base_delay,
+        )
         return self._parse_gemini_json(resp.json(), provider["model"])
 
     async def _stream_gemini(
@@ -1221,6 +1436,9 @@ class UnifiedLLMGateway:
         tools: list[dict[str, Any]],
         on_text_delta: DeltaCallback,
         on_reasoning_delta: DeltaCallback,
+        *,
+        max_attempts: int = DEFAULT_MAX_ATTEMPTS,
+        base_delay: float = DEFAULT_BASE_DELAY,
     ) -> NormalizedLLMResponse:
         url, headers, body = self._build_gemini_request(provider, system_prompt, messages, tools, stream=True)
         content_parts: list[str] = []
@@ -1229,11 +1447,15 @@ class UnifiedLLMGateway:
         usage: dict[str, Any] = {}
         raw_model = str(provider["model"])
 
-        async with client.stream("POST", url, headers=headers, json=body) as resp:
-            if resp.status_code >= 400:
-                err_txt = (await resp.aread()).decode("utf-8", errors="replace")
-                raise RuntimeError(f"Gemini API HTTP {resp.status_code}: {err_txt[:500]}")
-
+        async with _stream_with_retry(
+            client,
+            url,
+            headers=headers,
+            body=body,
+            label="Gemini API",
+            max_attempts=max_attempts,
+            base_delay=base_delay,
+        ) as resp:
             ctype = (resp.headers.get("content-type") or "").lower()
             if "text/event-stream" not in ctype:
                 parsed = self._parse_gemini_json(json.loads(await resp.aread()), provider["model"])
