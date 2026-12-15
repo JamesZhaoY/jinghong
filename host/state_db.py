@@ -5,6 +5,7 @@ from __future__ import annotations
 import base64
 import hashlib
 import hmac
+import ipaddress
 import json
 import math
 import os
@@ -20,6 +21,13 @@ from pathlib import Path
 from typing import Any, Iterator
 
 from .budget import normalize_budget_limits
+from .cf_temp_email import (
+    DEFAULT_LOCAL_PART_LEN,
+    CfTempEmailError,
+    extract_base_url_host,
+    normalize_cf_email_base_url,
+    normalize_domain_name,
+)
 from .document_parser import (
     TEMPLATE_SITE_EN,
     TEMPLATE_SITE_ZH,
@@ -67,6 +75,100 @@ MIN_REDACT_SECRET_LEN = 4
 AUDIT_MIN_REDACT_SECRET_LEN = 6
 _OTPAUTH_URI_RE = re.compile(r"(?i)otpauth://[^\s\"'<>]+")
 _BASE32_ONLY_RE = re.compile(r"^[A-Z2-7]+=*$")
+
+DEFAULT_ICLOUD_PRIME_URL = "http://127.0.0.1:8081"
+_ICLOUD_PRIME_CONTROL_OR_SPACE_RE = re.compile(r"[\x00-\x20\x7f]")
+_ICLOUD_PRIME_LABEL_RE = re.compile(r"^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$")
+_NUMERIC_OR_HEX_LABEL_RE = re.compile(r"^(?:\d+|0x[0-9a-f]+)$")
+_ICLOUD_PRIME_BLOCKED_HOSTS = frozenset(
+    {
+        "sandbox",
+        "proxy-gateway",
+        "workbench",
+        "caddy",
+        "redis",
+        "postgres",
+        "metadata.google.internal",
+        "metadata",
+    }
+)
+
+
+_ICLOUD_PRIME_BLOCKED_IPS = frozenset({ipaddress.ip_address("100.100.100.200")})
+
+
+def _is_blocked_prime_ip(ip: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
+    if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
+        return _is_blocked_prime_ip(ip.ipv4_mapped)
+    return bool(ip in _ICLOUD_PRIME_BLOCKED_IPS or ip.is_link_local or ip.is_unspecified or ip.is_multicast)
+
+
+def normalize_icloud_prime_url(raw: str) -> str:
+    """Validate and normalize an iCloud Prime base URL (allows loopback, LAN, and public http/https)."""
+    if not isinstance(raw, str):
+        raise ValueError("iCloud Prime 服务地址格式无效")
+    url = raw.strip()
+    if not url:
+        raise ValueError("iCloud Prime 服务地址不能为空")
+    if _ICLOUD_PRIME_CONTROL_OR_SPACE_RE.search(url):
+        raise ValueError("iCloud Prime 服务地址不能包含空白或控制字符")
+    if "?" in url or "#" in url:
+        raise ValueError("iCloud Prime 服务地址不能包含查询参数或锚点")
+
+    try:
+        parsed = urllib.parse.urlsplit(url)
+    except ValueError:
+        raise ValueError("iCloud Prime 服务地址格式无效") from None
+
+    scheme = (parsed.scheme or "").lower()
+    if scheme not in ("http", "https"):
+        raise ValueError("iCloud Prime 服务地址仅支持 http:// 或 https:// 协议")
+    if parsed.username is not None or parsed.password is not None or "@" in parsed.netloc:
+        raise ValueError("iCloud Prime 服务地址不能包含用户名或密码")
+    if parsed.query or parsed.fragment:
+        raise ValueError("iCloud Prime 服务地址不能包含查询参数或锚点")
+
+    try:
+        port = parsed.port
+    except ValueError:
+        raise ValueError("iCloud Prime 服务地址端口无效") from None
+    if port is not None and not (1 <= port <= 65535):
+        raise ValueError("iCloud Prime 服务地址端口无效")
+
+    host = (parsed.hostname or "").strip().lower().rstrip(".")
+    if not host or "%" in host:
+        raise ValueError("iCloud Prime 服务地址缺少有效主机名")
+    if host in _ICLOUD_PRIME_BLOCKED_HOSTS or (host.endswith(".internal") and host != "host.docker.internal"):
+        raise ValueError("iCloud Prime 服务地址禁止指向容器内网侧车或云元数据主机")
+
+    try:
+        ip = ipaddress.ip_address(host)
+    except ValueError:
+        labels = host.split(".")
+        if any(not _ICLOUD_PRIME_LABEL_RE.fullmatch(lbl) for lbl in labels):
+            raise ValueError("iCloud Prime 服务主机名格式无效") from None
+        if all(_NUMERIC_OR_HEX_LABEL_RE.fullmatch(lbl) for lbl in labels):
+            raise ValueError("iCloud Prime 服务主机名不支持非标准数字/十六进制 IP 写法") from None
+        host_for_netloc = host
+    else:
+        if _is_blocked_prime_ip(ip):
+            raise ValueError("iCloud Prime 服务地址禁止指向链路本地、云元数据或未指定 IP")
+        host_for_netloc = f"[{host}]" if ":" in host else host
+
+    default_port = 443 if scheme == "https" else 80
+    netloc = f"{host_for_netloc}:{port}" if (port is not None and port != default_port) else host_for_netloc
+    clean_path = (parsed.path or "").rstrip("/")
+    return urllib.parse.urlunsplit((scheme, netloc, clean_path, "", "")).rstrip("/")
+
+
+def validate_icloud_prime_token(raw: str) -> str:
+    """Validate an optional iCloud Prime Bearer token for safe HTTP header use."""
+    clean = (raw or "").strip()
+    if not clean:
+        return ""
+    if not clean.isascii() or any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in clean):
+        raise ValueError("iCloud Prime 访问令牌包含非法控制字符或非 ASCII 字符")
+    return clean
 
 
 def mask_secret(val: str) -> str:
@@ -361,6 +463,7 @@ class HostStateStore:
         self._vault_master_key = self._load_vault_key()
         self._init_secrets_file()
         self._migrate_plaintext_yescaptcha_key()
+        self._migrate_plaintext_icloud_prime_token()
         self._init_db()
         self._init_mail_vault()
 
@@ -458,6 +561,8 @@ class HostStateStore:
                     "mail_credentials": {},
                     "icloud_masters": {},
                     "icloud_prime_token": "",
+                    "icloud_prime_token_bound_url": "",
+                    "cf_temp_email_providers": {},
                     "yescaptcha_client_key": "",
                     "yescaptcha_key_api_base": "",
                     "auth": {},
@@ -481,6 +586,8 @@ class HostStateStore:
             data.setdefault("mail_credentials", {})
             data.setdefault("icloud_masters", {})
             data.setdefault("icloud_prime_token", "")
+            data.setdefault("icloud_prime_token_bound_url", "")
+            data.setdefault("cf_temp_email_providers", {})
             data.setdefault("yescaptcha_client_key", "")
             data.setdefault("yescaptcha_key_api_base", "")
             data.setdefault("auth", {})
@@ -943,6 +1050,13 @@ class HostStateStore:
                     if isinstance(item, dict):
                         pw_plain, _, _ = self._inspect_encrypted_field(item.get("app_password"))
                         _add(pw_plain)
+            cf_providers = sec_data.get("cf_temp_email_providers")
+            if isinstance(cf_providers, dict):
+                for item in cf_providers.values():
+                    if isinstance(item, dict):
+                        for field in ("admin_password_enc", "site_password_enc"):
+                            cf_plain, _, _ = self._inspect_encrypted_field(item.get(field))
+                            _add(cf_plain)
             proxies = sec_data.get("proxies")
             if isinstance(proxies, dict):
                 for pval in proxies.values():
@@ -1426,6 +1540,33 @@ class HostStateStore:
                 cur = conn.execute("DELETE FROM proxy_entries WHERE id = ?", (proxy_id,))
                 return cur.rowcount > 0
 
+    def _effective_stored_icloud_prime_url(self, sec: dict[str, Any]) -> str:
+        raw_url = str((sec.get("settings") or {}).get("icloud_prime_url") or "").strip()
+        if not raw_url:
+            raw_url = str(os.environ.get("ICLOUD_PRIME_URL") or "").strip() or DEFAULT_ICLOUD_PRIME_URL
+        try:
+            return normalize_icloud_prime_url(raw_url)
+        except ValueError:
+            return DEFAULT_ICLOUD_PRIME_URL
+
+    def _migrate_plaintext_icloud_prime_token(self) -> bool:
+        """One-time migration: encrypt legacy plaintext `icloud_prime_token` and bind it to its stored URL."""
+        with self._lock:
+            sec = self._read_secrets()
+            raw = str(sec.get("icloud_prime_token") or "").strip()
+            if not raw:
+                return False
+            changed = False
+            if not raw.startswith(VAULT_PREFIX):
+                sec["icloud_prime_token"] = self.encrypt_secret(raw)
+                changed = True
+            if not str(sec.get("icloud_prime_token_bound_url") or "").strip():
+                sec["icloud_prime_token_bound_url"] = self._effective_stored_icloud_prime_url(sec)
+                changed = True
+            if changed:
+                self._write_secrets(sec)
+            return changed
+
     def _effective_stored_yescaptcha_base(self, sec: dict[str, Any]) -> str:
         raw_base = str((sec.get("settings") or {}).get("yescaptcha_api_base") or "").strip()
         if not raw_base:
@@ -1493,7 +1634,7 @@ class HostStateStore:
     # --- Settings ---
     def get_settings(self) -> dict[str, Any]:
         defaults = {
-            "icloud_prime_url": os.environ.get("ICLOUD_PRIME_URL", "http://127.0.0.1:8081"),
+            "icloud_prime_url": DEFAULT_ICLOUD_PRIME_URL,
             "allow_direct_egress_fallback": True,
             "default_proxy_region": "any",
             "default_proxy_protocol": "socks5h",
@@ -1509,8 +1650,24 @@ class HostStateStore:
         merged = {**defaults, **saved}
         if not str(merged.get("yescaptcha_api_base") or "").strip():
             merged["yescaptcha_api_base"] = YESCAPTCHA_DEFAULT_API_BASE
-        merged["has_icloud_prime_token"] = bool(sec.get("icloud_prime_token"))
-        merged["masked_icloud_prime_token"] = mask_secret(str(sec.get("icloud_prime_token") or ""))
+        current_prime_url = self._effective_stored_icloud_prime_url(sec)
+        merged["icloud_prime_url"] = current_prime_url
+        prime_tok, _, prime_tok_bad = self._inspect_encrypted_field(sec.get("icloud_prime_token"))
+        raw_prime_bound = str(sec.get("icloud_prime_token_bound_url") or "").strip()
+        prime_bound_url = ""
+        if raw_prime_bound:
+            try:
+                prime_bound_url = normalize_icloud_prime_url(raw_prime_bound)
+            except ValueError:
+                prime_bound_url = raw_prime_bound.rstrip("/")
+        prime_tok_mismatch = bool(prime_tok) and not prime_tok_bad and bool(
+            prime_bound_url and prime_bound_url != current_prime_url
+        )
+        prime_tok_valid = bool(prime_tok) and not prime_tok_bad and not prime_tok_mismatch
+        merged["has_icloud_prime_token"] = prime_tok_valid
+        merged["icloud_prime_token_unreadable"] = prime_tok_bad
+        merged["icloud_prime_token_mismatch"] = prime_tok_mismatch
+        merged["masked_icloud_prime_token"] = mask_secret(prime_tok) if prime_tok_valid else ""
         current_base = self._effective_stored_yescaptcha_base(sec)
         yc_key, yc_status = self._inspect_yescaptcha_key(sec.get("yescaptcha_client_key"))
         raw_bound = str(sec.get("yescaptcha_key_api_base") or "").strip()
@@ -1564,8 +1721,38 @@ class HostStateStore:
             ):
                 raise ValueError("修改 YesCaptcha API Base 时请重新输入 clientKey 或先清除原密钥，已保存密钥仅绑定原服务地址")
 
+            old_prime_url = self._effective_stored_icloud_prime_url(secrets)
+            existing_raw_prime_tok = str(secrets.get("icloud_prime_token") or "").strip()
+            existing_prime_tok, _, _ = self._inspect_encrypted_field(existing_raw_prime_tok)
+            existing_prime_bound = str(secrets.get("icloud_prime_token_bound_url") or "").strip() or (
+                old_prime_url if existing_raw_prime_tok else ""
+            )
+            if existing_prime_bound:
+                try:
+                    existing_prime_bound = normalize_icloud_prime_url(existing_prime_bound)
+                except ValueError:
+                    existing_prime_bound = existing_prime_bound.rstrip("/")
+
+            new_prime_url = old_prime_url
+            if "icloud_prime_url" in patch:
+                new_prime_url = normalize_icloud_prime_url(patch["icloud_prime_url"])
+
+            clear_prime_tok = bool(patch.get("clear_icloud_prime_token"))
+            incoming_prime_tok = (
+                validate_icloud_prime_token(str(patch["icloud_prime_token"]))
+                if "icloud_prime_token" in patch and patch["icloud_prime_token"] is not None
+                else ""
+            )
+            if (
+                "icloud_prime_url" in patch
+                and existing_raw_prime_tok
+                and not clear_prime_tok
+                and not incoming_prime_tok
+                and new_prime_url != existing_prime_bound
+            ):
+                raise ValueError("修改 iCloud Prime 服务地址时请重新输入访问令牌或先清除原令牌，已保存令牌仅绑定原服务地址")
+
             for k in (
-                "icloud_prime_url",
                 "allow_direct_egress_fallback",
                 "default_proxy_region",
                 "default_proxy_protocol",
@@ -1574,6 +1761,8 @@ class HostStateStore:
             ):
                 if k in patch:
                     cur[k] = patch[k]
+            if "icloud_prime_url" in patch:
+                cur["icloud_prime_url"] = new_prime_url
             if "yescaptcha_api_base" in patch:
                 cur["yescaptcha_api_base"] = new_base
             if any(
@@ -1590,12 +1779,17 @@ class HostStateStore:
                 cur["default_max_steps_per_run"] = normalized_budget.max_steps
                 cur["default_max_tokens_per_run"] = normalized_budget.max_tokens
                 cur["default_max_cost_usd_per_run"] = normalized_budget.max_cost_usd
-            if patch.get("clear_icloud_prime_token"):
+            if clear_prime_tok:
                 secrets["icloud_prime_token"] = ""
-            elif "icloud_prime_token" in patch and patch["icloud_prime_token"] is not None:
-                tok = str(patch["icloud_prime_token"]).strip()
-                if tok:
-                    secrets["icloud_prime_token"] = tok
+                secrets["icloud_prime_token_bound_url"] = ""
+            elif incoming_prime_tok:
+                secrets["icloud_prime_token"] = self.encrypt_secret(incoming_prime_tok)
+                secrets["icloud_prime_token_bound_url"] = new_prime_url
+            elif existing_prime_tok:
+                if not existing_raw_prime_tok.startswith(VAULT_PREFIX):
+                    secrets["icloud_prime_token"] = self.encrypt_secret(existing_prime_tok)
+                if not str(secrets.get("icloud_prime_token_bound_url") or "").strip():
+                    secrets["icloud_prime_token_bound_url"] = existing_prime_bound
             if clear_yc:
                 secrets["yescaptcha_client_key"] = ""
                 secrets["yescaptcha_key_api_base"] = ""
@@ -1612,8 +1806,25 @@ class HostStateStore:
             self._write_secrets(secrets)
         return self.get_settings()
 
-    def get_icloud_prime_token(self) -> str:
-        return str(self._read_secrets().get("icloud_prime_token") or "").strip()
+    def get_icloud_prime_token(self, *, service_url: str = "") -> str:
+        sec = self._read_secrets()
+        plain, _, unreadable = self._inspect_encrypted_field(sec.get("icloud_prime_token"))
+        if unreadable or not plain:
+            return ""
+        target_url = (
+            normalize_icloud_prime_url(service_url)
+            if (service_url or "").strip()
+            else self._effective_stored_icloud_prime_url(sec)
+        )
+        raw_bound = str(sec.get("icloud_prime_token_bound_url") or "").strip()
+        if raw_bound:
+            try:
+                bound_url = normalize_icloud_prime_url(raw_bound)
+            except ValueError:
+                bound_url = raw_bound.rstrip("/")
+            if bound_url and bound_url != target_url:
+                return ""
+        return plain
 
     def get_yescaptcha_client_key(self, *, api_base: str = "") -> str:
         sec = self._read_secrets()
@@ -1868,6 +2079,354 @@ class HostStateStore:
             self._write_secrets(secrets)
         return existed
 
+    # --- Cloudflare Temp Email (Domain Mailbox) Providers (encrypted at rest in secrets.json) ---
+    def _serialize_cf_provider(
+        self,
+        item: dict[str, Any],
+        *,
+        include_secrets: bool = False,
+    ) -> dict[str, Any]:
+        admin_plain, admin_stored, admin_bad = self._inspect_encrypted_field(item.get("admin_password_enc"))
+        site_plain, site_stored, site_bad = self._inspect_encrypted_field(item.get("site_password_enc"))
+
+        def _pw_state(plain: str, stored: bool, bad: bool) -> str:
+            if bad:
+                return "undecryptable"
+            if plain:
+                return "configured"
+            return "missing" if not stored else "missing"
+
+        raw_domains = item.get("domains") if isinstance(item.get("domains"), list) else []
+        domains: list[str] = []
+        seen_d: set[str] = set()
+        for d in raw_domains:
+            nd = normalize_domain_name(str(d or ""))
+            if nd and nd not in seen_d:
+                seen_d.add(nd)
+                domains.append(nd)
+
+        raw_rand = item.get("random_subdomain_domains") if isinstance(item.get("random_subdomain_domains"), list) else []
+        rand_domains: list[str] = []
+        seen_r: set[str] = set()
+        for d in raw_rand:
+            nd = normalize_domain_name(str(d or ""))
+            if nd and nd not in seen_r:
+                seen_r.add(nd)
+                rand_domains.append(nd)
+
+        default_domain = normalize_domain_name(str(item.get("default_domain") or ""))
+        if not default_domain and domains:
+            default_domain = domains[0]
+        base_url = str(item.get("base_url") or "").strip()
+        out: dict[str, Any] = {
+            "id": str(item.get("id") or "").strip(),
+            "name": str(item.get("name") or "").strip() or extract_base_url_host(base_url),
+            "base_url": base_url,
+            "host": extract_base_url_host(base_url),
+            "default_domain": default_domain,
+            "domains": domains,
+            "random_subdomain_domains": rand_domains,
+            "enable_prefix": bool(item.get("enable_prefix", True)),
+            "enable_random_subdomain": bool(item.get("enable_random_subdomain", False)),
+            "name_prefix": str(item.get("name_prefix") or "").strip()[:16],
+            "name_length": max(4, min(int(item.get("name_length") or DEFAULT_LOCAL_PART_LEN), 30)),
+            "auto_create_on_lease": bool(item.get("auto_create_on_lease", True)),
+            "enabled": bool(item.get("enabled", True)),
+            "disable_admin_password_check": bool(item.get("disable_admin_password_check", False)),
+            "server_version": str(item.get("server_version") or "").strip()[:40],
+            "last_tested_at": float(item.get("last_tested_at") or 0),
+            "last_error": str(item.get("last_error") or "")[:300],
+            "created_at": float(item.get("created_at") or 0),
+            "updated_at": float(item.get("updated_at") or 0),
+            "has_admin_password": bool(admin_plain),
+            "admin_password_state": _pw_state(admin_plain, admin_stored, admin_bad),
+            "masked_admin_password": mask_secret(admin_plain) if admin_plain else "",
+            "has_site_password": bool(site_plain),
+            "site_password_state": _pw_state(site_plain, site_stored, site_bad),
+            "masked_site_password": mask_secret(site_plain) if site_plain else "",
+        }
+        if include_secrets:
+            out["admin_password"] = admin_plain
+            out["site_password"] = site_plain
+        return out
+
+    def list_cf_temp_email_providers(self, *, include_secrets: bool = False) -> list[dict[str, Any]]:
+        raw = self._read_secrets().get("cf_temp_email_providers")
+        if not isinstance(raw, dict):
+            return []
+        items = [
+            self._serialize_cf_provider(v, include_secrets=include_secrets)
+            for v in raw.values()
+            if isinstance(v, dict) and str(v.get("id") or "").strip()
+        ]
+        items.sort(key=lambda item: (item.get("created_at") or 0.0, item.get("id") or ""))
+        return items
+
+    def get_cf_temp_email_provider(
+        self, provider_id: str, *, include_secrets: bool = False
+    ) -> dict[str, Any] | None:
+        pid = (provider_id or "").strip()
+        if not pid:
+            return None
+        raw = self._read_secrets().get("cf_temp_email_providers")
+        if not isinstance(raw, dict):
+            return None
+        item = raw.get(pid)
+        if not isinstance(item, dict):
+            return None
+        return self._serialize_cf_provider(item, include_secrets=include_secrets)
+
+    def upsert_cf_temp_email_provider(
+        self,
+        *,
+        provider_id: str = "",
+        name: str = "",
+        base_url: str,
+        admin_password: str = "",
+        clear_admin_password: bool = False,
+        site_password: str = "",
+        clear_site_password: bool = False,
+        default_domain: str = "",
+        domains: list[str] | None = None,
+        random_subdomain_domains: list[str] | None = None,
+        enable_prefix: bool = True,
+        enable_random_subdomain: bool = False,
+        name_prefix: str = "",
+        name_length: int = DEFAULT_LOCAL_PART_LEN,
+        auto_create_on_lease: bool = True,
+        enabled: bool = True,
+        disable_admin_password_check: bool | None = None,
+        server_version: str | None = None,
+        last_tested_at: float | None = None,
+        last_error: str | None = None,
+    ) -> dict[str, Any]:
+        try:
+            norm_base = normalize_cf_email_base_url(base_url)
+        except CfTempEmailError as exc:
+            raise ValueError(str(exc)) from exc
+
+        clean_name = (name or "").strip()[:60] or extract_base_url_host(norm_base)
+        clean_prefix = re.sub(r"[^a-z0-9]", "", (name_prefix or "").strip().lower())[:16]
+        try:
+            clean_len = max(4, min(int(name_length or DEFAULT_LOCAL_PART_LEN), 30))
+        except (TypeError, ValueError):
+            clean_len = DEFAULT_LOCAL_PART_LEN
+
+        with self._lock:
+            sec = self._read_secrets()
+            providers = sec.get("cf_temp_email_providers")
+            if not isinstance(providers, dict):
+                providers = {}
+                sec["cf_temp_email_providers"] = providers
+
+            pid = (provider_id or "").strip()
+            existing = providers.get(pid) if (pid and isinstance(providers.get(pid), dict)) else None
+            if not pid:
+                pid = f"cf_{uuid.uuid4().hex[:8]}"
+            now = time.time()
+            url_changed = bool(existing and str(existing.get("base_url") or "").strip() != norm_base)
+
+            def _resolve_secret(
+                *,
+                new_val: str,
+                clear_flag: bool,
+                existing_enc: Any,
+                label: str,
+            ) -> str:
+                clean_new = (new_val or "").strip()
+                if clear_flag:
+                    return ""
+                if clean_new:
+                    return self.encrypt_secret(clean_new)
+                if not existing_enc:
+                    return ""
+                if url_changed:
+                    raise ValueError(f"修改服务地址后不可复用旧{label}，请重新填写或先清除")
+                _, _, unreadable = self._inspect_encrypted_field(existing_enc)
+                if unreadable:
+                    raise ValueError(f"已保存的{label}无法使用当前主密钥解密，请重新填写或清除")
+                return str(existing_enc)
+
+            next_admin_enc = _resolve_secret(
+                new_val=admin_password,
+                clear_flag=clear_admin_password,
+                existing_enc=existing.get("admin_password_enc") if existing else "",
+                label="管理员密码",
+            )
+            next_site_enc = _resolve_secret(
+                new_val=site_password,
+                clear_flag=clear_site_password,
+                existing_enc=existing.get("site_password_enc") if existing else "",
+                label="站点访问密码",
+            )
+
+            norm_domains: list[str] = []
+            seen_d: set[str] = set()
+            src_domains = domains if domains is not None else (existing.get("domains") if (existing and not url_changed) else [])
+            if isinstance(src_domains, list):
+                for d in src_domains:
+                    nd = normalize_domain_name(str(d or ""))
+                    if nd and nd not in seen_d:
+                        seen_d.add(nd)
+                        norm_domains.append(nd)
+
+            norm_rand_domains: list[str] = []
+            seen_r: set[str] = set()
+            src_rand = (
+                random_subdomain_domains
+                if random_subdomain_domains is not None
+                else (existing.get("random_subdomain_domains") if (existing and not url_changed) else [])
+            )
+            if isinstance(src_rand, list):
+                for d in src_rand:
+                    nd = normalize_domain_name(str(d or ""))
+                    if nd and nd not in seen_r:
+                        seen_r.add(nd)
+                        norm_rand_domains.append(nd)
+
+            norm_default = normalize_domain_name(default_domain) if default_domain else ""
+            if default_domain.strip() and not norm_default:
+                raise ValueError("默认域名格式无效，请输入类似 example.com 的域名")
+            if norm_default and norm_default not in seen_d:
+                norm_domains.append(norm_default)
+                seen_d.add(norm_default)
+            if not norm_default and norm_domains:
+                norm_default = norm_domains[0]
+
+            record: dict[str, Any] = {
+                "id": pid,
+                "name": clean_name,
+                "base_url": norm_base,
+                "admin_password_enc": next_admin_enc,
+                "site_password_enc": next_site_enc,
+                "default_domain": norm_default,
+                "domains": norm_domains,
+                "random_subdomain_domains": norm_rand_domains,
+                "enable_prefix": bool(enable_prefix),
+                "enable_random_subdomain": bool(enable_random_subdomain),
+                "name_prefix": clean_prefix,
+                "name_length": clean_len,
+                "auto_create_on_lease": bool(auto_create_on_lease),
+                "enabled": bool(enabled),
+                "disable_admin_password_check": (
+                    bool(disable_admin_password_check)
+                    if disable_admin_password_check is not None
+                    else bool(existing.get("disable_admin_password_check", False)) if (existing and not url_changed) else False
+                ),
+                "server_version": (
+                    str(server_version or "").strip()[:40]
+                    if server_version is not None
+                    else (str(existing.get("server_version") or "").strip()[:40] if (existing and not url_changed) else "")
+                ),
+                "last_tested_at": (
+                    float(last_tested_at)
+                    if last_tested_at is not None
+                    else (float(existing.get("last_tested_at") or 0.0) if (existing and not url_changed) else 0.0)
+                ),
+                "last_error": (
+                    str(last_error or "")[:300]
+                    if last_error is not None
+                    else (str(existing.get("last_error") or "")[:300] if (existing and not url_changed) else "")
+                ),
+                "created_at": float(existing.get("created_at") or now) if existing else now,
+                "updated_at": now,
+            }
+            providers[pid] = record
+            self._write_secrets(sec)
+
+        self.log_audit(
+            "mail_vault",
+            "upsert_cf_provider",
+            {"provider_id": pid, "base_url": norm_base, "domains": norm_domains[:10], "enabled": bool(enabled)},
+        )
+        return self._serialize_cf_provider(record, include_secrets=False)
+
+    def update_cf_temp_email_provider_probe(
+        self,
+        provider_id: str,
+        *,
+        domains: list[str] | None = None,
+        random_subdomain_domains: list[str] | None = None,
+        default_domain: str = "",
+        server_version: str = "",
+        disable_admin_password_check: bool | None = None,
+        last_error: str = "",
+    ) -> dict[str, Any] | None:
+        pid = (provider_id or "").strip()
+        if not pid:
+            return None
+        with self._lock:
+            sec = self._read_secrets()
+            providers = sec.get("cf_temp_email_providers")
+            if not isinstance(providers, dict) or not isinstance(providers.get(pid), dict):
+                return None
+            rec = dict(providers[pid])
+            now = time.time()
+            if domains is not None:
+                norm_d = [nd for d in domains if (nd := normalize_domain_name(str(d or "")))]
+                rec["domains"] = list(dict.fromkeys(norm_d))
+            if random_subdomain_domains is not None:
+                norm_r = [nd for d in random_subdomain_domains if (nd := normalize_domain_name(str(d or "")))]
+                rec["random_subdomain_domains"] = list(dict.fromkeys(norm_r))
+            if default_domain:
+                nd = normalize_domain_name(default_domain)
+                if nd:
+                    rec["default_domain"] = nd
+            elif rec.get("domains") and not rec.get("default_domain"):
+                rec["default_domain"] = rec["domains"][0]
+            if server_version:
+                rec["server_version"] = server_version.strip()[:40]
+            if disable_admin_password_check is not None:
+                rec["disable_admin_password_check"] = bool(disable_admin_password_check)
+            rec["last_tested_at"] = now
+            rec["last_error"] = (last_error or "")[:300]
+            rec["updated_at"] = now
+            providers[pid] = rec
+            self._write_secrets(sec)
+        return self._serialize_cf_provider(rec, include_secrets=False)
+
+    def delete_cf_temp_email_provider(self, provider_id: str) -> bool:
+        pid = (provider_id or "").strip()
+        if not pid:
+            return False
+        with self._lock:
+            sec = self._read_secrets()
+            providers = sec.get("cf_temp_email_providers")
+            if not isinstance(providers, dict):
+                return False
+            existed = providers.pop(pid, None) is not None
+            if existed:
+                self._write_secrets(sec)
+        if existed:
+            self.log_audit("mail_vault", "delete_cf_provider", {"provider_id": pid})
+        return existed
+
+    def get_mailbox_meta_map(self, emails: list[str]) -> dict[str, dict[str, Any]]:
+        """Return safe non-secret metadata (``provider_id``, ``remote_address_id``) for a page of emails."""
+        clean = [e.strip().lower() for e in emails if (e or "").strip()]
+        if not clean:
+            return {}
+        placeholders = ",".join("?" for _ in clean)
+        with self._lock, self._connect_mail_vault() as vconn:
+            rows = vconn.execute(
+                f"SELECT email, kind, cred_json FROM mail_credentials WHERE email IN ({placeholders})",
+                clean,
+            ).fetchall()
+        out: dict[str, dict[str, Any]] = {}
+        for r in rows:
+            try:
+                cred = json.loads(r["cred_json"])
+            except Exception:
+                continue
+            if not isinstance(cred, dict):
+                continue
+            out[str(r["email"])] = {
+                "kind": str(cred.get("kind") or r["kind"] or ""),
+                "provider_id": str(cred.get("provider_id") or ""),
+                "remote_address_id": cred.get("remote_address_id"),
+            }
+        return out
+
     def upsert_mailbox_credentials(self, items: list[tuple[str, dict[str, Any]]]) -> int:
         if not items:
             return 0
@@ -2048,6 +2607,40 @@ class HostStateStore:
                     added_or_updated += 1
                     continue
 
+                # Case C2: Cloudflare Temp Email Single-Address JWT
+                # Format: email----https://worker-api.example.com----<jwt>[----<site_password>]
+                if (
+                    len(parts) in (3, 4)
+                    and parts[1].lower().startswith("https://")
+                    and parts[2]
+                ):
+                    try:
+                        norm_cf_base = normalize_cf_email_base_url(parts[1])
+                    except CfTempEmailError:
+                        invalid_lines.append(idx)
+                        continue
+                    cf_cred: dict[str, Any] = {
+                        "kind": "cf_temp_email_jwt",
+                        "base_url": norm_cf_base,
+                        "jwt_enc": self.encrypt_secret(parts[2]),
+                    }
+                    if len(parts) == 4 and parts[3]:
+                        cf_cred["site_password_enc"] = self.encrypt_secret(parts[3])
+                    cred_items.append((email_addr, cf_cred))
+                    db_rows.append(
+                        (
+                            email_addr,
+                            "domain",
+                            "cf_temp_email_jwt",
+                            extract_base_url_host(norm_cf_base),
+                            "域名邮箱 JWT",
+                            1,
+                            now,
+                        )
+                    )
+                    added_or_updated += 1
+                    continue
+
                 # Case D: iCloud Alias + Master + App Password (alias----master@icloud.com----xxxx-xxxx-xxxx-xxxx)
                 if len(parts) == 3 and _EMAIL_BASIC_RE.match(parts[1].lower()) and parts[2]:
                     m_addr = parts[1].lower()
@@ -2162,14 +2755,29 @@ class HostStateStore:
             with self._connect_mail_vault() as vconn:
                 vrow = vconn.execute("SELECT cred_json FROM mail_credentials WHERE email = ?", (addr,)).fetchone()
         cred: dict[str, Any] = json.loads(vrow["cred_json"]) if vrow else {}
-        m_email = cred.get("master_email") or meta.get("master_email") or ""
-        if m_email:
-            masters = self._read_secrets().get("icloud_masters", {})
-            if m_email in masters:
-                m_info = masters[m_email]
-                cred.setdefault("app_password", m_info.get("app_password", ""))
-                cred.setdefault("imap_host", m_info.get("imap_host", "imap.mail.me.com"))
-                cred.setdefault("imap_port", m_info.get("imap_port", 993))
+        eff_kind = str(cred.get("kind") or meta.get("kind") or "")
+        if eff_kind in ("cf_temp_email", "cf_temp_email_jwt"):
+            jwt_plain, _, jwt_bad = self._inspect_encrypted_field(cred.get("jwt_enc") or cred.get("jwt"))
+            site_plain, _, site_bad = self._inspect_encrypted_field(
+                cred.get("site_password_enc") or cred.get("site_password")
+            )
+            if jwt_plain:
+                cred["jwt"] = jwt_plain
+            if jwt_bad:
+                cred["jwt_unreadable"] = True
+            if site_plain:
+                cred["site_password"] = site_plain
+            if site_bad:
+                cred["site_password_unreadable"] = True
+        elif eff_kind == "icloud_imap" or str(meta.get("source") or "").lower() == "icloud":
+            m_email = cred.get("master_email") or meta.get("master_email") or ""
+            if m_email:
+                masters = self._read_secrets().get("icloud_masters", {})
+                if m_email in masters:
+                    m_info = masters[m_email]
+                    cred.setdefault("app_password", m_info.get("app_password", ""))
+                    cred.setdefault("imap_host", m_info.get("imap_host", "imap.mail.me.com"))
+                    cred.setdefault("imap_port", m_info.get("imap_port", 993))
         return meta, cred
 
     def update_microsoft_refresh_token(self, email: str, new_refresh_token: str) -> None:

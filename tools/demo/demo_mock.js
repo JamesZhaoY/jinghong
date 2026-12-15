@@ -152,11 +152,42 @@
   ];
 
   const mailAccounts = [
-    { email: "scraps-ploys4q@icloud.com", kind: "icloud", label: "注册链路 A", status: "active", last_error: "", last_checked_at: NOW - 180 },
-    { email: "batch.qa.0142@outlook.com", kind: "microsoft", label: "MS 池 01", status: "active", last_error: "", last_checked_at: NOW - 420 },
-    { email: "batch.qa.0143@outlook.com", kind: "microsoft", label: "MS 池 02", status: "active", last_error: "", last_checked_at: NOW - 900 },
-    { email: "hide-8f2c91@icloud.com", kind: "icloud", label: "隐藏邮箱", status: "active", last_error: "", last_checked_at: NOW - 1500 },
-    { email: "batch.qa.0099@outlook.com", kind: "microsoft", label: "MS 池 00", status: "invalid", last_error: "refresh_token 已失效", last_checked_at: NOW - 7200 },
+    { email: "jh8k2x9m4p@mail.demo-domain.example", source: "domain", kind: "cf_temp_email", master_email: "cf-mail.demo-domain.example", label: "域名邮箱 · mail.demo-domain.example", status: "active", last_error: "", has_token: 1, synced_at: NOW - 90, last_checked_at: NOW - 90, provider_id: "cf_demo01", can_delete_remote: true },
+    { email: "scraps-ploys4q@icloud.com", source: "icloud", kind: "icloud_imap", master_email: "demo@icloud.com", label: "注册链路 A", status: "active", last_error: "", has_token: 1, synced_at: NOW - 180, last_checked_at: NOW - 180 },
+    { email: "batch.qa.0142@outlook.com", source: "hotmail", kind: "microsoft", master_email: "", label: "MS 池 01", status: "active", last_error: "", has_token: 1, synced_at: NOW - 420, last_checked_at: NOW - 420 },
+    { email: "batch.qa.0143@outlook.com", source: "hotmail", kind: "microsoft", master_email: "", label: "MS 池 02", status: "active", last_error: "", has_token: 1, synced_at: NOW - 900, last_checked_at: NOW - 900 },
+    { email: "hide-8f2c91@icloud.com", source: "icloud", kind: "icloud_imap", master_email: "demo@icloud.com", label: "隐藏邮箱", status: "active", last_error: "", has_token: 1, synced_at: NOW - 1500, last_checked_at: NOW - 1500 },
+    { email: "batch.qa.0099@outlook.com", source: "hotmail", kind: "microsoft", master_email: "", label: "MS 池 00", status: "invalid", last_error: "refresh_token 已失效", has_token: 1, synced_at: NOW - 7200, last_checked_at: NOW - 7200 },
+  ];
+
+  const domainProviders = [
+    {
+      id: "cf_demo01",
+      name: "Cloudflare 域名邮箱示例",
+      base_url: "https://cf-mail.demo-domain.example",
+      host: "cf-mail.demo-domain.example",
+      default_domain: "mail.demo-domain.example",
+      domains: ["mail.demo-domain.example", "qa.demo-domain.example"],
+      random_subdomain_domains: ["qa.demo-domain.example"],
+      enable_prefix: true,
+      enable_random_subdomain: false,
+      name_prefix: "jh",
+      name_length: 10,
+      auto_create_on_lease: true,
+      enabled: true,
+      disable_admin_password_check: false,
+      server_version: "v1.10.2",
+      last_tested_at: NOW - 120,
+      last_error: "",
+      created_at: NOW - 86400 * 3,
+      updated_at: NOW - 120,
+      has_admin_password: true,
+      admin_password_state: "configured",
+      masked_admin_password: "adm***9f",
+      has_site_password: false,
+      site_password_state: "missing",
+      masked_site_password: "",
+    },
   ];
 
   const mailMessages = [
@@ -535,9 +566,14 @@
     runs: clone(runs),
     folders: clone(folders),
     mailAccounts: clone(mailAccounts),
+    domainProviders: clone(domainProviders),
     sessions: clone(sessions),
     settings: {
       icloud_prime_url: "http://127.0.0.1:8081",
+      has_icloud_prime_token: false,
+      icloud_prime_token_unreadable: false,
+      icloud_prime_token_mismatch: false,
+      masked_icloud_prime_token: "",
       proxy_rotation_strategy: "round_robin",
       allow_direct_egress_fallback: false,
       block_heavy_media_default: true,
@@ -576,7 +612,12 @@
         sandbox: { browser_sessions: {}, cpu_percent: 6.2, mem_used_mb: 812 },
         gateway: { online: true, slots_active: 1 },
       },
-      mail_counts: { total: demo.mailAccounts.length, microsoft: 3, icloud: 2 },
+      mail_counts: {
+        total: demo.mailAccounts.length,
+        microsoft: demo.mailAccounts.filter((a) => a.source === "hotmail").length,
+        icloud: demo.mailAccounts.filter((a) => a.source === "icloud").length,
+        domain: demo.mailAccounts.filter((a) => a.source === "domain").length,
+      },
       maildesk_cached_accounts: demo.mailAccounts.length,
       providers_count: demo.providers.length,
       proxies_count: demo.proxies.length,
@@ -975,7 +1016,51 @@
         return s ? s.replace(/\/(createTask|getTaskResult|getBalance)$/, "") : DEFAULT_YC_BASE;
       };
       const prevBase = normalizeYcBase(demo.settings.yescaptcha_api_base);
+      const prevPrimeUrl = String(demo.settings.icloud_prime_url || "http://127.0.0.1:8081").trim().replace(/\/+$/, "");
       const next = { ...demo.settings, ...body };
+      if ("icloud_prime_url" in body) {
+        const rawPrime = String(body.icloud_prime_url || "").trim();
+        let parsedPrime = null;
+        try {
+          parsedPrime = new URL(rawPrime);
+        } catch {
+          return jsonResponse({ detail: "iCloud Prime 服务地址格式无效" }, 400);
+        }
+        if (
+          (parsedPrime.protocol !== "http:" && parsedPrime.protocol !== "https:") ||
+          parsedPrime.username ||
+          parsedPrime.password ||
+          parsedPrime.search ||
+          parsedPrime.hash
+        ) {
+          return jsonResponse({ detail: "iCloud Prime 服务地址仅支持纯 http:// 或 https:// 根地址" }, 400);
+        }
+        const normPrime = parsedPrime.toString().replace(/\/+$/, "");
+        const incomingPrimeTok = typeof body.icloud_prime_token === "string" ? body.icloud_prime_token.trim() : "";
+        if (
+          demo.settings.has_icloud_prime_token &&
+          !body.clear_icloud_prime_token &&
+          !incomingPrimeTok &&
+          normPrime !== prevPrimeUrl
+        ) {
+          return jsonResponse({ detail: "修改 iCloud Prime 服务地址时请重新输入访问令牌或先清除原令牌，已保存令牌仅绑定原服务地址" }, 400);
+        }
+        next.icloud_prime_url = normPrime;
+      }
+      if (body.clear_icloud_prime_token) {
+        next.has_icloud_prime_token = false;
+        next.icloud_prime_token_unreadable = false;
+        next.icloud_prime_token_mismatch = false;
+        next.masked_icloud_prime_token = "";
+      } else if (typeof body.icloud_prime_token === "string" && body.icloud_prime_token.trim()) {
+        const tok = body.icloud_prime_token.trim();
+        next.has_icloud_prime_token = true;
+        next.icloud_prime_token_unreadable = false;
+        next.icloud_prime_token_mismatch = false;
+        next.masked_icloud_prime_token = tok.length <= 8 ? `${tok.slice(0, 2)}***` : `${tok.slice(0, 6)}...${tok.slice(-4)}`;
+      }
+      delete next.icloud_prime_token;
+      delete next.clear_icloud_prime_token;
       const nextBase = "yescaptcha_api_base" in body ? normalizeYcBase(body.yescaptcha_api_base) : prevBase;
       const incomingKey = typeof body.yescaptcha_client_key === "string" ? body.yescaptcha_client_key.trim() : "";
       if (
@@ -1373,25 +1458,150 @@
 
     // --- mail
     if (route === "/api/mail/accounts") {
+      const qs = new URLSearchParams(String(path).split("?")[1] || "");
+      const src = (qs.get("source") || "").toLowerCase();
+      const q = (qs.get("search") || "").toLowerCase();
+      const filtered = demo.mailAccounts.filter((a) => {
+        if (src === "microsoft" && a.source !== "hotmail") return false;
+        if (src === "icloud" && a.source !== "icloud") return false;
+        if (src === "domain" && a.source !== "domain") return false;
+        if (q && !`${a.email} ${a.label || ""} ${a.master_email || ""}`.toLowerCase().includes(q)) return false;
+        return true;
+      });
       const counts = {
         total: demo.mailAccounts.length,
-        microsoft: demo.mailAccounts.filter((a) => a.kind === "microsoft").length,
-        icloud: demo.mailAccounts.filter((a) => a.kind === "icloud").length,
+        microsoft: demo.mailAccounts.filter((a) => a.source === "hotmail").length,
+        icloud: demo.mailAccounts.filter((a) => a.source === "icloud").length,
+        domain: demo.mailAccounts.filter((a) => a.source === "domain").length,
       };
-      return jsonResponse({ accounts: clone(demo.mailAccounts), counts, icloud_masters: [] });
+      return jsonResponse({
+        total: filtered.length,
+        accounts: clone(filtered),
+        counts,
+        icloud_masters: [],
+        domain_providers: clone(demo.domainProviders),
+      });
+    }
+    if (route.startsWith("/api/mail/accounts/") && method === "DELETE") {
+      const targetEmail = decodeURIComponent(route.slice("/api/mail/accounts/".length)).toLowerCase();
+      const before = demo.mailAccounts.length;
+      demo.mailAccounts = demo.mailAccounts.filter((a) => a.email.toLowerCase() !== targetEmail);
+      const delRemote = String(path).includes("delete_remote=true");
+      return jsonResponse({ deleted: demo.mailAccounts.length < before, remote_deleted: delRemote });
+    }
+    if (route === "/api/mail/domain/providers" && method === "GET") {
+      return jsonResponse({ providers: clone(demo.domainProviders) });
+    }
+    if (route === "/api/mail/domain/providers" && method === "POST") {
+      const pid = body.id || `cf_${Math.random().toString(16).slice(2, 10)}`;
+      const base = String(body.base_url || "https://cf-mail.demo-domain.example").replace(/\/+$/, "");
+      const host = base.replace(/^https?:\/\//, "").split("/")[0];
+      const existingIdx = demo.domainProviders.findIndex((p) => p.id === pid);
+      const prev = existingIdx >= 0 ? demo.domainProviders[existingIdx] : null;
+      const hasAdmin = body.clear_admin_password ? false : Boolean(body.admin_password || prev?.has_admin_password);
+      const hasSite = body.clear_site_password ? false : Boolean(body.site_password || prev?.has_site_password);
+      const rec = {
+        id: pid,
+        name: body.name || host,
+        base_url: base,
+        host,
+        default_domain: body.default_domain || (body.domains && body.domains[0]) || "mail.demo-domain.example",
+        domains: Array.isArray(body.domains) && body.domains.length ? body.domains : prev?.domains || ["mail.demo-domain.example"],
+        random_subdomain_domains: Array.isArray(body.random_subdomain_domains) ? body.random_subdomain_domains : prev?.random_subdomain_domains || [],
+        enable_prefix: body.enable_prefix !== false,
+        enable_random_subdomain: Boolean(body.enable_random_subdomain),
+        name_prefix: String(body.name_prefix || ""),
+        name_length: Number(body.name_length) || 10,
+        auto_create_on_lease: body.auto_create_on_lease !== false,
+        enabled: body.enabled !== false,
+        disable_admin_password_check: Boolean(body.disable_admin_password_check),
+        server_version: body.server_version || prev?.server_version || "v1.10.2",
+        last_tested_at: Date.now() / 1000,
+        last_error: "",
+        created_at: prev?.created_at || Date.now() / 1000,
+        updated_at: Date.now() / 1000,
+        has_admin_password: hasAdmin,
+        admin_password_state: hasAdmin ? "configured" : "missing",
+        masked_admin_password: hasAdmin ? "adm***9f" : "",
+        has_site_password: hasSite,
+        site_password_state: hasSite ? "configured" : "missing",
+        masked_site_password: hasSite ? "sit***2a" : "",
+      };
+      if (existingIdx >= 0) demo.domainProviders[existingIdx] = rec;
+      else demo.domainProviders.push(rec);
+      return jsonResponse({ provider: clone(rec) });
+    }
+    if (route.startsWith("/api/mail/domain/providers/") && method === "DELETE") {
+      const pid = decodeURIComponent(route.slice("/api/mail/domain/providers/".length));
+      const before = demo.domainProviders.length;
+      demo.domainProviders = demo.domainProviders.filter((p) => p.id !== pid);
+      return jsonResponse({ deleted: demo.domainProviders.length < before });
+    }
+    if (route === "/api/mail/domain/providers/test" && method === "POST") {
+      const base = String(body.base_url || "https://cf-mail.demo-domain.example").replace(/\/+$/, "");
+      return jsonResponse({
+        ok: true,
+        base_url: base,
+        version: "v1.10.2",
+        title: "Demo Temp Mail",
+        domains: ["mail.demo-domain.example", "qa.demo-domain.example"],
+        default_domains: ["mail.demo-domain.example"],
+        random_subdomain_domains: ["qa.demo-domain.example"],
+        prefix: "",
+        min_address_len: 1,
+        max_address_len: 30,
+        enable_address_expiry: false,
+        disable_admin_password_check: false,
+        admin_verified: true,
+        address_count: 12,
+      });
+    }
+    if (route === "/api/mail/domain/create" && method === "POST") {
+      const p = demo.domainProviders.find((x) => x.id === body.provider_id) || demo.domainProviders[0];
+      const dom = body.domain || p?.default_domain || "mail.demo-domain.example";
+      const local = (body.name || `jh${Math.random().toString(36).slice(2, 10)}`).toLowerCase();
+      const email = `${local}@${dom}`;
+      const acc = {
+        email,
+        source: "domain",
+        kind: "cf_temp_email",
+        master_email: p?.host || "cf-mail.demo-domain.example",
+        label: body.label || `域名邮箱 · ${dom}`,
+        status: "ready",
+        last_error: "",
+        has_token: 1,
+        synced_at: Date.now() / 1000,
+        last_checked_at: Date.now() / 1000,
+        provider_id: p?.id || "cf_demo01",
+        can_delete_remote: true,
+      };
+      demo.mailAccounts.unshift(acc);
+      return jsonResponse({ email, address_id: Math.floor(Math.random() * 900 + 100), provider_id: acc.provider_id, domain: dom, label: acc.label });
+    }
+    if (route === "/api/mail/domain/sync" && method === "POST") {
+      return jsonResponse({ provider_id: body.provider_id || "cf_demo01", synced: 1, remote_total: 1 });
     }
     if (route === "/api/mail/messages") return jsonResponse({ messages: clone(mailMessages) });
     if (route === "/api/mail/import") {
+      const raw = String(body.raw_text || "").trim();
+      const firstLine = raw.split(/\r?\n/).find((l) => l.trim() && !l.trim().startsWith("#")) || "";
+      const parts = firstLine.split("----").map((s) => s.trim());
+      const emailVal = parts[0] && parts[0].includes("@") ? parts[0] : "imported.demo@outlook.com";
+      const isDomainJwt = parts.length >= 3 && String(parts[1] || "").startsWith("https://");
       const acc = {
-        email: body.email || "imported.demo@outlook.com",
-        kind: String(body.email || "").includes("icloud") ? "icloud" : "microsoft",
-        label: body.label || "演示导入",
+        email: emailVal,
+        source: isDomainJwt ? "domain" : emailVal.includes("icloud") ? "icloud" : "hotmail",
+        kind: isDomainJwt ? "cf_temp_email_jwt" : emailVal.includes("icloud") ? "icloud_imap" : "microsoft",
+        master_email: isDomainJwt ? parts[1].replace(/^https?:\/\//, "").split("/")[0] : "",
+        label: isDomainJwt ? "域名邮箱 JWT" : "演示导入",
         status: "active",
         last_error: "",
+        has_token: 1,
+        synced_at: Date.now() / 1000,
         last_checked_at: Date.now() / 1000,
       };
       demo.mailAccounts.unshift(acc);
-      return jsonResponse({ account: clone(acc) });
+      return jsonResponse({ imported: 1, invalid_lines: [], account: clone(acc) });
     }
     if (route === "/api/mail/icloud/masters") return jsonResponse({ masters: [] });
     if (route === "/api/mail/icloud/prime/accounts") return jsonResponse({ accounts: [] });

@@ -2,12 +2,20 @@ import { tr } from "@/i18n";
 import { bilingual } from "@/i18n/locale";
 import { useCallback, useEffect, useRef, useState } from "react";
 import {
+  AppWindow,
+  Check,
+  Copy,
+  ExternalLink,
+  Globe,
   Inbox,
   KeyRound,
   Link2,
+  Pencil,
+  PlugZap,
   Plus,
   RefreshCw,
   Server,
+  Settings2,
   Trash2,
   Upload,
 } from "lucide-react";
@@ -19,40 +27,201 @@ import {
   Panel,
   Pill,
   Segment,
+  Switch,
   Textarea,
 } from "@/components/ui/primitives";
 import { Dialog, useConfirm } from "@/components/ui/Dialog";
 import { toast } from "@/stores/toast";
 import { fmtDay, fmtRelative, fmtTime } from "@/lib/format";
 import {
+  createDomainAddress,
   createPrimeAlias,
   deleteAccount,
+  deleteDomainProvider,
   deleteMaster,
   fetchMessages,
   importAccounts,
   loadAccounts,
+  loadDomainProviders,
   loadMasters,
   loadPrimeAccounts,
+  loadPrimeSettings,
+  saveDomainProvider,
   saveMaster,
+  savePrimeSettings,
+  syncDomainAddresses,
   syncPrime,
+  testDomainProvider,
   type AccountsPayload,
+  type DomainMailProvider,
+  type DomainProviderTestResult,
   type ICloudMaster,
   type MailAccountRow,
   type MailMessage,
   type PrimeAccount,
+  type PrimeServiceSettings,
 } from "./mailApi";
 
-type MailTab = "accounts" | "icloud";
-type SourceFilter = "all" | "microsoft" | "icloud";
+type MailTab = "accounts" | "domain" | "icloud";
+type SourceFilter = "all" | "microsoft" | "icloud" | "domain";
 
 const PAGE = 60;
+const ICLOUD_PRIME_REPO_URL = "https://github.com/JamesZhaoY/icloud-prime";
+
+function safeHttpUrl(raw: string): string {
+  const s = (raw || "").trim();
+  if (!s || /[\x00-\x20\x7f]/.test(s)) return "";
+  try {
+    const parsed = new URL(s);
+    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return "";
+    if (parsed.username || parsed.password || parsed.search || parsed.hash) return "";
+    return parsed.toString().replace(/\/+$/, "");
+  } catch {
+    return "";
+  }
+}
+
+interface DomainFormState {
+  id: string;
+  originalBaseUrl: string;
+  probedForUrl: string;
+  name: string;
+  base_url: string;
+  admin_password: string;
+  clear_admin_password: boolean;
+  has_saved_admin_password: boolean;
+  masked_admin_password: string;
+  admin_password_state: "configured" | "missing" | "undecryptable";
+  site_password: string;
+  clear_site_password: boolean;
+  has_saved_site_password: boolean;
+  masked_site_password: string;
+  site_password_state: "configured" | "missing" | "undecryptable";
+  default_domain: string;
+  domains: string[];
+  random_subdomain_domains: string[];
+  enable_prefix: boolean;
+  enable_random_subdomain: boolean;
+  name_prefix: string;
+  name_length: string;
+  auto_create_on_lease: boolean;
+  enabled: boolean;
+  disable_admin_password_check: boolean;
+  server_version: string;
+}
+
+const EMPTY_DOMAIN_FORM: DomainFormState = {
+  id: "",
+  originalBaseUrl: "",
+  probedForUrl: "",
+  name: "",
+  base_url: "",
+  admin_password: "",
+  clear_admin_password: false,
+  has_saved_admin_password: false,
+  masked_admin_password: "",
+  admin_password_state: "missing",
+  site_password: "",
+  clear_site_password: false,
+  has_saved_site_password: false,
+  masked_site_password: "",
+  site_password_state: "missing",
+  default_domain: "",
+  domains: [],
+  random_subdomain_domains: [],
+  enable_prefix: true,
+  enable_random_subdomain: false,
+  name_prefix: "",
+  name_length: "10",
+  auto_create_on_lease: true,
+  enabled: true,
+  disable_admin_password_check: false,
+  server_version: "",
+};
+
+function normalizeUiBaseUrl(raw: string): string {
+  return raw
+    .trim()
+    .replace(/\/+$/, "")
+    .replace(
+      /\/(?:open_api\/settings|admin\/new_address|admin\/address|admin\/mails|api\/new_address|api\/mails|health_check|admin)$/i,
+      ""
+    )
+    .replace(/\/+$/, "")
+    .toLowerCase();
+}
+
+function providerToForm(p: DomainMailProvider): DomainFormState {
+  return {
+    id: p.id,
+    originalBaseUrl: p.base_url,
+    probedForUrl: normalizeUiBaseUrl(p.base_url),
+    name: p.name,
+    base_url: p.base_url,
+    admin_password: "",
+    clear_admin_password: false,
+    has_saved_admin_password: p.has_admin_password,
+    masked_admin_password: p.masked_admin_password,
+    admin_password_state: p.admin_password_state,
+    site_password: "",
+    clear_site_password: false,
+    has_saved_site_password: p.has_site_password,
+    masked_site_password: p.masked_site_password,
+    site_password_state: p.site_password_state,
+    default_domain: p.default_domain,
+    domains: [...p.domains],
+    random_subdomain_domains: [...p.random_subdomain_domains],
+    enable_prefix: p.enable_prefix,
+    enable_random_subdomain: p.enable_random_subdomain,
+    name_prefix: p.name_prefix,
+    name_length: String(p.name_length || 10),
+    auto_create_on_lease: p.auto_create_on_lease,
+    enabled: p.enabled,
+    disable_admin_password_check: p.disable_admin_password_check,
+    server_version: p.server_version,
+  };
+}
 
 function statusTone(row: MailAccountRow): { tone: "ok" | "warn" | "err"; text: string } {
   const boss = String(row.status ?? "").toLowerCase();
-  if (boss === "error" || boss === "failed") return { tone: "err", text: tr("失效") };
+  if (boss === "error" || boss === "failed" || boss === "invalid") return { tone: "err", text: tr("失效") };
   if (boss === "pending" || boss === "review") return { tone: "warn", text: tr("待检查") };
   if (!row.has_token) return { tone: "warn", text: tr("缺少凭据") };
   return { tone: "ok", text: tr("就绪") };
+}
+
+function kindLabel(row: MailAccountRow): string {
+  const k = String(row.kind || "").toLowerCase();
+  if (k === "cf_temp_email") return tr("域名邮箱");
+  if (k === "cf_temp_email_jwt") return tr("域名 JWT");
+  return row.kind || row.source || "—";
+}
+
+function providerStatus(p: DomainMailProvider): { tone: "ok" | "warn" | "err" | "idle"; text: string } {
+  if (p.admin_password_state === "undecryptable" || p.site_password_state === "undecryptable") {
+    return { tone: "err", text: tr("密文异常") };
+  }
+  if (p.last_error) return { tone: "err", text: tr("连接异常") };
+  if (!p.enabled) return { tone: "idle", text: tr("已停用") };
+  if (!p.has_admin_password && !p.disable_admin_password_check) {
+    return { tone: "warn", text: tr("缺少管理密码") };
+  }
+  if (p.domains.length > 0) {
+    return {
+      tone: "ok",
+      text: p.server_version ? tr("已连接 · {0}", p.server_version) : tr("已就绪"),
+    };
+  }
+  return { tone: "warn", text: tr("待测试") };
+}
+
+async function copyText(text: string): Promise<boolean> {
+  try {
+    await navigator.clipboard.writeText(text);
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 function MessageCard({ msg }: { msg: MailMessage }) {
@@ -107,10 +276,31 @@ export function MailView() {
   const [search, setSearch] = useState("");
   const [payload, setPayload] = useState<AccountsPayload | null>(null);
   const [masters, setMasters] = useState<ICloudMaster[]>([]);
+  const [domainProviders, setDomainProviders] = useState<DomainMailProvider[]>([]);
   const [prime, setPrime] = useState<PrimeAccount[]>([]);
+  const [primeSettings, setPrimeSettings] = useState<PrimeServiceSettings>({
+    icloud_prime_url: "http://127.0.0.1:8081",
+    has_icloud_prime_token: false,
+    icloud_prime_token_unreadable: false,
+    icloud_prime_token_mismatch: false,
+    masked_icloud_prime_token: "",
+  });
+  const [primeLoading, setPrimeLoading] = useState(false);
+  const [primeError, setPrimeError] = useState("");
+  const [primeLoadedOnce, setPrimeLoadedOnce] = useState(false);
+  const [primeEmbedOpen, setPrimeEmbedOpen] = useState(false);
+  const [primeFrameKey, setPrimeFrameKey] = useState(0);
+  const [primeConfigOpen, setPrimeConfigOpen] = useState(false);
+  const [primeConfigSaving, setPrimeConfigSaving] = useState(false);
+  const [primeConfigForm, setPrimeConfigForm] = useState({
+    url: "http://127.0.0.1:8081",
+    token: "",
+    clear_token: false,
+  });
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState("");
   const [offset, setOffset] = useState(0);
+  const [copiedEmail, setCopiedEmail] = useState("");
 
   const [importOpen, setImportOpen] = useState(false);
   const [importText, setImportText] = useState("");
@@ -121,11 +311,36 @@ export function MailView() {
   const [masterOpen, setMasterOpen] = useState(false);
   const [masterForm, setMasterForm] = useState({ email: "", app_password: "", imap_host: "imap.mail.me.com", imap_port: 993 });
 
+  const [domainModalOpen, setDomainModalOpen] = useState(false);
+  const [domainForm, setDomainForm] = useState<DomainFormState>(EMPTY_DOMAIN_FORM);
+  const [domainSaving, setDomainSaving] = useState(false);
+  const [domainTesting, setDomainTesting] = useState(false);
+  const [domainTestResult, setDomainTestResult] = useState<DomainProviderTestResult | null>(null);
+  const [domainTestError, setDomainTestError] = useState("");
+  const [busyProviderId, setBusyProviderId] = useState("");
+
+  const [createAddrProvider, setCreateAddrProvider] = useState<DomainMailProvider | null>(null);
+  const [createAddrForm, setCreateAddrForm] = useState({
+    name: "",
+    domain: "",
+    label: "",
+    enable_random_subdomain: false,
+  });
+  const [creatingAddr, setCreatingAddr] = useState(false);
+  const [lastCreatedEmail, setLastCreatedEmail] = useState("");
+
+  const [deleteTarget, setDeleteTarget] = useState<MailAccountRow | null>(null);
+  const [deleteRemoteChecked, setDeleteRemoteChecked] = useState(false);
+  const [deletingAccount, setDeletingAccount] = useState(false);
+
   const [pickEmail, setPickEmail] = useState("");
   const [messages, setMessages] = useState<MailMessage[]>([]);
   const [pickBusy, setPickBusy] = useState(false);
   const [pickError, setPickError] = useState("");
   const pickupRequest = useRef(0);
+  const loadSeqRef = useRef(0);
+  const domainTestSeqRef = useRef(0);
+  const primeSeqRef = useRef(0);
   const closePickup = useCallback(() => {
     pickupRequest.current += 1;
     setPickEmail("");
@@ -134,10 +349,11 @@ export function MailView() {
   const { confirm, confirmNode } = useConfirm();
 
   const load = useCallback(async () => {
+    const seq = ++loadSeqRef.current;
     setLoading(true);
     setError("");
     try {
-      const [accounts, masterList] = await Promise.all([
+      const [accounts, masterList, providerList] = await Promise.all([
         loadAccounts({
           search,
           source: source === "all" ? "" : source,
@@ -145,17 +361,24 @@ export function MailView() {
           offset,
         }),
         loadMasters().catch(() => [] as ICloudMaster[]),
+        loadDomainProviders().catch(() => [] as DomainMailProvider[]),
       ]);
+      if (seq !== loadSeqRef.current) return;
       if (offset > 0 && offset >= accounts.total) {
         setOffset(Math.max(0, Math.ceil(accounts.total / PAGE) - 1) * PAGE);
         return;
       }
       setPayload(accounts);
       setMasters(masterList);
+      setDomainProviders(providerList);
     } catch (err) {
-      setError(err instanceof Error ? err.message : tr("邮箱账号读取失败"));
+      if (seq === loadSeqRef.current) {
+        setError(err instanceof Error ? err.message : tr("邮箱账号读取失败"));
+      }
     } finally {
-      setLoading(false);
+      if (seq === loadSeqRef.current) {
+        setLoading(false);
+      }
     }
   }, [search, source, offset]);
 
@@ -164,17 +387,93 @@ export function MailView() {
     return () => window.clearTimeout(timer);
   }, [load]);
 
+  const refreshPrime = useCallback(async (showErrorToast = false) => {
+    const seq = ++primeSeqRef.current;
+    setPrimeLoading(true);
+    setPrimeError("");
+    try {
+      const [stRes, accRes] = await Promise.allSettled([
+        loadPrimeSettings(),
+        loadPrimeAccounts(),
+      ]);
+      if (seq !== primeSeqRef.current) return;
+      if (stRes.status === "fulfilled") setPrimeSettings(stRes.value);
+      if (accRes.status === "fulfilled") {
+        setPrime(accRes.value);
+        setPrimeError("");
+        setPrimeLoadedOnce(true);
+      } else {
+        const err = accRes.reason;
+        const msg = err instanceof Error ? err.message : tr("iCloud Prime 读取失败");
+        setPrime([]);
+        setPrimeError(msg);
+        setPrimeLoadedOnce(true);
+        if (showErrorToast) toast(msg, true);
+      }
+    } finally {
+      if (seq === primeSeqRef.current) setPrimeLoading(false);
+    }
+  }, []);
+
   useEffect(() => {
-    if (tab !== "icloud" || prime.length) return;
-    void loadPrimeAccounts()
-      .then(setPrime)
-      .catch((err: unknown) => toast(err instanceof Error ? err.message : tr("iCloud Prime 读取失败"), true));
-  }, [tab, prime.length]);
+    if (tab !== "icloud" || primeLoadedOnce) return;
+    void refreshPrime(false);
+  }, [tab, primeLoadedOnce, refreshPrime]);
 
   const rows = payload?.accounts ?? [];
-  const counts = payload?.counts ?? { total: 0, microsoft: 0, icloud: 0 };
+  const counts = payload?.counts ?? { total: 0, microsoft: 0, icloud: 0, domain: 0 };
+  const domainCount = counts.domain ?? 0;
   const total = payload?.total ?? 0;
   const pageEnd = offset + rows.length;
+
+  function openNewDomainProvider() {
+    domainTestSeqRef.current += 1;
+    setDomainTesting(false);
+    setDomainForm({ ...EMPTY_DOMAIN_FORM });
+    setDomainTestResult(null);
+    setDomainTestError("");
+    setDomainModalOpen(true);
+  }
+
+  function openEditDomainProvider(p: DomainMailProvider) {
+    domainTestSeqRef.current += 1;
+    setDomainTesting(false);
+    setDomainForm(providerToForm(p));
+    setDomainTestResult(null);
+    setDomainTestError("");
+    setDomainModalOpen(true);
+  }
+
+  function closeDomainModal() {
+    if (domainSaving) return;
+    domainTestSeqRef.current += 1;
+    setDomainTesting(false);
+    setDomainModalOpen(false);
+  }
+
+  function openCreateDomainAddress(p: DomainMailProvider) {
+    const defaultDom = p.default_domain || p.domains[0] || "";
+    const randSupported = p.random_subdomain_domains.includes(defaultDom);
+    setCreateAddrProvider(p);
+    setLastCreatedEmail("");
+    setCreateAddrForm({
+      name: "",
+      domain: defaultDom,
+      label: "",
+      enable_random_subdomain: p.enable_random_subdomain && randSupported,
+    });
+  }
+
+  async function doCopyEmail(email: string) {
+    const ok = await copyText(email);
+    if (ok) {
+      setCopiedEmail(email);
+      toast(tr("已复制 {0}", email));
+      window.setTimeout(() => setCopiedEmail((cur) => (cur === email ? "" : cur)), 1800);
+    } else {
+      toast(tr("复制失败，请手动复制"), true);
+    }
+  }
 
   async function doImport() {
     if (!importText.trim()) {
@@ -213,7 +512,170 @@ export function MailView() {
     }
   }
 
+  async function doTestDomainModal() {
+    if (!domainForm.base_url.trim()) {
+      setDomainTestError(tr("请先填写 Worker 服务地址"));
+      return;
+    }
+    const seq = ++domainTestSeqRef.current;
+    setDomainTesting(true);
+    setDomainTestError("");
+    setDomainTestResult(null);
+    try {
+      const res = await testDomainProvider({
+        provider_id: domainForm.id || undefined,
+        base_url: domainForm.base_url.trim(),
+        admin_password: domainForm.admin_password,
+        clear_admin_password: domainForm.clear_admin_password,
+        site_password: domainForm.site_password,
+        clear_site_password: domainForm.clear_site_password,
+      });
+      if (seq !== domainTestSeqRef.current) return;
+      setDomainTestResult(res);
+      setDomainForm((prev) => {
+        const nextDefault =
+          prev.default_domain && res.domains.includes(prev.default_domain)
+            ? prev.default_domain
+            : res.default_domains[0] || res.domains[0] || prev.default_domain;
+        const supportsRand = res.random_subdomain_domains.includes(nextDefault);
+        const resolvedUrl = res.base_url || prev.base_url;
+        return {
+          ...prev,
+          base_url: resolvedUrl,
+          probedForUrl: normalizeUiBaseUrl(resolvedUrl),
+          domains: res.domains,
+          random_subdomain_domains: res.random_subdomain_domains,
+          default_domain: nextDefault,
+          enable_random_subdomain: prev.enable_random_subdomain && supportsRand,
+          disable_admin_password_check: res.disable_admin_password_check,
+          server_version: res.version || prev.server_version,
+        };
+      });
+      toast(tr("连接成功，发现 {0} 个可用域名", res.domains.length));
+    } catch (err) {
+      if (seq === domainTestSeqRef.current) {
+        setDomainTestError(err instanceof Error ? err.message : tr("连接测试失败"));
+      }
+    } finally {
+      if (seq === domainTestSeqRef.current) {
+        setDomainTesting(false);
+      }
+    }
+  }
+
+  async function doSaveDomainProvider() {
+    if (!domainForm.base_url.trim()) {
+      toast(tr("请先填写 Worker 服务地址"), true);
+      return;
+    }
+    const normCurrentUrl = normalizeUiBaseUrl(domainForm.base_url);
+    const probeMatchesUrl = Boolean(domainForm.probedForUrl && domainForm.probedForUrl === normCurrentUrl);
+    const parsedLength = Math.max(4, Math.min(30, Number.parseInt(domainForm.name_length, 10) || 10));
+    setDomainSaving(true);
+    try {
+      await saveDomainProvider({
+        id: domainForm.id || undefined,
+        name: domainForm.name.trim(),
+        base_url: domainForm.base_url.trim(),
+        admin_password: domainForm.admin_password,
+        clear_admin_password: domainForm.clear_admin_password,
+        site_password: domainForm.site_password,
+        clear_site_password: domainForm.clear_site_password,
+        default_domain: domainForm.default_domain.trim(),
+        domains: probeMatchesUrl && domainForm.domains.length ? domainForm.domains : undefined,
+        random_subdomain_domains: probeMatchesUrl ? domainForm.random_subdomain_domains : undefined,
+        enable_prefix: domainForm.enable_prefix,
+        enable_random_subdomain: domainForm.enable_random_subdomain,
+        name_prefix: domainForm.name_prefix.trim(),
+        name_length: parsedLength,
+        auto_create_on_lease: domainForm.auto_create_on_lease,
+        enabled: domainForm.enabled,
+        disable_admin_password_check: probeMatchesUrl ? domainForm.disable_admin_password_check : undefined,
+        server_version: probeMatchesUrl && domainForm.server_version ? domainForm.server_version : undefined,
+      });
+      toast(tr("域名邮箱服务已保存"));
+      domainTestSeqRef.current += 1;
+      setDomainModalOpen(false);
+      await load();
+    } catch (err) {
+      toast(err instanceof Error ? err.message : tr("保存失败"), true);
+    } finally {
+      setDomainSaving(false);
+    }
+  }
+
+  async function doQuickTestProvider(p: DomainMailProvider) {
+    setBusyProviderId(p.id);
+    try {
+      const res = await testDomainProvider({ provider_id: p.id, base_url: p.base_url });
+      toast(tr("连接成功，发现 {0} 个可用域名", res.domains.length));
+      await load();
+    } catch (err) {
+      toast(err instanceof Error ? err.message : tr("连接测试失败"), true);
+      await load();
+    } finally {
+      setBusyProviderId("");
+    }
+  }
+
+  async function doSyncDomainProvider(p: DomainMailProvider) {
+    setBusyProviderId(p.id);
+    try {
+      const res = await syncDomainAddresses(p.id, 200);
+      toast(tr("已同步 {0} 个域名邮箱", res.synced ?? 0));
+      await load();
+    } catch (err) {
+      toast(err instanceof Error ? err.message : tr("同步失败"), true);
+    } finally {
+      setBusyProviderId("");
+    }
+  }
+
+  async function doDeleteDomainProvider(p: DomainMailProvider) {
+    const ok = await confirm({
+      title: tr("删除域名邮箱服务 {0}？", p.name || p.host),
+      text: tr("将移除该服务配置与加密密码；已同步到本地的域名邮箱将无法再通过管理接口取件。"),
+      okText: tr("删除"),
+      tone: "danger",
+    });
+    if (!ok) return;
+    try {
+      await deleteDomainProvider(p.id);
+      toast(tr("已删除"));
+      await load();
+    } catch (err) {
+      toast(err instanceof Error ? err.message : tr("删除失败"), true);
+    }
+  }
+
+  async function doCreateDomainAddress() {
+    if (!createAddrProvider) return;
+    setCreatingAddr(true);
+    try {
+      const res = await createDomainAddress({
+        provider_id: createAddrProvider.id,
+        name: createAddrForm.name.trim(),
+        domain: createAddrForm.domain.trim(),
+        label: createAddrForm.label.trim(),
+        enable_random_subdomain: createAddrForm.enable_random_subdomain,
+      });
+      setLastCreatedEmail(res.email);
+      setCreateAddrForm((prev) => ({ ...prev, name: "", label: "" }));
+      toast(tr("已创建 {0}", res.email));
+      await load();
+    } catch (err) {
+      toast(err instanceof Error ? err.message : tr("创建失败"), true);
+    } finally {
+      setCreatingAddr(false);
+    }
+  }
+
   async function doDelete(row: MailAccountRow) {
+    if (row.can_delete_remote) {
+      setDeleteTarget(row);
+      setDeleteRemoteChecked(false);
+      return;
+    }
     const ok = await confirm({
       title: tr("删除 {0}？", row.email),
       text: tr("账号及其凭据会从本地缓存移除，无法撤销。"),
@@ -222,11 +684,26 @@ export function MailView() {
     });
     if (!ok) return;
     try {
-      await deleteAccount(row.email);
+      await deleteAccount(row.email, false);
       toast(tr("已删除"));
       await load();
     } catch (err) {
       toast(err instanceof Error ? err.message : tr("删除失败"), true);
+    }
+  }
+
+  async function doConfirmDeleteRemote() {
+    if (!deleteTarget) return;
+    setDeletingAccount(true);
+    try {
+      const res = await deleteAccount(deleteTarget.email, deleteRemoteChecked);
+      toast(res.remote_deleted ? tr("已从本地与 Cloudflare 服务端删除") : tr("已删除"));
+      setDeleteTarget(null);
+      await load();
+    } catch (err) {
+      toast(err instanceof Error ? err.message : tr("删除失败"), true);
+    } finally {
+      setDeletingAccount(false);
     }
   }
 
@@ -277,10 +754,74 @@ export function MailView() {
     try {
       const res = await createPrimeAlias(id, "jinghong");
       toast(res.alias || res.email ? tr("已创建 {0}", res.alias ?? res.email) : tr("已创建别名"));
+      await load();
     } catch (err) {
       toast(err instanceof Error ? err.message : tr("创建失败"), true);
     }
   }
+
+  function openPrimeConfig() {
+    setPrimeConfigForm({
+      url: primeSettings.icloud_prime_url || "http://127.0.0.1:8081",
+      token: "",
+      clear_token: false,
+    });
+    setPrimeConfigOpen(true);
+  }
+
+  async function doSavePrimeConfig() {
+    const cleanUrl = safeHttpUrl(primeConfigForm.url);
+    if (!cleanUrl) {
+      toast(tr("请输入有效的 http:// 或 https:// 服务地址"), true);
+      return;
+    }
+    setPrimeConfigSaving(true);
+    try {
+      const saved = await savePrimeSettings({
+        icloud_prime_url: cleanUrl,
+        icloud_prime_token: primeConfigForm.clear_token ? undefined : primeConfigForm.token.trim() || undefined,
+        clear_icloud_prime_token: primeConfigForm.clear_token,
+      });
+      setPrimeSettings(saved);
+      setPrimeFrameKey((k) => k + 1);
+      setPrimeConfigOpen(false);
+      toast(tr("iCloud Prime 配置已保存"));
+      await refreshPrime(true);
+    } catch (err) {
+      toast(err instanceof Error ? err.message : tr("保存失败"), true);
+    } finally {
+      setPrimeConfigSaving(false);
+    }
+  }
+
+  const safePrimeUrl = safeHttpUrl(primeSettings.icloud_prime_url) || "http://127.0.0.1:8081";
+  const primeChecking = primeLoading || !primeLoadedOnce;
+  const primeConnected = primeLoadedOnce && !primeError;
+  const canClearSavedPrimeToken =
+    primeSettings.has_icloud_prime_token ||
+    primeSettings.icloud_prime_token_unreadable ||
+    primeSettings.icloud_prime_token_mismatch;
+  const primeConfigUrlChanged = Boolean(
+    safeHttpUrl(primeConfigForm.url) && safeHttpUrl(primeConfigForm.url) !== safePrimeUrl
+  );
+
+  const editingUrlChanged = Boolean(
+    domainForm.id &&
+      domainForm.originalBaseUrl &&
+      normalizeUiBaseUrl(domainForm.base_url) !== normalizeUiBaseUrl(domainForm.originalBaseUrl)
+  );
+  const canClearSavedAdmin =
+    domainForm.has_saved_admin_password || domainForm.admin_password_state === "undecryptable";
+  const canClearSavedSite =
+    domainForm.has_saved_site_password || domainForm.site_password_state === "undecryptable";
+
+  const selectedCreateDomainSupportsRandSub = Boolean(
+    createAddrProvider && createAddrProvider.random_subdomain_domains.includes(createAddrForm.domain)
+  );
+  const modalDomainSupportsRandSub = Boolean(
+    !domainForm.domains.length ||
+      domainForm.random_subdomain_domains.includes(domainForm.default_domain || domainForm.domains[0] || "")
+  );
 
   return (
     <div className="min-h-0 flex-1 overflow-auto">
@@ -289,7 +830,7 @@ export function MailView() {
           <div>
             <h2 className="text-[17px] font-semibold tracking-tight">{tr("邮箱管理")}</h2>
             <p className="mt-0.5 text-[11px] text-tx3">
-              {tr("Microsoft Graph 与 iCloud / Prime 双引擎取件，验证码自动提取。")}
+              {tr("Microsoft Graph、iCloud / Prime 与 Cloudflare 域名邮箱三引擎取件，验证码自动提取。")}
             </p>
           </div>
           <span className="flex-1" />
@@ -297,6 +838,10 @@ export function MailView() {
             <Button size="sm" onClick={() => setImportOpen(true)}>
               <Upload size={13} strokeWidth={1.7} />
               {tr("导入账号")}
+            </Button>
+            <Button size="sm" onClick={openNewDomainProvider}>
+              <Globe size={13} strokeWidth={1.7} />
+              {tr("添加域名邮箱")}
             </Button>
             <Button size="sm" onClick={() => setMasterOpen(true)}>
               <Server size={13} strokeWidth={1.7} />
@@ -315,12 +860,13 @@ export function MailView() {
             onChange={(v) => setTab(v)}
             options={[
               { value: "accounts", label: tr("账号池") },
-              { value: "icloud", label: tr("iCloud 主账号") },
+              { value: "domain", label: tr("域名邮箱") },
+              { value: "icloud", label: tr("iCloud 隐私邮箱") },
             ]}
           />
           <span className="flex-1" />
           <span className="font-mono text-[10px] text-tx3">
-            microsoft {counts.microsoft} · icloud {counts.icloud} {tr("· 共")} {counts.total}
+            microsoft {counts.microsoft} · icloud {counts.icloud} · {tr("域名")} {domainCount} {tr("· 共")} {counts.total}
           </span>
         </div>
 
@@ -343,6 +889,7 @@ export function MailView() {
                   { value: "all", label: tr("全部") },
                   { value: "microsoft", label: "Microsoft" },
                   { value: "icloud", label: "iCloud" },
+                  { value: "domain", label: tr("域名邮箱") },
                 ]}
               />
               <Input
@@ -351,7 +898,7 @@ export function MailView() {
                   setSearch(e.target.value);
                   setOffset(0);
                 }}
-                placeholder={tr("搜索邮箱 / 标签 / 主账号…")}
+                placeholder={tr("搜索邮箱 / 标签 / 来源…")}
                 className="max-w-[260px]"
                 aria-label={tr("搜索邮箱账号")}
               />
@@ -363,10 +910,10 @@ export function MailView() {
                 <thead>
                   <tr>
                     {[
-                      [tr("邮箱 / 标签"), "34%"],
-                      [tr("类型"), "10%"],
+                      [tr("邮箱 / 标签"), "33%"],
+                      [tr("类型"), "12%"],
                       [tr("状态"), "10%"],
-                      [tr("主账号"), "20%"],
+                      [tr("来源 / 主账号"), "19%"],
                       [tr("同步"), "11%"],
                       ["", "15%"],
                     ].map(([label, w]) => (
@@ -392,7 +939,7 @@ export function MailView() {
                           {row.label && <div className="truncate text-[9.5px] text-tx3">{row.label}</div>}
                         </td>
                         <td className="px-2.5 py-2">
-                          <Pill tone="idle">{row.kind || row.source || "—"}</Pill>
+                          <Pill tone={row.source === "domain" ? "accent" : "idle"}>{kindLabel(row)}</Pill>
                         </td>
                         <td className="px-2.5 py-2">
                           <Pill tone={st.tone}>{st.text}</Pill>
@@ -410,6 +957,9 @@ export function MailView() {
                         </td>
                         <td className="px-2.5 py-2">
                           <div className="flex justify-end gap-0.5">
+                            <IconButton label={tr("复制 {0}", row.email)} onClick={() => void doCopyEmail(row.email)}>
+                              {copiedEmail === row.email ? <Check size={13} strokeWidth={1.7} /> : <Copy size={13} strokeWidth={1.7} />}
+                            </IconButton>
                             <IconButton label={tr("取件 {0}", row.email)} onClick={() => void doPickup(row.email)}>
                               <Inbox size={13} strokeWidth={1.7} />
                             </IconButton>
@@ -433,11 +983,16 @@ export function MailView() {
                         ) : (
                           <EmptyState
                             title={search || source !== "all" ? tr("没有匹配的账号") : tr("账号池为空")}
-                            desc={tr("导入 Microsoft OAuth2 记录或 iCloud 隐藏邮箱后即可取件。")}
+                            desc={tr("导入 Microsoft / iCloud / 域名 JWT 账号，或配置 Cloudflare 域名邮箱服务后即可取件。")}
                           >
-                            <Button size="sm" onClick={() => setImportOpen(true)}>
-                              {tr("导入账号")}
-                            </Button>
+                            <div className="flex flex-wrap justify-center gap-1.5">
+                              <Button size="sm" onClick={() => setImportOpen(true)}>
+                                {tr("导入账号")}
+                              </Button>
+                              <Button size="sm" variant="primary" onClick={openNewDomainProvider}>
+                                {tr("配置域名邮箱")}
+                              </Button>
+                            </div>
                           </EmptyState>
                         )}
                       </td>
@@ -461,76 +1016,305 @@ export function MailView() {
           </>
         )}
 
-        {tab === "icloud" && (
-          <div className="grid items-start gap-2.5 lg:grid-cols-2">
-            <Panel title={tr("iCloud 主账号")} extra={tr("{0} 个", masters.length)}>
-              {masters.length ? (
-                masters.map((m) => (
-                  <div key={m.email} className="flex items-center gap-2 border-b border-line py-1.5 last:border-0">
-                    <div className="min-w-0 flex-1">
-                      <div className="truncate font-mono text-[10.5px] text-tx">{m.email}</div>
-                      <div className="text-[9.5px] text-tx3">
-                        {m.imap_host || "imap.mail.me.com"}:{m.imap_port ?? 993} ·{" "}
-                        {m.has_app_password ? tr("已配置专用密码") : tr("缺少专用密码")}
+        {tab === "domain" && (
+          <Panel
+            title={tr("Cloudflare 域名邮箱服务（cloudflare_temp_email）")}
+            extra={tr("{0} 个", domainProviders.length)}
+          >
+            {domainProviders.length ? (
+              <div className="flex flex-col divide-y divide-line">
+                {domainProviders.map((p) => {
+                  const st = providerStatus(p);
+                  const isBusy = busyProviderId === p.id;
+                  const canAdmin = p.has_admin_password || p.disable_admin_password_check;
+                  return (
+                    <div key={p.id} className="flex flex-col gap-2 py-2.5 first:pt-1 last:pb-1">
+                      <div className="flex flex-wrap items-center gap-2">
+                        <div className="min-w-0 flex-1">
+                          <div className="flex flex-wrap items-center gap-1.5">
+                            <span className="truncate text-[12px] font-medium text-tx">{p.name}</span>
+                            <Pill tone={st.tone}>{st.text}</Pill>
+                            {p.auto_create_on_lease && p.enabled && (
+                              <Pill tone="accent">{tr("租用自动创建")}</Pill>
+                            )}
+                          </div>
+                          <div className="mt-0.5 truncate font-mono text-[10px] text-tx3" title={p.base_url}>
+                            {p.base_url}
+                          </div>
+                        </div>
+                        <div className="flex flex-wrap items-center gap-1">
+                          <Button
+                            size="sm"
+                            variant="primary"
+                            disabled={isBusy || !canAdmin}
+                            onClick={() => openCreateDomainAddress(p)}
+                          >
+                            <Plus size={12} strokeWidth={1.7} />
+                            {tr("新建邮箱")}
+                          </Button>
+                          <Button
+                            size="sm"
+                            disabled={isBusy || !canAdmin}
+                            onClick={() => void doSyncDomainProvider(p)}
+                          >
+                            <RefreshCw size={12} strokeWidth={1.7} className={isBusy ? "animate-spin" : undefined} />
+                            {tr("同步地址")}
+                          </Button>
+                          <Button size="sm" disabled={isBusy} onClick={() => void doQuickTestProvider(p)}>
+                            <PlugZap size={12} strokeWidth={1.7} />
+                            {tr("测试")}
+                          </Button>
+                          <IconButton label={tr("编辑 {0}", p.name)} onClick={() => openEditDomainProvider(p)}>
+                            <Pencil size={13} strokeWidth={1.7} />
+                          </IconButton>
+                          <IconButton
+                            label={tr("删除域名邮箱服务 {0}", p.name)}
+                            onClick={() => void doDeleteDomainProvider(p)}
+                            className="hover:bg-danger/12 hover:text-danger"
+                          >
+                            <Trash2 size={13} strokeWidth={1.7} />
+                          </IconButton>
+                        </div>
                       </div>
-                    </div>
-                    <Pill tone={m.has_app_password ? "ok" : "warn"}>
-                      {m.has_app_password ? tr("就绪") : tr("待补全")}
-                    </Pill>
-                    <IconButton
-                      label={tr("删除主账号 {0}", m.email)}
-                      onClick={() => void doDeleteMaster(m.email)}
-                      className="hover:bg-danger/12 hover:text-danger"
-                    >
-                      <Trash2 size={13} strokeWidth={1.7} />
-                    </IconButton>
-                  </div>
-                ))
-              ) : (
-                <EmptyState title={tr("尚未配置主账号")} desc={tr("添加 Apple 应用专用密码后可读取其名下所有隐藏邮箱别名。")}>
-                  <Button size="sm" onClick={() => setMasterOpen(true)}>
-                    <Plus size={13} strokeWidth={1.7} />
-                    {tr("添加主账号")}
-                  </Button>
-                </EmptyState>
-              )}
-            </Panel>
 
-            <Panel title={tr("iCloud Prime 账号")} extra={tr("{0} 个", prime.length)}>
-              {prime.length ? (
-                prime.map((p) => (
-                  <div key={p.id} className="flex items-center gap-2 border-b border-line py-1.5 last:border-0">
-                    <div className="min-w-0 flex-1">
-                      <div className="truncate text-[11px] text-tx">{p.name || p.email || p.id}</div>
-                      <div className="truncate font-mono text-[9.5px] text-tx3">{p.email}</div>
+                      <div className="flex flex-wrap items-center gap-1.5 text-[10px] text-tx3">
+                        {p.domains.length ? (
+                          p.domains.map((dom) => (
+                            <span
+                              key={dom}
+                              className={
+                                dom === p.default_domain
+                                  ? "rounded border border-accent/35 bg-accent/10 px-1.5 py-0.5 font-mono text-[9.5px] text-accent"
+                                  : "rounded border border-line bg-panel2 px-1.5 py-0.5 font-mono text-[9.5px] text-tx2"
+                              }
+                            >
+                              @{dom}
+                              {dom === p.default_domain ? ` · ${tr("默认")}` : ""}
+                            </span>
+                          ))
+                        ) : (
+                          <span>{tr("尚未拉取域名，点击「测试」自动获取服务端域名列表")}</span>
+                        )}
+                        <span className="flex-1" />
+                        <span className="font-mono text-[9.5px] text-tx3">
+                          {p.has_admin_password
+                            ? `${tr("管理密码")}: ${p.masked_admin_password}`
+                            : p.disable_admin_password_check
+                              ? tr("服务端免管理密码")
+                              : tr("未配置管理密码")}
+                          {p.has_site_password ? ` · ${tr("站点密码已配")}` : ""}
+                        </span>
+                      </div>
+
+                      {p.last_error && (
+                        <p className="text-[10px] text-danger" title={p.last_error}>
+                          {p.last_error}
+                        </p>
+                      )}
                     </div>
-                    <Pill tone={p.has_cookies ? "ok" : "warn"}>{p.has_cookies ? tr("已登录") : tr("无 Cookie")}</Pill>
-                    <Button size="sm" onClick={() => void doSyncPrime(p.id)}>
-                      {tr("同步")}
+                  );
+                })}
+              </div>
+            ) : (
+              <EmptyState
+                title={tr("尚未配置域名邮箱服务")}
+                desc={tr(
+                  "接入自建 dreamhunter2333/cloudflare_temp_email Worker 后，支持自动发现域名、按需生成新邮箱、同步地址池与 Catch-All 自动收件。无管理员密码时也可在「导入账号」中直接导入单地址 JWT。"
+                )}
+              >
+                <Button size="sm" variant="primary" onClick={openNewDomainProvider}>
+                  <Plus size={13} strokeWidth={1.7} />
+                  {tr("添加域名邮箱服务")}
+                </Button>
+              </EmptyState>
+            )}
+          </Panel>
+        )}
+
+        {tab === "icloud" && (
+          <div className="flex flex-col gap-2.5">
+            <div className="grid items-start gap-2.5 lg:grid-cols-2">
+              <Panel title={tr("iCloud 主账号")} extra={tr("{0} 个", masters.length)}>
+                {masters.length ? (
+                  masters.map((m) => (
+                    <div key={m.email} className="flex items-center gap-2 border-b border-line py-1.5 last:border-0">
+                      <div className="min-w-0 flex-1">
+                        <div className="truncate font-mono text-[10.5px] text-tx">{m.email}</div>
+                        <div className="text-[9.5px] text-tx3">
+                          {m.imap_host || "imap.mail.me.com"}:{m.imap_port ?? 993} ·{" "}
+                          {m.has_app_password || m.masked_password ? tr("已配置专用密码") : tr("缺少专用密码")}
+                        </div>
+                      </div>
+                      <Pill tone={m.has_app_password || m.masked_password ? "ok" : "warn"}>
+                        {m.has_app_password || m.masked_password ? tr("就绪") : tr("待补全")}
+                      </Pill>
+                      <IconButton
+                        label={tr("删除主账号 {0}", m.email)}
+                        onClick={() => void doDeleteMaster(m.email)}
+                        className="hover:bg-danger/12 hover:text-danger"
+                      >
+                        <Trash2 size={13} strokeWidth={1.7} />
+                      </IconButton>
+                    </div>
+                  ))
+                ) : (
+                  <EmptyState title={tr("尚未配置主账号")} desc={tr("添加 Apple 应用专用密码后可读取其名下所有隐藏邮箱别名。")}>
+                    <Button size="sm" onClick={() => setMasterOpen(true)}>
+                      <Plus size={13} strokeWidth={1.7} />
+                      {tr("添加主账号")}
                     </Button>
-                    <Button size="sm" onClick={() => void doCreateAlias(p.id)}>
-                      {tr("建别名")}
+                  </EmptyState>
+                )}
+              </Panel>
+
+              <Panel title={tr("iCloud Prime 管理台")} extra={tr("{0} 个", prime.length)}>
+                <div className="mb-2.5 rounded-md border border-line bg-panel2 px-2.5 py-2">
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    <span className="text-[11.5px] font-medium text-tx">iCloud Prime</span>
+                    <Pill tone="accent">{tr("开源配套")}</Pill>
+                    <Pill tone={primeChecking ? "idle" : primeConnected ? "ok" : primeError ? "warn" : "idle"}>
+                      {primeChecking ? tr("检测中…") : primeConnected ? tr("已连接") : tr("未连接")}
+                    </Pill>
+                    <span className="flex-1" />
+                    <a
+                      href={ICLOUD_PRIME_REPO_URL}
+                      target="_blank"
+                      rel="noreferrer noopener"
+                      className="inline-flex items-center gap-1 font-mono text-[10px] text-accent hover:underline"
+                    >
+                      JamesZhaoY/icloud-prime
+                      <ExternalLink size={10} strokeWidth={1.7} />
+                    </a>
+                  </div>
+                  <p className="mt-1 text-[10px] leading-relaxed text-tx3">
+                    {tr("自建 iCloud 隐藏邮箱管理项目：支持多账号管理、两阶段 Apple ID 登录、批量/定时建别名与固定取件链接。")}
+                  </p>
+                  <div className="mt-2 flex flex-wrap items-center gap-1.5">
+                    <Button
+                      size="sm"
+                      variant={primeEmbedOpen ? "primary" : "outline"}
+                      onClick={() => setPrimeEmbedOpen((v) => !v)}
+                    >
+                      <AppWindow size={12} strokeWidth={1.7} />
+                      {primeEmbedOpen ? tr("收起内嵌管理台") : tr("展开内嵌管理台")}
+                    </Button>
+                    <Button size="sm" onClick={openPrimeConfig}>
+                      <Settings2 size={12} strokeWidth={1.7} />
+                      {tr("配置服务")}
+                    </Button>
+                    <Button size="sm" disabled={primeLoading} onClick={() => void refreshPrime(true)}>
+                      <RefreshCw size={12} strokeWidth={1.7} className={primeLoading ? "animate-spin" : undefined} />
+                      {tr("重新检测")}
+                    </Button>
+                    <a
+                      href={safePrimeUrl}
+                      target="_blank"
+                      rel="noreferrer noopener"
+                      className="inline-flex h-6 items-center gap-1 rounded-md border border-line-strong px-2 text-[10.5px] text-tx2 transition-colors hover:bg-accent/10 hover:text-tx"
+                    >
+                      <ExternalLink size={11} strokeWidth={1.7} />
+                      {tr("新窗口打开")}
+                    </a>
+                  </div>
+                  <div className="mt-1.5 truncate font-mono text-[9.5px] text-tx3" title={safePrimeUrl}>
+                    {tr("服务地址")}: {safePrimeUrl}
+                    {primeSettings.has_icloud_prime_token
+                      ? ` · Token ${primeSettings.masked_icloud_prime_token}`
+                      : primeSettings.icloud_prime_token_unreadable
+                        ? ` · ${tr("已存密文无法解密，请重填或清除")}`
+                        : ""}
+                  </div>
+                </div>
+
+                {prime.length ? (
+                  <>
+                    {prime.map((p) => (
+                      <div key={p.id} className="flex items-center gap-2 border-b border-line py-1.5 last:border-0">
+                        <div className="min-w-0 flex-1">
+                          <div className="truncate text-[11px] text-tx">{p.name || p.email || p.id}</div>
+                          <div className="truncate font-mono text-[9.5px] text-tx3">{p.email}</div>
+                        </div>
+                        <Pill tone={p.has_cookies ? "ok" : "warn"}>{p.has_cookies ? tr("已登录") : tr("无 Cookie")}</Pill>
+                        <Button size="sm" onClick={() => void doSyncPrime(p.id)}>
+                          {tr("同步")}
+                        </Button>
+                        <Button size="sm" onClick={() => void doCreateAlias(p.id)}>
+                          {tr("建别名")}
+                        </Button>
+                      </div>
+                    ))}
+                    <p className="mt-2 text-[9.5px] text-tx3">{tr("同步会把别名写入账号池，可在「账号池」中取件。")}</p>
+                  </>
+                ) : (
+                  <div className="py-1.5 text-[10.5px] text-tx3">
+                    {primeChecking
+                      ? tr("正在检测本地 iCloud Prime 服务…")
+                      : primeError
+                        ? tr("暂未连上 {0}。部署或启动 iCloud Prime 后点击「重新检测」即可同步别名，或直接展开内嵌管理台。", safePrimeUrl)
+                        : tr("服务已连通，尚未添加 iCloud 账号，可展开内嵌管理台完成 Apple ID 登录。")}
+                  </div>
+                )}
+              </Panel>
+            </div>
+
+            {primeEmbedOpen && (
+              <Panel
+                title={tr("iCloud Prime 内嵌管理台")}
+                extra={
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    <span className="hidden font-mono text-[9.5px] text-tx3 sm:inline">{safePrimeUrl}</span>
+                    <Button size="sm" onClick={() => setPrimeFrameKey((k) => k + 1)}>
+                      <RefreshCw size={11} strokeWidth={1.7} />
+                      {tr("刷新")}
+                    </Button>
+                    <a
+                      href={safePrimeUrl}
+                      target="_blank"
+                      rel="noreferrer noopener"
+                      className="inline-flex h-6 items-center gap-1 rounded-md border border-line-strong px-2 text-[10.5px] text-tx2 transition-colors hover:bg-accent/10 hover:text-tx"
+                    >
+                      <ExternalLink size={11} strokeWidth={1.7} />
+                      {tr("新窗口打开")}
+                    </a>
+                    <a
+                      href={ICLOUD_PRIME_REPO_URL}
+                      target="_blank"
+                      rel="noreferrer noopener"
+                      className="inline-flex h-6 items-center gap-1 rounded-md border border-line-strong px-2 text-[10.5px] text-tx2 transition-colors hover:bg-accent/10 hover:text-tx"
+                    >
+                      GitHub
+                      <ExternalLink size={11} strokeWidth={1.7} />
+                    </a>
+                    <Button size="sm" onClick={() => setPrimeEmbedOpen(false)}>
+                      {tr("收起")}
                     </Button>
                   </div>
-                ))
-              ) : (
-                <div className="py-3 text-[10.5px] text-tx3">
-                  {tr("未检测到 Prime 账号。该能力依赖外部 iCloud Prime 服务，未部署时此项为空属正常。")}
+                }
+              >
+                <div className="overflow-hidden rounded-md border border-line bg-bg">
+                  <iframe
+                    key={`${safePrimeUrl}:${primeFrameKey}`}
+                    src={safePrimeUrl}
+                    title="iCloud Prime"
+                    referrerPolicy="no-referrer"
+                    className="h-[680px] w-full border-0 bg-bg"
+                  />
                 </div>
-              )}
-              {!!prime.length && (
-                <p className="mt-2 text-[9.5px] text-tx3">{tr("同步会把别名写入账号池，可在「账号池」中取件。")}</p>
-              )}
-            </Panel>
+                <p className="mt-1.5 text-[9.5px] text-tx3">
+                  {tr("提示：若页面空白，请确认 iCloud Prime 已在 {0} 启动；若设置了远端访问令牌，请在内嵌页设置中或「配置服务」中填写同一 Token。", safePrimeUrl)}
+                </p>
+              </Panel>
+            )}
           </div>
         )}
       </div>
 
+      {/* 取件弹窗 */}
       <Dialog
         open={Boolean(pickEmail)}
         onClose={closePickup}
         title={tr("取件 {0}", pickEmail)}
-        description={tr("收件箱 + 垃圾箱，最近 10 封")}
+        description={tr("最近 10 封邮件（自动提取验证码与验证链接）")}
         width={520}
         footer={
           <>
@@ -552,17 +1336,48 @@ export function MailView() {
           ) : messages.length ? (
             messages.map((msg) => <MessageCard key={`${msg.folder}:${msg.id}`} msg={msg} />)
           ) : (
-            <EmptyState title={tr("没有读到邮件")} desc={tr("收件箱与垃圾箱中暂无最近邮件。")} />
+            <EmptyState title={tr("没有读到邮件")} desc={tr("邮箱中暂无最近邮件。")} />
           )}
         </div>
       </Dialog>
 
+      {/* 域名邮箱删除确认（可选远端删除） */}
+      <Dialog
+        open={Boolean(deleteTarget)}
+        onClose={() => !deletingAccount && setDeleteTarget(null)}
+        title={tr("删除 {0}？", deleteTarget?.email ?? "")}
+        description={tr("默认仅移除本机缓存记录，不影响 Cloudflare 服务端已收邮件。")}
+        footer={
+          <>
+            <Button size="sm" disabled={deletingAccount} onClick={() => setDeleteTarget(null)}>
+              {tr("取消")}
+            </Button>
+            <Button size="sm" variant="danger" disabled={deletingAccount} onClick={() => void doConfirmDeleteRemote()}>
+              {deletingAccount ? tr("删除中…") : tr("删除")}
+            </Button>
+          </>
+        }
+      >
+        <label className="mt-3 flex cursor-pointer items-start gap-2 rounded-md border border-line bg-panel2 px-2.5 py-2 text-[11px] text-tx2">
+          <input
+            type="checkbox"
+            checked={deleteRemoteChecked}
+            onChange={(e) => setDeleteRemoteChecked(e.target.checked)}
+            className="mt-0.5 accent-danger"
+          />
+          <span>{tr("同时从 Cloudflare 服务端删除该地址与邮件（不可恢复）")}</span>
+        </label>
+      </Dialog>
+
+      {/* 导入账号弹窗 */}
       <Dialog
         open={importOpen}
         onClose={() => setImportOpen(false)}
         title={tr("导入邮箱账号")}
-        description={tr("每行一条。支持 Microsoft 4 段 / 3 段、iCloud Pickup URL、iCloud IMAP，以及 Maildesk JSON 数组。")}
-        width={520}
+        description={tr(
+          "每行一条。支持 Microsoft 4/3 段、iCloud Pickup/IMAP、域名邮箱 JWT（邮箱----https://Worker地址----JWT[----站点密码]），以及 Maildesk JSON 数组。"
+        )}
+        width={540}
         footer={
           <>
             <Button size="sm" onClick={() => setImportOpen(false)}>
@@ -579,7 +1394,11 @@ export function MailView() {
             rows={8}
             value={importText}
             onChange={(e) => setImportText(e.target.value)}
-            placeholder={"email----password----client_id----refresh_token\nalias@icloud.com----https://.../api/pickup/<64hex>"}
+            placeholder={
+              "email----password----client_id----refresh_token\n" +
+              "alias@icloud.com----https://.../api/pickup/<64hex>\n" +
+              "user@example.com----https://mail-api.example.com----eyJhbGci..."
+            }
             className="font-mono text-[10.5px]"
             aria-label={tr("导入内容")}
           />
@@ -592,6 +1411,7 @@ export function MailView() {
                 { value: "auto", label: tr("自动") },
                 { value: "microsoft", label: "Microsoft" },
                 { value: "icloud", label: "iCloud" },
+                { value: "domain", label: tr("域名邮箱") },
               ]}
             />
             {!!masters.length && (
@@ -613,6 +1433,369 @@ export function MailView() {
         </div>
       </Dialog>
 
+      {/* 添加 / 编辑域名邮箱服务弹窗 */}
+      <Dialog
+        open={domainModalOpen}
+        onClose={closeDomainModal}
+        title={domainForm.id ? tr("编辑域名邮箱服务") : tr("添加域名邮箱服务")}
+        description={tr("兼容 dreamhunter2333/cloudflare_temp_email 部署的 Worker API，密码使用本机主密钥加密保存。")}
+        width={520}
+        footer={
+          <>
+            <Button size="sm" disabled={domainSaving} onClick={closeDomainModal}>
+              {tr("取消")}
+            </Button>
+            <Button size="sm" variant="primary" disabled={domainSaving} onClick={() => void doSaveDomainProvider()}>
+              {domainSaving ? tr("保存中…") : tr("保存")}
+            </Button>
+          </>
+        }
+      >
+        <div className="mt-3 flex max-h-[65dvh] flex-col gap-2.5 overflow-y-auto pr-0.5">
+          <div className="grid gap-2 sm:grid-cols-2">
+            <label className="flex flex-col gap-1 text-[10px] text-tx3">
+              {tr("服务名称（可选）")}
+              <Input
+                value={domainForm.name}
+                onChange={(e) => setDomainForm({ ...domainForm, name: e.target.value })}
+                placeholder={tr("例如：主域名邮箱")}
+              />
+            </label>
+            <label className="flex flex-col gap-1 text-[10px] text-tx3">
+              {tr("Worker API 地址（HTTPS）")}
+              <Input
+                value={domainForm.base_url}
+                onChange={(e) => {
+                  const nextUrl = e.target.value;
+                  const nextNorm = normalizeUiBaseUrl(nextUrl);
+                  domainTestSeqRef.current += 1;
+                  setDomainTesting(false);
+                  setDomainTestResult(null);
+                  setDomainTestError("");
+                  setDomainForm((prev) => {
+                    const urlSwitched = Boolean(prev.probedForUrl && prev.probedForUrl !== nextNorm);
+                    return {
+                      ...prev,
+                      base_url: nextUrl,
+                      ...(urlSwitched
+                        ? {
+                            probedForUrl: "",
+                            domains: [],
+                            random_subdomain_domains: [],
+                            default_domain: "",
+                            server_version: "",
+                            disable_admin_password_check: false,
+                          }
+                        : {}),
+                    };
+                  });
+                }}
+                placeholder="https://mail-api.example.com"
+                className="font-mono"
+              />
+            </label>
+          </div>
+
+          {editingUrlChanged && (
+            <p className="rounded border border-amber/30 bg-amber/10 px-2 py-1 text-[10px] text-amber">
+              {tr("已修改服务地址：为防止凭据外发，旧密码不会被复用，请重新填写或点击下方清除旧密码。")}
+            </p>
+          )}
+
+          <div className="grid gap-2 sm:grid-cols-2">
+            <label className="flex flex-col gap-1 text-[10px] text-tx3">
+              <span className="flex items-center justify-between gap-1">
+                <span>{tr("管理员密码（x-admin-auth）")}</span>
+                {canClearSavedAdmin && (
+                  <button
+                    type="button"
+                    onClick={() =>
+                      setDomainForm((f) => ({
+                        ...f,
+                        clear_admin_password: !f.clear_admin_password,
+                        admin_password: "",
+                      }))
+                    }
+                    className="text-[9.5px] text-accent hover:underline"
+                  >
+                    {domainForm.clear_admin_password ? tr("撤销清除") : tr("清除已存密码")}
+                  </button>
+                )}
+              </span>
+              <Input
+                type="password"
+                value={domainForm.admin_password}
+                disabled={domainForm.clear_admin_password}
+                onChange={(e) =>
+                  setDomainForm({ ...domainForm, admin_password: e.target.value, clear_admin_password: false })
+                }
+                placeholder={
+                  domainForm.clear_admin_password
+                    ? tr("保存后将清除管理员密码")
+                    : domainForm.admin_password_state === "undecryptable"
+                      ? tr("已存密文无法解密，请重填或清除")
+                      : domainForm.has_saved_admin_password && !editingUrlChanged
+                        ? tr("已保存（{0}），留空不变", domainForm.masked_admin_password)
+                        : tr("对应 Worker ADMIN_PASSWORDS")
+                }
+              />
+            </label>
+
+            <label className="flex flex-col gap-1 text-[10px] text-tx3">
+              <span className="flex items-center justify-between gap-1">
+                <span>{tr("站点访问密码（可选，x-custom-auth）")}</span>
+                {canClearSavedSite && (
+                  <button
+                    type="button"
+                    onClick={() =>
+                      setDomainForm((f) => ({
+                        ...f,
+                        clear_site_password: !f.clear_site_password,
+                        site_password: "",
+                      }))
+                    }
+                    className="text-[9.5px] text-accent hover:underline"
+                  >
+                    {domainForm.clear_site_password ? tr("撤销清除") : tr("清除")}
+                  </button>
+                )}
+              </span>
+              <Input
+                type="password"
+                value={domainForm.site_password}
+                disabled={domainForm.clear_site_password}
+                onChange={(e) =>
+                  setDomainForm({ ...domainForm, site_password: e.target.value, clear_site_password: false })
+                }
+                placeholder={
+                  domainForm.clear_site_password
+                    ? tr("保存后将清除站点密码")
+                    : domainForm.site_password_state === "undecryptable"
+                      ? tr("已存密文无法解密，请重填或清除")
+                      : domainForm.has_saved_site_password && !editingUrlChanged
+                        ? tr("已保存（{0}），留空不变", domainForm.masked_site_password)
+                        : tr("站点开启 PASSWORDS 时填写")
+                }
+              />
+            </label>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2">
+            <Button size="sm" disabled={domainTesting} onClick={() => void doTestDomainModal()}>
+              <PlugZap size={12} strokeWidth={1.7} />
+              {domainTesting ? tr("测试中…") : tr("测试连接并拉取域名")}
+            </Button>
+            {domainTestResult && (
+              <span className="text-[10px] text-teal">
+                {tr(
+                  "已连通 · {0} 个域名{1}",
+                  domainTestResult.domains.length,
+                  domainTestResult.version ? ` · ${domainTestResult.version}` : ""
+                )}
+              </span>
+            )}
+            {domainTestError && <span className="text-[10px] text-danger">{domainTestError}</span>}
+          </div>
+
+          <div className="grid gap-2 sm:grid-cols-3">
+            <label className="flex flex-col gap-1 text-[10px] text-tx3 sm:col-span-1">
+              {tr("默认域名")}
+              {domainForm.domains.length > 0 ? (
+                <select
+                  value={domainForm.default_domain}
+                  onChange={(e) => {
+                    const nextDom = e.target.value;
+                    setDomainForm((prev) => ({
+                      ...prev,
+                      default_domain: nextDom,
+                      enable_random_subdomain:
+                        prev.enable_random_subdomain && prev.random_subdomain_domains.includes(nextDom),
+                    }));
+                  }}
+                  className="h-[29px] rounded-md border border-line-strong bg-bg px-2 font-mono text-[11px] text-tx"
+                >
+                  {domainForm.domains.map((dom) => (
+                    <option key={dom} value={dom}>
+                      {dom}
+                    </option>
+                  ))}
+                </select>
+              ) : (
+                <Input
+                  value={domainForm.default_domain}
+                  onChange={(e) => setDomainForm({ ...domainForm, default_domain: e.target.value })}
+                  placeholder="example.com"
+                  className="font-mono"
+                />
+              )}
+            </label>
+
+            <label className="flex flex-col gap-1 text-[10px] text-tx3">
+              {tr("随机名前缀（可选）")}
+              <Input
+                value={domainForm.name_prefix}
+                onChange={(e) => setDomainForm({ ...domainForm, name_prefix: e.target.value })}
+                placeholder="jh"
+                className="font-mono"
+              />
+            </label>
+
+            <label className="flex flex-col gap-1 text-[10px] text-tx3">
+              {tr("随机名长度（4–30）")}
+              <Input
+                type="number"
+                min={4}
+                max={30}
+                value={domainForm.name_length}
+                onChange={(e) => setDomainForm({ ...domainForm, name_length: e.target.value })}
+                onBlur={() =>
+                  setDomainForm((prev) => ({
+                    ...prev,
+                    name_length: String(Math.max(4, Math.min(30, Number.parseInt(prev.name_length, 10) || 10))),
+                  }))
+                }
+              />
+            </label>
+          </div>
+
+          <div className="flex flex-col gap-1.5 rounded-md border border-line bg-panel2 px-2.5 py-2">
+            <div className="flex items-center justify-between gap-2 text-[11px] text-tx2">
+              <span>{tr("Agent 租用时自动创建新域名邮箱")}</span>
+              <Switch
+                on={domainForm.auto_create_on_lease}
+                onToggle={() => setDomainForm((f) => ({ ...f, auto_create_on_lease: !f.auto_create_on_lease }))}
+                label={tr("Agent 租用时自动创建新域名邮箱")}
+              />
+            </div>
+            <div className="flex items-center justify-between gap-2 text-[11px] text-tx2">
+              <span>{tr("启用服务端全局前缀（enablePrefix）")}</span>
+              <Switch
+                on={domainForm.enable_prefix}
+                onToggle={() => setDomainForm((f) => ({ ...f, enable_prefix: !f.enable_prefix }))}
+                label={tr("启用服务端全局前缀")}
+              />
+            </div>
+            <div className="flex items-center justify-between gap-2 text-[11px] text-tx2">
+              <div className="min-w-0">
+                <div>{tr("默认启用随机二级域名")}</div>
+                {domainForm.domains.length > 0 && !modalDomainSupportsRandSub && (
+                  <div className="text-[9.5px] text-amber">
+                    {tr("服务端未对当前域名启用 RANDOM_SUBDOMAIN_DOMAINS")}
+                  </div>
+                )}
+              </div>
+              <Switch
+                on={domainForm.enable_random_subdomain}
+                onToggle={() =>
+                  setDomainForm((f) => ({ ...f, enable_random_subdomain: !f.enable_random_subdomain }))
+                }
+                label={tr("默认启用随机二级域名")}
+              />
+            </div>
+            <div className="flex items-center justify-between gap-2 text-[11px] text-tx2">
+              <span>{tr("启用该域名邮箱服务")}</span>
+              <Switch
+                on={domainForm.enabled}
+                onToggle={() => setDomainForm((f) => ({ ...f, enabled: !f.enabled }))}
+                label={tr("启用该域名邮箱服务")}
+              />
+            </div>
+          </div>
+        </div>
+      </Dialog>
+
+      {/* 新建域名邮箱弹窗 */}
+      <Dialog
+        open={Boolean(createAddrProvider)}
+        onClose={() => !creatingAddr && setCreateAddrProvider(null)}
+        title={tr("新建域名邮箱 · {0}", createAddrProvider?.name ?? "")}
+        description={tr("用户名留空将由系统自动生成安全随机前缀，创建后自动写入本地账号池。")}
+        width={440}
+        footer={
+          <>
+            <Button size="sm" disabled={creatingAddr} onClick={() => setCreateAddrProvider(null)}>
+              {bilingual("关闭", "Close")}
+            </Button>
+            <Button size="sm" variant="primary" disabled={creatingAddr} onClick={() => void doCreateDomainAddress()}>
+              {creatingAddr ? tr("创建中…") : tr("立即创建")}
+            </Button>
+          </>
+        }
+      >
+        <div className="mt-3 flex flex-col gap-2">
+          <label className="flex flex-col gap-1 text-[10px] text-tx3">
+            {tr("域名")}
+            {createAddrProvider && createAddrProvider.domains.length > 0 ? (
+              <select
+                value={createAddrForm.domain}
+                onChange={(e) => {
+                  const nextDom = e.target.value;
+                  const canRand = Boolean(createAddrProvider?.random_subdomain_domains.includes(nextDom));
+                  setCreateAddrForm((prev) => ({
+                    ...prev,
+                    domain: nextDom,
+                    enable_random_subdomain: prev.enable_random_subdomain && canRand,
+                  }));
+                }}
+                className="h-[29px] rounded-md border border-line-strong bg-bg px-2 font-mono text-[11px] text-tx"
+              >
+                {createAddrProvider.domains.map((dom) => (
+                  <option key={dom} value={dom}>
+                    @{dom}
+                  </option>
+                ))}
+              </select>
+            ) : (
+              <Input
+                value={createAddrForm.domain}
+                onChange={(e) => setCreateAddrForm({ ...createAddrForm, domain: e.target.value })}
+                placeholder="example.com"
+                className="font-mono"
+              />
+            )}
+          </label>
+          <label className="flex flex-col gap-1 text-[10px] text-tx3">
+            {tr("用户名（可选，留空自动随机）")}
+            <Input
+              value={createAddrForm.name}
+              onChange={(e) => setCreateAddrForm({ ...createAddrForm, name: e.target.value })}
+              placeholder={tr("例如：signup01（留空自动生成）")}
+              className="font-mono"
+            />
+          </label>
+          <label className="flex flex-col gap-1 text-[10px] text-tx3">
+            {tr("备注标签（可选）")}
+            <Input
+              value={createAddrForm.label}
+              onChange={(e) => setCreateAddrForm({ ...createAddrForm, label: e.target.value })}
+              placeholder={tr("例如：测试站点 A")}
+            />
+          </label>
+          {selectedCreateDomainSupportsRandSub && (
+            <div className="flex items-center justify-between gap-2 rounded-md border border-line bg-panel2 px-2.5 py-1.5 text-[11px] text-tx2">
+              <span>{tr("使用随机二级域名")}</span>
+              <Switch
+                on={createAddrForm.enable_random_subdomain}
+                onToggle={() =>
+                  setCreateAddrForm((f) => ({ ...f, enable_random_subdomain: !f.enable_random_subdomain }))
+                }
+                label={tr("使用随机二级域名")}
+              />
+            </div>
+          )}
+          {lastCreatedEmail && (
+            <div className="flex items-center gap-2 rounded-md border border-teal/30 bg-teal/10 px-2.5 py-1.5">
+              <span className="min-w-0 flex-1 truncate font-mono text-[11px] text-teal">{lastCreatedEmail}</span>
+              <Button size="sm" onClick={() => void doCopyEmail(lastCreatedEmail)}>
+                <Copy size={11} strokeWidth={1.7} />
+                {tr("复制")}
+              </Button>
+            </div>
+          )}
+        </div>
+      </Dialog>
+
+      {/* 添加 iCloud 主账号弹窗 */}
       <Dialog
         open={masterOpen}
         onClose={() => setMasterOpen(false)}
@@ -663,6 +1846,87 @@ export function MailView() {
                 onChange={(e) => setMasterForm({ ...masterForm, imap_port: Number(e.target.value) || 993 })}
               />
             </label>
+          </div>
+        </div>
+      </Dialog>
+
+      {/* iCloud Prime 服务配置弹窗 */}
+      <Dialog
+        open={primeConfigOpen}
+        onClose={() => !primeConfigSaving && setPrimeConfigOpen(false)}
+        title={tr("配置 iCloud Prime 服务")}
+        description={tr("接入自建 JamesZhaoY/icloud-prime 实例，支持本机 127.0.0.1:8081 或局域网/公网地址。")}
+        width={440}
+        footer={
+          <>
+            <Button size="sm" disabled={primeConfigSaving} onClick={() => setPrimeConfigOpen(false)}>
+              {tr("取消")}
+            </Button>
+            <Button size="sm" variant="primary" disabled={primeConfigSaving} onClick={() => void doSavePrimeConfig()}>
+              {primeConfigSaving ? tr("保存中…") : tr("保存并检测")}
+            </Button>
+          </>
+        }
+      >
+        <div className="mt-3 flex flex-col gap-2">
+          <label className="flex flex-col gap-1 text-[10px] text-tx3">
+            {tr("服务地址")}
+            <Input
+              value={primeConfigForm.url}
+              onChange={(e) => setPrimeConfigForm({ ...primeConfigForm, url: e.target.value })}
+              placeholder="http://127.0.0.1:8081"
+              className="font-mono"
+            />
+          </label>
+          {primeConfigUrlChanged && canClearSavedPrimeToken && (
+            <p className="rounded border border-amber/30 bg-amber/10 px-2 py-1 text-[10px] text-amber">
+              {tr("已修改服务地址：为防止令牌外发，旧令牌不会被复用，请重新填写或点击下方清除原令牌。")}
+            </p>
+          )}
+          <label className="flex flex-col gap-1 text-[10px] text-tx3">
+            <span className="flex items-center justify-between gap-1">
+              <span>{tr("API 访问令牌（可选，ICLOUD_PRIME_API_TOKEN）")}</span>
+              {canClearSavedPrimeToken && (
+                <button
+                  type="button"
+                  onClick={() =>
+                    setPrimeConfigForm((f) => ({ ...f, clear_token: !f.clear_token, token: "" }))
+                  }
+                  className="text-[9.5px] text-accent hover:underline"
+                >
+                  {primeConfigForm.clear_token ? tr("撤销清除") : tr("清除")}
+                </button>
+              )}
+            </span>
+            <Input
+              type="password"
+              value={primeConfigForm.token}
+              disabled={primeConfigForm.clear_token}
+              onChange={(e) => setPrimeConfigForm({ ...primeConfigForm, token: e.target.value, clear_token: false })}
+              placeholder={
+                primeConfigForm.clear_token
+                  ? tr("保存后将清除访问令牌")
+                  : primeSettings.icloud_prime_token_unreadable
+                    ? tr("已存密文无法解密，请重填或清除")
+                    : primeSettings.icloud_prime_token_mismatch
+                      ? tr("原令牌绑定其他地址，请重填或清除")
+                      : primeSettings.has_icloud_prime_token && !primeConfigUrlChanged
+                        ? tr("已保存（{0}），留空不变", primeSettings.masked_icloud_prime_token)
+                        : tr("本机回环默认可留空")
+              }
+            />
+          </label>
+          <div className="pt-0.5 text-[10px] text-tx3">
+            {tr("部署文档与源码：")}
+            <a
+              href={ICLOUD_PRIME_REPO_URL}
+              target="_blank"
+              rel="noreferrer noopener"
+              className="ml-1 inline-flex items-center gap-0.5 font-mono text-accent hover:underline"
+            >
+              {ICLOUD_PRIME_REPO_URL}
+              <ExternalLink size={10} strokeWidth={1.7} />
+            </a>
           </div>
         </div>
       </Dialog>

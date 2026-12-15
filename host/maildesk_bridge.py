@@ -1,4 +1,4 @@
-"""Native Built-in Dual-Mailbox Engine (Microsoft Graph OAuth2 + iCloud IMAP/Pickup/Prime) with Lease Locking & Sanitization."""
+"""Native Built-in Tri-Mailbox Engine (Microsoft Graph OAuth2 + iCloud IMAP/Pickup/Prime + Cloudflare Temp Email) with Lease Locking & Sanitization."""
 
 from __future__ import annotations
 
@@ -9,6 +9,7 @@ import email.message
 import email.utils
 import html
 import imaplib
+import json
 import os
 import re
 import time
@@ -19,7 +20,20 @@ from typing import Any
 
 import httpx
 
-from .state_db import HostStateStore
+from .cf_temp_email import (
+    MAX_RAW_EMAIL_CHARS,
+    CfTempEmailClient,
+    CfTempEmailError,
+    normalize_cf_email_base_url,
+    normalize_domain_name,
+    parse_cf_timestamp,
+)
+from .state_db import (
+    DEFAULT_ICLOUD_PRIME_URL,
+    HostStateStore,
+    normalize_icloud_prime_url,
+    validate_icloud_prime_token,
+)
 
 GRAPH_ROOT = "https://graph.microsoft.com/v1.0/me"
 MS_TOKEN_ENDPOINT = "https://login.microsoftonline.com/common/oauth2/v2.0/token"
@@ -219,10 +233,16 @@ def _build_normalized_message(
 
 
 class MaildeskScopedGateway:
-    """Built-in Workbench Mail Manager supporting Microsoft Graph OAuth2 & iCloud (IMAP / Pickup / Prime) natively."""
+    """Built-in Workbench Mail Manager supporting Microsoft Graph OAuth2, iCloud, and Cloudflare Temp Email natively."""
 
-    def __init__(self, store: HostStateStore) -> None:
+    def __init__(
+        self,
+        store: HostStateStore,
+        *,
+        cf_client: CfTempEmailClient | None = None,
+    ) -> None:
         self.store = store
+        self.cf_client = cf_client or CfTempEmailClient()
         self._ms_token_cache: dict[str, dict[str, Any]] = {}
 
     @staticmethod
@@ -230,24 +250,44 @@ class MaildeskScopedGateway:
         s = (url or "").strip().rstrip("/")
         if not s or os.environ.get("WORKBENCH_IN_DOCKER") != "1":
             return s
-        return s.replace("://127.0.0.1:", "://host.docker.internal:").replace(
-            "://localhost:", "://host.docker.internal:"
-        )
+        try:
+            parsed = urllib.parse.urlsplit(s)
+            host = (parsed.hostname or "").strip().lower()
+            if host not in ("127.0.0.1", "localhost", "::1"):
+                return s
+            port = parsed.port
+            userinfo = ""
+            if parsed.username is not None:
+                userinfo = parsed.username
+                if parsed.password is not None:
+                    userinfo += f":{parsed.password}"
+                userinfo += "@"
+            netloc = f"{userinfo}host.docker.internal:{port}" if port is not None else f"{userinfo}host.docker.internal"
+            return urllib.parse.urlunsplit((parsed.scheme, netloc, parsed.path, parsed.query, parsed.fragment)).rstrip("/")
+        except ValueError:
+            return s
+
+    @property
+    def _raw_icloud_prime_url(self) -> str:
+        raw = str(self.store.get_settings().get("icloud_prime_url") or DEFAULT_ICLOUD_PRIME_URL)
+        return normalize_icloud_prime_url(raw)
 
     @property
     def icloud_prime_url(self) -> str:
-        return self._docker_host_url(str(self.store.get_settings().get("icloud_prime_url") or "http://127.0.0.1:8081"))
+        return self._docker_host_url(self._raw_icloud_prime_url)
 
     def count_by_kind(self) -> dict[str, int]:
         with self.store._lock, self.store._connect() as conn:
             rows = conn.execute("SELECT source, COUNT(*) AS cnt FROM mail_accounts GROUP BY source").fetchall()
-        counts = {"total": 0, "microsoft": 0, "icloud": 0}
+        counts = {"total": 0, "microsoft": 0, "icloud": 0, "domain": 0}
         for r in rows:
             src = (r["source"] or "").lower()
             c = int(r["cnt"])
             counts["total"] += c
             if src == "icloud":
                 counts["icloud"] += c
+            elif src == "domain":
+                counts["domain"] += c
             else:
                 counts["microsoft"] += c
         return counts
@@ -266,6 +306,8 @@ class MaildeskScopedGateway:
             clauses.append("source = 'hotmail'")
         elif src_filter == "icloud":
             clauses.append("source = 'icloud'")
+        elif src_filter in ("domain", "cf_temp_email", "cloudflare"):
+            clauses.append("source = 'domain'")
 
         where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
         with self.store._lock, self.store._connect() as conn:
@@ -274,17 +316,66 @@ class MaildeskScopedGateway:
                 f"SELECT * FROM mail_accounts {where_sql} ORDER BY synced_at DESC, email ASC LIMIT ? OFFSET ?",
                 [*params, limit, offset],
             ).fetchall()
+
+        accounts = [dict(r) for r in rows]
+        domain_providers = self.store.list_cf_temp_email_providers()
+        admin_provider_ids = {
+            p["id"]
+            for p in domain_providers
+            if p.get("has_admin_password") or p.get("disable_admin_password_check")
+        }
+        domain_emails = [a["email"] for a in accounts if (a.get("source") or "").lower() == "domain"]
+        if domain_emails:
+            meta_map = self.store.get_mailbox_meta_map(domain_emails)
+            for acc in accounts:
+                m = meta_map.get(acc["email"])
+                if not m:
+                    continue
+                pid = str(m.get("provider_id") or "")
+                rid = m.get("remote_address_id")
+                acc["provider_id"] = pid
+                acc["can_delete_remote"] = bool(
+                    m.get("kind") == "cf_temp_email"
+                    and pid in admin_provider_ids
+                    and isinstance(rid, int)
+                    and not isinstance(rid, bool)
+                    and rid > 0
+                )
+
         return {
             "total": total,
             "counts": self.count_by_kind(),
             "icloud_masters": self.store.list_icloud_masters(),
-            "accounts": [dict(r) for r in rows],
+            "domain_providers": domain_providers,
+            "accounts": accounts,
         }
 
     # --- Optional iCloud Prime Integration (List Accounts, Sync Hide-My-Email Aliases, Create Alias) ---
-    def _icloud_prime_headers(self) -> dict[str, str]:
-        tok = self.store.get_icloud_prime_token()
-        parsed = urllib.parse.urlsplit(self.icloud_prime_url)
+    @staticmethod
+    def _parse_json_dict(resp: httpx.Response, *, context: str) -> dict[str, Any]:
+        if not resp.content:
+            return {}
+        try:
+            data = resp.json()
+        except ValueError:
+            raise RuntimeError(f"{context}返回非 JSON 响应 (HTTP {resp.status_code})，请确认服务地址指向 iCloud Prime 实例") from None
+        if not isinstance(data, dict):
+            raise RuntimeError(f"{context}返回格式无效 (HTTP {resp.status_code})")
+        return data
+
+    def _icloud_prime_headers(self, *, base_url: str = "", target_url: str = "") -> dict[str, str]:
+        settings = self.store.get_settings()
+        if settings.get("icloud_prime_token_unreadable"):
+            raise RuntimeError("已保存的 iCloud Prime 访问令牌无法解密，请在「配置服务」中重新填写或清除")
+        raw_base = base_url or self._raw_icloud_prime_url
+        tok = self.store.get_icloud_prime_token(service_url=raw_base)
+        if tok:
+            try:
+                tok = validate_icloud_prime_token(tok)
+            except ValueError as exc:
+                raise RuntimeError(str(exc)) from exc
+        eff_url = target_url or self._docker_host_url(raw_base)
+        parsed = urllib.parse.urlsplit(eff_url)
         host_hdr = parsed.netloc or "127.0.0.1:8081"
         headers: dict[str, str] = {
             "Host": host_hdr,
@@ -295,13 +386,21 @@ class MaildeskScopedGateway:
         return headers
 
     async def list_icloud_prime_accounts(self) -> list[dict[str, Any]]:
-        async with httpx.AsyncClient(timeout=12.0, trust_env=False) as client:
-            resp = await client.get(f"{self.icloud_prime_url}/api/accounts", headers=self._icloud_prime_headers())
-        payload = resp.json() if resp.content else {}
+        raw_base = self._raw_icloud_prime_url
+        eff_url = self._docker_host_url(raw_base)
+        headers = self._icloud_prime_headers(base_url=raw_base, target_url=eff_url)
+        async with httpx.AsyncClient(timeout=12.0, trust_env=False, follow_redirects=False) as client:
+            resp = await client.get(f"{eff_url}/api/accounts", headers=headers)
+        payload = self._parse_json_dict(resp, context="连接 iCloud Prime 失败：")
         if resp.status_code != 200 or not payload.get("success"):
             raise RuntimeError(payload.get("message") or f"连接 iCloud Prime 失败 (HTTP {resp.status_code})")
         out = []
-        for row in payload.get("data") or []:
+        rows = payload.get("data")
+        if not isinstance(rows, list):
+            rows = []
+        for row in rows:
+            if not isinstance(row, dict):
+                continue
             out.append(
                 {
                     "id": row.get("id", ""),
@@ -317,31 +416,37 @@ class MaildeskScopedGateway:
         acc_id = account_id.strip()
         if not acc_id:
             raise ValueError("缺少 iCloud Prime account_id")
-        async with httpx.AsyncClient(timeout=20.0, trust_env=False) as client:
+        raw_base = self._raw_icloud_prime_url
+        eff_url = self._docker_host_url(raw_base)
+        headers = self._icloud_prime_headers(base_url=raw_base, target_url=eff_url)
+        async with httpx.AsyncClient(timeout=20.0, trust_env=False, follow_redirects=False) as client:
             resp = await client.get(
-                f"{self.icloud_prime_url}/api/aliases",
+                f"{eff_url}/api/aliases",
                 params={"account_id": acc_id, "refresh": "1"},
-                headers=self._icloud_prime_headers(),
+                headers=headers,
             )
-        payload = resp.json() if resp.content else {}
+        payload = self._parse_json_dict(resp, context="拉取 iCloud 别名失败：")
         if resp.status_code != 200 or not payload.get("success"):
             raise RuntimeError(payload.get("message") or f"拉取 iCloud 别名失败 (HTTP {resp.status_code})")
 
-        aliases = (payload.get("data") or {}).get("aliases") or []
+        data_obj = payload.get("data")
+        aliases = (data_obj.get("aliases") if isinstance(data_obj, dict) else None) or []
         now = time.time()
         synced = 0
         with self.store._lock:
             cred_items: list[tuple[str, dict[str, Any]]] = []
             db_rows = []
             for row in aliases:
-                if not row.get("active", True):
+                if not isinstance(row, dict) or not row.get("active", True):
                     continue
                 addr = str(row.get("email") or "").strip().lower()
                 if not addr or "@" not in addr:
                     continue
                 p_url = str(row.get("pickup_url") or "").strip()
-                if p_url and p_url.startswith("/"):
-                    p_url = f"{self.icloud_prime_url}{p_url}"
+                if p_url.startswith("//"):
+                    p_url = ""
+                elif p_url.startswith("/"):
+                    p_url = f"{raw_base}{p_url}"
                 cred_items.append(
                     (
                         addr,
@@ -379,22 +484,26 @@ class MaildeskScopedGateway:
         acc_id = account_id.strip()
         if not acc_id:
             raise ValueError("请选择 iCloud Prime 账号")
-        headers = {**self._icloud_prime_headers(), "Content-Type": "application/json"}
-        async with httpx.AsyncClient(timeout=25.0, trust_env=False) as client:
+        raw_base = self._raw_icloud_prime_url
+        eff_url = self._docker_host_url(raw_base)
+        headers = {**self._icloud_prime_headers(base_url=raw_base, target_url=eff_url), "Content-Type": "application/json"}
+        async with httpx.AsyncClient(timeout=25.0, trust_env=False, follow_redirects=False) as client:
             resp = await client.post(
-                f"{self.icloud_prime_url}/api/create",
+                f"{eff_url}/api/create",
                 headers=headers,
                 json={"account_id": acc_id, "label": label},
             )
-        payload = resp.json() if resp.content else {}
+        payload = self._parse_json_dict(resp, context="创建 iCloud 隐藏邮箱失败：")
         if resp.status_code != 200 or not payload.get("success"):
             raise RuntimeError(payload.get("message") or f"创建 iCloud 隐藏邮箱失败 (HTTP {resp.status_code})")
 
-        data = payload.get("data") or {}
+        data = payload.get("data") if isinstance(payload.get("data"), dict) else {}
         addr = str(data.get("email") or "").strip().lower()
         p_url = str(data.get("pickup_url") or "").strip()
-        if p_url and p_url.startswith("/"):
-            p_url = f"{self.icloud_prime_url}{p_url}"
+        if p_url.startswith("//"):
+            p_url = ""
+        elif p_url.startswith("/"):
+            p_url = f"{raw_base}{p_url}"
 
         if addr:
             with self.store._lock:
@@ -421,6 +530,429 @@ class MaildeskScopedGateway:
                     )
         return {"email": addr, "account_id": acc_id, "pickup_url": p_url}
 
+    # --- Engine 3: Cloudflare Temp Email (dreamhunter2333/cloudflare_temp_email) ---
+    @staticmethod
+    def _parse_cf_raw_rows(
+        raw_rows: list[dict[str, Any]],
+        *,
+        include_sanitized_body: bool,
+    ) -> list[dict[str, Any]]:
+        out: list[dict[str, Any]] = []
+        seen_ids: set[str] = set()
+        for row in raw_rows:
+            if not isinstance(row, dict):
+                continue
+            mid = str(row.get("id") or row.get("message_id") or uuid.uuid4().hex[:8]).strip()
+            if mid in seen_ids:
+                continue
+            seen_ids.add(mid)
+
+            raw_text = str(row.get("raw") or "")
+            if len(raw_text) > MAX_RAW_EMAIL_CHARS:
+                raw_text = raw_text[:MAX_RAW_EMAIL_CHARS]
+
+            subj = ""
+            from_display = ""
+            recv_ts = 0.0
+            recv_iso = ""
+            raw_content = ""
+            preview = ""
+
+            if raw_text:
+                parsed_msg = py_email.message_from_bytes(raw_text.encode("utf-8", errors="replace"))
+                subj = _decode_mime_header(parsed_msg.get("Subject"))
+                from_raw = _decode_mime_header(parsed_msg.get("From"))
+                _, parsed_from = py_email.utils.parseaddr(from_raw)
+                from_display = parsed_from or from_raw
+
+                date_hdr = parsed_msg.get("Date") or ""
+                if date_hdr:
+                    try:
+                        dt = py_email.utils.parsedate_to_datetime(date_hdr)
+                        if dt.tzinfo is None:
+                            dt = dt.replace(tzinfo=timezone.utc)
+                        dt_utc = dt.astimezone(timezone.utc)
+                        recv_ts = dt_utc.timestamp()
+                        recv_iso = dt_utc.isoformat().replace("+00:00", "Z")
+                    except Exception:
+                        recv_ts = 0.0
+                raw_content, preview = _extract_mime_body(parsed_msg)
+                if not raw_content and not preview:
+                    raw_content = raw_text[:4000]
+                    preview = raw_text[:400]
+
+            if not from_display:
+                raw_src = str(row.get("source") or "").strip()
+                _, parsed_src = py_email.utils.parseaddr(raw_src)
+                from_display = parsed_src or raw_src
+
+            if recv_ts <= 0:
+                fb_ts, fb_iso = parse_cf_timestamp(row.get("created_at"))
+                if fb_ts > 0:
+                    recv_ts = fb_ts
+                    recv_iso = fb_iso
+                elif not recv_iso and fb_iso:
+                    recv_iso = fb_iso
+
+            out.append(
+                _build_normalized_message(
+                    msg_id=mid,
+                    folder="inbox",
+                    subject=subj,
+                    from_addr=from_display,
+                    received_at=recv_iso,
+                    received_epoch=recv_ts,
+                    raw_content=raw_content,
+                    preview=preview,
+                    include_sanitized_body=include_sanitized_body,
+                )
+            )
+        return out
+
+    def _select_auto_create_cf_provider(self, domain: str = "") -> dict[str, Any] | None:
+        want_domain = normalize_domain_name(domain) if domain else ""
+        providers = self.store.list_cf_temp_email_providers(include_secrets=True)
+        for p in providers:
+            if not p.get("enabled") or not p.get("auto_create_on_lease"):
+                continue
+            if not (p.get("admin_password") or p.get("disable_admin_password_check")):
+                continue
+            if want_domain:
+                p_domains = list(p.get("domains") or [])
+                if p.get("default_domain") and p["default_domain"] not in p_domains:
+                    p_domains.append(p["default_domain"])
+                if want_domain not in p_domains:
+                    continue
+            return p
+        return None
+
+    def _find_catchall_cf_provider(self, email_addr: str) -> dict[str, Any] | None:
+        if "@" not in email_addr:
+            return None
+        dom = email_addr.rsplit("@", 1)[1].strip().lower()
+        if not dom:
+            return None
+        for p in self.store.list_cf_temp_email_providers(include_secrets=True):
+            if not p.get("enabled"):
+                continue
+            if not (p.get("admin_password") or p.get("disable_admin_password_check")):
+                continue
+            p_domains = set(p.get("domains") or [])
+            if p.get("default_domain"):
+                p_domains.add(p["default_domain"])
+            if dom in p_domains:
+                return p
+            rand_domains = p.get("random_subdomain_domains") or []
+            if any(dom.endswith(f".{rd}") for rd in rand_domains):
+                return p
+        return None
+
+    async def test_cf_email_provider(
+        self,
+        *,
+        base_url: str,
+        provider_id: str = "",
+        admin_password: str = "",
+        clear_admin_password: bool = False,
+        site_password: str = "",
+        clear_site_password: bool = False,
+    ) -> dict[str, Any]:
+        norm_base = normalize_cf_email_base_url(base_url)
+        existing = (
+            self.store.get_cf_temp_email_provider(provider_id, include_secrets=True)
+            if (provider_id or "").strip()
+            else None
+        )
+        same_url = bool(existing and existing.get("base_url") == norm_base)
+
+        if clear_admin_password:
+            eff_admin = ""
+        elif (admin_password or "").strip():
+            eff_admin = admin_password.strip()
+        elif same_url and existing:
+            if existing.get("admin_password_state") == "undecryptable":
+                raise CfTempEmailError("已保存的管理员密码无法解密，请重新填写后再测试", code="ADMIN_AUTH_INVALID")
+            eff_admin = str(existing.get("admin_password") or "")
+        else:
+            eff_admin = ""
+
+        if clear_site_password:
+            eff_site = ""
+        elif (site_password or "").strip():
+            eff_site = site_password.strip()
+        elif same_url and existing:
+            if existing.get("site_password_state") == "undecryptable":
+                raise CfTempEmailError("已保存的站点访问密码无法解密，请重新填写后再测试", code="SITE_AUTH_INVALID")
+            eff_site = str(existing.get("site_password") or "")
+        else:
+            eff_site = ""
+
+        try:
+            probe = await self.cf_client.test_connection(
+                norm_base,
+                admin_password=eff_admin,
+                site_password=eff_site,
+            )
+        except Exception as exc:
+            if same_url and existing:
+                self.store.update_cf_temp_email_provider_probe(existing["id"], last_error=str(exc))
+            raise
+
+        if same_url and existing:
+            default_dom = existing.get("default_domain") or (probe["default_domains"][0] if probe["default_domains"] else "")
+            self.store.update_cf_temp_email_provider_probe(
+                existing["id"],
+                domains=probe["domains"],
+                random_subdomain_domains=probe["random_subdomain_domains"],
+                default_domain=default_dom,
+                server_version=probe["version"],
+                disable_admin_password_check=probe["disable_admin_password_check"],
+                last_error="",
+            )
+        return probe
+
+    async def create_cf_email_address(
+        self,
+        provider_id: str,
+        *,
+        name: str = "",
+        domain: str = "",
+        label: str = "",
+        enable_prefix: bool | None = None,
+        enable_random_subdomain: bool | None = None,
+    ) -> dict[str, Any]:
+        provider = self.store.get_cf_temp_email_provider(provider_id, include_secrets=True)
+        if not provider:
+            raise ValueError("未找到指定的域名邮箱服务配置")
+        if provider.get("admin_password_state") == "undecryptable":
+            raise RuntimeError("该域名邮箱服务的管理员密码无法解密，请重新保存后再试")
+        if not provider.get("admin_password") and not provider.get("disable_admin_password_check"):
+            raise RuntimeError("该域名邮箱服务未配置管理员密码（x-admin-auth），无法自动新建地址")
+
+        target_domain = normalize_domain_name(domain) if domain else (provider.get("default_domain") or "")
+        if not target_domain and provider.get("domains"):
+            target_domain = provider["domains"][0]
+        use_prefix = provider.get("enable_prefix", True) if enable_prefix is None else bool(enable_prefix)
+        rand_allowed = set(provider.get("random_subdomain_domains") or [])
+        if enable_random_subdomain is None:
+            # Only enable random subdomain automatically when the server explicitly advertises support for this domain.
+            use_rand_sub = bool(provider.get("enable_random_subdomain", False)) and (
+                not provider.get("domains") or target_domain in rand_allowed
+            )
+        else:
+            use_rand_sub = bool(enable_random_subdomain)
+
+        created = await self.cf_client.create_address(
+            provider["base_url"],
+            admin_password=str(provider.get("admin_password") or ""),
+            site_password=str(provider.get("site_password") or ""),
+            name=name,
+            domain=target_domain,
+            enable_prefix=use_prefix,
+            enable_random_subdomain=use_rand_sub,
+            name_prefix=str(provider.get("name_prefix") or ""),
+            name_length=int(provider.get("name_length") or 10),
+        )
+        addr = created["address"]
+        addr_domain = addr.rsplit("@", 1)[1] if "@" in addr else target_domain
+        final_label = (label or "").strip()[:60] or (f"域名邮箱 · {addr_domain}" if addr_domain else "域名邮箱")
+        cred_payload: dict[str, Any] = {
+            "kind": "cf_temp_email",
+            "provider_id": provider["id"],
+            "base_url": provider["base_url"],
+            "remote_address_id": created.get("address_id"),
+            "jwt_enc": self.store.encrypt_secret(created["jwt"]) if created.get("jwt") else "",
+        }
+        now = time.time()
+        with self.store._lock:
+            self.store.upsert_mailbox_credentials([(addr, cred_payload)])
+            with self.store._connect() as conn:
+                conn.execute(
+                    """
+                    INSERT INTO mail_accounts (email, source, kind, master_email, label, status, last_error, has_token, synced_at)
+                    VALUES (?, 'domain', 'cf_temp_email', ?, ?, 'ready', '', 1, ?)
+                    ON CONFLICT(email) DO UPDATE SET
+                        source='domain',
+                        kind='cf_temp_email',
+                        master_email=excluded.master_email,
+                        label=CASE WHEN excluded.label != '' THEN excluded.label ELSE mail_accounts.label END,
+                        status='ready',
+                        last_error='',
+                        has_token=1,
+                        synced_at=excluded.synced_at
+                    """,
+                    (addr, provider["host"], final_label, now),
+                )
+        self.store.log_audit(
+            "mailbox",
+            "create_cf_address",
+            {"email": addr, "provider_id": provider["id"], "domain": addr_domain},
+        )
+        return {
+            "email": addr,
+            "address_id": created.get("address_id"),
+            "provider_id": provider["id"],
+            "domain": addr_domain,
+            "label": final_label,
+        }
+
+    async def sync_cf_email_addresses(self, provider_id: str, *, max_count: int = 200) -> dict[str, Any]:
+        provider = self.store.get_cf_temp_email_provider(provider_id, include_secrets=True)
+        if not provider:
+            raise ValueError("未找到指定的域名邮箱服务配置")
+        if provider.get("admin_password_state") == "undecryptable":
+            raise RuntimeError("该域名邮箱服务的管理员密码无法解密，请重新保存后再试")
+        if not provider.get("admin_password") and not provider.get("disable_admin_password_check"):
+            raise RuntimeError("该域名邮箱服务未配置管理员密码（x-admin-auth），无法同步地址列表")
+
+        cap = max(1, min(int(max_count or 200), 500))
+        offset = 0
+        remote_total = 0
+        collected: list[tuple[str, int | None]] = []
+        seen_addrs: set[str] = set()
+        pages = 0
+        max_pages = max(20, (cap // 25) + 5)
+
+        while len(collected) < cap and pages < max_pages:
+            pages += 1
+            page_size = min(100, cap - len(collected))
+            res = await self.cf_client.list_addresses(
+                provider["base_url"],
+                admin_password=str(provider.get("admin_password") or ""),
+                site_password=str(provider.get("site_password") or ""),
+                limit=page_size,
+                offset=offset,
+            )
+            if offset == 0:
+                remote_total = int(res.get("count") or 0)
+            rows = res.get("results") or []
+            if not rows:
+                break
+            page_added = 0
+            for row in rows:
+                if not isinstance(row, dict):
+                    continue
+                addr = str(row.get("name") or "").strip().lower()
+                if not addr or "@" not in addr or len(addr) > 254 or addr in seen_addrs:
+                    continue
+                seen_addrs.add(addr)
+                raw_id = row.get("id")
+                rid = int(raw_id) if isinstance(raw_id, int) and not isinstance(raw_id, bool) else None
+                collected.append((addr, rid))
+                page_added += 1
+            offset += len(rows)
+            if page_added == 0 or len(rows) < page_size:
+                break
+            if remote_total and offset >= remote_total:
+                break
+
+        now = time.time()
+        synced = 0
+        if collected:
+            emails = [a for a, _ in collected]
+            existing_creds: dict[str, dict[str, Any]] = {}
+            with self.store._lock, self.store._connect_mail_vault() as vconn:
+                placeholders = ",".join("?" for _ in emails)
+                for vr in vconn.execute(
+                    f"SELECT email, cred_json FROM mail_credentials WHERE email IN ({placeholders})",
+                    emails,
+                ).fetchall():
+                    try:
+                        parsed = json.loads(vr["cred_json"])
+                        if isinstance(parsed, dict):
+                            existing_creds[str(vr["email"])] = parsed
+                    except Exception:
+                        continue
+
+            cred_items: list[tuple[str, dict[str, Any]]] = []
+            db_rows: list[tuple[str, str, str, str, str, int, float]] = []
+            for addr, rid in collected:
+                prev = existing_creds.get(addr, {})
+                addr_domain = addr.rsplit("@", 1)[1] if "@" in addr else ""
+                cred_items.append(
+                    (
+                        addr,
+                        {
+                            "kind": "cf_temp_email",
+                            "provider_id": provider["id"],
+                            "base_url": provider["base_url"],
+                            "remote_address_id": rid if rid is not None else prev.get("remote_address_id"),
+                            "jwt_enc": str(prev.get("jwt_enc") or ""),
+                        },
+                    )
+                )
+                lbl = f"域名邮箱 · {addr_domain}" if addr_domain else "域名邮箱"
+                db_rows.append((addr, "domain", "cf_temp_email", provider["host"], lbl, 1, now))
+                synced += 1
+
+            with self.store._lock:
+                self.store.upsert_mailbox_credentials(cred_items)
+                with self.store._connect() as conn:
+                    conn.executemany(
+                        """
+                        INSERT INTO mail_accounts (email, source, kind, master_email, label, status, last_error, has_token, synced_at)
+                        VALUES (?, ?, ?, ?, ?, 'ready', '', ?, ?)
+                        ON CONFLICT(email) DO UPDATE SET
+                            source='domain',
+                            kind='cf_temp_email',
+                            master_email=excluded.master_email,
+                            label=CASE WHEN mail_accounts.label != '' THEN mail_accounts.label ELSE excluded.label END,
+                            status='ready',
+                            last_error='',
+                            has_token=1,
+                            synced_at=excluded.synced_at
+                        """,
+                        db_rows,
+                    )
+
+        self.store.log_audit(
+            "mailbox",
+            "sync_cf_addresses",
+            {"provider_id": provider["id"], "synced": synced, "remote_total": remote_total},
+        )
+        return {"provider_id": provider["id"], "synced": synced, "remote_total": remote_total}
+
+    async def delete_mailbox(self, email: str, *, delete_remote: bool = False) -> dict[str, Any]:
+        addr = email.strip().lower()
+        remote_deleted = False
+        if delete_remote:
+            _, cred = self.store.get_mailbox_credential(addr)
+            if cred.get("kind") == "cf_temp_email":
+                rid = cred.get("remote_address_id")
+                pid = str(cred.get("provider_id") or "")
+                provider = self.store.get_cf_temp_email_provider(pid, include_secrets=True) if pid else None
+                if not isinstance(rid, int) or isinstance(rid, bool) or rid <= 0:
+                    raise CfTempEmailError("该地址缺少远端地址 ID，无法同步删除远端记录", code="INVALID_ADDRESS_ID")
+                if not provider:
+                    raise CfTempEmailError(
+                        "所属域名邮箱服务已移除，无法删除远端地址（请取消勾选远端删除以仅删本地）",
+                        code="ADMIN_AUTH_REQUIRED",
+                    )
+                if provider.get("admin_password_state") == "undecryptable":
+                    raise CfTempEmailError(
+                        "所属域名邮箱服务的管理员密码无法解密，无法删除远端地址",
+                        code="ADMIN_AUTH_INVALID",
+                    )
+                if not (provider.get("admin_password") or provider.get("disable_admin_password_check")):
+                    raise CfTempEmailError(
+                        "所属域名邮箱服务未配置管理员密码，无法删除远端地址",
+                        code="ADMIN_AUTH_REQUIRED",
+                    )
+                remote_deleted = await self.cf_client.delete_address_admin(
+                    provider["base_url"],
+                    address_id=rid,
+                    admin_password=str(provider.get("admin_password") or ""),
+                    site_password=str(provider.get("site_password") or ""),
+                )
+        deleted = self.store.delete_mailbox(addr)
+        if deleted or remote_deleted:
+            self.store.log_audit(
+                "mailbox",
+                "delete",
+                {"email": addr, "deleted": deleted, "remote_deleted": remote_deleted},
+            )
+        return {"deleted": deleted, "remote_deleted": remote_deleted}
+
     # --- Atomic Mailbox Leasing ---
     async def lease_address(
         self,
@@ -429,56 +961,124 @@ class MaildeskScopedGateway:
         strategy: str = "cursor",
         specific_email: str = "",
         provider: str = "any",
+        domain: str = "",
     ) -> dict[str, Any]:
-        """Atomically allocate 1 unused email address (`any` | `microsoft` | `icloud`) for `target_scope`."""
+        """Atomically allocate 1 unused email address (`any` | `microsoft` | `icloud` | `domain`) for `target_scope`."""
         scope = (target_scope or "general").strip().lower()
         prov = (provider or "any").strip().lower()
+        raw_domain = (domain or "").strip().lstrip("@")
+        req_domain = normalize_domain_name(raw_domain) if raw_domain else ""
+        if raw_domain and not req_domain:
+            raise ValueError(f"指定的邮箱域名格式无效: {domain}")
         chosen_email = ""
+        lease_id = ""
+        auto_created = False
+
+        if prov in ("domain", "cf_temp_email", "cloudflare") and not specific_email.strip():
+            cf_provider = self._select_auto_create_cf_provider(domain=req_domain)
+            if cf_provider is not None:
+                created = await self.create_cf_email_address(
+                    cf_provider["id"],
+                    domain=req_domain,
+                    label=f"自动租用 · {scope[:24]}",
+                )
+                chosen_email = created["email"]
+                auto_created = True
 
         src_clause = ""
         if prov in ("microsoft", "hotmail", "outlook"):
             src_clause = "AND a.source = 'hotmail'"
         elif prov == "icloud":
             src_clause = "AND a.source = 'icloud'"
+        elif prov in ("domain", "cf_temp_email", "cloudflare"):
+            src_clause = "AND a.source = 'domain'"
 
-        with self.store._lock, self.store._connect() as conn:
-            if specific_email.strip():
-                chosen_email = specific_email.strip().lower()
-            else:
-                order_clause = "RANDOM()" if strategy == "random" else "a.email ASC"
-                row = conn.execute(
-                    f"""
-                    SELECT a.email FROM mail_accounts a
-                    WHERE a.has_token = 1
-                      AND a.status != 'invalid'
-                      {src_clause}
-                      AND NOT EXISTS (
-                          SELECT 1 FROM mail_leases l
-                          WHERE l.email = a.email AND l.target_scope = ? AND l.status != 'released'
-                      )
-                    ORDER BY {order_clause}
-                    LIMIT 1
+        domain_clause = "AND a.email LIKE ?" if req_domain else ""
+        query_params: list[Any] = [scope]
+        if req_domain:
+            query_params.insert(0, f"%@{req_domain}")
+
+        if chosen_email:
+            with self.store._lock, self.store._connect() as conn:
+                lease_id = f"mail_{uuid.uuid4().hex[:10]}"
+                conn.execute(
+                    """
+                    INSERT INTO mail_leases (id, email, target_scope, status, leased_at)
+                    VALUES (?, ?, ?, 'leased', ?)
                     """,
-                    (scope,),
-                ).fetchone()
-                if row:
-                    chosen_email = row["email"]
+                    (lease_id, chosen_email, scope, time.time()),
+                )
+        else:
+            # Atomic pool SELECT + INSERT within a single lock & connection to prevent concurrent double-lease.
+            with self.store._lock, self.store._connect() as conn:
+                if specific_email.strip():
+                    chosen_email = specific_email.strip().lower()
+                else:
+                    order_clause = "RANDOM()" if strategy == "random" else "a.email ASC"
+                    row = conn.execute(
+                        f"""
+                        SELECT a.email FROM mail_accounts a
+                        WHERE a.has_token = 1
+                          AND a.status != 'invalid'
+                          {src_clause}
+                          {domain_clause}
+                          AND NOT EXISTS (
+                              SELECT 1 FROM mail_leases l
+                              WHERE l.email = a.email AND l.target_scope = ? AND l.status != 'released'
+                          )
+                        ORDER BY {order_clause}
+                        LIMIT 1
+                        """,
+                        query_params,
+                    ).fetchone()
+                    if row:
+                        chosen_email = row["email"]
+                if chosen_email:
+                    lease_id = f"mail_{uuid.uuid4().hex[:10]}"
+                    conn.execute(
+                        """
+                        INSERT INTO mail_leases (id, email, target_scope, status, leased_at)
+                        VALUES (?, ?, ?, 'leased', ?)
+                        """,
+                        (lease_id, chosen_email, scope, time.time()),
+                    )
 
-            if not chosen_email:
-                raise RuntimeError(f"邮箱库中暂无可用的未占用邮箱（分类: {prov}，作用域: {scope}），请先在「邮箱管理」导入账号。")
+        if not chosen_email and prov == "any" and not specific_email.strip():
+            cf_provider = self._select_auto_create_cf_provider(domain=req_domain)
+            if cf_provider is not None:
+                created = await self.create_cf_email_address(
+                    cf_provider["id"],
+                    domain=req_domain,
+                    label=f"自动租用 · {scope[:24]}",
+                )
+                chosen_email = created["email"]
+                auto_created = True
+                with self.store._lock, self.store._connect() as conn:
+                    lease_id = f"mail_{uuid.uuid4().hex[:10]}"
+                    conn.execute(
+                        """
+                        INSERT INTO mail_leases (id, email, target_scope, status, leased_at)
+                        VALUES (?, ?, ?, 'leased', ?)
+                        """,
+                        (lease_id, chosen_email, scope, time.time()),
+                    )
 
-            lease_id = f"mail_{uuid.uuid4().hex[:10]}"
-            now = time.time()
-            conn.execute(
-                """
-                INSERT INTO mail_leases (id, email, target_scope, status, leased_at)
-                VALUES (?, ?, ?, 'leased', ?)
-                """,
-                (lease_id, chosen_email, scope, now),
+        if not chosen_email or not lease_id:
+            raise RuntimeError(
+                f"邮箱库中暂无可用的未占用邮箱（分类: {prov}，作用域: {scope}），请先在「邮箱管理」导入账号或配置域名邮箱服务。"
             )
 
-        self.store.log_audit("mailbox", "lease", {"lease_id": lease_id, "email": chosen_email, "scope": scope})
-        return {"lease_id": lease_id, "email": chosen_email, "target_scope": scope}
+        self.store.log_audit(
+            "mailbox",
+            "lease",
+            {"lease_id": lease_id, "email": chosen_email, "scope": scope, "auto_created": auto_created},
+        )
+        return {
+            "lease_id": lease_id,
+            "email": chosen_email,
+            "target_scope": scope,
+            "auto_created": auto_created,
+        }
 
     # --- Engine 1: Native Microsoft Graph OAuth2 Token Exchange & Mail Reading ---
     async def _get_microsoft_access_token(
@@ -733,20 +1333,35 @@ class MaildeskScopedGateway:
 
         raw_messages: list[dict[str, Any]] = []
         if pickup_url:
-            async with httpx.AsyncClient(timeout=20.0) as client:
+            if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in pickup_url):
+                raise RuntimeError("iCloud 取件链接包含非法控制字符")
+            parsed_pick = urllib.parse.urlsplit(pickup_url)
+            if (parsed_pick.scheme or "").lower() not in ("http", "https") or not parsed_pick.netloc:
+                raise RuntimeError("iCloud 取件链接格式无效")
+            # Validate scheme/host/port against the same SSRF boundary (preserving pickup query params).
+            try:
+                normalize_icloud_prime_url(f"{parsed_pick.scheme}://{parsed_pick.netloc}")
+            except ValueError as exc:
+                raise RuntimeError(f"iCloud 取件链接不安全: {exc}") from exc
+            pick_host = (parsed_pick.hostname or "").strip().lower()
+            use_trust_env = pick_host not in ("127.0.0.1", "localhost", "::1", "host.docker.internal")
+            async with httpx.AsyncClient(timeout=20.0, trust_env=use_trust_env, follow_redirects=False) as client:
                 resp = await client.get(
                     pickup_url,
                     params={"limit": str(min(max(top, 1), 30)), "days": "14", "body": "1", "format": "json"},
                 )
-            payload = resp.json() if resp.content else {}
+            payload = self._parse_json_dict(resp, context="iCloud 取件链接请求失败：")
             if resp.status_code != 200:
                 raise RuntimeError(f"iCloud 取件链接请求失败 ({resp.status_code})")
-            data_obj = payload.get("data") if isinstance(payload, dict) and "data" in payload else payload
+            data_obj = payload.get("data") if "data" in payload else payload
             raw_messages = (data_obj.get("messages") if isinstance(data_obj, dict) else None) or []
         elif prime_acc_id:
-            async with httpx.AsyncClient(timeout=20.0, trust_env=False) as client:
+            raw_base = self._raw_icloud_prime_url
+            eff_url = self._docker_host_url(raw_base)
+            headers = self._icloud_prime_headers(base_url=raw_base, target_url=eff_url)
+            async with httpx.AsyncClient(timeout=20.0, trust_env=False, follow_redirects=False) as client:
                 resp = await client.get(
-                    f"{self.icloud_prime_url}/api/inbox",
+                    f"{eff_url}/api/inbox",
                     params={
                         "account_id": prime_acc_id,
                         "alias": email_addr,
@@ -754,17 +1369,22 @@ class MaildeskScopedGateway:
                         "days": "14",
                         "body": "1",
                     },
-                    headers=self._icloud_prime_headers(),
+                    headers=headers,
                 )
-            payload = resp.json() if resp.content else {}
+            payload = self._parse_json_dict(resp, context="iCloud Prime 取件失败：")
             if resp.status_code != 200 or not payload.get("success"):
                 raise RuntimeError(payload.get("message") or f"iCloud Prime 取件失败 ({resp.status_code})")
-            raw_messages = (payload.get("data") or {}).get("messages") or []
+            data_obj = payload.get("data")
+            raw_messages = (data_obj.get("messages") if isinstance(data_obj, dict) else None) or []
         else:
             raise RuntimeError(f"iCloud 邮箱 {email_addr} 未配置 IMAP 应用专用密码或取件链接")
 
+        if not isinstance(raw_messages, list):
+            raw_messages = []
         out: list[dict[str, Any]] = []
         for row in raw_messages:
+            if not isinstance(row, dict):
+                continue
             subj = str(row.get("subject") or "")
             from_field = row.get("from")
             if isinstance(from_field, dict):
@@ -802,6 +1422,68 @@ class MaildeskScopedGateway:
         self.store.update_mailbox_status(email_addr, status="active", last_error="")
         return out
 
+    async def _fetch_cf_temp_email(
+        self,
+        email_addr: str,
+        cred: dict[str, Any],
+        *,
+        top: int,
+        include_sanitized_body: bool,
+    ) -> list[dict[str, Any]]:
+        kind = str(cred.get("kind") or "")
+        fetch_limit = min(max(int(top or 10), 10), 100)
+
+        if kind == "cf_temp_email":
+            pid = str(cred.get("provider_id") or "")
+            provider = self.store.get_cf_temp_email_provider(pid, include_secrets=True) if pid else None
+            if provider and provider.get("admin_password_state") == "undecryptable":
+                raise CfTempEmailError("所属域名邮箱服务的管理员密码无法解密，请重新配置", code="ADMIN_AUTH_INVALID")
+            if provider and (provider.get("admin_password") or provider.get("disable_admin_password_check")):
+                raw_rows = await self.cf_client.fetch_mails_admin(
+                    provider["base_url"],
+                    address=email_addr,
+                    admin_password=str(provider.get("admin_password") or ""),
+                    site_password=str(provider.get("site_password") or ""),
+                    limit=fetch_limit,
+                    offset=0,
+                )
+            else:
+                # Fallback to cached per-address JWT if admin provider was removed or has no admin password.
+                base_url = str(cred.get("base_url") or (provider.get("base_url") if provider else "") or "")
+                jwt_tok = str(cred.get("jwt") or "")
+                site_pwd = str(cred.get("site_password") or (provider.get("site_password") if provider else "") or "")
+                if not base_url or not jwt_tok:
+                    raise CfTempEmailError(
+                        "所属域名邮箱服务已移除或缺少管理员密码，请检查「域名邮箱」配置",
+                        code="ADMIN_AUTH_INVALID",
+                    )
+                raw_rows = await self.cf_client.fetch_mails_jwt(
+                    base_url,
+                    jwt=jwt_tok,
+                    site_password=site_pwd,
+                    limit=fetch_limit,
+                    offset=0,
+                )
+        else:
+            if cred.get("jwt_unreadable"):
+                raise CfTempEmailError("该邮箱的 JWT 密文无法使用当前主密钥解密，请重新导入", code="JWT_INVALID")
+            base_url = str(cred.get("base_url") or "")
+            jwt_tok = str(cred.get("jwt") or "")
+            site_pwd = str(cred.get("site_password") or "")
+            if not base_url or not jwt_tok:
+                raise CfTempEmailError("该域名邮箱缺少服务地址或 JWT 凭证", code="JWT_INVALID")
+            raw_rows = await self.cf_client.fetch_mails_jwt(
+                base_url,
+                jwt=jwt_tok,
+                site_password=site_pwd,
+                limit=fetch_limit,
+                offset=0,
+            )
+
+        parsed = self._parse_cf_raw_rows(raw_rows, include_sanitized_body=include_sanitized_body)
+        self.store.update_mailbox_status(email_addr, status="active", last_error="")
+        return parsed
+
     # --- Unified Message Dispatcher ---
     async def fetch_messages(
         self,
@@ -814,7 +1496,7 @@ class MaildeskScopedGateway:
         since_epoch: float = 0.0,
         include_sanitized_body: bool = False,
     ) -> list[dict[str, Any]]:
-        """Natively read Inbox + JunkEmail for either Microsoft Graph or iCloud mailboxes without external Maildesk."""
+        """Natively read Inbox + JunkEmail for Microsoft Graph, iCloud, or Cloudflare Temp Email mailboxes."""
         addr = email.strip().lower()
         meta, cred = self.store.get_mailbox_credential(addr)
         kind = str((cred.get("kind") if cred else None) or (meta.get("kind") if meta else "") or "")
@@ -854,8 +1536,38 @@ class MaildeskScopedGateway:
                 top=top,
                 include_sanitized_body=include_sanitized_body,
             )
+        elif kind in ("cf_temp_email", "cf_temp_email_jwt"):
+            try:
+                collected = await self._fetch_cf_temp_email(
+                    addr,
+                    cred,
+                    top=top,
+                    include_sanitized_body=include_sanitized_body,
+                )
+            except CfTempEmailError as exc:
+                st = "invalid" if exc.code in ("JWT_INVALID", "ADMIN_AUTH_INVALID", "SITE_AUTH_INVALID") else "error"
+                self.store.update_mailbox_status(addr, status=st, last_error=str(exc))
+                raise RuntimeError(f"域名邮箱取件失败: {exc}") from exc
+            except Exception as exc:
+                self.store.update_mailbox_status(addr, status="error", last_error=str(exc))
+                raise RuntimeError(f"域名邮箱取件失败: {exc}") from exc
         else:
-            raise RuntimeError(f"本地未找到邮箱 {addr} 的有效凭据，请在「邮箱管理」中导入该账号")
+            catchall_provider = self._find_catchall_cf_provider(addr)
+            if catchall_provider is not None:
+                try:
+                    raw_rows = await self.cf_client.fetch_mails_admin(
+                        catchall_provider["base_url"],
+                        address=addr,
+                        admin_password=str(catchall_provider.get("admin_password") or ""),
+                        site_password=str(catchall_provider.get("site_password") or ""),
+                        limit=min(max(int(top or 10), 10), 100),
+                        offset=0,
+                    )
+                    collected = self._parse_cf_raw_rows(raw_rows, include_sanitized_body=include_sanitized_body)
+                except Exception as exc:
+                    raise RuntimeError(f"域名邮箱 Catch-All 取件失败: {exc}") from exc
+            else:
+                raise RuntimeError(f"本地未找到邮箱 {addr} 的有效凭据，请在「邮箱管理」中导入该账号或配置域名邮箱服务")
 
         filtered: list[dict[str, Any]] = []
         for item in collected:

@@ -34,7 +34,7 @@ export function EmptyState({ fill }: { fill: (value: string) => void }) {
         </div>
         <h1 className="text-[18px] font-semibold tracking-[-.01em]">{tr("翩若惊鸿，落地无声")}</h1>
         <p className="mt-1.5 max-w-[420px] text-center text-[11.5px] leading-relaxed text-tx3">
-          {tr("受控浏览器、代理池、双引擎邮箱与视觉辅助已就绪。描述目标，jinghong 会拆解为可审计的执行步骤。")}
+          {tr("受控浏览器、代理池、三引擎邮箱与视觉辅助已就绪。描述目标，jinghong 会拆解为可审计的执行步骤。")}
         </p>
         <div className="mt-5 grid w-full max-w-[620px] gap-2 sm:grid-cols-3">
           {CARDS.map((c) => (
