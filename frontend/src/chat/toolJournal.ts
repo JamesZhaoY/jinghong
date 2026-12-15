@@ -19,6 +19,23 @@ export function hydrateJournal(runId: string, raw: unknown[]): void {
   listeners.forEach((notify) => notify(runId));
 }
 
+export function mergeJournal(runId: string, raw: unknown[]): void {
+  const incoming = eventsToToolEvents(raw);
+  if (!incoming.length) return;
+  const existing = getJournal(runId);
+  const byId = new Map<string, RawToolEvent>();
+  for (const item of incoming) {
+    byId.set(item.callId, { ...item, runId });
+  }
+  for (const item of existing) {
+    const prev = byId.get(item.callId);
+    byId.set(item.callId, prev ? { ...prev, ...item, args: item.args ?? prev.args, resultPreview: item.resultPreview || prev.resultPreview, durationMs: item.durationMs || prev.durationMs } : item);
+  }
+  const merged = Array.from(byId.values()).sort((a, b) => a.ts - b.ts).slice(-MAX_PER_RUN);
+  journal.set(runId, merged);
+  listeners.forEach((notify) => notify(runId));
+}
+
 export function subscribeJournal(listener: Listener): () => void {
   listeners.add(listener);
   return () => { listeners.delete(listener); };

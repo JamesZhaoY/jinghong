@@ -35,7 +35,7 @@ export function App() {
   const compact = useMediaQuery("(max-width: 1180px)");
   useEffect(() => {
     if (!narrow) setMobileSidebarOpen(false);
-    if (!compact) setMobileInspectorOpen(false);
+    if (!compact && useUi.getState().mobileInspectorOpen) setMobileInspectorOpen(false);
     if (narrow && useUi.getState().findPane !== "main") useUi.getState().setFindPane("");
   }, [narrow, compact, setMobileSidebarOpen, setMobileInspectorOpen]);
 

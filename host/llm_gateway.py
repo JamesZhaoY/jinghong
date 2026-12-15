@@ -1144,7 +1144,11 @@ class UnifiedLLMGateway:
         for m in messages:
             role = m["role"]
             if role == "user":
-                anth_msgs.append({"role": "user", "content": [{"type": "text", "text": str(m.get("content") or "")}]})
+                text_block = {"type": "text", "text": str(m.get("content") or "")}
+                if anth_msgs and anth_msgs[-1]["role"] == "user" and isinstance(anth_msgs[-1]["content"], list):
+                    anth_msgs[-1]["content"].append(text_block)
+                else:
+                    anth_msgs.append({"role": "user", "content": [text_block]})
             elif role == "assistant":
                 blocks: list[dict[str, Any]] = []
                 if m.get("content"):
@@ -1376,7 +1380,11 @@ class UnifiedLLMGateway:
         for m in messages:
             role = m["role"]
             if role == "user":
-                contents.append({"role": "user", "parts": [{"text": str(m.get("content") or "")}]})
+                text_part = {"text": str(m.get("content") or "")}
+                if contents and contents[-1]["role"] == "user" and isinstance(contents[-1].get("parts"), list):
+                    contents[-1]["parts"].append(text_part)
+                else:
+                    contents.append({"role": "user", "parts": [text_part]})
             elif role == "assistant":
                 parts: list[dict[str, Any]] = []
                 if m.get("content"):

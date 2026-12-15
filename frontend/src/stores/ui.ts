@@ -18,7 +18,12 @@ interface UiState {
   mobileInspectorOpen: boolean;
   sidebarWidth: number;
   inspectorOpen: boolean;
+  inspectorRunId: string;
+  inspectorTabRequest: { tab: "exec" | "plan" | "usage"; runId?: string; seq: number } | null;
   stageOpen: boolean;
+  stageRunId: string;
+  stageBrowserId: string;
+  stageRequestSeq: number;
   paletteOpen: boolean;
   banner: string | null;
   activeRunId: string;
@@ -29,13 +34,15 @@ interface UiState {
   setFindPane: (id: string) => void;
   focusedTool: { runId: string; callId: string; seq: number } | null;
   focusToolCall: (runId: string, callId: string) => void;
+  clearFocusedTool: () => void;
+  clearInspectorTabRequest: () => void;
   focusedDocId: string;
   focusedVault: { id: string; site?: string; query?: string } | null;
   openDocument: (docId: string) => void;
   openVaultEntry: (entry: { id: string; site?: string; label?: string }) => void;
   clearFocusedDoc: () => void;
   clearFocusedVault: () => void;
-  settingsTab: "providers" | "proxies" | "runtimes" | "account";
+  settingsTab: "providers" | "proxies" | "runtimes" | "notifications" | "audit" | "account";
   setView: (v: ViewName) => void;
   toggleTheme: () => void;
   setMotion: (m: MotionMode) => void;
@@ -44,7 +51,9 @@ interface UiState {
   setMobileInspectorOpen: (open: boolean) => void;
   setSidebarWidth: (px: number) => void;
   toggleInspector: () => void;
+  openInspectorTab: (tab: "exec" | "plan" | "usage", runId?: string) => void;
   setStageOpen: (open: boolean) => void;
+  openStage: (browserId?: string, runId?: string) => void;
   setPaletteOpen: (open: boolean) => void;
   setBanner: (text: string | null) => void;
   openRun: (runId: string, folderId?: string) => void;
@@ -104,8 +113,15 @@ export const useUi = create<UiState>((set, get) => ({
   mobileSidebarOpen: false,
   mobileInspectorOpen: false,
   sidebarWidth: 264,
-  inspectorOpen: true,
+  // Muse-style wide conversation canvas: right inspector stays collapsed by default and
+  // slides open on demand when clicking any tool call, usage card, or topbar button.
+  inspectorOpen: false,
+  inspectorRunId: "",
+  inspectorTabRequest: null,
   stageOpen: false,
+  stageRunId: "",
+  stageBrowserId: "",
+  stageRequestSeq: 0,
   paletteOpen: false,
   banner: null,
   activeRunId: "",
@@ -118,46 +134,75 @@ export const useUi = create<UiState>((set, get) => ({
   focusToolCall: (runId, callId) => {
     if (!callId) return;
     const isCompact = typeof window !== "undefined" && window.matchMedia("(max-width: 1180px)").matches;
-    set((state) => ({
-      activeRunId: runId || state.activeRunId,
-      view: "chat",
-      stageOpen: false,
-      inspectorOpen: isCompact ? state.inspectorOpen : true,
-      mobileInspectorOpen: isCompact ? true : state.mobileInspectorOpen,
-      focusedTool: { runId: runId || state.activeRunId, callId, seq: (state.focusedTool?.seq ?? 0) + 1 },
-    }));
-    window.dispatchEvent(new CustomEvent("jh:focus-tool", { detail: { runId, callId } }));
+    set((state) => {
+      const targetRunId = runId || state.activeRunId;
+      return {
+        inspectorRunId: targetRunId,
+        inspectorTabRequest: null,
+        view: "chat",
+        stageOpen: false,
+        stageRunId: "",
+        stageBrowserId: "",
+        inspectorOpen: isCompact ? state.inspectorOpen : true,
+        mobileInspectorOpen: isCompact ? true : state.mobileInspectorOpen,
+        focusedTool: { runId: targetRunId, callId, seq: (state.focusedTool?.seq ?? 0) + 1 },
+      };
+    });
   },
+  clearFocusedTool: () => set({ focusedTool: null }),
+  clearInspectorTabRequest: () => set({ inspectorTabRequest: null }),
   focusedDocId: "",
   focusedVault: null,
   openDocument: (docId) => {
     const id = (docId || "").trim();
-    set({
+    set((state) => ({
       view: "docs",
       focusedDocId: id,
       mobileSidebarOpen: false,
       mobileInspectorOpen: false,
+      ...(state.mobileInspectorOpen && !state.inspectorOpen
+        ? { inspectorRunId: "", inspectorTabRequest: null, focusedTool: null }
+        : {}),
       stageOpen: false,
+      stageRunId: "",
+      stageBrowserId: "",
       findPane: "",
-    });
+    }));
   },
   openVaultEntry: (entry) => {
     const id = (entry?.id || "").trim();
-    set({
+    set((state) => ({
       view: "vault",
       focusedVault: id
         ? { id, site: (entry.site || "").trim() || undefined, query: (entry.label || "").trim() || undefined }
         : null,
       mobileSidebarOpen: false,
       mobileInspectorOpen: false,
+      ...(state.mobileInspectorOpen && !state.inspectorOpen
+        ? { inspectorRunId: "", inspectorTabRequest: null, focusedTool: null }
+        : {}),
       stageOpen: false,
+      stageRunId: "",
+      stageBrowserId: "",
       findPane: "",
-    });
+    }));
   },
   clearFocusedDoc: () => set({ focusedDocId: "" }),
   clearFocusedVault: () => set({ focusedVault: null }),
   settingsTab: "providers",
-  setView: (view) => set({ view, mobileSidebarOpen: false, mobileInspectorOpen: false, stageOpen: false, findPane: "" }),
+  setView: (view) =>
+    set((state) => ({
+      view,
+      mobileSidebarOpen: false,
+      mobileInspectorOpen: false,
+      ...(state.mobileInspectorOpen && !state.inspectorOpen
+        ? { inspectorRunId: "", inspectorTabRequest: null, focusedTool: null }
+        : {}),
+      stageOpen: false,
+      stageRunId: "",
+      stageBrowserId: "",
+      findPane: "",
+    })),
   toggleTheme: () => {
     const theme = get().theme === "dark" ? "light" : "dark";
     applyTheme(theme);
@@ -169,16 +214,73 @@ export const useUi = create<UiState>((set, get) => ({
   },
   toggleSidebar: () => set((s) => ({ sidebarOpen: !s.sidebarOpen })),
   setMobileSidebarOpen: (mobileSidebarOpen) => set({ mobileSidebarOpen }),
-  setMobileInspectorOpen: (mobileInspectorOpen) => set({ mobileInspectorOpen }),
+  setMobileInspectorOpen: (mobileInspectorOpen) =>
+    set((state) => ({
+      mobileInspectorOpen,
+      ...(!mobileInspectorOpen && state.mobileInspectorOpen && !state.inspectorOpen
+        ? { inspectorRunId: "", inspectorTabRequest: null, focusedTool: null }
+        : {}),
+    })),
   setSidebarWidth: (px) => set({ sidebarWidth: Math.min(420, Math.max(208, px)) }),
-  toggleInspector: () => set((s) => ({ inspectorOpen: !s.inspectorOpen })),
-  setStageOpen: (stageOpen) => set({ stageOpen, view: "chat", mobileInspectorOpen: false, mobileSidebarOpen: false, findPane: "" }),
+  toggleInspector: () =>
+    set((s) => ({
+      inspectorOpen: !s.inspectorOpen,
+      ...(s.inspectorOpen ? { inspectorRunId: "", inspectorTabRequest: null, focusedTool: null } : {}),
+    })),
+  openInspectorTab: (tab, runId) => {
+    const isCompact = typeof window !== "undefined" && window.matchMedia("(max-width: 1180px)").matches;
+    set((state) => {
+      const targetRunId = runId || state.activeRunId;
+      return {
+        inspectorRunId: targetRunId,
+        inspectorTabRequest: { tab, runId: targetRunId, seq: (state.inspectorTabRequest?.seq ?? 0) + 1 },
+        focusedTool: null,
+        view: "chat",
+        stageOpen: false,
+        stageRunId: "",
+        stageBrowserId: "",
+        inspectorOpen: isCompact ? state.inspectorOpen : true,
+        mobileInspectorOpen: isCompact ? true : state.mobileInspectorOpen,
+      };
+    });
+  },
+  setStageOpen: (stageOpen) =>
+    set((state) => ({
+      stageOpen,
+      stageBrowserId: "",
+      stageRunId: "",
+      view: "chat",
+      mobileInspectorOpen: false,
+      ...(state.mobileInspectorOpen && !state.inspectorOpen
+        ? { inspectorRunId: "", inspectorTabRequest: null, focusedTool: null }
+        : {}),
+      mobileSidebarOpen: false,
+      findPane: "",
+    })),
+  openStage: (browserId = "", runId = "") => set((state) => ({
+    stageOpen: true,
+    stageRunId: (runId || "").trim(),
+    stageBrowserId: (browserId || "").trim(),
+    stageRequestSeq: state.stageRequestSeq + 1,
+    view: "chat",
+    mobileInspectorOpen: false,
+    ...(state.mobileInspectorOpen && !state.inspectorOpen
+      ? { inspectorRunId: "", inspectorTabRequest: null, focusedTool: null }
+      : {}),
+    mobileSidebarOpen: false,
+    findPane: "",
+  })),
   setPaletteOpen: (paletteOpen) => set({ paletteOpen }),
   setBanner: (banner) => set({ banner }),
   openRun: (activeRunId, folderId = "") => {
     if (!activeRunId) useAttachments.getState().clearPrefix("draft:main:");
     set((state) => ({
       activeRunId,
+      inspectorRunId: "",
+      inspectorTabRequest: null,
+      focusedTool: null,
+      stageRunId: "",
+      stageBrowserId: "",
       draftFolderId: activeRunId ? "" : folderId,
       draftRevision: state.draftRevision + 1,
       view: "chat",
@@ -193,18 +295,68 @@ export const useUi = create<UiState>((set, get) => ({
     }),
   closePane: (id) => {
     useAttachments.getState().clearPrefix(`draft:${id}:`);
-    set((state) => ({
-      panes: state.panes.filter((pane) => pane.id !== id),
-      findPane: state.findPane === id ? "" : state.findPane,
-    }));
+    set((state) => {
+      const closing = state.panes.find((pane) => pane.id === id);
+      const nextPanes = state.panes.filter((pane) => pane.id !== id);
+      const removedRunId = closing?.runId ?? "";
+      const stillVisible =
+        !removedRunId ||
+        state.activeRunId === removedRunId ||
+        nextPanes.some((pane) => pane.runId === removedRunId);
+      const clearInspector =
+        !stillVisible &&
+        (state.inspectorRunId === removedRunId ||
+          state.inspectorTabRequest?.runId === removedRunId ||
+          state.focusedTool?.runId === removedRunId);
+      const clearStage = !stillVisible && state.stageRunId === removedRunId;
+      return {
+        panes: nextPanes,
+        findPane: state.findPane === id ? "" : state.findPane,
+        ...(clearInspector
+          ? { inspectorRunId: "", inspectorTabRequest: null, focusedTool: null }
+          : {}),
+        ...(clearStage
+          ? {
+              stageRunId: "",
+              stageBrowserId: "",
+              stageRequestSeq: state.stageOpen ? state.stageRequestSeq + 1 : state.stageRequestSeq,
+            }
+          : {}),
+      };
+    });
   },
   setPaneRun: (id, runId) => {
     useAttachments.getState().clearPrefix(`draft:${id}:`);
-    set((state) => ({
-      panes: state.panes.map((pane) =>
+    set((state) => {
+      const prevPane = state.panes.find((pane) => pane.id === id);
+      const nextPanes = state.panes.map((pane) =>
         pane.id === id ? { id, runId, draftRevision: (pane.draftRevision ?? 1) + 1 } : pane
-      ),
-    }));
+      );
+      const removedRunId = prevPane?.runId && prevPane.runId !== runId ? prevPane.runId : "";
+      const stillVisible =
+        !removedRunId ||
+        state.activeRunId === removedRunId ||
+        nextPanes.some((pane) => pane.runId === removedRunId);
+      const clearInspector =
+        !stillVisible &&
+        (state.inspectorRunId === removedRunId ||
+          state.inspectorTabRequest?.runId === removedRunId ||
+          state.focusedTool?.runId === removedRunId);
+      const clearStage = !stillVisible && state.stageRunId === removedRunId;
+      return {
+        panes: nextPanes,
+        ...(clearInspector
+          ? { inspectorRunId: "", inspectorTabRequest: null, focusedTool: null }
+          : {}),
+        ...(clearStage
+          ? {
+              stageRunId: "",
+              stageBrowserId: "",
+              stageRequestSeq: state.stageOpen ? state.stageRequestSeq + 1 : state.stageRequestSeq,
+            }
+          : {}),
+      };
+    });
   },
   setSettingsTab: (settingsTab) => set({ settingsTab }),
 }));

@@ -10,6 +10,7 @@ import { useUi } from "@/stores/ui";
 import { Button, EmptyState, IconButton, Input, Pill, Segment, Textarea } from "@/components/ui/primitives";
 import { Dialog, useConfirm } from "@/components/ui/Dialog";
 import { SecretCell, useSecretReveal } from "@/components/SecretReveal";
+import { TotpCodeCell } from "@/components/TotpCodeCell";
 import { KIND_LABEL, STATUS_LABEL, STATUS_TONE, VAULT_KINDS, VAULT_STATUSES, siteInitial } from "./vaultMeta";
 import type { VaultKind, VaultStatus } from "./vaultMeta";
 
@@ -390,12 +391,12 @@ export function VaultView() {
 
         <p className="text-[10px] text-tx3 min-[720px]:hidden">{tr("左右滑动查看凭据详情和操作")}</p>
         <div className="min-w-0 overflow-auto rounded-[9px] border border-line bg-panel">
-          <table ref={tableRef} className="w-full table-fixed border-collapse text-left" style={{ minWidth: 680 }}>
+          <table ref={tableRef} className="w-full table-fixed border-collapse text-left" style={{ minWidth: 780 }}>
             <colgroup>
-              <col style={{ width: "28%" }} />
-              <col style={{ width: 68 }} />
-              <col style={{ width: "23%" }} />
-              <col style={{ width: 146 }} />
+              <col style={{ width: "24%" }} />
+              <col style={{ width: 92 }} />
+              <col style={{ width: "20%" }} />
+              <col style={{ width: 208 }} />
               <col style={{ width: 74 }} />
               <col style={{ width: 64 }} />
               <col style={{ width: 80 }} />
@@ -458,16 +459,27 @@ export function VaultView() {
                       {entry.account || "—"}
                     </td>
                     <td className="px-2.5">
-                      <SecretCell
-                        value={secret.shown[entry.id]}
-                        secondsLeft={secret.remaining[entry.id]}
-                        onReveal={() => reveal(entry)}
-                        onHide={() => secret.hide(entry.id)}
-                        onCopy={() => void copySecret(entry)}
-                        copied={copiedId === entry.id}
-                        copying={copyingId === entry.id}
-                        label={tr("{0}的密钥", entry.label || tr("凭据"))}
-                      />
+                      {entry.kind === "totp" ? (
+                        <TotpCodeCell
+                          entryId={entry.id}
+                          label={entry.label || tr("2FA 令牌")}
+                          seedValue={secret.shown[entry.id]}
+                          seedSecondsLeft={secret.remaining[entry.id]}
+                          onRevealSeed={() => reveal(entry)}
+                          onHideSeed={() => secret.hide(entry.id)}
+                        />
+                      ) : (
+                        <SecretCell
+                          value={secret.shown[entry.id]}
+                          secondsLeft={secret.remaining[entry.id]}
+                          onReveal={() => reveal(entry)}
+                          onHide={() => secret.hide(entry.id)}
+                          onCopy={() => void copySecret(entry)}
+                          copied={copiedId === entry.id}
+                          copying={copyingId === entry.id}
+                          label={tr("{0}的密钥", entry.label || tr("凭据"))}
+                        />
+                      )}
                     </td>
                     <td className="px-2.5">
                       <Pill tone={STATUS_TONE[entry.status] ?? "idle"}>{STATUS_LABEL[entry.status] ?? entry.status}</Pill>
@@ -587,13 +599,21 @@ export function VaultView() {
                 />
               </label>
               <label className="col-span-2 flex flex-col gap-1">
-                <span className="text-[10px] text-tx3">{tr("密钥值")}</span>
+                <span className="text-[10px] text-tx3">
+                  {form.kind === "totp" ? tr("TOTP 密钥 / otpauth:// 链接") : tr("密钥值")}
+                </span>
                 <Input
                   type="password"
                   autoComplete="new-password"
                   value={form.secret}
                   onChange={(e) => setForm({ ...form, secret: e.target.value })}
-                  placeholder={form.id ? tr("留空表示不修改") : tr("密码 / API Key / Token")}
+                  placeholder={
+                    form.id
+                      ? tr("留空表示不修改")
+                      : form.kind === "totp"
+                        ? tr("粘贴 Base32 密钥或 otpauth://totp/... 链接")
+                        : tr("密码 / API Key / Token")
+                  }
                 />
               </label>
               <label className="col-span-2 flex flex-col gap-1">

@@ -1,9 +1,10 @@
 import { tr } from "@/i18n";
-import { useLayoutEffect, useRef, useState, type ReactNode } from "react";
-import { ArrowDown, ChevronDown, ChevronUp, Search, X } from "lucide-react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { ArrowDown, ArrowUp, ChevronDown, ChevronUp, Loader2, Search, X } from "lucide-react";
 import { useUi } from "@/stores/ui";
 import { useRunSlice } from "@/stores/events";
 import { useTurnViews } from "./eventsView";
+import { loadOlderHistory } from "./runHistory";
 import { TurnCard } from "./TurnCard";
 
 const CHUNK = 30;
@@ -19,11 +20,49 @@ export function Thread({ runId, findOpen, children }: { runId: string; findOpen:
   const [matchIndex, setMatchIndex] = useState(0);
   const inputRef = useRef<HTMLInputElement>(null);
 
+  const anchorRef = useRef<{ scrollHeight: number; scrollTop: number; firstId: string } | null>(null);
+  const lastScrollTopRef = useRef(0);
+  const initialSettledRef = useRef(false);
+  const prevLoadingOlderRef = useRef(false);
+  const findLoadedRef = useRef(false);
+  const touchStartYRef = useRef<number | null>(null);
+
+  const hasMoreHistory = Boolean(slice?.historyWindow?.hasMore);
+  const remainingRounds = slice?.historyWindow?.remainingRounds ?? 0;
+  const loadingOlder = Boolean(slice?.loadingOlder);
+  const loadingInitial = Boolean(slice?.loadingInitial && !turns.length);
+
   const [matches, setMatches] = useState<Range[]>([]);
   const active = Math.min(matchIndex, Math.max(0, matches.length - 1));
   const step = (direction: number) => {
     if (matches.length) setMatchIndex((active + direction + matches.length) % matches.length);
   };
+
+  useLayoutEffect(() => {
+    anchorRef.current = null;
+    lastScrollTopRef.current = 0;
+    initialSettledRef.current = false;
+    prevLoadingOlderRef.current = false;
+    findLoadedRef.current = false;
+    touchStartYRef.current = null;
+    setStick(true);
+    setExpanded(false);
+  }, [runId]);
+
+  const triggerLoadOlder = useCallback(() => {
+    if (!runId || !hasMoreHistory || loadingOlder) return;
+    const el = scroller.current;
+    if (el) {
+      anchorRef.current = {
+        scrollHeight: el.scrollHeight,
+        scrollTop: el.scrollTop,
+        firstId: turns[0]?.id ?? "",
+      };
+    }
+    setExpanded(true);
+    setStick(false);
+    void loadOlderHistory(runId, { limitRounds: 2 });
+  }, [runId, hasMoreHistory, loadingOlder, turns]);
 
   useLayoutEffect(() => {
     if (findOpen) {
@@ -34,6 +73,16 @@ export function Thread({ runId, findOpen, children }: { runId: string; findOpen:
       setMatchIndex(0);
     }
   }, [findOpen]);
+
+  useEffect(() => {
+    if (!findOpen) {
+      findLoadedRef.current = false;
+      return;
+    }
+    if (!runId || !hasMoreHistory || findLoadedRef.current) return;
+    findLoadedRef.current = true;
+    void loadOlderHistory(runId, { loadAll: true });
+  }, [findOpen, runId, hasMoreHistory]);
 
   useLayoutEffect(() => {
     const root = scroller.current;
@@ -78,18 +127,110 @@ export function Thread({ runId, findOpen, children }: { runId: string; findOpen:
   const onScroll = () => {
     const el = scroller.current;
     if (!el) return;
-    const near = el.scrollHeight - el.scrollTop - el.clientHeight < 80;
+    const prevTop = lastScrollTopRef.current;
+    const curTop = el.scrollTop;
+    const scrollingUp = curTop < prevTop;
+    lastScrollTopRef.current = curTop;
+
+    const near = el.scrollHeight - curTop - el.clientHeight < 80;
     setStick(near);
+
+    if (
+      initialSettledRef.current &&
+      scrollingUp &&
+      curTop <= 80 &&
+      hasMoreHistory &&
+      !loadingOlder
+    ) {
+      triggerLoadOlder();
+    }
+  };
+
+  const onWheel = (event: React.WheelEvent<HTMLDivElement>) => {
+    const el = scroller.current;
+    if (!el || !hasMoreHistory || loadingOlder) return;
+    if (event.deltaY < -10 && el.scrollTop <= 4) {
+      triggerLoadOlder();
+    }
+  };
+
+  const onTouchStart = (event: React.TouchEvent<HTMLDivElement>) => {
+    const el = scroller.current;
+    if (!el || el.scrollTop > 4) {
+      touchStartYRef.current = null;
+      return;
+    }
+    touchStartYRef.current = event.touches[0]?.clientY ?? null;
+  };
+
+  const onTouchMove = (event: React.TouchEvent<HTMLDivElement>) => {
+    const startY = touchStartYRef.current;
+    const el = scroller.current;
+    if (startY === null || !el || !hasMoreHistory || loadingOlder) return;
+    const curY = event.touches[0]?.clientY ?? startY;
+    if (el.scrollTop <= 2 && curY - startY > 36) {
+      touchStartYRef.current = null;
+      triggerLoadOlder();
+    }
+  };
+
+  const onTouchEnd = () => {
+    touchStartYRef.current = null;
   };
 
   useLayoutEffect(() => {
     const el = scroller.current;
-    if (!el || !stick || findOpen) return;
-    el.scrollTop = el.scrollHeight;
-  }, [turns, stick, findOpen]);
+    const wasLoadingOlder = prevLoadingOlderRef.current;
+    prevLoadingOlderRef.current = loadingOlder;
+    if (!el) return;
 
-  const visible = expanded || findOpen ? turns : turns.slice(-CHUNK);
+    // Capture scroll anchor whenever older history load starts while not bottom-sticking (including ⌘F or Inspector).
+    if (loadingOlder && !wasLoadingOlder && !anchorRef.current && (!stick || findOpen) && turns.length > 0) {
+      anchorRef.current = {
+        scrollHeight: el.scrollHeight,
+        scrollTop: el.scrollTop,
+        firstId: turns[0]?.id ?? "",
+      };
+    }
+
+    const anchor = anchorRef.current;
+    if (anchor) {
+      const currentFirstId = turns[0]?.id ?? "";
+      if (currentFirstId && currentFirstId !== anchor.firstId) {
+        const delta = el.scrollHeight - anchor.scrollHeight;
+        el.scrollTop = Math.max(0, anchor.scrollTop + delta);
+        lastScrollTopRef.current = el.scrollTop;
+        // During multi-page `loadAll`, keep re-anchoring after each intermediate page until all pages finish.
+        anchorRef.current = loadingOlder
+          ? { scrollHeight: el.scrollHeight, scrollTop: el.scrollTop, firstId: currentFirstId }
+          : null;
+        return;
+      }
+      if (!loadingOlder) {
+        anchorRef.current = null;
+      }
+      return;
+    }
+    if (!stick || findOpen) return;
+    el.scrollTop = el.scrollHeight;
+    lastScrollTopRef.current = el.scrollTop;
+    if (turns.length > 0) initialSettledRef.current = true;
+  }, [turns, stick, findOpen, loadingOlder]);
+
+  const showAllLoaded = expanded || findOpen || Boolean(slice?.historyWindow);
+  const visible = showAllLoaded ? turns : turns.slice(-CHUNK);
   const hidden = turns.length - visible.length;
+  const { lastAssistantId, allRunTools } = useMemo(() => {
+    let lastId = "";
+    const tools: (typeof turns)[number]["tools"] = [];
+    for (let i = 0; i < turns.length; i += 1) {
+      if (turns[i].role === "assistant") {
+        lastId = turns[i].id;
+        if (turns[i].tools.length) tools.push(...turns[i].tools);
+      }
+    }
+    return { lastAssistantId: lastId, allRunTools: tools };
+  }, [turns]);
 
   return (
     <div className="relative flex min-h-0 flex-1 flex-col">
@@ -114,32 +255,73 @@ export function Thread({ runId, findOpen, children }: { runId: string; findOpen:
           <button type="button" aria-label={tr("关闭查找")} onClick={() => setFindPane("")} className="grid h-6 w-6 place-items-center rounded hover:bg-accent/10"><X size={13} /></button>
         </div>
       )}
-      {!runId ? children : <div ref={scroller} onScroll={onScroll} className="flex-1 overflow-auto px-0 pb-1.5 pt-5" role="log" aria-live="polite">
-        <div className="mx-auto flex max-w-[740px] flex-col gap-6 px-5">
-          {hidden > 0 && (
-            <button
-              type="button"
-              onClick={() => setExpanded(true)}
-              className="self-center rounded-md border border-line px-2.5 py-1 text-[10.5px] text-tx3 hover:text-tx2"
-            >
-              {tr("显示更早的 {0} 轮", hidden)}
-            </button>
-          )}
-          {visible.map((turn) => (
-            <div key={turn.id} className="min-w-0">
-              <TurnCard
-                turn={turn}
-                runId={runId}
-                activity={turn === turns.at(-1) && slice?.status === "running" ? slice.activity : undefined}
-                waiting={turn === turns.at(-1) && slice?.status === "waiting_for_human"}
-              />
-            </div>
-          ))}
-          {!turns.length && (
-            <div className="py-10 text-center text-[11.5px] text-tx3">{tr("还没有任何轮次，先发一条指令吧。")}</div>
-          )}
+      {!runId ? children : (
+        <div
+          ref={scroller}
+          onScroll={onScroll}
+          onWheel={onWheel}
+          onTouchStart={onTouchStart}
+          onTouchMove={onTouchMove}
+          onTouchEnd={onTouchEnd}
+          className="flex-1 overflow-auto px-0 pb-2 pt-5 [overflow-anchor:none]"
+          role="log"
+          aria-live="polite"
+        >
+          <div className="mx-auto flex max-w-[780px] flex-col gap-5 px-5">
+            {hasMoreHistory && (
+              <button
+                type="button"
+                data-load-older-history
+                disabled={loadingOlder}
+                onClick={triggerLoadOlder}
+                className="inline-flex items-center gap-1.5 self-center rounded-full border border-line bg-panel2/80 px-3 py-1 text-[11px] text-tx2 transition-colors hover:border-accent/40 hover:bg-panel hover:text-tx disabled:opacity-65"
+              >
+                {loadingOlder ? (
+                  <>
+                    <Loader2 size={12} className="animate-spin text-accent" aria-hidden="true" />
+                    <span>{tr("正在加载更早会话…")}</span>
+                  </>
+                ) : (
+                  <>
+                    <ArrowUp size={12} strokeWidth={1.8} className="text-tx3" aria-hidden="true" />
+                    <span>{tr("上拉或点击加载更早的 {0} 轮历史会话", remainingRounds)}</span>
+                  </>
+                )}
+              </button>
+            )}
+            {!hasMoreHistory && hidden > 0 && (
+              <button
+                type="button"
+                onClick={() => setExpanded(true)}
+                className="self-center rounded-md border border-line px-2.5 py-1 text-[10.5px] text-tx3 hover:text-tx2"
+              >
+                {tr("显示更早的 {0} 轮", hidden)}
+              </button>
+            )}
+            {visible.map((turn) => (
+              <div key={turn.id} className="min-w-0">
+                <TurnCard
+                  turn={turn}
+                  runId={runId}
+                  activity={turn === turns.at(-1) && slice?.status === "running" ? slice.activity : undefined}
+                  waiting={turn === turns.at(-1) && slice?.status === "waiting_for_human"}
+                  isLatestAssistant={turn.role === "assistant" && turn.id === lastAssistantId}
+                  allRunTools={turn.role === "assistant" && turn.id === lastAssistantId ? allRunTools : undefined}
+                />
+              </div>
+            ))}
+            {loadingInitial && (
+              <div className="flex items-center justify-center gap-2 py-12 text-[11.5px] text-tx3">
+                <Loader2 size={14} className="animate-spin text-accent" aria-hidden="true" />
+                <span>{tr("正在加载最新对话…")}</span>
+              </div>
+            )}
+            {!loadingInitial && !turns.length && (
+              <div className="py-10 text-center text-[11.5px] text-tx3">{tr("还没有任何轮次，先发一条指令吧。")}</div>
+            )}
+          </div>
         </div>
-      </div>}
+      )}
       {!stick && (
         <button
           type="button"

@@ -39,6 +39,17 @@ def normalize_usage(usage: dict[str, Any] | None) -> dict[str, int]:
         "cacheReadInputTokenCount",
         "cachedContentTokenCount",
     )
+    # Anthropic Messages API reports `input_tokens` EXCLUDING cache read/creation tokens,
+    # whereas OpenAI Chat/Responses & Gemini include cached tokens inside `prompt_tokens`/
+    # `input_tokens`/`promptTokenCount`. Only add Anthropic-exclusive cache keys so OpenAI
+    # Responses (`input_tokens` + `cached_tokens`) is never double-counted.
+    if (
+        "input_tokens" in src
+        and "prompt_tokens" not in src
+        and "promptTokenCount" not in src
+        and ("cache_read_input_tokens" in src or "cache_creation_input_tokens" in src)
+    ):
+        prompt = prompt + _pick("cache_read_input_tokens") + _pick("cache_creation_input_tokens")
     total = _pick("total_tokens", "totalTokenCount")
     # Some Gemini responses only report a total; that is better than reporting nothing.
     if not prompt and not completion and total:

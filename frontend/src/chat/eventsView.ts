@@ -1,6 +1,6 @@
 import { useMemo } from "react";
 import { useEvents } from "@/stores/events";
-import type { ChatReference, ReferenceRef, Turn, ToolCall, TurnStep } from "@/lib/types";
+import type { BudgetLimits, ChatReference, ReferenceRef, Turn, ToolCall, TurnStep } from "@/lib/types";
 import { isToolResultFailure } from "./toolMeta";
 
 export interface ToolView extends ToolCall {
@@ -21,7 +21,10 @@ export interface TurnView {
   tools: ToolView[];
   steps?: TurnStep[];
   references?: ChatReference[];
-  hitl?: { reason: string; at: number };
+  steered?: boolean;
+  steerPending?: boolean;
+  steerId?: string;
+  hitl?: { reason: string; at: number; browserId?: string };
   reference?: ReferenceRef;
   proposals?: Turn["proposals"];
   streaming: boolean;
@@ -36,16 +39,39 @@ function str(v: unknown) {
  * 后端真实载荷：tool_start{tool_call_id,tool,arguments} / tool_end{tool_call_id,tool,duration_ms,result_preview,skipped,repeat_failure}
  * 这里只在渲染侧做投影，不修改共享 store。
  */
-export function useTurnViews(runId: string): { turns: TurnView[]; status: string; usage: {
-  prompt_tokens: number; completion_tokens: number; cached_tokens: number; calls: number;
+export function useTurnViews(runId: string): { turns: TurnView[]; pendingSteers: TurnView[]; status: string; usage: {
+  prompt_tokens: number;
+  completion_tokens: number;
+  cached_tokens: number;
+  calls: number;
+  last_turn_prompt_tokens: number;
+  context_window: number;
+  context_window_estimated: boolean;
+  estimated_cost_usd: number | null;
+  budget_limits?: BudgetLimits;
 } } {
   const slice = useEvents((s) => s.byRun[runId]);
   return useMemo(() => {
     if (!slice) {
-      return { turns: [], status: "idle", usage: { prompt_tokens: 0, completion_tokens: 0, cached_tokens: 0, calls: 0 } };
+      return {
+        turns: [],
+        pendingSteers: [],
+        status: "idle",
+        usage: {
+          prompt_tokens: 0,
+          completion_tokens: 0,
+          cached_tokens: 0,
+          calls: 0,
+          last_turn_prompt_tokens: 0,
+          context_window: 0,
+          context_window_estimated: true,
+          estimated_cost_usd: null,
+        },
+      };
     }
     return {
       turns: slice.turns as TurnView[],
+      pendingSteers: (slice.pendingSteers ?? []) as TurnView[],
       status: slice.status,
       usage: slice.usage,
     };

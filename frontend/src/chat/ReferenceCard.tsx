@@ -35,7 +35,13 @@ export function ReferenceCard({
           <Icon size={14} strokeWidth={1.7} className="mt-0.5 flex-none text-amber" />
           <div className="min-w-0 text-[11.5px] leading-relaxed text-tx2">
             <p>
-              jinghong {tr(vault ? "申请读取保险库密钥" : "申请引用归档文档")}：
+              jinghong {tr(
+                reference.tool === "vault_totp_code"
+                  ? "申请获取 2FA 动态码"
+                  : vault
+                    ? "申请读取保险库密钥"
+                    : "申请引用归档文档"
+              )}：
               <b className="font-medium text-tx"> {reference.label || reference.target}</b>
             </p>
             <p className="mt-0.5 font-mono text-[10px] text-tx3">{reference.target}</p>
@@ -43,7 +49,11 @@ export function ReferenceCard({
         </div>
         {vault && (
           <p className="text-[10.5px] leading-relaxed text-amber/90">
-            {tr("密钥值不会进入对话记录；授权后 jinghong 只在需要它的请求里使用占位句柄。")}
+            {tr(
+              reference.tool === "vault_totp_code"
+                ? "仅生成当前一次性动态验证码供本次验证使用，原始 2FA 种子密钥绝不暴露给模型或写入对话记录。"
+                : "密钥值不会进入对话记录；授权后 jinghong 只在需要它的请求里使用占位句柄。"
+            )}
           </p>
         )}
         <div className="flex flex-wrap justify-end gap-2">

@@ -7,6 +7,7 @@ import { toast } from "@/stores/toast";
 import { useEvents, useRunSlice } from "@/stores/events";
 import { useChatProviders, useSelectedProvider } from "@/stores/chatProviders";
 import { useAttachments, type AttachmentRef } from "@/stores/attachments";
+import { FollowUpChips } from "@/chat/FollowUpChips";
 import { ReferencePicker } from "@/chat/ReferencePicker";
 import type { ReferenceRef, Turn } from "@/lib/types";
 
@@ -51,6 +52,7 @@ export function Composer({ runId, draftKey, folderId, text, setText, onStart }: 
   // A pending citation gate owns the run: the composer must not resume it with free text.
   const pendingReference = useEvents((state) => Boolean(lastReference(state.byRun[runId]?.turns)));
   const status = runSlice?.status ?? "idle";
+  const pendingSteers = runSlice?.pendingSteers ?? [];
   const loadRuns = useRuns((s) => s.load);
   const running = status === "running";
   const activeRun = useRuns((s) => s.runs.find((run) => run.id === runId));
@@ -83,14 +85,35 @@ export function Composer({ runId, draftKey, folderId, text, setText, onStart }: 
     el.style.height = `${Math.min(170, Math.max(50, el.scrollHeight))}px`;
   }, [text]);
 
-  const send = async () => {
-    const prompt = text.trim();
-    if (!prompt || sending || running || runSlice?.resuming || pendingReference) return;
+  const send = async (overridePrompt?: string) => {
+    const prompt = (overridePrompt !== undefined ? overridePrompt : text).trim();
+    if (!prompt || sending || runSlice?.resuming || pendingReference) return;
+    const clearDraft = overridePrompt === undefined;
+    if (running) {
+      if (!runId) return;
+      setSending(true);
+      try {
+        await post(`/api/agent/runs/${encodeURIComponent(runId)}/steer`, {
+          content: prompt,
+          reference_targets: clearDraft ? picks.map((pick) => ({ id: pick.id, kind: pick.kind })) : [],
+        });
+        if (clearDraft) {
+          setText("");
+          clearPicks(composerKey);
+        }
+        toast(tr("已插入纠偏指令，将在下一步生效"));
+      } catch (err: any) {
+        toast(err?.message ?? tr("插话发送失败"), true);
+      } finally {
+        setSending(false);
+      }
+      return;
+    }
     const target = runId || generateRunId();
     setSending(true);
     try {
       if (status === "waiting_for_human") {
-        if (await useEvents.getState().resume(target, prompt)) setText("");
+        if (await useEvents.getState().resume(target, prompt) && clearDraft) setText("");
         return;
       }
       const res = await post<{ run_id: string; title?: string; folder_id?: string }>("/api/agent/start", {
@@ -98,10 +121,12 @@ export function Composer({ runId, draftKey, folderId, text, setText, onStart }: 
         run_id: target,
         folder_id: folderId,
         provider_id: effectiveProviderId,
-        reference_targets: picks.map((pick) => ({ id: pick.id, kind: pick.kind })),
+        reference_targets: clearDraft ? picks.map((pick) => ({ id: pick.id, kind: pick.kind })) : [],
       });
-      setText("");
-      clearPicks(composerKey);
+      if (clearDraft) {
+        setText("");
+        clearPicks(composerKey);
+      }
       if (res?.run_id && res.run_id !== runId) onStart(res.run_id);
       void loadRuns();
     } catch (err: any) {
@@ -165,8 +190,37 @@ export function Composer({ runId, draftKey, folderId, text, setText, onStart }: 
   };
 
   return (
-    <div className="flex-none px-5 pb-3.5 pt-2 max-[480px]:px-2.5 max-[480px]:pb-2">
-      <div className="relative mx-auto w-full max-w-[740px] rounded-xl border border-line-strong bg-panel2 transition-colors duration-150 focus-within:border-accent/35">
+    <div className="flex-none px-5 pb-3.5 pt-1.5 max-[480px]:px-2.5 max-[480px]:pb-2">
+      <div className="mx-auto w-full max-w-[780px]">
+        {pendingSteers.length > 0 && (
+          <div className="mb-1.5 flex flex-col gap-1" data-pending-steers>
+            {pendingSteers.map((steer) => (
+              <div
+                key={steer.id}
+                className="flex items-center gap-2 rounded-[10px] border border-amber/35 bg-amber/10 px-2.5 py-1.5 text-[11.5px] text-tx"
+              >
+                <span className="shrink-0 rounded-full bg-amber/18 px-2 py-px text-[10px] font-semibold text-amber">
+                  {tr("待注入插话")}
+                </span>
+                <span className="min-w-0 flex-1 truncate">{steer.text}</span>
+                <span className="shrink-0 text-[10px] text-amber/85">{tr("将在下一步生效")}</span>
+              </div>
+            ))}
+          </div>
+        )}
+        <FollowUpChips
+          runId={runId}
+          status={status}
+          hasBudgetPause={Boolean(runSlice?.lastBudgetMessage)}
+          pendingProposals={runSlice?.pendingProposals ?? 0}
+          turns={runSlice?.turns ?? []}
+          totalToolCalls={runSlice?.toolCallsCount ?? 0}
+          toolSummary={runSlice?.historyWindow?.toolSummary}
+          browserPreviews={runSlice?.browserPreviews}
+          disabled={sending || Boolean(runSlice?.resuming) || pendingReference}
+          onSendPrompt={(prompt) => void send(prompt)}
+        />
+        <div className="relative w-full rounded-[14px] border border-line-strong bg-panel2 transition-colors duration-150 focus-within:border-accent/45">
         {pickerOpen && (
           <>
             <button
@@ -218,7 +272,15 @@ export function Composer({ runId, draftKey, folderId, text, setText, onStart }: 
           data-composer
           value={text}
           aria-label={tr("输入指令")}
-          placeholder={pendingReference ? tr("请在上方授权卡片选择是否允许引用") : status === "waiting_for_human" ? tr("填写验证码或说明，jinghong 会据此继续…") : tr("输入指令，或按 ⌘K 打开命令面板…")}
+          placeholder={
+            pendingReference
+              ? tr("请在上方授权卡片选择是否允许引用")
+              : running
+                ? tr("任务运行中，输入插话纠偏指令（将在下一步生效）…")
+                : status === "waiting_for_human"
+                  ? tr("填写验证码或说明，jinghong 会据此继续…")
+                  : tr("输入指令，或按 ⌘K 打开命令面板…")
+          }
           rows={1}
           onChange={(e) => {
             setText(e.target.value);
@@ -300,17 +362,32 @@ export function Composer({ runId, draftKey, folderId, text, setText, onStart }: 
           {pendingReference && (
             <span className="text-[10px] text-amber">{tr("请在上方授权卡片选择是否允许引用")}</span>
           )}
-          <span className="rounded border border-line-strong px-1.5 py-0.5 font-mono text-[10px] text-tx3">{tr("⏎ 发送")}</span>
+          <span className="rounded border border-line-strong px-1.5 py-0.5 font-mono text-[10px] text-tx3">
+            {running ? tr("⏎ 插话") : tr("⏎ 发送")}
+          </span>
           {running ? (
-            <button
-              type="button"
-              aria-label={tr("停止任务")}
-              title={tr("停止任务")}
-              onClick={() => void stop()}
-              className="grid h-[27px] w-[27px] place-items-center rounded-[7px] border border-danger/30 bg-danger/12 text-danger"
-            >
-              <Square size={12} strokeWidth={1.8} />
-            </button>
+            <div className="flex items-center gap-1">
+              <button
+                type="button"
+                aria-label={tr("插话纠偏")}
+                title={tr("发送运行中插话纠偏（不中断任务）")}
+                disabled={sending || runSlice?.resuming || pendingReference || !text.trim()}
+                onClick={() => void send()}
+                className="inline-flex h-[27px] items-center gap-1 rounded-[7px] border border-amber/40 bg-amber/12 px-2 text-[10.5px] font-medium text-amber transition-colors hover:bg-amber/20 disabled:opacity-40"
+              >
+                <ArrowUp size={13} strokeWidth={1.9} />
+                <span className="hidden min-[460px]:inline">{tr("插话")}</span>
+              </button>
+              <button
+                type="button"
+                aria-label={tr("停止任务")}
+                title={tr("停止任务")}
+                onClick={() => void stop()}
+                className="grid h-[27px] w-[27px] place-items-center rounded-[7px] border border-danger/30 bg-danger/12 text-danger"
+              >
+                <Square size={12} strokeWidth={1.8} />
+              </button>
+            </div>
           ) : (
             <button
               type="button"
@@ -323,6 +400,7 @@ export function Composer({ runId, draftKey, folderId, text, setText, onStart }: 
               <ArrowUp size={14} strokeWidth={1.9} />
             </button>
           )}
+        </div>
         </div>
       </div>
     </div>

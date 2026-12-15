@@ -1,9 +1,9 @@
 import { tr } from "@/i18n";
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { get, listOf } from "@/lib/api";
 import type { Prompt, RunStatus, Usage } from "@/lib/types";
 import { events } from "@/lib/ws";
-import { useEvents } from "@/stores/events";
+import { useEvents, type RawHistoryWindow } from "@/stores/events";
 import { useRuns } from "@/stores/runs";
 import { useUi } from "@/stores/ui";
 import { toast } from "@/stores/toast";
@@ -19,36 +19,97 @@ interface History {
   usage?: Usage;
   messages?: unknown[];
   checkpoint?: unknown;
+  updated_at?: number;
+  history_window?: RawHistoryWindow;
 }
 
+const TERMINAL_STATUSES = new Set<string>(["completed", "validation_failed", "stopped", "error"]);
+
 function RunHistory({ runId }: { runId: string }) {
+  const runsLoadedAt = useRuns((state) => state.loadedAt);
+  const lastLoadedAtRef = useRef(runsLoadedAt);
+
   useEffect(() => {
+    const isMetaRefreshOnly = lastLoadedAtRef.current !== runsLoadedAt;
+    lastLoadedAtRef.current = runsLoadedAt;
+
+    const store = useEvents.getState();
+    const cached = store.byRun[runId];
+    const runMeta = useRuns.getState().runs.find((item) => item.id === runId);
+    const metaUpdatedAt = Number(runMeta?.updated_at ?? 0) || 0;
+    const metaStatus = String(runMeta?.status ?? "");
+
+    // When `loadRuns()` completes while this run is already mounted, never interrupt an
+    // actively streaming run, and only re-fetch a cached terminal run if metadata actually changed.
+    if (isMetaRefreshOnly) {
+      if (!cached?.hydrated || !TERMINAL_STATUSES.has(cached.status)) {
+        return;
+      }
+      const metaBecameActive = Boolean(metaStatus && !TERMINAL_STATUSES.has(metaStatus));
+      const metaChanged = metaUpdatedAt > 0 && cached.hydratedUpdatedAt !== metaUpdatedAt;
+      if (!metaBecameActive && !metaChanged) {
+        return;
+      }
+    } else if (
+      cached?.hydrated &&
+      TERMINAL_STATUSES.has(cached.status) &&
+      metaUpdatedAt > 0 &&
+      cached.hydratedUpdatedAt === metaUpdatedAt &&
+      (!metaStatus || TERMINAL_STATUSES.has(metaStatus))
+    ) {
+      // Instant cache-first switch: keep loaded turns & scroll position without re-fetching.
+      return;
+    }
+
     const controller = new AbortController();
     const buffered: Record<string, unknown>[] = [];
     const unsubscribe = events.subscribe(({ event, data }) => {
       if (event === "agent_event" && data?.run_id === runId) buffered.push(data);
     });
+    if (!cached?.hydrated) {
+      store.setLoadingInitial(runId, true);
+    }
     Promise.all([
-      get<History & { run?: History }>(`/api/agent/runs/${encodeURIComponent(runId)}?include_messages=true`, controller.signal),
+      get<History & { run?: History }>(
+        `/api/agent/runs/${encodeURIComponent(runId)}?include_messages=true&tail_rounds=1`,
+        controller.signal
+      ),
       get<unknown>("/api/proposals?status=pending", controller.signal).catch(() => null),
     ]).then(([data, proposals]) => {
       if (controller.signal.aborted) return;
       const run = data.run ?? data;
       const history = run.events ?? [];
-      const store = useEvents.getState();
-      store.replay(runId, history, run.status, run.usage, run.messages, listOf<Prompt>(proposals, ["proposals", "items"]), run.checkpoint);
+      const currentStore = useEvents.getState();
+      const latestUpdatedAt = Number(run.updated_at ?? metaUpdatedAt) || 0;
+      currentStore.replay(
+        runId,
+        history,
+        run.status,
+        run.usage,
+        run.messages,
+        listOf<Prompt>(proposals, ["proposals", "items"]),
+        run.checkpoint,
+        run.history_window,
+        latestUpdatedAt
+      );
       const lastTimestamp = Number(history.at(-1)?.ts ?? 0);
-      const recent = buffered.filter((event) => !event.ts || Number(event.ts) > lastTimestamp);
-      for (const event of recent) store.apply(runId, event);
+      const recent = buffered.filter(
+        (event) => event.kind === "proposal_resolved" || !event.ts || Number(event.ts) > lastTimestamp
+      );
+      for (const event of recent) currentStore.apply(runId, event);
       hydrateJournal(runId, [...history, ...recent]);
     }).catch((error) => {
-      if (!controller.signal.aborted) toast(error instanceof Error ? error.message : tr("会话历史读取失败"), true);
+      if (!controller.signal.aborted) {
+        useEvents.getState().setLoadingInitial(runId, false);
+        toast(error instanceof Error ? error.message : tr("会话历史读取失败"), true);
+      }
     }).finally(unsubscribe);
     return () => {
       controller.abort();
       unsubscribe();
+      useEvents.getState().setLoadingInitial(runId, false);
     };
-  }, [runId]);
+  }, [runId, runsLoadedAt]);
   return null;
 }
 

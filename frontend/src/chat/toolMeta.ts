@@ -29,6 +29,7 @@ const META: Record<string, ToolMeta> = {
   document_search: { glyph: "⌕", get label() { return tr("检索文档库"); } },
   document_reference: { glyph: "▤", get label() { return tr("引用归档文档"); } },
   vault_reference: { glyph: "⛁", get label() { return tr("引用保险库密钥"); } },
+  vault_totp_code: { glyph: "⛁", get label() { return tr("获取 2FA 动态码"); } },
   rea_analyze_js_bundle: { glyph: "⟨⟩", get label() { return tr("分析 JS 包"); } },
   rea_inspect_har_capture: { glyph: "⟨⟩", get label() { return tr("检查 HAR"); } },
   rea_inspect_evidence_view: { glyph: "⟨⟩", get label() { return tr("查看证据"); } },
@@ -160,6 +161,7 @@ export function describeTool(name: string, rawArgs: unknown): string {
       target = str(a.doc_id);
       break;
     case "vault_reference":
+    case "vault_totp_code":
       target = [str(a.entry_id), str(a.site)].filter(Boolean).join(" · ");
       break;
     case "task_checkpoint":

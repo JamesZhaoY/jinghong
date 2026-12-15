@@ -6,6 +6,7 @@ import { ApiError, get, listOf, patch, post } from "@/lib/api";
 import type { Prompt } from "@/lib/types";
 import { fmtRelative } from "@/lib/format";
 import { toast } from "@/stores/toast";
+import { useEvents } from "@/stores/events";
 import { Button, EmptyState, IconButton, Input, Pill, Textarea } from "@/components/ui/primitives";
 import { Dialog } from "@/components/ui/Dialog";
 import { SecretCell, useSecretReveal } from "@/components/SecretReveal";
@@ -459,6 +460,7 @@ export function ReviewView() {
       toast(selected.kind === "credential" ? tr("已批准并写入保险库") : tr("已批准并归档为文档"));
       clearProposalDraft(selected.id);
       secret.hide(selected.id);
+      useEvents.getState().markProposalResolved(selected.id, selected.run_id || undefined);
       await load();
       window.dispatchEvent(new Event("jh:proposals-changed"));
     } catch (err) {
@@ -486,6 +488,7 @@ export function ReviewView() {
       toast(tr("已驳回， jinghong 会收到原因"));
       clearProposalDraft(selected.id);
       secret.hide(selected.id);
+      useEvents.getState().markProposalResolved(selected.id, selected.run_id || undefined);
       await load();
       window.dispatchEvent(new Event("jh:proposals-changed"));
     } catch (err) {

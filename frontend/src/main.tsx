@@ -12,6 +12,9 @@ events.subscribe((msg) => {
   if (msg.event === "agent_event") {
     const runId = String(msg.data?.run_id ?? "");
     if (runId) useEvents.getState().apply(runId, msg.data);
+    if (msg.data?.kind === "proposal_resolved") {
+      window.dispatchEvent(new Event("jh:proposals-changed"));
+    }
     return;
   }
   if (msg.event === "run_meta_updated") {

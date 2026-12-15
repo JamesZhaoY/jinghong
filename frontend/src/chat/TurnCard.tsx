@@ -3,6 +3,7 @@ import { FileText, KeyRound } from "lucide-react";
 import { fmtTime } from "@/lib/format";
 import { Markdown } from "./markdown";
 import { HitlCard } from "./HitlCard";
+import { MiniBrowserCard } from "./MiniBrowserCard";
 import { ReferenceCard } from "./ReferenceCard";
 import { ProposalCard } from "./ProposalCard";
 import { ReasoningChain } from "./ReasoningChain";
@@ -61,35 +62,45 @@ export function TurnCard({
   runId,
   activity,
   waiting = false,
+  isLatestAssistant = false,
+  allRunTools,
 }: {
   turn: TurnView;
   runId: string;
   activity?: "thinking" | "tools";
   waiting?: boolean;
+  isLatestAssistant?: boolean;
+  allRunTools?: TurnView["tools"];
 }) {
   const resuming = useEvents((state) => state.byRun[runId]?.resuming);
+  const browserPreviews = useEvents((state) => state.byRun[runId]?.browserPreviews);
 
   if (turn.role === "user") {
     const refs = turn.references ?? [];
     return (
-      <div className="flex gap-2.5">
-        <div className="grid h-[26px] w-[26px] flex-none place-items-center rounded-[7px] border border-line-strong bg-panel2 text-[10px] text-tx2">
-          {tr("你")}
-        </div>
-        <div className="min-w-0 flex-1">
-          <div className="mb-1.5 flex items-center gap-2 text-[11.5px] font-semibold">
-            {tr("你")}{turn.ts > 0 && <span className="text-[10px] font-normal text-tx3">{fmtTime(turn.ts)}</span>}
-          </div>
-          <div data-message className="rounded-[10px] border border-line bg-panel2 px-3 py-2.5 text-[13px] leading-relaxed">
-            {refs.length > 0 && (
-              <div className="mb-2 flex flex-wrap items-center gap-1.5 border-b border-line/70 pb-2" data-user-refs>
-                {refs.map((ref) => (
-                  <ReferenceChip key={`${ref.kind}:${ref.id}`} item={ref} />
-                ))}
-              </div>
+      <div className="flex flex-col items-end gap-1" data-user-turn>
+        {(turn.steered || turn.ts > 0) && (
+          <div className="flex items-center gap-1.5 px-1 text-[10.5px] text-tx3">
+            {turn.steered && (
+              <span className="rounded-full border border-amber/35 bg-amber/10 px-2 py-px text-[9.5px] font-medium text-amber">
+                {turn.steerPending ? tr("待注入插话") : tr("运行中插话")}
+              </span>
             )}
-            <div className="whitespace-pre-wrap [overflow-wrap:anywhere]">{turn.text}</div>
+            {turn.ts > 0 && <span>{fmtTime(turn.ts)}</span>}
           </div>
+        )}
+        <div
+          data-message
+          className="max-w-[min(84%,600px)] rounded-[16px] rounded-br-[4px] border border-accent/26 bg-[linear-gradient(180deg,rgba(126,139,240,.14),rgba(126,139,240,.08))] px-3.5 py-2.5 text-[13.5px] leading-relaxed text-tx shadow-[0_6px_20px_-14px_rgba(0,0,0,.45)]"
+        >
+          {refs.length > 0 && (
+            <div className="mb-2 flex flex-wrap items-center gap-1.5 border-b border-line/80 pb-2" data-user-refs>
+              {refs.map((ref) => (
+                <ReferenceChip key={`${ref.kind}:${ref.id}`} item={ref} />
+              ))}
+            </div>
+          )}
+          <div className="whitespace-pre-wrap [overflow-wrap:anywhere]">{turn.text}</div>
         </div>
       </div>
     );
@@ -159,6 +170,10 @@ export function TurnCard({
           </>
         )}
 
+        {isLatestAssistant && (
+          <MiniBrowserCard runId={runId} tools={allRunTools ?? turn.tools} isLive={isLive} />
+        )}
+
         {turn.references && turn.references.length > 0 && (
           <div className="my-2 flex flex-wrap items-center gap-1.5" data-assistant-refs>
             <span className="text-[10.5px] text-tx3">{tr("已引用")}</span>
@@ -176,13 +191,21 @@ export function TurnCard({
 
         {turn.hitl && (
           <HitlCard
+            runId={runId}
+            browserId={
+              turn.hitl.browserId ||
+              Object.values(browserPreviews ?? {}).find((p) => p.active)?.browserId ||
+              ""
+            }
             reason={turn.hitl.reason}
             disabled={resuming}
             onResume={(note) => void useEvents.getState().resume(runId, note)}
           />
         )}
         {turn.reference && <ReferenceCard runId={runId} reference={turn.reference} disabled={resuming} />}
-        {turn.proposals?.map((proposal) => <ProposalCard key={proposal.proposalId} proposal={proposal} />)}
+        {turn.proposals?.map((proposal) => (
+          <ProposalCard key={proposal.proposalId} runId={runId} proposal={proposal} />
+        ))}
       </div>
     </div>
   );

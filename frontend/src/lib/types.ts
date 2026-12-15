@@ -14,12 +14,23 @@ export interface RunMeta {
   usage?: Usage;
 }
 
+export interface BudgetLimits {
+  max_steps?: number;
+  max_tokens?: number;
+  max_cost_usd?: number;
+}
+
 export interface Usage {
   prompt_tokens?: number;
   completion_tokens?: number;
   cached_tokens?: number;
   calls?: number;
   total_tokens?: number;
+  last_turn_prompt_tokens?: number;
+  context_window?: number;
+  context_window_estimated?: boolean;
+  estimated_cost_usd?: number | null;
+  budget_limits?: BudgetLimits;
 }
 
 export interface Folder {
@@ -76,9 +87,12 @@ export interface Turn {
   tools: ToolCall[];
   steps?: TurnStep[];
   references?: ChatReference[];
-  hitl?: { reason: string; note: string; at: number };
+  steered?: boolean;
+  steerPending?: boolean;
+  steerId?: string;
+  hitl?: { reason: string; note: string; at: number; browserId?: string };
   reference?: ReferenceRef;
-  proposals?: { kind: "credential" | "document"; proposalId: string; title: string; site: string }[];
+  proposals?: { kind: "credential" | "document"; proposalId: string; title: string; site: string; revision?: number; contentHash?: string }[];
   status?: RunStatus;
   ts: number;
   streaming?: boolean;
@@ -162,6 +176,9 @@ export interface Provider {
   is_vision?: number | boolean;
   has_secret?: boolean;
   max_tokens?: number;
+  context_window?: number;
+  input_price_per_1m?: number;
+  output_price_per_1m?: number;
 }
 
 export interface OverviewCounts {
