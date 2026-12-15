@@ -9,6 +9,7 @@ import { flattenTools } from "./eventsView";
 import { toast } from "@/stores/toast";
 import { useRunSlice, type PlanRound, type TaskCheckpoint } from "@/stores/events";
 import { useTurnViews } from "./eventsView";
+import { loadOlderHistory } from "./runHistory";
 import { copyText, fmtTime } from "@/lib/format";
 import { RunElapsed } from "./RunElapsed";
 
@@ -27,11 +28,18 @@ function fmtTokens(n: number) {
 }
 
 export function ChatInspector({ sheet = false }: { sheet?: boolean }) {
-  const runId = useUi((s) => s.activeRunId);
+  const runId = useUi((s) => s.inspectorRunId || s.activeRunId);
   const toggleInspector = useUi((s) => s.toggleInspector);
   const setMobileInspectorOpen = useUi((s) => s.setMobileInspectorOpen);
   const focusedTool = useUi((s) => s.focusedTool);
-  const [tab, setTab] = useState<Tab>("exec");
+  const clearFocusedTool = useUi((s) => s.clearFocusedTool);
+  const inspectorTabRequest = useUi((s) => s.inspectorTabRequest);
+  const clearInspectorTabRequest = useUi((s) => s.clearInspectorTabRequest);
+  const [tab, setTab] = useState<Tab>(() =>
+    inspectorTabRequest && (!inspectorTabRequest.runId || inspectorTabRequest.runId === runId)
+      ? inspectorTabRequest.tab
+      : "exec"
+  );
   const subscribe = useCallback((notify: () => void) => subscribeJournal((id) => {
     if (id === runId) notify();
   }), [runId]);
@@ -40,13 +48,24 @@ export function ChatInspector({ sheet = false }: { sheet?: boolean }) {
   const [openId, setOpenId] = useState("");
   const [following, setFollowing] = useState(true);
   const listRef = useRef<HTMLDivElement>(null);
+  const slice = useRunSlice(runId);
   const { turns, usage } = useTurnViews(runId);
+  const hasMoreHistory = Boolean(slice?.historyWindow?.hasMore);
+  const remainingRounds = slice?.historyWindow?.remainingRounds ?? 0;
+  const loadingOlder = Boolean(slice?.loadingOlder);
 
   useLayoutEffect(() => {
     setOpenId("");
     setFocusId("");
     setFollowing(true);
   }, [runId]);
+
+  useEffect(() => {
+    if (!inspectorTabRequest) return;
+    if (inspectorTabRequest.runId && inspectorTabRequest.runId !== runId) return;
+    setTab(inspectorTabRequest.tab);
+    clearInspectorTabRequest();
+  }, [inspectorTabRequest, runId, clearInspectorTabRequest]);
 
   useEffect(() => {
     const applyFocus = (callId: string) => {
@@ -61,7 +80,9 @@ export function ChatInspector({ sheet = false }: { sheet?: boolean }) {
       if (detail?.callId) applyFocus(detail.callId);
     };
     window.addEventListener("jh:focus-tool", onFocus);
-    return () => window.removeEventListener("jh:focus-tool", onFocus);
+    return () => {
+      window.removeEventListener("jh:focus-tool", onFocus);
+    };
   }, []);
 
   useEffect(() => {
@@ -71,7 +92,8 @@ export function ChatInspector({ sheet = false }: { sheet?: boolean }) {
     setFollowing(false);
     setFocusId(focusedTool.callId);
     setOpenId(focusedTool.callId);
-  }, [focusedTool, runId]);
+    clearFocusedTool();
+  }, [focusedTool, runId, clearFocusedTool]);
 
   const timeline = useMemo(() => {
     const fromTurns = flattenTools(turns);
@@ -186,6 +208,19 @@ export function ChatInspector({ sheet = false }: { sheet?: boolean }) {
             }}
             className="min-h-0 flex-1 overflow-auto overscroll-contain p-2 pb-3.5 [overflow-anchor:none]"
           >
+            {hasMoreHistory && (
+              <div className="mb-2 flex items-center justify-between gap-2 rounded-md border border-line bg-panel2/70 px-2 py-1.5 text-[10px] text-tx3">
+                <span className="truncate">{tr("还有 {0} 轮更早历史未加载", remainingRounds)}</span>
+                <button
+                  type="button"
+                  disabled={loadingOlder}
+                  onClick={() => void loadOlderHistory(runId, { loadAll: true })}
+                  className="shrink-0 rounded border border-line-strong bg-panel px-1.5 py-0.5 text-[10px] text-tx2 hover:border-accent/40 hover:text-tx disabled:opacity-50"
+                >
+                  {loadingOlder ? tr("加载中…") : tr("加载全部")}
+                </button>
+              </div>
+            )}
             {timeline.length === 0 && (
               <p className="px-1.5 py-6 text-center text-[10.5px] leading-relaxed text-tx3">
                 {tr("还没有工具调用记录。发起任务后，这里会按时间列出每次调用的参数与结果。")}
@@ -262,29 +297,90 @@ export function ChatInspector({ sheet = false }: { sheet?: boolean }) {
       {tab !== "exec" && <div className="min-h-0 flex-1 overflow-auto p-2 pb-3.5">
         {tab === "plan" && <TaskProgress runId={runId} />}
 
-        {tab === "usage" && (
-          <>
-            <div className="flex items-center justify-between px-1 py-1.5 text-[9.5px] uppercase tracking-wide text-tx3">
-              <span>{tr("本次运行")}</span>
-              <span>{tr("{0} 次请求", usage.calls)}</span>
-            </div>
-            <div className="rounded-md border border-line bg-accent/4 px-2 py-2">
-              {[
-                ["prompt tokens", usage.prompt_tokens],
-                ["completion tokens", usage.completion_tokens],
-                ["cached tokens", usage.cached_tokens],
-              ].map(([label, value]) => (
-                <div key={String(label)} className="flex justify-between py-0.5 text-[10px] text-tx3">
-                  <span>{label}</span>
-                  <b className="font-mono text-[10px] text-tx2">{fmtTokens(Number(value))}</b>
+        {tab === "usage" && (() => {
+          const ctxWindow = Number(usage.context_window ?? 0);
+          const lastPrompt = Number(usage.last_turn_prompt_tokens ?? 0);
+          const ctxPct = ctxWindow > 0 ? Math.round((lastPrompt / ctxWindow) * 1000) / 10 : 0;
+          const barWidth = Math.min(100, Math.max(0, ctxPct));
+          const ctxTone = ctxPct >= 90 ? "bg-danger" : ctxPct >= 75 ? "bg-amber" : "bg-accent";
+          const ctxTextTone = ctxPct >= 90 ? "text-danger" : ctxPct >= 75 ? "text-amber" : "text-tx2";
+          const limits = usage.budget_limits;
+          const hasBudget = Boolean(
+            limits && ((limits.max_steps ?? 0) > 0 || (limits.max_tokens ?? 0) > 0 || (limits.max_cost_usd ?? 0) > 0)
+          );
+          return (
+            <>
+              <div className="flex items-center justify-between px-1 py-1.5 text-[9.5px] uppercase tracking-wide text-tx3">
+                <span>{tr("本次运行")}</span>
+                <span>{tr("{0} 次请求", usage.calls)}</span>
+              </div>
+              {ctxWindow > 0 && (
+                <div className="mb-2 rounded-md border border-line bg-accent/4 px-2 py-2">
+                  <div className="flex items-center justify-between gap-1 text-[10px]">
+                    <span className="text-tx3">
+                      {tr("上下文占用")}
+                      {usage.context_window_estimated ? ` (${tr("估算")})` : ""}
+                    </span>
+                    <b className={cn("font-mono text-[10px]", ctxTextTone)}>
+                      {ctxPct.toFixed(1)}%
+                    </b>
+                  </div>
+                  <div className="mt-1.5 h-1.5 w-full overflow-hidden rounded-full bg-line">
+                    <div
+                      className={cn("h-full rounded-full transition-all duration-300", ctxTone)}
+                      style={{ width: `${barWidth}%` }}
+                    />
+                  </div>
+                  <div className="mt-1 flex justify-between font-mono text-[9.5px] text-tx3">
+                    <span>{tr("最近一轮")} {fmtTokens(lastPrompt)}</span>
+                    <span>{tr("窗口")} {fmtTokens(ctxWindow)}</span>
+                  </div>
                 </div>
-              ))}
-            </div>
-            <p className="px-1 pt-2.5 text-[9.5px] leading-relaxed text-tx3">
-              {tr("以上为运行累计值。上下文占用比例需要后端在 usage 事件补充 last_turn_prompt_tokens 与 context_window 后才能展示。")}
-            </p>
-          </>
-        )}
+              )}
+              <div className="rounded-md border border-line bg-accent/4 px-2 py-2">
+                {[
+                  ["prompt tokens", fmtTokens(Number(usage.prompt_tokens))],
+                  ["completion tokens", fmtTokens(Number(usage.completion_tokens))],
+                  ["cached tokens", fmtTokens(Number(usage.cached_tokens))],
+                  ...(usage.estimated_cost_usd != null
+                    ? [[tr("估算费用"), `$${usage.estimated_cost_usd.toFixed(4)}`]]
+                    : []),
+                ].map(([label, value]) => (
+                  <div key={String(label)} className="flex justify-between py-0.5 text-[10px] text-tx3">
+                    <span>{label}</span>
+                    <b className="font-mono text-[10px] text-tx2">{value}</b>
+                  </div>
+                ))}
+              </div>
+              {hasBudget && limits && (
+                <div className="mt-2 rounded-md border border-line bg-bg/60 px-2 py-2">
+                  <div className="mb-1 text-[9.5px] font-medium text-tx3">{tr("本轮预算上限")}</div>
+                  {(limits.max_steps ?? 0) > 0 && (
+                    <div className="flex justify-between py-0.5 text-[10px] text-tx3">
+                      <span>{tr("最大执行步数")}</span>
+                      <b className="font-mono text-tx2">{limits.max_steps}</b>
+                    </div>
+                  )}
+                  {(limits.max_tokens ?? 0) > 0 && (
+                    <div className="flex justify-between py-0.5 text-[10px] text-tx3">
+                      <span>{tr("最大累计 Token")}</span>
+                      <b className="font-mono text-tx2">{fmtTokens(limits.max_tokens ?? 0)}</b>
+                    </div>
+                  )}
+                  {(limits.max_cost_usd ?? 0) > 0 && (
+                    <div className="flex justify-between py-0.5 text-[10px] text-tx3">
+                      <span>{tr("最大估算费用（USD）")}</span>
+                      <b className="font-mono text-tx2">${Number(limits.max_cost_usd).toFixed(2)}</b>
+                    </div>
+                  )}
+                </div>
+              )}
+              <p className="px-1 pt-2.5 text-[9.5px] leading-relaxed text-tx3">
+                {tr("以上为运行累计值；可在「系统设置 → 模型配置」自定义上下文窗口、单价与预算上限。")}
+              </p>
+            </>
+          );
+        })()}
       </div>}
     </aside>
   );
@@ -391,17 +487,36 @@ function TaskProgress({ runId }: { runId: string }) {
     setExpanded((prev) => ({ ...prev, [index]: !(prev[index] ?? index === latestIndex) }));
   };
 
+  const totalRounds = Math.max(rounds.length, slice?.historyWindow?.totalRounds ?? 0);
+  const hasMoreHistory = Boolean(slice?.historyWindow?.hasMore);
+  const remainingRounds = slice?.historyWindow?.remainingRounds ?? 0;
+  const loadingOlder = Boolean(slice?.loadingOlder);
+
   return (
     <div className="flex flex-col gap-2.5 [overflow-wrap:anywhere]">
       <div className="flex items-center justify-between gap-2 px-1 py-1 text-[11px]">
         <div className="flex items-center gap-1.5">
           <h3 className="font-medium text-tx2">{tr("任务计划与进度")}</h3>
-          {rounds.length > 0 && (
-            <span className="font-mono text-[10px] text-tx3">· {tr("共 {0} 轮", rounds.length)}</span>
+          {totalRounds > 0 && (
+            <span className="font-mono text-[10px] text-tx3">· {tr("共 {0} 轮", totalRounds)}</span>
           )}
         </div>
         <span className={statusPillCls(status)}>{statusLabel(status)}</span>
       </div>
+
+      {hasMoreHistory && (
+        <div className="flex items-center justify-between gap-2 rounded-md border border-line bg-panel2/70 px-2 py-1.5 text-[10px] text-tx3">
+          <span className="truncate">{tr("还有 {0} 轮更早历史未加载", remainingRounds)}</span>
+          <button
+            type="button"
+            disabled={loadingOlder}
+            onClick={() => void loadOlderHistory(runId, { loadAll: true })}
+            className="shrink-0 rounded border border-line-strong bg-panel px-1.5 py-0.5 text-[10px] text-tx2 hover:border-accent/40 hover:text-tx disabled:opacity-50"
+          >
+            {loadingOlder ? tr("加载中…") : tr("加载全部")}
+          </button>
+        </div>
+      )}
 
       {rounds.length === 0 ? (
         <p className="px-1 text-[11px] leading-relaxed text-tx3">

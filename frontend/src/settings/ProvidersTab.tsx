@@ -35,6 +35,9 @@ const EMPTY_FORM: ProviderInput = {
   model: "",
   api_key: "",
   max_tokens: 0,
+  context_window: 0,
+  input_price_per_1m: 0,
+  output_price_per_1m: 0,
   is_vision: false,
 };
 
@@ -63,6 +66,13 @@ export function ProvidersTab() {
   const [ycLoadError, setYcLoadError] = useState(false);
   const [ycSaving, setYcSaving] = useState(false);
   const [ycTesting, setYcTesting] = useState(false);
+  const [budgetSteps, setBudgetSteps] = useState("0");
+  const [budgetTokens, setBudgetTokens] = useState("0");
+  const [budgetCost, setBudgetCost] = useState("0");
+  const [budgetSaving, setBudgetSaving] = useState(false);
+  const [ctxWindowDraft, setCtxWindowDraft] = useState("");
+  const [inPriceDraft, setInPriceDraft] = useState("");
+  const [outPriceDraft, setOutPriceDraft] = useState("");
   const ycBaseDirty = useRef(false);
   const ycLoadReq = useRef(0);
   const { confirm, confirmNode } = useConfirm();
@@ -105,6 +115,9 @@ export function ProvidersTab() {
       if (!ycBaseDirty.current) {
         setYcBase(String(settings.yescaptcha_api_base ?? ""));
       }
+      setBudgetSteps(String(Number(settings.default_max_steps_per_run ?? 0) || 0));
+      setBudgetTokens(String(Number(settings.default_max_tokens_per_run ?? 0) || 0));
+      setBudgetCost(String(Number(settings.default_max_cost_usd_per_run ?? 0) || 0));
     } catch {
       if (ycLoadReq.current !== reqId) return;
       // Keep the YesCaptcha form locked on load failure so an empty input cannot overwrite a saved custom URL.
@@ -170,10 +183,41 @@ export function ProvidersTab() {
     }
   }
 
+  async function saveBudgetSettings() {
+    if (!ycReady) return;
+    const stepsNum = budgetSteps.trim() === "" ? 0 : Number(budgetSteps);
+    const tokensNum = budgetTokens.trim() === "" ? 0 : Number(budgetTokens);
+    const costNum = budgetCost.trim() === "" ? 0 : Number(budgetCost);
+    if (!Number.isFinite(stepsNum) || stepsNum < 0 || !Number.isFinite(tokensNum) || tokensNum < 0 || !Number.isFinite(costNum) || costNum < 0) {
+      toast(tr("预算上限必须为非负数字"), true);
+      return;
+    }
+    setBudgetSaving(true);
+    try {
+      const res = await saveSystemSettings({
+        default_max_steps_per_run: Math.max(0, Math.floor(stepsNum)),
+        default_max_tokens_per_run: Math.max(0, Math.floor(tokensNum)),
+        default_max_cost_usd_per_run: Math.max(0, costNum),
+      });
+      setYcSettings(res.settings ?? {});
+      setBudgetSteps(String(Number(res.settings?.default_max_steps_per_run ?? 0) || 0));
+      setBudgetTokens(String(Number(res.settings?.default_max_tokens_per_run ?? 0) || 0));
+      setBudgetCost(String(Number(res.settings?.default_max_cost_usd_per_run ?? 0) || 0));
+      toast(tr("已保存预算保护配置"));
+    } catch (err) {
+      toast(err instanceof Error ? err.message : tr("保存失败"), true);
+    } finally {
+      setBudgetSaving(false);
+    }
+  }
+
   function openCreate() {
     manualMaxTokens.current = false;
     setEditing(null);
     setForm(EMPTY_FORM);
+    setCtxWindowDraft("");
+    setInPriceDraft("");
+    setOutPriceDraft("");
     resetModels();
     setFormOpen(true);
   }
@@ -189,10 +233,16 @@ export function ProvidersTab() {
       model: row.model,
       api_key: "",
       max_tokens: row.max_tokens ?? 0,
+      context_window: row.context_window ?? 0,
+      input_price_per_1m: row.input_price_per_1m ?? 0,
+      output_price_per_1m: row.output_price_per_1m ?? 0,
       is_vision: Boolean(row.is_vision),
       is_default: Boolean(row.is_default),
       proxy_url: row.proxy_url ?? "",
     });
+    setCtxWindowDraft(row.context_window ? String(row.context_window) : "");
+    setInPriceDraft(row.input_price_per_1m ? String(row.input_price_per_1m) : "");
+    setOutPriceDraft(row.output_price_per_1m ? String(row.output_price_per_1m) : "");
     resetModels();
     setFormOpen(true);
   }
@@ -202,9 +252,21 @@ export function ProvidersTab() {
       toast(tr("名称、Base URL 与模型为必填"), true);
       return;
     }
+    const ctxVal = ctxWindowDraft.trim() === "" ? 0 : Number(ctxWindowDraft);
+    const inVal = inPriceDraft.trim() === "" ? 0 : Number(inPriceDraft);
+    const outVal = outPriceDraft.trim() === "" ? 0 : Number(outPriceDraft);
+    if (!Number.isFinite(ctxVal) || ctxVal < 0 || !Number.isFinite(inVal) || inVal < 0 || !Number.isFinite(outVal) || outVal < 0) {
+      toast(tr("上下文窗口与单价必须为非负数字"), true);
+      return;
+    }
     setSaving(true);
     try {
-      await saveProvider(form);
+      await saveProvider({
+        ...form,
+        context_window: Math.max(0, Math.floor(ctxVal)),
+        input_price_per_1m: Math.max(0, inVal),
+        output_price_per_1m: Math.max(0, outVal),
+      });
       toast(editing ? tr("已保存修改") : tr("已新增供应商"));
       closeForm();
       await load();
@@ -225,6 +287,9 @@ export function ProvidersTab() {
         model: row.model,
         is_vision: on,
         max_tokens: row.max_tokens ?? 0,
+        context_window: row.context_window ?? 0,
+        input_price_per_1m: row.input_price_per_1m ?? 0,
+        output_price_per_1m: row.output_price_per_1m ?? 0,
       });
       setRows((prev) => prev.map((r) => (r.id === row.id ? { ...r, is_vision: on } : r)));
       toast(on ? tr("{0} 已设为视觉辅助模型", row.name) : tr("{0} 已取消视觉辅助", row.name));
@@ -547,6 +612,71 @@ export function ProvidersTab() {
         </div>
       </Panel>
 
+      <Panel
+        title={tr("单任务预算保护")}
+        extra={
+          <div className="flex items-center gap-1.5">
+            {ycLoadError && (
+              <Button size="sm" onClick={() => void loadYesCaptcha()} disabled={ycLoading}>
+                {tr("重试")}
+              </Button>
+            )}
+            <Button size="sm" variant="primary" onClick={() => void saveBudgetSettings()} disabled={!ycReady || budgetSaving}>
+              {budgetSaving ? tr("保存中…") : tr("保存")}
+            </Button>
+          </div>
+        }
+      >
+        <div className="flex flex-col gap-2 px-2.5 py-2.5">
+          {ycLoadError && (
+            <div className="rounded-md border border-danger/30 bg-danger/10 px-2.5 py-1.5 text-[10.5px] text-danger">
+              {tr("系统配置读取失败，预算配置已锁定，请点击重试。")}
+            </div>
+          )}
+          <p className="text-[10px] leading-relaxed text-tx3">
+            {tr("为每轮任务设置执行步数、累计 Token 与估算费用上限（0 表示不限制）。触及上限时将自动暂停，发送「继续」即可扩展预算续跑。")}
+          </p>
+          <div className="grid gap-2 sm:grid-cols-3">
+            <label className="flex min-w-0 flex-col gap-1 text-[10px] text-tx3">
+              {tr("最大执行步数")}
+              <Input
+                type="text"
+                inputMode="numeric"
+                disabled={!ycReady || budgetSaving}
+                value={budgetSteps}
+                onChange={(event) => setBudgetSteps(event.target.value.replace(/[^\d]/g, ""))}
+                placeholder="0"
+                className="font-mono"
+              />
+            </label>
+            <label className="flex min-w-0 flex-col gap-1 text-[10px] text-tx3">
+              {tr("最大累计 Token")}
+              <Input
+                type="text"
+                inputMode="numeric"
+                disabled={!ycReady || budgetSaving}
+                value={budgetTokens}
+                onChange={(event) => setBudgetTokens(event.target.value.replace(/[^\d]/g, ""))}
+                placeholder="0"
+                className="font-mono"
+              />
+            </label>
+            <label className="flex min-w-0 flex-col gap-1 text-[10px] text-tx3">
+              {tr("最大估算费用（USD）")}
+              <Input
+                type="text"
+                inputMode="decimal"
+                disabled={!ycReady || budgetSaving}
+                value={budgetCost}
+                onChange={(event) => setBudgetCost(event.target.value.replace(/[^\d.]/g, ""))}
+                placeholder="0"
+                className="font-mono"
+              />
+            </label>
+          </div>
+        </div>
+      </Panel>
+
       <Dialog
         open={formOpen}
         onClose={closeForm}
@@ -636,6 +766,41 @@ export function ProvidersTab() {
               placeholder={editing?.has_api_key ? tr("已保存，留空不修改") : "sk-…"}
             />
           </label>
+          <div className="grid grid-cols-3 gap-2">
+            <label className="flex min-w-0 flex-col gap-1 text-[10px] text-tx3">
+              {tr("上下文窗口")}
+              <Input
+                type="text"
+                inputMode="numeric"
+                value={ctxWindowDraft}
+                onChange={(event) => setCtxWindowDraft(event.target.value.replace(/[^\d]/g, ""))}
+                placeholder="0 = auto"
+                className="font-mono"
+              />
+            </label>
+            <label className="flex min-w-0 flex-col gap-1 text-[10px] text-tx3">
+              {tr("输入单价 ($/1M)")}
+              <Input
+                type="text"
+                inputMode="decimal"
+                value={inPriceDraft}
+                onChange={(event) => setInPriceDraft(event.target.value.replace(/[^\d.]/g, ""))}
+                placeholder="0"
+                className="font-mono"
+              />
+            </label>
+            <label className="flex min-w-0 flex-col gap-1 text-[10px] text-tx3">
+              {tr("输出单价 ($/1M)")}
+              <Input
+                type="text"
+                inputMode="decimal"
+                value={outPriceDraft}
+                onChange={(event) => setOutPriceDraft(event.target.value.replace(/[^\d.]/g, ""))}
+                placeholder="0"
+                className="font-mono"
+              />
+            </label>
+          </div>
           <div className="flex items-end gap-2">
             <label className="flex w-[130px] flex-col gap-1 text-[10px] text-tx3">
               max_tokens

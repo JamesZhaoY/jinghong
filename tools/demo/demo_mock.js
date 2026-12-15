@@ -484,14 +484,16 @@
     ];
 
     tools.forEach((tool) => {
-      step("tool_start", { step: 1, tool_call_id: randomId("call_"), tool, arguments: tool.args }, 620);
+      const callId = randomId("call_");
+      step("tool_start", { step: 1, tool_call_id: callId, tool: tool.name, arguments: tool.args }, 620);
       step(
         "tool_end",
         {
           step: 1,
-          tool_call_id: randomId("call_"),
+          tool_call_id: callId,
           tool: tool.name,
           duration_ms: tool.dur,
+          ok: true,
           result_preview: JSON.stringify(tool.result),
         },
         420
@@ -550,6 +552,7 @@
       { id: "vault_demo1", site: "chat.together.ai", kind: "account", label: "Chat 站点账号", account: "aaffdiwc@hotmail.com", note: "Clerk 单会话模式", status: "active", source: "agent", created_at: NOW - 86400, updated_at: NOW - 600, last_used_at: 0 },
       { id: "vault_demo2", site: "api.together.ai", kind: "api_key", label: "API Key · 主账号", account: "key_live_3f9a", note: "与站点账号两套体系", status: "active", source: "manual", created_at: NOW - 172800, updated_at: NOW - 86400, last_used_at: 0 },
       { id: "vault_demo3", site: "icloud.com", kind: "account", label: "iCloud 隐藏邮箱", account: "alias+reg41@icloud.com", note: "别名池剩余 41", status: "review", source: "agent", created_at: NOW - 259200, updated_at: NOW - 259200, last_used_at: 0 },
+      { id: "vault_demo_2fa", site: "chat.together.ai", kind: "totp", label: "主账号 2FA 令牌", account: "aaffdiwc@hotmail.com", note: "RFC 6238 动态码（种子不暴露）", status: "active", source: "manual", created_at: NOW - 43200, updated_at: NOW - 1200, last_used_at: NOW - 120 },
     ],
     documents: [
       { id: "doc_demo1", site: "chat.together.ai", title: "sign/auth-token 参数还原", summary: "签名由时间戳、路径与固定盐拼接后 SHA-256", body_md: "## 签名参数构成\n\n请求头 `x-sign` 由三部分组成。\n\n## 依赖凭据\n\n- cred_8f21a\n", tags: ["sign"], version: 3, confidence: "high", source_run_id: "run_demo_sign", created_at: NOW - 86400, updated_at: NOW - 3600 },
@@ -710,8 +713,17 @@
         demo.vaultEntries.unshift(entry);
         return jsonResponse({ entry }, 201);
       }
-      const site = seg[2] === "entries" ? "" : "";
-      return jsonResponse({ entries: demo.vaultEntries.filter((v) => !site || v.site === site) });
+      const params = new URLSearchParams(String(path).split("?")[1] || "");
+      const site = (params.get("site") || "").trim();
+      const kind = (params.get("kind") || "").trim();
+      const q = (params.get("q") || "").trim().toLowerCase();
+      return jsonResponse({
+        entries: demo.vaultEntries.filter((v) =>
+          (!site || v.site === site) &&
+          (!kind || v.kind === kind) &&
+          (!q || `${v.site} ${v.label} ${v.account} ${v.note}`.toLowerCase().includes(q))
+        ),
+      });
     }
     if (route === "/api/vault/sites") {
       const map = new Map();
@@ -729,6 +741,15 @@
       if (seg[4] === "reveal") {
         if (!body.confirm) return jsonResponse({ detail: "需要二次确认" }, 400);
         return jsonResponse({ entry: { ...(entry || {}), secret: "demo-secret-value" }, revealed_at: Date.now() / 1000 });
+      }
+      if (seg[4] === "totp") {
+        if (!body.confirm) return jsonResponse({ detail: "需要确认才能生成动态验证码" }, 400);
+        if (!entry) return jsonResponse({ detail: "凭据条目不存在" }, 404);
+        const nowSec = Math.floor(Date.now() / 1000);
+        const period = 30;
+        const remaining = period - (nowSec % period);
+        const code = String(((nowSec / period | 0) * 18793 + 482910) % 1000000).padStart(6, "0");
+        return jsonResponse({ code, remaining_seconds: remaining, period, digits: 6, algorithm: "SHA1", expires_at: nowSec + remaining });
       }
       if (method === "GET") {
         return entry ? jsonResponse({ entry }) : jsonResponse({ detail: "凭据条目不存在" }, 404);
@@ -845,36 +866,81 @@
       }
       return doc ? jsonResponse({ document: doc }) : jsonResponse({ detail: "文档不存在" }, 404);
     }
+    const serializeProposal = (item) => {
+      if (!item) return null;
+      let payload = item.payload;
+      if (!payload && typeof item.payload_json === "string") {
+        try {
+          payload = JSON.parse(item.payload_json);
+        } catch (_) {
+          payload = {};
+        }
+      }
+      return {
+        ...clone(item),
+        payload: payload ? clone(payload) : {},
+        has_secret: item.kind === "credential",
+        secret_masked: item.kind === "credential" ? "••••••••demo" : "",
+      };
+    };
     if (route === "/api/proposals") {
-      return jsonResponse({ proposals: demo.proposals });
+      const params = new URLSearchParams(String(path).split("?")[1] || "");
+      const statusFilter = (params.get("status") || "pending").trim();
+      const filtered = statusFilter === "all"
+        ? demo.proposals
+        : demo.proposals.filter((p) => p.status === statusFilter);
+      return jsonResponse({ proposals: filtered.map(serializeProposal), count: filtered.length });
     }
     if (route === "/api/proposals/count") {
-      return jsonResponse({ count: demo.proposals.filter((p) => p.status === "pending").length });
+      const pending = demo.proposals.filter((p) => p.status === "pending").length;
+      return jsonResponse({ pending, count: pending });
     }
     if (seg[1] === "proposals" && seg[2]) {
       const id = seg[2];
       const item = demo.proposals.find((p) => p.id === id);
+      if (!seg[3] && method === "GET") {
+        return item ? jsonResponse({ proposal: serializeProposal(item) }) : jsonResponse({ detail: "提案不存在" }, 404);
+      }
       if (seg[3] === "reveal") {
         if (!body.confirm) return jsonResponse({ detail: "需要二次确认" }, 400);
         return jsonResponse({ secret: "demo-secret-value" });
       }
       if (seg[3] === "approve") {
         if (!item) return jsonResponse({ detail: "提案不存在" }, 404);
-        if (body.expected_hash && body.expected_hash !== item.content_hash) {
+        if (item.status !== "pending") {
+          return jsonResponse({ detail: "该提案已处理，无法重复批准" }, 400);
+        }
+        const expectedHash = typeof body.expected_hash === "string" ? body.expected_hash.trim() : "";
+        if (!expectedHash) {
+          return jsonResponse({ detail: "缺少内容校验哈希" }, 400);
+        }
+        if (expectedHash !== item.content_hash) {
           return jsonResponse({ detail: "提案内容已变更，请刷新后重新核对" }, 409);
         }
         item.status = "approved";
-        return jsonResponse({ proposal: item });
+        item.review_note = body.note || "";
+        item.target_id = item.target_id || (item.kind === "document" ? "doc_demo_approved" : "vault_demo_approved");
+        return jsonResponse({ proposal: serializeProposal(item) });
       }
       if (seg[3] === "reject") {
         if (!item) return jsonResponse({ detail: "提案不存在" }, 404);
+        if (item.status !== "pending") {
+          return jsonResponse({ detail: "该提案已处理，无法重复驳回" }, 400);
+        }
         if (!body.note) return jsonResponse({ detail: "驳回需填写原因" }, 400);
+        if (body.expected_hash && body.expected_hash !== item.content_hash) {
+          return jsonResponse({ detail: "提案内容已变更，请刷新后重新核对" }, 409);
+        }
         item.status = "rejected";
-        return jsonResponse({ proposal: item });
+        item.review_note = String(body.note);
+        return jsonResponse({ proposal: serializeProposal(item) });
       }
       if (method === "PATCH" && item) {
         Object.assign(item, body);
-        return jsonResponse({ proposal: item });
+        if (body.payload && typeof body.payload === "object") {
+          item.payload_json = JSON.stringify(body.payload);
+        }
+        return jsonResponse({ proposal: serializeProposal(item) });
       }
     }
 
@@ -959,6 +1025,92 @@
       }
       return jsonResponse({ ok: true, balance: 2580 });
     }
+    if (route === "/api/system/notifications") {
+      if (!demo.notifications) {
+        demo.notifications = {
+          enabled: false,
+          channel: "feishu",
+          has_webhook_url: false,
+          masked_webhook_url: "",
+          webhook_url_unreadable: false,
+          has_signing_secret: false,
+          masked_signing_secret: "",
+          signing_secret_unreadable: false,
+          has_bot_token: false,
+          masked_bot_token: "",
+          bot_token_unreadable: false,
+          telegram_chat_id: "",
+          events: { waiting_for_human: true, reference_requested: true, proposal_created: true, run_finished: true },
+        };
+      }
+      if (method === "PUT") {
+        const cur = demo.notifications;
+        const nextChannel = body.channel || cur.channel;
+        const changed = nextChannel !== cur.channel;
+        const next = {
+          ...cur,
+          enabled: body.enabled !== undefined ? Boolean(body.enabled) : cur.enabled,
+          channel: nextChannel,
+          events: body.events ? { ...cur.events, ...body.events } : cur.events,
+          telegram_chat_id: body.telegram_chat_id !== undefined ? String(body.telegram_chat_id) : cur.telegram_chat_id,
+        };
+        if (changed) {
+          next.has_webhook_url = false;
+          next.masked_webhook_url = "";
+          next.has_signing_secret = false;
+          next.masked_signing_secret = "";
+          next.has_bot_token = false;
+          next.masked_bot_token = "";
+        }
+        if (body.clear_webhook_url) { next.has_webhook_url = false; next.masked_webhook_url = ""; }
+        else if (body.webhook_url) { next.has_webhook_url = true; next.masked_webhook_url = "https://open.feishu.cn/...***"; }
+        if (body.clear_signing_secret) { next.has_signing_secret = false; next.masked_signing_secret = ""; }
+        else if (body.signing_secret) { next.has_signing_secret = true; next.masked_signing_secret = "se***"; }
+        if (body.clear_bot_token) { next.has_bot_token = false; next.masked_bot_token = ""; }
+        else if (body.bot_token) { next.has_bot_token = true; next.masked_bot_token = "12***"; }
+        demo.notifications = next;
+      }
+      return jsonResponse({ notifications: clone(demo.notifications) });
+    }
+    if (route === "/api/system/notifications/test" && method === "POST") {
+      return jsonResponse({ ok: true, channel: body.channel || "generic", status_code: 200, latency_ms: 42 });
+    }
+    if (route === "/api/system/audit-logs" && method === "GET") {
+      const params = new URLSearchParams(String(path).split("?")[1] || "");
+      const cat = (params.get("category") || "").trim();
+      const act = (params.get("action") || "").trim();
+      const q = (params.get("q") || "").trim().toLowerCase();
+      const limit = Math.max(1, Math.min(Number(params.get("limit")) || 60, 200));
+      const offset = Math.max(0, Number(params.get("offset")) || 0);
+      const baseLogs = [
+        { id: 4, ts: Date.now() / 1000 - 120, category: "vault", action: "totp_code", detail: { entry_id: "vault_demo_2fa", site: "chat.together.ai", purpose: "copy" } },
+        { id: 3, ts: Date.now() / 1000 - 360, category: "approval", action: "approve", detail: { proposal_id: "prop_demo1", kind: "document", site: "chat.together.ai" } },
+        { id: 2, ts: Date.now() / 1000 - 900, category: "notification", action: "sent", detail: { event: "proposal_created", detail: "feishu" } },
+        { id: 1, ts: Date.now() / 1000 - 1800, category: "auth", action: "login_ok", detail: { username: "admin", ip: "127.0.0.1" } },
+      ];
+      const filtered = baseLogs.filter((row) =>
+        (!cat || row.category === cat) &&
+        (!act || row.action === act) &&
+        (!q || row.category.toLowerCase().includes(q) || row.action.toLowerCase().includes(q) || JSON.stringify(row.detail).toLowerCase().includes(q))
+      );
+      return jsonResponse({
+        logs: filtered.slice(offset, offset + limit),
+        total: filtered.length,
+        categories: ["approval", "auth", "notification", "vault"],
+      });
+    }
+    if (seg[1] === "agent" && seg[2] === "runs" && seg[3] && seg[4] === "steer" && method === "POST") {
+      const rid = seg[3];
+      const steerId = randomId("steer_");
+      const content = String(body.content || "").trim();
+      if (!content) return jsonResponse({ detail: "插话内容不能为空" }, 400);
+      const ts = Date.now() / 1000;
+      emit("agent_event", { run_id: rid, kind: "user_steer", steer_id: steerId, content, queued: true, ts });
+      setTimeout(() => {
+        emit("agent_event", { run_id: rid, kind: "steer_applied", steer_ids: [steerId], count: 1, content, ts: Date.now() / 1000 });
+      }, 350);
+      return jsonResponse({ ok: true, run_id: rid, steer_id: steerId, queued: 1 });
+    }
     if (route === "/api/system/docker/up") return jsonResponse({ ok: true, note: "演示环境不会执行 docker compose。" });
     if (route === "/api/system/rea/log") {
       return jsonResponse({ phase: "ready", running: false, message: "已就绪", installed: true, version: rtState.rea.version, log: clone(runtimeLog) });
@@ -998,6 +1150,9 @@
           model: body.model ?? existing.model,
           is_vision: Boolean(body.is_vision),
           max_tokens: body.max_tokens ?? existing.max_tokens ?? 0,
+          context_window: body.context_window ?? existing.context_window ?? 0,
+          input_price_per_1m: body.input_price_per_1m ?? existing.input_price_per_1m ?? 0,
+          output_price_per_1m: body.output_price_per_1m ?? existing.output_price_per_1m ?? 0,
           proxy_url: body.proxy_url ?? existing.proxy_url ?? "",
         });
         return jsonResponse({ provider: clone(existing) });
@@ -1012,6 +1167,9 @@
         is_default: false,
         is_vision: Boolean(body.is_vision),
         max_tokens: body.max_tokens || 0,
+        context_window: body.context_window || 0,
+        input_price_per_1m: body.input_price_per_1m || 0,
+        output_price_per_1m: body.output_price_per_1m || 0,
         proxy_url: body.proxy_url || "",
       };
       demo.providers.push(p);
@@ -1148,7 +1306,33 @@
         });
         return jsonResponse(clone(run));
       }
-      return jsonResponse({ ...clone(run), messages: [], events: [] });
+      return jsonResponse({
+        ...clone(run),
+        messages: [],
+        events: [],
+        history_window: {
+          mode: "full",
+          msg_start: 0,
+          msg_end: 0,
+          total_messages: 0,
+          round_start: 0,
+          round_end: 0,
+          total_rounds: 0,
+          has_more: false,
+          remaining_rounds: 0,
+          total_tool_calls: 0,
+          tool_summary: {
+            has_doc_archived: false,
+            has_cred_proposed: false,
+            used_browser: false,
+            used_rea: false,
+            used_protocol: false,
+            ran_python: false,
+            used_mail: false,
+            wrote_workspace: false,
+          },
+        },
+      });
     }
     if (seg[0] === "api" && seg[1] === "agent" && seg[2] === "runs" && seg[4] === "stop") {
       stopReplay();
@@ -1159,6 +1343,12 @@
     if (seg[0] === "api" && seg[1] === "agent" && seg[2] === "runs" && seg[4] === "resume") {
       const run = demo.runs.find((r) => r.id === seg[3]);
       return jsonResponse({ run_id: seg[3], status: run ? run.status : "completed" });
+    }
+    if (seg[0] === "api" && seg[1] === "agent" && seg[2] === "runs" && seg[3] && seg[4] === "browser-preview" && method === "GET") {
+      return jsonResponse({ preview: null });
+    }
+    if (seg[0] === "api" && seg[1] === "agent" && seg[2] === "runs" && seg[3] && seg[4] === "browser-frame" && method === "GET") {
+      return jsonResponse({ detail: "暂无浏览器缩略帧" }, 404);
     }
     if (seg[0] === "api" && seg[1] === "agent" && seg[2] === "runs" && seg[4] === "auto-title") {
       return jsonResponse({ title: "演示会话 · 自动命名" });

@@ -4,10 +4,12 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import bisect
 import inspect
 import json
 import mimetypes
 import os
+import re
 import shutil
 import time
 from contextlib import asynccontextmanager
@@ -22,7 +24,12 @@ from fastapi.responses import FileResponse, JSONResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
-from .agent_orchestrator import AgentOrchestrator
+from .agent_orchestrator import (
+    AgentOrchestrator,
+    make_browser_session_key,
+    normalize_browser_id,
+    parse_browser_session_key,
+)
 from .app_updater import AppReleaseChecker, read_app_version
 from .auth import AuthManager, FAILURE_DELAY, auth_disabled, client_key, request_ip
 from .camoufox_provisioner import CamoufoxProvisioner
@@ -32,9 +39,11 @@ from .document_parser import parse_builtin_document
 from .llm_gateway import UnifiedLLMGateway
 from .log_utils import log_exception
 from .maildesk_bridge import MaildeskScopedGateway
+from .notifications import NotificationError
 from .rea_provisioner import ReaProvisioner
 from .state_db import PROJECT_ROOT, HostStateStore, redact_secret_values
 from .tls_policy import allow_domain
+from .totp import generate_totp
 from .yescaptcha import DEFAULT_API_BASE, YesCaptchaClient, YesCaptchaError, normalize_api_base
 
 # Hot updates run the app from an overlay code root (`JINGHONG_CODE_ROOT`, exported by
@@ -42,6 +51,342 @@ from .yescaptcha import DEFAULT_API_BASE, YesCaptchaClient, YesCaptchaError, nor
 # from the overlay while the UI is still served from the baked-in image copy.
 WEB_DIR = (Path(os.environ.get("JINGHONG_CODE_ROOT") or PROJECT_ROOT) / "web").resolve()
 _IMAGE_EXTS = {".png", ".jpg", ".jpeg", ".gif", ".webp", ".svg"}
+_INTERNAL_USER_MSG_RE = re.compile(r"^\[(?:熔断|恢复信息|系统|内部|提示)")
+_STEER_MSG_PREFIX = "[操作员运行中插话纠偏]"
+_OPERATOR_REF_MARKER = "\n\n[操作员手动引用]"
+
+
+def _is_visible_round_start(msg: Any) -> bool:
+    """Match frontend `events.ts` visible non-steered user turn boundaries."""
+    if not isinstance(msg, dict) or msg.get("role") != "user":
+        return False
+    raw = str(msg.get("content") or "")
+    at = raw.find(_OPERATOR_REF_MARKER)
+    stripped = raw[:at] if at >= 0 else raw
+    steered = bool(msg.get("steered")) or stripped.startswith(_STEER_MSG_PREFIX)
+    if steered:
+        return False
+    text = stripped.strip()
+    if not text or _INTERNAL_USER_MSG_RE.match(text):
+        return False
+    return True
+
+
+def _collect_msg_refs(msgs: list[Any]) -> tuple[set[str], set[str]]:
+    call_ids: set[str] = set()
+    msg_ids: set[str] = set()
+    for m in msgs:
+        if not isinstance(m, dict):
+            continue
+        mid = str(m.get("msg_id") or "").strip()
+        if mid:
+            msg_ids.add(mid)
+        role = m.get("role")
+        if role == "assistant":
+            tcs = m.get("tool_calls")
+            if isinstance(tcs, list):
+                for tc in tcs:
+                    if isinstance(tc, dict):
+                        cid = str(tc.get("id") or "").strip()
+                        if cid:
+                            call_ids.add(cid)
+        elif role == "tool":
+            cid = str(m.get("tool_call_id") or "").strip()
+            if cid:
+                call_ids.add(cid)
+    return call_ids, msg_ids
+
+
+def _event_call_id(ev: Any) -> str:
+    if not isinstance(ev, dict):
+        return ""
+    return str(ev.get("tool_call_id") or ev.get("call_id") or ev.get("id") or "").strip()
+
+
+def _slice_run_history(
+    messages: list[Any],
+    events: list[Any],
+    *,
+    tail_rounds: int | None = None,
+    before_msg_index: int | None = None,
+    limit_rounds: int = 2,
+) -> tuple[list[Any], list[Any], dict[str, Any]]:
+    """Slice a run's `messages` and `events` on round boundaries for fast initial switch + pull-up pagination."""
+    total_messages = len(messages)
+    visible_starts = [idx for idx, m in enumerate(messages) if _is_visible_round_start(m)]
+    round_starts = list(visible_starts)
+    if total_messages > 0:
+        if not round_starts:
+            round_starts = [0]
+        elif round_starts[0] > 0:
+            has_leading_assistant = any(
+                isinstance(m, dict) and m.get("role") == "assistant"
+                for m in messages[: round_starts[0]]
+            )
+            if has_leading_assistant:
+                round_starts.insert(0, 0)
+    total_rounds = len(round_starts)
+
+    tool_results_ok: dict[str, bool] = {}
+    for m in messages:
+        if isinstance(m, dict) and m.get("role") == "tool":
+            cid = str(m.get("tool_call_id") or "").strip()
+            if cid:
+                raw_c = str(m.get("content") or "")
+                is_fail = False
+                if raw_c.lstrip().startswith("{"):
+                    try:
+                        parsed_c = json.loads(raw_c)
+                        if isinstance(parsed_c, dict) and (parsed_c.get("ok") is False or bool(parsed_c.get("error"))):
+                            is_fail = True
+                    except Exception:
+                        pass
+                tool_results_ok[cid] = not is_fail
+
+    msg_tool_calls = 0
+    has_doc_archived = False
+    has_cred_proposed = False
+    used_browser = False
+    used_rea = False
+    used_protocol = False
+    ran_python = False
+    used_mail = False
+    wrote_workspace = False
+    for m in messages:
+        if isinstance(m, dict) and m.get("role") == "assistant":
+            tcs = m.get("tool_calls")
+            if isinstance(tcs, list):
+                msg_tool_calls += len(tcs)
+                for tc in tcs:
+                    if not isinstance(tc, dict):
+                        continue
+                    fn = tc.get("function") if isinstance(tc.get("function"), dict) else {}
+                    tname = str(tc.get("name") or fn.get("name") or "").strip()
+                    if not tname:
+                        continue
+                    cid = str(tc.get("id") or "").strip()
+                    is_ok = tool_results_ok.get(cid, True)
+                    if tname == "document_propose_archive" and is_ok:
+                        has_doc_archived = True
+                    elif tname == "vault_propose_credential" and is_ok:
+                        has_cred_proposed = True
+                    elif tname.startswith("browser_") and tname != "browser_close_session":
+                        used_browser = True
+                    elif tname.startswith("rea_"):
+                        used_rea = True
+                    elif tname == "protocol_http_request" and is_ok:
+                        used_protocol = True
+                    elif tname == "sandbox_run_python" and is_ok:
+                        ran_python = True
+                    elif tname in ("mail_wait_verification", "mail_lease_address"):
+                        used_mail = True
+                    if is_ok:
+                        if tname == "browser_export_artifacts":
+                            wrote_workspace = True
+                        elif tname == "sandbox_fs":
+                            raw_args = tc.get("arguments") if "arguments" in tc else fn.get("arguments")
+                            if isinstance(raw_args, str):
+                                try:
+                                    raw_args = json.loads(raw_args)
+                                except Exception:
+                                    raw_args = {}
+                            if isinstance(raw_args, dict) and str(raw_args.get("action") or "").strip().lower() == "write":
+                                wrote_workspace = True
+
+    tool_summary = {
+        "has_doc_archived": has_doc_archived,
+        "has_cred_proposed": has_cred_proposed,
+        "used_browser": used_browser,
+        "used_rea": used_rea,
+        "used_protocol": used_protocol,
+        "ran_python": ran_python,
+        "used_mail": used_mail,
+        "wrote_workspace": wrote_workspace,
+    }
+    ev_tool_starts = sum(
+        1 for ev in events if isinstance(ev, dict) and ev.get("kind") == "tool_start"
+    )
+    total_tool_calls = max(msg_tool_calls, ev_tool_starts)
+
+    if before_msg_index is None and tail_rounds is None:
+        return (
+            messages,
+            events,
+            {
+                "mode": "full",
+                "msg_start": 0,
+                "msg_end": total_messages,
+                "total_messages": total_messages,
+                "round_start": 0,
+                "round_end": total_rounds,
+                "total_rounds": total_rounds,
+                "has_more": False,
+                "remaining_rounds": 0,
+                "total_tool_calls": total_tool_calls,
+                "tool_summary": tool_summary,
+            },
+        )
+
+    if before_msg_index is not None:
+        safe_before = max(0, min(int(before_msg_index), total_messages))
+        safe_limit = max(1, min(int(limit_rounds or 2), 20))
+        end_round_idx = bisect.bisect_left(round_starts, safe_before)
+        start_round_idx = max(0, end_round_idx - safe_limit)
+        if safe_before == 0 or start_round_idx >= end_round_idx:
+            msg_start = 0
+            msg_end = 0
+            round_start = 0
+            round_end = 0
+        else:
+            msg_start = 0 if start_round_idx == 0 else round_starts[start_round_idx]
+            msg_end = safe_before
+            round_start = start_round_idx
+            round_end = end_round_idx
+        sliced_messages = messages[msg_start:msg_end]
+        slice_call_ids, slice_msg_ids = _collect_msg_refs(sliced_messages)
+        user_ev_idxs = [
+            i for i, ev in enumerate(events) if isinstance(ev, dict) and ev.get("kind") == "user_message"
+        ]
+        # Align event rounds from the tail if events_json still retains user_message boundaries.
+        ev_offset = total_rounds - len(user_ev_idxs)
+        ev_lo = -1
+        ev_hi = -1
+        if user_ev_idxs and round_end > round_start:
+            ev_round_start = round_start - ev_offset
+            ev_round_end = round_end - ev_offset
+            if ev_round_end > 0 and ev_round_start < len(user_ev_idxs):
+                ev_lo = user_ev_idxs[max(0, ev_round_start)]
+                if ev_lo > 0 and isinstance(events[ev_lo - 1], dict) and events[ev_lo - 1].get("kind") == "reference_picked":
+                    ev_lo -= 1
+                ev_hi = user_ev_idxs[ev_round_end] if ev_round_end < len(user_ev_idxs) else len(events)
+                if (
+                    ev_round_end < len(user_ev_idxs)
+                    and ev_hi > ev_lo
+                    and isinstance(events[ev_hi - 1], dict)
+                    and events[ev_hi - 1].get("kind") == "reference_picked"
+                ):
+                    ev_hi -= 1
+        sliced_events: list[Any] = []
+        for idx, ev in enumerate(events):
+            if not isinstance(ev, dict):
+                continue
+            cid = _event_call_id(ev)
+            mid = str(ev.get("msg_id") or "").strip()
+            in_range = ev_lo >= 0 and ev_lo <= idx < ev_hi
+            if in_range or (cid and cid in slice_call_ids) or (mid and mid in slice_msg_ids):
+                sliced_events.append(ev)
+        has_more = msg_start > 0 and round_start > 0
+        return (
+            sliced_messages,
+            sliced_events,
+            {
+                "mode": "before",
+                "msg_start": msg_start,
+                "msg_end": msg_end,
+                "total_messages": total_messages,
+                "round_start": round_start,
+                "round_end": round_end,
+                "total_rounds": total_rounds,
+                "has_more": has_more,
+                "remaining_rounds": round_start if has_more else 0,
+                "total_tool_calls": total_tool_calls,
+                "tool_summary": tool_summary,
+            },
+        )
+
+    # Tail mode: return only the latest `tail_rounds` rounds.
+    safe_tail = max(1, min(int(tail_rounds or 1), 50))
+    start_round_idx = max(0, total_rounds - safe_tail)
+    msg_start = 0 if start_round_idx == 0 or not round_starts else round_starts[start_round_idx]
+    msg_end = total_messages
+    sliced_messages = messages[msg_start:msg_end]
+    if msg_start == 0:
+        sliced_events = events
+    else:
+        slice_call_ids, slice_msg_ids = _collect_msg_refs(sliced_messages)
+        older_call_ids, older_msg_ids = _collect_msg_refs(messages[:msg_start])
+        rounds_returned = max(1, total_rounds - start_round_idx)
+        user_ev_idxs = [
+            i for i, ev in enumerate(events) if isinstance(ev, dict) and ev.get("kind") == "user_message"
+        ]
+        if len(user_ev_idxs) >= rounds_returned:
+            tail_ev_start = user_ev_idxs[-rounds_returned]
+            if (
+                tail_ev_start > 0
+                and isinstance(events[tail_ev_start - 1], dict)
+                and events[tail_ev_start - 1].get("kind") == "reference_picked"
+            ):
+                tail_ev_start -= 1
+            sliced_events = []
+            for idx, ev in enumerate(events):
+                if not isinstance(ev, dict):
+                    continue
+                if idx >= tail_ev_start:
+                    sliced_events.append(ev)
+                    continue
+                cid = _event_call_id(ev)
+                mid = str(ev.get("msg_id") or "").strip()
+                if (cid and cid in slice_call_ids) or (mid and mid in slice_msg_ids):
+                    sliced_events.append(ev)
+        else:
+            last_older_ev_idx = -1
+            for idx, ev in enumerate(events):
+                if not isinstance(ev, dict):
+                    continue
+                cid = _event_call_id(ev)
+                mid = str(ev.get("msg_id") or "").strip()
+                if (cid and cid in older_call_ids) or (mid and mid in older_msg_ids):
+                    last_older_ev_idx = idx
+            if last_older_ev_idx >= 0:
+                first_slice_ev_idx = -1
+                for idx in range(last_older_ev_idx + 1, len(events)):
+                    ev = events[idx]
+                    if not isinstance(ev, dict):
+                        continue
+                    cid = _event_call_id(ev)
+                    mid = str(ev.get("msg_id") or "").strip()
+                    if (cid and cid in slice_call_ids) or (mid and mid in slice_msg_ids):
+                        first_slice_ev_idx = idx
+                        break
+                tail_cut = first_slice_ev_idx if first_slice_ev_idx >= 0 else last_older_ev_idx + 1
+                if (
+                    tail_cut > last_older_ev_idx + 1
+                    and isinstance(events[tail_cut - 1], dict)
+                    and events[tail_cut - 1].get("kind") == "reference_picked"
+                ):
+                    tail_cut -= 1
+            else:
+                tail_cut = 0
+            sliced_events = []
+            for idx, ev in enumerate(events):
+                if not isinstance(ev, dict):
+                    continue
+                cid = _event_call_id(ev)
+                mid = str(ev.get("msg_id") or "").strip()
+                if (
+                    idx >= tail_cut
+                    or (cid and cid in slice_call_ids)
+                    or (mid and mid in slice_msg_ids)
+                ):
+                    sliced_events.append(ev)
+    has_more = msg_start > 0 and start_round_idx > 0
+    return (
+        sliced_messages,
+        sliced_events,
+        {
+            "mode": "tail",
+            "msg_start": msg_start,
+            "msg_end": msg_end,
+            "total_messages": total_messages,
+            "round_start": start_round_idx,
+            "round_end": total_rounds,
+            "total_rounds": total_rounds,
+            "has_more": has_more,
+            "remaining_rounds": start_round_idx if has_more else 0,
+            "total_tool_calls": total_tool_calls,
+            "tool_summary": tool_summary,
+        },
+    )
 
 
 def _resolve_sandbox_host_path(
@@ -102,6 +447,9 @@ class ProviderPayload(BaseModel):
     proxy_url: str = ""
     # 0 = 未指定：编辑同一模型时保留原配置，否则使用默认值。
     max_tokens: int = 0
+    context_window: int = Field(default=0, ge=0)
+    input_price_per_1m: float = Field(default=0.0, ge=0.0, allow_inf_nan=False)
+    output_price_per_1m: float = Field(default=0.0, ge=0.0, allow_inf_nan=False)
     is_default: bool = False
     is_vision: bool = False
 
@@ -173,7 +521,7 @@ class WorkspaceCleanupPayload(BaseModel):
 
 class VaultEntryPayload(BaseModel):
     site: str
-    kind: Literal["account", "api_key", "token", "cookie"] = "account"
+    kind: Literal["account", "api_key", "token", "cookie", "totp"] = "account"
     label: str
     account: str = ""
     secret: str = ""
@@ -183,7 +531,7 @@ class VaultEntryPayload(BaseModel):
 
 class VaultEntryPatchPayload(BaseModel):
     site: str | None = None
-    kind: Literal["account", "api_key", "token", "cookie"] | None = None
+    kind: Literal["account", "api_key", "token", "cookie", "totp"] | None = None
     label: str | None = None
     account: str | None = None
     secret: str | None = None
@@ -194,6 +542,11 @@ class VaultEntryPatchPayload(BaseModel):
 class VaultRevealPayload(BaseModel):
     confirm: bool = False
     purpose: Literal["reveal", "copy"] = "reveal"
+
+
+class VaultTotpPayload(BaseModel):
+    confirm: bool = False
+    purpose: Literal["view", "copy"] = "view"
 
 
 class DocumentPayload(BaseModel):
@@ -269,9 +622,16 @@ class AgentStartPayload(BaseModel):
     provider_id: str = ""
     run_id: str = ""
     folder_id: str = ""
-    max_steps: int = 0
+    max_steps: int = Field(default=0, ge=0)
+    max_tokens: int = Field(default=0, ge=0)
+    max_cost_usd: float = Field(default=0.0, ge=0.0, allow_inf_nan=False)
     # Targets the operator picked by hand before sending (document/vault ids).
     # A hand-picked target is pre-authorized; autonomous calls still pause for approval.
+    reference_targets: list[dict[str, str]] = []
+
+
+class AgentSteerPayload(BaseModel):
+    content: str
     reference_targets: list[dict[str, str]] = []
 
 
@@ -332,6 +692,7 @@ class BrowserStartPayload(BaseModel):
 class BrowserSessionPayload(BaseModel):
     session_id: str = ""
     run_id: str = ""
+    browser_id: str = ""
     include_children: bool = False
 
 
@@ -409,7 +770,10 @@ def create_workbench_app(data_dir: Path | None = None) -> FastAPI:
         hub.bind_loop(asyncio.get_running_loop())
         store.scrub_vault_secrets_from_runs()
         orchestrator.recover_interrupted_runs()
-        yield
+        try:
+            yield
+        finally:
+            await orchestrator.notifier.aclose()
 
     app = FastAPI(title="jinghong Web Console", lifespan=lifespan)
     app.state.store = store
@@ -612,6 +976,41 @@ def create_workbench_app(data_dir: Path | None = None) -> FastAPI:
         except (ValueError, YesCaptchaError) as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
+    @app.get("/api/system/notifications")
+    async def get_notifications() -> dict[str, Any]:
+        return {"notifications": store.get_notification_settings(include_secrets=False)}
+
+    @app.put("/api/system/notifications")
+    async def update_notifications(patch: dict[str, Any]) -> dict[str, Any]:
+        try:
+            return {"notifications": store.update_notification_settings(patch)}
+        except (ValueError, NotificationError) as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.post("/api/system/notifications/test")
+    async def test_notifications(payload: dict[str, Any] | None = None) -> dict[str, Any]:
+        try:
+            return await orchestrator.notifier.send_test(payload or None)
+        except (ValueError, NotificationError) as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.get("/api/system/audit-logs")
+    async def get_audit_logs(
+        category: str = "",
+        action: str = "",
+        q: str = "",
+        limit: int = 60,
+        offset: int = 0,
+    ) -> dict[str, Any]:
+        return await asyncio.to_thread(
+            store.list_audit_logs,
+            category=category,
+            action=action,
+            query=q,
+            limit=limit,
+            offset=offset,
+        )
+
     @app.post("/api/system/docker/up")
     async def docker_up(build: bool = False) -> dict[str, Any]:
         return await docker_mgr.compose_up(build=build)
@@ -775,9 +1174,43 @@ def create_workbench_app(data_dir: Path | None = None) -> FastAPI:
         )
         return {"entry": entry, "revealed_at": time.time()}
 
+    @app.post("/api/vault/entries/{entry_id}/totp")
+    async def vault_totp_entry(entry_id: str, payload: VaultTotpPayload) -> dict[str, Any]:
+        if not payload.confirm:
+            raise HTTPException(status_code=400, detail="需要确认才能生成动态验证码")
+        # Validate metadata BEFORE calling reveal=True so wrong-kind / expired requests
+        # never decrypt the secret or mutate `last_used_at`.
+        meta = store.get_vault_entry(entry_id, reveal=False)
+        if not meta:
+            raise HTTPException(status_code=404, detail="凭据条目不存在")
+        if str(meta.get("kind") or "") != "totp":
+            raise HTTPException(status_code=400, detail="该条目不是 2FA/TOTP 令牌类型")
+        if str(meta.get("status") or "") == "expired":
+            raise HTTPException(status_code=400, detail="该 2FA 令牌已标记为过期，请先更新或重新启用")
+        try:
+            entry = store.get_vault_entry(entry_id, reveal=True)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        if not entry:
+            raise HTTPException(status_code=404, detail="凭据条目不存在")
+        raw_secret = str(entry.get("secret") or "").strip()
+        if not raw_secret:
+            raise HTTPException(status_code=400, detail="该条目未保存 TOTP 密钥")
+        try:
+            totp_data = generate_totp(raw_secret)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        store.log_audit(
+            "vault",
+            "totp_code",
+            {"entry_id": entry_id, "site": entry.get("site", ""), "purpose": payload.purpose},
+        )
+        return totp_data
+
     @app.post("/api/vault/lock")
     async def vault_lock() -> dict[str, Any]:
         locked_at = time.time()
+        orchestrator.clear_all_browser_frames()
         store.log_audit("vault", "lock", {"locked_at": locked_at})
         return {"ok": True, "locked_at": locked_at}
 
@@ -900,6 +1333,13 @@ def create_workbench_app(data_dir: Path | None = None) -> FastAPI:
     async def proposals_count() -> dict[str, Any]:
         return {"pending": store.count_pending_proposals()}
 
+    @app.get("/api/proposals/{proposal_id}")
+    async def proposals_get(proposal_id: str) -> dict[str, Any]:
+        proposal = store.get_proposal(proposal_id)
+        if not proposal:
+            raise HTTPException(status_code=404, detail="提案不存在")
+        return {"proposal": proposal}
+
     @app.patch("/api/proposals/{proposal_id}")
     async def proposals_update(proposal_id: str, payload: ProposalPatchPayload) -> dict[str, Any]:
         try:
@@ -928,6 +1368,16 @@ def create_workbench_app(data_dir: Path | None = None) -> FastAPI:
             # 内容变更 → 409；其余（重复批准、字段非法）→ 400
             status_code = 409 if "内容已变更" in str(exc) else 400
             raise HTTPException(status_code=status_code, detail=str(exc)) from exc
+        hub.emit(
+            "agent_event",
+            {
+                "ts": time.time(),
+                "run_id": str(proposal.get("run_id") or "").strip(),
+                "kind": "proposal_resolved",
+                "proposal_id": str(proposal.get("id") or proposal_id),
+                "status": str(proposal.get("status") or "approved"),
+            },
+        )
         return {"proposal": proposal}
 
     @app.post("/api/proposals/{proposal_id}/reveal")
@@ -960,6 +1410,16 @@ def create_workbench_app(data_dir: Path | None = None) -> FastAPI:
         except ValueError as exc:
             status_code = 409 if "内容已变更" in str(exc) else 400
             raise HTTPException(status_code=status_code, detail=str(exc)) from exc
+        hub.emit(
+            "agent_event",
+            {
+                "ts": time.time(),
+                "run_id": str(proposal.get("run_id") or "").strip(),
+                "kind": "proposal_resolved",
+                "proposal_id": str(proposal.get("id") or proposal_id),
+                "status": str(proposal.get("status") or "rejected"),
+            },
+        )
         return {"proposal": proposal}
 
     # --- Custom AI Providers ---
@@ -979,6 +1439,9 @@ def create_workbench_app(data_dir: Path | None = None) -> FastAPI:
             extra_headers=payload.extra_headers,
             proxy_url=payload.proxy_url,
             max_tokens=payload.max_tokens,
+            context_window=payload.context_window,
+            input_price_per_1m=payload.input_price_per_1m,
+            output_price_per_1m=payload.output_price_per_1m,
             is_default=payload.is_default,
             is_vision=payload.is_vision,
         )
@@ -1190,7 +1653,10 @@ def create_workbench_app(data_dir: Path | None = None) -> FastAPI:
             rid = (payload.run_id or "").strip()
             bid = (payload.browser_id or "").strip()
             sid = (payload.session_id or "").strip() or (f"{rid}::{bid or 'default'}" if rid else "")
-            slot_id = payload.use_slot_id or orchestrator.get_slot_id_for_session(sid, run_id=rid)
+            parsed_rid, parsed_bid = parse_browser_session_key(sid) if sid else ("", "default")
+            eff_rid = rid or (parsed_rid if parsed_rid and parsed_rid != "default" else "")
+            eff_bid = normalize_browser_id(bid) if bid else parsed_bid
+            slot_id = payload.use_slot_id or orchestrator.get_slot_id_for_session(sid, run_id=eff_rid)
             proxy_url = ""
             geo_profile: dict[str, Any] = {}
             if payload.use_proxy:
@@ -1204,7 +1670,9 @@ def create_workbench_app(data_dir: Path | None = None) -> FastAPI:
                     slot = alloc["slot"]
                 proxy_url = slot.get("proxy_url", "")
                 geo_profile = slot.get("geo_profile") or {}
-            return await docker_mgr.sandbox_rpc(
+            if eff_rid:
+                orchestrator.mark_browser_opened(eff_rid, eff_bid)
+            res = await docker_mgr.sandbox_rpc(
                 "POST",
                 "browser/start",
                 json_body={
@@ -1217,19 +1685,34 @@ def create_workbench_app(data_dir: Path | None = None) -> FastAPI:
                     "block_heavy_media": payload.block_heavy_media,
                 },
             )
+            if eff_rid:
+                orchestrator.mark_browser_opened(eff_rid, eff_bid)
+            return res
         except Exception as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     @app.post("/api/browser/close")
     async def browser_close(payload: BrowserSessionPayload) -> dict[str, Any]:
         try:
-            sid = (payload.session_id or "").strip()
             rid = (payload.run_id or "").strip()
-            return await docker_mgr.sandbox_rpc(
+            bid = normalize_browser_id(payload.browser_id) if (payload.browser_id or "").strip() else ""
+            sid = (payload.session_id or "").strip() or (
+                make_browser_session_key(rid, bid or "default") if rid else ""
+            )
+            res = await docker_mgr.sandbox_rpc(
                 "POST",
                 "browser/close",
                 json_body={"session_id": sid, "run_id": rid, "include_children": payload.include_children},
             )
+            closed_sessions = res.get("closed_sessions") if isinstance(res, dict) and isinstance(res.get("closed_sessions"), list) else None
+            orchestrator.clear_browser_frames_for_close(
+                session_id=sid,
+                run_id=rid,
+                browser_id=bid,
+                include_children=payload.include_children,
+                closed_sessions=closed_sessions,
+            )
+            return res
         except Exception as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
@@ -1459,34 +1942,100 @@ def create_workbench_app(data_dir: Path | None = None) -> FastAPI:
         }
 
     @app.get("/api/agent/runs/{run_id}")
-    async def agent_get_run(run_id: str, include_messages: bool = True) -> dict[str, Any]:
+    async def agent_get_run(
+        run_id: str,
+        include_messages: bool = True,
+        tail_rounds: int | None = None,
+        before_msg_index: int | None = None,
+        limit_rounds: int = 2,
+    ) -> dict[str, Any]:
         active = orchestrator.active_runs.get(run_id)
-        saved_meta = store.get_agent_run_meta(run_id) if active else None
-        secret_pairs = store.get_vault_secret_pairs()
         if active:
-            result = {
+            # Snapshot shallow copies on the event loop, then slice & redact off-loop.
+            active_snap = {
                 "id": active.run_id,
                 "title": active.title,
                 "provider_id": active.provider_id,
                 "status": active.status,
-                "is_pinned": bool(saved_meta.get("is_pinned", False)) if saved_meta else False,
-                "is_archived": bool(saved_meta.get("is_archived", False)) if saved_meta else False,
-                "folder_id": str(saved_meta.get("folder_id") or active.folder_id) if saved_meta else active.folder_id,
-                "events": redact_secret_values(active.events, secret_pairs),
+                "folder_id": active.folder_id,
+                "events": [dict(e) if isinstance(e, dict) else e for e in active.events],
+                "messages": [dict(m) if isinstance(m, dict) else m for m in active.messages] if include_messages else [],
                 "usage": dict(active.usage_totals),
-                "checkpoint": redact_secret_values(active.checkpoint, secret_pairs),
+                "checkpoint": dict(active.checkpoint) if isinstance(active.checkpoint, dict) else active.checkpoint,
             }
-            if include_messages:
-                result["messages"] = redact_secret_values(active.messages, secret_pairs)
-            return result
-        saved = store.get_agent_run(run_id, include_messages=include_messages)
-        if not saved:
+
+            def _build_active() -> dict[str, Any]:
+                saved_meta = store.get_agent_run_meta(run_id)
+                secret_pairs = store.get_vault_secret_pairs()
+                raw_msgs = active_snap["messages"]
+                raw_evs = active_snap["events"]
+                sliced_msgs, sliced_evs, history_window = _slice_run_history(
+                    raw_msgs,
+                    raw_evs,
+                    tail_rounds=tail_rounds if include_messages else None,
+                    before_msg_index=before_msg_index if include_messages else None,
+                    limit_rounds=limit_rounds,
+                )
+                bundle = redact_secret_values(
+                    {
+                        "events": sliced_evs,
+                        "checkpoint": active_snap["checkpoint"],
+                        "messages": sliced_msgs if include_messages else [],
+                    },
+                    secret_pairs,
+                )
+                result = {
+                    "id": active_snap["id"],
+                    "title": active_snap["title"],
+                    "provider_id": active_snap["provider_id"],
+                    "status": active_snap["status"],
+                    "is_pinned": bool(saved_meta.get("is_pinned", False)) if saved_meta else False,
+                    "is_archived": bool(saved_meta.get("is_archived", False)) if saved_meta else False,
+                    "folder_id": str(saved_meta.get("folder_id") or active_snap["folder_id"]) if saved_meta else active_snap["folder_id"],
+                    "events": bundle["events"],
+                    "usage": active_snap["usage"],
+                    "checkpoint": bundle["checkpoint"],
+                    "history_window": history_window,
+                }
+                if include_messages:
+                    result["messages"] = bundle["messages"]
+                return result
+
+            return await asyncio.to_thread(_build_active)
+
+        def _build_saved() -> dict[str, Any] | None:
+            saved = store.get_agent_run(run_id, include_messages=include_messages)
+            if not saved:
+                return None
+            secret_pairs = store.get_vault_secret_pairs()
+            raw_msgs = saved.get("messages") or [] if include_messages else []
+            raw_evs = saved.get("events") or []
+            sliced_msgs, sliced_evs, history_window = _slice_run_history(
+                raw_msgs,
+                raw_evs,
+                tail_rounds=tail_rounds if include_messages else None,
+                before_msg_index=before_msg_index if include_messages else None,
+                limit_rounds=limit_rounds,
+            )
+            bundle = redact_secret_values(
+                {
+                    "events": sliced_evs,
+                    "checkpoint": saved.get("checkpoint") or {},
+                    "messages": sliced_msgs if include_messages else [],
+                },
+                secret_pairs,
+            )
+            saved["events"] = bundle["events"]
+            saved["checkpoint"] = bundle["checkpoint"]
+            saved["history_window"] = history_window
+            if include_messages and "messages" in saved:
+                saved["messages"] = bundle["messages"]
+            return saved
+
+        saved_res = await asyncio.to_thread(_build_saved)
+        if not saved_res:
             raise HTTPException(status_code=404, detail="Run not found")
-        saved["events"] = redact_secret_values(saved.get("events") or [], secret_pairs)
-        saved["checkpoint"] = redact_secret_values(saved.get("checkpoint") or {}, secret_pairs)
-        if include_messages and "messages" in saved:
-            saved["messages"] = redact_secret_values(saved.get("messages") or [], secret_pairs)
-        return saved
+        return saved_res
 
     @app.patch("/api/agent/runs/{run_id}")
     async def agent_patch_run(run_id: str, payload: AgentRunPatchPayload) -> dict[str, Any]:
@@ -1527,10 +2076,67 @@ def create_workbench_app(data_dir: Path | None = None) -> FastAPI:
                 run_id=payload.run_id,
                 folder_id=payload.folder_id,
                 max_steps=payload.max_steps,
+                max_tokens=payload.max_tokens,
+                max_cost_usd=payload.max_cost_usd,
                 reference_targets=payload.reference_targets,
             )
         except Exception as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.get("/api/agent/runs/{run_id}/browser-preview")
+    async def agent_browser_preview(
+        run_id: str, browser_id: str = "default", refresh: bool = False
+    ) -> dict[str, Any]:
+        try:
+            rid = orchestrator.validate_preview_run_id(run_id)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail="会话不存在") from exc
+        if refresh:
+            meta = await orchestrator.refresh_browser_preview(rid, browser_id=browser_id)
+        else:
+            meta = orchestrator.get_browser_preview_meta(rid, browser_id=browser_id)
+        return {"preview": meta}
+
+    @app.get("/api/agent/runs/{run_id}/browser-frame")
+    async def agent_browser_frame(run_id: str, browser_id: str = "default") -> Response:
+        try:
+            rid = orchestrator.validate_preview_run_id(run_id)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail="会话不存在") from exc
+        frame = orchestrator.get_browser_frame_bytes(rid, browser_id=browser_id)
+        if not frame:
+            raise HTTPException(status_code=404, detail="No browser preview frame available")
+        raw_bytes, meta = frame
+        return Response(
+            content=raw_bytes,
+            media_type="image/jpeg",
+            headers={
+                "Cache-Control": "no-store",
+                "X-Content-Type-Options": "nosniff",
+                "Content-Security-Policy": "default-src 'none'; sandbox",
+                "X-Browser-Id": str(meta.get("browser_id") or "default"),
+                "X-Frame-Seq": str(meta.get("seq") or 0),
+            },
+        )
+
+    @app.post("/api/agent/runs/{run_id}/steer")
+    async def agent_steer(run_id: str, payload: AgentSteerPayload) -> dict[str, Any]:
+        try:
+            return orchestrator.steer_run(
+                run_id,
+                content=payload.content,
+                reference_targets=payload.reference_targets,
+            )
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail="Run not found") from exc
+        except ValueError as exc:
+            msg = str(exc)
+            status_code = 409 if ("未在执行中" in msg or "正在结束" in msg or "队列已满" in msg) else 400
+            raise HTTPException(status_code=status_code, detail=msg) from exc
 
     @app.post("/api/agent/runs/{run_id}/resume")
     async def agent_resume(run_id: str, payload: AgentResumePayload) -> dict[str, Any]:

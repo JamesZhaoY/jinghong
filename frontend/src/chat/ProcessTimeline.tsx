@@ -4,7 +4,7 @@ import { tr } from "@/i18n";
 import { cn } from "@/components/ui/cn";
 import type { TurnStep } from "@/lib/types";
 import { fmtTime } from "@/lib/format";
-import { fmtMs } from "./toolMeta";
+import { describeTool, fmtMs, toolMeta } from "./toolMeta";
 import { Markdown } from "./markdown";
 import { ReasoningChain } from "./ReasoningChain";
 import { InlineToolList } from "./ToolCapsule";
@@ -134,6 +134,7 @@ export function ProcessTimeline({
   hasFinalText: boolean;
 }) {
   const [accordionOpen, setAccordionOpen] = useState(false);
+  const [liveExpanded, setLiveExpanded] = useState(true);
   const [showEarlierLive, setShowEarlierLive] = useState(false);
   const [showMiddleDone, setShowMiddleDone] = useState(false);
 
@@ -190,6 +191,20 @@ export function ProcessTimeline({
     const visibleSteps = foldCount > 0 ? meaningful.slice(foldCount) : meaningful;
     const foldedTools = foldedSteps.reduce((sum, step) => sum + step.tools.length, 0);
     const lastStep = meaningful[meaningful.length - 1];
+    const lastTool = lastStep?.tools?.[lastStep.tools.length - 1];
+    const runningTool = [...meaningful].reverse().flatMap((s) => [...s.tools].reverse()).find((t) => t.status === "running");
+    const headlineTool = runningTool ?? lastTool;
+    const liveHeadline = headlineTool
+      ? (() => {
+          const meta = toolMeta(headlineTool.name);
+          const desc = describeTool(headlineTool.name, headlineTool.args);
+          return desc ? `${meta.label} · ${desc}` : meta.label;
+        })()
+      : lastStep?.reasoningStreaming
+        ? tr("正在深度思考…")
+        : activity === "tools"
+          ? tr("正在执行工具…")
+          : tr("思考下一步…");
     const waitingNextStep =
       activity === "thinking" &&
       runningToolCount === 0 &&
@@ -198,44 +213,72 @@ export function ProcessTimeline({
       !hasFinalText;
 
     return (
-      <div className="my-2 rounded-lg border border-line bg-panel2/40 px-2.5 pt-2 pb-1">
-        {foldCount > 0 && (
-          <button
-            type="button"
-            onClick={() => setShowEarlierLive(true)}
-            className="mb-2 flex w-full items-center gap-1.5 rounded-md border border-line/80 bg-panel/60 px-2 py-1 text-[11px] text-tx2 transition-colors hover:border-accent/35 hover:text-tx"
-          >
-            <ChevronRight size={12} strokeWidth={1.8} className="text-tx3" aria-hidden="true" />
-            <span>
-              {foldedTools > 0
-                ? tr("展开更早的 {0} 步（{1} 次调用）", foldCount, foldedTools)
-                : tr("展开更早的 {0} 步", foldCount)}
-            </span>
-          </button>
-        )}
-        {visibleSteps.map((step, i) => (
-          <StepItem
-            key={step.id}
-            step={step}
-            index={foldCount + i}
-            runId={runId}
-            showIndex={stepCount > 1}
-            defaultOpenReasoning={Boolean(step.reasoningStreaming)}
-            isLast={i === visibleSteps.length - 1 && !waitingNextStep}
-          />
-        ))}
-        {waitingNextStep && (
-          <div
-            role="status"
-            className="flex items-center gap-2 pb-1.5 pl-0.5 text-[11.5px] text-tx2"
-          >
-            <Sparkles
-              size={12}
-              strokeWidth={1.8}
-              aria-hidden="true"
-              className="animate-[breath_2.2s_ease-in-out_infinite] text-accent"
+      <div className="my-2 overflow-hidden rounded-[12px] border border-accent/28 bg-[linear-gradient(180deg,rgba(126,139,240,.06),transparent)]">
+        {/* Muse Layer-1 live status bar: shows human-readable current action and folds on demand */}
+        <button
+          type="button"
+          aria-expanded={liveExpanded}
+          onClick={() => setLiveExpanded((open) => !open)}
+          className="flex w-full items-center gap-2 px-3 py-2 text-left text-[11.5px] transition-colors hover:bg-accent/6"
+        >
+          <span className="relative flex h-2 w-2 shrink-0">
+            <span className="h-2 w-2 rounded-full bg-accent" />
+            <span
+              className="absolute -inset-1 rounded-full border border-accent"
+              style={{ animation: "ring 2s ease-out infinite" }}
             />
-            <span className="animate-[breath_2.2s_ease-in-out_infinite]">{tr("思考下一步…")}</span>
+          </span>
+          <span className="min-w-0 flex-1 truncate font-medium text-tx">{liveHeadline}</span>
+          <span className="shrink-0 font-mono text-[10.5px] text-tx3">
+            {tr("第 {0} 步", stepCount)}
+            {toolCount > 0 ? ` · ${tr("{0} 次调用", toolCount)}` : ""}
+          </span>
+          <span className="shrink-0 rounded-full border border-line bg-panel px-2 py-0.5 text-[10px] text-tx3">
+            {liveExpanded ? tr("收起") : tr("展开")}
+          </span>
+        </button>
+
+        {liveExpanded && (
+          <div className="border-t border-line/80 bg-panel2/40 px-2.5 pt-2 pb-1">
+            {foldCount > 0 && (
+              <button
+                type="button"
+                onClick={() => setShowEarlierLive(true)}
+                className="mb-2 flex w-full items-center gap-1.5 rounded-md border border-line/80 bg-panel/60 px-2 py-1 text-[11px] text-tx2 transition-colors hover:border-accent/35 hover:text-tx"
+              >
+                <ChevronRight size={12} strokeWidth={1.8} className="text-tx3" aria-hidden="true" />
+                <span>
+                  {foldedTools > 0
+                    ? tr("展开更早的 {0} 步（{1} 次调用）", foldCount, foldedTools)
+                    : tr("展开更早的 {0} 步", foldCount)}
+                </span>
+              </button>
+            )}
+            {visibleSteps.map((step, i) => (
+              <StepItem
+                key={step.id}
+                step={step}
+                index={foldCount + i}
+                runId={runId}
+                showIndex={stepCount > 1}
+                defaultOpenReasoning={Boolean(step.reasoningStreaming)}
+                isLast={i === visibleSteps.length - 1 && !waitingNextStep}
+              />
+            ))}
+            {waitingNextStep && (
+              <div
+                role="status"
+                className="flex items-center gap-2 pb-1.5 pl-0.5 text-[11.5px] text-tx2"
+              >
+                <Sparkles
+                  size={12}
+                  strokeWidth={1.8}
+                  aria-hidden="true"
+                  className="animate-[breath_2.2s_ease-in-out_infinite] text-accent"
+                />
+                <span className="animate-[breath_2.2s_ease-in-out_infinite]">{tr("思考下一步…")}</span>
+              </div>
+            )}
           </div>
         )}
       </div>
@@ -254,17 +297,17 @@ export function ProcessTimeline({
   const expandShortThoughts = stepCount <= 3;
 
   return (
-    <div className="my-2 overflow-hidden rounded-lg border border-line bg-panel2/45">
+    <div className="my-2 overflow-hidden rounded-[12px] border border-line bg-panel2/50">
       <button
         type="button"
         aria-expanded={accordionOpen}
         onClick={() => setAccordionOpen(!accordionOpen)}
-        className="flex w-full items-center gap-2 px-2.5 py-1.5 text-left text-[11.5px] text-tx2 transition-colors hover:bg-accent/5 hover:text-tx"
+        className="flex w-full items-center gap-2 px-3 py-2 text-left text-[11.5px] text-tx2 transition-colors hover:bg-accent/5 hover:text-tx"
       >
-        <Sparkles size={12} strokeWidth={1.8} aria-hidden="true" className="shrink-0 text-accent/80" />
+        <span className={cn("h-2 w-2 shrink-0 rounded-full", failCount > 0 ? "bg-amber" : "bg-teal")} />
         <span className="font-medium text-tx/90">{tr("思考与执行过程")}</span>
         {summaryParts.length > 0 && (
-          <span className="min-w-0 truncate text-[10.5px] text-tx3">
+          <span className="min-w-0 truncate font-mono text-[10.5px] text-tx3">
             · {summaryParts.join(" · ")}
           </span>
         )}
@@ -273,15 +316,15 @@ export function ProcessTimeline({
             {tr("{0} 异常", failCount)}
           </span>
         )}
-        <ChevronRight
-          size={12}
-          strokeWidth={1.8}
-          aria-hidden="true"
-          className={cn(
-            "ml-auto shrink-0 text-tx3 transition-transform duration-150",
-            accordionOpen && "rotate-90"
-          )}
-        />
+        <span className="ml-auto inline-flex shrink-0 items-center gap-1 rounded-full border border-line bg-panel px-2 py-0.5 text-[10px] text-tx3">
+          {accordionOpen ? tr("收起") : tr("展开")}
+          <ChevronRight
+            size={11}
+            strokeWidth={1.8}
+            aria-hidden="true"
+            className={cn("transition-transform duration-150", accordionOpen && "rotate-90")}
+          />
+        </span>
       </button>
 
       {accordionOpen && (

@@ -1,16 +1,21 @@
 import { tr } from "@/i18n";
 import { useRef, useState } from "react";
-import { AlertTriangle, Check } from "lucide-react";
+import { AlertTriangle, Check, MonitorPlay } from "lucide-react";
+import { useUi } from "@/stores/ui";
 
 function normalize(code: string) {
   return code.replace(/[^0-9a-zA-Z]/g, "").slice(0, 6);
 }
 
 export function HitlCard({
+  runId,
+  browserId,
   reason,
   onResume,
   disabled,
 }: {
+  runId: string;
+  browserId?: string;
   reason: string;
   onResume: (note: string) => void;
   disabled?: boolean;
@@ -40,6 +45,7 @@ export function HitlCard({
 
   const code = digits.join("");
   const showCode = /验证码|动态码|otp|captcha/i.test(reason);
+  const openStage = useUi((s) => s.openStage);
 
   return (
     <div className="my-3 overflow-hidden rounded-[10px] border border-amber/32 bg-[linear-gradient(180deg,rgba(227,165,74,.09),rgba(227,165,74,.02))]">
@@ -71,7 +77,15 @@ export function HitlCard({
             />
           ))}
         </div>}
-        <div className="flex flex-wrap justify-end gap-2">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <button
+            type="button"
+            onClick={() => openStage(browserId || "", runId)}
+            className="inline-flex h-7 items-center gap-1.5 rounded-[7px] border border-accent/40 bg-accent/14 px-2.5 text-[11px] font-medium text-accent transition-colors hover:bg-accent/22"
+          >
+            <MonitorPlay size={12} strokeWidth={1.8} />
+            {tr("打开实时浏览器接管 (noVNC)")}
+          </button>
           <button
             type="button"
             disabled={disabled || (code.length > 0 && code.length < 6)}

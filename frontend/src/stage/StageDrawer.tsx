@@ -37,7 +37,11 @@ function collectSessions(st: StatusResp | null): Record<string, BrowserInfo> {
 export function StageDrawer({ mobile }: { mobile: boolean }) {
   const open = useUi((s) => s.stageOpen);
   const setOpen = useUi((s) => s.setStageOpen);
-  const runId = useUi((s) => s.activeRunId);
+  const stageRunId = useUi((s) => s.stageRunId);
+  const stageBrowserId = useUi((s) => s.stageBrowserId);
+  const stageRequestSeq = useUi((s) => s.stageRequestSeq);
+  const activeRunId = useUi((s) => s.activeRunId);
+  const runId = stageRunId || activeRunId;
   const filterRunAway = Boolean(runId);
 
   const [status, setStatus] = useState<StatusResp | null>(null);
@@ -69,7 +73,7 @@ export function StageDrawer({ mobile }: { mobile: boolean }) {
       alive = false;
       window.clearInterval(t);
     };
-  }, [open]);
+  }, [open, stageRequestSeq]);
 
   const sessions = useMemo(() => collectSessions(status), [status]);
 
@@ -96,7 +100,19 @@ export function StageDrawer({ mobile }: { mobile: boolean }) {
     return list;
   }, [sessions, base, filterRunAway]);
 
-  const activeKey = selected && runningList.some((r) => r.key === selected) ? selected : runningList[0]?.key ?? "";
+  const requestedKey = useMemo(() => {
+    if (!stageBrowserId) return "";
+    const match = runningList.find((r) => r.label === stageBrowserId || r.key === stageBrowserId);
+    return match?.key ?? "";
+  }, [runningList, stageBrowserId]);
+
+  useEffect(() => {
+    if (requestedKey) setSelected(requestedKey);
+  }, [requestedKey, stageRequestSeq]);
+
+  const activeKey = selected && runningList.some((r) => r.key === selected)
+    ? selected
+    : requestedKey || runningList[0]?.key || "";
   const ready = Boolean(status?.docker?.online && status?.docker?.sandbox_reachable && activeKey);
 
   useEffect(() => {
@@ -129,11 +145,12 @@ export function StageDrawer({ mobile }: { mobile: boolean }) {
         const up = await post<{ exit_code?: number; stderr?: string }>("/api/system/docker/up");
         if (up?.exit_code && up.exit_code !== 0) throw new Error(up.stderr || tr("沙盒容器启动失败"));
       }
-      const target = `${base}::default`;
+      const bid = stageBrowserId || "default";
+      const target = `${base}::${bid}`;
       const r = await post<BrowserInfo>("/api/browser/start", {
         session_id: target,
         run_id: base,
-        browser_id: "default",
+        browser_id: bid,
         use_slot_id: 0,
         use_proxy: true,
         block_heavy_media: false,

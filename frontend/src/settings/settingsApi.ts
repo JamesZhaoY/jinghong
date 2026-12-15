@@ -7,6 +7,9 @@ export interface ProviderRow {
   base_url: string;
   model: string;
   max_tokens?: number;
+  context_window?: number;
+  input_price_per_1m?: number;
+  output_price_per_1m?: number;
   is_default?: boolean;
   is_vision?: boolean | number;
   has_api_key?: boolean;
@@ -23,6 +26,9 @@ export interface ProviderInput {
   model: string;
   api_key?: string;
   max_tokens?: number;
+  context_window?: number;
+  input_price_per_1m?: number;
+  output_price_per_1m?: number;
   is_vision?: boolean;
   is_default?: boolean;
   proxy_url?: string;
@@ -154,6 +160,9 @@ export interface SystemSettings {
   yescaptcha_key_unreadable?: boolean;
   yescaptcha_key_bound_base?: string;
   masked_yescaptcha_key?: string;
+  default_max_steps_per_run?: number;
+  default_max_tokens_per_run?: number;
+  default_max_cost_usd_per_run?: number;
   [key: string]: unknown;
 }
 

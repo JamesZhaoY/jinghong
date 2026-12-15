@@ -1,7 +1,7 @@
 import { tr } from "@/i18n";
 import { create } from "zustand";
-import type { ChatReference, Prompt, RunStatus, ToolCall, Turn, TurnStep } from "@/lib/types";
-import { post } from "@/lib/api";
+import type { BudgetLimits, ChatReference, Prompt, RunStatus, ToolCall, Turn, TurnStep } from "@/lib/types";
+import { ApiError, post } from "@/lib/api";
 import { toast } from "./toast";
 import { isToolResultFailure } from "@/chat/toolMeta";
 import { VAULT_KINDS } from "@/vault/vaultMeta";
@@ -22,6 +22,112 @@ export interface PlanRound {
   status: RunStatus;
   toolCount: number;
   checkpoints: TaskCheckpoint[];
+}
+
+export interface RawRunToolSummary {
+  has_doc_archived?: boolean;
+  has_cred_proposed?: boolean;
+  used_browser?: boolean;
+  used_rea?: boolean;
+  used_protocol?: boolean;
+  ran_python?: boolean;
+  used_mail?: boolean;
+  wrote_workspace?: boolean;
+}
+
+export interface RunToolSummary {
+  hasDocArchived: boolean;
+  hasCredProposed: boolean;
+  usedBrowser: boolean;
+  usedRea: boolean;
+  usedProtocol: boolean;
+  ranPython: boolean;
+  usedMail: boolean;
+  wroteWorkspace: boolean;
+}
+
+export interface RawHistoryWindow {
+  mode?: "tail" | "before" | "full";
+  msg_start?: number;
+  msg_end?: number;
+  total_messages?: number;
+  round_start?: number;
+  round_end?: number;
+  total_rounds?: number;
+  has_more?: boolean;
+  remaining_rounds?: number;
+  total_tool_calls?: number;
+  tool_summary?: RawRunToolSummary;
+}
+
+export interface HistoryWindow {
+  msgStart: number;
+  msgEnd: number;
+  totalMessages: number;
+  roundStart: number;
+  roundEnd: number;
+  totalRounds: number;
+  hasMore: boolean;
+  remainingRounds: number;
+  totalToolCalls: number;
+  toolSummary?: RunToolSummary;
+}
+
+function normalizeToolSummary(raw: RawRunToolSummary | undefined): RunToolSummary | undefined {
+  if (!raw || typeof raw !== "object") return undefined;
+  return {
+    hasDocArchived: Boolean(raw.has_doc_archived),
+    hasCredProposed: Boolean(raw.has_cred_proposed),
+    usedBrowser: Boolean(raw.used_browser),
+    usedRea: Boolean(raw.used_rea),
+    usedProtocol: Boolean(raw.used_protocol),
+    ranPython: Boolean(raw.ran_python),
+    usedMail: Boolean(raw.used_mail),
+    wroteWorkspace: Boolean(raw.wrote_workspace),
+  };
+}
+
+function normalizeHistoryWindow(
+  raw: RawHistoryWindow | undefined,
+  msgCount: number,
+  roundCount: number,
+  toolCount: number
+): HistoryWindow {
+  if (!raw || typeof raw !== "object") {
+    return {
+      msgStart: 0,
+      msgEnd: msgCount,
+      totalMessages: msgCount,
+      roundStart: 0,
+      roundEnd: roundCount,
+      totalRounds: roundCount,
+      hasMore: false,
+      remainingRounds: 0,
+      totalToolCalls: toolCount,
+    };
+  }
+  const msgStart = Math.max(0, Number(raw.msg_start ?? 0) || 0);
+  const msgEnd = Math.max(msgStart, Number(raw.msg_end ?? msgStart + msgCount) || 0);
+  const totalMessages = Math.max(msgEnd, Number(raw.total_messages ?? msgEnd) || 0);
+  const roundStart = Math.max(0, Number(raw.round_start ?? 0) || 0);
+  const roundEnd = Math.max(roundStart, Number(raw.round_end ?? roundStart + roundCount) || 0);
+  const totalRounds = Math.max(roundEnd, Number(raw.total_rounds ?? roundEnd) || 0);
+  const hasMore = Boolean(raw.has_more) && msgStart > 0;
+  const remainingRounds = hasMore ? Math.max(1, Number(raw.remaining_rounds ?? roundStart) || roundStart) : 0;
+  const totalToolCalls = Math.max(toolCount, Number(raw.total_tool_calls ?? 0) || 0);
+  const toolSummary = normalizeToolSummary(raw.tool_summary);
+  return {
+    msgStart,
+    msgEnd,
+    totalMessages,
+    roundStart,
+    roundEnd,
+    totalRounds,
+    hasMore,
+    remainingRounds,
+    totalToolCalls,
+    ...(toolSummary ? { toolSummary } : {}),
+  };
 }
 
 function appendCheckpoint(list: TaskCheckpoint[], next: TaskCheckpoint): TaskCheckpoint[] {
@@ -50,15 +156,37 @@ function readCheckpoint(value: unknown): TaskCheckpoint | null {
   return { label, completed, nextAction, acceptanceCriteria, savedAt: Number(checkpoint.saved_at) || 0 };
 }
 
+interface RunUsageState {
+  prompt_tokens: number;
+  completion_tokens: number;
+  cached_tokens: number;
+  calls: number;
+  last_turn_prompt_tokens: number;
+  context_window: number;
+  context_window_estimated: boolean;
+  estimated_cost_usd: number | null;
+  budget_limits?: BudgetLimits;
+}
+
+export interface BrowserPreviewState {
+  browserId: string;
+  url: string;
+  title: string;
+  action: string;
+  ts: number;
+  seq: number;
+  hasImage: boolean;
+  active: boolean;
+}
+
 interface RunSlice {
   turns: Turn[];
+  pendingSteers: Turn[];
+  browserPreviews?: Record<string, BrowserPreviewState>;
+  resolvedProposalIds?: Record<string, true>;
+  lastBudgetMessage?: string;
   toolCallsCount: number;
-  usage: {
-    prompt_tokens: number;
-    completion_tokens: number;
-    cached_tokens: number;
-    calls: number;
-  };
+  usage: RunUsageState;
   status: RunStatus;
   startedAt: number;
   endedAt: number;
@@ -67,12 +195,32 @@ interface RunSlice {
   planRounds: PlanRound[];
   activity: "thinking" | "tools";
   resuming?: boolean;
+  hydrated?: boolean;
+  hydratedUpdatedAt?: number;
+  loadingInitial?: boolean;
+  loadingOlder?: boolean;
+  historyWindow?: HistoryWindow;
 }
+
+const emptyUsage = (): RunUsageState => ({
+  prompt_tokens: 0,
+  completion_tokens: 0,
+  cached_tokens: 0,
+  calls: 0,
+  last_turn_prompt_tokens: 0,
+  context_window: 0,
+  context_window_estimated: true,
+  estimated_cost_usd: null,
+});
 
 const emptySlice = (): RunSlice => ({
   turns: [],
+  pendingSteers: [],
+  browserPreviews: {},
+  resolvedProposalIds: {},
+  lastBudgetMessage: "",
   toolCallsCount: 0,
-  usage: { prompt_tokens: 0, completion_tokens: 0, cached_tokens: 0, calls: 0 },
+  usage: emptyUsage(),
   status: "idle",
   startedAt: 0,
   endedAt: 0,
@@ -85,6 +233,10 @@ const emptySlice = (): RunSlice => ({
 interface EventsState {
   byRun: Record<string, RunSlice>;
   ensure: (runId: string) => RunSlice;
+  setLoadingInitial: (runId: string, loading: boolean) => void;
+  setLoadingOlder: (runId: string, loading: boolean) => void;
+  setBrowserPreview: (runId: string, preview: BrowserPreviewState) => void;
+  markProposalResolved: (proposalId: string, runId?: string) => void;
   apply: (runId: string, ev: any) => void;
   hydrate: (runId: string, turns: Turn[], status?: RunStatus) => void;
   /**
@@ -93,7 +245,24 @@ interface EventsState {
    * thread even though the run recorded dozens of tool calls, because the live
    * event stream only exists while the tab is open.
    */
-  replay: (runId: string, raw: any[], status?: RunStatus, usage?: Partial<RunSlice["usage"]>, messages?: any[], pendingProposals?: Prompt[], savedCheckpoint?: unknown) => void;
+  replay: (
+    runId: string,
+    raw: any[],
+    status?: RunStatus,
+    usage?: Partial<RunSlice["usage"]>,
+    messages?: any[],
+    pendingProposals?: Prompt[],
+    savedCheckpoint?: unknown,
+    historyWindow?: RawHistoryWindow,
+    updatedAt?: number
+  ) => void;
+  prependHistory: (
+    runId: string,
+    raw: any[],
+    messages: any[],
+    historyWindow?: RawHistoryWindow,
+    opts?: { keepLoading?: boolean }
+  ) => void;
   resume: (runId: string, note: string) => Promise<boolean>;
   resolveReference: (runId: string, decision: "approve" | "deny", scope: "once" | "session", requestId?: string) => Promise<boolean>;
   reset: (runId: string) => void;
@@ -103,7 +272,20 @@ const seen = new Map<string, number>();
 const terminalStatuses = new Set<RunStatus>(["completed", "validation_failed", "stopped", "error"]);
 
 function keyOf(runId: string, ev: any) {
-  return [runId, ev.kind, ev.ts ?? 0, ev.msg_id ?? "", ev.step ?? "", ev.request_id ?? "", ev.tool_call_id ?? ev.call_id, ev.proposal_id, ev.id].join("|");
+  return [
+    runId,
+    ev.kind,
+    ev.ts ?? 0,
+    ev.msg_id ?? "",
+    ev.step ?? "",
+    ev.request_id ?? "",
+    ev.tool_call_id ?? ev.call_id,
+    ev.proposal_id,
+    ev.steer_id,
+    ev.browser_id ?? "",
+    ev.seq ?? "",
+    ev.id,
+  ].join("|");
 }
 
 function nowTs() {
@@ -115,6 +297,14 @@ function nowTs() {
 function stripOperatorNote(text: string) {
   const at = text.indexOf("\n\n[操作员手动引用]");
   return at >= 0 ? text.slice(0, at) : text;
+}
+
+const STEER_PREFIX = "[操作员运行中插话纠偏]";
+function stripSteerPrefix(text: string): { text: string; steered: boolean } {
+  if (text.startsWith(STEER_PREFIX)) {
+    return { text: text.slice(STEER_PREFIX.length).trimStart(), steered: true };
+  }
+  return { text, steered: false };
 }
 
 function maskAccountDisplay(raw: string): string {
@@ -213,7 +403,7 @@ function mergeChatReferences(existing: ChatReference[] | undefined, incoming: Ch
 }
 
 function extractToolReference(toolName: string, rawResult: string): ChatReference | null {
-  if ((toolName !== "document_reference" && toolName !== "vault_reference") || !rawResult) return null;
+  if ((toolName !== "document_reference" && toolName !== "vault_reference" && toolName !== "vault_totp_code") || !rawResult) return null;
   try {
     const parsed = JSON.parse(rawResult);
     if (!parsed || typeof parsed !== "object" || parsed.ok !== true) return null;
@@ -235,7 +425,7 @@ function extractToolReference(toolName: string, rawResult: string): ChatReferenc
     if (!id) return null;
     const site = String(parsed.site || "").trim();
     const label = String(parsed.label || "").trim() || site || id;
-    const entryKind = String(parsed.kind || "").trim();
+    const entryKind = toolName === "vault_totp_code" ? "totp" : String(parsed.kind || "").trim();
     const accountMasked = parsed.account_masked
       ? String(parsed.account_masked).trim()
       : maskAccountDisplay(String(parsed.account || ""));
@@ -256,6 +446,16 @@ function extractToolReference(toolName: string, rawResult: string): ChatReferenc
 
 function lastAssistant(turns: Turn[]) {
   for (let i = turns.length - 1; i >= 0; i -= 1) if (turns[i].role === "assistant") return turns[i];
+  return null;
+}
+
+function cloneLastAssistant(turns: Turn[]): Turn | null {
+  for (let i = turns.length - 1; i >= 0; i -= 1) {
+    if (turns[i].role === "assistant") {
+      turns[i] = { ...turns[i] };
+      return turns[i];
+    }
+  }
   return null;
 }
 
@@ -380,6 +580,85 @@ function ensureStepForEvent(
 export const useEvents = create<EventsState>((set, get) => ({
   byRun: {},
   ensure: (runId) => get().byRun[runId] ?? emptySlice(),
+  setLoadingInitial: (runId, loading) => {
+    if (!runId) return;
+    set((s) => {
+      const cur = s.byRun[runId] ?? emptySlice();
+      if (Boolean(cur.loadingInitial) === loading) return s;
+      return {
+        byRun: {
+          ...s.byRun,
+          [runId]: { ...cur, loadingInitial: loading },
+        },
+      };
+    });
+  },
+  setLoadingOlder: (runId, loading) => {
+    if (!runId) return;
+    set((s) => {
+      const cur = s.byRun[runId];
+      if (!cur || Boolean(cur.loadingOlder) === loading) return s;
+      return {
+        byRun: {
+          ...s.byRun,
+          [runId]: { ...cur, loadingOlder: loading },
+        },
+      };
+    });
+  },
+  setBrowserPreview: (runId, preview) => {
+    if (!runId || !preview) return;
+    const bid = (preview.browserId || "default").trim() || "default";
+    set((s) => {
+      const cur = s.byRun[runId] ?? emptySlice();
+      return {
+        byRun: {
+          ...s.byRun,
+          [runId]: {
+            ...cur,
+            browserPreviews: { ...(cur.browserPreviews ?? {}), [bid]: { ...preview, browserId: bid } },
+          },
+        },
+      };
+    });
+  },
+  markProposalResolved: (proposalId, runId) => {
+    const pid = (proposalId || "").trim();
+    if (!pid) return;
+    set((s) => {
+      let changed = false;
+      const nextByRun = { ...s.byRun };
+      const targetIds = runId ? [runId] : Object.keys(s.byRun);
+      for (const rid of targetIds) {
+        const cur = s.byRun[rid];
+        if (!cur) continue;
+        const alreadyResolved = Boolean(cur.resolvedProposalIds?.[pid]);
+        let removedFromTurns = false;
+        const nextTurns = cur.turns.map((turn) => {
+          if (!turn.proposals?.some((p) => p.proposalId === pid)) return turn;
+          removedFromTurns = true;
+          const remaining = turn.proposals.filter((p) => p.proposalId !== pid);
+          return {
+            ...turn,
+            proposals: remaining.length ? remaining : undefined,
+          };
+        });
+        const ownsProposal = Boolean(runId && rid === runId) || removedFromTurns;
+        if (!ownsProposal || (alreadyResolved && !removedFromTurns)) continue;
+        changed = true;
+        nextByRun[rid] = {
+          ...cur,
+          turns: removedFromTurns ? nextTurns : cur.turns,
+          resolvedProposalIds: { ...(cur.resolvedProposalIds ?? {}), [pid]: true },
+          pendingProposals:
+            alreadyResolved || !removedFromTurns
+              ? cur.pendingProposals
+              : Math.max(0, cur.pendingProposals - 1),
+        };
+      }
+      return changed ? { byRun: nextByRun } : s;
+    });
+  },
   hydrate: (runId, turns, status) =>
     set((s) => ({
       byRun: {
@@ -406,6 +685,23 @@ export const useEvents = create<EventsState>((set, get) => ({
       toast(tr("已提交人工确认"));
       return true;
     } catch (error) {
+      if (error instanceof ApiError && error.status === 404) {
+        set((state) => {
+          const slice = state.byRun[runId];
+          if (!slice) return state;
+          const clearedTurns = slice.turns.map((turn) => (turn.hitl ? { ...turn, hitl: undefined } : turn));
+          return {
+            byRun: {
+              ...state.byRun,
+              [runId]: {
+                ...slice,
+                turns: clearedTurns,
+                status: slice.status === "waiting_for_human" ? "stopped" : slice.status,
+              },
+            },
+          };
+        });
+      }
       toast(error instanceof Error ? error.message : tr("恢复执行失败"), true);
       return false;
     } finally {
@@ -434,15 +730,42 @@ export const useEvents = create<EventsState>((set, get) => ({
       }
       return true;
     } catch (error) {
+      if (error instanceof ApiError && (error.status === 404 || error.status === 409)) {
+        set((state) => {
+          const slice = state.byRun[runId];
+          if (!slice) return state;
+          const clearedTurns = slice.turns.map((turn) => {
+            if (!turn.reference) return turn;
+            if (reqId && turn.reference.requestId && turn.reference.requestId !== reqId) return turn;
+            return { ...turn, reference: undefined };
+          });
+          const stillWaiting = clearedTurns.some((turn) => Boolean(turn.reference || turn.hitl));
+          return {
+            byRun: {
+              ...state.byRun,
+              [runId]: {
+                ...slice,
+                turns: clearedTurns,
+                status:
+                  slice.status === "waiting_for_human" && !stillWaiting
+                    ? (error.status === 404 ? "stopped" : "running")
+                    : slice.status,
+              },
+            },
+          };
+        });
+      }
       toast(error instanceof Error ? error.message : tr("授权提交失败"), true);
       return false;
     } finally {
       setBusy(false);
     }
   },
-  replay: (runId, raw, status, usage, messages, pendingProposals, savedCheckpoint) => {
+  replay: (runId, raw, status, usage, messages, pendingProposals, savedCheckpoint, rawHistoryWindow, updatedAt) => {
     for (const key of seen.keys()) if (key.startsWith(`${runId}|`)) seen.delete(key);
     const list = Array.isArray(raw) ? raw : [];
+    const msgOffset = Math.max(0, Number(rawHistoryWindow?.msg_start ?? 0) || 0);
+    const roundOffset = Math.max(0, Number(rawHistoryWindow?.round_start ?? 0) || 0);
     let toolCallsCount = 0;
     let handoff: Turn["hitl"];
     let inferred: RunStatus = "idle";
@@ -470,11 +793,16 @@ export const useEvents = create<EventsState>((set, get) => ({
     const roundUsedRefs: ChatReference[][] = [];
     let orphanUsedRefs: ChatReference[] = [];
     let pendingPickedRefs: ChatReference[] = [];
+    let lastBudgetMessage = "";
     for (const ev of list) {
       if (!ev || typeof ev !== "object" || !ev.kind) continue;
       seen.set(keyOf(runId, ev), Date.now());
       if (ev.kind === "reference_picked") {
         pendingPickedRefs = mergeChatReferences(pendingPickedRefs, normalizeChatReferences(ev.targets));
+      }
+      if (ev.kind === "user_steer") {
+        // Consume any `reference_picked` emitted by `steer_run` so it cannot leak onto the next `user_message`.
+        pendingPickedRefs = [];
       }
       if (ev.kind === "reference_used") {
         const usedRef = normalizeOneChatReference(ev);
@@ -488,6 +816,7 @@ export const useEvents = create<EventsState>((set, get) => ({
         }
       }
       if (ev.kind === "user_message") {
+        lastBudgetMessage = "";
         const ts = Number(ev.ts) || 0;
         const rawUserText = String(ev.content ?? ev.text ?? "");
         const evRefs = mergeChatReferences(
@@ -579,7 +908,13 @@ export const useEvents = create<EventsState>((set, get) => ({
       }
       if (ev.kind === "waiting_for_human") {
         inferred = "waiting_for_human";
-        handoff = { reason: String(ev.reason || ev.note || tr("需要人工确认")), note: "", at: Number(ev.ts || 0) };
+        const hitlBid = typeof ev.browser_id === "string" && ev.browser_id.trim() ? ev.browser_id.trim() : undefined;
+        handoff = {
+          reason: String(ev.reason || ev.note || tr("需要人工确认")),
+          note: "",
+          at: Number(ev.ts || 0),
+          ...(hitlBid ? { browserId: hitlBid } : {}),
+        };
       }
       if (ev.kind === "reference_requested") {
         inferred = "waiting_for_human";
@@ -588,7 +923,7 @@ export const useEvents = create<EventsState>((set, get) => ({
           tool: String(ev.tool || ""),
           target: String(ev.target || ""),
           label: String(ev.label || ""),
-          kind: String(ev.target_kind || (ev.tool === "vault_reference" ? "vault" : "document")),
+          kind: String(ev.target_kind || (ev.tool === "vault_reference" || ev.tool === "vault_totp_code" ? "vault" : "document")),
         };
       }
       if (ev.kind === "reference_decision" || ev.kind === "reference_timeout") {
@@ -601,6 +936,10 @@ export const useEvents = create<EventsState>((set, get) => ({
       if (ev.kind === "human_resumed") inferred = "running";
       if (ev.kind === "status_change" && ev.status) {
         inferred = ev.status === "error" && String(inferred) === "validation_failed" ? "validation_failed" : ev.status;
+      }
+      if (ev.kind === "budget_exceeded") {
+        inferred = "stopped";
+        lastBudgetMessage = String(ev.message || "");
       }
       if (ev.kind === "task_completion") {
         inferred = ev.validation === "failed" ? "validation_failed" : (ev.status || "completed");
@@ -634,23 +973,28 @@ export const useEvents = create<EventsState>((set, get) => ({
     }
     const seenCallIds = new Set<string>();
     const seenMsgIds = new Set<string>();
-    for (const message of history) {
+    for (let mIdx = 0; mIdx < history.length; mIdx += 1) {
+      const message = history[mIdx];
+      const absIdx = msgOffset + mIdx;
       const role = message?.role;
       if (role === "user") {
         const rawContent = String(message?.content ?? "");
-        const text = stripOperatorNote(rawContent);
-        if (!text.trim() || /^\[(?:熔断|恢复信息|系统|内部|提示)/.test(text)) continue;
+        const strippedNote = stripOperatorNote(rawContent);
+        const { text, steered: prefixSteered } = stripSteerPrefix(strippedNote);
+        const steered = Boolean(message?.steered) || prefixSteered;
+        if (!text.trim() || (!steered && /^\[(?:熔断|恢复信息|系统|内部|提示)/.test(text))) continue;
         const userRefs = mergeChatReferences(
           normalizeChatReferences(message?.references),
           parseOperatorReferences(rawContent),
         );
         turns.push({
-          id: `u_${turns.length}`,
+          id: `u_m${absIdx}`,
           role: "user",
           text,
           reasoning: "",
           tools: [],
           steps: [],
+          ...(steered ? { steered: true } : {}),
           ...(userRefs.length ? { references: userRefs } : {}),
           ts: Number(message?.ts ?? 0),
         });
@@ -663,10 +1007,10 @@ export const useEvents = create<EventsState>((set, get) => ({
         if (msgId) seenMsgIds.add(msgId);
         const rMeta = msgId ? reasoningMetaByMsgId.get(msgId) : undefined;
         const stepTs = Number(message?.ts ?? rMeta?.ts ?? 0);
-        const assistant = currentAssistant(turns, stepTs);
+        const assistant = currentAssistant(turns, stepTs, `m${absIdx}`);
         const steps = assistant.steps ?? (assistant.steps = []);
         const tools: ToolCall[] = rawTcs.map((tc: any, idx: number) => {
-          const callId = String(tc?.id ?? `tc_${steps.length}_${idx}`);
+          const callId = String(tc?.id ?? `tc_m${absIdx}_${steps.length}_${idx}`);
           seenCallIds.add(callId);
           const name = String(tc?.name ?? tc?.function?.name ?? "tool");
           let args = tc?.arguments ?? tc?.function?.arguments;
@@ -702,7 +1046,7 @@ export const useEvents = create<EventsState>((set, get) => ({
           };
         });
         const stepObj: TurnStep = {
-          id: msgId || `s_${steps.length}`,
+          id: msgId || `s_m${absIdx}_${steps.length}`,
           step: typeof message?.step === "number" ? message.step : rMeta?.step,
           msgId: msgId || undefined,
           reasoning,
@@ -721,9 +1065,13 @@ export const useEvents = create<EventsState>((set, get) => ({
     if (pending.length) {
       currentAssistant(turns, 0).proposals = pending.map((item) => ({
         kind: item.kind === "credential" ? "credential" : "document",
-        proposalId: item.id, title: item.title || item.site, site: item.site,
+        proposalId: item.id,
+        title: item.title || item.site,
+        site: item.site,
+        ...(item.content_hash ? { contentHash: item.content_hash } : {}),
       }));
     }
+    const pendingSteers: Turn[] = [];
     if ((runStatus === "running" || runStatus === "waiting_for_human") && turns.length) {
       const assistant = currentAssistant(turns, 0);
       const steps = assistant.steps ?? (assistant.steps = []);
@@ -735,8 +1083,33 @@ export const useEvents = create<EventsState>((set, get) => ({
         }
       }
       const trailingEvents = list.slice(tailStart);
+      const resolvedSteerIds = new Set<string>();
+      for (const ev of trailingEvents) {
+        if ((ev?.kind === "steer_applied" || ev?.kind === "steer_dropped") && Array.isArray(ev.steer_ids)) {
+          for (const sid of ev.steer_ids) resolvedSteerIds.add(String(sid));
+        }
+      }
       for (const ev of trailingEvents) {
         if (!ev || typeof ev !== "object") continue;
+        if (ev.kind === "user_steer") {
+          const sid = String(ev.steer_id ?? "");
+          if (sid && !resolvedSteerIds.has(sid) && !pendingSteers.some((item) => item.steerId === sid)) {
+            const steerRefs = normalizeChatReferences(ev.references);
+            pendingSteers.push({
+              id: `u_steer_${sid}`,
+              role: "user",
+              text: stripOperatorNote(String(ev.content ?? ev.text ?? "")),
+              reasoning: "",
+              tools: [],
+              steps: [],
+              steered: true,
+              steerPending: true,
+              steerId: sid,
+              ...(steerRefs.length ? { references: steerRefs } : {}),
+              ts: Number(ev.ts ?? 0),
+            });
+          }
+        }
         if (ev.kind === "reference_used") {
           const usedRef = normalizeOneChatReference(ev);
           if (usedRef) assistant.references = mergeChatReferences(assistant.references, [usedRef]);
@@ -790,14 +1163,14 @@ export const useEvents = create<EventsState>((set, get) => ({
     } else if (runStatus === "waiting_for_human") {
       currentAssistant(turns, handoff?.at ?? 0).hitl = handoff ?? { reason: tr("需要人工确认"), note: "", at: 0 };
     }
-    const userTurns = turns.filter((turn) => turn.role === "user");
+    const userTurns = turns.filter((turn) => turn.role === "user" && !turn.steered);
     const roundAssistants: (Turn | null)[] = [];
     let assistCursor = -1;
     for (const turn of turns) {
-      if (turn.role === "user") {
+      if (turn.role === "user" && !turn.steered) {
         assistCursor += 1;
         roundAssistants[assistCursor] = null;
-      } else if (assistCursor >= 0) {
+      } else if (turn.role === "assistant" && assistCursor >= 0) {
         roundAssistants[assistCursor] = turn;
       }
     }
@@ -845,20 +1218,22 @@ export const useEvents = create<EventsState>((set, get) => ({
     }
     const totalHistoryTools = turns.reduce((sum, turn) => sum + turn.tools.length, 0);
     if (totalHistoryTools > toolCallsCount) toolCallsCount = totalHistoryTools;
+    const windowTotalTools = Number(rawHistoryWindow?.total_tool_calls ?? 0) || 0;
+    if (windowTotalTools > toolCallsCount) toolCallsCount = windowTotalTools;
     let planRounds: PlanRound[] = [];
     if (userTurns.length > 0) {
       const assistantToolCounts: number[] = [];
       let roundCursor = -1;
       for (const turn of turns) {
-        if (turn.role === "user") {
+        if (turn.role === "user" && !turn.steered) {
           roundCursor += 1;
           assistantToolCounts[roundCursor] = 0;
-        } else if (roundCursor >= 0) {
+        } else if (turn.role === "assistant" && roundCursor >= 0) {
           assistantToolCounts[roundCursor] += turn.tools.length;
         }
       }
       planRounds = userTurns.map((turn, idx) => ({
-        index: idx + 1,
+        index: roundOffset + idx + 1,
         goal: turn.text,
         startedAt: turn.ts,
         endedAt: 0,
@@ -891,29 +1266,40 @@ export const useEvents = create<EventsState>((set, get) => ({
     } else if (eventRounds.length > 0) {
       planRounds = eventRounds.map((round, idx) => ({
         ...round,
-        index: idx + 1,
+        index: roundOffset + idx + 1,
         status: idx === eventRounds.length - 1 ? runStatus : (terminalStatuses.has(round.status) ? round.status : "completed"),
       }));
     }
     const persistedCp = readCheckpoint(savedCheckpoint);
     if (persistedCp && planRounds.length > 0) {
-      let targetIdx = planRounds.length - 1;
-      if (persistedCp.savedAt > 0) {
-        for (let i = planRounds.length - 1; i >= 0; i -= 1) {
-          if (planRounds[i].startedAt > 0 && planRounds[i].startedAt <= persistedCp.savedAt) {
-            targetIdx = i;
-            break;
+      const firstLoadedStart = planRounds[0].startedAt;
+      const belongsToUnloadedEarlierRound =
+        Boolean(rawHistoryWindow?.has_more) &&
+        persistedCp.savedAt > 0 &&
+        firstLoadedStart > 0 &&
+        persistedCp.savedAt < firstLoadedStart;
+      if (!belongsToUnloadedEarlierRound) {
+        let targetIdx = planRounds.length - 1;
+        if (persistedCp.savedAt > 0) {
+          for (let i = planRounds.length - 1; i >= 0; i -= 1) {
+            if (planRounds[i].startedAt > 0 && planRounds[i].startedAt <= persistedCp.savedAt) {
+              targetIdx = i;
+              break;
+            }
           }
         }
+        planRounds[targetIdx].checkpoints = appendCheckpoint(planRounds[targetIdx].checkpoints, persistedCp);
       }
-      planRounds[targetIdx].checkpoints = appendCheckpoint(planRounds[targetIdx].checkpoints, persistedCp);
     }
+    const historyWindow = normalizeHistoryWindow(rawHistoryWindow, history.length, planRounds.length, toolCallsCount);
     set((s) => ({
       byRun: {
         ...s.byRun,
         [runId]: {
           ...(s.byRun[runId] ?? emptySlice()),
           turns,
+          pendingSteers,
+          lastBudgetMessage,
           toolCallsCount,
           status: runStatus,
           startedAt: latestRequestAt,
@@ -922,15 +1308,401 @@ export const useEvents = create<EventsState>((set, get) => ({
           checkpoint: checkpoint && checkpoint.savedAt >= latestRequestAt ? checkpoint : null,
           planRounds,
           pendingProposals: pending.length,
+          resolvedProposalIds: {},
+          hydrated: true,
+          hydratedUpdatedAt: Number(updatedAt ?? 0) || 0,
+          loadingInitial: false,
+          loadingOlder: false,
+          historyWindow,
           usage: {
             prompt_tokens: Number(usage?.prompt_tokens ?? 0),
             completion_tokens: Number(usage?.completion_tokens ?? 0),
             cached_tokens: Number(usage?.cached_tokens ?? 0),
             calls: Number(usage?.calls ?? 0),
+            last_turn_prompt_tokens: Number(usage?.last_turn_prompt_tokens ?? 0),
+            context_window: Number(usage?.context_window ?? 0),
+            context_window_estimated: usage?.context_window_estimated !== false,
+            estimated_cost_usd:
+              typeof usage?.estimated_cost_usd === "number" && Number.isFinite(usage.estimated_cost_usd)
+                ? usage.estimated_cost_usd
+                : null,
+            budget_limits: usage?.budget_limits,
           },
         },
       },
     }));
+  },
+  prependHistory: (runId, raw, messages, rawHistoryWindow, opts) => {
+    const cur = get().byRun[runId];
+    if (!cur) return;
+    const history = Array.isArray(messages) ? messages : [];
+    const list = Array.isArray(raw) ? raw : [];
+    const curWin = cur.historyWindow;
+    const nextWin = normalizeHistoryWindow(rawHistoryWindow, history.length, 0, cur.toolCallsCount);
+    if (curWin && nextWin.msgStart >= curWin.msgStart) {
+      set((s) => {
+        const latest = s.byRun[runId];
+        if (!latest) return s;
+        return {
+          byRun: {
+            ...s.byRun,
+            [runId]: {
+              ...latest,
+              loadingOlder: opts?.keepLoading ? latest.loadingOlder : false,
+              historyWindow: latest.historyWindow
+                ? { ...latest.historyWindow, hasMore: false, remainingRounds: 0 }
+                : undefined,
+            },
+          },
+        };
+      });
+      return;
+    }
+
+    const msgOffset = nextWin.msgStart;
+    const roundOffset = nextWin.roundStart;
+    const toolEventsById = new Map<string, {
+      callId: string;
+      name: string;
+      args?: unknown;
+      result: string;
+      durationMs: number;
+      status: ToolCall["status"];
+      hasEnd: boolean;
+      repeatFailure: boolean;
+      step?: number;
+      ts: number;
+    }>();
+    const reasoningMetaByMsgId = new Map<string, { durationMs: number; ts: number; text: string; step?: number }>();
+    const userEventTs: number[] = [];
+    const userEventRefs: ChatReference[][] = [];
+    const roundUsedRefs: ChatReference[][] = [];
+    const eventRounds: PlanRound[] = [];
+    let pendingPickedRefs: ChatReference[] = [];
+    let roundStatus: RunStatus = "completed";
+
+    for (const ev of list) {
+      if (!ev || typeof ev !== "object" || !ev.kind) continue;
+      if (ev.kind === "reference_picked") {
+        pendingPickedRefs = mergeChatReferences(pendingPickedRefs, normalizeChatReferences(ev.targets));
+      }
+      if (ev.kind === "user_steer") {
+        pendingPickedRefs = [];
+      }
+      if (ev.kind === "reference_used") {
+        const usedRef = normalizeOneChatReference(ev);
+        if (usedRef && roundUsedRefs.length > 0) {
+          const rIdx = roundUsedRefs.length - 1;
+          roundUsedRefs[rIdx] = mergeChatReferences(roundUsedRefs[rIdx], [usedRef]);
+        }
+      }
+      if (ev.kind === "user_message") {
+        const ts = Number(ev.ts) || 0;
+        const rawUserText = String(ev.content ?? ev.text ?? "");
+        const evRefs = mergeChatReferences(
+          mergeChatReferences(pendingPickedRefs, normalizeChatReferences(ev.references)),
+          parseOperatorReferences(rawUserText),
+        );
+        pendingPickedRefs = [];
+        userEventTs.push(ts);
+        userEventRefs.push(evRefs);
+        roundUsedRefs.push([]);
+        const prevRound = eventRounds[eventRounds.length - 1];
+        if (prevRound && !terminalStatuses.has(prevRound.status)) {
+          prevRound.status = "completed";
+          prevRound.endedAt ||= ts;
+        }
+        roundStatus = "running";
+        eventRounds.push({
+          index: roundOffset + eventRounds.length + 1,
+          goal: stripOperatorNote(rawUserText),
+          startedAt: ts,
+          endedAt: 0,
+          status: "running",
+          toolCount: 0,
+          checkpoints: [],
+        });
+      }
+      if (ev.kind === "reasoning" && ev.msg_id) {
+        reasoningMetaByMsgId.set(String(ev.msg_id), {
+          durationMs: Number(ev.duration_ms ?? 0) || 0,
+          ts: Number(ev.ts ?? 0) || 0,
+          text: String(ev.text ?? ev.content ?? ""),
+          step: ev.step != null ? Number(ev.step) : undefined,
+        });
+      }
+      if (ev.kind === "task_checkpoint") {
+        const recorded = readCheckpoint(ev.checkpoint);
+        const activeRound = eventRounds[eventRounds.length - 1];
+        if (recorded && activeRound) {
+          activeRound.checkpoints = appendCheckpoint(activeRound.checkpoints, recorded);
+        }
+      }
+      if (ev.kind === "tool_start") {
+        const activeRound = eventRounds[eventRounds.length - 1];
+        if (activeRound) activeRound.toolCount += 1;
+        const callId = String(ev.tool_call_id ?? ev.call_id ?? ev.id ?? "");
+        if (callId) {
+          toolEventsById.set(callId, {
+            callId,
+            name: String(ev.tool ?? ev.name ?? "tool"),
+            args: ev.arguments ?? ev.args,
+            result: "",
+            durationMs: 0,
+            status: "ok",
+            hasEnd: false,
+            repeatFailure: false,
+            step: ev.step != null ? Number(ev.step) : undefined,
+            ts: Number(ev.ts ?? 0) || 0,
+          });
+        }
+      }
+      if (ev.kind === "tool_end") {
+        const callId = String(ev.tool_call_id ?? ev.call_id ?? ev.id ?? "");
+        if (callId) {
+          const prev = toolEventsById.get(callId);
+          const rawRes = String(ev.result_preview ?? ev.result ?? ev.error ?? "");
+          toolEventsById.set(callId, {
+            callId,
+            name: String(ev.tool ?? prev?.name ?? "tool"),
+            args: prev?.args,
+            result: rawRes,
+            durationMs: Number(ev.duration_ms ?? prev?.durationMs ?? 0) || 0,
+            status: ev.skipped
+              ? "skipped"
+              : ev.repeat_failure || ev.ok === false || (ev.ok !== true && isToolResultFailure(rawRes, ev.error))
+                ? "fail"
+                : "ok",
+            hasEnd: true,
+            repeatFailure: Boolean(ev.repeat_failure),
+            step: ev.step != null ? Number(ev.step) : prev?.step,
+            ts: prev?.ts || Number(ev.ts ?? 0) || 0,
+          });
+        }
+      }
+      if (ev.kind === "status_change" && ev.status) {
+        roundStatus = ev.status === "error" && String(roundStatus) === "validation_failed" ? "validation_failed" : ev.status;
+      }
+      if (ev.kind === "budget_exceeded") {
+        roundStatus = "stopped";
+      }
+      if (ev.kind === "task_completion") {
+        roundStatus = ev.validation === "failed" ? "validation_failed" : (ev.status || "completed");
+      }
+      if (ev.kind === "error" || ev.kind === "failure_breaker") {
+        roundStatus = "error";
+      }
+      const curRound = eventRounds[eventRounds.length - 1];
+      if (curRound) {
+        curRound.status = roundStatus;
+        if (
+          terminalStatuses.has(roundStatus) &&
+          (ev.kind === "status_change" || ev.kind === "task_completion" || ev.kind === "error" || ev.kind === "failure_breaker" || ev.kind === "budget_exceeded")
+        ) {
+          curRound.endedAt ||= Number(ev.ts) || 0;
+        }
+      }
+    }
+
+    const toolResultById = new Map<string, { content: string; name: string }>();
+    for (const message of history) {
+      if (message?.role === "tool" && message.tool_call_id) {
+        toolResultById.set(String(message.tool_call_id), {
+          content: String(message.content ?? ""),
+          name: String(message.name ?? ""),
+        });
+      }
+    }
+
+    const olderTurns: Turn[] = [];
+    for (let mIdx = 0; mIdx < history.length; mIdx += 1) {
+      const message = history[mIdx];
+      const absIdx = msgOffset + mIdx;
+      const role = message?.role;
+      if (role === "user") {
+        const rawContent = String(message?.content ?? "");
+        const strippedNote = stripOperatorNote(rawContent);
+        const { text, steered: prefixSteered } = stripSteerPrefix(strippedNote);
+        const steered = Boolean(message?.steered) || prefixSteered;
+        if (!text.trim() || (!steered && /^\[(?:熔断|恢复信息|系统|内部|提示)/.test(text))) continue;
+        const userRefs = mergeChatReferences(
+          normalizeChatReferences(message?.references),
+          parseOperatorReferences(rawContent),
+        );
+        olderTurns.push({
+          id: `u_m${absIdx}`,
+          role: "user",
+          text,
+          reasoning: "",
+          tools: [],
+          steps: [],
+          ...(steered ? { steered: true } : {}),
+          ...(userRefs.length ? { references: userRefs } : {}),
+          ts: Number(message?.ts ?? 0),
+        });
+      } else if (role === "assistant") {
+        const text = String(message?.content ?? "");
+        const reasoning = String(message?.reasoning ?? message?.reasoning_content ?? "");
+        const rawTcs = Array.isArray(message?.tool_calls) ? message.tool_calls : [];
+        if (!text.trim() && !reasoning.trim() && rawTcs.length === 0) continue;
+        const msgId = message?.msg_id ? String(message.msg_id) : "";
+        const rMeta = msgId ? reasoningMetaByMsgId.get(msgId) : undefined;
+        const stepTs = Number(message?.ts ?? rMeta?.ts ?? 0);
+        const assistant = currentAssistant(olderTurns, stepTs, `m${absIdx}`);
+        const steps = assistant.steps ?? (assistant.steps = []);
+        const tools: ToolCall[] = rawTcs.map((tc: any, idx: number) => {
+          const callId = String(tc?.id ?? `tc_m${absIdx}_${steps.length}_${idx}`);
+          const name = String(tc?.name ?? tc?.function?.name ?? "tool");
+          let args = tc?.arguments ?? tc?.function?.arguments;
+          if (typeof args === "string") {
+            try {
+              args = JSON.parse(args);
+            } catch {
+              /* keep raw string */
+            }
+          }
+          const evMeta = toolEventsById.get(callId);
+          const msgRes = toolResultById.get(callId);
+          const rawResult = evMeta?.result || msgRes?.content || "";
+          const usedRef = extractToolReference(name, msgRes?.content || rawResult);
+          if (usedRef) {
+            assistant.references = mergeChatReferences(assistant.references, [usedRef]);
+          }
+          const callStatus: ToolCall["status"] = evMeta?.hasEnd
+            ? evMeta.status
+            : msgRes
+              ? (isToolResultFailure(rawResult) ? "fail" : "ok")
+              : "ok";
+          return {
+            callId,
+            name,
+            args: args ?? evMeta?.args,
+            result: rawResult ? rawResult.slice(0, 1200) : "",
+            status: callStatus,
+            startedAt: evMeta?.ts || stepTs || undefined,
+            durationMs: evMeta?.durationMs || undefined,
+            repeatFailure: evMeta?.repeatFailure,
+            step: evMeta?.step ?? (typeof message?.step === "number" ? message.step : undefined),
+          };
+        });
+        const stepObj: TurnStep = {
+          id: msgId || `s_m${absIdx}_${steps.length}`,
+          step: typeof message?.step === "number" ? message.step : rMeta?.step,
+          msgId: msgId || undefined,
+          reasoning,
+          reasoningDurationMs: Number(message?.reasoning_ms ?? rMeta?.durationMs ?? 0) || undefined,
+          text,
+          tools,
+          ts: stepTs || tools[0]?.startedAt || 0,
+        };
+        steps.push(stepObj);
+        syncTurnDerived(assistant);
+      }
+    }
+
+    const olderUserTurns = olderTurns.filter((turn) => turn.role === "user" && !turn.steered);
+    const roundAssistants: (Turn | null)[] = [];
+    let assistCursor = -1;
+    for (const turn of olderTurns) {
+      if (turn.role === "user" && !turn.steered) {
+        assistCursor += 1;
+        roundAssistants[assistCursor] = null;
+      } else if (turn.role === "assistant" && assistCursor >= 0) {
+        roundAssistants[assistCursor] = turn;
+      }
+    }
+    const tsOffset = olderUserTurns.length - userEventTs.length;
+    for (let j = 0; j < userEventTs.length; j += 1) {
+      const targetIdx = tsOffset + j;
+      if (targetIdx >= 0 && targetIdx < olderUserTurns.length) {
+        if (!olderUserTurns[targetIdx].ts && userEventTs[j] > 0) {
+          olderUserTurns[targetIdx].ts = userEventTs[j];
+        }
+        if (userEventRefs[j]?.length) {
+          olderUserTurns[targetIdx].references = mergeChatReferences(olderUserTurns[targetIdx].references, userEventRefs[j]);
+        }
+        if (roundUsedRefs[j]?.length) {
+          const dst = roundAssistants[targetIdx];
+          if (dst) dst.references = mergeChatReferences(dst.references, roundUsedRefs[j]);
+        }
+      }
+    }
+
+    const assistantToolCounts: number[] = [];
+    let roundCursor = -1;
+    for (const turn of olderTurns) {
+      if (turn.role === "user" && !turn.steered) {
+        roundCursor += 1;
+        assistantToolCounts[roundCursor] = 0;
+      } else if (turn.role === "assistant" && roundCursor >= 0) {
+        assistantToolCounts[roundCursor] += turn.tools.length;
+      }
+    }
+    const olderPlanRounds: PlanRound[] = olderUserTurns.map((turn, idx) => ({
+      index: roundOffset + idx + 1,
+      goal: turn.text,
+      startedAt: turn.ts,
+      endedAt: 0,
+      status: "completed",
+      toolCount: assistantToolCounts[idx] ?? 0,
+      checkpoints: [],
+    }));
+    const prOffset = olderPlanRounds.length - eventRounds.length;
+    for (let j = 0; j < eventRounds.length; j += 1) {
+      const targetIdx = prOffset + j;
+      if (targetIdx < 0 || targetIdx >= olderPlanRounds.length) continue;
+      const src = eventRounds[j];
+      const dst = olderPlanRounds[targetIdx];
+      dst.startedAt = src.startedAt || dst.startedAt;
+      dst.endedAt = src.endedAt;
+      dst.toolCount = Math.max(dst.toolCount, src.toolCount);
+      dst.checkpoints = src.checkpoints.slice();
+      dst.status = terminalStatuses.has(src.status) ? src.status : "completed";
+    }
+
+    set((s) => {
+      const latest = s.byRun[runId];
+      if (!latest) return s;
+      const latestWin = latest.historyWindow;
+      if (latestWin && nextWin.msgStart >= latestWin.msgStart) {
+        return {
+          byRun: {
+            ...s.byRun,
+            [runId]: { ...latest, loadingOlder: opts?.keepLoading ? latest.loadingOlder : false },
+          },
+        };
+      }
+      const existingTurnIds = new Set(latest.turns.map((t) => t.id));
+      const uniqueOlderTurns = olderTurns.filter((t) => !existingTurnIds.has(t.id));
+      const existingRoundIdxs = new Set(latest.planRounds.map((r) => r.index));
+      const uniqueOlderRounds = olderPlanRounds.filter((r) => !existingRoundIdxs.has(r.index));
+      const mergedToolSummary = nextWin.toolSummary ?? latestWin?.toolSummary;
+      const mergedWin: HistoryWindow = {
+        msgStart: nextWin.msgStart,
+        msgEnd: Math.max(latestWin?.msgEnd ?? 0, nextWin.msgEnd),
+        totalMessages: Math.max(latestWin?.totalMessages ?? 0, nextWin.totalMessages),
+        roundStart: nextWin.roundStart,
+        roundEnd: Math.max(latestWin?.roundEnd ?? 0, nextWin.roundEnd),
+        totalRounds: Math.max(latestWin?.totalRounds ?? 0, nextWin.totalRounds),
+        hasMore: nextWin.hasMore,
+        remainingRounds: nextWin.remainingRounds,
+        totalToolCalls: Math.max(latestWin?.totalToolCalls ?? 0, nextWin.totalToolCalls, latest.toolCallsCount),
+        ...(mergedToolSummary ? { toolSummary: mergedToolSummary } : {}),
+      };
+      return {
+        byRun: {
+          ...s.byRun,
+          [runId]: {
+            ...latest,
+            turns: [...uniqueOlderTurns, ...latest.turns],
+            planRounds: [...uniqueOlderRounds, ...latest.planRounds],
+            toolCallsCount: Math.max(latest.toolCallsCount, mergedWin.totalToolCalls),
+            loadingOlder: opts?.keepLoading ? latest.loadingOlder : false,
+            historyWindow: mergedWin,
+          },
+        },
+      };
+    });
   },
   apply: (runId, ev) => {
     const kind = ev?.proposal_id && VAULT_KINDS.includes(ev.kind)
@@ -943,14 +1715,19 @@ export const useEvents = create<EventsState>((set, get) => ({
 
     const cur = get().byRun[runId] ?? emptySlice();
     const turns = cur.turns.slice();
+    let pendingSteers = (cur.pendingSteers ?? []).slice();
+    let browserPreviews = { ...(cur.browserPreviews ?? {}) };
+    let lastBudgetMessage = cur.lastBudgetMessage ?? "";
     const latest = turns.length - 1;
     if (latest >= 0) turns[latest] = { ...turns[latest] };
     let status = cur.status;
     let startedAt = cur.startedAt;
     let pending = cur.pendingProposals;
+    let resolvedProposalIds = cur.resolvedProposalIds ?? {};
     let toolCallsCount = cur.toolCallsCount;
     let checkpoint = cur.checkpoint;
     let activity = cur.activity;
+    let historyWindow = cur.historyWindow;
     const planRounds = cur.planRounds.map((round) => ({ ...round }));
     const usage = { ...cur.usage };
 
@@ -975,6 +1752,8 @@ export const useEvents = create<EventsState>((set, get) => ({
         startedAt = Number(ev.ts) || nowTs();
         activity = "thinking";
         checkpoint = null;
+        pendingSteers = [];
+        lastBudgetMessage = "";
         const rawUserText = String(ev.content ?? ev.text ?? "");
         const cleanText = stripOperatorNote(rawUserText);
         const userRefs = mergeChatReferences(
@@ -987,7 +1766,7 @@ export const useEvents = create<EventsState>((set, get) => ({
           prevRound.endedAt ||= startedAt;
         }
         planRounds.push({
-          index: planRounds.length + 1,
+          index: (planRounds[planRounds.length - 1]?.index ?? 0) + 1,
           goal: cleanText,
           startedAt,
           endedAt: 0,
@@ -995,6 +1774,13 @@ export const useEvents = create<EventsState>((set, get) => ({
           toolCount: 0,
           checkpoints: [],
         });
+        if (historyWindow) {
+          historyWindow = {
+            ...historyWindow,
+            roundEnd: historyWindow.roundEnd + 1,
+            totalRounds: historyWindow.totalRounds + 1,
+          };
+        }
         turns.push({
           id: `u_${ev.msg_id || Math.random().toString(36).slice(2, 8)}`,
           role: "user",
@@ -1177,7 +1963,13 @@ export const useEvents = create<EventsState>((set, get) => ({
         const t = pushAssistant();
         t.steps = stopStepsStreaming(t, Number(ev.ts) || nowTs());
         t.streaming = false;
-        t.hitl = { reason: String(ev.reason || tr("需要人工确认")), note: "", at: Number(ev.ts) || nowTs() };
+        const hitlBid = typeof ev.browser_id === "string" && ev.browser_id.trim() ? ev.browser_id.trim() : undefined;
+        t.hitl = {
+          reason: String(ev.reason || tr("需要人工确认")),
+          note: "",
+          at: Number(ev.ts) || nowTs(),
+          ...(hitlBid ? { browserId: hitlBid } : {}),
+        };
         status = "waiting_for_human";
         break;
       }
@@ -1190,41 +1982,210 @@ export const useEvents = create<EventsState>((set, get) => ({
           tool: String(ev.tool || ""),
           target: String(ev.target || ""),
           label: String(ev.label || ""),
-          kind: String(ev.target_kind || (ev.tool === "vault_reference" ? "vault" : "document")),
+          kind: String(ev.target_kind || (ev.tool === "vault_reference" || ev.tool === "vault_totp_code" ? "vault" : "document")),
         };
         status = "waiting_for_human";
         break;
       }
       case "reference_decision": {
-        const t = lastAssistant(turns);
         const reqId = String(ev.request_id || "");
-        if (!reqId || !t?.reference?.requestId || t.reference.requestId === reqId) {
-          if (t) t.reference = undefined;
+        let matched = false;
+        let hasAnyRef = false;
+        for (let i = 0; i < turns.length; i += 1) {
+          const ref = turns[i].reference;
+          if (!ref) continue;
+          hasAnyRef = true;
+          if (!reqId || !ref.requestId || ref.requestId === reqId) {
+            turns[i] = { ...turns[i], reference: undefined };
+            matched = true;
+          }
+        }
+        if (matched || !hasAnyRef) {
           status = "running";
         }
         break;
       }
       case "reference_timeout": {
-        const t = lastAssistant(turns);
         const reqId = String(ev.request_id || "");
-        if (!reqId || !t?.reference?.requestId || t.reference.requestId === reqId) {
-          if (t) t.reference = undefined;
+        let matched = false;
+        let hasAnyRef = false;
+        for (let i = 0; i < turns.length; i += 1) {
+          const ref = turns[i].reference;
+          if (!ref) continue;
+          hasAnyRef = true;
+          if (!reqId || !ref.requestId || ref.requestId === reqId) {
+            turns[i] = { ...turns[i], reference: undefined };
+            matched = true;
+          }
+        }
+        if (matched || !hasAnyRef) {
           status = "running";
           toast(tr("引用授权已超时，任务继续执行"));
         }
         break;
       }
       case "human_resumed": {
-        const t = lastAssistant(turns);
-        if (t) t.hitl = undefined;
+        for (let i = 0; i < turns.length; i += 1) {
+          if (turns[i].hitl) turns[i] = { ...turns[i], hitl: undefined };
+        }
         status = "running";
+        break;
+      }
+      case "user_steer": {
+        // Keep queued steers out of `turns` until `steer_applied` so the in-flight assistant
+        // turn keeps receiving deltas, tool_end results, and live activity without splitting.
+        const ts = Number(ev.ts) || nowTs();
+        const steerText = stripOperatorNote(String(ev.content ?? ev.text ?? ""));
+        const steerRefs = normalizeChatReferences(ev.references);
+        const steerId = String(ev.steer_id ?? "");
+        if (!steerId || !pendingSteers.some((item) => item.steerId === steerId)) {
+          pendingSteers.push({
+            id: `u_steer_${steerId || Math.random().toString(36).slice(2, 8)}`,
+            role: "user",
+            text: steerText,
+            reasoning: "",
+            tools: [],
+            steps: [],
+            steered: true,
+            steerPending: true,
+            ...(steerId ? { steerId } : {}),
+            ...(steerRefs.length ? { references: steerRefs } : {}),
+            ts,
+          });
+        }
+        break;
+      }
+      case "steer_applied": {
+        const ts = Number(ev.ts) || nowTs();
+        const applied = new Set(Array.isArray(ev.steer_ids) ? ev.steer_ids.map(String) : []);
+        const prev = cloneLastAssistant(turns);
+        if (prev) {
+          prev.streaming = false;
+          prev.steps = stopStepsStreaming(prev, ts);
+        }
+        const matched: Turn[] = [];
+        const remaining: Turn[] = [];
+        for (const item of pendingSteers) {
+          if (!applied.size || !item.steerId || applied.has(item.steerId)) {
+            matched.push({ ...item, steerPending: false });
+          } else {
+            remaining.push(item);
+          }
+        }
+        pendingSteers = remaining;
+        if (matched.length === 1) {
+          turns.push(matched[0]);
+        } else if (matched.length > 1) {
+          const mergedRefs = matched.reduce<ChatReference[]>(
+            (acc, item) => mergeChatReferences(acc, item.references ?? []),
+            []
+          );
+          turns.push({
+            ...matched[matched.length - 1],
+            text: matched.map((item) => item.text).filter(Boolean).join("\n\n"),
+            steerPending: false,
+            ...(mergedRefs.length ? { references: mergedRefs } : {}),
+          });
+        } else if (ev.content) {
+          const steerRefs = normalizeChatReferences(ev.references);
+          const firstId = Array.isArray(ev.steer_ids) && ev.steer_ids[0] ? String(ev.steer_ids[0]) : "";
+          turns.push({
+            id: `u_steer_${firstId || Math.random().toString(36).slice(2, 8)}`,
+            role: "user",
+            text: stripOperatorNote(String(ev.content)),
+            reasoning: "",
+            tools: [],
+            steps: [],
+            steered: true,
+            steerPending: false,
+            ...(firstId ? { steerId: firstId } : {}),
+            ...(steerRefs.length ? { references: steerRefs } : {}),
+            ts,
+          });
+        }
+        break;
+      }
+      case "steer_dropped": {
+        const dropped = new Set(Array.isArray(ev.steer_ids) ? ev.steer_ids.map(String) : []);
+        pendingSteers = dropped.size
+          ? pendingSteers.filter((item) => !item.steerId || !dropped.has(item.steerId))
+          : [];
+        break;
+      }
+      case "browser_frame": {
+        const bid = String(ev.browser_id || "default").trim() || "default";
+        const prev = browserPreviews[bid];
+        const activePrev = prev?.active ? prev : undefined;
+        browserPreviews = {
+          ...browserPreviews,
+          [bid]: {
+            browserId: bid,
+            url: String(ev.url || activePrev?.url || ""),
+            title: String(ev.title || activePrev?.title || ""),
+            action: String(ev.action || activePrev?.action || ""),
+            ts: Number(ev.ts) || nowTs(),
+            seq: Number(ev.seq ?? (prev?.seq ?? 0) + 1),
+            hasImage: Boolean(ev.has_image),
+            active: ev.active !== false,
+          },
+        };
+        break;
+      }
+      case "browser_closed": {
+        const closedId = String(ev.browser_id || "default").trim() || "default";
+        const prev = browserPreviews[closedId];
+        browserPreviews = {
+          ...browserPreviews,
+          [closedId]: {
+            browserId: closedId,
+            url: "",
+            title: "",
+            action: "",
+            ts: Number(ev.ts) || nowTs(),
+            seq: (prev?.seq ?? 0) + 1,
+            hasImage: false,
+            active: false,
+          },
+        };
+        break;
+      }
+      case "budget_exceeded": {
+        status = "stopped";
+        pendingSteers = [];
+        lastBudgetMessage = String(ev.message || "");
+        const t = cloneLastAssistant(turns);
+        if (t) t.streaming = false;
+        if (ev.message) toast(String(ev.message), true);
         break;
       }
       case "usage": {
         usage.prompt_tokens = Number(ev.prompt_tokens ?? ev.totals?.prompt_tokens ?? usage.prompt_tokens);
         usage.completion_tokens = Number(ev.completion_tokens ?? ev.totals?.completion_tokens ?? usage.completion_tokens);
         usage.cached_tokens = Number(ev.cached_tokens ?? ev.totals?.cached_tokens ?? usage.cached_tokens);
-        usage.calls += 1;
+        usage.calls = Number(ev.totals?.calls ?? usage.calls + 1);
+        const lastPrompt = ev.last_turn_prompt_tokens ?? ev.totals?.last_turn_prompt_tokens ?? ev.turn?.prompt_tokens;
+        if (typeof lastPrompt === "number" && Number.isFinite(lastPrompt) && lastPrompt > 0) {
+          usage.last_turn_prompt_tokens = lastPrompt;
+        }
+        const ctxWin = ev.context_window ?? ev.totals?.context_window;
+        if (typeof ctxWin === "number" && Number.isFinite(ctxWin) && ctxWin > 0) {
+          usage.context_window = ctxWin;
+        }
+        const ctxEst = ev.context_window_estimated ?? ev.totals?.context_window_estimated;
+        if (typeof ctxEst === "boolean") {
+          usage.context_window_estimated = ctxEst;
+        }
+        const hasEstCost = "estimated_cost_usd" in ev || (ev.totals && "estimated_cost_usd" in ev.totals);
+        const estCost = ev.estimated_cost_usd !== undefined ? ev.estimated_cost_usd : ev.totals?.estimated_cost_usd;
+        if (typeof estCost === "number" && Number.isFinite(estCost)) {
+          usage.estimated_cost_usd = estCost;
+        } else if (hasEstCost && estCost === null) {
+          usage.estimated_cost_usd = null;
+        }
+        const limits = ev.totals?.budget_limits;
+        if (limits && typeof limits === "object") {
+          usage.budget_limits = limits;
+        }
         break;
       }
       case "status_change": {
@@ -1244,17 +2205,28 @@ export const useEvents = create<EventsState>((set, get) => ({
       case "vault_proposal_created":
       case "document_proposal_created": {
         const proposalId = String(ev.proposal_id ?? "");
-        if (!proposalId) break;
+        if (!proposalId || resolvedProposalIds[proposalId]) break;
         const nextTitle = String(ev.title ?? ev.site ?? "");
         const nextSite = String(ev.site ?? "");
         let updatedExisting = false;
-        for (const turn of turns) {
+        for (let tIdx = 0; tIdx < turns.length; tIdx += 1) {
+          const turn = turns[tIdx];
           if (!turn.proposals?.length) continue;
           const idx = turn.proposals.findIndex((item) => item.proposalId === proposalId);
           if (idx >= 0) {
-            turn.proposals = turn.proposals.map((item, i) =>
-              i === idx ? { ...item, title: nextTitle || item.title, site: nextSite || item.site } : item
-            );
+            turns[tIdx] = {
+              ...turn,
+              proposals: turn.proposals.map((item, i) =>
+                i === idx
+                  ? {
+                      ...item,
+                      title: nextTitle || item.title,
+                      site: nextSite || item.site,
+                      revision: (item.revision ?? 1) + 1,
+                    }
+                  : item
+              ),
+            };
             updatedExisting = true;
             break;
           }
@@ -1267,20 +2239,44 @@ export const useEvents = create<EventsState>((set, get) => ({
             proposalId,
             title: nextTitle,
             site: nextSite,
+            revision: 1,
           }];
+        }
+        break;
+      }
+      case "proposal_resolved": {
+        const proposalId = String(ev.proposal_id ?? "").trim();
+        if (!proposalId) break;
+        const alreadyResolved = Boolean(resolvedProposalIds[proposalId]);
+        let removed = false;
+        for (let tIdx = 0; tIdx < turns.length; tIdx += 1) {
+          const turn = turns[tIdx];
+          if (!turn.proposals?.some((item) => item.proposalId === proposalId)) continue;
+          removed = true;
+          const remaining = turn.proposals.filter((item) => item.proposalId !== proposalId);
+          turns[tIdx] = {
+            ...turn,
+            proposals: remaining.length ? remaining : undefined,
+          };
+        }
+        if (!alreadyResolved) {
+          resolvedProposalIds = { ...resolvedProposalIds, [proposalId]: true };
+          if (removed) {
+            pending = Math.max(0, pending - 1);
+          }
         }
         break;
       }
       case "failure_breaker":
       case "error": {
         status = "error";
-        const t = lastAssistant(turns);
+        const t = cloneLastAssistant(turns);
         if (t) t.streaming = false;
         break;
       }
       case "task_completion": {
         status = (ev.validation === "failed" ? "validation_failed" : String(ev.status ?? "completed")) as RunStatus;
-        const t = lastAssistant(turns);
+        const t = cloneLastAssistant(turns);
         if (t) t.streaming = false;
         break;
       }
@@ -1288,13 +2284,21 @@ export const useEvents = create<EventsState>((set, get) => ({
         break;
     }
 
-    const assistant = lastAssistant(turns);
-    if (assistant && status !== "waiting_for_human") assistant.hitl = undefined;
-    if (assistant && status !== "waiting_for_human") assistant.reference = undefined;
+    if (status !== "waiting_for_human") {
+      for (let i = 0; i < turns.length; i += 1) {
+        if (turns[i].hitl || turns[i].reference) {
+          turns[i] = { ...turns[i], hitl: undefined, reference: undefined };
+        }
+      }
+    }
     const terminal = terminalStatuses.has(status);
-    if (assistant && terminal) {
-      assistant.streaming = false;
-      assistant.steps = stopStepsStreaming(assistant, Number(ev.ts) || nowTs());
+    if (terminal) pendingSteers = [];
+    if (terminal) {
+      const assistant = cloneLastAssistant(turns);
+      if (assistant) {
+        assistant.streaming = false;
+        assistant.steps = stopStepsStreaming(assistant, Number(ev.ts) || nowTs());
+      }
     }
     const endedAt = terminal ? cur.endedAt || Number(ev.ts) || nowTs() : 0;
     const latestRound = planRounds[planRounds.length - 1];
@@ -1303,7 +2307,7 @@ export const useEvents = create<EventsState>((set, get) => ({
       if (terminal) latestRound.endedAt ||= endedAt;
     }
     set((s) => ({
-      byRun: { ...s.byRun, [runId]: { ...cur, turns, status, startedAt, endedAt, usage, pendingProposals: pending, toolCallsCount, checkpoint, planRounds, activity } },
+      byRun: { ...s.byRun, [runId]: { ...cur, turns, pendingSteers, browserPreviews, resolvedProposalIds, lastBudgetMessage, status, startedAt, endedAt, usage, pendingProposals: pending, toolCallsCount, checkpoint, planRounds, activity, historyWindow } },
     }));
   },
 }));

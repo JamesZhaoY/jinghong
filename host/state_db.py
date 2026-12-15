@@ -6,6 +6,7 @@ import base64
 import hashlib
 import hmac
 import json
+import math
 import os
 import re
 import secrets
@@ -18,6 +19,7 @@ from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, Iterator
 
+from .budget import normalize_budget_limits
 from .document_parser import (
     TEMPLATE_SITE_EN,
     TEMPLATE_SITE_ZH,
@@ -29,6 +31,19 @@ from .document_parser import (
     validate_document_fields,
 )
 from .llm_gateway import DEFAULT_MAX_TOKENS, resolve_max_tokens
+from .log_utils import _redact as redact_log_patterns
+from .notifications import (
+    DEFAULT_NOTIFICATION_CHANNEL,
+    DEFAULT_NOTIFICATION_EVENTS,
+    SIGNING_CHANNELS,
+    mask_webhook_url,
+    normalize_channel,
+    normalize_events,
+    normalize_webhook_url,
+    validate_telegram_chat_id,
+    validate_telegram_token,
+)
+from .totp import parse_totp_input
 from .yescaptcha import DEFAULT_API_BASE as YESCAPTCHA_DEFAULT_API_BASE, normalize_api_base as normalize_yescaptcha_api_base
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
@@ -49,6 +64,9 @@ _EMAIL_BASIC_RE = re.compile(r"^[^\s@]+@[^\s@]+\.[^\s@]+$")
 
 
 MIN_REDACT_SECRET_LEN = 4
+AUDIT_MIN_REDACT_SECRET_LEN = 6
+_OTPAUTH_URI_RE = re.compile(r"(?i)otpauth://[^\s\"'<>]+")
+_BASE32_ONLY_RE = re.compile(r"^[A-Z2-7]+=*$")
 
 
 def mask_secret(val: str) -> str:
@@ -60,30 +78,92 @@ def mask_secret(val: str) -> str:
     return f"{s[:6]}...{s[-4:]}"
 
 
-def _secret_variants(secret: str) -> list[str]:
-    """Return raw and common transport-encoded forms of a secret worth scrubbing."""
+def mask_totp_secret(val: str) -> str:
+    """Compact mask for TOTP seeds so standard 80-bit Base32 seeds never lose >10 bits of entropy."""
+    s = (val or "").strip()
+    if not s:
+        return ""
+    if s.lower().startswith("otpauth://"):
+        return "otpauth://••••"
+    if len(s) >= 8:
+        return f"{s[:2]}••••"
+    return "••••••"
+
+
+def _extract_totp_seed_variants(raw: str) -> list[str]:
+    """Extract raw & canonical Base32 seed variants from otpauth:// URIs or formatted TOTP seeds."""
+    extra: list[str] = []
+    candidates: list[str] = []
+    stripped = raw.strip()
+    if stripped.lower().startswith("otpauth://"):
+        try:
+            parsed = urllib.parse.urlsplit(stripped)
+            params = {k.lower(): v for k, v in urllib.parse.parse_qs(parsed.query, keep_blank_values=True).items()}
+            for sv in params.get("secret", []):
+                if sv and sv.strip():
+                    candidates.append(sv.strip())
+        except ValueError:
+            pass
+    elif any(ch in stripped for ch in (" ", "-", "\t")) or stripped != stripped.upper():
+        compact = "".join(stripped.split()).replace("-", "").upper()
+        if len(compact) >= 16 and _BASE32_ONLY_RE.fullmatch(compact):
+            candidates.append(stripped)
+
+    for cand in candidates:
+        compact = "".join(cand.split()).replace("-", "").upper()
+        unpadded = compact.rstrip("=")
+        for form in (cand, compact, unpadded, compact.lower(), unpadded.lower()):
+            if len(form) >= 8 and form not in extra:
+                extra.append(form)
+        try:
+            cfg = parse_totp_input(cand)
+            if cfg.secret_b32 not in extra:
+                extra.append(cfg.secret_b32)
+            low = cfg.secret_b32.lower()
+            if low not in extra:
+                extra.append(low)
+        except ValueError:
+            pass
+    return extra
+
+
+def _secret_variants(secret: str, *, min_len: int = MIN_REDACT_SECRET_LEN) -> list[str]:
+    """Return raw, TOTP-extracted, and common transport-encoded forms of a secret worth scrubbing."""
     raw = str(secret or "")
-    if len(raw) < MIN_REDACT_SECRET_LEN:
+    if len(raw) < min_len:
         return []
-    seen: list[str] = [raw]
-    for candidate in (
-        urllib.parse.quote(raw, safe=""),
-        urllib.parse.quote_plus(raw),
-        json.dumps(raw, ensure_ascii=False)[1:-1],
-        json.dumps(raw, ensure_ascii=True)[1:-1],
-        base64.b64encode(raw.encode("utf-8")).decode("ascii"),
-    ):
-        if len(candidate) >= MIN_REDACT_SECRET_LEN and candidate not in seen:
-            seen.append(candidate)
+    bases: list[str] = [raw]
+    for extra in _extract_totp_seed_variants(raw):
+        if len(extra) >= min_len and extra not in bases:
+            bases.append(extra)
+    seen: list[str] = []
+    for base in bases:
+        if base not in seen:
+            seen.append(base)
+        for candidate in (
+            urllib.parse.quote(base, safe=""),
+            urllib.parse.quote_plus(base),
+            json.dumps(base, ensure_ascii=False)[1:-1],
+            json.dumps(base, ensure_ascii=True)[1:-1],
+            base64.b64encode(base.encode("utf-8")).decode("ascii"),
+        ):
+            if len(candidate) >= min_len and candidate not in seen:
+                seen.append(candidate)
     return seen
 
 
-def redact_secret_values(value: Any, secret_pairs: list[tuple[str, str]]) -> Any:
-    """Recursively replace plaintext/encoded vault secrets with opaque `{{vault:...}}` placeholders."""
+def redact_secret_values(
+    value: Any,
+    secret_pairs: list[tuple[str, str]],
+    *,
+    min_len: int = MIN_REDACT_SECRET_LEN,
+    apply_patterns: bool = False,
+) -> Any:
+    """Recursively replace plaintext/encoded secrets with opaque `{{vault:...}}` placeholders."""
     replacements: list[tuple[str, str]] = []
     for entry_id, secret in secret_pairs:
         token = f"{{{{vault:{entry_id}}}}}" if entry_id else "{{vault:redacted}}"
-        for variant in _secret_variants(secret):
+        for variant in _secret_variants(secret, min_len=min_len):
             replacements.append((variant, token))
     replacements.sort(key=lambda item: len(item[0]), reverse=True)
 
@@ -92,6 +172,9 @@ def redact_secret_values(value: Any, secret_pairs: list[tuple[str, str]]) -> Any
         for needle, token in replacements:
             if needle in out:
                 out = out.replace(needle, token)
+        if apply_patterns:
+            out = _OTPAUTH_URI_RE.sub("otpauth://[redacted]", out)
+            out = redact_log_patterns(out)
         return out
 
     def _walk(node: Any) -> Any:
@@ -719,6 +802,14 @@ class HostStateStore:
             prov_cols = {r["name"] for r in conn.execute("PRAGMA table_info(ai_providers)").fetchall()}
             if "is_vision" not in prov_cols:
                 conn.execute("ALTER TABLE ai_providers ADD COLUMN is_vision INTEGER NOT NULL DEFAULT 0")
+            if "context_window" not in prov_cols:
+                conn.execute("ALTER TABLE ai_providers ADD COLUMN context_window INTEGER NOT NULL DEFAULT 0")
+            if "input_price_per_1m" not in prov_cols:
+                conn.execute("ALTER TABLE ai_providers ADD COLUMN input_price_per_1m REAL NOT NULL DEFAULT 0")
+            if "output_price_per_1m" not in prov_cols:
+                conn.execute("ALTER TABLE ai_providers ADD COLUMN output_price_per_1m REAL NOT NULL DEFAULT 0")
+            conn.execute("CREATE INDEX IF NOT EXISTS idx_audit_logs_ts ON audit_logs(ts DESC, id DESC)")
+            conn.execute("CREATE INDEX IF NOT EXISTS idx_audit_logs_cat_ts ON audit_logs(category, ts DESC, id DESC)")
 
             # Legacy vault_entries used title/identifier/notes. CREATE TABLE IF NOT EXISTS never
             # rewrites an existing table, so older databases must be widened in place before any
@@ -803,6 +894,196 @@ class HostStateStore:
         with self._lock, self._connect() as conn:
             self._insert_audit_in_conn(conn, category, action, detail)
 
+    def _collect_audit_redaction_pairs(self) -> list[tuple[str, str]]:
+        """Gather vault, proposal, and system secrets for defense-in-depth audit log redaction."""
+        pairs: list[tuple[str, str]] = [
+            (eid, sec)
+            for eid, sec in self.get_vault_secret_pairs()
+            if len(sec) >= AUDIT_MIN_REDACT_SECRET_LEN
+        ]
+        seen_vals: set[str] = {sec for _, sec in pairs}
+
+        def _add(val: Any) -> None:
+            s = str(val or "").strip()
+            if len(s) >= AUDIT_MIN_REDACT_SECRET_LEN and s not in seen_vals:
+                seen_vals.add(s)
+                pairs.append(("", s))
+
+        with self._lock, self._connect() as conn:
+            prop_rows = conn.execute(
+                "SELECT secret_enc FROM approval_proposals WHERE secret_enc <> ''"
+            ).fetchall()
+        for r in prop_rows:
+            enc = str(r["secret_enc"] or "")
+            if not enc:
+                continue
+            try:
+                _add(self.decrypt_secret(enc))
+            except ValueError:
+                continue
+
+        sec_data = self._read_secrets()
+        if isinstance(sec_data, dict):
+            notif = sec_data.get("notifications")
+            if isinstance(notif, dict):
+                for field in ("webhook_url_enc", "signing_secret_enc", "bot_token_enc"):
+                    plain, _, _ = self._inspect_encrypted_field(notif.get(field))
+                    _add(plain)
+            providers = sec_data.get("providers")
+            if isinstance(providers, dict):
+                for pkey in providers.values():
+                    _add(pkey)
+            yc_plain, _, _ = self._inspect_encrypted_field(sec_data.get("yescaptcha_client_key"))
+            _add(yc_plain)
+            prime_plain, _, _ = self._inspect_encrypted_field(sec_data.get("icloud_prime_token"))
+            _add(prime_plain)
+            masters = sec_data.get("icloud_masters")
+            if isinstance(masters, dict):
+                for item in masters.values():
+                    if isinstance(item, dict):
+                        pw_plain, _, _ = self._inspect_encrypted_field(item.get("app_password"))
+                        _add(pw_plain)
+            proxies = sec_data.get("proxies")
+            if isinstance(proxies, dict):
+                for pval in proxies.values():
+                    s_val = str(pval or "").strip()
+                    if "@" in s_val or s_val.startswith("gp_"):
+                        _add(s_val)
+        return pairs
+
+    def list_audit_logs(
+        self,
+        *,
+        category: str = "",
+        action: str = "",
+        query: str = "",
+        limit: int = 60,
+        offset: int = 0,
+    ) -> dict[str, Any]:
+        cat_val = (category or "").strip()
+        act_val = (action or "").strip()
+        q_val = (query or "").strip()
+        safe_limit = max(1, min(int(limit or 60), 200))
+        safe_offset = max(0, min(int(offset or 0), 1_000_000))
+        clauses: list[str] = []
+        params: list[Any] = []
+        if cat_val:
+            clauses.append("category = ?")
+            params.append(cat_val)
+        if act_val:
+            clauses.append("action = ?")
+            params.append(act_val)
+        where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+
+        with self._lock, self._connect() as conn:
+            cats = [
+                str(r["category"])
+                for r in conn.execute(
+                    "SELECT DISTINCT category FROM audit_logs WHERE category <> '' ORDER BY category ASC"
+                ).fetchall()
+            ]
+            if not q_val:
+                total = int(conn.execute(f"SELECT COUNT(*) FROM audit_logs {where_sql}", params).fetchone()[0])
+                rows = conn.execute(
+                    f"""
+                    SELECT id, ts, category, action, detail_json
+                    FROM audit_logs
+                    {where_sql}
+                    ORDER BY ts DESC, id DESC
+                    LIMIT ? OFFSET ?
+                    """,
+                    [*params, safe_limit, safe_offset],
+                ).fetchall()
+            else:
+                # Never filter against unredacted detail_json in SQL (prevents raw-secret search oracle
+                # and avoids SQLite LIKE wildcard ambiguity on '_' and '%').
+                rows = conn.execute(
+                    f"""
+                    SELECT id, ts, category, action, detail_json
+                    FROM audit_logs
+                    {where_sql}
+                    ORDER BY ts DESC, id DESC
+                    LIMIT 10000
+                    """,
+                    params,
+                ).fetchall()
+                total = 0
+
+        if not rows:
+            return {"logs": [], "total": 0 if q_val else total, "categories": cats}
+
+        secret_pairs = self._collect_audit_redaction_pairs()
+        raw_details: list[dict[str, Any]] = []
+        for r in rows:
+            detail = self._json_load(r["detail_json"], {})
+            if not isinstance(detail, dict):
+                detail = {"value": detail}
+            raw_details.append(detail)
+        # Redact all parsed detail dicts in ONE batched call so secret variants & TOTP
+        # parsing are built once per query rather than once per audit row.
+        redacted_details: list[dict[str, Any]] = redact_secret_values(
+            raw_details,
+            secret_pairs,
+            min_len=AUDIT_MIN_REDACT_SECRET_LEN,
+            apply_patterns=True,
+        )
+        if not q_val:
+            logs: list[dict[str, Any]] = [
+                {
+                    "id": int(r["id"]),
+                    "ts": float(r["ts"]),
+                    "category": str(r["category"]),
+                    "action": str(r["action"]),
+                    "detail": detail,
+                }
+                for r, detail in zip(rows, redacted_details)
+            ]
+            return {"logs": logs, "total": total, "categories": cats}
+
+        q_lower = q_val.lower()
+        matched: list[dict[str, Any]] = []
+        for r, detail in zip(rows, redacted_details):
+            cat_s = str(r["category"])
+            act_s = str(r["action"])
+            detail_s = json.dumps(detail, ensure_ascii=False).lower()
+            if q_lower in cat_s.lower() or q_lower in act_s.lower() or q_lower in detail_s:
+                matched.append(
+                    {
+                        "id": int(r["id"]),
+                        "ts": float(r["ts"]),
+                        "category": cat_s,
+                        "action": act_s,
+                        "detail": detail,
+                    }
+                )
+        return {
+            "logs": matched[safe_offset : safe_offset + safe_limit],
+            "total": len(matched),
+            "categories": cats,
+        }
+
+    @staticmethod
+    def _clean_nonneg_int(raw: Any, *, cap: int = 10_000_000) -> int:
+        if isinstance(raw, bool) or raw is None or raw == "":
+            return 0
+        try:
+            val = int(raw)
+        except (TypeError, ValueError):
+            return 0
+        return max(0, min(val, cap))
+
+    @staticmethod
+    def _clean_nonneg_float(raw: Any, *, cap: float = 10_000.0) -> float:
+        if isinstance(raw, bool) or raw is None or raw == "":
+            return 0.0
+        try:
+            val = float(raw)
+        except (TypeError, ValueError):
+            return 0.0
+        if not math.isfinite(val) or val < 0:
+            return 0.0
+        return min(round(val, 6), cap)
+
     # --- AI Providers CRUD ---
     def upsert_provider(
         self,
@@ -815,6 +1096,9 @@ class HostStateStore:
         extra_headers: dict[str, str] | None = None,
         proxy_url: str = "",
         max_tokens: int = 0,
+        context_window: int = 0,
+        input_price_per_1m: float = 0.0,
+        output_price_per_1m: float = 0.0,
         is_default: bool = False,
         is_vision: bool = False,
         provider_id: str = "",
@@ -831,6 +1115,9 @@ class HostStateStore:
                 requested_max = int(existing.get("max_tokens") or 0)
             requested_max = requested_max if requested_max > 0 else DEFAULT_MAX_TOKENS
         requested_max = resolve_max_tokens({"max_tokens": requested_max})
+        clean_ctx = self._clean_nonneg_int(context_window, cap=10_000_000)
+        clean_in_price = self._clean_nonneg_float(input_price_per_1m, cap=10_000.0)
+        clean_out_price = self._clean_nonneg_float(output_price_per_1m, cap=10_000.0)
 
         with self._lock:
             secrets = self._read_secrets()
@@ -849,8 +1136,10 @@ class HostStateStore:
                     """
                     INSERT INTO ai_providers (
                         id, name, protocol, base_url, model, extra_headers_json,
-                        proxy_url, temperature, max_tokens, is_vision, is_default, created_at
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        proxy_url, temperature, max_tokens, context_window,
+                        input_price_per_1m, output_price_per_1m,
+                        is_vision, is_default, created_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     ON CONFLICT(id) DO UPDATE SET
                         name=excluded.name,
                         protocol=excluded.protocol,
@@ -860,6 +1149,9 @@ class HostStateStore:
                         proxy_url=excluded.proxy_url,
                         temperature=excluded.temperature,
                         max_tokens=excluded.max_tokens,
+                        context_window=excluded.context_window,
+                        input_price_per_1m=excluded.input_price_per_1m,
+                        output_price_per_1m=excluded.output_price_per_1m,
                         is_vision=excluded.is_vision,
                         is_default=CASE WHEN excluded.is_default=1 THEN 1 ELSE ai_providers.is_default END
                     """,
@@ -873,6 +1165,9 @@ class HostStateStore:
                         proxy_url.strip(),
                         0.0,
                         requested_max,
+                        clean_ctx,
+                        clean_in_price,
+                        clean_out_price,
                         1 if is_vision else 0,
                         make_def,
                         now,
@@ -1205,6 +1500,9 @@ class HostStateStore:
             "proxy_rotation_strategy": "round_robin",
             "block_heavy_media_default": False,
             "yescaptcha_api_base": YESCAPTCHA_DEFAULT_API_BASE,
+            "default_max_steps_per_run": 0,
+            "default_max_tokens_per_run": 0,
+            "default_max_cost_usd_per_run": 0.0,
         }
         sec = self._read_secrets()
         saved = sec.get("settings", {})
@@ -1278,6 +1576,20 @@ class HostStateStore:
                     cur[k] = patch[k]
             if "yescaptcha_api_base" in patch:
                 cur["yescaptcha_api_base"] = new_base
+            if any(
+                k in patch
+                for k in ("default_max_steps_per_run", "default_max_tokens_per_run", "default_max_cost_usd_per_run")
+            ):
+                normalized_budget = normalize_budget_limits(
+                    max_steps=patch.get("default_max_steps_per_run", cur.get("default_max_steps_per_run", 0)),
+                    max_tokens=patch.get("default_max_tokens_per_run", cur.get("default_max_tokens_per_run", 0)),
+                    max_cost_usd=patch.get(
+                        "default_max_cost_usd_per_run", cur.get("default_max_cost_usd_per_run", 0.0)
+                    ),
+                )
+                cur["default_max_steps_per_run"] = normalized_budget.max_steps
+                cur["default_max_tokens_per_run"] = normalized_budget.max_tokens
+                cur["default_max_cost_usd_per_run"] = normalized_budget.max_cost_usd
             if patch.get("clear_icloud_prime_token"):
                 secrets["icloud_prime_token"] = ""
             elif "icloud_prime_token" in patch and patch["icloud_prime_token"] is not None:
@@ -1314,6 +1626,157 @@ class HostStateStore:
             if bound and target != bound:
                 return ""
         return key
+
+    # --- Outgoing Webhook Notifications (encrypted at rest in secrets.json) ---
+    def _inspect_encrypted_field(self, raw_stored: Any) -> tuple[str, bool, bool]:
+        """Return `(plaintext, has_stored, unreadable)` for an encrypted secrets.json field."""
+        raw = str(raw_stored or "").strip()
+        if not raw:
+            return "", False, False
+        if raw.startswith(VAULT_PREFIX):
+            try:
+                plain = self.decrypt_secret(raw).strip()
+            except ValueError:
+                return "", True, True
+            return (plain, True, False) if plain else ("", False, False)
+        return raw, True, False
+
+    def get_notification_settings(self, *, include_secrets: bool = False) -> dict[str, Any]:
+        sec = self._read_secrets()
+        raw = sec.get("notifications")
+        stored = raw if isinstance(raw, dict) else {}
+        try:
+            channel = normalize_channel(str(stored.get("channel") or DEFAULT_NOTIFICATION_CHANNEL))
+        except Exception:
+            channel = DEFAULT_NOTIFICATION_CHANNEL
+        events = normalize_events(stored.get("events") if isinstance(stored.get("events"), dict) else None)
+        url_plain, _, url_bad = self._inspect_encrypted_field(stored.get("webhook_url_enc"))
+        sig_plain, _, sig_bad = self._inspect_encrypted_field(stored.get("signing_secret_enc"))
+        tok_plain, _, tok_bad = self._inspect_encrypted_field(stored.get("bot_token_enc"))
+        chat_id = str(stored.get("telegram_chat_id") or "").strip()
+        out: dict[str, Any] = {
+            "enabled": bool(stored.get("enabled", False)),
+            "channel": channel,
+            "has_webhook_url": bool(url_plain),
+            "masked_webhook_url": mask_webhook_url(url_plain) if url_plain else "",
+            "webhook_url_unreadable": url_bad,
+            "has_signing_secret": bool(sig_plain),
+            "masked_signing_secret": mask_secret(sig_plain) if sig_plain else "",
+            "signing_secret_unreadable": sig_bad,
+            "has_bot_token": bool(tok_plain),
+            "masked_bot_token": mask_secret(tok_plain) if tok_plain else "",
+            "bot_token_unreadable": tok_bad,
+            "telegram_chat_id": chat_id,
+            "events": events,
+        }
+        if include_secrets:
+            out["webhook_url"] = url_plain
+            out["signing_secret"] = sig_plain
+            out["bot_token"] = tok_plain
+        return out
+
+    def update_notification_settings(self, patch: dict[str, Any]) -> dict[str, Any]:
+        if not isinstance(patch, dict):
+            raise ValueError("通知配置必须是 JSON 对象")
+        with self._lock:
+            sec = self._read_secrets()
+            raw = sec.get("notifications")
+            cur = dict(raw) if isinstance(raw, dict) else {}
+            try:
+                old_channel = normalize_channel(str(cur.get("channel") or DEFAULT_NOTIFICATION_CHANNEL))
+            except Exception:
+                old_channel = DEFAULT_NOTIFICATION_CHANNEL
+
+            next_channel = (
+                normalize_channel(str(patch.get("channel") or DEFAULT_NOTIFICATION_CHANNEL))
+                if "channel" in patch and patch["channel"] is not None
+                else old_channel
+            )
+            channel_changed = next_channel != old_channel
+
+            next_enabled = bool(patch["enabled"]) if "enabled" in patch else bool(cur.get("enabled", False))
+            next_events = (
+                normalize_events(patch["events"])
+                if "events" in patch and isinstance(patch["events"], dict)
+                else normalize_events(cur.get("events") if isinstance(cur.get("events"), dict) else DEFAULT_NOTIFICATION_EVENTS)
+            )
+            next_chat_id = (
+                str(patch["telegram_chat_id"]).strip()
+                if "telegram_chat_id" in patch and patch["telegram_chat_id"] is not None
+                else ("" if channel_changed else str(cur.get("telegram_chat_id") or "").strip())
+            )
+            if next_channel == "telegram" and next_chat_id:
+                next_chat_id = validate_telegram_chat_id(next_chat_id)
+            elif next_channel != "telegram":
+                next_chat_id = ""
+
+            old_url_plain, _, old_url_bad = self._inspect_encrypted_field(cur.get("webhook_url_enc"))
+
+            # Never reuse stored webhook/secret/token across different channels.
+            next_url_enc = "" if channel_changed else str(cur.get("webhook_url_enc") or "")
+            next_sig_enc = "" if channel_changed else str(cur.get("signing_secret_enc") or "")
+            next_tok_enc = "" if channel_changed else str(cur.get("bot_token_enc") or "")
+
+            if patch.get("clear_webhook_url"):
+                next_url_enc = ""
+                # Never leave an orphaned signing secret bound to a future replacement webhook URL.
+                next_sig_enc = ""
+            elif "webhook_url" in patch and patch["webhook_url"] is not None:
+                raw_url = str(patch["webhook_url"]).strip()
+                if raw_url:
+                    norm_new_url = normalize_webhook_url(raw_url)
+                    if channel_changed or old_url_bad or norm_new_url != old_url_plain:
+                        next_sig_enc = ""
+                    next_url_enc = self.encrypt_secret(norm_new_url)
+
+            if patch.get("clear_signing_secret"):
+                next_sig_enc = ""
+            elif "signing_secret" in patch and patch["signing_secret"] is not None:
+                raw_sig = str(patch["signing_secret"]).strip()
+                if raw_sig:
+                    next_sig_enc = self.encrypt_secret(raw_sig)
+
+            if patch.get("clear_bot_token"):
+                next_tok_enc = ""
+            elif "bot_token" in patch and patch["bot_token"] is not None:
+                raw_tok = str(patch["bot_token"]).strip()
+                if raw_tok:
+                    next_tok_enc = self.encrypt_secret(validate_telegram_token(raw_tok))
+
+            url_plain, _, url_bad = self._inspect_encrypted_field(next_url_enc)
+            tok_plain, _, tok_bad = self._inspect_encrypted_field(next_tok_enc)
+            _, _, sig_bad = self._inspect_encrypted_field(next_sig_enc)
+            if next_enabled:
+                if next_channel == "telegram":
+                    if tok_bad:
+                        raise ValueError("已保存的 Bot Token 无法解密，请先清除或重新填写")
+                    if not tok_plain or not next_chat_id:
+                        raise ValueError("启用 Telegram 推送前请先填写 Bot Token 与 Chat ID")
+                    validate_telegram_chat_id(next_chat_id)
+                else:
+                    if url_bad:
+                        raise ValueError("已保存的 Webhook 地址无法解密，请先清除或重新填写")
+                    if not url_plain:
+                        raise ValueError("启用推送前请先配置 Webhook 地址")
+                    if next_channel in SIGNING_CHANNELS and sig_bad:
+                        raise ValueError("已保存的签名密钥无法解密，请先清除或重新填写")
+
+            sec["notifications"] = {
+                "enabled": next_enabled,
+                "channel": next_channel,
+                "webhook_url_enc": next_url_enc,
+                "signing_secret_enc": next_sig_enc,
+                "bot_token_enc": next_tok_enc,
+                "telegram_chat_id": next_chat_id,
+                "events": next_events,
+            }
+            self._write_secrets(sec)
+        self.log_audit(
+            "notification",
+            "update",
+            {"enabled": next_enabled, "channel": next_channel, "events": next_events},
+        )
+        return self.get_notification_settings(include_secrets=False)
 
     # --- Built-in Mailbox Vault (Microsoft Graph OAuth2 + iCloud IMAP / Pickup / Prime) ---
     def upsert_icloud_master(
@@ -2050,7 +2513,7 @@ class HostStateStore:
         return deleted
 
     # --- Vault Entries (ciphertext at rest, plaintext only on explicit reveal) ---
-    VAULT_KINDS = ("account", "api_key", "token", "cookie")
+    VAULT_KINDS = ("account", "api_key", "token", "cookie", "totp")
     VAULT_STATUSES = ("active", "review", "expired")
     VAULT_SOURCES = ("manual", "agent")
     CONFIDENCE_LEVELS = ("low", "medium", "high")
@@ -2252,6 +2715,9 @@ class HostStateStore:
             raise ValueError(f"无效的状态: {status_val}")
         if source_val not in self.VAULT_SOURCES:
             raise ValueError(f"无效的来源: {source_val}")
+        clean_secret = (secret or "").strip()
+        if kind_val == "totp":
+            parse_totp_input(clean_secret)
 
         entry_id = f"vault_{uuid.uuid4().hex[:12]}"
         ts = time.time() if now is None else now
@@ -2268,7 +2734,7 @@ class HostStateStore:
                 kind_val,
                 label_val,
                 (account or "").strip(),
-                self.encrypt_secret((secret or "").strip()),
+                self.encrypt_secret(clean_secret),
                 (note or "").strip(),
                 status_val,
                 source_val,
@@ -2337,6 +2803,13 @@ class HostStateStore:
             next_note = str(patch["note"]).strip() if "note" in patch else str(row["note"])
             # 空字符串表示「不修改密钥」，避免编辑元数据时把密文清空。
             raw_secret = str(patch.get("secret") or "").strip()
+            if next_kind == "totp":
+                if raw_secret:
+                    parse_totp_input(raw_secret)
+                else:
+                    existing_enc = str(row["secret_enc"] or "")
+                    existing_plain = self.decrypt_secret(existing_enc) if existing_enc else ""
+                    parse_totp_input(existing_plain)
             next_secret_enc = self.encrypt_secret(raw_secret) if raw_secret else str(row["secret_enc"])
 
             conn.execute(
@@ -2713,7 +3186,13 @@ class HostStateStore:
         d["has_secret"] = bool(secret_enc)
         if secret_enc:
             try:
-                d["secret_masked"] = mask_secret(self.decrypt_secret(secret_enc))
+                plain = self.decrypt_secret(secret_enc)
+                is_totp = (
+                    d.get("kind") == "credential"
+                    and isinstance(d["payload"], dict)
+                    and str(d["payload"].get("kind") or "").strip().lower() == "totp"
+                )
+                d["secret_masked"] = mask_totp_secret(plain) if is_totp else mask_secret(plain)
             except ValueError:
                 d["secret_masked"] = "••••••••"
         else:
@@ -2833,6 +3312,8 @@ class HostStateStore:
                 clean_payload["evidence"] = []
         payload_json = json.dumps(clean_payload, ensure_ascii=False, sort_keys=True)
         clean_secret = (secret or "").strip()
+        if kind_val == "credential" and str(clean_payload.get("kind") or "").strip().lower() == "totp":
+            parse_totp_input(clean_secret)
         secret_enc = self.encrypt_secret(clean_secret)
         content_hash = self._proposal_hash(
             kind_val,

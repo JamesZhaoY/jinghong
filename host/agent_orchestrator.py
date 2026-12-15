@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import json
+import math
 import os
 import re
 import time
@@ -15,6 +17,15 @@ from urllib.parse import urlsplit
 
 import httpx
 
+from .budget import (
+    BudgetLimits,
+    MODEL_CONTEXT_WINDOWS as MODEL_CONTEXT_WINDOWS,
+    check_budget_exceeded,
+    compute_context_metrics,
+    estimate_cost_usd,
+    normalize_budget_limits,
+    resolve_context_window,
+)
 from .docker_manager import DockerSandboxManager
 from .captcha_policy import CaptchaPolicy
 from .evidence_store import EvidenceStore
@@ -22,11 +33,13 @@ from .usage import normalize_usage, usage_reported
 from .llm_gateway import UnifiedLLMGateway
 from .log_utils import log_exception
 from .maildesk_bridge import MaildeskScopedGateway
+from .notifications import NotificationDispatcher
 from . import password_gen
 from .state_db import HostStateStore, mask_secret, redact_secret_values
 from .failure_guard import RepeatFailureGuard
 from .tool_dag import ToolDagScheduler, ToolNode, build_dag, preview_edges
 from .task_validation import build_validation_report
+from .totp import generate_totp, parse_totp_input
 from .document_parser import find_archive_secret_hit, find_local_evidence_paths, is_local_doc_filename
 from .yescaptcha import YesCaptchaClient, YesCaptchaError, normalize_api_base
 
@@ -239,7 +252,7 @@ def get_workbench_tools_schema() -> list[dict[str, Any]]:
             "description": "Last-resort pause requesting manual human action in the embedded noVNC window. Before calling it, ALWAYS first attempt to resolve the blocker yourself (see SYSTEM PROMPT rule 4) — e.g. click the checkbox/anti-bot widget, answer a readable inline captcha, or re-snapshot after an interstitial reload. Only call when you have genuinely tried and still cannot proceed (unsolvable interactive CAPTCHA/Turnstile/anti-bot challenge, external SMS/authenticator 2FA, QR/passkey login, or payment). Never call for routine confirmations, clicks/forms, or email OTPs you can fetch via `mail_wait_verification`.",
             "parameters": {
                 "type": "object",
-                "properties": {"reason": {"type": "string"}},
+                "properties": {"reason": {"type": "string"}, "browser_id": _bid_prop},
                 "required": ["reason"],
             },
         },
@@ -345,7 +358,7 @@ def get_workbench_tools_schema() -> list[dict[str, Any]]:
                 "type": "object",
                 "properties": {
                     "site": {"type": "string", "description": "Target site domain, e.g. 'aws.amazon.com'."},
-                    "kind": {"type": "string", "enum": ["account", "api_key", "token", "cookie"]},
+                    "kind": {"type": "string", "enum": ["account", "api_key", "token", "cookie", "totp"]},
                     "label": {"type": "string", "description": "Entry name shown to the user, e.g. '管理员账号'."},
                     "account": {"type": "string", "description": "Email/username/key name. NOT the secret itself."},
                     "secret": {"type": "string", "description": "The exact verified secret value (password/token). Encrypted at rest, never returned."},
@@ -456,6 +469,22 @@ def get_workbench_tools_schema() -> list[dict[str, Any]]:
                 "type": "object",
                 "properties": {
                     "entry_id": {"type": "string", "description": "Vault entry id (vault_xxx) from vault_search."},
+                    "site": {"type": "string", "description": "Optional safety check: must match the entry's site."},
+                },
+                "required": ["entry_id"],
+            },
+        },
+        {
+            "name": "vault_totp_code",
+            "description": (
+                "Generate the current ephemeral 6- or 8-digit RFC 6238 2FA TOTP code from a `kind='totp'` "
+                "vault entry (vault_xxx) without ever exposing the underlying TOTP seed. Requires operator "
+                "approval unless the operator pre-selected the entry in the composer."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "entry_id": {"type": "string", "description": "Vault entry id (vault_xxx) with kind='totp'."},
                     "site": {"type": "string", "description": "Optional safety check: must match the entry's site."},
                 },
                 "required": ["entry_id"],
@@ -658,7 +687,7 @@ _TITLE_LABEL_PREFIX_RE = re.compile(
     re.IGNORECASE,
 )
 
-_VAULT_ENTRY_KINDS = ("account", "api_key", "token", "cookie")
+_VAULT_ENTRY_KINDS = ("account", "api_key", "token", "cookie", "totp")
 _DOC_CONFIDENCE_LEVELS = ("low", "medium", "high")
 _PLACEHOLDER_SECRET_EXACT = frozenset(
     {
@@ -1006,9 +1035,28 @@ class ActiveRunState:
     truncation_retried: bool = False
     # Token accounting across every LLM turn of this run. `usage` normalizes the four
     # protocols' differing field names; `calls` counts completed turns.
-    usage_totals: dict[str, int] = field(
-        default_factory=lambda: {"prompt_tokens": 0, "completion_tokens": 0, "cached_tokens": 0, "calls": 0}
+    usage_totals: dict[str, Any] = field(
+        default_factory=lambda: {
+            "prompt_tokens": 0,
+            "completion_tokens": 0,
+            "cached_tokens": 0,
+            "calls": 0,
+            "last_turn_prompt_tokens": 0,
+            "context_window": 0,
+            "context_window_estimated": True,
+            "estimated_cost_usd": None,
+        }
     )
+    budget_limits: BudgetLimits = field(default_factory=BudgetLimits)
+    budget_token_baseline: int = 0
+    budget_cost_baseline: float = 0.0
+    turn_cost_usd: float = 0.0
+    turn_cost_priced: bool = False
+    finishing: bool = False
+    reference_pick_kinds: dict[str, str] = field(default_factory=dict)
+    # Operator mid-run steering messages queued while the run is executing; drained into
+    # `run.messages` right before the next LLM step without stopping or losing live state.
+    steer_queue: list[dict[str, Any]] = field(default_factory=list)
     # Counts identical failed calls so a wall the model keeps walking into stops costing
     # another full turn. Scoped per run, not per orchestrator: two conversations that
     # fail the same way are separate problems.
@@ -1069,42 +1117,24 @@ CONTEXT_BUDGET_HEADROOM = 0.6
 # Approximate chars-per-token for mixed English/CJK chat history. Deliberately conservative.
 CONTEXT_CHARS_PER_TOKEN = 4
 
-# Known context windows, matched case-insensitively as substrings of the provider's model id.
-# Order matters: the first match wins, so keep more specific ids above broader families.
-MODEL_CONTEXT_WINDOWS: tuple[tuple[str, int], ...] = (
-    ("gemini-1.5-pro", 2_000_000),
-    ("gemini-2", 1_000_000),
-    ("gemini", 1_000_000),
-    ("claude", 200_000),
-    ("gpt-4.1", 1_000_000),
-    ("gpt-4o", 128_000),
-    ("gpt-4-turbo", 128_000),
-    ("gpt-3.5", 16_385),
-    ("o1", 200_000),
-    ("o3", 200_000),
-    ("o4", 200_000),
-    ("qwen", 128_000),
-    ("deepseek", 128_000),
-    ("glm", 128_000),
-    ("kimi", 128_000),
-)
-
 # Maximum number of concurrent proxy slots. Each slot is an isolated egress IP / cookie jar,
 # so two sessions sharing one slot would corrupt IP-bound state (e.g. `cf_clearance`).
 MAX_SLOTS = max(1, int(os.environ.get("JINGHONG_MAX_SLOTS", "16") or "16"))
+MAX_STEER_CONTENT_LEN = 4000
+MAX_STEER_QUEUE_SIZE = 8
+MAX_BROWSER_PREVIEW_CACHE = 24
+MAX_BROWSER_PREVIEW_BYTES = 600_000
 
 
-def context_char_budget_for_model(model: str) -> int:
+def context_char_budget_for_model(model: str, explicit_window: int = 0) -> int:
     """Derive the per-turn character budget from the model's real context window.
 
     Falls back to the conservative module default when the model id is empty or unmatched,
     so an unrecognised provider never gets a *larger* budget than the old fixed constant.
     """
-    mid = (model or "").strip().lower()
-    if mid:
-        for needle, window in MODEL_CONTEXT_WINDOWS:
-            if needle in mid:
-                return int(window * CONTEXT_CHARS_PER_TOKEN * CONTEXT_BUDGET_HEADROOM)
+    window, estimated = resolve_context_window(model, explicit_window=explicit_window)
+    if not estimated:
+        return int(window * CONTEXT_CHARS_PER_TOKEN * CONTEXT_BUDGET_HEADROOM)
     return CONTEXT_CHAR_BUDGET
 
 
@@ -1119,6 +1149,7 @@ class AgentOrchestrator:
         mail_gw: MaildeskScopedGateway,
         llm_gw: UnifiedLLMGateway,
         event_broadcaster: Callable[[str, dict[str, Any]], None],
+        notifier: NotificationDispatcher | None = None,
     ) -> None:
         self.store = store
         self.docker_mgr = docker_mgr
@@ -1128,10 +1159,695 @@ class AgentOrchestrator:
         self.active_runs: dict[str, ActiveRunState] = {}
         self._session_slots: dict[str, int] = {}
         self._session_slot_owners: dict[str, str] = {}
+        self._browser_frames: dict[tuple[str, str], dict[str, Any]] = {}
+        self._browser_active_sids: dict[tuple[str, str], str] = {}
+        self._browser_close_gen: dict[tuple[str, str], int] = {}
+        self._browser_open_gen: dict[tuple[str, str], int] = {}
+        self._run_delete_gen: dict[str, int] = {}
+        self._browser_clear_all_gen: int = 0
+        self._browser_taint_gen: dict[tuple[str, str], int] = {}
+        self._browser_preview_inflight: dict[tuple[str, str], int] = {}
+        self._browser_type_inflight: dict[tuple[str, str], int] = {}
+        self._browser_sensitive_taint: dict[tuple[str, str], str] = {}
+        self._browser_frame_seq: int = 0
         self.evidence = EvidenceStore(Path(store.data_dir) / "tool_evidence")
         # Site-scoped routing memory: remembers which kind of challenge a host serves so the
         # cheap `direct` path can skip the vision model on repeat visits. Best-effort only.
         self.captcha_policy = CaptchaPolicy(Path(store.data_dir) / "captcha_policy.json")
+        self.notifier = notifier or NotificationDispatcher(
+            config_loader=self._load_notification_config,
+            on_result=self._on_notification_result,
+        )
+
+    def _load_notification_config(self) -> dict[str, Any]:
+        getter = getattr(self.store, "get_notification_settings", None)
+        if callable(getter):
+            return getter(include_secrets=True)
+        return {"enabled": False}
+
+    def _on_notification_result(self, event: str, ok: bool, detail: str) -> None:
+        logger = getattr(self.store, "log_audit", None)
+        if callable(logger):
+            try:
+                logger("notification", "sent" if ok else "failed", {"event": event, "detail": (detail or "")[:240]})
+            except Exception:
+                pass
+
+    @staticmethod
+    def _is_valid_jpeg(data: bytes) -> bool:
+        return (
+            len(data) >= 4
+            and len(data) <= MAX_BROWSER_PREVIEW_BYTES
+            and data.startswith(b"\xff\xd8\xff")
+            and data.endswith(b"\xff\xd9")
+        )
+
+    @staticmethod
+    def _url_origin_path(raw_url: str) -> str:
+        raw = str(raw_url or "").strip()
+        if not raw:
+            return ""
+        try:
+            parts = urlsplit(raw)
+            if parts.scheme and parts.hostname:
+                host = parts.hostname.lower()
+                if ":" in host and not host.startswith("["):
+                    host = f"[{host}]"
+                try:
+                    port = parts.port
+                except ValueError:
+                    port = None
+                authority = f"{host}:{port}" if port is not None else host
+                return f"{parts.scheme.lower()}://{authority}{parts.path or '/'}"
+        except Exception:
+            pass
+        return raw.split("?", 1)[0].split("#", 1)[0][:200]
+
+    @staticmethod
+    def _is_sensitive_type_target(target_str: str, res: Any) -> bool:
+        sens_re = re.compile(r"(?i)(pass|pwd|secret|token|key|otp|2fa|totp|code|pin|cvv|auth)")
+        if sens_re.search(target_str):
+            return True
+        if isinstance(res, dict):
+            elements = res.get("interactive_elements")
+            if isinstance(elements, list):
+                norm_ref = target_str.strip().lstrip("@")
+                for el in elements:
+                    if not isinstance(el, dict):
+                        continue
+                    el_ref = str(el.get("ref") or "").strip().lstrip("@")
+                    el_sel = str(el.get("selector") or "").strip()
+                    if (norm_ref and el_ref and el_ref == norm_ref) or (target_str and el_sel and el_sel == target_str):
+                        if str(el.get("type") or "").strip().lower() == "password":
+                            return True
+                        meta_blob = " ".join(
+                            str(el.get(k) or "")
+                            for k in ("label", "name", "selector", "placeholder", "aria_label", "id", "text")
+                        )
+                        if sens_re.search(meta_blob):
+                            return True
+                        break
+        return False
+
+    def _safe_action_url(self, raw_url: str, run: ActiveRunState | None = None) -> str:
+        """Strip userinfo/query/fragment and redact secrets BEFORE truncating for action display."""
+        origin_path = self._url_origin_path(raw_url)
+        return self._sanitize_for_external(origin_path or str(raw_url or "").strip(), run, limit=90)
+
+    def _collect_redaction_pairs_for_run(self, run: ActiveRunState | None) -> list[tuple[str, str]]:
+        if run is not None:
+            return self._collect_redaction_pairs(run)
+        get_pairs = getattr(self.store, "get_vault_secret_pairs", None)
+        if callable(get_pairs):
+            try:
+                return [(str(eid), str(sec)) for eid, sec in get_pairs() if sec]
+            except Exception as exc:
+                log_exception("AgentOrchestrator._collect_redaction_pairs_for_run", exc)
+        return []
+
+    def _sanitize_for_external(self, text: str, run: ActiveRunState | None = None, *, limit: int = 200) -> str:
+        raw = str(text or "")
+        if not raw:
+            return ""
+        pairs = self._collect_redaction_pairs_for_run(run)
+        cleaned = str(redact_secret_values(raw, pairs, apply_patterns=True))
+        cleaned = str(_sanitize_checkpoint_value(cleaned))
+        return cleaned[:limit]
+
+    def _notify_safe(
+        self,
+        event: str,
+        *,
+        run: ActiveRunState | None = None,
+        title: str,
+        summary: str,
+        run_id: str,
+        status: str = "",
+        site: str = "",
+    ) -> None:
+        self.notifier.emit(
+            event,
+            title=self._sanitize_for_external(title, run, limit=120),
+            summary=self._sanitize_for_external(summary, run, limit=200),
+            run_id=run_id,
+            status=status,
+            site=self._sanitize_for_external(site, run, limit=120),
+        )
+
+    def validate_preview_run_id(self, run_id: str) -> str:
+        rid = (run_id or "").strip()
+        if not rid or SESSION_KEY_SEP in rid:
+            raise ValueError("非法的会话 ID")
+        if rid not in self.active_runs and self.store.get_agent_run_meta(rid) is None:
+            raise KeyError(rid)
+        return rid
+
+    def mark_browser_opened(self, run_id: str, browser_id: str = "default") -> None:
+        rid = (run_id or "").strip()
+        if not rid:
+            return
+        bid = normalize_browser_id(browser_id) or "default"
+        key = (rid, bid)
+        self._browser_open_gen[key] = self._browser_open_gen.get(key, 0) + 1
+
+    def _enter_preview_inflight(self, key: tuple[str, str]) -> None:
+        self._browser_preview_inflight[key] = self._browser_preview_inflight.get(key, 0) + 1
+
+    def _leave_preview_inflight(self, key: tuple[str, str]) -> None:
+        cur = self._browser_preview_inflight.get(key, 0)
+        if cur <= 1:
+            self._browser_preview_inflight.pop(key, None)
+        else:
+            self._browser_preview_inflight[key] = cur - 1
+
+    def _prune_gen_maps(self) -> None:
+        inflight_keys = set(self._browser_preview_inflight.keys())
+        if len(self._browser_close_gen) > 512:
+            keep = set(self._browser_frames.keys()) | set(self._browser_active_sids.keys()) | inflight_keys
+            for key in list(self._browser_close_gen.keys()):
+                if len(self._browser_close_gen) <= 256:
+                    break
+                if key not in keep and key[0] not in self.active_runs:
+                    self._browser_close_gen.pop(key, None)
+        if len(self._run_delete_gen) > 512:
+            inflight_rids = {k[0] for k in inflight_keys}
+            for rid in list(self._run_delete_gen.keys()):
+                if len(self._run_delete_gen) <= 256:
+                    break
+                if rid not in self.active_runs and rid not in inflight_rids:
+                    self._run_delete_gen.pop(rid, None)
+        if len(self._browser_sensitive_taint) > 512:
+            for key in list(self._browser_sensitive_taint.keys()):
+                if len(self._browser_sensitive_taint) <= 256:
+                    break
+                if key[0] not in self.active_runs and key not in self._browser_active_sids:
+                    self._browser_sensitive_taint.pop(key, None)
+        if len(self._browser_taint_gen) > 512:
+            for key in list(self._browser_taint_gen.keys()):
+                if len(self._browser_taint_gen) <= 256:
+                    break
+                if key[0] not in self.active_runs and key not in inflight_keys and key not in self._browser_type_inflight:
+                    self._browser_taint_gen.pop(key, None)
+        if len(self._browser_open_gen) > 512:
+            keep_open = set(self._browser_frames.keys()) | set(self._browser_active_sids.keys()) | inflight_keys
+            for key in list(self._browser_open_gen.keys()):
+                if len(self._browser_open_gen) <= 256:
+                    break
+                if key not in keep_open and key[0] not in self.active_runs:
+                    self._browser_open_gen.pop(key, None)
+        if len(self._browser_active_sids) > 512:
+            for key in list(self._browser_active_sids.keys()):
+                if len(self._browser_active_sids) <= 256:
+                    break
+                if key[0] not in self.active_runs and key not in self._browser_frames:
+                    self._browser_active_sids.pop(key, None)
+
+    def clear_all_browser_frames(self) -> None:
+        """Purge every cached browser preview frame (called on vault lock) while preserving live page taint."""
+        self._browser_clear_all_gen += 1
+        keys = list(set(self._browser_frames.keys()) | set(self._browser_active_sids.keys()))
+        for rid, bid in keys:
+            self._browser_close_gen[(rid, bid)] = self._browser_close_gen.get((rid, bid), 0) + 1
+        self._browser_frames.clear()
+        self._browser_active_sids.clear()
+        # Do NOT clear `_browser_sensitive_taint` here: vault lock does not close sandbox browsers,
+        # so live tainted pages must remain protected against automatic/manual preview screenshots.
+        self._prune_gen_maps()
+        now = time.time()
+        for rid, bid in keys:
+            self._broadcast(
+                "agent_event",
+                {"ts": now, "run_id": rid, "kind": "browser_closed", "browser_id": bid},
+            )
+
+    def clear_browser_frames_for_close(
+        self,
+        *,
+        session_id: str = "",
+        run_id: str = "",
+        browser_id: str = "",
+        include_children: bool = False,
+        closed_sessions: list[str] | None = None,
+    ) -> None:
+        """Clear cached preview frames for POST /api/browser/close without over-clearing sibling browsers."""
+        rid = (run_id or "").strip()
+        sid = (session_id or "").strip()
+        explicit_bid = normalize_browser_id(browser_id) if (browser_id or "").strip() else ""
+        parsed_sid_rid = parse_browser_session_key(sid)[0] if sid else ""
+        effective_rid = rid or (parsed_sid_rid if parsed_sid_rid and parsed_sid_rid != "default" else "")
+        if include_children and effective_rid:
+            self._clear_browser_frames(effective_rid, None, broadcast_closed=True)
+            return
+
+        closed_set = {s.strip() for s in ([sid] + list(closed_sessions or [])) if isinstance(s, str) and s.strip()}
+        matched_keys: set[tuple[str, str]] = set()
+        if closed_set:
+            for key, active_sid in list(self._browser_active_sids.items()):
+                if active_sid in closed_set:
+                    matched_keys.add(key)
+            for cs in closed_set:
+                if SESSION_KEY_SEP in cs:
+                    p_rid, p_bid = parse_browser_session_key(cs)
+                    if p_rid and p_rid != "default":
+                        matched_keys.add((p_rid, p_bid))
+                elif effective_rid:
+                    # Legacy single/double underscore session keys belonging to `effective_rid`.
+                    if cs == effective_rid or cs == f"{effective_rid}_default":
+                        matched_keys.add((effective_rid, "default"))
+                    elif cs.startswith(f"{effective_rid}__"):
+                        matched_keys.add((effective_rid, normalize_browser_id(cs[len(effective_rid) + 2 :])))
+                    elif cs.startswith(f"{effective_rid}_"):
+                        matched_keys.add((effective_rid, normalize_browser_id(cs[len(effective_rid) + 1 :])))
+
+        if effective_rid and explicit_bid:
+            matched_keys.add((effective_rid, explicit_bid))
+        elif effective_rid and not matched_keys:
+            matched_keys.add((effective_rid, "default"))
+
+        for k_rid, k_bid in sorted(matched_keys):
+            self._clear_browser_frames(k_rid, k_bid, broadcast_closed=True)
+
+    def _clear_browser_frames(
+        self, run_id: str, browser_id: str | None = None, *, broadcast_closed: bool = False
+    ) -> None:
+        if browser_id is not None:
+            bid = normalize_browser_id(browser_id) or "default"
+            key = (run_id, bid)
+            existed = key in self._browser_frames or key in self._browser_active_sids
+            has_run_inflight = any(k[0] == run_id for k in self._browser_preview_inflight)
+            if existed or key in self._browser_sensitive_taint or has_run_inflight:
+                self._browser_close_gen[key] = self._browser_close_gen.get(key, 0) + 1
+            self._browser_frames.pop(key, None)
+            self._browser_active_sids.pop(key, None)
+            self._browser_sensitive_taint.pop(key, None)
+            self._prune_gen_maps()
+            if broadcast_closed and existed:
+                self._broadcast(
+                    "agent_event",
+                    {"ts": time.time(), "run_id": run_id, "kind": "browser_closed", "browser_id": bid},
+                )
+            return
+        self._run_delete_gen[run_id] = self._run_delete_gen.get(run_id, 0) + 1
+        bids = sorted(
+            {
+                k[1]
+                for k in (
+                    list(self._browser_frames.keys())
+                    + list(self._browser_active_sids.keys())
+                    + list(self._browser_sensitive_taint.keys())
+                )
+                if k[0] == run_id
+            }
+        )
+        for bid in bids:
+            key = (run_id, bid)
+            self._browser_close_gen[key] = self._browser_close_gen.get(key, 0) + 1
+            self._browser_frames.pop(key, None)
+            self._browser_active_sids.pop(key, None)
+            self._browser_sensitive_taint.pop(key, None)
+            if broadcast_closed:
+                self._broadcast(
+                    "agent_event",
+                    {"ts": time.time(), "run_id": run_id, "kind": "browser_closed", "browser_id": bid},
+                )
+        self._prune_gen_maps()
+
+    def _store_browser_frame(
+        self,
+        run_id: str,
+        browser_id: str,
+        *,
+        raw_bytes: bytes,
+        url: str,
+        title: str,
+        action: str,
+        active: bool = True,
+    ) -> dict[str, Any]:
+        bid = normalize_browser_id(browser_id) or "default"
+        run = self.active_runs.get(run_id)
+        secret_pairs = self._collect_redaction_pairs_for_run(run)
+        safe_url = str(_sanitize_checkpoint_value(redact_secret_values(url, secret_pairs, apply_patterns=True)))[:500]
+        safe_title = str(_sanitize_checkpoint_value(redact_secret_values(title, secret_pairs, apply_patterns=True)))[:160]
+        safe_action = str(_sanitize_checkpoint_value(redact_secret_values(action, secret_pairs, apply_patterns=True)))[:160]
+        valid_bytes = raw_bytes if self._is_valid_jpeg(raw_bytes) else b""
+        now = time.time()
+        self._browser_frame_seq += 1
+        seq = self._browser_frame_seq
+        if len(self._browser_frames) >= MAX_BROWSER_PREVIEW_CACHE and (run_id, bid) not in self._browser_frames:
+            oldest_key = min(self._browser_frames, key=lambda k: float(self._browser_frames[k].get("ts") or 0.0))
+            self._browser_frames.pop(oldest_key, None)
+            # Never evict `_browser_sensitive_taint` or live run `_browser_active_sids` on frame LRU eviction.
+            if oldest_key[0] not in self.active_runs:
+                self._browser_active_sids.pop(oldest_key, None)
+        entry = {
+            "bytes": valid_bytes,
+            "run_id": run_id,
+            "browser_id": bid,
+            "url": safe_url,
+            "title": safe_title,
+            "action": safe_action,
+            "ts": now,
+            "seq": seq,
+            "active": active,
+        }
+        self._browser_frames[(run_id, bid)] = entry
+        meta = {
+            "run_id": run_id,
+            "browser_id": bid,
+            "url": safe_url,
+            "title": safe_title,
+            "action": safe_action,
+            "ts": now,
+            "seq": seq,
+            "has_image": bool(valid_bytes),
+            "active": active,
+        }
+        self._broadcast("agent_event", {"ts": now, "kind": "browser_frame", **meta})
+        return meta
+
+    def _decode_preview_jpeg(self, shot: Any) -> bytes:
+        if not isinstance(shot, dict):
+            return b""
+        image_b64 = str(shot.get("image_b64") or "").strip()
+        if not image_b64:
+            return b""
+        try:
+            decoded = base64.b64decode(image_b64, validate=True)
+        except Exception:
+            return b""
+        return decoded if self._is_valid_jpeg(decoded) else b""
+
+    async def _capture_browser_preview(
+        self,
+        run: ActiveRunState,
+        sid: str,
+        browser_id: str,
+        *,
+        action: str = "",
+        url_hint: str = "",
+        is_navigation: bool = False,
+    ) -> dict[str, Any] | None:
+        """Best-effort low-bandwidth JPEG thumbnail capture for the inline Muse mini-browser card."""
+        if run.deleted or run.stop_requested:
+            return None
+        bid = normalize_browser_id(browser_id) or "default"
+        key = (run.run_id, bid)
+        clear_all_gen = self._browser_clear_all_gen
+        taint_gen = self._browser_taint_gen.get(key, 0)
+        close_gen = self._browser_close_gen.get(key, 0)
+        del_gen = self._run_delete_gen.get(run.run_id, 0)
+        self._browser_open_gen[key] = self._browser_open_gen.get(key, 0) + 1
+        self._browser_active_sids[key] = sid
+        prev = self._browser_frames.get(key) or {}
+
+        # Skip taking a screenshot while a `browser_type` call is concurrently in flight on this browser.
+        if self._browser_type_inflight.get(key, 0) > 0:
+            return self.get_browser_preview_meta(run.run_id, bid)
+
+        # If a sensitive input (vault handle / password / OTP) was typed on the current page,
+        # fail closed when `tainted_at` is empty unless an explicit `browser_goto` navigated to a
+        # non-empty URL; when `tainted_at` is non-empty, clear taint only once the page navigates
+        # to a different origin+path.
+        tainted_at = self._browser_sensitive_taint.get(key)
+        if tainted_at is not None:
+            hint_op = self._url_origin_path(url_hint)
+            can_clear = (bool(tainted_at) and bool(hint_op) and hint_op != tainted_at) or (
+                is_navigation and bool(hint_op) and hint_op != tainted_at
+            )
+            if can_clear:
+                self._browser_sensitive_taint.pop(key, None)
+            else:
+                if prev or url_hint or action:
+                    return self._store_browser_frame(
+                        run.run_id,
+                        bid,
+                        raw_bytes=bytes(prev.get("bytes") or b""),
+                        url=str(url_hint or prev.get("url") or ""),
+                        title=str(prev.get("title") or ""),
+                        action=action or str(prev.get("action") or ""),
+                        active=True,
+                    )
+                return None
+
+        self._enter_preview_inflight(key)
+        try:
+            try:
+                shot = await self.docker_mgr.sandbox_rpc(
+                    "GET",
+                    "browser/screenshot",
+                    params={"session_id": sid, "full_page": "false", "quality": 45},
+                    timeout=2.5,
+                )
+            except Exception:
+                shot = {}
+        finally:
+            self._leave_preview_inflight(key)
+
+        # Guard against close/delete/vault-lock/type-taint racing during the screenshot await.
+        if (
+            run.deleted
+            or self._browser_clear_all_gen != clear_all_gen
+            or self._browser_close_gen.get(key, 0) != close_gen
+            or self._run_delete_gen.get(run.run_id, 0) != del_gen
+        ):
+            return None
+        if (
+            self._browser_type_inflight.get(key, 0) > 0
+            or key in self._browser_sensitive_taint
+            or self._browser_taint_gen.get(key, 0) != taint_gen
+        ):
+            return self.get_browser_preview_meta(run.run_id, bid)
+
+        new_bytes = self._decode_preview_jpeg(shot)
+        prev_now = self._browser_frames.get(key) or {}
+        raw_bytes = new_bytes or bytes(prev_now.get("bytes") or b"")
+        shot_url = str(shot.get("url") or "") if isinstance(shot, dict) else ""
+        shot_title = str(shot.get("title") or "") if isinstance(shot, dict) else ""
+        url = shot_url or str(url_hint or "") or str(prev_now.get("url") or "")
+        title = shot_title or str(prev_now.get("title") or "")
+        if not raw_bytes and not url and not action:
+            return None
+        return self._store_browser_frame(
+            run.run_id,
+            bid,
+            raw_bytes=raw_bytes,
+            url=url,
+            title=title,
+            action=action or str(prev_now.get("action") or ""),
+            active=True,
+        )
+
+    def get_browser_preview_meta(self, run_id: str, browser_id: str = "default") -> dict[str, Any] | None:
+        bid = normalize_browser_id(browser_id) or "default"
+        entry = self._browser_frames.get((run_id, bid))
+        if not entry and bid == "default":
+            matching = [v for k, v in self._browser_frames.items() if k[0] == run_id]
+            if matching:
+                entry = max(matching, key=lambda item: float(item.get("ts") or 0.0))
+        if not entry:
+            return None
+        return {
+            "run_id": str(entry["run_id"]),
+            "browser_id": str(entry["browser_id"]),
+            "url": str(entry.get("url") or ""),
+            "title": str(entry.get("title") or ""),
+            "action": str(entry.get("action") or ""),
+            "ts": float(entry.get("ts") or 0.0),
+            "seq": int(entry.get("seq") or 0),
+            "has_image": bool(entry.get("bytes")),
+            "active": bool(entry.get("active", False)),
+        }
+
+    def get_browser_frame_bytes(self, run_id: str, browser_id: str = "default") -> tuple[bytes, dict[str, Any]] | None:
+        bid = normalize_browser_id(browser_id) or "default"
+        entry = self._browser_frames.get((run_id, bid))
+        if not entry and bid == "default":
+            matching = [v for k, v in self._browser_frames.items() if k[0] == run_id and v.get("bytes")]
+            if matching:
+                entry = max(matching, key=lambda item: float(item.get("ts") or 0.0))
+        if not entry or not entry.get("bytes"):
+            return None
+        meta = self.get_browser_preview_meta(run_id, str(entry["browser_id"]))
+        assert meta is not None
+        return bytes(entry["bytes"]), meta
+
+    @staticmethod
+    def _match_live_sandbox_session(
+        sessions: dict[str, Any], run_id: str, bid: str, recorded_sid: str = ""
+    ) -> str:
+        """Find a running sandbox browser session for `(run_id, bid)` across current & legacy sandbox key formats."""
+        canonical = make_browser_session_key(run_id, "" if bid == "default" else bid)
+        legacy_single = re.sub(r"[^A-Za-z0-9_.-]+", "_", canonical)
+        candidates = [recorded_sid, canonical, legacy_single]
+        if bid == "default":
+            candidates.append(run_id)
+        else:
+            candidates.append(f"{run_id}__{bid}")
+        seen: set[str] = set()
+        for cand in candidates:
+            if not cand or cand in seen:
+                continue
+            seen.add(cand)
+            info = sessions.get(cand)
+            if isinstance(info, dict) and info.get("running"):
+                return cand
+        for sess_key, info in sessions.items():
+            if not isinstance(info, dict) or not info.get("running"):
+                continue
+            info_rid = str(info.get("run_id") or "").strip()
+            info_bid = normalize_browser_id(str(info.get("browser_id") or ""))
+            if info_rid == run_id and info_bid == bid:
+                return str(sess_key)
+        return ""
+
+    async def refresh_browser_preview(self, run_id: str, browser_id: str = "default") -> dict[str, Any] | None:
+        """Refresh thumbnail ONLY if sandbox health explicitly confirms a running browser session."""
+        if not run_id or SESSION_KEY_SEP in run_id:
+            return None
+        req_bid = normalize_browser_id(browser_id) or "default"
+        bid = req_bid
+        # When querying default with no default entry, align fallback with get_browser_preview_meta.
+        if req_bid == "default" and (run_id, "default") not in self._browser_frames and (run_id, "default") not in self._browser_active_sids:
+            other_cached = [
+                (k[1], float(v.get("ts") or 0.0))
+                for k, v in self._browser_frames.items()
+                if k[0] == run_id
+            ]
+            if other_cached:
+                bid = max(other_cached, key=lambda pair: pair[1])[0]
+            else:
+                other_active = [k[1] for k in self._browser_active_sids if k[0] == run_id]
+                if other_active:
+                    bid = other_active[0]
+
+        key = (run_id, bid)
+        clear_all_gen = self._browser_clear_all_gen
+        del_gen = self._run_delete_gen.get(run_id, 0)
+        run_close_gens = {k: v for k, v in self._browser_close_gen.items() if k[0] == run_id}
+        run_open_gens = {k: v for k, v in self._browser_open_gen.items() if k[0] == run_id}
+        run_taint_gens = {k: v for k, v in self._browser_taint_gen.items() if k[0] == run_id}
+        close_gen = run_close_gens.get(key, 0)
+
+        # Fail CLOSED: never call browser/screenshot unless sandbox health explicitly reports running=True.
+        entered_keys: list[tuple[str, str]] = [key]
+        self._enter_preview_inflight(key)
+        try:
+            try:
+                health = await self.docker_mgr.sandbox_rpc("GET", "health", timeout=2.5)
+            except Exception:
+                return self.get_browser_preview_meta(run_id, bid)
+            sessions = health.get("browser_sessions") if isinstance(health, dict) else None
+            if not isinstance(sessions, dict):
+                return self.get_browser_preview_meta(run_id, bid)
+
+            # Re-check global/run/browser close generations immediately after `await health`
+            # BEFORE mutating `_browser_active_sids` or calling `browser/screenshot`.
+            if (
+                self._browser_clear_all_gen != clear_all_gen
+                or self._run_delete_gen.get(run_id, 0) != del_gen
+                or self._browser_close_gen.get(key, 0) != close_gen
+            ):
+                return None
+
+            recorded_sid = self._browser_active_sids.get(key, "")
+            live_sid = self._match_live_sandbox_session(sessions, run_id, bid, recorded_sid)
+            # If caller asked for default and nothing matched yet, check if any named browser for this run is running.
+            if not live_sid and req_bid == "default":
+                for sess_key, info in sessions.items():
+                    if not isinstance(info, dict) or not info.get("running"):
+                        continue
+                    parsed_rid, parsed_bid = parse_browser_session_key(str(sess_key))
+                    info_rid = str(info.get("run_id") or "").strip() or parsed_rid
+                    if info_rid == run_id:
+                        bid = normalize_browser_id(str(info.get("browser_id") or "") or parsed_bid)
+                        key = (run_id, bid)
+                        close_gen = run_close_gens.get(key, 0)
+                        live_sid = str(sess_key)
+                        break
+
+            if (
+                self._browser_clear_all_gen != clear_all_gen
+                or self._run_delete_gen.get(run_id, 0) != del_gen
+                or self._browser_close_gen.get(key, 0) != close_gen
+            ):
+                return None
+
+            # Abort BEFORE touching live_sid / taint / active state if `browser_type` started or
+            # mutated taint while `await health` was in flight (prevents stale `health.current_url`
+            # or stale empty `health` from popping live `_browser_sensitive_taint`).
+            if (
+                self._browser_type_inflight.get(key, 0) > 0
+                or self._browser_taint_gen.get(key, 0) != run_taint_gens.get(key, 0)
+            ):
+                return self.get_browser_preview_meta(run_id, bid)
+
+            if not live_sid:
+                if self._browser_open_gen.get(key, 0) != run_open_gens.get(key, 0):
+                    return self.get_browser_preview_meta(run_id, bid)
+                self._browser_active_sids.pop(key, None)
+                self._browser_sensitive_taint.pop(key, None)
+                prev = self._browser_frames.get(key)
+                if prev and prev.get("active"):
+                    prev["active"] = False
+                    prev["bytes"] = b""
+                    self._broadcast(
+                        "agent_event",
+                        {"ts": time.time(), "run_id": run_id, "kind": "browser_closed", "browser_id": bid},
+                    )
+                return self.get_browser_preview_meta(run_id, bid)
+
+            # Respect sensitive-input taint on manual refresh; clear only if health confirms
+            # the page navigated away from a known tainted origin+path.
+            if key in self._browser_sensitive_taint:
+                tainted_at = self._browser_sensitive_taint[key]
+                sess_info = sessions.get(live_sid) if isinstance(sessions.get(live_sid), dict) else {}
+                live_op = self._url_origin_path(str(sess_info.get("current_url") or ""))
+                if tainted_at and live_op and live_op != tainted_at:
+                    self._browser_sensitive_taint.pop(key, None)
+                else:
+                    return self.get_browser_preview_meta(run_id, bid)
+
+            self._browser_active_sids[key] = live_sid
+            if key not in entered_keys:
+                entered_keys.append(key)
+                self._enter_preview_inflight(key)
+            try:
+                shot = await self.docker_mgr.sandbox_rpc(
+                    "GET",
+                    "browser/screenshot",
+                    params={"session_id": live_sid, "full_page": "false", "quality": 45},
+                    timeout=3.0,
+                )
+            except Exception:
+                return self.get_browser_preview_meta(run_id, bid)
+
+            if (
+                self._browser_clear_all_gen != clear_all_gen
+                or self._browser_close_gen.get(key, 0) != close_gen
+                or self._run_delete_gen.get(run_id, 0) != del_gen
+            ):
+                return None
+            if (
+                self._browser_type_inflight.get(key, 0) > 0
+                or key in self._browser_sensitive_taint
+                or self._browser_taint_gen.get(key, 0) != run_taint_gens.get(key, 0)
+            ):
+                return self.get_browser_preview_meta(run_id, bid)
+
+            new_bytes = self._decode_preview_jpeg(shot)
+            prev = self._browser_frames.get(key) or {}
+            return self._store_browser_frame(
+                run_id,
+                bid,
+                raw_bytes=new_bytes or bytes(prev.get("bytes") or b""),
+                url=str((shot.get("url") if isinstance(shot, dict) else "") or prev.get("url") or ""),
+                title=str((shot.get("title") if isinstance(shot, dict) else "") or prev.get("title") or ""),
+                action=str(prev.get("action") or "已刷新实时画面"),
+                active=True,
+            )
+        finally:
+            for k in entered_keys:
+                self._leave_preview_inflight(k)
 
     def yescaptcha_client(self) -> YesCaptchaClient:
         """Build a YesCaptcha client from stored settings; the key is bound to its saved base and never leaves host."""
@@ -1192,15 +1908,32 @@ class AgentOrchestrator:
             self._session_slot_owners.pop(key, None)
         return len(released)
 
-    def _accumulate_usage(self, run: ActiveRunState, raw_usage: dict[str, Any] | None, *, step: int) -> None:
-        """Fold one turn's token usage into the run totals and push the new totals to the UI.
+    def _accumulate_usage(
+        self,
+        run: ActiveRunState,
+        raw_usage: dict[str, Any] | None,
+        *,
+        step: int,
+        provider: dict[str, Any] | None = None,
+    ) -> None:
+        """Fold one turn's token usage into the run totals and push context/cost metrics to the UI.
 
         Providers that report nothing (some local or proxy endpoints) simply leave the
         counters untouched — a missing usage object must never look like a zero-cost turn.
         """
         usage = normalize_usage(raw_usage)
         totals = run.usage_totals
-        totals["calls"] += 1
+        totals["calls"] = int(totals.get("calls") or 0) + 1
+        model_id = str((provider or {}).get("model") or "")
+        explicit_window = int((provider or {}).get("context_window") or 0)
+        ctx_window, ctx_estimated = resolve_context_window(model_id, explicit_window)
+        totals["context_window"] = ctx_window
+        totals["context_window_estimated"] = ctx_estimated
+        totals["budget_limits"] = {
+            "max_steps": run.budget_limits.max_steps,
+            "max_tokens": run.budget_limits.max_tokens,
+            "max_cost_usd": run.budget_limits.max_cost_usd,
+        }
         if not usage_reported(usage):
             self._broadcast(
                 "agent_event",
@@ -1210,13 +1943,40 @@ class AgentOrchestrator:
                     "kind": "usage",
                     "step": step,
                     "reported": False,
+                    "context_window": ctx_window,
+                    "context_window_estimated": ctx_estimated,
                     "totals": dict(totals),
                 },
             )
             return
-        totals["prompt_tokens"] += usage["prompt_tokens"]
-        totals["completion_tokens"] += usage["completion_tokens"]
-        totals["cached_tokens"] += usage["cached_tokens"]
+        totals["prompt_tokens"] = int(totals.get("prompt_tokens") or 0) + usage["prompt_tokens"]
+        totals["completion_tokens"] = int(totals.get("completion_tokens") or 0) + usage["completion_tokens"]
+        totals["cached_tokens"] = int(totals.get("cached_tokens") or 0) + usage["cached_tokens"]
+        if usage["prompt_tokens"] > 0:
+            totals["last_turn_prompt_tokens"] = usage["prompt_tokens"]
+        ctx_metrics = compute_context_metrics(
+            int(totals.get("last_turn_prompt_tokens") or 0),
+            model=model_id,
+            explicit_window=explicit_window,
+        )
+        in_price = float((provider or {}).get("input_price_per_1m") or 0.0)
+        out_price = float((provider or {}).get("output_price_per_1m") or 0.0)
+        # Accumulate per-step incremental cost so switching models or updating provider pricing
+        # across rounds never retroactively reprices earlier tokens or corrupts turn guardrails.
+        step_cost = estimate_cost_usd(
+            usage["prompt_tokens"],
+            usage["completion_tokens"],
+            cached_tokens=usage["cached_tokens"],
+            input_price_per_1m=in_price,
+            output_price_per_1m=out_price,
+        )
+        if step_cost is not None:
+            prev_cost = totals.get("estimated_cost_usd")
+            base_cost = float(prev_cost) if isinstance(prev_cost, (int, float)) and math.isfinite(float(prev_cost)) else 0.0
+            totals["estimated_cost_usd"] = round(base_cost + step_cost, 6)
+            run.turn_cost_usd = round(run.turn_cost_usd + step_cost, 6)
+            run.turn_cost_priced = True
+        est_cost = totals.get("estimated_cost_usd")
         self._broadcast(
             "agent_event",
             {
@@ -1226,6 +1986,10 @@ class AgentOrchestrator:
                 "step": step,
                 "reported": True,
                 "turn": usage,
+                "last_turn_prompt_tokens": ctx_metrics["last_turn_prompt_tokens"],
+                "context_window": ctx_metrics["context_window"],
+                "context_window_estimated": ctx_metrics["context_window_estimated"],
+                "estimated_cost_usd": est_cost,
                 "totals": dict(totals),
             },
         )
@@ -1320,7 +2084,7 @@ class AgentOrchestrator:
             "hint": hints[kind],
         }
 
-    def _fit_context(self, run: ActiveRunState, model: str = "") -> None:
+    def _fit_context(self, run: ActiveRunState, model: str = "", *, explicit_window: int = 0) -> None:
         """Keep the message history sent to the model inside a character budget.
 
         Old tool results dominate the growth: each can be up to TOOL_RESULT_INLINE_LIMIT
@@ -1331,7 +2095,7 @@ class AgentOrchestrator:
         assistant `tool_calls` entry keeps its matching `tool` message, because all four
         protocols reject a tool call without a response.
         """
-        budget = context_char_budget_for_model(model)
+        budget = context_char_budget_for_model(model, explicit_window=explicit_window)
         total = sum(len(str(m.get("content") or "")) for m in run.messages)
         if total <= budget:
             return
@@ -1516,6 +2280,10 @@ class AgentOrchestrator:
         # and human-handoff events always flush so a reload sees the final state.
         force_flush = kind in {
             "user_message",
+            "user_steer",
+            "steer_applied",
+            "steer_dropped",
+            "budget_exceeded",
             "status_change",
             "error",
             "waiting_for_human",
@@ -1540,6 +2308,8 @@ class AgentOrchestrator:
         run_id: str = "",
         folder_id: str = "",
         max_steps: int = 0,
+        max_tokens: int = 0,
+        max_cost_usd: float = 0.0,
         reference_targets: list[dict[str, str]] | None = None,
     ) -> dict[str, Any]:
         provider = self.store.get_provider(provider_id, include_secret=True)
@@ -1577,6 +2347,7 @@ class AgentOrchestrator:
             should_resume_checkpoint = bool(saved and saved.get("status") in ("stopped", "error", "validation_failed"))
             is_new_run = saved is None
             initial_title = saved["title"] if saved else build_default_run_title(prompt)
+            saved_usage = saved.get("usage") if saved and isinstance(saved.get("usage"), dict) else {}
             run = ActiveRunState(
                 run_id=rid,
                 title=initial_title,
@@ -1587,6 +2358,12 @@ class AgentOrchestrator:
                 events=saved["events"] if saved else [],
                 checkpoint=saved.get("checkpoint") or {} if saved else {},
             )
+            if saved_usage:
+                for uk in ("prompt_tokens", "completion_tokens", "cached_tokens", "calls", "last_turn_prompt_tokens"):
+                    if isinstance(saved_usage.get(uk), (int, float)) and not isinstance(saved_usage.get(uk), bool):
+                        run.usage_totals[uk] = int(saved_usage[uk])
+                if isinstance(saved_usage.get("estimated_cost_usd"), (int, float)):
+                    run.usage_totals["estimated_cost_usd"] = float(saved_usage["estimated_cost_usd"])
             self.active_runs[rid] = run
 
         if should_resume_checkpoint and run.checkpoint:
@@ -1626,12 +2403,45 @@ class AgentOrchestrator:
         run.validation_passed = False
         run.tools_executed = False
         run.truncation_retried = False
+        run.steer_queue.clear()
+        run.finishing = False
+        settings_getter = getattr(self.store, "get_settings", None)
+        sys_settings = settings_getter() if callable(settings_getter) else {}
+        eff_steps = int(max_steps or 0) if int(max_steps or 0) > 0 else int(sys_settings.get("default_max_steps_per_run") or 0)
+        eff_tokens = int(max_tokens or 0) if int(max_tokens or 0) > 0 else int(sys_settings.get("default_max_tokens_per_run") or 0)
+        try:
+            req_cost = float(max_cost_usd or 0.0)
+        except (TypeError, ValueError):
+            req_cost = 0.0
+        eff_cost = (
+            req_cost
+            if (math.isfinite(req_cost) and req_cost > 0)
+            else float(sys_settings.get("default_max_cost_usd_per_run") or 0.0)
+        )
+        run.budget_limits = normalize_budget_limits(
+            max_steps=eff_steps, max_tokens=eff_tokens, max_cost_usd=eff_cost
+        )
+        run.budget_token_baseline = int(run.usage_totals.get("prompt_tokens") or 0) + int(
+            run.usage_totals.get("completion_tokens") or 0
+        )
+        run.budget_cost_baseline = float(run.usage_totals.get("estimated_cost_usd") or 0.0)
+        run.turn_cost_usd = 0.0
+        run.turn_cost_priced = False
+        ctx_win, ctx_est = resolve_context_window(
+            str(provider.get("model") or ""), int(provider.get("context_window") or 0)
+        )
+        run.usage_totals["context_window"] = ctx_win
+        run.usage_totals["context_window_estimated"] = ctx_est
+        run.usage_totals["budget_limits"] = {
+            "max_steps": run.budget_limits.max_steps,
+            "max_tokens": run.budget_limits.max_tokens,
+            "max_cost_usd": run.budget_limits.max_cost_usd,
+        }
         user_event: dict[str, Any] = {"content": prompt}
         if picked_refs:
             user_event["references"] = picked_refs
         self._record_event(run, "user_message", user_event)
-        effective_max_steps = max(0, int(max_steps or 0))
-        run.task = asyncio.create_task(self._agent_loop(run, max_steps=effective_max_steps))
+        run.task = asyncio.create_task(self._agent_loop(run, max_steps=run.budget_limits.max_steps))
         if is_new_run and prompt.strip():
             run.title_task = asyncio.create_task(
                 self._auto_title_new_run(run, provider, prompt, initial_title)
@@ -1745,8 +2555,111 @@ class AgentOrchestrator:
         """Answer a `document_reference` / `vault_reference` authorization prompt."""
         return self._resolve_reference_approval(run_id, decision=decision, scope=scope, request_id=request_id)
 
+    def steer_run(
+        self,
+        run_id: str,
+        *,
+        content: str,
+        reference_targets: list[dict[str, str]] | None = None,
+    ) -> dict[str, Any]:
+        """Queue a mid-run operator instruction that is injected before the next LLM step."""
+        run = self.active_runs.get(run_id)
+        if not run:
+            raise KeyError(f"Active run not found: {run_id}")
+        if run.finishing or run.stop_requested or run.status != "running" or not (run.task and not run.task.done()):
+            raise ValueError("当前会话正在结束或未在执行中，请等待完成后发送下一条消息。")
+        text = (content or "").strip()
+        if not text:
+            raise ValueError("插话内容不能为空")
+        if len(text) > MAX_STEER_CONTENT_LEN:
+            raise ValueError(f"插话内容过长（最多 {MAX_STEER_CONTENT_LEN} 字符）")
+        if len(run.steer_queue) >= MAX_STEER_QUEUE_SIZE:
+            raise ValueError(f"插话队列已满（最多排队 {MAX_STEER_QUEUE_SIZE} 条），请等待当前步骤消化后再发送。")
+        picked_refs = self._accept_reference_picks(run, reference_targets, merge=True)
+        steer_id = f"steer_{uuid.uuid4().hex[:8]}"
+        ts = time.time()
+        item: dict[str, Any] = {
+            "id": steer_id,
+            "content": text,
+            "references": picked_refs,
+            "ts": ts,
+        }
+        run.steer_queue.append(item)
+        ev_payload: dict[str, Any] = {
+            "steer_id": steer_id,
+            "content": text,
+            "queued": True,
+        }
+        if picked_refs:
+            ev_payload["references"] = picked_refs
+        self._record_event(run, "user_steer", ev_payload)
+        return {"ok": True, "run_id": run_id, "steer_id": steer_id, "queued": len(run.steer_queue)}
+
+    def _drop_pending_steers(self, run: ActiveRunState, reason: str) -> None:
+        """Clear undrained steers on terminal exit and emit `steer_dropped` so the UI clears them."""
+        if not run.steer_queue:
+            return
+        dropped_ids = [str(item.get("id") or "") for item in run.steer_queue if item.get("id")]
+        run.steer_queue.clear()
+        self._record_event(run, "steer_dropped", {"steer_ids": dropped_ids, "reason": reason})
+
+    def _drain_steer_queue(self, run: ActiveRunState) -> int:
+        """Flush queued mid-run operator steering messages into ONE `role='user'` turn."""
+        if not run.steer_queue:
+            return 0
+        pending = list(run.steer_queue)
+        run.steer_queue.clear()
+        applied_ids: list[str] = []
+        texts: list[str] = []
+        merged_refs: list[dict[str, str]] = []
+        seen_ref_ids: set[str] = set()
+        latest_ts = time.time()
+        for item in pending:
+            text = str(item.get("content") or "").strip()
+            if not text:
+                continue
+            texts.append(text)
+            latest_ts = float(item.get("ts") or latest_ts)
+            for ref in item.get("references") or []:
+                rid = str(ref.get("id") or "")
+                if rid and rid not in seen_ref_ids:
+                    seen_ref_ids.add(rid)
+                    merged_refs.append(ref)
+            applied_ids.append(str(item.get("id") or ""))
+        if not texts:
+            return 0
+        combined = "\n\n".join(texts)
+        body = f"[操作员运行中插话纠偏] {combined}"
+        if merged_refs:
+            lines = [f"- {r.get('kind', 'document')}: {r.get('id', '')}" for r in merged_refs if r.get("id")]
+            if lines:
+                body += (
+                    "\n\n[操作员手动引用] 以下目标已由操作员选定并授权本次读取，可直接用对应工具引用：\n"
+                    + "\n".join(lines)
+                )
+        msg: dict[str, Any] = {
+            "role": "user",
+            "content": body,
+            "ts": latest_ts,
+            "steered": True,
+        }
+        if merged_refs:
+            msg["references"] = merged_refs
+        run.messages.append(msg)
+        self._record_event(
+            run,
+            "steer_applied",
+            {
+                "steer_ids": applied_ids,
+                "count": len(applied_ids),
+                "content": combined,
+                **({"references": merged_refs} if merged_refs else {}),
+            },
+        )
+        return len(applied_ids)
+
     def _accept_reference_picks(
-        self, run: ActiveRunState, targets: list[dict[str, str]] | None
+        self, run: ActiveRunState, targets: list[dict[str, str]] | None, *, merge: bool = False
     ) -> list[dict[str, str]]:
         """Pre-authorize document/vault ids the operator picked in the composer.
 
@@ -1754,7 +2667,9 @@ class AgentOrchestrator:
         turn into a blanket grant. Picks last for one turn: `_authorize_reference` pops them.
         Returns non-secret metadata for rendering in the chat transcript.
         """
-        run.reference_picks = {}
+        if not merge:
+            run.reference_picks = {}
+            run.reference_pick_kinds = {}
         resolved: list[dict[str, str]] = []
         seen_ids: set[str] = set()
         for item in (targets or [])[:20]:
@@ -1779,6 +2694,7 @@ class AgentOrchestrator:
                         ekind = str(entry.get("kind") or "").strip()[:32]
                         if ekind:
                             ref_item["entry_kind"] = ekind
+                            run.reference_pick_kinds[rid] = ekind
                         acct_masked = mask_secret(str(entry.get("account") or ""))
                         if acct_masked:
                             ref_item["account_masked"] = acct_masked
@@ -1824,10 +2740,10 @@ class AgentOrchestrator:
         tool = str(pending.get("tool") or "")
         target = str(pending.get("target") or "")
         if accept and scope == "session":
-            # Documents are low-risk: a session grant covers the whole archive. A vault
-            # session grant stays on this one entry so one approval cannot unlock the
-            # rest of the vault.
-            run.reference_grants.add((tool, "*" if tool != "vault_reference" else target))
+            # Documents are low-risk: a session grant covers the whole archive. Vault
+            # session grants (both secret handle & TOTP code) stay scoped to this one entry
+            # so one approval can never unlock the rest of the vault.
+            run.reference_grants.add((tool, "*" if tool not in ("vault_reference", "vault_totp_code") else target))
         run.reference_outcome = {
             "request_id": expected_id,
             "approved": accept,
@@ -1858,15 +2774,22 @@ class AgentOrchestrator:
         """Return (allowed, reason). Pauses the run until the operator answers."""
         key = (tool, target)
         # A target the operator picked by hand is authorized for this turn, not just one
-        # call: a large document may be read in several `offset` pages.
-        if target in run.reference_picks:
+        # call: a large document may be read in several `offset` pages. Never allow a picked
+        # `totp` entry to pre-authorize raw-seed access via `vault_reference`.
+        picked_allowed = target in run.reference_picks and not (
+            tool == "vault_reference" and run.reference_pick_kinds.get(target) == "totp"
+        )
+        if picked_allowed:
             return True, "operator-picked"
         if key in run.reference_grants or (tool, "*") in run.reference_grants:
             return True, "session"
         # Parallel DAG branches may both hit a gated tool; serialize the prompt state so
         # one pending request cannot overwrite another.
         async with run.reference_lock:
-            if target in run.reference_picks:
+            picked_allowed = target in run.reference_picks and not (
+                tool == "vault_reference" and run.reference_pick_kinds.get(target) == "totp"
+            )
+            if picked_allowed:
                 return True, "operator-picked"
             if key in run.reference_grants or (tool, "*") in run.reference_grants:
                 return True, "session"
@@ -1893,6 +2816,14 @@ class AgentOrchestrator:
                     "label": label,
                     "target_kind": kind,
                 },
+            )
+            self._notify_safe(
+                "reference_requested",
+                run=run,
+                title=run.title,
+                summary=f"申请引用{('保险库密钥' if kind == 'vault' else '归档文档')}：{label or target}",
+                run_id=run.run_id,
+                status="waiting_for_human",
             )
             try:
                 await asyncio.wait_for(run.reference_decision.wait(), timeout=REFERENCE_APPROVAL_TIMEOUT_SEC)
@@ -2118,6 +3049,7 @@ class AgentOrchestrator:
                 except Exception as exc:
                     log_exception("AgentOrchestrator.delete_run: sandbox abort", exc)
         self._release_run_slots(run_id)
+        self._clear_browser_frames(run_id)
         # Close ALL Camoufox browser processes & virtual displays belonging to this session (including browser_id children)
         try:
             await self.docker_mgr.sandbox_rpc(
@@ -2176,11 +3108,61 @@ class AgentOrchestrator:
         tools_schema = get_workbench_tools_schema()
         try:
             step_idx = 0
-            while max_steps <= 0 or step_idx < max_steps:
-                step_idx += 1
+            effective_limits = normalize_budget_limits(
+                max_steps=max_steps if max_steps > 0 else run.budget_limits.max_steps,
+                max_tokens=run.budget_limits.max_tokens,
+                max_cost_usd=run.budget_limits.max_cost_usd,
+            )
+            run.budget_limits = effective_limits
+            run.finishing = False
+            while True:
                 if run.stop_requested:
+                    run.finishing = True
+                    self._drop_pending_steers(run, "stopped")
                     run.status = "stopped"
                     break
+
+                # Enforce per-turn budget guardrails (steps / tokens / cost) BEFORE dispatching the next LLM call.
+                cur_total_tokens = int(run.usage_totals.get("prompt_tokens") or 0) + int(
+                    run.usage_totals.get("completion_tokens") or 0
+                )
+                delta_tokens = max(0, cur_total_tokens - run.budget_token_baseline)
+                delta_cost = run.turn_cost_usd if run.turn_cost_priced else None
+                exceeded = check_budget_exceeded(
+                    step_idx=step_idx,
+                    prompt_tokens=delta_tokens,
+                    completion_tokens=0,
+                    limits=effective_limits,
+                    estimated_cost_usd=delta_cost,
+                )
+                if exceeded is not None:
+                    run.finishing = True
+                    self._drop_pending_steers(run, "budget_exceeded")
+                    if not run.stop_requested and not run.deleted:
+                        await self._cleanup_intermediate_files(run)
+                    run.status = "stopped"
+                    self._record_event(
+                        run,
+                        "budget_exceeded",
+                        {**exceeded, "step": step_idx},
+                    )
+                    self._record_event(
+                        run,
+                        "status_change",
+                        {"status": "stopped", "note": exceeded["message"]},
+                    )
+                    self._notify_safe(
+                        "run_finished",
+                        run=run,
+                        title=run.title,
+                        summary=exceeded["message"],
+                        run_id=run.run_id,
+                        status="stopped",
+                    )
+                    return
+
+                self._drain_steer_queue(run)
+                step_idx += 1
 
                 provider = self.store.get_provider(run.provider_id, include_secret=True)
                 if not provider:
@@ -2216,7 +3198,11 @@ class AgentOrchestrator:
                         {"ts": time.time(), "run_id": run.run_id, "kind": "reasoning_delta", "step": s_idx, "msg_id": mid, "delta": delta},
                     )
 
-                self._fit_context(run, model=str(provider.get("model") or ""))
+                self._fit_context(
+                    run,
+                    model=str(provider.get("model") or ""),
+                    explicit_window=int(provider.get("context_window") or 0),
+                )
 
                 llm_resp = await self.llm_gw.stream_complete(
                     provider,
@@ -2229,7 +3215,7 @@ class AgentOrchestrator:
                 if run.stop_requested:
                     raise asyncio.CancelledError()
 
-                self._accumulate_usage(run, llm_resp.usage, step=step_idx)
+                self._accumulate_usage(run, llm_resp.usage, step=step_idx, provider=provider)
 
                 reasoning_ms = 0
                 if reasoning_started_at is not None:
@@ -2331,6 +3317,10 @@ class AgentOrchestrator:
                             )
                             self._persist_run(run)
                             continue
+                        if run.steer_queue:
+                            continue
+                        run.finishing = True
+                        self._drop_pending_steers(run, "truncated")
                         run.status = "stopped"
                         self._record_event(
                             run,
@@ -2345,6 +3335,10 @@ class AgentOrchestrator:
                         self._record_event(run, "status_change", {"status": "stopped"})
                         return
                     if getattr(llm_resp, "empty_turn", False):
+                        if run.steer_queue:
+                            continue
+                        run.finishing = True
+                        self._drop_pending_steers(run, "empty_turn")
                         run.status = "stopped"
                         self._record_event(
                             run,
@@ -2358,6 +3352,13 @@ class AgentOrchestrator:
                         )
                         self._record_event(run, "status_change", {"status": "stopped"})
                         return
+                    if run.steer_queue:
+                        # The operator queued a mid-run steering note while this final reply was
+                        # streaming; absorb it and continue the loop instead of finishing early.
+                        continue
+                    # Lock out late mid-run steers BEFORE awaiting async cleanup so an accepted
+                    # 200 OK steer can never be dropped during cleanup.
+                    run.finishing = True
                     # Clean intermediate tmp/artifacts BEFORE setting final status and broadcasting
                     # `status_change` so `_agent_loop` exits synchronously on the same tick without
                     # holding `run.task` busy after the UI re-enables the composer.
@@ -2366,13 +3367,20 @@ class AgentOrchestrator:
                     if run.stop_requested:
                         raise asyncio.CancelledError()
                     run.status = "validation_failed" if run.validation_attempted and not run.validation_passed else "completed"
+                    completion_note = (
+                        "验收检查已通过。"
+                        if run.validation_passed
+                        else "验收未通过，请核对结果（或输入「继续」补全校验）。"
+                        if run.validation_attempted
+                        else "执行已结束，但本次未记录证据化验收；请人工核对结果。"
+                    )
                     self._record_event(
                         run,
                         "task_completion",
                         {
                             "status": run.status,
                             "validation": "passed" if run.validation_passed else "failed" if run.validation_attempted else "not_run",
-                            "note": "验收检查已通过。" if run.validation_passed else "验收未通过，请核对结果（或输入「继续」补全校验）。" if run.validation_attempted else "执行已结束，但本次未记录证据化验收；请人工核对结果。",
+                            "note": completion_note,
                         },
                     )
                     # Ending on plain text is legitimate, but it is also how a run stops
@@ -2389,6 +3397,14 @@ class AgentOrchestrator:
                                 else "模型以文字回复结束了本轮；若目标尚未达成，输入「继续」即可从当前进度续跑。"
                             ),
                         },
+                    )
+                    self._notify_safe(
+                        "run_finished",
+                        run=run,
+                        title=run.title,
+                        summary=completion_note,
+                        run_id=run.run_id,
+                        status=run.status,
                     )
                     return
 
@@ -2636,8 +3652,12 @@ class AgentOrchestrator:
                     },
                 )
         except asyncio.CancelledError:
+            run.finishing = True
+            self._drop_pending_steers(run, "cancelled")
             self._finalize_aborted_turn(run)
         except Exception as exc:
+            run.finishing = True
+            self._drop_pending_steers(run, "error")
             if run.stop_requested:
                 self._finalize_aborted_turn(run)
                 return
@@ -2654,6 +3674,14 @@ class AgentOrchestrator:
                     "或换用非流式（stream_usage=false）后重试。"
                 )
             self._record_event(run, "error", payload)
+            self._notify_safe(
+                "run_finished",
+                run=run,
+                title=run.title,
+                summary=f"执行异常中断：{message}",
+                run_id=run.run_id,
+                status="error",
+            )
         finally:
             # Keep `finally` strictly synchronous (no `await`) so `run.task.done()` transitions
             # immediately after broadcasting terminal `status_change`, preventing follow-up races.
@@ -2666,11 +3694,22 @@ class AgentOrchestrator:
             if run.status in ("completed", "stopped", "error", "validation_failed") and not run.browser_slots:
                 self._release_run_slots(run.run_id)
 
-    async def _pause_for_human(self, run: ActiveRunState, reason: str) -> dict[str, Any]:
+    async def _pause_for_human(self, run: ActiveRunState, reason: str, *, browser_id: str = "") -> dict[str, Any]:
         run.status = "waiting_for_human"
         run.human_resume_event.clear()
         run.human_note = ""
-        self._record_event(run, "waiting_for_human", {"reason": reason})
+        ev_payload: dict[str, Any] = {"reason": reason}
+        if browser_id:
+            ev_payload["browser_id"] = normalize_browser_id(browser_id) or "default"
+        self._record_event(run, "waiting_for_human", ev_payload)
+        self._notify_safe(
+            "waiting_for_human",
+            run=run,
+            title=run.title,
+            summary=reason,
+            run_id=run.run_id,
+            status="waiting_for_human",
+        )
         await run.human_resume_event.wait()
         if run.stop_requested:
             raise asyncio.CancelledError()
@@ -3125,6 +4164,7 @@ class AgentOrchestrator:
         return patched, None
 
     async def _execute_tool(self, run: ActiveRunState, name: str, args: dict[str, Any]) -> Any:
+        had_vault_handle = bool(_find_vault_handles(args))
         args, vault_err = self._resolve_vault_handles_for_tool(run, name, args)
         if vault_err is not None:
             return vault_err
@@ -3189,6 +4229,7 @@ class AgentOrchestrator:
                     run.active_slot = cur_slot
             proxy_url = cur_slot.get("proxy_url", "") if use_proxy else ""
             geo_profile = cur_slot.get("geo_profile", {}) if use_proxy else {}
+            self.mark_browser_opened(run.run_id, bid)
             res = await self.docker_mgr.sandbox_rpc(
                 "POST",
                 "browser/start",
@@ -3204,6 +4245,10 @@ class AgentOrchestrator:
                     ),
                 },
             )
+            actual_sid = str(res.get("session_id") or sid) if isinstance(res, dict) else sid
+            self.mark_browser_opened(run.run_id, bid)
+            self._browser_sensitive_taint.pop((run.run_id, bid), None)
+            await self._capture_browser_preview(run, actual_sid, bid, action="已启动受控浏览器")
             return {**res, "browser_id": bid}
 
         if name == "browser_close_session":
@@ -3215,44 +4260,129 @@ class AgentOrchestrator:
             run.browser_slots.pop(sid, None)
             self._session_slots.pop(sid, None)
             self._session_slot_owners.pop(sid, None)
+            self._clear_browser_frames(run.run_id, bid)
+            self._broadcast(
+                "agent_event",
+                {"ts": time.time(), "run_id": run.run_id, "kind": "browser_closed", "browser_id": bid},
+            )
             return {**res, "browser_id": bid}
 
         if name == "browser_goto":
-            return await self.docker_mgr.sandbox_rpc(
+            res = await self.docker_mgr.sandbox_rpc(
                 "POST", "browser/goto", json_body={"session_id": sid, "url": args["url"]}
             )
+            landed_url = (str(res.get("url") or "") if isinstance(res, dict) else "") or str(args.get("url") or "")
+            await self._capture_browser_preview(
+                run,
+                sid,
+                bid,
+                action=f"打开页面 {self._safe_action_url(landed_url, run)}",
+                url_hint=landed_url,
+                is_navigation=True,
+            )
+            return res
 
         if name == "browser_snapshot":
-            return await self.docker_mgr.sandbox_rpc("GET", "browser/snapshot", params={"session_id": sid})
+            res = await self.docker_mgr.sandbox_rpc("GET", "browser/snapshot", params={"session_id": sid})
+            await self._capture_browser_preview(
+                run,
+                sid,
+                bid,
+                action="抓取页面快照",
+                url_hint=str(res.get("url") or "") if isinstance(res, dict) else "",
+            )
+            return res
 
         if name == "browser_click":
-            return await self.docker_mgr.sandbox_rpc(
+            res = await self.docker_mgr.sandbox_rpc(
                 "POST", "browser/click", json_body={"session_id": sid, "target": args["target"]}
             )
+            await self._capture_browser_preview(
+                run,
+                sid,
+                bid,
+                action=f"点击页面元素 {str(args.get('target') or '')[:48]}",
+                url_hint=str(res.get("url") or "") if isinstance(res, dict) else "",
+            )
+            return res
 
         if name == "browser_type":
-            return await self.docker_mgr.sandbox_rpc(
-                "POST",
-                "browser/type",
-                json_body={
-                    "session_id": sid,
-                    "target": args["target"],
-                    "text": args["text"],
-                    "clear": bool(args.get("clear", True)),
-                    "sequential": True,
-                    "press_enter": bool(args.get("press_enter", False)),
-                },
-            )
+            type_key = (run.run_id, bid)
+            target_str = str(args.get("target") or "")
+            prev_frame = self._browser_frames.get(type_key)
+            # Block concurrent `?refresh=1` screenshots for the entire duration of `browser/type`,
+            # and pre-taint fail-closed (`""`) immediately when handle or target is sensitive so a
+            # failed/timed-out RPC after a client-side redirect can never untaint via stale prev URL.
+            self._browser_type_inflight[type_key] = self._browser_type_inflight.get(type_key, 0) + 1
+            self._browser_taint_gen[type_key] = self._browser_taint_gen.get(type_key, 0) + 1
+            if had_vault_handle or self._is_sensitive_type_target(target_str, None):
+                self._browser_sensitive_taint[type_key] = ""
+            try:
+                res = await self.docker_mgr.sandbox_rpc(
+                    "POST",
+                    "browser/type",
+                    json_body={
+                        "session_id": sid,
+                        "target": args["target"],
+                        "text": args["text"],
+                        "clear": bool(args.get("clear", True)),
+                        "sequential": True,
+                        "press_enter": bool(args.get("press_enter", False)),
+                    },
+                )
+                # Never screenshot immediately after typing (protects passwords/OTPs/tokens in visible inputs);
+                # refine taint origin+path from `res["url"]` and detect snapshot-ref password fields too.
+                prev_frame = self._browser_frames.get(type_key)
+                is_sensitive_target = self._is_sensitive_type_target(target_str, res)
+                res_url = str(res.get("url") or "") if isinstance(res, dict) else ""
+                cur_url = res_url or str((prev_frame or {}).get("url") or "")
+                if had_vault_handle or is_sensitive_target:
+                    self._browser_taint_gen[type_key] = self._browser_taint_gen.get(type_key, 0) + 1
+                    # Refine taint only from `res["url"]`; never downgrade fail-closed `""` to stale `prev_frame["url"]`.
+                    self._browser_sensitive_taint[type_key] = self._url_origin_path(res_url)
+                if prev_frame is not None:
+                    self._store_browser_frame(
+                        run.run_id,
+                        bid,
+                        raw_bytes=bytes(prev_frame.get("bytes") or b""),
+                        url=cur_url or str(prev_frame.get("url") or ""),
+                        title=str(prev_frame.get("title") or ""),
+                        action=f"在 {target_str[:48]} 输入内容",
+                        active=True,
+                    )
+                return res
+            finally:
+                cur_cnt = self._browser_type_inflight.get(type_key, 0)
+                if cur_cnt <= 1:
+                    self._browser_type_inflight.pop(type_key, None)
+                else:
+                    self._browser_type_inflight[type_key] = cur_cnt - 1
 
         if name == "browser_press_key":
-            return await self.docker_mgr.sandbox_rpc(
+            res = await self.docker_mgr.sandbox_rpc(
                 "POST", "browser/press", json_body={"session_id": sid, "key": args["key"]}
             )
+            await self._capture_browser_preview(
+                run,
+                sid,
+                bid,
+                action=f"发送按键 {str(args.get('key') or '')[:24]}",
+                url_hint=str(res.get("url") or "") if isinstance(res, dict) else "",
+            )
+            return res
 
         if name == "browser_scroll":
-            return await self.docker_mgr.sandbox_rpc(
+            res = await self.docker_mgr.sandbox_rpc(
                 "POST", "browser/scroll", json_body={"session_id": sid, "delta_y": int(args.get("delta_y", 500))}
             )
+            await self._capture_browser_preview(
+                run,
+                sid,
+                bid,
+                action="滚动浏览页面",
+                url_hint=str(res.get("url") or "") if isinstance(res, dict) else "",
+            )
+            return res
 
         if name == "browser_export_artifacts":
             return await self.docker_mgr.sandbox_rpc(
@@ -3260,7 +4390,32 @@ class AgentOrchestrator:
             )
 
         if name == "browser_wait_for_human":
-            return await self._pause_for_human(run, str(args.get("reason") or "请求人工介入操作"))
+            # Only refresh an already-running browser preview; never spawn an unproxied Camoufox
+            # on protocol-only runs or runs that only opened a different named browser.
+            has_explicit_bid = bool(str(args.get("browser_id") or "").strip())
+            target_bid = bid
+            if not has_explicit_bid and (run.run_id, "default") not in self._browser_active_sids:
+                active_bids = [k[1] for k in self._browser_active_sids if k[0] == run.run_id]
+                if active_bids:
+                    target_bid = active_bids[0]
+            if (run.run_id, target_bid) in self._browser_active_sids:
+                await self.refresh_browser_preview(run.run_id, browser_id=target_bid)
+                prev_hitl = self._browser_frames.get((run.run_id, target_bid))
+                if prev_hitl and prev_hitl.get("active"):
+                    self._store_browser_frame(
+                        run.run_id,
+                        target_bid,
+                        raw_bytes=bytes(prev_hitl.get("bytes") or b""),
+                        url=str(prev_hitl.get("url") or ""),
+                        title=str(prev_hitl.get("title") or ""),
+                        action="等待人工接管确认",
+                        active=True,
+                    )
+            return await self._pause_for_human(
+                run,
+                str(args.get("reason") or "请求人工介入操作"),
+                browser_id=target_bid if (run.run_id, target_bid) in self._browser_active_sids else (bid if has_explicit_bid else ""),
+            )
 
         if name == "vision_solve_captcha":
             return await self._vision_solve_captcha(run, sid, args)
@@ -3443,6 +4598,11 @@ class AgentOrchestrator:
             secret_err = _validate_proposed_secret(secret)
             if secret_err:
                 return {"ok": False, "error": secret_err, "error_kind": "invalid_secret_placeholder"}
+            if kind == "totp":
+                try:
+                    parse_totp_input(secret)
+                except ValueError as exc:
+                    return {"ok": False, "error": str(exc), "error_kind": "invalid_totp_secret"}
             prop_title = f"{site} · {label}"[:200]
             try:
                 proposal = await asyncio.to_thread(
@@ -3472,6 +4632,14 @@ class AgentOrchestrator:
                 run,
                 "vault_proposal_created",
                 {"proposal_id": pid, "site": site, "kind": kind, "title": prop_title[:120], "replaced": was_replaced},
+            )
+            self._notify_safe(
+                "proposal_created",
+                run=run,
+                title=run.title,
+                summary=f"新凭据提案待审核：{prop_title[:120]}",
+                run_id=run.run_id,
+                site=site,
             )
             return {
                 "ok": True,
@@ -3553,6 +4721,14 @@ class AgentOrchestrator:
                 run,
                 "document_proposal_created",
                 {"proposal_id": pid, "site": site, "title": title[:120], "replaced": was_replaced},
+            )
+            self._notify_safe(
+                "proposal_created",
+                run=run,
+                title=run.title,
+                summary=f"新文档提案待审核：{title[:120]}",
+                run_id=run.run_id,
+                site=site,
             )
             return {
                 "ok": True,
@@ -3679,16 +4855,23 @@ class AgentOrchestrator:
             entry_id = str(args.get("entry_id") or "").strip()
             if not entry_id:
                 return {"error": "entry_id 不能为空；请先用 vault_search 取得 cred_xxx。"}
-            try:
-                entry = await asyncio.to_thread(self.store.get_vault_entry, entry_id, reveal=True)
-            except (ValueError, KeyError) as exc:
-                return {"error": str(exc)}
-            if not entry:
+            # Validate metadata BEFORE authorizing or calling reveal=True so denied calls
+            # never decrypt secrets or bump `last_used_at`, and `kind='totp'` seeds can
+            # never be handed out as raw handles.
+            meta = await asyncio.to_thread(self.store.get_vault_entry, entry_id, reveal=False)
+            if not meta:
                 return {"error": f"保险库条目 {entry_id} 不存在。"}
+            if str(meta.get("kind") or "") == "totp":
+                return {
+                    "ok": False,
+                    "error": f"条目 {entry_id} 为 2FA/TOTP 令牌类型，禁止通过 vault_reference 获取原始种子句柄；请改用 vault_totp_code 工具获取一次性动态验证码。",
+                    "error_kind": "totp_requires_totp_tool",
+                    "retryable": False,
+                }
             expected = str(args.get("site") or "").strip()
-            if expected and expected != str(entry.get("site") or ""):
-                return {"error": f"站点不匹配：该条目属于 {entry.get('site')}，调用方声明的是 {expected}。"}
-            label = str(entry.get("label") or "")
+            if expected and expected != str(meta.get("site") or ""):
+                return {"error": f"站点不匹配：该条目属于 {meta.get('site')}，调用方声明的是 {expected}。"}
+            label = str(meta.get("label") or "")
             allowed, scope = await self._authorize_reference(
                 run, name, entry_id, label or entry_id, "vault"
             )
@@ -3699,6 +4882,22 @@ class AgentOrchestrator:
                     "error_kind": "reference_not_authorized",
                     "retryable": False,
                 }
+            try:
+                entry = await asyncio.to_thread(self.store.get_vault_entry, entry_id, reveal=True)
+            except (ValueError, KeyError) as exc:
+                return {"error": str(exc)}
+            if not entry:
+                return {"error": f"保险库条目 {entry_id} 已被删除。"}
+            if str(entry.get("kind") or "") == "totp":
+                return {
+                    "ok": False,
+                    "error": f"条目 {entry_id} 为 2FA/TOTP 令牌类型，请改用 vault_totp_code。",
+                    "error_kind": "totp_requires_totp_tool",
+                    "retryable": False,
+                }
+            if expected and expected != str(entry.get("site") or ""):
+                return {"error": f"站点不匹配：该条目属于 {entry.get('site')}，调用方声明的是 {expected}。"}
+            label = str(entry.get("label") or label)
             secret = str(entry.get("secret") or "")
             if not secret:
                 return {"error": f"条目 {entry_id} 没有可读取的密钥值。"}
@@ -3752,6 +4951,89 @@ class AgentOrchestrator:
                     "执行层会在发出前替换真实值并对返回结果脱敏。严禁传给 sandbox_run_python 或写入文件；"
                     "若授权范围为 once，将在单次提交或本轮结束后立即失效。"
                 ),
+            }
+
+        if name == "vault_totp_code":
+            entry_id = str(args.get("entry_id") or "").strip()
+            if not entry_id:
+                return {"ok": False, "error": "entry_id 不能为空；请先用 vault_search 取得 kind=totp 的条目 ID。"}
+            # Fetch metadata with reveal=False BEFORE authorizing so denied/invalid calls never
+            # decrypt secrets or mutate `last_used_at`, and re-fetch after approval to pick up
+            # any concurrent deletion, rotation, or expiration.
+            meta = await asyncio.to_thread(self.store.get_vault_entry, entry_id, reveal=False)
+            if not meta:
+                return {"ok": False, "error": f"保险库条目 {entry_id} 不存在。"}
+            if str(meta.get("kind") or "") != "totp":
+                return {"ok": False, "error": f"条目 {entry_id} 的类型为 {meta.get('kind')}，不是 totp 2FA 令牌。"}
+            if str(meta.get("status") or "") == "expired":
+                return {"ok": False, "error": f"条目 {entry_id} 已标记为过期，无法生成动态验证码。"}
+            expected = str(args.get("site") or "").strip()
+            if expected and expected != str(meta.get("site") or ""):
+                return {"ok": False, "error": f"站点不匹配：该条目属于 {meta.get('site')}，调用方声明的是 {expected}。"}
+            label = str(meta.get("label") or "")
+            allowed, scope = await self._authorize_reference(
+                run, name, entry_id, label or entry_id, "vault"
+            )
+            if not allowed:
+                return {
+                    "ok": False,
+                    "error": "操作员未授权获取该 2FA 动态码。" if scope == "denied" else "等待授权超时，未生成 2FA 动态码。",
+                    "error_kind": "reference_not_authorized",
+                    "retryable": False,
+                }
+            try:
+                entry = await asyncio.to_thread(self.store.get_vault_entry, entry_id, reveal=True)
+            except (ValueError, KeyError) as exc:
+                return {"ok": False, "error": str(exc)}
+            if not entry:
+                return {"ok": False, "error": f"保险库条目 {entry_id} 在等待审批期间已被删除。"}
+            if str(entry.get("kind") or "") != "totp":
+                return {"ok": False, "error": f"条目 {entry_id} 的类型已变更为 {entry.get('kind')}，不是 totp 2FA 令牌。"}
+            if str(entry.get("status") or "") == "expired":
+                return {"ok": False, "error": f"条目 {entry_id} 已标记为过期，无法生成动态验证码。"}
+            if expected and expected != str(entry.get("site") or ""):
+                return {"ok": False, "error": f"站点不匹配：该条目属于 {entry.get('site')}，调用方声明的是 {expected}。"}
+            label = str(entry.get("label") or label)
+            secret = str(entry.get("secret") or "")
+            if not secret:
+                return {"ok": False, "error": f"条目 {entry_id} 缺少 TOTP 种子密钥。"}
+            run.seen_vault_secrets[entry_id] = secret
+            try:
+                totp_res = generate_totp(secret)
+            except ValueError as exc:
+                return {"ok": False, "error": str(exc)}
+            logger = getattr(self.store, "log_audit", None)
+            if callable(logger):
+                try:
+                    logger(
+                        "vault",
+                        "totp_code",
+                        {"entry_id": entry_id, "site": str(entry.get("site") or ""), "source": "agent", "run_id": run.run_id},
+                    )
+                except Exception:
+                    pass
+            ref_used_payload: dict[str, Any] = {
+                "id": entry_id,
+                "ref_kind": "vault",
+                "label": (label or str(entry.get("site") or "") or entry_id)[:160],
+                "site": str(entry.get("site") or "")[:120],
+                "entry_kind": "totp",
+                "authorization": scope,
+            }
+            acct_masked = mask_secret(str(entry.get("account") or ""))
+            if acct_masked:
+                ref_used_payload["account_masked"] = acct_masked
+            self._record_event(run, "reference_used", ref_used_payload)
+            return {
+                "ok": True,
+                "entry_id": entry_id,
+                "site": str(entry.get("site") or ""),
+                "label": label,
+                "code": totp_res["code"],
+                "remaining_seconds": totp_res["remaining_seconds"],
+                "period": totp_res["period"],
+                "digits": totp_res["digits"],
+                "authorization": scope,
             }
 
         if name == "task_checkpoint":
