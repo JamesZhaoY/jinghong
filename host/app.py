@@ -33,6 +33,7 @@ from .agent_orchestrator import (
 from .app_updater import AppReleaseChecker, read_app_version
 from .auth import AuthManager, FAILURE_DELAY, auth_disabled, client_key, request_ip
 from .camoufox_provisioner import CamoufoxProvisioner
+from .cf_temp_email import CfTempEmailError
 from .changelog import read_changelog
 from .docker_manager import DockerSandboxManager
 from .document_parser import parse_builtin_document
@@ -499,6 +500,7 @@ class MailLeasePayload(BaseModel):
     strategy: str = "cursor"
     specific_email: str = ""
     provider: str = "any"
+    domain: str = ""
 
 
 class MailQueryPayload(BaseModel):
@@ -512,6 +514,50 @@ class MailQueryPayload(BaseModel):
 class ICloudAliasPayload(BaseModel):
     account_id: str
     label: str = "jinghong"
+
+
+class DomainMailProviderPayload(BaseModel):
+    id: str = ""
+    name: str = ""
+    base_url: str
+    admin_password: str = ""
+    clear_admin_password: bool = False
+    site_password: str = ""
+    clear_site_password: bool = False
+    default_domain: str = ""
+    domains: list[str] | None = None
+    random_subdomain_domains: list[str] | None = None
+    enable_prefix: bool = True
+    enable_random_subdomain: bool = False
+    name_prefix: str = ""
+    name_length: int = 10
+    auto_create_on_lease: bool = True
+    enabled: bool = True
+    disable_admin_password_check: bool | None = None
+    server_version: str | None = None
+
+
+class DomainMailProviderTestPayload(BaseModel):
+    provider_id: str = ""
+    base_url: str
+    admin_password: str = ""
+    clear_admin_password: bool = False
+    site_password: str = ""
+    clear_site_password: bool = False
+
+
+class DomainMailCreatePayload(BaseModel):
+    provider_id: str
+    name: str = ""
+    domain: str = ""
+    label: str = ""
+    enable_prefix: bool | None = None
+    enable_random_subdomain: bool | None = None
+
+
+class DomainMailSyncPayload(BaseModel):
+    provider_id: str
+    max_count: int = 200
 
 
 class WorkspaceCleanupPayload(BaseModel):
@@ -1575,8 +1621,134 @@ def create_workbench_app(data_dir: Path | None = None) -> FastAPI:
         )
 
     @app.delete("/api/mail/accounts/{email:path}")
-    async def mail_delete_account(email: str) -> dict[str, Any]:
-        return {"deleted": store.delete_mailbox(email)}
+    async def mail_delete_account(email: str, delete_remote: bool = False) -> dict[str, Any]:
+        try:
+            return await mail_gw.delete_mailbox(email, delete_remote=delete_remote)
+        except CfTempEmailError as exc:
+            status = (
+                400
+                if exc.code
+                in ("INVALID_URL", "SSRF_BLOCKED", "INVALID_ADDRESS_ID", "INVALID_CREDENTIAL", "ADMIN_AUTH_REQUIRED")
+                else 502
+            )
+            raise HTTPException(status_code=status, detail=str(exc)) from exc
+        except Exception as exc:
+            raise HTTPException(status_code=502, detail=str(exc)) from exc
+
+    @app.get("/api/mail/domain/providers")
+    async def mail_list_domain_providers() -> dict[str, Any]:
+        return {"providers": store.list_cf_temp_email_providers()}
+
+    @app.post("/api/mail/domain/providers")
+    async def mail_save_domain_provider(payload: DomainMailProviderPayload) -> dict[str, Any]:
+        try:
+            provider = store.upsert_cf_temp_email_provider(
+                provider_id=payload.id,
+                name=payload.name,
+                base_url=payload.base_url,
+                admin_password=payload.admin_password,
+                clear_admin_password=payload.clear_admin_password,
+                site_password=payload.site_password,
+                clear_site_password=payload.clear_site_password,
+                default_domain=payload.default_domain,
+                domains=payload.domains,
+                random_subdomain_domains=payload.random_subdomain_domains,
+                enable_prefix=payload.enable_prefix,
+                enable_random_subdomain=payload.enable_random_subdomain,
+                name_prefix=payload.name_prefix,
+                name_length=payload.name_length,
+                auto_create_on_lease=payload.auto_create_on_lease,
+                enabled=payload.enabled,
+                disable_admin_password_check=payload.disable_admin_password_check,
+                server_version=payload.server_version,
+            )
+            return {"provider": provider}
+        except (ValueError, CfTempEmailError) as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.delete("/api/mail/domain/providers/{provider_id}")
+    async def mail_delete_domain_provider(provider_id: str) -> dict[str, Any]:
+        return {"deleted": store.delete_cf_temp_email_provider(provider_id)}
+
+    @app.post("/api/mail/domain/providers/test")
+    async def mail_test_domain_provider(payload: DomainMailProviderTestPayload) -> dict[str, Any]:
+        try:
+            return await mail_gw.test_cf_email_provider(
+                base_url=payload.base_url,
+                provider_id=payload.provider_id,
+                admin_password=payload.admin_password,
+                clear_admin_password=payload.clear_admin_password,
+                site_password=payload.site_password,
+                clear_site_password=payload.clear_site_password,
+            )
+        except CfTempEmailError as exc:
+            status = (
+                400
+                if exc.code
+                in (
+                    "INVALID_URL",
+                    "INVALID_SCHEME",
+                    "INVALID_PORT",
+                    "INVALID_HOST",
+                    "SSRF_BLOCKED",
+                    "INVALID_CREDENTIAL",
+                    "ADMIN_AUTH_REQUIRED",
+                )
+                else 502
+            )
+            raise HTTPException(status_code=status, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.post("/api/mail/domain/create")
+    async def mail_create_domain_address(payload: DomainMailCreatePayload) -> dict[str, Any]:
+        try:
+            return await mail_gw.create_cf_email_address(
+                payload.provider_id,
+                name=payload.name,
+                domain=payload.domain,
+                label=payload.label,
+                enable_prefix=payload.enable_prefix,
+                enable_random_subdomain=payload.enable_random_subdomain,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except CfTempEmailError as exc:
+            status = (
+                400
+                if exc.code
+                in (
+                    "ADDRESS_EXISTS",
+                    "INVALID_DOMAIN",
+                    "RANDOM_SUBDOMAIN_NOT_ALLOWED",
+                    "INVALID_URL",
+                    "SSRF_BLOCKED",
+                    "INVALID_CREDENTIAL",
+                )
+                else 502
+            )
+            raise HTTPException(status_code=status, detail=str(exc)) from exc
+        except Exception as exc:
+            raise HTTPException(status_code=502, detail=str(exc)) from exc
+
+    @app.post("/api/mail/domain/sync")
+    async def mail_sync_domain_addresses(payload: DomainMailSyncPayload) -> dict[str, Any]:
+        try:
+            return await mail_gw.sync_cf_email_addresses(
+                payload.provider_id,
+                max_count=payload.max_count,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except CfTempEmailError as exc:
+            status = (
+                400
+                if exc.code in ("INVALID_URL", "SSRF_BLOCKED", "INVALID_CREDENTIAL", "ADMIN_AUTH_REQUIRED")
+                else 502
+            )
+            raise HTTPException(status_code=status, detail=str(exc)) from exc
+        except Exception as exc:
+            raise HTTPException(status_code=502, detail=str(exc)) from exc
 
     @app.get("/api/mail/icloud/masters")
     async def mail_list_icloud_masters() -> dict[str, Any]:
@@ -1628,6 +1800,7 @@ def create_workbench_app(data_dir: Path | None = None) -> FastAPI:
                 strategy=payload.strategy,
                 specific_email=payload.specific_email,
                 provider=payload.provider,
+                domain=payload.domain,
             )
         except Exception as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc

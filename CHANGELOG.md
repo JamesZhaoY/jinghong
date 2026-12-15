@@ -3,6 +3,31 @@
 本文件记录 `jinghong` 的版本变更。每次发布同时在 GitHub Releases 打标签，
 应用内的「版本与环境 → 版本更新日志」会读取本文件。
 
+## v1.6.1 · 2026-12-15
+
+**Cloudflare 域名邮箱三引擎接入、iCloud Prime 内嵌管理台集成与安全加固**
+
+### 新增
+
+- **Cloudflare 域名邮箱引擎（兼容 `dreamhunter2333/cloudflare_temp_email`）**：
+  - 新增 `host/cf_temp_email.py` 异步客户端与全套后端管理接口（`/api/mail/domain/providers`、`test`、`create`、`sync` 及账号删除可选 `delete_remote=true`），零新增依赖，邮箱管理正式升级为 Microsoft Graph、iCloud 与 Cloudflare 域名邮箱三引擎；
+  - 支持自建 Worker API 连接探测与域名自动发现（含 `randomSubdomainDomains` 能力识别与自动保护）、管理模式自动建号、批量同步既有地址（跨页去重与分页上限兜底）、Catch-All 域名直读与单地址 JWT 3/4 段批量导入；
+  - Agent 编排工具 `mail_lease_address` 与 `mail_wait_verification` 新增 `provider="domain"` 及可选 `domain` 后缀过滤，支持 `domain` 按需动态建号与 `any` 池耗尽自动回退建号；
+  - 内置严格安全边界：仅允许公网 `https://` 标准端口与无重定向请求、DNS 解析公网 IP 固定绑定（兼容 macOS/Linux TUN 透明代理 Fake-IP 模式）、流式响应字节上限、请求头 ASCII/控制字符校验、错误消息脱敏以及密码 `v1:` 加密落盘与 URL 绑定（改地址禁止复用旧密文）。
+- **iCloud Prime 配套管理台内嵌（兼容 `JamesZhaoY/icloud-prime`）**：
+  - 在「邮箱管理 → iCloud 隐私邮箱」内集成 `iCloud Prime` 开源配套卡片、服务配置弹窗（`icloud_prime_url` / `icloud_prime_token`）与可折叠内嵌 `<iframe>` 管理台，并支持一键刷新、重新检测与新窗口打开。
+
+### 优化与安全加固
+
+- **iCloud Prime 配置与代理链路加固**：
+  - 新增 `normalize_icloud_prime_url()` 与 `validate_icloud_prime_token()`，阻断非法协议、凭据/查询串/锚点、容器侧车主机名及云元数据 IP（含 `169.254.0.0/16`、`100.100.100.200` 等）与数字/十六进制 IP 混淆；
+  - `icloud_prime_token` 升级为 `v1:` 加密存储并绑定服务地址（启动时自动迁移既有明文），修改地址时拦截旧令牌外发；代理调用统一采用安全 JSON 对象解析，Docker 回环地址改写改用 `urlsplit` 兼容无端口及 IPv6 `[::1]`，固定取件链接补充同级别 SSRF 防护。
+- **前端交互与弹窗焦点修复**：
+  - 修复全局 `Dialog` 组件因回调引用变化导致每次按键将焦点跳回首个输入框的问题；
+  - 完善域名邮箱与 iCloud Prime 面板的并发请求序保护、连通状态徽章一致性、密文损坏/绑定失配清除入口及 201 项中英文双语与静态 Demo 对齐。
+
+> 提示：本版本无 Docker 镜像层与依赖变更，运行 `v1.5.0`–`v1.6.0` 的实例可直接在「系统设置 → 版本与环境」中一键热更新。
+
 ## v1.6.0 · 2026-12-15
 
 **全新沉浸式对话体验、行内审批自动消除、快速任务切换与历史分页，以及预算控制、通知推送、TOTP 2FA 与安全审计**

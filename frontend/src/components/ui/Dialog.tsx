@@ -15,18 +15,24 @@ interface DialogProps {
 
 export function Dialog({ open, onClose, title, description, children, footer, width = 420 }: DialogProps) {
   const ref = React.useRef<HTMLDivElement>(null);
+  const onCloseRef = React.useRef(onClose);
+
+  React.useEffect(() => {
+    onCloseRef.current = onClose;
+  }, [onClose]);
+
   React.useEffect(() => {
     if (!open) return;
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape") onClose?.();
+      if (e.key === "Escape") onCloseRef.current?.();
     };
     document.addEventListener("keydown", onKey);
     const first = ref.current?.querySelector<HTMLElement>(
-      "input,textarea,select,button:not([disabled])"
+      "input:not([disabled]),textarea:not([disabled]),select:not([disabled]),button:not([disabled])"
     );
     first?.focus();
     return () => document.removeEventListener("keydown", onKey);
-  }, [open, onClose]);
+  }, [open]);
 
   if (!open) return null;
   return createPortal(

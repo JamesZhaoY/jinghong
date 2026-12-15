@@ -1,4 +1,4 @@
-import { del, get, listOf, post } from "@/lib/api";
+import { del, get, listOf, post, put } from "@/lib/api";
 
 export interface MailAccountRow {
   email: string;
@@ -11,6 +11,8 @@ export interface MailAccountRow {
   has_token?: number | boolean;
   synced_at?: number;
   last_checked_at?: number;
+  provider_id?: string;
+  can_delete_remote?: boolean;
 }
 
 export interface ICloudMaster {
@@ -18,7 +20,83 @@ export interface ICloudMaster {
   imap_host?: string;
   imap_port?: number;
   has_app_password?: boolean;
+  masked_password?: string;
   updated_at?: number;
+}
+
+export interface DomainMailProvider {
+  id: string;
+  name: string;
+  base_url: string;
+  host: string;
+  default_domain: string;
+  domains: string[];
+  random_subdomain_domains: string[];
+  enable_prefix: boolean;
+  enable_random_subdomain: boolean;
+  name_prefix: string;
+  name_length: number;
+  auto_create_on_lease: boolean;
+  enabled: boolean;
+  disable_admin_password_check: boolean;
+  server_version: string;
+  last_tested_at: number;
+  last_error: string;
+  created_at: number;
+  updated_at: number;
+  has_admin_password: boolean;
+  admin_password_state: "configured" | "missing" | "undecryptable";
+  masked_admin_password: string;
+  has_site_password: boolean;
+  site_password_state: "configured" | "missing" | "undecryptable";
+  masked_site_password: string;
+}
+
+export interface DomainProviderSavePayload {
+  id?: string;
+  name: string;
+  base_url: string;
+  admin_password: string;
+  clear_admin_password: boolean;
+  site_password: string;
+  clear_site_password: boolean;
+  default_domain: string;
+  domains?: string[];
+  random_subdomain_domains?: string[];
+  enable_prefix: boolean;
+  enable_random_subdomain: boolean;
+  name_prefix: string;
+  name_length: number;
+  auto_create_on_lease: boolean;
+  enabled: boolean;
+  disable_admin_password_check?: boolean;
+  server_version?: string;
+}
+
+export interface DomainProviderTestPayload {
+  provider_id?: string;
+  base_url: string;
+  admin_password?: string;
+  clear_admin_password?: boolean;
+  site_password?: string;
+  clear_site_password?: boolean;
+}
+
+export interface DomainProviderTestResult {
+  ok: boolean;
+  base_url: string;
+  version: string;
+  title: string;
+  domains: string[];
+  default_domains: string[];
+  random_subdomain_domains: string[];
+  prefix: string;
+  min_address_len: number;
+  max_address_len: number;
+  enable_address_expiry: boolean;
+  disable_admin_password_check: boolean;
+  admin_verified: boolean;
+  address_count: number | null;
 }
 
 export interface PrimeAccount {
@@ -27,6 +105,14 @@ export interface PrimeAccount {
   email: string;
   has_cookies: boolean;
   has_app_password: boolean;
+}
+
+export interface PrimeServiceSettings {
+  icloud_prime_url: string;
+  has_icloud_prime_token: boolean;
+  icloud_prime_token_unreadable: boolean;
+  icloud_prime_token_mismatch: boolean;
+  masked_icloud_prime_token: string;
 }
 
 export interface MailMessage {
@@ -46,8 +132,9 @@ export interface MailMessage {
 
 export interface AccountsPayload {
   total: number;
-  counts: { total: number; microsoft: number; icloud: number };
+  counts: { total: number; microsoft: number; icloud: number; domain?: number };
   icloud_masters: ICloudMaster[];
+  domain_providers?: DomainMailProvider[];
   accounts: MailAccountRow[];
 }
 
@@ -61,15 +148,18 @@ export function loadAccounts(params: { search?: string; source?: string; limit?:
 }
 
 export function importAccounts(rawText: string, defaultKind: string, icloudMasterEmail: string) {
-  return post<{ imported?: number; invalid_lines?: string[] }>("/api/mail/import", {
+  return post<{ imported?: number; invalid_lines?: (string | number)[] }>("/api/mail/import", {
     raw_text: rawText,
     default_kind: defaultKind,
     icloud_master_email: icloudMasterEmail,
   });
 }
 
-export function deleteAccount(email: string) {
-  return del<{ deleted: boolean }>(`/api/mail/accounts/${encodeURIComponent(email)}`);
+export function deleteAccount(email: string, deleteRemote = false) {
+  const suffix = deleteRemote ? "?delete_remote=true" : "";
+  return del<{ deleted: boolean; remote_deleted?: boolean }>(
+    `/api/mail/accounts/${encodeURIComponent(email)}${suffix}`
+  );
 }
 
 export async function loadMasters(): Promise<ICloudMaster[]> {
@@ -85,9 +175,75 @@ export function deleteMaster(email: string) {
   return del<{ deleted: boolean }>(`/api/mail/icloud/masters/${encodeURIComponent(email)}`);
 }
 
+export async function loadDomainProviders(): Promise<DomainMailProvider[]> {
+  const data = await get<unknown>("/api/mail/domain/providers");
+  return listOf<DomainMailProvider>(data, ["providers"]);
+}
+
+export function saveDomainProvider(payload: DomainProviderSavePayload) {
+  return post<{ provider: DomainMailProvider }>("/api/mail/domain/providers", payload);
+}
+
+export function deleteDomainProvider(providerId: string) {
+  return del<{ deleted: boolean }>(`/api/mail/domain/providers/${encodeURIComponent(providerId)}`);
+}
+
+export function testDomainProvider(payload: DomainProviderTestPayload) {
+  return post<DomainProviderTestResult>("/api/mail/domain/providers/test", payload);
+}
+
+export function createDomainAddress(payload: {
+  provider_id: string;
+  name?: string;
+  domain?: string;
+  label?: string;
+  enable_prefix?: boolean;
+  enable_random_subdomain?: boolean;
+}) {
+  return post<{ email: string; address_id?: number | null; provider_id: string; domain: string; label: string }>(
+    "/api/mail/domain/create",
+    payload
+  );
+}
+
+export function syncDomainAddresses(providerId: string, maxCount = 200) {
+  return post<{ provider_id: string; synced: number; remote_total: number }>("/api/mail/domain/sync", {
+    provider_id: providerId,
+    max_count: maxCount,
+  });
+}
+
 export async function loadPrimeAccounts(): Promise<PrimeAccount[]> {
   const data = await get<unknown>("/api/mail/icloud/prime/accounts");
   return listOf<PrimeAccount>(data, ["accounts"]);
+}
+
+export async function loadPrimeSettings(): Promise<PrimeServiceSettings> {
+  const data = await get<{ settings?: Record<string, unknown> }>("/api/system/status");
+  const st = data.settings ?? {};
+  return {
+    icloud_prime_url: String(st.icloud_prime_url || "http://127.0.0.1:8081").trim() || "http://127.0.0.1:8081",
+    has_icloud_prime_token: Boolean(st.has_icloud_prime_token),
+    icloud_prime_token_unreadable: Boolean(st.icloud_prime_token_unreadable),
+    icloud_prime_token_mismatch: Boolean(st.icloud_prime_token_mismatch),
+    masked_icloud_prime_token: String(st.masked_icloud_prime_token || ""),
+  };
+}
+
+export async function savePrimeSettings(payload: {
+  icloud_prime_url: string;
+  icloud_prime_token?: string;
+  clear_icloud_prime_token?: boolean;
+}): Promise<PrimeServiceSettings> {
+  const data = await put<{ settings?: Record<string, unknown> }>("/api/system/settings", payload);
+  const st = data.settings ?? {};
+  return {
+    icloud_prime_url: String(st.icloud_prime_url || payload.icloud_prime_url || "http://127.0.0.1:8081").trim(),
+    has_icloud_prime_token: Boolean(st.has_icloud_prime_token),
+    icloud_prime_token_unreadable: Boolean(st.icloud_prime_token_unreadable),
+    icloud_prime_token_mismatch: Boolean(st.icloud_prime_token_mismatch),
+    masked_icloud_prime_token: String(st.masked_icloud_prime_token || ""),
+  };
 }
 
 export function syncPrime(accountId: string) {
