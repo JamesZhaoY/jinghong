@@ -41,6 +41,7 @@ const META: Record<string, ToolMeta> = {
   task_checkpoint: { glyph: "⚑", get label() { return tr("任务检查点"); } },
   task_validate: { glyph: "✓", get label() { return tr("任务校验"); } },
   password_generate: { glyph: "✳", get label() { return tr("生成密码"); } },
+  identity_generate: { glyph: "◈", get label() { return tr("生成随机身份"); } },
 };
 
 const SECRET_HINT = /pass|pwd|secret|token/i;
@@ -139,6 +140,17 @@ export function describeTool(name: string, rawArgs: unknown): string {
     case "password_generate": {
       const len = a.length ? tr("{0} 位", str(a.length)) : "";
       target = [len, a.exclude_ambiguous ? tr("排除歧义") : ""].filter(Boolean).join(" · ");
+      break;
+    }
+    case "identity_generate": {
+      const cc = str(a.country_code).trim().toUpperCase();
+      const rawMin = a.min_age != null ? Number(a.min_age) : NaN;
+      const rawMax = a.max_age != null ? Number(a.max_age) : NaN;
+      const rawCnt = a.count != null ? Number(a.count) : NaN;
+      const minA = Number.isFinite(rawMin) ? rawMin : 18;
+      const maxA = Number.isFinite(rawMax) ? rawMax : 30;
+      const cnt = Number.isFinite(rawCnt) && rawCnt > 1 ? `×${rawCnt}` : "";
+      target = [cc || tr("按出口 IP"), `${minA}–${maxA}${tr("岁")}`, cnt].filter(Boolean).join(" · ");
       break;
     }
     case "vision_solve_captcha":

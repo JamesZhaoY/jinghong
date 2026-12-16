@@ -1,6 +1,6 @@
 import { tr } from "@/i18n";
 import { useEffect, useMemo, useRef, useState } from "react";
-import { ChevronsDown, ChevronsUp, Expand, Maximize, Minimize, Monitor, Power, Ratio, X } from "lucide-react";
+import { ChevronsDown, ChevronsUp, Expand, Maximize, Minimize, Monitor, Power, PowerOff, Ratio, X } from "lucide-react";
 import { get, post } from "@/lib/api";
 import { LiveDesktop } from "./LiveDesktop";
 import { useUi } from "@/stores/ui";
@@ -47,6 +47,7 @@ export function StageDrawer({ mobile }: { mobile: boolean }) {
   const [status, setStatus] = useState<StatusResp | null>(null);
   const [selected, setSelected] = useState("");
   const [starting, setStarting] = useState(false);
+  const [closingBrowser, setClosingBrowser] = useState(false);
   const stageRef = useRef<HTMLDivElement>(null);
   const [fill, setFill] = useState(true);
   const [fullscreen, setFullscreen] = useState(false);
@@ -166,6 +167,38 @@ export function StageDrawer({ mobile }: { mobile: boolean }) {
     }
   };
 
+  const closeBrowserSession = async () => {
+    if (!activeKey || closingBrowser) return;
+    setClosingBrowser(true);
+    try {
+      const sepIdx = activeKey.indexOf("::");
+      const targetRun = sepIdx >= 0 ? activeKey.slice(0, sepIdx) : base;
+      const targetBid = sepIdx >= 0 ? activeKey.slice(sepIdx + 2) : "default";
+      const res = await post<{
+        reclaimed?: { released_proxy_slots?: number[]; removed_temp_dirs?: number; cleared_har_entries?: number };
+      }>("/api/browser/close", {
+        session_id: activeKey,
+        run_id: targetRun,
+        browser_id: targetBid,
+        include_children: false,
+      });
+      const rec = res?.reclaimed;
+      const slots = rec?.released_proxy_slots?.length ?? 0;
+      toast(
+        slots > 0
+          ? tr("已关闭浏览器并回收进程、临时文件与 {0} 个代理槽位", slots)
+          : tr("已关闭浏览器并回收进程与临时资源")
+      );
+      const next = await get<StatusResp>("/api/system/status").catch(() => null);
+      if (next) setStatus(next);
+      setSelected("");
+    } catch (err: any) {
+      toast(err?.message ?? tr("关闭浏览器失败"), true);
+    } finally {
+      setClosingBrowser(false);
+    }
+  };
+
   const scaleLabel = fill ? tr("保持比例") : tr("铺满分区");
   const screenLabel = fullscreen ? tr("退出全屏") : tr("进入全屏");
   const controlsLabel = controlsOpen ? tr("收起画面工具栏") : tr("展开画面工具栏");
@@ -221,6 +254,18 @@ export function StageDrawer({ mobile }: { mobile: boolean }) {
               </button>
             ))}
           </div>
+          {ready && (
+            <button
+              type="button"
+              className="grid size-8 shrink-0 place-items-center rounded-md text-tx2 hover:bg-danger/15 hover:text-danger disabled:opacity-45"
+              aria-label={tr("关闭浏览器并回收资源")}
+              title={tr("关闭浏览器进程并回收内存、代理槽位与临时文件")}
+              disabled={closingBrowser}
+              onClick={() => void closeBrowserSession()}
+            >
+              <PowerOff size={15} strokeWidth={1.7} />
+            </button>
+          )}
           {ready && (
             <button
               type="button"

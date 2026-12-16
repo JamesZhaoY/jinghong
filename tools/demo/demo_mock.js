@@ -446,6 +446,81 @@
 
     step("user_message", { content: prompt || "演示：还原目标接口的签名参数并验证登录链路。" }, 60);
 
+    // Interactive adaptive HITL demo trajectories (enables trying all 6 HITL card styles in Demo mode).
+    const pText = String(prompt || "");
+    const hitlCases = [
+      {
+        re: /多选|multi_choice/i,
+        payload: {
+          title: "选择导出格式",
+          reason: "请选择需要导出的结果格式（可多选，或自定义其他格式）",
+          hitl_kind: "multi_choice",
+          options: [
+            { value: "json", label: "JSON 结构化数据", description: "适合程序二次处理", recommended: true },
+            { value: "csv", label: "CSV 表格", description: "适合 Excel / 表格分析" },
+          ],
+          allow_custom: true,
+        },
+      },
+      {
+        re: /单选|选择方案|邮箱方案|hitl_choice/i,
+        payload: {
+          title: "选择邮箱方案",
+          reason: "请选择本次注册任务使用的邮箱引擎",
+          hitl_kind: "choice",
+          options: [
+            { value: "domain", label: "Cloudflare 域名邮箱", description: "自动按需创建独立域名地址", recommended: true },
+            { value: "icloud", label: "iCloud 隐私邮箱", description: "使用 Hide-My-Email 池" },
+          ],
+          allow_custom: true,
+        },
+      },
+      {
+        re: /确认提交|确认操作|hitl_confirm/i,
+        payload: {
+          title: "请确认敏感操作",
+          reason: "是否确认继续提交该笔配置变更？",
+          hitl_kind: "confirm",
+        },
+      },
+      {
+        re: /访问口令|密码输入|hitl_secret/i,
+        payload: {
+          title: "输入访问口令",
+          reason: "请输入目标系统的临时访问口令（仅用于本次鉴权，不会明文留存）",
+          hitl_kind: "input",
+          secret: true,
+          placeholder: "请输入临时口令…",
+        },
+      },
+      {
+        re: /短信验证码|输入验证码|hitl_otp/i,
+        payload: {
+          title: "输入 6 位验证码",
+          reason: "请输入手机/邮箱收到的 6 位动态验证码",
+          hitl_kind: "otp",
+          code_length: 6,
+          show_browser: false,
+        },
+      },
+      {
+        re: /滑块验证|人工接管|hitl_browser/i,
+        payload: {
+          title: "浏览器人工接管",
+          reason: "页面出现 Cloudflare Turnstile 滑块验证，请打开实时浏览器完成后继续",
+          hitl_kind: "browser",
+          show_browser: true,
+          browser_id: "default",
+        },
+      },
+    ];
+    const matchedHitl = hitlCases.find((c) => c.re.test(pText));
+    if (matchedHitl) {
+      step("thinking", { step: 1, model: providers[0].model, msg_id: "m1" }, 120);
+      step("waiting_for_human", matchedHitl.payload, 140);
+      return events;
+    }
+
     step("thinking", { step: 1, model: providers[0].model, msg_id: "m1" }, 500);
     step(
       "reasoning",
@@ -567,6 +642,9 @@
     folders: clone(folders),
     mailAccounts: clone(mailAccounts),
     domainProviders: clone(domainProviders),
+    uploads: new Map(),
+    browserSessions: {},
+    pendingHitlSecret: new Map(),
     sessions: clone(sessions),
     settings: {
       icloud_prime_url: "http://127.0.0.1:8081",
@@ -609,8 +687,8 @@
       docker: {
         online: true,
         sandbox_reachable: true,
-        sandbox: { browser_sessions: {}, cpu_percent: 6.2, mem_used_mb: 812 },
-        gateway: { online: true, slots_active: 1 },
+        sandbox: { browser_sessions: clone(demo.browserSessions), cpu_percent: 6.2, mem_used_mb: 812 },
+        gateway: { online: true, slots_active: Math.max(1, Object.keys(demo.browserSessions).length) },
       },
       mail_counts: {
         total: demo.mailAccounts.length,
@@ -690,9 +768,15 @@
     }
   }
 
-  function startReplay(runId, prompt) {
+  function startReplay(runId, prompt, attachments) {
     stopReplay();
     const events = buildTrajectory(runId, prompt);
+    if (Array.isArray(attachments) && attachments.length && events.length && events[0].kind === "user_message") {
+      events[0] = {
+        ...events[0],
+        payload: { ...events[0].payload, attachments: clone(attachments) },
+      };
+    }
     let idx = 0;
     const tick = () => {
       if (idx >= events.length) {
@@ -701,6 +785,11 @@
       }
       const item = events[idx];
       idx += 1;
+      if (item.kind === "waiting_for_human") {
+        const r = demo.runs.find((x) => x.id === runId);
+        if (r) r.status = "waiting_for_human";
+        demo.pendingHitlSecret.set(runId, Boolean(item.payload && item.payload.secret));
+      }
       emit("agent_event", { run_id: runId, kind: item.kind, ...item.payload });
       const next = events[idx];
       const wait = next ? Math.max(40, Math.min(1400, next.delay - item.delay)) : 0;
@@ -717,7 +806,7 @@
     const route = `/${seg.join("/")}`;
     let body = {};
     try {
-      body = opts && opts.body ? JSON.parse(opts.body) : {};
+      body = opts && typeof opts.body === "string" ? JSON.parse(opts.body) : {};
     } catch (_) {
       body = {};
     }
@@ -1187,12 +1276,17 @@
     if (seg[1] === "agent" && seg[2] === "runs" && seg[3] && seg[4] === "steer" && method === "POST") {
       const rid = seg[3];
       const steerId = randomId("steer_");
-      const content = String(body.content || "").trim();
+      const rawContent = String(body.content || "").trim();
+      const attached = (Array.isArray(body.attachment_ids) ? body.attachment_ids : [])
+        .map((id) => demo.uploads.get(String(id)))
+        .filter(Boolean);
+      const content = rawContent || (attached.length ? "请查看我补充上传的附件。" : "");
       if (!content) return jsonResponse({ detail: "插话内容不能为空" }, 400);
       const ts = Date.now() / 1000;
-      emit("agent_event", { run_id: rid, kind: "user_steer", steer_id: steerId, content, queued: true, ts });
+      const attField = attached.length ? { attachments: clone(attached) } : {};
+      emit("agent_event", { run_id: rid, kind: "user_steer", steer_id: steerId, content, queued: true, ts, ...attField });
       setTimeout(() => {
-        emit("agent_event", { run_id: rid, kind: "steer_applied", steer_ids: [steerId], count: 1, content, ts: Date.now() / 1000 });
+        emit("agent_event", { run_id: rid, kind: "steer_applied", steer_ids: [steerId], count: 1, content, ts: Date.now() / 1000, ...attField });
       }, 350);
       return jsonResponse({ ok: true, run_id: rid, steer_id: steerId, queued: 1 });
     }
@@ -1351,14 +1445,87 @@
       }
       return jsonResponse(payload);
     }
+    if (route === "/api/agent/uploads" && method === "POST") {
+      const hdrs = (opts && opts.headers) || {};
+      const rawHeaderName = String(hdrs["X-Upload-Filename"] || hdrs["x-upload-filename"] || "upload.bin");
+      let rawName = rawHeaderName;
+      try {
+        rawName = decodeURIComponent(rawHeaderName);
+      } catch (_) {
+        rawName = rawHeaderName;
+      }
+      const blob = opts && opts.body instanceof Blob ? opts.body : new Blob([String((opts && opts.body) || "")]);
+      const ctype = String(blob.type || hdrs["Content-Type"] || "application/octet-stream").toLowerCase();
+      const isImg = /^image\/(png|jpeg|gif|webp)$/.test(ctype) || /\.(png|jpe?g|gif|webp)$/i.test(rawName);
+      const id = `up_${Math.random().toString(16).slice(2, 14).padEnd(12, "0")}`;
+      let previewUrl = `/api/agent/uploads/${id}`;
+      if (isImg) {
+        previewUrl = await new Promise((resolve) => {
+          const reader = new FileReader();
+          reader.onload = () => resolve(String(reader.result || ""));
+          reader.onerror = () => resolve(`/api/agent/uploads/${id}`);
+          reader.readAsDataURL(blob);
+        });
+      }
+      const meta = {
+        id,
+        kind: isImg ? "image" : "file",
+        name: rawName,
+        mime_type: isImg ? (ctype.startsWith("image/") ? ctype : "image/png") : ctype,
+        size: blob.size || 0,
+        sandbox_path: `/sandbox/workspace/uploads/${id}/${rawName}`,
+        url: previewUrl,
+        is_text: !isImg,
+      };
+      demo.uploads.set(id, meta);
+      return jsonResponse({ attachment: clone(meta) });
+    }
+    if (seg[0] === "api" && seg[1] === "agent" && seg[2] === "uploads" && seg[3]) {
+      const uid = seg[3];
+      if (method === "DELETE") {
+        return jsonResponse({ deleted: demo.uploads.delete(uid), id: uid });
+      }
+      const meta = demo.uploads.get(uid);
+      if (!meta) return jsonResponse({ detail: "上传附件不存在" }, 404);
+      return jsonResponse({ attachment: clone(meta) });
+    }
+    if (route === "/api/browser/close" && method === "POST") {
+      const targetSid = String(body.session_id || "").trim();
+      const targetRun = String(body.run_id || "").trim();
+      const closedList = [];
+      for (const key of Object.keys(demo.browserSessions)) {
+        if (
+          (targetSid && key === targetSid) ||
+          (body.include_children && targetRun && (key === targetRun || key.startsWith(`${targetRun}::`)))
+        ) {
+          delete demo.browserSessions[key];
+          closedList.push(key);
+        }
+      }
+      return jsonResponse({
+        closed: true,
+        closed_sessions: closedList.length ? closedList : [targetSid || "default::default"],
+        reclaimed: {
+          released_proxy_slots: [1],
+          closed_proxy_connections: 1,
+          cleared_har_entries: 0,
+          killed_orphan_pids: 0,
+          removed_temp_dirs: 1,
+        },
+      });
+    }
     if (route === "/api/agent/start") {
       const runId = body.run_id && String(body.run_id).startsWith("run_") ? body.run_id : randomId("run_");
       demo.currentRunId = runId;
+      const effPrompt = String(body.prompt || "").trim() || "请查看并分析我上传的附件。";
+      const attached = (Array.isArray(body.attachment_ids) ? body.attachment_ids : [])
+        .map((id) => demo.uploads.get(String(id)))
+        .filter(Boolean);
       let run = demo.runs.find((r) => r.id === runId);
       if (!run) {
         run = {
           id: runId,
-          title: (body.prompt || "新任务").slice(0, 24),
+          title: effPrompt.slice(0, 24),
           status: "running",
           folder_id: body.folder_id || "",
           is_pinned: false,
@@ -1372,7 +1539,7 @@
       } else {
         run.status = "running";
       }
-      startReplay(runId, body.prompt);
+      startReplay(runId, effPrompt, attached);
       return jsonResponse({ run_id: runId, status: "running", title: run.title, folder_id: run.folder_id });
     }
     if (seg[0] === "api" && seg[1] === "agent" && seg[2] === "runs" && seg[3] && seg.length === 4) {
@@ -1421,13 +1588,66 @@
     }
     if (seg[0] === "api" && seg[1] === "agent" && seg[2] === "runs" && seg[4] === "stop") {
       stopReplay();
-      const run = demo.runs.find((r) => r.id === seg[3]);
+      const rid = seg[3];
+      const run = demo.runs.find((r) => r.id === rid);
       if (run) run.status = "stopped";
-      return jsonResponse({ run_id: seg[3], status: "stopped" });
+      const stopReason = "已由操作员手动停止任务。";
+      emit("agent_event", {
+        run_id: rid,
+        kind: "status_change",
+        status: "stopped",
+        stop_code: "user_stopped",
+        reason: stopReason,
+        note: stopReason,
+        hint: "可输入「继续」从当前进度恢复执行。",
+        ts: Date.now() / 1000,
+      });
+      return jsonResponse({ run_id: rid, status: "stopped", stop_code: "user_stopped", reason: stopReason });
     }
     if (seg[0] === "api" && seg[1] === "agent" && seg[2] === "runs" && seg[4] === "resume") {
-      const run = demo.runs.find((r) => r.id === seg[3]);
-      return jsonResponse({ run_id: seg[3], status: run ? run.status : "completed" });
+      const rid = seg[3];
+      const run = demo.runs.find((r) => r.id === rid);
+      const isSecret = Boolean(demo.pendingHitlSecret.get(rid));
+      demo.pendingHitlSecret.delete(rid);
+      const action = String(body.action || "submit");
+      const selected = Array.isArray(body.selected) ? body.selected : [];
+      const customText = String(body.custom_text || "");
+      const note = String(body.note || "");
+      if (run) run.status = "running";
+      const safeNote = isSecret ? "***" : note;
+      const safeCustom = isSecret ? "***" : customText;
+      const summaryParts = [`action=${action}`];
+      if (selected.length && !isSecret) summaryParts.push(`selected=[${selected.join(",")}]`);
+      if (safeCustom) summaryParts.push(`custom=${safeCustom}`);
+      if (safeNote) summaryParts.push(`note=${safeNote}`);
+      setTimeout(() => {
+        emit("agent_event", {
+          run_id: rid,
+          kind: "human_resumed",
+          action,
+          ...(selected.length && !isSecret ? { selected } : {}),
+          ...(safeCustom ? { custom_text: safeCustom } : {}),
+          note: safeNote,
+          ts: Date.now() / 1000,
+        });
+        emit("agent_event", {
+          run_id: rid,
+          kind: "assistant_delta",
+          step: 2,
+          msg_id: `m_res_${Date.now()}`,
+          delta: `已收到人工确认（${summaryParts.join(" · ")}），任务已完成。`,
+          ts: Date.now() / 1000,
+        });
+        emit("agent_event", {
+          run_id: rid,
+          kind: "task_completion",
+          status: "completed",
+          validation: "passed",
+          ts: Date.now() / 1000,
+        });
+        if (run) run.status = "completed";
+      }, 60);
+      return jsonResponse({ run_id: rid, status: "running" });
     }
     if (seg[0] === "api" && seg[1] === "agent" && seg[2] === "runs" && seg[3] && seg[4] === "browser-preview" && method === "GET") {
       return jsonResponse({ preview: null });
@@ -1648,7 +1868,22 @@
       return jsonResponse({ removed });
     }
     if (route === "/api/sandbox/fs/delete") return jsonResponse({ ok: true });
-    if (route === "/api/browser/start") return jsonResponse({ ok: true, note: "演示环境不会启动浏览器。" });
+    if (route === "/api/browser/start") {
+      const rid = String(body.run_id || "default").trim() || "default";
+      const bid = String(body.browser_id || "default").trim() || "default";
+      const sid = String(body.session_id || `${rid}::${bid}`).trim();
+      const info = {
+        ok: true,
+        session_id: sid,
+        run_id: rid,
+        browser_id: bid,
+        running: true,
+        display: ":99",
+        current_url: "https://acme-example.com",
+      };
+      demo.browserSessions[sid] = info;
+      return jsonResponse(info);
+    }
 
     return notFound(route);
   };

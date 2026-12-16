@@ -1,13 +1,102 @@
 import { tr } from "@/i18n";
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
-import { ArrowDown, ArrowUp, ChevronDown, ChevronUp, Loader2, Search, X } from "lucide-react";
+import {
+  AlertOctagon,
+  AlertTriangle,
+  ArrowDown,
+  ArrowUp,
+  ChevronDown,
+  ChevronUp,
+  CircleStop,
+  Loader2,
+  PauseCircle,
+  Search,
+  X,
+} from "lucide-react";
 import { useUi } from "@/stores/ui";
 import { useRunSlice } from "@/stores/events";
+import type { StopReasonInfo } from "@/lib/types";
 import { useTurnViews } from "./eventsView";
 import { loadOlderHistory } from "./runHistory";
 import { TurnCard } from "./TurnCard";
 
 const CHUNK = 30;
+
+function stopReasonHeading(info: StopReasonInfo): string {
+  switch (info.code) {
+    case "user_stopped":
+      return tr("任务已手动停止");
+    case "budget_exceeded":
+      return tr("触及预算上限，任务已暂停");
+    case "max_steps":
+      return tr("达到最大步数上限，任务已暂停");
+    case "max_tokens_truncated":
+      return tr("输出触及长度上限，任务已停止");
+    case "empty_turn":
+      return tr("模型返回空回复，任务已停止");
+    case "server_restarted":
+      return tr("服务重启导致任务中断");
+    case "validation_failed":
+      return tr("验收未通过");
+    case "runtime_error":
+    default:
+      return tr("任务执行异常中断");
+  }
+}
+
+function StopReasonBanner({ info }: { info: StopReasonInfo }) {
+  const isDanger =
+    info.code === "runtime_error" ||
+    info.code === "max_tokens_truncated" ||
+    info.code === "empty_turn";
+  const isAmber =
+    info.code === "budget_exceeded" ||
+    info.code === "max_steps" ||
+    info.code === "server_restarted" ||
+    info.code === "validation_failed";
+
+  const cardCls = isDanger
+    ? "border-danger/32 bg-[linear-gradient(180deg,rgba(232,102,115,.10),rgba(232,102,115,.03))]"
+    : isAmber
+      ? "border-amber/32 bg-[linear-gradient(180deg,rgba(227,165,74,.10),rgba(227,165,74,.03))]"
+      : "border-line-strong bg-panel2/80";
+  const headCls = isDanger ? "text-danger" : isAmber ? "text-amber" : "text-tx2";
+
+  return (
+    <div
+      data-stop-reason-card
+      data-stop-code={info.code}
+      role="status"
+      className={`rounded-[10px] border px-3.5 py-2.5 ${cardCls}`}
+    >
+      <div className={`flex flex-wrap items-center gap-1.5 text-[11.5px] font-medium ${headCls}`}>
+        {isDanger ? (
+          <AlertOctagon size={14} strokeWidth={1.8} className="shrink-0" />
+        ) : info.code === "budget_exceeded" || info.code === "max_steps" ? (
+          <PauseCircle size={14} strokeWidth={1.8} className="shrink-0" />
+        ) : isAmber ? (
+          <AlertTriangle size={14} strokeWidth={1.8} className="shrink-0" />
+        ) : (
+          <CircleStop size={14} strokeWidth={1.8} className="shrink-0" />
+        )}
+        <span>{stopReasonHeading(info)}</span>
+        {info.errorType && (
+          <span className="rounded border border-danger/25 bg-danger/10 px-1.5 py-px font-mono text-[9.5px] text-danger/90">
+            {info.errorType}
+          </span>
+        )}
+      </div>
+      <p className="mt-1 whitespace-pre-wrap text-[12px] leading-relaxed text-tx [overflow-wrap:anywhere]">
+        {info.message}
+      </p>
+      {info.hint && (
+        <p className="mt-1 text-[11px] leading-relaxed text-tx3 [overflow-wrap:anywhere]">
+          {info.hint}
+        </p>
+      )}
+    </div>
+  );
+}
 
 export function Thread({ runId, findOpen, children }: { runId: string; findOpen: boolean; children?: ReactNode }) {
   const { turns } = useTurnViews(runId);
@@ -215,7 +304,7 @@ export function Thread({ runId, findOpen, children }: { runId: string; findOpen:
     el.scrollTop = el.scrollHeight;
     lastScrollTopRef.current = el.scrollTop;
     if (turns.length > 0) initialSettledRef.current = true;
-  }, [turns, stick, findOpen, loadingOlder]);
+  }, [turns, slice?.stopReason, stick, findOpen, loadingOlder]);
 
   const showAllLoaded = expanded || findOpen || Boolean(slice?.historyWindow);
   const visible = showAllLoaded ? turns : turns.slice(-CHUNK);
@@ -310,6 +399,13 @@ export function Thread({ runId, findOpen, children }: { runId: string; findOpen:
                 />
               </div>
             ))}
+            {slice?.stopReason &&
+              (slice.status === "stopped" ||
+                slice.status === "error" ||
+                slice.status === "validation_failed" ||
+                slice.stopReason.code === "max_steps") && (
+                <StopReasonBanner info={slice.stopReason} />
+              )}
             {loadingInitial && (
               <div className="flex items-center justify-center gap-2 py-12 text-[11.5px] text-tx3">
                 <Loader2 size={14} className="animate-spin text-accent" aria-hidden="true" />

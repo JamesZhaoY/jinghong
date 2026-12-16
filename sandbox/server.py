@@ -71,9 +71,34 @@ async def lifespan(_app: FastAPI):
     configure_browser_desktop()
     for sub in ("workspace", "tmp", "artifacts"):
         (SANDBOX_ROOT / sub).mkdir(parents=True, exist_ok=True)
-    yield
-    await camoufox_pool.close_all()
-    await rea_client.stop()
+    idle_ttl = float(os.environ.get("SANDBOX_BROWSER_IDLE_TTL_SEC", "1800") or 1800)
+    reaper_task: asyncio.Task[Any] | None = None
+
+    async def _idle_reaper() -> None:
+        while True:
+            await asyncio.sleep(60.0)
+            try:
+                reaped = await camoufox_pool.reap_idle_sessions(idle_ttl_sec=idle_ttl)
+                for sid in reaped:
+                    protocol_pool.clear_session(sid)
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                log_exception("sandbox._idle_reaper", exc)
+
+    if idle_ttl > 0:
+        reaper_task = asyncio.create_task(_idle_reaper())
+    try:
+        yield
+    finally:
+        if reaper_task is not None and not reaper_task.done():
+            reaper_task.cancel()
+            try:
+                await reaper_task
+            except asyncio.CancelledError:
+                pass
+        await camoufox_pool.close_all()
+        await rea_client.stop()
 
 
 app = FastAPI(title="jinghong Air-Gapped Sandbox Runtime", lifespan=lifespan)
@@ -393,12 +418,16 @@ async def browser_close(req: BrowserSessionRequest | None = None) -> dict[str, A
     sid = normalize_session_key(req.session_id if req else "")
     run_id = (req.run_id if req else "").strip()
     include_children = bool(req.include_children) if req else False
-    closed_keys = await camoufox_pool.close_session(sid, run_id=run_id, include_children=include_children)
+    closed_keys, reclaimed = await camoufox_pool.close_session_detailed(
+        sid, run_id=run_id, include_children=include_children
+    )
     cleared_jars = protocol_pool.clear_session(sid, run_id=run_id, include_children=include_children)
+    reclaimed["cleared_cookie_jars"] = len(cleared_jars)
     return {
         "closed": bool(closed_keys or cleared_jars),
         "closed_sessions": closed_keys,
         "cleared_cookie_jars": cleared_jars,
+        "reclaimed": reclaimed,
         "session_id": sid,
     }
 

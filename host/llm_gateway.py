@@ -658,6 +658,22 @@ class UnifiedLLMGateway:
 
             raise ValueError(f"Unsupported AI provider protocol: {protocol}")
 
+    @staticmethod
+    def _extract_user_images(msg: dict[str, Any]) -> list[tuple[str, str]]:
+        """Extract validated `(mime_type, data_b64)` tuples attached transiently to a user message."""
+        raw = msg.get("images")
+        if not isinstance(raw, list):
+            return []
+        out: list[tuple[str, str]] = []
+        for item in raw:
+            if not isinstance(item, dict):
+                continue
+            mime = str(item.get("mime_type") or "").strip().lower()
+            b64 = str(item.get("data_b64") or "").strip()
+            if mime in ("image/png", "image/jpeg", "image/gif", "image/webp") and b64:
+                out.append((mime, b64))
+        return out
+
     # =========================================================================
     # 1. OpenAI Chat Completions (`/chat/completions`) — Non-Stream & Stream
     # =========================================================================
@@ -695,7 +711,17 @@ class UnifiedLLMGateway:
         for idx, m in enumerate(messages):
             role = m["role"]
             if role == "user":
-                wire_msgs.append({"role": "user", "content": m.get("content", "")})
+                user_imgs = self._extract_user_images(m)
+                text_val = str(m.get("content") or "")
+                if user_imgs:
+                    parts: list[dict[str, Any]] = []
+                    if text_val:
+                        parts.append({"type": "text", "text": text_val})
+                    for mime, b64 in user_imgs:
+                        parts.append({"type": "image_url", "image_url": {"url": f"data:{mime};base64,{b64}"}})
+                    wire_msgs.append({"role": "user", "content": parts})
+                else:
+                    wire_msgs.append({"role": "user", "content": text_val})
             elif role == "assistant":
                 am: dict[str, Any] = {"role": "assistant", "content": m.get("content") or ""}
                 # Preserve reasoning_content within the active user turn for DeepSeek thinking-mode tool loops
@@ -915,7 +941,17 @@ class UnifiedLLMGateway:
         for m in messages:
             role = m["role"]
             if role == "user":
-                input_items.append({"role": "user", "content": m.get("content", "")})
+                user_imgs = self._extract_user_images(m)
+                text_val = str(m.get("content") or "")
+                if user_imgs:
+                    parts: list[dict[str, Any]] = []
+                    if text_val:
+                        parts.append({"type": "input_text", "text": text_val})
+                    for mime, b64 in user_imgs:
+                        parts.append({"type": "input_image", "image_url": f"data:{mime};base64,{b64}"})
+                    input_items.append({"role": "user", "content": parts})
+                else:
+                    input_items.append({"role": "user", "content": text_val})
             elif role == "assistant":
                 if m.get("content"):
                     input_items.append({"role": "assistant", "content": m["content"]})
@@ -1144,11 +1180,16 @@ class UnifiedLLMGateway:
         for m in messages:
             role = m["role"]
             if role == "user":
-                text_block = {"type": "text", "text": str(m.get("content") or "")}
+                user_imgs = self._extract_user_images(m)
+                user_blocks: list[dict[str, Any]] = [
+                    {"type": "image", "source": {"type": "base64", "media_type": mime, "data": b64}}
+                    for mime, b64 in user_imgs
+                ]
+                user_blocks.append({"type": "text", "text": str(m.get("content") or "")})
                 if anth_msgs and anth_msgs[-1]["role"] == "user" and isinstance(anth_msgs[-1]["content"], list):
-                    anth_msgs[-1]["content"].append(text_block)
+                    anth_msgs[-1]["content"].extend(user_blocks)
                 else:
-                    anth_msgs.append({"role": "user", "content": [text_block]})
+                    anth_msgs.append({"role": "user", "content": user_blocks})
             elif role == "assistant":
                 blocks: list[dict[str, Any]] = []
                 if m.get("content"):
@@ -1380,11 +1421,14 @@ class UnifiedLLMGateway:
         for m in messages:
             role = m["role"]
             if role == "user":
-                text_part = {"text": str(m.get("content") or "")}
+                user_imgs = self._extract_user_images(m)
+                user_parts: list[dict[str, Any]] = [{"text": str(m.get("content") or "")}]
+                for mime, b64 in user_imgs:
+                    user_parts.append({"inlineData": {"mimeType": mime, "data": b64}})
                 if contents and contents[-1]["role"] == "user" and isinstance(contents[-1].get("parts"), list):
-                    contents[-1]["parts"].append(text_part)
+                    contents[-1]["parts"].extend(user_parts)
                 else:
-                    contents.append({"role": "user", "parts": [text_part]})
+                    contents.append({"role": "user", "parts": user_parts})
             elif role == "assistant":
                 parts: list[dict[str, Any]] = []
                 if m.get("content"):

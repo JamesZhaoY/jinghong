@@ -165,8 +165,8 @@ async def probe_slot(slot_id: int) -> dict[str, Any]:
 @app.post("/slots/{slot_id}/release", dependencies=[Depends(verify_internal_token)])
 async def release_slot(slot_id: int) -> dict[str, Any]:
     try:
-        slot = proxy_pool.release_slot(slot_id)
-        return {"slot": slot.to_public_dict()}
+        slot, closed_connections = proxy_pool.release_slot_with_stats(slot_id)
+        return {"slot": slot.to_public_dict(), "closed_connections": closed_connections}
     except KeyError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
 

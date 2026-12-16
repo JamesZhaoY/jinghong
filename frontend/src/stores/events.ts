@@ -1,6 +1,21 @@
 import { tr } from "@/i18n";
 import { create } from "zustand";
-import type { BudgetLimits, ChatReference, Prompt, RunStatus, ToolCall, Turn, TurnStep } from "@/lib/types";
+import type {
+  BudgetLimits,
+  ChatAttachment,
+  ChatReference,
+  HitlKind,
+  HitlOption,
+  HitlResumePayload,
+  HitlSpec,
+  Prompt,
+  RunStatus,
+  StopReasonCode,
+  StopReasonInfo,
+  ToolCall,
+  Turn,
+  TurnStep,
+} from "@/lib/types";
 import { ApiError, post } from "@/lib/api";
 import { toast } from "./toast";
 import { isToolResultFailure } from "@/chat/toolMeta";
@@ -185,6 +200,7 @@ interface RunSlice {
   browserPreviews?: Record<string, BrowserPreviewState>;
   resolvedProposalIds?: Record<string, true>;
   lastBudgetMessage?: string;
+  stopReason?: StopReasonInfo | null;
   toolCallsCount: number;
   usage: RunUsageState;
   status: RunStatus;
@@ -219,6 +235,7 @@ const emptySlice = (): RunSlice => ({
   browserPreviews: {},
   resolvedProposalIds: {},
   lastBudgetMessage: "",
+  stopReason: null,
   toolCallsCount: 0,
   usage: emptyUsage(),
   status: "idle",
@@ -263,7 +280,7 @@ interface EventsState {
     historyWindow?: RawHistoryWindow,
     opts?: { keepLoading?: boolean }
   ) => void;
-  resume: (runId: string, note: string) => Promise<boolean>;
+  resume: (runId: string, noteOrPayload: string | HitlResumePayload) => Promise<boolean>;
   resolveReference: (runId: string, decision: "approve" | "deny", scope: "once" | "session", requestId?: string) => Promise<boolean>;
   reset: (runId: string) => void;
 }
@@ -292,11 +309,180 @@ function nowTs() {
   return Date.now() / 1000;
 }
 
-// Older runs appended an `[操作员手动引用]` block to the user message; strip it from the
-// visible prompt text while preserving the ids as structured reference chips.
+// Older runs appended `[操作员手动引用]` and uploaded-attachment turns append `[用户上传附件]`;
+// strip both internal blocks from the visible prompt text while preserving chips/thumbnails.
 function stripOperatorNote(text: string) {
-  const at = text.indexOf("\n\n[操作员手动引用]");
-  return at >= 0 ? text.slice(0, at) : text;
+  let cut = text.length;
+  for (const marker of ["\n\n[操作员手动引用]", "\n\n[用户上传附件]"]) {
+    const at = text.indexOf(marker);
+    if (at >= 0 && at < cut) cut = at;
+  }
+  return cut < text.length ? text.slice(0, cut) : text;
+}
+
+function normalizeOneChatAttachment(raw: unknown): ChatAttachment | null {
+  if (!raw || typeof raw !== "object") return null;
+  const item = raw as Record<string, unknown>;
+  const id = String(item.id ?? "").trim();
+  const name = String(item.name ?? "").trim();
+  if (!id || !name) return null;
+  const kind = item.kind === "image" ? "image" : "file";
+  const rawUrl = String(item.url ?? "").trim() || `/api/agent/uploads/${encodeURIComponent(id)}`;
+  const safeUrl =
+    rawUrl.startsWith("/api/agent/uploads/") || /^data:image\/(?:png|jpeg|gif|webp);base64,/i.test(rawUrl)
+      ? rawUrl
+      : `/api/agent/uploads/${encodeURIComponent(id)}`;
+  return {
+    id,
+    kind,
+    name,
+    mimeType: String(item.mimeType ?? item.mime_type ?? "application/octet-stream"),
+    size: Number(item.size ?? 0) || 0,
+    ...(item.sandboxPath || item.sandbox_path
+      ? { sandboxPath: String(item.sandboxPath ?? item.sandbox_path) }
+      : {}),
+    url: safeUrl,
+    ...(kind === "image" && item.width ? { width: Number(item.width) || 0 } : {}),
+    ...(kind === "image" && item.height ? { height: Number(item.height) || 0 } : {}),
+    ...(item.isText !== undefined || item.is_text !== undefined
+      ? { isText: Boolean(item.isText ?? item.is_text) }
+      : {}),
+  };
+}
+
+function mergeChatAttachments(
+  existing: ChatAttachment[] | undefined,
+  incoming: ChatAttachment[],
+): ChatAttachment[] {
+  const out = existing ? [...existing] : [];
+  const seen = new Set(out.map((item) => item.id));
+  for (const item of incoming) {
+    if (!seen.has(item.id)) {
+      seen.add(item.id);
+      out.push(item);
+    }
+  }
+  return out;
+}
+
+function normalizeChatAttachments(raw: unknown): ChatAttachment[] {
+  if (!Array.isArray(raw)) return [];
+  return mergeChatAttachments(
+    undefined,
+    raw.map(normalizeOneChatAttachment).filter((x): x is ChatAttachment => x !== null),
+  );
+}
+
+const VALID_STOP_CODES = new Set<StopReasonCode>([
+  "user_stopped",
+  "budget_exceeded",
+  "max_steps",
+  "max_tokens_truncated",
+  "empty_turn",
+  "server_restarted",
+  "runtime_error",
+  "validation_failed",
+  "unknown",
+]);
+
+function normalizeStopCode(raw: unknown): StopReasonCode | undefined {
+  if (typeof raw !== "string") return undefined;
+  const clean = raw.trim().toLowerCase() as StopReasonCode;
+  return VALID_STOP_CODES.has(clean) ? clean : undefined;
+}
+
+function defaultStopReasonForStatus(status: RunStatus): StopReasonInfo | null {
+  if (status === "stopped") {
+    return {
+      code: "user_stopped",
+      message: tr("任务已停止。"),
+      hint: tr("可输入「继续」从当前进度恢复执行。"),
+    };
+  }
+  if (status === "error") {
+    return {
+      code: "runtime_error",
+      message: tr("任务在执行过程中发生异常并中断。"),
+      hint: tr("可检查上方工具步骤或模型配置后，输入「继续」重试。"),
+    };
+  }
+  if (status === "validation_failed") {
+    return {
+      code: "validation_failed",
+      message: tr("验收未通过，请核对结果（或输入「继续」补全校验）。"),
+    };
+  }
+  return null;
+}
+
+function mergeStopReason(
+  prev: StopReasonInfo | null,
+  ev: Record<string, unknown>,
+  fallbackCode: StopReasonCode,
+  fallbackMessage: string,
+  fallbackHint?: string,
+): StopReasonInfo {
+  const code = normalizeStopCode(ev.stop_code) ?? fallbackCode;
+  const message = String(ev.error ?? ev.reason ?? ev.message ?? ev.note ?? "").trim() || fallbackMessage;
+  const hint = String(ev.hint ?? "").trim() || (prev && prev.code === code ? prev.hint : undefined) || fallbackHint;
+  const errorType = String(ev.error_type ?? "").trim() || (prev && prev.code === code ? prev.errorType : undefined);
+  const ts = Number(ev.ts || 0) || prev?.ts || undefined;
+  return {
+    code,
+    message,
+    ...(hint ? { hint } : {}),
+    ...(errorType ? { errorType } : {}),
+    ...(ts ? { ts } : {}),
+  };
+}
+
+const VALID_HITL_KINDS = new Set<HitlKind>(["choice", "multi_choice", "confirm", "input", "otp", "browser"]);
+
+function normalizeHitlSpec(ev: Record<string, unknown>, fallbackTs = 0): HitlSpec {
+  const reason = String(ev.reason || ev.note || tr("需要人工确认"));
+  const rawKind = typeof ev.kind === "string" ? ev.kind.trim().toLowerCase() : "";
+  const hitlKind =
+    typeof ev.hitl_kind === "string" && VALID_HITL_KINDS.has(ev.hitl_kind as HitlKind)
+      ? (ev.hitl_kind as HitlKind)
+      : VALID_HITL_KINDS.has(rawKind as HitlKind)
+        ? (rawKind as HitlKind)
+        : undefined;
+  const rawOpts = Array.isArray(ev.options) ? ev.options : [];
+  const options: HitlOption[] = [];
+  for (const opt of rawOpts) {
+    if (typeof opt === "string" && opt.trim()) {
+      options.push({ value: opt.trim(), label: opt.trim() });
+    } else if (opt && typeof opt === "object") {
+      const o = opt as Record<string, unknown>;
+      const label = String(o.label ?? o.value ?? "").trim();
+      const value = String(o.value ?? label).trim();
+      if (!value) continue;
+      options.push({
+        value,
+        label: label || value,
+        ...(o.description ? { description: String(o.description) } : {}),
+        ...(o.recommended ? { recommended: true } : {}),
+      });
+    }
+  }
+  const hitlBid = typeof ev.browser_id === "string" && ev.browser_id.trim() ? ev.browser_id.trim() : undefined;
+  return {
+    reason,
+    note: "",
+    at: Number(ev.ts || fallbackTs || 0),
+    ...(ev.title ? { title: String(ev.title) } : {}),
+    ...(hitlKind ? { kind: hitlKind } : {}),
+    ...(options.length ? { options } : {}),
+    ...(ev.allow_custom !== undefined ? { allowCustom: Boolean(ev.allow_custom) } : {}),
+    ...(ev.allow_skip !== undefined ? { allowSkip: Boolean(ev.allow_skip) } : {}),
+    ...(ev.show_browser !== undefined ? { showBrowser: Boolean(ev.show_browser) } : {}),
+    ...(ev.placeholder ? { placeholder: String(ev.placeholder) } : {}),
+    ...(ev.submit_label ? { submitLabel: String(ev.submit_label) } : {}),
+    ...(ev.cancel_label ? { cancelLabel: String(ev.cancel_label) } : {}),
+    ...(ev.secret ? { secret: true } : {}),
+    ...(typeof ev.code_length === "number" ? { codeLength: ev.code_length } : {}),
+    ...(hitlBid ? { browserId: hitlBid } : {}),
+  };
 }
 
 const STEER_PREFIX = "[操作员运行中插话纠偏]";
@@ -668,16 +854,18 @@ export const useEvents = create<EventsState>((set, get) => ({
     })),
   reset: (runId) =>
     set((s) => ({ byRun: { ...s.byRun, [runId]: emptySlice() } })),
-  resume: async (runId, note) => {
+  resume: async (runId, noteOrPayload) => {
     const current = get().byRun[runId];
     if (current?.status !== "waiting_for_human" || current.resuming) return false;
     const handoff = lastAssistant(current.turns)?.hitl;
     const setBusy = (resuming: boolean) => set((state) => ({
       byRun: { ...state.byRun, [runId]: { ...state.byRun[runId], resuming } },
     }));
+    const body: HitlResumePayload =
+      typeof noteOrPayload === "string" ? { note: noteOrPayload } : { ...noteOrPayload };
     setBusy(true);
     try {
-      await post(`/api/agent/runs/${encodeURIComponent(runId)}/resume`, { note });
+      await post(`/api/agent/runs/${encodeURIComponent(runId)}/resume`, body);
       const latest = get().byRun[runId];
       if (latest.status === "waiting_for_human" && lastAssistant(latest.turns)?.hitl === handoff) {
         get().apply(runId, { kind: "human_resumed", ts: nowTs() });
@@ -697,6 +885,16 @@ export const useEvents = create<EventsState>((set, get) => ({
                 ...slice,
                 turns: clearedTurns,
                 status: slice.status === "waiting_for_human" ? "stopped" : slice.status,
+                ...(slice.status === "waiting_for_human"
+                  ? {
+                      stopReason: {
+                        code: "server_restarted" as const,
+                        message: tr("当前会话已停止或因服务重启中断，无法恢复上一次人工等待。"),
+                        hint: tr("可直接输入「继续」基于最新进度重新执行。"),
+                        ts: nowTs(),
+                      },
+                    }
+                  : {}),
               },
             },
           };
@@ -750,6 +948,16 @@ export const useEvents = create<EventsState>((set, get) => ({
                   slice.status === "waiting_for_human" && !stillWaiting
                     ? (error.status === 404 ? "stopped" : "running")
                     : slice.status,
+                ...(slice.status === "waiting_for_human" && !stillWaiting && error.status === 404
+                  ? {
+                      stopReason: {
+                        code: "server_restarted" as const,
+                        message: tr("当前会话已停止或因服务重启中断，无法提交上一次授权请求。"),
+                        hint: tr("可直接输入「继续」基于最新进度重新执行。"),
+                        ts: nowTs(),
+                      },
+                    }
+                  : {}),
               },
             },
           };
@@ -794,6 +1002,7 @@ export const useEvents = create<EventsState>((set, get) => ({
     let orphanUsedRefs: ChatReference[] = [];
     let pendingPickedRefs: ChatReference[] = [];
     let lastBudgetMessage = "";
+    let stopReason: StopReasonInfo | null = null;
     for (const ev of list) {
       if (!ev || typeof ev !== "object" || !ev.kind) continue;
       seen.set(keyOf(runId, ev), Date.now());
@@ -817,6 +1026,7 @@ export const useEvents = create<EventsState>((set, get) => ({
       }
       if (ev.kind === "user_message") {
         lastBudgetMessage = "";
+        stopReason = null;
         const ts = Number(ev.ts) || 0;
         const rawUserText = String(ev.content ?? ev.text ?? "");
         const evRefs = mergeChatReferences(
@@ -908,13 +1118,7 @@ export const useEvents = create<EventsState>((set, get) => ({
       }
       if (ev.kind === "waiting_for_human") {
         inferred = "waiting_for_human";
-        const hitlBid = typeof ev.browser_id === "string" && ev.browser_id.trim() ? ev.browser_id.trim() : undefined;
-        handoff = {
-          reason: String(ev.reason || ev.note || tr("需要人工确认")),
-          note: "",
-          at: Number(ev.ts || 0),
-          ...(hitlBid ? { browserId: hitlBid } : {}),
-        };
+        handoff = normalizeHitlSpec(ev);
       }
       if (ev.kind === "reference_requested") {
         inferred = "waiting_for_human";
@@ -933,18 +1137,78 @@ export const useEvents = create<EventsState>((set, get) => ({
           inferred = "running";
         }
       }
-      if (ev.kind === "human_resumed") inferred = "running";
+      if (ev.kind === "human_resumed") {
+        inferred = "running";
+        stopReason = null;
+      }
+      if (ev.kind === "recovery_interrupted") {
+        inferred = "stopped";
+        stopReason = mergeStopReason(
+          stopReason,
+          ev,
+          "server_restarted",
+          tr("服务重启导致任务中断；未自动重放操作。"),
+          tr("继续前请先核对外部实时状态，确认无误后再输入「继续」。"),
+        );
+      }
       if (ev.kind === "status_change" && ev.status) {
         inferred = ev.status === "error" && String(inferred) === "validation_failed" ? "validation_failed" : ev.status;
+        if (inferred === "running" || inferred === "waiting_for_human") {
+          stopReason = null;
+        } else if (inferred === "completed") {
+          stopReason = ev.stop_code === "max_steps"
+            ? mergeStopReason(stopReason, ev, "max_steps", tr("已达到本轮最大执行步数上限，任务暂停。"))
+            : null;
+        } else if (inferred === "stopped" || inferred === "error" || inferred === "validation_failed") {
+          const hasExplicit = Boolean(String(ev.reason ?? ev.note ?? "").trim() || ev.stop_code);
+          if (hasExplicit) {
+            const fallbackCode: StopReasonCode =
+              inferred === "error" ? "runtime_error" : inferred === "validation_failed" ? "validation_failed" : "user_stopped";
+            stopReason = mergeStopReason(
+              stopReason,
+              ev,
+              fallbackCode,
+              defaultStopReasonForStatus(inferred)?.message ?? tr("任务已停止。"),
+            );
+          } else if (!stopReason) {
+            stopReason = defaultStopReasonForStatus(inferred);
+          }
+        }
       }
       if (ev.kind === "budget_exceeded") {
         inferred = "stopped";
         lastBudgetMessage = String(ev.message || "");
+        stopReason = mergeStopReason(
+          stopReason,
+          ev,
+          "budget_exceeded",
+          tr("已达到本轮执行预算上限，任务暂停。"),
+          tr("可输入「继续」再开启一轮预算，或在会话右上角调高预算上限。"),
+        );
       }
       if (ev.kind === "task_completion") {
         inferred = ev.validation === "failed" ? "validation_failed" : (ev.status || "completed");
+        if (inferred === "validation_failed") {
+          stopReason = mergeStopReason(
+            stopReason,
+            ev,
+            "validation_failed",
+            tr("验收未通过，请核对结果（或输入「继续」补全校验）。"),
+          );
+        } else if (inferred === "completed" && stopReason?.code !== "max_steps") {
+          stopReason = null;
+        }
       }
-      if (ev.kind === "error" || ev.kind === "failure_breaker") inferred = "error";
+      if (ev.kind === "error") {
+        inferred = "error";
+        stopReason = mergeStopReason(
+          stopReason,
+          ev,
+          "runtime_error",
+          tr("任务在执行过程中发生异常并中断。"),
+        );
+      }
+      if (ev.kind === "failure_breaker") inferred = "error";
       const activeRound = eventRounds[eventRounds.length - 1];
       if (activeRound) {
         activeRound.status = inferred;
@@ -960,6 +1224,13 @@ export const useEvents = create<EventsState>((set, get) => ({
       if (inferred !== "waiting_for_human") handoff = undefined;
     }
     const runStatus = status === "error" && inferred === "validation_failed" ? "validation_failed" : (status ?? inferred);
+    if (runStatus === "running" || runStatus === "waiting_for_human") {
+      stopReason = null;
+    } else if (runStatus === "completed" && stopReason?.code !== "max_steps") {
+      stopReason = null;
+    } else if ((runStatus === "stopped" || runStatus === "error" || runStatus === "validation_failed") && !stopReason) {
+      stopReason = defaultStopReasonForStatus(runStatus);
+    }
     const turns: Turn[] = [];
     const history = Array.isArray(messages) ? messages : [];
     const toolResultById = new Map<string, { content: string; name: string }>();
@@ -982,7 +1253,8 @@ export const useEvents = create<EventsState>((set, get) => ({
         const strippedNote = stripOperatorNote(rawContent);
         const { text, steered: prefixSteered } = stripSteerPrefix(strippedNote);
         const steered = Boolean(message?.steered) || prefixSteered;
-        if (!text.trim() || (!steered && /^\[(?:熔断|恢复信息|系统|内部|提示)/.test(text))) continue;
+        const userAtts = normalizeChatAttachments(message?.attachments);
+        if ((!text.trim() && userAtts.length === 0) || (!steered && /^\[(?:熔断|恢复信息|系统|内部|提示)/.test(text))) continue;
         const userRefs = mergeChatReferences(
           normalizeChatReferences(message?.references),
           parseOperatorReferences(rawContent),
@@ -996,6 +1268,7 @@ export const useEvents = create<EventsState>((set, get) => ({
           steps: [],
           ...(steered ? { steered: true } : {}),
           ...(userRefs.length ? { references: userRefs } : {}),
+          ...(userAtts.length ? { attachments: userAtts } : {}),
           ts: Number(message?.ts ?? 0),
         });
       } else if (role === "assistant") {
@@ -1095,6 +1368,7 @@ export const useEvents = create<EventsState>((set, get) => ({
           const sid = String(ev.steer_id ?? "");
           if (sid && !resolvedSteerIds.has(sid) && !pendingSteers.some((item) => item.steerId === sid)) {
             const steerRefs = normalizeChatReferences(ev.references);
+            const steerAtts = normalizeChatAttachments(ev.attachments);
             pendingSteers.push({
               id: `u_steer_${sid}`,
               role: "user",
@@ -1106,6 +1380,7 @@ export const useEvents = create<EventsState>((set, get) => ({
               steerPending: true,
               steerId: sid,
               ...(steerRefs.length ? { references: steerRefs } : {}),
+              ...(steerAtts.length ? { attachments: steerAtts } : {}),
               ts: Number(ev.ts ?? 0),
             });
           }
@@ -1300,6 +1575,7 @@ export const useEvents = create<EventsState>((set, get) => ({
           turns,
           pendingSteers,
           lastBudgetMessage,
+          stopReason,
           toolCallsCount,
           status: runStatus,
           startedAt: latestRequestAt,
@@ -1524,7 +1800,8 @@ export const useEvents = create<EventsState>((set, get) => ({
         const strippedNote = stripOperatorNote(rawContent);
         const { text, steered: prefixSteered } = stripSteerPrefix(strippedNote);
         const steered = Boolean(message?.steered) || prefixSteered;
-        if (!text.trim() || (!steered && /^\[(?:熔断|恢复信息|系统|内部|提示)/.test(text))) continue;
+        const userAtts = normalizeChatAttachments(message?.attachments);
+        if ((!text.trim() && userAtts.length === 0) || (!steered && /^\[(?:熔断|恢复信息|系统|内部|提示)/.test(text))) continue;
         const userRefs = mergeChatReferences(
           normalizeChatReferences(message?.references),
           parseOperatorReferences(rawContent),
@@ -1538,6 +1815,7 @@ export const useEvents = create<EventsState>((set, get) => ({
           steps: [],
           ...(steered ? { steered: true } : {}),
           ...(userRefs.length ? { references: userRefs } : {}),
+          ...(userAtts.length ? { attachments: userAtts } : {}),
           ts: Number(message?.ts ?? 0),
         });
       } else if (role === "assistant") {
@@ -1718,6 +1996,7 @@ export const useEvents = create<EventsState>((set, get) => ({
     let pendingSteers = (cur.pendingSteers ?? []).slice();
     let browserPreviews = { ...(cur.browserPreviews ?? {}) };
     let lastBudgetMessage = cur.lastBudgetMessage ?? "";
+    let stopReason: StopReasonInfo | null = cur.stopReason ?? null;
     const latest = turns.length - 1;
     if (latest >= 0) turns[latest] = { ...turns[latest] };
     let status = cur.status;
@@ -1741,6 +2020,7 @@ export const useEvents = create<EventsState>((set, get) => ({
       case "thinking": {
         status = "running";
         activity = "thinking";
+        stopReason = null;
         const t = pushAssistant();
         const { steps } = ensureStepForEvent(t, ev, { createNew: true });
         t.steps = steps;
@@ -1754,12 +2034,14 @@ export const useEvents = create<EventsState>((set, get) => ({
         checkpoint = null;
         pendingSteers = [];
         lastBudgetMessage = "";
+        stopReason = null;
         const rawUserText = String(ev.content ?? ev.text ?? "");
         const cleanText = stripOperatorNote(rawUserText);
         const userRefs = mergeChatReferences(
           normalizeChatReferences(ev.references),
           parseOperatorReferences(rawUserText),
         );
+        const userAtts = normalizeChatAttachments(ev.attachments);
         const prevRound = planRounds[planRounds.length - 1];
         if (prevRound && !terminalStatuses.has(prevRound.status)) {
           prevRound.status = "completed";
@@ -1789,6 +2071,7 @@ export const useEvents = create<EventsState>((set, get) => ({
           tools: [],
           steps: [],
           ...(userRefs.length ? { references: userRefs } : {}),
+          ...(userAtts.length ? { attachments: userAtts } : {}),
           ts: startedAt,
         });
         break;
@@ -1963,13 +2246,7 @@ export const useEvents = create<EventsState>((set, get) => ({
         const t = pushAssistant();
         t.steps = stopStepsStreaming(t, Number(ev.ts) || nowTs());
         t.streaming = false;
-        const hitlBid = typeof ev.browser_id === "string" && ev.browser_id.trim() ? ev.browser_id.trim() : undefined;
-        t.hitl = {
-          reason: String(ev.reason || tr("需要人工确认")),
-          note: "",
-          at: Number(ev.ts) || nowTs(),
-          ...(hitlBid ? { browserId: hitlBid } : {}),
-        };
+        t.hitl = normalizeHitlSpec(ev, nowTs());
         status = "waiting_for_human";
         break;
       }
@@ -2002,6 +2279,7 @@ export const useEvents = create<EventsState>((set, get) => ({
         }
         if (matched || !hasAnyRef) {
           status = "running";
+          stopReason = null;
         }
         break;
       }
@@ -2020,6 +2298,7 @@ export const useEvents = create<EventsState>((set, get) => ({
         }
         if (matched || !hasAnyRef) {
           status = "running";
+          stopReason = null;
           toast(tr("引用授权已超时，任务继续执行"));
         }
         break;
@@ -2029,6 +2308,7 @@ export const useEvents = create<EventsState>((set, get) => ({
           if (turns[i].hitl) turns[i] = { ...turns[i], hitl: undefined };
         }
         status = "running";
+        stopReason = null;
         break;
       }
       case "user_steer": {
@@ -2037,6 +2317,7 @@ export const useEvents = create<EventsState>((set, get) => ({
         const ts = Number(ev.ts) || nowTs();
         const steerText = stripOperatorNote(String(ev.content ?? ev.text ?? ""));
         const steerRefs = normalizeChatReferences(ev.references);
+        const steerAtts = normalizeChatAttachments(ev.attachments);
         const steerId = String(ev.steer_id ?? "");
         if (!steerId || !pendingSteers.some((item) => item.steerId === steerId)) {
           pendingSteers.push({
@@ -2050,6 +2331,7 @@ export const useEvents = create<EventsState>((set, get) => ({
             steerPending: true,
             ...(steerId ? { steerId } : {}),
             ...(steerRefs.length ? { references: steerRefs } : {}),
+            ...(steerAtts.length ? { attachments: steerAtts } : {}),
             ts,
           });
         }
@@ -2080,14 +2362,20 @@ export const useEvents = create<EventsState>((set, get) => ({
             (acc, item) => mergeChatReferences(acc, item.references ?? []),
             []
           );
+          const mergedAtts = matched.reduce<ChatAttachment[]>(
+            (acc, item) => mergeChatAttachments(acc, item.attachments ?? []),
+            []
+          );
           turns.push({
             ...matched[matched.length - 1],
             text: matched.map((item) => item.text).filter(Boolean).join("\n\n"),
             steerPending: false,
             ...(mergedRefs.length ? { references: mergedRefs } : {}),
+            ...(mergedAtts.length ? { attachments: mergedAtts } : {}),
           });
         } else if (ev.content) {
           const steerRefs = normalizeChatReferences(ev.references);
+          const steerAtts = normalizeChatAttachments(ev.attachments);
           const firstId = Array.isArray(ev.steer_ids) && ev.steer_ids[0] ? String(ev.steer_ids[0]) : "";
           turns.push({
             id: `u_steer_${firstId || Math.random().toString(36).slice(2, 8)}`,
@@ -2100,6 +2388,7 @@ export const useEvents = create<EventsState>((set, get) => ({
             steerPending: false,
             ...(firstId ? { steerId: firstId } : {}),
             ...(steerRefs.length ? { references: steerRefs } : {}),
+            ...(steerAtts.length ? { attachments: steerAtts } : {}),
             ts,
           });
         }
@@ -2153,9 +2442,30 @@ export const useEvents = create<EventsState>((set, get) => ({
         status = "stopped";
         pendingSteers = [];
         lastBudgetMessage = String(ev.message || "");
+        stopReason = mergeStopReason(
+          stopReason,
+          ev,
+          "budget_exceeded",
+          tr("已达到本轮执行预算上限，任务暂停。"),
+          tr("可输入「继续」再开启一轮预算，或在会话右上角调高预算上限。"),
+        );
         const t = cloneLastAssistant(turns);
         if (t) t.streaming = false;
         if (ev.message) toast(String(ev.message), true);
+        break;
+      }
+      case "recovery_interrupted": {
+        status = "stopped";
+        pendingSteers = [];
+        stopReason = mergeStopReason(
+          stopReason,
+          ev,
+          "server_restarted",
+          tr("服务重启导致任务中断；未自动重放操作。"),
+          tr("继续前请先核对外部实时状态，确认无误后再输入「继续」。"),
+        );
+        const t = cloneLastAssistant(turns);
+        if (t) t.streaming = false;
         break;
       }
       case "usage": {
@@ -2189,8 +2499,29 @@ export const useEvents = create<EventsState>((set, get) => ({
         break;
       }
       case "status_change": {
-        const next = String(ev.status ?? "");
-        if (next) status = next as RunStatus;
+        const next = String(ev.status ?? "") as RunStatus;
+        if (next) status = next;
+        if (next === "running" || next === "waiting_for_human") {
+          stopReason = null;
+        } else if (next === "completed") {
+          stopReason = ev.stop_code === "max_steps"
+            ? mergeStopReason(stopReason, ev, "max_steps", tr("已达到本轮最大执行步数上限，任务暂停。"))
+            : null;
+        } else if (next === "stopped" || next === "error" || next === "validation_failed") {
+          const hasExplicit = Boolean(String(ev.reason ?? ev.note ?? "").trim() || ev.stop_code);
+          if (hasExplicit) {
+            const fallbackCode: StopReasonCode =
+              next === "error" ? "runtime_error" : next === "validation_failed" ? "validation_failed" : "user_stopped";
+            stopReason = mergeStopReason(
+              stopReason,
+              ev,
+              fallbackCode,
+              defaultStopReasonForStatus(next)?.message ?? tr("任务已停止。"),
+            );
+          } else if (!stopReason) {
+            stopReason = defaultStopReasonForStatus(next);
+          }
+        }
         break;
       }
       case "task_checkpoint": {
@@ -2267,15 +2598,36 @@ export const useEvents = create<EventsState>((set, get) => ({
         }
         break;
       }
-      case "failure_breaker":
+      case "failure_breaker": {
+        status = "error";
+        const t = cloneLastAssistant(turns);
+        if (t) t.streaming = false;
+        break;
+      }
       case "error": {
         status = "error";
+        stopReason = mergeStopReason(
+          stopReason,
+          ev,
+          "runtime_error",
+          tr("任务在执行过程中发生异常并中断。"),
+        );
         const t = cloneLastAssistant(turns);
         if (t) t.streaming = false;
         break;
       }
       case "task_completion": {
         status = (ev.validation === "failed" ? "validation_failed" : String(ev.status ?? "completed")) as RunStatus;
+        if (status === "validation_failed") {
+          stopReason = mergeStopReason(
+            stopReason,
+            ev,
+            "validation_failed",
+            tr("验收未通过，请核对结果（或输入「继续」补全校验）。"),
+          );
+        } else if (status === "completed" && stopReason?.code !== "max_steps") {
+          stopReason = null;
+        }
         const t = cloneLastAssistant(turns);
         if (t) t.streaming = false;
         break;
@@ -2307,7 +2659,7 @@ export const useEvents = create<EventsState>((set, get) => ({
       if (terminal) latestRound.endedAt ||= endedAt;
     }
     set((s) => ({
-      byRun: { ...s.byRun, [runId]: { ...cur, turns, pendingSteers, browserPreviews, resolvedProposalIds, lastBudgetMessage, status, startedAt, endedAt, usage, pendingProposals: pending, toolCallsCount, checkpoint, planRounds, activity, historyWindow } },
+      byRun: { ...s.byRun, [runId]: { ...cur, turns, pendingSteers, browserPreviews, resolvedProposalIds, lastBudgetMessage, stopReason, status, startedAt, endedAt, usage, pendingProposals: pending, toolCallsCount, checkpoint, planRounds, activity, historyWindow } },
     }));
   },
 }));

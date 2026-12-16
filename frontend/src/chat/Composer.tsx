@@ -1,19 +1,39 @@
 import { tr } from "@/i18n";
 import { useEffect, useRef, useState } from "react";
-import { ArrowUp, Bot, Check, ChevronUp, FileText, KeyRound, Paperclip, Square, X } from "lucide-react";
+import {
+  ArrowUp,
+  Bot,
+  Check,
+  ChevronUp,
+  FileText,
+  ImagePlus,
+  KeyRound,
+  Loader2,
+  Paperclip,
+  Square,
+  X,
+} from "lucide-react";
 import { post } from "@/lib/api";
 import { useRuns } from "@/stores/runs";
 import { toast } from "@/stores/toast";
 import { useEvents, useRunSlice } from "@/stores/events";
 import { useChatProviders, useSelectedProvider } from "@/stores/chatProviders";
 import { useAttachments, type AttachmentRef } from "@/stores/attachments";
+import { useChatUploads, type PendingChatUpload } from "@/stores/uploads";
 import { FollowUpChips } from "@/chat/FollowUpChips";
 import { ReferencePicker } from "@/chat/ReferencePicker";
 import type { ReferenceRef, Turn } from "@/lib/types";
 
-// Stable empty array: zustand v5 compares selector output by reference, and a fresh
+// Stable empty arrays: zustand v5 compares selector output by reference, and a fresh
 // `[]` per snapshot makes React 19 re-render forever (error #185).
 const EMPTY_PICKS: AttachmentRef[] = [];
+const EMPTY_UPLOADS: PendingChatUpload[] = [];
+
+function fmtUploadSize(bytes: number): string {
+  if (bytes < 1024) return `${bytes}B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(bytes < 10 * 1024 ? 1 : 0)}KB`;
+  return `${(bytes / (1024 * 1024)).toFixed(1)}MB`;
+}
 
 function lastReference(turns?: Turn[]): ReferenceRef | undefined {
   if (!turns) return undefined;
@@ -38,8 +58,10 @@ export function Composer({ runId, draftKey, folderId, text, setText, onStart }: 
   onStart: (id: string) => void;
 }) {
   const ref = useRef<HTMLTextAreaElement>(null);
+  const fileInputRef = useRef<HTMLInputElement>(null);
   const composing = useRef(false);
   const [sending, setSending] = useState(false);
+  const [dragActive, setDragActive] = useState(false);
   const providers = useChatProviders((state) => state.providers);
   const [providerId, setProviderId] = useState("");
   const [providerOpen, setProviderOpen] = useState(false);
@@ -48,6 +70,10 @@ export function Composer({ runId, draftKey, folderId, text, setText, onStart }: 
   const composerKey = runId || draftKey;
   const picks = useAttachments((state) => state.byComposer[composerKey] ?? EMPTY_PICKS);
   const clearPicks = useAttachments((state) => state.clear);
+  const uploads = useChatUploads((state) => state.byComposer[composerKey] ?? EMPTY_UPLOADS);
+  const clearUploads = useChatUploads((state) => state.clear);
+  const uploadingCount = uploads.filter((item) => item.status === "uploading").length;
+  const readyUploads = uploads.filter((item) => item.status === "ready" && item.attachment?.id);
   const runSlice = useRunSlice(runId);
   // A pending citation gate owns the run: the composer must not resume it with free text.
   const pendingReference = useEvents((state) => Boolean(lastReference(state.byRun[runId]?.turns)));
@@ -87,8 +113,13 @@ export function Composer({ runId, draftKey, folderId, text, setText, onStart }: 
 
   const send = async (overridePrompt?: string) => {
     const prompt = (overridePrompt !== undefined ? overridePrompt : text).trim();
-    if (!prompt || sending || runSlice?.resuming || pendingReference) return;
     const clearDraft = overridePrompt === undefined;
+    const attachmentIds = clearDraft ? readyUploads.map((item) => item.attachment!.id) : [];
+    if (clearDraft && uploadingCount > 0) {
+      toast(tr("附件仍在上传中，请稍候"), true);
+      return;
+    }
+    if ((!prompt && attachmentIds.length === 0) || sending || runSlice?.resuming || pendingReference) return;
     if (running) {
       if (!runId) return;
       setSending(true);
@@ -96,10 +127,12 @@ export function Composer({ runId, draftKey, folderId, text, setText, onStart }: 
         await post(`/api/agent/runs/${encodeURIComponent(runId)}/steer`, {
           content: prompt,
           reference_targets: clearDraft ? picks.map((pick) => ({ id: pick.id, kind: pick.kind })) : [],
+          attachment_ids: attachmentIds,
         });
         if (clearDraft) {
           setText("");
           clearPicks(composerKey);
+          clearUploads(composerKey);
         }
         toast(tr("已插入纠偏指令，将在下一步生效"));
       } catch (err: any) {
@@ -113,6 +146,10 @@ export function Composer({ runId, draftKey, folderId, text, setText, onStart }: 
     setSending(true);
     try {
       if (status === "waiting_for_human") {
+        if (attachmentIds.length > 0) {
+          toast(tr("等待人工确认期间请先完成上方交互卡片，暂不支持直接随确认附带文件"), true);
+          return;
+        }
         if (await useEvents.getState().resume(target, prompt) && clearDraft) setText("");
         return;
       }
@@ -122,10 +159,12 @@ export function Composer({ runId, draftKey, folderId, text, setText, onStart }: 
         folder_id: folderId,
         provider_id: effectiveProviderId,
         reference_targets: clearDraft ? picks.map((pick) => ({ id: pick.id, kind: pick.kind })) : [],
+        attachment_ids: attachmentIds,
       });
       if (clearDraft) {
         setText("");
         clearPicks(composerKey);
+        clearUploads(composerKey);
       }
       if (res?.run_id && res.run_id !== runId) onStart(res.run_id);
       void loadRuns();
@@ -136,12 +175,36 @@ export function Composer({ runId, draftKey, folderId, text, setText, onStart }: 
     }
   };
 
+  const handleFilesSelected = (fileList: FileList | File[] | null | undefined) => {
+    if (!fileList) return;
+    const files = Array.from(fileList).filter(Boolean);
+    if (!files.length) return;
+    void useChatUploads.getState().uploadFiles(composerKey, files);
+  };
+
   const stop = async () => {
     if (!runId) return;
     try {
-      const res = await post<{ persisted?: boolean; persist_warning?: string }>(
-        `/api/agent/runs/${encodeURIComponent(runId)}/stop`
-      );
+      const res = await post<{
+        status?: string;
+        stop_code?: string;
+        reason?: string;
+        persisted?: boolean;
+        persist_warning?: string;
+      }>(`/api/agent/runs/${encodeURIComponent(runId)}/stop`);
+      if (res?.status === "stopped") {
+        const evStore = useEvents.getState();
+        if (evStore.byRun[runId]?.status !== "stopped") {
+          evStore.apply(runId, {
+            kind: "status_change",
+            status: "stopped",
+            stop_code: res.stop_code || "user_stopped",
+            reason: res.reason || tr("已由操作员手动停止任务。"),
+            hint: tr("可输入「继续」从当前进度恢复执行。"),
+            ts: Date.now() / 1000,
+          });
+        }
+      }
       if (res?.persisted === false && res?.persist_warning) {
         toast(res.persist_warning, true);
       } else {
@@ -220,7 +283,45 @@ export function Composer({ runId, draftKey, folderId, text, setText, onStart }: 
           disabled={sending || Boolean(runSlice?.resuming) || pendingReference}
           onSendPrompt={(prompt) => void send(prompt)}
         />
-        <div className="relative w-full rounded-[14px] border border-line-strong bg-panel2 transition-colors duration-150 focus-within:border-accent/45">
+        <div
+          className={`relative w-full rounded-[14px] border bg-panel2 transition-colors duration-150 focus-within:border-accent/45 ${
+            dragActive ? "border-accent/80 ring-2 ring-accent/25" : "border-line-strong"
+          }`}
+          onDragOver={(e) => {
+            if (Array.from(e.dataTransfer.types).includes("Files")) {
+              e.preventDefault();
+              setDragActive(true);
+            }
+          }}
+          onDragLeave={(e) => {
+            if (!e.currentTarget.contains(e.relatedTarget as Node | null)) {
+              setDragActive(false);
+            }
+          }}
+          onDrop={(e) => {
+            if (!e.dataTransfer.files?.length) return;
+            e.preventDefault();
+            setDragActive(false);
+            handleFilesSelected(e.dataTransfer.files);
+          }}
+        >
+        <input
+          ref={fileInputRef}
+          type="file"
+          multiple
+          className="hidden"
+          onChange={(e) => {
+            handleFilesSelected(e.target.files);
+            e.target.value = "";
+          }}
+        />
+        {dragActive && (
+          <div className="pointer-events-none absolute inset-0 z-30 grid place-items-center rounded-[14px] bg-accent/10 backdrop-blur-[1px]">
+            <span className="rounded-lg border border-accent/45 bg-elev/95 px-3 py-1.5 text-[11.5px] font-medium text-accent shadow-sm">
+              {tr("松开以上传图片或文件")}
+            </span>
+          </div>
+        )}
         {pickerOpen && (
           <>
             <button
@@ -245,8 +346,8 @@ export function Composer({ runId, draftKey, folderId, text, setText, onStart }: 
             </div>
           </>
         )}
-        {picks.length > 0 && (
-          <div className="flex flex-wrap gap-1.5 px-2.5 pt-2">
+        {(picks.length > 0 || uploads.length > 0) && (
+          <div className="flex flex-wrap items-center gap-1.5 px-2.5 pt-2">
             {picks.map((pick) => (
               <span
                 key={pick.id}
@@ -265,6 +366,54 @@ export function Composer({ runId, draftKey, folderId, text, setText, onStart }: 
                 </button>
               </span>
             ))}
+            {uploads.map((item) => {
+              const imgSrc = item.kind === "image" ? item.previewUrl || item.attachment?.url : "";
+              return (
+                <span
+                  key={item.localId}
+                  data-upload-chip={item.attachment?.id || item.localId}
+                  className={`inline-flex max-w-[240px] items-center gap-1.5 rounded-lg border px-1.5 py-1 text-[10.5px] ${
+                    item.status === "error"
+                      ? "border-danger/45 bg-danger/10 text-danger"
+                      : "border-line bg-elev text-tx2"
+                  }`}
+                  title={item.error || `${item.name} · ${fmtUploadSize(item.size)}`}
+                >
+                  {imgSrc ? (
+                    <img
+                      src={imgSrc}
+                      alt={item.name}
+                      className="h-7 w-7 flex-none rounded object-cover"
+                    />
+                  ) : (
+                    <span className="grid h-6 w-6 flex-none place-items-center rounded bg-panel2 text-accent">
+                      <FileText size={12} strokeWidth={1.7} />
+                    </span>
+                  )}
+                  <span className="min-w-0">
+                    <span className="block truncate font-medium text-tx">{item.name}</span>
+                    <span className="block font-mono text-[9px] text-tx3">
+                      {item.status === "uploading"
+                        ? tr("上传中…")
+                        : item.status === "error"
+                          ? tr("上传失败")
+                          : fmtUploadSize(item.size)}
+                    </span>
+                  </span>
+                  {item.status === "uploading" && (
+                    <Loader2 size={11} className="flex-none animate-spin text-accent" />
+                  )}
+                  <button
+                    type="button"
+                    aria-label={tr("移除附件")}
+                    className="grid place-items-center rounded text-tx3 hover:text-tx"
+                    onClick={() => useChatUploads.getState().remove(composerKey, item.localId)}
+                  >
+                    <X size={11} strokeWidth={1.9} />
+                  </button>
+                </span>
+              );
+            })}
           </div>
         )}
         <textarea
@@ -278,7 +427,7 @@ export function Composer({ runId, draftKey, folderId, text, setText, onStart }: 
               : running
                 ? tr("任务运行中，输入插话纠偏指令（将在下一步生效）…")
                 : status === "waiting_for_human"
-                  ? tr("填写验证码或说明，jinghong 会据此继续…")
+                  ? tr("也可在此补充说明以继续任务…")
                   : tr("输入指令，或按 ⌘K 打开命令面板…")
           }
           rows={1}
@@ -293,6 +442,23 @@ export function Composer({ runId, draftKey, folderId, text, setText, onStart }: 
           }}
           onCompositionEnd={() => {
             composing.current = false;
+          }}
+          onPaste={(e) => {
+            const dt = e.clipboardData;
+            if (!dt) return;
+            const pastedFiles: File[] = Array.from(dt.files ?? []);
+            if (pastedFiles.length === 0 && dt.items) {
+              for (const item of Array.from(dt.items)) {
+                if (item.kind === "file") {
+                  const f = item.getAsFile();
+                  if (f) pastedFiles.push(f);
+                }
+              }
+            }
+            if (pastedFiles.length > 0) {
+              e.preventDefault();
+              handleFilesSelected(pastedFiles);
+            }
           }}
           onKeyDown={(e) => {
             if (composing.current || e.nativeEvent.isComposing || e.keyCode === 229) return;
@@ -345,7 +511,18 @@ export function Composer({ runId, draftKey, folderId, text, setText, onStart }: 
               </>
             )}
           </div>
-          <div>
+          <div className="flex items-center gap-1">
+            <button
+              type="button"
+              aria-label={tr("上传图片或文件")}
+              title={tr("上传图片或文件（支持拖拽与粘贴截图）")}
+              disabled={uploads.length >= 6}
+              className="inline-flex h-[23px] items-center gap-1 rounded-md border border-line bg-panel2 px-2 text-[10.5px] text-tx2 hover:border-accent/35 hover:text-tx disabled:opacity-50"
+              onClick={() => fileInputRef.current?.click()}
+            >
+              <ImagePlus size={12} strokeWidth={1.7} />
+              <span className="hidden min-[520px]:inline">{tr("上传")}</span>
+            </button>
             <button
               type="button"
               aria-expanded={pickerOpen}
@@ -371,7 +548,7 @@ export function Composer({ runId, draftKey, folderId, text, setText, onStart }: 
                 type="button"
                 aria-label={tr("插话纠偏")}
                 title={tr("发送运行中插话纠偏（不中断任务）")}
-                disabled={sending || runSlice?.resuming || pendingReference || !text.trim()}
+                disabled={sending || uploadingCount > 0 || runSlice?.resuming || pendingReference || (!text.trim() && readyUploads.length === 0)}
                 onClick={() => void send()}
                 className="inline-flex h-[27px] items-center gap-1 rounded-[7px] border border-amber/40 bg-amber/12 px-2 text-[10.5px] font-medium text-amber transition-colors hover:bg-amber/20 disabled:opacity-40"
               >
@@ -393,7 +570,7 @@ export function Composer({ runId, draftKey, folderId, text, setText, onStart }: 
               type="button"
               aria-label={tr("发送")}
               title={tr("发送")}
-              disabled={sending || runSlice?.resuming || pendingReference || !text.trim()}
+              disabled={sending || uploadingCount > 0 || runSlice?.resuming || pendingReference || (!text.trim() && readyUploads.length === 0)}
               onClick={() => void send()}
               className="grid h-[27px] w-[27px] place-items-center rounded-[7px] bg-[linear-gradient(180deg,#8794f5,#6f7de9)] text-[#0b0c16] disabled:opacity-40"
             >
