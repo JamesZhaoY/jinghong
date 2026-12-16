@@ -86,6 +86,9 @@ def resource_keys(tool: str, arguments: dict[str, Any]) -> tuple[str, ...]:
     keys: list[str] = []
     if tool in _BROWSER_TOOLS:
         keys.append(f"browser:{normalize_browser_id(args.get('browser_id'))}")
+    if tool == "identity_generate" and not str(args.get("country_code") or "").strip():
+        # Wait for any proxy_allocate_slot on the same browser_id so exit IP geo_profile is populated.
+        keys.append(f"browser:{normalize_browser_id(args.get('browser_id'))}")
     if tool in ("captcha_driver", "vision_solve_captcha"):
         # Both drive the same visual surface and the same vision provider.
         keys.append(f"browser:{normalize_browser_id(args.get('browser_id'))}")

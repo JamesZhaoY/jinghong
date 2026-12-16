@@ -1,6 +1,6 @@
 import { useMemo } from "react";
 import { useEvents } from "@/stores/events";
-import type { BudgetLimits, ChatReference, ReferenceRef, Turn, ToolCall, TurnStep } from "@/lib/types";
+import type { BudgetLimits, ChatAttachment, ChatReference, HitlSpec, ReferenceRef, Turn, ToolCall, TurnStep } from "@/lib/types";
 import { isToolResultFailure } from "./toolMeta";
 
 export interface ToolView extends ToolCall {
@@ -21,10 +21,11 @@ export interface TurnView {
   tools: ToolView[];
   steps?: TurnStep[];
   references?: ChatReference[];
+  attachments?: ChatAttachment[];
   steered?: boolean;
   steerPending?: boolean;
   steerId?: string;
-  hitl?: { reason: string; at: number; browserId?: string };
+  hitl?: HitlSpec;
   reference?: ReferenceRef;
   proposals?: Turn["proposals"];
   streaming: boolean;

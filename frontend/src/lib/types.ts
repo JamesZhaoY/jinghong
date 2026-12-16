@@ -1,6 +1,25 @@
 export type RunStatus =
   | "running" | "waiting_for_human" | "completed" | "validation_failed" | "stopped" | "error" | "idle";
 
+export type StopReasonCode =
+  | "user_stopped"
+  | "budget_exceeded"
+  | "max_steps"
+  | "max_tokens_truncated"
+  | "empty_turn"
+  | "server_restarted"
+  | "runtime_error"
+  | "validation_failed"
+  | "unknown";
+
+export interface StopReasonInfo {
+  code: StopReasonCode;
+  message: string;
+  hint?: string;
+  errorType?: string;
+  ts?: number;
+}
+
 export interface RunMeta {
   id: string;
   title: string;
@@ -79,6 +98,53 @@ export interface ChatReference {
   authorization?: string;
 }
 
+export interface ChatAttachment {
+  id: string;
+  kind: "image" | "file";
+  name: string;
+  mimeType: string;
+  size: number;
+  sandboxPath?: string;
+  url: string;
+  width?: number;
+  height?: number;
+  isText?: boolean;
+}
+
+export type HitlKind = "choice" | "multi_choice" | "confirm" | "input" | "otp" | "browser";
+
+export interface HitlOption {
+  value: string;
+  label: string;
+  description?: string;
+  recommended?: boolean;
+}
+
+export interface HitlSpec {
+  reason: string;
+  note: string;
+  at: number;
+  title?: string;
+  kind?: HitlKind;
+  options?: HitlOption[];
+  allowCustom?: boolean;
+  allowSkip?: boolean;
+  showBrowser?: boolean;
+  placeholder?: string;
+  submitLabel?: string;
+  cancelLabel?: string;
+  secret?: boolean;
+  codeLength?: number;
+  browserId?: string;
+}
+
+export interface HitlResumePayload {
+  note?: string;
+  action?: "submit" | "confirm" | "cancel" | "skip";
+  selected?: string[];
+  custom_text?: string;
+}
+
 export interface Turn {
   id: string;
   role: "user" | "assistant";
@@ -87,10 +153,11 @@ export interface Turn {
   tools: ToolCall[];
   steps?: TurnStep[];
   references?: ChatReference[];
+  attachments?: ChatAttachment[];
   steered?: boolean;
   steerPending?: boolean;
   steerId?: string;
-  hitl?: { reason: string; note: string; at: number; browserId?: string };
+  hitl?: HitlSpec;
   reference?: ReferenceRef;
   proposals?: { kind: "credential" | "document"; proposalId: string; title: string; site: string; revision?: number; contentHash?: string }[];
   status?: RunStatus;

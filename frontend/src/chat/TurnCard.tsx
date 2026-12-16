@@ -1,5 +1,6 @@
 import { tr } from "@/i18n";
-import { FileText, KeyRound } from "lucide-react";
+import { useEffect, useState } from "react";
+import { Download, FileText, KeyRound, X } from "lucide-react";
 import { fmtTime } from "@/lib/format";
 import { Markdown } from "./markdown";
 import { HitlCard } from "./HitlCard";
@@ -10,8 +11,126 @@ import { ReasoningChain } from "./ReasoningChain";
 import { ProcessTimeline, partitionTurnSteps } from "./ProcessTimeline";
 import { useEvents } from "@/stores/events";
 import { useUi } from "@/stores/ui";
-import type { ChatReference } from "@/lib/types";
+import type { ChatAttachment, ChatReference } from "@/lib/types";
 import type { TurnView } from "./eventsView";
+
+function fmtAttachmentSize(bytes: number): string {
+  if (!bytes || bytes < 1024) return `${Math.max(0, bytes)}B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(bytes < 10 * 1024 ? 1 : 0)}KB`;
+  return `${(bytes / (1024 * 1024)).toFixed(1)}MB`;
+}
+
+function AttachmentStrip({ items }: { items: ChatAttachment[] }) {
+  const [lightbox, setLightbox] = useState<ChatAttachment | null>(null);
+  useEffect(() => {
+    if (!lightbox) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        e.preventDefault();
+        setLightbox(null);
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [lightbox]);
+  const images = items.filter((item) => item.kind === "image");
+  const files = items.filter((item) => item.kind !== "image");
+  return (
+    <div className="mb-2 flex flex-col gap-1.5 border-b border-line/80 pb-2" data-user-attachments>
+      {images.length > 0 && (
+        <div className="flex flex-wrap gap-1.5">
+          {images.map((img) => (
+            <button
+              key={img.id}
+              type="button"
+              data-attachment-image={img.id}
+              title={`${img.name} · ${fmtAttachmentSize(img.size)}`}
+              onClick={() => setLightbox(img)}
+              className="group relative overflow-hidden rounded-lg border border-line-strong bg-bg/60 transition-transform hover:border-accent/60"
+            >
+              <img
+                src={img.url}
+                alt={img.name}
+                loading="lazy"
+                className="max-h-[140px] max-w-[200px] min-h-[56px] min-w-[56px] object-cover"
+              />
+              <span className="pointer-events-none absolute inset-x-0 bottom-0 truncate bg-black/55 px-1.5 py-0.5 text-left font-mono text-[9px] text-white opacity-0 transition-opacity group-hover:opacity-100">
+                {img.name}
+              </span>
+            </button>
+          ))}
+        </div>
+      )}
+      {files.length > 0 && (
+        <div className="flex flex-wrap gap-1.5">
+          {files.map((file) => {
+            const dlHref = file.url.startsWith("/api/agent/uploads/")
+              ? `${file.url}?download=1`
+              : file.url;
+            return (
+              <a
+                key={file.id}
+                href={dlHref}
+                download={file.name}
+                data-attachment-file={file.id}
+                title={`${file.name} · ${fmtAttachmentSize(file.size)}`}
+                className="inline-flex h-[26px] max-w-[260px] items-center gap-1.5 rounded-md border border-line-strong bg-panel2/90 px-2 text-[11px] text-tx transition-colors hover:border-accent/55 hover:bg-accent/10"
+              >
+                <FileText size={12} className="flex-none text-accent" strokeWidth={1.8} />
+                <span className="truncate font-medium">{file.name}</span>
+                <span className="flex-none font-mono text-[9.5px] text-tx3">{fmtAttachmentSize(file.size)}</span>
+                <Download size={10} className="flex-none text-tx3" strokeWidth={1.8} />
+              </a>
+            );
+          })}
+        </div>
+      )}
+      {lightbox && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-label={lightbox.name}
+          className="fixed inset-0 z-[80] grid place-items-center bg-black/75 p-4 backdrop-blur-[2px]"
+          onClick={() => setLightbox(null)}
+        >
+          <div
+            className="relative flex max-h-[90dvh] max-w-[92vw] flex-col overflow-hidden rounded-xl border border-line-strong bg-elev shadow-2xl"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="flex items-center justify-between gap-3 border-b border-line px-3 py-2 text-[11.5px]">
+              <span className="truncate font-medium text-tx">{lightbox.name}</span>
+              <div className="flex items-center gap-1.5">
+                <a
+                  href={lightbox.url.startsWith("/api/agent/uploads/") ? `${lightbox.url}?download=1` : lightbox.url}
+                  download={lightbox.name}
+                  className="inline-flex h-6 items-center gap-1 rounded-md border border-line-strong px-2 text-[10.5px] text-tx2 hover:text-tx"
+                >
+                  <Download size={11} />
+                  {tr("下载")}
+                </a>
+                <button
+                  type="button"
+                  aria-label={tr("关闭预览")}
+                  onClick={() => setLightbox(null)}
+                  className="grid h-6 w-6 place-items-center rounded-md text-tx3 hover:bg-panel2 hover:text-tx"
+                >
+                  <X size={13} />
+                </button>
+              </div>
+            </div>
+            <div className="overflow-auto bg-bg p-2">
+              <img
+                src={lightbox.url}
+                alt={lightbox.name}
+                className="max-h-[78dvh] max-w-[86vw] object-contain"
+              />
+            </div>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}
 
 function ReferenceChip({ item }: { item: ChatReference }) {
   const openDocument = useUi((s) => s.openDocument);
@@ -77,6 +196,7 @@ export function TurnCard({
 
   if (turn.role === "user") {
     const refs = turn.references ?? [];
+    const atts = turn.attachments ?? [];
     return (
       <div className="flex flex-col items-end gap-1" data-user-turn>
         {(turn.steered || turn.ts > 0) && (
@@ -100,7 +220,10 @@ export function TurnCard({
               ))}
             </div>
           )}
-          <div className="whitespace-pre-wrap [overflow-wrap:anywhere]">{turn.text}</div>
+          {atts.length > 0 && <AttachmentStrip items={atts} />}
+          {turn.text.trim() ? (
+            <div className="whitespace-pre-wrap [overflow-wrap:anywhere]">{turn.text}</div>
+          ) : null}
         </div>
       </div>
     );
@@ -192,14 +315,17 @@ export function TurnCard({
         {turn.hitl && (
           <HitlCard
             runId={runId}
+            hitl={turn.hitl}
             browserId={
               turn.hitl.browserId ||
               Object.values(browserPreviews ?? {}).find((p) => p.active)?.browserId ||
               ""
             }
-            reason={turn.hitl.reason}
+            hasActiveBrowser={Boolean(
+              turn.hitl.browserId || Object.values(browserPreviews ?? {}).some((p) => p.active)
+            )}
             disabled={resuming}
-            onResume={(note) => void useEvents.getState().resume(runId, note)}
+            onResume={(payload) => void useEvents.getState().resume(runId, payload)}
           />
         )}
         {turn.reference && <ReferenceCard runId={runId} reference={turn.reference} disabled={resuming} />}

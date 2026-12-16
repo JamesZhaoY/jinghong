@@ -15,7 +15,7 @@ import time
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any, Literal
-from urllib.parse import quote
+from urllib.parse import quote, unquote
 
 import httpx
 import websockets
@@ -35,6 +35,16 @@ from .auth import AuthManager, FAILURE_DELAY, auth_disabled, client_key, request
 from .camoufox_provisioner import CamoufoxProvisioner
 from .cf_temp_email import CfTempEmailError
 from .changelog import read_changelog
+from .chat_uploads import (
+    MAX_CHAT_IMAGE_BYTES,
+    MAX_CHAT_UPLOAD_BYTES,
+    delete_unbound_chat_upload,
+    detect_raster_image,
+    load_chat_upload,
+    purge_stale_unbound_chat_uploads,
+    sanitize_upload_filename,
+    save_chat_upload,
+)
 from .docker_manager import DockerSandboxManager
 from .document_parser import parse_builtin_document
 from .llm_gateway import UnifiedLLMGateway
@@ -664,7 +674,7 @@ def _clear_workspace(store: HostStateStore, scope: str) -> int:
 
 
 class AgentStartPayload(BaseModel):
-    prompt: str
+    prompt: str = ""
     provider_id: str = ""
     run_id: str = ""
     folder_id: str = ""
@@ -673,16 +683,21 @@ class AgentStartPayload(BaseModel):
     max_cost_usd: float = Field(default=0.0, ge=0.0, allow_inf_nan=False)
     # Targets the operator picked by hand before sending (document/vault ids).
     # A hand-picked target is pre-authorized; autonomous calls still pause for approval.
-    reference_targets: list[dict[str, str]] = []
+    reference_targets: list[dict[str, str]] = Field(default_factory=list)
+    attachment_ids: list[str] = Field(default_factory=list)
 
 
 class AgentSteerPayload(BaseModel):
-    content: str
-    reference_targets: list[dict[str, str]] = []
+    content: str = ""
+    reference_targets: list[dict[str, str]] = Field(default_factory=list)
+    attachment_ids: list[str] = Field(default_factory=list)
 
 
 class AgentResumePayload(BaseModel):
     note: str = ""
+    action: Literal["submit", "confirm", "cancel", "skip"] = "submit"
+    selected: list[str] = Field(default_factory=list)
+    custom_text: str = ""
 
 
 class AgentReferenceApprovalPayload(BaseModel):
@@ -1843,6 +1858,8 @@ def create_workbench_app(data_dir: Path | None = None) -> FastAPI:
                     slot = alloc["slot"]
                 proxy_url = slot.get("proxy_url", "")
                 geo_profile = slot.get("geo_profile") or {}
+                if slot_id > 0:
+                    orchestrator.register_session_slot(sid or make_browser_session_key(eff_rid or "default", eff_bid), slot_id, run_id=eff_rid)
             if eff_rid:
                 orchestrator.mark_browser_opened(eff_rid, eff_bid)
             res = await docker_mgr.sandbox_rpc(
@@ -1878,13 +1895,17 @@ def create_workbench_app(data_dir: Path | None = None) -> FastAPI:
                 json_body={"session_id": sid, "run_id": rid, "include_children": payload.include_children},
             )
             closed_sessions = res.get("closed_sessions") if isinstance(res, dict) and isinstance(res.get("closed_sessions"), list) else None
-            orchestrator.clear_browser_frames_for_close(
+            host_reclaimed = await orchestrator.release_browser_resources(
                 session_id=sid,
                 run_id=rid,
                 browser_id=bid,
                 include_children=payload.include_children,
                 closed_sessions=closed_sessions,
             )
+            if isinstance(res, dict):
+                merged = dict(res.get("reclaimed") or {})
+                merged.update(host_reclaimed)
+                res = {**res, "reclaimed": merged}
             return res
         except Exception as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
@@ -2238,6 +2259,88 @@ def create_workbench_app(data_dir: Path | None = None) -> FastAPI:
         except Exception as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
+    _last_upload_gc: list[float] = [0.0]
+
+    @app.post("/api/agent/uploads")
+    async def agent_upload_attachment(request: Request, filename: str = "") -> dict[str, Any]:
+        if cleanup_lock.locked():
+            raise HTTPException(status_code=409, detail="工作空间正在清理中，请稍后重试")
+        now_ts = time.time()
+        if now_ts - _last_upload_gc[0] > 600.0:
+            _last_upload_gc[0] = now_ts
+            try:
+                purge_stale_unbound_chat_uploads(store.sandbox_root)
+            except Exception:
+                pass
+        cl_raw = (request.headers.get("content-length") or "").strip()
+        if cl_raw.isdigit() and int(cl_raw) > MAX_CHAT_UPLOAD_BYTES:
+            raise HTTPException(
+                status_code=413,
+                detail=f"单文件体积超过上限（最大 {MAX_CHAT_UPLOAD_BYTES // (1024 * 1024)} MB）",
+            )
+        buf = bytearray()
+        async for chunk in request.stream():
+            if not chunk:
+                continue
+            buf.extend(chunk)
+            if len(buf) > MAX_CHAT_UPLOAD_BYTES:
+                raise HTTPException(
+                    status_code=413,
+                    detail=f"单文件体积超过上限（最大 {MAX_CHAT_UPLOAD_BYTES // (1024 * 1024)} MB）",
+                )
+        raw_name = unquote(request.headers.get("x-upload-filename") or filename or "")
+        ctype_hint = request.headers.get("content-type") or ""
+        try:
+            meta = save_chat_upload(
+                store.sandbox_root,
+                bytes(buf),
+                filename=raw_name,
+                content_type_hint=ctype_hint,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        store.log_audit(
+            "chat_upload",
+            "upload",
+            {"id": meta["id"], "kind": meta["kind"], "name": meta["name"], "size": meta["size"]},
+        )
+        return {"attachment": meta}
+
+    @app.get("/api/agent/uploads/{upload_id}")
+    async def agent_get_upload(upload_id: str, download: bool = False) -> Response:
+        loaded = load_chat_upload(store.sandbox_root, upload_id)
+        if loaded is None:
+            raise HTTPException(status_code=404, detail="上传附件不存在或已被清理")
+        meta, fpath = loaded
+        sec_headers = {
+            "X-Content-Type-Options": "nosniff",
+            "Content-Security-Policy": "default-src 'none'; sandbox",
+        }
+        if meta.get("kind") == "image" and not download:
+            try:
+                if fpath.stat().st_size <= MAX_CHAT_IMAGE_BYTES:
+                    raw_img = fpath.read_bytes()
+                    detected = detect_raster_image(raw_img)
+                    if detected is not None:
+                        return Response(
+                            content=raw_img,
+                            media_type=detected[0],
+                            headers={**sec_headers, "Cache-Control": "private, max-age=3600"},
+                        )
+            except OSError:
+                raise HTTPException(status_code=404, detail="上传附件不存在或已被清理")
+        return FileResponse(
+            path=str(fpath),
+            filename=sanitize_upload_filename(str(meta.get("name") or fpath.name)),
+            media_type="application/octet-stream",
+            headers=sec_headers,
+        )
+
+    @app.delete("/api/agent/uploads/{upload_id}")
+    async def agent_delete_upload(upload_id: str) -> dict[str, Any]:
+        deleted = delete_unbound_chat_upload(store.sandbox_root, upload_id)
+        return {"deleted": deleted, "id": upload_id}
+
     @app.post("/api/agent/start")
     async def agent_start(payload: AgentStartPayload) -> dict[str, Any]:
         if cleanup_lock.locked():
@@ -2252,6 +2355,7 @@ def create_workbench_app(data_dir: Path | None = None) -> FastAPI:
                 max_tokens=payload.max_tokens,
                 max_cost_usd=payload.max_cost_usd,
                 reference_targets=payload.reference_targets,
+                attachment_ids=payload.attachment_ids,
             )
         except Exception as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
@@ -2303,6 +2407,7 @@ def create_workbench_app(data_dir: Path | None = None) -> FastAPI:
                 run_id,
                 content=payload.content,
                 reference_targets=payload.reference_targets,
+                attachment_ids=payload.attachment_ids,
             )
         except KeyError as exc:
             raise HTTPException(status_code=404, detail="Run not found") from exc
@@ -2314,7 +2419,13 @@ def create_workbench_app(data_dir: Path | None = None) -> FastAPI:
     @app.post("/api/agent/runs/{run_id}/resume")
     async def agent_resume(run_id: str, payload: AgentResumePayload) -> dict[str, Any]:
         try:
-            return orchestrator.resume_from_human(run_id, note=payload.note)
+            return orchestrator.resume_from_human(
+                run_id,
+                note=payload.note,
+                action=payload.action,
+                selected=payload.selected,
+                custom_text=payload.custom_text,
+            )
         except KeyError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
 

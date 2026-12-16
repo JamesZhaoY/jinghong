@@ -4,11 +4,14 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import gc
 import hashlib
 import json
 import os
 import re
+import shutil
 import signal
+import tempfile
 import time
 from datetime import datetime, timezone
 from pathlib import Path
@@ -52,6 +55,213 @@ def _encode_jpeg_b64(raw: bytes, max_side: int) -> tuple[str, str, int, int]:
     """
     width, height = _jpeg_size(raw)
     return base64.b64encode(raw).decode("ascii"), "image/jpeg", width, height
+
+
+_BROWSER_PROC_MARKERS = (
+    "camoufox",
+    "firefox",
+    "plugin-container",
+    "geckodriver",
+    "web content",
+    "rdd process",
+    "utility process",
+    "socket process",
+    "gpu process",
+)
+
+_ORPHAN_TMP_PREFIXES = (
+    "playwright_firefoxdev_profile-",
+    "rust_mozprofile",
+    "mozilla-temp-files",
+    "playwright-artifacts-",
+)
+
+
+def _snapshot_browser_pids(*, display_str: str = "") -> set[int]:
+    """Snapshot PIDs of live browser/Camoufox child processes via /proc (Linux sandbox)."""
+    proc_root = Path("/proc")
+    if not proc_root.is_dir():
+        return set()
+    self_pid = os.getpid()
+    disp_marker = f"DISPLAY={display_str}".encode("utf-8") if display_str else b""
+    found: set[int] = set()
+    try:
+        entries = list(proc_root.iterdir())
+    except OSError:
+        return set()
+    for entry in entries:
+        if not entry.name.isdigit():
+            continue
+        pid = int(entry.name)
+        if pid <= 1 or pid == self_pid:
+            continue
+        try:
+            cmdline = (entry / "cmdline").read_bytes().replace(b"\x00", b" ").decode("utf-8", errors="ignore").lower()
+            if not any(marker in cmdline for marker in _BROWSER_PROC_MARKERS):
+                continue
+            if disp_marker:
+                environ = (entry / "environ").read_bytes().split(b"\x00")
+                if disp_marker not in environ:
+                    continue
+            found.add(pid)
+        except OSError:
+            continue
+    return found
+
+
+def _find_session_browser_pids(display_str: str, tracked_pids: set[int]) -> set[int]:
+    """Return live browser PIDs belonging to a closing session (never Xvfb/fluxbox/x11vnc)."""
+    proc_root = Path("/proc")
+    if not proc_root.is_dir():
+        return set()
+    self_pid = os.getpid()
+    disp_marker = f"DISPLAY={display_str}".encode("utf-8")
+    matches: set[int] = set()
+    try:
+        entries = list(proc_root.iterdir())
+    except OSError:
+        return set()
+    for entry in entries:
+        if not entry.name.isdigit():
+            continue
+        pid = int(entry.name)
+        if pid <= 1 or pid == self_pid:
+            continue
+        try:
+            cmdline = (entry / "cmdline").read_bytes().replace(b"\x00", b" ").decode("utf-8", errors="ignore").lower()
+            if not cmdline:
+                continue
+            is_browser_proc = any(marker in cmdline for marker in _BROWSER_PROC_MARKERS)
+            if not is_browser_proc:
+                continue
+            if pid in tracked_pids:
+                matches.add(pid)
+                continue
+            if display_str:
+                environ = (entry / "environ").read_bytes().split(b"\x00")
+                if disp_marker in environ:
+                    matches.add(pid)
+        except OSError:
+            continue
+    return matches
+
+
+def _reap_zombies_nonblocking() -> int:
+    reaped = 0
+    while True:
+        try:
+            pid, _ = os.waitpid(-1, os.WNOHANG)
+            if pid <= 0:
+                break
+            reaped += 1
+        except ChildProcessError:
+            break
+        except OSError:
+            break
+    return reaped
+
+
+async def _sweep_session_browser_processes(display_str: str, tracked_pids: set[int]) -> int:
+    """SIGTERM then SIGKILL any surviving Camoufox/Firefox subprocesses for a closed session."""
+    pids = _find_session_browser_pids(display_str, tracked_pids)
+    if not pids:
+        _reap_zombies_nonblocking()
+        return 0
+    for pid in pids:
+        try:
+            os.kill(pid, signal.SIGTERM)
+        except ProcessLookupError:
+            pass
+        except OSError:
+            pass
+    deadline = time.monotonic() + 1.5
+    while time.monotonic() < deadline:
+        _reap_zombies_nonblocking()
+        remaining = _find_session_browser_pids(display_str, pids)
+        if not remaining:
+            return len(pids)
+        await asyncio.sleep(0.15)
+    remaining = _find_session_browser_pids(display_str, pids)
+    for pid in remaining:
+        try:
+            os.kill(pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        except OSError:
+            pass
+    await asyncio.sleep(0.1)
+    _reap_zombies_nonblocking()
+    return len(pids)
+
+
+def _cleanup_orphan_temp_profiles(*, tmp_root: Path | None = None, min_age_sec: float = 3.0) -> tuple[int, int]:
+    """Delete unreferenced Camoufox/Playwright temporary profile dirs in /tmp; return (removed_dirs, freed_bytes)."""
+    root = tmp_root or Path(tempfile.gettempdir())
+    if not root.is_dir():
+        return 0, 0
+
+    # Collect active cmdlines from /proc so we never delete a profile still held by a live browser.
+    active_cmdlines = ""
+    proc_root = Path("/proc")
+    if proc_root.is_dir():
+        chunks: list[str] = []
+        try:
+            for entry in proc_root.iterdir():
+                if not entry.name.isdigit():
+                    continue
+                try:
+                    raw = (entry / "cmdline").read_bytes()
+                    if raw:
+                        chunks.append(raw.replace(b"\x00", b" ").decode("utf-8", errors="ignore"))
+                except OSError:
+                    continue
+        except OSError:
+            pass
+        active_cmdlines = "\n".join(chunks)
+
+    now = time.time()
+    removed = 0
+    freed_bytes = 0
+    my_uid = os.getuid() if hasattr(os, "getuid") else None
+    try:
+        candidates = list(root.iterdir())
+    except OSError:
+        return 0, 0
+
+    for item in candidates:
+        name = item.name
+        if not any(name.startswith(pfx) for pfx in _ORPHAN_TMP_PREFIXES):
+            continue
+        try:
+            st = item.lstat()
+        except OSError:
+            continue
+        if my_uid is not None and st.st_uid != my_uid:
+            continue
+        if (now - st.st_mtime) < min_age_sec:
+            continue
+        full_str = str(item)
+        if active_cmdlines and (full_str in active_cmdlines or name in active_cmdlines):
+            continue
+        dir_bytes = 0
+        try:
+            if item.is_dir() and not item.is_symlink():
+                for sub_root, _, files in os.walk(item):
+                    for fn in files:
+                        try:
+                            dir_bytes += os.lstat(os.path.join(sub_root, fn)).st_size
+                        except OSError:
+                            pass
+                shutil.rmtree(item, ignore_errors=True)
+            else:
+                dir_bytes = st.st_size
+                item.unlink(missing_ok=True)
+            if not item.exists():
+                removed += 1
+                freed_bytes += dir_bytes
+        except OSError:
+            continue
+    return removed, freed_bytes
 
 
 def _display_in_use(display_num: int) -> bool:
@@ -224,6 +434,47 @@ class LiveArtifactCollector:
     def attach(self, context: BrowserContext) -> None:
         context.on("request", self._on_request)
         context.on("response", self._on_response)
+
+    def detach(self, context: BrowserContext) -> None:
+        for ev_name, handler in (("request", self._on_request), ("response", self._on_response)):
+            try:
+                context.remove_listener(ev_name, handler)
+            except Exception:
+                pass
+
+    async def release_memory(self) -> dict[str, int]:
+        """Cancel pending capture tasks and release in-memory HAR entries & asset indices."""
+        pending = [t for t in list(self._tasks) if not t.done()]
+        for t in pending:
+            t.cancel()
+        if pending:
+            try:
+                await asyncio.wait_for(asyncio.gather(*pending, return_exceptions=True), timeout=2.0)
+            except Exception:
+                pass
+        cleared_entries = len(self.entries)
+        cleared_assets = len(self.saved_assets)
+        self._tasks.clear()
+        self._req_start.clear()
+        self.entries.clear()
+        self.saved_assets.clear()
+        return {"cleared_entries": cleared_entries, "cleared_assets": cleared_assets}
+
+    def remove_if_empty(self) -> bool:
+        """Delete empty capture directory when no HAR entries, assets, or screenshots were recorded."""
+        if self.entries or self.saved_assets:
+            return False
+        try:
+            if self.screenshots_dir.is_dir() and any(self.screenshots_dir.iterdir()):
+                return False
+            if self.bundle_dir.is_dir() and any(self.bundle_dir.iterdir()):
+                return False
+            if self.har_path.exists():
+                return False
+            shutil.rmtree(self.base_dir, ignore_errors=True)
+            return not self.base_dir.exists()
+        except OSError:
+            return False
 
     def _on_request(self, req: Request) -> None:
         self._req_start[id(req)] = time.time()
@@ -577,6 +828,7 @@ class CamoufoxManager:
         self._element_refs: dict[str, str] = {}
         self._current_config: dict[str, Any] = {}
         self._last_title: str = ""
+        self._tracked_pids: set[int] = set()
         self.last_active_at: float = time.time()
 
     def touch(self) -> None:
@@ -629,6 +881,15 @@ class CamoufoxManager:
                 "network.dns.disablePrefetch": True,
                 "intl.accept_languages": f"{locale},en",
                 "browser.tabs.inTitlebar": 1,
+                # Keep ephemeral Camoufox sessions lean in RAM and disk footprint.
+                "browser.cache.disk.enable": False,
+                "browser.cache.memory.capacity": 65536,
+                "browser.sessionstore.interval": 3600000,
+                "browser.sessionstore.max_tabs_undo": 0,
+                "toolkit.telemetry.enabled": False,
+                "datareporting.healthreport.uploadEnabled": False,
+                "browser.safebrowsing.malware.enabled": False,
+                "browser.safebrowsing.phishing.enabled": False,
             }
 
             camou_cfg: dict[str, Any] = {"timezone": timezone_id}
@@ -651,9 +912,11 @@ class CamoufoxManager:
             if proxy_url:
                 launch_kwargs["proxy"] = {"server": proxy_url}
 
+            pids_before = _snapshot_browser_pids(display_str=self.display.display_str)
             cm = AsyncCamoufox(**launch_kwargs)
             launched_obj: Any = await cm.__aenter__()
             self._camoufox_cm = cm
+            self._tracked_pids = _snapshot_browser_pids(display_str=self.display.display_str) - pids_before
 
             ctx_kwargs: dict[str, Any] = {
                 "locale": locale,
@@ -724,35 +987,106 @@ class CamoufoxManager:
 
         await context.route("**/*", _handler)
 
-    async def close(self, *, stop_display: bool = False) -> None:
+    async def close(
+        self,
+        *,
+        stop_display: bool = False,
+        flush_artifacts: bool = True,
+        clean_run_captcha_tmp: bool = True,
+    ) -> dict[str, Any]:
         async with self._lock:
-            await self._close_unlocked()
+            stats = await self._close_unlocked(
+                flush_artifacts=flush_artifacts,
+                clean_run_captcha_tmp=clean_run_captcha_tmp,
+            )
             if stop_display:
                 await self.display.stop()
+            return stats
 
-    async def _close_unlocked(self) -> None:
-        if self._collector is not None:
+    async def _close_unlocked(
+        self,
+        *,
+        flush_artifacts: bool = True,
+        clean_run_captcha_tmp: bool = True,
+    ) -> dict[str, Any]:
+        cleared_har_entries = 0
+        removed_empty_capture = False
+        removed_captcha_tmp = False
+        collector = self._collector
+        self._collector = None
+
+        if collector is not None:
+            if self._context is not None:
+                collector.detach(self._context)
+            if flush_artifacts and (collector.entries or collector.saved_assets):
+                try:
+                    await asyncio.wait_for(collector.flush_to_disk(), timeout=5.0)
+                except Exception as exc:
+                    # HAR/artifact loss is silent evidence loss; always worth a line.
+                    log_exception("CamoufoxManager._close_unlocked: flush_to_disk", exc)
+            else:
+                removed_empty_capture = collector.remove_if_empty()
+            mem_stats = await collector.release_memory()
+            cleared_har_entries = mem_stats["cleared_entries"]
+
+        if self._page is not None:
             try:
-                await self._collector.flush_to_disk()
+                if not self._page.is_closed():
+                    await asyncio.wait_for(self._page.close(), timeout=3.0)
             except Exception as exc:
-                # HAR/artifact loss is silent evidence loss; always worth a line.
-                log_exception("CamoufoxManager._close_unlocked: flush_to_disk", exc)
+                log_exception("CamoufoxManager._close_unlocked: page.close", exc)
+            self._page = None
+
         if self._context is not None:
             try:
-                await self._context.close()
+                await asyncio.wait_for(self._context.close(), timeout=5.0)
             except Exception as exc:
                 log_exception("CamoufoxManager._close_unlocked: context.close", exc)
             self._context = None
+
+        if self._browser is not None:
+            try:
+                await asyncio.wait_for(self._browser.close(), timeout=5.0)
+            except Exception as exc:
+                log_exception("CamoufoxManager._close_unlocked: browser.close", exc)
+            self._browser = None
+
         if self._camoufox_cm is not None:
             try:
-                await self._camoufox_cm.__aexit__(None, None, None)
+                await asyncio.wait_for(self._camoufox_cm.__aexit__(None, None, None), timeout=6.0)
             except Exception as exc:
                 log_exception("CamoufoxManager._close_unlocked: camoufox __aexit__", exc)
             self._camoufox_cm = None
-        self._browser = None
-        self._page = None
+
         self._element_refs.clear()
         self._last_title = ""
+        self._current_config = {}
+
+        # Sweep any orphaned Camoufox/Firefox child processes that survived Playwright close.
+        tracked = set(self._tracked_pids)
+        self._tracked_pids.clear()
+        killed_orphan_pids = await _sweep_session_browser_processes(self.display.display_str, tracked)
+
+        # Clean ephemeral captcha grid temp files when no sibling browser in this run needs them.
+        if clean_run_captcha_tmp:
+            try:
+                captcha_dir = resolve_sandbox_path(SANDBOX_ROOT / "tmp" / self.run_id / "captcha")
+                if captcha_dir.is_dir():
+                    shutil.rmtree(captcha_dir, ignore_errors=True)
+                    removed_captcha_tmp = not captcha_dir.exists()
+            except Exception:
+                pass
+
+        removed_temp_dirs, freed_tmp_bytes = _cleanup_orphan_temp_profiles()
+        gc.collect()
+        return {
+            "cleared_har_entries": cleared_har_entries,
+            "killed_orphan_pids": killed_orphan_pids,
+            "removed_temp_dirs": removed_temp_dirs,
+            "freed_tmp_bytes": freed_tmp_bytes,
+            "removed_empty_capture_dir": removed_empty_capture,
+            "removed_captcha_tmp": removed_captcha_tmp,
+        }
 
     async def _require_page(self) -> Page:
         self.touch()
@@ -1112,6 +1446,19 @@ class CamoufoxSessionPool:
     async def close_session(
         self, session_id: str = "", *, run_id: str = "", include_children: bool = False
     ) -> list[str]:
+        closed_keys, _ = await self.close_session_detailed(
+            session_id, run_id=run_id, include_children=include_children
+        )
+        return closed_keys
+
+    async def close_session_detailed(
+        self,
+        session_id: str = "",
+        *,
+        run_id: str = "",
+        include_children: bool = False,
+        flush_artifacts: bool = True,
+    ) -> tuple[list[str], dict[str, Any]]:
         sid = normalize_session_key(session_id)
         target_run = normalize_session_id(run_id) if (run_id or "").strip() else parse_session_key(sid)[0]
         async with self._pool_lock:
@@ -1125,13 +1472,76 @@ class CamoufoxSessionPool:
                 target_keys = [sid] if sid in self.sessions else []
             mgrs = [(k, self.sessions.pop(k)) for k in target_keys]
         closed_keys: list[str] = []
+        totals: dict[str, Any] = {
+            "cleared_har_entries": 0,
+            "killed_orphan_pids": 0,
+            "removed_temp_dirs": 0,
+            "freed_tmp_bytes": 0,
+            "removed_empty_capture_dirs": 0,
+            "removed_captcha_tmp_dirs": 0,
+        }
         for k, mgr in mgrs:
             try:
-                await mgr.close(stop_display=True)
+                has_sibling_for_run = any(m.run_id == mgr.run_id for m in self.sessions.values())
+                if flush_artifacts and not has_sibling_for_run:
+                    st = await mgr.close(stop_display=True)
+                else:
+                    try:
+                        st = await mgr.close(
+                            stop_display=True,
+                            flush_artifacts=flush_artifacts,
+                            clean_run_captcha_tmp=not has_sibling_for_run,
+                        )
+                    except TypeError:
+                        st = await mgr.close(stop_display=True)
+                if isinstance(st, dict):
+                    totals["cleared_har_entries"] += int(st.get("cleared_har_entries") or 0)
+                    totals["killed_orphan_pids"] += int(st.get("killed_orphan_pids") or 0)
+                    totals["removed_temp_dirs"] += int(st.get("removed_temp_dirs") or 0)
+                    totals["freed_tmp_bytes"] += int(st.get("freed_tmp_bytes") or 0)
+                    if st.get("removed_empty_capture_dir"):
+                        totals["removed_empty_capture_dirs"] += 1
+                    if st.get("removed_captcha_tmp"):
+                        totals["removed_captcha_tmp_dirs"] += 1
             finally:
                 self._release_display(mgr.display)
             closed_keys.append(k)
-        return closed_keys
+        # Even if session was already evicted, sweep orphaned /tmp browser profiles if pool is empty.
+        if not mgrs and not self.sessions:
+            rem_dirs, freed_b = _cleanup_orphan_temp_profiles()
+            totals["removed_temp_dirs"] += rem_dirs
+            totals["freed_tmp_bytes"] += freed_b
+            gc.collect()
+        return closed_keys, totals
+
+    async def reap_idle_sessions(self, idle_ttl_sec: float = 900.0) -> list[str]:
+        """Close idle browser sessions inactive longer than `idle_ttl_sec` to reclaim RAM/displays."""
+        if idle_ttl_sec <= 0:
+            return []
+        cutoff = time.time() - idle_ttl_sec
+        async with self._pool_lock:
+            stale = [
+                (k, self.sessions.pop(k))
+                for k, mgr in list(self.sessions.items())
+                if mgr.last_active_at < cutoff
+            ]
+        reaped: list[str] = []
+        for k, mgr in stale:
+            try:
+                has_sibling_for_run = any(m.run_id == mgr.run_id for m in self.sessions.values())
+                if not has_sibling_for_run:
+                    await mgr.close(stop_display=True)
+                else:
+                    try:
+                        await mgr.close(stop_display=True, clean_run_captcha_tmp=False)
+                    except TypeError:
+                        await mgr.close(stop_display=True)
+            except Exception as exc:
+                log_exception("CamoufoxSessionPool.reap_idle_sessions: mgr.close", exc)
+            finally:
+                self._release_display(mgr.display)
+            reaped.append(k)
+        return reaped
 
     async def close_all(self) -> None:
         async with self._pool_lock:

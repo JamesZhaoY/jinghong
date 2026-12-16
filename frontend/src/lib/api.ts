@@ -61,6 +61,32 @@ export const patch = <T,>(p: string, body?: unknown) => api<T>(p, { method: "PAT
 export const put = <T,>(p: string, body?: unknown) => api<T>(p, { method: "PUT", body });
 export const del = <T,>(p: string) => api<T>(p, { method: "DELETE" });
 
+export async function uploadBinary<T = unknown>(path: string, file: Blob, filename: string): Promise<T> {
+  const opts: RequestInit = {
+    method: "POST",
+    credentials: "same-origin",
+    headers: {
+      "Content-Type": file.type || "application/octet-stream",
+      "X-Upload-Filename": encodeURIComponent(filename || "upload.bin"),
+      "X-Requested-With": "jinghong",
+    },
+    body: file,
+  };
+  const demo = demoFetch();
+  const resp = demo ? await demo(path, opts) : await fetch(path, opts);
+  if (resp.status === 401) {
+    const next = location.pathname + location.search;
+    location.replace("/login" + (next && next !== "/" ? "?next=" + encodeURIComponent(next) : ""));
+    throw new ApiError(401, bilingual("会话已过期，正在跳转登录…", "Session expired. Redirecting to sign-in…"));
+  }
+  const data = await resp.json().catch(() => ({}));
+  if (!resp.ok) {
+    const detail = (data as any)?.detail || (data as any)?.error || `HTTP ${resp.status}`;
+    throw new ApiError(resp.status, typeof detail === "string" ? detail : JSON.stringify(detail));
+  }
+  return data as T;
+}
+
 export function listOf<T>(data: unknown, keys: string[]): T[] {
   if (Array.isArray(data)) return data as T[];
   if (data && typeof data === "object") {

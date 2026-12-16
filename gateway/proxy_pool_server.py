@@ -112,6 +112,7 @@ class ProxySlot:
     bytes_down: int = 0
     total_requests: int = 0
     active_connections: int = 0
+    generation: int = 0
     last_error: str = ""
     updated_at: float = field(default_factory=time.time)
     geo_profile: dict[str, Any] = field(default_factory=dict)
@@ -177,6 +178,9 @@ class LocalProxyPoolServer:
             for i in range(1, slot_count + 1)
         }
         self._servers: list[asyncio.AbstractServer] = []
+        self._slot_writers: dict[int, set[asyncio.StreamWriter]] = {
+            i: set() for i in range(1, slot_count + 1)
+        }
 
     async def start(self) -> None:
         for slot_id, slot in self.slots.items():
@@ -188,11 +192,31 @@ class LocalProxyPoolServer:
             self._servers.append(srv)
 
     async def stop(self) -> None:
+        for slot_id in list(self._slot_writers.keys()):
+            self._close_slot_connections(slot_id)
         for srv in self._servers:
             srv.close()
         if self._servers:
             await asyncio.gather(*(s.wait_closed() for s in self._servers), return_exceptions=True)
         self._servers.clear()
+
+    def _close_slot_connections(self, slot_id: int) -> int:
+        """Force-close all active client/upstream TCP relay streams bound to `slot_id`."""
+        writers = list(self._slot_writers.get(slot_id) or ())
+        closed = 0
+        for w in writers:
+            try:
+                if not w.is_closing():
+                    w.close()
+                transport = getattr(w, "transport", None)
+                if transport is not None and not transport.is_closing():
+                    transport.abort()
+                closed += 1
+            except Exception:
+                pass
+        if slot_id in self._slot_writers:
+            self._slot_writers[slot_id].clear()
+        return closed
 
     def configure_slot(
         self,
@@ -210,8 +234,12 @@ class LocalProxyPoolServer:
         if slot_id not in self.slots:
             raise KeyError(f"Invalid slot_id {slot_id}")
         slot = self.slots[slot_id]
+        next_upstream = upstream_url.strip()
+        if slot.mode != mode or slot.upstream_url != next_upstream or mode == "disabled":
+            slot.generation += 1
+            self._close_slot_connections(slot_id)
         slot.mode = mode
-        slot.upstream_url = upstream_url.strip()
+        slot.upstream_url = next_upstream
         slot.label = label
         slot.region = region
         slot.session_id = session_id
@@ -227,9 +255,14 @@ class LocalProxyPoolServer:
         return slot
 
     def release_slot(self, slot_id: int) -> ProxySlot:
+        slot, _ = self.release_slot_with_stats(slot_id)
+        return slot
+
+    def release_slot_with_stats(self, slot_id: int) -> tuple[ProxySlot, int]:
         if slot_id not in self.slots:
             raise KeyError(f"Invalid slot_id {slot_id}")
         slot = self.slots[slot_id]
+        slot.generation += 1
         slot.mode = "disabled"
         slot.upstream_url = ""
         slot.label = ""
@@ -238,7 +271,8 @@ class LocalProxyPoolServer:
         slot.last_error = ""
         slot.geo_profile = {}
         slot.updated_at = time.time()
-        return slot
+        closed_conns = self._close_slot_connections(slot_id)
+        return slot, closed_conns
 
     async def probe_slot_geoip(self, slot_id: int) -> dict[str, Any]:
         """Verify tunnel connectivity and resolve exit IP, timezone, coordinates, and locale."""
@@ -432,7 +466,10 @@ class LocalProxyPoolServer:
         client_writer: asyncio.StreamWriter,
     ) -> None:
         slot = self.slots[slot_id]
+        slot_gen = slot.generation
         upstream_writer: asyncio.StreamWriter | None = None
+        slot_writers = self._slot_writers[slot_id]
+        slot_writers.add(client_writer)
         slot.active_connections += 1
         try:
             raw_head = await asyncio.wait_for(client_reader.readuntil(b"\r\n\r\n"), timeout=15.0)
@@ -460,9 +497,12 @@ class LocalProxyPoolServer:
                     host, port = target, 443
                 host = host.strip("[]")
                 up_reader, upstream_writer = await self._open_upstream(slot, host, port)
+                if slot.mode == "disabled" or slot.generation != slot_gen:
+                    return
+                slot_writers.add(upstream_writer)
                 client_writer.write(b"HTTP/1.1 200 Connection Established\r\n\r\n")
                 await client_writer.drain()
-                await self._relay_bidirectional(slot, client_reader, client_writer, up_reader, upstream_writer)
+                await self._relay_bidirectional(slot, slot_gen, client_reader, client_writer, up_reader, upstream_writer)
             else:
                 parsed_url = urllib.parse.urlsplit(target)
                 if not parsed_url.scheme or not parsed_url.hostname:
@@ -486,6 +526,9 @@ class LocalProxyPoolServer:
                         asyncio.open_connection(p_host, p_port, ssl=ssl_ctx),
                         timeout=15.0,
                     )
+                    if slot.mode == "disabled" or slot.generation != slot_gen:
+                        return
+                    slot_writers.add(upstream_writer)
                     forwarded_headers = [f"{method} {target} {version}"]
                     for hline in lines[1:]:
                         low = hline.lower()
@@ -502,10 +545,13 @@ class LocalProxyPoolServer:
                     upstream_writer.write(rebuilt)
                     slot.bytes_up += len(rebuilt)
                     await upstream_writer.drain()
-                    await self._relay_bidirectional(slot, client_reader, client_writer, up_reader, upstream_writer)
+                    await self._relay_bidirectional(slot, slot_gen, client_reader, client_writer, up_reader, upstream_writer)
                 else:
                     rel_path = urllib.parse.urlunsplit(("", "", parsed_url.path or "/", parsed_url.query, ""))
                     up_reader, upstream_writer = await self._open_upstream(slot, host, port)
+                    if slot.mode == "disabled" or slot.generation != slot_gen:
+                        return
+                    slot_writers.add(upstream_writer)
                     filtered_headers = [f"{method} {rel_path} {version}"]
                     for hline in lines[1:]:
                         low = hline.lower()
@@ -516,7 +562,7 @@ class LocalProxyPoolServer:
                     upstream_writer.write(rebuilt)
                     slot.bytes_up += len(rebuilt)
                     await upstream_writer.drain()
-                    await self._relay_bidirectional(slot, client_reader, client_writer, up_reader, upstream_writer)
+                    await self._relay_bidirectional(slot, slot_gen, client_reader, client_writer, up_reader, upstream_writer)
 
         except PermissionError as exc:
             slot.last_error = str(exc)
@@ -536,19 +582,24 @@ class LocalProxyPoolServer:
                 pass
         finally:
             slot.active_connections = max(0, slot.active_connections - 1)
+            slot_writers.discard(client_writer)
             if upstream_writer is not None:
+                slot_writers.discard(upstream_writer)
                 try:
                     upstream_writer.close()
+                    await asyncio.wait_for(upstream_writer.wait_closed(), timeout=0.5)
                 except Exception:
                     pass
             try:
                 client_writer.close()
+                await asyncio.wait_for(client_writer.wait_closed(), timeout=0.5)
             except Exception:
                 pass
 
     async def _relay_bidirectional(
         self,
         slot: ProxySlot,
+        slot_gen: int,
         c_reader: asyncio.StreamReader,
         c_writer: asyncio.StreamWriter,
         u_reader: asyncio.StreamReader,
@@ -557,8 +608,12 @@ class LocalProxyPoolServer:
         async def pipe(src: asyncio.StreamReader, dst: asyncio.StreamWriter, direction: str) -> None:
             try:
                 while True:
-                    chunk = await src.read(32768)
+                    if slot.mode == "disabled" or slot.generation != slot_gen:
+                        break
+                    chunk = await asyncio.wait_for(src.read(32768), timeout=300.0)
                     if not chunk:
+                        break
+                    if slot.mode == "disabled" or slot.generation != slot_gen:
                         break
                     if slot.quota_limit_bytes > 0 and (slot.bytes_up + slot.bytes_down) >= slot.quota_limit_bytes:
                         break
