@@ -40,6 +40,7 @@ from .log_utils import log_exception
 from .maildesk_bridge import MaildeskScopedGateway
 from .notifications import NotificationDispatcher
 from . import identity_gen, password_gen
+from .bank_card import parse_bank_card_secret, passes_luhn, serialize_bank_card_secret
 from .state_db import HostStateStore, mask_secret, redact_secret_values
 from .failure_guard import RepeatFailureGuard
 from .tool_dag import ToolDagScheduler, ToolNode, build_dag, preview_edges
@@ -125,6 +126,7 @@ Environment & Capabilities:
    - Ids the operator selected in the composer arrive in a `[操作员手动引用]` block and are already authorized for the current turn: call the tool directly, no approval prompt will appear.
    - When you call either one on your own initiative, the run pauses and the operator chooses "仅本次" or "本会话允许". A denial returns `reference_not_authorized`: do not retry the same id; continue without it or ask a single concise question.
    - `vault_reference` returns a `{{vault:vault_xxx}}` handle, never the plaintext. Put the handle ONLY in controlled credential-submission tools (`browser_type` text or `protocol_http_request` headers/body/json_body); NEVER pass vault handles to `sandbox_run_python` or write them into files, and never print or reconstruct the real value. A "once" approval expires after one controlled submission or when the turn ends.
+   - For `kind='bank_card'` entries: `vault_reference(entry_id)` ONLY returns the masked card number, plaintext expiry (`MM/YY`), cardholder, and `{{vault:vault_xxx.card_number}}` handle — NEVER the CVV. Whenever you need to submit a card's CVV, you MUST separately call `vault_card_cvv(entry_id)`, which ALWAYS pauses for dedicated one-time operator approval and returns a single-use `{{vault:vault_xxx.cvv}}` handle.
 """
 
 
@@ -395,6 +397,8 @@ def get_workbench_tools_schema() -> list[dict[str, Any]]:
                 "Submit a verified credential for the user's vault (creates ONE pending proposal for review in 待审核; "
                 "the agent never writes directly to the vault). Verify site, account, and exact secret BEFORE calling — "
                 "NEVER submit placeholders, masked values, or {{vault:...}} handles, and NEVER submit duplicate drafts. "
+                "For `kind='bank_card'`, pass `card_number`, `card_expiry` (MM/YY), and `card_cvv` (3-4 digits), with "
+                "`account` as optional cardholder name. "
                 "Re-submitting for the same (site, kind, account) in the same run updates the existing pending proposal "
                 "in-place; to correct a different field (such as a wrong account or site) on an earlier pending proposal "
                 "from this run, pass `replace_proposal_id`."
@@ -402,18 +406,21 @@ def get_workbench_tools_schema() -> list[dict[str, Any]]:
             "parameters": {
                 "type": "object",
                 "properties": {
-                    "site": {"type": "string", "description": "Target site domain, e.g. 'aws.amazon.com'."},
-                    "kind": {"type": "string", "enum": ["account", "api_key", "token", "cookie", "totp"]},
-                    "label": {"type": "string", "description": "Entry name shown to the user, e.g. '管理员账号'."},
-                    "account": {"type": "string", "description": "Email/username/key name. NOT the secret itself."},
-                    "secret": {"type": "string", "description": "The exact verified secret value (password/token). Encrypted at rest, never returned."},
+                    "site": {"type": "string", "description": "Target site domain or card issuer, e.g. 'aws.amazon.com' or 'stripe.com'."},
+                    "kind": {"type": "string", "enum": ["account", "api_key", "token", "cookie", "totp", "bank_card"]},
+                    "label": {"type": "string", "description": "Entry name shown to the user, e.g. '管理员账号' or 'Visa 主卡'."},
+                    "account": {"type": "string", "description": "Email/username/key name (or optional cardholder name for bank_card). NOT the secret itself."},
+                    "secret": {"type": "string", "description": "The exact verified secret value (password/token/TOTP seed). Encrypted at rest, never returned."},
+                    "card_number": {"type": "string", "description": "For kind='bank_card': 12-19 digit card number (encrypted at rest, displayed masked)."},
+                    "card_expiry": {"type": "string", "description": "For kind='bank_card': expiry date in MM/YY format (e.g. '08/28', displayed in plaintext)."},
+                    "card_cvv": {"type": "string", "description": "For kind='bank_card': 3-4 digit CVV/CVC security code (encrypted at rest, hidden by default)."},
                     "note": {"type": "string", "description": "Optional usage note for the reviewer."},
                     "replace_proposal_id": {
                         "type": "string",
                         "description": "Optional pending proposal_id from this run to overwrite in-place when correcting an earlier submission.",
                     },
                 },
-                "required": ["site", "kind", "label", "account", "secret"],
+                "required": ["site", "kind", "label"],
             },
         },
         {
@@ -530,6 +537,24 @@ def get_workbench_tools_schema() -> list[dict[str, Any]]:
                 "type": "object",
                 "properties": {
                     "entry_id": {"type": "string", "description": "Vault entry id (vault_xxx) with kind='totp'."},
+                    "site": {"type": "string", "description": "Optional safety check: must match the entry's site."},
+                },
+                "required": ["entry_id"],
+            },
+        },
+        {
+            "name": "vault_card_cvv",
+            "description": (
+                "Request dedicated one-time operator approval to obtain a single-use opaque handle "
+                "`{{vault:vault_xxx.cvv}}` for a `kind='bank_card'` vault entry's CVV/CVC security code. "
+                "ALWAYS pauses the workflow for fresh human approval (never pre-authorized by composer picks "
+                "or session grants). Plaintext CVV never enters conversation context; pass the handle ONLY to "
+                "controlled submission tools (`browser_type` or `protocol_http_request`)."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "entry_id": {"type": "string", "description": "Vault entry id (vault_xxx) with kind='bank_card'."},
                     "site": {"type": "string", "description": "Optional safety check: must match the entry's site."},
                 },
                 "required": ["entry_id"],
@@ -733,7 +758,7 @@ _TITLE_LABEL_PREFIX_RE = re.compile(
     re.IGNORECASE,
 )
 
-_VAULT_ENTRY_KINDS = ("account", "api_key", "token", "cookie", "totp")
+_VAULT_ENTRY_KINDS = ("account", "api_key", "token", "cookie", "totp", "bank_card")
 _DOC_CONFIDENCE_LEVELS = ("low", "medium", "high")
 _PLACEHOLDER_SECRET_EXACT = frozenset(
     {
@@ -906,7 +931,11 @@ def _patch_unanswered_tool_calls(messages: list[dict[str, Any]], reason: str) ->
     return patched
 
 
-_CHECKPOINT_SECRET_KEY_RE = re.compile(r"(?i)(password|passwd|secret|token|cookie|authorization|api[_-]?key|otp|verification_code)")
+_CHECKPOINT_SECRET_KEY_RE = re.compile(
+    r"(?i)(?:password|passwd|secret|token|cookie|authorization|api[_-]?key|verification_code|"
+    r"card[_-]?number|card[_-]?cvv|security[_-]?code|"
+    r"(?<![a-z])(?:otp|cvv|cvc|csc|pan|pin)(?![a-z]))"
+)
 
 
 _TRUNCATED_TOOL_FAIL_RE = re.compile(r'"(?:error|aborted)"\s*:\s*(?:true|"[^"]+")|"ok"\s*:\s*false')
@@ -963,7 +992,20 @@ def _sanitize_checkpoint_value(value: Any, *, depth: int = 0) -> Any:
         text = re.sub(r"(?i)((?:api[_-]?key|access[_-]?token|token|password|passwd|secret|otp)=)[^&\s\"']+", r"\1[redacted]", text)
         text = re.sub(r"(?i)(//[^/\s:@]+:)[^@\s/]+(@)", r"\1[redacted]\2", text)
         text = re.sub(r"\bsk-[A-Za-z0-9._\-]{8,}", "[redacted]", text)
-        text = re.sub(r"(?i)(?:otp|verification\s*code|验证码)\s*[:=：为是 ]+\d{4,8}", "[redacted]", text)
+        text = re.sub(r"(?i)(?:(?<![a-z])otp(?![a-z])|verification\s*code|验证码)\s*[:=：为是 ]+\d{4,8}", "[redacted]", text)
+        text = re.sub(
+            r"(?i)(?:(?<![a-z])(?:cvv|cvc|csc)(?![a-z])|security[_\s-]*code|安全码)\s*[:=：为是 ]+\d{3,4}(?!\d)",
+            "[redacted]",
+            text,
+        )
+        # Formatted PANs (4-4-4-4..7 and Amex 4-6-5) plus Luhn-valid bare 13-19 digit PAN runs
+        text = re.sub(r"(?<!\d)(?:\d{4}[\s-]){3}\d{1,7}(?!\d)", "[redacted]", text)
+        text = re.sub(r"(?<!\d)3[47]\d{2}[\s-]\d{6}[\s-]\d{5}(?!\d)", "[redacted]", text)
+        text = re.sub(
+            r"(?<!\d)(\d{13,19})(?!\d)",
+            lambda m: "[redacted]" if passes_luhn(m.group(1)) else m.group(0),
+            text,
+        )
         return text
     if value is None or isinstance(value, (bool, int, float)):
         return value
@@ -1004,9 +1046,97 @@ def parse_browser_session_key(session_key: str | None) -> tuple[str, str]:
     return raw, "default"
 
 
-VAULT_HANDLE_RE = re.compile(r"\{\{vault:((?:vault|cred)_[A-Za-z0-9_-]+)\}\}")
+VAULT_HANDLE_RE = re.compile(r"\{\{vault:((?:vault|cred)_[A-Za-z0-9_-]+(?:\.(?:card_number|cvv))?)\}\}")
 VAULT_CONTROLLED_TOOLS = frozenset({"browser_type", "protocol_http_request"})
+VAULT_CONTROLLED_FIELDS: dict[str, frozenset[str]] = {
+    "browser_type": frozenset({"text"}),
+    "protocol_http_request": frozenset({"headers", "body", "json_body", "cookies"}),
+}
+VAULT_CARD_CONTROLLED_FIELDS: dict[str, frozenset[str]] = {
+    "browser_type": frozenset({"text"}),
+    "protocol_http_request": frozenset({"headers", "body", "json_body"}),
+}
 REFERENCE_APPROVAL_TIMEOUT_SEC = 900.0
+
+
+def _scrub_cvv_values(
+    value: Any,
+    cvv_pairs: list[tuple[str, str]],
+    *,
+    scrub_ints: bool = False,
+) -> Any:
+    """Boundary-aware scrubbing of call-scoped/page-scoped CVV codes from string leaves, dict keys, and optional JSON ints."""
+    if not cvv_pairs:
+        return value
+    compiled: list[tuple[re.Pattern[str], str, str, str]] = []
+    for entry_id, cvv in cvv_pairs:
+        clean = str(cvv or "").strip()
+        if not clean:
+            continue
+        token = f"{{{{vault:{entry_id}.cvv}}}}" if entry_id else "{{vault:redacted}}"
+        b64 = base64.b64encode(clean.encode("utf-8")).decode("ascii")
+        compiled.append((re.compile(rf"(?<!\d){re.escape(clean)}(?!\d)"), b64, token, clean))
+    if not compiled:
+        return value
+
+    def _walk(node: Any) -> Any:
+        if isinstance(node, str):
+            out = node
+            for pat, b64, token, _clean in compiled:
+                out = pat.sub(token, out)
+                if len(b64) >= 4 and b64 in out:
+                    out = out.replace(b64, token)
+            return out
+        if scrub_ints and isinstance(node, int) and not isinstance(node, bool):
+            s = str(node)
+            for _pat, _b64, token, clean in compiled:
+                if s == clean:
+                    return token
+            return node
+        if isinstance(node, list):
+            return [_walk(item) for item in node]
+        if isinstance(node, dict):
+            return {(_walk(k) if isinstance(k, str) else k): _walk(v) for k, v in node.items()}
+        return node
+
+    return _walk(value)
+
+
+def _scrub_contextual_cvv_text(text: str, cvvs: list[str]) -> str:
+    """Scrub proposed CVV codes when echoed near CVV/security-code labels in model text."""
+    if not text or not cvvs:
+        return text
+    out = text
+    for cvv in cvvs:
+        clean = str(cvv or "").strip()
+        if not (clean.isascii() and clean.isdigit() and 3 <= len(clean) <= 4):
+            continue
+        out = re.sub(
+            rf"(?i)((?:cvv|cvc|csc|security[_\s-]*code|安全码)\s*[:=：为是 ]*)(?<!\d){re.escape(clean)}(?!\d)",
+            r"\1{{vault:redacted}}",
+            out,
+        )
+    return out
+
+
+def _mask_typed_snapshot_target(res: Any, target_str: str) -> Any:
+    """Ensure interactive_elements[*].value on a vault-typed target is never echoed back."""
+    if not isinstance(res, dict) or not isinstance(res.get("interactive_elements"), list):
+        return res
+    norm_ref = target_str.strip().lstrip("@")
+    changed = False
+    new_els: list[Any] = []
+    for el in res["interactive_elements"]:
+        if isinstance(el, dict):
+            el_ref = str(el.get("ref") or "").strip().lstrip("@")
+            el_sel = str(el.get("selector") or "").strip()
+            matched = (norm_ref and el_ref and el_ref == norm_ref) or (target_str and el_sel and el_sel == target_str)
+            if matched and el.get("value"):
+                new_els.append({**el, "value": "[masked]"})
+                changed = True
+                continue
+        new_els.append(el)
+    return {**res, "interactive_elements": new_els} if changed else res
 
 
 @dataclass
@@ -1017,6 +1147,7 @@ class VaultHandleGrant:
     scope: str  # "once" | "operator-picked" | "session"
     turn_id: int
     remaining_uses: int | None = None
+    redact: bool = True
 
 
 def _find_vault_handles(value: Any) -> list[str]:
@@ -1217,6 +1348,7 @@ class AgentOrchestrator:
         self._browser_preview_inflight: dict[tuple[str, str], int] = {}
         self._browser_type_inflight: dict[tuple[str, str], int] = {}
         self._browser_sensitive_taint: dict[tuple[str, str], str] = {}
+        self._browser_cvv_scrubbers: dict[tuple[str, str], list[tuple[str, str]]] = {}
         self._browser_frame_seq: int = 0
         self.evidence = EvidenceStore(Path(store.data_dir) / "tool_evidence")
         # Site-scoped routing memory: remembers which kind of challenge a host serves so the
@@ -1273,7 +1405,10 @@ class AgentOrchestrator:
 
     @staticmethod
     def _is_sensitive_type_target(target_str: str, res: Any) -> bool:
-        sens_re = re.compile(r"(?i)(pass|pwd|secret|token|key|otp|2fa|totp|code|pin|cvv|auth)")
+        sens_re = re.compile(
+            r"(?i)(?:pass|secret|token|key|2fa|totp|code|card|auth|security[-_\s]?code|"
+            r"(?<![a-z])(?:pwd|otp|pin|cvv|cvc|csc|pan)(?![a-z])|密码|验证码|安全码|卡号|银行卡)"
+        )
         if sens_re.search(target_str):
             return True
         if isinstance(res, dict):
@@ -1390,6 +1525,13 @@ class AgentOrchestrator:
                     break
                 if key[0] not in self.active_runs and key not in self._browser_active_sids:
                     self._browser_sensitive_taint.pop(key, None)
+                    self._browser_cvv_scrubbers.pop(key, None)
+        if len(self._browser_cvv_scrubbers) > 512:
+            for key in list(self._browser_cvv_scrubbers.keys()):
+                if len(self._browser_cvv_scrubbers) <= 256:
+                    break
+                if key[0] not in self.active_runs and key not in self._browser_active_sids:
+                    self._browser_cvv_scrubbers.pop(key, None)
         if len(self._browser_taint_gen) > 512:
             for key in list(self._browser_taint_gen.keys()):
                 if len(self._browser_taint_gen) <= 256:
@@ -1606,6 +1748,7 @@ class AgentOrchestrator:
             self._browser_frames.pop(key, None)
             self._browser_active_sids.pop(key, None)
             self._browser_sensitive_taint.pop(key, None)
+            self._browser_cvv_scrubbers.pop(key, None)
             self._prune_gen_maps()
             if broadcast_closed and existed:
                 self._broadcast(
@@ -1631,6 +1774,7 @@ class AgentOrchestrator:
             self._browser_frames.pop(key, None)
             self._browser_active_sids.pop(key, None)
             self._browser_sensitive_taint.pop(key, None)
+            self._browser_cvv_scrubbers.pop(key, None)
             if broadcast_closed:
                 self._broadcast(
                     "agent_event",
@@ -1742,6 +1886,7 @@ class AgentOrchestrator:
             )
             if can_clear:
                 self._browser_sensitive_taint.pop(key, None)
+                self._browser_cvv_scrubbers.pop(key, None)
             else:
                 if prev or url_hint or action:
                     return self._store_browser_frame(
@@ -1952,6 +2097,7 @@ class AgentOrchestrator:
                     return self.get_browser_preview_meta(run_id, bid)
                 self._browser_active_sids.pop(key, None)
                 self._browser_sensitive_taint.pop(key, None)
+                self._browser_cvv_scrubbers.pop(key, None)
                 prev = self._browser_frames.get(key)
                 if prev and prev.get("active"):
                     prev["active"] = False
@@ -1970,6 +2116,7 @@ class AgentOrchestrator:
                 live_op = self._url_origin_path(str(sess_info.get("current_url") or ""))
                 if tainted_at and live_op and live_op != tainted_at:
                     self._browser_sensitive_taint.pop(key, None)
+                    self._browser_cvv_scrubbers.pop(key, None)
                 else:
                     return self.get_browser_preview_meta(run_id, bid)
 
@@ -2573,9 +2720,15 @@ class AgentOrchestrator:
         )
         content = effective_prompt
         if run.reference_picks:
-            lines = [
-                f"- {kind}: {rid}" for rid, kind in run.reference_picks.items()
-            ]
+            lines = []
+            for rid, kind in run.reference_picks.items():
+                ekind = run.reference_pick_kinds.get(rid, "")
+                if ekind == "bank_card":
+                    lines.append(f"- {kind}: {rid} (bank_card: 卡号/有效期可用 vault_reference，CVV 须单独调用 vault_card_cvv 审批)")
+                elif ekind == "totp":
+                    lines.append(f"- {kind}: {rid} (totp: 请用 vault_totp_code 获取动态码)")
+                else:
+                    lines.append(f"- {kind}: {rid}")
             content = (
                 content
                 + "\n\n[操作员手动引用] 以下目标已由操作员选定并授权本次读取，可直接用对应工具引用：\n"
@@ -2956,9 +3109,12 @@ class AgentOrchestrator:
                         if ekind:
                             ref_item["entry_kind"] = ekind
                             run.reference_pick_kinds[rid] = ekind
-                        acct_masked = mask_secret(str(entry.get("account") or ""))
-                        if acct_masked:
-                            ref_item["account_masked"] = acct_masked
+                        if ekind == "bank_card" and isinstance(entry.get("card_info"), dict) and entry["card_info"].get("masked_number"):
+                            ref_item["account_masked"] = str(entry["card_info"]["masked_number"])
+                        else:
+                            acct_masked = mask_secret(str(entry.get("account") or ""))
+                            if acct_masked:
+                                ref_item["account_masked"] = acct_masked
                         resolved.append(ref_item)
                 elif kind == "document" or rid.startswith("doc_"):
                     doc = self.store.get_document(rid)
@@ -3000,15 +3156,17 @@ class AgentOrchestrator:
         accept = decision == "approve"
         tool = str(pending.get("tool") or "")
         target = str(pending.get("target") or "")
-        if accept and scope == "session":
+        # CVV approvals are strictly single-use: never persist a session grant even if requested.
+        effective_scope = "once" if tool == "vault_card_cvv" else ("session" if accept and scope == "session" else "once")
+        if accept and effective_scope == "session":
             # Documents are low-risk: a session grant covers the whole archive. Vault
-            # session grants (both secret handle & TOTP code) stay scoped to this one entry
+            # session grants (secret handle & TOTP code) stay scoped to this one entry
             # so one approval can never unlock the rest of the vault.
             run.reference_grants.add((tool, "*" if tool not in ("vault_reference", "vault_totp_code") else target))
         run.reference_outcome = {
             "request_id": expected_id,
             "approved": accept,
-            "scope": "session" if accept and scope == "session" else "once",
+            "scope": effective_scope,
         }
         run.reference_decision.set()
         self._record_event(
@@ -3019,43 +3177,54 @@ class AgentOrchestrator:
                 "tool": pending.get("tool"),
                 "target": pending.get("target"),
                 "decision": "approve" if accept else "deny",
-                "scope": scope if accept else "once",
+                "scope": effective_scope if accept else "once",
             },
         )
         return {
             "run_id": run_id,
             "request_id": expected_id,
             "decision": "approve" if accept else "deny",
-            "scope": scope if accept else "once",
+            "scope": effective_scope if accept else "once",
         }
 
     async def _authorize_reference(
-        self, run: ActiveRunState, tool: str, target: str, label: str, kind: str
+        self,
+        run: ActiveRunState,
+        tool: str,
+        target: str,
+        label: str,
+        kind: str,
+        *,
+        detail: dict[str, Any] | None = None,
     ) -> tuple[bool, str]:
         """Return (allowed, reason). Pauses the run until the operator answers."""
         key = (tool, target)
+        # High-sensitivity CVV approval NEVER skips human confirmation (even when the
+        # operator pre-picked the bank card or granted session access to the card number).
+        always_prompt = tool == "vault_card_cvv"
         # A target the operator picked by hand is authorized for this turn, not just one
         # call: a large document may be read in several `offset` pages. Never allow a picked
         # `totp` entry to pre-authorize raw-seed access via `vault_reference`.
-        picked_allowed = target in run.reference_picks and not (
+        picked_allowed = (not always_prompt) and target in run.reference_picks and not (
             tool == "vault_reference" and run.reference_pick_kinds.get(target) == "totp"
         )
         if picked_allowed:
             return True, "operator-picked"
-        if key in run.reference_grants or (tool, "*") in run.reference_grants:
+        if not always_prompt and (key in run.reference_grants or (tool, "*") in run.reference_grants):
             return True, "session"
         # Parallel DAG branches may both hit a gated tool; serialize the prompt state so
         # one pending request cannot overwrite another.
         async with run.reference_lock:
-            picked_allowed = target in run.reference_picks and not (
+            picked_allowed = (not always_prompt) and target in run.reference_picks and not (
                 tool == "vault_reference" and run.reference_pick_kinds.get(target) == "totp"
             )
             if picked_allowed:
                 return True, "operator-picked"
-            if key in run.reference_grants or (tool, "*") in run.reference_grants:
+            if not always_prompt and (key in run.reference_grants or (tool, "*") in run.reference_grants):
                 return True, "session"
             request_id = f"refreq_{uuid.uuid4().hex[:12]}"
-            run.pending_reference = {
+            extra_meta = dict(detail) if isinstance(detail, dict) else {}
+            pending_obj: dict[str, Any] = {
                 "request_id": request_id,
                 "tool": tool,
                 "target": target,
@@ -3063,26 +3232,33 @@ class AgentOrchestrator:
                 "kind": kind,
                 "resolved": False,
             }
+            if extra_meta:
+                pending_obj["detail"] = extra_meta
+            run.pending_reference = pending_obj
             run.reference_decision.clear()
             run.reference_outcome = {}
             run.status = "waiting_for_human"
             # `kind` is the event name on every event; the reference type must not shadow it.
-            self._record_event(
-                run,
-                "reference_requested",
-                {
-                    "request_id": request_id,
-                    "tool": tool,
-                    "target": target,
-                    "label": label,
-                    "target_kind": kind,
-                },
+            ev_payload: dict[str, Any] = {
+                "request_id": request_id,
+                "tool": tool,
+                "target": target,
+                "label": label,
+                "target_kind": kind,
+            }
+            if extra_meta:
+                ev_payload["detail"] = extra_meta
+            self._record_event(run, "reference_requested", ev_payload)
+            notify_summary = (
+                f"申请获取银行卡 CVV 安全码：{label or target}"
+                if tool == "vault_card_cvv"
+                else f"申请引用{('保险库密钥' if kind == 'vault' else '归档文档')}：{label or target}"
             )
             self._notify_safe(
                 "reference_requested",
                 run=run,
                 title=run.title,
-                summary=f"申请引用{('保险库密钥' if kind == 'vault' else '归档文档')}：{label or target}",
+                summary=notify_summary,
                 run_id=run.run_id,
                 status="waiting_for_human",
             )
@@ -3110,9 +3286,12 @@ class AgentOrchestrator:
                 raise asyncio.CancelledError()
             outcome = dict(run.reference_outcome)
             run.reference_outcome = {}
-            accepted = bool(outcome.get("approved")) or key in run.reference_grants or (tool, "*") in run.reference_grants
+            accepted = bool(outcome.get("approved")) or (
+                not always_prompt and (key in run.reference_grants or (tool, "*") in run.reference_grants)
+            )
             run.status = "running"
-            return (True, str(outcome.get("scope") or "once")) if accepted else (False, "denied")
+            resolved_scope = "once" if always_prompt else str(outcome.get("scope") or "once")
+            return (True, resolved_scope) if accepted else (False, "denied")
 
     def recover_interrupted_runs(self) -> int:
         """Mark any runs left in running/waiting states from a previous process exit as stopped."""
@@ -3587,14 +3766,38 @@ class AgentOrchestrator:
                     end_mono = reasoning_ended_at if reasoning_ended_at is not None else time.monotonic()
                     reasoning_ms = max(1, round((end_mono - reasoning_started_at) * 1000))
 
+                proposed_cvvs: list[str] = []
                 for tc in llm_resp.tool_calls or []:
-                    if (
-                        tc.name == "vault_propose_credential"
-                        and isinstance(tc.arguments, dict)
-                        and tc.arguments.get("secret")
-                        and _validate_proposed_secret(str(tc.arguments["secret"])) is None
-                    ):
-                        run.seen_vault_secrets[f"proposal_{tc.id[:8]}"] = str(tc.arguments["secret"])
+                    if tc.name == "vault_propose_credential" and isinstance(tc.arguments, dict):
+                        tc_key = str(tc.id or uuid.uuid4().hex)
+                        if (
+                            tc.arguments.get("secret")
+                            and _validate_proposed_secret(str(tc.arguments["secret"])) is None
+                        ):
+                            run.seen_vault_secrets[f"proposal_{tc_key}"] = str(tc.arguments["secret"])
+                        raw_card_num = str(
+                            tc.arguments.get("card_number")
+                            or tc.arguments.get("pan")
+                            or tc.arguments.get("number")
+                            or ""
+                        ).strip()
+                        if raw_card_num and _validate_proposed_secret(raw_card_num) is None:
+                            run.seen_vault_secrets[f"proposal_card_{tc_key}"] = raw_card_num
+                        for cvv_k in ("card_cvv", "cvv", "cvc", "security_code"):
+                            raw_cvv = str(tc.arguments.get(cvv_k) or "").strip()
+                            if raw_cvv and raw_cvv not in proposed_cvvs:
+                                proposed_cvvs.append(raw_cvv)
+                        raw_sec_arg = str(tc.arguments.get("secret") or "").strip()
+                        if raw_sec_arg.startswith("{") and raw_sec_arg.endswith("}"):
+                            try:
+                                sec_obj = json.loads(raw_sec_arg)
+                            except (TypeError, ValueError):
+                                sec_obj = None
+                            if isinstance(sec_obj, dict):
+                                for cvv_k in ("card_cvv", "cvv", "cvc", "security_code"):
+                                    nested_cvv = str(sec_obj.get(cvv_k) or "").strip()
+                                    if nested_cvv and nested_cvv not in proposed_cvvs:
+                                        proposed_cvvs.append(nested_cvv)
 
                 pre_redaction_pairs = self._collect_redaction_pairs(run)
                 safe_assistant_content = (
@@ -3607,6 +3810,11 @@ class AgentOrchestrator:
                     if pre_redaction_pairs and llm_resp.reasoning
                     else llm_resp.reasoning
                 )
+                if proposed_cvvs:
+                    if safe_assistant_content:
+                        safe_assistant_content = _scrub_contextual_cvv_text(safe_assistant_content, proposed_cvvs)
+                    if safe_assistant_reasoning:
+                        safe_assistant_reasoning = _scrub_contextual_cvv_text(safe_assistant_reasoning, proposed_cvvs)
 
                 assistant_msg: dict[str, Any] = {
                     "role": "assistant",
@@ -4809,29 +5017,37 @@ class AgentOrchestrator:
         return {"ok": True, "tiles": indices, "raw": text[:300]}
 
     def _collect_redaction_pairs(self, run: ActiveRunState) -> list[tuple[str, str]]:
-        pairs: dict[str, str] = {}
+        out: list[tuple[str, str]] = []
+        seen: set[tuple[str, str]] = set()
+
+        def _add(entry_id: str, secret: str) -> None:
+            if not secret:
+                return
+            key = (entry_id, secret)
+            if key not in seen:
+                seen.add(key)
+                out.append(key)
+
         get_pairs = getattr(self.store, "get_vault_secret_pairs", None)
         if callable(get_pairs):
             try:
                 for entry_id, secret in get_pairs():
-                    if secret:
-                        pairs[entry_id] = secret
+                    _add(entry_id, secret)
             except Exception as exc:
                 log_exception("AgentOrchestrator._collect_redaction_pairs", exc)
         for entry_id, secret in run.seen_vault_secrets.items():
-            if secret:
-                pairs[entry_id] = secret
+            _add(entry_id, secret)
         for grant in run.vault_handles.values():
-            if grant.secret:
-                pairs[grant.entry_id] = grant.secret
-        return list(pairs.items())
+            if grant.redact and grant.secret:
+                _add(grant.entry_id, grant.secret)
+        return out
 
     def _resolve_vault_handles_for_tool(
         self, run: ActiveRunState, name: str, args: dict[str, Any]
-    ) -> tuple[dict[str, Any], dict[str, Any] | None]:
+    ) -> tuple[dict[str, Any], dict[str, Any] | None, list[tuple[str, str]]]:
         handles_in_args = _find_vault_handles(args)
         if not handles_in_args:
-            return args, None
+            return args, None, []
         if name == "sandbox_run_python":
             return (
                 args,
@@ -4844,13 +5060,54 @@ class AgentOrchestrator:
                     "error_kind": "vault_tool_not_allowed",
                     "retryable": False,
                 },
+                [],
             )
         if name not in VAULT_CONTROLLED_TOOLS:
             # Non-submission tools (sandbox_fs, document_propose_archive, task_checkpoint, etc.)
             # keep the opaque handle literal so plaintext never touches disk or archived docs.
-            return args, None
+            return args, None, []
+
+        # Enforce strict per-tool submission field whitelist BEFORE consuming any single-use handle.
+        allowed_fields = VAULT_CONTROLLED_FIELDS.get(name, frozenset())
+        card_allowed_fields = VAULT_CARD_CONTROLLED_FIELDS.get(name, frozenset())
+        disallowed_keys: list[str] = []
+        for field_key, field_val in args.items():
+            field_handles = _find_vault_handles(field_val)
+            if not field_handles:
+                continue
+            has_card_handle = any(h.endswith((".card_number}}", ".cvv}}")) for h in field_handles)
+            effective_allowed = card_allowed_fields if has_card_handle else allowed_fields
+            if field_key not in effective_allowed:
+                disallowed_keys.append(str(field_key))
+        if disallowed_keys:
+            allowed_desc = "、".join(sorted(card_allowed_fields if any(h.endswith((".card_number}}", ".cvv}}")) for h in handles_in_args) else allowed_fields))
+            return (
+                args,
+                {
+                    "ok": False,
+                    "error": (
+                        f"安全策略禁止将保险库密钥句柄填入参数 {', '.join(disallowed_keys)}。"
+                        f"{name} 仅允许在 {allowed_desc} 中使用密钥句柄。"
+                    ),
+                    "error_kind": "vault_field_not_allowed",
+                    "retryable": False,
+                },
+                [],
+            )
+        if name == "protocol_http_request" and str(args.get("save_to_path") or "").strip():
+            return (
+                args,
+                {
+                    "ok": False,
+                    "error": "安全策略禁止在携带保险库密钥句柄的 protocol_http_request 中使用 save_to_path（避免响应中回显的敏感凭据落盘）。",
+                    "error_kind": "vault_save_to_path_not_allowed",
+                    "retryable": False,
+                },
+                [],
+            )
 
         resolved_map: dict[str, str] = {}
+        cvv_used_pairs: list[tuple[str, str]] = []
         for handle in handles_in_args:
             grant = run.vault_handles.get(handle)
             expired = (
@@ -4861,29 +5118,36 @@ class AgentOrchestrator:
             if expired:
                 if grant is not None:
                     run.vault_handles.pop(handle, None)
+                renew_tool = "vault_card_cvv" if handle.endswith(".cvv}}") else "vault_reference"
                 return (
                     args,
                     {
                         "ok": False,
-                        "error": f"密钥句柄 {handle} 未授权、单次授权已使用或已跨轮失效，请重新调用 vault_reference 申请授权。",
+                        "error": f"密钥句柄 {handle} 未授权、单次授权已使用或已跨轮失效，请重新调用 {renew_tool} 申请审批授权。",
                         "error_kind": "vault_handle_expired",
                         "retryable": False,
                     },
+                    [],
                 )
             resolved_map[handle] = grant.secret
+            if handle.endswith(".cvv}}"):
+                cvv_used_pairs.append((grant.entry_id, grant.secret))
 
-        patched = _substitute_vault_handles(args, resolved_map)
+        patched = dict(args)
+        for field_key in allowed_fields:
+            if field_key in patched:
+                patched[field_key] = _substitute_vault_handles(patched[field_key], resolved_map)
         for handle in handles_in_args:
             grant = run.vault_handles.get(handle)
             if grant and grant.remaining_uses is not None:
                 grant.remaining_uses -= 1
                 if grant.remaining_uses <= 0:
                     run.vault_handles.pop(handle, None)
-        return patched, None
+        return patched, None, cvv_used_pairs
 
     async def _execute_tool(self, run: ActiveRunState, name: str, args: dict[str, Any]) -> Any:
         had_vault_handle = bool(_find_vault_handles(args))
-        args, vault_err = self._resolve_vault_handles_for_tool(run, name, args)
+        args, vault_err, cvv_used_pairs = self._resolve_vault_handles_for_tool(run, name, args)
         if vault_err is not None:
             return vault_err
         bid = normalize_browser_id(str(args.get("browser_id") or ""))
@@ -4912,29 +5176,47 @@ class AgentOrchestrator:
                 if bid == "default" or not run.active_slot:
                     run.active_slot = cur_slot
             proxy_url = cur_slot.get("proxy_url", "") if use_proxy else ""
-            res = await self.docker_mgr.sandbox_rpc(
-                "POST",
-                "protocol/request",
-                json_body={
-                    "session_id": sid,
-                    "run_id": run.run_id,
-                    "browser_id": "" if bid == "default" else bid,
-                    "method": str(args.get("method") or "GET"),
-                    "url": str(args["url"]),
-                    "headers": args.get("headers") if isinstance(args.get("headers"), dict) else {},
-                    "params": args.get("params") if isinstance(args.get("params"), dict) else {},
-                    "json_body": args.get("json_body"),
-                    "body": args.get("body"),
-                    "cookies": args.get("cookies") if isinstance(args.get("cookies"), dict) else {},
-                    "reset_cookies": bool(args.get("reset_cookies", False)),
-                    "proxy_url": proxy_url,
-                    "follow_redirects": bool(args.get("follow_redirects", True)),
-                    "save_to_path": str(args.get("save_to_path") or ""),
-                    "timeout_sec": float(args.get("timeout_sec") or 25.0),
-                },
-                timeout=min(max(float(args.get("timeout_sec") or 25.0) + 15.0, 20.0), 140.0),
-            )
-            return {**res, "browser_id": bid}
+            try:
+                res = await self.docker_mgr.sandbox_rpc(
+                    "POST",
+                    "protocol/request",
+                    json_body={
+                        "session_id": sid,
+                        "run_id": run.run_id,
+                        "browser_id": "" if bid == "default" else bid,
+                        "method": str(args.get("method") or "GET"),
+                        "url": str(args["url"]),
+                        "headers": args.get("headers") if isinstance(args.get("headers"), dict) else {},
+                        "params": args.get("params") if isinstance(args.get("params"), dict) else {},
+                        "json_body": args.get("json_body"),
+                        "body": args.get("body"),
+                        "cookies": args.get("cookies") if isinstance(args.get("cookies"), dict) else {},
+                        "reset_cookies": bool(args.get("reset_cookies", False)),
+                        "proxy_url": proxy_url,
+                        "follow_redirects": bool(args.get("follow_redirects", True)),
+                        "save_to_path": str(args.get("save_to_path") or ""),
+                        "timeout_sec": float(args.get("timeout_sec") or 25.0),
+                    },
+                    timeout=min(max(float(args.get("timeout_sec") or 25.0) + 15.0, 20.0), 140.0),
+                )
+            except Exception as exc:
+                if run.stop_requested:
+                    raise asyncio.CancelledError() from exc
+                if not cvv_used_pairs and not had_vault_handle:
+                    raise
+                err_out = self._classify_tool_error(name, exc)
+                if cvv_used_pairs:
+                    err_out = _scrub_cvv_values(err_out, cvv_used_pairs)
+                red_pairs = self._collect_redaction_pairs(run)
+                if red_pairs:
+                    err_out = redact_secret_values(err_out, red_pairs)
+                return err_out
+            out = {**res, "browser_id": bid}
+            if cvv_used_pairs:
+                if "json" in out:
+                    out["json"] = _scrub_cvv_values(out["json"], cvv_used_pairs, scrub_ints=True)
+                out = _scrub_cvv_values(out, cvv_used_pairs, scrub_ints=False)
+            return out
 
         if name == "browser_open_session":
             use_proxy = bool(args.get("use_active_proxy", True))
@@ -4966,6 +5248,7 @@ class AgentOrchestrator:
             actual_sid = str(res.get("session_id") or sid) if isinstance(res, dict) else sid
             self.mark_browser_opened(run.run_id, bid)
             self._browser_sensitive_taint.pop((run.run_id, bid), None)
+            self._browser_cvv_scrubbers.pop((run.run_id, bid), None)
             await self._capture_browser_preview(run, actual_sid, bid, action="已启动受控浏览器")
             return {**res, "browser_id": bid}
 
@@ -4992,6 +5275,7 @@ class AgentOrchestrator:
             return {**(res if isinstance(res, dict) else {}), "reclaimed": merged_reclaimed, "browser_id": bid}
 
         if name == "browser_goto":
+            page_cvvs = list(self._browser_cvv_scrubbers.get((run.run_id, bid)) or [])
             res = await self.docker_mgr.sandbox_rpc(
                 "POST", "browser/goto", json_body={"session_id": sid, "url": args["url"]}
             )
@@ -5004,9 +5288,10 @@ class AgentOrchestrator:
                 url_hint=landed_url,
                 is_navigation=True,
             )
-            return res
+            return _scrub_cvv_values(res, page_cvvs) if page_cvvs else res
 
         if name == "browser_snapshot":
+            page_cvvs = list(self._browser_cvv_scrubbers.get((run.run_id, bid)) or [])
             res = await self.docker_mgr.sandbox_rpc("GET", "browser/snapshot", params={"session_id": sid})
             await self._capture_browser_preview(
                 run,
@@ -5015,9 +5300,10 @@ class AgentOrchestrator:
                 action="抓取页面快照",
                 url_hint=str(res.get("url") or "") if isinstance(res, dict) else "",
             )
-            return res
+            return _scrub_cvv_values(res, page_cvvs) if page_cvvs else res
 
         if name == "browser_click":
+            page_cvvs = list(self._browser_cvv_scrubbers.get((run.run_id, bid)) or [])
             res = await self.docker_mgr.sandbox_rpc(
                 "POST", "browser/click", json_body={"session_id": sid, "target": args["target"]}
             )
@@ -5028,7 +5314,7 @@ class AgentOrchestrator:
                 action=f"点击页面元素 {str(args.get('target') or '')[:48]}",
                 url_hint=str(res.get("url") or "") if isinstance(res, dict) else "",
             )
-            return res
+            return _scrub_cvv_values(res, page_cvvs) if page_cvvs else res
 
         if name == "browser_type":
             type_key = (run.run_id, bid)
@@ -5041,19 +5327,39 @@ class AgentOrchestrator:
             self._browser_taint_gen[type_key] = self._browser_taint_gen.get(type_key, 0) + 1
             if had_vault_handle or self._is_sensitive_type_target(target_str, None):
                 self._browser_sensitive_taint[type_key] = ""
+            if cvv_used_pairs:
+                cur_cvvs = list(self._browser_cvv_scrubbers.get(type_key) or [])
+                for pair in cvv_used_pairs:
+                    if pair not in cur_cvvs:
+                        cur_cvvs.append(pair)
+                self._browser_cvv_scrubbers[type_key] = cur_cvvs[-8:]
+            active_cvvs = list(self._browser_cvv_scrubbers.get(type_key) or [])
             try:
-                res = await self.docker_mgr.sandbox_rpc(
-                    "POST",
-                    "browser/type",
-                    json_body={
-                        "session_id": sid,
-                        "target": args["target"],
-                        "text": args["text"],
-                        "clear": bool(args.get("clear", True)),
-                        "sequential": True,
-                        "press_enter": bool(args.get("press_enter", False)),
-                    },
-                )
+                try:
+                    res = await self.docker_mgr.sandbox_rpc(
+                        "POST",
+                        "browser/type",
+                        json_body={
+                            "session_id": sid,
+                            "target": args["target"],
+                            "text": args["text"],
+                            "clear": bool(args.get("clear", True)),
+                            "sequential": True,
+                            "press_enter": bool(args.get("press_enter", False)),
+                        },
+                    )
+                except Exception as exc:
+                    if run.stop_requested:
+                        raise asyncio.CancelledError() from exc
+                    if not active_cvvs and not had_vault_handle:
+                        raise
+                    err_out = self._classify_tool_error(name, exc)
+                    if active_cvvs:
+                        err_out = _scrub_cvv_values(err_out, active_cvvs)
+                    red_pairs = self._collect_redaction_pairs(run)
+                    if red_pairs:
+                        err_out = redact_secret_values(err_out, red_pairs)
+                    return err_out
                 # Never screenshot immediately after typing (protects passwords/OTPs/tokens in visible inputs);
                 # refine taint origin+path from `res["url"]` and detect snapshot-ref password fields too.
                 prev_frame = self._browser_frames.get(type_key)
@@ -5074,6 +5380,10 @@ class AgentOrchestrator:
                         action=f"在 {target_str[:48]} 输入内容",
                         active=True,
                     )
+                if had_vault_handle:
+                    res = _mask_typed_snapshot_target(res, target_str)
+                if active_cvvs:
+                    res = _scrub_cvv_values(res, active_cvvs)
                 return res
             finally:
                 cur_cnt = self._browser_type_inflight.get(type_key, 0)
@@ -5083,6 +5393,7 @@ class AgentOrchestrator:
                     self._browser_type_inflight[type_key] = cur_cnt - 1
 
         if name == "browser_press_key":
+            page_cvvs = list(self._browser_cvv_scrubbers.get((run.run_id, bid)) or [])
             res = await self.docker_mgr.sandbox_rpc(
                 "POST", "browser/press", json_body={"session_id": sid, "key": args["key"]}
             )
@@ -5093,9 +5404,10 @@ class AgentOrchestrator:
                 action=f"发送按键 {str(args.get('key') or '')[:24]}",
                 url_hint=str(res.get("url") or "") if isinstance(res, dict) else "",
             )
-            return res
+            return _scrub_cvv_values(res, page_cvvs) if page_cvvs else res
 
         if name == "browser_scroll":
+            page_cvvs = list(self._browser_cvv_scrubbers.get((run.run_id, bid)) or [])
             res = await self.docker_mgr.sandbox_rpc(
                 "POST", "browser/scroll", json_body={"session_id": sid, "delta_y": int(args.get("delta_y", 500))}
             )
@@ -5106,7 +5418,7 @@ class AgentOrchestrator:
                 action="滚动浏览页面",
                 url_hint=str(res.get("url") or "") if isinstance(res, dict) else "",
             )
-            return res
+            return _scrub_cvv_values(res, page_cvvs) if page_cvvs else res
 
         if name == "browser_export_artifacts":
             return await self.docker_mgr.sandbox_rpc(
@@ -5415,20 +5727,79 @@ class AgentOrchestrator:
             label = str(args.get("label") or "").strip()
             account = str(args.get("account") or "").strip()
             secret = str(args.get("secret") or "")
+            card_number = str(args.get("card_number") or "").strip()
+            card_expiry = str(args.get("card_expiry") or "").strip()
+            card_cvv = str(args.get("card_cvv") or "").strip()
             note = str(args.get("note") or "").strip()
             replace_proposal_id = str(args.get("replace_proposal_id") or "").strip()
             if kind not in _VAULT_ENTRY_KINDS:
                 return {"ok": False, "error": f"kind 必须是 {'/'.join(_VAULT_ENTRY_KINDS)} 之一。"}
-            if not site or not label or not account:
-                return {"ok": False, "error": "site、label、account 均不能为空。"}
-            secret_err = _validate_proposed_secret(secret)
-            if secret_err:
-                return {"ok": False, "error": secret_err, "error_kind": "invalid_secret_placeholder"}
-            if kind == "totp":
-                try:
-                    parse_totp_input(secret)
-                except ValueError as exc:
-                    return {"ok": False, "error": str(exc), "error_kind": "invalid_totp_secret"}
+            if kind == "bank_card":
+                if not site or not label:
+                    return {"ok": False, "error": "site、label 均不能为空。"}
+                if card_number or card_expiry or card_cvv:
+                    for field_val in (card_number, card_cvv):
+                        if field_val:
+                            err = _validate_proposed_secret(field_val)
+                            if err:
+                                return {"ok": False, "error": err, "error_kind": "invalid_secret_placeholder"}
+                    try:
+                        secret, card = serialize_bank_card_secret(
+                            card_number=card_number,
+                            expiry=card_expiry,
+                            cvv=card_cvv,
+                            require_cvv=True,
+                        )
+                    except ValueError as exc:
+                        return {"ok": False, "error": str(exc), "error_kind": "invalid_bank_card"}
+                else:
+                    secret_err = _validate_proposed_secret(secret)
+                    if secret_err:
+                        return {"ok": False, "error": secret_err, "error_kind": "invalid_secret_placeholder"}
+                    try:
+                        parsed_card = parse_bank_card_secret(secret, require_cvv=True)
+                        secret, card = serialize_bank_card_secret(
+                            card_number=parsed_card.card_number,
+                            expiry=parsed_card.expiry,
+                            cvv=parsed_card.cvv,
+                            require_cvv=True,
+                        )
+                    except ValueError as exc:
+                        return {"ok": False, "error": str(exc), "error_kind": "invalid_bank_card"}
+                prop_payload: dict[str, Any] = {
+                    "site": site,
+                    "kind": kind,
+                    "label": label,
+                    "account": account,
+                    "note": note[:2000],
+                    "card_masked": card.masked_number,
+                    "card_expiry": card.expiry,
+                    **({"card_brand": card.brand} if card.brand else {}),
+                    **({"account_masked": mask_secret(account)} if account else {}),
+                }
+                prop_summary = f"银行卡凭据待审核：{card.masked_number}（有效期 {card.expiry}）"[:500]
+                display_masked = card.masked_number
+            else:
+                if not site or not label or not account:
+                    return {"ok": False, "error": "site、label、account 均不能为空。"}
+                secret_err = _validate_proposed_secret(secret)
+                if secret_err:
+                    return {"ok": False, "error": secret_err, "error_kind": "invalid_secret_placeholder"}
+                if kind == "totp":
+                    try:
+                        parse_totp_input(secret)
+                    except ValueError as exc:
+                        return {"ok": False, "error": str(exc), "error_kind": "invalid_totp_secret"}
+                prop_payload = {
+                    "site": site,
+                    "kind": kind,
+                    "label": label,
+                    "account": account,
+                    "note": note[:2000],
+                    "account_masked": mask_secret(account),
+                }
+                prop_summary = f"{kind} 凭据待审核：{account}"[:500]
+                display_masked = mask_secret(account)
             prop_title = f"{site} · {label}"[:200]
             try:
                 proposal = await asyncio.to_thread(
@@ -5436,15 +5807,8 @@ class AgentOrchestrator:
                     kind="credential",
                     title=prop_title,
                     site=site,
-                    summary=f"{kind} 凭据待审核：{account}"[:500],
-                    payload={
-                        "site": site,
-                        "kind": kind,
-                        "label": label,
-                        "account": account,
-                        "note": note[:2000],
-                        "account_masked": mask_secret(account),
-                    },
+                    summary=prop_summary,
+                    payload=prop_payload,
                     secret=secret,
                     agent_label=str(run.title or "Agent")[:120],
                     run_id=run.run_id,
@@ -5475,7 +5839,7 @@ class AgentOrchestrator:
                 "kind": "credential",
                 "site": site,
                 "label": label,
-                "account_masked": mask_secret(account),
+                "account_masked": display_masked,
                 "next": (
                     f"已原地更新待审核提案 {pid}，等待用户在「待审核」中批准后写入保险库。"
                     if was_replaced
@@ -5583,8 +5947,9 @@ class AgentOrchestrator:
                 )
             except (ValueError, KeyError) as exc:
                 return {"error": str(exc)}
-            entries = [
-                {
+            entries = []
+            for row in rows[:50]:
+                item_out: dict[str, Any] = {
                     "id": str(row.get("id") or ""),
                     "site": str(row.get("site") or ""),
                     "kind": str(row.get("kind") or ""),
@@ -5592,8 +5957,14 @@ class AgentOrchestrator:
                     "account": mask_secret(str(row.get("account") or "")),
                     "status": str(row.get("status") or ""),
                 }
-                for row in rows[:50]
-            ]
+                if str(row.get("kind") or "") == "bank_card" and isinstance(row.get("card_info"), dict):
+                    ci = row["card_info"]
+                    item_out["card_masked"] = str(ci.get("masked_number") or "")
+                    item_out["card_expiry"] = str(ci.get("expiry") or "")
+                    if ci.get("brand"):
+                        item_out["card_brand"] = str(ci["brand"])
+                    item_out["has_cvv"] = bool(ci.get("has_cvv"))
+                entries.append(item_out)
             return {
                 "ok": True,
                 "count": len(rows),
@@ -5698,8 +6069,17 @@ class AgentOrchestrator:
             if expected and expected != str(meta.get("site") or ""):
                 return {"error": f"站点不匹配：该条目属于 {meta.get('site')}，调用方声明的是 {expected}。"}
             label = str(meta.get("label") or "")
+            auth_detail: dict[str, Any] | None = None
+            if str(meta.get("kind") or "") == "bank_card" and isinstance(meta.get("card_info"), dict):
+                ci = meta["card_info"]
+                auth_detail = {
+                    "entry_kind": "bank_card",
+                    "card_masked": str(ci.get("masked_number") or ""),
+                    "card_expiry": str(ci.get("expiry") or ""),
+                    "card_brand": str(ci.get("brand") or ""),
+                }
             allowed, scope = await self._authorize_reference(
-                run, name, entry_id, label or entry_id, "vault"
+                run, name, entry_id, label or entry_id, "vault", detail=auth_detail
             )
             if not allowed:
                 return {
@@ -5727,11 +6107,73 @@ class AgentOrchestrator:
             secret = str(entry.get("secret") or "")
             if not secret:
                 return {"error": f"条目 {entry_id} 没有可读取的密钥值。"}
+            entry_kind = str(entry.get("kind") or "").strip()[:32]
+            if entry_kind == "bank_card":
+                try:
+                    card = parse_bank_card_secret(secret, require_cvv=False)
+                except ValueError as exc:
+                    return {"ok": False, "error": str(exc)}
+                num_handle = f"{{{{vault:{entry_id}.card_number}}}}"
+                existing = run.vault_handles.get(num_handle)
+                if scope == "session" or ("vault_reference", entry_id) in run.reference_grants or (existing and existing.scope == "session"):
+                    grant_scope = "session"
+                    remaining_uses: int | None = None
+                elif scope == "operator-picked":
+                    grant_scope = "operator-picked"
+                    remaining_uses = None
+                else:
+                    grant_scope = "once"
+                    remaining_uses = 1
+                run.vault_handles[num_handle] = VaultHandleGrant(
+                    handle=num_handle,
+                    entry_id=entry_id,
+                    secret=card.card_number,
+                    scope=grant_scope,
+                    turn_id=run.turn_seq,
+                    remaining_uses=remaining_uses,
+                    redact=True,
+                )
+                run.seen_vault_secrets[entry_id] = secret
+                self._record_event(
+                    run,
+                    "reference_used",
+                    {
+                        "id": entry_id,
+                        "ref_kind": "vault",
+                        "label": (label or str(entry.get("site") or "") or entry_id)[:160],
+                        "site": str(entry.get("site") or "")[:120],
+                        "entry_kind": "bank_card",
+                        "account_masked": card.masked_number,
+                        "authorization": grant_scope,
+                    },
+                )
+                return {
+                    "ok": True,
+                    "entry_id": entry_id,
+                    "site": str(entry.get("site") or ""),
+                    "kind": "bank_card",
+                    "label": label,
+                    "account": str(entry.get("account") or ""),
+                    "card_masked": card.masked_number,
+                    "card_brand": card.brand,
+                    "card_expiry": card.expiry,
+                    "has_cvv": bool(card.cvv),
+                    "card_number_handle": num_handle,
+                    "secret_handle": num_handle,
+                    "requires_cvv_approval": True,
+                    "authorization": grant_scope,
+                    "remaining_uses": remaining_uses,
+                    "handling": (
+                        "卡号明文不会进入对话上下文，有效日期（card_expiry）可直接明文使用。"
+                        "请仅在受控提交接口 browser_type（text）或 protocol_http_request 中填入 card_number_handle；"
+                        "CVV 安全码不会随 vault_reference 返回，如需填写 CVV 必须单独调用 vault_card_cvv 申请独立人工审批。"
+                    ),
+                }
             handle = f"{{{{vault:{entry_id}}}}}"
             existing = run.vault_handles.get(handle)
             if scope == "session" or ("vault_reference", entry_id) in run.reference_grants or (existing and existing.scope == "session"):
                 grant_scope = "session"
-                remaining_uses: int | None = None
+                remaining_uses = None
             elif scope == "operator-picked":
                 grant_scope = "operator-picked"
                 remaining_uses = None
@@ -5754,7 +6196,6 @@ class AgentOrchestrator:
                 "site": str(entry.get("site") or "")[:120],
                 "authorization": grant_scope,
             }
-            entry_kind = str(entry.get("kind") or "").strip()[:32]
             if entry_kind:
                 ref_used_payload["entry_kind"] = entry_kind
             acct_masked = mask_secret(str(entry.get("account") or ""))
@@ -5862,9 +6303,125 @@ class AgentOrchestrator:
                 "authorization": scope,
             }
 
+        if name == "vault_card_cvv":
+            entry_id = str(args.get("entry_id") or "").strip()
+            if not entry_id:
+                return {"ok": False, "error": "entry_id 不能为空；请先用 vault_search 取得 kind=bank_card 的条目 ID。"}
+            # Validate metadata with reveal=False BEFORE prompting so invalid/expired calls
+            # never decrypt secrets or bump `last_used_at`.
+            meta = await asyncio.to_thread(self.store.get_vault_entry, entry_id, reveal=False)
+            if not meta:
+                return {"ok": False, "error": f"保险库条目 {entry_id} 不存在。"}
+            if str(meta.get("kind") or "") != "bank_card":
+                return {"ok": False, "error": f"条目 {entry_id} 的类型为 {meta.get('kind')}，不是 bank_card 银行卡类型。"}
+            if str(meta.get("status") or "") == "expired":
+                return {"ok": False, "error": f"银行卡条目 {entry_id} 已标记为失效，无法获取 CVV。"}
+            expected = str(args.get("site") or "").strip()
+            if expected and expected != str(meta.get("site") or ""):
+                return {"ok": False, "error": f"站点不匹配：该条目属于 {meta.get('site')}，调用方声明的是 {expected}。"}
+            meta_ci = meta.get("card_info") if isinstance(meta.get("card_info"), dict) else {}
+            if not meta_ci.get("has_cvv", True):
+                return {"ok": False, "error": f"银行卡条目 {entry_id} 未保存 CVV 安全码。"}
+            label = str(meta.get("label") or "")
+            card_auth_detail = {
+                "entry_kind": "bank_card",
+                "card_masked": str(meta_ci.get("masked_number") or ""),
+                "card_expiry": str(meta_ci.get("expiry") or ""),
+                "card_brand": str(meta_ci.get("brand") or ""),
+            }
+            allowed, scope = await self._authorize_reference(
+                run, name, entry_id, label or entry_id, "vault", detail=card_auth_detail
+            )
+            if not allowed:
+                return {
+                    "ok": False,
+                    "error": "操作员未批准获取该银行卡的 CVV 安全码。" if scope == "denied" else "等待 CVV 审批超时，已取消获取。",
+                    "error_kind": "reference_not_authorized",
+                    "retryable": False,
+                }
+            try:
+                entry = await asyncio.to_thread(self.store.get_vault_entry, entry_id, reveal=True)
+            except (ValueError, KeyError) as exc:
+                return {"ok": False, "error": str(exc)}
+            if not entry:
+                return {"ok": False, "error": f"银行卡条目 {entry_id} 在等待审批期间已被删除。"}
+            if str(entry.get("kind") or "") != "bank_card":
+                return {"ok": False, "error": f"条目 {entry_id} 的类型已变更为 {entry.get('kind')}，不是 bank_card 银行卡类型。"}
+            if str(entry.get("status") or "") == "expired":
+                return {"ok": False, "error": f"银行卡条目 {entry_id} 已标记为失效，无法获取 CVV。"}
+            if expected and expected != str(entry.get("site") or ""):
+                return {"ok": False, "error": f"站点不匹配：该条目属于 {entry.get('site')}，调用方声明的是 {expected}。"}
+            label = str(entry.get("label") or label)
+            secret = str(entry.get("secret") or "")
+            try:
+                card = parse_bank_card_secret(secret, require_cvv=True)
+            except ValueError as exc:
+                return {"ok": False, "error": str(exc)}
+            cvv_handle = f"{{{{vault:{entry_id}.cvv}}}}"
+            # Single-use, current-turn-only grant; redact=False avoids false-positive scrubbing
+            # of 3-4 digit numbers in general text while PAN remains protected via seen_vault_secrets.
+            run.vault_handles[cvv_handle] = VaultHandleGrant(
+                handle=cvv_handle,
+                entry_id=entry_id,
+                secret=card.cvv,
+                scope="once",
+                turn_id=run.turn_seq,
+                remaining_uses=1,
+                redact=False,
+            )
+            run.seen_vault_secrets[entry_id] = secret
+            logger = getattr(self.store, "log_audit", None)
+            if callable(logger):
+                try:
+                    logger(
+                        "vault",
+                        "card_cvv",
+                        {
+                            "entry_id": entry_id,
+                            "site": str(entry.get("site") or ""),
+                            "card_masked": card.masked_number,
+                            "source": "agent",
+                            "run_id": run.run_id,
+                        },
+                    )
+                except Exception:
+                    pass
+            self._record_event(
+                run,
+                "reference_used",
+                {
+                    "id": entry_id,
+                    "ref_kind": "vault",
+                    "label": (label or str(entry.get("site") or "") or entry_id)[:160],
+                    "site": str(entry.get("site") or "")[:120],
+                    "entry_kind": "bank_card",
+                    "account_masked": card.masked_number,
+                    "authorization": "once",
+                    "tool": "vault_card_cvv",
+                },
+            )
+            return {
+                "ok": True,
+                "entry_id": entry_id,
+                "site": str(entry.get("site") or ""),
+                "kind": "bank_card",
+                "label": label,
+                "card_masked": card.masked_number,
+                "card_brand": card.brand,
+                "card_expiry": card.expiry,
+                "cvv_handle": cvv_handle,
+                "authorization": "once",
+                "remaining_uses": 1,
+                "handling": (
+                    "CVV 安全码明文不会进入对话上下文。该句柄为一次性授权（单次使用或本轮结束即失效），"
+                    "仅限用于受控提交接口 browser_type（text）或 protocol_http_request（headers/body/json_body），"
+                    "严禁传给 sandbox_run_python 或写入文件。"
+                ),
+            }
+
         if name == "task_checkpoint":
             checkpoint = {
-                "label": str(args.get("label") or "检查点")[:120],
+                "label": str(_sanitize_checkpoint_value(str(args.get("label") or "检查点")))[:120],
                 "completed": [
                     str(_sanitize_checkpoint_value(item))[:500]
                     for item in (args.get("completed") or [])[:30]
@@ -5877,6 +6434,9 @@ class AgentOrchestrator:
                 ],
                 "saved_at": time.time(),
             }
+            cp_redaction_pairs = self._collect_redaction_pairs(run)
+            if cp_redaction_pairs:
+                checkpoint = redact_secret_values(checkpoint, cp_redaction_pairs)
             if len(json.dumps(checkpoint, ensure_ascii=False)) > 16_000:
                 return {"error": "检查点超过 16KB，请缩短 state 和条目内容。", "ok": False}
             run.checkpoint = checkpoint

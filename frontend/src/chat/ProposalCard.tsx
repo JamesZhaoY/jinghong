@@ -7,6 +7,7 @@ import { useUi } from "@/stores/ui";
 import { useEvents } from "@/stores/events";
 import { toast } from "@/stores/toast";
 import { DocMarkdown } from "@/docs/DocMarkdown";
+import { KIND_LABEL as VAULT_KIND_LABEL } from "@/vault/vaultMeta";
 import type { Turn } from "@/lib/types";
 
 interface ProposalDetail {
@@ -228,11 +229,24 @@ export function ProposalCard({
                 <dt className="text-tx3">{tr("站点")}</dt>
                 <dd className="truncate font-mono text-tx">{site || "—"}</dd>
                 <dt className="text-tx3">{tr("类型")}</dt>
-                <dd className="font-mono text-tx">{String(detail?.payload?.kind || "account")}</dd>
-                <dt className="text-tx3">{tr("账号标识")}</dt>
-                <dd className="truncate font-mono text-tx">{String(detail?.payload?.account || "—")}</dd>
-                <dt className="text-tx3">{tr("密钥值")}</dt>
-                <dd className="font-mono text-amber">{detail?.secret_masked || "••••••••"}</dd>
+                <dd className="font-mono text-tx">
+                  {VAULT_KIND_LABEL[String(detail?.payload?.kind || "account")] ?? String(detail?.payload?.kind || "account")}
+                </dd>
+                {String(detail?.payload?.kind || "") === "bank_card" ? (
+                  <>
+                    <dt className="text-tx3">{tr("持卡人")}</dt>
+                    <dd className="truncate font-mono text-tx">{String(detail?.payload?.account || "—")}</dd>
+                    <dt className="text-tx3">{tr("银行卡")}</dt>
+                    <dd className="font-mono text-amber">{detail?.secret_masked || "•••• •••• •••• ••••"}</dd>
+                  </>
+                ) : (
+                  <>
+                    <dt className="text-tx3">{tr("账号标识")}</dt>
+                    <dd className="truncate font-mono text-tx">{String(detail?.payload?.account || "—")}</dd>
+                    <dt className="text-tx3">{tr("密钥值")}</dt>
+                    <dd className="font-mono text-amber">{detail?.secret_masked || "••••••••"}</dd>
+                  </>
+                )}
                 {typeof detail?.payload?.note === "string" && detail.payload.note.trim() && (
                   <>
                     <dt className="text-tx3">{tr("备注")}</dt>

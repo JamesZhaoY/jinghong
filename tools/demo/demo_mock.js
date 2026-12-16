@@ -514,6 +514,29 @@
         },
       },
     ];
+    if (/\[demo-cvv\]/i.test(pText)) {
+      const reqId = randomId("refreq_");
+      step("thinking", { step: 1, model: providers[0].model, msg_id: "m1" }, 100);
+      step(
+        "reference_requested",
+        {
+          request_id: reqId,
+          tool: "vault_card_cvv",
+          target: "vault_demo_card",
+          label: "Visa 美元主卡",
+          target_kind: "vault",
+          detail: {
+            entry_kind: "bank_card",
+            card_masked: "4242 •••• •••• 4242",
+            card_expiry: "08/28",
+            card_brand: "Visa",
+          },
+        },
+        140
+      );
+      return events;
+    }
+
     const matchedHitl = hitlCases.find((c) => c.re.test(pText));
     if (matchedHitl) {
       step("thinking", { step: 1, model: providers[0].model, msg_id: "m1" }, 120);
@@ -667,6 +690,32 @@
       { id: "vault_demo2", site: "api.together.ai", kind: "api_key", label: "API Key · 主账号", account: "key_live_3f9a", note: "与站点账号两套体系", status: "active", source: "manual", created_at: NOW - 172800, updated_at: NOW - 86400, last_used_at: 0 },
       { id: "vault_demo3", site: "icloud.com", kind: "account", label: "iCloud 隐藏邮箱", account: "alias+reg41@icloud.com", note: "别名池剩余 41", status: "review", source: "agent", created_at: NOW - 259200, updated_at: NOW - 259200, last_used_at: 0 },
       { id: "vault_demo_2fa", site: "chat.together.ai", kind: "totp", label: "主账号 2FA 令牌", account: "aaffdiwc@hotmail.com", note: "RFC 6238 动态码（种子不暴露）", status: "active", source: "manual", created_at: NOW - 43200, updated_at: NOW - 1200, last_used_at: NOW - 120 },
+      {
+        id: "vault_demo_card",
+        site: "stripe.com",
+        kind: "bank_card",
+        label: "Visa 美元主卡",
+        account: "ZHANG SAN",
+        note: "API 账单与订阅扣款",
+        status: "active",
+        source: "manual",
+        created_at: NOW - 36000,
+        updated_at: NOW - 900,
+        last_used_at: 0,
+        card_info: {
+          masked_number: "4242 •••• •••• 4242",
+          last4: "4242",
+          expiry: "08/28",
+          brand: "Visa",
+          has_cvv: true,
+        },
+        _demo_card: {
+          card_number: "4242424242424242",
+          card_number_formatted: "4242 4242 4242 4242",
+          expiry: "08/28",
+          cvv: "842",
+        },
+      },
     ],
     documents: [
       { id: "doc_demo1", site: "chat.together.ai", title: "sign/auth-token 参数还原", summary: "签名由时间戳、路径与固定盐拼接后 SHA-256", body_md: "## 签名参数构成\n\n请求头 `x-sign` 由三部分组成。\n\n## 依赖凭据\n\n- cred_8f21a\n", tags: ["sign"], version: 3, confidence: "high", source_run_id: "run_demo_sign", created_at: NOW - 86400, updated_at: NOW - 3600 },
@@ -785,10 +834,15 @@
       }
       const item = events[idx];
       idx += 1;
-      if (item.kind === "waiting_for_human") {
+      if (item.kind === "waiting_for_human" || item.kind === "reference_requested") {
         const r = demo.runs.find((x) => x.id === runId);
         if (r) r.status = "waiting_for_human";
-        demo.pendingHitlSecret.set(runId, Boolean(item.payload && item.payload.secret));
+        if (item.kind === "waiting_for_human") {
+          demo.pendingHitlSecret.set(runId, Boolean(item.payload && item.payload.secret));
+        } else {
+          if (!demo.pendingRefReqId) demo.pendingRefReqId = new Map();
+          demo.pendingRefReqId.set(runId, String(item.payload?.request_id || ""));
+        }
       }
       emit("agent_event", { run_id: runId, kind: item.kind, ...item.payload });
       const next = events[idx];
@@ -825,12 +879,95 @@
         generated_at: Date.now() / 1000,
       });
     }
+    const formatDemoCard = (rawNum, rawExp, rawCvv) => {
+      const digits = String(rawNum || "").replace(/[\s\u00a0-]+/g, "");
+      if (!/^\d{12,19}$/.test(digits)) return { error: "银行卡号须为 12–19 位数字" };
+      const expClean = String(rawExp || "").trim();
+      let mm = 0;
+      let yy = -1;
+      const sepMatch = /^(\d{1,4})\s*[/\-.\s]\s*(\d{1,4})$/.exec(expClean);
+      if (sepMatch) {
+        const left = sepMatch[1];
+        const right = sepMatch[2];
+        if (left.length === 4 && (right.length === 1 || right.length === 2)) {
+          const yyyy = Number(left);
+          if (yyyy < 2000 || yyyy > 2099) return { error: "有效日期年份须在 2000–2099 之间" };
+          mm = Number(right);
+          yy = yyyy % 100;
+        } else if ((left.length === 1 || left.length === 2) && (right.length === 2 || right.length === 4)) {
+          mm = Number(left);
+          if (right.length === 4) {
+            const yyyy = Number(right);
+            if (yyyy < 2000 || yyyy > 2099) return { error: "有效日期年份须在 2000–2099 之间" };
+            yy = yyyy % 100;
+          } else {
+            yy = Number(right);
+          }
+        }
+      } else if (/^\d{4}$/.test(expClean)) {
+        mm = Number(expClean.slice(0, 2));
+        yy = Number(expClean.slice(2));
+      } else if (/^\d{6}$/.test(expClean)) {
+        const head4 = Number(expClean.slice(0, 4));
+        const tail4 = Number(expClean.slice(2));
+        if (head4 >= 2000 && head4 <= 2099) {
+          yy = head4 % 100;
+          mm = Number(expClean.slice(4));
+        } else if (tail4 >= 2000 && tail4 <= 2099) {
+          mm = Number(expClean.slice(0, 2));
+          yy = tail4 % 100;
+        }
+      }
+      if (mm < 1 || mm > 12 || yy < 0 || yy > 99) {
+        return { error: "有效日期格式无效，请使用 MM/YY（例如 08/28）" };
+      }
+      const expiry = `${String(mm).padStart(2, "0")}/${String(yy).padStart(2, "0")}`;
+      const cvv = String(rawCvv || "").trim();
+      if (!/^\d{3,4}$/.test(cvv)) return { error: "CVV 安全码须为 3–4 位数字" };
+      const midLen = digits.length - 8;
+      const midChunks = [];
+      for (let i = 0; i < midLen; i += 4) midChunks.push("•".repeat(Math.min(4, midLen - i)));
+      const masked = `${digits.slice(0, 4)} ${midChunks.join(" ")} ${digits.slice(-4)}`;
+      const formatted =
+        digits.length === 15 && /^3[47]/.test(digits)
+          ? `${digits.slice(0, 4)} ${digits.slice(4, 10)} ${digits.slice(10)}`
+          : digits.replace(/(.{4})(?=.)/g, "$1 ");
+      const brand = digits.startsWith("4")
+        ? "Visa"
+        : /^3[47]/.test(digits)
+          ? "Amex"
+          : digits.startsWith("62")
+            ? "UnionPay"
+            : /^(5[1-5]|222[1-9]|22[3-9]\d|2[3-6]\d{2}|27[01]\d|2720)/.test(digits)
+              ? "Mastercard"
+              : /^35(2[89]|[3-8]\d)/.test(digits)
+                ? "JCB"
+                : /^(6011|65|64[4-9])/.test(digits)
+                  ? "Discover"
+                  : "";
+      return {
+        card_info: { masked_number: masked, last4: digits.slice(-4), expiry, brand, has_cvv: true },
+        _demo_card: { card_number: digits, card_number_formatted: formatted, expiry, cvv },
+      };
+    };
+    const stripDemoVault = (v) => {
+      const out = clone(v);
+      delete out._demo_card;
+      return out;
+    };
     if (route === "/api/vault/entries") {
       if (method === "POST") {
+        const kindVal = body.kind || "account";
+        let cardExtra = {};
+        if (kindVal === "bank_card") {
+          const parsed = formatDemoCard(body.card_number, body.card_expiry, body.card_cvv);
+          if (parsed.error) return jsonResponse({ detail: parsed.error }, 400);
+          cardExtra = parsed;
+        }
         const entry = {
           id: randomId("vault_"),
           site: body.site || "",
-          kind: body.kind || "account",
+          kind: kindVal,
           label: body.label || "未命名条目",
           account: body.account || "",
           note: body.note || "",
@@ -839,20 +976,27 @@
           created_at: Date.now() / 1000,
           updated_at: Date.now() / 1000,
           last_used_at: 0,
+          ...cardExtra,
         };
         demo.vaultEntries.unshift(entry);
-        return jsonResponse({ entry }, 201);
+        return jsonResponse({ entry: stripDemoVault(entry) }, 201);
       }
       const params = new URLSearchParams(String(path).split("?")[1] || "");
       const site = (params.get("site") || "").trim();
       const kind = (params.get("kind") || "").trim();
       const q = (params.get("q") || "").trim().toLowerCase();
       return jsonResponse({
-        entries: demo.vaultEntries.filter((v) =>
-          (!site || v.site === site) &&
-          (!kind || v.kind === kind) &&
-          (!q || `${v.site} ${v.label} ${v.account} ${v.note}`.toLowerCase().includes(q))
-        ),
+        entries: demo.vaultEntries
+          .filter(
+            (v) =>
+              (!site || v.site === site) &&
+              (!kind || v.kind === kind) &&
+              (!q ||
+                `${v.site} ${v.label} ${v.account} ${v.note} ${v.card_info?.last4 || ""} ${v.card_info?.brand || ""} ${v.card_info?.expiry || ""}`
+                  .toLowerCase()
+                  .includes(q))
+          )
+          .map(stripDemoVault),
       });
     }
     if (route === "/api/vault/sites") {
@@ -870,7 +1014,32 @@
       const entry = demo.vaultEntries.find((v) => v.id === id);
       if (seg[4] === "reveal") {
         if (!body.confirm) return jsonResponse({ detail: "需要二次确认" }, 400);
-        return jsonResponse({ entry: { ...(entry || {}), secret: "demo-secret-value" }, revealed_at: Date.now() / 1000 });
+        if (!entry) return jsonResponse({ detail: "凭据条目不存在" }, 404);
+        if (entry.kind === "bank_card" && entry._demo_card) {
+          const cs = clone(entry._demo_card);
+          const field = body.field || "all";
+          const pub = stripDemoVault(entry);
+          if (field === "card_number") {
+            return jsonResponse({
+              entry: { ...pub, card_secret: { card_number: cs.card_number, card_number_formatted: cs.card_number_formatted, expiry: cs.expiry } },
+              secret: cs.card_number,
+              revealed_at: Date.now() / 1000,
+            });
+          }
+          if (field === "cvv") {
+            return jsonResponse({
+              entry: { ...pub, card_secret: { cvv: cs.cvv } },
+              secret: cs.cvv,
+              revealed_at: Date.now() / 1000,
+            });
+          }
+          return jsonResponse({
+            entry: { ...pub, card_secret: cs, secret: `${cs.card_number_formatted} · ${cs.expiry} · CVV ${cs.cvv}` },
+            card_secret: cs,
+            revealed_at: Date.now() / 1000,
+          });
+        }
+        return jsonResponse({ entry: { ...stripDemoVault(entry), secret: "demo-secret-value" }, revealed_at: Date.now() / 1000 });
       }
       if (seg[4] === "totp") {
         if (!body.confirm) return jsonResponse({ detail: "需要确认才能生成动态验证码" }, 400);
@@ -882,15 +1051,40 @@
         return jsonResponse({ code, remaining_seconds: remaining, period, digits: 6, algorithm: "SHA1", expires_at: nowSec + remaining });
       }
       if (method === "GET") {
-        return entry ? jsonResponse({ entry }) : jsonResponse({ detail: "凭据条目不存在" }, 404);
+        return entry ? jsonResponse({ entry: stripDemoVault(entry) }) : jsonResponse({ detail: "凭据条目不存在" }, 404);
       }
       if (method === "DELETE") {
         demo.vaultEntries = demo.vaultEntries.filter((v) => v.id !== id);
         return jsonResponse({ ok: true });
       }
       if (method === "PATCH" && entry) {
-        Object.assign(entry, body, { updated_at: Date.now() / 1000 });
-        return jsonResponse({ entry });
+        const nextKind = body.kind || entry.kind;
+        if (nextKind === "bank_card") {
+          const prevCard = entry._demo_card || { card_number: "", expiry: "", cvv: "" };
+          const numIn = String(body.card_number || "").trim();
+          const expIn = String(body.card_expiry || "").trim();
+          const cvvIn = String(body.card_cvv || "").trim();
+          if (entry.kind !== "bank_card" && (!numIn || !expIn || !cvvIn)) {
+            return jsonResponse({ detail: "切换为银行卡类型时请填写卡号、有效日期与 CVV" }, 400);
+          }
+          const parsed = formatDemoCard(
+            numIn || prevCard.card_number,
+            expIn || prevCard.expiry,
+            cvvIn || prevCard.cvv
+          );
+          if (parsed.error) return jsonResponse({ detail: parsed.error }, 400);
+          entry.card_info = parsed.card_info;
+          entry._demo_card = parsed._demo_card;
+        } else {
+          if (entry.kind === "bank_card" && !String(body.secret || "").trim()) {
+            return jsonResponse({ detail: "变更银行卡为其他凭据类型时请填写新的密钥值" }, 400);
+          }
+          delete entry.card_info;
+          delete entry._demo_card;
+        }
+        const { card_number: _cn, card_expiry: _ce, card_cvv: _cv, secret: _sc, ...rest } = body;
+        Object.assign(entry, rest, { kind: nextKind, updated_at: Date.now() / 1000 });
+        return jsonResponse({ entry: stripDemoVault(entry) });
       }
     }
     if (route === "/api/vault/lock") return jsonResponse({ ok: true, locked_at: Date.now() / 1000 });
@@ -1603,6 +1797,66 @@
         ts: Date.now() / 1000,
       });
       return jsonResponse({ run_id: rid, status: "stopped", stop_code: "user_stopped", reason: stopReason });
+    }
+    if (seg[0] === "api" && seg[1] === "agent" && seg[2] === "runs" && seg[4] === "reference-approval") {
+      const rid = seg[3];
+      const run = demo.runs.find((r) => r.id === rid);
+      if (!run) return jsonResponse({ detail: "会话不存在或已结束" }, 404);
+      const expectedReqId = demo.pendingRefReqId ? demo.pendingRefReqId.get(rid) || "" : "";
+      const reqId = String(body.request_id || "").trim();
+      if (!expectedReqId || (reqId && reqId !== expectedReqId)) {
+        return jsonResponse({ detail: "引用授权请求编号不匹配或已过期，请以最新卡片为准" }, 409);
+      }
+      demo.pendingRefReqId.delete(rid);
+      const decision = body.decision === "approve" ? "approve" : "deny";
+      run.status = "running";
+      setTimeout(() => {
+        emit("agent_event", {
+          run_id: rid,
+          kind: "reference_decision",
+          request_id: expectedReqId,
+          tool: "vault_card_cvv",
+          target: "vault_demo_card",
+          decision,
+          scope: "once",
+          ts: Date.now() / 1000,
+        });
+        if (decision === "approve") {
+          emit("agent_event", {
+            run_id: rid,
+            kind: "reference_used",
+            id: "vault_demo_card",
+            ref_kind: "vault",
+            label: "Visa 美元主卡",
+            site: "stripe.com",
+            entry_kind: "bank_card",
+            account_masked: "4242 •••• •••• 4242",
+            authorization: "once",
+            tool: "vault_card_cvv",
+            ts: Date.now() / 1000,
+          });
+        }
+        emit("agent_event", {
+          run_id: rid,
+          kind: "assistant_delta",
+          step: 2,
+          msg_id: `m_cvv_${Date.now()}`,
+          delta:
+            decision === "approve"
+              ? "已获批一次性银行卡 CVV 句柄并在受控表单中完成安全填入（全程未暴露明文）。"
+              : "操作员已拒绝获取银行卡 CVV 安全码，未读取敏感字段。",
+          ts: Date.now() / 1000,
+        });
+        emit("agent_event", {
+          run_id: rid,
+          kind: "task_completion",
+          status: "completed",
+          validation: "passed",
+          ts: Date.now() / 1000,
+        });
+        run.status = "completed";
+      }, 60);
+      return jsonResponse({ run_id: rid, request_id: expectedReqId, decision, scope: "once" });
     }
     if (seg[0] === "api" && seg[1] === "agent" && seg[2] === "runs" && seg[4] === "resume") {
       const rid = seg[3];

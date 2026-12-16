@@ -171,6 +171,12 @@ export interface ReferenceRef {
   target: string;
   label: string;
   kind: string;
+  detail?: {
+    entry_kind?: string;
+    card_masked?: string;
+    card_expiry?: string;
+    card_brand?: string;
+  };
 }
 
 export interface Prompt {
@@ -186,6 +192,21 @@ export interface Prompt {
   content_hash?: string;
 }
 
+export interface BankCardInfo {
+  masked_number: string;
+  last4: string;
+  expiry: string;
+  brand?: string;
+  has_cvv?: boolean;
+}
+
+export interface BankCardSecret {
+  card_number: string;
+  card_number_formatted: string;
+  expiry: string;
+  cvv: string;
+}
+
 export interface VaultEntry {
   id: string;
   site: string;
@@ -198,6 +219,7 @@ export interface VaultEntry {
   created_at: number;
   updated_at: number;
   last_used_at?: number;
+  card_info?: BankCardInfo;
 }
 
 export interface DocEntry {

@@ -1,9 +1,9 @@
 import { tr } from "@/i18n";
 import { getLocale } from "@/i18n/locale";
 import { useCallback, useEffect, useMemo, useState } from "react";
-import { AlertTriangle, Check, Code2, FileText, Maximize2, RefreshCw, ShieldCheck, X } from "lucide-react";
+import { AlertTriangle, Check, Code2, CreditCard, Eye, EyeOff, FileText, Maximize2, RefreshCw, ShieldCheck, X } from "lucide-react";
 import { ApiError, get, listOf, patch, post } from "@/lib/api";
-import type { Prompt } from "@/lib/types";
+import type { BankCardSecret, Prompt } from "@/lib/types";
 import { fmtRelative } from "@/lib/format";
 import { toast } from "@/stores/toast";
 import { useEvents } from "@/stores/events";
@@ -30,6 +30,23 @@ interface ProposalRow {
 }
 
 const KIND_LABEL: Record<string, string> = { get credential() { return tr("凭据"); }, get document() { return tr("文档"); } };
+const IMMUTABLE_CRED_FIELDS = new Set(["kind", "card_masked", "card_expiry", "card_brand", "account_masked"]);
+
+function parseRevealedProposalCard(raw: string | undefined): BankCardSecret | undefined {
+  if (typeof raw !== "string" || !raw.startsWith("{")) return undefined;
+  try {
+    const obj = JSON.parse(raw) as Partial<BankCardSecret>;
+    if (!obj || typeof obj !== "object" || typeof obj.card_number !== "string") return undefined;
+    return {
+      card_number: obj.card_number,
+      card_number_formatted: String(obj.card_number_formatted || obj.card_number),
+      expiry: String(obj.expiry || ""),
+      cvv: String(obj.cvv || ""),
+    };
+  } catch {
+    return undefined;
+  }
+}
 const CONFIDENCE_LABEL: Record<string, string> = {
   get low() { return tr("低"); },
   get medium() { return tr("中"); },
@@ -377,12 +394,22 @@ export function ReviewView() {
 
   const reveal = async () => {
     if (!selected) return;
+    const isCardProp = selected.kind === "credential" && String(selected.payload?.kind || "") === "bank_card";
     setAskingSecret(false);
     try {
-      const data = await post<{ secret?: string }>(
+      const data = await post<{ secret?: string; card_secret?: BankCardSecret }>(
         `/api/proposals/${encodeURIComponent(selected.id)}/reveal`,
         { confirm: true }
       );
+      if (isCardProp) {
+        if (data?.card_secret && typeof data.card_secret.card_number === "string") {
+          secret.show(selected.id, JSON.stringify(data.card_secret));
+          toast(tr("已显示完整卡号与 CVV，8 秒后自动隐藏"));
+        } else {
+          toast(tr("银行卡密钥读取失败"), true);
+        }
+        return;
+      }
       secret.show(selected.id, String(data?.secret ?? tr("（空）")));
       toast(tr("已显示密钥，8 秒后自动隐藏"));
     } catch (err) {
@@ -576,22 +603,70 @@ export function ReviewView() {
                 </div>
               </div>
 
-              {selected.kind === "credential" && (
-                <div className="mb-2 flex flex-col gap-1">
-                  <span className="text-[10px] text-tx3">{tr("待写入的密钥值")}</span>
-                  <div className="flex items-center gap-2">
-                    <SecretCell
-                      value={secret.shown[selected.id]}
-                      secondsLeft={secret.remaining[selected.id]}
-                      mask={selected.secret_masked || "••••••••••••"}
-                      onReveal={() => setAskingSecret(true)}
-                      onHide={() => secret.hide(selected.id)}
-                      label={tr("这条提案的密钥")}
-                    />
-                    <span className="text-[9.5px] text-tx3">{tr("显示即写审计日志，8 秒后自动隐藏；需先二次确认。")}</span>
+              {selected.kind === "credential" && (() => {
+                const isCardProp = String(selected.payload?.kind || "") === "bank_card";
+                const revealedCard = isCardProp ? parseRevealedProposalCard(secret.shown[selected.id]) : undefined;
+                const cardVisible = Boolean(revealedCard);
+                const secsLeft = secret.remaining[selected.id];
+                if (isCardProp) {
+                  return (
+                    <div className="mb-2 flex flex-col gap-1">
+                      <span className="text-[10px] text-tx3">{tr("待写入的银行卡凭据")}</span>
+                      <div className="flex flex-wrap items-center gap-2 rounded-md border border-line bg-bg/60 px-2.5 py-2">
+                        <CreditCard size={14} strokeWidth={1.7} className="shrink-0 text-amber" />
+                        <code
+                          className={cn(
+                            "font-mono text-[11.5px] tracking-[.04em] tabular-nums",
+                            cardVisible ? "font-semibold text-amber" : "text-tx"
+                          )}
+                        >
+                          {cardVisible
+                            ? revealedCard?.card_number_formatted || revealedCard?.card_number
+                            : String(selected.payload?.card_masked || "•••• •••• •••• ••••")}
+                        </code>
+                        <span className="text-tx3/60">·</span>
+                        <span className="font-mono text-[11px] text-tx2 tabular-nums">
+                          {tr("有效期")} {revealedCard?.expiry || String(selected.payload?.card_expiry || "—")}
+                        </span>
+                        <span className="text-tx3/60">·</span>
+                        <span className="font-mono text-[11px] tabular-nums">
+                          <span className="text-tx3">CVV </span>
+                          <span className={cardVisible ? "font-semibold text-amber" : "text-tx3"}>
+                            {cardVisible ? revealedCard?.cvv || "—" : "•••"}
+                          </span>
+                        </span>
+                        <IconButton
+                          label={cardVisible ? tr("立即隐藏银行卡明文") : tr("显示完整卡号与 CVV")}
+                          onClick={() => (cardVisible ? secret.hide(selected.id) : setAskingSecret(true))}
+                          className={cn("shrink-0", cardVisible && "text-amber")}
+                        >
+                          {cardVisible ? <EyeOff size={14} strokeWidth={1.7} /> : <Eye size={14} strokeWidth={1.7} />}
+                        </IconButton>
+                        {cardVisible && typeof secsLeft === "number" && (
+                          <span className="font-mono text-[10px] text-amber tabular-nums">{secsLeft}s</span>
+                        )}
+                      </div>
+                      <span className="text-[9.5px] text-tx3">{tr("显示即写审计日志，8 秒后自动隐藏；需先二次确认。")}</span>
+                    </div>
+                  );
+                }
+                return (
+                  <div className="mb-2 flex flex-col gap-1">
+                    <span className="text-[10px] text-tx3">{tr("待写入的密钥值")}</span>
+                    <div className="flex items-center gap-2">
+                      <SecretCell
+                        value={secret.shown[selected.id]}
+                        secondsLeft={secret.remaining[selected.id]}
+                        mask={selected.secret_masked || "••••••••••••"}
+                        onReveal={() => setAskingSecret(true)}
+                        onHide={() => secret.hide(selected.id)}
+                        label={tr("这条提案的密钥")}
+                      />
+                      <span className="text-[9.5px] text-tx3">{tr("显示即写审计日志，8 秒后自动隐藏；需先二次确认。")}</span>
+                    </div>
                   </div>
-                </div>
-              )}
+                );
+              })()}
 
               {selected.kind === "document" ? (() => {
                 const docTitle = payloadDraft.title || selected.title;
@@ -756,17 +831,28 @@ export function ReviewView() {
                     {Object.keys(payloadDraft).length === 0 && (
                       <p className="text-[10.5px] text-tx3">{tr("该提案没有可编辑字段。")}</p>
                     )}
-                    {Object.entries(payloadDraft).map(([k, v]) => (
-                      <label key={k} className="flex flex-col gap-1">
-                        <span className="font-mono text-[9.5px] text-tx3">{k}</span>
-                        <Input
-                          value={v}
-                          readOnly={!editing}
-                          onChange={(e) => updateDraftField(k, e.target.value)}
-                          className={editing ? "" : "border-transparent bg-transparent px-0"}
-                        />
-                      </label>
-                    ))}
+                    {Object.entries(payloadDraft).map(([k, v]) => {
+                      const lockedField = selected.kind === "credential" && IMMUTABLE_CRED_FIELDS.has(k);
+                      const isReadOnly = !editing || lockedField;
+                      return (
+                        <label key={k} className="flex flex-col gap-1">
+                          <span className="flex items-center gap-1.5 font-mono text-[9.5px] text-tx3">
+                            <span>{k}</span>
+                            {lockedField && editing && (
+                              <span className="text-[9px] text-tx3/80">({tr("只读")})</span>
+                            )}
+                          </span>
+                          <Input
+                            value={v}
+                            readOnly={isReadOnly}
+                            onChange={(e) => {
+                              if (!lockedField) updateDraftField(k, e.target.value);
+                            }}
+                            className={isReadOnly ? "border-transparent bg-transparent px-0 text-tx2" : ""}
+                          />
+                        </label>
+                      );
+                    })}
                   </div>
                 </div>
               )}
@@ -982,8 +1068,16 @@ export function ReviewView() {
       <Dialog
         open={askingSecret}
         onClose={() => setAskingSecret(false)}
-        title={tr("显示这份提案的密钥值？")}
-        description={tr("明文会显示 8 秒并自动隐藏，本次操作会写入审计日志。请确认当前环境无旁观者或录屏。")}
+        title={
+          selected?.kind === "credential" && String(selected.payload?.kind || "") === "bank_card"
+            ? tr("显示这张银行卡的完整卡号与 CVV？")
+            : tr("显示这份提案的密钥值？")
+        }
+        description={
+          selected?.kind === "credential" && String(selected.payload?.kind || "") === "bank_card"
+            ? tr("完整卡号与 CVV 将显示 8 秒并自动隐藏，本次操作会写入审计日志。请确认当前环境无旁观者或录屏。")
+            : tr("明文会显示 8 秒并自动隐藏，本次操作会写入审计日志。请确认当前环境无旁观者或录屏。")
+        }
         footer={
           <>
             <Button size="sm" onClick={() => setAskingSecret(false)}>

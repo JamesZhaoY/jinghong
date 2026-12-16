@@ -6,10 +6,10 @@ import {
   Check,
   ChevronUp,
   FileText,
-  ImagePlus,
   KeyRound,
   Loader2,
   Paperclip,
+  Plus,
   Square,
   X,
 } from "lucide-react";
@@ -520,7 +520,7 @@ export function Composer({ runId, draftKey, folderId, text, setText, onStart }: 
               className="inline-flex h-[23px] items-center gap-1 rounded-md border border-line bg-panel2 px-2 text-[10.5px] text-tx2 hover:border-accent/35 hover:text-tx disabled:opacity-50"
               onClick={() => fileInputRef.current?.click()}
             >
-              <ImagePlus size={12} strokeWidth={1.7} />
+              <Plus size={12} strokeWidth={1.7} />
               <span className="hidden min-[520px]:inline">{tr("上传")}</span>
             </button>
             <button

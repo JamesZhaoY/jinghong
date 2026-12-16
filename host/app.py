@@ -577,20 +577,26 @@ class WorkspaceCleanupPayload(BaseModel):
 
 class VaultEntryPayload(BaseModel):
     site: str
-    kind: Literal["account", "api_key", "token", "cookie", "totp"] = "account"
+    kind: Literal["account", "api_key", "token", "cookie", "totp", "bank_card"] = "account"
     label: str
     account: str = ""
     secret: str = ""
+    card_number: str = ""
+    card_expiry: str = ""
+    card_cvv: str = ""
     note: str = ""
     status: Literal["active", "review", "expired"] = "active"
 
 
 class VaultEntryPatchPayload(BaseModel):
     site: str | None = None
-    kind: Literal["account", "api_key", "token", "cookie", "totp"] | None = None
+    kind: Literal["account", "api_key", "token", "cookie", "totp", "bank_card"] | None = None
     label: str | None = None
     account: str | None = None
     secret: str | None = None
+    card_number: str | None = None
+    card_expiry: str | None = None
+    card_cvv: str | None = None
     note: str | None = None
     status: Literal["active", "review", "expired"] | None = None
 
@@ -598,6 +604,7 @@ class VaultEntryPatchPayload(BaseModel):
 class VaultRevealPayload(BaseModel):
     confirm: bool = False
     purpose: Literal["reveal", "copy"] = "reveal"
+    field: Literal["all", "card_number", "cvv"] = "all"
 
 
 class VaultTotpPayload(BaseModel):
@@ -1196,6 +1203,9 @@ def create_workbench_app(data_dir: Path | None = None) -> FastAPI:
                 label=payload.label,
                 account=payload.account,
                 secret=payload.secret,
+                card_number=payload.card_number,
+                card_expiry=payload.card_expiry,
+                card_cvv=payload.card_cvv,
                 note=payload.note,
                 status=payload.status,
             )
@@ -1230,10 +1240,43 @@ def create_workbench_app(data_dir: Path | None = None) -> FastAPI:
         if not entry:
             raise HTTPException(status_code=404, detail="凭据条目不存在")
         action = "copy" if payload.purpose == "copy" else "reveal"
-        store.log_audit(
-            "vault", action, {"entry_id": entry_id, "site": entry.get("site", ""), "label": entry.get("label", "")}
-        )
-        return {"entry": entry, "revealed_at": time.time()}
+        audit_detail: dict[str, Any] = {
+            "entry_id": entry_id,
+            "site": entry.get("site", ""),
+            "label": entry.get("label", ""),
+        }
+        resp: dict[str, Any] = {"entry": entry, "revealed_at": time.time()}
+        if str(entry.get("kind") or "") == "bank_card":
+            if not isinstance(entry.get("card_secret"), dict):
+                raise HTTPException(status_code=400, detail="银行卡密文数据损坏，无法解析指定字段")
+            card_sec = dict(entry["card_secret"])
+            audit_detail["field"] = payload.field
+            if payload.field == "card_number":
+                entry_out = dict(entry)
+                entry_out.pop("secret", None)
+                entry_out["card_secret"] = {
+                    "card_number": card_sec.get("card_number", ""),
+                    "card_number_formatted": card_sec.get("card_number_formatted", ""),
+                    "expiry": card_sec.get("expiry", ""),
+                }
+                resp["entry"] = entry_out
+                resp["secret"] = card_sec.get("card_number", "")
+            elif payload.field == "cvv":
+                entry_out = dict(entry)
+                entry_out.pop("secret", None)
+                entry_out["card_secret"] = {"cvv": card_sec.get("cvv", "")}
+                resp["entry"] = entry_out
+                resp["secret"] = card_sec.get("cvv", "")
+            else:
+                entry_out = dict(entry)
+                entry_out["secret"] = (
+                    f"{card_sec.get('card_number_formatted') or card_sec.get('card_number', '')} "
+                    f"· {card_sec.get('expiry', '')} · CVV {card_sec.get('cvv') or '—'}"
+                )
+                resp["entry"] = entry_out
+                resp["card_secret"] = card_sec
+        store.log_audit("vault", action, audit_detail)
+        return resp
 
     @app.post("/api/vault/entries/{entry_id}/totp")
     async def vault_totp_entry(entry_id: str, payload: VaultTotpPayload) -> dict[str, Any]:
@@ -1447,14 +1490,16 @@ def create_workbench_app(data_dir: Path | None = None) -> FastAPI:
         if not payload.confirm:
             raise HTTPException(status_code=400, detail="需要二次确认后才能查看密钥值")
         try:
-            data = store.reveal_proposal_secret(proposal_id)
+            data = store.reveal_proposal_secret(proposal_id, field=payload.field)
         except KeyError as exc:
             raise HTTPException(status_code=404, detail="提案不存在") from exc
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
-        store.log_audit(
-            "approval", "reveal", {"proposal_id": proposal_id, "site": data.get("site", "")}
-        )
+        action = "copy" if payload.purpose == "copy" else "reveal"
+        audit_detail: dict[str, Any] = {"proposal_id": proposal_id, "site": data.get("site", "")}
+        if data.pop("cred_kind", None) == "bank_card":
+            audit_detail["field"] = payload.field
+        store.log_audit("approval", action, audit_detail)
         data["revealed_at"] = time.time()
         return data
 

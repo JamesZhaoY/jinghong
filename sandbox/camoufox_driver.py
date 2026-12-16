@@ -1136,6 +1136,23 @@ class CamoufoxManager:
             aria_tree = await page.locator("body").aria_snapshot(timeout=5000)
         except Exception:
             aria_tree = ""
+        if aria_tree:
+            # Redact typed values on sensitive textbox/spinbutton nodes in the aria snapshot
+            _aria_sens_re = re.compile(
+                r"(?i)(?:pass|secret|token|2fa|totp|security[-_\s]?code|card[-_\s]?num|cc[-_\s]?num|"
+                r"(?<![a-z])(?:pwd|otp|pin|cvv|cvc|csc|pan)(?![a-z])|密码|验证码|安全码|卡号|银行卡)"
+            )
+            _aria_val_re = re.compile(
+                r'^(\s*-\s*(?:textbox|spinbutton|combobox|searchbox)\b(?:\s+"(?:[^"\\]|\\.)*")?[^:]*:\s*)(.+)$'
+            )
+            redacted_lines: list[str] = []
+            for line in aria_tree.splitlines():
+                m_val = _aria_val_re.match(line)
+                if m_val and _aria_sens_re.search(m_val.group(1)):
+                    redacted_lines.append(f"{m_val.group(1)}[masked]")
+                else:
+                    redacted_lines.append(line)
+            aria_tree = "\n".join(redacted_lines)
 
         # Collect visible interactive controls in Playwright's isolated evaluation context
         js_probe = """() => {
@@ -1171,6 +1188,24 @@ class CamoufoxManager:
                 return parts.join(' > ');
             };
 
+            const sensAttrRe = /(pass|secret|token|2fa|totp|security[-_\\s]?code|card[-_\\s]?num|cc[-_\\s]?num|(?:^|[^a-z])(?:pwd|otp|pin|cvv|cvc|csc|pan)(?:$|[^a-z])|密码|验证码|安全码|卡号|银行卡)/i;
+            const isSensitiveInput = (el) => {
+                const tag = (el.tagName || '').toLowerCase();
+                if (tag !== 'input' && tag !== 'textarea') return false;
+                const t = (el.getAttribute('type') || '').toLowerCase();
+                if (t === 'password') return true;
+                const ac = (el.getAttribute('autocomplete') || '').toLowerCase();
+                if (/(cc-|password|one-time-code)/.test(ac)) return true;
+                const meta = [
+                    el.id || '',
+                    el.name || '',
+                    el.getAttribute('aria-label') || '',
+                    el.getAttribute('placeholder') || '',
+                    el.getAttribute('title') || '',
+                ].join(' ');
+                return sensAttrRe.test(meta);
+            };
+
             let seq = 1;
             for (const el of candidates) {
                 if (seq > 80) break;
@@ -1180,13 +1215,15 @@ class CamoufoxManager:
                     continue;
                 }
                 const ref = `e${seq++}`;
+                const sensitive = isSensitiveInput(el);
+                const rawVal = (el.value || '').toString();
                 const label = (
                     el.innerText ||
                     el.getAttribute('aria-label') ||
                     el.getAttribute('placeholder') ||
                     el.getAttribute('title') ||
                     el.name ||
-                    el.value ||
+                    (sensitive ? '' : rawVal) ||
                     ''
                 ).trim().replace(/\\s+/g, ' ').slice(0, 90);
                 interactive.push({
@@ -1195,7 +1232,7 @@ class CamoufoxManager:
                     type: el.getAttribute('type') || '',
                     role: el.getAttribute('role') || '',
                     label,
-                    value: (el.value || '').toString().slice(0, 60),
+                    value: sensitive ? (rawVal ? '[masked]' : '') : rawVal.slice(0, 60),
                     disabled: Boolean(el.disabled || el.getAttribute('aria-disabled') === 'true'),
                     selector: cssPath(el),
                 });

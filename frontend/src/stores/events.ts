@@ -589,7 +589,14 @@ function mergeChatReferences(existing: ChatReference[] | undefined, incoming: Ch
 }
 
 function extractToolReference(toolName: string, rawResult: string): ChatReference | null {
-  if ((toolName !== "document_reference" && toolName !== "vault_reference" && toolName !== "vault_totp_code") || !rawResult) return null;
+  if (
+    (toolName !== "document_reference" &&
+      toolName !== "vault_reference" &&
+      toolName !== "vault_totp_code" &&
+      toolName !== "vault_card_cvv") ||
+    !rawResult
+  )
+    return null;
   try {
     const parsed = JSON.parse(rawResult);
     if (!parsed || typeof parsed !== "object" || parsed.ok !== true) return null;
@@ -611,10 +618,17 @@ function extractToolReference(toolName: string, rawResult: string): ChatReferenc
     if (!id) return null;
     const site = String(parsed.site || "").trim();
     const label = String(parsed.label || "").trim() || site || id;
-    const entryKind = toolName === "vault_totp_code" ? "totp" : String(parsed.kind || "").trim();
-    const accountMasked = parsed.account_masked
-      ? String(parsed.account_masked).trim()
-      : maskAccountDisplay(String(parsed.account || ""));
+    const entryKind =
+      toolName === "vault_totp_code"
+        ? "totp"
+        : toolName === "vault_card_cvv"
+          ? "bank_card"
+          : String(parsed.kind || "").trim();
+    const accountMasked = parsed.card_masked
+      ? String(parsed.card_masked).trim()
+      : parsed.account_masked
+        ? String(parsed.account_masked).trim()
+        : maskAccountDisplay(String(parsed.account || ""));
     const authorization = String(parsed.authorization || "").trim();
     return {
       id,
@@ -1118,16 +1132,25 @@ export const useEvents = create<EventsState>((set, get) => ({
       }
       if (ev.kind === "waiting_for_human") {
         inferred = "waiting_for_human";
+        reference = undefined;
         handoff = normalizeHitlSpec(ev);
       }
       if (ev.kind === "reference_requested") {
         inferred = "waiting_for_human";
+        handoff = undefined;
+        const rawDetail = ev.detail && typeof ev.detail === "object" ? ev.detail : undefined;
         reference = {
           requestId: String(ev.request_id || ""),
           tool: String(ev.tool || ""),
           target: String(ev.target || ""),
           label: String(ev.label || ""),
-          kind: String(ev.target_kind || (ev.tool === "vault_reference" || ev.tool === "vault_totp_code" ? "vault" : "document")),
+          kind: String(
+            ev.target_kind ||
+              (ev.tool === "vault_reference" || ev.tool === "vault_totp_code" || ev.tool === "vault_card_cvv"
+                ? "vault"
+                : "document")
+          ),
+          ...(rawDetail ? { detail: rawDetail } : {}),
         };
       }
       if (ev.kind === "reference_decision" || ev.kind === "reference_timeout") {
@@ -1221,7 +1244,10 @@ export const useEvents = create<EventsState>((set, get) => ({
         terminalStatuses.has(inferred) &&
         (ev.kind === "status_change" || ev.kind === "task_completion" || ev.kind === "error")
       ) endedAt ||= Number(ev.ts) || 0;
-      if (inferred !== "waiting_for_human") handoff = undefined;
+      if (inferred !== "waiting_for_human") {
+        handoff = undefined;
+        reference = undefined;
+      }
     }
     const runStatus = status === "error" && inferred === "validation_failed" ? "validation_failed" : (status ?? inferred);
     if (runStatus === "running" || runStatus === "waiting_for_human") {
@@ -2246,6 +2272,7 @@ export const useEvents = create<EventsState>((set, get) => ({
         const t = pushAssistant();
         t.steps = stopStepsStreaming(t, Number(ev.ts) || nowTs());
         t.streaming = false;
+        t.reference = undefined;
         t.hitl = normalizeHitlSpec(ev, nowTs());
         status = "waiting_for_human";
         break;
@@ -2254,12 +2281,20 @@ export const useEvents = create<EventsState>((set, get) => ({
         const t = pushAssistant();
         t.steps = stopStepsStreaming(t, Number(ev.ts) || nowTs());
         t.streaming = false;
+        t.hitl = undefined;
+        const rawDetail = ev.detail && typeof ev.detail === "object" ? ev.detail : undefined;
         t.reference = {
           requestId: String(ev.request_id || ""),
           tool: String(ev.tool || ""),
           target: String(ev.target || ""),
           label: String(ev.label || ""),
-          kind: String(ev.target_kind || (ev.tool === "vault_reference" || ev.tool === "vault_totp_code" ? "vault" : "document")),
+          kind: String(
+            ev.target_kind ||
+              (ev.tool === "vault_reference" || ev.tool === "vault_totp_code" || ev.tool === "vault_card_cvv"
+                ? "vault"
+                : "document")
+          ),
+          ...(rawDetail ? { detail: rawDetail } : {}),
         };
         status = "waiting_for_human";
         break;
@@ -2464,6 +2499,11 @@ export const useEvents = create<EventsState>((set, get) => ({
           tr("服务重启导致任务中断；未自动重放操作。"),
           tr("继续前请先核对外部实时状态，确认无误后再输入「继续」。"),
         );
+        for (let i = 0; i < turns.length; i += 1) {
+          if (turns[i].reference || turns[i].hitl) {
+            turns[i] = { ...turns[i], reference: undefined, hitl: undefined };
+          }
+        }
         const t = cloneLastAssistant(turns);
         if (t) t.streaming = false;
         break;
@@ -2508,6 +2548,11 @@ export const useEvents = create<EventsState>((set, get) => ({
             ? mergeStopReason(stopReason, ev, "max_steps", tr("已达到本轮最大执行步数上限，任务暂停。"))
             : null;
         } else if (next === "stopped" || next === "error" || next === "validation_failed") {
+          for (let i = 0; i < turns.length; i += 1) {
+            if (turns[i].reference || turns[i].hitl) {
+              turns[i] = { ...turns[i], reference: undefined, hitl: undefined };
+            }
+          }
           const hasExplicit = Boolean(String(ev.reason ?? ev.note ?? "").trim() || ev.stop_code);
           if (hasExplicit) {
             const fallbackCode: StopReasonCode =

@@ -20,6 +20,13 @@ from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, Iterator
 
+from .bank_card import (
+    build_bank_card_info,
+    extract_bank_card_redact_variants,
+    mask_bank_card_summary,
+    parse_bank_card_secret,
+    serialize_bank_card_secret,
+)
 from .budget import normalize_budget_limits
 from .cf_temp_email import (
     DEFAULT_LOCAL_PART_LEN,
@@ -238,6 +245,9 @@ def _secret_variants(secret: str, *, min_len: int = MIN_REDACT_SECRET_LEN) -> li
     for extra in _extract_totp_seed_variants(raw):
         if len(extra) >= min_len and extra not in bases:
             bases.append(extra)
+    for extra in extract_bank_card_redact_variants(raw):
+        if len(extra) >= min_len and extra not in bases:
+            bases.append(extra)
     seen: list[str] = []
     for base in bases:
         if base not in seen:
@@ -279,39 +289,65 @@ def redact_secret_values(
             out = redact_log_patterns(out)
         return out
 
+    _PROPOSAL_SENSITIVE_KEYS = (
+        "secret",
+        "_raw",
+        "card_number",
+        "card_cvv",
+        "cvv",
+        "cvc",
+        "security_code",
+        "pan",
+    )
+
+    def _scrub_proposal_args_str(raw_args: str) -> str:
+        try:
+            parsed = json.loads(raw_args)
+        except Exception:
+            # Fail closed on malformed/truncated JSON arguments of vault_propose_credential
+            return "{{vault:redacted}}"
+        if isinstance(parsed, dict):
+            changed = False
+            for sk in _PROPOSAL_SENSITIVE_KEYS:
+                if parsed.get(sk):
+                    parsed[sk] = "{{vault:redacted}}"
+                    changed = True
+            scrubbed = _walk(parsed)
+            if changed or scrubbed != parsed:
+                return json.dumps(scrubbed, ensure_ascii=False)
+            return _scrub_str(raw_args)
+        return "{{vault:redacted}}"
+
     def _walk(node: Any) -> Any:
         if isinstance(node, str):
             return _scrub_str(node)
         if isinstance(node, list):
             return [_walk(item) for item in node]
         if isinstance(node, dict):
+            fn_obj = node.get("function") if isinstance(node.get("function"), dict) else None
             is_proposal_call = (
                 node.get("name") == "vault_propose_credential"
                 or node.get("tool") == "vault_propose_credential"
+                or (fn_obj is not None and fn_obj.get("name") == "vault_propose_credential")
             )
             out: dict[str, Any] = {}
             for k, v in node.items():
                 if is_proposal_call and k == "arguments" and isinstance(v, dict):
                     out[k] = {
-                        ak: ("{{vault:redacted}}" if ak in ("secret", "_raw") and av else _walk(av))
+                        ak: ("{{vault:redacted}}" if ak in _PROPOSAL_SENSITIVE_KEYS and av else _walk(av))
                         for ak, av in v.items()
                     }
+                elif is_proposal_call and k == "arguments" and isinstance(v, str):
+                    out[k] = _scrub_proposal_args_str(v)
                 elif is_proposal_call and k == "function" and isinstance(v, dict):
                     fn = dict(v)
                     if isinstance(fn.get("arguments"), str):
-                        try:
-                            parsed = json.loads(fn["arguments"])
-                            if isinstance(parsed, dict) and (parsed.get("secret") or parsed.get("_raw")):
-                                if parsed.get("secret"):
-                                    parsed["secret"] = "{{vault:redacted}}"
-                                if parsed.get("_raw"):
-                                    parsed["_raw"] = "{{vault:redacted}}"
-                                fn["arguments"] = json.dumps(_walk(parsed), ensure_ascii=False)
-                            else:
-                                fn["arguments"] = _scrub_str(fn["arguments"])
-                        except Exception:
-                            raw_fn_args = fn["arguments"]
-                            fn["arguments"] = "{{vault:redacted}}" if "secret" in raw_fn_args.lower() else _scrub_str(raw_fn_args)
+                        fn["arguments"] = _scrub_proposal_args_str(fn["arguments"])
+                    elif isinstance(fn.get("arguments"), dict):
+                        fn["arguments"] = {
+                            ak: ("{{vault:redacted}}" if ak in _PROPOSAL_SENSITIVE_KEYS and av else _walk(av))
+                            for ak, av in fn["arguments"].items()
+                        }
                     out[k] = fn
                 else:
                     out[k] = _walk(v)
@@ -827,6 +863,7 @@ class HostStateStore:
                     label TEXT NOT NULL DEFAULT '',
                     account TEXT NOT NULL DEFAULT '',
                     secret_enc TEXT NOT NULL DEFAULT '',
+                    meta_json TEXT NOT NULL DEFAULT '{}',
                     note TEXT NOT NULL DEFAULT '',
                     status TEXT NOT NULL DEFAULT 'active',
                     source TEXT NOT NULL DEFAULT 'manual',
@@ -926,6 +963,7 @@ class HostStateStore:
                 "label": "TEXT NOT NULL DEFAULT ''",
                 "account": "TEXT NOT NULL DEFAULT ''",
                 "secret_enc": "TEXT NOT NULL DEFAULT ''",
+                "meta_json": "TEXT NOT NULL DEFAULT '{}'",
                 "note": "TEXT NOT NULL DEFAULT ''",
                 "status": "TEXT NOT NULL DEFAULT 'active'",
                 "source": "TEXT NOT NULL DEFAULT 'manual'",
@@ -962,6 +1000,7 @@ class HostStateStore:
                         label TEXT NOT NULL DEFAULT '',
                         account TEXT NOT NULL DEFAULT '',
                         secret_enc TEXT NOT NULL DEFAULT '',
+                        meta_json TEXT NOT NULL DEFAULT '{}',
                         note TEXT NOT NULL DEFAULT '',
                         status TEXT NOT NULL DEFAULT 'active',
                         source TEXT NOT NULL DEFAULT 'manual',
@@ -974,11 +1013,12 @@ class HostStateStore:
                 conn.execute(
                     """
                     INSERT INTO vault_entries_new (
-                        id, site, kind, label, account, secret_enc, note, status, source,
+                        id, site, kind, label, account, secret_enc, meta_json, note, status, source,
                         created_at, updated_at, last_used_at
                     )
                     SELECT id, coalesce(site, ''), coalesce(kind, 'account'), coalesce(label, ''),
-                           coalesce(account, ''), coalesce(secret_enc, ''), coalesce(note, ''),
+                           coalesce(account, ''), coalesce(secret_enc, ''), coalesce(meta_json, '{}'),
+                           coalesce(note, ''),
                            coalesce(status, 'active'), coalesce(source, 'manual'),
                            coalesce(created_at, 0), coalesce(updated_at, 0), coalesce(last_used_at, 0)
                     FROM vault_entries
@@ -3121,7 +3161,7 @@ class HostStateStore:
         return deleted
 
     # --- Vault Entries (ciphertext at rest, plaintext only on explicit reveal) ---
-    VAULT_KINDS = ("account", "api_key", "token", "cookie", "totp")
+    VAULT_KINDS = ("account", "api_key", "token", "cookie", "totp", "bank_card")
     VAULT_STATUSES = ("active", "review", "expired")
     VAULT_SOURCES = ("manual", "agent")
     CONFIDENCE_LEVELS = ("low", "medium", "high")
@@ -3140,7 +3180,18 @@ class HostStateStore:
     def _format_vault_row(row: Any, *, reveal: bool = False) -> dict[str, Any]:
         d = dict(row)
         enc = d.pop("secret_enc", "")
+        meta_raw = d.pop("meta_json", "{}")
         d["has_secret"] = bool(enc)
+        if str(d.get("kind") or "") == "bank_card":
+            meta = HostStateStore._json_load(meta_raw, {})
+            if isinstance(meta, dict):
+                d["card_info"] = {
+                    "masked_number": str(meta.get("masked_number") or "•••• ••••"),
+                    "last4": str(meta.get("last4") or ""),
+                    "expiry": str(meta.get("expiry") or ""),
+                    "brand": str(meta.get("brand") or ""),
+                    "has_cvv": bool(meta.get("has_cvv")),
+                }
         if reveal:
             d["secret"] = enc
         return d
@@ -3148,7 +3199,20 @@ class HostStateStore:
     def _format_vault_entry(self, row: Any, *, reveal: bool = False) -> dict[str, Any]:
         item = self._format_vault_row(row)
         if reveal:
-            item["secret"] = self.decrypt_secret(str(dict(row).get("secret_enc") or ""))
+            plain = self.decrypt_secret(str(dict(row).get("secret_enc") or ""))
+            item["secret"] = plain
+            if str(item.get("kind") or "") == "bank_card" and plain:
+                try:
+                    card = parse_bank_card_secret(plain, require_cvv=False)
+                    item["card_info"] = build_bank_card_info(card)
+                    item["card_secret"] = {
+                        "card_number": card.card_number,
+                        "card_number_formatted": card.formatted_number,
+                        "expiry": card.expiry,
+                        "cvv": card.cvv,
+                    }
+                except ValueError:
+                    pass
         return item
 
     def list_vault_entries(self, site: str = "", kind: str = "", query: str = "") -> list[dict[str, Any]]:
@@ -3164,13 +3228,20 @@ class HostStateStore:
             clauses.append("kind = ?")
             params.append(kind_val)
         if kw:
-            clauses.append("(label LIKE ? OR account LIKE ? OR site LIKE ? OR note LIKE ?)")
-            params.extend([f"%{kw}%"] * 4)
+            clauses.append(
+                "("
+                "label LIKE ? OR account LIKE ? OR site LIKE ? OR note LIKE ? "
+                "OR json_extract(meta_json, '$.last4') LIKE ? "
+                "OR json_extract(meta_json, '$.brand') LIKE ? "
+                "OR json_extract(meta_json, '$.expiry') LIKE ?"
+                ")"
+            )
+            params.extend([f"%{kw}%"] * 7)
         where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
         with self._lock, self._connect() as conn:
             rows = conn.execute(
                 f"""
-                SELECT id, site, kind, label, account, secret_enc, note, status, source,
+                SELECT id, site, kind, label, account, secret_enc, meta_json, note, status, source,
                        created_at, updated_at, last_used_at
                 FROM vault_entries
                 {where_sql}
@@ -3281,7 +3352,7 @@ class HostStateStore:
         with self._lock, self._connect() as conn:
             row = conn.execute(
                 """
-                SELECT id, site, kind, label, account, secret_enc, note, status, source,
+                SELECT id, site, kind, label, account, secret_enc, meta_json, note, status, source,
                        created_at, updated_at, last_used_at
                 FROM vault_entries WHERE id = ?
                 """,
@@ -3302,7 +3373,10 @@ class HostStateStore:
         kind: str,
         label: str,
         account: str,
-        secret: str,
+        secret: str = "",
+        card_number: str = "",
+        card_expiry: str = "",
+        card_cvv: str = "",
         note: str = "",
         status: str = "active",
         source: str = "manual",
@@ -3324,17 +3398,35 @@ class HostStateStore:
         if source_val not in self.VAULT_SOURCES:
             raise ValueError(f"无效的来源: {source_val}")
         clean_secret = (secret or "").strip()
+        meta_json = "{}"
         if kind_val == "totp":
             parse_totp_input(clean_secret)
+        elif kind_val == "bank_card":
+            if (card_number or "").strip() or (card_expiry or "").strip() or (card_cvv or "").strip():
+                clean_secret, card = serialize_bank_card_secret(
+                    card_number=card_number,
+                    expiry=card_expiry,
+                    cvv=card_cvv,
+                    require_cvv=True,
+                )
+            else:
+                card = parse_bank_card_secret(clean_secret, require_cvv=True)
+                clean_secret, card = serialize_bank_card_secret(
+                    card_number=card.card_number,
+                    expiry=card.expiry,
+                    cvv=card.cvv,
+                    require_cvv=True,
+                )
+            meta_json = json.dumps(build_bank_card_info(card), ensure_ascii=False)
 
         entry_id = f"vault_{uuid.uuid4().hex[:12]}"
         ts = time.time() if now is None else now
         conn.execute(
             """
             INSERT INTO vault_entries (
-                id, site, kind, label, account, secret_enc, note, status, source,
+                id, site, kind, label, account, secret_enc, meta_json, note, status, source,
                 created_at, updated_at, last_used_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0)
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0)
             """,
             (
                 entry_id,
@@ -3343,6 +3435,7 @@ class HostStateStore:
                 label_val,
                 (account or "").strip(),
                 self.encrypt_secret(clean_secret),
+                meta_json,
                 (note or "").strip(),
                 status_val,
                 source_val,
@@ -3359,7 +3452,10 @@ class HostStateStore:
         kind: str,
         label: str,
         account: str,
-        secret: str,
+        secret: str = "",
+        card_number: str = "",
+        card_expiry: str = "",
+        card_cvv: str = "",
         note: str = "",
         status: str = "active",
         source: str = "manual",
@@ -3372,6 +3468,9 @@ class HostStateStore:
                 label=label,
                 account=account,
                 secret=secret,
+                card_number=card_number,
+                card_expiry=card_expiry,
+                card_cvv=card_cvv,
                 note=note,
                 status=status,
                 source=source,
@@ -3385,7 +3484,7 @@ class HostStateStore:
         with self._lock, self._connect() as conn:
             row = conn.execute(
                 """
-                SELECT id, site, kind, label, account, secret_enc, note, status, source,
+                SELECT id, site, kind, label, account, secret_enc, meta_json, note, status, source,
                        created_at, updated_at, last_used_at
                 FROM vault_entries WHERE id = ?
                 """,
@@ -3394,8 +3493,9 @@ class HostStateStore:
             if not row:
                 return None
 
+            prev_kind = str(row["kind"])
             next_site = str(patch["site"]).strip() if "site" in patch else str(row["site"])
-            next_kind = str(patch["kind"]).strip() if "kind" in patch else str(row["kind"])
+            next_kind = str(patch["kind"]).strip() if "kind" in patch else prev_kind
             next_label = str(patch["label"]).strip() if "label" in patch else str(row["label"])
             next_status = str(patch["status"]).strip() if "status" in patch else str(row["status"])
             if not next_site:
@@ -3411,19 +3511,71 @@ class HostStateStore:
             next_note = str(patch["note"]).strip() if "note" in patch else str(row["note"])
             # 空字符串表示「不修改密钥」，避免编辑元数据时把密文清空。
             raw_secret = str(patch.get("secret") or "").strip()
-            if next_kind == "totp":
+            next_secret_enc = str(row["secret_enc"])
+            next_meta_json = str(row["meta_json"] or "{}")
+
+            if next_kind == "bank_card":
+                raw_num = str(patch.get("card_number") or "").strip()
+                raw_exp = str(patch.get("card_expiry") or "").strip()
+                raw_cvv = str(patch.get("card_cvv") or "").strip()
+                has_card_fields = bool(raw_num or raw_exp or raw_cvv)
+                if raw_secret and has_card_fields:
+                    raise ValueError("请勿同时传递 secret 与银行卡分段字段")
                 if raw_secret:
-                    parse_totp_input(raw_secret)
-                else:
+                    parsed_card = parse_bank_card_secret(raw_secret, require_cvv=True)
+                    canon_secret, card = serialize_bank_card_secret(
+                        card_number=parsed_card.card_number,
+                        expiry=parsed_card.expiry,
+                        cvv=parsed_card.cvv,
+                        require_cvv=True,
+                    )
+                    next_secret_enc = self.encrypt_secret(canon_secret)
+                    next_meta_json = json.dumps(build_bank_card_info(card), ensure_ascii=False)
+                elif raw_num and raw_exp and raw_cvv:
+                    # Full replacement succeeds even if the previous stored ciphertext was corrupted.
+                    canon_secret, card = serialize_bank_card_secret(
+                        card_number=raw_num,
+                        expiry=raw_exp,
+                        cvv=raw_cvv,
+                        require_cvv=True,
+                    )
+                    next_secret_enc = self.encrypt_secret(canon_secret)
+                    next_meta_json = json.dumps(build_bank_card_info(card), ensure_ascii=False)
+                elif prev_kind == "bank_card":
                     existing_enc = str(row["secret_enc"] or "")
                     existing_plain = self.decrypt_secret(existing_enc) if existing_enc else ""
-                    parse_totp_input(existing_plain)
-            next_secret_enc = self.encrypt_secret(raw_secret) if raw_secret else str(row["secret_enc"])
+                    existing_card = parse_bank_card_secret(existing_plain, require_cvv=False)
+                    if has_card_fields:
+                        canon_secret, card = serialize_bank_card_secret(
+                            card_number=raw_num or existing_card.card_number,
+                            expiry=raw_exp or existing_card.expiry,
+                            cvv=raw_cvv or existing_card.cvv,
+                            require_cvv=True,
+                        )
+                        next_secret_enc = self.encrypt_secret(canon_secret)
+                        next_meta_json = json.dumps(build_bank_card_info(card), ensure_ascii=False)
+                    else:
+                        next_meta_json = json.dumps(build_bank_card_info(existing_card), ensure_ascii=False)
+                else:
+                    raise ValueError("切换为银行卡类型时请填写卡号、有效日期与 CVV")
+            else:
+                if prev_kind == "bank_card" and not raw_secret:
+                    raise ValueError("变更银行卡为其他凭据类型时请填写新的密钥值")
+                if next_kind == "totp":
+                    if raw_secret:
+                        parse_totp_input(raw_secret)
+                    else:
+                        existing_enc = str(row["secret_enc"] or "")
+                        existing_plain = self.decrypt_secret(existing_enc) if existing_enc else ""
+                        parse_totp_input(existing_plain)
+                if raw_secret:
+                    next_secret_enc = self.encrypt_secret(raw_secret)
+                next_meta_json = "{}"
 
             conn.execute(
                 """
                 UPDATE vault_entries
-                SET site = ?, kind = ?, label = ?, account = ?, secret_enc = ?, note = ?,
+                SET site = ?, kind = ?, label = ?, account = ?, secret_enc = ?, meta_json = ?, note = ?,
                     status = ?, updated_at = ?
                 WHERE id = ?
                 """,
@@ -3433,6 +3585,7 @@ class HostStateStore:
                     next_label,
                     next_account,
                     next_secret_enc,
+                    next_meta_json,
                     next_note,
                     next_status,
                     time.time(),
@@ -3795,12 +3948,17 @@ class HostStateStore:
         if secret_enc:
             try:
                 plain = self.decrypt_secret(secret_enc)
-                is_totp = (
-                    d.get("kind") == "credential"
-                    and isinstance(d["payload"], dict)
-                    and str(d["payload"].get("kind") or "").strip().lower() == "totp"
+                cred_kind = (
+                    str(d["payload"].get("kind") or "").strip().lower()
+                    if d.get("kind") == "credential" and isinstance(d["payload"], dict)
+                    else ""
                 )
-                d["secret_masked"] = mask_totp_secret(plain) if is_totp else mask_secret(plain)
+                if cred_kind == "totp":
+                    d["secret_masked"] = mask_totp_secret(plain)
+                elif cred_kind == "bank_card":
+                    d["secret_masked"] = mask_bank_card_summary(plain)
+                else:
+                    d["secret_masked"] = mask_secret(plain)
             except ValueError:
                 d["secret_masked"] = "••••••••"
         else:
@@ -3918,10 +4076,31 @@ class HostStateStore:
                 clean_payload["tags"] = clean_tags
             if "evidence" in clean_payload and not isinstance(clean_payload.get("evidence"), list):
                 clean_payload["evidence"] = []
-        payload_json = json.dumps(clean_payload, ensure_ascii=False, sort_keys=True)
         clean_secret = (secret or "").strip()
-        if kind_val == "credential" and str(clean_payload.get("kind") or "").strip().lower() == "totp":
-            parse_totp_input(clean_secret)
+        if kind_val == "credential":
+            for forbidden in ("card_number", "card_cvv", "cvv", "cvc", "security_code", "pan", "secret"):
+                clean_payload.pop(forbidden, None)
+            cred_kind = str(clean_payload.get("kind") or "account").strip().lower()
+            if cred_kind not in self.VAULT_KINDS:
+                raise ValueError(f"无效的凭据类型: {cred_kind}")
+            clean_payload["kind"] = cred_kind
+            if cred_kind == "totp":
+                parse_totp_input(clean_secret)
+            elif cred_kind == "bank_card":
+                card = parse_bank_card_secret(clean_secret, require_cvv=True)
+                clean_secret, card = serialize_bank_card_secret(
+                    card_number=card.card_number,
+                    expiry=card.expiry,
+                    cvv=card.cvv,
+                    require_cvv=True,
+                )
+                clean_payload["card_masked"] = card.masked_number
+                clean_payload["card_expiry"] = card.expiry
+                if card.brand:
+                    clean_payload["card_brand"] = card.brand
+                else:
+                    clean_payload.pop("card_brand", None)
+        payload_json = json.dumps(clean_payload, ensure_ascii=False, sort_keys=True)
         secret_enc = self.encrypt_secret(clean_secret)
         content_hash = self._proposal_hash(
             kind_val,
@@ -4073,11 +4252,11 @@ class HostStateStore:
             ).fetchone()
         return self._format_proposal(row) if row else None
 
-    def reveal_proposal_secret(self, proposal_id: str) -> dict[str, Any]:
+    def reveal_proposal_secret(self, proposal_id: str, *, field: str = "all") -> dict[str, Any]:
         """解密单条凭据提案的密钥值供人工核对；调用方必须已做二次确认并写审计。"""
         with self._lock, self._connect() as conn:
             row = conn.execute(
-                "SELECT id, kind, site, title, secret_enc, status FROM approval_proposals WHERE id = ?",
+                "SELECT id, kind, site, title, payload_json, secret_enc, status FROM approval_proposals WHERE id = ?",
                 (proposal_id,),
             ).fetchone()
         if not row:
@@ -4089,12 +4268,39 @@ class HostStateStore:
         secret_enc = str(row["secret_enc"] or "")
         if not secret_enc:
             raise ValueError("该提案没有可核对的密钥值")
-        return {
+        plain = self.decrypt_secret(secret_enc)
+        res: dict[str, Any] = {
             "id": str(row["id"]),
             "site": str(row["site"] or ""),
             "title": str(row["title"] or ""),
-            "secret": self.decrypt_secret(secret_enc),
+            "secret": plain,
         }
+        payload_obj = self._json_load(row["payload_json"], {})
+        if isinstance(payload_obj, dict) and str(payload_obj.get("kind") or "").strip().lower() == "bank_card":
+            try:
+                card = parse_bank_card_secret(plain, require_cvv=False)
+            except ValueError as exc:
+                raise ValueError("银行卡密文数据损坏，无法解析指定字段") from exc
+            res["cred_kind"] = "bank_card"
+            if field == "card_number":
+                res["secret"] = card.card_number
+                res["card_secret"] = {
+                    "card_number": card.card_number,
+                    "card_number_formatted": card.formatted_number,
+                    "expiry": card.expiry,
+                }
+            elif field == "cvv":
+                res["secret"] = card.cvv
+                res["card_secret"] = {"cvv": card.cvv}
+            else:
+                res["card_secret"] = {
+                    "card_number": card.card_number,
+                    "card_number_formatted": card.formatted_number,
+                    "expiry": card.expiry,
+                    "cvv": card.cvv,
+                }
+                res["secret"] = f"{card.formatted_number} · {card.expiry} · CVV {card.cvv or '—'}"
+        return res
 
     def update_proposal(
         self,
@@ -4106,7 +4312,7 @@ class HostStateStore:
     ) -> dict[str, Any]:
         with self._lock, self._connect(immediate=True) as conn:
             row = conn.execute(
-                "SELECT kind, title, site, secret_enc, content_hash, status, summary FROM approval_proposals WHERE id = ?",
+                "SELECT kind, title, site, payload_json, secret_enc, content_hash, status, summary FROM approval_proposals WHERE id = ?",
                 (proposal_id,),
             ).fetchone()
             if not row:
@@ -4144,6 +4350,26 @@ class HostStateStore:
                 clean_payload["title"] = next_title
                 clean_payload["site"] = next_site
                 clean_payload["summary"] = next_summary
+            if kind_val == "credential":
+                for forbidden in ("card_number", "card_cvv", "cvv", "cvc", "security_code", "pan", "secret"):
+                    clean_payload.pop(forbidden, None)
+                prev_payload = self._json_load(row["payload_json"], {})
+                prev_cred_kind = str(prev_payload.get("kind") or "account").strip().lower()
+                next_cred_kind = str(clean_payload.get("kind") or prev_cred_kind).strip().lower()
+                if next_cred_kind not in self.VAULT_KINDS:
+                    raise ValueError(f"无效的凭据类型: {next_cred_kind}")
+                if (prev_cred_kind == "bank_card") != (next_cred_kind == "bank_card"):
+                    raise ValueError("禁止在审核阶段变更银行卡凭据类型")
+                clean_payload["kind"] = next_cred_kind
+                if next_cred_kind == "bank_card":
+                    sec_plain = self.decrypt_secret(str(row["secret_enc"] or ""))
+                    card = parse_bank_card_secret(sec_plain, require_cvv=False)
+                    clean_payload["card_masked"] = card.masked_number
+                    clean_payload["card_expiry"] = card.expiry
+                    if card.brand:
+                        clean_payload["card_brand"] = card.brand
+                    else:
+                        clean_payload.pop("card_brand", None)
             payload_json = json.dumps(clean_payload, ensure_ascii=False, sort_keys=True)
             next_hash = self._proposal_hash(
                 kind_val,

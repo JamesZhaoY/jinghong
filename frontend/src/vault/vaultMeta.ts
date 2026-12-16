@@ -1,5 +1,5 @@
 import { tr } from "@/i18n";
-export const VAULT_KINDS = ["account", "api_key", "token", "cookie", "totp"] as const;
+export const VAULT_KINDS = ["account", "api_key", "token", "cookie", "totp", "bank_card"] as const;
 export type VaultKind = (typeof VAULT_KINDS)[number];
 
 export const VAULT_STATUSES = ["active", "review", "expired"] as const;
@@ -11,6 +11,7 @@ export const KIND_LABEL: Record<string, string> = {
   get token() { return tr("令牌"); },
   cookie: "Cookie",
   get totp() { return tr("2FA 令牌"); },
+  get bank_card() { return tr("银行卡"); },
 };
 
 export const STATUS_LABEL: Record<string, string> = {

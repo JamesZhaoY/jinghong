@@ -103,6 +103,8 @@ function actionLabel(action: string): string {
       return tr("复制");
     case "totp_code":
       return tr("生成动态码");
+    case "card_cvv":
+      return tr("获取银行卡 CVV");
     case "create":
       return tr("创建");
     case "upsert":
@@ -154,6 +156,7 @@ function actionClass(action: string): string {
     case "reveal":
     case "copy":
     case "totp_code":
+    case "card_cvv":
     case "lock":
       return "text-amber";
     case "approve":

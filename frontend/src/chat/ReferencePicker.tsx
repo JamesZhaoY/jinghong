@@ -55,7 +55,15 @@ export function ReferencePicker({ onPick, onClose, initialQuery = "" }: {
     () =>
       tab === "document"
         ? docs.slice(0, 20).map((doc) => ({ id: doc.id, kind: "document", label: doc.title || doc.id, detail: doc.site || doc.id }))
-        : vault.slice(0, 20).map((entry) => ({ id: entry.id, kind: "vault", label: entry.label || entry.site || entry.id, detail: entry.site || entry.id })),
+        : vault.slice(0, 20).map((entry) => ({
+            id: entry.id,
+            kind: "vault",
+            label: entry.label || entry.site || entry.id,
+            detail:
+              entry.kind === "bank_card" && entry.card_info?.masked_number
+                ? [entry.site, entry.card_info.masked_number, entry.card_info.expiry].filter(Boolean).join(" · ")
+                : entry.site || entry.id,
+          })),
     [tab, docs, vault],
   );
 
