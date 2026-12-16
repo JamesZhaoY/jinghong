@@ -3,21 +3,26 @@
 from __future__ import annotations
 
 import asyncio
+import ctypes
 import hmac
 import os
 import signal
+import socket
+import sys
 import time
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any
 
-from fastapi import Depends, FastAPI, Header, HTTPException, WebSocket
+from fastapi import Depends, FastAPI, Header, HTTPException, Request, WebSocket
+from fastapi.responses import StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
+from starlette.background import BackgroundTask
 
 from .camoufox_driver import CamoufoxSessionPool, get_camoufox_runtime_info, normalize_session_id, session_matches_scope
 from . import captcha_frame_driver
-from .code_runner import abort_active_python_procs, run_python_script
+from .code_runner import abort_active_python_procs, run_python_script, source_exec_manager
 from .desktop import configure_browser_desktop
 from .log_utils import log_exception
 from .path_guard import (
@@ -34,8 +39,84 @@ from .path_guard import (
 )
 from .protocol_client import ProtocolHttpSessionPool
 from .rea_client import ReaMcpClient, resolve_rea_bin
+from .rpc_auth import check_sandbox_rpc_peer, normalize_peer_ip
 
-INTERNAL_TOKEN = os.environ.get("WORKBENCH_INTERNAL_TOKEN", "autowb-local-dev-token")
+def _harden_server_process() -> None:
+    """Prevent child script processes from reading /proc/<server_pid>/environ or /mem on Linux."""
+    if sys.platform == "linux":
+        try:
+            ctypes.CDLL(None, use_errno=True).prctl(4, 0, 0, 0, 0)  # PR_SET_DUMPABLE = 0
+        except Exception:
+            pass
+
+
+def _consume_rpc_token_fd() -> str:
+    raw_fd = os.environ.pop("SANDBOX_RPC_TOKEN_FD", "").strip()
+    if not raw_fd:
+        return ""
+    try:
+        fd = int(raw_fd)
+    except ValueError:
+        return ""
+    if fd <= 2:
+        return ""
+    chunks: list[bytes] = []
+    try:
+        while True:
+            chunk = os.read(fd, 4096)
+            if not chunk:
+                break
+            chunks.append(chunk)
+    except OSError:
+        return ""
+    finally:
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+    return b"".join(chunks).decode("utf-8", errors="replace").strip()
+
+
+_harden_server_process()
+_raw_fd_tok = _consume_rpc_token_fd()
+_raw_sbx_tok = os.environ.pop("SANDBOX_RPC_TOKEN", "").strip()
+_raw_wb_tok = os.environ.pop("WORKBENCH_INTERNAL_TOKEN", "").strip()
+SANDBOX_RPC_TOKEN = _raw_fd_tok or _raw_sbx_tok or _raw_wb_tok or "autowb-local-dev-token"
+# Keep legacy module symbol alias for tests while unconditionally scrubbing BOTH tokens from process env.
+INTERNAL_TOKEN = SANDBOX_RPC_TOKEN
+_SANDBOX_IN_DOCKER = os.environ.get("SANDBOX_IN_DOCKER", "").strip() == "1"
+_PROXY_BROKER_HOST = os.environ.get("PROXY_BROKER_HOST", "proxy-gateway").strip()
+
+
+def _collect_self_ips() -> frozenset[str]:
+    ips = {"127.0.0.1", "::1"}
+    try:
+        for info in socket.getaddrinfo(socket.gethostname(), None):
+            addr = info[4][0]
+            if addr:
+                ips.add(normalize_peer_ip(addr))
+    except Exception:
+        pass
+    return frozenset(ips)
+
+
+def _allowed_gateway_ips() -> frozenset[str]:
+    if not _PROXY_BROKER_HOST:
+        return frozenset()
+    ips: set[str] = set()
+    try:
+        for info in socket.getaddrinfo(_PROXY_BROKER_HOST, None):
+            addr = info[4][0]
+            if addr:
+                norm = normalize_peer_ip(addr)
+                if norm not in _SELF_IPS:
+                    ips.add(norm)
+    except Exception:
+        pass
+    return frozenset(ips)
+
+
+_SELF_IPS = _collect_self_ips()
 
 camoufox_pool = CamoufoxSessionPool()
 protocol_pool = ProtocolHttpSessionPool()
@@ -61,8 +142,18 @@ async def _run_cancellable(coro: Any, *, session_id: str = "", run_id: str = "")
         _active_action_tasks.pop(task, None)
 
 
-def verify_token(x_workbench_token: str = Header(default="")) -> None:
-    if not x_workbench_token or not hmac.compare_digest(x_workbench_token, INTERNAL_TOKEN):
+def verify_token(request: Request, x_workbench_token: str = Header(default="")) -> None:
+    if _SANDBOX_IN_DOCKER:
+        raw_peer = (request.client.host if request.client else "").strip()
+        ok, detail = check_sandbox_rpc_peer(
+            raw_peer,
+            in_docker=_SANDBOX_IN_DOCKER,
+            self_ips=_SELF_IPS,
+            allowed_gateway_ips=_allowed_gateway_ips(),
+        )
+        if not ok:
+            raise HTTPException(status_code=403, detail=detail)
+    if not x_workbench_token or not hmac.compare_digest(x_workbench_token, SANDBOX_RPC_TOKEN):
         raise HTTPException(status_code=401, detail="Unauthorized sandbox RPC call")
 
 
@@ -98,6 +189,7 @@ async def lifespan(_app: FastAPI):
             except asyncio.CancelledError:
                 pass
         await camoufox_pool.close_all()
+        await source_exec_manager.stop_all()
         await rea_client.stop()
 
 
@@ -181,6 +273,22 @@ class FsWriteRequest(BaseModel):
     run_id: str = ""
     browser_id: str = ""
     persist: bool = False
+    append: bool = False
+
+
+class SourceExecStartRequest(BaseModel):
+    exec_id: str
+    filename: str = "script.py"
+    code: str
+    language: str = "python"
+    args: list[str] = Field(default_factory=list)
+    env_vars: dict[str, str] = Field(default_factory=dict)
+    proxy_url: str = ""
+    proxy_geo_json: str = ""
+    bridge_url: str = ""
+    exec_token: str = ""
+    runtime_helper_source: str = ""
+    timeout_sec: float = 300.0
 
 
 class ExecPythonRequest(BaseModel):
@@ -721,13 +829,16 @@ async def fs_read(
         raise HTTPException(status_code=403, detail=str(exc)) from exc
     if not target.is_file():
         raise HTTPException(status_code=404, detail=f"File not found: {path}")
-    raw = target.read_bytes()
-    truncated = len(raw) > max_bytes
+    capped_bytes = min(max(int(max_bytes or 131072), 1), 2 * 1024 * 1024)
+    total_size = target.stat().st_size
+    with target.open("rb") as fh:
+        raw = fh.read(capped_bytes + 1)
+    truncated = len(raw) > capped_bytes or total_size > capped_bytes
     return {
         "path": str(target),
-        "size": len(raw),
+        "size": total_size,
         "truncated": truncated,
-        "content": raw[:max_bytes].decode("utf-8", errors="replace"),
+        "content": raw[:capped_bytes].decode("utf-8", errors="replace"),
     }
 
 
@@ -770,8 +881,19 @@ async def fs_write(req: FsWriteRequest) -> dict[str, Any]:
     except SandboxBoundaryError as exc:
         raise HTTPException(status_code=403, detail=str(exc)) from exc
 
+    if req.append and target.is_file():
+        with target.open("a", encoding="utf-8") as fh:
+            fh.write(req.content)
+        total_bytes = target.stat().st_size
+        return {
+            "path": str(target),
+            "bytes_written": len(req.content.encode("utf-8")),
+            "total_bytes": total_bytes,
+            "appended": True,
+        }
     target.write_text(req.content, encoding="utf-8")
-    return {"path": str(target), "bytes_written": len(req.content.encode("utf-8"))}
+    written = len(req.content.encode("utf-8"))
+    return {"path": str(target), "bytes_written": written, "total_bytes": written, "appended": False}
 
 
 @app.post("/exec/python", dependencies=[Depends(verify_token)])
@@ -801,3 +923,67 @@ async def exec_python(req: ExecPythonRequest) -> dict[str, Any]:
         raise HTTPException(status_code=403, detail=str(exc)) from exc
     except Exception as exc:
         raise HTTPException(status_code=500, detail=str(exc)) from exc
+
+
+# --- Streaming Source Code Execution (for Source Code Management One-Click Run) ---
+@app.post("/source/exec/start", dependencies=[Depends(verify_token)])
+async def source_exec_start(req: SourceExecStartRequest) -> dict[str, Any]:
+    try:
+        return await source_exec_manager.start(
+            exec_id=req.exec_id,
+            filename=req.filename,
+            code=req.code,
+            language=req.language,
+            args=req.args,
+            env_vars=req.env_vars,
+            proxy_url=req.proxy_url,
+            proxy_geo_json=req.proxy_geo_json,
+            bridge_url=req.bridge_url,
+            exec_token=req.exec_token,
+            runtime_helper_source=req.runtime_helper_source,
+            timeout_sec=req.timeout_sec,
+        )
+    except SandboxBoundaryError as exc:
+        raise HTTPException(status_code=403, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except RuntimeError as exc:
+        raise HTTPException(status_code=429, detail=str(exc)) from exc
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=str(exc)) from exc
+
+
+@app.get("/source/exec/{exec_id}/stream", dependencies=[Depends(verify_token)])
+async def source_exec_stream(exec_id: str) -> StreamingResponse:
+    try:
+        sess, owner_id = source_exec_manager.acquire_stream(exec_id)
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except RuntimeError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+
+    def _release_stream() -> None:
+        source_exec_manager.release_stream(sess, owner_id)
+
+    return StreamingResponse(
+        source_exec_manager.stream_ndjson(exec_id, _acquired=(sess, owner_id)),
+        media_type="application/x-ndjson",
+        headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+        background=BackgroundTask(_release_stream),
+    )
+
+
+@app.post("/source/exec/{exec_id}/stop", dependencies=[Depends(verify_token)])
+async def source_exec_stop(exec_id: str) -> dict[str, Any]:
+    try:
+        return await source_exec_manager.stop(exec_id)
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+
+@app.get("/source/exec/{exec_id}/status", dependencies=[Depends(verify_token)])
+async def source_exec_status(exec_id: str) -> dict[str, Any]:
+    try:
+        return source_exec_manager.get_status(exec_id)
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc

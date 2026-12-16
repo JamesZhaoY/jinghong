@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
+import hmac
 import os
 import secrets
 import time
@@ -41,6 +43,8 @@ class DockerSandboxManager:
         self.internal_token = self._load_or_create_token()
         self._probe_job: dict[str, Any] = {"running": False, "started_at": 0.0}
         self._probe_total = 0
+        self._reserved_slots: set[int] = set()
+        self._slot_lock = asyncio.Lock()
 
     def _load_or_create_token(self) -> str:
         env_tok = os.environ.get("WORKBENCH_INTERNAL_TOKEN", "").strip()
@@ -76,6 +80,10 @@ class DockerSandboxManager:
 
         env = dict(os.environ)
         env["WORKBENCH_INTERNAL_TOKEN"] = self.internal_token
+        if not env.get("SANDBOX_RPC_TOKEN"):
+            env["SANDBOX_RPC_TOKEN"] = "sbx_" + hmac.new(
+                self.internal_token.encode("utf-8"), b"sandbox-rpc", hashlib.sha256
+            ).hexdigest()[:40]
         cmd = ["docker", "compose", "-f", str(PROJECT_ROOT / "compose.yaml"), "up", "-d"]
         if build:
             cmd.append("--build")
@@ -326,8 +334,8 @@ class DockerSandboxManager:
         )
 
     async def _slots_in_use(self, total_slots: int = 16) -> set[int]:
-        """Proxy slots currently bound to a live session or an active browser."""
-        used: set[int] = set()
+        """Proxy slots currently bound to a live session, active browser, or reserved execution."""
+        used: set[int] = set(self._reserved_slots)
         try:
             res = await self.gateway_request("GET", "slots", timeout=4.0)
         except Exception:
@@ -342,17 +350,60 @@ class DockerSandboxManager:
                 used.add(sid)
         return used
 
+    async def reserve_free_slot(self, *, max_slot: int = 15) -> int:
+        """Reserve an idle, disabled proxy slot without ever hijacking an active slot."""
+        async with self._slot_lock:
+            try:
+                res = await self.gateway_request("GET", "slots", timeout=5.0)
+            except Exception as exc:
+                raise RuntimeError(f"无法读取代理网关槽位状态：{exc}") from exc
+            disabled_slots: list[int] = []
+            for slot in res.get("slots") or []:
+                try:
+                    sid = int(slot.get("slot_id"))
+                except (TypeError, ValueError):
+                    continue
+                mode = str(slot.get("mode") or "disabled")
+                if (
+                    1 <= sid <= max_slot
+                    and not slot.get("session_id")
+                    and mode in ("", "disabled", "off")
+                    and sid not in self._reserved_slots
+                ):
+                    disabled_slots.append(sid)
+            if not disabled_slots:
+                raise RuntimeError("当前无空闲的系统代理槽位，请等待已有任务释放后再试")
+            chosen = max(disabled_slots)
+            self._reserved_slots.add(chosen)
+            return chosen
+
+    async def release_reserved_slot(self, slot_id: int) -> None:
+        if slot_id <= 0:
+            return
+        try:
+            await self.gateway_request("POST", f"slots/{slot_id}/release", timeout=8.0)
+        except Exception:
+            pass
+        finally:
+            # Discard synchronously so cancellation cannot leak a reserved slot.
+            self._reserved_slots.discard(slot_id)
+
     async def _health_check_slots(self, concurrency: int, total_slots: int = 16) -> list[int]:
-        """Pick spare slots for health checks, preferring the top of the range.
+        """Pick and reserve spare slots for health checks, preferring the top of the range.
 
         Conversations claim slots from 1 upward, so the highest ones are the most likely to be
-        idle. A slot a live session owns is never reused for probing.
+        idle. A slot a live session or source execution owns is never reused for probing.
         """
-        busy = await self._slots_in_use(total_slots)
-        spare = [sid for sid in range(total_slots, 0, -1) if sid not in busy]
-        if not spare:
-            return [total_slots]
-        return spare[: max(1, min(concurrency, total_slots))]
+        async with self._slot_lock:
+            busy = await self._slots_in_use(total_slots)
+            spare = [sid for sid in range(total_slots, 0, -1) if sid not in busy]
+            if not spare:
+                chosen = [total_slots] if total_slots not in self._reserved_slots else []
+            else:
+                chosen = spare[: max(1, min(concurrency, total_slots))]
+            for sid in chosen:
+                self._reserved_slots.add(sid)
+            return chosen
 
     async def check_proxies_batch(
         self,
@@ -380,6 +431,15 @@ class DockerSandboxManager:
 
         worker_count = max(1, min(concurrency, total))
         slots = await self._health_check_slots(worker_count)
+        if not slots:
+            return {
+                "checked": 0,
+                "total": total,
+                "ok_count": 0,
+                "fail_count": 0,
+                "results": [],
+                "error": "所有代理槽位均正在使用中，请稍后再试",
+            }
         queue: asyncio.Queue[tuple[int, dict[str, Any]]] = asyncio.Queue()
         for idx, item in enumerate(entries):
             queue.put_nowait((idx, item))
@@ -410,7 +470,11 @@ class DockerSandboxManager:
                     current=item.get("label") or item["id"],
                 )
 
-        await asyncio.gather(*(worker(slot_id) for slot_id in slots), return_exceptions=True)
+        try:
+            await asyncio.gather(*(worker(slot_id) for slot_id in slots), return_exceptions=True)
+        finally:
+            for sid in slots:
+                self._reserved_slots.discard(sid)
 
         finished = [r for r in results if r]
         return {
@@ -481,6 +545,7 @@ class DockerSandboxManager:
                     fail_count=res.get("fail_count", 0),
                     slots=res.get("slots", []),
                     current="",
+                    error=str(res.get("error") or ""),
                 )
             except Exception as exc:
                 self._probe_job["error"] = str(exc)

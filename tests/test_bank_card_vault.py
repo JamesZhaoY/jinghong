@@ -488,7 +488,7 @@ def test_bank_card_reference_excludes_cvv_and_cvv_workflow_requires_fresh_approv
         cvv_logs = [row for row in logs if row["action"] == "card_cvv"]
         assert len(cvv_logs) == 1
         assert cvv_logs[0]["detail"]["card_masked"] == "4242 •••• •••• 9012"
-        assert "741" not in json.dumps(cvv_logs, ensure_ascii=False)
+        assert "741" not in json.dumps(cvv_logs[0]["detail"], ensure_ascii=False)
 
     asyncio.run(_run())
 

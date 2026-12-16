@@ -8,6 +8,10 @@ import shutil
 from pathlib import Path
 
 SANDBOX_ROOT = Path(os.environ.get("SANDBOX_ROOT", "/sandbox")).resolve()
+# Ephemeral Source Code Management runs live on container-local filesystem (never on host bind-mount
+# VirtioFS/fakeowner where Linux Landlock PATH_BENEATH cannot match stacked dentries, and completely
+# outside SANDBOX_ROOT so agent `sandbox_fs` tools can never access execution scratch directories).
+SOURCE_EXEC_ROOT = Path(os.environ.get("SANDBOX_EXEC_TMP_ROOT", "/tmp/jh_source_exec"))
 
 _PURGEABLE_BUCKETS: tuple[str, ...] = ("tmp", "workspace", "artifacts")
 _INTERMEDIATE_BUCKETS: tuple[str, ...] = ("tmp", "artifacts")
@@ -212,6 +216,22 @@ def session_artifact_dir(session_id: str, capture_id: str = "", *, browser_id: s
     return directory
 
 
+def source_exec_dir(exec_id: str) -> Path:
+    """Isolated ephemeral container-local directory for a single Source Code Management execution."""
+    clean = normalize_session_id(exec_id)
+    if not clean or clean == "default":
+        raise SandboxBoundaryError("无效的源码执行 ID")
+    SOURCE_EXEC_ROOT.mkdir(mode=0o700, parents=True, exist_ok=True)
+    base = Path(os.path.realpath(SOURCE_EXEC_ROOT))
+    directory = base / f"src_exec_{clean}"
+    resolved = Path(os.path.realpath(directory))
+    if resolved != directory or resolved.parent != base:
+        raise SandboxBoundaryError("源码执行目录不能使用软链接")
+    directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+    os.chmod(directory, 0o700)
+    return directory
+
+
 def resolve_output_path(
     raw_path: str, session_id: str, *, persist: bool = False, browser_id: str = ""
 ) -> Path:
@@ -228,7 +248,9 @@ def resolve_output_path(
     bsub = _effective_browser_subdir(session_id, browser_id)
     if persist:
         if path.suffix.lower() in {".py", ".pyw", ".pyc", ".sh", ".bash", ".js", ".mjs"}:
-            raise SandboxBoundaryError("运行脚本只能写入临时目录")
+            raise SandboxBoundaryError(
+                "运行脚本请写入临时目录测试；如需持久化交付，请仅在操作员明确要求时通过 source_propose_code 提交至源码管理"
+            )
         # `/sandbox/workspace/<file>` and plain `<file>` both land in this run's own folder.
         after_ws = _strip_known_prefix(path.parts, "workspace")
         if after_ws.parts and after_ws.parts[0].startswith("run_") and after_ws.parts[0] != scope:
@@ -283,8 +305,11 @@ def resolve_task_path(raw_path: str, session_id: str, *, browser_id: str = "") -
     if bucket and bucket[0] in {"workspace", "tmp", "artifacts"}:
         bucket_name = bucket[0]
         after_bucket = Path(*path.parts[1:])
-        if after_bucket.parts and after_bucket.parts[0].startswith("run_") and after_bucket.parts[0] != scope:
-            raise SandboxBoundaryError("禁止跨任务访问其他任务目录")
+        if after_bucket.parts and (
+            (after_bucket.parts[0].startswith("run_") and after_bucket.parts[0] != scope)
+            or after_bucket.parts[0].startswith("src_exec_")
+        ):
+            raise SandboxBoundaryError("禁止跨任务或跨源码执行目录访问文件")
         rest = _strip_known_prefix(path.parts, bucket_name, scope)
 
         if bsub and bucket_name in {"tmp", "artifacts"}:
@@ -297,10 +322,23 @@ def resolve_task_path(raw_path: str, session_id: str, *, browser_id: str = "") -
             candidates = [SANDBOX_ROOT / bucket_name / scope / "browsers" / bsub / rel_in_browser]
         else:
             candidates = [SANDBOX_ROOT / bucket_name / scope / rest]
-            if not bsub and (not rest.parts or (not rest.parts[0].startswith("run_") and rest.parts[0] != "browsers")):
+            if not bsub and (
+                not rest.parts
+                or (
+                    not rest.parts[0].startswith("run_")
+                    and not rest.parts[0].startswith("src_exec_")
+                    and rest.parts[0] != "browsers"
+                )
+            ):
                 candidates.append(SANDBOX_ROOT / bucket_name / rest)
     else:
-        candidates = [SANDBOX_ROOT / path]
+        candidates = []
+        if bsub:
+            candidates.append(SANDBOX_ROOT / "tmp" / scope / "browsers" / bsub / path)
+        else:
+            candidates.append(SANDBOX_ROOT / "tmp" / scope / path)
+            candidates.append(SANDBOX_ROOT / "workspace" / scope / path)
+        candidates.append(SANDBOX_ROOT / path)
 
     for candidate in candidates:
         if not candidate.exists():

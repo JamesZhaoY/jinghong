@@ -3,6 +3,7 @@ import { useCallback, useEffect, useMemo, useState } from "react";
 import {
   Activity,
   CheckCircle2,
+  Code2,
   FileText,
   KeyRound,
   RefreshCw,
@@ -74,14 +75,15 @@ function HealthRow({ ok, name, detail }: { ok: boolean; name: string; detail: st
 }
 
 function PendingRow({ item, onOpen }: { item: Prompt; onOpen: () => void }) {
-  const tone = item.kind === "credential" ? "idle" : "warn";
+  const tone = item.kind === "credential" ? "idle" : item.kind === "source_code" ? "accent" : "warn";
+  const label = item.kind === "credential" ? tr("凭据") : item.kind === "source_code" ? tr("源码") : tr("文档");
   return (
     <button
       type="button"
       onClick={onOpen}
       className="flex w-full items-center gap-2 border-b border-line px-0 py-1.5 text-left last:border-0 hover:bg-accent/6"
     >
-      <Pill tone={tone}>{item.kind === "credential" ? tr("凭据") : tr("文档")}</Pill>
+      <Pill tone={tone}>{label}</Pill>
       <span className="min-w-0 flex-1 truncate text-[10.5px] text-tx2">{item.title || item.site || tr("未命名提案")}</span>
       <span className="flex-none font-mono text-[9.5px] text-tx3">{fmtRelative(item.created_at)}</span>
     </button>
@@ -191,9 +193,18 @@ export function HomeView() {
             tone="amber"
           />
           <MetricCard
-            label={tr("知识库")}
-            value={counts ? String(counts.documents) : "—"}
-            note={counts ? tr("文档 {0} 篇 · 凭据 {1} 条 · {2} 站点", counts.documents, counts.vault_entries, counts.vault_sites) : undefined}
+            label={tr("知识与源码")}
+            value={counts ? String((counts.documents ?? 0) + (counts.source_scripts ?? 0)) : "—"}
+            note={
+              counts
+                ? tr(
+                    "文档 {0} 篇 · 源码 {1} 份 · 凭据 {2} 条",
+                    counts.documents,
+                    counts.source_scripts ?? 0,
+                    counts.vault_entries
+                  )
+                : undefined
+            }
             tone="accent"
           />
           <MetricCard label={tr("累计任务")} value={counts ? String(counts.runs_total) : "—"} note={tr("本地保存的运行记录")} />
@@ -242,6 +253,10 @@ export function HomeView() {
                 <Button size="sm" onClick={() => setView("docs")}>
                   <FileText size={13} strokeWidth={1.7} />
                   {tr("文档管理")}
+                </Button>
+                <Button size="sm" onClick={() => setView("sources")}>
+                  <Code2 size={13} strokeWidth={1.7} />
+                  {tr("源码管理")}
                 </Button>
                 <Button size="sm" onClick={() => { setSettingsTab("runtimes"); setView("settings"); }}>
                   <ArrowUpCircle size={13} strokeWidth={1.7} />

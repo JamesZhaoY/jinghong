@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import bisect
+import hmac
 import inspect
 import json
 import mimetypes
@@ -19,7 +20,7 @@ from urllib.parse import quote, unquote
 
 import httpx
 import websockets
-from fastapi import FastAPI, HTTPException, Request, Response, WebSocket, WebSocketDisconnect
+from fastapi import FastAPI, Header, HTTPException, Request, Response, WebSocket, WebSocketDisconnect
 from fastapi.responses import FileResponse, JSONResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
@@ -52,6 +53,8 @@ from .log_utils import log_exception
 from .maildesk_bridge import MaildeskScopedGateway
 from .notifications import NotificationError
 from .rea_provisioner import ReaProvisioner
+from .source_params import inspect_source_parameters
+from .source_runner import SourceExecutionRunner
 from .state_db import PROJECT_ROOT, HostStateStore, redact_secret_values
 from .tls_policy import allow_domain
 from .totp import generate_totp
@@ -156,6 +159,7 @@ def _slice_run_history(
 
     msg_tool_calls = 0
     has_doc_archived = False
+    has_source_proposed = False
     has_cred_proposed = False
     used_browser = False
     used_rea = False
@@ -179,6 +183,8 @@ def _slice_run_history(
                     is_ok = tool_results_ok.get(cid, True)
                     if tname == "document_propose_archive" and is_ok:
                         has_doc_archived = True
+                    elif tname == "source_propose_code" and is_ok:
+                        has_source_proposed = True
                     elif tname == "vault_propose_credential" and is_ok:
                         has_cred_proposed = True
                     elif tname.startswith("browser_") and tname != "browser_close_session":
@@ -206,6 +212,7 @@ def _slice_run_history(
 
     tool_summary = {
         "has_doc_archived": has_doc_archived,
+        "has_source_proposed": has_source_proposed,
         "has_cred_proposed": has_cred_proposed,
         "used_browser": used_browser,
         "used_rea": used_rea,
@@ -784,6 +791,54 @@ class SessionRevokePayload(BaseModel):
     session_id: str = ""
 
 
+class SourceScriptPayload(BaseModel):
+    site: str = ""
+    title: str
+    filename: str = ""
+    language: str = "python"
+    description: str = ""
+    code: str
+    tags: list[str] = Field(default_factory=list)
+    default_use_proxy: bool = True
+    default_proxy_region: str = "any"
+    default_use_mail: bool = True
+    default_mail_provider: str = "any"
+    default_mail_domain: str = ""
+    source_run_id: str = ""
+
+
+class SourceScriptPatchPayload(BaseModel):
+    site: str | None = None
+    title: str | None = None
+    filename: str | None = None
+    language: str | None = None
+    description: str | None = None
+    code: str | None = None
+    tags: list[str] | None = None
+    default_use_proxy: bool | None = None
+    default_proxy_region: str | None = None
+    default_use_mail: bool | None = None
+    default_mail_provider: str | None = None
+    default_mail_domain: str | None = None
+
+
+class SourceInspectPayload(BaseModel):
+    code: str = ""
+    language: str = "python"
+
+
+class SourceRunPayload(BaseModel):
+    params: dict[str, Any] = Field(default_factory=dict)
+    extra_args: list[str] | str = Field(default_factory=list)
+    extra_env: dict[str, str] = Field(default_factory=dict)
+    use_proxy: bool | None = None
+    proxy_region: str | None = None
+    use_mail: bool | None = None
+    mail_provider: str | None = None
+    mail_domain: str | None = None
+    timeout_sec: float = 300.0
+
+
 class EventHub:
     """Broadcasts live agent and system events to connected Web Console tabs."""
 
@@ -823,6 +878,12 @@ def create_workbench_app(data_dir: Path | None = None) -> FastAPI:
         llm_gw=llm_gw,
         event_broadcaster=hub.emit,
     )
+    source_runner = SourceExecutionRunner(
+        store=store,
+        docker_mgr=docker_mgr,
+        mail_gw=mail_gw,
+        event_broadcaster=hub.emit,
+    )
     rea_provisioner = ReaProvisioner(store.data_dir)
     camoufox_provisioner = CamoufoxProvisioner(store.data_dir, docker_mgr=docker_mgr)
     app_updater = AppReleaseChecker(
@@ -837,10 +898,12 @@ def create_workbench_app(data_dir: Path | None = None) -> FastAPI:
     async def lifespan(_app: FastAPI):
         hub.bind_loop(asyncio.get_running_loop())
         store.scrub_vault_secrets_from_runs()
+        store.mark_stale_source_executions_stopped()
         orchestrator.recover_interrupted_runs()
         try:
             yield
         finally:
+            await source_runner.shutdown()
             await orchestrator.notifier.aclose()
 
     app = FastAPI(title="jinghong Web Console", lifespan=lifespan)
@@ -849,6 +912,7 @@ def create_workbench_app(data_dir: Path | None = None) -> FastAPI:
     app.state.mail_gw = mail_gw
     app.state.llm_gw = llm_gw
     app.state.orchestrator = orchestrator
+    app.state.source_runner = source_runner
     app.state.rea_provisioner = rea_provisioner
     app.state.camoufox_provisioner = camoufox_provisioner
     app.state.app_updater = app_updater
@@ -1423,6 +1487,152 @@ def create_workbench_app(data_dir: Path | None = None) -> FastAPI:
         if not store.delete_document(doc_id):
             raise HTTPException(status_code=404, detail="文档不存在")
         return {"deleted": True, "id": doc_id}
+
+    # --- Source Code Management (源码管理 & 动态参数一键执行) ---
+    @app.get("/api/sources")
+    async def sources_list(site: str = "", q: str = "", language: str = "") -> dict[str, Any]:
+        return {
+            "sources": store.list_source_scripts(site=site, query=q, language=language),
+            "sites": store.list_source_sites(),
+            "active_executions": source_runner.list_active_executions(),
+        }
+
+    @app.post("/api/sources")
+    async def sources_create(payload: SourceScriptPayload) -> dict[str, Any]:
+        try:
+            src = store.create_source_script(
+                site=payload.site,
+                title=payload.title,
+                filename=payload.filename,
+                language=payload.language,
+                description=payload.description,
+                code=payload.code,
+                tags=payload.tags,
+                default_use_proxy=payload.default_use_proxy,
+                default_proxy_region=payload.default_proxy_region,
+                default_use_mail=payload.default_use_mail,
+                default_mail_provider=payload.default_mail_provider,
+                default_mail_domain=payload.default_mail_domain,
+                source_run_id=payload.source_run_id,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        return {"source": src}
+
+    @app.post("/api/sources/inspect-params")
+    async def sources_inspect_params(payload: SourceInspectPayload) -> dict[str, Any]:
+        return inspect_source_parameters(payload.code, language=payload.language)
+
+    @app.get("/api/sources/executions/{exec_id}")
+    async def sources_execution_get(exec_id: str) -> dict[str, Any]:
+        live = source_runner.get_live_execution(exec_id)
+        if live is not None:
+            rec = store.get_source_execution(exec_id) or {}
+            merged = {**rec, **live}
+            return {"execution": merged}
+        rec = store.get_source_execution(exec_id)
+        if not rec:
+            raise HTTPException(status_code=404, detail="执行记录不存在")
+        return {"execution": rec}
+
+    @app.post("/api/sources/executions/{exec_id}/stop")
+    async def sources_execution_stop(exec_id: str) -> dict[str, Any]:
+        try:
+            rec = await source_runner.stop_execution(exec_id)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail="执行记录不存在") from exc
+        return {"execution": rec}
+
+    @app.get("/api/sources/{source_id}")
+    async def sources_get(source_id: str) -> dict[str, Any]:
+        src = store.get_source_script(source_id)
+        if not src:
+            raise HTTPException(status_code=404, detail="源码不存在")
+        return {
+            "source": src,
+            "executions": store.list_source_executions(source_id, limit=25),
+            "active_executions": source_runner.list_active_executions(source_id),
+        }
+
+    @app.patch("/api/sources/{source_id}")
+    async def sources_update(source_id: str, payload: SourceScriptPatchPayload) -> dict[str, Any]:
+        try:
+            src = store.update_source_script(source_id, payload.model_dump(exclude_unset=True))
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        if not src:
+            raise HTTPException(status_code=404, detail="源码不存在")
+        return {"source": src}
+
+    @app.delete("/api/sources/{source_id}")
+    async def sources_delete(source_id: str) -> dict[str, Any]:
+        for active in source_runner.list_active_executions(source_id):
+            try:
+                await source_runner.stop_execution(str(active["id"]))
+            except Exception:
+                pass
+        if not store.delete_source_script(source_id):
+            raise HTTPException(status_code=404, detail="源码不存在")
+        return {"deleted": True, "id": source_id}
+
+    @app.get("/api/sources/{source_id}/executions")
+    async def sources_executions_list(source_id: str, limit: int = 25) -> dict[str, Any]:
+        if not store.get_source_script(source_id):
+            raise HTTPException(status_code=404, detail="源码不存在")
+        return {
+            "executions": store.list_source_executions(source_id, limit=limit),
+            "active_executions": source_runner.list_active_executions(source_id),
+        }
+
+    @app.post("/api/sources/{source_id}/run")
+    async def sources_run(source_id: str, payload: SourceRunPayload | None = None) -> dict[str, Any]:
+        req = payload or SourceRunPayload()
+        try:
+            execution = await source_runner.start_execution(
+                source_id,
+                params=req.params,
+                extra_args=req.extra_args,
+                extra_env=req.extra_env,
+                use_proxy=req.use_proxy,
+                proxy_region=req.proxy_region,
+                use_mail=req.use_mail,
+                mail_provider=req.mail_provider,
+                mail_domain=req.mail_domain,
+                timeout_sec=req.timeout_sec,
+            )
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail="源码不存在") from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except RuntimeError as exc:
+            raise HTTPException(status_code=502, detail=str(exc)) from exc
+        return {"execution": execution}
+
+    @app.post("/internal/exec-bridge/{action:path}")
+    async def internal_exec_bridge(
+        action: str,
+        request: Request,
+        x_workbench_token: str = Header(default=""),
+        x_exec_token: str = Header(default=""),
+    ) -> dict[str, Any]:
+        """Least-privilege internal runtime bridge called via proxy-gateway from sandbox scripts."""
+        if not x_workbench_token or not hmac.compare_digest(x_workbench_token, docker_mgr.internal_token):
+            raise HTTPException(status_code=401, detail="Unauthorized internal bridge call")
+        try:
+            body_bytes = await request.body()
+            payload = json.loads(body_bytes.decode("utf-8")) if body_bytes.strip() else {}
+            if not isinstance(payload, dict):
+                raise ValueError("Request body must be a JSON object")
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=f"无效请求体：{exc}") from exc
+        try:
+            return await source_runner.handle_bridge_action(action, payload, exec_token=x_exec_token)
+        except PermissionError as exc:
+            raise HTTPException(status_code=403, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except Exception as exc:
+            raise HTTPException(status_code=502, detail=str(exc)) from exc
 
     # --- Approval Proposals (Agent 提案 → 用户批准后才落库) ---
     @app.get("/api/proposals")
@@ -2738,6 +2948,17 @@ def create_workbench_app(data_dir: Path | None = None) -> FastAPI:
     @app.middleware("http")
     async def require_session(request: Request, call_next):
         path = request.url.path
+        if path.startswith("/internal/exec-bridge/"):
+            wb_tok = request.headers.get("x-workbench-token", "")
+            exec_tok = request.headers.get("x-exec-token", "")
+            if (
+                wb_tok
+                and exec_tok
+                and hmac.compare_digest(wb_tok, docker_mgr.internal_token)
+                and source_runner.resolve_active_by_token(exec_tok) is not None
+            ):
+                return await call_next(request)
+            return JSONResponse({"detail": "Unauthorized internal exec-bridge"}, status_code=401)
         if auth.is_public(path):
             return await call_next(request)
 

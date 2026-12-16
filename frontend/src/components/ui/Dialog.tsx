@@ -48,12 +48,12 @@ export function Dialog({ open, onClose, title, description, children, footer, wi
         aria-modal="true"
         aria-label={title}
         style={{ width: `min(${width}px,100%)` }}
-        className="rounded-[11px] border border-line-strong bg-elev p-3.5 shadow-[0_26px_60px_-24px_rgba(0,0,0,.85)]"
+        className="flex max-h-[calc(100dvh-2.5rem)] flex-col rounded-[11px] border border-line-strong bg-elev p-3.5 shadow-[0_26px_60px_-24px_rgba(0,0,0,.85)]"
       >
-        <h3 className="mb-1.5 text-[13px] font-semibold">{title}</h3>
-        {description && <p className="text-[11px] leading-relaxed text-tx3">{description}</p>}
-        {children}
-        <div className={cn("mt-3 flex justify-end gap-2")}>{footer}</div>
+        <h3 className="mb-1.5 shrink-0 text-[13px] font-semibold">{title}</h3>
+        {description && <p className="shrink-0 text-[11px] leading-relaxed text-tx3">{description}</p>}
+        <div className="min-h-0 flex-1 overflow-y-auto">{children}</div>
+        <div className={cn("mt-3 flex shrink-0 justify-end gap-2")}>{footer}</div>
       </div>
     </div>,
     document.body

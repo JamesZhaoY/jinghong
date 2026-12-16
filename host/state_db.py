@@ -42,8 +42,16 @@ from .document_parser import (
     TEMPLATE_SUMMARY_ZH,
     TEMPLATE_TITLE_EN,
     TEMPLATE_TITLE_ZH,
+    find_archive_secret_hit,
+    find_local_evidence_paths,
     normalize_document_site,
     validate_document_fields,
+)
+from .source_params import (
+    infer_language_from_filename,
+    inspect_source_parameters,
+    normalize_source_filename,
+    validate_source_fields,
 )
 from .llm_gateway import DEFAULT_MAX_TOKENS, resolve_max_tokens
 from .log_utils import _redact as redact_log_patterns
@@ -889,6 +897,57 @@ class HostStateStore:
                 );
                 CREATE INDEX IF NOT EXISTS idx_research_documents_site ON research_documents(site, updated_at DESC);
 
+                CREATE TABLE IF NOT EXISTS source_scripts (
+                    id TEXT PRIMARY KEY,
+                    site TEXT NOT NULL DEFAULT '',
+                    title TEXT NOT NULL,
+                    filename TEXT NOT NULL DEFAULT 'script.py',
+                    language TEXT NOT NULL DEFAULT 'python',
+                    description TEXT NOT NULL DEFAULT '',
+                    code TEXT NOT NULL DEFAULT '',
+                    tags_json TEXT NOT NULL DEFAULT '[]',
+                    default_use_proxy INTEGER NOT NULL DEFAULT 1,
+                    default_proxy_region TEXT NOT NULL DEFAULT 'any',
+                    default_use_mail INTEGER NOT NULL DEFAULT 1,
+                    default_mail_provider TEXT NOT NULL DEFAULT 'any',
+                    default_mail_domain TEXT NOT NULL DEFAULT '',
+                    code_lines INTEGER NOT NULL DEFAULT 0,
+                    code_bytes INTEGER NOT NULL DEFAULT 0,
+                    params_count INTEGER NOT NULL DEFAULT 0,
+                    runtime_hints_json TEXT NOT NULL DEFAULT '{}',
+                    version INTEGER NOT NULL DEFAULT 1,
+                    source_run_id TEXT NOT NULL DEFAULT '',
+                    last_run_at REAL NOT NULL DEFAULT 0,
+                    last_run_status TEXT NOT NULL DEFAULT '',
+                    created_at REAL NOT NULL,
+                    updated_at REAL NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS idx_source_scripts_site ON source_scripts(site, updated_at DESC);
+
+                CREATE TABLE IF NOT EXISTS source_executions (
+                    id TEXT PRIMARY KEY,
+                    source_id TEXT NOT NULL,
+                    source_title TEXT NOT NULL DEFAULT '',
+                    filename TEXT NOT NULL DEFAULT '',
+                    status TEXT NOT NULL DEFAULT 'running',
+                    params_json TEXT NOT NULL DEFAULT '{}',
+                    extra_args_json TEXT NOT NULL DEFAULT '[]',
+                    use_proxy INTEGER NOT NULL DEFAULT 1,
+                    proxy_region TEXT NOT NULL DEFAULT 'any',
+                    proxy_exit_ip TEXT NOT NULL DEFAULT '',
+                    proxy_country TEXT NOT NULL DEFAULT '',
+                    use_mail INTEGER NOT NULL DEFAULT 1,
+                    mail_provider TEXT NOT NULL DEFAULT 'any',
+                    mail_domain TEXT NOT NULL DEFAULT '',
+                    exit_code INTEGER DEFAULT NULL,
+                    log_text TEXT NOT NULL DEFAULT '',
+                    error_message TEXT NOT NULL DEFAULT '',
+                    started_at REAL NOT NULL,
+                    ended_at REAL NOT NULL DEFAULT 0,
+                    duration_ms REAL NOT NULL DEFAULT 0
+                );
+                CREATE INDEX IF NOT EXISTS idx_source_executions_source ON source_executions(source_id, started_at DESC);
+
                 CREATE TABLE IF NOT EXISTS approval_proposals (
                     id TEXT PRIMARY KEY,
                     kind TEXT NOT NULL,
@@ -928,6 +987,37 @@ class HostStateStore:
                 conn.execute("ALTER TABLE mail_accounts ADD COLUMN status TEXT NOT NULL DEFAULT 'ready'")
             if "last_error" not in mail_cols:
                 conn.execute("ALTER TABLE mail_accounts ADD COLUMN last_error TEXT NOT NULL DEFAULT ''")
+
+            src_cols = {r["name"] for r in conn.execute("PRAGMA table_info(source_scripts)").fetchall()}
+            if "code_lines" not in src_cols:
+                conn.execute("ALTER TABLE source_scripts ADD COLUMN code_lines INTEGER NOT NULL DEFAULT 0")
+            if "code_bytes" not in src_cols:
+                conn.execute("ALTER TABLE source_scripts ADD COLUMN code_bytes INTEGER NOT NULL DEFAULT 0")
+            if "params_count" not in src_cols:
+                conn.execute("ALTER TABLE source_scripts ADD COLUMN params_count INTEGER NOT NULL DEFAULT 0")
+            if "runtime_hints_json" not in src_cols:
+                conn.execute("ALTER TABLE source_scripts ADD COLUMN runtime_hints_json TEXT NOT NULL DEFAULT '{}'")
+            backfill_rows = conn.execute(
+                "SELECT id, language, code FROM source_scripts WHERE code_bytes = 0 AND LENGTH(code) > 0"
+            ).fetchall()
+            for bf in backfill_rows:
+                bf_code = str(bf["code"] or "")
+                bf_lang = str(bf["language"] or "python")
+                bf_schema = inspect_source_parameters(bf_code, language=bf_lang)
+                conn.execute(
+                    """
+                    UPDATE source_scripts
+                    SET code_lines = ?, code_bytes = ?, params_count = ?, runtime_hints_json = ?
+                    WHERE id = ?
+                    """,
+                    (
+                        len(bf_code.splitlines()),
+                        len(bf_code.encode("utf-8")),
+                        len(bf_schema.get("params") or []),
+                        json.dumps(bf_schema.get("runtime_hints") or {}, ensure_ascii=False),
+                        str(bf["id"]),
+                    ),
+                )
             if "last_checked_at" not in mail_cols:
                 conn.execute("ALTER TABLE mail_accounts ADD COLUMN last_checked_at REAL DEFAULT NULL")
 
@@ -3165,7 +3255,7 @@ class HostStateStore:
     VAULT_STATUSES = ("active", "review", "expired")
     VAULT_SOURCES = ("manual", "agent")
     CONFIDENCE_LEVELS = ("low", "medium", "high")
-    PROPOSAL_KINDS = ("document", "credential")
+    PROPOSAL_KINDS = ("document", "credential", "source_code")
     PROPOSAL_STATUSES = ("pending", "approved", "rejected")
 
     @staticmethod
@@ -3999,7 +4089,7 @@ class HostStateStore:
         if not rows:
             return None
 
-        if kind == "document":
+        if kind in ("document", "source_code"):
             if not content_hash:
                 return None
             for row in rows:
@@ -4047,69 +4137,121 @@ class HostStateStore:
         run_id: str = "",
         replace_proposal_id: str = "",
         dedupe_pending: bool = True,
+        append_mode: bool = False,
     ) -> dict[str, Any]:
         kind_val = (kind or "").strip()
         title_val = (title or "").strip()
         if kind_val not in self.PROPOSAL_KINDS:
             raise ValueError(f"无效的提案类型: {kind_val}")
-        if not title_val:
+        if not title_val and not append_mode:
             raise ValueError("提案标题不能为空")
         clean_payload = dict(payload) if isinstance(payload, dict) else {}
         site_val = (site or "").strip()
         summary_val = (summary or "").strip()
         run_id_val = (run_id or "").strip()
         replace_id = (replace_proposal_id or "").strip()
-        if kind_val == "document":
-            if not summary_val and "summary" in clean_payload:
-                summary_val = str(clean_payload.get("summary") or "").strip()
-            if not site_val and "site" in clean_payload:
-                site_val = str(clean_payload.get("site") or "").strip()
-            clean_tags = self._normalize_tags(clean_payload.get("tags")) if "tags" in clean_payload else []
-            field_errors = validate_document_fields(title=title_val, summary=summary_val, tags=clean_tags)
-            if field_errors:
-                raise ValueError("；".join(field_errors))
-            # Single source of truth: keep row columns and payload JSON strictly synchronized.
-            clean_payload["title"] = title_val
-            clean_payload["site"] = site_val
-            clean_payload["summary"] = summary_val
-            if "tags" in clean_payload:
-                clean_payload["tags"] = clean_tags
-            if "evidence" in clean_payload and not isinstance(clean_payload.get("evidence"), list):
-                clean_payload["evidence"] = []
-        clean_secret = (secret or "").strip()
-        if kind_val == "credential":
-            for forbidden in ("card_number", "card_cvv", "cvv", "cvc", "security_code", "pan", "secret"):
-                clean_payload.pop(forbidden, None)
-            cred_kind = str(clean_payload.get("kind") or "account").strip().lower()
-            if cred_kind not in self.VAULT_KINDS:
-                raise ValueError(f"无效的凭据类型: {cred_kind}")
-            clean_payload["kind"] = cred_kind
-            if cred_kind == "totp":
-                parse_totp_input(clean_secret)
-            elif cred_kind == "bank_card":
-                card = parse_bank_card_secret(clean_secret, require_cvv=True)
-                clean_secret, card = serialize_bank_card_secret(
-                    card_number=card.card_number,
-                    expiry=card.expiry,
-                    cvv=card.cvv,
-                    require_cvv=True,
+        if append_mode and not replace_id:
+            raise ValueError("追加写入必须提供 replace_proposal_id 以合并到同一待审核提案")
+
+        def _normalize_kind_payload(
+            p_kind: str,
+            p_title: str,
+            p_site: str,
+            p_summary: str,
+            p_payload: dict[str, Any],
+            p_secret: str,
+        ) -> tuple[str, str, str, dict[str, Any], str]:
+            out_payload = dict(p_payload)
+            out_title = p_title
+            out_site = p_site
+            out_summary = p_summary
+            out_secret = (p_secret or "").strip()
+            if p_kind == "document":
+                if not out_summary and "summary" in out_payload:
+                    out_summary = str(out_payload.get("summary") or "").strip()
+                if not out_site and "site" in out_payload:
+                    out_site = str(out_payload.get("site") or "").strip()
+                clean_tags = self._normalize_tags(out_payload.get("tags")) if "tags" in out_payload else []
+                field_errors = validate_document_fields(title=out_title, summary=out_summary, tags=clean_tags)
+                if field_errors:
+                    raise ValueError("；".join(field_errors))
+                out_payload["title"] = out_title
+                out_payload["site"] = out_site
+                out_payload["summary"] = out_summary
+                if "tags" in out_payload:
+                    out_payload["tags"] = clean_tags
+                if "evidence" in out_payload and not isinstance(out_payload.get("evidence"), list):
+                    out_payload["evidence"] = []
+            elif p_kind == "source_code":
+                if not out_summary and "description" in out_payload:
+                    out_summary = str(out_payload.get("description") or "").strip()
+                if not out_site and "site" in out_payload:
+                    out_site = str(out_payload.get("site") or "").strip()
+                norm_site = normalize_document_site(out_site) if out_site else ""
+                out_site = norm_site or out_site[:120]
+                raw_lang = str(out_payload.get("language") or "").strip()
+                raw_fname = str(out_payload.get("filename") or "").strip()
+                lang = infer_language_from_filename(raw_fname, explicit=raw_lang)
+                fname = normalize_source_filename(raw_fname, language=lang, title=out_title)
+                code_str = str(out_payload.get("code") or "")
+                clean_tags = self._normalize_tags(out_payload.get("tags")) if "tags" in out_payload else []
+                src_errors = validate_source_fields(
+                    title=out_title,
+                    filename=fname,
+                    language=lang,
+                    description=out_summary,
+                    code=code_str,
+                    tags=clean_tags,
                 )
-                clean_payload["card_masked"] = card.masked_number
-                clean_payload["card_expiry"] = card.expiry
-                if card.brand:
-                    clean_payload["card_brand"] = card.brand
-                else:
-                    clean_payload.pop("card_brand", None)
-        payload_json = json.dumps(clean_payload, ensure_ascii=False, sort_keys=True)
-        secret_enc = self.encrypt_secret(clean_secret)
-        content_hash = self._proposal_hash(
-            kind_val,
-            payload_json,
-            secret_enc,
-            title=title_val,
-            site=site_val,
-            summary=summary_val,
-        )
+                if src_errors:
+                    raise ValueError("；".join(src_errors))
+                out_payload["title"] = out_title
+                out_payload["site"] = out_site
+                out_payload["filename"] = fname
+                out_payload["language"] = lang
+                out_payload["description"] = out_summary
+                out_payload["code"] = code_str
+                out_payload["tags"] = clean_tags
+                raw_up = out_payload.get("default_use_proxy")
+                out_payload["default_use_proxy"] = True if raw_up is None else bool(raw_up)
+                out_payload["default_proxy_region"] = str(out_payload.get("default_proxy_region") or "any").strip() or "any"
+                raw_um = out_payload.get("default_use_mail")
+                out_payload["default_use_mail"] = True if raw_um is None else bool(raw_um)
+                out_payload["default_mail_provider"] = str(out_payload.get("default_mail_provider") or "any").strip().lower() or "any"
+                out_payload["default_mail_domain"] = str(out_payload.get("default_mail_domain") or "").strip().lower()
+                out_payload["params_schema"] = inspect_source_parameters(code_str, language=lang)
+            elif p_kind == "credential":
+                for forbidden in ("card_number", "card_cvv", "cvv", "cvc", "security_code", "pan", "secret"):
+                    out_payload.pop(forbidden, None)
+                cred_kind = str(out_payload.get("kind") or "account").strip().lower()
+                if cred_kind not in self.VAULT_KINDS:
+                    raise ValueError(f"无效的凭据类型: {cred_kind}")
+                out_payload["kind"] = cred_kind
+                if cred_kind == "totp":
+                    parse_totp_input(out_secret)
+                elif cred_kind == "bank_card":
+                    card = parse_bank_card_secret(out_secret, require_cvv=True)
+                    out_secret, card = serialize_bank_card_secret(
+                        card_number=card.card_number,
+                        expiry=card.expiry,
+                        cvv=card.cvv,
+                        require_cvv=True,
+                    )
+                    out_payload["card_masked"] = card.masked_number
+                    out_payload["card_expiry"] = card.expiry
+                    if card.brand:
+                        out_payload["card_brand"] = card.brand
+                    else:
+                        out_payload.pop("card_brand", None)
+            return out_title, out_site, out_summary, out_payload, out_secret
+
+        if not append_mode:
+            title_val, site_val, summary_val, clean_payload, clean_secret = _normalize_kind_payload(
+                kind_val, title_val, site_val, summary_val, clean_payload, secret
+            )
+        else:
+            clean_secret = (secret or "").strip()
+
         agent_label_val = (agent_label or "").strip() or "Agent"
         now = time.time()
         replaced = False
@@ -4117,7 +4259,7 @@ class HostStateStore:
             target_id = ""
             if replace_id:
                 existing = conn.execute(
-                    "SELECT id, kind, status, run_id FROM approval_proposals WHERE id = ?",
+                    "SELECT id, kind, status, run_id, title, site, summary, payload_json FROM approval_proposals WHERE id = ?",
                     (replace_id,),
                 ).fetchone()
                 if not existing:
@@ -4127,10 +4269,83 @@ class HostStateStore:
                 if str(existing["kind"]) != kind_val:
                     raise ValueError("提案类型不匹配，无法覆盖替换")
                 existing_run = str(existing["run_id"] or "").strip()
-                if run_id_val and existing_run and existing_run != run_id_val:
+                if run_id_val and existing_run != run_id_val:
                     raise ValueError("只能覆盖当前会话提交的待审核提案")
                 target_id = str(existing["id"])
-            elif dedupe_pending and run_id_val:
+                if append_mode:
+                    prev_payload = self._json_load(existing["payload_json"], {})
+                    if kind_val == "source_code":
+                        prev_code = str(prev_payload.get("code") or "")
+                        add_code = str(clean_payload.get("code") or "")
+                        merged_code = (
+                            f"{prev_code.rstrip()}\n{add_code.lstrip(chr(10))}"
+                            if prev_code.strip() and add_code.strip()
+                            else (prev_code + add_code)
+                        )
+                        merged_payload = dict(prev_payload)
+                        for k, v in clean_payload.items():
+                            if k == "code":
+                                continue
+                            if v is not None and v != "" and v != []:
+                                merged_payload[k] = v
+                        merged_payload["code"] = merged_code
+                        title_val = title_val or str(existing["title"] or "")
+                        site_val = site_val if site_val else str(existing["site"] or "")
+                        summary_val = summary_val if summary_val else str(existing["summary"] or "")
+                        scan_hit = find_archive_secret_hit("\n".join((title_val, summary_val, merged_code)))
+                        if scan_hit:
+                            raise ValueError(
+                                f"敏感扫描命中（{scan_hit[0]} 后跟明文赋值），合并后的源码不能包含明文凭据。"
+                            )
+                        title_val, site_val, summary_val, clean_payload, clean_secret = _normalize_kind_payload(
+                            kind_val, title_val, site_val, summary_val, merged_payload, clean_secret
+                        )
+                    elif kind_val == "document":
+                        prev_body = str(prev_payload.get("body_md") or "")
+                        add_body = str(clean_payload.get("body_md") or "")
+                        merged_body = (
+                            f"{prev_body.rstrip()}\n\n{add_body.lstrip()}"
+                            if prev_body.strip() and add_body.strip()
+                            else (prev_body + add_body)
+                        )
+                        merged_payload = dict(prev_payload)
+                        for k, v in clean_payload.items():
+                            if k == "body_md":
+                                continue
+                            if v is not None and v != "" and v != []:
+                                merged_payload[k] = v
+                        merged_payload["body_md"] = merged_body
+                        title_val = title_val or str(existing["title"] or "")
+                        site_val = site_val if site_val else str(existing["site"] or "")
+                        summary_val = summary_val if summary_val else str(existing["summary"] or "")
+                        ev_hits = find_local_evidence_paths("\n".join((title_val, summary_val, merged_body)))
+                        if ev_hits:
+                            raise ValueError(
+                                f"合并后的文档包含禁止的本地/沙盒证据路径（命中：{'、'.join(ev_hits[:4])}）。"
+                            )
+                        scan_hit = find_archive_secret_hit("\n".join((title_val, summary_val, merged_body)))
+                        if scan_hit:
+                            raise ValueError(
+                                f"敏感扫描命中（{scan_hit[0]} 后跟明文赋值），合并后的文档不能包含明文凭据。"
+                            )
+                        title_val, site_val, summary_val, clean_payload, clean_secret = _normalize_kind_payload(
+                            kind_val, title_val, site_val, summary_val, merged_payload, clean_secret
+                        )
+                    else:
+                        raise ValueError("当前提案类型不支持追加合并")
+
+            payload_json = json.dumps(clean_payload, ensure_ascii=False, sort_keys=True)
+            secret_enc = self.encrypt_secret(clean_secret)
+            content_hash = self._proposal_hash(
+                kind_val,
+                payload_json,
+                secret_enc,
+                title=title_val,
+                site=site_val,
+                summary=summary_val,
+            )
+
+            if not target_id and dedupe_pending and run_id_val:
                 matched = self._find_matching_pending_proposal(
                     conn,
                     run_id=run_id_val,
@@ -4144,8 +4359,6 @@ class HostStateStore:
                 )
                 if matched:
                     target_id = matched["id"]
-                    # Preserve existing ciphertext & content_hash on exact-duplicate dedupe so
-                    # an open approval pane does not receive a spurious hash mismatch.
                     secret_enc = matched["secret_enc"]
                     content_hash = matched["content_hash"]
 
@@ -4326,16 +4539,22 @@ class HostStateStore:
             clean_payload = dict(payload) if isinstance(payload, dict) else {}
             next_title = (
                 str(clean_payload.get("title") or "").strip()
-                if kind_val == "document"
+                if kind_val in ("document", "source_code")
                 else str(clean_payload.get("label") or "").strip()
             ) or str(row["title"])
-            next_site = str(clean_payload.get("site") or "").strip() or str(row["site"])
+            next_site = (
+                str(clean_payload.get("site") or "").strip()
+                if (kind_val == "source_code" and "site" in clean_payload and clean_payload.get("site") is not None)
+                else (str(clean_payload.get("site") or "").strip() or str(row["site"]))
+            )
             # Distinguish an explicitly cleared summary ("") from an omitted field (None / key absent),
             # and keep row summary + payload["summary"] strictly synchronized as one source of truth.
             if summary is not None:
                 next_summary = summary.strip()
-            elif kind_val == "document" and "summary" in clean_payload:
+            elif kind_val == "document" and "summary" in clean_payload and clean_payload.get("summary") is not None:
                 next_summary = str(clean_payload.get("summary") or "").strip()
+            elif kind_val == "source_code" and "description" in clean_payload and clean_payload.get("description") is not None:
+                next_summary = str(clean_payload.get("description") or "").strip()
             else:
                 next_summary = str(row["summary"])
             if kind_val == "document":
@@ -4350,6 +4569,66 @@ class HostStateStore:
                 clean_payload["title"] = next_title
                 clean_payload["site"] = next_site
                 clean_payload["summary"] = next_summary
+            if kind_val == "source_code":
+                prev_payload = self._json_load(row["payload_json"], {})
+                norm_site = normalize_document_site(next_site) if next_site else ""
+                next_site = norm_site or next_site[:120]
+                raw_lang = str(clean_payload.get("language") or prev_payload.get("language") or "").strip()
+                raw_fname = str(clean_payload.get("filename") or prev_payload.get("filename") or "").strip()
+                lang = infer_language_from_filename(raw_fname, explicit=raw_lang)
+                fname = normalize_source_filename(raw_fname, language=lang, title=next_title)
+                code_str = (
+                    str(clean_payload["code"])
+                    if ("code" in clean_payload and clean_payload["code"] is not None)
+                    else str(prev_payload.get("code") or "")
+                )
+                clean_tags = (
+                    self._normalize_tags(clean_payload.get("tags"))
+                    if ("tags" in clean_payload and clean_payload.get("tags") is not None)
+                    else self._normalize_tags(prev_payload.get("tags"))
+                )
+                src_errors = validate_source_fields(
+                    title=next_title,
+                    filename=fname,
+                    language=lang,
+                    description=next_summary,
+                    code=code_str,
+                    tags=clean_tags,
+                )
+                if src_errors:
+                    raise ValueError("；".join(src_errors))
+                clean_payload["title"] = next_title
+                clean_payload["site"] = next_site
+                clean_payload["filename"] = fname
+                clean_payload["language"] = lang
+                clean_payload["description"] = next_summary
+                clean_payload["code"] = code_str
+                clean_payload["tags"] = clean_tags
+                raw_up = clean_payload.get("default_use_proxy")
+                clean_payload["default_use_proxy"] = (
+                    bool(prev_payload.get("default_use_proxy", True)) if raw_up is None else bool(raw_up)
+                )
+                clean_payload["default_proxy_region"] = (
+                    str(clean_payload.get("default_proxy_region") or prev_payload.get("default_proxy_region") or "any").strip()
+                    or "any"
+                )
+                raw_um = clean_payload.get("default_use_mail")
+                clean_payload["default_use_mail"] = (
+                    bool(prev_payload.get("default_use_mail", True)) if raw_um is None else bool(raw_um)
+                )
+                clean_payload["default_mail_provider"] = (
+                    str(clean_payload.get("default_mail_provider") or prev_payload.get("default_mail_provider") or "any")
+                    .strip()
+                    .lower()
+                    or "any"
+                )
+                raw_md = (
+                    clean_payload.get("default_mail_domain")
+                    if ("default_mail_domain" in clean_payload and clean_payload.get("default_mail_domain") is not None)
+                    else prev_payload.get("default_mail_domain")
+                )
+                clean_payload["default_mail_domain"] = str(raw_md or "").strip().lower()
+                clean_payload["params_schema"] = inspect_source_parameters(code_str, language=lang)
             if kind_val == "credential":
                 for forbidden in ("card_number", "card_cvv", "cvv", "cvc", "security_code", "pan", "secret"):
                     clean_payload.pop(forbidden, None)
@@ -4446,6 +4725,28 @@ class HostStateStore:
                     now=now,
                 )
                 self._insert_audit_in_conn(conn, "document", "create", {"doc_id": target_id, "site": doc_site}, ts=now)
+            elif kind_val == "source_code":
+                src_desc = str(row["summary"] or payload.get("description") or "").strip()
+                target_id, src_site = self._insert_source_script_in_conn(
+                    conn,
+                    site=str(payload.get("site") or row["site"] or ""),
+                    title=str(payload.get("title") or row["title"]),
+                    filename=str(payload.get("filename") or ""),
+                    language=str(payload.get("language") or "python"),
+                    description=src_desc,
+                    code=str(payload.get("code") or ""),
+                    tags=self._normalize_tags(payload.get("tags")),
+                    default_use_proxy=bool(payload.get("default_use_proxy", True)),
+                    default_proxy_region=str(payload.get("default_proxy_region") or "any"),
+                    default_use_mail=bool(payload.get("default_use_mail", True)),
+                    default_mail_provider=str(payload.get("default_mail_provider") or "any"),
+                    default_mail_domain=str(payload.get("default_mail_domain") or ""),
+                    source_run_id=str(row["run_id"] or ""),
+                    now=now,
+                )
+                self._insert_audit_in_conn(
+                    conn, "source", "create", {"source_id": target_id, "site": src_site}, ts=now
+                )
             elif kind_val == "credential":
                 secret_plain = self.decrypt_secret(str(row["secret_enc"] or ""))
                 if not secret_plain:
@@ -4545,6 +4846,7 @@ class HostStateStore:
                     (SELECT COUNT(*) FROM agent_runs) AS runs_total,
                     (SELECT COUNT(*) FROM approval_proposals WHERE status = 'pending') AS pending_approvals,
                     (SELECT COUNT(*) FROM research_documents) AS documents,
+                    (SELECT COUNT(*) FROM source_scripts) AS source_scripts,
                     (SELECT COUNT(*) FROM vault_entries) AS vault_entries,
                     (SELECT COUNT(DISTINCT site) FROM vault_entries) AS vault_sites
                 """,
@@ -4556,6 +4858,512 @@ class HostStateStore:
             "runs_total": int(row["runs_total"] or 0),
             "pending_approvals": int(row["pending_approvals"] or 0),
             "documents": int(row["documents"] or 0),
+            "source_scripts": int(row["source_scripts"] or 0),
             "vault_entries": int(row["vault_entries"] or 0),
             "vault_sites": int(row["vault_sites"] or 0),
         }
+
+    # --- Source Code Management (源码管理 & 执行历史) ---
+    def _row_to_source_script(self, row: sqlite3.Row, *, include_code: bool = True) -> dict[str, Any]:
+        lang = str(row["language"] or "python")
+        keys = set(row.keys())
+        if include_code:
+            code_str = str(row["code"] or "")
+            schema = inspect_source_parameters(code_str, language=lang)
+            code_lines = len(code_str.splitlines())
+            code_bytes = len(code_str.encode("utf-8"))
+            params_count = len(schema.get("params") or [])
+            executable = bool(schema.get("executable"))
+            runtime_hints = schema.get("runtime_hints") or {}
+        else:
+            code_str = ""
+            schema = None
+            code_lines = int(row["code_lines"] or 0) if "code_lines" in keys else 0
+            code_bytes = int(row["code_bytes"] or 0) if "code_bytes" in keys else 0
+            params_count = int(row["params_count"] or 0) if "params_count" in keys else 0
+            executable = lang in ("python", "bash")
+            runtime_hints = self._json_load(row["runtime_hints_json"], {}) if "runtime_hints_json" in keys else {}
+        item: dict[str, Any] = {
+            "id": str(row["id"]),
+            "site": str(row["site"] or ""),
+            "title": str(row["title"] or ""),
+            "filename": str(row["filename"] or "script.py"),
+            "language": lang,
+            "description": str(row["description"] or ""),
+            "tags": self._json_load(row["tags_json"], []),
+            "default_use_proxy": bool(row["default_use_proxy"]),
+            "default_proxy_region": str(row["default_proxy_region"] or "any"),
+            "default_use_mail": bool(row["default_use_mail"]),
+            "default_mail_provider": str(row["default_mail_provider"] or "any"),
+            "default_mail_domain": str(row["default_mail_domain"] or ""),
+            "version": int(row["version"] or 1),
+            "source_run_id": str(row["source_run_id"] or ""),
+            "last_run_at": float(row["last_run_at"] or 0.0),
+            "last_run_status": str(row["last_run_status"] or ""),
+            "created_at": float(row["created_at"] or 0.0),
+            "updated_at": float(row["updated_at"] or 0.0),
+            "code_lines": code_lines,
+            "code_bytes": code_bytes,
+            "params_count": params_count,
+            "executable": executable,
+            "runtime_hints": runtime_hints,
+        }
+        if include_code and schema is not None:
+            item["code"] = code_str
+            item["params_schema"] = schema
+        return item
+
+    def _insert_source_script_in_conn(
+        self,
+        conn: sqlite3.Connection,
+        *,
+        site: str = "",
+        title: str,
+        filename: str = "",
+        language: str = "python",
+        description: str = "",
+        code: str = "",
+        tags: list[str] | None = None,
+        default_use_proxy: bool = True,
+        default_proxy_region: str = "any",
+        default_use_mail: bool = True,
+        default_mail_provider: str = "any",
+        default_mail_domain: str = "",
+        source_run_id: str = "",
+        now: float | None = None,
+    ) -> tuple[str, str]:
+        raw_site = (site or "").strip()
+        site_val = (normalize_document_site(raw_site) or raw_site[:120]) if raw_site else ""
+        title_val = (title or "").strip()
+        lang_val = infer_language_from_filename(filename, explicit=language)
+        fname_val = normalize_source_filename(filename, language=lang_val, title=title_val)
+        desc_val = (description or "").strip()
+        code_val = code or ""
+        clean_tags = self._normalize_tags(tags)
+        errors = validate_source_fields(
+            title=title_val,
+            filename=fname_val,
+            language=lang_val,
+            description=desc_val,
+            code=code_val,
+            tags=clean_tags,
+        )
+        if errors:
+            raise ValueError("；".join(errors))
+        src_id = f"src_{uuid.uuid4().hex[:12]}"
+        ts = time.time() if now is None else now
+        schema = inspect_source_parameters(code_val, language=lang_val)
+        conn.execute(
+            """
+            INSERT INTO source_scripts (
+                id, site, title, filename, language, description, code, tags_json,
+                default_use_proxy, default_proxy_region, default_use_mail,
+                default_mail_provider, default_mail_domain,
+                code_lines, code_bytes, params_count, runtime_hints_json,
+                version, source_run_id, last_run_at, last_run_status, created_at, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, 0, '', ?, ?)
+            """,
+            (
+                src_id,
+                site_val,
+                title_val,
+                fname_val,
+                lang_val,
+                desc_val,
+                code_val,
+                json.dumps(clean_tags, ensure_ascii=False),
+                1 if default_use_proxy else 0,
+                (default_proxy_region or "any").strip().lower() or "any",
+                1 if default_use_mail else 0,
+                (default_mail_provider or "any").strip().lower() or "any",
+                (default_mail_domain or "").strip().lower(),
+                len(code_val.splitlines()),
+                len(code_val.encode("utf-8")),
+                len(schema.get("params") or []),
+                json.dumps(schema.get("runtime_hints") or {}, ensure_ascii=False),
+                (source_run_id or "").strip(),
+                ts,
+                ts,
+            ),
+        )
+        return src_id, site_val
+
+    def create_source_script(
+        self,
+        *,
+        site: str = "",
+        title: str,
+        filename: str = "",
+        language: str = "python",
+        description: str = "",
+        code: str = "",
+        tags: list[str] | None = None,
+        default_use_proxy: bool = True,
+        default_proxy_region: str = "any",
+        default_use_mail: bool = True,
+        default_mail_provider: str = "any",
+        default_mail_domain: str = "",
+        source_run_id: str = "",
+    ) -> dict[str, Any]:
+        with self._lock, self._connect() as conn:
+            src_id, site_val = self._insert_source_script_in_conn(
+                conn,
+                site=site,
+                title=title,
+                filename=filename,
+                language=language,
+                description=description,
+                code=code,
+                tags=tags,
+                default_use_proxy=default_use_proxy,
+                default_proxy_region=default_proxy_region,
+                default_use_mail=default_use_mail,
+                default_mail_provider=default_mail_provider,
+                default_mail_domain=default_mail_domain,
+                source_run_id=source_run_id,
+            )
+            self._insert_audit_in_conn(conn, "source", "create", {"source_id": src_id, "site": site_val})
+        created = self.get_source_script(src_id)
+        assert created is not None
+        return created
+
+    def get_source_script(self, source_id: str) -> dict[str, Any] | None:
+        with self._lock, self._connect() as conn:
+            row = conn.execute("SELECT * FROM source_scripts WHERE id = ?", (source_id,)).fetchone()
+        if not row:
+            return None
+        return self._row_to_source_script(row, include_code=True)
+
+    def list_source_scripts(self, *, site: str = "", query: str = "", language: str = "") -> list[dict[str, Any]]:
+        clauses: list[str] = []
+        params: list[Any] = []
+        if (site or "").strip():
+            raw_site = site.strip()
+            if raw_site in ("通用", "general"):
+                clauses.append("(TRIM(site) = '' OR LOWER(site) IN ('通用', 'general'))")
+            else:
+                norm = normalize_document_site(raw_site) or raw_site
+                clauses.append("LOWER(site) = LOWER(?)")
+                params.append(norm)
+        if (language or "").strip():
+            clauses.append("LOWER(language) = LOWER(?)")
+            params.append(language.strip())
+        if (query or "").strip():
+            like = f"%{query.strip()}%"
+            clauses.append("(title LIKE ? OR filename LIKE ? OR site LIKE ? OR description LIKE ? OR tags_json LIKE ?)")
+            params.extend([like, like, like, like, like])
+        where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        with self._lock, self._connect() as conn:
+            rows = conn.execute(
+                f"""
+                SELECT id, site, title, filename, language, description, tags_json,
+                       default_use_proxy, default_proxy_region, default_use_mail,
+                       default_mail_provider, default_mail_domain,
+                       code_lines, code_bytes, params_count, runtime_hints_json,
+                       version, source_run_id, last_run_at, last_run_status, created_at, updated_at
+                FROM source_scripts
+                {where_sql}
+                ORDER BY updated_at DESC, created_at DESC
+                """,
+                params,
+            ).fetchall()
+        return [self._row_to_source_script(r, include_code=False) for r in rows]
+
+    def list_source_sites(self) -> list[dict[str, Any]]:
+        with self._lock, self._connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT COALESCE(NULLIF(TRIM(site), ''), '通用') AS site, COUNT(*) AS count
+                FROM source_scripts
+                GROUP BY COALESCE(NULLIF(TRIM(site), ''), '通用')
+                ORDER BY count DESC, site ASC
+                """
+            ).fetchall()
+        return [{"site": str(r["site"]), "count": int(r["count"])} for r in rows]
+
+    def update_source_script(self, source_id: str, patch: dict[str, Any]) -> dict[str, Any] | None:
+        with self._lock, self._connect() as conn:
+            row = conn.execute("SELECT * FROM source_scripts WHERE id = ?", (source_id,)).fetchone()
+            if not row:
+                return None
+            raw_site = (
+                str(patch["site"]).strip()
+                if patch.get("site") is not None
+                else str(row["site"] or "").strip()
+            )
+            next_site = (normalize_document_site(raw_site) or raw_site[:120]) if raw_site else ""
+            next_title = (
+                str(patch["title"]).strip()
+                if patch.get("title") is not None
+                else str(row["title"])
+            )
+            raw_lang = (
+                str(patch["language"]).strip()
+                if patch.get("language") is not None
+                else str(row["language"] or "python")
+            )
+            raw_fname = (
+                str(patch["filename"]).strip()
+                if patch.get("filename") is not None
+                else str(row["filename"] or "")
+            )
+            next_lang = infer_language_from_filename(raw_fname, explicit=raw_lang)
+            next_fname = normalize_source_filename(raw_fname, language=next_lang, title=next_title)
+            next_desc = (
+                str(patch["description"]).strip()
+                if patch.get("description") is not None
+                else str(row["description"] or "")
+            )
+            next_code = (
+                str(patch["code"])
+                if patch.get("code") is not None
+                else str(row["code"] or "")
+            )
+            next_tags = (
+                self._normalize_tags(patch.get("tags"))
+                if patch.get("tags") is not None
+                else self._json_load(row["tags_json"], [])
+            )
+            errors = validate_source_fields(
+                title=next_title,
+                filename=next_fname,
+                language=next_lang,
+                description=next_desc,
+                code=next_code,
+                tags=next_tags,
+            )
+            if errors:
+                raise ValueError("；".join(errors))
+            next_use_proxy = (
+                bool(patch["default_use_proxy"])
+                if patch.get("default_use_proxy") is not None
+                else bool(row["default_use_proxy"])
+            )
+            next_proxy_region = (
+                str(patch["default_proxy_region"] or "any").strip().lower() or "any"
+                if patch.get("default_proxy_region") is not None
+                else str(row["default_proxy_region"] or "any").strip().lower() or "any"
+            )
+            next_use_mail = (
+                bool(patch["default_use_mail"])
+                if patch.get("default_use_mail") is not None
+                else bool(row["default_use_mail"])
+            )
+            next_mail_provider = (
+                str(patch["default_mail_provider"] or "any").strip().lower() or "any"
+                if patch.get("default_mail_provider") is not None
+                else str(row["default_mail_provider"] or "any").strip().lower() or "any"
+            )
+            next_mail_domain = (
+                str(patch["default_mail_domain"] or "").strip().lower()
+                if patch.get("default_mail_domain") is not None
+                else str(row["default_mail_domain"] or "").strip().lower()
+            )
+            next_version = int(row["version"] or 1) + (1 if next_code != str(row["code"] or "") else 0)
+            next_schema = inspect_source_parameters(next_code, language=next_lang)
+            now = time.time()
+            conn.execute(
+                """
+                UPDATE source_scripts
+                SET site = ?, title = ?, filename = ?, language = ?, description = ?, code = ?, tags_json = ?,
+                    default_use_proxy = ?, default_proxy_region = ?, default_use_mail = ?,
+                    default_mail_provider = ?, default_mail_domain = ?,
+                    code_lines = ?, code_bytes = ?, params_count = ?, runtime_hints_json = ?,
+                    version = ?, updated_at = ?
+                WHERE id = ?
+                """,
+                (
+                    next_site,
+                    next_title,
+                    next_fname,
+                    next_lang,
+                    next_desc,
+                    next_code,
+                    json.dumps(next_tags, ensure_ascii=False),
+                    1 if next_use_proxy else 0,
+                    next_proxy_region,
+                    1 if next_use_mail else 0,
+                    next_mail_provider,
+                    next_mail_domain,
+                    len(next_code.splitlines()),
+                    len(next_code.encode("utf-8")),
+                    len(next_schema.get("params") or []),
+                    json.dumps(next_schema.get("runtime_hints") or {}, ensure_ascii=False),
+                    next_version,
+                    now,
+                    source_id,
+                ),
+            )
+            self._insert_audit_in_conn(conn, "source", "update", {"source_id": source_id, "version": next_version}, ts=now)
+        return self.get_source_script(source_id)
+
+    def delete_source_script(self, source_id: str) -> bool:
+        with self._lock, self._connect() as conn:
+            cur = conn.execute("DELETE FROM source_scripts WHERE id = ?", (source_id,))
+            if cur.rowcount > 0:
+                conn.execute("DELETE FROM source_executions WHERE source_id = ?", (source_id,))
+                self._insert_audit_in_conn(conn, "source", "delete", {"source_id": source_id})
+                return True
+        return False
+
+    def create_source_execution(
+        self,
+        *,
+        exec_id: str,
+        source_id: str,
+        source_title: str,
+        filename: str,
+        params: dict[str, Any],
+        extra_args: list[str],
+        use_proxy: bool,
+        proxy_region: str,
+        use_mail: bool,
+        mail_provider: str,
+        mail_domain: str,
+    ) -> dict[str, Any]:
+        now = time.time()
+        with self._lock, self._connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO source_executions (
+                    id, source_id, source_title, filename, status, params_json, extra_args_json,
+                    use_proxy, proxy_region, use_mail, mail_provider, mail_domain, started_at
+                ) VALUES (?, ?, ?, ?, 'running', ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    exec_id,
+                    source_id,
+                    source_title,
+                    filename,
+                    json.dumps(params or {}, ensure_ascii=False),
+                    json.dumps(extra_args or [], ensure_ascii=False),
+                    1 if use_proxy else 0,
+                    proxy_region or "any",
+                    1 if use_mail else 0,
+                    mail_provider or "any",
+                    mail_domain or "",
+                    now,
+                ),
+            )
+            conn.execute(
+                "UPDATE source_scripts SET last_run_at = ?, last_run_status = 'running' WHERE id = ?",
+                (now, source_id),
+            )
+            self._insert_audit_in_conn(
+                conn,
+                "source_exec",
+                "start",
+                {"exec_id": exec_id, "source_id": source_id, "use_proxy": use_proxy, "use_mail": use_mail},
+                ts=now,
+            )
+        rec = self.get_source_execution(exec_id)
+        assert rec is not None
+        return rec
+
+    def update_source_execution_proxy(self, exec_id: str, *, exit_ip: str = "", country: str = "") -> None:
+        with self._lock, self._connect() as conn:
+            conn.execute(
+                "UPDATE source_executions SET proxy_exit_ip = ?, proxy_country = ? WHERE id = ?",
+                (exit_ip or "", country or "", exec_id),
+            )
+
+    def finish_source_execution(
+        self,
+        exec_id: str,
+        *,
+        status: str,
+        exit_code: int | None,
+        log_text: str,
+        duration_ms: float,
+        error_message: str = "",
+    ) -> dict[str, Any] | None:
+        now = time.time()
+        capped_log = (log_text or "")[-524288:]
+        with self._lock, self._connect() as conn:
+            row = conn.execute("SELECT source_id FROM source_executions WHERE id = ?", (exec_id,)).fetchone()
+            if not row:
+                return None
+            source_id = str(row["source_id"])
+            conn.execute(
+                """
+                UPDATE source_executions
+                SET status = ?, exit_code = ?, log_text = ?, error_message = ?, ended_at = ?, duration_ms = ?
+                WHERE id = ?
+                """,
+                (status, exit_code, capped_log, (error_message or "")[:1000], now, float(duration_ms or 0.0), exec_id),
+            )
+            conn.execute(
+                "UPDATE source_scripts SET last_run_at = ?, last_run_status = ? WHERE id = ?",
+                (now, status, source_id),
+            )
+            self._insert_audit_in_conn(
+                conn,
+                "source_exec",
+                "finish",
+                {"exec_id": exec_id, "source_id": source_id, "status": status, "exit_code": exit_code},
+                ts=now,
+            )
+        return self.get_source_execution(exec_id)
+
+    def _row_to_source_execution(self, row: sqlite3.Row, *, include_log: bool = True) -> dict[str, Any]:
+        item: dict[str, Any] = {
+            "id": str(row["id"]),
+            "source_id": str(row["source_id"]),
+            "source_title": str(row["source_title"] or ""),
+            "filename": str(row["filename"] or ""),
+            "status": str(row["status"] or "running"),
+            "params": self._json_load(row["params_json"], {}),
+            "extra_args": self._json_load(row["extra_args_json"], []),
+            "use_proxy": bool(row["use_proxy"]),
+            "proxy_region": str(row["proxy_region"] or "any"),
+            "proxy_exit_ip": str(row["proxy_exit_ip"] or ""),
+            "proxy_country": str(row["proxy_country"] or ""),
+            "use_mail": bool(row["use_mail"]),
+            "mail_provider": str(row["mail_provider"] or "any"),
+            "mail_domain": str(row["mail_domain"] or ""),
+            "exit_code": row["exit_code"],
+            "error_message": str(row["error_message"] or ""),
+            "started_at": float(row["started_at"] or 0.0),
+            "ended_at": float(row["ended_at"] or 0.0),
+            "duration_ms": float(row["duration_ms"] or 0.0),
+        }
+        if include_log:
+            item["log_text"] = str(row["log_text"] or "")
+        return item
+
+    def get_source_execution(self, exec_id: str) -> dict[str, Any] | None:
+        with self._lock, self._connect() as conn:
+            row = conn.execute("SELECT * FROM source_executions WHERE id = ?", (exec_id,)).fetchone()
+        if not row:
+            return None
+        return self._row_to_source_execution(row, include_log=True)
+
+    def list_source_executions(self, source_id: str, *, limit: int = 20) -> list[dict[str, Any]]:
+        capped = max(1, min(int(limit or 20), 100))
+        with self._lock, self._connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT * FROM source_executions
+                WHERE source_id = ?
+                ORDER BY started_at DESC
+                LIMIT ?
+                """,
+                (source_id, capped),
+            ).fetchall()
+        return [self._row_to_source_execution(r, include_log=False) for r in rows]
+
+    def mark_stale_source_executions_stopped(self) -> int:
+        now = time.time()
+        with self._lock, self._connect() as conn:
+            cur = conn.execute(
+                """
+                UPDATE source_executions
+                SET status = 'stopped', error_message = '服务重启，执行已中断', ended_at = ?
+                WHERE status = 'running'
+                """,
+                (now,),
+            )
+            conn.execute(
+                "UPDATE source_scripts SET last_run_status = 'stopped' WHERE last_run_status = 'running'"
+            )
+            return int(cur.rowcount or 0)

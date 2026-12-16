@@ -3,6 +3,32 @@
 本文件记录 `jinghong` 的版本变更。每次发布同时在 GitHub Releases 打标签，
 应用内的「版本与环境 → 版本更新日志」会读取本文件。
 
+## v1.7.1-beta.1 · 2026-12-16
+
+**源码管理与一键沙盒执行（动态参数识别 + 实时流式日志 + 默认系统代理/邮箱）、单文件整稿交付与严格按需写入门禁（Beta）**
+
+### 新增
+
+- **源码管理全栈模块（`source_scripts` / `source_executions` / `source_code` 审批）**：
+  - 新增「源码管理」独立页面（`SourcesView`）与完整 CRUD / 审批入库闭环：AI 交付源代码通过 `source_propose_code` 提交待审核提案，批准后自动入库「源码管理」；首页升级为「知识与源码」总览卡片，审计日志新增 `source` 与 `source_exec` 分类。
+  - 新增纯标准库零执行静态参数解析引擎 `host/source_params.py`：自动解析 Python `argparse`、`click`、环境变量（`os.getenv`/`os.environ`）与通用 `# @param` 注释，动态生成类型化表单（整数、浮点、布尔开关、枚举下拉、多值数组、敏感密码脱敏框与位置参数），保存与编辑时实时反馈识别结果。
+  - 新增一键沙盒执行与实时流式日志引擎 `host/source_runner.py`：在容器本地 `/tmp/jh_source_exec` 隔离目录 + Linux Landlock 写限制 + `PR_SET_DUMPABLE=0` 下执行 Python / Bash 脚本，经 `proxy-gateway` NDJSON 流实时推送至 WebSocket 暗色终端，支持在线停止、跨 chunk 敏感参数脱敏与执行历史留存。
+- **默认接入系统代理池与系统邮箱池（最小权限运行时桥接）**：
+  - 源码执行默认开启 `use_proxy=true` 与 `use_mail=true`，自动预占并回收系统代理网关槽位（与 Agent 会话及批量测活并发防冲突），自动注入 `HTTP(S)_PROXY` 及零依赖辅助模块 `jinghong_runtime`（`get_proxy` / `rotate_proxy` / `lease_email` / `wait_verification` / `generate_identity`）。
+  - 桥接网关 `/internal/exec-bridge/{action}` 实施严格白名单、单次执行 30 邮箱租用并发上限、通道/域名锁定与仅允许查询本次租用邮箱新验证码的时间窗防越权。
+
+### 优化与安全加固
+
+- **单文件整稿交付（彻底消除同一脚本被拆成两份提案）**：
+  - 扩展 `sandbox_fs(append=True)` 与 `source_propose_code(sandbox_path=...)` 宿主机直读能力，支持 AI 在沙盒写完整脚本并实测后一次性整文件交付，不再因 `max_tokens` 被迫拆分成多篇文档；
+  - `source_propose_code(append_code=True)` 与 `document_propose_archive(append_body=True)` 支持原地追加合并与合并后敏感扫描，并自动拦截同会话内重复拆分的 `part2 / 下篇 / 第二部分` 提案。
+- **严格「非人为要求不得主动写入」门禁**：
+  - 在系统提示词、截断重试提示、工具定义及运行时意图守卫 `_operator_requested_write()` 四层强制约束：非操作员明确要求写入/保存/交付/归档文档或源码时，禁止主动提交写入提案，并防御只读查询误触发、否定/撤回语句及上传附件文本注入。
+- **沙盒进程与令牌边界加固**：
+  - 新增非转储 PID-1 守护进程 `docker/sandbox-pid1.py`，通过一次性匿名管道 FD 投递 `SANDBOX_RPC_TOKEN` 与 `JINGHONG_EXEC_TOKEN`（不在环境变量及 `/proc/*/environ` 中暴露），将 `work_dir` 移出 `PYTHONPATH` 防止标准库同名劫持，`sandbox` RPC 在 Docker 内仅放行 `proxy-gateway` 来源 IP（拒绝一切回环与本机访问）。
+
+> 提示：本 Beta 版本更新了 `compose.yaml` 与 `docker/Dockerfile.sandbox`（新增非转储 PID-1 守护进程与内部桥接路由），请执行 `docker compose up -d --build` 重建容器镜像以完整体验源码管理与一键执行能力。
+
 ## v1.7.0 · 2026-12-16
 
 **会话多模态上传、银行卡保险库与 CVV 独立审批、浏览器全链路资源回收、自适应人机卡片与 IP 随机身份地址生成**

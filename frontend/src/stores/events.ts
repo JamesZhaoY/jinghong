@@ -41,6 +41,7 @@ export interface PlanRound {
 
 export interface RawRunToolSummary {
   has_doc_archived?: boolean;
+  has_source_proposed?: boolean;
   has_cred_proposed?: boolean;
   used_browser?: boolean;
   used_rea?: boolean;
@@ -52,6 +53,7 @@ export interface RawRunToolSummary {
 
 export interface RunToolSummary {
   hasDocArchived: boolean;
+  hasSourceProposed: boolean;
   hasCredProposed: boolean;
   usedBrowser: boolean;
   usedRea: boolean;
@@ -92,6 +94,7 @@ function normalizeToolSummary(raw: RawRunToolSummary | undefined): RunToolSummar
   if (!raw || typeof raw !== "object") return undefined;
   return {
     hasDocArchived: Boolean(raw.has_doc_archived),
+    hasSourceProposed: Boolean(raw.has_source_proposed),
     hasCredProposed: Boolean(raw.has_cred_proposed),
     usedBrowser: Boolean(raw.used_browser),
     usedRea: Boolean(raw.used_rea),
@@ -1363,7 +1366,12 @@ export const useEvents = create<EventsState>((set, get) => ({
     );
     if (pending.length) {
       currentAssistant(turns, 0).proposals = pending.map((item) => ({
-        kind: item.kind === "credential" ? "credential" : "document",
+        kind:
+          item.kind === "credential"
+            ? "credential"
+            : item.kind === "source_code"
+            ? "source_code"
+            : "document",
         proposalId: item.id,
         title: item.title || item.site,
         site: item.site,
@@ -2579,10 +2587,11 @@ export const useEvents = create<EventsState>((set, get) => ({
         break;
       }
       case "vault_proposal_created":
-      case "document_proposal_created": {
+      case "document_proposal_created":
+      case "source_proposal_created": {
         const proposalId = String(ev.proposal_id ?? "");
         if (!proposalId || resolvedProposalIds[proposalId]) break;
-        const nextTitle = String(ev.title ?? ev.site ?? "");
+        const nextTitle = String(ev.title ?? ev.filename ?? ev.site ?? "");
         const nextSite = String(ev.site ?? "");
         let updatedExisting = false;
         for (let tIdx = 0; tIdx < turns.length; tIdx += 1) {
@@ -2611,7 +2620,12 @@ export const useEvents = create<EventsState>((set, get) => ({
           pending += 1;
           const turn = currentAssistant(turns, Number(ev.ts) || nowTs());
           turn.proposals = [...(turn.proposals ?? []), {
-            kind: kind === "vault_proposal_created" ? "credential" : "document",
+            kind:
+              kind === "vault_proposal_created"
+                ? "credential"
+                : kind === "source_proposal_created"
+                ? "source_code"
+                : "document",
             proposalId,
             title: nextTitle,
             site: nextSite,

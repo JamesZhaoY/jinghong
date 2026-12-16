@@ -15,6 +15,7 @@ import { ChatView } from "@/chat/ChatView";
 import { SpaceView } from "@/space/SpaceView";
 import { VaultView } from "@/vault/VaultView";
 import { DocsView } from "@/docs/DocsView";
+import { SourcesView } from "@/sources/SourcesView";
 import { ReviewView } from "@/review/ReviewView";
 import { MailView } from "@/mail/MailView";
 import { SettingsView } from "@/settings/SettingsView";
@@ -77,6 +78,7 @@ export function App() {
           {view === "space" && <SpaceView />}
           {view === "vault" && <VaultView />}
           {view === "docs" && <DocsView />}
+          {view === "sources" && <SourcesView />}
           {view === "review" && <ReviewView />}
           {view === "mail" && <MailView />}
           {view === "settings" && <SettingsView />}
