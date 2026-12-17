@@ -55,7 +55,8 @@ env -u SANDBOX_RPC_TOKEN -u WORKBENCH_INTERNAL_TOKEN \
 
 echo "[sandbox] Starting x11vnc on 127.0.0.1:5900..."
 env -u SANDBOX_RPC_TOKEN -u WORKBENCH_INTERNAL_TOKEN \
-    x11vnc -display "${DISPLAY}" -forever -shared -nopw -rfbport 5900 -localhost -xkb -noxdamage >/tmp/x11vnc.log 2>&1 &
+    x11vnc -display "${DISPLAY}" -forever -shared -nopw -rfbport 5900 -localhost -xkb -noxdamage \
+    -wait 5 -defer 5 -nonap -nobell -nodpms -noscr -nowf -nowcr >/tmp/x11vnc.log 2>&1 &
 
 if [ "${1:-}" = "--setup-display-only" ]; then
     exit 0

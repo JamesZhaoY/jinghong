@@ -732,6 +732,16 @@ class _SessionDisplay:
                 "-localhost",
                 "-xkb",
                 "-noxdamage",
+                "-wait",
+                "5",
+                "-defer",
+                "5",
+                "-nonap",
+                "-nobell",
+                "-nodpms",
+                "-noscr",
+                "-nowf",
+                "-nowcr",
                 env=wm_env,
                 stdout=asyncio.subprocess.DEVNULL,
                 stderr=asyncio.subprocess.DEVNULL,
@@ -820,10 +830,16 @@ class CamoufoxManager:
         self.browser_id = normalize_browser_subdir(browser_id) or (parsed_bid or "default")
         self.display = display or _SessionDisplay(99, 5900, managed=False)
         self._lock = asyncio.Lock()
+        self._tab_lock = asyncio.Lock()
         self._camoufox_cm: Any = None
         self._browser: Browser | None = None
         self._context: BrowserContext | None = None
         self._page: Page | None = None
+        self._tabs: dict[str, Page] = {}
+        self._tab_titles: dict[str, str] = {}
+        self._tab_seq: int = 0
+        self._active_tab_id: str = ""
+        self._on_context_page_cb: Any = None
         self._collector: LiveArtifactCollector | None = None
         self._element_refs: dict[str, str] = {}
         self._current_config: dict[str, Any] = {}
@@ -834,7 +850,160 @@ class CamoufoxManager:
     def touch(self) -> None:
         self.last_active_at = time.time()
 
+    def _find_tab_id_for_page(self, page: Page | None) -> str:
+        if page is None:
+            return ""
+        for tid, p in self._tabs.items():
+            if p is page:
+                return tid
+        return ""
+
+    def _register_tab(self, page: Page, *, activate: bool = False) -> str:
+        existing_tid = self._find_tab_id_for_page(page)
+        if existing_tid:
+            if activate:
+                if self._active_tab_id != existing_tid:
+                    self._element_refs.clear()
+                self._active_tab_id = existing_tid
+                self._page = page
+            return existing_tid
+
+        self._tab_seq += 1
+        tid = f"t{self._tab_seq}"
+        self._tabs[tid] = page
+        self._tab_titles.setdefault(tid, "")
+        try:
+            page.set_default_timeout(30000)
+        except Exception:
+            pass
+
+        if hasattr(page, "on"):
+            def _on_page_close(_closed_page: Any = None, closed_tid: str = tid) -> None:
+                self._tabs.pop(closed_tid, None)
+                self._tab_titles.pop(closed_tid, None)
+                if self._active_tab_id == closed_tid:
+                    self._element_refs.clear()
+                    remaining = [(k, p) for k, p in self._tabs.items() if not p.is_closed()]
+                    if remaining:
+                        self._active_tab_id, self._page = remaining[-1]
+                        self._last_title = self._tab_titles.get(self._active_tab_id, "")
+                    else:
+                        self._active_tab_id = ""
+                        self._page = None
+                        self._last_title = ""
+
+            try:
+                page.on("close", _on_page_close)
+            except Exception:
+                pass
+
+        if activate or not self._active_tab_id or self._page is None or self._page.is_closed():
+            if self._active_tab_id != tid:
+                self._element_refs.clear()
+            self._active_tab_id = tid
+            self._page = page
+        return tid
+
+    def _sync_tabs(self) -> list[tuple[str, Page]]:
+        for tid in list(self._tabs.keys()):
+            p = self._tabs.get(tid)
+            if p is None or p.is_closed():
+                self._tabs.pop(tid, None)
+                self._tab_titles.pop(tid, None)
+
+        if self._context is not None:
+            ctx_pages = getattr(self._context, "pages", None)
+            if isinstance(ctx_pages, (list, tuple)):
+                for p in ctx_pages:
+                    if p is not None and not p.is_closed() and not self._find_tab_id_for_page(p):
+                        self._register_tab(p, activate=False)
+
+        if self._page is not None and not self._page.is_closed():
+            tid = self._find_tab_id_for_page(self._page)
+            if not tid:
+                tid = self._register_tab(self._page, activate=True)
+            elif not self._active_tab_id or self._active_tab_id not in self._tabs:
+                self._active_tab_id = tid
+
+        if self._active_tab_id not in self._tabs:
+            if self._tabs:
+                self._active_tab_id, self._page = list(self._tabs.items())[-1]
+                self._last_title = self._tab_titles.get(self._active_tab_id, "")
+                self._element_refs.clear()
+            else:
+                self._active_tab_id = ""
+                self._page = None
+                self._last_title = ""
+                self._element_refs.clear()
+
+        return list(self._tabs.items())
+
+    def _resolve_tab_id(self, tab_id: str) -> str:
+        live = self._sync_tabs()
+        raw = str(tab_id or "").strip()
+        if not raw:
+            raise ValueError("缺少 tab_id")
+        low = raw.lower()
+        for tid, _ in live:
+            if tid.lower() == low:
+                return tid
+        if raw.isdigit():
+            idx = int(raw) - 1
+            if 0 <= idx < len(live):
+                return live[idx][0]
+        avail = ", ".join(tid for tid, _ in live) or "无"
+        raise ValueError(f"未找到标签页 '{raw}'（当前可用标签页：{avail}）")
+
+    def _tab_summaries_sync(self) -> list[dict[str, Any]]:
+        live = self._sync_tabs()
+        out: list[dict[str, Any]] = []
+        for idx, (tid, p) in enumerate(live, start=1):
+            try:
+                u = str(p.url or "")
+            except Exception:
+                u = ""
+            out.append(
+                {
+                    "tab_id": tid,
+                    "index": idx,
+                    "url": u,
+                    "title": self._tab_titles.get(tid, ""),
+                    "active": tid == self._active_tab_id,
+                }
+            )
+        return out
+
+    async def _collect_tab_summaries(self) -> list[dict[str, Any]]:
+        live = self._sync_tabs()
+        out: list[dict[str, Any]] = []
+        for idx, (tid, p) in enumerate(live, start=1):
+            try:
+                u = str(p.url or "")
+            except Exception:
+                u = ""
+            title = self._tab_titles.get(tid, "")
+            try:
+                t_val = await asyncio.wait_for(p.title(), timeout=1.5)
+                if isinstance(t_val, str):
+                    title = t_val
+                    self._tab_titles[tid] = title
+                    if tid == self._active_tab_id:
+                        self._last_title = title
+            except Exception:
+                pass
+            out.append(
+                {
+                    "tab_id": tid,
+                    "index": idx,
+                    "url": u,
+                    "title": title,
+                    "active": tid == self._active_tab_id,
+                }
+            )
+        return out
+
     def status(self) -> dict[str, Any]:
+        tabs = self._tab_summaries_sync()
         running = self._page is not None and not self._page.is_closed()
         return {
             "session_id": self.session_id,
@@ -845,6 +1014,9 @@ class CamoufoxManager:
             "vnc_port": self.display.vnc_port,
             "current_url": self._page.url if running else "",
             "current_title": self._last_title if running else "",
+            "active_tab_id": self._active_tab_id if running else "",
+            "tab_count": len(tabs) if running else 0,
+            "tabs": tabs if running else [],
             "screen_resolution": "1440x900",
             "capture_id": self._collector.capture_id if self._collector else "",
             "har_entries": len(self._collector.entries) if self._collector else 0,
@@ -862,15 +1034,47 @@ class CamoufoxManager:
         block_heavy_media: bool = False,
         task_id: str = "",
         browser_id: str = "",
+        reset: bool = False,
+        _reuse_any_running: bool = False,
     ) -> dict[str, Any]:
         async with self._lock:
             self.touch()
+            self._sync_tabs()
+            geo = geo_profile or {}
+            is_running = self._page is not None and not self._page.is_closed()
+            if is_running and not reset:
+                want_proxy = str(proxy_url or "")
+                want_exit_ip = str(geo.get("ip") or "").strip()
+                want_locale = str(geo.get("locale") or "").strip()
+                want_tz = str(geo.get("timezone") or "").strip()
+                cur_cfg = self._current_config or {}
+                cur_proxy = str(cur_cfg.get("proxy_url") or "")
+                cur_exit_ip = str(cur_cfg.get("exit_ip") or "").strip()
+                cur_locale = str(cur_cfg.get("locale") or "").strip()
+                cur_tz = str(cur_cfg.get("timezone_id") or "").strip()
+                config_compatible = _reuse_any_running or (
+                    want_proxy == cur_proxy
+                    and (not want_exit_ip or not cur_exit_ip or want_exit_ip == cur_exit_ip)
+                    and (not want_locale or not cur_locale or want_locale == cur_locale)
+                    and (not want_tz or not cur_tz or want_tz == cur_tz)
+                )
+                if config_compatible:
+                    if task_id:
+                        self.run_id = normalize_session_id(task_id)
+                    if browser_id:
+                        self.browser_id = normalize_browser_subdir(browser_id) or "default"
+                    tabs = await self._collect_tab_summaries()
+                    st = self.status()
+                    st["tabs"] = tabs
+                    st["tab_count"] = len(tabs)
+                    st["reused"] = True
+                    return st
+
             rt = get_camoufox_runtime_info()
             if not rt["installed"]:
                 raise RuntimeError("Camoufox 浏览器尚未初始化，请先在「系统设置 → 运行时环境」点击初始化。")
             await self._close_unlocked()
             await self.display.ensure_started()
-            geo = geo_profile or {}
             locale = str(geo.get("locale") or "en-US")
             timezone_id = str(geo.get("timezone") or "America/New_York")
             exit_ip = str(geo.get("ip") or "").strip()
@@ -881,6 +1085,10 @@ class CamoufoxManager:
                 "network.dns.disablePrefetch": True,
                 "intl.accept_languages": f"{locale},en",
                 "browser.tabs.inTitlebar": 1,
+                # Avoid choppy multi-frame software scroll/tab animations over VNC (internal chrome only).
+                "general.smoothScroll": False,
+                "browser.tabs.animate": False,
+                "toolkit.cosmeticAnimations.enabled": False,
                 # Keep ephemeral Camoufox sessions lean in RAM and disk footprint.
                 "browser.cache.disk.enable": False,
                 "browser.cache.memory.capacity": 65536,
@@ -950,8 +1158,22 @@ class CamoufoxManager:
             if block_heavy_media:
                 await self._install_resource_filter(self._context)
 
-            self._page = await self._context.new_page()
-            self._page.set_default_timeout(30000)
+            if hasattr(self._context, "on"):
+                def _on_ctx_page(new_page: Page) -> None:
+                    try:
+                        if new_page is not None and not new_page.is_closed():
+                            self._register_tab(new_page, activate=False)
+                    except Exception:
+                        pass
+
+                self._on_context_page_cb = _on_ctx_page
+                try:
+                    self._context.on("page", _on_ctx_page)
+                except Exception:
+                    self._on_context_page_cb = None
+
+            initial_page = await self._context.new_page()
+            self._register_tab(initial_page, activate=True)
             self._element_refs.clear()
             self._last_title = ""
             self._current_config = {
@@ -966,7 +1188,7 @@ class CamoufoxManager:
                 "capture_id": self._collector.capture_id,
                 "artifacts_dir": str(self._collector.base_dir),
             }
-            return self.status()
+            return {**self.status(), "reused": False}
 
     async def _install_resource_filter(self, context: BrowserContext) -> None:
         async def _handler(route) -> None:
@@ -1029,20 +1251,44 @@ class CamoufoxManager:
             mem_stats = await collector.release_memory()
             cleared_har_entries = mem_stats["cleared_entries"]
 
-        if self._page is not None:
+        # Detach context BEFORE awaiting page.close() so concurrent status()/_sync_tabs()
+        # polls cannot resurrect still-closing pages from self._context.pages.
+        ctx_to_close = self._context
+        self._context = None
+        if ctx_to_close is not None and self._on_context_page_cb is not None:
             try:
-                if not self._page.is_closed():
-                    await asyncio.wait_for(self._page.close(), timeout=3.0)
+                ctx_to_close.remove_listener("page", self._on_context_page_cb)
+            except Exception:
+                pass
+            self._on_context_page_cb = None
+
+        pages_to_close: list[Page] = list(self._tabs.values())
+        if self._page is not None and all(p is not self._page for p in pages_to_close):
+            pages_to_close.append(self._page)
+        self._tabs.clear()
+        self._tab_titles.clear()
+        self._active_tab_id = ""
+        self._tab_seq = 0
+        self._page = None
+
+        for p in pages_to_close:
+            try:
+                if not p.is_closed():
+                    await asyncio.wait_for(p.close(), timeout=3.0)
             except Exception as exc:
                 log_exception("CamoufoxManager._close_unlocked: page.close", exc)
-            self._page = None
 
-        if self._context is not None:
+        if ctx_to_close is not None:
             try:
-                await asyncio.wait_for(self._context.close(), timeout=5.0)
+                await asyncio.wait_for(ctx_to_close.close(), timeout=5.0)
             except Exception as exc:
                 log_exception("CamoufoxManager._close_unlocked: context.close", exc)
-            self._context = None
+
+        self._tabs.clear()
+        self._tab_titles.clear()
+        self._active_tab_id = ""
+        self._tab_seq = 0
+        self._page = None
 
         if self._browser is not None:
             try:
@@ -1090,13 +1336,195 @@ class CamoufoxManager:
 
     async def _require_page(self) -> Page:
         self.touch()
-        if self._page is None or self._page.is_closed():
-            await self.start_or_reset_session()
+        async with self._lock:
+            self._sync_tabs()
+            if self._page is not None and not self._page.is_closed():
+                return self._page
+        await self.start_or_reset_session(_reuse_any_running=True)
         assert self._page is not None
         return self._page
 
-    async def goto(self, url: str, wait_until: str = "domcontentloaded") -> dict[str, Any]:
-        page = await self._require_page()
+    async def _activate_tab(self, tab_id: str) -> Page:
+        self.touch()
+        resolved_tid = self._resolve_tab_id(tab_id)
+        page = self._tabs[resolved_tid]
+        if self._active_tab_id != resolved_tid:
+            self._element_refs.clear()
+        self._active_tab_id = resolved_tid
+        self._page = page
+        self._last_title = self._tab_titles.get(resolved_tid, "")
+        try:
+            await page.bring_to_front()
+        except Exception:
+            pass
+        return page
+
+    async def list_tabs(self) -> dict[str, Any]:
+        self.touch()
+        live = self._sync_tabs()
+        if not live:
+            return {
+                "session_id": self.session_id,
+                "display": self.display.display_str,
+                "running": False,
+                "active_tab_id": "",
+                "tab_count": 0,
+                "tabs": [],
+            }
+        tabs = await self._collect_tab_summaries()
+        return {
+            "session_id": self.session_id,
+            "display": self.display.display_str,
+            "running": True,
+            "active_tab_id": self._active_tab_id,
+            "tab_count": len(tabs),
+            "tabs": tabs,
+        }
+
+    async def new_tab(
+        self,
+        url: str = "",
+        *,
+        wait_until: str = "domcontentloaded",
+        switch: bool = True,
+    ) -> dict[str, Any]:
+        async with self._tab_lock:
+            await self._require_page()
+            assert self._context is not None
+            page = await self._context.new_page()
+            new_tid = self._register_tab(page, activate=switch)
+            if switch:
+                try:
+                    await page.bring_to_front()
+                except Exception:
+                    pass
+            elif self._page is not None and not self._page.is_closed():
+                # Keep noVNC visually focused on the active tab when opening a background tab.
+                try:
+                    await self._page.bring_to_front()
+                except Exception:
+                    pass
+            http_status: int | None = None
+            clean_url = str(url or "").strip()
+            if clean_url:
+                resp = await page.goto(clean_url, wait_until=wait_until, timeout=45000)
+                http_status = resp.status if resp else None
+                await asyncio.sleep(0.6)
+            if switch:
+                snap = await self.snapshot()
+                snap["opened_tab_id"] = new_tid
+                if clean_url:
+                    snap["http_status"] = http_status
+                return snap
+            tabs = await self._collect_tab_summaries()
+            return {
+                "session_id": self.session_id,
+                "display": self.display.display_str,
+                "opened_tab_id": new_tid,
+                "active_tab_id": self._active_tab_id,
+                "tab_count": len(tabs),
+                "tabs": tabs,
+                "url": str(page.url or ""),
+                "http_status": http_status,
+            }
+
+    async def switch_tab(self, tab_id: str) -> dict[str, Any]:
+        async with self._tab_lock:
+            await self._activate_tab(tab_id)
+            return await self.snapshot()
+
+    async def close_tab(self, tab_id: str = "") -> dict[str, Any]:
+        async with self._tab_lock:
+            self.touch()
+            live = self._sync_tabs()
+            if not live:
+                return {
+                    "session_id": self.session_id,
+                    "running": False,
+                    "closed": False,
+                    "message": "当前没有运行中的浏览器标签页",
+                    "active_tab_id": "",
+                    "tab_count": 0,
+                    "tabs": [],
+                }
+            target_tid = self._resolve_tab_id(tab_id) if str(tab_id or "").strip() else self._active_tab_id
+            if len(live) <= 1:
+                tabs = await self._collect_tab_summaries()
+                return {
+                    "session_id": self.session_id,
+                    "running": True,
+                    "closed": False,
+                    "closed_tab_id": "",
+                    "message": "当前仅剩最后一个标签页，未关闭浏览器实例；如需关闭整个浏览器请调用 browser_close_session。",
+                    "active_tab_id": self._active_tab_id,
+                    "tab_count": len(tabs),
+                    "tabs": tabs,
+                }
+            target_page = self._tabs[target_tid]
+            was_active = self._active_tab_id == target_tid
+            close_err = ""
+            try:
+                if not target_page.is_closed():
+                    await asyncio.wait_for(target_page.close(), timeout=5.0)
+            except Exception as exc:
+                close_err = str(exc)
+                log_exception("CamoufoxManager.close_tab: page.close", exc)
+            if not target_page.is_closed():
+                tabs = await self._collect_tab_summaries()
+                return {
+                    "session_id": self.session_id,
+                    "running": True,
+                    "closed": False,
+                    "closed_tab_id": "",
+                    "error": f"关闭标签页 {target_tid} 失败或超时：{close_err or '页面未关闭'}",
+                    "active_tab_id": self._active_tab_id,
+                    "tab_count": len(tabs),
+                    "tabs": tabs,
+                }
+            self._tabs.pop(target_tid, None)
+            self._tab_titles.pop(target_tid, None)
+            if was_active:
+                self._element_refs.clear()
+            remaining = self._sync_tabs()
+            if not remaining:
+                return {
+                    "session_id": self.session_id,
+                    "display": self.display.display_str,
+                    "running": False,
+                    "closed": True,
+                    "closed_tab_id": target_tid,
+                    "active_tab_id": "",
+                    "tab_count": 0,
+                    "tabs": [],
+                    "url": "",
+                }
+            if was_active or self._active_tab_id not in self._tabs:
+                self._active_tab_id, self._page = remaining[-1]
+                self._element_refs.clear()
+            if self._page is not None:
+                try:
+                    await self._page.bring_to_front()
+                except Exception:
+                    pass
+            snap = await self.snapshot()
+            snap["closed"] = True
+            snap["closed_tab_id"] = target_tid
+            return snap
+
+    async def goto(
+        self,
+        url: str,
+        wait_until: str = "domcontentloaded",
+        *,
+        new_tab: bool = False,
+        tab_id: str = "",
+    ) -> dict[str, Any]:
+        if new_tab:
+            return await self.new_tab(url, wait_until=wait_until, switch=True)
+        if str(tab_id or "").strip():
+            page = await self._activate_tab(tab_id)
+        else:
+            page = await self._require_page()
         resp = await page.goto(url, wait_until=wait_until, timeout=45000)
         await asyncio.sleep(0.6)
         snap = await self.snapshot()
@@ -1106,6 +1534,7 @@ class CamoufoxManager:
     async def screenshot(self, *, full_page: bool = False, quality: int = 72, max_side: int = 1600) -> dict[str, Any]:
         """Capture the viewport as base64 JPEG, capped in size for a vision model's token budget."""
         page = await self._require_page()
+        page_tid = self._find_tab_id_for_page(page) or self._active_tab_id
         raw = await page.screenshot(
             type="jpeg", quality=max(30, min(int(quality), 90)), full_page=full_page, animations="disabled"
         )
@@ -1118,6 +1547,7 @@ class CamoufoxManager:
             "session_id": self.session_id,
             "url": page.url,
             "title": title,
+            "active_tab_id": page_tid,
             "image_b64": image_b64,
             "image_mime": mime,
             "width": width,
@@ -1128,8 +1558,12 @@ class CamoufoxManager:
     async def snapshot(self) -> dict[str, Any]:
         """Return compact accessibility tree, interactive element refs, and passive challenge detection."""
         page = await self._require_page()
+        page_tid = self._find_tab_id_for_page(page) or self._active_tab_id
         title = await page.title()
-        self._last_title = title or ""
+        if page_tid == self._active_tab_id:
+            self._last_title = title or ""
+        if page_tid:
+            self._tab_titles[page_tid] = title or ""
         url = page.url
 
         try:
@@ -1269,11 +1703,15 @@ class CamoufoxManager:
                     challenge_reason = f"Detected visible verification widget ({frame.get('title') or frame.get('src')[:60]})"
                     break
 
+        tabs = await self._collect_tab_summaries()
         return {
             "session_id": self.session_id,
             "display": self.display.display_str,
             "url": url,
             "title": title,
+            "active_tab_id": page_tid,
+            "tab_count": len(tabs),
+            "tabs": tabs,
             "human_verification_required": bool(challenge_reason),
             "verification_reason": challenge_reason,
             "aria_snapshot": aria_tree[:6000],
@@ -1300,12 +1738,18 @@ class CamoufoxManager:
 
     async def click(self, target: str) -> dict[str, Any]:
         page = await self._require_page()
+        before_ids = {tid for tid, _ in self._sync_tabs()}
         selector = self._resolve_selector(target)
         loc = page.locator(selector).first
         await self._scroll_to_center(loc)
         await loc.click(timeout=15000)
         await asyncio.sleep(0.5)
-        return await self.snapshot()
+        after_ids = [tid for tid, _ in self._sync_tabs()]
+        opened_ids = [tid for tid in after_ids if tid not in before_ids]
+        snap = await self.snapshot()
+        if opened_ids:
+            snap["new_tabs_opened"] = opened_ids
+        return snap
 
     async def type_text(
         self,
@@ -1459,6 +1903,9 @@ class CamoufoxSessionPool:
             "vnc_port": 5900 if is_def else 0,
             "current_url": "",
             "current_title": "",
+            "active_tab_id": "",
+            "tab_count": 0,
+            "tabs": [],
             "screen_resolution": "1440x900",
             "capture_id": "",
             "har_entries": 0,

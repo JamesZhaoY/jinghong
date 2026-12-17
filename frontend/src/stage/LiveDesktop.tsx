@@ -1,9 +1,62 @@
-import { useLayoutEffect, useRef } from "react";
+import { useEffect, useLayoutEffect, useRef } from "react";
 import { tr } from "@/i18n";
-import { viewerUrl } from "@/lib/novnc";
+import { viewerUrl, type VncQuality } from "@/lib/novnc";
 
-export function LiveDesktop({ sessionId, fill }: { sessionId: string; fill: boolean }) {
+export function LiveDesktop({
+  sessionId,
+  fill,
+  quality = "balanced",
+}: {
+  sessionId: string;
+  fill: boolean;
+  quality?: VncQuality;
+}) {
   const frameRef = useRef<HTMLIFrameElement>(null);
+  // Capture initial quality per sessionId so switching quality uses live postMessage
+  // without changing iframe `src` (avoiding a full VNC reconnect).
+  const initialRef = useRef<{ sessionId: string; quality: VncQuality }>({ sessionId, quality });
+  if (initialRef.current.sessionId !== sessionId) {
+    initialRef.current = { sessionId, quality };
+  }
+  const latestQualityRef = useRef<VncQuality>(quality);
+  latestQualityRef.current = quality;
+
+  useEffect(() => {
+    const frame = frameRef.current;
+    if (!frame) return;
+    const syncQuality = () => {
+      try {
+        if (!frame.contentWindow || new URL(frame.src).origin !== window.location.origin) return;
+        frame.contentWindow.postMessage({ type: "setQuality", quality: latestQualityRef.current }, window.location.origin);
+      } catch {
+        /* ignore cross-origin demo frame */
+      }
+    };
+    const onMessage = (event: MessageEvent) => {
+      if (event.source !== frame.contentWindow || event.origin !== window.location.origin) return;
+      if (
+        event.data?.source === "autowb_novnc" &&
+        event.data.type === "novnc_state" &&
+        event.data.state === "connected" &&
+        event.data.qualityMode !== latestQualityRef.current
+      ) {
+        syncQuality();
+      }
+    };
+    window.addEventListener("message", onMessage);
+    return () => window.removeEventListener("message", onMessage);
+  }, [sessionId]);
+
+  useEffect(() => {
+    const frame = frameRef.current;
+    if (!frame?.contentWindow) return;
+    try {
+      if (new URL(frame.src).origin !== window.location.origin) return;
+      frame.contentWindow.postMessage({ type: "setQuality", quality }, window.location.origin);
+    } catch {
+      /* ignore cross-origin demo frame */
+    }
+  }, [quality, sessionId]);
 
   useLayoutEffect(() => {
     const frame = frameRef.current;
@@ -59,7 +112,7 @@ export function LiveDesktop({ sessionId, fill }: { sessionId: string; fill: bool
     <iframe
       ref={frameRef}
       title={tr("Camoufox 实时画面")}
-      src={viewerUrl(sessionId)}
+      src={viewerUrl(sessionId, { quality: initialRef.current.quality })}
       className="absolute inset-0 block h-full w-full origin-top-left border-0"
       allow="clipboard-read; clipboard-write"
     />

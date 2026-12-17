@@ -869,8 +869,10 @@ export const useEvents = create<EventsState>((set, get) => ({
         [runId]: { ...(s.byRun[runId] ?? emptySlice()), turns, status: status ?? s.byRun[runId]?.status ?? "idle" },
       },
     })),
-  reset: (runId) =>
-    set((s) => ({ byRun: { ...s.byRun, [runId]: emptySlice() } })),
+  reset: (runId) => {
+    dropPendingDeltas(runId);
+    set((s) => ({ byRun: { ...s.byRun, [runId]: emptySlice() } }));
+  },
   resume: async (runId, noteOrPayload) => {
     const current = get().byRun[runId];
     if (current?.status !== "waiting_for_human" || current.resuming) return false;
@@ -987,6 +989,7 @@ export const useEvents = create<EventsState>((set, get) => ({
     }
   },
   replay: (runId, raw, status, usage, messages, pendingProposals, savedCheckpoint, rawHistoryWindow, updatedAt) => {
+    dropPendingDeltas(runId);
     for (const key of seen.keys()) if (key.startsWith(`${runId}|`)) seen.delete(key);
     const list = Array.isArray(raw) ? raw : [];
     const msgOffset = Math.max(0, Number(rawHistoryWindow?.msg_start ?? 0) || 0);
@@ -2021,18 +2024,29 @@ export const useEvents = create<EventsState>((set, get) => ({
       ? "vault_proposal_created"
       : String(ev?.kind ?? "");
     if (!kind) return;
-    const k = keyOf(runId, ev);
-    if (ev.ts && seen.has(k)) return;
-    if (ev.ts) seen.set(k, Date.now());
+    const isEphemeralDelta = kind === "assistant_delta" || kind === "reasoning_delta";
+    if (!isEphemeralDelta) {
+      if (!flushingDeltas) flushPendingDeltas(runId);
+      const k = keyOf(runId, ev);
+      if (ev.ts && seen.has(k)) return;
+      if (ev.ts) seen.set(k, Date.now());
+    }
 
     const cur = get().byRun[runId] ?? emptySlice();
-    const turns = cur.turns.slice();
-    let pendingSteers = (cur.pendingSteers ?? []).slice();
-    let browserPreviews = { ...(cur.browserPreviews ?? {}) };
+    let turns = cur.turns;
+    let turnsCloned = false;
+    const ensureTurns = () => {
+      if (!turnsCloned) {
+        turns = cur.turns.slice();
+        if (turns.length > 0) turns[turns.length - 1] = { ...turns[turns.length - 1] };
+        turnsCloned = true;
+      }
+      return turns;
+    };
+    let pendingSteers = cur.pendingSteers ?? [];
+    let browserPreviews = cur.browserPreviews;
     let lastBudgetMessage = cur.lastBudgetMessage ?? "";
     let stopReason: StopReasonInfo | null = cur.stopReason ?? null;
-    const latest = turns.length - 1;
-    if (latest >= 0) turns[latest] = { ...turns[latest] };
     let status = cur.status;
     let startedAt = cur.startedAt;
     let pending = cur.pendingProposals;
@@ -2041,11 +2055,19 @@ export const useEvents = create<EventsState>((set, get) => ({
     let checkpoint = cur.checkpoint;
     let activity = cur.activity;
     let historyWindow = cur.historyWindow;
-    const planRounds = cur.planRounds.map((round) => ({ ...round }));
-    const usage = { ...cur.usage };
+    let planRounds = cur.planRounds;
+    let planRoundsCloned = false;
+    const ensurePlanRounds = () => {
+      if (!planRoundsCloned) {
+        planRounds = cur.planRounds.map((round) => ({ ...round }));
+        planRoundsCloned = true;
+      }
+      return planRounds;
+    };
+    let usage = cur.usage;
 
     const pushAssistant = () => {
-      const turn = currentAssistant(turns, Number(ev.ts) || nowTs(), ev.msg_id);
+      const turn = currentAssistant(ensureTurns(), Number(ev.ts) || nowTs(), ev.msg_id);
       turn.streaming = true;
       return turn;
     };
@@ -2076,13 +2098,14 @@ export const useEvents = create<EventsState>((set, get) => ({
           parseOperatorReferences(rawUserText),
         );
         const userAtts = normalizeChatAttachments(ev.attachments);
-        const prevRound = planRounds[planRounds.length - 1];
+        const rounds = ensurePlanRounds();
+        const prevRound = rounds[rounds.length - 1];
         if (prevRound && !terminalStatuses.has(prevRound.status)) {
           prevRound.status = "completed";
           prevRound.endedAt ||= startedAt;
         }
-        planRounds.push({
-          index: (planRounds[planRounds.length - 1]?.index ?? 0) + 1,
+        rounds.push({
+          index: (rounds[rounds.length - 1]?.index ?? 0) + 1,
           goal: cleanText,
           startedAt,
           endedAt: 0,
@@ -2097,7 +2120,7 @@ export const useEvents = create<EventsState>((set, get) => ({
             totalRounds: historyWindow.totalRounds + 1,
           };
         }
-        turns.push({
+        ensureTurns().push({
           id: `u_${ev.msg_id || Math.random().toString(36).slice(2, 8)}`,
           role: "user",
           text: cleanText,
@@ -2199,8 +2222,10 @@ export const useEvents = create<EventsState>((set, get) => ({
         const alreadyExists = stepObj.tools.some((item) => item.callId === callId);
         if (!alreadyExists) {
           toolCallsCount += 1;
-          const activeRound = planRounds[planRounds.length - 1];
-          if (activeRound) activeRound.toolCount += 1;
+          if (planRounds.length > 0) {
+            const rounds = ensurePlanRounds();
+            rounds[rounds.length - 1].toolCount += 1;
+          }
           const call: ToolCall = {
             callId,
             name: String(ev.tool ?? ev.name ?? "tool"),
@@ -2316,7 +2341,7 @@ export const useEvents = create<EventsState>((set, get) => ({
           if (!ref) continue;
           hasAnyRef = true;
           if (!reqId || !ref.requestId || ref.requestId === reqId) {
-            turns[i] = { ...turns[i], reference: undefined };
+            ensureTurns()[i] = { ...turns[i], reference: undefined };
             matched = true;
           }
         }
@@ -2335,7 +2360,7 @@ export const useEvents = create<EventsState>((set, get) => ({
           if (!ref) continue;
           hasAnyRef = true;
           if (!reqId || !ref.requestId || ref.requestId === reqId) {
-            turns[i] = { ...turns[i], reference: undefined };
+            ensureTurns()[i] = { ...turns[i], reference: undefined };
             matched = true;
           }
         }
@@ -2348,7 +2373,7 @@ export const useEvents = create<EventsState>((set, get) => ({
       }
       case "human_resumed": {
         for (let i = 0; i < turns.length; i += 1) {
-          if (turns[i].hitl) turns[i] = { ...turns[i], hitl: undefined };
+          if (turns[i].hitl) ensureTurns()[i] = { ...turns[i], hitl: undefined };
         }
         status = "running";
         stopReason = null;
@@ -2363,27 +2388,30 @@ export const useEvents = create<EventsState>((set, get) => ({
         const steerAtts = normalizeChatAttachments(ev.attachments);
         const steerId = String(ev.steer_id ?? "");
         if (!steerId || !pendingSteers.some((item) => item.steerId === steerId)) {
-          pendingSteers.push({
-            id: `u_steer_${steerId || Math.random().toString(36).slice(2, 8)}`,
-            role: "user",
-            text: steerText,
-            reasoning: "",
-            tools: [],
-            steps: [],
-            steered: true,
-            steerPending: true,
-            ...(steerId ? { steerId } : {}),
-            ...(steerRefs.length ? { references: steerRefs } : {}),
-            ...(steerAtts.length ? { attachments: steerAtts } : {}),
-            ts,
-          });
+          pendingSteers = [
+            ...pendingSteers,
+            {
+              id: `u_steer_${steerId || Math.random().toString(36).slice(2, 8)}`,
+              role: "user",
+              text: steerText,
+              reasoning: "",
+              tools: [],
+              steps: [],
+              steered: true,
+              steerPending: true,
+              ...(steerId ? { steerId } : {}),
+              ...(steerRefs.length ? { references: steerRefs } : {}),
+              ...(steerAtts.length ? { attachments: steerAtts } : {}),
+              ts,
+            },
+          ];
         }
         break;
       }
       case "steer_applied": {
         const ts = Number(ev.ts) || nowTs();
         const applied = new Set(Array.isArray(ev.steer_ids) ? ev.steer_ids.map(String) : []);
-        const prev = cloneLastAssistant(turns);
+        const prev = cloneLastAssistant(ensureTurns());
         if (prev) {
           prev.streaming = false;
           prev.steps = stopStepsStreaming(prev, ts);
@@ -2399,7 +2427,7 @@ export const useEvents = create<EventsState>((set, get) => ({
         }
         pendingSteers = remaining;
         if (matched.length === 1) {
-          turns.push(matched[0]);
+          ensureTurns().push(matched[0]);
         } else if (matched.length > 1) {
           const mergedRefs = matched.reduce<ChatReference[]>(
             (acc, item) => mergeChatReferences(acc, item.references ?? []),
@@ -2409,7 +2437,7 @@ export const useEvents = create<EventsState>((set, get) => ({
             (acc, item) => mergeChatAttachments(acc, item.attachments ?? []),
             []
           );
-          turns.push({
+          ensureTurns().push({
             ...matched[matched.length - 1],
             text: matched.map((item) => item.text).filter(Boolean).join("\n\n"),
             steerPending: false,
@@ -2420,7 +2448,7 @@ export const useEvents = create<EventsState>((set, get) => ({
           const steerRefs = normalizeChatReferences(ev.references);
           const steerAtts = normalizeChatAttachments(ev.attachments);
           const firstId = Array.isArray(ev.steer_ids) && ev.steer_ids[0] ? String(ev.steer_ids[0]) : "";
-          turns.push({
+          ensureTurns().push({
             id: `u_steer_${firstId || Math.random().toString(36).slice(2, 8)}`,
             role: "user",
             text: stripOperatorNote(String(ev.content)),
@@ -2446,10 +2474,10 @@ export const useEvents = create<EventsState>((set, get) => ({
       }
       case "browser_frame": {
         const bid = String(ev.browser_id || "default").trim() || "default";
-        const prev = browserPreviews[bid];
+        const prev = browserPreviews?.[bid];
         const activePrev = prev?.active ? prev : undefined;
         browserPreviews = {
-          ...browserPreviews,
+          ...(browserPreviews ?? {}),
           [bid]: {
             browserId: bid,
             url: String(ev.url || activePrev?.url || ""),
@@ -2465,9 +2493,9 @@ export const useEvents = create<EventsState>((set, get) => ({
       }
       case "browser_closed": {
         const closedId = String(ev.browser_id || "default").trim() || "default";
-        const prev = browserPreviews[closedId];
+        const prev = browserPreviews?.[closedId];
         browserPreviews = {
-          ...browserPreviews,
+          ...(browserPreviews ?? {}),
           [closedId]: {
             browserId: closedId,
             url: "",
@@ -2492,7 +2520,7 @@ export const useEvents = create<EventsState>((set, get) => ({
           tr("已达到本轮执行预算上限，任务暂停。"),
           tr("可输入「继续」再开启一轮预算，或在会话右上角调高预算上限。"),
         );
-        const t = cloneLastAssistant(turns);
+        const t = cloneLastAssistant(ensureTurns());
         if (t) t.streaming = false;
         if (ev.message) toast(String(ev.message), true);
         break;
@@ -2509,14 +2537,15 @@ export const useEvents = create<EventsState>((set, get) => ({
         );
         for (let i = 0; i < turns.length; i += 1) {
           if (turns[i].reference || turns[i].hitl) {
-            turns[i] = { ...turns[i], reference: undefined, hitl: undefined };
+            ensureTurns()[i] = { ...turns[i], reference: undefined, hitl: undefined };
           }
         }
-        const t = cloneLastAssistant(turns);
+        const t = cloneLastAssistant(ensureTurns());
         if (t) t.streaming = false;
         break;
       }
       case "usage": {
+        usage = { ...usage };
         usage.prompt_tokens = Number(ev.prompt_tokens ?? ev.totals?.prompt_tokens ?? usage.prompt_tokens);
         usage.completion_tokens = Number(ev.completion_tokens ?? ev.totals?.completion_tokens ?? usage.completion_tokens);
         usage.cached_tokens = Number(ev.cached_tokens ?? ev.totals?.cached_tokens ?? usage.cached_tokens);
@@ -2558,7 +2587,7 @@ export const useEvents = create<EventsState>((set, get) => ({
         } else if (next === "stopped" || next === "error" || next === "validation_failed") {
           for (let i = 0; i < turns.length; i += 1) {
             if (turns[i].reference || turns[i].hitl) {
-              turns[i] = { ...turns[i], reference: undefined, hitl: undefined };
+              ensureTurns()[i] = { ...turns[i], reference: undefined, hitl: undefined };
             }
           }
           const hasExplicit = Boolean(String(ev.reason ?? ev.note ?? "").trim() || ev.stop_code);
@@ -2581,8 +2610,11 @@ export const useEvents = create<EventsState>((set, get) => ({
         const recorded = readCheckpoint(ev.checkpoint);
         if (recorded) {
           checkpoint = recorded;
-          const activeRound = planRounds[planRounds.length - 1];
-          if (activeRound) activeRound.checkpoints = appendCheckpoint(activeRound.checkpoints, recorded);
+          if (planRounds.length > 0) {
+            const rounds = ensurePlanRounds();
+            const activeRound = rounds[rounds.length - 1];
+            activeRound.checkpoints = appendCheckpoint(activeRound.checkpoints, recorded);
+          }
         }
         break;
       }
@@ -2599,7 +2631,7 @@ export const useEvents = create<EventsState>((set, get) => ({
           if (!turn.proposals?.length) continue;
           const idx = turn.proposals.findIndex((item) => item.proposalId === proposalId);
           if (idx >= 0) {
-            turns[tIdx] = {
+            ensureTurns()[tIdx] = {
               ...turn,
               proposals: turn.proposals.map((item, i) =>
                 i === idx
@@ -2618,7 +2650,7 @@ export const useEvents = create<EventsState>((set, get) => ({
         }
         if (!updatedExisting) {
           pending += 1;
-          const turn = currentAssistant(turns, Number(ev.ts) || nowTs());
+          const turn = currentAssistant(ensureTurns(), Number(ev.ts) || nowTs());
           turn.proposals = [...(turn.proposals ?? []), {
             kind:
               kind === "vault_proposal_created"
@@ -2644,7 +2676,7 @@ export const useEvents = create<EventsState>((set, get) => ({
           if (!turn.proposals?.some((item) => item.proposalId === proposalId)) continue;
           removed = true;
           const remaining = turn.proposals.filter((item) => item.proposalId !== proposalId);
-          turns[tIdx] = {
+          ensureTurns()[tIdx] = {
             ...turn,
             proposals: remaining.length ? remaining : undefined,
           };
@@ -2659,7 +2691,7 @@ export const useEvents = create<EventsState>((set, get) => ({
       }
       case "failure_breaker": {
         status = "error";
-        const t = cloneLastAssistant(turns);
+        const t = cloneLastAssistant(ensureTurns());
         if (t) t.streaming = false;
         break;
       }
@@ -2671,7 +2703,7 @@ export const useEvents = create<EventsState>((set, get) => ({
           "runtime_error",
           tr("任务在执行过程中发生异常并中断。"),
         );
-        const t = cloneLastAssistant(turns);
+        const t = cloneLastAssistant(ensureTurns());
         if (t) t.streaming = false;
         break;
       }
@@ -2687,7 +2719,7 @@ export const useEvents = create<EventsState>((set, get) => ({
         } else if (status === "completed" && stopReason?.code !== "max_steps") {
           stopReason = null;
         }
-        const t = cloneLastAssistant(turns);
+        const t = cloneLastAssistant(ensureTurns());
         if (t) t.streaming = false;
         break;
       }
@@ -2698,22 +2730,27 @@ export const useEvents = create<EventsState>((set, get) => ({
     if (status !== "waiting_for_human") {
       for (let i = 0; i < turns.length; i += 1) {
         if (turns[i].hitl || turns[i].reference) {
-          turns[i] = { ...turns[i], hitl: undefined, reference: undefined };
+          ensureTurns()[i] = { ...turns[i], hitl: undefined, reference: undefined };
         }
       }
     }
     const terminal = terminalStatuses.has(status);
-    if (terminal) pendingSteers = [];
+    if (terminal && pendingSteers.length) pendingSteers = [];
     if (terminal) {
-      const assistant = cloneLastAssistant(turns);
+      const assistant = cloneLastAssistant(ensureTurns());
       if (assistant) {
         assistant.streaming = false;
         assistant.steps = stopStepsStreaming(assistant, Number(ev.ts) || nowTs());
       }
     }
     const endedAt = terminal ? cur.endedAt || Number(ev.ts) || nowTs() : 0;
-    const latestRound = planRounds[planRounds.length - 1];
-    if (latestRound) {
+    const prevLatestRound = planRounds[planRounds.length - 1];
+    if (
+      prevLatestRound &&
+      (prevLatestRound.status !== status || (terminal && !prevLatestRound.endedAt && endedAt))
+    ) {
+      const rounds = ensurePlanRounds();
+      const latestRound = rounds[rounds.length - 1];
       latestRound.status = status;
       if (terminal) latestRound.endedAt ||= endedAt;
     }
@@ -2724,3 +2761,104 @@ export const useEvents = create<EventsState>((set, get) => ({
 }));
 
 export const useRunSlice = (runId: string) => useEvents((s) => s.byRun[runId]);
+
+type QueuedDelta = { runId: string; ev: any };
+let pendingDeltas: QueuedDelta[] = [];
+let flushRafId: number | null = null;
+let flushTimerId: number | null = null;
+let flushingDeltas = false;
+
+function cancelScheduledDeltaFlush() {
+  if (flushRafId !== null && typeof window !== "undefined") {
+    window.cancelAnimationFrame(flushRafId);
+    flushRafId = null;
+  }
+  if (flushTimerId !== null && typeof window !== "undefined") {
+    window.clearTimeout(flushTimerId);
+    flushTimerId = null;
+  }
+}
+
+export function dropPendingDeltas(runId?: string) {
+  if (!pendingDeltas.length) return;
+  if (!runId) {
+    pendingDeltas = [];
+    cancelScheduledDeltaFlush();
+    return;
+  }
+  pendingDeltas = pendingDeltas.filter((item) => item.runId !== runId);
+  if (!pendingDeltas.length) cancelScheduledDeltaFlush();
+}
+
+export function flushPendingDeltas(runId?: string) {
+  if (flushingDeltas || !pendingDeltas.length) return;
+  let batch: QueuedDelta[];
+  if (runId) {
+    batch = [];
+    const rest: QueuedDelta[] = [];
+    for (const item of pendingDeltas) {
+      if (item.runId === runId) batch.push(item);
+      else rest.push(item);
+    }
+    pendingDeltas = rest;
+    if (!pendingDeltas.length) cancelScheduledDeltaFlush();
+    if (!batch.length) return;
+  } else {
+    cancelScheduledDeltaFlush();
+    batch = pendingDeltas;
+    pendingDeltas = [];
+  }
+  flushingDeltas = true;
+  try {
+    const apply = useEvents.getState().apply;
+    for (const item of batch) {
+      apply(item.runId, item.ev);
+    }
+  } finally {
+    flushingDeltas = false;
+  }
+}
+
+function scheduleDeltaFlush() {
+  if (flushRafId !== null || flushTimerId !== null) return;
+  if (typeof window === "undefined") {
+    flushPendingDeltas();
+    return;
+  }
+  if (document.hidden || typeof window.requestAnimationFrame !== "function") {
+    flushTimerId = window.setTimeout(() => flushPendingDeltas(), 50);
+  } else {
+    flushRafId = window.requestAnimationFrame(() => flushPendingDeltas());
+  }
+}
+
+export function enqueueStreamDelta(runId: string, ev: any) {
+  const kind = String(ev?.kind ?? "");
+  const delta = String(ev?.delta ?? "");
+  if (!runId || !delta || (kind !== "assistant_delta" && kind !== "reasoning_delta")) return;
+  const last = pendingDeltas[pendingDeltas.length - 1];
+  if (
+    last &&
+    last.runId === runId &&
+    last.ev.kind === kind &&
+    (last.ev.msg_id ?? "") === (ev?.msg_id ?? "") &&
+    (last.ev.step ?? "") === (ev?.step ?? "")
+  ) {
+    last.ev = {
+      ...last.ev,
+      delta: `${String(last.ev.delta ?? "")}${delta}`,
+      ts: ev?.ts ?? last.ev.ts,
+    };
+  } else {
+    pendingDeltas.push({ runId, ev: { ...ev, delta } });
+  }
+  scheduleDeltaFlush();
+}
+
+if (typeof document !== "undefined") {
+  document.addEventListener("visibilitychange", () => {
+    if (!document.hidden && pendingDeltas.length) {
+      flushPendingDeltas();
+    }
+  });
+}

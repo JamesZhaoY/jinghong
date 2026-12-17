@@ -1,5 +1,6 @@
 import { tr } from "@/i18n";
-import { useEffect, useState } from "react";
+import { useLocale } from "@/i18n/locale";
+import { memo, useEffect, useState } from "react";
 import { Download, FileText, KeyRound, X } from "lucide-react";
 import { fmtTime } from "@/lib/format";
 import { Markdown } from "./markdown";
@@ -176,7 +177,7 @@ function ReferenceChip({ item }: { item: ChatReference }) {
   );
 }
 
-export function TurnCard({
+export const TurnCard = memo(function TurnCard({
   turn,
   runId,
   activity,
@@ -191,8 +192,20 @@ export function TurnCard({
   isLatestAssistant?: boolean;
   allRunTools?: TurnView["tools"];
 }) {
-  const resuming = useEvents((state) => state.byRun[runId]?.resuming);
-  const browserPreviews = useEvents((state) => state.byRun[runId]?.browserPreviews);
+  useLocale();
+  const resuming = useEvents((state) =>
+    turn.hitl || turn.reference ? Boolean(state.byRun[runId]?.resuming) : false,
+  );
+  const hitlBrowserId = useEvents((state) => {
+    if (!turn.hitl) return "";
+    if (turn.hitl.browserId) return turn.hitl.browserId;
+    const previews = state.byRun[runId]?.browserPreviews;
+    if (!previews) return "";
+    for (const p of Object.values(previews)) {
+      if (p.active) return p.browserId;
+    }
+    return "";
+  });
 
   if (turn.role === "user") {
     const refs = turn.references ?? [];
@@ -316,14 +329,8 @@ export function TurnCard({
           <HitlCard
             runId={runId}
             hitl={turn.hitl}
-            browserId={
-              turn.hitl.browserId ||
-              Object.values(browserPreviews ?? {}).find((p) => p.active)?.browserId ||
-              ""
-            }
-            hasActiveBrowser={Boolean(
-              turn.hitl.browserId || Object.values(browserPreviews ?? {}).some((p) => p.active)
-            )}
+            browserId={hitlBrowserId}
+            hasActiveBrowser={Boolean(hitlBrowserId)}
             disabled={resuming}
             onResume={(payload) => void useEvents.getState().resume(runId, payload)}
           />
@@ -335,4 +342,4 @@ export function TurnCard({
       </div>
     </div>
   );
-}
+});

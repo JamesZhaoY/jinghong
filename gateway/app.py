@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import hmac
+import inspect
 import os
 import signal
 import socket
@@ -72,11 +73,21 @@ def verify_internal_token(request: Request, x_workbench_token: str = Header(defa
         raise HTTPException(status_code=401, detail="Unauthorized gateway request")
 
 
+_novnc_http_client: httpx.AsyncClient | None = None
+
+
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
+    global _novnc_http_client
+    _novnc_http_client = httpx.AsyncClient(timeout=15.0, trust_env=False)
     await proxy_pool.start()
-    yield
-    await proxy_pool.stop()
+    try:
+        yield
+    finally:
+        await proxy_pool.stop()
+        if _novnc_http_client is not None:
+            await _novnc_http_client.aclose()
+            _novnc_http_client = None
 
 
 app = FastAPI(title="jinghong Proxy Gateway", lifespan=lifespan)
@@ -337,12 +348,19 @@ async def forward_novnc_http(subpath: str, request: Request) -> Response:
     url = f"{SANDBOX_NOVNC_HTTP}/{target_path}"
     if request.url.query:
         url = f"{url}?{request.url.query}"
-    async with httpx.AsyncClient(timeout=15.0) as client:
-        resp = await client.get(url)
+    if _novnc_http_client is not None and not _novnc_http_client.is_closed:
+        resp = await _novnc_http_client.get(url)
+    else:
+        async with httpx.AsyncClient(timeout=15.0, trust_env=False) as client:
+            resp = await client.get(url)
+    headers: dict[str, str] = {}
+    if resp.status_code == 200 and not target_path.lower().endswith(".html"):
+        headers["Cache-Control"] = "private, max-age=3600"
     return Response(
         content=resp.content,
         status_code=resp.status_code,
         media_type=resp.headers.get("content-type"),
+        headers=headers,
     )
 
 
@@ -361,7 +379,10 @@ async def forward_novnc_ws(ws: WebSocket) -> None:
     session_id = ws.query_params.get("session_id", "").strip()
     qs = f"?session_id={quote(session_id, safe='')}" if session_id else ""
     upstream_url = f"{SANDBOX_NOVNC_WS}/websockify{qs}"
-    ws_kwargs: dict[str, Any] = {"max_size": None}
+    # VNC Tight/JPEG frames are already compressed; disabling permessage-deflate avoids double zlib overhead.
+    ws_kwargs: dict[str, Any] = {"max_size": None, "compression": None, "max_queue": 64}
+    if "proxy" in inspect.signature(websockets.connect).parameters:
+        ws_kwargs["proxy"] = None
     if chosen:
         ws_kwargs["subprotocols"] = [chosen]
 

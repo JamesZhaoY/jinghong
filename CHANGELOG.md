@@ -3,6 +3,34 @@
 本文件记录 `jinghong` 的版本变更。每次发布同时在 GitHub Releases 打标签，
 应用内的「版本与环境 → 版本更新日志」会读取本文件。
 
+## v1.7.3 · 2026-12-17
+
+**单浏览器实例默认复用与原生多标签页管理、VNC / WebSocket 全链路低延迟传输与画质切换，以及前端流式渲染与重绘性能全面优化**
+
+### 新增
+
+- **单浏览器实例默认复用与原生多标签页管理（[sandbox/camoufox_driver.py](sandbox/camoufox_driver.py)、[sandbox/server.py](sandbox/server.py)、[host/agent_orchestrator.py](host/agent_orchestrator.py)）**：
+  - `browser_open_session` 与 `/api/browser/start` 默认 `reset=False`：当当前会话的 Camoufox 浏览器已在运行且代理/地理配置兼容时直接复用现有实例，保留所有已打开标签页、Cookie 与登录态，不再因跨站取数重建浏览器；仅在显式传 `reset=True` 或代理/地理环境变更时重建。
+  - 新增原生多标签页工具与端点：`browser_new_tab`（支持前/后台打开）、`browser_list_tabs`、`browser_switch_tab`、`browser_close_tab`，并为 `browser_goto` 增加 `new_tab` 与 `tab_id` 参数；自动监听弹窗新标签页，保护最后一个标签页不被误关，同步接入 `host/tool_dag.py` 资源串行锁与前端工具胶囊展示。
+- **noVNC 实时画面三档画质即时切换（[host/app.py](host/app.py)、[frontend/src/stage/LiveDesktop.tsx](frontend/src/stage/LiveDesktop.tsx)、[frontend/src/stage/StageDrawer.tsx](frontend/src/stage/StageDrawer.tsx)）**：
+  - 将原先写死的近无损档位（`qualityLevel=9 / compressionLevel=2`）升级为 **流畅（4/1）**、**均衡（6/1，默认）**、**高清（8/2）** 三档预设，实时画面工具栏一键切换并通过 `postMessage` 动态下发 RFB `SetEncodings` 即时生效，无需断开重连，偏好持久化至本地存储。
+
+### 优化与修复
+
+- **实时画面传输链路低延迟优化（[docker/run-service.sh](docker/run-service.sh)、[docker/sandbox-pid1.py](docker/sandbox-pid1.py)、[docker/entrypoint-sandbox.sh](docker/entrypoint-sandbox.sh)、[sandbox/server.py](sandbox/server.py)、[gateway/app.py](gateway/app.py)、[host/app.py](host/app.py)）**：
+  - 全链路三个容器统一禁用 `uvicorn` 的 `--ws-per-message-deflate` 并在 `gateway`/`host` WebSocket 代理显式设置 `compression=None, max_queue=64`，消除 Tight/JPEG 画面帧在多跳之间被重复 zlib 压缩/解压的 CPU 与延迟损耗。
+  - 在 `sandbox` 本地 VNC TCP 桥接启用 `TCP_NODELAY` 并将读缓冲提至 256 KiB；调优 `x11vnc` 为低延迟参数（`-wait 5 -defer 5 -nonap -nobell -nodpms -noscr -nowf -nowcr`）；在 Camoufox 内关闭 Firefox 内部软件平滑滚动与壳层动画（不触碰对外反爬指纹）。
+  - `host` 与 `gateway` 复用长连接 `httpx.AsyncClient`（显式 `trust_env=False` 与完整生命周期重入管理），为非 HTML 的 `/novnc/*` 静态模块返回 `Cache-Control: private, max-age=3600`，二次打开实时画面秒开；标签页隐藏时暂停 `StageDrawer` 状态轮询。
+- **前端流式对话批量渲染与重绘隔离（[frontend/src/stores/events.ts](frontend/src/stores/events.ts)、[frontend/src/main.tsx](frontend/src/main.tsx)、[frontend/src/chat/TurnCard.tsx](frontend/src/chat/TurnCard.tsx)、[frontend/src/chat/Composer.tsx](frontend/src/chat/Composer.tsx)、[frontend/src/chat/ProcessTimeline.tsx](frontend/src/chat/ProcessTimeline.tsx)、[frontend/src/chat/markdown.tsx](frontend/src/chat/markdown.tsx)、[frontend/src/shell/Topbar.tsx](frontend/src/shell/Topbar.tsx)、[frontend/src/chat/RunElapsed.tsx](frontend/src/chat/RunElapsed.tsx)）**：
+  - 将高频 `assistant_delta` / `reasoning_delta` 合并至 `requestAnimationFrame`（后台 50ms 兜底）按帧提交，并与 `replay`/`reset`/非增量事件生命周期严格同步，跳过临时 delta 写入全局去重表消除长会话内存增长。
+  - Store 改为按需写时复制，收窄 `Composer`、`Topbar`、`RunElapsed` 与 `TurnCard` 订阅范围，记忆化 `TurnCard` / `StepItem`（内置 `useLocale()` 保证中英文实时切换同步刷新）并静态提升 `Markdown` 配置。
+- **多标签页安全与并发加固**：
+  - 将浏览器敏感输入污点与 CVV 脱敏升级为按标签页（`tab_id`）粒度隔离，并在 `screenshot()`/`snapshot()` `await` 前锁定 `page_tid`，防止跨标签页操作或刷新误清敏感页保护；加固 `viewer.html` 的原型查找与 `postMessage` 源校验；修复 `_require_page` 启动竞态、手动开机槽位提前释放、直连/代理模式切换及 `close_tab` 超时异常处理。
+
+### 测试
+
+- 新增 `tests/test_browser_reuse_and_tabs.py`（单实例复用、多标签页、按标签页污点与 CVV 隔离、直连/代理切换与并发启动竞态回归测试）与 `tests/test_smoothness_optimizations.py`（低延迟传输参数、反爬指纹保护、画质预设加固与多生命周期静态资源缓存测试），全量 626 项测试通过。
+
 ## v1.7.2 · 2026-12-17
 
 **iCloud 隐藏邮箱魔法链接提取与发件人匹配修复、原生 IMAP `X-iCloud-HME` 加固及上游模型网关 Cloudflare HTTP 52x 自动重试与诊断优化**

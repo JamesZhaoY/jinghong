@@ -1,6 +1,7 @@
-import { useState } from "react";
+import { memo, useState } from "react";
 import { ChevronRight, Sparkles } from "lucide-react";
 import { tr } from "@/i18n";
+import { useLocale } from "@/i18n/locale";
 import { cn } from "@/components/ui/cn";
 import type { TurnStep } from "@/lib/types";
 import { fmtTime } from "@/lib/format";
@@ -54,7 +55,7 @@ function isMeaningfulStep(step: TurnStep): boolean {
   );
 }
 
-function StepItem({
+const StepItem = memo(function StepItem({
   step,
   index,
   runId,
@@ -69,6 +70,7 @@ function StepItem({
   defaultOpenReasoning: boolean;
   isLast: boolean;
 }) {
+  useLocale();
   const hasReasoning = Boolean(step.reasoning.trim() || step.reasoningStreaming);
   const hasText = Boolean(step.text.trim());
   const hasTools = step.tools.length > 0;
@@ -118,7 +120,7 @@ function StepItem({
       </div>
     </div>
   );
-}
+});
 
 export function ProcessTimeline({
   runId,

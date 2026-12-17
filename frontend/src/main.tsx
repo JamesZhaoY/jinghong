@@ -4,20 +4,27 @@ import "@/styles/tokens.css";
 import { App } from "@/App";
 import { events } from "@/lib/ws";
 import { useUi } from "@/stores/ui";
-import { useEvents } from "@/stores/events";
+import { enqueueStreamDelta, flushPendingDeltas, useEvents } from "@/stores/events";
 import { useRuns } from "@/stores/runs";
 
 events.onBanner((text) => useUi.getState().setBanner(text));
 events.subscribe((msg) => {
   if (msg.event === "agent_event") {
     const runId = String(msg.data?.run_id ?? "");
+    const kind = String(msg.data?.kind ?? "");
+    if (runId && (kind === "assistant_delta" || kind === "reasoning_delta")) {
+      enqueueStreamDelta(runId, msg.data);
+      return;
+    }
     if (runId) useEvents.getState().apply(runId, msg.data);
-    if (msg.data?.kind === "proposal_resolved") {
+    if (kind === "proposal_resolved") {
       window.dispatchEvent(new Event("jh:proposals-changed"));
     }
     return;
   }
   if (msg.event === "run_meta_updated") {
+    const runId = String(msg.data?.run_id ?? msg.data?.id ?? "");
+    flushPendingDeltas(runId || undefined);
     useRuns.getState().upsertFromEvent(msg.data);
   }
 });

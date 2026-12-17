@@ -171,6 +171,8 @@ def main() -> int:
                     "0.0.0.0",
                     "--port",
                     "9500",
+                    "--ws-per-message-deflate",
+                    "false",
                     "--log-level",
                     "info",
                 ],

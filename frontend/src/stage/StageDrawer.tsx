@@ -3,6 +3,7 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import { ChevronsDown, ChevronsUp, Expand, Maximize, Minimize, Monitor, Power, PowerOff, Ratio, X } from "lucide-react";
 import { get, post } from "@/lib/api";
 import { LiveDesktop } from "./LiveDesktop";
+import type { VncQuality } from "@/lib/novnc";
 import { useUi } from "@/stores/ui";
 import { toast } from "@/stores/toast";
 import { cn } from "@/components/ui/cn";
@@ -24,6 +25,19 @@ interface StatusResp {
     sandbox_reachable?: boolean;
     sandbox?: { browser_sessions?: Record<string, BrowserInfo>; browser?: BrowserInfo };
   };
+}
+
+const QUALITY_STORAGE_KEY = "jh_vnc_quality";
+const QUALITY_CYCLE: VncQuality[] = ["smooth", "balanced", "hd"];
+
+function loadSavedQuality(): VncQuality {
+  try {
+    const raw = window.localStorage.getItem(QUALITY_STORAGE_KEY);
+    if (raw === "smooth" || raw === "balanced" || raw === "hd") return raw;
+  } catch {
+    /* ignore storage errors */
+  }
+  return "balanced";
 }
 
 function collectSessions(st: StatusResp | null): Record<string, BrowserInfo> {
@@ -50,9 +64,22 @@ export function StageDrawer({ mobile }: { mobile: boolean }) {
   const [closingBrowser, setClosingBrowser] = useState(false);
   const stageRef = useRef<HTMLDivElement>(null);
   const [fill, setFill] = useState(true);
+  const [quality, setQuality] = useState<VncQuality>(loadSavedQuality);
   const [fullscreen, setFullscreen] = useState(false);
   const [controlsOpen, setControlsOpen] = useState(true);
   const [usingControls, setUsingControls] = useState(false);
+
+  const cycleQuality = () => {
+    setQuality((prev) => {
+      const next = QUALITY_CYCLE[(QUALITY_CYCLE.indexOf(prev) + 1) % QUALITY_CYCLE.length];
+      try {
+        window.localStorage.setItem(QUALITY_STORAGE_KEY, next);
+      } catch {
+        /* ignore storage errors */
+      }
+      return next;
+    });
+  };
 
   const base = runId || "default";
 
@@ -60,6 +87,7 @@ export function StageDrawer({ mobile }: { mobile: boolean }) {
     if (!open) return;
     let alive = true;
     const tick = () => {
+      if (document.hidden) return;
       get<StatusResp>("/api/system/status")
         .then((d) => {
           if (alive) setStatus(d);
@@ -68,11 +96,16 @@ export function StageDrawer({ mobile }: { mobile: boolean }) {
           if (alive) setStatus(null);
         });
     };
+    const onVisibility = () => {
+      if (!document.hidden) tick();
+    };
     tick();
     const t = window.setInterval(tick, 8000);
+    document.addEventListener("visibilitychange", onVisibility);
     return () => {
       alive = false;
       window.clearInterval(t);
+      document.removeEventListener("visibilitychange", onVisibility);
     };
   }, [open, stageRequestSeq]);
 
@@ -126,7 +159,7 @@ export function StageDrawer({ mobile }: { mobile: boolean }) {
     if (!ready || !controlsOpen || usingControls) return;
     const timer = window.setTimeout(() => setControlsOpen(false), 2600);
     return () => window.clearTimeout(timer);
-  }, [ready, controlsOpen, usingControls, activeKey, fullscreen, fill]);
+  }, [ready, controlsOpen, usingControls, activeKey, fullscreen, fill, quality]);
 
   const toggleFullscreen = async () => {
     try {
@@ -200,6 +233,9 @@ export function StageDrawer({ mobile }: { mobile: boolean }) {
   };
 
   const scaleLabel = fill ? tr("保持比例") : tr("铺满分区");
+  const qualityText =
+    quality === "smooth" ? tr("流畅") : quality === "hd" ? tr("高清") : tr("均衡");
+  const qualityTitle = tr("画面清晰度：{0}（点击切换流畅 / 均衡 / 高清）", qualityText);
   const screenLabel = fullscreen ? tr("退出全屏") : tr("进入全屏");
   const controlsLabel = controlsOpen ? tr("收起画面工具栏") : tr("展开画面工具栏");
   const buttonClass = "grid size-8 shrink-0 place-items-center rounded-md text-tx2 hover:bg-accent/10 hover:text-tx";
@@ -269,6 +305,18 @@ export function StageDrawer({ mobile }: { mobile: boolean }) {
           {ready && (
             <button
               type="button"
+              className="h-7 shrink-0 rounded-md border border-line/70 px-2 text-[10.5px] font-medium text-tx2 hover:border-accent/40 hover:bg-accent/10 hover:text-tx"
+              aria-label={qualityTitle}
+              title={qualityTitle}
+              data-vnc-quality={quality}
+              onClick={cycleQuality}
+            >
+              {qualityText}
+            </button>
+          )}
+          {ready && (
+            <button
+              type="button"
               className={buttonClass}
               aria-label={scaleLabel}
               title={scaleLabel}
@@ -314,7 +362,7 @@ export function StageDrawer({ mobile }: { mobile: boolean }) {
 
       <div className="absolute inset-0 overflow-clip">
         {ready ? (
-          <LiveDesktop key={activeKey} sessionId={activeKey} fill={fill} />
+          <LiveDesktop key={activeKey} sessionId={activeKey} fill={fill} quality={quality} />
         ) : (
           <div className="absolute inset-0 flex overflow-auto bg-[repeating-linear-gradient(45deg,#0c0d13_0_10px,#0e1017_10px_20px)] px-3 py-12">
             <div className="m-auto flex w-full max-w-[300px] flex-col items-center gap-2 rounded-xl border border-line-strong bg-elev p-4 text-center">
