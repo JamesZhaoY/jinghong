@@ -4,7 +4,7 @@ import { useEffect, useMemo } from "react";
 import { MonitorPlay, PanelRight, Columns2, Command, PanelLeftOpen, Folder } from "lucide-react";
 import { useUi, MAX_PANES } from "@/stores/ui";
 import { useRuns } from "@/stores/runs";
-import { useRunSlice } from "@/stores/events";
+import { useEvents } from "@/stores/events";
 import { RunElapsed } from "@/chat/RunElapsed";
 import { toast } from "@/stores/toast";
 import { Pill } from "@/components/ui/primitives";
@@ -14,6 +14,10 @@ import { useChatProviders } from "@/stores/chatProviders";
 const BROWSER_TOOLS = new Set([
   "browser_open_session",
   "browser_goto",
+  "browser_new_tab",
+  "browser_list_tabs",
+  "browser_switch_tab",
+  "browser_close_tab",
   "browser_snapshot",
   "browser_click",
   "browser_type",
@@ -54,12 +58,24 @@ export function Topbar() {
   const setMobileInspectorOpen = useUi((s) => s.setMobileInspectorOpen);
   const setPaletteOpen = useUi((s) => s.setPaletteOpen);
   const runs = useRuns((s) => s.runs);
-  const slice = useRunSlice(activeRunId);
-  const persistedToolCount = slice?.toolCallsCount ?? 0;
+  const runStatus = useEvents((s) => s.byRun[activeRunId]?.status);
+  const tools = useEvents((s) => {
+    const sl = s.byRun[activeRunId];
+    if (!sl) return 0;
+    return sl.toolCallsCount || sl.turns.reduce((n, t) => n + t.tools.length, 0);
+  });
+  const phase = useEvents((s) => {
+    const sl = s.byRun[activeRunId];
+    const status = String(sl?.status ?? (activeRunId ? "running" : "idle"));
+    if (status !== "running") return status;
+    const last = sl?.turns[sl.turns.length - 1];
+    const active = last?.tools?.find((c) => c.status === "running");
+    return active && BROWSER_TOOLS.has(active.name) ? "browser" : "running";
+  });
 
   const isChat = view === "chat";
   const narrow = useMediaQuery("(max-width: 980px)");
-  const running = ["running", "waiting_for_human"].includes(String(slice?.status ?? ""));
+  const running = runStatus === "running" || runStatus === "waiting_for_human";
 
   const run = useMemo(() => runs.find((r) => r.id === activeRunId), [runs, activeRunId]);
   const folderId = activeRunId ? run?.folder_id : draftFolderId;
@@ -77,16 +93,6 @@ export function Topbar() {
     const title = run?.title?.trim();
     document.title = title && title !== "新任务" ? `${title} · jinghong` : "jinghong";
   }, [isChat, viewLabel, run?.title]);
-  const turns = slice?.turns ?? [];
-  const tools = persistedToolCount || turns.reduce((n, t) => n + t.tools.length, 0);
-
-  const phase = useMemo(() => {
-    const status = String(slice?.status ?? (activeRunId ? "running" : "idle"));
-    if (status !== "running") return status;
-    const last = turns[turns.length - 1];
-    const active = last?.tools?.find((c) => c.status === "running");
-    return active && BROWSER_TOOLS.has(active.name) ? "browser" : "running";
-  }, [slice?.status, turns, activeRunId]);
 
   const pulse = PULSE[phase] ?? PULSE.idle;
 

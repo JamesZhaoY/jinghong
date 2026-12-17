@@ -28,6 +28,7 @@ import type { ReferenceRef, Turn } from "@/lib/types";
 // `[]` per snapshot makes React 19 re-render forever (error #185).
 const EMPTY_PICKS: AttachmentRef[] = [];
 const EMPTY_UPLOADS: PendingChatUpload[] = [];
+const EMPTY_STEERS: Turn[] = [];
 
 function fmtUploadSize(bytes: number): string {
   if (bytes < 1024) return `${bytes}B`;
@@ -47,6 +48,33 @@ function generateRunId() {
   const bytes = new Uint8Array(5);
   crypto.getRandomValues(bytes);
   return "run_" + Array.from(bytes, (b) => b.toString(16).padStart(2, "0")).join("");
+}
+
+function ComposerFollowUps({
+  runId,
+  disabled,
+  onSendPrompt,
+}: {
+  runId: string;
+  disabled: boolean;
+  onSendPrompt: (prompt: string) => void;
+}) {
+  const runSlice = useRunSlice(runId);
+  if (!runSlice) return null;
+  return (
+    <FollowUpChips
+      runId={runId}
+      status={runSlice.status}
+      hasBudgetPause={Boolean(runSlice.lastBudgetMessage)}
+      pendingProposals={runSlice.pendingProposals ?? 0}
+      turns={runSlice.turns ?? EMPTY_STEERS}
+      totalToolCalls={runSlice.toolCallsCount ?? 0}
+      toolSummary={runSlice.historyWindow?.toolSummary}
+      browserPreviews={runSlice.browserPreviews}
+      disabled={disabled}
+      onSendPrompt={onSendPrompt}
+    />
+  );
 }
 
 export function Composer({ runId, draftKey, folderId, text, setText, onStart }: {
@@ -74,11 +102,11 @@ export function Composer({ runId, draftKey, folderId, text, setText, onStart }: 
   const clearUploads = useChatUploads((state) => state.clear);
   const uploadingCount = uploads.filter((item) => item.status === "uploading").length;
   const readyUploads = uploads.filter((item) => item.status === "ready" && item.attachment?.id);
-  const runSlice = useRunSlice(runId);
+  const status = useEvents((state) => state.byRun[runId]?.status ?? "idle");
+  const resuming = useEvents((state) => Boolean(state.byRun[runId]?.resuming));
+  const pendingSteers = useEvents((state) => state.byRun[runId]?.pendingSteers ?? EMPTY_STEERS);
   // A pending citation gate owns the run: the composer must not resume it with free text.
   const pendingReference = useEvents((state) => Boolean(lastReference(state.byRun[runId]?.turns)));
-  const status = runSlice?.status ?? "idle";
-  const pendingSteers = runSlice?.pendingSteers ?? [];
   const loadRuns = useRuns((s) => s.load);
   const running = status === "running";
   const activeRun = useRuns((s) => s.runs.find((run) => run.id === runId));
@@ -119,7 +147,7 @@ export function Composer({ runId, draftKey, folderId, text, setText, onStart }: 
       toast(tr("附件仍在上传中，请稍候"), true);
       return;
     }
-    if ((!prompt && attachmentIds.length === 0) || sending || runSlice?.resuming || pendingReference) return;
+    if ((!prompt && attachmentIds.length === 0) || sending || resuming || pendingReference) return;
     if (running) {
       if (!runId) return;
       setSending(true);
@@ -271,18 +299,13 @@ export function Composer({ runId, draftKey, folderId, text, setText, onStart }: 
             ))}
           </div>
         )}
-        <FollowUpChips
-          runId={runId}
-          status={status}
-          hasBudgetPause={Boolean(runSlice?.lastBudgetMessage)}
-          pendingProposals={runSlice?.pendingProposals ?? 0}
-          turns={runSlice?.turns ?? []}
-          totalToolCalls={runSlice?.toolCallsCount ?? 0}
-          toolSummary={runSlice?.historyWindow?.toolSummary}
-          browserPreviews={runSlice?.browserPreviews}
-          disabled={sending || Boolean(runSlice?.resuming) || pendingReference}
-          onSendPrompt={(prompt) => void send(prompt)}
-        />
+        {runId && status !== "running" && status !== "waiting_for_human" && status !== "idle" && (
+          <ComposerFollowUps
+            runId={runId}
+            disabled={sending || resuming || pendingReference}
+            onSendPrompt={(prompt) => void send(prompt)}
+          />
+        )}
         <div
           className={`relative w-full rounded-[14px] border bg-panel2 transition-colors duration-150 focus-within:border-accent/45 ${
             dragActive ? "border-accent/80 ring-2 ring-accent/25" : "border-line-strong"
@@ -548,7 +571,7 @@ export function Composer({ runId, draftKey, folderId, text, setText, onStart }: 
                 type="button"
                 aria-label={tr("插话纠偏")}
                 title={tr("发送运行中插话纠偏（不中断任务）")}
-                disabled={sending || uploadingCount > 0 || runSlice?.resuming || pendingReference || (!text.trim() && readyUploads.length === 0)}
+                disabled={sending || uploadingCount > 0 || resuming || pendingReference || (!text.trim() && readyUploads.length === 0)}
                 onClick={() => void send()}
                 className="inline-flex h-[27px] items-center gap-1 rounded-[7px] border border-amber/40 bg-amber/12 px-2 text-[10.5px] font-medium text-amber transition-colors hover:bg-amber/20 disabled:opacity-40"
               >
@@ -570,7 +593,7 @@ export function Composer({ runId, draftKey, folderId, text, setText, onStart }: 
               type="button"
               aria-label={tr("发送")}
               title={tr("发送")}
-              disabled={sending || uploadingCount > 0 || runSlice?.resuming || pendingReference || (!text.trim() && readyUploads.length === 0)}
+              disabled={sending || uploadingCount > 0 || resuming || pendingReference || (!text.trim() && readyUploads.length === 0)}
               onClick={() => void send()}
               className="grid h-[27px] w-[27px] place-items-center rounded-[7px] bg-[linear-gradient(180deg,#8794f5,#6f7de9)] text-[#0b0c16] disabled:opacity-40"
             >

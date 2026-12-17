@@ -123,6 +123,7 @@ while true; do
             --app-dir "${CODE_ROOT}" \
             --host "${BIND_HOST}" \
             --port "${BIND_PORT}" \
+            --ws-per-message-deflate false \
             "$@"
     ) &
     CHILD_PID="$!"

@@ -204,6 +204,7 @@ class BrowserStartRequest(BaseModel):
     geo_profile: dict[str, Any] = Field(default_factory=dict)
     capture_id: str = ""
     block_heavy_media: bool = False
+    reset: bool = False
 
 
 class BrowserSessionRequest(BaseModel):
@@ -216,6 +217,25 @@ class BrowserGotoRequest(BaseModel):
     session_id: str = ""
     url: str
     wait_until: str = "domcontentloaded"
+    new_tab: bool = False
+    tab_id: str = ""
+
+
+class BrowserTabNewRequest(BaseModel):
+    session_id: str = ""
+    url: str = ""
+    wait_until: str = "domcontentloaded"
+    switch: bool = True
+
+
+class BrowserTabSwitchRequest(BaseModel):
+    session_id: str = ""
+    tab_id: str
+
+
+class BrowserTabCloseRequest(BaseModel):
+    session_id: str = ""
+    tab_id: str = ""
 
 
 class BrowserClickRequest(BaseModel):
@@ -387,6 +407,12 @@ async def vnc_websockify_bridge(ws: WebSocket) -> None:
     vnc_port = camoufox_pool.get_vnc_port(session_id)
     try:
         reader, writer = await asyncio.open_connection("127.0.0.1", vnc_port)
+        raw_sock = writer.get_extra_info("socket")
+        if raw_sock is not None:
+            try:
+                raw_sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+            except OSError:
+                pass
     except Exception as exc:
         # A dead VNC display is the usual cause; the client only sees 1011 without this.
         log_exception(f"vnc_websockify_bridge: connect 127.0.0.1:{vnc_port}", exc)
@@ -412,7 +438,7 @@ async def vnc_websockify_bridge(ws: WebSocket) -> None:
     async def tcp_to_ws() -> None:
         try:
             while True:
-                chunk = await reader.read(65536)
+                chunk = await reader.read(262144)
                 if not chunk:
                     break
                 await ws.send_bytes(chunk)
@@ -511,6 +537,7 @@ async def browser_start(req: BrowserStartRequest) -> dict[str, Any]:
                 block_heavy_media=req.block_heavy_media,
                 task_id=task_id,
                 browser_id=eff_browser,
+                reset=req.reset,
             ),
             session_id=sid,
             run_id=task_id,
@@ -584,10 +611,111 @@ async def browser_goto(req: BrowserGotoRequest) -> dict[str, Any]:
     sid = normalize_session_key(req.session_id)
     run_id, _ = parse_session_key(sid)
     try:
-        mgr = await camoufox_pool.get_or_create(sid)
-        return await _run_cancellable(mgr.goto(req.url, wait_until=req.wait_until), session_id=sid, run_id=run_id)
+        if req.tab_id.strip() or req.new_tab:
+            mgr = camoufox_pool.get_existing(sid)
+            if mgr is None or not mgr.status().get("running"):
+                raise HTTPException(
+                    status_code=400,
+                    detail="当前浏览器未运行，请先调用 browser_open_session 启动浏览器后再操作标签页",
+                )
+        else:
+            mgr = await camoufox_pool.get_or_create(sid)
+        return await _run_cancellable(
+            mgr.goto(req.url, wait_until=req.wait_until, new_tab=req.new_tab, tab_id=req.tab_id),
+            session_id=sid,
+            run_id=run_id,
+        )
     except HTTPException:
         raise
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=str(exc)) from exc
+
+
+@app.get("/browser/tabs", dependencies=[Depends(verify_token)])
+async def browser_list_tabs(session_id: str = "") -> dict[str, Any]:
+    sid = normalize_session_key(session_id)
+    run_id, _ = parse_session_key(sid)
+    mgr = camoufox_pool.get_existing(sid)
+    if mgr is None:
+        return {
+            "session_id": sid,
+            "display": "",
+            "running": False,
+            "active_tab_id": "",
+            "tab_count": 0,
+            "tabs": [],
+        }
+    try:
+        return await _run_cancellable(mgr.list_tabs(), session_id=sid, run_id=run_id)
+    except HTTPException:
+        raise
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=str(exc)) from exc
+
+
+@app.post("/browser/tabs/new", dependencies=[Depends(verify_token)])
+async def browser_new_tab(req: BrowserTabNewRequest) -> dict[str, Any]:
+    sid = normalize_session_key(req.session_id)
+    run_id, _ = parse_session_key(sid)
+    mgr = camoufox_pool.get_existing(sid)
+    if mgr is None or not mgr.status().get("running"):
+        raise HTTPException(
+            status_code=400,
+            detail="当前浏览器未运行，请先调用 browser_open_session 启动浏览器后再新建标签页",
+        )
+    try:
+        return await _run_cancellable(
+            mgr.new_tab(req.url, wait_until=req.wait_until, switch=req.switch),
+            session_id=sid,
+            run_id=run_id,
+        )
+    except HTTPException:
+        raise
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=str(exc)) from exc
+
+
+@app.post("/browser/tabs/switch", dependencies=[Depends(verify_token)])
+async def browser_switch_tab(req: BrowserTabSwitchRequest) -> dict[str, Any]:
+    sid = normalize_session_key(req.session_id)
+    run_id, _ = parse_session_key(sid)
+    mgr = camoufox_pool.get_existing(sid)
+    if mgr is None:
+        raise HTTPException(status_code=400, detail="当前浏览器未运行，无法切换标签页")
+    try:
+        return await _run_cancellable(mgr.switch_tab(req.tab_id), session_id=sid, run_id=run_id)
+    except HTTPException:
+        raise
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=str(exc)) from exc
+
+
+@app.post("/browser/tabs/close", dependencies=[Depends(verify_token)])
+async def browser_close_tab(req: BrowserTabCloseRequest) -> dict[str, Any]:
+    sid = normalize_session_key(req.session_id)
+    run_id, _ = parse_session_key(sid)
+    mgr = camoufox_pool.get_existing(sid)
+    if mgr is None:
+        return {
+            "session_id": sid,
+            "closed": False,
+            "message": "当前没有运行中的浏览器实例",
+            "active_tab_id": "",
+            "tab_count": 0,
+            "tabs": [],
+        }
+    try:
+        return await _run_cancellable(mgr.close_tab(req.tab_id), session_id=sid, run_id=run_id)
+    except HTTPException:
+        raise
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
     except Exception as exc:
         raise HTTPException(status_code=500, detail=str(exc)) from exc
 

@@ -12,6 +12,10 @@ import { describeTool, toolMeta } from "./toolMeta";
 const BROWSER_OPEN_TOOLS = new Set([
   "browser_open_session",
   "browser_goto",
+  "browser_new_tab",
+  "browser_list_tabs",
+  "browser_switch_tab",
+  "browser_close_tab",
   "browser_snapshot",
   "browser_click",
   "browser_type",

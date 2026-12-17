@@ -11,6 +11,10 @@ const META: Record<string, ToolMeta> = {
   browser_open_session: { glyph: "◉", get label() { return tr("打开浏览器"); } },
   browser_close_session: { glyph: "✕", get label() { return tr("关闭浏览器"); } },
   browser_goto: { glyph: "↗", get label() { return tr("打开页面"); } },
+  browser_new_tab: { glyph: "⊞", get label() { return tr("新建标签页"); } },
+  browser_list_tabs: { glyph: "☰", get label() { return tr("查看标签页"); } },
+  browser_switch_tab: { glyph: "⇄", get label() { return tr("切换标签页"); } },
+  browser_close_tab: { glyph: "×", get label() { return tr("关闭标签页"); } },
   browser_snapshot: { glyph: "◎", get label() { return tr("页面快照"); } },
   browser_click: { glyph: "⊹", get label() { return tr("点击元素"); } },
   browser_type: { glyph: "⌨", get label() { return tr("输入文本"); } },
@@ -80,13 +84,25 @@ export function describeTool(name: string, rawArgs: unknown): string {
       target = `${str(a.method || "GET").toUpperCase()} ${str(a.url)}`.trim();
       break;
     case "browser_open_session":
-      target = str(a.capture_id) || "1440×900";
+      target = a.reset ? tr("重置浏览器") : str(a.capture_id) || "1440×900";
       break;
     case "browser_close_session":
       target = str(a.browser_id) || tr("默认会话");
       break;
     case "browser_goto":
-      target = str(a.url);
+      target = a.new_tab ? `${tr("新标签页")} · ${str(a.url)}` : str(a.url);
+      break;
+    case "browser_new_tab":
+      target = str(a.url) || tr("空白标签页");
+      break;
+    case "browser_list_tabs":
+      target = str(a.browser_id) || tr("当前实例");
+      break;
+    case "browser_switch_tab":
+      target = str(a.tab_id);
+      break;
+    case "browser_close_tab":
+      target = str(a.tab_id) || tr("当前标签页");
       break;
     case "browser_click":
     case "browser_type": {
@@ -198,7 +214,7 @@ export function describeTool(name: string, rawArgs: unknown): string {
   }
 
   const bid = str(a.browser_id).trim();
-  if (bid && bid !== "default" && name !== "browser_close_session") {
+  if (bid && bid !== "default" && name !== "browser_close_session" && name !== "browser_list_tabs") {
     target = target ? `[${bid}] ${target}` : `[${bid}]`;
   }
   return target;

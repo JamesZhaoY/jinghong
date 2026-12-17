@@ -762,6 +762,7 @@ class BrowserStartPayload(BaseModel):
     use_proxy: bool = True
     capture_id: str = ""
     block_heavy_media: bool = False
+    reset: bool = False
 
 
 class BrowserSessionPayload(BaseModel):
@@ -893,9 +894,12 @@ def create_workbench_app(data_dir: Path | None = None) -> FastAPI:
         orchestrator=orchestrator,
     )
     auth = AuthManager(store)
+    novnc_http_client: httpx.AsyncClient | None = None
 
     @asynccontextmanager
     async def lifespan(_app: FastAPI):
+        nonlocal novnc_http_client
+        novnc_http_client = httpx.AsyncClient(timeout=15.0, trust_env=False)
         hub.bind_loop(asyncio.get_running_loop())
         store.scrub_vault_secrets_from_runs()
         store.mark_stale_source_executions_stopped()
@@ -905,6 +909,9 @@ def create_workbench_app(data_dir: Path | None = None) -> FastAPI:
         finally:
             await source_runner.shutdown()
             await orchestrator.notifier.aclose()
+            if novnc_http_client is not None:
+                await novnc_http_client.aclose()
+                novnc_http_client = None
 
     app = FastAPI(title="jinghong Web Console", lifespan=lifespan)
     app.state.store = store
@@ -2114,7 +2121,18 @@ def create_workbench_app(data_dir: Path | None = None) -> FastAPI:
                 proxy_url = slot.get("proxy_url", "")
                 geo_profile = slot.get("geo_profile") or {}
                 if slot_id > 0:
-                    orchestrator.register_session_slot(sid or make_browser_session_key(eff_rid or "default", eff_bid), slot_id, run_id=eff_rid)
+                    orchestrator.register_session_slot(
+                        sid or make_browser_session_key(eff_rid or "default", eff_bid),
+                        slot_id,
+                        run_id=eff_rid,
+                        slot_info=slot,
+                    )
+            else:
+                orchestrator.register_direct_browser(
+                    sid or make_browser_session_key(eff_rid or "default", eff_bid),
+                    run_id=eff_rid,
+                    browser_id=eff_bid,
+                )
             if eff_rid:
                 orchestrator.mark_browser_opened(eff_rid, eff_bid)
             res = await docker_mgr.sandbox_rpc(
@@ -2128,10 +2146,12 @@ def create_workbench_app(data_dir: Path | None = None) -> FastAPI:
                     "geo_profile": geo_profile,
                     "capture_id": payload.capture_id or (f"{rid}_{bid or 'default'}" if rid else sid),
                     "block_heavy_media": payload.block_heavy_media,
+                    "reset": payload.reset,
                 },
             )
             if eff_rid:
-                orchestrator.mark_browser_opened(eff_rid, eff_bid)
+                actual_sid = str(res.get("session_id") or sid) if isinstance(res, dict) else sid
+                orchestrator.mark_browser_opened(eff_rid, eff_bid, session_id=actual_sid)
             return res
         except Exception as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
@@ -2748,7 +2768,8 @@ def create_workbench_app(data_dir: Path | None = None) -> FastAPI:
         session_id = ws.query_params.get("session_id", "").strip()
         sid_qs = f"&session_id={quote(session_id, safe='')}" if session_id else ""
         target_ws = f"{gw_ws_url}/novnc-ws?token={docker_mgr.internal_token}{sid_qs}"
-        ws_kwargs: dict[str, Any] = {"max_size": None}
+        # VNC Tight/JPEG frames are already compressed; disabling permessage-deflate avoids redundant zlib CPU cost.
+        ws_kwargs: dict[str, Any] = {"max_size": None, "compression": None, "max_queue": 64}
         if "proxy" in inspect.signature(websockets.connect).parameters:
             ws_kwargs["proxy"] = None
         if chosen:
@@ -2841,8 +2862,20 @@ def create_workbench_app(data_dir: Path | None = None) -> FastAPI:
   </style>
   <script type="module">
     import RFB from './core/rfb.js';
+    const QUALITY_PRESETS = Object.assign(Object.create(null), {
+      smooth: { qualityLevel: 4, compressionLevel: 1 },
+      balanced: { qualityLevel: 6, compressionLevel: 1 },
+      hd: { qualityLevel: 8, compressionLevel: 2 },
+    });
+    function resolveQuality(mode) {
+      return (typeof mode === 'string' && Object.prototype.hasOwnProperty.call(QUALITY_PRESETS, mode))
+        ? mode
+        : 'balanced';
+    }
+    const initParams = new URLSearchParams(location.search);
     let rfb = null;
     let scaleMode = 'fit';
+    let qualityMode = resolveQuality(initParams.get('quality'));
     let autoRetryTimer = null;
     const screenEl = document.getElementById('screen');
     const banner = document.getElementById('banner');
@@ -2858,10 +2891,21 @@ def create_workbench_app(data_dir: Path | None = None) -> FastAPI:
       }
     }
 
+    function applyQuality(mode) {
+      qualityMode = resolveQuality(mode);
+      if (rfb) {
+        const preset = QUALITY_PRESETS[qualityMode];
+        try {
+          rfb.qualityLevel = preset.qualityLevel;
+          rfb.compressionLevel = preset.compressionLevel;
+        } catch (_) {}
+      }
+    }
+
     function notifyParent(payload) {
       try {
-        if (window.parent && window.parent !== window) {
-          window.parent.postMessage({ source: 'autowb_novnc', ...payload }, '*');
+        if (window.parent && window.parent !== window && location.origin && location.origin !== 'null') {
+          window.parent.postMessage({ source: 'autowb_novnc', ...payload }, location.origin);
         }
       } catch (_) {}
     }
@@ -2874,14 +2918,17 @@ def create_workbench_app(data_dir: Path | None = None) -> FastAPI:
       }
       banner.classList.remove('hidden');
       retryBtn.style.display = 'none';
-      msgEl.textContent = '正在连接高清实时画面...';
+      msgEl.textContent = '正在连接实时画面...';
       const proto = location.protocol === 'https:' ? 'wss' : 'ws';
       const sid = new URLSearchParams(location.search).get('session_id') || '';
       const wsQs = sid ? `?session_id=${encodeURIComponent(sid)}` : '';
       const wsUrl = `${proto}://${location.host}/novnc/websockify${wsQs}`;
+      const preset = QUALITY_PRESETS[resolveQuality(qualityMode)];
       rfb = new RFB(screenEl, wsUrl, { wsProtocols: ['binary'] });
-      rfb.qualityLevel = 9;
-      rfb.compressionLevel = 2;
+      try {
+        rfb.qualityLevel = preset.qualityLevel;
+        rfb.compressionLevel = preset.compressionLevel;
+      } catch (_) {}
       rfb.scaleViewport = scaleMode === 'fit';
       rfb.clipViewport = false;
       rfb.background = '#0f0f12';
@@ -2889,7 +2936,7 @@ def create_workbench_app(data_dir: Path | None = None) -> FastAPI:
 
       rfb.addEventListener('connect', () => {
         banner.classList.add('hidden');
-        notifyParent({ type: 'novnc_state', state: 'connected', scaleMode });
+        notifyParent({ type: 'novnc_state', state: 'connected', scaleMode, qualityMode });
       });
 
       rfb.addEventListener('disconnect', (e) => {
@@ -2907,9 +2954,13 @@ def create_workbench_app(data_dir: Path | None = None) -> FastAPI:
     }
 
     window.addEventListener('message', (ev) => {
+      if (!location.origin || location.origin === 'null' || ev.origin !== location.origin || ev.source !== window.parent) return;
       const d = ev.data || {};
       if (d.type === 'setScaleMode') {
         applyScaleMode(d.mode);
+      } else if (d.type === 'setQuality') {
+        applyQuality(d.quality);
+        notifyParent({ type: 'novnc_quality', qualityMode });
       } else if (d.type === 'reconnect') {
         connect();
       } else if (d.type === 'focus' && rfb) {
@@ -2922,7 +2973,7 @@ def create_workbench_app(data_dir: Path | None = None) -> FastAPI:
   </script>
 </head>
 <body>
-  <div id="banner"><span id="msg">正在连接高清实时画面...</span><button id="retryBtn">立即重连</button></div>
+  <div id="banner"><span id="msg">正在连接实时画面...</span><button id="retryBtn">立即重连</button></div>
   <div id="screen"></div>
 </body>
 </html>"""
@@ -2930,16 +2981,24 @@ def create_workbench_app(data_dir: Path | None = None) -> FastAPI:
 
     @app.get("/novnc/{subpath:path}")
     async def proxy_novnc_assets(subpath: str, request: Request) -> Response:
-        url = f"{docker_mgr.gateway_url}/novnc/{subpath or 'vnc.html'}"
+        target_path = subpath or "vnc.html"
+        url = f"{docker_mgr.gateway_url}/novnc/{target_path}"
         if request.url.query:
             url = f"{url}?{request.url.query}"
         try:
-            async with httpx.AsyncClient(timeout=15.0, trust_env=False) as client:
-                resp = await client.get(url, headers=docker_mgr.auth_headers)
+            if novnc_http_client is not None and not novnc_http_client.is_closed:
+                resp = await novnc_http_client.get(url, headers=docker_mgr.auth_headers)
+            else:
+                async with httpx.AsyncClient(timeout=15.0, trust_env=False) as client:
+                    resp = await client.get(url, headers=docker_mgr.auth_headers)
+            headers: dict[str, str] = {}
+            if resp.status_code == 200 and not target_path.lower().endswith(".html"):
+                headers["Cache-Control"] = "private, max-age=3600"
             return Response(
                 content=resp.content,
                 status_code=resp.status_code,
                 media_type=resp.headers.get("content-type"),
+                headers=headers,
             )
         except Exception as exc:
             raise HTTPException(status_code=502, detail=f"Sandbox noVNC not running yet: {exc}") from exc
