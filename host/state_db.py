@@ -2604,16 +2604,15 @@ class HostStateStore:
             if not _EMAIL_BASIC_RE.match(email_addr) or not client_id or not refresh_tok:
                 skipped += 1
                 continue
-            cred_items.append(
-                (
-                    email_addr,
-                    {
-                        "kind": "microsoft",
-                        "client_id": client_id,
-                        "refresh_token": refresh_tok,
-                    },
-                )
-            )
+            ms_cred: dict[str, Any] = {
+                "kind": "microsoft",
+                "client_id": client_id,
+                "refresh_token": refresh_tok,
+            }
+            raw_scope = str(row.get("scope") or row.get("oauth_scope") or "").strip()
+            if raw_scope:
+                ms_cred["oauth_scope"] = raw_scope[:400]
+            cred_items.append((email_addr, ms_cred))
             db_rows.append((email_addr, "hotmail", "microsoft", "", "", 1, now))
 
         with self._lock:
@@ -2910,10 +2909,17 @@ class HostStateStore:
                     cred.setdefault("imap_port", m_info.get("imap_port", 993))
         return meta, cred
 
-    def update_microsoft_refresh_token(self, email: str, new_refresh_token: str) -> None:
+    def update_microsoft_refresh_token(
+        self,
+        email: str,
+        new_refresh_token: str = "",
+        *,
+        oauth_scope: str | None = None,
+    ) -> None:
         addr = email.strip().lower()
-        new_rt = new_refresh_token.strip()
-        if not new_rt:
+        new_rt = (new_refresh_token or "").strip()
+        clean_scope = oauth_scope.strip()[:400] if isinstance(oauth_scope, str) else None
+        if not new_rt and clean_scope is None:
             return
         with self._lock, self._connect_mail_vault() as vconn:
             vrow = vconn.execute("SELECT kind, cred_json FROM mail_credentials WHERE email = ?", (addr,)).fetchone()
@@ -2921,11 +2927,21 @@ class HostStateStore:
                 return
             cred = json.loads(vrow["cred_json"])
             if isinstance(cred, dict):
-                cred["refresh_token"] = new_rt
-                vconn.execute(
-                    "UPDATE mail_credentials SET cred_json = ?, updated_at = ? WHERE email = ?",
-                    (json.dumps(cred, ensure_ascii=False), time.time(), addr),
-                )
+                changed = False
+                if new_rt and cred.get("refresh_token") != new_rt:
+                    cred["refresh_token"] = new_rt
+                    changed = True
+                if clean_scope is not None and cred.get("oauth_scope") != clean_scope:
+                    if clean_scope:
+                        cred["oauth_scope"] = clean_scope
+                    else:
+                        cred.pop("oauth_scope", None)
+                    changed = True
+                if changed:
+                    vconn.execute(
+                        "UPDATE mail_credentials SET cred_json = ?, updated_at = ? WHERE email = ?",
+                        (json.dumps(cred, ensure_ascii=False), time.time(), addr),
+                    )
 
     def update_mailbox_status(self, email: str, *, status: str, last_error: str = "") -> None:
         addr = email.strip().lower()

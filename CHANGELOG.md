@@ -3,9 +3,9 @@
 本文件记录 `jinghong` 的版本变更。每次发布同时在 GitHub Releases 打标签，
 应用内的「版本与环境 → 版本更新日志」会读取本文件。
 
-## v1.7.1-beta.1 · 2026-12-16
+## v1.7.1 · 2026-12-17
 
-**源码管理与一键沙盒执行（动态参数识别 + 实时流式日志 + 默认系统代理/邮箱）、单文件整稿交付与严格按需写入门禁（Beta）**
+**源码管理与一键沙盒执行（动态参数识别 + 实时流式日志 + 默认系统代理/邮箱）、单文件整稿交付、严格按需写入门禁及微软邮箱多 Scope 自适应修复**
 
 ### 新增
 
@@ -17,8 +17,11 @@
   - 源码执行默认开启 `use_proxy=true` 与 `use_mail=true`，自动预占并回收系统代理网关槽位（与 Agent 会话及批量测活并发防冲突），自动注入 `HTTP(S)_PROXY` 及零依赖辅助模块 `jinghong_runtime`（`get_proxy` / `rotate_proxy` / `lease_email` / `wait_verification` / `generate_identity`）。
   - 桥接网关 `/internal/exec-bridge/{action}` 实施严格白名单、单次执行 30 邮箱租用并发上限、通道/域名锁定与仅允许查询本次租用邮箱新验证码的时间窗防越权。
 
-### 优化与安全加固
+### 修复与安全加固
 
+- **微软邮箱 OAuth2 精确 Scope 匹配修复（兼容 `Mail.ReadWrite` / 自定义 Scope）**：
+  - 修复原 `Mail.Read` 硬编码导致仅授权 `Mail.ReadWrite` 的微软账号换取令牌被拒并误标 `invalid` 的问题；
+  - 新增按账号自适应探测与持久化（优先已记住/导入 `oauth_scope` → `Mail.Read` → `Mail.ReadWrite` → 省略 `scope` 沿用原始授权 → `Mail.ReadBasic`），校验返回 `scope` 为 Graph 读信权限、区分 scope 不匹配与真正令牌失效（`AADSTS70008*` 等），并增加按邮箱串行刷新锁防并发撞坏轮换令牌。
 - **单文件整稿交付（彻底消除同一脚本被拆成两份提案）**：
   - 扩展 `sandbox_fs(append=True)` 与 `source_propose_code(sandbox_path=...)` 宿主机直读能力，支持 AI 在沙盒写完整脚本并实测后一次性整文件交付，不再因 `max_tokens` 被迫拆分成多篇文档；
   - `source_propose_code(append_code=True)` 与 `document_propose_archive(append_body=True)` 支持原地追加合并与合并后敏感扫描，并自动拦截同会话内重复拆分的 `part2 / 下篇 / 第二部分` 提案。
@@ -27,7 +30,7 @@
 - **沙盒进程与令牌边界加固**：
   - 新增非转储 PID-1 守护进程 `docker/sandbox-pid1.py`，通过一次性匿名管道 FD 投递 `SANDBOX_RPC_TOKEN` 与 `JINGHONG_EXEC_TOKEN`（不在环境变量及 `/proc/*/environ` 中暴露），将 `work_dir` 移出 `PYTHONPATH` 防止标准库同名劫持，`sandbox` RPC 在 Docker 内仅放行 `proxy-gateway` 来源 IP（拒绝一切回环与本机访问）。
 
-> 提示：本 Beta 版本更新了 `compose.yaml` 与 `docker/Dockerfile.sandbox`（新增非转储 PID-1 守护进程与内部桥接路由），请执行 `docker compose up -d --build` 重建容器镜像以完整体验源码管理与一键执行能力。
+> 提示：本版本更新了 `compose.yaml` 与 `docker/Dockerfile.sandbox`（新增非转储 PID-1 守护进程与内部桥接路由），请执行 `git pull && docker compose up -d --build` 重建容器镜像以完整启用源码管理与一键执行能力。
 
 ## v1.7.0 · 2026-12-16
 

@@ -1,7 +1,7 @@
 {
   "name": "jinghong-frontend",
   "private": true,
-  "version": "1.7.1-beta.1",
+  "version": "1.7.1",
   "type": "module",
   "scripts": {
     "dev": "vite",
