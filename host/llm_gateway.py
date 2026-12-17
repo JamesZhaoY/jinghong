@@ -10,11 +10,13 @@ Normalizes real-time streaming chat turns, structured Tool Calling, and remote m
 from __future__ import annotations
 
 import contextlib
+import html
 import inspect
 import json
 import logging
 import os
 import random
+import re
 import time
 import urllib.parse
 import uuid
@@ -27,11 +29,42 @@ DeltaCallback = Callable[[str], Any | Awaitable[Any]] | None
 
 logger = logging.getLogger(__name__)
 
-# Transient status codes worth retrying. Everything else in the 4xx/5xx space is
-# either a bug in the request (400/422), a credential problem (401/403), or a
-# condition a retry cannot fix.
-_RETRYABLE_STATUS = frozenset({429, 500, 502, 503, 504})
+# Transient status codes worth retrying (including Cloudflare 520-524 origin/timeout errors
+# and 408 Request Timeout). Everything else in the 4xx/5xx space is either a bug in the
+# request (400/422), a credential problem (401/403), or a condition a retry cannot fix.
+_RETRYABLE_STATUS = frozenset({408, 429, 500, 502, 503, 504, 520, 521, 522, 523, 524})
 _RETRYABLE_EXC = (httpx.TimeoutException, httpx.TransportError)
+_HTML_TITLE_RE = re.compile(r"(?is)<title[^>]*>(.*?)</title>")
+_CF_RAY_RE = re.compile(r"(?is)Ray ID\s*:\s*(?:<[^>]+>\s*)*([0-9a-f]{8,24})")
+
+
+def _summarize_http_error_body(raw_body: str, content_type: str = "") -> str:
+    """Keep JSON/plain error payloads intact while condensing HTML gateway pages (e.g. Cloudflare 524)."""
+    text = (raw_body or "").strip()
+    if not text:
+        return ""
+    low_ct = (content_type or "").lower()
+    low_head = text[:200].lower()
+    looks_html = (
+        "text/html" in low_ct
+        or low_head.startswith("<!doctype html")
+        or low_head.startswith("<html")
+        or ("<html" in low_head and "<head" in low_head)
+    )
+    if not looks_html:
+        return text[:500]
+
+    title_match = _HTML_TITLE_RE.search(text)
+    title = re.sub(r"\s+", " ", html.unescape(title_match.group(1))).strip() if title_match else ""
+    ray_match = _CF_RAY_RE.search(text)
+    ray_id = ray_match.group(1).strip() if ray_match else ""
+    if title:
+        return f"{title} (CF Ray ID: {ray_id})"[:300] if ray_id else title[:300]
+
+    stripped = re.sub(r"(?is)<(script|style|head)[^>]*>.*?</\1>", " ", text)
+    stripped = re.sub(r"<[^>]+>", " ", stripped)
+    stripped = re.sub(r"\s+", " ", html.unescape(stripped)).strip()
+    return stripped[:300] or text[:300]
 
 DEFAULT_MAX_ATTEMPTS = 3
 DEFAULT_BASE_DELAY = 0.5
@@ -145,7 +178,8 @@ async def _post_with_retry(
             await asyncio_sleep(_retry_delay(attempt, base_delay, resp))
             continue
 
-        raise RuntimeError(f"{label} HTTP {resp.status_code}: {resp.text[:500]}")
+        summary = _summarize_http_error_body(resp.text, resp.headers.get("content-type", ""))
+        raise RuntimeError(f"{label} HTTP {resp.status_code}: {summary}")
 
     # Unreachable in practice: every loop branch either returns, raises, or sleeps.
     raise RuntimeError(f"{label} failed after {attempts} attempts: {last_exc}")
@@ -214,8 +248,9 @@ async def _stream_with_retry(
                 continue
 
             err_txt = (await resp.aread()).decode("utf-8", errors="replace")
+            summary = _summarize_http_error_body(err_txt, resp.headers.get("content-type", ""))
             await stream_cm.__aexit__(None, None, None)
-            raise RuntimeError(f"{label} HTTP {resp.status_code}: {err_txt[:500]}")
+            raise RuntimeError(f"{label} HTTP {resp.status_code}: {summary}")
         else:
             raise RuntimeError(f"{label} stream failed after {attempts} attempts: {last_exc}")
 
@@ -378,7 +413,8 @@ class UnifiedLLMGateway:
                 try:
                     resp = await client.get(url, headers=headers)
                     if resp.status_code >= 400:
-                        last_err = f"HTTP {resp.status_code}: {resp.text[:300]}"
+                        summary = _summarize_http_error_body(resp.text, resp.headers.get("content-type", ""))
+                        last_err = f"HTTP {resp.status_code}: {summary[:300]}"
                         continue
                     payload = resp.json()
                     models = self._extract_model_items(payload)
@@ -409,7 +445,8 @@ class UnifiedLLMGateway:
 
         resp = await client.get(url, headers=headers, params=params)
         if resp.status_code >= 400:
-            raise RuntimeError(f"Gemini 模型列表请求失败 (HTTP {resp.status_code}): {resp.text[:300]}")
+            summary = _summarize_http_error_body(resp.text, resp.headers.get("content-type", ""))
+            raise RuntimeError(f"Gemini 模型列表请求失败 (HTTP {resp.status_code}): {summary[:300]}")
         payload = resp.json()
         out: list[ModelCatalogItem] = []
         seen: set[str] = set()

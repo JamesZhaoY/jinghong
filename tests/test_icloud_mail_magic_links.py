@@ -1,0 +1,527 @@
+"""Regression tests for iCloud magic-link extraction, HME sender matching, pickup HTML/links ingestion, and IMAP HME filtering."""
+
+from __future__ import annotations
+
+import asyncio
+import email as py_email
+import time
+from email.mime.multipart import MIMEMultipart
+from email.mime.text import MIMEText
+from pathlib import Path
+from typing import Any
+
+import httpx
+import pytest
+
+from host.maildesk_bridge import (
+    MaildeskScopedGateway,
+    _build_normalized_message,
+    _decode_icloud_hme_sender,
+    _extract_mime_parts,
+    _imap_recipient_matches,
+    _parse_email_timestamp,
+    _sender_matches_keyword,
+    extract_verification_artifacts,
+)
+from host.state_db import HostStateStore
+
+
+def test_extract_verification_artifacts_magic_link_ranking_and_security():
+    raw_html = """
+    <html>
+      <head><style>body { background: url(https://cdn.example.com/bg.png); }</style></head>
+      <body>
+        <img src="https://track.example.com/wf/open?token=pixel_token_123" width="1" height="1" />
+        <p>Click below to sign in:</p>
+        <a data-href="https://noise.example.com/verify-decoy" href="https://chat.sakana.ai/__/auth/action?mode=signIn&amp;oobCode=SAKANA_OOB_42&amp;lang=en">Sign in to Sakana AI</a>
+        <a href="https://chat.sakana.ai/privacy-policy">Privacy</a>
+        <a href="https://chat.sakana.ai/unsubscribe?id=99">Unsubscribe</a>
+        <a href="javascript:alert(1)">Bad JS</a>
+      </body>
+    </html>
+    """
+    art = extract_verification_artifacts(
+        "Sign in to Sakana AI",
+        raw_html,
+        preview="Click below to sign in: Sign in to Sakana AI",
+        extra_links=[
+            "javascript:alert(2)",
+            "mailto:support@sakana.ai",
+            "data:text/html,<script>alert(1)</script>",
+            "https://bad.example.com/has\nnewline",
+            "https://chat.sakana.ai/__/auth/action?mode=signIn&oobCode=SAKANA_OOB_42&lang=en",
+        ],
+    )
+    expected = "https://chat.sakana.ai/__/auth/action?mode=signIn&oobCode=SAKANA_OOB_42&lang=en"
+    assert art["primary_link"] == expected
+    assert art["verification_links"][0] == expected
+    # Noise and unsafe schemes must never appear.
+    for link in art["verification_links"]:
+        assert link.startswith(("http://", "https://"))
+        assert "privacy" not in link
+        assert "unsubscribe" not in link
+        assert "javascript:" not in link
+        assert "mailto:" not in link
+        assert "bg.png" not in link
+
+
+def test_extract_verification_artifacts_combines_multipart_html_and_plain():
+    msg = MIMEMultipart("alternative")
+    msg["Subject"] = "Sign in to Claude"
+    msg["From"] = "no-reply@mail.anthropic.com"
+    msg["To"] = "alias@icloud.com"
+    msg.attach(MIMEText("Use verification code 482910 if asked.\nSign in to Claude\n", "plain", "utf-8"))
+    msg.attach(
+        MIMEText(
+            '<html><body><p>Welcome!</p><a href="https://claude.ai/magic-link#tok_xyz_123">Sign in to Claude</a></body></html>',
+            "html",
+            "utf-8",
+        )
+    )
+
+    html_body, text_body, preview = _extract_mime_parts(msg)
+    normalized = _build_normalized_message(
+        msg_id="m1",
+        folder="inbox",
+        subject="Sign in to Claude",
+        from_addr="no-reply@mail.anthropic.com",
+        received_at="2026-12-17T01:08:17Z",
+        received_epoch=1797469697.0,
+        raw_content=html_body or text_body,
+        preview=preview,
+        include_sanitized_body=True,
+        extra_artifact_text=text_body if (html_body and text_body) else "",
+    )
+    assert normalized["primary_code"] == "482910"
+    assert normalized["primary_link"] == "https://claude.ai/magic-link#tok_xyz_123"
+    # sanitized_body should not duplicate plain text + HTML text.
+    assert normalized["sanitized_body"].count("Sign in to Claude") == 1
+
+
+def test_icloud_hme_sender_decoding_and_keyword_matching():
+    sakana_hme = "noreply_at_chat_sakana_ai_pk517by6ja6dyy_6f1n8045@icloud.com"
+    assert _decode_icloud_hme_sender(sakana_hme) == "noreply@chat.sakana.ai"
+    assert _sender_matches_keyword(sakana_hme, "sakana.ai") is True
+    assert _sender_matches_keyword(sakana_hme, "chat.sakana.ai") is True
+    assert _sender_matches_keyword(sakana_hme, "noreply@chat.sakana.ai") is True
+    assert _sender_matches_keyword(sakana_hme, "sakana") is True
+    assert _sender_matches_keyword(sakana_hme, "openai.com") is False
+
+    hyphen_hme = "no_reply_at_my_app_example_com_sh693167nk466c_37js6006@icloud.com"
+    assert _sender_matches_keyword(hyphen_hme, "no-reply@my-app.example.com") is True
+    assert _sender_matches_keyword(hyphen_hme, "my-app.example.com") is True
+
+    subq_hme = "hello_at_mail_subq_ai_sh693167nk466c_37js6006@icloud.com"
+    assert _sender_matches_keyword(subq_hme, "subq.ai") is True
+    assert _sender_matches_keyword(subq_hme, "hello@mail.subq.ai") is True
+
+    # Non-HME senders must keep strict substring semantics.
+    assert _decode_icloud_hme_sender("alice@gmail.com") == ""
+    assert _sender_matches_keyword("alice@gmail.com", "gmail.com") is True
+    assert _sender_matches_keyword("alice@gmail.com", "alice.gmail.com") is False
+
+
+def test_imap_recipient_matches_hme_headers_and_strict_boundaries():
+    alias = "01_cranial_devout@icloud.com"
+
+    # Apple HME rewrites To to display-only label while storing exact alias in X-iCloud-HME.
+    msg_hme = py_email.message_from_string(
+        f"From: noreply_at_chat_sakana_ai_pk517by6ja6dyy_6f1n8045@icloud.com\r\n"
+        f"To: =?UTF-8?B?6ZqQ6JeP6YKu5Lu25Zyw5Z2A?=\r\n"
+        f"X-iCloud-HME: p={alias}; d=chat.sakana.ai\r\n"
+        f"\r\nBody"
+    )
+    assert _imap_recipient_matches(msg_hme, alias) is True
+
+    # Reject prefix/suffix collisions on X-iCloud-HME and To.
+    msg_fake_hme = py_email.message_from_string(
+        f"To: other@icloud.com\r\nX-iCloud-HME: p={alias}.evil.com; extra={alias}\r\n\r\nBody"
+    )
+    assert _imap_recipient_matches(msg_fake_hme, alias) is False
+
+    msg_orig = py_email.message_from_string(
+        f"To: other@icloud.com\r\nOriginal-Recipient: rfc822; {alias}\r\n\r\nBody"
+    )
+    assert _imap_recipient_matches(msg_orig, alias) is True
+
+    msg_fwd = py_email.message_from_string(
+        f"To: other@icloud.com\r\nX-Forwarded-To: {alias}\r\n\r\nBody"
+    )
+    assert _imap_recipient_matches(msg_fwd, alias) is True
+
+    msg_rcvd_ok = py_email.message_from_string(
+        f"To: other@icloud.com\r\nReceived: from mx.example.com for <{alias}>; Thu, 17 Dec 2026 01:08:17 +0000\r\n\r\nBody"
+    )
+    assert _imap_recipient_matches(msg_rcvd_ok, alias) is True
+
+    msg_rcvd_bad = py_email.message_from_string(
+        f"To: other@icloud.com\r\nReceived: from mx.example.com for <x{alias}.evil>; Thu, 17 Dec 2026 01:08:17 +0000\r\n\r\nBody"
+    )
+    assert _imap_recipient_matches(msg_rcvd_bad, alias) is False
+
+
+def test_parse_email_timestamp_supports_iso_and_rfc2822():
+    ts_iso = _parse_email_timestamp("2026-12-17T09:08:17+08:00")
+    ts_z = _parse_email_timestamp("2026-12-17T01:08:17Z")
+    ts_rfc = _parse_email_timestamp("Thu, 17 Dec 2026 01:08:17 +0000")
+    assert ts_iso > 0
+    assert ts_iso == pytest.approx(ts_z, abs=1.0)
+    assert ts_rfc == pytest.approx(ts_z, abs=1.0)
+    assert _parse_email_timestamp("not-a-date") == 0.0
+
+
+def _seed_icloud_prime_account(store: HostStateStore, email_addr: str, pickup_url: str) -> None:
+    store.upsert_mailbox_credentials(
+        [
+            (
+                email_addr,
+                {
+                    "kind": "icloud_prime",
+                    "prime_account_id": "acc_test",
+                    "pickup_url": pickup_url,
+                },
+            )
+        ]
+    )
+    with store._connect() as conn:
+        conn.execute(
+            """
+            INSERT INTO mail_accounts (email, source, kind, master_email, label, status, has_token, synced_at)
+            VALUES (?, 'icloud', 'icloud_prime', 'acc_test', 'test', 'ready', 1, ?)
+            """,
+            (email_addr, time.time()),
+        )
+
+
+def test_fetch_icloud_pickup_consumes_html_links_sender_hme_and_errors(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    store = HostStateStore(data_dir=tmp_path)
+    gw = MaildeskScopedGateway(store)
+    addr = "01_cranial_devout@icloud.com"
+    pickup_url = "http://127.0.0.1:8081/api/pickup/deadbeef01234567"
+    _seed_icloud_prime_account(store, addr, pickup_url)
+
+    mode = {"case": "html_and_links"}
+
+    class FakeAsyncClient:
+        def __init__(self, *args: Any, **kwargs: Any) -> None:
+            pass
+
+        async def __aenter__(self) -> FakeAsyncClient:
+            return self
+
+        async def __aexit__(self, *args: Any) -> None:
+            return None
+
+        async def get(self, url: str, params: dict[str, Any] | None = None, headers: dict[str, str] | None = None) -> httpx.Response:
+            c = mode["case"]
+            if c == "html_and_links":
+                return httpx.Response(
+                    200,
+                    json={
+                        "success": True,
+                        "data": {
+                            "messages": [
+                                {
+                                    "id": "INBOX:6833",
+                                    "folder": "INBOX",
+                                    "subject": "Sign in to Sakana AI",
+                                    "from": "noreply_at_chat_sakana_ai_pk517by6ja6dyy_6f1n8045@icloud.com",
+                                    "date": "Thu, 17 Dec 2026 01:08:17 +0000",
+                                    "preview": "Hello,\n\nSign in to Sakana AI\n",
+                                    "html": '<html><body><a href="https://chat.sakana.ai/__/auth/action?mode=signIn&amp;oobCode=ABC123">Sign in to Sakana AI</a></body></html>',
+                                    "links": [
+                                        "https://chat.sakana.ai/__/auth/action?mode=signIn&oobCode=ABC123",
+                                        "javascript:alert(1)",
+                                    ],
+                                }
+                            ]
+                        },
+                    },
+                )
+            if c == "links_only":
+                return httpx.Response(
+                    200,
+                    json={
+                        "success": True,
+                        "data": {
+                            "messages": [
+                                {
+                                    "id": "INBOX:6834",
+                                    "folder": "INBOX",
+                                    "subject": "Sign in to Claude",
+                                    "from": "no_reply_at_mail_anthropic_com_pk517by6ja6dyy_6f1n8045@icloud.com",
+                                    "date": "2026-12-17T09:10:00+08:00",
+                                    "preview": "Click the button to sign in to Claude.",
+                                    "links": ["https://claude.ai/magic-link#tok_999"],
+                                }
+                            ]
+                        },
+                    },
+                )
+            if c == "html_only_with_big_style":
+                big_style = "<style>" + ("body { color: #111; }\n" * 40) + "</style>"
+                return httpx.Response(
+                    200,
+                    json={
+                        "success": True,
+                        "data": {
+                            "messages": [
+                                {
+                                    "id": "INBOX:6835",
+                                    "folder": "INBOX",
+                                    "subject": "Magic Login",
+                                    "from": "noreply@example.com",
+                                    "date": "2026-12-17T09:12:00+08:00",
+                                    "html": f'<html><head>{big_style}</head><body><a href="https://app.example.com/auth/magic?t=xyz">Log in now</a></body></html>',
+                                }
+                            ]
+                        },
+                    },
+                )
+            if c == "timeout":
+                raise httpx.ReadTimeout("")
+            if c == "http_503":
+                return httpx.Response(
+                    503,
+                    json={"success": False, "message": "请让邮箱管理员配置 IMAP"},
+                )
+            raise AssertionError(f"unexpected case {c}")
+
+    monkeypatch.setattr(httpx, "AsyncClient", FakeAsyncClient)
+
+    # Case 1: HTML + links + RFC2822 date + Apple HME sender_keyword matching
+    msgs = asyncio.run(gw.fetch_messages(addr, sender_keyword="sakana.ai", include_sanitized_body=True))
+    assert len(msgs) == 1
+    assert msgs[0]["primary_link"] == "https://chat.sakana.ai/__/auth/action?mode=signIn&oobCode=ABC123"
+    assert msgs[0]["received_epoch"] > 0
+    assert all(u.startswith("https://") for u in msgs[0]["verification_links"])
+
+    # Case 2: Links-only response (no html field) still surfaces magic link
+    mode["case"] = "links_only"
+    msgs2 = asyncio.run(gw.fetch_messages(addr, sender_keyword="anthropic.com"))
+    assert len(msgs2) == 1
+    assert msgs2[0]["primary_link"] == "https://claude.ai/magic-link#tok_999"
+
+    # Case 3: HTML-only response with large <style> block strips CSS before preview truncation
+    mode["case"] = "html_only_with_big_style"
+    msgs3 = asyncio.run(gw.fetch_messages(addr, include_sanitized_body=True))
+    assert len(msgs3) == 1
+    assert msgs3[0]["primary_link"] == "https://app.example.com/auth/magic?t=xyz"
+    assert "color: #111" not in msgs3[0]["sanitized_preview"]
+    assert "Log in now" in msgs3[0]["sanitized_preview"]
+
+    # Case 4: Timeout surfaces readable error and persists status='error'
+    mode["case"] = "timeout"
+    with pytest.raises(RuntimeError, match="超时"):
+        asyncio.run(gw.fetch_messages(addr))
+    with store._connect() as conn:
+        row = conn.execute("SELECT status, last_error FROM mail_accounts WHERE email = ?", (addr,)).fetchone()
+    assert row["status"] == "error"
+    assert "超时" in row["last_error"]
+
+    # Case 5: Non-200 error surfaces server message
+    mode["case"] = "http_503"
+    with pytest.raises(RuntimeError, match="请让邮箱管理员配置 IMAP"):
+        asyncio.run(gw.fetch_messages(addr))
+
+
+def test_imap_fetch_sync_targeted_hme_search_and_fallback(monkeypatch: pytest.MonkeyPatch):
+    alias = "01_cranial_devout@icloud.com"
+    raw_hme_email = (
+        f"From: noreply_at_chat_sakana_ai_pk517by6ja6dyy_6f1n8045@icloud.com\r\n"
+        f"To: =?UTF-8?B?6ZqQ6JeP6YKu5Lu25Zyw5Z2A?=\r\n"
+        f"X-iCloud-HME: p={alias}; d=chat.sakana.ai\r\n"
+        f"Subject: Sign in to Sakana AI\r\n"
+        f"Date: Thu, 17 Dec 2026 01:08:17 +0000\r\n"
+        f"Message-ID: <sakana-1@example.com>\r\n"
+        f"MIME-Version: 1.0\r\n"
+        f'Content-Type: multipart/alternative; boundary="b1"\r\n'
+        f"\r\n"
+        f"--b1\r\n"
+        f"Content-Type: text/plain; charset=utf-8\r\n\r\n"
+        f"Sign in to Sakana AI\r\n"
+        f"--b1\r\n"
+        f"Content-Type: text/html; charset=utf-8\r\n\r\n"
+        f'<a href="https://chat.sakana.ai/__/auth/action?mode=signIn&amp;oobCode=IMAP_99">Sign in to Sakana AI</a>\r\n'
+        f"--b1--\r\n"
+    ).encode("utf-8")
+
+    search_calls: list[tuple[Any, ...]] = []
+
+    class FakeIMAP4SSL:
+        def __init__(self, host: str, port: int, timeout: int = 20) -> None:
+            self.folder = ""
+
+        def login(self, user: str, pwd: str) -> tuple[str, list[bytes]]:
+            return "OK", [b"logged in"]
+
+        def select(self, mailbox: str, readonly: bool = True) -> tuple[str, list[bytes]]:
+            self.folder = mailbox.strip('"')
+            return "OK", [b"1"]
+
+        def uid(self, command: str, *args: Any) -> tuple[str, list[Any]]:
+            if command == "SEARCH":
+                search_calls.append((self.folder, args))
+                if self.folder == "INBOX" and "OR" in args:
+                    return "OK", [b"6833"]
+                return "OK", [b""]
+            if command == "FETCH":
+                uid_bytes = args[0]
+                if uid_bytes == b"6833":
+                    return "OK", [(b"6833 (BODY[] {100})", raw_hme_email), b")"]
+            return "NO", []
+
+        def logout(self) -> tuple[str, list[bytes]]:
+            return "BYE", []
+
+    import imaplib
+
+    monkeypatch.setattr(imaplib, "IMAP4_SSL", FakeIMAP4SSL)
+
+    results = MaildeskScopedGateway._imap_fetch_sync(
+        target_email=alias,
+        master_email="master@icloud.com",
+        app_password="xxxx-xxxx-xxxx-xxxx",
+        imap_host="imap.mail.me.com",
+        imap_port=993,
+        top=5,
+        include_sanitized_body=True,
+    )
+    assert len(results) == 1
+    assert results[0]["primary_link"] == "https://chat.sakana.ai/__/auth/action?mode=signIn&oobCode=IMAP_99"
+    # Verify targeted OR search was issued for INBOX and broad fallback was skipped once matched.
+    inbox_searches = [args for folder, args in search_calls if folder == "INBOX"]
+    assert len(inbox_searches) == 1
+    assert "OR" in inbox_searches[0]
+
+
+def test_imap_fetch_sync_falls_back_to_broad_scan_when_targeted_empty(monkeypatch: pytest.MonkeyPatch):
+    alias = "02_fallback_alias@icloud.com"
+    raw_fwd_email = (
+        f"From: noreply@example.com\r\n"
+        f"To: master@icloud.com\r\n"
+        f"X-Original-To: {alias}\r\n"
+        f"Subject: Verify login\r\n"
+        f"Date: Thu, 17 Dec 2026 02:00:00 +0000\r\n"
+        f"Message-ID: <fallback-1@example.com>\r\n"
+        f"Content-Type: text/html; charset=utf-8\r\n"
+        f"\r\n"
+        f'<a href="https://example.com/login?token=FALLBACK_77">Sign in</a>\r\n'
+    ).encode("utf-8")
+
+    search_calls: list[tuple[Any, ...]] = []
+
+    class FakeIMAPFallback:
+        def __init__(self, host: str, port: int, timeout: int = 20) -> None:
+            self.folder = ""
+
+        def login(self, user: str, pwd: str) -> tuple[str, list[bytes]]:
+            return "OK", [b"logged in"]
+
+        def select(self, mailbox: str, readonly: bool = True) -> tuple[str, list[bytes]]:
+            self.folder = mailbox.strip('"')
+            return "OK", [b"1"]
+
+        def uid(self, command: str, *args: Any) -> tuple[str, list[Any]]:
+            if command == "SEARCH":
+                search_calls.append((self.folder, args))
+                if self.folder == "INBOX" and "OR" in args:
+                    return "OK", [b""]
+                if self.folder == "INBOX":
+                    return "OK", [b"7001"]
+                return "OK", [b""]
+            if command == "FETCH" and args[0] == b"7001":
+                return "OK", [(b"7001 (BODY[] {100})", raw_fwd_email), b")"]
+            return "NO", []
+
+        def logout(self) -> tuple[str, list[bytes]]:
+            return "BYE", []
+
+    import imaplib
+
+    monkeypatch.setattr(imaplib, "IMAP4_SSL", FakeIMAPFallback)
+
+    results = MaildeskScopedGateway._imap_fetch_sync(
+        target_email=alias,
+        master_email="master@icloud.com",
+        app_password="xxxx-xxxx-xxxx-xxxx",
+        imap_host="imap.mail.me.com",
+        imap_port=993,
+        top=5,
+        include_sanitized_body=False,
+    )
+    assert len(results) == 1
+    assert results[0]["primary_link"] == "https://example.com/login?token=FALLBACK_77"
+    inbox_searches = [args for folder, args in search_calls if folder == "INBOX"]
+    assert len(inbox_searches) == 2
+    assert "OR" in inbox_searches[0]
+
+
+def test_fetch_icloud_prime_inbox_endpoint_consumes_html_and_handles_timeout(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    store = HostStateStore(data_dir=tmp_path)
+    gw = MaildeskScopedGateway(store)
+    addr = "03_prime_only@icloud.com"
+    store.upsert_mailbox_credentials(
+        [(addr, {"kind": "icloud_prime", "prime_account_id": "acc_1", "pickup_url": ""})]
+    )
+    with store._connect() as conn:
+        conn.execute(
+            """
+            INSERT INTO mail_accounts (email, source, kind, master_email, label, status, has_token, synced_at)
+            VALUES (?, 'icloud', 'icloud_prime', 'acc_1', 'prime', 'ready', 1, ?)
+            """,
+            (addr, time.time()),
+        )
+
+    state = {"timeout": False}
+
+    class FakePrimeClient:
+        def __init__(self, *args: Any, **kwargs: Any) -> None:
+            pass
+
+        async def __aenter__(self) -> FakePrimeClient:
+            return self
+
+        async def __aexit__(self, *args: Any) -> None:
+            return None
+
+        async def get(self, url: str, params: dict[str, Any] | None = None, headers: dict[str, str] | None = None) -> httpx.Response:
+            assert url.endswith("/api/inbox")
+            assert (params or {}).get("folder") == "all"
+            assert (params or {}).get("body") == "1"
+            if state["timeout"]:
+                raise httpx.ConnectTimeout("")
+            return httpx.Response(
+                200,
+                json={
+                    "success": True,
+                    "data": {
+                        "messages": [
+                            {
+                                "id": "INBOX:99",
+                                "folder": "INBOX",
+                                "subject": "Sign in",
+                                "from": "noreply_at_chat_sakana_ai_pk517by6ja6dyy_6f1n8045@icloud.com",
+                                "date": "2026-12-17T09:30:00+08:00",
+                                "preview": "Sign in to Sakana AI",
+                                "body_html": '<a href="https://chat.sakana.ai/__/auth/action?mode=signIn&amp;oobCode=PRIME_88">Sign in</a>',
+                            }
+                        ]
+                    },
+                },
+            )
+
+    monkeypatch.setattr(httpx, "AsyncClient", FakePrimeClient)
+
+    msgs = asyncio.run(gw.fetch_messages(addr, sender_keyword="chat.sakana.ai"))
+    assert len(msgs) == 1
+    assert msgs[0]["primary_link"] == "https://chat.sakana.ai/__/auth/action?mode=signIn&oobCode=PRIME_88"
+
+    state["timeout"] = True
+    with pytest.raises(RuntimeError, match="超时"):
+        asyncio.run(gw.fetch_messages(addr))
+

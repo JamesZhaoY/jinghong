@@ -106,18 +106,203 @@ _OTP_CONTEXT_RE = re.compile(
 )
 _STANDALONE_6DIGIT_RE = re.compile(r"(?<![\d#&])\b(\d{6})\b(?![\d])")
 _URL_RE = re.compile(r"https?://[^\s<>\"')\]]+", re.IGNORECASE)
-_UNSUBSCRIBE_NOISE = (
+_ANCHOR_HREF_RE = re.compile(
+    r"""(?is)<a\b[^>]*\shref\s*=\s*(?:"([^"]+)"|'([^']+)'|([^\s"'<>]+))"""
+)
+_VERIFICATION_LINK_KEYWORDS = (
+    "verify",
+    "confirm",
+    "activate",
+    "token",
+    "code",
+    "oobcode",
+    "auth",
+    "magic",
+    "signin",
+    "sign-in",
+    "sign_in",
+    "login",
+    "log-in",
+    "log_in",
+    "ticket",
+    "emaillink",
+    "action",
+    "callback",
+)
+_STATIC_ASSET_EXTS = (
+    ".png",
+    ".jpg",
+    ".jpeg",
+    ".gif",
+    ".svg",
+    ".webp",
+    ".ico",
+    ".css",
+    ".woff",
+    ".woff2",
+)
+_NOISE_HOSTS = frozenset(
+    {
+        "w3.org",
+        "www.w3.org",
+        "schemas.microsoft.com",
+        "schema.org",
+        "www.schema.org",
+        "fonts.googleapis.com",
+        "fonts.gstatic.com",
+    }
+)
+_NOISE_PATH_TOKENS = (
     "unsubscribe",
     "privacy",
     "terms",
-    "mailto:",
-    "w3.org",
-    "schemas.microsoft.com",
-    ".png",
-    ".jpg",
-    ".gif",
-    ".css",
+    "preferences-center",
+    "email-preferences",
 )
+_ICLOUD_HME_RELAY_DOMAINS = frozenset({"icloud.com", "me.com", "mac.com"})
+_ICLOUD_HME_SUFFIX_RE = re.compile(r"_[a-z0-9]{8,}_[a-z0-9]{6,}$", re.IGNORECASE)
+_IMAP_RECIPIENT_HEADERS = (
+    "To",
+    "Cc",
+    "Delivered-To",
+    "Original-Recipient",
+    "X-Original-To",
+    "Envelope-To",
+    "X-Forwarded-To",
+    "X-Apple-HME",
+)
+
+
+def _normalize_verification_url(raw_url: str, *, strip_trailing_punct: bool = True) -> str:
+    """Unescape and validate an http(s) URL; returns empty string if unsafe or malformed."""
+    clean = html.unescape(str(raw_url or "")).strip()
+    if strip_trailing_punct:
+        clean = clean.rstrip(".,;:'\"!)")
+    if not clean:
+        return ""
+    if any(ord(ch) < 0x20 or ord(ch) == 0x7F or ch.isspace() for ch in clean):
+        return ""
+    try:
+        parsed = urllib.parse.urlsplit(clean)
+    except ValueError:
+        return ""
+    if (parsed.scheme or "").lower() not in ("http", "https") or not parsed.netloc:
+        return ""
+    return clean
+
+
+def _is_noise_url(url: str) -> bool:
+    """Filter out obvious boilerplate, static asset, and unsubscribe/policy links."""
+    low = url.lower()
+    if "unsubscribe" in low or "mailto:" in low:
+        return True
+    try:
+        parsed = urllib.parse.urlsplit(low)
+    except ValueError:
+        return True
+    host = (parsed.hostname or "").strip()
+    path = parsed.path or ""
+    if host in _NOISE_HOSTS:
+        return True
+    if path.endswith(_STATIC_ASSET_EXTS):
+        return True
+    host_and_path = f"{host}{path}"
+    if any(tok in host_and_path for tok in _NOISE_PATH_TOKENS):
+        return True
+    return False
+
+
+def _decode_icloud_hme_sender(from_addr: str) -> str:
+    """Decode Apple Hide My Email relay senders like `noreply_at_chat_sakana_ai_xxx_yyy@icloud.com`
+    back to an approximate original address (`noreply@chat.sakana.ai`) for keyword matching.
+    """
+    _, parsed_addr = py_email.utils.parseaddr(from_addr or "")
+    addr = (parsed_addr or from_addr or "").strip().lower()
+    if "@" not in addr:
+        return ""
+    local, domain = addr.rsplit("@", 1)
+    if domain not in _ICLOUD_HME_RELAY_DOMAINS or "_at_" not in local:
+        return ""
+    raw_local, raw_rest = local.split("_at_", 1)
+    if not raw_local or not raw_rest:
+        return ""
+    raw_domain = _ICLOUD_HME_SUFFIX_RE.sub("", raw_rest).strip("_")
+    if not raw_domain:
+        return ""
+    return f"{raw_local}@{raw_domain.replace('_', '.')}"
+
+
+def _sender_matches_keyword(from_addr: str, keyword: str) -> bool:
+    """Match `sender_keyword` against raw sender or Apple Hide My Email decoded sender."""
+    kw = (keyword or "").strip().lower()
+    if not kw:
+        return True
+    raw_from = (from_addr or "").strip().lower()
+    if kw in raw_from:
+        return True
+    decoded = _decode_icloud_hme_sender(raw_from)
+    if not decoded:
+        return False
+    if kw in decoded:
+        return True
+    # Apple HME folds both `.` and `-` into `_` in the relay local-part.
+    kw_norm = re.sub(r"[-_.]+", ".", kw)
+    dec_norm = re.sub(r"[-_.]+", ".", decoded)
+    return kw_norm in dec_norm
+
+
+def _parse_email_timestamp(raw_date: str) -> float:
+    """Parse ISO-8601 / RFC-3339 or RFC-2822 email date string into UTC epoch seconds."""
+    s = (raw_date or "").strip()
+    if not s:
+        return 0.0
+    try:
+        dt = datetime.fromisoformat(s.replace("Z", "+00:00"))
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return dt.timestamp()
+    except Exception:
+        pass
+    try:
+        dt = py_email.utils.parsedate_to_datetime(s)
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return dt.timestamp()
+    except Exception:
+        return 0.0
+
+
+def _imap_recipient_matches(parsed_msg: py_email.message.Message, target_low: str) -> bool:
+    """Verify whether a parsed MIME message was addressed/forwarded to `target_low` (including iCloud HME)."""
+    if not target_low:
+        return True
+    for raw_hme in parsed_msg.get_all("X-iCloud-HME") or []:
+        first_field = str(raw_hme).split(";", 1)[0].strip()
+        if first_field.lower().startswith("p="):
+            if first_field[2:].strip().lower() == target_low:
+                return True
+    for hdr_name in _IMAP_RECIPIENT_HEADERS:
+        raw_vals = parsed_msg.get_all(hdr_name) or []
+        if not raw_vals:
+            continue
+        cleaned_vals: list[str] = []
+        for rv in raw_vals:
+            dec = _decode_mime_header(str(rv))
+            # Handle RFC 3461 `Original-Recipient: rfc822; alias@icloud.com`.
+            if dec.lower().startswith("rfc822;"):
+                dec = dec.split(";", 1)[1].strip()
+            cleaned_vals.append(dec)
+        for _, addr in py_email.utils.getaddresses(cleaned_vals):
+            if addr.strip().lower() == target_low:
+                return True
+    boundary_re = re.compile(
+        rf"(?<![a-z0-9._%+-]){re.escape(target_low)}(?![a-z0-9.-])",
+        re.IGNORECASE,
+    )
+    for rec in parsed_msg.get_all("Received") or []:
+        if boundary_re.search(str(rec)):
+            return True
+    return False
 
 
 def strip_and_sanitize_email_html(raw_html_or_text: str, max_chars: int = 3500) -> str:
@@ -138,26 +323,61 @@ def strip_and_sanitize_email_html(raw_html_or_text: str, max_chars: int = 3500) 
     return f"<UNTRUSTED_EMAIL_DATA>\n{clipped}\n</UNTRUSTED_EMAIL_DATA>"
 
 
-def extract_verification_artifacts(subject: str, raw_body: str, preview: str = "") -> dict[str, Any]:
+def extract_verification_artifacts(
+    subject: str,
+    raw_body: str,
+    preview: str = "",
+    *,
+    extra_links: list[str] | None = None,
+    extra_text: str = "",
+) -> dict[str, Any]:
     """Deterministically extract OTP codes and verification URLs without exposing raw HTML to the LLM."""
-    combined_plain = strip_and_sanitize_email_html(f"{subject}\n{preview}\n{raw_body}", max_chars=20000)
+    combined_plain = strip_and_sanitize_email_html(
+        f"{subject}\n{preview}\n{extra_text}\n{raw_body}",
+        max_chars=25000,
+    )
     urls: list[str] = []
+    anchor_urls: set[str] = set()
     seen_urls: set[str] = set()
-    for candidate in _URL_RE.findall(f"{raw_body}\n{preview}"):
-        clean_u = html.unescape(candidate).rstrip(".,;:'\"!)")
-        low = clean_u.lower()
-        if any(n in low for n in _UNSUBSCRIBE_NOISE):
-            continue
+
+    def _add_url(raw_candidate: str, *, is_anchor: bool, strip_trailing_punct: bool) -> None:
+        clean_u = _normalize_verification_url(raw_candidate, strip_trailing_punct=strip_trailing_punct)
+        if not clean_u or _is_noise_url(clean_u):
+            return
+        if is_anchor:
+            anchor_urls.add(clean_u)
         if clean_u not in seen_urls:
             seen_urls.add(clean_u)
             urls.append(clean_u)
 
-    ranked_urls = sorted(
-        urls,
-        key=lambda u: 0
-        if any(k in u.lower() for k in ("verify", "confirm", "activate", "token", "code", "oobcode", "auth", "magic"))
-        else 1,
-    )
+    url_scan_blob = f"{raw_body}\n{extra_text}\n{preview}"
+    # 1. Extract explicit <a href="..."> links first so magic-link buttons outrank embedded img/css URLs.
+    for match in _ANCHOR_HREF_RE.finditer(url_scan_blob):
+        href = match.group(1) or match.group(2) or match.group(3) or ""
+        _add_url(href, is_anchor=True, strip_trailing_punct=False)
+
+    # 2. Merge pre-extracted links (e.g., from iCloud Prime's `links` field) with strict scheme validation.
+    for link in extra_links or []:
+        if isinstance(link, str):
+            _add_url(link, is_anchor=True, strip_trailing_punct=False)
+
+    # 3. Scan raw text/HTML for any remaining bare URLs.
+    for candidate in _URL_RE.findall(url_scan_blob):
+        _add_url(candidate, is_anchor=False, strip_trailing_punct=True)
+
+    def _rank_url(u: str) -> int:
+        low = u.lower()
+        has_kw = any(k in low for k in _VERIFICATION_LINK_KEYWORDS)
+        in_anchor = u in anchor_urls
+        if in_anchor and has_kw:
+            return 0
+        if has_kw:
+            return 1
+        if in_anchor:
+            return 2
+        return 3
+
+    ranked_urls = sorted(urls, key=_rank_url)
 
     codes: list[str] = []
     for m in _OTP_CONTEXT_RE.finditer(combined_plain):
@@ -213,8 +433,8 @@ def _decode_mime_header(raw_val: str | None) -> str:
     return "".join(parts).strip()
 
 
-def _extract_mime_body(msg: py_email.message.Message) -> tuple[str, str]:
-    """Return `(raw_html_or_text, plain_preview)` from a parsed MIME email message."""
+def _extract_mime_parts(msg: py_email.message.Message) -> tuple[str, str, str]:
+    """Return `(html_body, text_body, plain_preview)` from a parsed MIME email message."""
     html_parts: list[str] = []
     text_parts: list[str] = []
 
@@ -251,12 +471,19 @@ def _extract_mime_body(msg: py_email.message.Message) -> tuple[str, str]:
             else:
                 text_parts.append(decoded)
 
-    combined_raw = "\n".join(html_parts or text_parts)
-    plain_preview = ("\n".join(text_parts)).strip()[:400]
+    html_body = "\n".join(html_parts)
+    text_body = "\n".join(text_parts)
+    plain_preview = text_body.strip()[:400]
     if not plain_preview and html_parts:
         plain_preview = re.sub(r"<[^>]+>", " ", html_parts[0])
         plain_preview = re.sub(r"\s+", " ", html.unescape(plain_preview)).strip()[:400]
-    return combined_raw, plain_preview
+    return html_body, text_body, plain_preview
+
+
+def _extract_mime_body(msg: py_email.message.Message) -> tuple[str, str]:
+    """Return `(raw_html_or_text, plain_preview)` from a parsed MIME email message."""
+    html_body, text_body, plain_preview = _extract_mime_parts(msg)
+    return html_body or text_body, plain_preview
 
 
 def _build_normalized_message(
@@ -270,8 +497,16 @@ def _build_normalized_message(
     raw_content: str,
     preview: str,
     include_sanitized_body: bool,
+    extra_links: list[str] | None = None,
+    extra_artifact_text: str = "",
 ) -> dict[str, Any]:
-    artifacts = extract_verification_artifacts(subject, raw_content, preview)
+    artifacts = extract_verification_artifacts(
+        subject,
+        raw_content,
+        preview,
+        extra_links=extra_links,
+        extra_text=extra_artifact_text,
+    )
     entry: dict[str, Any] = {
         "id": msg_id,
         "folder": folder,
@@ -615,6 +850,7 @@ class MaildeskScopedGateway:
             recv_ts = 0.0
             recv_iso = ""
             raw_content = ""
+            extra_artifact_text = ""
             preview = ""
 
             if raw_text:
@@ -635,7 +871,9 @@ class MaildeskScopedGateway:
                         recv_iso = dt_utc.isoformat().replace("+00:00", "Z")
                     except Exception:
                         recv_ts = 0.0
-                raw_content, preview = _extract_mime_body(parsed_msg)
+                html_body, text_body, preview = _extract_mime_parts(parsed_msg)
+                raw_content = html_body or text_body
+                extra_artifact_text = text_body if (html_body and text_body) else ""
                 if not raw_content and not preview:
                     raw_content = raw_text[:4000]
                     preview = raw_text[:400]
@@ -664,6 +902,7 @@ class MaildeskScopedGateway:
                     raw_content=raw_content,
                     preview=preview,
                     include_sanitized_body=include_sanitized_body,
+                    extra_artifact_text=extra_artifact_text,
                 )
             )
         return out
@@ -1387,85 +1626,103 @@ class MaildeskScopedGateway:
                 sel_status, _ = conn.select(f'"{folder_name}"', readonly=True)
                 if sel_status != "OK":
                     continue
-                st, search_data = conn.uid("SEARCH", None, f"(SINCE {imap_since})")
-                if st != "OK" or not search_data or not search_data[0]:
-                    st, search_data = conn.uid("SEARCH", None, "ALL")
-                if st != "OK" or not search_data or not search_data[0]:
-                    continue
+                uids: list[bytes] = []
+                used_targeted_search = False
+                if filter_by_alias and target_low and not any(ch in target_low for ch in ('"', "\\", "\r", "\n")):
+                    try:
+                        t_st, t_data = conn.uid(
+                            "SEARCH",
+                            None,
+                            "SINCE",
+                            imap_since,
+                            "OR",
+                            f'(TO "{target_low}")',
+                            f'(HEADER X-iCloud-HME "{target_low}")',
+                        )
+                        if t_st == "OK" and t_data and t_data[0]:
+                            uids = t_data[0].split()
+                            used_targeted_search = True
+                    except Exception:
+                        uids = []
 
-                uids = search_data[0].split()
-                scan_window = max(top * 4, 35) if filter_by_alias else top
-                recent_uids = list(reversed(uids[-scan_window:]))
-
-                folder_matches = 0
-                for uid_bytes in recent_uids:
-                    if folder_matches >= top:
-                        break
-                    f_st, msg_parts = conn.uid("FETCH", uid_bytes, "(BODY.PEEK[])")
-                    if f_st != "OK" or not msg_parts:
-                        continue
-                    raw_bytes = b""
-                    for part in msg_parts:
-                        if isinstance(part, tuple) and isinstance(part[1], (bytes, bytearray)):
-                            raw_bytes = bytes(part[1])
+                def _fetch_folder_uids(cand_uids: list[bytes], limit_window: int) -> int:
+                    matched_cnt = 0
+                    recent = list(reversed(cand_uids[-limit_window:]))
+                    for uid_bytes in recent:
+                        if matched_cnt >= top:
                             break
-                    if not raw_bytes:
-                        continue
-
-                    parsed_msg = py_email.message_from_bytes(raw_bytes)
-                    if filter_by_alias:
-                        rcpt_blob = " ".join(
-                            [
-                                str(parsed_msg.get("To") or ""),
-                                str(parsed_msg.get("Cc") or ""),
-                                str(parsed_msg.get("Delivered-To") or ""),
-                                str(parsed_msg.get("Original-Recipient") or ""),
-                                str(parsed_msg.get("X-Original-To") or ""),
-                                " ".join(str(x) for x in (parsed_msg.get_all("Received") or [])),
-                            ]
-                        ).lower()
-                        if target_low not in rcpt_blob:
+                        f_st, msg_parts = conn.uid("FETCH", uid_bytes, "(BODY.PEEK[])")
+                        if f_st != "OK" or not msg_parts:
+                            continue
+                        raw_bytes = b""
+                        for part in msg_parts:
+                            if isinstance(part, tuple) and isinstance(part[1], (bytes, bytearray)):
+                                raw_bytes = bytes(part[1])
+                                break
+                        if not raw_bytes:
                             continue
 
-                    uid_str = uid_bytes.decode("ascii", errors="ignore")
-                    msg_id = str(parsed_msg.get("Message-ID") or f"{folder_name}:{uid_str}").strip()
-                    if msg_id in seen_keys:
-                        continue
-                    seen_keys.add(msg_id)
+                        parsed_msg = py_email.message_from_bytes(raw_bytes)
+                        if filter_by_alias and not _imap_recipient_matches(parsed_msg, target_low):
+                            continue
 
-                    subj = _decode_mime_header(parsed_msg.get("Subject"))
-                    from_raw = _decode_mime_header(parsed_msg.get("From"))
-                    _, from_addr = py_email.utils.parseaddr(from_raw)
-                    from_display = from_addr or from_raw
+                        uid_str = uid_bytes.decode("ascii", errors="ignore")
+                        msg_id = str(parsed_msg.get("Message-ID") or f"{folder_name}:{uid_str}").strip()
+                        if msg_id in seen_keys:
+                            continue
+                        seen_keys.add(msg_id)
 
-                    date_hdr = parsed_msg.get("Date") or ""
-                    recv_ts = 0.0
-                    recv_iso = date_hdr
-                    if date_hdr:
-                        try:
-                            dt = py_email.utils.parsedate_to_datetime(date_hdr)
-                            if dt.tzinfo is None:
-                                dt = dt.replace(tzinfo=timezone.utc)
-                            recv_ts = dt.timestamp()
-                            recv_iso = dt.astimezone(timezone.utc).isoformat().replace("+00:00", "Z")
-                        except Exception:
-                            recv_ts = 0.0
+                        subj = _decode_mime_header(parsed_msg.get("Subject"))
+                        from_raw = _decode_mime_header(parsed_msg.get("From"))
+                        _, from_addr = py_email.utils.parseaddr(from_raw)
+                        from_display = from_addr or from_raw
 
-                    raw_content, preview = _extract_mime_body(parsed_msg)
-                    results.append(
-                        _build_normalized_message(
-                            msg_id=f"{folder_name}:{uid_str}",
-                            folder=folder_label,
-                            subject=subj,
-                            from_addr=from_display,
-                            received_at=recv_iso,
-                            received_epoch=recv_ts,
-                            raw_content=raw_content,
-                            preview=preview,
-                            include_sanitized_body=include_sanitized_body,
+                        date_hdr = parsed_msg.get("Date") or ""
+                        recv_ts = 0.0
+                        recv_iso = date_hdr
+                        if date_hdr:
+                            try:
+                                dt = py_email.utils.parsedate_to_datetime(date_hdr)
+                                if dt.tzinfo is None:
+                                    dt = dt.replace(tzinfo=timezone.utc)
+                                recv_ts = dt.timestamp()
+                                recv_iso = dt.astimezone(timezone.utc).isoformat().replace("+00:00", "Z")
+                            except Exception:
+                                recv_ts = 0.0
+
+                        html_body, text_body, preview = _extract_mime_parts(parsed_msg)
+                        raw_content = html_body or text_body
+                        extra_artifact_text = text_body if (html_body and text_body) else ""
+                        results.append(
+                            _build_normalized_message(
+                                msg_id=f"{folder_name}:{uid_str}",
+                                folder=folder_label,
+                                subject=subj,
+                                from_addr=from_display,
+                                received_at=recv_iso,
+                                received_epoch=recv_ts,
+                                raw_content=raw_content,
+                                preview=preview,
+                                include_sanitized_body=include_sanitized_body,
+                                extra_artifact_text=extra_artifact_text,
+                            )
                         )
-                    )
-                    folder_matches += 1
+                        matched_cnt += 1
+                    return matched_cnt
+
+                folder_matches = 0
+                if used_targeted_search and uids:
+                    folder_matches = _fetch_folder_uids(uids, max(top * 3, 30))
+
+                if folder_matches == 0:
+                    st, search_data = conn.uid("SEARCH", None, f"(SINCE {imap_since})")
+                    if st != "OK" or not search_data or not search_data[0]:
+                        st, search_data = conn.uid("SEARCH", None, "ALL")
+                    if st != "OK" or not search_data or not search_data[0]:
+                        continue
+                    broad_uids = search_data[0].split()
+                    scan_window = max(top * 6, 80) if filter_by_alias else top
+                    _fetch_folder_uids(broad_uids, scan_window)
         finally:
             try:
                 conn.logout()
@@ -1500,32 +1757,50 @@ class MaildeskScopedGateway:
                 raise RuntimeError(f"iCloud 取件链接不安全: {exc}") from exc
             pick_host = (parsed_pick.hostname or "").strip().lower()
             use_trust_env = pick_host not in ("127.0.0.1", "localhost", "::1", "host.docker.internal")
-            async with httpx.AsyncClient(timeout=20.0, trust_env=use_trust_env, follow_redirects=False) as client:
-                resp = await client.get(
-                    pickup_url,
-                    params={"limit": str(min(max(top, 1), 30)), "days": "14", "body": "1", "format": "json"},
-                )
+            try:
+                async with httpx.AsyncClient(timeout=30.0, trust_env=use_trust_env, follow_redirects=False) as client:
+                    resp = await client.get(
+                        pickup_url,
+                        params={"limit": str(min(max(top, 1), 30)), "days": "14", "body": "1", "format": "json"},
+                    )
+            except httpx.TimeoutException as exc:
+                raise RuntimeError(f"iCloud 取件链接请求超时 ({type(exc).__name__})，请稍后重试") from exc
+            except httpx.HTTPError as exc:
+                detail = str(exc).strip() or type(exc).__name__
+                raise RuntimeError(f"iCloud 取件链接网络请求失败: {detail}") from exc
             payload = self._parse_json_dict(resp, context="iCloud 取件链接请求失败：")
-            if resp.status_code != 200:
-                raise RuntimeError(f"iCloud 取件链接请求失败 ({resp.status_code})")
+            if resp.status_code != 200 or payload.get("success") is False:
+                detail = str(payload.get("message") or "").strip()
+                raise RuntimeError(
+                    f"iCloud 取件链接请求失败 ({resp.status_code}): {detail}"
+                    if detail
+                    else f"iCloud 取件链接请求失败 ({resp.status_code})"
+                )
             data_obj = payload.get("data") if "data" in payload else payload
             raw_messages = (data_obj.get("messages") if isinstance(data_obj, dict) else None) or []
         elif prime_acc_id:
             raw_base = self._raw_icloud_prime_url
             eff_url = self._docker_host_url(raw_base)
             headers = self._icloud_prime_headers(base_url=raw_base, target_url=eff_url)
-            async with httpx.AsyncClient(timeout=20.0, trust_env=False, follow_redirects=False) as client:
-                resp = await client.get(
-                    f"{eff_url}/api/inbox",
-                    params={
-                        "account_id": prime_acc_id,
-                        "alias": email_addr,
-                        "limit": str(min(max(top, 1), 30)),
-                        "days": "14",
-                        "body": "1",
-                    },
-                    headers=headers,
-                )
+            try:
+                async with httpx.AsyncClient(timeout=30.0, trust_env=False, follow_redirects=False) as client:
+                    resp = await client.get(
+                        f"{eff_url}/api/inbox",
+                        params={
+                            "account_id": prime_acc_id,
+                            "alias": email_addr,
+                            "folder": "all",
+                            "limit": str(min(max(top, 1), 30)),
+                            "days": "14",
+                            "body": "1",
+                        },
+                        headers=headers,
+                    )
+            except httpx.TimeoutException as exc:
+                raise RuntimeError(f"iCloud Prime 取件请求超时 ({type(exc).__name__})，请稍后重试") from exc
+            except httpx.HTTPError as exc:
+                detail = str(exc).strip() or type(exc).__name__
+                raise RuntimeError(f"iCloud Prime 取件网络请求失败: {detail}") from exc
             payload = self._parse_json_dict(resp, context="iCloud Prime 取件失败：")
             if resp.status_code != 200 or not payload.get("success"):
                 raise RuntimeError(payload.get("message") or f"iCloud Prime 取件失败 ({resp.status_code})")
@@ -1548,18 +1823,32 @@ class MaildeskScopedGateway:
                 _, parsed_f = py_email.utils.parseaddr(str(from_field or ""))
                 from_addr = parsed_f or str(from_field or "")
             recv_str = str(row.get("date") or row.get("receivedDateTime") or "")
-            recv_ts = 0.0
-            if recv_str:
-                try:
-                    recv_ts = datetime.fromisoformat(recv_str.replace("Z", "+00:00")).timestamp()
-                except Exception:
-                    recv_ts = 0.0
+            recv_ts = _parse_email_timestamp(recv_str)
+
             body_val = row.get("body")
             if isinstance(body_val, dict):
-                raw_content = str(body_val.get("content") or "")
+                body_text = str(body_val.get("content") or "")
             else:
-                raw_content = str(body_val or row.get("preview") or row.get("bodyPreview") or "")
-            preview = str(row.get("preview") or row.get("bodyPreview") or raw_content[:300])
+                body_text = str(body_val or "")
+
+            html_val = row.get("html") or row.get("body_html") or row.get("html_body")
+            if isinstance(html_val, dict):
+                html_content = str(html_val.get("content") or "")
+            else:
+                html_content = str(html_val or "")
+
+            preview = str(row.get("preview") or row.get("bodyPreview") or "")
+            raw_content = html_content or body_text or preview
+            extra_artifact_text = "\n".join(
+                part for part in (body_text, preview) if part and part != raw_content
+            )
+
+            raw_links = row.get("links") or row.get("verification_links") or []
+            extra_links = (
+                [str(u).strip() for u in raw_links if isinstance(u, str) and u.strip()]
+                if isinstance(raw_links, list)
+                else []
+            )
             out.append(
                 _build_normalized_message(
                     msg_id=str(row.get("id") or row.get("uid") or uuid.uuid4().hex[:8]),
@@ -1571,6 +1860,8 @@ class MaildeskScopedGateway:
                     raw_content=raw_content,
                     preview=preview,
                     include_sanitized_body=include_sanitized_body,
+                    extra_links=extra_links,
+                    extra_artifact_text=extra_artifact_text,
                 )
             )
 
@@ -1685,12 +1976,16 @@ class MaildeskScopedGateway:
                 self.store.update_mailbox_status(addr, status="error", last_error=str(exc))
                 raise RuntimeError(f"iCloud IMAP 取件失败: {exc}") from exc
         elif kind in ("icloud_pickup", "icloud_prime"):
-            collected = await self._fetch_icloud_pickup_or_prime(
-                addr,
-                cred,
-                top=top,
-                include_sanitized_body=include_sanitized_body,
-            )
+            try:
+                collected = await self._fetch_icloud_pickup_or_prime(
+                    addr,
+                    cred,
+                    top=top,
+                    include_sanitized_body=include_sanitized_body,
+                )
+            except Exception as exc:
+                self.store.update_mailbox_status(addr, status="error", last_error=str(exc))
+                raise
         elif kind in ("cf_temp_email", "cf_temp_email_jwt"):
             try:
                 collected = await self._fetch_cf_temp_email(
@@ -1731,7 +2026,7 @@ class MaildeskScopedGateway:
                 continue
             if subject_keyword and subject_keyword.lower() not in (item.get("subject") or "").lower():
                 continue
-            if sender_keyword and sender_keyword.lower() not in (item.get("from") or "").lower():
+            if sender_keyword and not _sender_matches_keyword(str(item.get("from") or ""), sender_keyword):
                 continue
             filtered.append(item)
 
