@@ -3,6 +3,26 @@
 本文件记录 `jinghong` 的版本变更。每次发布同时在 GitHub Releases 打标签，
 应用内的「版本与环境 → 版本更新日志」会读取本文件。
 
+## v1.7.2 · 2026-12-17
+
+**iCloud 隐藏邮箱魔法链接提取与发件人匹配修复、原生 IMAP `X-iCloud-HME` 加固及上游模型网关 Cloudflare HTTP 52x 自动重试与诊断优化**
+
+### 修复
+
+- **iCloud 魔法链接提取全链路兼容（[host/maildesk_bridge.py](host/maildesk_bridge.py)）**：
+  - `_fetch_icloud_pickup_or_prime` 新增消费 `icloud-prime` 返回的 `html` / `body_html` / `html_body` 及 `links` / `verification_links` 字段（严格校验仅放行 `http://` / `https://` 且无控制字符），同步向 `/api/inbox` 补传 `folder=all` 覆盖收件箱与垃圾箱，兼容 ISO-8601 与 RFC-2822 时间格式，并将超时阈值提至 30s 且记录明确中文错误与账号 `last_error`。
+  - 重构 `extract_verification_artifacts`：优先提取真实 `<a ... href="...">` 属性（避开 `data-href`），扩展 `signin`/`login`/`ticket`/`emaillink`/`action`/`callback` 等魔法链接特征词并实行四级排序，确保登录魔法链接稳定排在追踪像素与页脚链接之前；MIME 多段邮件同时扫描 `text/html` 与 `text/plain` 而不重复 `sanitized_body`。
+  - 修复 Apple 隐藏邮箱（Hide My Email）改写发件人导致 `sender_keyword` 误杀：自动将 `noreply_at_chat_sakana_ai_xxx@icloud.com` 还原为 `noreply@chat.sakana.ai` 参与匹配。
+  - 加固原生 `icloud_imap` 别名检索与收件人校验：优先发起服务端 `UID SEARCH SINCE ... OR (TO ...) (HEADER X-iCloud-HME ...)`（未命中再回退扫描），并补齐 `X-iCloud-HME`、`X-Apple-HME`、`Envelope-To`、`X-Forwarded-To`、`Original-Recipient` 及 `Received` 严格地址边界匹配。
+- **上游 LLM 网关 Cloudflare HTTP 52x / 408 自动重试与诊断优化（[host/llm_gateway.py](host/llm_gateway.py)、[host/agent_orchestrator.py](host/agent_orchestrator.py)）**：
+  - `_RETRYABLE_STATUS` 新增 `408` 及 Cloudflare 源站/超时错误 `520`–`524`，流式与非流式请求在首字节返回前遇到 524 自动退避重试，降低偶发超时对长任务的中断。
+  - 新增 `_summarize_http_error_body` 清洗 Cloudflare/Nginx HTML 错误页，提取 `<title>` 与 `CF Ray ID` 摘要替代大段 `<!DOCTYPE html>` 源码；JSON/纯文本报错原样保留。
+  - 新增 `HTTP 524` / `HTTP 52x` 专属中文故障提示，准确区分 Cloudflare 100 秒源站首字节超时与本地网络异常。
+
+### 测试
+
+- 新增 `tests/test_icloud_mail_magic_links.py`（9 组 iCloud 魔法链接、HME 发件人匹配、pickup/inbox 消费及 IMAP HME 检索测试）与 `tests/test_llm_gateway_retry.py`（3 组 Cloudflare 524 重试、HTML 摘要与提示测试）。
+
 ## v1.7.1 · 2026-12-17
 
 **源码管理与一键沙盒执行（动态参数识别 + 实时流式日志 + 默认系统代理/邮箱）、单文件整稿交付、严格按需写入门禁及微软邮箱多 Scope 自适应修复**

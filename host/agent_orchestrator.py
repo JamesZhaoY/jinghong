@@ -3602,6 +3602,13 @@ class AgentOrchestrator:
             return "上游模型接口触发限流或额度不足，请稍后输入「继续」重试，或切换其他模型供应商。"
         if any(k in low for k in ("context length", "maximum context", "too many tokens", "prompt is too long", "context_length_exceeded")):
             return "对话上下文已超出模型窗口上限，请开启新会话或切换更大上下文窗口的模型。"
+        if re.search(r"\bhttp\s*524\b|\b524\s*:\s*a timeout", low):
+            return (
+                "上游中转服务在网关超时上限（如 Cloudflare 100 秒）内未返回首字节（HTTP 524），通常并非本地网络问题。"
+                "建议关闭 API 域名的 Cloudflare 代理（改为 DNS 直连）或检查中转反代是否开启了响应缓冲 / 上游推理过慢，随后输入「继续」重试。"
+            )
+        if re.search(r"\bhttp\s*52[0-3]\b", low):
+            return "上游 API 网关（如 Cloudflare）与源站通信异常（HTTP 52x），请检查中转服务源站状态后输入「继续」重试。"
         if any(k in low for k in ("timeout", "timed out", "readerror", "connecterror", "remoteprotocolerror", "connection refused", "connection reset", "eof")):
             return "与上游模型或代理服务的网络连接超时或断开，请检查网络与代理配置后输入「继续」重试。"
         if "provider removed" in low or ("provider" in low and "not found" in low):
