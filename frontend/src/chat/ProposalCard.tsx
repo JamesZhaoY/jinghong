@@ -1,6 +1,6 @@
 import { tr } from "@/i18n";
 import { useCallback, useEffect, useRef, useState } from "react";
-import { Check, ChevronDown, ChevronUp, ExternalLink, FileText, KeyRound, X } from "lucide-react";
+import { Check, ChevronDown, ChevronUp, Code2, ExternalLink, FileText, KeyRound, X } from "lucide-react";
 import { ApiError, get, post } from "@/lib/api";
 import { Pill } from "@/components/ui/primitives";
 import { useUi } from "@/stores/ui";
@@ -36,9 +36,10 @@ export function ProposalCard({
   const isResolved = useEvents((s) =>
     Boolean(runId && s.byRun[runId]?.resolvedProposalIds?.[proposal.proposalId])
   );
-  const isCred = proposal.kind === "credential";
-
   const [detail, setDetail] = useState<ProposalDetail | null>(null);
+  const effectiveKind = detail?.kind || proposal.kind;
+  const isCred = effectiveKind === "credential";
+  const isSource = effectiveKind === "source_code";
   const [loading, setLoading] = useState(false);
   const [previewOpen, setPreviewOpen] = useState(false);
   const [rejecting, setRejecting] = useState(false);
@@ -119,8 +120,22 @@ export function ProposalCard({
 
   const title = detail?.title || proposal.title || proposal.site || "—";
   const site = detail?.site || proposal.site || "";
-  const summary = detail?.summary || (typeof detail?.payload?.summary === "string" ? detail.payload.summary : "");
+  const summary =
+    detail?.summary ||
+    (typeof detail?.payload?.summary === "string"
+      ? detail.payload.summary
+      : typeof detail?.payload?.description === "string"
+      ? detail.payload.description
+      : "");
   const bodyMd = typeof detail?.payload?.body_md === "string" ? detail.payload.body_md : "";
+  const sourceCode = typeof detail?.payload?.code === "string" ? detail.payload.code : "";
+  const sourceFilename = typeof detail?.payload?.filename === "string" ? detail.payload.filename : "";
+  const sourceLanguage = typeof detail?.payload?.language === "string" ? detail.payload.language : "";
+  const paramsSchema = detail?.payload?.params_schema as
+    | { params?: unknown[]; syntax_error?: string }
+    | undefined;
+  const detectedParams = Array.isArray(paramsSchema?.params) ? paramsSchema.params.length : 0;
+  const sourceSyntaxError = typeof paramsSchema?.syntax_error === "string" ? paramsSchema.syntax_error.trim() : "";
 
   const handleTogglePreview = async () => {
     if (!detail && !loading) await loadDetail();
@@ -145,7 +160,13 @@ export function ProposalCard({
       if (mountedRef.current) setDismissed(true);
       useEvents.getState().markProposalResolved(proposal.proposalId, runId);
       window.dispatchEvent(new Event("jh:proposals-changed"));
-      toast(isCred ? tr("已批准并写入保险库") : tr("已批准并归档至文档库"));
+      toast(
+        isCred
+          ? tr("已批准并写入保险库")
+          : isSource
+          ? tr("已批准并存入源码管理")
+          : tr("已批准并归档至文档库")
+      );
     } catch (err) {
       if (err instanceof ApiError && err.status === 409) {
         await loadDetail();
@@ -210,10 +231,21 @@ export function ProposalCard({
       className="my-3 overflow-hidden rounded-[12px] border border-line-strong bg-panel transition-colors"
     >
       <div className="flex flex-wrap items-center gap-2 border-b border-line bg-panel2/60 px-3 py-2 text-[11.5px] font-medium">
-        <Pill tone="accent">{isCred ? tr("凭据提案 · 待审核") : tr("文档提案 · 待审核")}</Pill>
+        <Pill tone="accent">
+          {isCred
+            ? tr("凭据提案 · 待审核")
+            : isSource
+            ? tr("源码提案 · 待审核")
+            : tr("文档提案 · 待审核")}
+        </Pill>
         <span className="min-w-0 flex-1 truncate text-[12px] text-tx" title={title}>
           {site && !title.includes(site) ? `${site} · ${title}` : title}
         </span>
+        {isSource && sourceFilename && (
+          <span className="shrink-0 rounded bg-panel2 px-1.5 py-0.5 font-mono text-[10px] text-tx2">
+            {sourceFilename}
+          </span>
+        )}
         <span className="shrink-0 font-mono text-[10px] text-tx3">{proposal.proposalId}</span>
       </div>
 
@@ -254,6 +286,21 @@ export function ProposalCard({
                   </>
                 )}
               </dl>
+            ) : isSource ? (
+              <div className="flex flex-col gap-2">
+                <div className="flex flex-wrap items-center gap-1.5 text-[10.5px] text-tx3">
+                  {sourceFilename && <Pill tone="idle">{sourceFilename}</Pill>}
+                  {sourceLanguage && <Pill tone="idle">{sourceLanguage}</Pill>}
+                  {sourceSyntaxError ? (
+                    <Pill tone="err">{sourceSyntaxError}</Pill>
+                  ) : (
+                    <Pill tone="ok">{tr("已识别 {0} 个参数", detectedParams)}</Pill>
+                  )}
+                </div>
+                <pre className="overflow-auto rounded-md border border-line bg-panel p-2.5 font-mono text-[11px] leading-[1.55] text-tx">
+                  {sourceCode || tr("（源码为空）")}
+                </pre>
+              </div>
             ) : bodyMd.trim() ? (
               <DocMarkdown text={bodyMd} />
             ) : (
@@ -268,7 +315,13 @@ export function ProposalCard({
             onClick={() => void handleTogglePreview()}
             className="inline-flex h-[27px] items-center gap-1 rounded-[7px] border border-line-strong bg-panel2 px-2.5 text-[11px] text-tx2 transition-colors hover:bg-elev hover:text-tx"
           >
-            {isCred ? <KeyRound size={11} strokeWidth={1.7} /> : <FileText size={11} strokeWidth={1.7} />}
+            {isCred ? (
+              <KeyRound size={11} strokeWidth={1.7} />
+            ) : isSource ? (
+              <Code2 size={11} strokeWidth={1.7} />
+            ) : (
+              <FileText size={11} strokeWidth={1.7} />
+            )}
             <span>{previewOpen ? tr("收起预览") : tr("原地预览")}</span>
             {previewOpen ? <ChevronUp size={12} /> : <ChevronDown size={12} />}
           </button>

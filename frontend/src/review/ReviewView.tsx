@@ -7,7 +7,7 @@ import type { BankCardSecret, Prompt } from "@/lib/types";
 import { fmtRelative } from "@/lib/format";
 import { toast } from "@/stores/toast";
 import { useEvents } from "@/stores/events";
-import { Button, EmptyState, IconButton, Input, Pill, Textarea } from "@/components/ui/primitives";
+import { Button, EmptyState, IconButton, Input, Pill, Switch, Textarea } from "@/components/ui/primitives";
 import { Dialog } from "@/components/ui/Dialog";
 import { SecretCell, useSecretReveal } from "@/components/SecretReveal";
 import { DocMarkdown } from "@/docs/DocMarkdown";
@@ -29,8 +29,13 @@ interface ProposalRow {
   payload: Record<string, any>;
 }
 
-const KIND_LABEL: Record<string, string> = { get credential() { return tr("凭据"); }, get document() { return tr("文档"); } };
+const KIND_LABEL: Record<string, string> = {
+  get credential() { return tr("凭据"); },
+  get document() { return tr("文档"); },
+  get source_code() { return tr("源码"); },
+};
 const IMMUTABLE_CRED_FIELDS = new Set(["kind", "card_masked", "card_expiry", "card_brand", "account_masked"]);
+const IMMUTABLE_SOURCE_FIELDS = new Set(["params_schema", "source_run_id"]);
 
 function parseRevealedProposalCard(raw: string | undefined): BankCardSecret | undefined {
   if (typeof raw !== "string" || !raw.startsWith("{")) return undefined;
@@ -86,9 +91,10 @@ function parseTagsInput(raw: string | undefined): string[] {
   return clean;
 }
 
-function buildPayloadDraft(payload: Record<string, any> | undefined): Record<string, string> {
+function buildPayloadDraft(payload: Record<string, any> | undefined, kind?: string): Record<string, string> {
   const draft: Record<string, string> = {};
   Object.entries(payload ?? {}).forEach(([k, v]) => {
+    if (kind === "source_code" && IMMUTABLE_SOURCE_FIELDS.has(k)) return;
     if (v === null || v === undefined) draft[k] = "";
     else if (k === "tags" && Array.isArray(v)) draft[k] = v.map((item) => String(item).trim()).filter(Boolean).join(", ");
     else if (typeof v === "object") draft[k] = JSON.stringify(v);
@@ -264,7 +270,7 @@ export function ReviewView() {
   }, [load]);
 
   const selected = useMemo(() => items.find((p) => p.id === selectedId) ?? null, [items, selectedId]);
-  const savedDraft = useMemo(() => buildPayloadDraft(selected?.payload), [selected]);
+  const savedDraft = useMemo(() => buildPayloadDraft(selected?.payload, selected?.kind), [selected]);
   const merged = useMemo(
     () => computeThreeWayDraft(selected ? draftsById[selected.id] : undefined, savedDraft),
     [selected, draftsById, savedDraft]
@@ -427,8 +433,20 @@ export function ReviewView() {
     const payload: Record<string, unknown> = {};
     for (const [k, v] of Object.entries(payloadDraft)) {
       const original = (selected.payload ?? {})[k];
-      if (selected.kind === "document" && k === "tags") {
+      if ((selected.kind === "document" || selected.kind === "source_code") && k === "tags") {
         payload[k] = parseTagsInput(v);
+      } else if (selected.kind === "source_code" && IMMUTABLE_SOURCE_FIELDS.has(k)) {
+        continue;
+      } else if (selected.kind === "source_code" && (k === "default_use_proxy" || k === "default_use_mail")) {
+        const norm = v.trim().toLowerCase();
+        if (["true", "1", "yes", "on"].includes(norm)) {
+          payload[k] = true;
+        } else if (["false", "0", "no", "off", ""].includes(norm)) {
+          payload[k] = false;
+        } else {
+          toast(tr("字段 {0} 需要布尔值（true/false），保存已取消", k), true);
+          return;
+        }
       } else if (typeof original === "object" && original !== null) {
         try {
           payload[k] = JSON.parse(v);
@@ -446,6 +464,8 @@ export function ReviewView() {
       const nextSummary =
         selected.kind === "document" && typeof payload.summary === "string"
           ? payload.summary
+          : selected.kind === "source_code" && typeof payload.description === "string"
+          ? payload.description
           : selected.summary;
       const data = await patch<{ proposal?: ProposalRow }>(
         `/api/proposals/${encodeURIComponent(selected.id)}`,
@@ -484,7 +504,13 @@ export function ReviewView() {
         expected_hash: selected.content_hash,
         note,
       });
-      toast(selected.kind === "credential" ? tr("已批准并写入保险库") : tr("已批准并归档为文档"));
+      toast(
+        selected.kind === "credential"
+          ? tr("已批准并写入保险库")
+          : selected.kind === "source_code"
+          ? tr("已批准并存入源码管理")
+          : tr("已批准并归档为文档")
+      );
       clearProposalDraft(selected.id);
       secret.hide(selected.id);
       useEvents.getState().markProposalResolved(selected.id, selected.run_id || undefined);
@@ -532,7 +558,7 @@ export function ReviewView() {
       <div className="flex flex-wrap items-end gap-2.5">
         <div className="min-w-0">
           <h2 className="text-[17px] font-semibold tracking-[-.01em]">{tr("待审核")}</h2>
-          <p className="mt-0.5 text-[11px] text-tx3">{tr("jinghong 提交的凭据与文档提案，需逐条核对后才会写入。")}</p>
+          <p className="mt-0.5 text-[11px] text-tx3">{tr("jinghong 提交的凭据、文档与源码提案，需逐条核对后才会写入。")}</p>
         </div>
         <span className="flex-1" />
         {items.length > 0 && <Pill tone="warn">{items.length} {tr("条待处理")}</Pill>}
@@ -553,9 +579,9 @@ export function ReviewView() {
       <div className={`grid min-h-0 flex-1 gap-3 ${items.length ? "grid-cols-[280px_minmax(0,1fr)] max-[980px]:grid-cols-1" : "grid-cols-1"}`}>
         <div className="min-h-0 overflow-auto rounded-[9px] border border-line bg-panel p-2">
           {loading && <p className="p-2 text-[11px] text-tx3">{tr("正在读取提案…")}</p>}
-          {!loading && !items.length && <EmptyState title={tr("暂无待审核提案")} desc={tr("jinghong 提交凭据或文档时会出现在这里。")} />}
+          {!loading && !items.length && <EmptyState title={tr("暂无待审核提案")} desc={tr("jinghong 提交凭据、文档或源码时会出现在这里。")} />}
           {items.map((p) => {
-            const hasLocalDraft = computeThreeWayDraft(draftsById[p.id], buildPayloadDraft(p.payload)).isDirty;
+            const hasLocalDraft = computeThreeWayDraft(draftsById[p.id], buildPayloadDraft(p.payload, p.kind)).isDirty;
             return (
               <button
                 key={p.id}
@@ -668,7 +694,168 @@ export function ReviewView() {
                 );
               })()}
 
-              {selected.kind === "document" ? (() => {
+              {selected.kind === "source_code" ? (() => {
+                const srcTitle = payloadDraft.title || selected.title;
+                const srcSite = payloadDraft.site || selected.site;
+                const srcFile = payloadDraft.filename || String(selected.payload?.filename ?? "script.py");
+                const srcLang = payloadDraft.language || String(selected.payload?.language ?? "python");
+                const srcDesc = payloadDraft.description ?? selected.summary;
+                const srcCode = payloadDraft.code ?? String(selected.payload?.code ?? "");
+                const srcTags = parseTagsInput(payloadDraft.tags);
+                const rawSchema = selected.payload?.params_schema as
+                  | { params?: Array<{ name: string; cli_flag?: string; env_var?: string; required?: boolean }>; syntax_error?: string }
+                  | undefined;
+                const rawParams = rawSchema?.params ?? [];
+                const srcSyntaxError = typeof rawSchema?.syntax_error === "string" ? rawSchema.syntax_error.trim() : "";
+                return (
+                  <div className="mb-2.5 flex flex-col gap-2">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <div
+                        role="tablist"
+                        aria-label={tr("源码审批视图")}
+                        className="inline-flex items-center gap-1 rounded-[7px] border border-line bg-bg/70 p-0.5"
+                      >
+                        <button
+                          type="button"
+                          role="tab"
+                          aria-selected={docTab === "preview"}
+                          onClick={() => setDocTab("preview")}
+                          className={cn(
+                            "inline-flex h-6 items-center gap-1.5 rounded-[5px] px-2.5 text-[11px] font-medium transition-colors",
+                            docTab === "preview" ? "bg-panel text-tx shadow-xs" : "text-tx3 hover:text-tx"
+                          )}
+                        >
+                          <Code2 size={12} strokeWidth={1.7} />
+                          {tr("源码预览")}
+                        </button>
+                        <button
+                          type="button"
+                          role="tab"
+                          aria-selected={docTab === "fields"}
+                          onClick={() => setDocTab("fields")}
+                          className={cn(
+                            "inline-flex h-6 items-center gap-1.5 rounded-[5px] px-2.5 text-[11px] font-medium transition-colors",
+                            docTab === "fields" ? "bg-panel text-tx shadow-xs" : "text-tx3 hover:text-tx"
+                          )}
+                        >
+                          <FileText size={12} strokeWidth={1.7} />
+                          {tr("字段与编辑")}
+                        </button>
+                      </div>
+                      <span className="flex-1" />
+                      {docTab === "fields" && (
+                        editing ? (
+                          <>
+                            <Button size="sm" onClick={cancelEdit} disabled={busy}>
+                              {tr("取消")}
+                            </Button>
+                            <Button
+                              size="sm"
+                              variant="primary"
+                              onClick={savePayload}
+                              disabled={busy || unresolvedConflicts.length > 0}
+                            >
+                              {tr("保存载荷")}
+                            </Button>
+                          </>
+                        ) : (
+                          <Button size="sm" onClick={() => setEditing(true)}>
+                            {tr("编辑")}
+                          </Button>
+                        )
+                      )}
+                    </div>
+
+                    {docTab === "preview" ? (
+                      <div className="overflow-hidden rounded-[8px] border border-line bg-bg/70">
+                        <div className="flex flex-wrap items-center gap-1.5 border-b border-line bg-panel2/50 px-3 py-2">
+                          <span className="min-w-0 flex-1 truncate text-[12px] font-semibold text-tx" title={srcTitle}>
+                            {srcTitle}
+                          </span>
+                          {isDirty && <Pill tone="warn">{tr("未保存草稿")}</Pill>}
+                          {srcSite && <Pill tone="idle">{srcSite}</Pill>}
+                          <Pill tone="idle">{srcFile}</Pill>
+                          <Pill tone="accent">{srcLang}</Pill>
+                        </div>
+                        {(srcDesc || srcTags.length > 0 || rawParams.length > 0 || srcSyntaxError) && (
+                          <div className="flex flex-col gap-1.5 border-b border-line/70 bg-panel/40 px-3 py-2 text-[11px] text-tx2">
+                            {srcDesc && <p className="leading-relaxed">{srcDesc}</p>}
+                            <div className="flex flex-wrap items-center gap-1.5">
+                              {srcSyntaxError ? (
+                                <Pill tone="err">{srcSyntaxError}</Pill>
+                              ) : (
+                                <Pill tone="ok">{tr("动态参数")} {rawParams.length}</Pill>
+                              )}
+                              {rawParams.slice(0, 8).map((pm) => (
+                                <span
+                                  key={pm.name}
+                                  className="rounded border border-line bg-bg px-1.5 py-0.5 font-mono text-[9.5px] text-tx2"
+                                >
+                                  {pm.cli_flag || pm.env_var || pm.name}
+                                  {pm.required ? "*" : ""}
+                                </span>
+                              ))}
+                              {srcTags.map((tag) => (
+                                <span
+                                  key={tag}
+                                  className="rounded bg-accent/10 px-1.5 py-0.5 font-mono text-[9.5px] text-accent"
+                                >
+                                  #{tag}
+                                </span>
+                              ))}
+                            </div>
+                          </div>
+                        )}
+                        <pre className="max-h-[420px] overflow-auto px-4 py-3 font-mono text-[11px] leading-[1.6] text-tx">
+                          {srcCode || tr("（源码为空）")}
+                        </pre>
+                      </div>
+                    ) : (
+                      <div className="grid grid-cols-1 gap-1.5">
+                        {Object.entries(payloadDraft)
+                          .filter(([k]) => !IMMUTABLE_SOURCE_FIELDS.has(k))
+                          .map(([k, v]) => (
+                            <label key={k} className="flex flex-col gap-1">
+                              <span className="font-mono text-[9.5px] text-tx3">{k}</span>
+                              {k === "code" ? (
+                                <Textarea
+                                  rows={14}
+                                  readOnly={!editing}
+                                  value={v}
+                                  onChange={(e) => updateDraftField(k, e.target.value)}
+                                  className={cn("font-mono text-[11px]", !editing && "bg-bg/50 text-tx2")}
+                                />
+                              ) : k === "default_use_proxy" || k === "default_use_mail" ? (
+                                <div className="flex items-center gap-2 py-1">
+                                  <Switch
+                                    on={["true", "1", "yes", "on"].includes(v.trim().toLowerCase())}
+                                    disabled={!editing}
+                                    onToggle={() => {
+                                      if (!editing) return;
+                                      const cur = ["true", "1", "yes", "on"].includes(v.trim().toLowerCase());
+                                      updateDraftField(k, cur ? "false" : "true");
+                                    }}
+                                    label={k}
+                                  />
+                                  <span className="text-[11px] text-tx2">
+                                    {["true", "1", "yes", "on"].includes(v.trim().toLowerCase()) ? tr("已启用") : tr("未启用")}
+                                  </span>
+                                </div>
+                              ) : (
+                                <Input
+                                  value={v}
+                                  readOnly={!editing}
+                                  onChange={(e) => updateDraftField(k, e.target.value)}
+                                  className={editing ? "" : "border-transparent bg-transparent px-0"}
+                                />
+                              )}
+                            </label>
+                          ))}
+                      </div>
+                    )}
+                  </div>
+                );
+              })() : selected.kind === "document" ? (() => {
                 const docTitle = payloadDraft.title || selected.title;
                 const docSite = payloadDraft.site || selected.site;
                 const docSummary = payloadDraft.summary ?? selected.summary;
@@ -1031,7 +1218,7 @@ export function ReviewView() {
               <div className="mt-2.5 flex items-start gap-2 rounded-md border border-line px-2.5 py-2 text-[9.5px] leading-relaxed text-tx3">
                 <ShieldCheck size={12} strokeWidth={1.7} className="mt-px flex-none" />
                 <span>
-                  {tr("批准时服务端会再次校验内容哈希；若返回 409，说明提案在核对期间被修改，需刷新后重新确认。凭据写入保险库，文档归档到文档管理。"
+                  {tr("批准时服务端会再次校验内容哈希；若返回 409，说明提案在核对期间被修改，需刷新后重新确认。凭据写入保险库，文档归档到文档管理，源码存入源码管理。"
                   )}
                 </span>
               </div>

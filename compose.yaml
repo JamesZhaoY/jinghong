@@ -30,7 +30,8 @@ services:
       JINGHONG_RUNTIME_DIR: "/opt/jinghong-runtime"
       REA_WABT_BIN_DIRECTORY: "/usr/bin"
       PROXY_BROKER_HOST: "proxy-gateway"
-      WORKBENCH_INTERNAL_TOKEN: "${WORKBENCH_INTERNAL_TOKEN:-autowb-local-dev-token}"
+      SANDBOX_IN_DOCKER: "1"
+      SANDBOX_RPC_TOKEN: "${SANDBOX_RPC_TOKEN:-autowb-sandbox-rpc-token}"
 
   proxy-gateway:
     build:
@@ -57,10 +58,12 @@ services:
       SANDBOX_RPC_URL: "http://sandbox:9500"
       SANDBOX_NOVNC_HTTP: "http://sandbox:9500/novnc"
       SANDBOX_NOVNC_WS: "ws://sandbox:9500"
+      WORKBENCH_INTERNAL_URL: "http://workbench:10000"
       PROXY_SLOT_HOST: "0.0.0.0"
       PROXY_SLOT_ADVERTISE_HOST: "proxy-gateway"
       PROXY_SLOT_BASE_PORT: "19001"
       PROXY_SLOT_COUNT: "16"
+      SANDBOX_RPC_TOKEN: "${SANDBOX_RPC_TOKEN:-autowb-sandbox-rpc-token}"
       WORKBENCH_INTERNAL_TOKEN: "${WORKBENCH_INTERNAL_TOKEN:-autowb-local-dev-token}"
 
   workbench:

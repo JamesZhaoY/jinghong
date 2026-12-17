@@ -159,7 +159,7 @@ export interface Turn {
   steerId?: string;
   hitl?: HitlSpec;
   reference?: ReferenceRef;
-  proposals?: { kind: "credential" | "document"; proposalId: string; title: string; site: string; revision?: number; contentHash?: string }[];
+  proposals?: { kind: "credential" | "document" | "source_code"; proposalId: string; title: string; site: string; revision?: number; contentHash?: string }[];
   status?: RunStatus;
   ts: number;
   streaming?: boolean;
@@ -276,8 +276,92 @@ export interface OverviewCounts {
   runs_total: number;
   pending_approvals: number;
   documents: number;
+  source_scripts?: number;
   vault_entries: number;
   vault_sites: number;
   app_version?: string;
   generated_at?: number;
+}
+
+export interface SourceParamSpec {
+  name: string;
+  label: string;
+  source: "argparse" | "click" | "typer" | "env" | "annotation" | string;
+  kind: "flag" | "positional" | "env" | string;
+  cli_flag: string;
+  env_var: string;
+  type: "string" | "int" | "float" | "bool" | "choice" | "secret" | string;
+  required: boolean;
+  default: string | number | boolean | (string | number)[] | null;
+  choices: string[];
+  help: string;
+  action?: string;
+  false_flag?: string;
+  nargs?: string;
+  multiple?: boolean;
+  system_hint?: "proxy" | "mail" | "" | string;
+}
+
+export interface SourceParamsSchema {
+  language: string;
+  executable: boolean;
+  params: SourceParamSpec[];
+  runtime_hints: {
+    uses_jinghong_runtime?: boolean;
+    uses_proxy?: boolean;
+    uses_mail?: boolean;
+  };
+  syntax_error?: string;
+}
+
+export interface SourceScript {
+  id: string;
+  site: string;
+  title: string;
+  filename: string;
+  language: string;
+  description: string;
+  code?: string;
+  tags: string[];
+  default_use_proxy: boolean;
+  default_proxy_region: string;
+  default_use_mail: boolean;
+  default_mail_provider: string;
+  default_mail_domain: string;
+  version: number;
+  source_run_id?: string;
+  last_run_at?: number;
+  last_run_status?: string;
+  created_at: number;
+  updated_at: number;
+  code_lines?: number;
+  code_bytes?: number;
+  params_count?: number;
+  executable?: boolean;
+  runtime_hints?: SourceParamsSchema["runtime_hints"];
+  params_schema?: SourceParamsSchema;
+}
+
+export interface SourceExecution {
+  id: string;
+  source_id: string;
+  source_title?: string;
+  filename?: string;
+  status: "running" | "succeeded" | "failed" | "stopped" | "timeout" | string;
+  params?: Record<string, unknown>;
+  extra_args?: string[];
+  use_proxy?: boolean;
+  proxy_region?: string;
+  proxy_exit_ip?: string;
+  proxy_country?: string;
+  use_mail?: boolean;
+  mail_provider?: string;
+  mail_domain?: string;
+  exit_code?: number | null;
+  log_text?: string;
+  log_seq?: number;
+  error_message?: string;
+  started_at: number;
+  ended_at?: number;
+  duration_ms?: number;
 }

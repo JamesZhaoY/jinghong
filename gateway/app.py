@@ -6,23 +6,38 @@ import asyncio
 import hmac
 import os
 import signal
+import socket
 import time
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any
-from urllib.parse import quote
+from urllib.parse import quote, urlsplit
 
 import httpx
 import websockets
 from fastapi import Depends, FastAPI, Header, HTTPException, Request, Response, WebSocket, WebSocketDisconnect
+from fastapi.responses import StreamingResponse
 from pydantic import BaseModel
+from starlette.background import BackgroundTask
 
 from .proxy_pool_server import LocalProxyPoolServer
 
 INTERNAL_TOKEN = os.environ.get("WORKBENCH_INTERNAL_TOKEN", "autowb-local-dev-token")
+SANDBOX_RPC_TOKEN = os.environ.get("SANDBOX_RPC_TOKEN") or INTERNAL_TOKEN
 SANDBOX_RPC_URL = os.environ.get("SANDBOX_RPC_URL", "http://sandbox:9500").rstrip("/")
 SANDBOX_NOVNC_HTTP = os.environ.get("SANDBOX_NOVNC_HTTP", "http://sandbox:6080").rstrip("/")
 SANDBOX_NOVNC_WS = os.environ.get("SANDBOX_NOVNC_WS", "ws://sandbox:6080").rstrip("/")
+WORKBENCH_INTERNAL_URL = os.environ.get("WORKBENCH_INTERNAL_URL", "http://workbench:10000").rstrip("/")
+
+_EXEC_BRIDGE_ALLOWED_ACTIONS = frozenset(
+    {
+        "proxy/info",
+        "proxy/rotate",
+        "mail/lease",
+        "mail/wait-verification",
+        "identity/generate",
+    }
+)
 
 proxy_pool = LocalProxyPoolServer(
     bind_host=os.environ.get("PROXY_SLOT_HOST", "0.0.0.0"),
@@ -32,7 +47,27 @@ proxy_pool = LocalProxyPoolServer(
 )
 
 
-def verify_internal_token(x_workbench_token: str = Header(default="")) -> None:
+def _sandbox_peer_ips() -> frozenset[str]:
+    host = (urlsplit(SANDBOX_RPC_URL).hostname or "").strip().lower()
+    if not host or host in ("127.0.0.1", "localhost", "::1"):
+        return frozenset()
+    ips: set[str] = set()
+    try:
+        for info in socket.getaddrinfo(host, None):
+            addr = info[4][0]
+            if addr:
+                ips.add(addr)
+                if "." in addr:
+                    ips.add(f"::ffff:{addr}")
+    except Exception:
+        pass
+    return frozenset(ips)
+
+
+def verify_internal_token(request: Request, x_workbench_token: str = Header(default="")) -> None:
+    peer = (request.client.host if request.client else "").strip()
+    if peer and peer in _sandbox_peer_ips():
+        raise HTTPException(status_code=403, detail="Sandbox cannot access gateway admin endpoints")
     if not x_workbench_token or not hmac.compare_digest(x_workbench_token, INTERNAL_TOKEN):
         raise HTTPException(status_code=401, detail="Unauthorized gateway request")
 
@@ -75,10 +110,10 @@ async def health() -> dict[str, Any]:
     sandbox_ok = False
     sandbox_detail: Any = None
     try:
-        async with httpx.AsyncClient(timeout=4.0) as client:
+        async with httpx.AsyncClient(timeout=4.0, trust_env=False) as client:
             r = await client.get(
                 f"{SANDBOX_RPC_URL}/health",
-                headers={"X-Workbench-Token": INTERNAL_TOKEN},
+                headers={"X-Workbench-Token": SANDBOX_RPC_TOKEN},
             )
             sandbox_ok = r.status_code == 200
             sandbox_detail = r.json() if sandbox_ok else {"status_code": r.status_code}
@@ -183,10 +218,10 @@ async def forward_sandbox_rpc(subpath: str, request: Request) -> Response:
     body = await request.body()
     headers = {
         "Content-Type": request.headers.get("Content-Type", "application/json"),
-        "X-Workbench-Token": INTERNAL_TOKEN,
+        "X-Workbench-Token": SANDBOX_RPC_TOKEN,
     }
     try:
-        async with httpx.AsyncClient(timeout=180.0) as client:
+        async with httpx.AsyncClient(timeout=180.0, trust_env=False) as client:
             resp = await client.request(request.method, url, content=body, headers=headers)
         return Response(
             content=resp.content,
@@ -195,6 +230,105 @@ async def forward_sandbox_rpc(subpath: str, request: Request) -> Response:
         )
     except Exception as exc:
         raise HTTPException(status_code=502, detail=f"Sandbox RPC unreachable: {exc}") from exc
+
+
+@app.get(
+    "/sandbox-rpc-stream/{subpath:path}",
+    dependencies=[Depends(verify_internal_token)],
+)
+async def forward_sandbox_rpc_stream(subpath: str, request: Request) -> StreamingResponse:
+    """Zero-buffering streaming passthrough (NDJSON) from Sandbox to Host Supervisor."""
+    url = f"{SANDBOX_RPC_URL}/{subpath.lstrip('/')}"
+    if request.url.query:
+        url = f"{url}?{request.url.query}"
+    headers = {"X-Workbench-Token": SANDBOX_RPC_TOKEN}
+    client = httpx.AsyncClient(timeout=httpx.Timeout(connect=10.0, read=None, write=15.0, pool=10.0), trust_env=False)
+    upstream_cm = None
+    closed = False
+
+    async def _close_upstream() -> None:
+        nonlocal closed
+        if closed:
+            return
+        closed = True
+        try:
+            if upstream_cm is not None:
+                await upstream_cm.__aexit__(None, None, None)
+        finally:
+            await client.aclose()
+
+    try:
+        upstream_cm = client.stream("GET", url, headers=headers)
+        upstream_resp = await upstream_cm.__aenter__()
+    except BaseException as exc:
+        await _close_upstream()
+        if isinstance(exc, Exception):
+            raise HTTPException(status_code=502, detail=f"Sandbox stream unreachable: {exc}") from exc
+        raise
+
+    if upstream_resp.status_code >= 400:
+        try:
+            body = await upstream_resp.aread()
+        finally:
+            await _close_upstream()
+        raise HTTPException(
+            status_code=upstream_resp.status_code,
+            detail=body.decode("utf-8", errors="replace")[:500],
+        )
+
+    async def _iter_chunks():
+        try:
+            async for chunk in upstream_resp.aiter_bytes():
+                if chunk:
+                    yield chunk
+        finally:
+            await _close_upstream()
+
+    return StreamingResponse(
+        _iter_chunks(),
+        media_type=upstream_resp.headers.get("content-type", "application/x-ndjson"),
+        headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+        background=BackgroundTask(_close_upstream),
+    )
+
+
+@app.post("/internal/exec-bridge/{action:path}")
+async def forward_exec_bridge(
+    action: str,
+    request: Request,
+    x_exec_token: str = Header(default=""),
+) -> Response:
+    """Least-privilege bridge for Source Code Management scripts inside air-gapped Sandbox.
+
+    Sandbox scripts authenticate ONLY with a short-lived per-execution ``X-Exec-Token``
+    and can reach ONLY the whitelisted runtime actions; ``WORKBENCH_INTERNAL_TOKEN`` is
+    attached here by the gateway and never exposed to Sandbox.
+    """
+    clean_action = (action or "").strip().strip("/")
+    if clean_action not in _EXEC_BRIDGE_ALLOWED_ACTIONS:
+        raise HTTPException(status_code=403, detail=f"Action not permitted via exec-bridge: {clean_action}")
+    token = (x_exec_token or "").strip()
+    if not token or len(token) > 256:
+        raise HTTPException(status_code=401, detail="Missing or invalid X-Exec-Token")
+    body = await request.body()
+    if len(body) > 64 * 1024:
+        raise HTTPException(status_code=413, detail="Exec-bridge payload too large")
+    url = f"{WORKBENCH_INTERNAL_URL}/internal/exec-bridge/{clean_action}"
+    headers = {
+        "Content-Type": request.headers.get("Content-Type", "application/json"),
+        "X-Workbench-Token": INTERNAL_TOKEN,
+        "X-Exec-Token": token,
+    }
+    try:
+        async with httpx.AsyncClient(timeout=210.0, trust_env=False) as client:
+            resp = await client.post(url, content=body, headers=headers)
+        return Response(
+            content=resp.content,
+            status_code=resp.status_code,
+            media_type=resp.headers.get("content-type", "application/json"),
+        )
+    except Exception as exc:
+        raise HTTPException(status_code=502, detail=f"Workbench exec-bridge unreachable: {exc}") from exc
 
 
 @app.get("/novnc/{subpath:path}", dependencies=[Depends(verify_internal_token)])

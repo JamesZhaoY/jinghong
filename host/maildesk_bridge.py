@@ -38,6 +38,64 @@ from .state_db import (
 GRAPH_ROOT = "https://graph.microsoft.com/v1.0/me"
 MS_TOKEN_ENDPOINT = "https://login.microsoftonline.com/common/oauth2/v2.0/token"
 MS_GRAPH_SCOPE = "https://graph.microsoft.com/Mail.Read offline_access"
+MS_GRAPH_SCOPE_OMIT = "__omit__"
+# Microsoft OAuth2 validates delegated scope names strictly (exact match: consenting to
+# `Mail.ReadWrite` does NOT implicitly satisfy a refresh request for `Mail.Read`).
+# Probe least-privilege `Mail.Read`, then `Mail.ReadWrite`, then omit `scope` (inherits the
+# refresh_token's originally consented scopes), then `Mail.ReadBasic`, and persist whichever
+# scope works per account so subsequent refreshes succeed in a single round-trip.
+MS_GRAPH_SCOPE_CANDIDATES: tuple[str, ...] = (
+    "https://graph.microsoft.com/Mail.Read offline_access",
+    "https://graph.microsoft.com/Mail.ReadWrite offline_access",
+    MS_GRAPH_SCOPE_OMIT,
+    "https://graph.microsoft.com/Mail.ReadBasic offline_access",
+)
+_MS_TERMINAL_AADSTS_RE = re.compile(
+    r"\b(?:AADSTS70008(?:2|4)?|AADSTS50173|AADSTS50076|AADSTS50079|AADSTS50057|AADSTS700016|AADSTS7000215)\b",
+    re.IGNORECASE,
+)
+_MS_SCOPE_ERR_RE = re.compile(
+    r"(?:\bscope\b|\bconsent(?:ed)?\b|\bAADSTS65001\b|\bAADSTS70011\b|\b70000\b)",
+    re.IGNORECASE,
+)
+
+
+def _summarize_ms_oauth_error(raw_desc: str) -> str:
+    """Keep the concise first line of Microsoft's OAuth2 error_description without trace noise."""
+    text = (raw_desc or "").strip()
+    if not text:
+        return ""
+    first_line = text.splitlines()[0].strip()
+    first_line = re.sub(r"\s*Trace ID:.*$", "", first_line, flags=re.IGNORECASE).strip()
+    return first_line[:200]
+
+
+def _normalize_ms_scope_candidate(raw: str) -> str:
+    clean = (raw or "").strip()
+    if not clean:
+        return ""
+    if clean == MS_GRAPH_SCOPE_OMIT:
+        return MS_GRAPH_SCOPE_OMIT
+    tokens = clean.split()
+    if "offline_access" not in {t.lower() for t in tokens}:
+        tokens.append("offline_access")
+    return " ".join(tokens)
+
+
+def _ms_granted_scope_supports_graph_mail(granted_scope: str) -> bool:
+    """Return True if Microsoft's returned `scope` string includes a Graph Mail.Read* permission (or is omitted)."""
+    clean = (granted_scope or "").strip()
+    if not clean:
+        return True
+    for tok in clean.split():
+        low = tok.lower()
+        if "mail.read" not in low:
+            continue
+        # Accept either Microsoft Graph full URI or Graph short-form scope (no scheme);
+        # reject non-Graph resource URIs such as https://outlook.office.com/Mail.Read.
+        if "://" not in low or low.startswith("https://graph.microsoft.com/"):
+            return True
+    return False
 
 _IMAP_MONTHS = ("Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec")
 
@@ -244,6 +302,7 @@ class MaildeskScopedGateway:
         self.store = store
         self.cf_client = cf_client or CfTempEmailClient()
         self._ms_token_cache: dict[str, dict[str, Any]] = {}
+        self._ms_token_locks: dict[str, asyncio.Lock] = {}
 
     @staticmethod
     def _docker_host_url(url: str) -> str:
@@ -1081,45 +1140,134 @@ class MaildeskScopedGateway:
         }
 
     # --- Engine 1: Native Microsoft Graph OAuth2 Token Exchange & Mail Reading ---
+    def _get_ms_lock(self, email_addr: str) -> asyncio.Lock:
+        lock = self._ms_token_locks.get(email_addr)
+        if lock is None:
+            lock = asyncio.Lock()
+            self._ms_token_locks[email_addr] = lock
+        return lock
+
     async def _get_microsoft_access_token(
-        self, email_addr: str, client_id: str, refresh_token: str, *, force_refresh: bool = False
+        self,
+        email_addr: str,
+        client_id: str,
+        refresh_token: str,
+        *,
+        preferred_scope: str = "",
+        force_refresh: bool = False,
     ) -> str:
-        cached = self._ms_token_cache.get(email_addr)
-        now = time.time()
-        if not force_refresh and cached and cached["expires_at"] > now + 60:
-            return cached["access_token"]
+        addr = email_addr.strip().lower()
+        lock = self._get_ms_lock(addr)
+        async with lock:
+            # Re-read the latest persisted refresh_token / learned scope inside the lock so
+            # concurrent callers never submit an already-rotated refresh_token and re-importing
+            # an account with a new token immediately invalidates any cached access_token.
+            _, latest_cred = self.store.get_mailbox_credential(addr)
+            current_rt = str(latest_cred.get("refresh_token") or refresh_token or "").strip()
+            stored_scope = str(latest_cred.get("oauth_scope") or latest_cred.get("scope") or "").strip()
 
-        async with httpx.AsyncClient(timeout=20.0) as client:
-            resp = await client.post(
-                MS_TOKEN_ENDPOINT,
-                headers={"Content-Type": "application/x-www-form-urlencoded"},
-                data={
-                    "client_id": client_id,
-                    "grant_type": "refresh_token",
-                    "refresh_token": refresh_token,
-                    "scope": MS_GRAPH_SCOPE,
-                },
-            )
-        payload = resp.json() if resp.content else {}
-        if resp.status_code != 200 or not payload.get("access_token"):
-            err_code = str(payload.get("error") or f"http_{resp.status_code}")
-            if err_code == "invalid_grant":
-                self.store.update_mailbox_status(email_addr, status="invalid", last_error="Refresh Token 已过期或失效")
-                raise RuntimeError(f"微软刷新令牌已失效 (invalid_grant)，请更新账号: {email_addr}")
-            self.store.update_mailbox_status(email_addr, status="error", last_error=err_code)
-            raise RuntimeError(f"微软令牌换取失败 ({err_code})")
+            cached = self._ms_token_cache.get(addr)
+            now = time.time()
+            if (
+                not force_refresh
+                and cached
+                and cached["expires_at"] > now + 60
+                and cached.get("client_id") == client_id
+                and cached.get("source_rt") == current_rt
+            ):
+                return cached["access_token"]
 
-        new_rt = str(payload.get("refresh_token") or "").strip()
-        if new_rt and new_rt != refresh_token:
-            self.store.update_microsoft_refresh_token(email_addr, new_rt)
+            candidates: list[str] = []
+            for raw_cand in (preferred_scope, stored_scope, *MS_GRAPH_SCOPE_CANDIDATES):
+                norm = _normalize_ms_scope_candidate(raw_cand)
+                if norm and norm not in candidates:
+                    candidates.append(norm)
 
-        expires_in = float(payload.get("expires_in") or 3600)
-        access_tok = str(payload["access_token"])
-        self._ms_token_cache[email_addr] = {
-            "access_token": access_tok,
-            "expires_at": now + expires_in,
-        }
-        return access_tok
+            last_err_code = ""
+            last_err_desc = ""
+            saw_scope_error = False
+            non_mail_granted_scope = ""
+
+            async with httpx.AsyncClient(timeout=20.0) as client:
+                for cand in candidates:
+                    form_data: dict[str, str] = {
+                        "client_id": client_id,
+                        "grant_type": "refresh_token",
+                        "refresh_token": current_rt,
+                    }
+                    if cand != MS_GRAPH_SCOPE_OMIT:
+                        form_data["scope"] = cand
+                    resp = await client.post(
+                        MS_TOKEN_ENDPOINT,
+                        headers={"Content-Type": "application/x-www-form-urlencoded"},
+                        data=form_data,
+                    )
+                    try:
+                        payload = resp.json() if resp.content else {}
+                        if not isinstance(payload, dict):
+                            payload = {}
+                    except Exception:
+                        payload = {}
+
+                    if resp.status_code == 200 and payload.get("access_token"):
+                        new_rt = str(payload.get("refresh_token") or "").strip()
+                        if new_rt and new_rt != current_rt:
+                            # Persist rotated refresh token immediately before checking granted scope
+                            # so a rotated token is never lost even if we try another scope.
+                            self.store.update_microsoft_refresh_token(addr, new_rt)
+                            current_rt = new_rt
+
+                        granted_scope = str(payload.get("scope") or "").strip()
+                        if cand == MS_GRAPH_SCOPE_OMIT and not _ms_granted_scope_supports_graph_mail(granted_scope):
+                            non_mail_granted_scope = granted_scope
+                            saw_scope_error = True
+                            continue
+
+                        self.store.update_microsoft_refresh_token(addr, new_rt, oauth_scope=cand)
+                        expires_in = float(payload.get("expires_in") or 3600)
+                        access_tok = str(payload["access_token"])
+                        self._ms_token_cache[addr] = {
+                            "access_token": access_tok,
+                            "expires_at": time.time() + expires_in,
+                            "scope": cand,
+                            "client_id": client_id,
+                            "source_rt": current_rt,
+                        }
+                        return access_tok
+
+                    err_code = str(payload.get("error") or f"http_{resp.status_code}")
+                    err_desc = _summarize_ms_oauth_error(str(payload.get("error_description") or ""))
+                    last_err_code = err_code
+                    last_err_desc = err_desc
+                    if err_code == "invalid_scope" or _MS_SCOPE_ERR_RE.search(err_desc):
+                        saw_scope_error = True
+
+                    # Stop immediately only on definitive non-scope terminal failures or 5xx outages.
+                    if (
+                        resp.status_code >= 500
+                        or err_code == "invalid_client"
+                        or bool(_MS_TERMINAL_AADSTS_RE.search(err_desc))
+                    ):
+                        break
+
+            detail_suffix = f": {last_err_desc}" if last_err_desc else ""
+            if non_mail_granted_scope:
+                msg = f"账号授权 scope 不含 Graph 读信权限（实际授权: {non_mail_granted_scope[:120]}）"
+                self.store.update_mailbox_status(addr, status="error", last_error=msg)
+                raise RuntimeError(f"微软邮箱 {addr} {msg}")
+            if saw_scope_error and not _MS_TERMINAL_AADSTS_RE.search(last_err_desc):
+                msg = f"OAuth scope 不匹配（已尝试 Mail.Read / Mail.ReadWrite / 默认 scope）{detail_suffix}"
+                self.store.update_mailbox_status(addr, status="error", last_error=msg)
+                raise RuntimeError(f"微软令牌换取失败 ({last_err_code}): {msg}")
+            if last_err_code == "invalid_grant":
+                self.store.update_mailbox_status(
+                    addr,
+                    status="invalid",
+                    last_error=last_err_desc or "Refresh Token 已过期或失效",
+                )
+                raise RuntimeError(f"微软刷新令牌已失效 (invalid_grant){detail_suffix}，请更新账号: {addr}")
+            self.store.update_mailbox_status(addr, status="error", last_error=last_err_desc or last_err_code)
+            raise RuntimeError(f"微软令牌换取失败 ({last_err_code}){detail_suffix}")
 
     async def _fetch_microsoft_native(
         self,
@@ -1134,8 +1282,14 @@ class MaildeskScopedGateway:
         refresh_token = str(cred.get("refresh_token") or "").strip()
         if not client_id or not refresh_token:
             raise RuntimeError(f"账号 {email_addr} 缺少 Client ID 或 Refresh Token")
+        preferred_scope = str(cred.get("oauth_scope") or cred.get("scope") or "").strip()
 
-        access_tok = await self._get_microsoft_access_token(email_addr, client_id, refresh_token)
+        access_tok = await self._get_microsoft_access_token(
+            email_addr,
+            client_id,
+            refresh_token,
+            preferred_scope=preferred_scope,
+        )
         collected: list[dict[str, Any]] = []
         seen_ids: set[str] = set()
 
@@ -1150,12 +1304,13 @@ class MaildeskScopedGateway:
                     },
                 )
                 if resp.status_code == 401:
-                    self._ms_token_cache.pop(email_addr, None)
+                    self._ms_token_cache.pop(email_addr.strip().lower(), None)
                     _, fresh_cred = self.store.get_mailbox_credential(email_addr)
                     access_tok = await self._get_microsoft_access_token(
                         email_addr,
                         client_id,
                         str(fresh_cred.get("refresh_token") or refresh_token),
+                        preferred_scope=str(fresh_cred.get("oauth_scope") or fresh_cred.get("scope") or preferred_scope),
                         force_refresh=True,
                     )
                     resp = await client.get(

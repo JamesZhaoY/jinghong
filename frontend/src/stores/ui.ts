@@ -2,7 +2,7 @@ import { create } from "zustand";
 import { useAttachments } from "./attachments";
 
 export type ViewName =
-  | "home" | "chat" | "space" | "vault" | "docs" | "review" | "mail" | "settings";
+  | "home" | "chat" | "space" | "vault" | "docs" | "sources" | "review" | "mail" | "settings";
 
 const THEME_KEY = "awb.theme";
 const MOTION_KEY = "jh.motion";
@@ -37,10 +37,13 @@ interface UiState {
   clearFocusedTool: () => void;
   clearInspectorTabRequest: () => void;
   focusedDocId: string;
+  focusedSourceId: string;
   focusedVault: { id: string; site?: string; query?: string } | null;
   openDocument: (docId: string) => void;
+  openSource: (sourceId: string) => void;
   openVaultEntry: (entry: { id: string; site?: string; label?: string }) => void;
   clearFocusedDoc: () => void;
+  clearFocusedSource: () => void;
   clearFocusedVault: () => void;
   settingsTab: "providers" | "proxies" | "runtimes" | "notifications" | "audit" | "account";
   setView: (v: ViewName) => void;
@@ -152,12 +155,29 @@ export const useUi = create<UiState>((set, get) => ({
   clearFocusedTool: () => set({ focusedTool: null }),
   clearInspectorTabRequest: () => set({ inspectorTabRequest: null }),
   focusedDocId: "",
+  focusedSourceId: "",
   focusedVault: null,
   openDocument: (docId) => {
     const id = (docId || "").trim();
     set((state) => ({
       view: "docs",
       focusedDocId: id,
+      mobileSidebarOpen: false,
+      mobileInspectorOpen: false,
+      ...(state.mobileInspectorOpen && !state.inspectorOpen
+        ? { inspectorRunId: "", inspectorTabRequest: null, focusedTool: null }
+        : {}),
+      stageOpen: false,
+      stageRunId: "",
+      stageBrowserId: "",
+      findPane: "",
+    }));
+  },
+  openSource: (sourceId) => {
+    const id = (sourceId || "").trim();
+    set((state) => ({
+      view: "sources",
+      focusedSourceId: id,
       mobileSidebarOpen: false,
       mobileInspectorOpen: false,
       ...(state.mobileInspectorOpen && !state.inspectorOpen
@@ -188,6 +208,7 @@ export const useUi = create<UiState>((set, get) => ({
     }));
   },
   clearFocusedDoc: () => set({ focusedDocId: "" }),
+  clearFocusedSource: () => set({ focusedSourceId: "" }),
   clearFocusedVault: () => set({ focusedVault: null }),
   settingsTab: "providers",
   setView: (view) =>

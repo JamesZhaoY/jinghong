@@ -112,6 +112,10 @@ def resource_keys(tool: str, arguments: dict[str, Any]) -> tuple[str, ...]:
         # serialize, since they would rewrite the same file.
         if path:
             keys.append(f"py:{path.lstrip('/')}")
+    if tool == "source_propose_code":
+        sp = str(args.get("sandbox_path") or "").strip()
+        if sp:
+            keys.append(f"fs:{sp.lstrip('/')}")
     return tuple(dict.fromkeys(keys))
 
 
@@ -123,8 +127,12 @@ def serialization_keys(tool: str, arguments: dict[str, Any]) -> tuple[str, ...]:
     """
     args = arguments or {}
     keys: list[str] = []
-    if tool in ("vault_propose_credential", "document_propose_archive"):
-        pkind = "credential" if tool == "vault_propose_credential" else "document"
+    if tool in ("vault_propose_credential", "document_propose_archive", "source_propose_code"):
+        pkind = (
+            "credential"
+            if tool == "vault_propose_credential"
+            else ("source_code" if tool == "source_propose_code" else "document")
+        )
         psite = str(args.get("site") or "").strip().lower() or "default"
         keys.append(f"proposal:{pkind}:{psite}")
         rep = str(args.get("replace_proposal_id") or "").strip()

@@ -39,7 +39,8 @@ cat > "${HOME}/.fluxbox/apps" <<'EOF'
 EOF
 
 echo "[sandbox] Starting Xvfb on ${DISPLAY} (${SCREEN_RES})..."
-Xvfb "${DISPLAY}" -screen 0 "${SCREEN_RES}" -dpi 96 -ac +extension GLX +render -noreset >/tmp/xvfb.log 2>&1 &
+env -u SANDBOX_RPC_TOKEN -u WORKBENCH_INTERNAL_TOKEN \
+    Xvfb "${DISPLAY}" -screen 0 "${SCREEN_RES}" -dpi 96 -ac +extension GLX +render -noreset >/tmp/xvfb.log 2>&1 &
 
 for _ in $(seq 1 30); do
     if [ -S "/tmp/.X11-unix/X99" ]; then
@@ -49,10 +50,16 @@ for _ in $(seq 1 30); do
 done
 
 echo "[sandbox] Starting Fluxbox window manager..."
-fluxbox -display "${DISPLAY}" >/tmp/fluxbox.log 2>&1 &
+env -u SANDBOX_RPC_TOKEN -u WORKBENCH_INTERNAL_TOKEN \
+    fluxbox -display "${DISPLAY}" >/tmp/fluxbox.log 2>&1 &
 
 echo "[sandbox] Starting x11vnc on 127.0.0.1:5900..."
-x11vnc -display "${DISPLAY}" -forever -shared -nopw -rfbport 5900 -localhost -xkb -noxdamage >/tmp/x11vnc.log 2>&1 &
+env -u SANDBOX_RPC_TOKEN -u WORKBENCH_INTERNAL_TOKEN \
+    x11vnc -display "${DISPLAY}" -forever -shared -nopw -rfbport 5900 -localhost -xkb -noxdamage >/tmp/x11vnc.log 2>&1 &
+
+if [ "${1:-}" = "--setup-display-only" ]; then
+    exit 0
+fi
 
 echo "[sandbox] Starting Sandbox RPC + native noVNC/WebSockify bridge on 0.0.0.0:9500..."
 exec /app/run-service.sh sandbox sandbox.server:app 0.0.0.0 9500 --log-level info

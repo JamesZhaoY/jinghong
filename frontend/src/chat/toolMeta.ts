@@ -25,8 +25,10 @@ const META: Record<string, ToolMeta> = {
   mail_wait_verification: { glyph: "🔑", get label() { return tr("等待验证码"); } },
   vault_propose_credential: { glyph: "⛁", get label() { return tr("提交凭据提案"); } },
   document_propose_archive: { glyph: "▤", get label() { return tr("提交文档提案"); } },
+  source_propose_code: { glyph: "⟨/⟩", get label() { return tr("提交源码提案"); } },
   vault_search: { glyph: "⌕", get label() { return tr("检索保险库"); } },
   document_search: { glyph: "⌕", get label() { return tr("检索文档库"); } },
+  source_search: { glyph: "⌕", get label() { return tr("检索源码库"); } },
   document_reference: { glyph: "▤", get label() { return tr("引用归档文档"); } },
   vault_reference: { glyph: "⛁", get label() { return tr("引用保险库密钥"); } },
   vault_totp_code: { glyph: "⛁", get label() { return tr("获取 2FA 动态码"); } },
@@ -166,8 +168,12 @@ export function describeTool(name: string, rawArgs: unknown): string {
     case "document_propose_archive":
       target = str(a.title) || str(a.site);
       break;
+    case "source_propose_code":
+      target = [str(a.filename), str(a.title) || str(a.site)].filter(Boolean).join(" · ");
+      break;
     case "vault_search":
     case "document_search":
+    case "source_search":
       target = [str(a.site), str(a.query)].filter(Boolean).join(" · ");
       break;
     case "document_reference":

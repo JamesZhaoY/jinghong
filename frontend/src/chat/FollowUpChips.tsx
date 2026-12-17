@@ -76,6 +76,10 @@ export function FollowUpChips({
     Boolean(toolSummary?.hasDocArchived) ||
     allTools.some((t) => t.name === "document_propose_archive" && t.status === "ok") ||
     assistantTurns.some((t) => Boolean(t.proposals?.some((p) => p.kind === "document")));
+  const hasSourceProposed =
+    Boolean(toolSummary?.hasSourceProposed) ||
+    allTools.some((t) => t.name === "source_propose_code" && t.status === "ok") ||
+    assistantTurns.some((t) => Boolean(t.proposals?.some((p) => p.kind === "source_code")));
   const hasCredProposed =
     Boolean(toolSummary?.hasCredProposed) ||
     allTools.some((t) => t.name === "vault_propose_credential" && t.status === "ok") ||
@@ -226,14 +230,14 @@ export function FollowUpChips({
       chips.push({
         id: "supplement-doc",
         label: tr("将新发现补充到文档"),
-        prompt: tr("把本轮实测中新增发现和待补充的条目整理更新到文档提案中（不包含任何明文凭据与本地证据路径）。"),
+        prompt: tr("把本轮实测中新增发现和待补充的条目整理并更新提交到文档库提案中（不包含任何明文凭据与本地证据路径）。"),
         icon: "doc",
       });
     } else if (!hasDocArchived && totalRunTools >= 2) {
       chips.push({
         id: "archive-doc",
         label: tr("整理并提交归档文档"),
-        prompt: tr("基于本轮已实测的结论与核心代码实现，整理一份结构化文档并提交入库提案（不包含任何明文凭据与本地证据路径）。"),
+        prompt: tr("基于本轮已实测的结论与核心逻辑，整理一份结构化文档并提交文档库归档提案（不包含任何明文凭据与本地证据路径）。"),
         icon: "doc",
       });
     }
@@ -245,11 +249,11 @@ export function FollowUpChips({
         icon: "continue",
       });
     }
-    if ((usedBrowser || usedRea) && !usedProtocol && !ranPython) {
+    if ((usedBrowser || usedRea) && !usedProtocol && !ranPython && !hasSourceProposed) {
       chips.push({
         id: "crystallize",
         label: tr("固化为纯协议脚本"),
-        prompt: tr("把刚才验证通过的核心流程整理成独立、可复现的纯协议 Python 脚本并核验输出。"),
+        prompt: tr("把刚才验证通过的核心流程整理成独立、可复现的纯协议 Python 脚本，核验输出后提交到源码管理。"),
         icon: "script",
       });
     }

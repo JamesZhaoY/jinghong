@@ -11,6 +11,8 @@ const KNOWN_CATEGORIES = [
   "vault",
   "approval",
   "document",
+  "source",
+  "source_exec",
   "ai_provider",
   "proxy_pool",
   "mail_vault",
@@ -47,6 +49,10 @@ function categoryLabel(category: string): string {
       return tr("审批");
     case "document":
       return tr("文档");
+    case "source":
+      return tr("源码管理");
+    case "source_exec":
+      return tr("源码执行");
     case "ai_provider":
       return tr("模型");
     case "proxy_pool":
@@ -136,6 +142,10 @@ function actionLabel(action: string): string {
       return tr("清理失败");
     case "test":
       return tr("测试");
+    case "start":
+      return tr("启动");
+    case "finish":
+      return tr("完成");
     case "sent":
       return tr("已发送");
     case "failed":

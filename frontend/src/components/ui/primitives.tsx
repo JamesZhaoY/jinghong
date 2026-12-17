@@ -108,15 +108,32 @@ export function Textarea(props: React.TextareaHTMLAttributes<HTMLTextAreaElement
   );
 }
 
-export function Switch({ on, onToggle, label }: { on: boolean; onToggle: () => void; label: string }) {
+export function Switch({
+  on,
+  onToggle,
+  label,
+  disabled = false,
+}: {
+  on: boolean;
+  onToggle: () => void;
+  label: string;
+  disabled?: boolean;
+}) {
   return (
     <button
       type="button"
       role="switch"
       aria-checked={on}
+      aria-disabled={disabled || undefined}
       aria-label={label}
-      onClick={onToggle}
-      className={cn("relative h-[17px] w-[30px] flex-none rounded-full transition-colors", on ? "bg-accent" : "bg-accent/20")}
+      disabled={disabled}
+      onClick={() => {
+        if (!disabled) onToggle();
+      }}
+      className={cn(
+        "relative h-[17px] w-[30px] flex-none rounded-full transition-colors disabled:opacity-55 disabled:cursor-not-allowed",
+        on ? "bg-accent" : "bg-accent/20"
+      )}
     >
       <span
         className={cn(

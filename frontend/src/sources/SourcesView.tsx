@@ -1,0 +1,1830 @@
+import { tr } from "@/i18n";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import {
+  AlertTriangle,
+  ArrowDown,
+  Check,
+  ChevronDown,
+  ChevronRight,
+  Code2,
+  Copy,
+  Download,
+  Eye,
+  EyeOff,
+  FilePlus2,
+  Globe,
+  History,
+  Loader2,
+  Mail,
+  Pencil,
+  Play,
+  RefreshCw,
+  Search,
+  SlidersHorizontal,
+  Square,
+  Terminal,
+  Trash2,
+} from "lucide-react";
+import { ApiError, del, get, listOf, patch, post } from "@/lib/api";
+import { events } from "@/lib/ws";
+import { copyText, fmtDay, fmtDuration, fmtRelative } from "@/lib/format";
+import type { SourceExecution, SourceParamSpec, SourceParamsSchema, SourceScript } from "@/lib/types";
+import { toast } from "@/stores/toast";
+import { useUi } from "@/stores/ui";
+import { Button, EmptyState, IconButton, Input, Pill, Switch, Textarea } from "@/components/ui/primitives";
+import { Dialog, useConfirm } from "@/components/ui/Dialog";
+import { cn } from "@/components/ui/cn";
+import { siteInitial } from "@/vault/vaultMeta";
+
+interface SourceSite {
+  site: string;
+  count: number;
+}
+
+interface LogChunk {
+  id: number;
+  stream: "stdout" | "stderr" | "system";
+  text: string;
+  ts: number;
+}
+
+interface BufferedWsExec {
+  logs: Array<{ seq: number; stream: LogChunk["stream"]; text: string; ts: number }>;
+  status?: Partial<SourceExecution>;
+  updatedAt: number;
+}
+
+interface EditorState {
+  id: string;
+  site: string;
+  title: string;
+  filename: string;
+  language: string;
+  description: string;
+  code: string;
+  tags: string;
+  default_use_proxy: boolean;
+  default_proxy_region: string;
+  default_use_mail: boolean;
+  default_mail_provider: string;
+  default_mail_domain: string;
+}
+
+const LANG_LABELS: Record<string, string> = {
+  python: "Python",
+  bash: "Bash",
+  javascript: "JavaScript",
+  typescript: "TypeScript",
+  other: "Other",
+};
+
+const PROXY_REGIONS = [
+  { value: "any", label: () => tr("自动（any）") },
+  { value: "us", label: () => "US" },
+  { value: "uk", label: () => "UK" },
+  { value: "jp", label: () => "JP" },
+  { value: "de", label: () => "DE" },
+  { value: "sg", label: () => "SG" },
+  { value: "hk", label: () => "HK" },
+  { value: "ca", label: () => "CA" },
+];
+
+const MAIL_PROVIDERS = [
+  { value: "any", label: () => tr("自动（优先可用池）") },
+  { value: "domain", label: () => tr("域名邮箱") },
+  { value: "icloud", label: () => tr("iCloud 隐私邮箱") },
+  { value: "microsoft", label: () => "Microsoft" },
+];
+
+const TIMEOUT_OPTIONS = [60, 180, 300, 600];
+
+const PYTHON_STARTER_TEMPLATE = `#!/usr/bin/env python3
+"""示例脚本：自动识别参数，默认使用系统代理池与系统邮箱池。"""
+
+import argparse
+import jinghong_runtime as jh
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description="示例批量任务脚本")
+    parser.add_argument("--count", type=int, default=1, help="执行轮次")
+    parser.add_argument("--target", type=str, default="https://example.com", help="目标站点地址")
+    parser.add_argument("--verbose", action="store_true", help="输出详细调试日志")
+    args = parser.parse_args()
+
+    print(f"目标站点: {args.target}, 轮次: {args.count}")
+    proxy_url = jh.get_proxy()
+    geo = jh.get_proxy_geo()
+    print(f"当前系统代理: {proxy_url or '未启用'} | 出口: {geo.get('country_code', '-')} {geo.get('ip', '-')}")
+
+    for idx in range(1, args.count + 1):
+        ident = jh.generate_identity()
+        profile = (ident.get("identities") or [ident])[0]
+        print(f"[{idx}/{args.count}] 生成身份: {profile.get('username')} / {profile.get('full_name')}")
+        if jh.get_mail_config().get("enabled"):
+            mail = jh.lease_email(target_scope=args.target)
+            print(f"[{idx}/{args.count}] 分配系统邮箱: {mail.get('email')}")
+
+
+if __name__ == "__main__":
+    main()
+`;
+
+const emptyEditor = (defaultSite = ""): EditorState => ({
+  id: "",
+  site: defaultSite,
+  title: "",
+  filename: "script.py",
+  language: "python",
+  description: "",
+  code: "",
+  tags: "",
+  default_use_proxy: true,
+  default_proxy_region: "any",
+  default_use_mail: true,
+  default_mail_provider: "any",
+  default_mail_domain: "",
+});
+
+function statusTone(status?: string): "ok" | "err" | "warn" | "accent" | "idle" {
+  switch (status) {
+    case "succeeded":
+      return "ok";
+    case "failed":
+      return "err";
+    case "running":
+      return "accent";
+    case "stopped":
+    case "timeout":
+      return "warn";
+    default:
+      return "idle";
+  }
+}
+
+function statusLabel(status?: string): string {
+  switch (status) {
+    case "running":
+      return tr("运行中");
+    case "succeeded":
+      return tr("执行成功");
+    case "failed":
+      return tr("执行失败");
+    case "stopped":
+      return tr("已停止");
+    case "timeout":
+      return tr("已超时");
+    default:
+      return tr("未运行");
+  }
+}
+
+function initParamValues(params: SourceParamSpec[]): Record<string, string | boolean> {
+  const out: Record<string, string | boolean> = {};
+  for (const p of params) {
+    if (p.type === "bool") {
+      out[p.name] = Boolean(p.default);
+    } else if (Array.isArray(p.default)) {
+      out[p.name] = p.default.map((item) => String(item)).join(", ");
+    } else if (p.default !== null && p.default !== undefined) {
+      out[p.name] = String(p.default);
+    } else if (p.type === "choice" && p.choices.length > 0 && p.required) {
+      out[p.name] = p.choices[0];
+    } else {
+      out[p.name] = "";
+    }
+  }
+  return out;
+}
+
+function parseExtraEnvText(raw: string): Record<string, string> {
+  const out: Record<string, string> = {};
+  for (const line of raw.split(/\r?\n/)) {
+    const trimmed = line.trim();
+    if (!trimmed || trimmed.startsWith("#")) continue;
+    const eq = trimmed.indexOf("=");
+    if (eq <= 0) continue;
+    const key = trimmed.slice(0, eq).trim();
+    const val = trimmed.slice(eq + 1).trim();
+    if (key) out[key] = val;
+  }
+  return out;
+}
+
+let nextChunkId = 1;
+
+function textToLogChunks(logText: string): LogChunk[] {
+  if (!logText) return [];
+  const lines = logText.split(/(?<=\n)/);
+  return lines.map((line) => ({
+    id: nextChunkId++,
+    stream: line.startsWith("[jinghong]") ? "system" : "stdout",
+    text: line,
+    ts: 0,
+  }));
+}
+
+function formatSiteLabel(site: string): string {
+  return !site || site === "通用" ? tr("通用") : site;
+}
+
+function fmtExecDuration(ms: number): string {
+  if (!Number.isFinite(ms) || ms <= 0) return "";
+  if (ms < 1000) return `${Math.round(ms)}ms`;
+  return fmtDuration(ms / 1000);
+}
+
+export function SourcesView() {
+  const [sources, setSources] = useState<SourceScript[]>([]);
+  const [sites, setSites] = useState<SourceSite[]>([]);
+  const [selectedId, setSelectedId] = useState("");
+  const [detail, setDetail] = useState<SourceScript | null>(null);
+  const [executions, setExecutions] = useState<SourceExecution[]>([]);
+  const [loading, setLoading] = useState(true);
+  const [detailLoading, setDetailLoading] = useState(false);
+  const [error, setError] = useState("");
+  const [query, setQuery] = useState("");
+  const [siteFilter, setSiteFilter] = useState("");
+  const [siteQuery, setSiteQuery] = useState("");
+  const [activeTab, setActiveTab] = useState<"runner" | "code">("runner");
+
+  // Dynamic parameter & runtime controls
+  const [paramValues, setParamValues] = useState<Record<string, string | boolean>>({});
+  const [revealedSecrets, setRevealedSecrets] = useState<Record<string, boolean>>({});
+  const [useProxy, setUseProxy] = useState(true);
+  const [proxyRegion, setProxyRegion] = useState("any");
+  const [useMail, setUseMail] = useState(true);
+  const [mailProvider, setMailProvider] = useState("any");
+  const [mailDomain, setMailDomain] = useState("");
+  const [timeoutSec, setTimeoutSec] = useState(300);
+  const [showAdvanced, setShowAdvanced] = useState(false);
+  const [extraArgs, setExtraArgs] = useState("");
+  const [extraEnvText, setExtraEnvText] = useState("");
+
+  // Live execution & streaming terminal logs
+  const [currentExec, setCurrentExec] = useState<SourceExecution | null>(null);
+  const [logChunks, setLogChunks] = useState<LogChunk[]>([]);
+  const [startingSourceId, setStartingSourceId] = useState("");
+  const [stoppingExecId, setStoppingExecId] = useState("");
+  const [deletingSourceId, setDeletingSourceId] = useState("");
+  const [pinnedBottom, setPinnedBottom] = useState(true);
+  const [elapsedSec, setElapsedSec] = useState(0);
+  const [copiedCode, setCopiedCode] = useState(false);
+
+  // Create / Edit modal state
+  const [editor, setEditor] = useState<EditorState | null>(null);
+  const [saving, setSaving] = useState(false);
+  const [editorSchema, setEditorSchema] = useState<SourceParamsSchema | null>(null);
+
+  const terminalRef = useRef<HTMLDivElement | null>(null);
+  const currentExecIdRef = useRef("");
+  const lastLogSeqRef = useRef(0);
+  const wsBufferRef = useRef<Map<string, BufferedWsExec>>(new Map());
+  const selectedIdRef = useRef("");
+  const siteFilterRef = useRef("");
+  const queryRef = useRef("");
+  const pendingSelectRef = useRef("");
+  const listReqSeq = useRef(0);
+  const detailReqSeq = useRef(0);
+  const execReqSeq = useRef(0);
+  const execListSeqRef = useRef(0);
+  const focusSeqRef = useRef(0);
+  const skipDetailLoadIdRef = useRef("");
+  const { confirm, confirmNode } = useConfirm();
+  const focusedSourceId = useUi((s) => s.focusedSourceId);
+
+  useEffect(() => {
+    currentExecIdRef.current = currentExec?.id ?? "";
+  }, [currentExec?.id]);
+
+  useEffect(() => {
+    selectedIdRef.current = selectedId;
+  }, [selectedId]);
+
+  useEffect(() => {
+    siteFilterRef.current = siteFilter;
+    queryRef.current = query;
+  }, [siteFilter, query]);
+
+  const attachExecutionSnapshot = useCallback((exec: SourceExecution): SourceExecution => {
+    currentExecIdRef.current = exec.id;
+    const baseSeq = Number(exec.log_seq ?? 0);
+    lastLogSeqRef.current = baseSeq;
+    const baseChunks = textToLogChunks(exec.log_text || "");
+    let mergedExec: SourceExecution = exec;
+    let nextChunks = baseChunks;
+    if (exec.status !== "running") {
+      // Finished SQLite records already contain the complete scrubbed log & terminal state;
+      // drop any residual WS buffer to avoid duplicating logs or regressing status.
+      wsBufferRef.current.delete(exec.id);
+    } else {
+      const buffered = wsBufferRef.current.get(exec.id);
+      if (buffered) {
+        if (buffered.logs.length > 0) {
+          const extra: LogChunk[] = [];
+          for (const item of buffered.logs) {
+            if (item.seq > 0) {
+              if (item.seq <= lastLogSeqRef.current) continue;
+              lastLogSeqRef.current = item.seq;
+            } else if (baseChunks.length > 0) {
+              continue;
+            }
+            extra.push({ id: nextChunkId++, stream: item.stream, text: item.text, ts: item.ts });
+          }
+          if (extra.length > 0) nextChunks = [...baseChunks, ...extra];
+        }
+        if (buffered.status) {
+          mergedExec = { ...mergedExec, ...buffered.status };
+        }
+        wsBufferRef.current.delete(exec.id);
+      }
+    }
+    setCurrentExec(mergedExec);
+    setLogChunks(nextChunks);
+    setPinnedBottom(true);
+    return mergedExec;
+  }, []);
+
+  const syncRuntimeFromSource = useCallback((src: SourceScript) => {
+    const schemaParams = src.params_schema?.params ?? [];
+    setParamValues(initParamValues(schemaParams));
+    setRevealedSecrets({});
+    setUseProxy(src.default_use_proxy !== false);
+    setProxyRegion((src.default_proxy_region || "any").trim().toLowerCase() || "any");
+    setUseMail(src.default_use_mail !== false);
+    const nextProvider = (src.default_mail_provider || "any").trim().toLowerCase() || "any";
+    setMailProvider(nextProvider);
+    setMailDomain(nextProvider === "domain" || nextProvider === "any" ? src.default_mail_domain || "" : "");
+    setActiveTab(src.executable === false ? "code" : "runner");
+  }, []);
+
+  const loadExecutionDetail = useCallback(
+    async (execId: string, expectedSourceId?: string) => {
+      const seq = ++execReqSeq.current;
+      const wantedSource = expectedSourceId ?? selectedIdRef.current;
+      try {
+        const data = await get<{ execution?: SourceExecution }>(`/api/sources/executions/${encodeURIComponent(execId)}`);
+        if (seq !== execReqSeq.current) return;
+        const exec = data?.execution;
+        if (!exec) return;
+        if (wantedSource && exec.source_id && exec.source_id !== selectedIdRef.current) return;
+        attachExecutionSnapshot(exec);
+      } catch (err) {
+        if (seq !== execReqSeq.current) return;
+        toast(err instanceof ApiError ? err.detail : tr("执行记录读取失败"), true);
+      }
+    },
+    [attachExecutionSnapshot]
+  );
+
+  useEffect(() => {
+    if (!focusedSourceId) return;
+    const targetId = focusedSourceId;
+    useUi.getState().clearFocusedSource();
+    const seq = ++focusSeqRef.current;
+    pendingSelectRef.current = targetId;
+    if (siteFilterRef.current || queryRef.current) {
+      listReqSeq.current += 1;
+      setSiteFilter("");
+      setQuery("");
+    }
+    get<{
+      source?: SourceScript;
+      executions?: SourceExecution[];
+      active_executions?: Array<{ id: string }>;
+    }>(`/api/sources/${encodeURIComponent(targetId)}`)
+      .then((data) => {
+        if (seq !== focusSeqRef.current) return;
+        const src = data?.source;
+        if (!src) {
+          pendingSelectRef.current = "";
+          toast(tr("该源码不存在或已被删除"), true);
+          return;
+        }
+        detailReqSeq.current += 1;
+        execReqSeq.current += 1;
+        execListSeqRef.current += 1;
+        setDetailLoading(false);
+        const prevSelectedId = selectedIdRef.current;
+        if (prevSelectedId !== src.id) {
+          skipDetailLoadIdRef.current = src.id;
+        }
+        selectedIdRef.current = src.id;
+        setSelectedId(src.id);
+        setDetail(src);
+        const execList = data?.executions ?? [];
+        setExecutions(execList);
+        syncRuntimeFromSource(src);
+        setExtraArgs("");
+        setExtraEnvText("");
+        const runningId = data?.active_executions?.[0]?.id || execList.find((e) => e.status === "running")?.id;
+        if (runningId) {
+          void loadExecutionDetail(runningId, src.id);
+        } else {
+          currentExecIdRef.current = "";
+          lastLogSeqRef.current = 0;
+          setCurrentExec(null);
+          setLogChunks([]);
+        }
+      })
+      .catch((err) => {
+        if (seq !== focusSeqRef.current) return;
+        pendingSelectRef.current = "";
+        toast(err instanceof ApiError ? err.detail : tr("源码读取失败"), true);
+      });
+  }, [focusedSourceId, loadExecutionDetail, syncRuntimeFromSource]);
+
+  const loadList = useCallback(async (): Promise<string> => {
+    const seq = ++listReqSeq.current;
+    setLoading(true);
+    setError("");
+    try {
+      const params = new URLSearchParams();
+      if (siteFilter) params.set("site", siteFilter);
+      if (query.trim()) params.set("q", query.trim());
+      const qs = params.toString();
+      const data = await get<{ sources?: SourceScript[]; sites?: SourceSite[] }>(
+        `/api/sources${qs ? `?${qs}` : ""}`
+      );
+      if (seq !== listReqSeq.current) return selectedIdRef.current;
+      const list = listOf<SourceScript>(data, ["sources", "items"]);
+      setSources(list);
+      setSites(listOf<SourceSite>(data, ["sites"]) || []);
+      const wanted = pendingSelectRef.current;
+      pendingSelectRef.current = "";
+      let nextSelectedId = "";
+      if (wanted && list.some((s) => s.id === wanted)) {
+        nextSelectedId = wanted;
+      } else {
+        const cur = selectedIdRef.current;
+        nextSelectedId = cur && list.some((s) => s.id === cur) ? cur : list[0]?.id ?? "";
+      }
+      setSelectedId(nextSelectedId);
+      return nextSelectedId;
+    } catch (err) {
+      if (seq !== listReqSeq.current) return selectedIdRef.current;
+      setError(err instanceof ApiError ? err.detail : tr("源码列表读取失败"));
+      return selectedIdRef.current;
+    } finally {
+      if (seq === listReqSeq.current) setLoading(false);
+    }
+  }, [query, siteFilter]);
+
+  useEffect(() => {
+    const t = window.setTimeout(loadList, query ? 220 : 0);
+    return () => {
+      window.clearTimeout(t);
+      listReqSeq.current += 1;
+    };
+  }, [loadList, query]);
+
+  const loadDetail = useCallback(
+    async (id: string) => {
+      const seq = ++detailReqSeq.current;
+      execReqSeq.current += 1;
+      execListSeqRef.current += 1;
+      // Always clear previous script's detail/execution state immediately on switch or empty selection
+      // so stale Run/Edit/Delete controls or WS streams can never act on a different script.
+      currentExecIdRef.current = "";
+      lastLogSeqRef.current = 0;
+      setDetail(null);
+      setExecutions([]);
+      setCurrentExec(null);
+      setLogChunks([]);
+      setParamValues({});
+      setRevealedSecrets({});
+      setExtraArgs("");
+      setExtraEnvText("");
+      if (!id) {
+        setDetailLoading(false);
+        return;
+      }
+      setDetailLoading(true);
+      try {
+        const data = await get<{
+          source?: SourceScript;
+          executions?: SourceExecution[];
+          active_executions?: Array<{ id: string }>;
+        }>(`/api/sources/${encodeURIComponent(id)}`);
+        if (seq !== detailReqSeq.current || id !== selectedIdRef.current) return;
+        const src = data?.source ?? null;
+        setDetail(src);
+        const execList = data?.executions ?? [];
+        setExecutions(execList);
+        if (src) {
+          syncRuntimeFromSource(src);
+          setExtraArgs("");
+          setExtraEnvText("");
+
+          const runningId = data?.active_executions?.[0]?.id || execList.find((e) => e.status === "running")?.id;
+          if (runningId) {
+            void loadExecutionDetail(runningId, src.id);
+          } else {
+            currentExecIdRef.current = "";
+            lastLogSeqRef.current = 0;
+            setCurrentExec(null);
+            setLogChunks([]);
+          }
+        }
+      } catch (err) {
+        if (seq !== detailReqSeq.current) return;
+        toast(err instanceof ApiError ? err.detail : tr("源码读取失败"), true);
+      } finally {
+        if (seq === detailReqSeq.current) setDetailLoading(false);
+      }
+    },
+    [loadExecutionDetail, syncRuntimeFromSource]
+  );
+
+  useEffect(() => {
+    if (selectedId && skipDetailLoadIdRef.current === selectedId) {
+      skipDetailLoadIdRef.current = "";
+      return;
+    }
+    skipDetailLoadIdRef.current = "";
+    void loadDetail(selectedId);
+  }, [selectedId, loadDetail]);
+
+  // Real-time WebSocket subscription with per-exec_id pre-response buffering & monotonic seq deduplication
+  useEffect(() => {
+    const pruneBuffer = () => {
+      const now = Date.now();
+      for (const [k, entry] of wsBufferRef.current.entries()) {
+        if (now - entry.updatedAt > 15_000) wsBufferRef.current.delete(k);
+      }
+    };
+    return events.subscribe((msg) => {
+      if (msg.event === "source_exec_log" && msg.data) {
+        const eid = String(msg.data.exec_id || "");
+        const text = String(msg.data.text || "");
+        if (!eid || !text) return;
+        const streamRaw = String(msg.data.stream || "stdout");
+        const stream: LogChunk["stream"] =
+          streamRaw === "stderr" ? "stderr" : streamRaw === "system" ? "system" : "stdout";
+        const seqNum = Number(msg.data.seq ?? 0);
+        const ts = Number(msg.data.ts || 0);
+
+        if (eid !== currentExecIdRef.current) {
+          pruneBuffer();
+          const cur = wsBufferRef.current.get(eid) ?? { logs: [], updatedAt: Date.now() };
+          cur.logs.push({ seq: seqNum, stream, text, ts });
+          if (cur.logs.length > 500) cur.logs = cur.logs.slice(-400);
+          cur.updatedAt = Date.now();
+          wsBufferRef.current.set(eid, cur);
+          return;
+        }
+        if (seqNum > 0) {
+          if (seqNum <= lastLogSeqRef.current) return;
+          lastLogSeqRef.current = seqNum;
+        }
+        setLogChunks((prev) => {
+          const next = [...prev, { id: nextChunkId++, stream, text, ts }];
+          return next.length > 4000 ? next.slice(next.length - 3000) : next;
+        });
+      } else if (msg.event === "source_exec_status" && msg.data) {
+        const eid = String(msg.data.exec_id || "");
+        const sid = String(msg.data.source_id || "");
+        const st = String(msg.data.status || "");
+        const patchStatus: Partial<SourceExecution> = {
+          ...(st ? { status: st } : {}),
+          ...(msg.data.exit_code !== undefined ? { exit_code: msg.data.exit_code } : {}),
+          ...(msg.data.error_message !== undefined ? { error_message: String(msg.data.error_message || "") } : {}),
+          ...(msg.data.proxy_exit_ip !== undefined ? { proxy_exit_ip: String(msg.data.proxy_exit_ip || "") } : {}),
+          ...(msg.data.proxy_country !== undefined ? { proxy_country: String(msg.data.proxy_country || "") } : {}),
+          ...(msg.data.ended_at ? { ended_at: Number(msg.data.ended_at) } : {}),
+          ...(msg.data.duration_ms ? { duration_ms: Number(msg.data.duration_ms) } : {}),
+        };
+        if (eid && eid === currentExecIdRef.current) {
+          setCurrentExec((prev) => (prev && prev.id === eid ? { ...prev, ...patchStatus } : prev));
+        } else if (eid) {
+          pruneBuffer();
+          const cur = wsBufferRef.current.get(eid) ?? { logs: [], updatedAt: Date.now() };
+          cur.status = { ...(cur.status ?? {}), ...patchStatus };
+          cur.updatedAt = Date.now();
+          wsBufferRef.current.set(eid, cur);
+        }
+        if (sid && st) {
+          setSources((prev) =>
+            prev.map((s) => (s.id === sid ? { ...s, last_run_status: st, last_run_at: Date.now() / 1000 } : s))
+          );
+          if (sid === selectedIdRef.current && st !== "running") {
+            const reqSeq = ++execListSeqRef.current;
+            get<{ executions?: SourceExecution[] }>(`/api/sources/${encodeURIComponent(sid)}/executions?limit=25`)
+              .then((d) => {
+                if (reqSeq === execListSeqRef.current && selectedIdRef.current === sid) {
+                  setExecutions(d?.executions ?? []);
+                }
+              })
+              .catch(() => {});
+          }
+        }
+      }
+    });
+  }, []);
+
+  // Live elapsed timer while script is running
+  useEffect(() => {
+    if (currentExec?.status !== "running" || !currentExec.started_at) {
+      setElapsedSec(0);
+      return;
+    }
+    const tick = () => setElapsedSec(Math.max(0, Date.now() / 1000 - currentExec.started_at));
+    tick();
+    const id = window.setInterval(tick, 250);
+    return () => window.clearInterval(id);
+  }, [currentExec?.status, currentExec?.started_at]);
+
+  // Auto-scroll live log terminal when pinned at bottom
+  useEffect(() => {
+    if (!pinnedBottom) return;
+    const el = terminalRef.current;
+    if (el) el.scrollTop = el.scrollHeight;
+  }, [logChunks, pinnedBottom]);
+
+  // Debounced live AST parameter inspection inside Create/Edit modal
+  useEffect(() => {
+    if (!editor || !editor.code.trim()) {
+      setEditorSchema(null);
+      return;
+    }
+    let alive = true;
+    const timer = window.setTimeout(() => {
+      post<SourceParamsSchema>("/api/sources/inspect-params", {
+        code: editor.code,
+        language: editor.language,
+      })
+        .then((schema) => {
+          if (alive) setEditorSchema(schema);
+        })
+        .catch(() => {
+          if (alive) setEditorSchema(null);
+        });
+    }, 320);
+    return () => {
+      alive = false;
+      window.clearTimeout(timer);
+    };
+  }, [editor?.code, editor?.language]);
+
+  const filteredSites = useMemo(() => {
+    const q = siteQuery.trim().toLowerCase();
+    return q ? sites.filter((s) => formatSiteLabel(s.site).toLowerCase().includes(q) || s.site.toLowerCase().includes(q)) : sites;
+  }, [sites, siteQuery]);
+
+  const regionOptions = useMemo(() => {
+    const norm = proxyRegion.trim().toLowerCase() || "any";
+    const exists = PROXY_REGIONS.some((r) => r.value === norm);
+    return exists
+      ? PROXY_REGIONS
+      : [...PROXY_REGIONS, { value: norm, label: () => norm.toUpperCase() }];
+  }, [proxyRegion]);
+
+  const totalCount = useMemo(() => sites.reduce((sum, s) => sum + (s.count ?? 0), 0), [sites]);
+  const isStartingThis = Boolean(detail && startingSourceId === detail.id);
+  const isRunning = currentExec?.status === "running";
+  const isStoppingCurrent = Boolean(currentExec && stoppingExecId === currentExec.id);
+  const detectedParams = detail?.params_schema?.params ?? [];
+
+  const handleRun = async () => {
+    if (!detail || isStartingThis || isRunning) return;
+    if (detail.executable === false) {
+      toast(tr("当前仅支持一键执行 Python / Bash 脚本"), true);
+      return;
+    }
+    if (detail.params_schema?.syntax_error) {
+      toast(detail.params_schema.syntax_error, true);
+      return;
+    }
+
+    const paramsPayload: Record<string, unknown> = {};
+    for (const spec of detectedParams) {
+      const val = paramValues[spec.name];
+      if (spec.type === "bool") {
+        paramsPayload[spec.name] = Boolean(val);
+      } else {
+        const s = typeof val === "string" ? val : "";
+        if (spec.multiple) {
+          const items = s
+            .split(/[\n,，]+/)
+            .map((part) => part.trim())
+            .filter(Boolean);
+          if (items.length > 0) {
+            paramsPayload[spec.name] = items;
+          } else if (spec.required && (spec.default === null || spec.default === undefined)) {
+            toast(tr("请填写必填参数：{0}", spec.cli_flag || spec.env_var || spec.name), true);
+            return;
+          }
+        } else if (s !== "") {
+          paramsPayload[spec.name] = s;
+        } else if (spec.required && (spec.default === null || spec.default === undefined)) {
+          toast(tr("请填写必填参数：{0}", spec.cli_flag || spec.env_var || spec.name), true);
+          return;
+        }
+      }
+    }
+
+    const runSourceId = detail.id;
+    const effMailDomain = mailProvider === "domain" || mailProvider === "any" ? mailDomain.trim() : "";
+    setActiveTab("runner");
+    setStartingSourceId(runSourceId);
+    try {
+      const res = await post<{ execution?: SourceExecution }>(
+        `/api/sources/${encodeURIComponent(runSourceId)}/run`,
+        {
+          params: paramsPayload,
+          extra_args: extraArgs.trim(),
+          extra_env: parseExtraEnvText(extraEnvText),
+          use_proxy: useProxy,
+          proxy_region: proxyRegion.trim().toLowerCase() || "any",
+          use_mail: useMail,
+          mail_provider: mailProvider || "any",
+          mail_domain: effMailDomain,
+          timeout_sec: timeoutSec,
+        }
+      );
+      const exec = res?.execution;
+      if (exec && selectedIdRef.current === runSourceId) {
+        execReqSeq.current += 1;
+        execListSeqRef.current += 1;
+        const attached = attachExecutionSnapshot(exec);
+        setExecutions((prev) => [attached, ...prev.filter((item) => item.id !== attached.id)].slice(0, 25));
+      }
+    } catch (err) {
+      toast(err instanceof ApiError ? err.detail : tr("启动执行失败"), true);
+    } finally {
+      setStartingSourceId((cur) => (cur === runSourceId ? "" : cur));
+    }
+  };
+
+  const handleStop = async () => {
+    if (!currentExec || stoppingExecId === currentExec.id) return;
+    const stopExecId = currentExec.id;
+    setStoppingExecId(stopExecId);
+    try {
+      const res = await post<{ execution?: SourceExecution }>(
+        `/api/sources/executions/${encodeURIComponent(stopExecId)}/stop`
+      );
+      if (res?.execution && currentExecIdRef.current === stopExecId) {
+        setCurrentExec((prev) => (prev && prev.id === stopExecId ? { ...prev, ...res.execution } : prev));
+      }
+      toast(tr("已发送停止信号"));
+    } catch (err) {
+      toast(err instanceof ApiError ? err.detail : tr("停止执行失败"), true);
+    } finally {
+      setStoppingExecId((cur) => (cur === stopExecId ? "" : cur));
+    }
+  };
+
+  const openEdit = () => {
+    if (!detail) return;
+    setEditor({
+      id: detail.id,
+      site: detail.site || "",
+      title: detail.title || "",
+      filename: detail.filename || "script.py",
+      language: detail.language || "python",
+      description: detail.description || "",
+      code: detail.code || "",
+      tags: (detail.tags ?? []).join(", "),
+      default_use_proxy: detail.default_use_proxy !== false,
+      default_proxy_region: (detail.default_proxy_region || "any").trim().toLowerCase() || "any",
+      default_use_mail: detail.default_use_mail !== false,
+      default_mail_provider: (detail.default_mail_provider || "any").trim().toLowerCase() || "any",
+      default_mail_domain: detail.default_mail_domain || "",
+    });
+  };
+
+  const saveSource = async () => {
+    if (!editor) return;
+    const cleanTitle = editor.title.trim();
+    const cleanFile = editor.filename.trim();
+    if (!cleanTitle) return toast(tr("请填写源码标题"), true);
+    if (!editor.code.trim()) return toast(tr("请填写源码内容"), true);
+    const parsedTags = editor.tags
+      .split(/[,，、;；]+/)
+      .map((t) => t.trim())
+      .filter(Boolean);
+    const editingId = editor.id;
+    setSaving(true);
+    try {
+      const body = {
+        site: editor.site.trim(),
+        title: cleanTitle,
+        filename: cleanFile,
+        language: editor.language,
+        description: editor.description.trim(),
+        code: editor.code,
+        tags: parsedTags,
+        default_use_proxy: editor.default_use_proxy,
+        default_proxy_region: editor.default_proxy_region.trim().toLowerCase() || "any",
+        default_use_mail: editor.default_use_mail,
+        default_mail_provider: editor.default_mail_provider || "any",
+        default_mail_domain: editor.default_mail_domain.trim(),
+      };
+      if (editingId) {
+        const res = await patch<{ source?: SourceScript }>(`/api/sources/${encodeURIComponent(editingId)}`, body);
+        toast(tr("源码已更新"));
+        setEditor(null);
+        const nextSelected = await loadList();
+        if (res?.source && nextSelected === editingId) {
+          setDetail(res.source);
+          syncRuntimeFromSource(res.source);
+        }
+      } else {
+        const res = await post<{ source?: SourceScript }>("/api/sources", body);
+        toast(tr("源码已创建"));
+        setEditor(null);
+        const createdId = res?.source?.id ?? "";
+        if (createdId) pendingSelectRef.current = createdId;
+        const nextSelected = await loadList();
+        if (createdId && nextSelected !== createdId && (siteFilter || query.trim())) {
+          pendingSelectRef.current = createdId;
+          listReqSeq.current += 1;
+          setSiteFilter("");
+          setQuery("");
+        }
+      }
+    } catch (err) {
+      toast(err instanceof ApiError ? err.detail : tr("保存失败"), true);
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const removeSource = async () => {
+    const target = detail;
+    if (!target || deletingSourceId === target.id) return;
+    const ok = await confirm({
+      title: tr("删除这份源码？"),
+      text: tr("{0}（{1}）及其执行历史将被永久删除，无法恢复。", target.title, target.filename),
+      okText: tr("删除"),
+    });
+    if (!ok) return;
+    const deleteId = target.id;
+    setDeletingSourceId(deleteId);
+    try {
+      await del(`/api/sources/${encodeURIComponent(deleteId)}`);
+      toast(tr("已删除"));
+      if (selectedIdRef.current === deleteId) {
+        detailReqSeq.current += 1;
+        execReqSeq.current += 1;
+        execListSeqRef.current += 1;
+        selectedIdRef.current = "";
+        currentExecIdRef.current = "";
+        lastLogSeqRef.current = 0;
+        setSelectedId("");
+        setDetail(null);
+        setExecutions([]);
+        setCurrentExec(null);
+        setLogChunks([]);
+        setParamValues({});
+        setRevealedSecrets({});
+      }
+      await loadList();
+    } catch (err) {
+      toast(err instanceof ApiError ? err.detail : tr("删除失败"), true);
+    } finally {
+      setDeletingSourceId((cur) => (cur === deleteId ? "" : cur));
+    }
+  };
+
+  const downloadSource = () => {
+    if (!detail) return;
+    const blob = new Blob([detail.code || ""], { type: "text/plain;charset=utf-8" });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = detail.filename || "script.py";
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    URL.revokeObjectURL(url);
+  };
+
+  const copyCode = async () => {
+    if (!detail?.code) return;
+    const ok = await copyText(detail.code);
+    if (ok) {
+      setCopiedCode(true);
+      window.setTimeout(() => setCopiedCode(false), 1600);
+    } else {
+      toast(tr("复制失败"), true);
+    }
+  };
+
+  const copyLogs = async () => {
+    const text = logChunks.map((c) => c.text).join("");
+    if (!text) return;
+    const ok = await copyText(text);
+    if (ok) {
+      toast(tr("已复制执行日志"));
+    } else {
+      toast(tr("复制失败"), true);
+    }
+  };
+
+  const handleTerminalScroll = () => {
+    const el = terminalRef.current;
+    if (!el) return;
+    const nearBottom = el.scrollHeight - el.scrollTop - el.clientHeight < 36;
+    setPinnedBottom(nearBottom);
+  };
+
+  return (
+    <div className="mx-auto flex min-h-0 w-full max-w-[1440px] flex-1 flex-col gap-3 overflow-hidden p-5 max-[820px]:overflow-y-auto max-[720px]:p-3">
+      {/* Header */}
+      <div className="flex shrink-0 flex-wrap items-end gap-2.5">
+        <div className="min-w-0">
+          <h2 className="text-[17px] font-semibold tracking-[-.01em]">{tr("源码管理")}</h2>
+          <p className="mt-0.5 text-[11px] text-tx3">
+            {tr("统一管理 AI 交付与自定义的可执行脚本；动态识别参数，默认接入系统代理池与系统邮箱池，支持一键执行与实时日志。")}
+          </p>
+        </div>
+        <span className="flex-1" />
+        <Button size="sm" variant="primary" onClick={() => setEditor(emptyEditor(siteFilter === "通用" ? "" : siteFilter))}>
+          <FilePlus2 size={13} strokeWidth={1.8} />
+          {tr("新建源码")}
+        </Button>
+        <IconButton label={tr("刷新源码列表")} onClick={loadList}>
+          <RefreshCw size={14} strokeWidth={1.7} />
+        </IconButton>
+      </div>
+
+      {error && (
+        <div className="shrink-0 rounded-md border border-danger/30 bg-danger/10 px-3 py-2 text-[11px] text-danger">
+          {error}
+          <button type="button" className="ml-2 underline" onClick={loadList}>
+            {tr("重试")}
+          </button>
+        </div>
+      )}
+
+      {/* Horizontal Site Filter Bar for <= 1120px viewports */}
+      {sites.length > 0 && (
+        <div className="hidden shrink-0 items-center gap-1.5 overflow-x-auto pb-0.5 max-[1120px]:flex">
+          <button
+            type="button"
+            onClick={() => setSiteFilter("")}
+            className={cn(
+              "shrink-0 rounded-md border px-2.5 py-1 text-[11px] transition-colors",
+              !siteFilter
+                ? "border-accent/40 bg-accent/14 font-medium text-accent"
+                : "border-line bg-panel text-tx2 hover:bg-accent/8"
+            )}
+          >
+            {tr("全部站点")} ({totalCount})
+          </button>
+          {sites.map((s) => (
+            <button
+              key={s.site}
+              type="button"
+              onClick={() => setSiteFilter(s.site)}
+              className={cn(
+                "shrink-0 rounded-md border px-2.5 py-1 text-[11px] transition-colors",
+                siteFilter === s.site
+                  ? "border-accent/40 bg-accent/14 font-medium text-accent"
+                  : "border-line bg-panel text-tx2 hover:bg-accent/8"
+              )}
+            >
+              {formatSiteLabel(s.site)} ({s.count})
+            </button>
+          ))}
+        </div>
+      )}
+
+      {/* 3-Column Workspace */}
+      <div className="grid min-h-0 flex-1 grid-cols-[185px_276px_minmax(0,1fr)] gap-3 max-[1120px]:grid-cols-[240px_minmax(0,1fr)] max-[820px]:flex max-[820px]:flex-none max-[820px]:flex-col">
+        {/* Left: Sites Sidebar */}
+        <aside className="flex min-h-0 flex-col overflow-hidden rounded-[9px] border border-line bg-panel max-[1120px]:hidden">
+          <div className="border-b border-line p-2">
+            <div className="relative">
+              <Search size={12} className="pointer-events-none absolute top-1/2 left-2 -translate-y-1/2 text-tx3" />
+              <Input
+                value={siteQuery}
+                onChange={(e) => setSiteQuery(e.target.value)}
+                placeholder={tr("筛选站点…")}
+                aria-label={tr("筛选站点…")}
+                className="h-[26px] pl-7 text-[11px]"
+              />
+            </div>
+          </div>
+          <div className="min-h-0 flex-1 overflow-auto p-1.5">
+            <button
+              type="button"
+              onClick={() => setSiteFilter("")}
+              className={cn(
+                "mb-1 flex w-full items-center gap-2 rounded-md px-2 py-1.5 text-left text-[11px] transition-colors",
+                !siteFilter ? "bg-accent/14 font-medium text-accent" : "text-tx2 hover:bg-accent/8 hover:text-tx"
+              )}
+            >
+              <span className="min-w-0 flex-1 truncate">{tr("全部站点")}</span>
+              <span className="font-mono text-[10px] opacity-80">{totalCount}</span>
+            </button>
+            {filteredSites.map((s) => (
+              <button
+                key={s.site}
+                type="button"
+                onClick={() => setSiteFilter(s.site)}
+                className={cn(
+                  "mb-0.5 flex w-full items-center gap-2 rounded-md px-2 py-1.5 text-left text-[11px] transition-colors",
+                  siteFilter === s.site
+                    ? "bg-accent/14 font-medium text-accent"
+                    : "text-tx2 hover:bg-accent/8 hover:text-tx"
+                )}
+              >
+                <span className="grid h-4 w-4 flex-none place-items-center rounded bg-accent/12 font-mono text-[9.5px] font-semibold text-accent">
+                  {siteInitial(formatSiteLabel(s.site))}
+                </span>
+                <span className="min-w-0 flex-1 truncate" title={formatSiteLabel(s.site)}>
+                  {formatSiteLabel(s.site)}
+                </span>
+                <span className="font-mono text-[10px] opacity-75">{s.count}</span>
+              </button>
+            ))}
+          </div>
+        </aside>
+
+        {/* Middle: Script List */}
+        <section className="flex min-h-0 flex-col overflow-hidden rounded-[9px] border border-line bg-panel max-[820px]:max-h-[220px]">
+          <div className="border-b border-line p-2">
+            <div className="relative">
+              <Search size={12} className="pointer-events-none absolute top-1/2 left-2 -translate-y-1/2 text-tx3" />
+              <Input
+                value={query}
+                onChange={(e) => setQuery(e.target.value)}
+                placeholder={tr("搜索标题、文件名或标签…")}
+                aria-label={tr("搜索标题、文件名或标签…")}
+                className="h-[27px] pl-7 text-[11px]"
+              />
+            </div>
+          </div>
+          <div className="min-h-0 flex-1 overflow-auto p-1.5">
+            {loading && <p className="p-2 text-[11px] text-tx3">{tr("正在读取源码列表…")}</p>}
+            {!loading && !sources.length && (
+              <EmptyState
+                title={tr("暂无源码")}
+                desc={tr("可点击右上角「新建源码」，或在对话中明确要求 AI 将完整脚本交付到源码管理。")}
+              >
+                <Button size="sm" variant="primary" onClick={() => setEditor(emptyEditor())}>
+                  <FilePlus2 size={12} />
+                  {tr("新建源码")}
+                </Button>
+              </EmptyState>
+            )}
+            {sources.map((item) => {
+              const active = item.id === selectedId;
+              const dotCls =
+                item.last_run_status === "running"
+                  ? "bg-accent animate-pulse"
+                  : item.last_run_status === "succeeded"
+                  ? "bg-teal"
+                  : item.last_run_status === "failed"
+                  ? "bg-danger"
+                  : item.last_run_status === "stopped" || item.last_run_status === "timeout"
+                  ? "bg-amber"
+                  : "bg-tx3/35";
+              return (
+                <button
+                  key={item.id}
+                  type="button"
+                  onClick={() => {
+                    pendingSelectRef.current = "";
+                    focusSeqRef.current += 1;
+                    setSelectedId(item.id);
+                  }}
+                  className={cn(
+                    "mb-1 block w-full rounded-md border px-2.5 py-2 text-left transition-colors hover:bg-accent/7",
+                    active ? "border-accent/40 bg-accent/10" : "border-line"
+                  )}
+                >
+                  <div className="flex items-center gap-1.5">
+                    <span className={cn("h-1.5 w-1.5 shrink-0 rounded-full", dotCls)} title={statusLabel(item.last_run_status)} />
+                    <b className="min-w-0 flex-1 truncate text-[11.5px] font-medium text-tx">{item.title}</b>
+                    <span className="shrink-0 rounded bg-panel2 px-1.5 py-0.5 font-mono text-[9px] text-tx3">
+                      {LANG_LABELS[item.language] ?? item.language}
+                    </span>
+                  </div>
+                  <div className="mt-1 flex items-center gap-1.5 font-mono text-[10px] text-tx3">
+                    <span className="min-w-0 flex-1 truncate">{item.filename}</span>
+                    {typeof item.params_count === "number" && (
+                      <span className="shrink-0 rounded bg-accent/8 px-1 py-0.5 text-[9px] text-accent">
+                        {tr("{0} 参数", item.params_count)}
+                      </span>
+                    )}
+                  </div>
+                  <div className="mt-1 flex items-center gap-1.5 text-[9.5px] text-tx3">
+                    <span className="truncate">{formatSiteLabel(item.site)}</span>
+                    <span className="ml-auto font-mono">{fmtDay(item.updated_at)}</span>
+                  </div>
+                </button>
+              );
+            })}
+          </div>
+        </section>
+
+        {/* Right: Detail + One-Click Runner + Real-Time Logs */}
+        <section className="flex min-h-0 flex-col overflow-hidden rounded-[9px] border border-line bg-panel max-[820px]:min-h-[520px]">
+          {!detail && !detailLoading && (
+            <div className="grid flex-1 place-items-center p-6">
+              <EmptyState
+                title={tr("选择一份源码开始管理或执行")}
+                desc={tr("系统会自动静态解析脚本的 CLI 参数与环境变量，默认接入系统代理池与系统邮箱池。")}
+              />
+            </div>
+          )}
+
+          {detailLoading && !detail && (
+            <div className="grid flex-1 place-items-center text-[11px] text-tx3">{tr("正在读取源码详情…")}</div>
+          )}
+
+          {detail && (
+            <>
+              {/* Detail Top Bar */}
+              <div className="flex flex-wrap items-center gap-2 border-b border-line px-3.5 py-2.5">
+                <div className="min-w-0 flex-1">
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    <h3 className="truncate text-[13.5px] font-semibold text-tx">{detail.title}</h3>
+                    <Pill tone="idle">{detail.filename}</Pill>
+                    <Pill tone="accent">{LANG_LABELS[detail.language] ?? detail.language}</Pill>
+                    {detail.site && <Pill tone="idle">{formatSiteLabel(detail.site)}</Pill>}
+                    <span className="font-mono text-[10px] text-tx3">v{detail.version}</span>
+                  </div>
+                  {detail.description && (
+                    <p className="mt-1 truncate text-[11px] text-tx3" title={detail.description}>
+                      {detail.description}
+                    </p>
+                  )}
+                </div>
+
+                <div className="flex flex-wrap items-center gap-1.5">
+                  {isRunning ? (
+                    <Button size="sm" variant="danger" onClick={() => void handleStop()} disabled={isStoppingCurrent}>
+                      <Square size={11} strokeWidth={2} />
+                      {isStoppingCurrent ? tr("停止中…") : tr("停止执行")}
+                    </Button>
+                  ) : (
+                    <Button
+                      size="sm"
+                      variant="primary"
+                      onClick={() => void handleRun()}
+                      disabled={isStartingThis || detail.executable === false}
+                      title={detail.executable === false ? tr("当前仅支持一键执行 Python / Bash 脚本") : undefined}
+                    >
+                      {isStartingThis ? <Loader2 size={12} className="animate-spin" /> : <Play size={12} strokeWidth={2} />}
+                      {isStartingThis ? tr("启动中…") : tr("一键执行")}
+                    </Button>
+                  )}
+                  <Button size="sm" onClick={openEdit}>
+                    <Pencil size={12} strokeWidth={1.7} />
+                    {tr("编辑")}
+                  </Button>
+                  <IconButton label={tr("下载源码")} onClick={downloadSource}>
+                    <Download size={13} strokeWidth={1.7} />
+                  </IconButton>
+                  <IconButton
+                    label={tr("删除源码")}
+                    onClick={() => void removeSource()}
+                    disabled={deletingSourceId === detail.id}
+                    className="hover:text-danger disabled:opacity-45"
+                  >
+                    <Trash2 size={13} strokeWidth={1.7} />
+                  </IconButton>
+                </div>
+              </div>
+
+              {/* Sub-tabs */}
+              <div className="flex flex-wrap items-center gap-2 border-b border-line bg-panel2/40 px-3.5 py-1.5">
+                <div role="tablist" aria-label={tr("源码视图切换")} className="inline-flex items-center gap-1 rounded-[7px] border border-line bg-bg/70 p-0.5">
+                  <button
+                    type="button"
+                    role="tab"
+                    aria-selected={activeTab === "runner"}
+                    onClick={() => setActiveTab("runner")}
+                    className={cn(
+                      "inline-flex h-6 items-center gap-1.5 rounded-[5px] px-2.5 text-[11px] font-medium transition-colors",
+                      activeTab === "runner" ? "bg-panel text-tx shadow-xs" : "text-tx3 hover:text-tx"
+                    )}
+                  >
+                    <Terminal size={12} strokeWidth={1.7} />
+                    {tr("运行台")}
+                    <span className="rounded bg-accent/12 px-1 font-mono text-[9.5px] text-accent">
+                      {detectedParams.length}
+                    </span>
+                  </button>
+                  <button
+                    type="button"
+                    role="tab"
+                    aria-selected={activeTab === "code"}
+                    onClick={() => setActiveTab("code")}
+                    className={cn(
+                      "inline-flex h-6 items-center gap-1.5 rounded-[5px] px-2.5 text-[11px] font-medium transition-colors",
+                      activeTab === "code" ? "bg-panel text-tx shadow-xs" : "text-tx3 hover:text-tx"
+                    )}
+                  >
+                    <Code2 size={12} strokeWidth={1.7} />
+                    {tr("源码预览")}
+                    <span className="font-mono text-[9.5px] text-tx3">{detail.code_lines ?? 0}L</span>
+                  </button>
+                </div>
+
+                {detail.runtime_hints?.uses_jinghong_runtime && <Pill tone="ok">jinghong_runtime</Pill>}
+                {detail.tags?.slice(0, 5).map((tag) => (
+                  <span key={tag} className="rounded bg-accent/10 px-1.5 py-0.5 font-mono text-[9.5px] text-accent">
+                    #{tag}
+                  </span>
+                ))}
+                <span className="flex-1" />
+                {currentExec && (
+                  <div className="flex items-center gap-1.5">
+                    <Pill tone={statusTone(currentExec.status)}>
+                      {currentExec.status === "running" && <Loader2 size={10} className="animate-spin" />}
+                      {statusLabel(currentExec.status)}
+                      {currentExec.status === "running"
+                        ? ` · ${elapsedSec.toFixed(1)}s`
+                        : currentExec.exit_code !== null && currentExec.exit_code !== undefined
+                        ? ` (${currentExec.exit_code})`
+                        : ""}
+                    </Pill>
+                    {currentExec.proxy_exit_ip && (
+                      <Pill tone="idle">
+                        <Globe size={10} />
+                        {currentExec.proxy_country ? `${currentExec.proxy_country} ` : ""}
+                        {currentExec.proxy_exit_ip}
+                      </Pill>
+                    )}
+                  </div>
+                )}
+              </div>
+
+              {activeTab === "runner" ? (
+                <div className="flex min-h-0 flex-1 flex-col gap-3 overflow-auto p-3.5">
+                  {detail.params_schema?.syntax_error && (
+                    <div className="flex items-center gap-2 rounded-md border border-danger/35 bg-danger/10 px-3 py-2 text-[11px] text-danger">
+                      <AlertTriangle size={14} className="shrink-0" />
+                      <span>{detail.params_schema.syntax_error}</span>
+                    </div>
+                  )}
+
+                  {currentExec?.error_message && (
+                    <div role="alert" className="flex items-center gap-2 rounded-md border border-danger/35 bg-danger/10 px-3 py-2 text-[11px] text-danger">
+                      <AlertTriangle size={14} className="shrink-0" />
+                      <span>{currentExec.error_message}</span>
+                    </div>
+                  )}
+
+                  {detail.executable === false && (
+                    <div className="flex items-center gap-2 rounded-md border border-amber/35 bg-amber/10 px-3 py-2 text-[11px] text-amber">
+                      <AlertTriangle size={14} className="shrink-0" />
+                      <span>{tr("当前沙盒仅支持直接运行 Python / Bash 脚本，此文件可查看、编辑或下载使用。")}</span>
+                    </div>
+                  )}
+
+                  {/* System Proxy & Mailbox Runtime Bar (Defaults ON) */}
+                  <div className="rounded-[9px] border border-line bg-bg/60 p-3">
+                    <div className="mb-2 flex flex-wrap items-center gap-2">
+                      <span className="text-[11px] font-semibold text-tx">{tr("系统运行环境（默认启用系统代理与邮箱）")}</span>
+                      <span className="text-[10px] text-tx3">
+                        {tr("自动注入 HTTP(S)_PROXY 与 jinghong_runtime 运行时桥接")}
+                      </span>
+                    </div>
+                    <div className="grid grid-cols-1 gap-2.5 md:grid-cols-2">
+                      {/* System Proxy Toggle */}
+                      <div className="flex flex-col gap-1.5 rounded-md border border-line bg-panel/60 px-2.5 py-2">
+                        <div className="flex items-center gap-2">
+                          <Globe size={13} className="shrink-0 text-accent" />
+                          <span className="flex-1 text-[11px] font-medium text-tx">{tr("使用系统代理池")}</span>
+                          <Switch on={useProxy} onToggle={() => setUseProxy((v) => !v)} label={tr("使用系统代理池")} />
+                        </div>
+                        {useProxy && (
+                          <div className="flex items-center gap-2 pt-0.5">
+                            <span className="text-[10px] text-tx3">{tr("出口地区")}</span>
+                            <select
+                              value={proxyRegion}
+                              onChange={(e) => setProxyRegion(e.target.value)}
+                              aria-label={tr("出口地区")}
+                              className="h-[26px] flex-1 rounded-md border border-line-strong bg-bg px-2 text-[11px] text-tx outline-none focus:border-accent/55"
+                            >
+                              {regionOptions.map((r) => (
+                                <option key={r.value} value={r.value}>
+                                  {r.label()}
+                                </option>
+                              ))}
+                            </select>
+                          </div>
+                        )}
+                      </div>
+
+                      {/* System Mailbox Toggle */}
+                      <div className="flex flex-col gap-1.5 rounded-md border border-line bg-panel/60 px-2.5 py-2">
+                        <div className="flex items-center gap-2">
+                          <Mail size={13} className="shrink-0 text-teal" />
+                          <span className="flex-1 text-[11px] font-medium text-tx">{tr("使用系统邮箱池")}</span>
+                          <Switch on={useMail} onToggle={() => setUseMail((v) => !v)} label={tr("使用系统邮箱池")} />
+                        </div>
+                        {useMail && (
+                          <div className="flex flex-wrap items-center gap-1.5 pt-0.5">
+                            <select
+                              value={mailProvider}
+                              onChange={(e) => {
+                                const next = e.target.value;
+                                setMailProvider(next);
+                                if (next !== "domain" && next !== "any") setMailDomain("");
+                              }}
+                              aria-label={tr("系统邮箱通道")}
+                              className="h-[26px] min-w-[120px] flex-1 rounded-md border border-line-strong bg-bg px-2 text-[11px] text-tx outline-none focus:border-accent/55"
+                            >
+                              {MAIL_PROVIDERS.map((p) => (
+                                <option key={p.value} value={p.value}>
+                                  {p.label()}
+                                </option>
+                              ))}
+                            </select>
+                            {(mailProvider === "domain" || mailProvider === "any") && (
+                              <Input
+                                value={mailDomain}
+                                onChange={(e) => setMailDomain(e.target.value)}
+                                placeholder={tr("限定域名（可选）")}
+                                aria-label={tr("限定域名（可选）")}
+                                className="h-[26px] min-w-[120px] flex-1 text-[11px]"
+                              />
+                            )}
+                          </div>
+                        )}
+                      </div>
+                    </div>
+                  </div>
+
+                  {/* Dynamic Discovered Parameters Form */}
+                  <div className="rounded-[9px] border border-line bg-bg/60 p-3">
+                    <div className="mb-2 flex flex-wrap items-center gap-2">
+                      <SlidersHorizontal size={13} className="text-accent" />
+                      <span className="text-[11px] font-semibold text-tx">{tr("脚本运行参数（自动识别）")}</span>
+                      <Pill tone="idle">{tr("共 {0} 项", detectedParams.length)}</Pill>
+                      <span className="flex-1" />
+                      <label className="flex items-center gap-1.5 text-[10.5px] text-tx3">
+                        <span>{tr("超时")}</span>
+                        <select
+                          value={timeoutSec}
+                          onChange={(e) => setTimeoutSec(Number(e.target.value))}
+                          aria-label={tr("超时")}
+                          className="h-[24px] rounded border border-line-strong bg-bg px-1.5 font-mono text-[10.5px] text-tx outline-none"
+                        >
+                          {TIMEOUT_OPTIONS.map((sec) => (
+                            <option key={sec} value={sec}>
+                              {sec}s
+                            </option>
+                          ))}
+                        </select>
+                      </label>
+                    </div>
+
+                    {detectedParams.length === 0 ? (
+                      <p className="rounded-md border border-dashed border-line px-3 py-2 text-[11px] text-tx3">
+                        {tr("未检测到显式 CLI/环境变量参数，可直接点击「一键执行」运行，或在下方高级选项中附加参数。")}
+                      </p>
+                    ) : (
+                      <div className="grid grid-cols-1 gap-2.5 md:grid-cols-2">
+                        {detectedParams.map((spec) => {
+                          const val = paramValues[spec.name];
+                          const isSecret = spec.type === "secret";
+                          const shown = Boolean(revealedSecrets[spec.name]);
+                          const displayKey = spec.cli_flag || spec.env_var || spec.name;
+                          const defDisplay = Array.isArray(spec.default)
+                            ? spec.default.join(", ")
+                            : spec.default !== null && spec.default !== undefined
+                            ? String(spec.default)
+                            : "";
+                          return (
+                            <div
+                              key={spec.name}
+                              className="flex flex-col gap-1 rounded-md border border-line bg-panel/50 px-2.5 py-2"
+                            >
+                              <div className="flex flex-wrap items-center gap-1.5">
+                                <code className="font-mono text-[11px] font-semibold text-tx">{displayKey}</code>
+                                {spec.required && (
+                                  <span className="font-mono text-[10px] font-semibold text-danger">*</span>
+                                )}
+                                <span className="rounded bg-panel2 px-1 py-0.5 font-mono text-[9px] text-tx3">
+                                  {spec.kind === "env" ? "ENV" : spec.multiple ? `${spec.type}[]` : spec.type}
+                                </span>
+                                {spec.system_hint === "proxy" && useProxy && (
+                                  <span className="rounded bg-teal/12 px-1 py-0.5 text-[9px] text-teal">
+                                    {tr("留空用系统代理")}
+                                  </span>
+                                )}
+                                {spec.system_hint === "mail" && useMail && (
+                                  <span className="rounded bg-teal/12 px-1 py-0.5 text-[9px] text-teal">
+                                    {tr("留空用系统邮箱")}
+                                  </span>
+                                )}
+                              </div>
+
+                              {spec.type === "bool" ? (
+                                <div className="flex items-center gap-2 py-0.5">
+                                  <Switch
+                                    on={Boolean(val)}
+                                    onToggle={() =>
+                                      setParamValues((prev) => ({ ...prev, [spec.name]: !Boolean(prev[spec.name]) }))
+                                    }
+                                    label={displayKey}
+                                  />
+                                  <span className="text-[11px] text-tx2">
+                                    {Boolean(val) ? tr("已启用") : tr("未启用")}
+                                  </span>
+                                </div>
+                              ) : spec.type === "choice" && spec.choices.length > 0 && !spec.multiple ? (
+                                <select
+                                  value={typeof val === "string" ? val : ""}
+                                  onChange={(e) =>
+                                    setParamValues((prev) => ({ ...prev, [spec.name]: e.target.value }))
+                                  }
+                                  aria-label={displayKey}
+                                  className="h-[29px] rounded-md border border-line-strong bg-bg px-2 text-[11.5px] text-tx outline-none focus:border-accent/55"
+                                >
+                                  {!spec.required && <option value="">{tr("（默认）")}</option>}
+                                  {spec.choices.map((c) => (
+                                    <option key={c} value={c}>
+                                      {c}
+                                    </option>
+                                  ))}
+                                </select>
+                              ) : (
+                                <div className="flex items-center gap-1">
+                                  <Input
+                                    aria-label={displayKey}
+                                    autoComplete={isSecret ? "new-password" : "off"}
+                                    type={
+                                      isSecret
+                                        ? shown
+                                          ? "text"
+                                          : "password"
+                                        : !spec.multiple && (spec.type === "int" || spec.type === "float")
+                                        ? "number"
+                                        : "text"
+                                    }
+                                    step={
+                                      !spec.multiple && spec.type === "float"
+                                        ? "any"
+                                        : !spec.multiple && spec.type === "int"
+                                        ? "1"
+                                        : undefined
+                                    }
+                                    value={typeof val === "string" ? val : ""}
+                                    onChange={(e) =>
+                                      setParamValues((prev) => ({ ...prev, [spec.name]: e.target.value }))
+                                    }
+                                    placeholder={
+                                      spec.multiple
+                                        ? tr("多项用逗号分隔")
+                                        : defDisplay
+                                        ? tr("默认: {0}", defDisplay)
+                                        : spec.required
+                                        ? tr("必填")
+                                        : tr("可选")
+                                    }
+                                  />
+                                  {isSecret && (
+                                    <IconButton
+                                      label={shown ? tr("隐藏") : tr("显示")}
+                                      onClick={() =>
+                                        setRevealedSecrets((prev) => ({ ...prev, [spec.name]: !prev[spec.name] }))
+                                      }
+                                    >
+                                      {shown ? <EyeOff size={13} /> : <Eye size={13} />}
+                                    </IconButton>
+                                  )}
+                                </div>
+                              )}
+                              {spec.help && <span className="text-[10px] leading-snug text-tx3">{spec.help}</span>}
+                            </div>
+                          );
+                        })}
+                      </div>
+                    )}
+
+                    {/* Expandable Advanced CLI Args / Custom Env */}
+                    <div className="mt-2.5 border-t border-dashed border-line pt-2">
+                      <button
+                        type="button"
+                        onClick={() => setShowAdvanced((v) => !v)}
+                        className="inline-flex items-center gap-1 text-[10.5px] text-tx3 hover:text-tx"
+                      >
+                        {showAdvanced ? <ChevronDown size={12} /> : <ChevronRight size={12} />}
+                        {tr("高级附加参数（额外 CLI 参数 / 自定义环境变量）")}
+                      </button>
+                      {showAdvanced && (
+                        <div className="mt-2 grid grid-cols-1 gap-2 md:grid-cols-2">
+                          <label className="flex flex-col gap-1">
+                            <span className="text-[10px] text-tx3">{tr("附加命令行参数")}</span>
+                            <Input
+                              value={extraArgs}
+                              onChange={(e) => setExtraArgs(e.target.value)}
+                              placeholder={tr("例如：--debug --retry 3")}
+                              className="font-mono text-[11px]"
+                            />
+                          </label>
+                          <label className="flex flex-col gap-1">
+                            <span className="text-[10px] text-tx3">{tr("自定义环境变量（每行 KEY=VALUE）")}</span>
+                            <Textarea
+                              rows={2}
+                              value={extraEnvText}
+                              onChange={(e) => setExtraEnvText(e.target.value)}
+                              placeholder={"CUSTOM_FLAG=1\nTARGET_REGION=us"}
+                              className="font-mono text-[11px]"
+                            />
+                          </label>
+                        </div>
+                      )}
+                    </div>
+                  </div>
+
+                  {/* Live Real-Time Log Terminal */}
+                  <div className="flex min-h-[240px] flex-1 flex-col overflow-hidden rounded-[9px] border border-line-strong bg-[#0c0f16] text-[#e5e7eb]">
+                    <div className="flex items-center gap-2 border-b border-white/10 bg-white/[0.03] px-3 py-1.5 text-[11px]">
+                      <Terminal size={12} className="text-teal" />
+                      <span className="font-medium text-white/90">{tr("实时执行日志")}</span>
+                      {currentExec && (
+                        <span className="font-mono text-[10px] text-white/45">{currentExec.id}</span>
+                      )}
+                      <span className="flex-1" />
+                      {!pinnedBottom && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setPinnedBottom(true);
+                            if (terminalRef.current) terminalRef.current.scrollTop = terminalRef.current.scrollHeight;
+                          }}
+                          className="inline-flex items-center gap-1 rounded bg-accent/25 px-2 py-0.5 text-[10px] text-accent hover:bg-accent/35"
+                        >
+                          <ArrowDown size={10} />
+                          {tr("回到底部")}
+                        </button>
+                      )}
+                      <button
+                        type="button"
+                        onClick={() => void copyLogs()}
+                        disabled={!logChunks.length}
+                        className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[10px] text-white/65 hover:bg-white/10 hover:text-white disabled:opacity-40"
+                      >
+                        <Copy size={11} />
+                        {tr("复制日志")}
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setLogChunks([])}
+                        disabled={!logChunks.length || isRunning}
+                        className="rounded px-1.5 py-0.5 text-[10px] text-white/65 hover:bg-white/10 hover:text-white disabled:opacity-40"
+                      >
+                        {tr("清空")}
+                      </button>
+                    </div>
+                    <div
+                      ref={terminalRef}
+                      onScroll={handleTerminalScroll}
+                      data-testid="source-live-terminal"
+                      className="min-h-[200px] flex-1 overflow-auto p-3 font-mono text-[11.5px] leading-[1.6] whitespace-pre-wrap break-words"
+                    >
+                      {logChunks.length === 0 ? (
+                        <span className="text-white/35">
+                          {isRunning
+                            ? tr("进程已启动，正在等待实时日志输出…")
+                            : tr("点击上方「一键执行」在隔离沙盒中运行脚本，日志将在此实时流式输出。")}
+                        </span>
+                      ) : (
+                        logChunks.map((chunk) => (
+                          <span
+                            key={chunk.id}
+                            className={
+                              chunk.stream === "stderr"
+                                ? "text-[#fca5a5]"
+                                : chunk.stream === "system"
+                                ? "text-[#5eead4]"
+                                : "text-[#e5e7eb]"
+                            }
+                          >
+                            {chunk.text}
+                          </span>
+                        ))
+                      )}
+                    </div>
+                  </div>
+
+                  {/* Execution History */}
+                  {executions.length > 0 && (
+                    <div className="rounded-[9px] border border-line bg-bg/50 p-2.5">
+                      <div className="mb-1.5 flex items-center gap-1.5 text-[10.5px] font-medium text-tx2">
+                        <History size={12} className="text-tx3" />
+                        <span>{tr("最近执行记录")}</span>
+                      </div>
+                      <div className="flex flex-col gap-1">
+                        {executions.slice(0, 8).map((ex) => (
+                          <button
+                            key={ex.id}
+                            type="button"
+                            onClick={() => void loadExecutionDetail(ex.id, detail.id)}
+                            className={cn(
+                              "flex flex-wrap items-center gap-2 rounded-md border px-2.5 py-1.5 text-left text-[10.5px] transition-colors hover:bg-accent/8",
+                              currentExec?.id === ex.id ? "border-accent/40 bg-accent/10" : "border-line"
+                            )}
+                          >
+                            <Pill tone={statusTone(ex.status)}>{statusLabel(ex.status)}</Pill>
+                            <span className="font-mono text-[10px] text-tx3">{ex.id}</span>
+                            {ex.proxy_exit_ip && (
+                              <span className="font-mono text-[10px] text-tx3">
+                                {ex.proxy_country ? `${ex.proxy_country} ` : ""}
+                                {ex.proxy_exit_ip}
+                              </span>
+                            )}
+                            <span className="flex-1" />
+                            {ex.duration_ms ? (
+                              <span className="font-mono text-[10px] text-tx3">{fmtExecDuration(ex.duration_ms)}</span>
+                            ) : null}
+                            <span className="font-mono text-[10px] text-tx3">{fmtRelative(ex.started_at)}</span>
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+                  )}
+                </div>
+              ) : (
+                /* Source Code Preview Tab */
+                <div className="flex min-h-0 flex-1 flex-col overflow-hidden p-3.5">
+                  <div className="mb-2 flex flex-wrap items-center gap-2">
+                    <span className="font-mono text-[11px] text-tx3">
+                      {detail.filename} · {detail.code_lines ?? 0} {tr("行")} · {((detail.code_bytes ?? 0) / 1024).toFixed(1)} KB
+                    </span>
+                    <span className="flex-1" />
+                    <Button size="sm" onClick={() => void copyCode()}>
+                      {copiedCode ? <Check size={12} className="text-teal" /> : <Copy size={12} />}
+                      {copiedCode ? tr("已复制") : tr("复制源码")}
+                    </Button>
+                  </div>
+                  <pre className="min-h-0 flex-1 overflow-auto rounded-[9px] border border-line bg-bg/80 p-3.5 font-mono text-[11.5px] leading-[1.65] text-tx">
+                    {detail.code || ""}
+                  </pre>
+                </div>
+              )}
+            </>
+          )}
+        </section>
+      </div>
+
+      {/* Create / Edit Source Modal */}
+      <Dialog
+        open={Boolean(editor)}
+        onClose={() => !saving && setEditor(null)}
+        title={editor?.id ? tr("编辑源码") : tr("新建源码")}
+        description={tr("保存后自动静态解析参数；一键执行默认接入系统代理池与系统邮箱池。")}
+        width={860}
+        footer={
+          <>
+            {editor && !editor.id && (
+              <Button
+                size="sm"
+                onClick={() =>
+                  setEditor((prev) =>
+                    prev
+                      ? {
+                          ...prev,
+                          language: "python",
+                          filename: prev.filename || "demo_task.py",
+                          code: PYTHON_STARTER_TEMPLATE,
+                        }
+                      : prev
+                  )
+                }
+              >
+                {tr("插入 Python 模板")}
+              </Button>
+            )}
+            <span className="flex-1" />
+            <Button size="sm" onClick={() => setEditor(null)} disabled={saving}>
+              {tr("取消")}
+            </Button>
+            <Button size="sm" variant="primary" onClick={() => void saveSource()} disabled={saving}>
+              {saving ? tr("保存中…") : tr("保存")}
+            </Button>
+          </>
+        }
+      >
+        {editor && (
+          <div className="mt-2 flex flex-col gap-2.5 pr-0.5">
+            <div className="grid grid-cols-1 gap-2 sm:grid-cols-3">
+              <label className="flex flex-col gap-1">
+                <span className="text-[10.5px] text-tx3">{tr("标题")} *</span>
+                <Input
+                  value={editor.title}
+                  onChange={(e) => setEditor({ ...editor, title: e.target.value })}
+                  placeholder={tr("例如：目标站批量注册脚本")}
+                />
+              </label>
+              <label className="flex flex-col gap-1">
+                <span className="text-[10.5px] text-tx3">{tr("文件名")}</span>
+                <Input
+                  value={editor.filename}
+                  onChange={(e) => setEditor({ ...editor, filename: e.target.value })}
+                  placeholder="register_bot.py"
+                  className="font-mono"
+                />
+              </label>
+              <label className="flex flex-col gap-1">
+                <span className="text-[10.5px] text-tx3">{tr("语言")}</span>
+                <select
+                  value={editor.language}
+                  onChange={(e) => setEditor({ ...editor, language: e.target.value })}
+                  className="h-[29px] rounded-md border border-line-strong bg-bg px-2 text-[11.5px] text-tx outline-none focus:border-accent/55"
+                >
+                  <option value="python">Python</option>
+                  <option value="bash">Bash</option>
+                  <option value="javascript">JavaScript</option>
+                  <option value="typescript">TypeScript</option>
+                  <option value="other">Other</option>
+                </select>
+              </label>
+            </div>
+
+            <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+              <label className="flex flex-col gap-1">
+                <span className="text-[10.5px] text-tx3">{tr("关联站点（可选）")}</span>
+                <Input
+                  value={editor.site}
+                  onChange={(e) => setEditor({ ...editor, site: e.target.value })}
+                  placeholder="example.com"
+                />
+              </label>
+              <label className="flex flex-col gap-1">
+                <span className="text-[10.5px] text-tx3">{tr("标签（逗号分隔）")}</span>
+                <Input
+                  value={editor.tags}
+                  onChange={(e) => setEditor({ ...editor, tags: e.target.value })}
+                  placeholder={tr("例如：注册, 协议, 批量")}
+                />
+              </label>
+            </div>
+
+            <label className="flex flex-col gap-1">
+              <span className="text-[10.5px] text-tx3">{tr("说明")}</span>
+              <Input
+                value={editor.description}
+                onChange={(e) => setEditor({ ...editor, description: e.target.value })}
+                placeholder={tr("简述脚本用途与关键参数")}
+              />
+            </label>
+
+            <div className="flex flex-wrap items-center gap-4 rounded-md border border-line bg-bg/60 px-3 py-2 text-[11px]">
+              <div className="flex items-center gap-2">
+                <Switch
+                  on={editor.default_use_proxy}
+                  onToggle={() => setEditor({ ...editor, default_use_proxy: !editor.default_use_proxy })}
+                  label={tr("默认启用系统代理池")}
+                />
+                <span className="text-tx2">{tr("默认启用系统代理池")}</span>
+              </div>
+              <div className="flex items-center gap-2">
+                <Switch
+                  on={editor.default_use_mail}
+                  onToggle={() => setEditor({ ...editor, default_use_mail: !editor.default_use_mail })}
+                  label={tr("默认启用系统邮箱池")}
+                />
+                <span className="text-tx2">{tr("默认启用系统邮箱池")}</span>
+              </div>
+            </div>
+
+            <label className="flex flex-col gap-1">
+              <div className="flex flex-wrap items-center gap-2">
+                <span className="text-[10.5px] text-tx3">{tr("源代码")} *</span>
+                {editorSchema && (
+                  <span className="ml-auto flex flex-wrap items-center gap-1">
+                    {editorSchema.syntax_error ? (
+                      <Pill tone="err">{editorSchema.syntax_error}</Pill>
+                    ) : (
+                      <Pill tone="ok">{tr("实时识别到 {0} 个参数", editorSchema.params.length)}</Pill>
+                    )}
+                    {editorSchema.params.slice(0, 6).map((p) => (
+                      <span
+                        key={p.name}
+                        className="rounded border border-line bg-panel2 px-1.5 py-0.5 font-mono text-[9.5px] text-tx2"
+                      >
+                        {p.cli_flag || p.env_var || p.name}
+                        {p.required ? "*" : ""}
+                      </span>
+                    ))}
+                  </span>
+                )}
+              </div>
+              <Textarea
+                rows={13}
+                value={editor.code}
+                onChange={(e) => setEditor({ ...editor, code: e.target.value })}
+                placeholder={tr("粘贴或编写完整源代码（推荐使用 argparse 定义运行参数，通过 jinghong_runtime 使用系统代理与邮箱）…")}
+                className="font-mono text-[11.5px] leading-[1.55]"
+              />
+            </label>
+          </div>
+        )}
+      </Dialog>
+
+      {confirmNode}
+    </div>
+  );
+}

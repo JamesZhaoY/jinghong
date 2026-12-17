@@ -721,6 +721,62 @@
       { id: "doc_demo1", site: "chat.together.ai", title: "sign/auth-token 参数还原", summary: "签名由时间戳、路径与固定盐拼接后 SHA-256", body_md: "## 签名参数构成\n\n请求头 `x-sign` 由三部分组成。\n\n## 依赖凭据\n\n- cred_8f21a\n", tags: ["sign"], version: 3, confidence: "high", source_run_id: "run_demo_sign", created_at: NOW - 86400, updated_at: NOW - 3600 },
       { id: "doc_demo2", site: "chat.together.ai", title: "注册链路与验证码策略", summary: "6 位数字码，非点击链接", body_md: "## 注册\n\n邮箱验证码为 6 位数字。\n", tags: ["register"], version: 1, confidence: "medium", source_run_id: "", created_at: NOW - 200000, updated_at: NOW - 200000 },
     ],
+    sourceScripts: [
+      {
+        id: "src_demo1",
+        site: "chat.together.ai",
+        title: "协议批量注册与 API Key 提取脚本",
+        filename: "together_batch_register.py",
+        language: "python",
+        description: "完整单文件协议注册脚本，默认使用系统代理池与系统邮箱池，支持动态轮换出口 IP 与自动接码。",
+        tags: ["protocol", "register", "batch"],
+        default_use_proxy: true,
+        default_proxy_region: "any",
+        default_use_mail: true,
+        default_mail_provider: "any",
+        default_mail_domain: "",
+        version: 1,
+        source_run_id: "run_demo_regflow",
+        last_run_at: NOW - 1800,
+        last_run_status: "succeeded",
+        created_at: NOW - 7200,
+        updated_at: NOW - 1800,
+        code: [
+          "#!/usr/bin/env python3",
+          '"""协议层批量注册 + 邮箱接码 + 推理验证（单文件完整交付版）"""',
+          "",
+          "import argparse",
+          "import time",
+          "import jinghong_runtime as jh",
+          "",
+          "",
+          "def main() -> None:",
+          '    parser = argparse.ArgumentParser(description="协议批量注册脚本")',
+          '    parser.add_argument("--count", type=int, default=2, help="批量注册账号数量")',
+          '    parser.add_argument("--mode", choices=["protocol", "verify"], default="protocol", help="执行模式")',
+          '    parser.add_argument("--delay", type=float, default=1.0, help="单轮间隔秒数")',
+          '    parser.add_argument("--rotate-per-case", action="store_true", help="每轮强制轮换系统代理出口")',
+          "    args = parser.parse_args()",
+          "",
+          '    print(f"启动模式={args.mode} 计划轮次={args.count}")',
+          "    for i in range(1, args.count + 1):",
+          "        if args.rotate_per_case:",
+          "            jh.rotate_proxy()",
+          "        mail = jh.lease_email(target_scope='chat.together.ai')",
+          "        ident = jh.generate_identity()",
+          '        print(f"[{i}/{args.count}] 邮箱={mail[\'email\']} 用户={ident[\'identities\'][0][\'username\']}")',
+          "        time.sleep(args.delay)",
+          '    print("全部轮次执行完成")',
+          "",
+          "",
+          'if __name__ == "__main__":',
+          "    main()",
+          "",
+        ].join("\n"),
+      },
+    ],
+    sourceExecutions: [],
+    sourceExecTimers: {},
     proposals: [
       { id: "prop_demo1", kind: "credential", title: "chat.together.ai · 账号 + 密码", site: "chat.together.ai", summary: "批量注册产出", agent_label: "Agent", status: "pending", created_at: NOW - 120, payload_json: JSON.stringify({ label: "Chat 站点账号", account: "aaffdiwc@hotmail.com" }), content_hash: "9c1f7a3e5b2d48c0a6f1a2b3c4d5e6f7" },
       { id: "prop_demo2", kind: "document", title: "sign/auth-token 参数还原", site: "chat.together.ai", summary: "研究结果归档", agent_label: "Agent", status: "pending", created_at: NOW - 1080, payload_json: JSON.stringify({ title: "sign/auth-token 参数还原", body_md: "## 结论\n\n固定盐来自 client_config。\n" }), content_hash: "1a2b3c4d5e6f7a8b9c0d1e2f3a4b5c6d" },
@@ -873,6 +929,7 @@
         runs_total: demo.runs.length,
         pending_approvals: demo.proposals.filter((p) => p.status === "pending").length,
         documents: demo.documents.length,
+        source_scripts: demo.sourceScripts.length,
         vault_entries: demo.vaultEntries.length,
         vault_sites: new Set(demo.vaultEntries.map((v) => v.site)).size,
         app_version: rtState.app.version,
@@ -1190,6 +1247,290 @@
       }
       return doc ? jsonResponse({ document: doc }) : jsonResponse({ detail: "文档不存在" }, 404);
     }
+
+    // --- Source Code Management demo mock ---
+    const inspectDemoParams = (code, language) => {
+      const lang = String(language || "python").toLowerCase();
+      const src = String(code || "");
+      const params = [];
+      const seen = new Set();
+      const argRe = /\.add_argument\(\s*(['"])([^'"]+)\1([\s\S]*?)\)/g;
+      let m;
+      while ((m = argRe.exec(src)) !== null) {
+        const flag = m[2].trim();
+        const rest = m[3] || "";
+        const isFlag = flag.startsWith("-");
+        const name = flag.replace(/^-+/, "").replace(/-/g, "_");
+        if (!name || seen.has(name)) continue;
+        seen.add(name);
+        const choicesMatch = /choices\s*=\s*\[([^\]]+)\]/.exec(rest);
+        const choices = choicesMatch
+          ? choicesMatch[1].split(",").map((s) => s.trim().replace(/^['"]|['"]$/g, "")).filter(Boolean)
+          : [];
+        const isBool = /action\s*=\s*['"]store_(?:true|false)['"]/.test(rest);
+        const typeMatch = /type\s*=\s*(int|float|str|bool)/.exec(rest);
+        const defMatch = /default\s*=\s*(['"][^'"]*['"]|-?\d+(?:\.\d+)?|True|False)/.exec(rest);
+        const helpMatch = /help\s*=\s*(['"])([^'"]*)\1/.exec(rest);
+        const reqMatch = /required\s*=\s*True/.test(rest);
+        let defVal = null;
+        if (defMatch) {
+          const raw = defMatch[1];
+          if (raw === "True") defVal = true;
+          else if (raw === "False") defVal = false;
+          else if (/^['"]/.test(raw)) defVal = raw.slice(1, -1);
+          else defVal = Number(raw);
+        } else if (isBool) {
+          defVal = /store_false/.test(rest);
+        }
+        const ptype = choices.length ? "choice" : isBool ? "bool" : typeMatch ? (typeMatch[1] === "str" ? "string" : typeMatch[1]) : "string";
+        params.push({
+          name,
+          label: name,
+          source: "argparse",
+          kind: isFlag ? "flag" : "positional",
+          cli_flag: isFlag ? flag : "",
+          env_var: "",
+          type: ptype,
+          required: reqMatch || (!isFlag && defVal === null),
+          default: defVal,
+          choices,
+          help: helpMatch ? helpMatch[2] : "",
+          multiple: false,
+          system_hint: /proxy/i.test(name) ? "proxy" : /mail/i.test(name) ? "mail" : "",
+        });
+      }
+      return {
+        language: lang,
+        executable: lang === "python" || lang === "bash",
+        params,
+        runtime_hints: {
+          uses_jinghong_runtime: src.includes("jinghong_runtime"),
+          uses_proxy: /proxy|HTTP_PROXY|get_proxy|rotate_proxy/i.test(src),
+          uses_mail: /lease_email|wait_verification|mail/i.test(src),
+        },
+        syntax_error: "",
+      };
+    };
+    const serializeSource = (s, includeCode) => {
+      const schema = inspectDemoParams(s.code, s.language);
+      const out = {
+        ...clone(s),
+        code_lines: String(s.code || "").split("\n").length,
+        code_bytes: String(s.code || "").length,
+        params_count: schema.params.length,
+        executable: schema.executable,
+        runtime_hints: schema.runtime_hints,
+      };
+      if (includeCode) {
+        out.params_schema = schema;
+      } else {
+        delete out.code;
+      }
+      return out;
+    };
+    const computeSourceSites = () => {
+      const counts = new Map();
+      demo.sourceScripts.forEach((s) => {
+        const k = (s.site || "").trim() || "通用";
+        counts.set(k, (counts.get(k) || 0) + 1);
+      });
+      return Array.from(counts.entries()).map(([site, count]) => ({ site, count }));
+    };
+
+    if (route === "/api/sources/inspect-params" && method === "POST") {
+      return jsonResponse(inspectDemoParams(body.code || "", body.language || "python"));
+    }
+    if (route === "/api/sources" && method === "GET") {
+      const params = new URLSearchParams(String(path).split("?")[1] || "");
+      const sf = (params.get("site") || "").trim().toLowerCase();
+      const q = (params.get("q") || "").trim().toLowerCase();
+      const filtered = demo.sourceScripts.filter((s) => {
+        const siteVal = (s.site || "").trim() || "通用";
+        if (sf && siteVal.toLowerCase() !== sf) return false;
+        if (q && !`${s.title} ${s.filename} ${s.site} ${s.description} ${(s.tags || []).join(" ")}`.toLowerCase().includes(q)) return false;
+        return true;
+      });
+      return jsonResponse({
+        sources: filtered.map((s) => serializeSource(s, false)),
+        sites: computeSourceSites(),
+        active_executions: demo.sourceExecutions.filter((e) => e.status === "running"),
+      });
+    }
+    if (route === "/api/sources" && method === "POST") {
+      const id = `src_demo_${Date.now().toString(36)}`;
+      const nowTs = Date.now() / 1000;
+      const item = {
+        id,
+        site: String(body.site || "").trim(),
+        title: String(body.title || "").trim() || "未命名脚本",
+        filename: String(body.filename || "").trim() || "script.py",
+        language: String(body.language || "python"),
+        description: String(body.description || "").trim(),
+        code: String(body.code || ""),
+        tags: Array.isArray(body.tags) ? body.tags : [],
+        default_use_proxy: body.default_use_proxy !== false,
+        default_proxy_region: String(body.default_proxy_region || "any"),
+        default_use_mail: body.default_use_mail !== false,
+        default_mail_provider: String(body.default_mail_provider || "any"),
+        default_mail_domain: String(body.default_mail_domain || ""),
+        version: 1,
+        source_run_id: "",
+        last_run_at: 0,
+        last_run_status: "",
+        created_at: nowTs,
+        updated_at: nowTs,
+      };
+      demo.sourceScripts.unshift(item);
+      return jsonResponse({ source: serializeSource(item, true) });
+    }
+    if (seg[1] === "sources" && seg[2] === "executions" && seg[3]) {
+      const execId = seg[3];
+      const exec = demo.sourceExecutions.find((e) => e.id === execId);
+      if (!exec) return jsonResponse({ detail: "执行记录不存在" }, 404);
+      if (seg[4] === "stop" && method === "POST") {
+        (demo.sourceExecTimers[execId] || []).forEach((tid) => clearTimeout(tid));
+        delete demo.sourceExecTimers[execId];
+        if (exec.status === "running") {
+          const nowStop = Date.now() / 1000;
+          exec.status = "stopped";
+          exec.exit_code = -15;
+          exec.ended_at = nowStop;
+          exec.duration_ms = Math.round((nowStop - (exec.started_at || nowStop)) * 1000);
+          exec.log_seq = (exec.log_seq || 0) + 1;
+          exec.log_text += "\n[jinghong] 已手动停止执行。\n";
+          const ownerSrc = demo.sourceScripts.find((s) => s.id === exec.source_id);
+          if (ownerSrc) ownerSrc.last_run_status = "stopped";
+          emit("source_exec_log", {
+            exec_id: exec.id,
+            source_id: exec.source_id,
+            seq: exec.log_seq,
+            stream: "system",
+            text: "\n[jinghong] 已手动停止执行。\n",
+            ts: nowStop,
+          });
+          emit("source_exec_status", {
+            exec_id: exec.id,
+            source_id: exec.source_id,
+            status: "stopped",
+            exit_code: -15,
+            duration_ms: exec.duration_ms,
+            ended_at: exec.ended_at,
+          });
+        }
+        return jsonResponse({ execution: clone(exec) });
+      }
+      return jsonResponse({ execution: clone(exec) });
+    }
+    if (seg[1] === "sources" && seg[2]) {
+      const sid = seg[2];
+      const src = demo.sourceScripts.find((s) => s.id === sid);
+      if (!src) return jsonResponse({ detail: "源码不存在" }, 404);
+      if (seg[3] === "executions" && method === "GET") {
+        return jsonResponse({
+          executions: clone(demo.sourceExecutions.filter((e) => e.source_id === sid)),
+          active_executions: clone(demo.sourceExecutions.filter((e) => e.source_id === sid && e.status === "running")),
+        });
+      }
+      if (seg[3] === "run" && method === "POST") {
+        const execId = `exec_demo_${Date.now().toString(36)}`;
+        const startedAt = Date.now() / 1000;
+        const useProxyFlag = body.use_proxy !== undefined ? Boolean(body.use_proxy) : src.default_use_proxy !== false;
+        const useMailFlag = body.use_mail !== undefined ? Boolean(body.use_mail) : src.default_use_mail !== false;
+        const exec = {
+          id: execId,
+          source_id: src.id,
+          source_title: src.title,
+          filename: src.filename,
+          status: "running",
+          params: body.params || {},
+          extra_args: [],
+          use_proxy: useProxyFlag,
+          proxy_region: String(body.proxy_region || src.default_proxy_region || "any"),
+          proxy_exit_ip: useProxyFlag ? "203.0.113.24" : "",
+          proxy_country: useProxyFlag ? "SG" : "",
+          use_mail: useMailFlag,
+          mail_provider: String(body.mail_provider || src.default_mail_provider || "any"),
+          mail_domain: String(body.mail_domain || ""),
+          exit_code: null,
+          log_text: "",
+          log_seq: 0,
+          error_message: "",
+          started_at: startedAt,
+          ended_at: 0,
+          duration_ms: 0,
+        };
+        src.last_run_at = startedAt;
+        src.last_run_status = "running";
+        demo.sourceExecutions.unshift(exec);
+        const steps = [
+          [120, "system", useProxyFlag ? "[jinghong] 系统代理已就绪：出口 SG (203.0.113.24) · 槽位 #15\n" : "[jinghong] 系统代理已关闭。\n"],
+          [260, "system", useMailFlag ? `[jinghong] 系统邮箱池已接入：通道 ${exec.mail_provider}\n` : "[jinghong] 系统邮箱池未启用。\n"],
+          [420, "system", `[jinghong] 开始执行 ${src.filename}\n`],
+          [750, "stdout", `启动参数: ${JSON.stringify(exec.params)}\n`],
+          ...(useMailFlag ? [[1150, "system", "[jinghong] 已从系统邮箱池分配：demo_user01@mail.example.com (domain)\n"]] : []),
+          [1550, "stdout", "[1/1] 协议注册成功，已通过验证并完成健康检查。\n"],
+          [1900, "system", "\n[jinghong] 执行完成（exit=0，耗时 1.90s）\n"],
+        ];
+        demo.sourceExecTimers[execId] = steps.map(([ms, stream, text], idx) =>
+          setTimeout(() => {
+            if (exec.status !== "running") return;
+            exec.log_seq = (exec.log_seq || 0) + 1;
+            exec.log_text += text;
+            emit("source_exec_log", { exec_id: execId, source_id: src.id, seq: exec.log_seq, stream, text, ts: Date.now() / 1000 });
+            if (idx === steps.length - 1) {
+              exec.status = "succeeded";
+              exec.exit_code = 0;
+              exec.ended_at = Date.now() / 1000;
+              exec.duration_ms = 1900;
+              src.last_run_status = "succeeded";
+              delete demo.sourceExecTimers[execId];
+              emit("source_exec_status", {
+                exec_id: execId,
+                source_id: src.id,
+                status: "succeeded",
+                exit_code: 0,
+                proxy_exit_ip: exec.proxy_exit_ip,
+                proxy_country: exec.proxy_country,
+                duration_ms: 1900,
+                ended_at: exec.ended_at,
+              });
+            }
+          }, ms)
+        );
+        return jsonResponse({ execution: clone(exec) });
+      }
+      if (method === "PATCH") {
+        const prevCode = src.code;
+        const cleanPatch = {};
+        Object.keys(body || {}).forEach((k) => {
+          if (body[k] !== undefined && body[k] !== null) cleanPatch[k] = body[k];
+        });
+        if (typeof cleanPatch.filename === "string" && !cleanPatch.filename.trim()) {
+          delete cleanPatch.filename;
+        }
+        Object.assign(src, cleanPatch, {
+          updated_at: Date.now() / 1000,
+          version: (src.version || 1) + (cleanPatch.code !== undefined && cleanPatch.code !== prevCode ? 1 : 0),
+        });
+        return jsonResponse({ source: serializeSource(src, true) });
+      }
+      if (method === "DELETE") {
+        demo.sourceExecutions
+          .filter((e) => e.source_id === sid)
+          .forEach((e) => {
+            (demo.sourceExecTimers[e.id] || []).forEach((tid) => clearTimeout(tid));
+            delete demo.sourceExecTimers[e.id];
+          });
+        demo.sourceExecutions = demo.sourceExecutions.filter((e) => e.source_id !== sid);
+        demo.sourceScripts = demo.sourceScripts.filter((s) => s.id !== sid);
+        return jsonResponse({ deleted: true, id: sid });
+      }
+      return jsonResponse({
+        source: serializeSource(src, true),
+        executions: clone(demo.sourceExecutions.filter((e) => e.source_id === sid)),
+        active_executions: clone(demo.sourceExecutions.filter((e) => e.source_id === sid && e.status === "running")),
+      });
+    }
     const serializeProposal = (item) => {
       if (!item) return null;
       let payload = item.payload;
@@ -1243,7 +1584,35 @@
         }
         item.status = "approved";
         item.review_note = body.note || "";
-        item.target_id = item.target_id || (item.kind === "document" ? "doc_demo_approved" : "vault_demo_approved");
+        if (item.kind === "source_code") {
+          const p = serializeProposal(item).payload || {};
+          const newId = `src_demo_${Date.now().toString(36)}`;
+          const nowTs = Date.now() / 1000;
+          demo.sourceScripts.unshift({
+            id: newId,
+            site: String(p.site || item.site || "").trim(),
+            title: String(p.title || item.title || "未命名脚本").trim(),
+            filename: String(p.filename || "script.py").trim() || "script.py",
+            language: String(p.language || "python"),
+            description: String(p.description || item.summary || "").trim(),
+            code: String(p.code || ""),
+            tags: Array.isArray(p.tags) ? p.tags : [],
+            default_use_proxy: p.default_use_proxy !== false,
+            default_proxy_region: String(p.default_proxy_region || "any"),
+            default_use_mail: p.default_use_mail !== false,
+            default_mail_provider: String(p.default_mail_provider || "any"),
+            default_mail_domain: String(p.default_mail_domain || ""),
+            version: 1,
+            source_run_id: String(item.run_id || ""),
+            last_run_at: 0,
+            last_run_status: "",
+            created_at: nowTs,
+            updated_at: nowTs,
+          });
+          item.target_id = newId;
+        } else {
+          item.target_id = item.target_id || (item.kind === "document" ? "doc_demo_approved" : "vault_demo_approved");
+        }
         return jsonResponse({ proposal: serializeProposal(item) });
       }
       if (seg[3] === "reject") {
@@ -1262,7 +1631,12 @@
       if (method === "PATCH" && item) {
         Object.assign(item, body);
         if (body.payload && typeof body.payload === "object") {
-          item.payload_json = JSON.stringify(body.payload);
+          const nextPayload = { ...body.payload };
+          if (item.kind === "source_code" && typeof nextPayload.code === "string") {
+            nextPayload.params_schema = inspectDemoParams(nextPayload.code, nextPayload.language || "python");
+          }
+          item.payload = nextPayload;
+          item.payload_json = JSON.stringify(nextPayload);
         }
         return jsonResponse({ proposal: serializeProposal(item) });
       }
@@ -1769,6 +2143,7 @@
           total_tool_calls: 0,
           tool_summary: {
             has_doc_archived: false,
+            has_source_proposed: false,
             has_cred_proposed: false,
             used_browser: false,
             used_rea: false,
