@@ -1525,4 +1525,5 @@ export const english = {
   "同波并行 ×{0}": "Parallel in wave ×{0}",
   "硬依赖 ×{0}": "Hard deps ×{0}",
   "互斥排队 ×{0}": "Mutex-ordered ×{0}",
+  "拖拽调整实时画面宽度（双击重置）": "Drag to resize live browser pane (double-click to reset)",
 } as const;

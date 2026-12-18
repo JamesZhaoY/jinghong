@@ -51,6 +51,8 @@ function collectSessions(st: StatusResp | null): Record<string, BrowserInfo> {
 export function StageDrawer({ mobile }: { mobile: boolean }) {
   const open = useUi((s) => s.stageOpen);
   const setOpen = useUi((s) => s.setStageOpen);
+  const setStageWidthRatio = useUi((s) => s.setStageWidthRatio);
+  const resetStageWidthRatio = useUi((s) => s.resetStageWidthRatio);
   const stageRunId = useUi((s) => s.stageRunId);
   const stageBrowserId = useUi((s) => s.stageBrowserId);
   const stageRequestSeq = useUi((s) => s.stageRequestSeq);
@@ -68,6 +70,33 @@ export function StageDrawer({ mobile }: { mobile: boolean }) {
   const [fullscreen, setFullscreen] = useState(false);
   const [controlsOpen, setControlsOpen] = useState(true);
   const [usingControls, setUsingControls] = useState(false);
+  const [resizing, setResizing] = useState(false);
+
+  const startResize = (event: React.PointerEvent<HTMLDivElement>) => {
+    event.preventDefault();
+    const target = event.currentTarget;
+    try {
+      target.setPointerCapture(event.pointerId);
+    } catch {
+      /* ignore capture failure */
+    }
+    setResizing(true);
+    const onMove = (ev: PointerEvent) => {
+      const vw = window.innerWidth;
+      if (vw <= 0) return;
+      const desiredWidth = vw - ev.clientX;
+      setStageWidthRatio(desiredWidth / vw);
+    };
+    const onUp = () => {
+      setResizing(false);
+      document.removeEventListener("pointermove", onMove);
+      document.removeEventListener("pointerup", onUp);
+      document.removeEventListener("pointercancel", onUp);
+    };
+    document.addEventListener("pointermove", onMove);
+    document.addEventListener("pointerup", onUp);
+    document.addEventListener("pointercancel", onUp);
+  };
 
   const cycleQuality = () => {
     setQuality((prev) => {
@@ -360,7 +389,29 @@ export function StageDrawer({ mobile }: { mobile: boolean }) {
         )}
       </div>
 
-      <div className="absolute inset-0 overflow-clip">
+      {!mobile && !fullscreen && (
+        <div
+          role="separator"
+          aria-orientation="vertical"
+          aria-label={tr("拖拽调整实时画面宽度（双击重置）")}
+          title={tr("拖拽调整实时画面宽度（双击重置）")}
+          onPointerDown={startResize}
+          onDoubleClick={resetStageWidthRatio}
+          className={cn(
+            "group absolute inset-y-0 left-0 z-20 w-2 cursor-col-resize select-none outline-none",
+            resizing && "bg-accent/25"
+          )}
+        >
+          <span
+            className={cn(
+              "pointer-events-none absolute inset-y-0 left-0 w-[2px] transition-colors",
+              resizing ? "bg-accent" : "bg-transparent group-hover:bg-accent/60"
+            )}
+          />
+        </div>
+      )}
+
+      <div className={cn("absolute inset-0 overflow-clip", resizing && "pointer-events-none select-none")}>
         {ready ? (
           <LiveDesktop key={activeKey} sessionId={activeKey} fill={fill} quality={quality} />
         ) : (

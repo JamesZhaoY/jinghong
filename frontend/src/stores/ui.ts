@@ -6,6 +6,11 @@ export type ViewName =
 
 const THEME_KEY = "awb.theme";
 const MOTION_KEY = "jh.motion";
+const STAGE_RATIO_KEY = "jh.stage_ratio";
+
+export const DEFAULT_STAGE_RATIO = 0.56;
+export const MIN_STAGE_RATIO = 0.34;
+export const MAX_STAGE_RATIO = 0.72;
 
 export type MotionMode = "auto" | "reduced";
 
@@ -21,6 +26,7 @@ interface UiState {
   inspectorRunId: string;
   inspectorTabRequest: { tab: "exec" | "plan" | "usage"; runId?: string; seq: number } | null;
   stageOpen: boolean;
+  stageWidthRatio: number;
   stageRunId: string;
   stageBrowserId: string;
   stageRequestSeq: number;
@@ -56,6 +62,8 @@ interface UiState {
   toggleInspector: () => void;
   openInspectorTab: (tab: "exec" | "plan" | "usage", runId?: string) => void;
   setStageOpen: (open: boolean) => void;
+  setStageWidthRatio: (ratio: number) => void;
+  resetStageWidthRatio: () => void;
   openStage: (browserId?: string, runId?: string) => void;
   setPaletteOpen: (open: boolean) => void;
   setBanner: (text: string | null) => void;
@@ -102,6 +110,24 @@ function applyMotion(mode: MotionMode) {
   }
 }
 
+function readStageRatio(): number {
+  try {
+    const raw = Number(localStorage.getItem(STAGE_RATIO_KEY));
+    if (Number.isFinite(raw) && raw >= MIN_STAGE_RATIO && raw <= MAX_STAGE_RATIO) return raw;
+  } catch {
+    /* ignore */
+  }
+  return DEFAULT_STAGE_RATIO;
+}
+
+function saveStageRatio(ratio: number) {
+  try {
+    localStorage.setItem(STAGE_RATIO_KEY, ratio.toFixed(4));
+  } catch {
+    /* ignore */
+  }
+}
+
 applyTheme(readTheme());
 applyMotion(readMotion());
 
@@ -122,6 +148,7 @@ export const useUi = create<UiState>((set, get) => ({
   inspectorRunId: "",
   inspectorTabRequest: null,
   stageOpen: false,
+  stageWidthRatio: readStageRatio(),
   stageRunId: "",
   stageBrowserId: "",
   stageRequestSeq: 0,
@@ -278,6 +305,15 @@ export const useUi = create<UiState>((set, get) => ({
       mobileSidebarOpen: false,
       findPane: "",
     })),
+  setStageWidthRatio: (ratio) => {
+    const clamped = Math.min(MAX_STAGE_RATIO, Math.max(MIN_STAGE_RATIO, ratio));
+    saveStageRatio(clamped);
+    set({ stageWidthRatio: clamped });
+  },
+  resetStageWidthRatio: () => {
+    saveStageRatio(DEFAULT_STAGE_RATIO);
+    set({ stageWidthRatio: DEFAULT_STAGE_RATIO });
+  },
   openStage: (browserId = "", runId = "") => set((state) => ({
     stageOpen: true,
     stageRunId: (runId || "").trim(),
