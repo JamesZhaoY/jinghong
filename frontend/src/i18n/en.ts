@@ -1525,4 +1525,10 @@ export const english = {
   "同波并行 ×{0}": "Parallel in wave ×{0}",
   "硬依赖 ×{0}": "Hard deps ×{0}",
   "互斥排队 ×{0}": "Mutex-ordered ×{0}",
+  "{0} 个 Key 轮询": "{0} keys rotating",
+  "将写入 {0} 个 Key 轮询": "Will save {0} rotating keys",
+  "将写入 1 个 Key": "Will save 1 key",
+  "当前已保存 {0} 个 Key": "{0} keys currently saved",
+  "留空保持现有密钥；填写新密钥将替换原池（每行一个，支持多 Key 轮询）": "Leave blank to keep existing keys; paste new keys (one per line) to replace the pool",
+  "每行一个 API Key（或逗号分隔），填写多个时自动轮询并在 401/402/403/429 时故障切换": "One API key per line (or comma-separated). Multiple keys rotate automatically with failover on 401/402/403/429",
 } as const;

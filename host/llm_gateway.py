@@ -10,6 +10,7 @@ Normalizes real-time streaming chat turns, structured Tool Calling, and remote m
 from __future__ import annotations
 
 import contextlib
+import hashlib
 import html
 import inspect
 import json
@@ -17,6 +18,7 @@ import logging
 import os
 import random
 import re
+import threading
 import time
 import urllib.parse
 import uuid
@@ -361,8 +363,119 @@ def _wants_stream_usage(provider: dict[str, Any]) -> bool:
     return str(raw).strip().lower() not in ("0", "false", "no", "off")
 
 
+_KEY_ROTATABLE_STATUS = frozenset({401, 402, 403, 408, 429, 500, 502, 503, 504, 520, 521, 522, 523, 524})
+_HTTP_STATUS_RE = re.compile(r"\bHTTP\s+(\d{3})\b")
+_MAX_ROTATE_KEYS_PER_CALL = 8
+
+
+def parse_provider_keys(provider: dict[str, Any]) -> list[str]:
+    """Extract deduplicated ordered API keys from `provider['api_keys']` and/or `provider['api_key']`."""
+    raw_items: list[str] = []
+    api_keys = provider.get("api_keys")
+    if isinstance(api_keys, (list, tuple)):
+        for item in api_keys:
+            for tok in re.split(r"[\r\n,;]+", str(item or "").strip()):
+                if tok.strip():
+                    raw_items.append(tok.strip())
+    single = str(provider.get("api_key") or "").strip()
+    if single:
+        for tok in re.split(r"[\r\n,;]+", single):
+            if tok.strip():
+                raw_items.append(tok.strip())
+    deduped: list[str] = []
+    seen: set[str] = set()
+    for k in raw_items:
+        if k not in seen:
+            seen.add(k)
+            deduped.append(k)
+    return deduped
+
+
+def _extract_rotatable_error(exc: BaseException) -> tuple[bool, int | None]:
+    """Return `(should_rotate_key, http_status)` for provider/network failures."""
+    if isinstance(exc, _RETRYABLE_EXC):
+        return True, None
+    m = _HTTP_STATUS_RE.search(str(exc))
+    if m:
+        code = int(m.group(1))
+        return code in _KEY_ROTATABLE_STATUS, code
+    return False, None
+
+
+class _KeyRotationPool:
+    """Thread-safe round-robin API key rotator with per-key error cooldowns."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._cursors: dict[str, int] = {}
+        self._cooldowns: dict[tuple[str, str], float] = {}
+
+    @staticmethod
+    def _pool_id(provider: dict[str, Any]) -> str:
+        pid = str(provider.get("id") or "").strip()
+        if pid:
+            return pid
+        return f"{provider.get('protocol', '')}|{provider.get('base_url', '')}|{provider.get('model', '')}"
+
+    @staticmethod
+    def _key_fp(key: str) -> str:
+        return hashlib.sha256(key.encode("utf-8")).hexdigest()[:16]
+
+    def pick_candidates(self, provider: dict[str, Any], *, max_keys: int = _MAX_ROTATE_KEYS_PER_CALL) -> list[str]:
+        keys = parse_provider_keys(provider)
+        if not keys:
+            return [""]
+        if len(keys) == 1:
+            return [keys[0]]
+        pid = self._pool_id(provider)
+        now = time.monotonic()
+        with self._lock:
+            start = self._cursors.get(pid, 0) % len(keys)
+            self._cursors[pid] = (start + 1) % len(keys)
+            ordered = keys[start:] + keys[:start]
+            healthy: list[str] = []
+            cooling: list[tuple[float, str]] = []
+            for k in ordered:
+                ck = (pid, self._key_fp(k))
+                until = self._cooldowns.get(ck, 0.0)
+                if until > now:
+                    cooling.append((until, k))
+                else:
+                    if ck in self._cooldowns:
+                        self._cooldowns.pop(ck, None)
+                    healthy.append(k)
+            cooling.sort(key=lambda item: item[0])
+            combined = healthy + [k for _, k in cooling]
+        return combined[: max(1, min(len(combined), max_keys))]
+
+    def mark_failed(self, provider: dict[str, Any], key: str, status_code: int | None = None) -> None:
+        if not key:
+            return
+        if status_code in (401, 402, 403):
+            ttl = 300.0
+        elif status_code == 429:
+            ttl = 60.0
+        elif status_code is None or status_code in _RETRYABLE_STATUS:
+            ttl = 20.0
+        else:
+            return
+        pid = self._pool_id(provider)
+        with self._lock:
+            self._cooldowns[(pid, self._key_fp(key))] = time.monotonic() + ttl
+
+    def mark_success(self, provider: dict[str, Any], key: str) -> None:
+        if not key:
+            return
+        pid = self._pool_id(provider)
+        with self._lock:
+            self._cooldowns.pop((pid, self._key_fp(key)), None)
+
+
 class UnifiedLLMGateway:
     """Executes streaming tool-enabled LLM turns and model discovery on the Control Plane."""
+
+    def __init__(self) -> None:
+        self.key_pool = _KeyRotationPool()
 
     def _normalize_provider(self, provider: dict[str, Any]) -> dict[str, Any]:
         return {
@@ -380,50 +493,73 @@ class UnifiedLLMGateway:
 
     async def fetch_models(self, provider: dict[str, Any], timeout: float = 25.0) -> list[ModelCatalogItem]:
         """Query the target provider endpoint for its available model catalog."""
-        protocol = str(provider.get("protocol") or "openai_chat").strip().lower()
-        base = _strip_endpoint_suffix(str(provider.get("base_url") or ""))
+        prov = self._normalize_provider(provider)
+        protocol = str(prov.get("protocol") or "openai_chat").strip().lower()
+        base = _strip_endpoint_suffix(str(prov.get("base_url") or ""))
         if not base:
             raise ValueError("Base URL 不能为空")
-        api_key = str(provider.get("api_key") or "").strip()
-        extra_headers = dict(provider.get("extra_headers") or {})
+        extra_headers = dict(prov.get("extra_headers") or {})
+        candidates = self.key_pool.pick_candidates(prov)
+        last_exc: Exception | None = None
 
-        async with httpx.AsyncClient(**self._client_kwargs(provider, timeout)) as client:
-            if protocol == "gemini_native":
-                return await self._fetch_gemini_models(client, base, api_key, extra_headers)
-
-            headers: dict[str, str] = {"Accept": "application/json"}
-            if protocol == "anthropic_messages":
-                headers["anthropic-version"] = "2023-06-01"
-                if api_key:
-                    headers["x-api-key"] = api_key
-                    headers["Authorization"] = f"Bearer {api_key}"
-            else:
-                if api_key:
-                    headers["Authorization"] = f"Bearer {api_key}"
-            headers.update(extra_headers)
-
-            candidate_urls = (
-                [f"{base}/models"]
-                if (base.endswith("/v1") or "/v1/" in base)
-                else [f"{base}/v1/models", f"{base}/models"]
-            )
-
-            last_err = ""
-            for url in candidate_urls:
+        async with httpx.AsyncClient(**self._client_kwargs(prov, timeout)) as client:
+            for idx, api_key in enumerate(candidates):
                 try:
-                    resp = await client.get(url, headers=headers)
-                    if resp.status_code >= 400:
-                        summary = _summarize_http_error_body(resp.text, resp.headers.get("content-type", ""))
-                        last_err = f"HTTP {resp.status_code}: {summary[:300]}"
-                        continue
-                    payload = resp.json()
-                    models = self._extract_model_items(payload)
-                    if models:
+                    if protocol == "gemini_native":
+                        models = await self._fetch_gemini_models(client, base, api_key, extra_headers)
+                        self.key_pool.mark_success(prov, api_key)
                         return models
-                except Exception as exc:
-                    last_err = str(exc)
 
-            raise RuntimeError(f"无法从目标地址获取模型清单 ({last_err or '返回列表为空'})")
+                    headers: dict[str, str] = {"Accept": "application/json"}
+                    if protocol == "anthropic_messages":
+                        headers["anthropic-version"] = "2023-06-01"
+                        if api_key:
+                            headers["x-api-key"] = api_key
+                            headers["Authorization"] = f"Bearer {api_key}"
+                    else:
+                        if api_key:
+                            headers["Authorization"] = f"Bearer {api_key}"
+                    headers.update(extra_headers)
+
+                    candidate_urls = (
+                        [f"{base}/models"]
+                        if (base.endswith("/v1") or "/v1/" in base)
+                        else [f"{base}/v1/models", f"{base}/models"]
+                    )
+
+                    last_err = ""
+                    for url in candidate_urls:
+                        try:
+                            resp = await client.get(url, headers=headers)
+                            if resp.status_code >= 400:
+                                summary = _summarize_http_error_body(resp.text, resp.headers.get("content-type", ""))
+                                last_err = f"HTTP {resp.status_code}: {summary[:300]}"
+                                continue
+                            payload = resp.json()
+                            models = self._extract_model_items(payload)
+                            if models:
+                                self.key_pool.mark_success(prov, api_key)
+                                return models
+                        except Exception as exc:
+                            last_err = str(exc)
+
+                    raise RuntimeError(f"无法从目标地址获取模型清单 ({last_err or '返回列表为空'})")
+                except Exception as exc:
+                    last_exc = exc
+                    rotatable, code = _extract_rotatable_error(exc)
+                    if rotatable and len(candidates) > 1:
+                        self.key_pool.mark_failed(prov, api_key, code)
+                        if idx + 1 < len(candidates):
+                            logger.warning(
+                                "fetch_models key #%d/%d failed (HTTP %s), rotating key",
+                                idx + 1,
+                                len(candidates),
+                                code or type(exc).__name__,
+                            )
+                            continue
+                    raise
+        assert last_exc is not None
+        raise last_exc
 
     async def _fetch_gemini_models(
         self,
@@ -514,19 +650,54 @@ class UnifiedLLMGateway:
         """Non-streaming completion (used for quick connectivity probe & tests)."""
         prov = self._normalize_provider(provider)
         protocol = str(prov.get("protocol") or "openai_chat").strip().lower()
-        retry_kw = {"max_attempts": max_attempts, "base_delay": base_delay}
+        candidates = self.key_pool.pick_candidates(prov)
+        multi_key = len(candidates) > 1
+        retry_kw = {
+            "max_attempts": 1 if multi_key else max_attempts,
+            "base_delay": base_delay,
+        }
+        last_exc: Exception | None = None
         async with httpx.AsyncClient(**self._client_kwargs(prov, timeout)) as client:
-            if protocol == "openai_chat":
-                return await self._call_openai_chat(client, prov, system_prompt, messages, tools or [], **retry_kw)
-            if protocol == "openai_responses":
-                return await self._call_openai_responses(
-                    client, prov, system_prompt, messages, tools or [], **retry_kw
-                )
-            if protocol == "anthropic_messages":
-                return await self._call_anthropic(client, prov, system_prompt, messages, tools or [], **retry_kw)
-            if protocol == "gemini_native":
-                return await self._call_gemini(client, prov, system_prompt, messages, tools or [], **retry_kw)
-            raise ValueError(f"Unsupported AI provider protocol: {protocol}")
+            for idx, key in enumerate(candidates):
+                attempt_prov = {**prov, "api_key": key}
+                try:
+                    if protocol == "openai_chat":
+                        res = await self._call_openai_chat(
+                            client, attempt_prov, system_prompt, messages, tools or [], **retry_kw
+                        )
+                    elif protocol == "openai_responses":
+                        res = await self._call_openai_responses(
+                            client, attempt_prov, system_prompt, messages, tools or [], **retry_kw
+                        )
+                    elif protocol == "anthropic_messages":
+                        res = await self._call_anthropic(
+                            client, attempt_prov, system_prompt, messages, tools or [], **retry_kw
+                        )
+                    elif protocol == "gemini_native":
+                        res = await self._call_gemini(
+                            client, attempt_prov, system_prompt, messages, tools or [], **retry_kw
+                        )
+                    else:
+                        raise ValueError(f"Unsupported AI provider protocol: {protocol}")
+                    self.key_pool.mark_success(prov, key)
+                    return res
+                except Exception as exc:
+                    last_exc = exc
+                    rotatable, code = _extract_rotatable_error(exc)
+                    if rotatable and multi_key:
+                        self.key_pool.mark_failed(prov, key, code)
+                        if idx + 1 < len(candidates):
+                            logger.warning(
+                                "complete(%s) key #%d/%d failed (HTTP %s), rotating to next key",
+                                prov.get("name") or protocol,
+                                idx + 1,
+                                len(candidates),
+                                code or type(exc).__name__,
+                            )
+                            continue
+                    raise
+        assert last_exc is not None
+        raise last_exc
 
     async def stream_complete(
         self,
@@ -544,25 +715,72 @@ class UnifiedLLMGateway:
         """Real-time token streaming completion across all 4 protocols with automatic JSON fallback."""
         prov = self._normalize_provider(provider)
         protocol = str(prov.get("protocol") or "openai_chat").strip().lower()
-        retry_kw = {"max_attempts": max_attempts, "base_delay": base_delay}
+        candidates = self.key_pool.pick_candidates(prov)
+        multi_key = len(candidates) > 1
+        retry_kw = {
+            "max_attempts": 1 if multi_key else max_attempts,
+            "base_delay": base_delay,
+        }
+        last_exc: Exception | None = None
         async with httpx.AsyncClient(**self._client_kwargs(prov, timeout)) as client:
-            if protocol == "openai_chat":
-                return await self._stream_openai_chat(
-                    client, prov, system_prompt, messages, tools or [], on_text_delta, on_reasoning_delta, **retry_kw
-                )
-            if protocol == "openai_responses":
-                return await self._stream_openai_responses(
-                    client, prov, system_prompt, messages, tools or [], on_text_delta, on_reasoning_delta, **retry_kw
-                )
-            if protocol == "anthropic_messages":
-                return await self._stream_anthropic(
-                    client, prov, system_prompt, messages, tools or [], on_text_delta, on_reasoning_delta, **retry_kw
-                )
-            if protocol == "gemini_native":
-                return await self._stream_gemini(
-                    client, prov, system_prompt, messages, tools or [], on_text_delta, on_reasoning_delta, **retry_kw
-                )
-            raise ValueError(f"Unsupported AI provider protocol: {protocol}")
+            for idx, key in enumerate(candidates):
+                attempt_prov = {**prov, "api_key": key}
+                emitted = False
+
+                async def _wrap_text(chunk: str) -> None:
+                    nonlocal emitted
+                    if chunk:
+                        emitted = True
+                    await _emit_delta(on_text_delta, chunk)
+
+                async def _wrap_reasoning(chunk: str) -> None:
+                    nonlocal emitted
+                    if chunk:
+                        emitted = True
+                    await _emit_delta(on_reasoning_delta, chunk)
+
+                text_cb = _wrap_text if (multi_key and on_text_delta) else on_text_delta
+                reason_cb = _wrap_reasoning if (multi_key and on_reasoning_delta) else on_reasoning_delta
+                try:
+                    if protocol == "openai_chat":
+                        res = await self._stream_openai_chat(
+                            client, attempt_prov, system_prompt, messages, tools or [], text_cb, reason_cb, **retry_kw
+                        )
+                    elif protocol == "openai_responses":
+                        res = await self._stream_openai_responses(
+                            client, attempt_prov, system_prompt, messages, tools or [], text_cb, reason_cb, **retry_kw
+                        )
+                    elif protocol == "anthropic_messages":
+                        res = await self._stream_anthropic(
+                            client, attempt_prov, system_prompt, messages, tools or [], text_cb, reason_cb, **retry_kw
+                        )
+                    elif protocol == "gemini_native":
+                        res = await self._stream_gemini(
+                            client, attempt_prov, system_prompt, messages, tools or [], text_cb, reason_cb, **retry_kw
+                        )
+                    else:
+                        raise ValueError(f"Unsupported AI provider protocol: {protocol}")
+                    self.key_pool.mark_success(prov, key)
+                    return res
+                except Exception as exc:
+                    last_exc = exc
+                    if emitted:
+                        raise
+                    rotatable, code = _extract_rotatable_error(exc)
+                    if rotatable and multi_key:
+                        self.key_pool.mark_failed(prov, key, code)
+                        if idx + 1 < len(candidates):
+                            logger.warning(
+                                "stream_complete(%s) key #%d/%d failed before first delta (HTTP %s), rotating key",
+                                prov.get("name") or protocol,
+                                idx + 1,
+                                len(candidates),
+                                code or type(exc).__name__,
+                            )
+                            continue
+                    raise
+        assert last_exc is not None
+        raise last_exc
 
     async def test_provider(self, provider: dict[str, Any]) -> dict[str, Any]:
         """Verify live connectivity and structured Tool Calling capability of a custom provider."""
@@ -591,6 +809,7 @@ class UnifiedLLMGateway:
             "latency_ms": latency_ms,
             "protocol": provider.get("protocol"),
             "model": resp.raw_model or provider.get("model"),
+            "key_count": len(parse_provider_keys(provider)),
             "tool_call_verified": any(tc.name == "workbench_ping" for tc in resp.tool_calls),
             "tool_calls": [tc.to_dict() for tc in resp.tool_calls],
             "content_preview": resp.content[:240],
@@ -619,81 +838,104 @@ class UnifiedLLMGateway:
         b64 = str(image_b64 or "").strip()
         if not b64:
             raise ValueError("缺少图片数据")
-        retry_kw = {"label": "Vision", "max_attempts": max_attempts, "base_delay": base_delay}
+        candidates = self.key_pool.pick_candidates(prov)
+        multi_key = len(candidates) > 1
+        retry_kw = {
+            "label": "Vision",
+            "max_attempts": 1 if multi_key else max_attempts,
+            "base_delay": base_delay,
+        }
+        last_exc: Exception | None = None
 
         async with httpx.AsyncClient(**self._client_kwargs(prov, timeout)) as client:
-            if protocol == "openai_chat":
-                url, headers, body = self._build_openai_chat_request(
-                    prov, system_prompt, [{"role": "user", "content": user_prompt}], [], stream=False
-                )
-                last = next(m for m in body["messages"] if m["role"] == "user")
-                last["content"] = [
-                    {"type": "text", "text": user_prompt},
-                    {"type": "image_url", "image_url": {"url": f"data:{mime};base64,{b64}"}},
-                ]
-                resp = await _post_with_retry(
-                    client, url, headers=headers, body=body, **{**retry_kw, "label": "Vision (OpenAI Chat)"}
-                )
-                return self._parse_openai_chat_json(resp.json(), str(prov.get("model") or ""))
-
-            if protocol == "openai_responses":
-                url, headers, body = self._build_openai_responses_request(
-                    prov, system_prompt, [{"role": "user", "content": user_prompt}], [], stream=False
-                )
-                body["input"] = [
-                    {
-                        "role": "user",
-                        "content": [
-                            {"type": "input_text", "text": user_prompt},
-                            {"type": "input_image", "image_url": f"data:{mime};base64,{b64}"},
-                        ],
-                    }
-                ]
-                resp = await _post_with_retry(
-                    client, url, headers=headers, body=body, **{**retry_kw, "label": "Vision (OpenAI Responses)"}
-                )
-                return self._parse_openai_responses_json(resp.json(), str(prov.get("model") or ""))
-
-            if protocol == "anthropic_messages":
-                url, headers, body = self._build_anthropic_request(
-                    prov, system_prompt, [{"role": "user", "content": user_prompt}], [], stream=False
-                )
-                body["messages"] = [
-                    {
-                        "role": "user",
-                        "content": [
-                            {
-                                "type": "image",
-                                "source": {"type": "base64", "media_type": mime, "data": b64},
-                            },
+            for idx, key in enumerate(candidates):
+                attempt_prov = {**prov, "api_key": key}
+                try:
+                    if protocol == "openai_chat":
+                        url, headers, body = self._build_openai_chat_request(
+                            attempt_prov, system_prompt, [{"role": "user", "content": user_prompt}], [], stream=False
+                        )
+                        last = next(m for m in body["messages"] if m["role"] == "user")
+                        last["content"] = [
                             {"type": "text", "text": user_prompt},
-                        ],
-                    }
-                ]
-                resp = await _post_with_retry(
-                    client, url, headers=headers, body=body, **{**retry_kw, "label": "Vision (Anthropic)"}
-                )
-                return self._parse_anthropic_json(resp.json(), str(prov.get("model") or ""))
-
-            if protocol == "gemini_native":
-                url, headers, body = self._build_gemini_request(
-                    prov, system_prompt, [{"role": "user", "content": user_prompt}], [], stream=False
-                )
-                body["contents"] = [
-                    {
-                        "role": "user",
-                        "parts": [
-                            {"text": user_prompt},
-                            {"inlineData": {"mimeType": mime, "data": b64}},
-                        ],
-                    }
-                ]
-                resp = await _post_with_retry(
-                    client, url, headers=headers, body=body, **{**retry_kw, "label": "Vision (Gemini)"}
-                )
-                return self._parse_gemini_json(resp.json(), str(prov.get("model") or ""))
-
-            raise ValueError(f"Unsupported AI provider protocol: {protocol}")
+                            {"type": "image_url", "image_url": {"url": f"data:{mime};base64,{b64}"}},
+                        ]
+                        resp = await _post_with_retry(
+                            client, url, headers=headers, body=body, **{**retry_kw, "label": "Vision (OpenAI Chat)"}
+                        )
+                        res = self._parse_openai_chat_json(resp.json(), str(attempt_prov.get("model") or ""))
+                    elif protocol == "openai_responses":
+                        url, headers, body = self._build_openai_responses_request(
+                            attempt_prov, system_prompt, [{"role": "user", "content": user_prompt}], [], stream=False
+                        )
+                        body["input"] = [
+                            {
+                                "role": "user",
+                                "content": [
+                                    {"type": "input_text", "text": user_prompt},
+                                    {"type": "input_image", "image_url": f"data:{mime};base64,{b64}"},
+                                ],
+                            }
+                        ]
+                        resp = await _post_with_retry(
+                            client,
+                            url,
+                            headers=headers,
+                            body=body,
+                            **{**retry_kw, "label": "Vision (OpenAI Responses)"},
+                        )
+                        res = self._parse_openai_responses_json(resp.json(), str(attempt_prov.get("model") or ""))
+                    elif protocol == "anthropic_messages":
+                        url, headers, body = self._build_anthropic_request(
+                            attempt_prov, system_prompt, [{"role": "user", "content": user_prompt}], [], stream=False
+                        )
+                        body["messages"] = [
+                            {
+                                "role": "user",
+                                "content": [
+                                    {
+                                        "type": "image",
+                                        "source": {"type": "base64", "media_type": mime, "data": b64},
+                                    },
+                                    {"type": "text", "text": user_prompt},
+                                ],
+                            }
+                        ]
+                        resp = await _post_with_retry(
+                            client, url, headers=headers, body=body, **{**retry_kw, "label": "Vision (Anthropic)"}
+                        )
+                        res = self._parse_anthropic_json(resp.json(), str(attempt_prov.get("model") or ""))
+                    elif protocol == "gemini_native":
+                        url, headers, body = self._build_gemini_request(
+                            attempt_prov, system_prompt, [{"role": "user", "content": user_prompt}], [], stream=False
+                        )
+                        body["contents"] = [
+                            {
+                                "role": "user",
+                                "parts": [
+                                    {"text": user_prompt},
+                                    {"inlineData": {"mimeType": mime, "data": b64}},
+                                ],
+                            }
+                        ]
+                        resp = await _post_with_retry(
+                            client, url, headers=headers, body=body, **{**retry_kw, "label": "Vision (Gemini)"}
+                        )
+                        res = self._parse_gemini_json(resp.json(), str(attempt_prov.get("model") or ""))
+                    else:
+                        raise ValueError(f"Unsupported AI provider protocol: {protocol}")
+                    self.key_pool.mark_success(prov, key)
+                    return res
+                except Exception as exc:
+                    last_exc = exc
+                    rotatable, code = _extract_rotatable_error(exc)
+                    if rotatable and multi_key:
+                        self.key_pool.mark_failed(prov, key, code)
+                        if idx + 1 < len(candidates):
+                            continue
+                    raise
+        assert last_exc is not None
+        raise last_exc
 
     @staticmethod
     def _extract_user_images(msg: dict[str, Any]) -> list[tuple[str, str]]:

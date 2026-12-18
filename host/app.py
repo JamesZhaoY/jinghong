@@ -473,6 +473,7 @@ class ProviderPayload(BaseModel):
     base_url: str
     model: str
     api_key: str = ""
+    api_keys: list[str] = Field(default_factory=list)
     extra_headers: dict[str, str] = Field(default_factory=dict)
     proxy_url: str = ""
     # 0 = 未指定：编辑同一模型时保留原配置，否则使用默认值。
@@ -489,6 +490,7 @@ class ProviderFetchModelsPayload(BaseModel):
     protocol: str = "openai_chat"
     base_url: str
     api_key: str = ""
+    api_keys: list[str] = Field(default_factory=list)
     extra_headers: dict[str, str] = Field(default_factory=dict)
     proxy_url: str = ""
 
@@ -1779,6 +1781,7 @@ def create_workbench_app(data_dir: Path | None = None) -> FastAPI:
             base_url=payload.base_url,
             model=payload.model,
             api_key=payload.api_key,
+            api_keys=payload.api_keys,
             extra_headers=payload.extra_headers,
             proxy_url=payload.proxy_url,
             max_tokens=payload.max_tokens,
@@ -1793,16 +1796,20 @@ def create_workbench_app(data_dir: Path | None = None) -> FastAPI:
     @app.post("/api/providers/fetch-models")
     async def fetch_provider_models(payload: ProviderFetchModelsPayload) -> dict[str, Any]:
         resolved_key = payload.api_key.strip()
-        if not resolved_key and payload.id:
+        resolved_keys = list(payload.api_keys or [])
+        if not resolved_key and not resolved_keys and payload.id:
             saved = store.get_provider(payload.id, include_secret=True)
             if saved:
                 resolved_key = str(saved.get("api_key") or "")
+                resolved_keys = list(saved.get("api_keys") or [])
         try:
             models = await llm_gw.fetch_models(
                 {
+                    "id": payload.id,
                     "protocol": payload.protocol,
                     "base_url": payload.base_url,
                     "api_key": resolved_key,
+                    "api_keys": resolved_keys,
                     "extra_headers": payload.extra_headers,
                     "proxy_url": payload.proxy_url,
                 }
