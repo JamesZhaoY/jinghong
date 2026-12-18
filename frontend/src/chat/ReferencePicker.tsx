@@ -77,8 +77,10 @@ export function ReferencePicker({ onPick, onClose, initialQuery = "" }: {
   }, [active]);
 
   const onKeyDown = (event: React.KeyboardEvent) => {
+    if (event.nativeEvent.isComposing || event.keyCode === 229) return;
     if (event.key === "Escape") {
       event.preventDefault();
+      event.stopPropagation();
       onClose();
       return;
     }

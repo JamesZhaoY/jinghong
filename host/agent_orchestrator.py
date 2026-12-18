@@ -34,6 +34,20 @@ from .chat_uploads import (
     purge_run_chat_uploads,
 )
 from .evidence_store import EvidenceStore
+from .context_compactor import (
+    AUTO_COMPACT_EST_TOKEN_RATIO,
+    AUTO_COMPACT_REAL_TOKEN_RATIO,
+    DEFAULT_FALLBACK_CONTEXT_WINDOW,
+    build_compacted_wire_messages,
+    count_user_turns,
+    estimate_message_tokens,
+    estimate_wire_tokens,
+    find_compaction_cutoff,
+    generate_compaction_summary,
+    is_context_overflow_error,
+    make_compaction_record,
+    partition_atomic_groups,
+)
 from .usage import normalize_usage, usage_reported
 from .llm_gateway import UnifiedLLMGateway
 from .log_utils import log_exception
@@ -1597,6 +1611,8 @@ class ActiveRunState:
     persist_retry_task: asyncio.Task[Any] | None = None
     checkpoint: dict[str, Any] = field(default_factory=dict)
     workflow_plan: dict[str, Any] = field(default_factory=dict)
+    context_compaction: dict[str, Any] = field(default_factory=dict)
+    event_seq: int = 0
     tools_executed: bool = False
     validation_passed: bool = False
     validation_attempted: bool = False
@@ -1619,6 +1635,7 @@ class ActiveRunState:
     seen_vault_secrets: dict[str, str] = field(default_factory=dict)
     reference_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
     plan_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
+    compaction_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
 
 
 # Results above this size are retained instead of inlined into the model's context.
@@ -1704,6 +1721,7 @@ class AgentOrchestrator:
         self._browser_tab_taint: dict[tuple[str, str], dict[str, str]] = {}
         self._browser_tab_cvv_scrubbers: dict[tuple[str, str], dict[str, list[tuple[str, str]]]] = {}
         self._browser_frame_seq: int = 0
+        self._manual_compact_locks: dict[str, asyncio.Lock] = {}
         self.evidence = EvidenceStore(Path(store.data_dir) / "tool_evidence")
         # Site-scoped routing memory: remembers which kind of challenge a host serves so the
         # cheap `direct` path can skip the vision model on repeat visits. Best-effort only.
@@ -3016,8 +3034,15 @@ class AgentOrchestrator:
             "hint": hints[kind],
         }
 
-    def _fit_context(self, run: ActiveRunState, model: str = "", *, explicit_window: int = 0) -> None:
-        """Keep the message history sent to the model inside a character budget.
+    def _fit_context(
+        self,
+        run: ActiveRunState,
+        model: str = "",
+        *,
+        explicit_window: int = 0,
+        emit_notice: bool = True,
+    ) -> None:
+        """Keep the uncompacted tail's tool results inside a character & CJK-aware token budget.
 
         Old tool results dominate the growth: each can be up to TOOL_RESULT_INLINE_LIMIT
         and nothing trims them, so a long run eventually overflows the model's window.
@@ -3027,16 +3052,28 @@ class AgentOrchestrator:
         assistant `tool_calls` entry keeps its matching `tool` message, because all four
         protocols reject a tool call without a response.
         """
+        comp = run.context_compaction if isinstance(run.context_compaction, dict) else {}
+        try:
+            start_idx = max(0, min(int(comp.get("covered_message_count") or 0), len(run.messages)))
+        except (TypeError, ValueError):
+            start_idx = 0
+
         budget = context_char_budget_for_model(model, explicit_window=explicit_window)
-        total = sum(len(str(m.get("content") or "")) for m in run.messages)
-        if total <= budget:
+        ctx_win, _ = resolve_context_window(model, explicit_window=explicit_window)
+        eff_win = ctx_win if ctx_win > 0 else DEFAULT_FALLBACK_CONTEXT_WINDOW
+        token_budget = int(eff_win * 0.65)
+
+        tail_msgs = run.messages[start_idx:]
+        total = sum(len(str(m.get("content") or "")) for m in tail_msgs)
+        total_tokens = sum(estimate_message_tokens(m) for m in tail_msgs)
+        if total <= budget and total_tokens <= token_budget:
             return
 
         # Always keep the latest valid planning / checkpoint / validation tool result intact so long runs
         # never lose their active plan or acceptance status during context compaction.
         protected_indices: set[int] = set()
         for protected_tool in ("task_plan", "task_checkpoint", "task_validate"):
-            for r_idx in range(len(run.messages) - 1, -1, -1):
+            for r_idx in range(len(run.messages) - 1, start_idx - 1, -1):
                 m = run.messages[r_idx]
                 if m.get("role") != "tool" or str(m.get("name") or "") != protected_tool:
                     continue
@@ -3062,19 +3099,27 @@ class AgentOrchestrator:
                 protected_indices.add(r_idx)
                 break
 
-        for idx, msg in enumerate(run.messages):
-            if total <= budget:
+        # Also keep the most recent atomic tool group intact on Pass 1 so the model retains the
+        # result of the tool it just called; Pass 2 only compacts it if it alone still exceeds budget.
+        latest_tool_group_indices: set[int] = set()
+        tail_groups = partition_atomic_groups(run.messages, start_idx)
+        for g_start, g_end in reversed(tail_groups):
+            if any(str(run.messages[i].get("role") or "") == "tool" for i in range(g_start, g_end)):
+                for i in range(g_start, g_end):
+                    latest_tool_group_indices.add(i)
                 break
-            if idx in protected_indices:
-                continue
+
+        def _compact_tool_at(idx: int) -> None:
+            nonlocal total, total_tokens
+            msg = run.messages[idx]
             if msg.get("role") != "tool":
-                continue
+                return
             content = str(msg.get("content") or "")
             if len(content) <= CONTEXT_COMPRESS_KEEP_CHARS:
-                continue
+                return
             # Already replaced by a reference on an earlier pass.
             if content.lstrip().startswith('{"truncated": true'):
-                continue
+                return
 
             try:
                 payload = json.loads(content)
@@ -3085,7 +3130,7 @@ class AgentOrchestrator:
                 ref = self.evidence.put(run.run_id, payload, tool=tool_name)
             except Exception as exc:
                 log_exception("AgentOrchestrator._fit_context: evidence.put", exc)
-                continue
+                return
 
             replacement = json.dumps(
                 {
@@ -3098,11 +3143,29 @@ class AgentOrchestrator:
                 },
                 ensure_ascii=False,
             )
+            old_tok = estimate_message_tokens(msg)
             # Preserve the tool_call_id/name fields; only the content shrinks.
             msg["content"] = replacement
+            new_tok = estimate_message_tokens(msg)
             total += len(replacement) - len(content)
+            total_tokens += new_tok - old_tok
 
-        if total > budget:
+        for idx in range(start_idx, len(run.messages)):
+            if total <= budget and total_tokens <= token_budget:
+                break
+            if idx in protected_indices or idx in latest_tool_group_indices:
+                continue
+            _compact_tool_at(idx)
+
+        if total > budget or total_tokens > token_budget:
+            for idx in sorted(latest_tool_group_indices):
+                if total <= budget and total_tokens <= token_budget:
+                    break
+                if idx in protected_indices:
+                    continue
+                _compact_tool_at(idx)
+
+        if emit_notice and (total > budget or total_tokens > token_budget):
             self._record_event(
                 run,
                 "context_notice",
@@ -3113,6 +3176,352 @@ class AgentOrchestrator:
                     "note": "历史中非工具类内容仍然超出预算，模型可能收到过长上下文。",
                 },
             )
+
+    def _accumulate_compaction_llm_usage(
+        self,
+        run: ActiveRunState,
+        raw_usage: dict[str, Any] | None,
+        provider: dict[str, Any] | None,
+    ) -> None:
+        """Credit compaction summarizer tokens/cost to run totals without clobbering `last_turn_prompt_tokens`."""
+        if not raw_usage:
+            return
+        usage = normalize_usage(raw_usage)
+        if not usage_reported(usage):
+            return
+        totals = run.usage_totals
+        totals["calls"] = int(totals.get("calls") or 0) + 1
+        totals["prompt_tokens"] = int(totals.get("prompt_tokens") or 0) + usage["prompt_tokens"]
+        totals["completion_tokens"] = int(totals.get("completion_tokens") or 0) + usage["completion_tokens"]
+        totals["cached_tokens"] = int(totals.get("cached_tokens") or 0) + usage["cached_tokens"]
+        in_price = float((provider or {}).get("input_price_per_1m") or 0.0)
+        out_price = float((provider or {}).get("output_price_per_1m") or 0.0)
+        step_cost = estimate_cost_usd(
+            usage["prompt_tokens"],
+            usage["completion_tokens"],
+            cached_tokens=usage["cached_tokens"],
+            input_price_per_1m=in_price,
+            output_price_per_1m=out_price,
+        )
+        if step_cost is not None:
+            prev_cost = totals.get("estimated_cost_usd")
+            base_cost = float(prev_cost) if isinstance(prev_cost, (int, float)) and math.isfinite(float(prev_cost)) else 0.0
+            totals["estimated_cost_usd"] = round(base_cost + step_cost, 6)
+            run.turn_cost_usd = round(run.turn_cost_usd + step_cost, 6)
+            run.turn_cost_priced = True
+
+    async def _compact_run_context_locked(
+        self,
+        run: ActiveRunState,
+        provider: dict[str, Any] | None,
+        *,
+        trigger: str,
+        tools_schema: list[dict[str, Any]] | None = None,
+        aggressive: bool = False,
+        force: bool = False,
+        persist_live: bool = True,
+        defer_commit: bool = False,
+        expected_idle: bool = False,
+    ) -> dict[str, Any]:
+        """Run non-destructive conversation context compaction for `run`.
+
+        Folds `run.messages[prev_cutoff:new_cutoff]` into a persisted summary cursor while keeping
+        `run.messages` completely intact for UI history & pagination. When `defer_commit=True`
+        (used by SQLite-only manual compaction), no WebSocket events or DB writes occur inside
+        this helper so the caller can atomically commit via `commit_run_compaction` first.
+        """
+        async with run.compaction_lock:
+            model_id = str((provider or {}).get("model") or "")
+            explicit_window = int((provider or {}).get("context_window") or 0)
+            ctx_win, ctx_est = resolve_context_window(model_id, explicit_window=explicit_window)
+            eff_win = ctx_win if ctx_win > 0 else DEFAULT_FALLBACK_CONTEXT_WINDOW
+
+            prev_comp = dict(run.context_compaction) if isinstance(run.context_compaction, dict) else {}
+            try:
+                prev_cutoff = max(0, min(int(prev_comp.get("covered_message_count") or 0), len(run.messages)))
+            except (TypeError, ValueError):
+                prev_cutoff = 0
+
+            pre_wire = build_compacted_wire_messages(
+                run.messages,
+                prev_comp,
+                workflow_plan=run.workflow_plan,
+                checkpoint=run.checkpoint,
+            )
+            pre_est_tokens = estimate_wire_tokens(pre_wire, system_prompt=SYSTEM_PROMPT, tools=tools_schema)
+            pre_msg_tokens = sum(estimate_message_tokens(m) for m in pre_wire)
+            fixed_overhead = max(0, pre_est_tokens - pre_msg_tokens)
+            real_last_prompt = int(run.usage_totals.get("last_turn_prompt_tokens") or 0)
+            pre_tokens = max(pre_est_tokens, real_last_prompt)
+
+            if trigger == "auto" and not force and not aggressive:
+                small_window = fixed_overhead >= int(eff_win * 0.65)
+                est_exceeded = (
+                    pre_est_tokens >= int(eff_win * AUTO_COMPACT_EST_TOKEN_RATIO)
+                    and pre_msg_tokens >= max(2_000, int(eff_win * 0.15))
+                    and (not small_window or (len(run.messages) - prev_cutoff) >= 6)
+                )
+                real_exceeded = (
+                    real_last_prompt >= int(eff_win * AUTO_COMPACT_REAL_TOKEN_RATIO)
+                    and (len(run.messages) - prev_cutoff) >= (6 if small_window else 3)
+                )
+                if not est_exceeded and not real_exceeded:
+                    return {
+                        "ok": True,
+                        "compacted": False,
+                        "reason": "below_threshold",
+                        "pre_tokens": pre_tokens,
+                        "context_window": eff_win,
+                    }
+
+            cutoff = find_compaction_cutoff(
+                run.messages,
+                prev_cutoff=prev_cutoff,
+                context_window=eff_win,
+                fixed_overhead_tokens=fixed_overhead,
+                aggressive=aggressive,
+                force=force,
+            )
+            if cutoff <= prev_cutoff:
+                if not defer_commit and trigger == "auto" and pre_est_tokens >= int(eff_win * AUTO_COMPACT_EST_TOKEN_RATIO):
+                    self._record_event(
+                        run,
+                        "context_notice",
+                        {
+                            "chars": sum(len(str(m.get("content") or "")) for m in pre_wire),
+                            "budget": context_char_budget_for_model(model_id, explicit_window=explicit_window),
+                            "model": model_id,
+                            "note": "当前单轮上下文已接近窗口上限且暂无更早消息可折叠，建议精简单步输出或新建会话。",
+                        },
+                    )
+                return {
+                    "ok": True,
+                    "compacted": False,
+                    "reason": "当前上下文较短或已完成压缩，暂无需再次压缩。",
+                    "compaction": prev_comp or None,
+                    "usage": dict(run.usage_totals),
+                }
+
+            secret_pairs = self._collect_redaction_pairs(run)
+            raw_slice = [dict(m) if isinstance(m, dict) else m for m in run.messages[prev_cutoff:cutoff]]
+            slice_to_compact = redact_secret_values(raw_slice, secret_pairs, apply_patterns=True)
+            safe_plan = redact_secret_values(run.workflow_plan, secret_pairs, apply_patterns=True)
+            safe_checkpoint = redact_secret_values(run.checkpoint, secret_pairs, apply_patterns=True)
+            prev_summary = str(redact_secret_values(str(prev_comp.get("summary") or ""), secret_pairs, apply_patterns=True))
+
+            def _sanitize_text(text: str) -> str:
+                return str(redact_secret_values(text, secret_pairs, apply_patterns=True))
+
+            summary, used_llm, llm_usage = await generate_compaction_summary(
+                llm_gw=self.llm_gw,
+                provider=provider,
+                messages_slice=slice_to_compact,
+                previous_summary=prev_summary,
+                context_window=eff_win,
+                workflow_plan=safe_plan if isinstance(safe_plan, dict) else None,
+                checkpoint=safe_checkpoint if isinstance(safe_checkpoint, dict) else None,
+                sanitizer=_sanitize_text,
+            )
+
+            if run.deleted:
+                raise KeyError(f"Run not found: {run.run_id}")
+            if expected_idle and (run.status in ("running", "waiting_for_human") or (run.task and not run.task.done())):
+                raise ValueError("会话已开始执行，请等待本轮结束后再手动压缩。")
+
+            self._accumulate_compaction_llm_usage(run, llm_usage, provider)
+
+            prev_count = int(prev_comp.get("compaction_count") or 0)
+            record = make_compaction_record(
+                summary=summary,
+                covered_message_count=cutoff,
+                compacted_turns=count_user_turns(run.messages, cutoff),
+                pre_tokens=pre_tokens,
+                post_tokens=0,
+                trigger=trigger,
+                prev_compaction_count=prev_count,
+                used_llm=used_llm,
+            )
+            post_wire = build_compacted_wire_messages(
+                run.messages,
+                record,
+                workflow_plan=run.workflow_plan,
+                checkpoint=run.checkpoint,
+            )
+            post_est_tokens = estimate_wire_tokens(post_wire, system_prompt=SYSTEM_PROMPT, tools=tools_schema)
+            record["post_tokens"] = post_est_tokens
+
+            run.context_compaction = record
+            run.usage_totals["context_window"] = eff_win
+            run.usage_totals["context_window_estimated"] = ctx_est
+            run.usage_totals["last_turn_prompt_tokens"] = post_est_tokens
+
+            usage_ev = {
+                "ts": time.time(),
+                "run_id": run.run_id,
+                "kind": "usage",
+                "step": 0,
+                "reported": True,
+                "last_turn_prompt_tokens": post_est_tokens,
+                "context_window": eff_win,
+                "context_window_estimated": ctx_est,
+                "estimated_cost_usd": run.usage_totals.get("estimated_cost_usd"),
+                "totals": dict(run.usage_totals),
+            }
+            if defer_commit:
+                run.event_seq += 1
+                comp_ev = {
+                    "ts": time.time(),
+                    "run_id": run.run_id,
+                    "kind": "context_compacted",
+                    "seq": run.event_seq,
+                    "event_seq": run.event_seq,
+                    **dict(record),
+                }
+                run.events.append(comp_ev)
+                return {
+                    "ok": True,
+                    "compacted": True,
+                    "compaction": dict(record),
+                    "usage": dict(run.usage_totals),
+                    "_pending_comp_ev": comp_ev,
+                    "_pending_usage_ev": usage_ev,
+                }
+
+            self._record_event(run, "context_compacted", dict(record))
+            self._broadcast("agent_event", usage_ev)
+            if persist_live:
+                self._persist_run(run)
+            return {
+                "ok": True,
+                "compacted": True,
+                "compaction": dict(record),
+                "usage": dict(run.usage_totals),
+            }
+
+    async def compact_run_context(self, run_id: str, *, provider_id: str = "") -> dict[str, Any]:
+        """Manually trigger non-destructive context compaction for an idle/finished run."""
+        rid = (run_id or "").strip()
+        if not rid:
+            raise KeyError("Run not found")
+
+        active = self.active_runs.get(rid)
+        if active is not None:
+            if active.deleted:
+                raise KeyError(f"Run not found: {rid}")
+            if active.status in ("running", "waiting_for_human") or (active.task and not active.task.done()):
+                raise ValueError("会话正在执行或等待人工确认中，请等待本轮结束后再手动压缩。")
+            if active.compaction_lock.locked():
+                raise ValueError("上下文正在压缩中，请稍候。")
+            eff_pid = (provider_id or "").strip() or active.provider_id
+            provider = self.store.get_provider(eff_pid, include_secret=True) or self.store.get_provider("", include_secret=True)
+            self._fit_context(
+                active,
+                model=str((provider or {}).get("model") or ""),
+                explicit_window=int((provider or {}).get("context_window") or 0),
+                emit_notice=False,
+            )
+            res = await self._compact_run_context_locked(
+                active,
+                provider,
+                trigger="manual",
+                tools_schema=get_workbench_tools_schema(),
+                force=True,
+                persist_live=True,
+                expected_idle=True,
+            )
+            if active.persist_future is not None:
+                try:
+                    await active.persist_future
+                except Exception:
+                    pass
+            return res
+
+        lock = self._manual_compact_locks.setdefault(rid, asyncio.Lock())
+        if lock.locked():
+            raise ValueError("上下文正在压缩中，请稍候。")
+        try:
+            async with lock:
+                saved = self.store.get_agent_run(rid, include_messages=True)
+                if not saved:
+                    raise KeyError(f"Run not found: {rid}")
+                if saved.get("status") in ("running", "waiting_for_human"):
+                    raise ValueError("会话正在执行或等待人工确认中，请等待本轮结束后再手动压缩。")
+                saved_messages = list(saved.get("messages") or [])
+                orig_msg_len = len(saved_messages)
+                saved_events = list(saved.get("events") or [])
+                saved_usage = saved.get("usage") if isinstance(saved.get("usage"), dict) else {}
+                saved_comp = saved.get("compaction") if isinstance(saved.get("compaction"), dict) else {}
+                eff_pid = (provider_id or "").strip() or str(saved.get("provider_id") or "")
+                provider = self.store.get_provider(eff_pid, include_secret=True) or self.store.get_provider("", include_secret=True)
+
+                temp_run = ActiveRunState(
+                    run_id=rid,
+                    title=str(saved.get("title") or ""),
+                    provider_id=str(saved.get("provider_id") or ""),
+                    status=str(saved.get("status") or "completed"),
+                    folder_id=str(saved.get("folder_id") or ""),
+                    messages=saved_messages,
+                    events=saved_events,
+                    checkpoint=saved.get("checkpoint") or {},
+                    workflow_plan=saved.get("workflow_plan") or {},
+                    context_compaction=dict(saved_comp),
+                    event_seq=self._next_event_seq_seed(saved_events),
+                )
+                if saved_usage:
+                    for uk in ("prompt_tokens", "completion_tokens", "cached_tokens", "calls", "last_turn_prompt_tokens"):
+                        if isinstance(saved_usage.get(uk), (int, float)) and not isinstance(saved_usage.get(uk), bool):
+                            temp_run.usage_totals[uk] = int(saved_usage[uk])
+                    if isinstance(saved_usage.get("estimated_cost_usd"), (int, float)):
+                        temp_run.usage_totals["estimated_cost_usd"] = float(saved_usage["estimated_cost_usd"])
+                    if isinstance(saved_usage.get("budget_limits"), dict):
+                        temp_run.usage_totals["budget_limits"] = dict(saved_usage["budget_limits"])
+
+                self._fit_context(
+                    temp_run,
+                    model=str((provider or {}).get("model") or ""),
+                    explicit_window=int((provider or {}).get("context_window") or 0),
+                    emit_notice=False,
+                )
+                res = await self._compact_run_context_locked(
+                    temp_run,
+                    provider,
+                    trigger="manual",
+                    tools_schema=get_workbench_tools_schema(),
+                    force=True,
+                    persist_live=False,
+                    defer_commit=True,
+                )
+                pending_comp_ev = res.pop("_pending_comp_ev", None)
+                pending_usage_ev = res.pop("_pending_usage_ev", None)
+                if res.get("compacted"):
+                    if rid in self.active_runs:
+                        live_now = self.active_runs[rid]
+                        if live_now.deleted:
+                            raise KeyError(f"Run not found: {rid}")
+                        raise ValueError("会话已开始执行，请等待本轮结束后再手动压缩。")
+                    commit_status = await asyncio.to_thread(
+                        self.store.commit_run_compaction,
+                        temp_run.run_id,
+                        expected_msg_count=orig_msg_len,
+                        messages=list(temp_run.messages),
+                        events=list(temp_run.events),
+                        usage=dict(temp_run.usage_totals),
+                        compaction=dict(temp_run.context_compaction),
+                    )
+                    if commit_status == "not_found":
+                        raise KeyError(f"Run not found: {rid}")
+                    if commit_status == "busy":
+                        raise ValueError("会话已开始执行，请等待本轮结束后再手动压缩。")
+                    if commit_status != "ok":
+                        raise ValueError("会话内容已更新，请重新触发压缩。")
+                    if pending_comp_ev is not None:
+                        self._broadcast("agent_event", pending_comp_ev)
+                    if pending_usage_ev is not None:
+                        self._broadcast("agent_event", pending_usage_ev)
+                return res
+        finally:
+            if self._manual_compact_locks.get(rid) is lock and not lock.locked():
+                self._manual_compact_locks.pop(rid, None)
 
     def _persist_run(self, run: ActiveRunState) -> None:
         """Snapshot the run and hand the SQLite write to a worker thread.
@@ -3159,6 +3568,7 @@ class AgentOrchestrator:
                                 usage=dict(run.usage_totals),
                                 checkpoint=run.checkpoint,
                                 workflow_plan=run.workflow_plan,
+                                compaction=dict(run.context_compaction),
                             )
                             run.last_persist_ok = True
                             run.last_persist_error = ""
@@ -3229,10 +3639,23 @@ class AgentOrchestrator:
             await asyncio.sleep(0.01)
         return True, ""
 
+    @staticmethod
+    def _next_event_seq_seed(events: list[dict[str, Any]]) -> int:
+        max_seq = 0
+        for ev in events:
+            if isinstance(ev, dict):
+                raw_seq = ev.get("event_seq")
+                if isinstance(raw_seq, int) and not isinstance(raw_seq, bool) and raw_seq > max_seq:
+                    max_seq = raw_seq
+        return max(max_seq, len(events))
+
     def _record_event(self, run: ActiveRunState, kind: str, payload: dict[str, Any]) -> None:
         if run.deleted:
             return
-        entry = {"ts": time.time(), "run_id": run.run_id, "kind": kind, **payload}
+        if run.event_seq < len(run.events):
+            run.event_seq = self._next_event_seq_seed(run.events)
+        run.event_seq += 1
+        entry = {"ts": time.time(), "run_id": run.run_id, "kind": kind, **payload, "event_seq": run.event_seq}
         run.events.append(entry)
         if len(run.events) > 600:
             # Trim in place: a worker thread may be iterating this list to persist a
@@ -3297,8 +3720,14 @@ class AgentOrchestrator:
         # Separate existing-session resumption (including legacy IDs that may contain `__`)
         # from new-session ID validation so resuming a historical session never silently mints
         # a brand-new run behind the operator's back.
+        if raw_run_id:
+            compact_lock = self._manual_compact_locks.get(raw_run_id)
+            if compact_lock is not None and compact_lock.locked():
+                raise RuntimeError("该会话正在执行上下文压缩，请稍候片刻再发送。")
         if raw_run_id and raw_run_id in self.active_runs:
             run = self.active_runs[raw_run_id]
+            if run.compaction_lock.locked():
+                raise RuntimeError("该会话正在执行上下文压缩，请稍候片刻再发送。")
             if run.task and not run.task.done():
                 raise RuntimeError("该会话正在执行中，请等待当前步骤完成或先点击停止。")
             should_resume_checkpoint = run.status in ("stopped", "error", "validation_failed")
@@ -3320,6 +3749,7 @@ class AgentOrchestrator:
             is_new_run = saved is None
             initial_title = saved["title"] if saved else build_default_run_title(effective_prompt)
             saved_usage = saved.get("usage") if saved and isinstance(saved.get("usage"), dict) else {}
+            saved_events = list(saved.get("events") or []) if saved else []
             run = ActiveRunState(
                 run_id=rid,
                 title=initial_title,
@@ -3327,9 +3757,11 @@ class AgentOrchestrator:
                 status="running",
                 folder_id=str(saved.get("folder_id") or "") if saved else (folder_id or "").strip(),
                 messages=saved["messages"] if saved else [],
-                events=saved["events"] if saved else [],
+                events=saved_events,
                 checkpoint=saved.get("checkpoint") or {} if saved else {},
                 workflow_plan=saved.get("workflow_plan") or {} if saved else {},
+                context_compaction=dict(saved.get("compaction") or {}) if saved and isinstance(saved.get("compaction"), dict) else {},
+                event_seq=self._next_event_seq_seed(saved_events),
             )
             if saved_usage:
                 for uk in ("prompt_tokens", "completion_tokens", "cached_tokens", "calls", "last_turn_prompt_tokens"):
@@ -3802,7 +4234,7 @@ class AgentOrchestrator:
             raise ValueError(f"插话内容过长（最多 {MAX_STEER_CONTENT_LEN} 字符）")
         if len(run.steer_queue) >= MAX_STEER_QUEUE_SIZE:
             raise ValueError(f"插话队列已满（最多排队 {MAX_STEER_QUEUE_SIZE} 条），请等待当前步骤消化后再发送。")
-        picked_refs = self._accept_reference_picks(run, reference_targets, merge=True)
+        picked_refs, ref_grants, ref_grant_kinds = self._resolve_reference_picks(reference_targets)
         bound_attachments, attachment_block = bind_and_prepare_chat_attachments(
             self.store.sandbox_root,
             attachment_ids,
@@ -3814,6 +4246,8 @@ class AgentOrchestrator:
             "id": steer_id,
             "content": text,
             "references": picked_refs,
+            "reference_grants": ref_grants,
+            "reference_grant_kinds": ref_grant_kinds,
             "attachments": bound_attachments,
             "attachment_block": attachment_block,
             "ts": ts,
@@ -3829,7 +4263,43 @@ class AgentOrchestrator:
         if bound_attachments:
             ev_payload["attachments"] = bound_attachments
         self._record_event(run, "user_steer", ev_payload)
-        return {"ok": True, "run_id": run_id, "steer_id": steer_id, "queued": len(run.steer_queue)}
+        return {
+            "ok": True,
+            "run_id": run_id,
+            "steer_id": steer_id,
+            "queued": len(run.steer_queue),
+            "references": picked_refs,
+            "attachments": bound_attachments,
+        }
+
+    def cancel_steer(self, run_id: str, steer_id: str) -> dict[str, Any]:
+        """Withdraw an undrained mid-run steering message before the next LLM step absorbs it."""
+        run = self.active_runs.get(run_id)
+        if not run or run.deleted:
+            raise KeyError(f"Active run not found: {run_id}")
+        if run.finishing or run.stop_requested:
+            raise ValueError("当前会话正在结束，无法撤回插话。")
+        target_id = (steer_id or "").strip()
+        if not target_id:
+            raise ValueError("缺少插话 ID")
+        idx = next((i for i, item in enumerate(run.steer_queue) if str(item.get("id") or "") == target_id), -1)
+        if idx < 0:
+            raise ValueError("该插话已生效或已取消，无法撤回。")
+        removed = run.steer_queue.pop(idx)
+        self._record_event(
+            run,
+            "steer_dropped",
+            {"steer_ids": [target_id], "reason": "user_cancelled"},
+        )
+        return {
+            "ok": True,
+            "run_id": run_id,
+            "steer_id": target_id,
+            "content": str(removed.get("content") or ""),
+            "references": list(removed.get("references") or []),
+            "attachments": list(removed.get("attachments") or []),
+            "remaining": len(run.steer_queue),
+        }
 
     def _drop_pending_steers(self, run: ActiveRunState, reason: str) -> None:
         """Clear undrained steers on terminal exit and emit `steer_dropped` so the UI clears them."""
@@ -3859,6 +4329,12 @@ class AgentOrchestrator:
                 continue
             texts.append(text)
             latest_ts = float(item.get("ts") or latest_ts)
+            for rid, rkind in (item.get("reference_grants") or {}).items():
+                if rid:
+                    run.reference_picks[str(rid)] = str(rkind)
+            for rid, ekind in (item.get("reference_grant_kinds") or {}).items():
+                if rid and ekind:
+                    run.reference_pick_kinds[str(rid)] = str(ekind)
             for ref in item.get("references") or []:
                 rid = str(ref.get("id") or "")
                 if rid and rid not in seen_ref_ids:
@@ -3875,6 +4351,8 @@ class AgentOrchestrator:
             applied_ids.append(str(item.get("id") or ""))
         if not texts:
             return 0
+        if merged_refs:
+            self._record_event(run, "reference_picked", {"targets": merged_refs})
         combined = "\n\n".join(texts)
         body = f"[操作员运行中插话纠偏] {combined}"
         if merged_refs:
@@ -3910,19 +4388,13 @@ class AgentOrchestrator:
         )
         return len(applied_ids)
 
-    def _accept_reference_picks(
-        self, run: ActiveRunState, targets: list[dict[str, str]] | None, *, merge: bool = False
-    ) -> list[dict[str, str]]:
-        """Pre-authorize document/vault ids the operator picked in the composer.
-
-        Only ids that actually resolve to a stored record are kept, so a bogus pick cannot
-        turn into a blanket grant. Picks last for one turn: `_authorize_reference` pops them.
-        Returns non-secret metadata for rendering in the chat transcript.
-        """
-        if not merge:
-            run.reference_picks = {}
-            run.reference_pick_kinds = {}
+    def _resolve_reference_picks(
+        self, targets: list[dict[str, str]] | None
+    ) -> tuple[list[dict[str, str]], dict[str, str], dict[str, str]]:
+        """Validate composer reference picks against stored records without mutating run state."""
         resolved: list[dict[str, str]] = []
+        grants: dict[str, str] = {}
+        grant_kinds: dict[str, str] = {}
         seen_ids: set[str] = set()
         for item in (targets or [])[:20]:
             if not isinstance(item, dict):
@@ -3935,7 +4407,7 @@ class AgentOrchestrator:
                 if kind == "vault" or rid.startswith(("vault_", "cred_")):
                     entry = self.store.get_vault_entry(rid, reveal=False)
                     if entry:
-                        run.reference_picks[rid] = "vault"
+                        grants[rid] = "vault"
                         seen_ids.add(rid)
                         ref_item: dict[str, str] = {
                             "id": rid,
@@ -3946,7 +4418,7 @@ class AgentOrchestrator:
                         ekind = str(entry.get("kind") or "").strip()[:32]
                         if ekind:
                             ref_item["entry_kind"] = ekind
-                            run.reference_pick_kinds[rid] = ekind
+                            grant_kinds[rid] = ekind
                         if ekind == "bank_card" and isinstance(entry.get("card_info"), dict) and entry["card_info"].get("masked_number"):
                             ref_item["account_masked"] = str(entry["card_info"]["masked_number"])
                         else:
@@ -3957,7 +4429,7 @@ class AgentOrchestrator:
                 elif kind == "document" or rid.startswith("doc_"):
                     doc = self.store.get_document(rid)
                     if doc:
-                        run.reference_picks[rid] = "document"
+                        grants[rid] = "document"
                         seen_ids.add(rid)
                         resolved.append(
                             {
@@ -3969,6 +4441,23 @@ class AgentOrchestrator:
                         )
             except (ValueError, KeyError):
                 continue
+        return resolved, grants, grant_kinds
+
+    def _accept_reference_picks(
+        self, run: ActiveRunState, targets: list[dict[str, str]] | None, *, merge: bool = False
+    ) -> list[dict[str, str]]:
+        """Pre-authorize document/vault ids the operator picked in the composer.
+
+        Only ids that actually resolve to a stored record are kept, so a bogus pick cannot
+        turn into a blanket grant. Picks last for one turn: `_authorize_reference` pops them.
+        Returns non-secret metadata for rendering in the chat transcript.
+        """
+        if not merge:
+            run.reference_picks = {}
+            run.reference_pick_kinds = {}
+        resolved, grants, grant_kinds = self._resolve_reference_picks(targets)
+        run.reference_picks.update(grants)
+        run.reference_pick_kinds.update(grant_kinds)
         if resolved:
             self._record_event(
                 run,
@@ -4147,10 +4636,12 @@ class AgentOrchestrator:
                 recovery_note = "服务重启导致任务中断；未自动重放操作。外部副作用状态未知，继续前请检查实时状态。"
                 recovery_hint = "继续前请先核对外部实时状态，确认无误后再输入「继续」。"
                 evs = list(full.get("events") or [])
+                seq_seed = self._next_event_seq_seed(evs)
                 evs.append(
                     {
                         "ts": time.time(),
                         "run_id": row["id"],
+                        "event_seq": seq_seed + 1,
                         "kind": "recovery_interrupted",
                         "status": "stopped",
                         "stop_code": "server_restarted",
@@ -4163,6 +4654,7 @@ class AgentOrchestrator:
                     {
                         "ts": time.time(),
                         "run_id": row["id"],
+                        "event_seq": seq_seed + 2,
                         "kind": "status_change",
                         "status": "stopped",
                         "stop_code": "server_restarted",
@@ -4322,17 +4814,19 @@ class AgentOrchestrator:
             raise KeyError(f"Run not found: {run_id}")
         evs = list(saved.get("events") or [])
         stop_reason = "已由操作员手动停止任务。"
-        stop_ev = {
-            "ts": time.time(),
-            "run_id": run_id,
-            "kind": "status_change",
-            "status": "stopped",
-            "stop_code": "user_stopped",
-            "reason": stop_reason,
-            "note": stop_reason,
-            "hint": "可输入「继续」从当前进度恢复执行。",
-        }
         if saved.get("status") != "stopped":
+            seq_seed = self._next_event_seq_seed(evs)
+            stop_ev = {
+                "ts": time.time(),
+                "run_id": run_id,
+                "kind": "status_change",
+                "status": "stopped",
+                "stop_code": "user_stopped",
+                "reason": stop_reason,
+                "note": stop_reason,
+                "hint": "可输入「继续」从当前进度恢复执行。",
+                "event_seq": seq_seed + 1,
+            }
             evs.append(stop_ev)
             self.store.save_agent_run(
                 run_id,
@@ -4342,7 +4836,7 @@ class AgentOrchestrator:
                 messages=saved.get("messages") or [],
                 events=evs,
             )
-        self._broadcast("agent_event", stop_ev)
+            self._broadcast("agent_event", stop_ev)
         return {"run_id": run_id, "status": "stopped", "stop_code": "user_stopped", "reason": stop_reason}
 
     def update_run_meta(
@@ -4442,6 +4936,7 @@ class AgentOrchestrator:
             await self.docker_mgr.sandbox_rpc("POST", "fs/purge_task", json_body={"session_id": run_id}, timeout=8.0)
         except Exception as exc:
             log_exception("AgentOrchestrator.delete_run: fs/purge_task", exc)
+        self._manual_compact_locks.pop(run_id, None)
         return deleted_db or (run is not None)
 
     async def _cleanup_intermediate_files(self, run: ActiveRunState) -> None:
@@ -4577,9 +5072,22 @@ class AgentOrchestrator:
                     run,
                     model=str(provider.get("model") or ""),
                     explicit_window=int(provider.get("context_window") or 0),
+                    emit_notice=False,
+                )
+                await self._compact_run_context_locked(
+                    run,
+                    provider,
+                    trigger="auto",
+                    tools_schema=tools_schema,
                 )
 
-                wire_messages, hydrated_images = self._hydrate_multimodal_messages(run.messages)
+                llm_base_messages = build_compacted_wire_messages(
+                    run.messages,
+                    run.context_compaction,
+                    workflow_plan=run.workflow_plan,
+                    checkpoint=run.checkpoint,
+                )
+                wire_messages, hydrated_images = self._hydrate_multimodal_messages(llm_base_messages)
                 try:
                     llm_resp = await self.llm_gw.stream_complete(
                         provider,
@@ -4591,7 +5099,7 @@ class AgentOrchestrator:
                     )
                 except Exception as exc:
                     if hydrated_images and self._looks_like_multimodal_unsupported(exc):
-                        fallback_msgs = await self._fallback_multimodal_messages_to_text(run.messages, hydrated_images)
+                        fallback_msgs = await self._fallback_multimodal_messages_to_text(llm_base_messages, hydrated_images)
                         llm_resp = await self.llm_gw.stream_complete(
                             provider,
                             system_prompt=SYSTEM_PROMPT,
@@ -4600,6 +5108,54 @@ class AgentOrchestrator:
                             on_text_delta=_on_text_chunk,
                             on_reasoning_delta=_on_reasoning_chunk,
                         )
+                    elif is_context_overflow_error(exc):
+                        self._fit_context(
+                            run,
+                            model=str(provider.get("model") or ""),
+                            explicit_window=int(provider.get("context_window") or 0),
+                            emit_notice=False,
+                        )
+                        ov_res = await self._compact_run_context_locked(
+                            run,
+                            provider,
+                            trigger="overflow_recovery",
+                            tools_schema=tools_schema,
+                            aggressive=True,
+                            force=True,
+                        )
+                        if not ov_res.get("compacted"):
+                            raise
+                        llm_base_messages = build_compacted_wire_messages(
+                            run.messages,
+                            run.context_compaction,
+                            workflow_plan=run.workflow_plan,
+                            checkpoint=run.checkpoint,
+                        )
+                        wire_messages, hydrated_images = self._hydrate_multimodal_messages(llm_base_messages)
+                        try:
+                            llm_resp = await self.llm_gw.stream_complete(
+                                provider,
+                                system_prompt=SYSTEM_PROMPT,
+                                messages=wire_messages,
+                                tools=tools_schema,
+                                on_text_delta=_on_text_chunk,
+                                on_reasoning_delta=_on_reasoning_chunk,
+                            )
+                        except Exception as retry_exc:
+                            if hydrated_images and self._looks_like_multimodal_unsupported(retry_exc):
+                                fallback_msgs = await self._fallback_multimodal_messages_to_text(
+                                    llm_base_messages, hydrated_images
+                                )
+                                llm_resp = await self.llm_gw.stream_complete(
+                                    provider,
+                                    system_prompt=SYSTEM_PROMPT,
+                                    messages=fallback_msgs,
+                                    tools=tools_schema,
+                                    on_text_delta=_on_text_chunk,
+                                    on_reasoning_delta=_on_reasoning_chunk,
+                                )
+                            else:
+                                raise
                     else:
                         raise
                 if run.stop_requested:
@@ -5045,6 +5601,7 @@ class AgentOrchestrator:
                 if run.stop_requested:
                     raise asyncio.CancelledError()
 
+                pending_hv_hints: list[str] = []
                 for node in settled:
                     call = calls_by_id[node.id]
                     if node.result is not None:
@@ -5083,17 +5640,19 @@ class AgentOrchestrator:
                             "content": serialized,
                         }
                     )
-                    # If a snapshot reports a human-verification gate, surface a soft hint so the model
-                    # self-solves first (see SYSTEM PROMPT rule 4) instead of force-pausing. Unsolvable
-                    # challenges are escalated by the model itself via browser_wait_for_human.
+                    # Collect human-verification hints and append AFTER all tool responses in
+                    # the batch so parallel tool calls never get interleaved with user messages.
                     if isinstance(tool_result, dict) and tool_result.get("human_verification_required"):
                         reason = str(tool_result.get("verification_reason") or "检测到人机验证关卡")
-                        run.messages.append(
-                            {
-                                "role": "user",
-                                "content": f"[提示] 页面出现人机验证（{reason}）。请先自行尝试解决（勾选验证控件/可读的内联验证，或拦截页重载后重新快照）；确属无法自行完成（不可解的 Turnstile/hCaptcha/reCAPTCHA 交互网格、外部短信/2FA、QR/Passkey、支付）再调用 browser_wait_for_human 请求人工。",
-                            }
-                        )
+                        pending_hv_hints.append(reason)
+
+                for hv_reason in pending_hv_hints:
+                    run.messages.append(
+                        {
+                            "role": "user",
+                            "content": f"[提示] 页面出现人机验证（{hv_reason}）。请先自行尝试解决（勾选验证控件/可读的内联验证，或拦截页重载后重新快照）；确属无法自行完成（不可解的 Turnstile/hCaptcha/reCAPTCHA 交互网格、外部短信/2FA、QR/Passkey、支付）再调用 browser_wait_for_human 请求人工。",
+                        }
+                    )
 
                 if tripped_this_turn:
                     # Say it once per turn, not once per call: the model needs the route
@@ -5899,6 +6458,13 @@ class AgentOrchestrator:
                     _add(entry_id, secret)
             except Exception as exc:
                 log_exception("AgentOrchestrator._collect_redaction_pairs", exc)
+        get_prov_pairs = getattr(self.store, "get_provider_secret_pairs", None)
+        if callable(get_prov_pairs):
+            try:
+                for entry_id, secret in get_prov_pairs():
+                    _add(entry_id, secret)
+            except Exception as exc:
+                log_exception("AgentOrchestrator._collect_redaction_pairs.providers", exc)
         for entry_id, secret in run.seen_vault_secrets.items():
             _add(entry_id, secret)
         for grant in run.vault_handles.values():

@@ -6,6 +6,11 @@ export type ViewName =
 
 const THEME_KEY = "awb.theme";
 const MOTION_KEY = "jh.motion";
+const STAGE_RATIO_KEY = "jh.stage_ratio";
+
+export const DEFAULT_STAGE_RATIO = 0.56;
+export const MIN_STAGE_RATIO = 0.34;
+export const MAX_STAGE_RATIO = 0.72;
 
 export type MotionMode = "auto" | "reduced";
 
@@ -21,6 +26,7 @@ interface UiState {
   inspectorRunId: string;
   inspectorTabRequest: { tab: "exec" | "plan" | "usage"; runId?: string; seq: number } | null;
   stageOpen: boolean;
+  stageWidthRatio: number;
   stageRunId: string;
   stageBrowserId: string;
   stageRequestSeq: number;
@@ -56,6 +62,8 @@ interface UiState {
   toggleInspector: () => void;
   openInspectorTab: (tab: "exec" | "plan" | "usage", runId?: string) => void;
   setStageOpen: (open: boolean) => void;
+  setStageWidthRatio: (ratio: number, persist?: boolean) => void;
+  resetStageWidthRatio: () => void;
   openStage: (browserId?: string, runId?: string) => void;
   setPaletteOpen: (open: boolean) => void;
   setBanner: (text: string | null) => void;
@@ -68,7 +76,8 @@ interface UiState {
 
 function readTheme(): "dark" | "light" {
   try {
-    const t = localStorage.getItem(THEME_KEY);
+    if (typeof window === "undefined" || typeof window.localStorage === "undefined") return "dark";
+    const t = window.localStorage.getItem(THEME_KEY);
     if (t === "light" || t === "dark") return t;
   } catch {
     /* ignore */
@@ -78,25 +87,55 @@ function readTheme(): "dark" | "light" {
 
 function readMotion(): MotionMode {
   try {
-    return localStorage.getItem(MOTION_KEY) === "reduced" ? "reduced" : "auto";
+    if (typeof window === "undefined" || typeof window.localStorage === "undefined") return "auto";
+    return window.localStorage.getItem(MOTION_KEY) === "reduced" ? "reduced" : "auto";
   } catch {
     return "auto";
   }
 }
 
 function applyTheme(theme: "dark" | "light") {
-  document.documentElement.dataset.theme = theme;
+  if (typeof document !== "undefined") {
+    document.documentElement.dataset.theme = theme;
+  }
   try {
-    localStorage.setItem(THEME_KEY, theme);
+    if (typeof window !== "undefined" && typeof window.localStorage !== "undefined") {
+      window.localStorage.setItem(THEME_KEY, theme);
+    }
   } catch {
     /* ignore */
   }
 }
 
 function applyMotion(mode: MotionMode) {
-  document.documentElement.dataset.motion = mode === "reduced" ? "reduced" : "";
+  if (typeof document !== "undefined") {
+    document.documentElement.dataset.motion = mode === "reduced" ? "reduced" : "";
+  }
   try {
-    localStorage.setItem(MOTION_KEY, mode);
+    if (typeof window !== "undefined" && typeof window.localStorage !== "undefined") {
+      window.localStorage.setItem(MOTION_KEY, mode);
+    }
+  } catch {
+    /* ignore */
+  }
+}
+
+function readStageRatio(): number {
+  try {
+    if (typeof window === "undefined" || typeof window.localStorage === "undefined") return DEFAULT_STAGE_RATIO;
+    const raw = Number(window.localStorage.getItem(STAGE_RATIO_KEY));
+    if (Number.isFinite(raw) && raw >= MIN_STAGE_RATIO && raw <= MAX_STAGE_RATIO) return raw;
+  } catch {
+    /* ignore */
+  }
+  return DEFAULT_STAGE_RATIO;
+}
+
+function saveStageRatio(ratio: number) {
+  try {
+    if (typeof window !== "undefined" && typeof window.localStorage !== "undefined") {
+      window.localStorage.setItem(STAGE_RATIO_KEY, ratio.toFixed(4));
+    }
   } catch {
     /* ignore */
   }
@@ -122,6 +161,7 @@ export const useUi = create<UiState>((set, get) => ({
   inspectorRunId: "",
   inspectorTabRequest: null,
   stageOpen: false,
+  stageWidthRatio: readStageRatio(),
   stageRunId: "",
   stageBrowserId: "",
   stageRequestSeq: 0,
@@ -278,6 +318,16 @@ export const useUi = create<UiState>((set, get) => ({
       mobileSidebarOpen: false,
       findPane: "",
     })),
+  setStageWidthRatio: (ratio, persist = true) => {
+    if (!Number.isFinite(ratio)) return;
+    const clamped = Math.min(MAX_STAGE_RATIO, Math.max(MIN_STAGE_RATIO, ratio));
+    if (persist) saveStageRatio(clamped);
+    set({ stageWidthRatio: clamped });
+  },
+  resetStageWidthRatio: () => {
+    saveStageRatio(DEFAULT_STAGE_RATIO);
+    set({ stageWidthRatio: DEFAULT_STAGE_RATIO });
+  },
   openStage: (browserId = "", runId = "") => set((state) => ({
     stageOpen: true,
     stageRunId: (runId || "").trim(),
@@ -382,7 +432,9 @@ export const useUi = create<UiState>((set, get) => ({
   setSettingsTab: (settingsTab) => set({ settingsTab }),
 }));
 
-document.documentElement.dataset.view = useUi.getState().view;
-useUi.subscribe((state, previous) => {
-  if (state.view !== previous.view) document.documentElement.dataset.view = state.view;
-});
+if (typeof document !== "undefined") {
+  document.documentElement.dataset.view = useUi.getState().view;
+  useUi.subscribe((state, previous) => {
+    if (state.view !== previous.view) document.documentElement.dataset.view = state.view;
+  });
+}

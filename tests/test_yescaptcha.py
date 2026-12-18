@@ -379,7 +379,7 @@ def test_settings_store_encrypts_masks_and_clears_yescaptcha_key(tmp_path: Path)
     )
     assert updated["yescaptcha_api_base"] == "https://api.yescaptcha.com"
     assert updated["has_yescaptcha_key"] is True
-    assert updated["masked_yescaptcha_key"] == "abcdef...7890"
+    assert updated["masked_yescaptcha_key"] == "abcd...7890"
     assert "abcdef1234567890" not in str(updated)
     assert store.get_yescaptcha_client_key() == "abcdef1234567890"
 

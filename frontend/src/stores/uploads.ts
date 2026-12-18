@@ -25,7 +25,7 @@ function isPreviewableRasterFile(file: File): boolean {
   return /\.(?:png|jpe?g|gif|webp)$/i.test(file.name || "");
 }
 
-function normalizeServerAttachment(raw: Record<string, unknown>): ChatAttachment {
+export function normalizeServerAttachment(raw: Record<string, unknown>): ChatAttachment {
   const id = String(raw.id ?? "");
   const kind = raw.kind === "image" ? "image" : "file";
   return {
@@ -55,6 +55,7 @@ function revokePreview(item?: PendingChatUpload) {
 interface ChatUploadsState {
   byComposer: Record<string, PendingChatUpload[]>;
   uploadFiles: (composer: string, files: File[]) => Promise<void>;
+  restoreReady: (composer: string, items: ChatAttachment[]) => void;
   remove: (composer: string, localId: string) => void;
   clear: (composer: string) => void;
 }
@@ -164,6 +165,34 @@ export const useChatUploads = create<ChatUploadsState>((set, get) => ({
         }
       })
     );
+  },
+  restoreReady: (composer, items) => {
+    if (!items.length) return;
+    set((state) => {
+      const current = state.byComposer[composer] ?? [];
+      const existingIds = new Set(current.map((u) => u.attachment?.id).filter(Boolean));
+      const toAdd: PendingChatUpload[] = [];
+      for (const att of items) {
+        if (!att?.id || existingIds.has(att.id)) continue;
+        if (current.length + toAdd.length >= MAX_UPLOADS) break;
+        existingIds.add(att.id);
+        toAdd.push({
+          localId: `restored_${att.id}`,
+          name: att.name || "file",
+          size: att.size || 0,
+          kind: att.kind === "image" ? "image" : "file",
+          status: "ready",
+          attachment: att,
+        });
+      }
+      if (!toAdd.length) return state;
+      return {
+        byComposer: {
+          ...state.byComposer,
+          [composer]: [...current, ...toAdd],
+        },
+      };
+    });
   },
   remove: (composer, localId) => {
     const list = get().byComposer[composer] ?? [];

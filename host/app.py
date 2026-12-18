@@ -48,14 +48,14 @@ from .chat_uploads import (
 )
 from .docker_manager import DockerSandboxManager
 from .document_parser import parse_builtin_document
-from .llm_gateway import UnifiedLLMGateway
+from .llm_gateway import UnifiedLLMGateway, _scrub_keys_from_text
 from .log_utils import log_exception
 from .maildesk_bridge import MaildeskScopedGateway
 from .notifications import NotificationError
 from .rea_provisioner import ReaProvisioner
 from .source_params import inspect_source_parameters
 from .source_runner import SourceExecutionRunner
-from .state_db import PROJECT_ROOT, HostStateStore, redact_secret_values
+from .state_db import PROJECT_ROOT, HostStateStore, parse_api_keys, redact_secret_values
 from .tls_policy import allow_domain
 from .totp import generate_totp
 from .yescaptcha import DEFAULT_API_BASE, YesCaptchaClient, YesCaptchaError, normalize_api_base
@@ -473,6 +473,7 @@ class ProviderPayload(BaseModel):
     base_url: str
     model: str
     api_key: str = ""
+    api_keys: list[str] = Field(default_factory=list)
     extra_headers: dict[str, str] = Field(default_factory=dict)
     proxy_url: str = ""
     # 0 = 未指定：编辑同一模型时保留原配置，否则使用默认值。
@@ -489,6 +490,7 @@ class ProviderFetchModelsPayload(BaseModel):
     protocol: str = "openai_chat"
     base_url: str
     api_key: str = ""
+    api_keys: list[str] = Field(default_factory=list)
     extra_headers: dict[str, str] = Field(default_factory=dict)
     proxy_url: str = ""
 
@@ -1662,6 +1664,10 @@ def create_workbench_app(data_dir: Path | None = None) -> FastAPI:
             raise HTTPException(status_code=502, detail=str(exc)) from exc
 
     # --- Approval Proposals (Agent 提案 → 用户批准后才落库) ---
+    @app.get("/api/search")
+    async def global_search_api(q: str = "", limit: int = 6) -> dict[str, Any]:
+        return await asyncio.to_thread(store.global_search, q, limit=limit)
+
     @app.get("/api/proposals")
     async def proposals_list(status: str = "pending") -> dict[str, Any]:
         try:
@@ -1680,6 +1686,14 @@ def create_workbench_app(data_dir: Path | None = None) -> FastAPI:
         if not proposal:
             raise HTTPException(status_code=404, detail="提案不存在")
         return {"proposal": proposal}
+
+    @app.get("/api/proposals/{proposal_id}/baseline")
+    async def proposals_baseline(proposal_id: str) -> dict[str, Any]:
+        try:
+            baseline = await asyncio.to_thread(store.get_proposal_baseline, proposal_id)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail="提案不存在") from exc
+        return {"baseline": baseline}
 
     @app.patch("/api/proposals/{proposal_id}")
     async def proposals_update(proposal_id: str, payload: ProposalPatchPayload) -> dict[str, Any]:
@@ -1768,48 +1782,84 @@ def create_workbench_app(data_dir: Path | None = None) -> FastAPI:
     # --- Custom AI Providers ---
     @app.get("/api/providers")
     async def list_providers() -> dict[str, Any]:
-        return {"providers": store.list_providers()}
+        items = store.list_providers(include_key_list=True)
+        for item in items:
+            keys = item.pop("_keys_internal", [])
+            if len(keys) > 1:
+                item["key_pool_health"] = llm_gw.key_pool.pool_health(str(item.get("id") or ""), keys)
+        return {"providers": items}
 
     @app.post("/api/providers")
     async def save_provider(payload: ProviderPayload) -> dict[str, Any]:
-        item = store.upsert_provider(
-            provider_id=payload.id,
-            name=payload.name,
-            protocol=payload.protocol,
-            base_url=payload.base_url,
-            model=payload.model,
-            api_key=payload.api_key,
-            extra_headers=payload.extra_headers,
-            proxy_url=payload.proxy_url,
-            max_tokens=payload.max_tokens,
-            context_window=payload.context_window,
-            input_price_per_1m=payload.input_price_per_1m,
-            output_price_per_1m=payload.output_price_per_1m,
-            is_default=payload.is_default,
-            is_vision=payload.is_vision,
-        )
+        try:
+            item = store.upsert_provider(
+                provider_id=payload.id,
+                name=payload.name,
+                protocol=payload.protocol,
+                base_url=payload.base_url,
+                model=payload.model,
+                api_key=payload.api_key,
+                api_keys=payload.api_keys,
+                extra_headers=payload.extra_headers,
+                proxy_url=payload.proxy_url,
+                max_tokens=payload.max_tokens,
+                context_window=payload.context_window,
+                input_price_per_1m=payload.input_price_per_1m,
+                output_price_per_1m=payload.output_price_per_1m,
+                is_default=payload.is_default,
+                is_vision=payload.is_vision,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        if parse_api_keys([*(payload.api_keys or []), payload.api_key]):
+            llm_gw.key_pool.clear_provider(str(item.get("id") or ""))
         return {"provider": item}
 
     @app.post("/api/providers/fetch-models")
     async def fetch_provider_models(payload: ProviderFetchModelsPayload) -> dict[str, Any]:
-        resolved_key = payload.api_key.strip()
-        if not resolved_key and payload.id:
+        draft_keys = parse_api_keys([*(payload.api_keys or []), payload.api_key])
+        using_draft = bool(draft_keys)
+        resolved_keys = list(draft_keys)
+        resolved_key = resolved_keys[0] if resolved_keys else ""
+        effective_proxy = (payload.proxy_url or "").strip()
+        effective_headers = dict(payload.extra_headers or {})
+        if not using_draft and payload.id:
             saved = store.get_provider(payload.id, include_secret=True)
             if saved:
+                req_base = (payload.base_url or "").strip().rstrip("/")
+                saved_base = str(saved.get("base_url") or "").strip().rstrip("/")
+                req_proto = (payload.protocol or "").strip().lower()
+                saved_proto = str(saved.get("protocol") or "").strip().lower()
+                saved_proxy = str(saved.get("proxy_url") or "").strip()
+                saved_headers = dict(saved.get("extra_headers") or {})
+                proxy_changed = bool(effective_proxy) and effective_proxy != saved_proxy
+                headers_changed = bool(effective_headers) and effective_headers != saved_headers
+                if req_base != saved_base or req_proto != saved_proto or proxy_changed or headers_changed:
+                    raise HTTPException(
+                        status_code=400,
+                        detail="已修改 Base URL、协议类型、代理地址或自定义请求头，请重新输入 API Key 后再拉取模型，以防密钥发送至新地址。",
+                    )
                 resolved_key = str(saved.get("api_key") or "")
+                resolved_keys = list(saved.get("api_keys") or [])
+                effective_proxy = saved_proxy
+                effective_headers = saved_headers
         try:
             models = await llm_gw.fetch_models(
                 {
+                    "id": "" if using_draft else payload.id,
                     "protocol": payload.protocol,
                     "base_url": payload.base_url,
                     "api_key": resolved_key,
-                    "extra_headers": payload.extra_headers,
-                    "proxy_url": payload.proxy_url,
-                }
+                    "api_keys": resolved_keys,
+                    "extra_headers": effective_headers,
+                    "proxy_url": effective_proxy,
+                },
+                mutate_pool=not using_draft,
             )
             return {"count": len(models), "models": models}
         except Exception as exc:
-            raise HTTPException(status_code=502, detail=str(exc)) from exc
+            safe_detail = _scrub_keys_from_text(str(exc), resolved_keys)
+            raise HTTPException(status_code=502, detail=safe_detail) from exc
 
     @app.post("/api/providers/{provider_id}/test")
     async def test_provider(provider_id: str) -> dict[str, Any]:
@@ -1819,7 +1869,8 @@ def create_workbench_app(data_dir: Path | None = None) -> FastAPI:
         try:
             return await llm_gw.test_provider(prov)
         except Exception as exc:
-            raise HTTPException(status_code=502, detail=str(exc)) from exc
+            safe_detail = _scrub_keys_from_text(str(exc), list(prov.get("api_keys") or []))
+            raise HTTPException(status_code=502, detail=safe_detail) from exc
 
     @app.post("/api/providers/{provider_id}/default")
     async def set_default_provider(provider_id: str) -> dict[str, Any]:
@@ -1829,6 +1880,7 @@ def create_workbench_app(data_dir: Path | None = None) -> FastAPI:
 
     @app.delete("/api/providers/{provider_id}")
     async def remove_provider(provider_id: str) -> dict[str, Any]:
+        llm_gw.key_pool.clear_provider(provider_id)
         return {"deleted": store.delete_provider(provider_id)}
 
     # --- Multi-Protocol Custom Proxy Pool ---
@@ -1875,6 +1927,26 @@ def create_workbench_app(data_dir: Path | None = None) -> FastAPI:
     async def clear_proxies(payload: ProxyClearPayload) -> dict[str, Any]:
         removed = store.clear_proxies(only_failed=payload.only_failed)
         return {"removed": removed}
+
+    @app.post("/api/proxies/dedupe-exit-ip")
+    async def dedupe_proxies_by_exit_ip(dry_run: bool = False) -> dict[str, Any]:
+        if not dry_run and docker_mgr.proxy_batch_status().get("running"):
+            raise HTTPException(status_code=409, detail="正在全量测活中，请待测活完成后再执行出口 IP 去重。")
+        protected_ids: set[str] = set()
+        try:
+            s_res = await docker_mgr.gateway_request("GET", "slots", timeout=4.0)
+            for slot in s_res.get("slots", []) if isinstance(s_res, dict) else []:
+                if isinstance(slot, dict):
+                    kid = str(slot.get("key_id") or "").strip()
+                    if kid:
+                        protected_ids.add(kid)
+        except Exception as exc:
+            log_exception("dedupe_proxies_by_exit_ip: gateway slots", exc)
+        return await asyncio.to_thread(
+            store.dedupe_proxies_by_exit_ip,
+            protected_ids=protected_ids,
+            dry_run=dry_run,
+        )
 
     @app.post("/api/proxies/{proxy_id}/check")
     async def check_proxy(proxy_id: str) -> dict[str, Any]:
@@ -2453,11 +2525,12 @@ def create_workbench_app(data_dir: Path | None = None) -> FastAPI:
                 "usage": dict(active.usage_totals),
                 "checkpoint": dict(active.checkpoint) if isinstance(active.checkpoint, dict) else active.checkpoint,
                 "workflow_plan": dict(active.workflow_plan) if isinstance(active.workflow_plan, dict) else active.workflow_plan,
+                "compaction": dict(active.context_compaction) if isinstance(active.context_compaction, dict) else {},
             }
 
             def _build_active() -> dict[str, Any]:
                 saved_meta = store.get_agent_run_meta(run_id)
-                secret_pairs = store.get_vault_secret_pairs()
+                secret_pairs = store.get_vault_secret_pairs() + store.get_provider_secret_pairs()
                 raw_msgs = active_snap["messages"]
                 raw_evs = active_snap["events"]
                 sliced_msgs, sliced_evs, history_window = _slice_run_history(
@@ -2472,6 +2545,7 @@ def create_workbench_app(data_dir: Path | None = None) -> FastAPI:
                         "events": sliced_evs,
                         "checkpoint": active_snap["checkpoint"],
                         "workflow_plan": active_snap["workflow_plan"],
+                        "compaction": active_snap["compaction"],
                         "messages": sliced_msgs if include_messages else [],
                     },
                     secret_pairs,
@@ -2488,6 +2562,7 @@ def create_workbench_app(data_dir: Path | None = None) -> FastAPI:
                     "usage": active_snap["usage"],
                     "checkpoint": bundle["checkpoint"],
                     "workflow_plan": bundle["workflow_plan"],
+                    "compaction": bundle["compaction"],
                     "history_window": history_window,
                 }
                 if include_messages:
@@ -2500,7 +2575,7 @@ def create_workbench_app(data_dir: Path | None = None) -> FastAPI:
             saved = store.get_agent_run(run_id, include_messages=include_messages)
             if not saved:
                 return None
-            secret_pairs = store.get_vault_secret_pairs()
+            secret_pairs = store.get_vault_secret_pairs() + store.get_provider_secret_pairs()
             raw_msgs = saved.get("messages") or [] if include_messages else []
             raw_evs = saved.get("events") or []
             sliced_msgs, sliced_evs, history_window = _slice_run_history(
@@ -2515,6 +2590,7 @@ def create_workbench_app(data_dir: Path | None = None) -> FastAPI:
                     "events": sliced_evs,
                     "checkpoint": saved.get("checkpoint") or {},
                     "workflow_plan": saved.get("workflow_plan") or {},
+                    "compaction": saved.get("compaction") or {},
                     "messages": sliced_msgs if include_messages else [],
                 },
                 secret_pairs,
@@ -2522,6 +2598,7 @@ def create_workbench_app(data_dir: Path | None = None) -> FastAPI:
             saved["events"] = bundle["events"]
             saved["checkpoint"] = bundle["checkpoint"]
             saved["workflow_plan"] = bundle["workflow_plan"]
+            saved["compaction"] = bundle["compaction"]
             saved["history_window"] = history_window
             if include_messages and "messages" in saved:
                 saved["messages"] = bundle["messages"]
@@ -2735,6 +2812,32 @@ def create_workbench_app(data_dir: Path | None = None) -> FastAPI:
             msg = str(exc)
             status_code = 409 if ("未在执行中" in msg or "正在结束" in msg or "队列已满" in msg) else 400
             raise HTTPException(status_code=status_code, detail=msg) from exc
+
+    @app.delete("/api/agent/runs/{run_id}/steer/{steer_id}")
+    async def agent_cancel_steer(run_id: str, steer_id: str) -> dict[str, Any]:
+        try:
+            return orchestrator.cancel_steer(run_id, steer_id)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail="Run not found") from exc
+        except ValueError as exc:
+            msg = str(exc)
+            status_code = 409 if ("已生效" in msg or "已取消" in msg or "正在结束" in msg) else 400
+            raise HTTPException(status_code=status_code, detail=msg) from exc
+
+    @app.post("/api/agent/runs/{run_id}/compact")
+    async def agent_compact_context(
+        run_id: str, payload: AgentAutoTitlePayload | None = None
+    ) -> dict[str, Any]:
+        try:
+            res = await orchestrator.compact_run_context(
+                run_id, provider_id=payload.provider_id if payload else ""
+            )
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail="Run not found") from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        secret_pairs = store.get_vault_secret_pairs() + store.get_provider_secret_pairs()
+        return redact_secret_values(res, secret_pairs)
 
     @app.post("/api/agent/runs/{run_id}/resume")
     async def agent_resume(run_id: str, payload: AgentResumePayload) -> dict[str, Any]:

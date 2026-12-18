@@ -7,19 +7,24 @@ const subscribers = new Set<() => void>();
 
 function readPreference(): Locale {
   try {
-    return localStorage.getItem(storageKey) === "en" ? "en" : "zh-CN";
+    if (typeof window === "undefined" || typeof window.localStorage === "undefined") return "zh-CN";
+    return window.localStorage.getItem(storageKey) === "en" ? "en" : "zh-CN";
   } catch {
     return "zh-CN";
   }
 }
 
 let locale = readPreference();
-document.documentElement.lang = locale;
+if (typeof document !== "undefined") {
+  document.documentElement.lang = locale;
+}
 
 function applyLocale(next: Locale) {
   if (locale === next) return;
   locale = next;
-  document.documentElement.lang = next;
+  if (typeof document !== "undefined") {
+    document.documentElement.lang = next;
+  }
   subscribers.forEach((notify) => notify());
 }
 
@@ -28,11 +33,11 @@ function onStorage(event: StorageEvent) {
 }
 
 function subscribe(notify: () => void) {
-  if (!subscribers.size) window.addEventListener("storage", onStorage);
+  if (!subscribers.size && typeof window !== "undefined") window.addEventListener("storage", onStorage);
   subscribers.add(notify);
   return () => {
     subscribers.delete(notify);
-    if (!subscribers.size) window.removeEventListener("storage", onStorage);
+    if (!subscribers.size && typeof window !== "undefined") window.removeEventListener("storage", onStorage);
   };
 }
 
@@ -40,7 +45,9 @@ export function toggleLocale() {
   const next = locale === "en" ? "zh-CN" : "en";
   applyLocale(next);
   try {
-    localStorage.setItem(storageKey, next);
+    if (typeof window !== "undefined" && typeof window.localStorage !== "undefined") {
+      window.localStorage.setItem(storageKey, next);
+    }
   } catch {
     return;
   }

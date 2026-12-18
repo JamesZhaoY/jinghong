@@ -1,6 +1,7 @@
 import { tr } from "@/i18n";
+import { useLocale } from "@/i18n/locale";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { Eraser, Gauge, Plus, RefreshCw, Trash2 } from "lucide-react";
+import { Eraser, Filter, Gauge, Plus, RefreshCw, Trash2 } from "lucide-react";
 import { Button, EmptyState, IconButton, Input, Panel, Pill, Segment, Textarea } from "@/components/ui/primitives";
 import { Dialog, useConfirm } from "@/components/ui/Dialog";
 import { toast } from "@/stores/toast";
@@ -10,6 +11,7 @@ import {
   checkBatch,
   checkOne,
   clearProxies,
+  dedupeProxiesByExitIp,
   importProxies,
   loadProxies,
   removeProxy,
@@ -42,6 +44,7 @@ function statusTone(status: string): { tone: "ok" | "warn" | "err" | "idle"; tex
 }
 
 export function ProxiesTab() {
+  useLocale();
   const [data, setData] = useState<ProxiesPayload>({ proxies: [], slots: [] });
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState("");
@@ -50,9 +53,12 @@ export function ProxiesTab() {
   const [protocol, setProtocol] = useState("socks5h");
   const [region, setRegion] = useState("any");
   const [importing, setImporting] = useState(false);
+  const [deduping, setDeduping] = useState(false);
+  const [startingBatch, setStartingBatch] = useState(false);
   const [batch, setBatch] = useState<ProxyBatchStatus | null>(null);
   const [checkingId, setCheckingId] = useState("");
   const pollRef = useRef<number | undefined>(undefined);
+  const mountedRef = useRef(true);
   const { confirm, confirmNode } = useConfirm();
 
   const load = useCallback(async () => {
@@ -77,10 +83,13 @@ export function ProxiesTab() {
   }, []);
 
   const poll = useCallback(async () => {
+    stopPolling();
     try {
       const st = await batchStatus();
+      if (!mountedRef.current) return;
       setBatch(st);
       if (st.running) {
+        stopPolling();
         pollRef.current = window.setTimeout(() => void poll(), 1200);
       } else {
         await load();
@@ -90,14 +99,41 @@ export function ProxiesTab() {
     }
   }, [load, stopPolling]);
 
-  useEffect(() => () => stopPolling(), [stopPolling]);
+  useEffect(() => {
+    mountedRef.current = true;
+    batchStatus()
+      .then((st) => {
+        if (!mountedRef.current) return;
+        setBatch(st);
+        if (st.running) {
+          stopPolling();
+          pollRef.current = window.setTimeout(() => void poll(), 1200);
+        }
+      })
+      .catch(() => {
+        /* ignore */
+      });
+    return () => {
+      mountedRef.current = false;
+      stopPolling();
+    };
+  }, [poll, stopPolling]);
 
   const stats = useMemo(() => {
     const total = data.proxies.length;
     const ok = data.proxies.filter((p) => p.status === "ok" || p.status === "ready" || p.status === "active").length;
     const failed = data.proxies.filter((p) => p.status === "error" || p.status === "failed").length;
     const active = data.proxies.find((p) => p.status === "active");
-    return { total, ok, failed, pending: total - ok - failed, active };
+    const seenIps = new Set<string>();
+    let duplicateIps = 0;
+    for (const p of data.proxies) {
+      if (p.kind === "ghostproxies_key") continue;
+      const ip = (p.last_exit_ip ?? "").trim().toLowerCase();
+      if (!ip) continue;
+      if (seenIps.has(ip)) duplicateIps += 1;
+      else seenIps.add(ip);
+    }
+    return { total, ok, failed, pending: total - ok - failed, active, duplicateIps };
   }, [data.proxies]);
 
   async function doImport() {
@@ -120,12 +156,19 @@ export function ProxiesTab() {
   }
 
   async function doBatch() {
+    if (startingBatch || batch?.running) return;
+    setStartingBatch(true);
     try {
       await checkBatch({ limit: 0, concurrency: 6 });
+      if (!mountedRef.current) return;
       toast(tr("已开始全量测活"));
       await poll();
     } catch (err) {
-      toast(err instanceof Error ? err.message : tr("启动测活失败"), true);
+      if (mountedRef.current) {
+        toast(err instanceof Error ? err.message : tr("启动测活失败"), true);
+      }
+    } finally {
+      if (mountedRef.current) setStartingBatch(false);
     }
   }
 
@@ -159,6 +202,32 @@ export function ProxiesTab() {
     }
   }
 
+  async function doDedupeExitIp() {
+    if (deduping || batch?.running) return;
+    setDeduping(true);
+    try {
+      const preview = await dedupeProxiesByExitIp(true);
+      if (preview.removed <= 0) {
+        toast(tr("当前已测出口 IP 无重复项"));
+        return;
+      }
+      const ok = await confirm({
+        title: tr("按出口 IP 去重（预计移除 {0} 条）？", preview.removed),
+        text: tr("每个相同出口 IP 仅保留状态最佳且延迟最低的 1 个节点，未测活节点、轮换密钥与活跃租约不受影响。"),
+        okText: tr("确认去重"),
+        tone: "danger",
+      });
+      if (!ok) return;
+      const res = await dedupeProxiesByExitIp(false);
+      toast(tr("去重完成：移除 {0} 条 · 保留 {1} 个独立出口 IP", res.removed, res.unique_ips));
+      await load();
+    } catch (err) {
+      toast(err instanceof Error ? err.message : tr("去重失败"), true);
+    } finally {
+      setDeduping(false);
+    }
+  }
+
   async function doRemove(id: string, label: string) {
     const ok = await confirm({ title: tr("删除 {0}？", label), text: tr("该代理条目会从池中移除。"), okText: tr("删除"), tone: "danger" });
     if (!ok) return;
@@ -187,9 +256,21 @@ export function ProxiesTab() {
               <Plus size={12} strokeWidth={1.7} />
               {tr("导入")}
             </Button>
-            <Button size="sm" onClick={() => void doBatch()} disabled={Boolean(batch?.running)}>
+            <Button size="sm" onClick={() => void doBatch()} disabled={startingBatch || Boolean(batch?.running)}>
               <Gauge size={12} strokeWidth={1.7} />
-              {batch?.running ? tr("测活中…") : tr("全量测活")}
+              {startingBatch || batch?.running ? tr("测活中…") : tr("全量测活")}
+            </Button>
+            <Button
+              size="sm"
+              onClick={() => void doDedupeExitIp()}
+              disabled={deduping || stats.duplicateIps === 0 || Boolean(batch?.running)}
+            >
+              <Filter size={12} strokeWidth={1.7} />
+              {deduping
+                ? tr("去重中…")
+                : stats.duplicateIps > 0
+                  ? tr("出口 IP 去重 ({0})", stats.duplicateIps)
+                  : tr("出口 IP 去重")}
             </Button>
             <Button size="sm" onClick={() => void doClear(true)}>
               <Eraser size={12} strokeWidth={1.7} />

@@ -31,6 +31,7 @@ export function App() {
   const sidebarWidth = useUi((s) => s.sidebarWidth);
   const inspectorOpen = useUi((s) => s.inspectorOpen);
   const stageOpen = useUi((s) => s.stageOpen);
+  const stageWidthRatio = useUi((s) => s.stageWidthRatio);
 
   const narrow = useMediaQuery("(max-width: 980px)");
   const compact = useMediaQuery("(max-width: 1180px)");
@@ -42,6 +43,7 @@ export function App() {
 
   const showSidebar = view === "chat" && sidebarOpen && !stageOpen && !narrow;
   const showInspector = view === "chat" && inspectorOpen && !stageOpen && !compact;
+  const stageColumnWidth = `clamp(340px, ${(stageWidthRatio * 100).toFixed(1)}vw, max(340px, calc(100vw - 56px - 440px)))`;
 
   return (
     <div
@@ -49,7 +51,7 @@ export function App() {
       style={{
         gridTemplateColumns: narrow
           ? "minmax(0,1fr)"
-          : ["56px", showSidebar ? `${sidebarWidth}px` : null, "minmax(0,1fr)", showInspector ? "316px" : null, stageOpen ? "min(70vw, 160dvh, 100vw - 456px)" : null]
+          : ["56px", showSidebar ? `${sidebarWidth}px` : null, "minmax(0,1fr)", showInspector ? "316px" : null, stageOpen ? stageColumnWidth : null]
               .filter(Boolean)
               .join(" "),
         gridTemplateRows: narrow ? "minmax(0,1fr) calc(58px + env(safe-area-inset-bottom))" : "minmax(0,1fr)",

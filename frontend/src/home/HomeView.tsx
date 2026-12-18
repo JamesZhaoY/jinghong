@@ -140,7 +140,7 @@ export function HomeView() {
   const counts = data.overview;
 
   return (
-    <div className="min-h-0 flex-1 overflow-auto">
+    <div className="min-h-0 flex-1 overflow-auto [scrollbar-gutter:stable]">
       <div className="mx-auto flex w-full max-w-[1180px] flex-col gap-3 px-5 py-4">
         <header className="flex flex-wrap items-end gap-3">
           <div>

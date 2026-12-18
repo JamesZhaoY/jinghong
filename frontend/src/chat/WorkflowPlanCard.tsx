@@ -21,6 +21,14 @@ import { useEvents } from "@/stores/events";
 import { useUi } from "@/stores/ui";
 import type { WorkflowPlan, WorkflowPlanStep, WorkflowPlanStepStatus } from "@/lib/types";
 
+export type WorkflowPlanOutcome =
+  | "empty"
+  | "completed"
+  | "partial"
+  | "all_skipped"
+  | "blocked"
+  | "in_progress";
+
 export function summarizeWorkflowPlan(plan: WorkflowPlan) {
   let completed = 0;
   let skipped = 0;
@@ -47,8 +55,27 @@ export function summarizeWorkflowPlan(plan: WorkflowPlan) {
   }
   const total = plan.steps.length;
   const doneCount = completed + skipped;
-  const percent = total > 0 ? Math.round((doneCount / total) * 100) : 0;
-  const allDone = total > 0 && doneCount === total;
+  const completedPercent = total > 0 ? Math.round((completed / total) * 100) : 0;
+  const progressPercent = total > 0 ? Math.round((doneCount / total) * 100) : 0;
+  const skippedPercent = Math.max(0, progressPercent - completedPercent);
+  const percent = completedPercent;
+  const allSettled = total > 0 && doneCount === total;
+  const fullyCompleted = total > 0 && completed === total;
+  const allSkipped = total > 0 && skipped === total;
+  const partiallyCompleted = allSettled && skipped > 0 && completed > 0;
+  const allDone = fullyCompleted;
+  const outcome: WorkflowPlanOutcome =
+    total === 0
+      ? "empty"
+      : fullyCompleted
+        ? "completed"
+        : allSkipped
+          ? "all_skipped"
+          : partiallyCompleted
+            ? "partial"
+            : blocked > 0
+              ? "blocked"
+              : "in_progress";
   const focusStep = activeStep ?? firstBlocked ?? firstPending ?? plan.steps[plan.steps.length - 1] ?? null;
   return {
     total,
@@ -58,8 +85,16 @@ export function summarizeWorkflowPlan(plan: WorkflowPlan) {
     blocked,
     pending,
     doneCount,
+    completedPercent,
+    progressPercent,
+    skippedPercent,
     percent,
+    allSettled,
+    fullyCompleted,
+    allSkipped,
+    partiallyCompleted,
     allDone,
+    outcome,
     focusStep,
   };
 }
@@ -121,11 +156,15 @@ export const WorkflowPlanCard = memo(function WorkflowPlanCard({
 
   const isRunning = isLive || runStatus === "running";
   const canAct = runStatus !== "waiting_for_human";
-  const headline = summary.allDone
+  const headline = summary.fullyCompleted
     ? tr("工作流计划已完成")
-    : summary.focusStep
-      ? summary.focusStep.title
-      : plan.goal || tr("工作流计划");
+    : summary.allSkipped
+      ? tr("工作流步骤已全部跳过")
+      : summary.partiallyCompleted
+        ? tr("工作流部分完成（跳过 {0} 步）", summary.skipped)
+        : summary.focusStep
+          ? summary.focusStep.title
+          : plan.goal || tr("工作流计划");
 
   const runAction = (
     stepId: string,
@@ -138,13 +177,16 @@ export const WorkflowPlanCard = memo(function WorkflowPlanCard({
   return (
     <div
       data-workflow-plan-card
+      data-plan-outcome={summary.outcome}
       className={cn(
         "my-2 overflow-hidden rounded-[10px] border transition-colors [overflow-wrap:anywhere]",
         stall || summary.blocked > 0
           ? "border-amber/35 bg-amber/[0.04]"
-          : summary.allDone
+          : summary.fullyCompleted
             ? "border-teal/30 bg-teal/[0.04]"
-            : "border-line bg-panel2/60",
+            : summary.partiallyCompleted || summary.allSkipped
+              ? "border-amber/28 bg-amber/[0.03]"
+              : "border-line bg-panel2/60",
       )}
     >
       <button
@@ -155,8 +197,10 @@ export const WorkflowPlanCard = memo(function WorkflowPlanCard({
       >
         {stall || summary.blocked > 0 ? (
           <AlertTriangle size={13} className="shrink-0 text-amber" aria-hidden="true" />
-        ) : summary.allDone ? (
+        ) : summary.fullyCompleted ? (
           <CheckCircle2 size={13} className="shrink-0 text-teal" aria-hidden="true" />
+        ) : summary.partiallyCompleted || summary.allSkipped ? (
+          <MinusCircle size={13} className="shrink-0 text-amber" aria-hidden="true" />
         ) : (
           <ListChecks size={13} className="shrink-0 text-accent" aria-hidden="true" />
         )}
@@ -171,18 +215,32 @@ export const WorkflowPlanCard = memo(function WorkflowPlanCard({
         <span className="flex shrink-0 items-center gap-1.5">
           <span
             aria-hidden="true"
-            className="hidden h-1 w-12 overflow-hidden rounded-full bg-line sm:inline-block"
+            className="hidden h-1 w-12 overflow-hidden rounded-full bg-line sm:inline-flex"
           >
-            <span
-              className={cn(
-                "block h-full rounded-full transition-all duration-300",
-                summary.allDone ? "bg-teal" : summary.blocked > 0 ? "bg-amber" : "bg-accent",
-              )}
-              style={{ width: `${summary.percent}%` }}
-            />
+            {summary.completedPercent > 0 && (
+              <span
+                className={cn(
+                  "block h-full transition-all duration-300",
+                  summary.fullyCompleted || summary.skipped > 0
+                    ? "bg-teal"
+                    : summary.blocked > 0
+                      ? "bg-amber"
+                      : "bg-accent",
+                )}
+                style={{ width: `${summary.completedPercent}%` }}
+              />
+            )}
+            {summary.skippedPercent > 0 && (
+              <span
+                className="block h-full bg-amber/45 transition-all duration-300"
+                style={{ width: `${summary.skippedPercent}%` }}
+              />
+            )}
           </span>
           <span className="font-mono text-[10px] text-tx3">
-            {summary.doneCount}/{summary.total}
+            {summary.skipped > 0
+              ? tr("完成 {0}/{1} · 跳过 {2}", summary.completed, summary.total, summary.skipped)
+              : `${summary.completed}/${summary.total}`}
           </span>
           <span className="inline-flex items-center gap-0.5 text-[10px] text-tx3">
             {open ? tr("收起") : tr("展开")}

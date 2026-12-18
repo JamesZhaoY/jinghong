@@ -13,7 +13,10 @@ interface DialogProps {
   width?: number;
 }
 
+const openDialogStack: string[] = [];
+
 export function Dialog({ open, onClose, title, description, children, footer, width = 420 }: DialogProps) {
+  const dialogId = React.useId();
   const ref = React.useRef<HTMLDivElement>(null);
   const onCloseRef = React.useRef(onClose);
 
@@ -23,16 +26,26 @@ export function Dialog({ open, onClose, title, description, children, footer, wi
 
   React.useEffect(() => {
     if (!open) return;
+    openDialogStack.push(dialogId);
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape") onCloseRef.current?.();
+      if (e.isComposing || e.keyCode === 229) return;
+      if (e.key !== "Escape") return;
+      if (openDialogStack[openDialogStack.length - 1] !== dialogId) return;
+      e.preventDefault();
+      e.stopPropagation();
+      onCloseRef.current?.();
     };
-    document.addEventListener("keydown", onKey);
+    document.addEventListener("keydown", onKey, true);
     const first = ref.current?.querySelector<HTMLElement>(
       "input:not([disabled]),textarea:not([disabled]),select:not([disabled]),button:not([disabled])"
     );
     first?.focus();
-    return () => document.removeEventListener("keydown", onKey);
-  }, [open]);
+    return () => {
+      document.removeEventListener("keydown", onKey, true);
+      const idx = openDialogStack.lastIndexOf(dialogId);
+      if (idx >= 0) openDialogStack.splice(idx, 1);
+    };
+  }, [open, dialogId]);
 
   if (!open) return null;
   return createPortal(
@@ -52,7 +65,7 @@ export function Dialog({ open, onClose, title, description, children, footer, wi
       >
         <h3 className="mb-1.5 shrink-0 text-[13px] font-semibold">{title}</h3>
         {description && <p className="shrink-0 text-[11px] leading-relaxed text-tx3">{description}</p>}
-        <div className="min-h-0 flex-1 overflow-y-auto">{children}</div>
+        <div className="min-h-0 flex-1 overflow-y-auto pr-0.5">{children}</div>
         <div className={cn("mt-3 flex shrink-0 justify-end gap-2")}>{footer}</div>
       </div>
     </div>,
@@ -110,7 +123,7 @@ export function useConfirm() {
             type="button"
             className={cn(
               "h-7 rounded-[7px] px-3 text-[11.5px] font-medium text-white",
-              state.tone === "primary" ? "bg-accent text-[#0b0c16]" : "bg-danger"
+              state.tone === "primary" ? "bg-accent text-[color:var(--btn-primary-fg)]" : "bg-danger"
             )}
             onClick={() => {
               state.resolve?.(true);

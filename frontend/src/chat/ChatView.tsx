@@ -4,6 +4,7 @@ import { get, listOf } from "@/lib/api";
 import type { Prompt, RunStatus, Usage } from "@/lib/types";
 import { events } from "@/lib/ws";
 import { useEvents, type RawHistoryWindow } from "@/stores/events";
+import { readEventSeq } from "@/stores/events/parsers";
 import { useRuns } from "@/stores/runs";
 import { useUi } from "@/stores/ui";
 import { toast } from "@/stores/toast";
@@ -20,6 +21,7 @@ interface History {
   messages?: unknown[];
   checkpoint?: unknown;
   workflow_plan?: unknown;
+  compaction?: unknown;
   updated_at?: number;
   history_window?: RawHistoryWindow;
 }
@@ -92,12 +94,17 @@ function RunHistory({ runId }: { runId: string }) {
         run.checkpoint,
         run.history_window,
         latestUpdatedAt,
-        run.workflow_plan
+        run.workflow_plan,
+        run.compaction
       );
       const lastTimestamp = Number(history.at(-1)?.ts ?? 0);
-      const recent = buffered.filter(
-        (event) => event.kind === "proposal_resolved" || !event.ts || Number(event.ts) > lastTimestamp
-      );
+      const lastEventSeq = useEvents.getState().byRun[runId]?.lastEventSeq ?? 0;
+      const recent = buffered.filter((event) => {
+        if (event.kind === "proposal_resolved") return true;
+        const evSeq = readEventSeq(event);
+        if (evSeq > 0) return evSeq > lastEventSeq;
+        return !event.ts || Number(event.ts) > lastTimestamp;
+      });
       for (const event of recent) currentStore.apply(runId, event);
       hydrateJournal(runId, [...history, ...recent]);
     }).catch((error) => {

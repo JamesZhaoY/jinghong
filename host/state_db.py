@@ -192,7 +192,45 @@ def mask_secret(val: str) -> str:
         return ""
     if len(s) <= 8:
         return s[:2] + "***"
-    return f"{s[:6]}...{s[-4:]}"
+    if len(s) <= 14:
+        return f"{s[:2]}...{s[-2:]}"
+    return f"{s[:4]}...{s[-4:]}"
+
+
+MAX_PROVIDER_API_KEYS = 64
+
+
+def validate_provider_api_keys(keys: list[str]) -> list[str]:
+    if len(keys) > MAX_PROVIDER_API_KEYS:
+        raise ValueError(f"单个供应商最多配置 {MAX_PROVIDER_API_KEYS} 个 API Key")
+    for k in keys:
+        if any(ord(ch) < 0x21 or ord(ch) > 0x7E for ch in k):
+            raise ValueError("API Key 包含非法空白、控制字符或非 ASCII 字符")
+    return keys
+
+
+def parse_api_keys(raw: Any) -> list[str]:
+    """Parse one or more API keys from a newline/comma/semicolon string or sequence, preserving order."""
+    if raw is None:
+        return []
+    items: list[str] = []
+    if isinstance(raw, (list, tuple)):
+        for part in raw:
+            items.extend(parse_api_keys(part))
+    else:
+        text = str(raw).strip()
+        if text:
+            for token in re.split(r"[\r\n,;]+", text):
+                cleaned = token.strip()
+                if cleaned:
+                    items.append(cleaned)
+    deduped: list[str] = []
+    seen: set[str] = set()
+    for k in items:
+        if k not in seen:
+            seen.add(k)
+            deduped.append(k)
+    return deduped
 
 
 def mask_totp_secret(val: str) -> str:
@@ -508,6 +546,7 @@ class HostStateStore:
         self._init_secrets_file()
         self._migrate_plaintext_yescaptcha_key()
         self._migrate_plaintext_icloud_prime_token()
+        self._migrate_plaintext_provider_keys()
         self._init_db()
         self._init_mail_vault()
 
@@ -859,7 +898,8 @@ class HostStateStore:
                     events_json TEXT NOT NULL DEFAULT '[]',
                     usage_json TEXT NOT NULL DEFAULT '{}',
                     checkpoint_json TEXT NOT NULL DEFAULT '{}',
-                    plan_json TEXT NOT NULL DEFAULT '{}'
+                    plan_json TEXT NOT NULL DEFAULT '{}',
+                    compaction_json TEXT NOT NULL DEFAULT '{}'
                 );
                 DROP INDEX IF EXISTS idx_agent_runs_list;
                 CREATE INDEX IF NOT EXISTS idx_agent_runs_list
@@ -1035,6 +1075,8 @@ class HostStateStore:
                 conn.execute("ALTER TABLE agent_runs ADD COLUMN checkpoint_json TEXT NOT NULL DEFAULT '{}'")
             if "plan_json" not in run_cols:
                 conn.execute("ALTER TABLE agent_runs ADD COLUMN plan_json TEXT NOT NULL DEFAULT '{}'")
+            if "compaction_json" not in run_cols:
+                conn.execute("ALTER TABLE agent_runs ADD COLUMN compaction_json TEXT NOT NULL DEFAULT '{}'")
 
             prov_cols = {r["name"] for r in conn.execute("PRAGMA table_info(ai_providers)").fetchall()}
             if "is_vision" not in prov_cols:
@@ -1172,7 +1214,9 @@ class HostStateStore:
             providers = sec_data.get("providers")
             if isinstance(providers, dict):
                 for pkey in providers.values():
-                    _add(pkey)
+                    plain_blob, _, _ = self._inspect_encrypted_field(pkey)
+                    for single_key in parse_api_keys(plain_blob):
+                        _add(single_key)
             yc_plain, _, _ = self._inspect_encrypted_field(sec_data.get("yescaptcha_client_key"))
             _add(yc_plain)
             prime_plain, _, _ = self._inspect_encrypted_field(sec_data.get("icloud_prime_token"))
@@ -1340,6 +1384,7 @@ class HostStateStore:
         base_url: str,
         model: str,
         api_key: str = "",
+        api_keys: list[str] | None = None,
         extra_headers: dict[str, str] | None = None,
         proxy_url: str = "",
         max_tokens: int = 0,
@@ -1365,11 +1410,42 @@ class HostStateStore:
         clean_ctx = self._clean_nonneg_int(context_window, cap=10_000_000)
         clean_in_price = self._clean_nonneg_float(input_price_per_1m, cap=10_000.0)
         clean_out_price = self._clean_nonneg_float(output_price_per_1m, cap=10_000.0)
+        merged_keys = validate_provider_api_keys(parse_api_keys([*(api_keys or []), api_key]))
 
         with self._lock:
             secrets = self._read_secrets()
-            if api_key.strip():
-                secrets["providers"][pid] = api_key.strip()
+            existing_saved_keys = self._decrypt_provider_keys(secrets.get("providers", {}).get(pid, ""))
+            if not merged_keys and existing_saved_keys:
+                with self._connect() as conn:
+                    existing_row = conn.execute(
+                        "SELECT protocol, base_url, proxy_url, extra_headers_json FROM ai_providers WHERE id = ?",
+                        (pid,),
+                    ).fetchone()
+                if existing_row is not None:
+                    old_proto = str(existing_row["protocol"] or "").strip().lower()
+                    old_base = str(existing_row["base_url"] or "").strip().rstrip("/")
+                    old_proxy = str(existing_row["proxy_url"] or "").strip()
+                    try:
+                        old_headers = json.loads(existing_row["extra_headers_json"] or "{}")
+                        if not isinstance(old_headers, dict):
+                            old_headers = {}
+                    except Exception:
+                        old_headers = {}
+                    new_proto = protocol.strip().lower()
+                    new_base = base_url.strip().rstrip("/")
+                    new_proxy = proxy_url.strip()
+                    new_headers = dict(extra_headers or {})
+                    if (
+                        new_proto != old_proto
+                        or new_base != old_base
+                        or new_proxy != old_proxy
+                        or (bool(new_headers) and new_headers != old_headers)
+                    ):
+                        raise ValueError(
+                            "已修改 Base URL、协议类型、代理地址或自定义请求头，请重新输入 API Key 后再保存，以防密钥发送至新地址。"
+                        )
+            if merged_keys:
+                secrets["providers"][pid] = self.encrypt_secret("\n".join(merged_keys))
             elif pid not in secrets["providers"]:
                 secrets["providers"][pid] = ""
             self._write_secrets(secrets)
@@ -1435,7 +1511,45 @@ class HostStateStore:
         self.log_audit("ai_provider", "set_default", {"provider_id": provider_id})
         return True
 
-    def list_providers(self) -> list[dict[str, Any]]:
+    def _decrypt_provider_keys(self, raw_stored: Any) -> list[str]:
+        plain_blob, _, _ = self._inspect_encrypted_field(raw_stored)
+        return parse_api_keys(plain_blob)
+
+    def _migrate_plaintext_provider_keys(self) -> int:
+        """One-time migration: encrypt legacy plaintext `secrets['providers'][pid]` entries at rest."""
+        migrated = 0
+        with self._lock:
+            sec = self._read_secrets()
+            provs = sec.get("providers")
+            if not isinstance(provs, dict):
+                return 0
+            changed = False
+            for pid, raw in list(provs.items()):
+                s = str(raw or "").strip()
+                if not s or s.startswith(VAULT_PREFIX):
+                    continue
+                provs[pid] = self.encrypt_secret(s)
+                migrated += 1
+                changed = True
+            if changed:
+                self._write_secrets(sec)
+        return migrated
+
+    def get_provider_secret_pairs(self) -> list[tuple[str, str]]:
+        """Return `(provider_id, api_key)` pairs solely for in-memory output/trace redaction."""
+        provs = self._read_secrets().get("providers", {})
+        if not isinstance(provs, dict):
+            return []
+        pairs: list[tuple[str, str]] = []
+        seen: set[str] = set()
+        for pid, raw in provs.items():
+            for single_key in self._decrypt_provider_keys(raw):
+                if len(single_key) >= MIN_REDACT_SECRET_LEN and single_key not in seen:
+                    seen.add(single_key)
+                    pairs.append((f"provider:{pid}", single_key))
+        return pairs
+
+    def list_providers(self, *, include_key_list: bool = False) -> list[dict[str, Any]]:
         secrets = self._read_secrets().get("providers", {})
         with self._lock, self._connect() as conn:
             rows = conn.execute("SELECT * FROM ai_providers ORDER BY is_default DESC, created_at ASC").fetchall()
@@ -1445,9 +1559,17 @@ class HostStateStore:
             item.pop("temperature", None)
             item["is_default"] = bool(item["is_default"])
             item["extra_headers"] = json.loads(item.pop("extra_headers_json", "{}") or "{}")
-            raw_key = secrets.get(item["id"], "")
-            item["has_api_key"] = bool(raw_key)
-            item["masked_api_key"] = mask_secret(raw_key)
+            keys = self._decrypt_provider_keys(secrets.get(item["id"], ""))
+            item["has_api_key"] = bool(keys)
+            item["key_count"] = len(keys)
+            item["masked_api_keys"] = [mask_secret(k) for k in keys[:10]]
+            item["masked_api_key"] = (
+                f"{mask_secret(keys[0])} ({len(keys)} keys)"
+                if len(keys) > 1
+                else (mask_secret(keys[0]) if keys else "")
+            )
+            if include_key_list:
+                item["_keys_internal"] = keys
             result.append(item)
         return result
 
@@ -1464,11 +1586,18 @@ class HostStateStore:
         item["is_default"] = bool(item["is_default"])
         item["is_vision"] = bool(item.get("is_vision", 0))
         item["extra_headers"] = json.loads(item.pop("extra_headers_json", "{}") or "{}")
-        raw_key = self._read_secrets().get("providers", {}).get(item["id"], "")
-        item["has_api_key"] = bool(raw_key)
-        item["masked_api_key"] = mask_secret(raw_key)
+        keys = self._decrypt_provider_keys(self._read_secrets().get("providers", {}).get(item["id"], ""))
+        item["has_api_key"] = bool(keys)
+        item["key_count"] = len(keys)
+        item["masked_api_keys"] = [mask_secret(k) for k in keys[:10]]
+        item["masked_api_key"] = (
+            f"{mask_secret(keys[0])} ({len(keys)} keys)"
+            if len(keys) > 1
+            else (mask_secret(keys[0]) if keys else "")
+        )
         if include_secret:
-            item["api_key"] = raw_key
+            item["api_key"] = keys[0] if keys else ""
+            item["api_keys"] = keys
         return item
 
     def get_vision_provider(self, *, include_secret: bool = True) -> dict[str, Any] | None:
@@ -1672,6 +1801,122 @@ class HostStateStore:
             with self._connect() as conn:
                 cur = conn.execute("DELETE FROM proxy_entries WHERE id = ?", (proxy_id,))
                 return cur.rowcount > 0
+
+    @staticmethod
+    def _normalize_dedupe_exit_ip(raw_ip: Any) -> str:
+        text = str(raw_ip or "").strip()
+        if not text:
+            return ""
+        try:
+            addr = ipaddress.ip_address(text)
+        except ValueError:
+            return ""
+        if isinstance(addr, ipaddress.IPv6Address) and addr.ipv4_mapped is not None:
+            addr = addr.ipv4_mapped
+        if (
+            not addr.is_global
+            or addr.is_loopback
+            or addr.is_private
+            or addr.is_link_local
+            or addr.is_multicast
+            or addr.is_unspecified
+            or addr.is_reserved
+        ):
+            return ""
+        return addr.compressed
+
+    def dedupe_proxies_by_exit_ip(
+        self,
+        *,
+        protected_ids: set[str] | frozenset[str] | None = None,
+        dry_run: bool = False,
+    ) -> dict[str, Any]:
+        """Atomically deduplicate tested static proxies sharing the same public `last_exit_ip`.
+
+        - Excludes rotating `ghostproxies_key` entries (whose sampled exit IP is transient).
+        - Validates and normalizes IPs (skipping private/loopback/link-local/invalid values).
+        - Never deletes proxies listed in `protected_ids` (e.g. active gateway slot leases).
+        """
+        status_rank = {
+            "active": 0,
+            "ok": 1,
+            "ready": 1,
+            "unchecked": 2,
+            "pending": 2,
+            "error": 3,
+            "failed": 3,
+        }
+        protected = {str(pid).strip() for pid in (protected_ids or ()) if str(pid or "").strip()}
+        with self._lock, self._connect(immediate=not dry_run) as conn:
+            rows = conn.execute(
+                """
+                SELECT id, kind, status, last_exit_ip, last_latency_ms, checked_at, created_at
+                FROM proxy_entries
+                WHERE kind != 'ghostproxies_key'
+                  AND TRIM(COALESCE(last_exit_ip, '')) != ''
+                """
+            ).fetchall()
+            groups: dict[str, list[dict[str, Any]]] = {}
+            for r in rows:
+                norm_ip = self._normalize_dedupe_exit_ip(r["last_exit_ip"])
+                if norm_ip:
+                    groups.setdefault(norm_ip, []).append(dict(r))
+
+            to_remove: list[str] = []
+            skipped_protected = 0
+            for entries in groups.values():
+                if len(entries) <= 1:
+                    continue
+
+                def _rank(item: dict[str, Any]) -> tuple[int, int, float, float, float, str]:
+                    pid = str(item.get("id") or "")
+                    is_prot = 0 if pid in protected else 1
+                    st = str(item.get("status") or "").strip().lower()
+                    lat = item.get("last_latency_ms")
+                    lat_val = (
+                        float(lat)
+                        if isinstance(lat, (int, float))
+                        and not isinstance(lat, bool)
+                        and math.isfinite(lat)
+                        and lat > 0
+                        else float("inf")
+                    )
+                    checked = float(item.get("checked_at") or 0.0)
+                    created = float(item.get("created_at") or 0.0)
+                    return (is_prot, status_rank.get(st, 3), lat_val, -checked, created, pid)
+
+                entries.sort(key=_rank)
+                for candidate in entries[1:]:
+                    cid = str(candidate["id"])
+                    if cid in protected:
+                        skipped_protected += 1
+                    else:
+                        to_remove.append(cid)
+
+            if to_remove and not dry_run:
+                conn.executemany("DELETE FROM proxy_entries WHERE id = ?", [(pid,) for pid in to_remove])
+                self._insert_audit_in_conn(
+                    conn,
+                    "proxy_pool",
+                    "dedupe_exit_ip",
+                    {
+                        "removed": len(to_remove),
+                        "unique_ips": len(groups),
+                        "skipped_protected": skipped_protected,
+                    },
+                )
+                secrets = self._read_secrets()
+                for pid in to_remove:
+                    secrets["proxies"].pop(pid, None)
+                self._write_secrets(secrets)
+
+            return {
+                "removed": len(to_remove),
+                "unique_ips": len(groups),
+                "kept": len(groups) + skipped_protected,
+                "skipped_protected": skipped_protected,
+                "dry_run": bool(dry_run),
+            }
 
     def _effective_stored_icloud_prime_url(self, sec: dict[str, Any]) -> str:
         raw_url = str((sec.get("settings") or {}).get("icloud_prime_url") or "").strip()
@@ -3061,6 +3306,7 @@ class HostStateStore:
         usage: dict[str, Any] | None = None,
         checkpoint: dict[str, Any] | None = None,
         workflow_plan: dict[str, Any] | None = None,
+        compaction: dict[str, Any] | None = None,
     ) -> None:
         now = time.time()
         clean_folder = (folder_id or "").strip()
@@ -3071,8 +3317,8 @@ class HostStateStore:
                     clean_folder = ""
             conn.execute(
                 """
-                INSERT INTO agent_runs (id, title, provider_id, status, created_at, updated_at, folder_id, messages_json, events_json, usage_json, checkpoint_json, plan_json)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                INSERT INTO agent_runs (id, title, provider_id, status, created_at, updated_at, folder_id, messages_json, events_json, usage_json, checkpoint_json, plan_json, compaction_json)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(id) DO UPDATE SET
                     status=excluded.status,
                     updated_at=excluded.updated_at,
@@ -3080,7 +3326,8 @@ class HostStateStore:
                     events_json=excluded.events_json,
                     usage_json=excluded.usage_json,
                     checkpoint_json=CASE WHEN excluded.checkpoint_json = '{}' THEN agent_runs.checkpoint_json ELSE excluded.checkpoint_json END,
-                    plan_json=CASE WHEN excluded.plan_json = '{}' THEN agent_runs.plan_json ELSE excluded.plan_json END
+                    plan_json=CASE WHEN excluded.plan_json = '{}' THEN agent_runs.plan_json ELSE excluded.plan_json END,
+                    compaction_json=CASE WHEN excluded.compaction_json = '{}' THEN agent_runs.compaction_json ELSE excluded.compaction_json END
                 """,
                 (
                     run_id,
@@ -3095,8 +3342,64 @@ class HostStateStore:
                     json.dumps(usage or {}, ensure_ascii=False),
                     json.dumps(checkpoint or {}, ensure_ascii=False),
                     json.dumps(workflow_plan or {}, ensure_ascii=False),
+                    json.dumps(compaction or {}, ensure_ascii=False),
                 ),
             )
+
+    def update_agent_run_compaction(self, run_id: str, compaction: dict[str, Any]) -> bool:
+        with self._lock, self._connect() as conn:
+            cur = conn.execute(
+                "UPDATE agent_runs SET compaction_json = ?, updated_at = ? WHERE id = ?",
+                (json.dumps(compaction or {}, ensure_ascii=False), time.time(), run_id),
+            )
+            return cur.rowcount > 0
+
+    def commit_run_compaction(
+        self,
+        run_id: str,
+        *,
+        expected_msg_count: int,
+        messages: list[dict[str, Any]],
+        events: list[dict[str, Any]],
+        usage: dict[str, Any],
+        compaction: dict[str, Any],
+    ) -> str:
+        """Atomically commit manual compaction to an existing idle SQLite run (UPDATE only).
+
+        Returns `"ok"`, `"not_found"`, `"busy"`, or `"changed"` so concurrent deletion or
+        run startup can never resurrect a deleted row or clobber a newly started run.
+        """
+        with self._lock, self._connect(immediate=True) as conn:
+            row = conn.execute(
+                "SELECT status, messages_json FROM agent_runs WHERE id = ?",
+                (run_id,),
+            ).fetchone()
+            if row is None:
+                return "not_found"
+            if str(row["status"] or "") in ("running", "waiting_for_human"):
+                return "busy"
+            try:
+                cur_msgs = json.loads(row["messages_json"] or "[]")
+            except (TypeError, ValueError):
+                cur_msgs = []
+            if not isinstance(cur_msgs, list) or len(cur_msgs) != expected_msg_count:
+                return "changed"
+            conn.execute(
+                """
+                UPDATE agent_runs
+                SET messages_json = ?, events_json = ?, usage_json = ?, compaction_json = ?, updated_at = ?
+                WHERE id = ?
+                """,
+                (
+                    json.dumps(messages, ensure_ascii=False),
+                    json.dumps(events[-300:], ensure_ascii=False),
+                    json.dumps(usage or {}, ensure_ascii=False),
+                    json.dumps(compaction or {}, ensure_ascii=False),
+                    time.time(),
+                    run_id,
+                ),
+            )
+            return "ok"
 
     def update_agent_run_checkpoint(self, run_id: str, checkpoint: dict[str, Any]) -> bool:
         with self._lock, self._connect() as conn:
@@ -3190,7 +3493,7 @@ class HostStateStore:
         message_column = ", messages_json" if include_messages else ""
         with self._lock, self._connect() as conn:
             row = conn.execute(
-                f"SELECT id, title, provider_id, status, created_at, updated_at, is_pinned, is_archived, folder_id, events_json, usage_json, checkpoint_json, plan_json{message_column} FROM agent_runs WHERE id = ?",
+                f"SELECT id, title, provider_id, status, created_at, updated_at, is_pinned, is_archived, folder_id, events_json, usage_json, checkpoint_json, plan_json, compaction_json{message_column} FROM agent_runs WHERE id = ?",
                 (run_id,),
             ).fetchone()
         if not row:
@@ -3211,6 +3514,10 @@ class HostStateStore:
             d["workflow_plan"] = json.loads(d.pop("plan_json", "{}") or "{}")
         except (TypeError, ValueError):
             d["workflow_plan"] = {}
+        try:
+            d["compaction"] = json.loads(d.pop("compaction_json", "{}") or "{}")
+        except (TypeError, ValueError):
+            d["compaction"] = {}
         return d
 
     def update_agent_run_meta(
@@ -3402,19 +3709,19 @@ class HostStateStore:
             if run_ids:
                 placeholders = ",".join("?" for _ in run_ids)
                 rows = conn.execute(
-                    f"SELECT id, messages_json, events_json, checkpoint_json, plan_json FROM agent_runs WHERE id IN ({placeholders})",
+                    f"SELECT id, messages_json, events_json, checkpoint_json, plan_json, compaction_json FROM agent_runs WHERE id IN ({placeholders})",
                     tuple(run_ids),
                 ).fetchall()
             else:
                 rows = conn.execute(
-                    "SELECT id, messages_json, events_json, checkpoint_json, plan_json FROM agent_runs"
+                    "SELECT id, messages_json, events_json, checkpoint_json, plan_json, compaction_json FROM agent_runs"
                 ).fetchall()
 
             for row in rows:
                 rid = str(row["id"])
                 changed = False
                 next_fields: dict[str, str] = {}
-                for col in ("messages_json", "events_json", "checkpoint_json", "plan_json"):
+                for col in ("messages_json", "events_json", "checkpoint_json", "plan_json", "compaction_json"):
                     raw_str = str(row[col] or "")
                     if not raw_str:
                         next_fields[col] = raw_str
@@ -3434,12 +3741,13 @@ class HostStateStore:
                     next_fields[col] = cleaned_str
                 if changed:
                     conn.execute(
-                        "UPDATE agent_runs SET messages_json = ?, events_json = ?, checkpoint_json = ?, plan_json = ? WHERE id = ?",
+                        "UPDATE agent_runs SET messages_json = ?, events_json = ?, checkpoint_json = ?, plan_json = ?, compaction_json = ? WHERE id = ?",
                         (
                             next_fields["messages_json"],
                             next_fields["events_json"],
                             next_fields["checkpoint_json"],
                             next_fields["plan_json"],
+                            next_fields["compaction_json"],
                             rid,
                         ),
                     )
@@ -5402,3 +5710,320 @@ class HostStateStore:
                 "UPDATE source_scripts SET last_run_status = 'stopped' WHERE last_run_status = 'running'"
             )
             return int(cur.rowcount or 0)
+
+    @staticmethod
+    def _escape_like(text: str) -> str:
+        return text.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+
+    def global_search(self, query: str, *, limit: int = 6) -> dict[str, Any]:
+        """Cross-entity search across runs, documents, source scripts, and vault metadata.
+
+        Strictly never queries, matches, or returns `secret_enc` or plaintext secrets.
+        """
+        kw = (query or "").strip()[:120]
+        capped = max(1, min(int(limit or 6), 20))
+        if not kw:
+            return {"query": "", "runs": [], "documents": [], "sources": [], "vault": []}
+
+        like_pat = f"%{self._escape_like(kw)}%"
+        with self._lock, self._connect() as conn:
+            run_rows = conn.execute(
+                """
+                SELECT id, title, status, folder_id, is_pinned, updated_at
+                FROM agent_runs
+                WHERE is_archived = 0
+                  AND (title LIKE ? ESCAPE '\\' OR id LIKE ? ESCAPE '\\')
+                ORDER BY is_pinned DESC, updated_at DESC
+                LIMIT ?
+                """,
+                (like_pat, like_pat, capped),
+            ).fetchall()
+
+            doc_rows = conn.execute(
+                """
+                SELECT id, site, title, summary, version, updated_at
+                FROM research_documents
+                WHERE title LIKE ? ESCAPE '\\'
+                   OR site LIKE ? ESCAPE '\\'
+                   OR summary LIKE ? ESCAPE '\\'
+                   OR EXISTS (SELECT 1 FROM json_each(tags_json) WHERE value LIKE ? ESCAPE '\\')
+                ORDER BY updated_at DESC
+                LIMIT ?
+                """,
+                (like_pat, like_pat, like_pat, like_pat, capped),
+            ).fetchall()
+
+            src_rows = conn.execute(
+                """
+                SELECT id, site, title, filename, language, version, updated_at
+                FROM source_scripts
+                WHERE title LIKE ? ESCAPE '\\'
+                   OR site LIKE ? ESCAPE '\\'
+                   OR filename LIKE ? ESCAPE '\\'
+                   OR description LIKE ? ESCAPE '\\'
+                   OR EXISTS (SELECT 1 FROM json_each(tags_json) WHERE value LIKE ? ESCAPE '\\')
+                ORDER BY updated_at DESC
+                LIMIT ?
+                """,
+                (like_pat, like_pat, like_pat, like_pat, like_pat, capped),
+            ).fetchall()
+
+            # Deliberately omit `secret_enc` from SELECT and WHERE so secrets are never touched.
+            vault_rows = conn.execute(
+                """
+                SELECT id, site, kind, label, account, meta_json, status, updated_at
+                FROM vault_entries
+                WHERE label LIKE ? ESCAPE '\\'
+                   OR site LIKE ? ESCAPE '\\'
+                   OR account LIKE ? ESCAPE '\\'
+                   OR note LIKE ? ESCAPE '\\'
+                   OR json_extract(meta_json, '$.brand') LIKE ? ESCAPE '\\'
+                   OR json_extract(meta_json, '$.last4') LIKE ? ESCAPE '\\'
+                ORDER BY updated_at DESC
+                LIMIT ?
+                """,
+                (like_pat, like_pat, like_pat, like_pat, like_pat, like_pat, capped),
+            ).fetchall()
+
+        vault_items: list[dict[str, Any]] = []
+        for r in vault_rows:
+            kind = str(r["kind"] or "account")
+            entry: dict[str, Any] = {
+                "id": str(r["id"]),
+                "site": str(r["site"] or ""),
+                "kind": kind,
+                "label": str(r["label"] or ""),
+                "account": str(r["account"] or ""),
+                "status": str(r["status"] or "active"),
+                "updated_at": float(r["updated_at"] or 0.0),
+            }
+            if kind == "bank_card":
+                meta = self._json_load(r["meta_json"], {})
+                if isinstance(meta, dict):
+                    entry["card_info"] = {
+                        "masked_number": str(meta.get("masked_number") or "•••• ••••"),
+                        "last4": str(meta.get("last4") or ""),
+                        "expiry": str(meta.get("expiry") or ""),
+                        "brand": str(meta.get("brand") or ""),
+                        "has_cvv": bool(meta.get("has_cvv")),
+                    }
+            vault_items.append(entry)
+
+        return {
+            "query": kw,
+            "runs": [
+                {
+                    "id": str(r["id"]),
+                    "title": str(r["title"] or ""),
+                    "status": str(r["status"] or "idle"),
+                    "folder_id": str(r["folder_id"] or ""),
+                    "is_pinned": bool(r["is_pinned"]),
+                    "updated_at": float(r["updated_at"] or 0.0),
+                }
+                for r in run_rows
+            ],
+            "documents": [
+                {
+                    "id": str(r["id"]),
+                    "site": str(r["site"] or ""),
+                    "title": str(r["title"] or ""),
+                    "summary": str(r["summary"] or "")[:160],
+                    "version": int(r["version"] or 1),
+                    "updated_at": float(r["updated_at"] or 0.0),
+                }
+                for r in doc_rows
+            ],
+            "sources": [
+                {
+                    "id": str(r["id"]),
+                    "site": str(r["site"] or ""),
+                    "title": str(r["title"] or ""),
+                    "filename": str(r["filename"] or ""),
+                    "language": str(r["language"] or "python"),
+                    "version": int(r["version"] or 1),
+                    "updated_at": float(r["updated_at"] or 0.0),
+                }
+                for r in src_rows
+            ],
+            "vault": vault_items,
+        }
+
+    _GENERIC_SOURCE_FILENAMES = frozenset({
+        "script.py",
+        "main.py",
+        "index.js",
+        "script.sh",
+        "script.js",
+        "script.ts",
+        "script.txt",
+    })
+
+    def get_proposal_baseline(self, proposal_id: str) -> dict[str, Any] | None:
+        """Return the closest existing archived document/source version for read-only diff review.
+
+        Always returns None for credential proposals so secrets are never compared or exposed.
+        Raises KeyError when the proposal itself does not exist.
+        """
+        with self._lock, self._connect() as conn:
+            row = conn.execute(
+                """
+                SELECT id, kind, title, site, payload_json, status, target_id, reviewed_at
+                FROM approval_proposals
+                WHERE id = ?
+                """,
+                (proposal_id,),
+            ).fetchone()
+            if not row:
+                raise KeyError(proposal_id)
+
+            kind = str(row["kind"] or "")
+            if kind not in ("document", "source_code"):
+                return None
+
+            payload = self._json_load(row["payload_json"], {})
+            if not isinstance(payload, dict):
+                payload = {}
+            is_approved = str(row["status"] or "") == "approved"
+            exclude_id = str(row["target_id"] or "").strip() if is_approved else ""
+            reviewed_cutoff = (
+                float(row["reviewed_at"])
+                if is_approved and row["reviewed_at"] is not None
+                else None
+            )
+            cutoff_sql = " AND created_at <= ?" if reviewed_cutoff is not None else ""
+            cutoff_params: tuple[Any, ...] = (reviewed_cutoff,) if reviewed_cutoff is not None else ()
+
+            raw_site = str(payload.get("site") or row["site"] or "").strip()
+            site = normalize_document_site(raw_site) or raw_site
+
+            if kind == "document":
+                title = str(payload.get("title") or row["title"] or "").strip()
+                doc = None
+                match_kind = "exact"
+                if title and site:
+                    doc = conn.execute(
+                        f"""
+                        SELECT id, site, title, summary, body_md, tags_json, version, updated_at
+                        FROM research_documents
+                        WHERE LOWER(site) = LOWER(?) AND LOWER(title) = LOWER(?) AND id != ?{cutoff_sql}
+                        ORDER BY updated_at DESC, version DESC
+                        LIMIT 1
+                        """,
+                        (site, title, exclude_id, *cutoff_params),
+                    ).fetchone()
+                elif title:
+                    doc = conn.execute(
+                        f"""
+                        SELECT id, site, title, summary, body_md, tags_json, version, updated_at
+                        FROM research_documents
+                        WHERE site = '' AND LOWER(title) = LOWER(?) AND id != ?{cutoff_sql}
+                        ORDER BY updated_at DESC, version DESC
+                        LIMIT 1
+                        """,
+                        (title, exclude_id, *cutoff_params),
+                    ).fetchone()
+                if not doc and site:
+                    match_kind = "same_site"
+                    doc = conn.execute(
+                        f"""
+                        SELECT id, site, title, summary, body_md, tags_json, version, updated_at
+                        FROM research_documents
+                        WHERE LOWER(site) = LOWER(?) AND id != ?{cutoff_sql}
+                        ORDER BY updated_at DESC, version DESC
+                        LIMIT 1
+                        """,
+                        (site, exclude_id, *cutoff_params),
+                    ).fetchone()
+                if not doc:
+                    return None
+                return {
+                    "kind": "document",
+                    "match_kind": match_kind,
+                    "id": str(doc["id"]),
+                    "site": str(doc["site"] or ""),
+                    "title": str(doc["title"] or ""),
+                    "summary": str(doc["summary"] or ""),
+                    "body_md": str(doc["body_md"] or ""),
+                    "tags": self._json_load(doc["tags_json"], []),
+                    "version": int(doc["version"] or 1),
+                    "updated_at": float(doc["updated_at"] or 0.0),
+                }
+
+            # kind == "source_code"
+            title = str(payload.get("title") or row["title"] or "").strip()
+            filename = str(payload.get("filename") or "").strip()
+            is_generic_filename = filename.lower() in self._GENERIC_SOURCE_FILENAMES
+            src = None
+            match_kind = "exact"
+            if site and filename and not is_generic_filename:
+                src = conn.execute(
+                    f"""
+                    SELECT id, site, title, filename, language, description, code, tags_json, version, updated_at
+                    FROM source_scripts
+                    WHERE LOWER(site) = LOWER(?) AND LOWER(filename) = LOWER(?) AND id != ?{cutoff_sql}
+                    ORDER BY updated_at DESC, version DESC
+                    LIMIT 1
+                    """,
+                    (site, filename, exclude_id, *cutoff_params),
+                ).fetchone()
+            elif filename and not site and not is_generic_filename:
+                src = conn.execute(
+                    f"""
+                    SELECT id, site, title, filename, language, description, code, tags_json, version, updated_at
+                    FROM source_scripts
+                    WHERE site = '' AND LOWER(filename) = LOWER(?) AND id != ?{cutoff_sql}
+                    ORDER BY updated_at DESC, version DESC
+                    LIMIT 1
+                    """,
+                    (filename, exclude_id, *cutoff_params),
+                ).fetchone()
+            if not src and title and site:
+                src = conn.execute(
+                    f"""
+                    SELECT id, site, title, filename, language, description, code, tags_json, version, updated_at
+                    FROM source_scripts
+                    WHERE LOWER(site) = LOWER(?) AND LOWER(title) = LOWER(?) AND id != ?{cutoff_sql}
+                    ORDER BY updated_at DESC, version DESC
+                    LIMIT 1
+                    """,
+                    (site, title, exclude_id, *cutoff_params),
+                ).fetchone()
+            elif not src and title and not site:
+                src = conn.execute(
+                    f"""
+                    SELECT id, site, title, filename, language, description, code, tags_json, version, updated_at
+                    FROM source_scripts
+                    WHERE site = '' AND LOWER(title) = LOWER(?) AND id != ?{cutoff_sql}
+                    ORDER BY updated_at DESC, version DESC
+                    LIMIT 1
+                    """,
+                    (title, exclude_id, *cutoff_params),
+                ).fetchone()
+            if not src and site:
+                match_kind = "same_site"
+                src = conn.execute(
+                    f"""
+                    SELECT id, site, title, filename, language, description, code, tags_json, version, updated_at
+                    FROM source_scripts
+                    WHERE LOWER(site) = LOWER(?) AND id != ?{cutoff_sql}
+                    ORDER BY updated_at DESC, version DESC
+                    LIMIT 1
+                    """,
+                    (site, exclude_id, *cutoff_params),
+                ).fetchone()
+            if not src:
+                return None
+            return {
+                "kind": "source_code",
+                "match_kind": match_kind,
+                "id": str(src["id"]),
+                "site": str(src["site"] or ""),
+                "title": str(src["title"] or ""),
+                "filename": str(src["filename"] or ""),
+                "language": str(src["language"] or "python"),
+                "description": str(src["description"] or ""),
+                "code": str(src["code"] or ""),
+                "tags": self._json_load(src["tags_json"], []),
+                "version": int(src["version"] or 1),
+                "updated_at": float(src["updated_at"] or 0.0),
+            }

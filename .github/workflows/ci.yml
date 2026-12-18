@@ -61,6 +61,10 @@ jobs:
         working-directory: frontend
         run: npm run typecheck
 
+      - name: Unit tests
+        working-directory: frontend
+        run: npm test
+
       # 产物必须与源码一致：重新构建后 web/ 不应有差异，
       # 否则说明有人改了 frontend/ 却没提交构建结果（热更新会发旧 UI）。
       - name: Rebuild and verify committed artifact

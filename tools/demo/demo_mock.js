@@ -1548,6 +1548,43 @@
         secret_masked: item.kind === "credential" ? "••••••••demo" : "",
       };
     };
+    if (route === "/api/search" && method === "GET") {
+      const params = new URLSearchParams(String(path).split("?")[1] || "");
+      const q = (params.get("q") || "").trim().toLowerCase();
+      const limit = Math.max(1, Math.min(Number(params.get("limit") || 6) || 6, 20));
+      if (!q) {
+        return jsonResponse({ query: "", runs: [], documents: [], sources: [], vault: [] });
+      }
+      const match = (...vals) => vals.some((v) => String(v || "").toLowerCase().includes(q));
+      return jsonResponse({
+        query: params.get("q") || "",
+        runs: demo.runs
+          .filter((r) => !r.is_archived && match(r.title, r.id))
+          .slice(0, limit)
+          .map((r) => ({ id: r.id, title: r.title, status: r.status, updated_at: r.updated_at })),
+        documents: demo.documents
+          .filter((d) => match(d.title, d.site, d.summary, (d.tags || []).join(" ")))
+          .slice(0, limit)
+          .map((d) => ({ id: d.id, site: d.site, title: d.title, summary: d.summary || "", version: d.version || 1, updated_at: d.updated_at })),
+        sources: demo.sourceScripts
+          .filter((s) => match(s.title, s.site, s.filename, s.description, (s.tags || []).join(" ")))
+          .slice(0, limit)
+          .map((s) => ({ id: s.id, site: s.site, title: s.title, filename: s.filename, language: s.language, version: s.version || 1, updated_at: s.updated_at })),
+        vault: demo.vaultEntries
+          .filter((v) => match(v.label, v.site, v.account, v.note, v.card_info?.brand, v.card_info?.last4))
+          .slice(0, limit)
+          .map((v) => ({
+            id: v.id,
+            site: v.site,
+            kind: v.kind,
+            label: v.label,
+            account: v.account,
+            ...(v.card_info ? { card_info: clone(v.card_info) } : {}),
+            status: v.status,
+            updated_at: v.updated_at,
+          })),
+      });
+    }
     if (route === "/api/proposals") {
       const params = new URLSearchParams(String(path).split("?")[1] || "");
       const statusFilter = (params.get("status") || "pending").trim();
@@ -1565,6 +1602,72 @@
       const item = demo.proposals.find((p) => p.id === id);
       if (!seg[3] && method === "GET") {
         return item ? jsonResponse({ proposal: serializeProposal(item) }) : jsonResponse({ detail: "提案不存在" }, 404);
+      }
+      if (seg[3] === "baseline" && method === "GET") {
+        if (!item) return jsonResponse({ detail: "提案不存在" }, 404);
+        if (item.kind !== "document" && item.kind !== "source_code") {
+          return jsonResponse({ baseline: null });
+        }
+        const p = serializeProposal(item).payload || {};
+        const site = String(p.site || item.site || "").trim().toLowerCase();
+        const title = String(p.title || item.title || "").trim().toLowerCase();
+        if (item.kind === "document") {
+          const exact = title
+            ? demo.documents.find(
+                (d) =>
+                  (site ? String(d.site || "").toLowerCase() === site : !String(d.site || "").trim()) &&
+                  String(d.title || "").toLowerCase() === title
+              )
+            : null;
+          const sameSite = !exact && site
+            ? demo.documents.find((d) => String(d.site || "").toLowerCase() === site)
+            : null;
+          const hit = exact || sameSite;
+          return jsonResponse({
+            baseline: hit
+              ? {
+                  kind: "document",
+                  match_kind: exact ? "exact" : "same_site",
+                  id: hit.id,
+                  site: hit.site || "",
+                  title: hit.title || "",
+                  summary: hit.summary || "",
+                  body_md: hit.body_md || "",
+                  version: hit.version || 1,
+                  updated_at: hit.updated_at || 0,
+                }
+              : null,
+          });
+        }
+        const filename = String(p.filename || "").trim().toLowerCase();
+        const genericNames = new Set(["script.py", "main.py", "index.js", "script.sh", "script.js", "script.ts", "script.txt"]);
+        const isGeneric = genericNames.has(filename);
+        const siteMatches = (s) => (site ? String(s.site || "").toLowerCase() === site : !String(s.site || "").trim());
+        const exact =
+          (filename && !isGeneric && demo.sourceScripts.find((s) => siteMatches(s) && String(s.filename || "").toLowerCase() === filename)) ||
+          (title && demo.sourceScripts.find((s) => siteMatches(s) && String(s.title || "").toLowerCase() === title)) ||
+          null;
+        const sameSite = !exact && site
+          ? demo.sourceScripts.find((s) => String(s.site || "").toLowerCase() === site)
+          : null;
+        const hit = exact || sameSite;
+        return jsonResponse({
+          baseline: hit
+            ? {
+                kind: "source_code",
+                match_kind: exact ? "exact" : "same_site",
+                id: hit.id,
+                site: hit.site || "",
+                title: hit.title || "",
+                filename: hit.filename || "",
+                language: hit.language || "python",
+                description: hit.description || "",
+                code: hit.code || "",
+                version: hit.version || 1,
+                updated_at: hit.updated_at || 0,
+              }
+            : null,
+        });
       }
       if (seg[3] === "reveal") {
         if (!body.confirm) return jsonResponse({ detail: "需要二次确认" }, 400);
@@ -1841,6 +1944,88 @@
         categories: ["approval", "auth", "notification", "vault"],
       });
     }
+    if (seg[0] === "api" && seg[1] === "agent" && seg[2] === "runs" && seg[3] && seg[4] === "compact" && seg.length === 5 && method === "POST") {
+      const rid = seg[3];
+      const run = demo.runs.find((r) => r.id === rid);
+      if (!run) return jsonResponse({ detail: "Run not found" }, 404);
+      if (run.status === "running" || run.status === "waiting_for_human") {
+        return jsonResponse({ detail: "会话正在执行或等待人工确认中，请等待本轮结束后再手动压缩。" }, 409);
+      }
+      if (run.compaction && run.compaction.compaction_count >= 1) {
+        return jsonResponse({
+          ok: true,
+          compacted: false,
+          reason: "当前上下文较短或已完成压缩，暂无需再次压缩。",
+          compaction: clone(run.compaction),
+          usage: clone(run.usage || {}),
+        });
+      }
+      const ts = Date.now() / 1000;
+      const baseUsage = run.usage || {
+        prompt_tokens: 18400,
+        completion_tokens: 2600,
+        cached_tokens: 4200,
+        calls: 4,
+        last_turn_prompt_tokens: 16200,
+        context_window: 128000,
+        context_window_estimated: false,
+        estimated_cost_usd: 0.0425,
+      };
+      const preTokens = Math.max(3200, Number(baseUsage.last_turn_prompt_tokens || baseUsage.prompt_tokens || 18400));
+      const postTokens = Math.min(preTokens, Math.max(1800, Math.round(preTokens * 0.22)));
+      const compaction = {
+        summary: "【目标与约束】保持当前逆向与自动化分析进度。\n【已完成与关键结论】已完成关键页面抓取与接口结构确认。\n【待办与下一步】继续执行后续验证步骤。",
+        covered_message_count: 6,
+        compacted_turns: 2,
+        pre_tokens: preTokens,
+        post_tokens: postTokens,
+        trigger: "manual",
+        compaction_count: 1,
+        used_llm: true,
+        compacted_at: ts,
+      };
+      const nextUsage = {
+        ...baseUsage,
+        calls: Number(baseUsage.calls || 0) + 1,
+        last_turn_prompt_tokens: postTokens,
+        context_window: Number(baseUsage.context_window || 128000),
+      };
+      run.compaction = compaction;
+      run.usage = nextUsage;
+      emit("agent_event", { run_id: rid, kind: "context_compacted", ...compaction, ts });
+      emit("agent_event", {
+        run_id: rid,
+        kind: "usage",
+        reported: true,
+        last_turn_prompt_tokens: postTokens,
+        context_window: nextUsage.context_window,
+        context_window_estimated: Boolean(nextUsage.context_window_estimated),
+        totals: clone(nextUsage),
+        ts,
+      });
+      return jsonResponse({ ok: true, compacted: true, compaction: clone(compaction), usage: clone(nextUsage) });
+    }
+    if (seg[1] === "agent" && seg[2] === "runs" && seg[3] && seg[4] === "steer" && seg[5] && method === "DELETE") {
+      const rid = seg[3];
+      const sid = seg[5];
+      if (!demo.pendingSteers) demo.pendingSteers = new Map();
+      const entry = demo.pendingSteers.get(sid);
+      if (!entry || entry.runId !== rid) {
+        return jsonResponse({ detail: "该插话已生效或已取消，无法撤回。" }, 409);
+      }
+      clearTimeout(entry.timer);
+      demo.pendingSteers.delete(sid);
+      emit("agent_event", { run_id: rid, kind: "steer_dropped", steer_ids: [sid], reason: "user_cancelled", ts: Date.now() / 1000 });
+      return jsonResponse({
+        ok: true,
+        run_id: rid,
+        steer_id: sid,
+        content: entry.content,
+        references: entry.references || [],
+        attachments: entry.attachments || [],
+        remaining: Array.from(demo.pendingSteers.values()).filter((x) => x.runId === rid).length,
+      });
+    }
     if (seg[1] === "agent" && seg[2] === "runs" && seg[3] && seg[4] === "steer" && method === "POST") {
       const rid = seg[3];
       const steerId = randomId("steer_");
@@ -1852,11 +2037,15 @@
       if (!content) return jsonResponse({ detail: "插话内容不能为空" }, 400);
       const ts = Date.now() / 1000;
       const attField = attached.length ? { attachments: clone(attached) } : {};
+      if (!demo.pendingSteers) demo.pendingSteers = new Map();
       emit("agent_event", { run_id: rid, kind: "user_steer", steer_id: steerId, content, queued: true, ts, ...attField });
-      setTimeout(() => {
+      const timer = setTimeout(() => {
+        if (!demo.pendingSteers || !demo.pendingSteers.has(steerId)) return;
+        demo.pendingSteers.delete(steerId);
         emit("agent_event", { run_id: rid, kind: "steer_applied", steer_ids: [steerId], count: 1, content, ts: Date.now() / 1000, ...attField });
-      }, 350);
-      return jsonResponse({ ok: true, run_id: rid, steer_id: steerId, queued: 1 });
+      }, 900);
+      demo.pendingSteers.set(steerId, { runId: rid, content, attachments: clone(attached), references: [], timer });
+      return jsonResponse({ ok: true, run_id: rid, steer_id: steerId, queued: 1, attachments: clone(attached), references: [] });
     }
     if (route === "/api/system/docker/up") return jsonResponse({ ok: true, note: "演示环境不会执行 docker compose。" });
     if (route === "/api/system/rea/log") {
@@ -1984,6 +2173,42 @@
       return jsonResponse({ imported: lines.length, proxies: clone(demo.proxies) });
     }
     if (route === "/api/proxies/check-batch") return jsonResponse({ checked: demo.proxies.length, ok: demo.proxies.length - 1 });
+    if (route === "/api/proxies/dedupe-exit-ip" && method === "POST") {
+      const qs = new URLSearchParams(String(path).split("?")[1] || "");
+      const dryRun = qs.get("dry_run") === "true" || qs.get("dry_run") === "1" || Boolean(body && body.dry_run);
+      const statusRank = (s) => (s === "active" ? 0 : s === "ready" || s === "ok" ? 1 : s === "pending" ? 2 : 3);
+      const byIp = new Map();
+      for (const p of demo.proxies) {
+        const ip = String(p.last_exit_ip || "").trim().toLowerCase();
+        if (!ip || p.kind === "ghostproxies_key") continue;
+        if (!byIp.has(ip)) byIp.set(ip, []);
+        byIp.get(ip).push(p);
+      }
+      const removeIds = new Set();
+      let groups = 0;
+      for (const list of byIp.values()) {
+        if (list.length <= 1) continue;
+        groups += 1;
+        list.sort(
+          (a, b) =>
+            statusRank(a.status) - statusRank(b.status) ||
+            ((a.last_latency_ms > 0 ? a.last_latency_ms : 999999) - (b.last_latency_ms > 0 ? b.last_latency_ms : 999999))
+        );
+        for (let i = 1; i < list.length; i += 1) removeIds.add(list[i].id);
+      }
+      if (!dryRun && removeIds.size > 0) {
+        demo.proxies = demo.proxies.filter((p) => !removeIds.has(p.id));
+      }
+      return jsonResponse({
+        ok: true,
+        dry_run: dryRun,
+        removed: removeIds.size,
+        kept: byIp.size,
+        unique_ips: byIp.size,
+        groups,
+        removed_ids: Array.from(removeIds),
+      });
+    }
     if (route === "/api/proxies/allocate") {
       return jsonResponse({ slot: { slot_id: 1, mode: "proxy", geo_profile: { ip: "203.0.113.24", country_code: "SG", timezone: "Asia/Singapore" } } });
     }

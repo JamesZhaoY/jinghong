@@ -4,7 +4,7 @@ import { useEffect, useState } from "react";
 import { createRoot } from "react-dom/client";
 import "@/styles/tokens.css";
 import { post } from "@/lib/api";
-import { Eye, EyeOff } from "lucide-react";
+import { Check, Eye, EyeOff } from "lucide-react";
 
 const VERSION = String((window as any).__JINGHONG_VERSION__ ?? "");
 
@@ -93,15 +93,29 @@ function LoginPage() {
           </button>
         </div>
 
-        <label className="mt-3 flex items-center gap-2 text-[10.5px] text-tx3">
-          <input
-            type="checkbox"
-            checked={remember}
-            onChange={(e) => setRemember(e.target.checked)}
-            className="h-3.5 w-3.5 accent-[var(--accent)]"
-          />
-          {bilingual("在此设备上保持登录 30 天", "Keep me signed in for 30 days")}
-        </label>
+        <div
+          onClick={() => setRemember((v) => !v)}
+          className="mt-3 flex cursor-pointer select-none items-center gap-2 text-[10.5px] text-tx3 hover:text-tx2"
+        >
+          <button
+            type="button"
+            role="checkbox"
+            aria-checked={remember}
+            aria-label={bilingual("在此设备上保持登录 30 天", "Keep me signed in for 30 days")}
+            onClick={(e) => {
+              e.stopPropagation();
+              setRemember((v) => !v);
+            }}
+            className={`grid h-4 w-4 shrink-0 place-items-center rounded-[4px] border transition-colors outline-none ${
+              remember
+                ? "border-accent bg-accent text-[color:var(--btn-primary-fg)]"
+                : "border-line-strong bg-bg hover:border-tx3/70"
+            }`}
+          >
+            {remember && <Check size={11} strokeWidth={2.6} />}
+          </button>
+          <span>{bilingual("在此设备上保持登录 30 天", "Keep me signed in for 30 days")}</span>
+        </div>
 
         {error && (
           <p role="alert" className="mt-3 rounded-md border border-danger/25 bg-danger/10 px-2 py-1.5 text-[11px] text-danger">
@@ -112,7 +126,7 @@ function LoginPage() {
         <button
           type="submit"
           disabled={busy || !password}
-          className="mt-4 h-9 w-full rounded-md bg-[linear-gradient(180deg,#8794f5,#6f7de9)] text-[12px] font-semibold text-[#0b0c16] transition disabled:opacity-50"
+          className="mt-4 h-9 w-full rounded-md bg-[image:var(--btn-primary-bg)] text-[12px] font-semibold text-[color:var(--btn-primary-fg)] transition hover:brightness-105 disabled:opacity-50"
         >
           {busy ? bilingual("正在登录…", "Signing in…") : bilingual("登录", "Sign in")}
         </button>

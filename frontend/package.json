@@ -1,11 +1,13 @@
 {
   "name": "jinghong-frontend",
   "private": true,
-  "version": "1.7.4",
+  "version": "1.7.5",
   "type": "module",
   "scripts": {
     "dev": "vite",
     "typecheck": "tsc --noEmit",
+    "test": "vitest run",
+    "test:watch": "vitest",
     "build": "tsc --noEmit && vite build",
     "build:demo": "tsc --noEmit && cross-env VITE_DEMO=1 vite build",
     "preview": "vite preview"
@@ -37,7 +39,8 @@
     "cross-env": "^7.0.3",
     "tailwindcss": "^4.1.11",
     "typescript": "^5.7.3",
-    "vite": "^6.0.7"
+    "vite": "^6.0.7",
+    "vitest": "^3.2.7"
   },
   "allowScripts": {
     "esbuild@0.25.12": true

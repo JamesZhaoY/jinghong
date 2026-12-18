@@ -3,6 +3,15 @@ import { create } from "zustand";
 import { get, listOf, patch, post, del } from "@/lib/api";
 import type { Folder, RunMeta } from "@/lib/types";
 
+const runRemovedListeners = new Set<(runId: string) => void>();
+
+export function onRunRemoved(listener: (runId: string) => void): () => void {
+  runRemovedListeners.add(listener);
+  return () => {
+    runRemovedListeners.delete(listener);
+  };
+}
+
 interface RunsState {
   runs: RunMeta[];
   folders: Folder[];
@@ -58,6 +67,13 @@ export const useRuns = create<RunsState>((set, get_) => ({
   },
   removeRun: async (runId) => {
     await del(`/api/agent/runs/${encodeURIComponent(runId)}`);
+    for (const listener of runRemovedListeners) {
+      try {
+        listener(runId);
+      } catch {
+        /* ignore */
+      }
+    }
     set((s) => ({ runs: s.runs.filter((r) => r.id !== runId) }));
   },
   autoTitle: async (runId) => {

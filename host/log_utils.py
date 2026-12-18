@@ -28,7 +28,7 @@ _MAX_MSG_CHARS = 200
 _SECRET_REPLACERS = (
     (re.compile(r"(?i)(bearer\s+)[A-Za-z0-9._\-]+"), r"\1[redacted]"),
     (
-        re.compile(r"(?i)((?:api[_-]?key|access[_-]?token|token|password|passwd|secret)=)[^&\s\"']+"),
+        re.compile(r"(?i)((?:api[_-]?key|access[_-]?token|token|password|passwd|secret|\bkey)=)[^&\s\"']+"),
         r"\1[redacted]",
     ),
     (re.compile(r"(?i)(//[^/\s:@]+:)[^@\s/]+(@)"), r"\1[redacted]\2"),

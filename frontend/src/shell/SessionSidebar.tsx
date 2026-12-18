@@ -321,7 +321,7 @@ export function SessionSidebar() {
         <button
           type="button"
           onClick={() => createTask()}
-          className="flex h-[31px] items-center justify-center gap-1.5 rounded-lg bg-[linear-gradient(180deg,#8794f5,#6f7de9)] text-[12px] font-semibold text-[#0b0c16] shadow-[inset_0_1px_0_rgba(255,255,255,.18)] hover:brightness-105"
+          className="flex h-[31px] items-center justify-center gap-1.5 rounded-lg bg-[image:var(--btn-primary-bg)] text-[12px] font-semibold text-[color:var(--btn-primary-fg)] shadow-[inset_0_1px_0_rgba(255,255,255,.18)] hover:brightness-105"
         >
           <Plus size={14} strokeWidth={2} />
           {tr("新建任务")}
@@ -422,7 +422,7 @@ export function SessionSidebar() {
             <button type="button" className="h-7 rounded-[7px] border border-line-strong px-3 text-[11.5px] text-tx2" onClick={() => setRenaming(null)}>
               {tr("取消")}
             </button>
-            <button type="button" className="h-7 rounded-[7px] bg-accent px-3 text-[11.5px] font-medium text-[#0b0c16]" onClick={commitRename}>
+            <button type="button" className="h-7 rounded-[7px] bg-accent px-3 text-[11.5px] font-medium text-[color:var(--btn-primary-fg)]" onClick={commitRename}>
               {tr("保存")}
             </button>
           </>
@@ -449,7 +449,7 @@ export function SessionSidebar() {
             <button type="button" className="h-7 rounded-[7px] border border-line-strong px-3 text-[11.5px] text-tx2" onClick={() => setFolderDialog(false)}>
               {tr("取消")}
             </button>
-            <button type="button" className="h-7 rounded-[7px] bg-accent px-3 text-[11.5px] font-medium text-[#0b0c16]" onClick={submitFolder}>
+            <button type="button" className="h-7 rounded-[7px] bg-accent px-3 text-[11.5px] font-medium text-[color:var(--btn-primary-fg)]" onClick={submitFolder}>
               {tr("创建")}
             </button>
           </>

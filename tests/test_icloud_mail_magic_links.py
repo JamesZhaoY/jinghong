@@ -214,6 +214,18 @@ def test_fetch_icloud_pickup_consumes_html_links_sender_hme_and_errors(
         async def __aexit__(self, *args: Any) -> None:
             return None
 
+        def stream(self, method: str, url: str, params: dict[str, Any] | None = None, headers: dict[str, str] | None = None):
+            client = self
+
+            class _StreamCtx:
+                async def __aenter__(self) -> httpx.Response:
+                    return await client.get(url, params=params, headers=headers)
+
+                async def __aexit__(self, *args: Any) -> None:
+                    return None
+
+            return _StreamCtx()
+
         async def get(self, url: str, params: dict[str, Any] | None = None, headers: dict[str, str] | None = None) -> httpx.Response:
             c = mode["case"]
             if c == "html_and_links":
@@ -488,6 +500,18 @@ def test_fetch_icloud_prime_inbox_endpoint_consumes_html_and_handles_timeout(
 
         async def __aexit__(self, *args: Any) -> None:
             return None
+
+        def stream(self, method: str, url: str, params: dict[str, Any] | None = None, headers: dict[str, str] | None = None):
+            client = self
+
+            class _StreamCtx:
+                async def __aenter__(self) -> httpx.Response:
+                    return await client.get(url, params=params, headers=headers)
+
+                async def __aexit__(self, *args: Any) -> None:
+                    return None
+
+            return _StreamCtx()
 
         async def get(self, url: str, params: dict[str, Any] | None = None, headers: dict[str, str] | None = None) -> httpx.Response:
             assert url.endswith("/api/inbox")
