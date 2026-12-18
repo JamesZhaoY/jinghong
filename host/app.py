@@ -2525,6 +2525,7 @@ def create_workbench_app(data_dir: Path | None = None) -> FastAPI:
                 "usage": dict(active.usage_totals),
                 "checkpoint": dict(active.checkpoint) if isinstance(active.checkpoint, dict) else active.checkpoint,
                 "workflow_plan": dict(active.workflow_plan) if isinstance(active.workflow_plan, dict) else active.workflow_plan,
+                "compaction": dict(active.context_compaction) if isinstance(active.context_compaction, dict) else {},
             }
 
             def _build_active() -> dict[str, Any]:
@@ -2544,6 +2545,7 @@ def create_workbench_app(data_dir: Path | None = None) -> FastAPI:
                         "events": sliced_evs,
                         "checkpoint": active_snap["checkpoint"],
                         "workflow_plan": active_snap["workflow_plan"],
+                        "compaction": active_snap["compaction"],
                         "messages": sliced_msgs if include_messages else [],
                     },
                     secret_pairs,
@@ -2560,6 +2562,7 @@ def create_workbench_app(data_dir: Path | None = None) -> FastAPI:
                     "usage": active_snap["usage"],
                     "checkpoint": bundle["checkpoint"],
                     "workflow_plan": bundle["workflow_plan"],
+                    "compaction": bundle["compaction"],
                     "history_window": history_window,
                 }
                 if include_messages:
@@ -2587,6 +2590,7 @@ def create_workbench_app(data_dir: Path | None = None) -> FastAPI:
                     "events": sliced_evs,
                     "checkpoint": saved.get("checkpoint") or {},
                     "workflow_plan": saved.get("workflow_plan") or {},
+                    "compaction": saved.get("compaction") or {},
                     "messages": sliced_msgs if include_messages else [],
                 },
                 secret_pairs,
@@ -2594,6 +2598,7 @@ def create_workbench_app(data_dir: Path | None = None) -> FastAPI:
             saved["events"] = bundle["events"]
             saved["checkpoint"] = bundle["checkpoint"]
             saved["workflow_plan"] = bundle["workflow_plan"]
+            saved["compaction"] = bundle["compaction"]
             saved["history_window"] = history_window
             if include_messages and "messages" in saved:
                 saved["messages"] = bundle["messages"]
@@ -2818,6 +2823,21 @@ def create_workbench_app(data_dir: Path | None = None) -> FastAPI:
             msg = str(exc)
             status_code = 409 if ("已生效" in msg or "已取消" in msg or "正在结束" in msg) else 400
             raise HTTPException(status_code=status_code, detail=msg) from exc
+
+    @app.post("/api/agent/runs/{run_id}/compact")
+    async def agent_compact_context(
+        run_id: str, payload: AgentAutoTitlePayload | None = None
+    ) -> dict[str, Any]:
+        try:
+            res = await orchestrator.compact_run_context(
+                run_id, provider_id=payload.provider_id if payload else ""
+            )
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail="Run not found") from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        secret_pairs = store.get_vault_secret_pairs() + store.get_provider_secret_pairs()
+        return redact_secret_values(res, secret_pairs)
 
     @app.post("/api/agent/runs/{run_id}/resume")
     async def agent_resume(run_id: str, payload: AgentResumePayload) -> dict[str, Any]:

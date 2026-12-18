@@ -393,4 +393,90 @@ describe("events live vs replay parity", () => {
     expect(liveRec.planRounds[0]?.endedAt).toBe(150);
     expect(replayRec.planRounds[0]?.endedAt).toBe(150);
   });
+
+  it("maintains live vs replay parity for context_compacted and savedCompaction", () => {
+    const events = [
+      { kind: "user_message", ts: 100, event_seq: 1, content: "长对话任务" },
+      {
+        kind: "context_compacted",
+        ts: 120,
+        event_seq: 2,
+        summary: "【目标与约束】完成自动压缩验证。",
+        covered_message_count: 14,
+        compacted_turns: 4,
+        pre_tokens: 96000,
+        post_tokens: 18500,
+        trigger: "auto",
+        compaction_count: 1,
+        used_llm: true,
+        compacted_at: 120,
+      },
+      { kind: "assistant_message", ts: 130, event_seq: 3, content: "继续完成。" },
+      { kind: "status_change", ts: 131, event_seq: 4, status: "completed" },
+    ];
+
+    let live = emptySlice();
+    let sawAutoNotify = false;
+    for (const ev of events) {
+      const res = applyLiveEvent(live, ev);
+      live = res.next;
+      if (ev.kind === "context_compacted" && res.notify?.message) sawAutoNotify = true;
+    }
+    const replayed = buildReplaySlice({
+      runId: "run_cmp_parity",
+      events,
+      messages: [
+        { role: "user", content: "长对话任务", ts: 100 },
+        { role: "assistant", content: "继续完成。", ts: 130 },
+      ],
+      status: "completed",
+    });
+
+    expect(sawAutoNotify).toBe(true);
+    expect(live.compaction).toEqual(replayed.compaction);
+    expect(live.compaction?.coveredMessages).toBe(14);
+    expect(live.compaction?.preTokens).toBe(96000);
+    expect(live.compaction?.postTokens).toBe(18500);
+    expect(live.compaction?.trigger).toBe("auto");
+
+    // Replaying with savedCompaction only (when old events were trimmed) still hydrates compaction
+    const replayedSavedOnly = buildReplaySlice({
+      runId: "run_cmp_saved",
+      events: [{ kind: "status_change", ts: 200, event_seq: 50, status: "completed" }],
+      savedCompaction: {
+        summary: "【持久化摘要】保留关键结论",
+        covered_message_count: 28,
+        compacted_turns: 8,
+        pre_tokens: 102000,
+        post_tokens: 16000,
+        trigger: "manual",
+        compaction_count: 2,
+        used_llm: true,
+        compacted_at: 190,
+      },
+      status: "completed",
+    });
+    expect(replayedSavedOnly.compaction?.compactionCount).toBe(2);
+    expect(replayedSavedOnly.compaction?.coveredMessages).toBe(28);
+    expect(replayedSavedOnly.compaction?.trigger).toBe("manual");
+
+    // Stale context_compacted event with lower compactionCount must NOT regress state or emit toast
+    const staleRes = applyLiveEvent(replayedSavedOnly, {
+      kind: "context_compacted",
+      ts: 150,
+      event_seq: 51,
+      summary: "stale summary",
+      covered_message_count: 28,
+      compacted_turns: 8,
+      pre_tokens: 90000,
+      post_tokens: 18000,
+      trigger: "auto",
+      compaction_count: 1,
+      used_llm: true,
+      compacted_at: 150,
+    });
+    expect(staleRes.next.compaction?.compactionCount).toBe(2);
+    expect(staleRes.next.compaction?.summary).toBe("【持久化摘要】保留关键结论");
+    expect(staleRes.notify).toBeUndefined();
+  });
 });

@@ -15,6 +15,8 @@ import {
   Layers,
   ListChecks,
   ListTree,
+  Loader2,
+  Minimize2,
   Play,
   Radio,
   RotateCcw,
@@ -408,6 +410,9 @@ export function ChatInspector({ sheet = false }: { sheet?: boolean }) {
           const hasBudget = Boolean(
             limits && ((limits.max_steps ?? 0) > 0 || (limits.max_tokens ?? 0) > 0 || (limits.max_cost_usd ?? 0) > 0)
           );
+          const compaction = slice?.compaction ?? null;
+          const compacting = Boolean(slice?.compacting);
+          const runBusy = slice?.status === "running" || slice?.status === "waiting_for_human";
           return (
             <>
               <div className="flex items-center justify-between px-1 py-1.5 text-[9.5px] uppercase tracking-wide text-tx3">
@@ -473,6 +478,35 @@ export function ChatInspector({ sheet = false }: { sheet?: boolean }) {
                       <b className="font-mono text-tx2">${Number(limits.max_cost_usd).toFixed(2)}</b>
                     </div>
                   )}
+                </div>
+              )}
+              {runId && (
+                <div className="mt-2 rounded-md border border-line bg-bg/60 px-2 py-2">
+                  <div className="flex items-center justify-between gap-1 text-[10px]">
+                    <span className="font-medium text-tx2">{tr("上下文压缩")}</span>
+                    {compaction && (
+                      <span className="font-mono text-[9.5px] text-accent">
+                        {tr("已折叠 {0} 条 · ×{1}", compaction.coveredMessages, compaction.compactionCount)}
+                      </span>
+                    )}
+                  </div>
+                  <p className="mt-1 text-[9.5px] leading-relaxed text-tx3">
+                    {tr("自动触发阈值约 80%，也可在此手动压缩较早历史以释放上下文窗口。")}
+                  </p>
+                  <button
+                    type="button"
+                    disabled={runBusy || compacting}
+                    title={runBusy ? tr("任务执行中，请等待本轮结束后再手动压缩") : tr("将较早对话压缩为摘要，释放上下文窗口")}
+                    onClick={() => void useEvents.getState().compactContext(runId)}
+                    className="mt-1.5 inline-flex h-[25px] w-full items-center justify-center gap-1 rounded-md border border-accent/35 bg-accent/10 px-2 text-[10px] font-medium text-accent transition-colors hover:bg-accent/18 disabled:opacity-45"
+                  >
+                    {compacting ? (
+                      <Loader2 size={11} className="animate-spin" />
+                    ) : (
+                      <Minimize2 size={11} strokeWidth={1.7} />
+                    )}
+                    <span>{compacting ? tr("压缩中…") : tr("压缩上下文")}</span>
+                  </button>
                 </div>
               )}
               <p className="px-1 pt-2.5 text-[9.5px] leading-relaxed text-tx3">

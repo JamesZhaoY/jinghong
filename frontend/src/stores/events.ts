@@ -12,9 +12,11 @@ import {
 } from "./events/deltaBatcher";
 import {
   eventKeyOf,
+  isFresherCompaction,
   isFresherWorkflowPlan,
   lastAssistant,
   nowTs,
+  readContextCompaction,
   readEventSeq,
   readWorkflowPlan,
 } from "./events/parsers";
@@ -24,6 +26,7 @@ import { emptySlice, terminalStatuses, type EventsState } from "./events/types";
 
 export type {
   BrowserPreviewState,
+  ContextCompactionInfo,
   EventsState,
   HistoryWindow,
   PlanRound,
@@ -375,6 +378,7 @@ export const useEvents = create<EventsState>((set, get) => ({
     rawHistoryWindow,
     updatedAt,
     savedWorkflowPlan,
+    savedCompaction,
   ) => {
     dropPendingDeltas(runId);
     clearSeenForRun(runId);
@@ -389,6 +393,7 @@ export const useEvents = create<EventsState>((set, get) => ({
       rawHistoryWindow,
       updatedAt,
       savedWorkflowPlan,
+      savedCompaction,
       prevSlice: get().byRun[runId],
       onSeenEvent: (ev) => {
         rememberSeenKey(eventKeyOf(runId, ev));
@@ -401,6 +406,94 @@ export const useEvents = create<EventsState>((set, get) => ({
         [runId]: nextSlice,
       },
     }));
+  },
+  compactContext: async (runId) => {
+    if (!runId) return false;
+    const current = get().byRun[runId];
+    if (current?.compacting) return false;
+    if (current?.status === "running" || current?.status === "waiting_for_human") {
+      toast(tr("会话正在执行中，请等待本轮结束后再手动压缩"), true);
+      return false;
+    }
+    set((s) => {
+      const cur = s.byRun[runId] ?? emptySlice();
+      return { byRun: { ...s.byRun, [runId]: { ...cur, compacting: true } } };
+    });
+    try {
+      const res = await post<{
+        ok?: boolean;
+        compacted?: boolean;
+        reason?: string;
+        compaction?: unknown;
+        usage?: Record<string, unknown>;
+      }>(`/api/agent/runs/${encodeURIComponent(runId)}/compact`, {});
+      const parsed = readContextCompaction(res?.compaction);
+      if (res?.compacted && parsed) {
+        set((s) => {
+          const cur = s.byRun[runId] ?? emptySlice();
+          const u = res.usage;
+          const nextCompaction = isFresherCompaction(parsed, cur.compaction) ? parsed : cur.compaction;
+          const nextUsage = (() => {
+            if (!u) return cur.usage;
+            const finiteNonNeg = (val: unknown, fallback: number) => {
+              const n = Number(val);
+              return Number.isFinite(n) && n >= 0 ? n : fallback;
+            };
+            const finitePos = (val: unknown, fallback: number) => {
+              const n = Number(val);
+              return Number.isFinite(n) && n > 0 ? n : fallback;
+            };
+            return {
+              ...cur.usage,
+              prompt_tokens: finiteNonNeg(u.prompt_tokens, cur.usage.prompt_tokens),
+              completion_tokens: finiteNonNeg(u.completion_tokens, cur.usage.completion_tokens),
+              cached_tokens: finiteNonNeg(u.cached_tokens, cur.usage.cached_tokens),
+              calls: finiteNonNeg(u.calls, cur.usage.calls),
+              last_turn_prompt_tokens: finitePos(u.last_turn_prompt_tokens, cur.usage.last_turn_prompt_tokens),
+              context_window: finitePos(u.context_window, cur.usage.context_window),
+              context_window_estimated:
+                typeof u.context_window_estimated === "boolean"
+                  ? u.context_window_estimated
+                  : cur.usage.context_window_estimated,
+              estimated_cost_usd:
+                typeof u.estimated_cost_usd === "number" && Number.isFinite(u.estimated_cost_usd)
+                  ? u.estimated_cost_usd
+                  : cur.usage.estimated_cost_usd,
+              ...(u.budget_limits && typeof u.budget_limits === "object"
+                ? { budget_limits: u.budget_limits as typeof cur.usage.budget_limits }
+                : {}),
+            };
+          })();
+          return {
+            byRun: {
+              ...s.byRun,
+              [runId]: {
+                ...cur,
+                compaction: nextCompaction,
+                usage: nextUsage,
+              },
+            },
+          };
+        });
+        toast(tr("已完成上下文压缩（折叠 {0} 条历史）", parsed.coveredMessages));
+        return true;
+      }
+      const noopReason =
+        res?.reason === "当前上下文较短或已完成压缩，暂无需再次压缩。"
+          ? tr("当前上下文较短或已完成压缩，暂无需再次压缩。")
+          : tr("当前上下文较短，暂无需压缩。");
+      toast(noopReason);
+      return false;
+    } catch (error) {
+      toast(error instanceof Error ? error.message : tr("上下文压缩失败"), true);
+      return false;
+    } finally {
+      set((s) => {
+        const cur = s.byRun[runId];
+        if (!cur || !cur.compacting) return s;
+        return { byRun: { ...s.byRun, [runId]: { ...cur, compacting: false } } };
+      });
+    }
   },
   prependHistory: (runId, raw, messages, rawHistoryWindow, opts) => {
     const cur = get().byRun[runId];

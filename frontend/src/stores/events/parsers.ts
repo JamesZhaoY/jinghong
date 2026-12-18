@@ -23,6 +23,7 @@ import type {
   WorkflowStallInfo,
 } from "@/lib/types";
 import type {
+  ContextCompactionInfo,
   HistoryWindow,
   RawHistoryWindow,
   RawRunToolSummary,
@@ -819,4 +820,40 @@ export function ensureStepForEvent(
   };
   baseSteps.push(fresh);
   return { steps: baseSteps, index: baseSteps.length - 1 };
+}
+
+export function readContextCompaction(raw: unknown): ContextCompactionInfo | null {
+  if (!raw || typeof raw !== "object") return null;
+  const r = raw as Record<string, unknown>;
+  const summary = String(r.summary ?? "").trim();
+  const coveredMessages = Math.max(0, Number(r.covered_message_count ?? r.coveredMessages ?? 0) || 0);
+  if (!summary && coveredMessages <= 0) return null;
+  const rawTrigger = String(r.trigger ?? "auto");
+  const trigger: ContextCompactionInfo["trigger"] =
+    rawTrigger === "manual" || rawTrigger === "overflow_recovery" ? rawTrigger : "auto";
+  return {
+    summary,
+    coveredMessages,
+    compactedTurns: Math.max(0, Number(r.compacted_turns ?? r.compactedTurns ?? 0) || 0),
+    preTokens: Math.max(0, Number(r.pre_tokens ?? r.preTokens ?? 0) || 0),
+    postTokens: Math.max(0, Number(r.post_tokens ?? r.postTokens ?? 0) || 0),
+    trigger,
+    compactionCount: Math.max(1, Number(r.compaction_count ?? r.compactionCount ?? 1) || 1),
+    usedLlm: r.used_llm !== undefined ? Boolean(r.used_llm) : r.usedLlm !== undefined ? Boolean(r.usedLlm) : true,
+    compactedAt: Number(r.compacted_at ?? r.compactedAt ?? r.ts ?? 0) || 0,
+  };
+}
+
+export function isFresherCompaction(
+  next: ContextCompactionInfo,
+  cur: ContextCompactionInfo | null | undefined,
+): boolean {
+  if (!cur) return true;
+  if (next.compactionCount !== cur.compactionCount) {
+    return next.compactionCount > cur.compactionCount;
+  }
+  if (next.coveredMessages !== cur.coveredMessages) {
+    return next.coveredMessages > cur.coveredMessages;
+  }
+  return next.compactedAt > cur.compactedAt;
 }

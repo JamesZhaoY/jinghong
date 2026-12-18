@@ -21,6 +21,7 @@ import {
   defaultStopReasonForStatus,
   ensureStepForEvent,
   extractToolReference,
+  isFresherCompaction,
   isFresherWorkflowPlan,
   mergeChatAttachments,
   mergeChatReferences,
@@ -32,6 +33,7 @@ import {
   nowTs,
   parseOperatorReferences,
   readCheckpoint,
+  readContextCompaction,
   readEventSeq,
   readReferenceRequest,
   readToolPlanBatch,
@@ -44,13 +46,14 @@ import {
   stripOperatorNote,
   syncTurnDerived,
 } from "./parsers";
-import { terminalStatuses, type RunSlice } from "./types";
+import { terminalStatuses, type ContextCompactionInfo, type RunSlice } from "./types";
 
 export interface ControlEventState {
   status: RunStatus;
   stopReason: StopReasonInfo | null;
   lastBudgetMessage: string;
   workflowPlan: WorkflowPlan | null;
+  compaction: ContextCompactionInfo | null;
   toolPlans: ToolPlanBatch[];
   validationReport: TaskValidationReport | null;
   workflowStall: WorkflowStallInfo | null;
@@ -146,6 +149,13 @@ export function reduceControlEvent(
       const parsedStall = readWorkflowStall(ev);
       if (parsedStall) {
         state.workflowStall = parsedStall;
+      }
+      break;
+    }
+    case "context_compacted": {
+      const parsed = readContextCompaction(ev);
+      if (parsed && isFresherCompaction(parsed, state.compaction)) {
+        state.compaction = parsed;
       }
       break;
     }
@@ -309,6 +319,7 @@ export function applyLiveEvent(
     stopReason: cur.stopReason ?? null,
     lastBudgetMessage: cur.lastBudgetMessage ?? "",
     workflowPlan: cur.workflowPlan,
+    compaction: cur.compaction ?? null,
     toolPlans: cur.toolPlans ?? [],
     validationReport: cur.validationReport ?? null,
     workflowStall: cur.workflowStall ?? null,
@@ -874,6 +885,21 @@ export function applyLiveEvent(
       if (t) t.streaming = false;
       break;
     }
+    case "context_compacted": {
+      const parsed = readContextCompaction(ev);
+      if (parsed && isFresherCompaction(parsed, cur.compaction)) {
+        if (parsed.trigger === "overflow_recovery") {
+          notify = {
+            message: tr("上下文超限，已自动压缩较早历史并重试（折叠 {0} 条）", parsed.coveredMessages),
+          };
+        } else if (parsed.trigger === "auto") {
+          notify = {
+            message: tr("已自动压缩较早上下文（折叠 {0} 条历史）", parsed.coveredMessages),
+          };
+        }
+      }
+      break;
+    }
     default:
       break;
   }
@@ -933,6 +959,7 @@ export function applyLiveEvent(
       toolCallsCount,
       checkpoint,
       workflowPlan: control.workflowPlan,
+      compaction: control.compaction,
       toolPlans: control.toolPlans,
       validationReport: control.validationReport,
       workflowStall: control.workflowStall,

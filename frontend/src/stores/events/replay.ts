@@ -24,6 +24,7 @@ import {
   normalizeOneChatReference,
   parseOperatorReferences,
   readCheckpoint,
+  readContextCompaction,
   readReferenceRequest,
   readToolPlanBatch,
   readWorkflowPlan,
@@ -55,6 +56,7 @@ export interface ReplayInput {
   rawHistoryWindow?: RawHistoryWindow;
   updatedAt?: number;
   savedWorkflowPlan?: unknown;
+  savedCompaction?: unknown;
   prevSlice?: RunSlice;
   onSeenEvent?: (ev: any) => void;
 }
@@ -72,6 +74,7 @@ export function buildReplaySlice(input: ReplayInput): RunSlice {
     rawHistoryWindow,
     updatedAt,
     savedWorkflowPlan,
+    savedCompaction,
     prevSlice,
     onSeenEvent,
   } = input;
@@ -92,6 +95,7 @@ export function buildReplaySlice(input: ReplayInput): RunSlice {
     stopReason: null,
     lastBudgetMessage: "",
     workflowPlan: readWorkflowPlan(savedWorkflowPlan),
+    compaction: readContextCompaction(savedCompaction),
     toolPlans: [],
     validationReport: null,
     workflowStall: null,
@@ -677,6 +681,7 @@ export function buildReplaySlice(input: ReplayInput): RunSlice {
     activity: control.activity,
     checkpoint: checkpoint && checkpoint.savedAt >= latestRequestAt ? checkpoint : null,
     workflowPlan: control.workflowPlan,
+    compaction: control.compaction,
     toolPlans: control.toolPlans,
     validationReport: control.validationReport,
     workflowStall: terminalStatuses.has(runStatus) ? null : control.workflowStall,

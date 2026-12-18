@@ -21,6 +21,18 @@ export interface TaskCheckpoint {
   savedAt: number;
 }
 
+export interface ContextCompactionInfo {
+  summary: string;
+  coveredMessages: number;
+  compactedTurns: number;
+  preTokens: number;
+  postTokens: number;
+  trigger: "auto" | "manual" | "overflow_recovery";
+  compactionCount: number;
+  usedLlm: boolean;
+  compactedAt: number;
+}
+
 export interface PlanRound {
   index: number;
   goal: string;
@@ -120,6 +132,8 @@ export interface RunSlice {
   pendingProposals: number;
   checkpoint: TaskCheckpoint | null;
   workflowPlan: WorkflowPlan | null;
+  compaction: ContextCompactionInfo | null;
+  compacting?: boolean;
   planActionBusy: { stepId: string; action: "focus" | "skip" | "retry" } | null;
   toolPlans: ToolPlanBatch[];
   validationReport: TaskValidationReport | null;
@@ -163,8 +177,10 @@ export interface EventsState {
     checkpoint?: unknown,
     historyWindow?: RawHistoryWindow,
     updatedAt?: number,
-    workflowPlan?: unknown
+    workflowPlan?: unknown,
+    savedCompaction?: unknown
   ) => void;
+  compactContext: (runId: string) => Promise<boolean>;
   prependHistory: (
     runId: string,
     events: any[],
@@ -216,6 +232,7 @@ export const emptySlice = (): RunSlice => ({
   pendingProposals: 0,
   checkpoint: null,
   workflowPlan: null,
+  compaction: null,
   planActionBusy: null,
   toolPlans: [],
   validationReport: null,

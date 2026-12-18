@@ -1944,6 +1944,67 @@
         categories: ["approval", "auth", "notification", "vault"],
       });
     }
+    if (seg[0] === "api" && seg[1] === "agent" && seg[2] === "runs" && seg[3] && seg[4] === "compact" && seg.length === 5 && method === "POST") {
+      const rid = seg[3];
+      const run = demo.runs.find((r) => r.id === rid);
+      if (!run) return jsonResponse({ detail: "Run not found" }, 404);
+      if (run.status === "running" || run.status === "waiting_for_human") {
+        return jsonResponse({ detail: "会话正在执行或等待人工确认中，请等待本轮结束后再手动压缩。" }, 409);
+      }
+      if (run.compaction && run.compaction.compaction_count >= 1) {
+        return jsonResponse({
+          ok: true,
+          compacted: false,
+          reason: "当前上下文较短或已完成压缩，暂无需再次压缩。",
+          compaction: clone(run.compaction),
+          usage: clone(run.usage || {}),
+        });
+      }
+      const ts = Date.now() / 1000;
+      const baseUsage = run.usage || {
+        prompt_tokens: 18400,
+        completion_tokens: 2600,
+        cached_tokens: 4200,
+        calls: 4,
+        last_turn_prompt_tokens: 16200,
+        context_window: 128000,
+        context_window_estimated: false,
+        estimated_cost_usd: 0.0425,
+      };
+      const preTokens = Math.max(3200, Number(baseUsage.last_turn_prompt_tokens || baseUsage.prompt_tokens || 18400));
+      const postTokens = Math.min(preTokens, Math.max(1800, Math.round(preTokens * 0.22)));
+      const compaction = {
+        summary: "【目标与约束】保持当前逆向与自动化分析进度。\n【已完成与关键结论】已完成关键页面抓取与接口结构确认。\n【待办与下一步】继续执行后续验证步骤。",
+        covered_message_count: 6,
+        compacted_turns: 2,
+        pre_tokens: preTokens,
+        post_tokens: postTokens,
+        trigger: "manual",
+        compaction_count: 1,
+        used_llm: true,
+        compacted_at: ts,
+      };
+      const nextUsage = {
+        ...baseUsage,
+        calls: Number(baseUsage.calls || 0) + 1,
+        last_turn_prompt_tokens: postTokens,
+        context_window: Number(baseUsage.context_window || 128000),
+      };
+      run.compaction = compaction;
+      run.usage = nextUsage;
+      emit("agent_event", { run_id: rid, kind: "context_compacted", ...compaction, ts });
+      emit("agent_event", {
+        run_id: rid,
+        kind: "usage",
+        reported: true,
+        last_turn_prompt_tokens: postTokens,
+        context_window: nextUsage.context_window,
+        context_window_estimated: Boolean(nextUsage.context_window_estimated),
+        totals: clone(nextUsage),
+        ts,
+      });
+      return jsonResponse({ ok: true, compacted: true, compaction: clone(compaction), usage: clone(nextUsage) });
+    }
     if (seg[1] === "agent" && seg[2] === "runs" && seg[3] && seg[4] === "steer" && seg[5] && method === "DELETE") {
       const rid = seg[3];
       const sid = seg[5];

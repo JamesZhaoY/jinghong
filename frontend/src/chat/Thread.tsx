@@ -9,12 +9,13 @@ import {
   ChevronUp,
   CircleStop,
   Loader2,
+  Minimize2,
   PauseCircle,
   Search,
   X,
 } from "lucide-react";
 import { useUi } from "@/stores/ui";
-import { useRunSlice } from "@/stores/events";
+import { useRunSlice, type ContextCompactionInfo } from "@/stores/events";
 import type { StopReasonInfo } from "@/lib/types";
 import { useTurnViews } from "./eventsView";
 import { loadOlderHistory } from "./runHistory";
@@ -93,6 +94,73 @@ function StopReasonBanner({ info }: { info: StopReasonInfo }) {
         <p className="mt-1 text-[11px] leading-relaxed text-tx3 [overflow-wrap:anywhere]">
           {info.hint}
         </p>
+      )}
+    </div>
+  );
+}
+
+function fmtCompactTokens(n: number): string {
+  if (!Number.isFinite(n) || n <= 0) return "0";
+  if (n < 1000) return String(Math.round(n));
+  if (n < 1_000_000) return `${(n / 1000).toFixed(n >= 100_000 ? 0 : 1)}k`;
+  return `${(n / 1_000_000).toFixed(2)}M`;
+}
+
+function ContextCompactionBanner({ info }: { info: ContextCompactionInfo }) {
+  const [open, setOpen] = useState(false);
+  const triggerLabel =
+    info.trigger === "overflow_recovery"
+      ? tr("超限自愈压缩")
+      : info.trigger === "manual"
+        ? tr("手动压缩上下文")
+        : tr("上下文已自动压缩");
+  const hasTokenDelta = info.preTokens > 0 && info.postTokens > 0;
+  const hasSummary = Boolean(info.summary);
+  const metaText = `${tr("已折叠前 {0} 条历史消息", info.coveredMessages)}${
+    hasTokenDelta ? ` · ${fmtCompactTokens(info.preTokens)} → ${fmtCompactTokens(info.postTokens)}` : ""
+  }${info.compactionCount > 1 ? ` · ×${info.compactionCount}` : ""}`;
+
+  const headerInner = (
+    <>
+      <div className="flex min-w-0 items-center gap-1.5">
+        <Minimize2 size={12} strokeWidth={1.8} className="shrink-0 text-accent" aria-hidden="true" />
+        <span className="shrink-0 whitespace-nowrap font-medium text-tx">{triggerLabel}</span>
+      </div>
+      <span className="min-w-[min(160px,100%)] flex-1 truncate text-[10.5px] text-tx3" title={metaText}>
+        {metaText}
+      </span>
+      {hasSummary && (
+        <span className="ml-auto inline-flex shrink-0 items-center gap-1 whitespace-nowrap text-[10px] text-accent">
+          <span>{open ? tr("收起摘要") : tr("查看摘要")}</span>
+          {open ? <ChevronUp size={12} aria-hidden="true" /> : <ChevronDown size={12} aria-hidden="true" />}
+        </span>
+      )}
+    </>
+  );
+
+  return (
+    <div
+      data-compaction-banner
+      className="min-w-0 overflow-hidden rounded-xl border border-accent/25 bg-accent/6 text-[11px] text-tx2"
+    >
+      {hasSummary ? (
+        <button
+          type="button"
+          aria-expanded={open}
+          onClick={() => setOpen((v) => !v)}
+          className="flex w-full flex-wrap items-center gap-x-2 gap-y-1 px-3 py-2 text-left transition-colors hover:bg-accent/8"
+        >
+          {headerInner}
+        </button>
+      ) : (
+        <div className="flex w-full flex-wrap items-center gap-x-2 gap-y-1 px-3 py-2">
+          {headerInner}
+        </div>
+      )}
+      {open && hasSummary && (
+        <div className="max-h-56 overflow-auto border-t border-accent/18 px-3 py-2 text-[11px] leading-relaxed text-tx2 whitespace-pre-wrap [overflow-wrap:anywhere]">
+          {info.summary}
+        </div>
       )}
     </div>
   );
@@ -387,6 +455,7 @@ export function Thread({ runId, findOpen, children }: { runId: string; findOpen:
                 {tr("显示更早的 {0} 轮", hidden)}
               </button>
             )}
+            {slice?.compaction && <ContextCompactionBanner info={slice.compaction} />}
             {visible.map((turn) => (
               <div key={turn.id} className="min-w-0">
                 <TurnCard

@@ -21,6 +21,7 @@ interface History {
   messages?: unknown[];
   checkpoint?: unknown;
   workflow_plan?: unknown;
+  compaction?: unknown;
   updated_at?: number;
   history_window?: RawHistoryWindow;
 }
@@ -93,7 +94,8 @@ function RunHistory({ runId }: { runId: string }) {
         run.checkpoint,
         run.history_window,
         latestUpdatedAt,
-        run.workflow_plan
+        run.workflow_plan,
+        run.compaction
       );
       const lastTimestamp = Number(history.at(-1)?.ts ?? 0);
       const lastEventSeq = useEvents.getState().byRun[runId]?.lastEventSeq ?? 0;

@@ -898,7 +898,8 @@ class HostStateStore:
                     events_json TEXT NOT NULL DEFAULT '[]',
                     usage_json TEXT NOT NULL DEFAULT '{}',
                     checkpoint_json TEXT NOT NULL DEFAULT '{}',
-                    plan_json TEXT NOT NULL DEFAULT '{}'
+                    plan_json TEXT NOT NULL DEFAULT '{}',
+                    compaction_json TEXT NOT NULL DEFAULT '{}'
                 );
                 DROP INDEX IF EXISTS idx_agent_runs_list;
                 CREATE INDEX IF NOT EXISTS idx_agent_runs_list
@@ -1074,6 +1075,8 @@ class HostStateStore:
                 conn.execute("ALTER TABLE agent_runs ADD COLUMN checkpoint_json TEXT NOT NULL DEFAULT '{}'")
             if "plan_json" not in run_cols:
                 conn.execute("ALTER TABLE agent_runs ADD COLUMN plan_json TEXT NOT NULL DEFAULT '{}'")
+            if "compaction_json" not in run_cols:
+                conn.execute("ALTER TABLE agent_runs ADD COLUMN compaction_json TEXT NOT NULL DEFAULT '{}'")
 
             prov_cols = {r["name"] for r in conn.execute("PRAGMA table_info(ai_providers)").fetchall()}
             if "is_vision" not in prov_cols:
@@ -3303,6 +3306,7 @@ class HostStateStore:
         usage: dict[str, Any] | None = None,
         checkpoint: dict[str, Any] | None = None,
         workflow_plan: dict[str, Any] | None = None,
+        compaction: dict[str, Any] | None = None,
     ) -> None:
         now = time.time()
         clean_folder = (folder_id or "").strip()
@@ -3313,8 +3317,8 @@ class HostStateStore:
                     clean_folder = ""
             conn.execute(
                 """
-                INSERT INTO agent_runs (id, title, provider_id, status, created_at, updated_at, folder_id, messages_json, events_json, usage_json, checkpoint_json, plan_json)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                INSERT INTO agent_runs (id, title, provider_id, status, created_at, updated_at, folder_id, messages_json, events_json, usage_json, checkpoint_json, plan_json, compaction_json)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(id) DO UPDATE SET
                     status=excluded.status,
                     updated_at=excluded.updated_at,
@@ -3322,7 +3326,8 @@ class HostStateStore:
                     events_json=excluded.events_json,
                     usage_json=excluded.usage_json,
                     checkpoint_json=CASE WHEN excluded.checkpoint_json = '{}' THEN agent_runs.checkpoint_json ELSE excluded.checkpoint_json END,
-                    plan_json=CASE WHEN excluded.plan_json = '{}' THEN agent_runs.plan_json ELSE excluded.plan_json END
+                    plan_json=CASE WHEN excluded.plan_json = '{}' THEN agent_runs.plan_json ELSE excluded.plan_json END,
+                    compaction_json=CASE WHEN excluded.compaction_json = '{}' THEN agent_runs.compaction_json ELSE excluded.compaction_json END
                 """,
                 (
                     run_id,
@@ -3337,8 +3342,64 @@ class HostStateStore:
                     json.dumps(usage or {}, ensure_ascii=False),
                     json.dumps(checkpoint or {}, ensure_ascii=False),
                     json.dumps(workflow_plan or {}, ensure_ascii=False),
+                    json.dumps(compaction or {}, ensure_ascii=False),
                 ),
             )
+
+    def update_agent_run_compaction(self, run_id: str, compaction: dict[str, Any]) -> bool:
+        with self._lock, self._connect() as conn:
+            cur = conn.execute(
+                "UPDATE agent_runs SET compaction_json = ?, updated_at = ? WHERE id = ?",
+                (json.dumps(compaction or {}, ensure_ascii=False), time.time(), run_id),
+            )
+            return cur.rowcount > 0
+
+    def commit_run_compaction(
+        self,
+        run_id: str,
+        *,
+        expected_msg_count: int,
+        messages: list[dict[str, Any]],
+        events: list[dict[str, Any]],
+        usage: dict[str, Any],
+        compaction: dict[str, Any],
+    ) -> str:
+        """Atomically commit manual compaction to an existing idle SQLite run (UPDATE only).
+
+        Returns `"ok"`, `"not_found"`, `"busy"`, or `"changed"` so concurrent deletion or
+        run startup can never resurrect a deleted row or clobber a newly started run.
+        """
+        with self._lock, self._connect(immediate=True) as conn:
+            row = conn.execute(
+                "SELECT status, messages_json FROM agent_runs WHERE id = ?",
+                (run_id,),
+            ).fetchone()
+            if row is None:
+                return "not_found"
+            if str(row["status"] or "") in ("running", "waiting_for_human"):
+                return "busy"
+            try:
+                cur_msgs = json.loads(row["messages_json"] or "[]")
+            except (TypeError, ValueError):
+                cur_msgs = []
+            if not isinstance(cur_msgs, list) or len(cur_msgs) != expected_msg_count:
+                return "changed"
+            conn.execute(
+                """
+                UPDATE agent_runs
+                SET messages_json = ?, events_json = ?, usage_json = ?, compaction_json = ?, updated_at = ?
+                WHERE id = ?
+                """,
+                (
+                    json.dumps(messages, ensure_ascii=False),
+                    json.dumps(events[-300:], ensure_ascii=False),
+                    json.dumps(usage or {}, ensure_ascii=False),
+                    json.dumps(compaction or {}, ensure_ascii=False),
+                    time.time(),
+                    run_id,
+                ),
+            )
+            return "ok"
 
     def update_agent_run_checkpoint(self, run_id: str, checkpoint: dict[str, Any]) -> bool:
         with self._lock, self._connect() as conn:
@@ -3432,7 +3493,7 @@ class HostStateStore:
         message_column = ", messages_json" if include_messages else ""
         with self._lock, self._connect() as conn:
             row = conn.execute(
-                f"SELECT id, title, provider_id, status, created_at, updated_at, is_pinned, is_archived, folder_id, events_json, usage_json, checkpoint_json, plan_json{message_column} FROM agent_runs WHERE id = ?",
+                f"SELECT id, title, provider_id, status, created_at, updated_at, is_pinned, is_archived, folder_id, events_json, usage_json, checkpoint_json, plan_json, compaction_json{message_column} FROM agent_runs WHERE id = ?",
                 (run_id,),
             ).fetchone()
         if not row:
@@ -3453,6 +3514,10 @@ class HostStateStore:
             d["workflow_plan"] = json.loads(d.pop("plan_json", "{}") or "{}")
         except (TypeError, ValueError):
             d["workflow_plan"] = {}
+        try:
+            d["compaction"] = json.loads(d.pop("compaction_json", "{}") or "{}")
+        except (TypeError, ValueError):
+            d["compaction"] = {}
         return d
 
     def update_agent_run_meta(
@@ -3644,19 +3709,19 @@ class HostStateStore:
             if run_ids:
                 placeholders = ",".join("?" for _ in run_ids)
                 rows = conn.execute(
-                    f"SELECT id, messages_json, events_json, checkpoint_json, plan_json FROM agent_runs WHERE id IN ({placeholders})",
+                    f"SELECT id, messages_json, events_json, checkpoint_json, plan_json, compaction_json FROM agent_runs WHERE id IN ({placeholders})",
                     tuple(run_ids),
                 ).fetchall()
             else:
                 rows = conn.execute(
-                    "SELECT id, messages_json, events_json, checkpoint_json, plan_json FROM agent_runs"
+                    "SELECT id, messages_json, events_json, checkpoint_json, plan_json, compaction_json FROM agent_runs"
                 ).fetchall()
 
             for row in rows:
                 rid = str(row["id"])
                 changed = False
                 next_fields: dict[str, str] = {}
-                for col in ("messages_json", "events_json", "checkpoint_json", "plan_json"):
+                for col in ("messages_json", "events_json", "checkpoint_json", "plan_json", "compaction_json"):
                     raw_str = str(row[col] or "")
                     if not raw_str:
                         next_fields[col] = raw_str
@@ -3676,12 +3741,13 @@ class HostStateStore:
                     next_fields[col] = cleaned_str
                 if changed:
                     conn.execute(
-                        "UPDATE agent_runs SET messages_json = ?, events_json = ?, checkpoint_json = ?, plan_json = ? WHERE id = ?",
+                        "UPDATE agent_runs SET messages_json = ?, events_json = ?, checkpoint_json = ?, plan_json = ?, compaction_json = ? WHERE id = ?",
                         (
                             next_fields["messages_json"],
                             next_fields["events_json"],
                             next_fields["checkpoint_json"],
                             next_fields["plan_json"],
+                            next_fields["compaction_json"],
                             rid,
                         ),
                     )

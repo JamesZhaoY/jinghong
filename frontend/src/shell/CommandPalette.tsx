@@ -9,6 +9,7 @@ import {
   FileText,
   KeyRound,
   MessagesSquare,
+  Minimize2,
   Languages,
   SunMoon,
   Search,
@@ -17,6 +18,7 @@ import {
   Plus,
 } from "lucide-react";
 import { useUi } from "@/stores/ui";
+import { useEvents } from "@/stores/events";
 import { viewNames, views } from "./navigation";
 import { get } from "@/lib/api";
 import { toast } from "@/stores/toast";
@@ -86,6 +88,11 @@ export function CommandPalette() {
   const openVaultEntry = useUi((s) => s.openVaultEntry);
   const toggleTheme = useUi((s) => s.toggleTheme);
   const setStageOpen = useUi((s) => s.setStageOpen);
+  const activeRunId = useUi((s) => s.activeRunId);
+  const activeRunStatus = useEvents((s) => (activeRunId ? s.byRun[activeRunId]?.status ?? "idle" : "idle"));
+  const activeRunCompacting = useEvents((s) => Boolean(activeRunId && s.byRun[activeRunId]?.compacting));
+  const compactBusy =
+    activeRunCompacting || activeRunStatus === "running" || activeRunStatus === "waiting_for_human";
   const [query, setQuery] = useState("");
   const [searching, setSearching] = useState(false);
   const [resultsQuery, setResultsQuery] = useState("");
@@ -170,9 +177,30 @@ export function CommandPalette() {
         },
       },
       { id: "stage", icon: MonitorPlay, label: tr("打开实时画面"), keywords: "browser live stage", onSelect: () => setStageOpen(true) },
+      ...(activeRunId
+        ? [
+            {
+              id: "compact-context",
+              icon: Minimize2,
+              label: tr("压缩当前会话上下文"),
+              hint: activeRunCompacting
+                ? tr("压缩中…")
+                : activeRunStatus === "running" || activeRunStatus === "waiting_for_human"
+                  ? tr("执行中")
+                  : undefined,
+              disabled: compactBusy,
+              keywords: "compact compress context summarize 压缩 上下文",
+              onSelect: () => {
+                if (compactBusy) return;
+                setView("chat");
+                void useEvents.getState().compactContext(activeRunId);
+              },
+            },
+          ]
+        : []),
       { id: "update", icon: RefreshCw, label: tr("检查版本更新"), keywords: "check update version", onSelect: () => void checkUpdate() },
     ],
-    [locale, openRun, setStageOpen, setView, toggleTheme],
+    [activeRunCompacting, activeRunId, activeRunStatus, compactBusy, locale, openRun, setStageOpen, setView, toggleTheme],
   );
 
   const matchedActions = useMemo(() => {
@@ -200,7 +228,8 @@ export function CommandPalette() {
       if (visibleResults.sources[0]) return `src-${visibleResults.sources[0].id}`;
       if (visibleResults.vault[0]) return `vault-${visibleResults.vault[0].id}`;
     }
-    if (matchedActions[0]) return matchedActions[0].id;
+    const firstEnabledAction = matchedActions.find((a) => !("disabled" in a && a.disabled));
+    if (firstEnabledAction) return firstEnabledAction.id;
     if (matchedViews[0]) return `view-${matchedViews[0]}`;
     return "";
   }, [freshRemote, visibleResults, matchedActions, matchedViews]);
@@ -331,7 +360,11 @@ export function CommandPalette() {
                   icon={a.icon}
                   label={a.label}
                   hint={a.hint}
-                  onSelect={() => run(a.onSelect)}
+                  disabled={"disabled" in a && Boolean(a.disabled)}
+                  onSelect={() => {
+                    if ("disabled" in a && a.disabled) return;
+                    run(a.onSelect);
+                  }}
                 />
               ))}
             </Command.Group>
@@ -362,19 +395,22 @@ function Item({
   label,
   hint,
   value,
+  disabled = false,
   onSelect,
 }: {
   icon: LucideIcon;
   label: string;
   hint?: string;
   value?: string;
+  disabled?: boolean;
   onSelect: () => void;
 }) {
   return (
     <Command.Item
       value={value ?? label}
+      disabled={disabled}
       onSelect={onSelect}
-      className="flex h-8 cursor-pointer items-center gap-2 rounded-md px-2 text-[11.5px] text-tx2 data-[selected=true]:bg-accent/13 data-[selected=true]:text-tx"
+      className="flex h-8 cursor-pointer items-center gap-2 rounded-md px-2 text-[11.5px] text-tx2 data-[disabled=true]:cursor-not-allowed data-[disabled=true]:opacity-45 data-[selected=true]:bg-accent/13 data-[selected=true]:text-tx"
     >
       <Icon size={13} strokeWidth={1.7} className="shrink-0 text-tx3" />
       <span className="flex-1 truncate">{label}</span>

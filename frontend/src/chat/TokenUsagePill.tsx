@@ -2,7 +2,7 @@ import { tr } from "@/i18n";
 import { useLocale } from "@/i18n/locale";
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
-import { ExternalLink, Gauge } from "lucide-react";
+import { ExternalLink, Gauge, Loader2, Minimize2 } from "lucide-react";
 import { cn } from "@/components/ui/cn";
 import { useEvents } from "@/stores/events";
 import { useUi } from "@/stores/ui";
@@ -40,6 +40,9 @@ function ContextRing({ pct, tone }: { pct: number; tone: string }) {
 export function TokenUsagePill({ runId }: { runId: string }) {
   useLocale();
   const usage = useEvents((s) => (runId ? s.byRun[runId]?.usage : undefined));
+  const compaction = useEvents((s) => (runId ? s.byRun[runId]?.compaction : null));
+  const compacting = useEvents((s) => Boolean(runId && s.byRun[runId]?.compacting));
+  const status = useEvents((s) => (runId ? s.byRun[runId]?.status ?? "idle" : "idle"));
   const openInspectorTab = useUi((s) => s.openInspectorTab);
   const [open, setOpen] = useState(false);
   const [popoverStyle, setPopoverStyle] = useState<{ left: number; bottom: number; width: number } | null>(null);
@@ -122,8 +125,9 @@ export function TokenUsagePill({ runId }: { runId: string }) {
   const calls = nonNeg(usage.calls);
   const lastPrompt = nonNeg(usage.last_turn_prompt_tokens);
   const ctxWindow = nonNeg(usage.context_window);
-  const hasUsage = total > 0 || lastPrompt > 0;
+  const hasUsage = total > 0 || lastPrompt > 0 || Boolean(compaction);
   if (!hasUsage) return null;
+  const busy = status === "running" || status === "waiting_for_human";
 
   const hasCtx = ctxWindow > 0 && lastPrompt > 0;
   const ctxPct = hasCtx ? Math.round((lastPrompt / ctxWindow) * 1000) / 10 : 0;
@@ -221,19 +225,47 @@ export function TokenUsagePill({ runId }: { runId: string }) {
                   <b className="font-mono text-tx">${estimatedCost.toFixed(4)}</b>
                 </div>
               )}
+              {compaction && (
+                <div className="flex items-center justify-between gap-2 border-t border-line/70 pt-1 text-tx3">
+                  <span className="shrink-0">{tr("上下文压缩")}</span>
+                  <b className="min-w-0 truncate font-mono text-accent">
+                    {tr("已折叠 {0} 条 · ×{1}", compaction.coveredMessages, compaction.compactionCount)}
+                  </b>
+                </div>
+              )}
             </div>
 
-            <button
-              type="button"
-              onClick={() => {
-                setOpen(false);
-                openInspectorTab("usage", runId);
-              }}
-              className="mt-2 inline-flex h-[26px] w-full items-center justify-center gap-1 rounded-md border border-line bg-panel2 text-[10.5px] text-tx2 transition-colors hover:border-accent/40 hover:text-tx"
-            >
-              <span>{tr("展开完整用量面板")}</span>
-              <ExternalLink size={11} strokeWidth={1.7} />
-            </button>
+            <div className="mt-2 flex items-center gap-1.5">
+              <button
+                type="button"
+                data-compact-context-btn
+                disabled={busy || compacting}
+                title={busy ? tr("任务执行中，请等待本轮结束后再手动压缩") : tr("将较早对话压缩为摘要，释放上下文窗口")}
+                onClick={() => {
+                  void useEvents.getState().compactContext(runId);
+                }}
+                className="inline-flex h-[26px] min-w-0 flex-1 items-center justify-center gap-1 whitespace-nowrap rounded-md border border-accent/35 bg-accent/10 px-2 text-[10.5px] font-medium text-accent transition-colors hover:bg-accent/18 disabled:opacity-45"
+              >
+                {compacting ? (
+                  <Loader2 size={11} className="shrink-0 animate-spin" />
+                ) : (
+                  <Minimize2 size={11} strokeWidth={1.7} className="shrink-0" />
+                )}
+                <span className="truncate">{compacting ? tr("压缩中…") : tr("压缩上下文")}</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setOpen(false);
+                  openInspectorTab("usage", runId);
+                }}
+                className="inline-flex h-[26px] shrink-0 items-center justify-center gap-1 whitespace-nowrap rounded-md border border-line bg-panel2 px-2 text-[10.5px] text-tx2 transition-colors hover:border-accent/40 hover:text-tx"
+                title={tr("展开完整用量面板")}
+              >
+                <span>{tr("详情")}</span>
+                <ExternalLink size={11} strokeWidth={1.7} className="shrink-0" />
+              </button>
+            </div>
           </div>,
         document.body,
       )}
