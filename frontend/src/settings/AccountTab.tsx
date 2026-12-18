@@ -4,6 +4,9 @@ import { Download, LogOut, RefreshCw, ShieldAlert, ShieldCheck, Upload } from "l
 import { Button, EmptyState, Input, Panel, Pill, Segment } from "@/components/ui/primitives";
 import { useConfirm } from "@/components/ui/Dialog";
 import { toast } from "@/stores/toast";
+import { useChatProviders } from "@/stores/chatProviders";
+import { useEvents } from "@/stores/events";
+import { useRuns } from "@/stores/runs";
 import { fmtRelative } from "@/lib/format";
 import {
   changePassword,
@@ -13,6 +16,7 @@ import {
   revokeOthers,
   revokeSession,
   type AuthSession,
+  type BackupConflictItem,
 } from "./settingsApi";
 
 function passwordIssue(password: string): string {
@@ -52,6 +56,7 @@ export function AccountTab() {
   const [importBundle, setImportBundle] = useState("");
   const [importFileName, setImportFileName] = useState("");
   const [importing, setImporting] = useState(false);
+  const [importConflicts, setImportConflicts] = useState<BackupConflictItem[]>([]);
   const fileInputRef = useRef<HTMLInputElement>(null);
   const { confirm, confirmNode } = useConfirm();
 
@@ -109,25 +114,55 @@ export function AccountTab() {
       if (!ok) return;
     }
     setImporting(true);
+    setImportConflicts([]);
     try {
       const res = await importEncryptedBackup({
         bundle: importBundle.trim(),
         password: importPw,
         mode: importMode,
       });
+      const conflicts = Array.isArray(res.conflicts) ? res.conflicts : [];
+      setImportConflicts(conflicts);
       setImportPw("");
       setImportBundle("");
       setImportFileName("");
-      toast(
-        tr(
-          "恢复完成：供应商 {0} / 凭据 {1} / 文档 {2} / 源码 {3} / 档案 {4}",
-          res.restored.providers,
-          res.restored.vault_entries,
-          res.restored.documents,
-          res.restored.sources,
-          res.restored.browser_profiles
-        )
-      );
+      void useChatProviders.getState().load();
+      if ((res.updated_references ?? 0) > 0 || importMode === "replace") {
+        useEvents.setState((prev) => {
+          const nextByRun = { ...prev.byRun };
+          for (const [rid, slice] of Object.entries(nextByRun)) {
+            if (slice.status !== "running" && slice.status !== "waiting_for_human") {
+              nextByRun[rid] = { ...slice, hydrated: false, hydratedUpdatedAt: 0 };
+            }
+          }
+          return { byRun: nextByRun };
+        });
+        void useRuns.getState().load();
+      }
+      if (conflicts.length > 0) {
+        toast(
+          tr(
+            "恢复完成：供应商 {0} / 凭据 {1} / 文档 {2} / 源码 {3} / 档案 {4}（已保留 {5} 项差异版本）",
+            res.restored.providers,
+            res.restored.vault_entries,
+            res.restored.documents,
+            res.restored.sources,
+            res.restored.browser_profiles,
+            conflicts.length
+          )
+        );
+      } else {
+        toast(
+          tr(
+            "恢复完成：供应商 {0} / 凭据 {1} / 文档 {2} / 源码 {3} / 档案 {4}",
+            res.restored.providers,
+            res.restored.vault_entries,
+            res.restored.documents,
+            res.restored.sources,
+            res.restored.browser_profiles
+          )
+        );
+      }
     } catch (err) {
       toast(err instanceof Error ? err.message : tr("恢复备份失败"), true);
     } finally {
@@ -367,6 +402,7 @@ export function AccountTab() {
               onChange={(e) => {
                 const file = e.target.files?.[0];
                 if (!file) return;
+                setImportConflicts([]);
                 setImportFileName(file.name);
                 const reader = new FileReader();
                 reader.onload = () => setImportBundle(typeof reader.result === "string" ? reader.result : "");
@@ -400,6 +436,26 @@ export function AccountTab() {
             </div>
           </div>
         </div>
+        {importConflicts.length > 0 && (
+          <div className="mt-2.5 rounded-lg border border-amber/35 bg-amber/8 p-2.5 text-[10.5px]" data-backup-conflicts>
+            <div className="mb-1.5 flex items-center justify-between gap-2">
+              <span className="font-medium text-amber">
+                {tr("合并冲突明细（共 {0} 项，已同时保留双版本）", importConflicts.length)}
+              </span>
+              <Button size="sm" onClick={() => setImportConflicts([])}>
+                {tr("收起")}
+              </Button>
+            </div>
+            <ul className="max-h-36 space-y-1 overflow-auto font-mono text-[10px] text-tx2">
+              {importConflicts.map((c, idx) => (
+                <li key={`${c.kind}-${c.restored_id}-${idx}`} className="truncate">
+                  [{c.kind}] {c.site ? `${c.site} · ` : ""}
+                  {c.title || c.original_id} ({c.existing_id} / {c.restored_id})
+                </li>
+              ))}
+            </ul>
+          </div>
+        )}
       </Panel>
       {confirmNode}
     </div>

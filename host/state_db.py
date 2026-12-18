@@ -3990,6 +3990,10 @@ class HostStateStore:
         status: str = "active",
         source: str = "manual",
         now: float | None = None,
+        entry_id: str = "",
+        created_at: float | None = None,
+        updated_at: float | None = None,
+        last_used_at: float = 0.0,
     ) -> tuple[str, str, str]:
         site_val = (site or "").strip()
         kind_val = (kind or "").strip() or "account"
@@ -4028,17 +4032,20 @@ class HostStateStore:
                 )
             meta_json = json.dumps(build_bank_card_info(card), ensure_ascii=False)
 
-        entry_id = f"vault_{uuid.uuid4().hex[:12]}"
+        resolved_id = (entry_id or "").strip() or f"vault_{uuid.uuid4().hex[:12]}"
         ts = time.time() if now is None else now
+        created_ts = ts if created_at is None else float(created_at)
+        updated_ts = ts if updated_at is None else float(updated_at)
+        used_ts = max(0.0, float(last_used_at or 0.0))
         conn.execute(
             """
             INSERT INTO vault_entries (
                 id, site, kind, label, account, secret_enc, meta_json, note, status, source,
                 created_at, updated_at, last_used_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0)
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
-                entry_id,
+                resolved_id,
                 site_val,
                 kind_val,
                 label_val,
@@ -4048,11 +4055,12 @@ class HostStateStore:
                 (note or "").strip(),
                 status_val,
                 source_val,
-                ts,
-                ts,
+                created_ts,
+                updated_ts,
+                used_ts,
             ),
         )
-        return entry_id, site_val, source_val
+        return resolved_id, site_val, source_val
 
     def create_vault_entry(
         self,
@@ -4292,6 +4300,10 @@ class HostStateStore:
         source_run_id: str = "",
         evidence: list[Any] | None = None,
         now: float | None = None,
+        doc_id: str = "",
+        version: int = 1,
+        created_at: float | None = None,
+        updated_at: float | None = None,
     ) -> tuple[str, str]:
         title_val = (title or "").strip()
         summary_val = (summary or "").strip()
@@ -4312,30 +4324,34 @@ class HostStateStore:
         field_errors = validate_document_fields(title=title_val, summary=summary_val, tags=clean_tags)
         if field_errors:
             raise ValueError("；".join(field_errors))
-        doc_id = f"doc_{uuid.uuid4().hex[:12]}"
+        resolved_id = (doc_id or "").strip() or f"doc_{uuid.uuid4().hex[:12]}"
         ts = time.time() if now is None else now
+        created_ts = ts if created_at is None else float(created_at)
+        updated_ts = ts if updated_at is None else float(updated_at)
+        ver_val = max(1, int(version or 1))
         conn.execute(
             """
             INSERT INTO research_documents (
                 id, site, title, summary, body_md, tags_json, version, confidence,
                 source_run_id, evidence_json, created_at, updated_at
-            ) VALUES (?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?, ?)
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
-                doc_id,
+                resolved_id,
                 site_val,
                 title_val,
                 (summary or "").strip(),
                 body_md or "",
                 json.dumps(clean_tags, ensure_ascii=False),
+                ver_val,
                 confidence_val,
                 (source_run_id or "").strip(),
                 json.dumps(evidence or [], ensure_ascii=False),
-                ts,
-                ts,
+                created_ts,
+                updated_ts,
             ),
         )
-        return doc_id, site_val
+        return resolved_id, site_val
 
     def create_document(
         self,
@@ -5543,6 +5559,17 @@ class HostStateStore:
         default_mail_domain: str = "",
         source_run_id: str = "",
         now: float | None = None,
+        source_id: str = "",
+        version: int = 1,
+        schedule_enabled: bool = False,
+        schedule_interval_min: int = 0,
+        schedule_params: dict[str, Any] | None = None,
+        last_scheduled_at: float = 0.0,
+        next_run_at: float = 0.0,
+        last_run_at: float = 0.0,
+        last_run_status: str = "",
+        created_at: float | None = None,
+        updated_at: float | None = None,
     ) -> tuple[str, str]:
         raw_site = (site or "").strip()
         site_val = (normalize_document_site(raw_site) or raw_site[:120]) if raw_site else ""
@@ -5562,8 +5589,26 @@ class HostStateStore:
         )
         if errors:
             raise ValueError("；".join(errors))
-        src_id = f"src_{uuid.uuid4().hex[:12]}"
+        resolved_id = (source_id or "").strip() or f"src_{uuid.uuid4().hex[:12]}"
         ts = time.time() if now is None else now
+        created_ts = ts if created_at is None else float(created_at)
+        updated_ts = ts if updated_at is None else float(updated_at)
+        ver_val = max(1, int(version or 1))
+        sched_enabled_val = bool(schedule_enabled)
+        sched_interval_val = self._clean_nonneg_int(schedule_interval_min, cap=43200)
+        if sched_enabled_val and sched_interval_val < 5:
+            sched_interval_val = 60
+        sched_params_dict = dict(schedule_params) if isinstance(schedule_params, dict) else {}
+        sched_params_raw = json.dumps(sched_params_dict, ensure_ascii=False)
+        if len(sched_params_raw.encode("utf-8")) > 65536:
+            raise ValueError("定时调度参数体积超出上限（最大 64KB）")
+        stored_sched_params = self.encrypt_secret(sched_params_raw) if sched_params_dict else "{}"
+        if not sched_enabled_val or sched_interval_val <= 0:
+            resolved_next_run = 0.0
+        elif next_run_at and float(next_run_at) > 0:
+            resolved_next_run = float(next_run_at)
+        else:
+            resolved_next_run = ts + sched_interval_val * 60.0
         schema = inspect_source_parameters(code_val, language=lang_val)
         conn.execute(
             """
@@ -5572,11 +5617,13 @@ class HostStateStore:
                 default_use_proxy, default_proxy_region, default_use_mail,
                 default_mail_provider, default_mail_domain,
                 code_lines, code_bytes, params_count, runtime_hints_json,
+                schedule_enabled, schedule_interval_min, schedule_params_json,
+                last_scheduled_at, next_run_at,
                 version, source_run_id, last_run_at, last_run_status, created_at, updated_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, 0, '', ?, ?)
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
-                src_id,
+                resolved_id,
                 site_val,
                 title_val,
                 fname_val,
@@ -5593,12 +5640,20 @@ class HostStateStore:
                 len(code_val.encode("utf-8")),
                 len(schema.get("params") or []),
                 json.dumps(schema.get("runtime_hints") or {}, ensure_ascii=False),
+                1 if sched_enabled_val else 0,
+                sched_interval_val,
+                stored_sched_params,
+                max(0.0, float(last_scheduled_at or 0.0)),
+                resolved_next_run,
+                ver_val,
                 (source_run_id or "").strip(),
-                ts,
-                ts,
+                max(0.0, float(last_run_at or 0.0)),
+                str(last_run_status or "")[:40],
+                created_ts,
+                updated_ts,
             ),
         )
-        return src_id, site_val
+        return resolved_id, site_val
 
     def create_source_script(
         self,

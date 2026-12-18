@@ -1,24 +1,84 @@
 import { tr } from "@/i18n";
 import { useLocale } from "@/i18n/locale";
-import { Suspense, useEffect } from "react";
+import { Component, type ComponentProps, type ComponentType, type ReactNode, Suspense, lazy, useEffect } from "react";
 import { useMediaQuery } from "@/shell/useHotkeys";
 import { Rail } from "@/shell/Rail";
 import { SessionSidebar } from "@/shell/SessionSidebar";
 import { Topbar } from "@/shell/Topbar";
-import { CommandPalette } from "@/shell/CommandPalette";
 import { Toast } from "@/components/Toast";
+import { Button } from "@/components/ui/primitives";
+import { toast } from "@/stores/toast";
 import { useUi } from "@/stores/ui";
 import { ChatInspector } from "@/chat/ChatInspector";
-import { StageDrawer } from "@/stage/StageDrawer";
-import { HomeView } from "@/home/HomeView";
 import { ChatView } from "@/chat/ChatView";
-import { SpaceView } from "@/space/SpaceView";
-import { VaultView } from "@/vault/VaultView";
-import { DocsView } from "@/docs/DocsView";
-import { SourcesView } from "@/sources/SourcesView";
-import { ReviewView } from "@/review/ReviewView";
-import { MailView } from "@/mail/MailView";
-import { SettingsView } from "@/settings/SettingsView";
+
+function lazyRetry<T extends ComponentType<any>>(
+  loader: () => Promise<{ default: T }>
+): ComponentType<ComponentProps<T>> {
+  let Inner = lazy(load);
+  function load() {
+    return loader().catch((err) => {
+      Inner = lazy(load);
+      throw err;
+    });
+  }
+  return function LazyWithRetry(props: ComponentProps<T>) {
+    return <Inner {...props} />;
+  };
+}
+
+const HomeView = lazyRetry(() => import("@/home/HomeView").then((m) => ({ default: m.HomeView })));
+const SpaceView = lazyRetry(() => import("@/space/SpaceView").then((m) => ({ default: m.SpaceView })));
+const VaultView = lazyRetry(() => import("@/vault/VaultView").then((m) => ({ default: m.VaultView })));
+const DocsView = lazyRetry(() => import("@/docs/DocsView").then((m) => ({ default: m.DocsView })));
+const SourcesView = lazyRetry(() => import("@/sources/SourcesView").then((m) => ({ default: m.SourcesView })));
+const ReviewView = lazyRetry(() => import("@/review/ReviewView").then((m) => ({ default: m.ReviewView })));
+const MailView = lazyRetry(() => import("@/mail/MailView").then((m) => ({ default: m.MailView })));
+const SettingsView = lazyRetry(() => import("@/settings/SettingsView").then((m) => ({ default: m.SettingsView })));
+const StageDrawer = lazyRetry(() => import("@/stage/StageDrawer").then((m) => ({ default: m.StageDrawer })));
+const CommandPalette = lazyRetry(() => import("@/shell/CommandPalette").then((m) => ({ default: m.CommandPalette })));
+
+class LazyErrorBoundary extends Component<
+  { resetKey?: string; silent?: boolean; onErrorReset?: () => void; children: ReactNode },
+  { failed: boolean }
+> {
+  state = { failed: false };
+
+  static getDerivedStateFromError() {
+    return { failed: true };
+  }
+
+  componentDidUpdate(prevProps: { resetKey?: string }) {
+    if (this.state.failed && prevProps.resetKey !== this.props.resetKey) {
+      this.setState({ failed: false });
+    }
+  }
+
+  componentDidCatch() {
+    if (this.props.silent) {
+      toast(tr("组件加载失败，请刷新页面重试"), true);
+      this.props.onErrorReset?.();
+    }
+  }
+
+  render() {
+    if (!this.state.failed) return this.props.children;
+    if (this.props.silent) return null;
+    return (
+      <div className="flex flex-1 flex-col items-center justify-center gap-2.5 p-6 text-center">
+        <p className="text-[11.5px] text-tx2">{tr("视图模块加载失败（可能刚完成版本更新）")}</p>
+        <div className="flex items-center gap-2">
+          <Button size="sm" onClick={() => this.setState({ failed: false })}>
+            {tr("重试")}
+          </Button>
+          <Button size="sm" variant="primary" onClick={() => window.location.reload()}>
+            {tr("刷新页面")}
+          </Button>
+        </div>
+      </div>
+    );
+  }
+}
 
 export function App() {
   useLocale();
@@ -31,7 +91,10 @@ export function App() {
   const sidebarWidth = useUi((s) => s.sidebarWidth);
   const inspectorOpen = useUi((s) => s.inspectorOpen);
   const stageOpen = useUi((s) => s.stageOpen);
+  const setStageOpen = useUi((s) => s.setStageOpen);
   const stageWidthRatio = useUi((s) => s.stageWidthRatio);
+  const paletteOpen = useUi((s) => s.paletteOpen);
+  const setPaletteOpen = useUi((s) => s.setPaletteOpen);
 
   const narrow = useMediaQuery("(max-width: 980px)");
   const compact = useMediaQuery("(max-width: 1180px)");
@@ -74,17 +137,19 @@ export function App() {
       )}
       <main className="flex min-h-0 min-w-0 flex-col bg-bg">
         <Topbar />
-        <Suspense fallback={<div className="grid flex-1 place-items-center text-[11px] text-tx3">{tr("正在加载视图…")}</div>}>
-          {view === "home" && <HomeView />}
-          {view === "chat" && <ChatView />}
-          {view === "space" && <SpaceView />}
-          {view === "vault" && <VaultView />}
-          {view === "docs" && <DocsView />}
-          {view === "sources" && <SourcesView />}
-          {view === "review" && <ReviewView />}
-          {view === "mail" && <MailView />}
-          {view === "settings" && <SettingsView />}
-        </Suspense>
+        <LazyErrorBoundary resetKey={view}>
+          <Suspense fallback={<div className="grid flex-1 place-items-center text-[11px] text-tx3">{tr("正在加载视图…")}</div>}>
+            {view === "home" && <HomeView />}
+            {view === "chat" && <ChatView />}
+            {view === "space" && <SpaceView />}
+            {view === "vault" && <VaultView />}
+            {view === "docs" && <DocsView />}
+            {view === "sources" && <SourcesView />}
+            {view === "review" && <ReviewView />}
+            {view === "mail" && <MailView />}
+            {view === "settings" && <SettingsView />}
+          </Suspense>
+        </LazyErrorBoundary>
       </main>
       {showInspector && <ChatInspector />}
       {compact && view === "chat" && mobileInspectorOpen && (
@@ -100,9 +165,21 @@ export function App() {
           </div>
         </>
       )}
-      <CommandPalette />
+      {paletteOpen && (
+        <LazyErrorBoundary resetKey="palette" silent onErrorReset={() => setPaletteOpen(false)}>
+          <Suspense fallback={null}>
+            <CommandPalette />
+          </Suspense>
+        </LazyErrorBoundary>
+      )}
       <Toast />
-      {stageOpen && <StageDrawer mobile={narrow} />}
+      {stageOpen && (
+        <LazyErrorBoundary resetKey="stage" silent onErrorReset={() => setStageOpen(false)}>
+          <Suspense fallback={null}>
+            <StageDrawer mobile={narrow} />
+          </Suspense>
+        </LazyErrorBoundary>
+      )}
       {narrow && <Rail />}
     </div>
   );

@@ -46,8 +46,23 @@ function legacyEntryPlugin(): import("vite").Plugin {
   };
 }
 
+function cleanVendorWhitespacePlugin(): import("vite").Plugin {
+  return {
+    name: "jinghong-clean-vendor-whitespace",
+    transform(code, id) {
+      if (id.includes("react-remove-scroll-bar")) {
+        return {
+          code: code.replace(/^[ \t]+$/gm, "").replace(/\\n[ \t]+(?=\\n)/g, "\\n"),
+          map: null,
+        };
+      }
+      return null;
+    },
+  };
+}
+
 export default defineConfig({
-  plugins: [react(), tailwindcss(), legacyEntryPlugin()],
+  plugins: [react(), tailwindcss(), cleanVendorWhitespacePlugin(), legacyEntryPlugin()],
   base: baseOverride ?? (isDemo ? "./" : "/static/"),
   resolve: { alias: { "@": path.resolve(root, "src") } },
   build: {
@@ -65,6 +80,21 @@ export default defineConfig({
         manualChunks(id: string) {
           if (!id.includes("node_modules")) return undefined;
           if (/node_modules\/(react|react-dom|scheduler)\//.test(id)) return "react";
+          if (/node_modules\/lucide-react\//.test(id)) return "icons";
+          if (
+            /node_modules\/(react-markdown|remark-gfm|unified|micromark|mdast-|unist-|hast-|vfile|property-information|html-url-attributes|character-entities|decode-named-character-reference|markdown-table|estree-util-|hastscript)/.test(
+              id
+            )
+          ) {
+            return "markdown";
+          }
+          if (
+            /node_modules\/(motion|framer-motion|@tanstack\/|@dnd-kit\/|cmdk|@radix-ui\/|react-resizable-panels|react-remove-scroll)/.test(
+              id
+            )
+          ) {
+            return "ui-vendor";
+          }
           return undefined;
         },
       },

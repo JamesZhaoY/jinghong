@@ -33,7 +33,7 @@ from .agent_orchestrator import (
 )
 from .app_updater import AppReleaseChecker, read_app_version
 from .auth import AuthManager, FAILURE_DELAY, auth_disabled, client_key, request_ip
-from .backup_manager import export_encrypted_backup, import_encrypted_backup
+from .backup_manager import BackupRestoreError, export_encrypted_backup, import_encrypted_backup
 from .camoufox_provisioner import CamoufoxProvisioner
 from .cf_temp_email import CfTempEmailError
 from .changelog import read_changelog
@@ -1152,20 +1152,41 @@ def create_workbench_app(data_dir: Path | None = None) -> FastAPI:
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
+    backup_import_lock = asyncio.Lock()
+
     @app.post("/api/system/backup/import")
     async def system_backup_import(payload: BackupImportPayload) -> dict[str, Any]:
-        try:
-            res = await asyncio.to_thread(
-                import_encrypted_backup,
-                store,
-                bundle=payload.bundle,
-                password=payload.password,
-                mode=payload.mode,
-            )
-            llm_gw.key_pool.clear_all() if hasattr(llm_gw.key_pool, "clear_all") else None
-            return res
-        except ValueError as exc:
-            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        if backup_import_lock.locked():
+            raise HTTPException(status_code=409, detail="备份恢复正在执行中，请勿重复提交")
+        async with backup_import_lock:
+            if any(
+                run.status in {"running", "waiting_for_human"}
+                or (run.task and not run.task.done())
+                or bool(getattr(run, "persist_inflight", False))
+                for run in orchestrator.active_runs.values()
+            ) or bool(source_runner.list_active_executions()):
+                raise HTTPException(status_code=409, detail="仍有任务或源码脚本正在执行中，请等待结束或停止后再导入备份")
+            try:
+                res = await asyncio.to_thread(
+                    import_encrypted_backup,
+                    store,
+                    bundle=payload.bundle,
+                    password=payload.password,
+                    mode=payload.mode,
+                )
+                llm_gw.key_pool.clear_all() if hasattr(llm_gw.key_pool, "clear_all") else None
+                for rid, rstate in list(orchestrator.active_runs.items()):
+                    if (
+                        rstate.status not in {"running", "waiting_for_human"}
+                        and not (rstate.task and not rstate.task.done())
+                        and not getattr(rstate, "persist_inflight", False)
+                    ):
+                        orchestrator.active_runs.pop(rid, None)
+                return res
+            except ValueError as exc:
+                raise HTTPException(status_code=400, detail=str(exc)) from exc
+            except BackupRestoreError as exc:
+                raise HTTPException(status_code=500, detail=str(exc)) from exc
 
     @app.get("/api/site-health")
     async def site_health_list(site: str = "", kind: str = "", limit: int = 100) -> dict[str, Any]:

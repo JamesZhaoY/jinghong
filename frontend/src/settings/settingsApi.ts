@@ -350,6 +350,29 @@ export interface BackupCounts {
   proxies: number;
 }
 
+export interface BackupConflictItem {
+  kind: string;
+  reason: string;
+  original_id: string;
+  existing_id: string;
+  restored_id: string;
+  site?: string;
+  title?: string;
+  filename?: string;
+}
+
+export interface BackupImportResult {
+  ok: boolean;
+  mode: string;
+  exported_at?: number;
+  snapshot_id?: string;
+  restored: BackupCounts;
+  skipped?: BackupCounts;
+  conflicts?: BackupConflictItem[];
+  id_map?: Record<string, Record<string, string>>;
+  updated_references?: number;
+}
+
 export function exportEncryptedBackup(password: string) {
   return post<{ bundle: string; exported_at: number; counts: BackupCounts }>("/api/system/backup/export", {
     password,
@@ -357,9 +380,6 @@ export function exportEncryptedBackup(password: string) {
 }
 
 export function importEncryptedBackup(payload: { bundle: string; password: string; mode: "merge" | "replace" }) {
-  return post<{ ok: boolean; mode: string; restored: BackupCounts; exported_at?: number }>(
-    "/api/system/backup/import",
-    payload
-  );
+  return post<BackupImportResult>("/api/system/backup/import", payload);
 }
 

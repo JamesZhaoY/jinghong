@@ -2642,6 +2642,7 @@
         ok: true,
         mode: body.mode || "merge",
         exported_at: Date.now() / 1000,
+        snapshot_id: "pre_restore_demo",
         restored: {
           providers: demo.providers.length,
           vault_entries: demo.vaultEntries.length,
@@ -2650,6 +2651,24 @@
           browser_profiles: demo.browserProfiles.length,
           proxies: demo.proxies.length,
         },
+        skipped: {
+          providers: 0,
+          vault_entries: 0,
+          documents: 0,
+          sources: 0,
+          browser_profiles: 0,
+          proxies: 0,
+        },
+        conflicts: [],
+        id_map: {
+          providers: {},
+          vault_entries: {},
+          documents: {},
+          sources: {},
+          browser_profiles: {},
+          proxies: {},
+        },
+        updated_references: 0,
       });
     }
     if (seg[0] === "api" && seg[1] === "agent" && seg[2] === "runs" && seg[3] && seg[4] === "budget" && method === "PATCH") {
