@@ -412,6 +412,124 @@ class CamoufoxProvisioner:
             self.log = self.log[-400:]
         self.message = line
 
+    async def _download_asset_resumable(
+        self,
+        dl_url: str,
+        zip_dest: Path,
+        *,
+        total_size: int = 0,
+        max_attempts: int = 8,
+        retry_delay_sec: float = 2.0,
+    ) -> tuple[str, int]:
+        """Download a large release archive with HTTP Range resume and retry on mid-stream drops."""
+        known_total = max(0, int(total_size or 0))
+        last_pct_logged = -5
+        last_exc: Exception | None = None
+
+        for attempt in range(1, max(1, int(max_attempts)) + 1):
+            existing = zip_dest.stat().st_size if zip_dest.exists() else 0
+            if known_total > 0 and existing == known_total:
+                break
+            if known_total > 0 and existing > known_total:
+                zip_dest.unlink(missing_ok=True)
+                existing = 0
+
+            req_headers: dict[str, str] = {"User-Agent": "jinghong/1.0"}
+            if existing > 0:
+                req_headers["Range"] = f"bytes={existing}-"
+
+            try:
+                async with httpx.AsyncClient(
+                    timeout=httpx.Timeout(30.0, read=180.0),
+                    follow_redirects=True,
+                ) as client:
+                    async with client.stream("GET", dl_url, headers=req_headers) as r:
+                        if r.status_code == 416:
+                            if known_total > 0 and existing >= known_total:
+                                break
+                            zip_dest.unlink(missing_ok=True)
+                            existing = 0
+                            continue
+                        r.raise_for_status()
+
+                        resuming = existing > 0 and r.status_code == 206
+                        if not resuming:
+                            existing = 0
+                        if not known_total:
+                            if resuming:
+                                cr = str(r.headers.get("content-range") or "")
+                                if "/" in cr:
+                                    tail = cr.rsplit("/", 1)[-1].strip()
+                                    if tail.isdigit():
+                                        known_total = int(tail)
+                            else:
+                                cl = int(r.headers.get("content-length") or 0)
+                                if cl > 0:
+                                    known_total = cl
+
+                        mode = "ab" if resuming else "wb"
+                        downloaded = existing
+                        with zip_dest.open(mode) as fh:
+                            async for chunk in r.aiter_bytes():
+                                if not chunk:
+                                    continue
+                                fh.write(chunk)
+                                downloaded += len(chunk)
+                                if known_total > 0:
+                                    pct = int(downloaded * 100 / known_total)
+                                    self.progress = max(8, min(72, 8 + int(pct * 0.64)))
+                                    if pct >= last_pct_logged + 5:
+                                        last_pct_logged = pct
+                                        self._say(
+                                            f"[camoufox] 下载进度：{pct}%（{downloaded // 1048576} / {known_total // 1048576} MB）"
+                                        )
+
+                actual = zip_dest.stat().st_size if zip_dest.exists() else 0
+                if known_total > 0 and actual < known_total:
+                    raise httpx.RemoteProtocolError(
+                        f"incomplete download ({actual}/{known_total} bytes)"
+                    )
+                last_exc = None
+                break
+            except (
+                httpx.RemoteProtocolError,
+                httpx.ReadError,
+                httpx.ReadTimeout,
+                httpx.ConnectError,
+                httpx.ConnectTimeout,
+            ) as exc:
+                last_exc = exc
+                actual = zip_dest.stat().st_size if zip_dest.exists() else 0
+                if attempt >= max_attempts:
+                    raise RuntimeError(
+                        f"下载 Camoufox 在重试 {max_attempts} 次后仍中断（已下 {actual // 1048576} MB）：{exc}"
+                    ) from exc
+                self._say(
+                    f"[camoufox] 连接中断，已保留 {actual // 1048576} MB，准备断点续传（第 {attempt + 1}/{max_attempts} 次）…"
+                )
+                if retry_delay_sec > 0:
+                    await asyncio.sleep(min(retry_delay_sec * attempt, 10.0))
+
+        if last_exc is not None:
+            raise RuntimeError(f"下载 Camoufox 失败：{last_exc}") from last_exc
+
+        final_size = zip_dest.stat().st_size if zip_dest.exists() else 0
+        if known_total > 0 and final_size != known_total:
+            raise RuntimeError(f"安装包大小校验失败（期望 {known_total}，实际 {final_size} 字节）")
+
+        def _hash_file() -> str:
+            hasher = hashlib.sha256()
+            with zip_dest.open("rb") as fh:
+                while True:
+                    block = fh.read(4 * 1024 * 1024)
+                    if not block:
+                        break
+                    hasher.update(block)
+            return hasher.hexdigest()
+
+        sha256_hex = await asyncio.to_thread(_hash_file)
+        return sha256_hex, final_size
+
     async def _install(self, override_tag: str = "") -> None:
         async with self._lock:
             staging = self.data_dir / f".camoufox_staging_{uuid.uuid4().hex[:8]}"
@@ -456,29 +574,11 @@ class CamoufoxProvisioner:
                     else f"下载 {asset_name}…"
                 )
 
-                hasher = hashlib.sha256()
-                downloaded = 0
-                last_pct_logged = -5
-                async with httpx.AsyncClient(timeout=httpx.Timeout(30.0, read=300.0), follow_redirects=True) as client:
-                    async with client.stream("GET", dl_url, headers={"User-Agent": "jinghong/1.0"}) as r:
-                        r.raise_for_status()
-                        if not total_size:
-                            total_size = int(r.headers.get("content-length") or 0)
-                        with zip_dest.open("wb") as fh:
-                            async for chunk in r.aiter_bytes(chunk_size=1024 * 1024):
-                                fh.write(chunk)
-                                hasher.update(chunk)
-                                downloaded += len(chunk)
-                                if total_size > 0:
-                                    pct = int(downloaded * 100 / total_size)
-                                    self.progress = max(8, min(72, 8 + int(pct * 0.64)))
-                                    if pct >= last_pct_logged + 5:
-                                        last_pct_logged = pct
-                                        self._say(
-                                            f"[camoufox] 下载进度：{pct}%（{downloaded // 1048576} / {total_size // 1048576} MB）"
-                                        )
-
-                sha256_hex = hasher.hexdigest()
+                sha256_hex, downloaded = await self._download_asset_resumable(
+                    dl_url,
+                    zip_dest,
+                    total_size=total_size,
+                )
                 sha8 = sha256_hex[:8]
                 stripped_tag = tag.lstrip("v")
                 if override_tag:
