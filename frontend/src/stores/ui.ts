@@ -62,7 +62,7 @@ interface UiState {
   toggleInspector: () => void;
   openInspectorTab: (tab: "exec" | "plan" | "usage", runId?: string) => void;
   setStageOpen: (open: boolean) => void;
-  setStageWidthRatio: (ratio: number) => void;
+  setStageWidthRatio: (ratio: number, persist?: boolean) => void;
   resetStageWidthRatio: () => void;
   openStage: (browserId?: string, runId?: string) => void;
   setPaletteOpen: (open: boolean) => void;
@@ -122,7 +122,8 @@ function applyMotion(mode: MotionMode) {
 
 function readStageRatio(): number {
   try {
-    const raw = Number(localStorage.getItem(STAGE_RATIO_KEY));
+    if (typeof window === "undefined" || typeof window.localStorage === "undefined") return DEFAULT_STAGE_RATIO;
+    const raw = Number(window.localStorage.getItem(STAGE_RATIO_KEY));
     if (Number.isFinite(raw) && raw >= MIN_STAGE_RATIO && raw <= MAX_STAGE_RATIO) return raw;
   } catch {
     /* ignore */
@@ -132,7 +133,9 @@ function readStageRatio(): number {
 
 function saveStageRatio(ratio: number) {
   try {
-    localStorage.setItem(STAGE_RATIO_KEY, ratio.toFixed(4));
+    if (typeof window !== "undefined" && typeof window.localStorage !== "undefined") {
+      window.localStorage.setItem(STAGE_RATIO_KEY, ratio.toFixed(4));
+    }
   } catch {
     /* ignore */
   }
@@ -315,9 +318,10 @@ export const useUi = create<UiState>((set, get) => ({
       mobileSidebarOpen: false,
       findPane: "",
     })),
-  setStageWidthRatio: (ratio) => {
+  setStageWidthRatio: (ratio, persist = true) => {
+    if (!Number.isFinite(ratio)) return;
     const clamped = Math.min(MAX_STAGE_RATIO, Math.max(MIN_STAGE_RATIO, ratio));
-    saveStageRatio(clamped);
+    if (persist) saveStageRatio(clamped);
     set({ stageWidthRatio: clamped });
   },
   resetStageWidthRatio: () => {

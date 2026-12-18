@@ -185,7 +185,7 @@ export function Topbar() {
               title={tr("实时画面")}
               onClick={() => setStageOpen(!stageOpen)}
               data-active={stageOpen || undefined}
-              className="grid h-[26px] w-[26px] place-items-center rounded-md text-tx3 hover:bg-accent/10 hover:text-tx"
+              className="grid h-[26px] w-[26px] shrink-0 place-items-center rounded-md text-tx3 hover:bg-accent/10 hover:text-tx"
             >
               <MonitorPlay size={14} strokeWidth={1.7} />
             </button>
@@ -194,7 +194,7 @@ export function Topbar() {
               aria-label={tr("新分窗")}
               title={tr("新分窗")}
               onClick={newPane}
-              className="grid h-[26px] w-[26px] place-items-center rounded-md text-tx3 hover:bg-accent/10 hover:text-tx"
+              className="grid h-[26px] w-[26px] shrink-0 place-items-center rounded-md text-tx3 hover:bg-accent/10 hover:text-tx"
             >
               <Columns2 size={14} strokeWidth={1.7} />
             </button>}
@@ -208,7 +208,7 @@ export function Topbar() {
                 else if (!stageOpen || !useUi.getState().inspectorOpen) toggleInspector();
               }}
               data-active={inspectorOpen || undefined}
-              className={`grid h-[26px] w-[26px] place-items-center rounded-md hover:bg-accent/10 ${
+              className={`grid h-[26px] w-[26px] shrink-0 place-items-center rounded-md hover:bg-accent/10 ${
                 inspectorOpen ? "text-accent" : "text-tx3 hover:text-tx"
               }`}
             >

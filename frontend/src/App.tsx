@@ -72,7 +72,7 @@ export function App() {
           </div>
         </>
       )}
-      <main className="@container flex min-h-0 min-w-0 flex-col bg-bg">
+      <main className="flex min-h-0 min-w-0 flex-col bg-bg">
         <Topbar />
         <Suspense fallback={<div className="grid flex-1 place-items-center text-[11px] text-tx3">{tr("正在加载视图…")}</div>}>
           {view === "home" && <HomeView />}

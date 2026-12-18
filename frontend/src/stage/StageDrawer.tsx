@@ -4,7 +4,7 @@ import { ChevronsDown, ChevronsUp, Expand, Maximize, Minimize, Monitor, Power, P
 import { get, post } from "@/lib/api";
 import { LiveDesktop } from "./LiveDesktop";
 import type { VncQuality } from "@/lib/novnc";
-import { useUi } from "@/stores/ui";
+import { MAX_STAGE_RATIO, MIN_STAGE_RATIO, useUi } from "@/stores/ui";
 import { toast } from "@/stores/toast";
 import { cn } from "@/components/ui/cn";
 
@@ -51,6 +51,7 @@ function collectSessions(st: StatusResp | null): Record<string, BrowserInfo> {
 export function StageDrawer({ mobile }: { mobile: boolean }) {
   const open = useUi((s) => s.stageOpen);
   const setOpen = useUi((s) => s.setStageOpen);
+  const stageWidthRatio = useUi((s) => s.stageWidthRatio);
   const setStageWidthRatio = useUi((s) => s.setStageWidthRatio);
   const resetStageWidthRatio = useUi((s) => s.resetStageWidthRatio);
   const stageRunId = useUi((s) => s.stageRunId);
@@ -71,31 +72,94 @@ export function StageDrawer({ mobile }: { mobile: boolean }) {
   const [controlsOpen, setControlsOpen] = useState(true);
   const [usingControls, setUsingControls] = useState(false);
   const [resizing, setResizing] = useState(false);
+  const cleanupDragRef = useRef<(() => void) | null>(null);
+
+  useEffect(() => {
+    if (mobile || fullscreen || !open) {
+      cleanupDragRef.current?.();
+    }
+  }, [mobile, fullscreen, open]);
+
+  useEffect(() => () => {
+    cleanupDragRef.current?.();
+  }, []);
 
   const startResize = (event: React.PointerEvent<HTMLDivElement>) => {
+    if (event.pointerType === "mouse" && event.button !== 0) return;
     event.preventDefault();
+    cleanupDragRef.current?.();
     const target = event.currentTarget;
+    const activePointerId = event.pointerId;
     try {
-      target.setPointerCapture(event.pointerId);
+      target.setPointerCapture(activePointerId);
     } catch {
       /* ignore capture failure */
     }
+    const prevCursor = document.body.style.cursor;
+    document.body.style.cursor = "col-resize";
     setResizing(true);
+    let latestRatio = useUi.getState().stageWidthRatio;
+    let moved = false;
+
     const onMove = (ev: PointerEvent) => {
+      if (ev.pointerId !== activePointerId) return;
       const vw = window.innerWidth;
       if (vw <= 0) return;
-      const desiredWidth = vw - ev.clientX;
-      setStageWidthRatio(desiredWidth / vw);
+      const maxWidth = Math.max(340, vw - 56 - 440);
+      const desiredWidth = Math.min(maxWidth, Math.max(340, vw - ev.clientX));
+      latestRatio = Math.min(MAX_STAGE_RATIO, Math.max(MIN_STAGE_RATIO, desiredWidth / vw));
+      moved = true;
+      setStageWidthRatio(latestRatio, false);
     };
-    const onUp = () => {
-      setResizing(false);
+
+    const cleanup = () => {
+      if (cleanupDragRef.current !== cleanup) return;
+      cleanupDragRef.current = null;
       document.removeEventListener("pointermove", onMove);
-      document.removeEventListener("pointerup", onUp);
-      document.removeEventListener("pointercancel", onUp);
+      document.removeEventListener("pointerup", onEnd);
+      document.removeEventListener("pointercancel", onEnd);
+      target.removeEventListener("lostpointercapture", onLostCapture);
+      window.removeEventListener("blur", cleanup);
+      try {
+        if (target.hasPointerCapture(activePointerId)) {
+          target.releasePointerCapture(activePointerId);
+        }
+      } catch {
+        /* ignore release failure */
+      }
+      document.body.style.cursor = prevCursor;
+      setResizing(false);
+      if (moved) {
+        setStageWidthRatio(latestRatio, true);
+      }
     };
+
+    const onEnd = (ev: PointerEvent) => {
+      if (ev.pointerId !== activePointerId) return;
+      cleanup();
+    };
+    const onLostCapture = () => cleanup();
+
+    cleanupDragRef.current = cleanup;
     document.addEventListener("pointermove", onMove);
-    document.addEventListener("pointerup", onUp);
-    document.addEventListener("pointercancel", onUp);
+    document.addEventListener("pointerup", onEnd);
+    document.addEventListener("pointercancel", onEnd);
+    target.addEventListener("lostpointercapture", onLostCapture);
+    window.addEventListener("blur", cleanup);
+  };
+
+  const handleResizeKeyDown = (event: React.KeyboardEvent<HTMLDivElement>) => {
+    const step = 0.03;
+    if (event.key === "ArrowLeft") {
+      event.preventDefault();
+      setStageWidthRatio(useUi.getState().stageWidthRatio + step, true);
+    } else if (event.key === "ArrowRight") {
+      event.preventDefault();
+      setStageWidthRatio(useUi.getState().stageWidthRatio - step, true);
+    } else if (event.key === "Home") {
+      event.preventDefault();
+      resetStageWidthRatio();
+    }
   };
 
   const cycleQuality = () => {
@@ -392,20 +456,25 @@ export function StageDrawer({ mobile }: { mobile: boolean }) {
       {!mobile && !fullscreen && (
         <div
           role="separator"
+          tabIndex={0}
           aria-orientation="vertical"
+          aria-valuemin={Math.round(MIN_STAGE_RATIO * 100)}
+          aria-valuemax={Math.round(MAX_STAGE_RATIO * 100)}
+          aria-valuenow={Math.round(stageWidthRatio * 100)}
           aria-label={tr("拖拽调整实时画面宽度（双击重置）")}
           title={tr("拖拽调整实时画面宽度（双击重置）")}
           onPointerDown={startResize}
+          onKeyDown={handleResizeKeyDown}
           onDoubleClick={resetStageWidthRatio}
           className={cn(
-            "group absolute inset-y-0 left-0 z-20 w-2 cursor-col-resize select-none outline-none",
+            "group absolute inset-y-0 left-0 z-20 w-2 touch-none cursor-col-resize select-none",
             resizing && "bg-accent/25"
           )}
         >
           <span
             className={cn(
               "pointer-events-none absolute inset-y-0 left-0 w-[2px] transition-colors",
-              resizing ? "bg-accent" : "bg-transparent group-hover:bg-accent/60"
+              resizing ? "bg-accent" : "bg-transparent group-hover:bg-accent/60 group-focus-visible:bg-accent"
             )}
           />
         </div>

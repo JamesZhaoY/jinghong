@@ -87,6 +87,9 @@ export function Composer({ runId, draftKey, folderId, text, setText, onStart }: 
 }) {
   const ref = useRef<HTMLTextAreaElement>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
+  const pickerPanelRef = useRef<HTMLDivElement>(null);
+  const pickerTriggerRef = useRef<HTMLButtonElement>(null);
+  const providerWrapperRef = useRef<HTMLDivElement>(null);
   const composing = useRef(false);
   const [sending, setSending] = useState(false);
   const [dragActive, setDragActive] = useState(false);
@@ -280,8 +283,44 @@ export function Composer({ runId, draftKey, folderId, text, setText, onStart }: 
     setPickerOpen(true);
   };
 
+  // Close popovers on outside click or Escape. Using a document capture listener instead of
+  // `fixed inset-0` backdrops ensures dismissal works reliably inside `@container` wrappers
+  // (where `container-type: inline-size` creates a new containing block for `position: fixed`).
+  useEffect(() => {
+    if (!pickerOpen && !providerOpen) return;
+    const onPointerDown = (event: PointerEvent) => {
+      const target = event.target as Node | null;
+      if (!target) return;
+      if (
+        pickerOpen &&
+        !pickerPanelRef.current?.contains(target) &&
+        !pickerTriggerRef.current?.contains(target)
+      ) {
+        setPickerOpen(false);
+        setMention(null);
+      }
+      if (providerOpen && !providerWrapperRef.current?.contains(target)) {
+        setProviderOpen(false);
+      }
+    };
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key !== "Escape") return;
+      if (providerOpen) setProviderOpen(false);
+      if (pickerOpen) {
+        setPickerOpen(false);
+        setMention(null);
+      }
+    };
+    document.addEventListener("pointerdown", onPointerDown, true);
+    document.addEventListener("keydown", onKeyDown);
+    return () => {
+      document.removeEventListener("pointerdown", onPointerDown, true);
+      document.removeEventListener("keydown", onKeyDown);
+    };
+  }, [pickerOpen, providerOpen]);
+
   return (
-    <div className="@container flex-none px-2.5 pb-2.5 pt-1.5 @[520px]:px-5 @[520px]:pb-3.5">
+    <div className="@container relative z-20 flex-none px-2.5 pb-2.5 pt-1.5 @[520px]:px-5 @[520px]:pb-3.5">
       <div className="mx-auto w-full max-w-[780px]">
         {pendingSteers.length > 0 && (
           <div className="mb-1.5 flex flex-col gap-1" data-pending-steers>
@@ -346,28 +385,17 @@ export function Composer({ runId, draftKey, folderId, text, setText, onStart }: 
           </div>
         )}
         {pickerOpen && (
-          <>
-            <button
-              type="button"
-              aria-label={tr("关闭引用选择")}
-              className="fixed inset-0 z-40 cursor-default"
-              onClick={() => {
+          <div ref={pickerPanelRef} className="absolute bottom-[calc(100%+8px)] left-0 z-50 max-[640px]:inset-x-0">
+            <ReferencePicker
+              onPick={addPick}
+              initialQuery={mention?.query ?? ""}
+              onClose={() => {
                 setPickerOpen(false);
                 setMention(null);
+                requestAnimationFrame(() => ref.current?.focus());
               }}
             />
-            <div className="absolute bottom-[calc(100%+8px)] left-0 z-50 max-[640px]:inset-x-0">
-              <ReferencePicker
-                onPick={addPick}
-                initialQuery={mention?.query ?? ""}
-                onClose={() => {
-                  setPickerOpen(false);
-                  setMention(null);
-                  requestAnimationFrame(() => ref.current?.focus());
-                }}
-              />
-            </div>
-          </>
+          </div>
         )}
         {(picks.length > 0 || uploads.length > 0) && (
           <div className="flex flex-wrap items-center gap-1.5 px-2.5 pt-2">
@@ -499,7 +527,7 @@ export function Composer({ runId, draftKey, folderId, text, setText, onStart }: 
           className="max-h-[170px] min-h-[50px] w-full resize-none bg-transparent px-3 pb-0.5 pt-2.5 text-[13px] leading-relaxed text-tx outline-none"
         />
         <div className="flex flex-wrap items-center gap-1 @[460px]:gap-1.5 px-2 pb-1.5 pt-1">
-          <div className="relative min-w-0 flex-1 max-w-[260px] @[480px]:flex-initial @[480px]:max-w-[280px]">
+          <div ref={providerWrapperRef} className="relative min-w-0 flex-1 max-w-[260px] @[480px]:flex-initial @[480px]:max-w-[280px]">
             <button
               type="button"
               aria-expanded={providerOpen}
@@ -512,26 +540,23 @@ export function Composer({ runId, draftKey, folderId, text, setText, onStart }: 
               <ChevronUp size={11} className={`flex-none transition-transform ${providerOpen ? "" : "rotate-180"}`} />
             </button>
             {providerOpen && (
-              <>
-                <button type="button" aria-label={tr("关闭模型列表")} className="fixed inset-0 z-40 cursor-default" onClick={() => setProviderOpen(false)} />
-                <div className="absolute bottom-[calc(100%+8px)] left-0 z-50 max-h-64 w-[min(320px,80vw)] overflow-auto rounded-lg border border-line-strong bg-elev p-1.5 shadow-xl">
-                  {providers.map((provider) => (
-                    <button
-                      key={provider.id}
-                      type="button"
-                      onClick={() => selectProvider(provider.id)}
-                      className="flex w-full items-center gap-2 rounded-md px-2 py-2 text-left hover:bg-accent/8"
-                    >
-                      <span className="min-w-0 flex-1">
-                        <span className="block truncate text-[11px] text-tx">{provider.name}{provider.is_default ? tr(" · 默认") : ""}</span>
-                        <span className="block truncate font-mono text-[9.5px] text-tx3">{provider.model}</span>
-                      </span>
-                      {provider.id === effectiveProviderId && <Check size={13} className="flex-none text-accent" />}
-                    </button>
-                  ))}
-                  {!providers.length && <p className="px-2 py-3 text-[10.5px] text-tx3">{tr("请先在系统设置中配置模型供应商。")}</p>}
-                </div>
-              </>
+              <div className="absolute bottom-[calc(100%+8px)] left-0 z-50 max-h-64 w-[min(320px,80vw)] overflow-auto rounded-lg border border-line-strong bg-elev p-1.5 shadow-xl">
+                {providers.map((provider) => (
+                  <button
+                    key={provider.id}
+                    type="button"
+                    onClick={() => selectProvider(provider.id)}
+                    className="flex w-full items-center gap-2 rounded-md px-2 py-2 text-left hover:bg-accent/8"
+                  >
+                    <span className="min-w-0 flex-1">
+                      <span className="block truncate text-[11px] text-tx">{provider.name}{provider.is_default ? tr(" · 默认") : ""}</span>
+                      <span className="block truncate font-mono text-[9.5px] text-tx3">{provider.model}</span>
+                    </span>
+                    {provider.id === effectiveProviderId && <Check size={13} className="flex-none text-accent" />}
+                  </button>
+                ))}
+                {!providers.length && <p className="px-2 py-3 text-[10.5px] text-tx3">{tr("请先在系统设置中配置模型供应商。")}</p>}
+              </div>
             )}
           </div>
           <div className="flex shrink-0 items-center gap-1">
@@ -547,6 +572,7 @@ export function Composer({ runId, draftKey, folderId, text, setText, onStart }: 
               <span className="hidden @[470px]:inline">{tr("上传")}</span>
             </button>
             <button
+              ref={pickerTriggerRef}
               type="button"
               aria-expanded={pickerOpen}
               aria-label={tr("引用文档或密钥")}

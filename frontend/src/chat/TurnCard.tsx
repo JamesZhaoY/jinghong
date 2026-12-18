@@ -1,6 +1,7 @@
 import { tr } from "@/i18n";
 import { useLocale } from "@/i18n/locale";
 import { memo, useEffect, useState } from "react";
+import { createPortal } from "react-dom";
 import { Download, FileText, KeyRound, X } from "lucide-react";
 import { fmtTime } from "@/lib/format";
 import { Markdown } from "./markdown";
@@ -88,7 +89,7 @@ function AttachmentStrip({ items }: { items: ChatAttachment[] }) {
           })}
         </div>
       )}
-      {lightbox && (
+      {lightbox && typeof document !== "undefined" && createPortal(
         <div
           role="dialog"
           aria-modal="true"
@@ -129,7 +130,8 @@ function AttachmentStrip({ items }: { items: ChatAttachment[] }) {
               />
             </div>
           </div>
-        </div>
+        </div>,
+        document.body,
       )}
     </div>
   );
