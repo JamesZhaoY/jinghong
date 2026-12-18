@@ -1580,4 +1580,13 @@ export const english = {
   "源码脚本": "Source scripts",
   "密钥保险库": "Secret vault",
   "连续失败触发保护熔断，任务已停止。": "Circuit breaker tripped after repeated failures; task stopped.",
+  "{0} 个 Key 轮询": "{0} keys rotating",
+  "{0}/{1} Key 可用": "{0}/{1} keys ready",
+  "0/{0} Key 冷却中": "0/{0} keys cooling",
+  "当前 {0} 个可用 · {1} 个冷却中": "{0} healthy · {1} cooling down",
+  "将写入 {0} 个 Key 轮询": "Will save {0} rotating keys",
+  "将写入 1 个 Key": "Will save 1 key",
+  "当前已保存 {0} 个 Key": "{0} keys currently saved",
+  "留空保持现有密钥；填写新密钥将替换原池（每行一个，支持多 Key 轮询）": "Leave blank to keep existing keys; paste new keys (one per line) to replace the pool",
+  "每行一个 API Key（或逗号分隔），填写多个时自动轮询并在 401/402/403/429 时故障切换": "One API key per line (or comma-separated). Multiple keys rotate automatically with failover on 401/402/403/429",
 } as const;

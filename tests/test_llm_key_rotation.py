@@ -1,0 +1,212 @@
+"""Tests for multi-key storage, audit redaction, round-robin rotation, and key failover."""
+
+from __future__ import annotations
+
+import asyncio
+from pathlib import Path
+from typing import Any
+
+import httpx
+import pytest
+
+from host import llm_gateway as lg
+from host.state_db import HostStateStore, parse_api_keys
+
+
+def _ok_chat(content: str = "ok") -> httpx.Response:
+    return httpx.Response(
+        200,
+        json={
+            "model": "test-model",
+            "choices": [{"message": {"content": content}}],
+            "usage": {"prompt_tokens": 2, "completion_tokens": 2},
+        },
+        headers={"content-type": "application/json"},
+    )
+
+
+def _patch_client(monkeypatch: pytest.MonkeyPatch, handler: Any) -> None:
+    real_client = httpx.AsyncClient
+
+    def _factory(*args: Any, **kwargs: Any) -> httpx.AsyncClient:
+        kwargs["transport"] = httpx.MockTransport(handler)
+        kwargs.pop("proxy", None)
+        return real_client(*args, **kwargs)
+
+    monkeypatch.setattr(lg.httpx, "AsyncClient", _factory)
+
+
+def test_parse_api_keys_dedupes_and_splits() -> None:
+    assert parse_api_keys("sk-a, sk-b\nsk-a;sk-c") == ["sk-a", "sk-b", "sk-c"]
+    assert parse_api_keys(["sk-1\nsk-2", "sk-2", " sk-3 "]) == ["sk-1", "sk-2", "sk-3"]
+
+
+def test_state_db_multi_key_storage_and_audit_redaction(tmp_path: Path) -> None:
+    store = HostStateStore(data_dir=tmp_path)
+    saved = store.upsert_provider(
+        name="MultiPool",
+        protocol="openai_chat",
+        base_url="https://api.example.test/v1",
+        model="m-1",
+        api_keys=["sk-first-secret-1111", "sk-second-secret-2222", "sk-first-secret-1111"],
+    )
+    assert saved["has_api_key"] is True
+    assert saved["key_count"] == 2
+    assert "(2 keys)" in saved["masked_api_key"]
+    assert len(saved["masked_api_keys"]) == 2
+    assert "sk-first-secret-1111" not in saved["masked_api_keys"][0]
+
+    full = store.get_provider(saved["id"], include_secret=True)
+    assert full is not None
+    assert full["api_key"] == "sk-first-secret-1111"
+    assert full["api_keys"] == ["sk-first-secret-1111", "sk-second-secret-2222"]
+
+    # Editing metadata with empty api_key preserves all stored keys.
+    updated = store.upsert_provider(
+        provider_id=saved["id"],
+        name="MultiPool-Renamed",
+        protocol="openai_chat",
+        base_url="https://api.example.test/v1",
+        model="m-1",
+        api_key="",
+    )
+    assert updated["key_count"] == 2
+    full2 = store.get_provider(saved["id"], include_secret=True)
+    assert full2 is not None and full2["api_keys"] == ["sk-first-secret-1111", "sk-second-secret-2222"]
+
+    # Every key in the pool must be redacted from audit logs.
+    store.log_audit("test", "leak_check", {"raw": "sk-second-secret-2222"})
+    logs = store.list_audit_logs(category="test")["logs"]
+    assert logs and "sk-second-secret-2222" not in str(logs[0]["detail"])
+
+
+def test_gateway_round_robin_and_failover_on_429(monkeypatch: pytest.MonkeyPatch) -> None:
+    seen_auth: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        auth = request.headers.get("authorization", "")
+        seen_auth.append(auth)
+        if auth == "Bearer sk-key-2":
+            return httpx.Response(429, text="rate limited")
+        return _ok_chat(content=f"from-{auth}")
+
+    _patch_client(monkeypatch, handler)
+    gw = lg.UnifiedLLMGateway()
+    prov = {
+        "id": "prov_rr",
+        "name": "rr-test",
+        "protocol": "openai_chat",
+        "base_url": "https://api.example.test/v1",
+        "model": "test-model",
+        "api_keys": ["sk-key-1", "sk-key-2", "sk-key-3"],
+    }
+
+    async def _run() -> None:
+        r1 = await gw.complete(prov, system_prompt="", messages=[{"role": "user", "content": "hi"}])
+        assert r1.content == "from-Bearer sk-key-1"
+
+        # Next call starts at sk-key-2 -> hits 429 -> rotates to sk-key-3 and cools sk-key-2 down.
+        r2 = await gw.complete(prov, system_prompt="", messages=[{"role": "user", "content": "hi"}])
+        assert r2.content == "from-Bearer sk-key-3"
+
+        # Third call starts at sk-key-3 (cursor advanced), fourth skips cooled sk-key-2 and uses sk-key-1.
+        r3 = await gw.complete(prov, system_prompt="", messages=[{"role": "user", "content": "hi"}])
+        assert r3.content == "from-Bearer sk-key-3"
+        r4 = await gw.complete(prov, system_prompt="", messages=[{"role": "user", "content": "hi"}])
+        assert r4.content == "from-Bearer sk-key-1"
+
+    asyncio.run(_run())
+    assert seen_auth == [
+        "Bearer sk-key-1",
+        "Bearer sk-key-2",
+        "Bearer sk-key-3",
+        "Bearer sk-key-3",
+        "Bearer sk-key-1",
+    ]
+
+
+def test_gateway_does_not_rotate_on_http_400(monkeypatch: pytest.MonkeyPatch) -> None:
+    seen_auth: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen_auth.append(request.headers.get("authorization", ""))
+        return httpx.Response(400, text="bad request")
+
+    _patch_client(monkeypatch, handler)
+    gw = lg.UnifiedLLMGateway()
+    prov = {
+        "id": "prov_400",
+        "name": "bad-req",
+        "protocol": "openai_chat",
+        "base_url": "https://api.example.test/v1",
+        "model": "test-model",
+        "api_keys": ["sk-a", "sk-b"],
+    }
+
+    async def _run() -> None:
+        with pytest.raises(RuntimeError, match="HTTP 400"):
+            await gw.complete(prov, system_prompt="", messages=[{"role": "user", "content": "hi"}])
+
+    asyncio.run(_run())
+    assert seen_auth == ["Bearer sk-a"]
+
+
+def test_stream_rotates_key_before_first_delta(monkeypatch: pytest.MonkeyPatch) -> None:
+    seen_auth: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        auth = request.headers.get("authorization", "")
+        seen_auth.append(auth)
+        if auth == "Bearer sk-bad":
+            return httpx.Response(401, text="invalid key")
+        sse = (
+            b'data: {"choices":[{"delta":{"content":"hel"}}]}\n\n'
+            b'data: {"choices":[{"delta":{"content":"lo"}}]}\n\n'
+            b"data: [DONE]\n\n"
+        )
+        return httpx.Response(200, headers={"content-type": "text/event-stream"}, content=sse)
+
+    _patch_client(monkeypatch, handler)
+    gw = lg.UnifiedLLMGateway()
+    prov = {
+        "id": "prov_stream",
+        "name": "stream-rr",
+        "protocol": "openai_chat",
+        "base_url": "https://api.example.test/v1",
+        "model": "test-model",
+        "api_keys": ["sk-bad", "sk-good"],
+    }
+    deltas: list[str] = []
+
+    async def _run() -> None:
+        res = await gw.stream_complete(
+            prov,
+            system_prompt="",
+            messages=[{"role": "user", "content": "hi"}],
+            on_text_delta=deltas.append,
+        )
+        assert res.content == "hello"
+
+    asyncio.run(_run())
+    assert "".join(deltas) == "hello"
+    assert seen_auth == ["Bearer sk-bad", "Bearer sk-good"]
+
+
+def test_429_quota_exhausted_uses_hard_cooldown_and_reports_pool_health() -> None:
+    pool = lg._KeyRotationPool()
+    prov = {"id": "prov_quota", "api_keys": ["sk-q1", "sk-q2", "sk-q3"]}
+
+    ttl_rate = pool.mark_failed(prov, "sk-q1", 429, "HTTP 429: too many requests")
+    ttl_quota = pool.mark_failed(prov, "sk-q2", 429, "HTTP 429: insufficient_quota / 余额不足")
+    assert ttl_rate == 60.0
+    assert ttl_quota == 300.0
+
+    health = pool.pool_health("prov_quota", 3)
+    assert health == {"total": 3, "healthy": 1, "cooling": 2}
+
+    pool.mark_success(prov, "sk-q1")
+    assert pool.pool_health("prov_quota", 3) == {"total": 3, "healthy": 2, "cooling": 1}
+
+    pool.clear_provider("prov_quota")
+    assert pool.pool_health("prov_quota", 3) == {"total": 3, "healthy": 3, "cooling": 0}
+

@@ -13,7 +13,10 @@ export interface ProviderRow {
   is_default?: boolean;
   is_vision?: boolean | number;
   has_api_key?: boolean;
+  key_count?: number;
+  key_pool_health?: { total: number; healthy: number; cooling: number };
   masked_api_key?: string;
+  masked_api_keys?: string[];
   proxy_url?: string;
   extra_headers?: Record<string, string>;
 }
@@ -25,6 +28,7 @@ export interface ProviderInput {
   base_url: string;
   model: string;
   api_key?: string;
+  api_keys?: string[];
   max_tokens?: number;
   context_window?: number;
   input_price_per_1m?: number;
@@ -208,7 +212,7 @@ export interface ProviderModel {
   max_output_tokens?: number;
 }
 
-export function fetchModels(payload: { id?: string; protocol: string; base_url: string; api_key?: string }) {
+export function fetchModels(payload: { id?: string; protocol: string; base_url: string; api_key?: string; api_keys?: string[] }) {
   return post<{ count: number; models: ProviderModel[] }>("/api/providers/fetch-models", payload);
 }
 

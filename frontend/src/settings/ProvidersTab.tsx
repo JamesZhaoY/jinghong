@@ -45,6 +45,18 @@ function protocolLabel(value: string) {
   return PROTOCOLS.find((p) => p.value === value)?.label ?? value;
 }
 
+function parseApiKeyLines(raw: string): string[] {
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const part of raw.split(/[\r\n,;]+/)) {
+    const cleaned = part.trim();
+    if (!cleaned || seen.has(cleaned)) continue;
+    seen.add(cleaned);
+    out.push(cleaned);
+  }
+  return out;
+}
+
 export function ProvidersTab() {
   const [rows, setRows] = useState<ProviderRow[]>([]);
   const [loading, setLoading] = useState(true);
@@ -259,10 +271,13 @@ export function ProvidersTab() {
       toast(tr("上下文窗口与单价必须为非负数字"), true);
       return;
     }
+    const parsedKeys = parseApiKeyLines(form.api_key ?? "");
     setSaving(true);
     try {
       await saveProvider({
         ...form,
+        api_key: parsedKeys[0] ?? "",
+        api_keys: parsedKeys,
         context_window: Math.max(0, Math.floor(ctxVal)),
         input_price_per_1m: Math.max(0, inVal),
         output_price_per_1m: Math.max(0, outVal),
@@ -339,12 +354,14 @@ export function ProvidersTab() {
     if (!form.base_url.trim()) return;
     const request = ++modelRequest.current;
     setFetchingModels(true);
+    const parsedKeys = parseApiKeyLines(form.api_key ?? "");
     try {
       const res = await fetchModels({
         id: form.id,
         protocol: form.protocol,
         base_url: form.base_url.trim(),
-        api_key: form.api_key,
+        api_key: parsedKeys[0] ?? "",
+        api_keys: parsedKeys,
       });
       if (request !== modelRequest.current) return;
       const catalog = res.models ?? [];
@@ -456,7 +473,32 @@ export function ProvidersTab() {
                   />
                 </td>
                 <td className="px-2.5 py-2">
-                  <Pill tone={row.has_api_key ? "ok" : "warn"}>{row.has_api_key ? tr("已配置密钥") : tr("缺少密钥")}</Pill>
+                  {(row.key_count ?? 0) > 1 ? (() => {
+                    const kc = row.key_count ?? 0;
+                    const health = row.key_pool_health;
+                    const cooling = health?.cooling ?? 0;
+                    const healthy = health?.healthy ?? kc;
+                    const tone = cooling <= 0 ? "ok" : healthy > 0 ? "warn" : "err";
+                    const label =
+                      cooling <= 0
+                        ? tr("{0} 个 Key 轮询", kc)
+                        : healthy > 0
+                          ? tr("{0}/{1} Key 可用", healthy, kc)
+                          : tr("0/{0} Key 冷却中", kc);
+                    const tip = [
+                      cooling > 0 ? tr("当前 {0} 个可用 · {1} 个冷却中", healthy, cooling) : "",
+                      row.masked_api_keys?.join("\n") || row.masked_api_key || "",
+                    ]
+                      .filter(Boolean)
+                      .join("\n");
+                    return (
+                      <span title={tip || undefined}>
+                        <Pill tone={tone}>{label}</Pill>
+                      </span>
+                    );
+                  })() : (
+                    <Pill tone={row.has_api_key ? "ok" : "warn"}>{row.has_api_key ? tr("已配置密钥") : tr("缺少密钥")}</Pill>
+                  )}
                 </td>
                 <td className="px-2.5 py-2">
                   <div className="flex justify-end gap-0.5">
@@ -753,19 +795,61 @@ export function ProvidersTab() {
               </select>
             </label>
           )}
-          <label className="flex flex-col gap-1 text-[10px] text-tx3">
-            API Key {editing && <span className="text-tx3">{tr("（留空表示不修改）")}</span>}
-            <Input
-              type="password"
-              autoComplete="new-password"
-              value={form.api_key ?? ""}
-              onChange={(event) => {
-                resetModels();
-                setForm({ ...form, api_key: event.target.value });
-              }}
-              placeholder={editing?.has_api_key ? tr("已保存，留空不修改") : "sk-…"}
-            />
-          </label>
+          {(() => {
+            const draftKeys = parseApiKeyLines(form.api_key ?? "");
+            const existingCount = editing?.key_count ?? (editing?.has_api_key ? 1 : 0);
+            const maskedList = editing?.masked_api_keys ?? (editing?.masked_api_key ? [editing.masked_api_key] : []);
+            return (
+              <div className="flex flex-col gap-1">
+                <div className="flex items-center justify-between gap-2 text-[10px] text-tx3">
+                  <span>
+                    API Key{" "}
+                    {editing && <span className="text-tx3">{tr("（留空表示不修改）")}</span>}
+                  </span>
+                  {draftKeys.length > 1 ? (
+                    <span className="font-mono text-accent">{tr("将写入 {0} 个 Key 轮询", draftKeys.length)}</span>
+                  ) : draftKeys.length === 1 ? (
+                    <span className="font-mono text-tx2">{tr("将写入 1 个 Key")}</span>
+                  ) : existingCount > 1 ? (
+                    <span className="font-mono text-teal">{tr("当前已保存 {0} 个 Key", existingCount)}</span>
+                  ) : null}
+                </div>
+                <textarea
+                  rows={3}
+                  spellCheck={false}
+                  autoComplete="off"
+                  value={form.api_key ?? ""}
+                  onChange={(event) => {
+                    resetModels();
+                    setForm({ ...form, api_key: event.target.value });
+                  }}
+                  placeholder={
+                    editing?.has_api_key
+                      ? tr("留空保持现有密钥；填写新密钥将替换原池（每行一个，支持多 Key 轮询）")
+                      : tr("每行一个 API Key（或逗号分隔），填写多个时自动轮询并在 401/402/403/429 时故障切换")
+                  }
+                  className="min-h-[68px] w-full resize-y rounded-md border border-line-strong bg-bg px-2.5 py-1.5 font-mono text-[11px] leading-relaxed text-tx outline-none placeholder:font-sans placeholder:text-tx3/80 focus:border-accent/50"
+                />
+                {editing && maskedList.length > 0 && draftKeys.length === 0 && (
+                  <div className="flex flex-wrap items-center gap-1 pt-0.5">
+                    {maskedList.slice(0, 6).map((masked, idx) => (
+                      <span
+                        key={`${masked}-${idx}`}
+                        className="rounded border border-line bg-panel2 px-1.5 py-0.5 font-mono text-[9.5px] text-tx3"
+                      >
+                        {masked}
+                      </span>
+                    ))}
+                    {existingCount > 6 && (
+                      <span className="font-mono text-[9.5px] text-tx3">
+                        +{existingCount - 6}
+                      </span>
+                    )}
+                  </div>
+                )}
+              </div>
+            );
+          })()}
           <div className="grid grid-cols-3 gap-2">
             <label className="flex min-w-0 flex-col gap-1 text-[10px] text-tx3">
               {tr("上下文窗口")}

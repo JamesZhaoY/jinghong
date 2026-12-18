@@ -195,6 +195,30 @@ def mask_secret(val: str) -> str:
     return f"{s[:6]}...{s[-4:]}"
 
 
+def parse_api_keys(raw: Any) -> list[str]:
+    """Parse one or more API keys from a newline/comma/semicolon string or sequence, preserving order."""
+    if raw is None:
+        return []
+    items: list[str] = []
+    if isinstance(raw, (list, tuple)):
+        for part in raw:
+            items.extend(parse_api_keys(part))
+    else:
+        text = str(raw).strip()
+        if text:
+            for token in re.split(r"[\r\n,;]+", text):
+                cleaned = token.strip()
+                if cleaned:
+                    items.append(cleaned)
+    deduped: list[str] = []
+    seen: set[str] = set()
+    for k in items:
+        if k not in seen:
+            seen.add(k)
+            deduped.append(k)
+    return deduped
+
+
 def mask_totp_secret(val: str) -> str:
     """Compact mask for TOTP seeds so standard 80-bit Base32 seeds never lose >10 bits of entropy."""
     s = (val or "").strip()
@@ -1172,7 +1196,8 @@ class HostStateStore:
             providers = sec_data.get("providers")
             if isinstance(providers, dict):
                 for pkey in providers.values():
-                    _add(pkey)
+                    for single_key in parse_api_keys(pkey):
+                        _add(single_key)
             yc_plain, _, _ = self._inspect_encrypted_field(sec_data.get("yescaptcha_client_key"))
             _add(yc_plain)
             prime_plain, _, _ = self._inspect_encrypted_field(sec_data.get("icloud_prime_token"))
@@ -1340,6 +1365,7 @@ class HostStateStore:
         base_url: str,
         model: str,
         api_key: str = "",
+        api_keys: list[str] | None = None,
         extra_headers: dict[str, str] | None = None,
         proxy_url: str = "",
         max_tokens: int = 0,
@@ -1365,11 +1391,12 @@ class HostStateStore:
         clean_ctx = self._clean_nonneg_int(context_window, cap=10_000_000)
         clean_in_price = self._clean_nonneg_float(input_price_per_1m, cap=10_000.0)
         clean_out_price = self._clean_nonneg_float(output_price_per_1m, cap=10_000.0)
+        merged_keys = parse_api_keys([*(api_keys or []), api_key])
 
         with self._lock:
             secrets = self._read_secrets()
-            if api_key.strip():
-                secrets["providers"][pid] = api_key.strip()
+            if merged_keys:
+                secrets["providers"][pid] = "\n".join(merged_keys)
             elif pid not in secrets["providers"]:
                 secrets["providers"][pid] = ""
             self._write_secrets(secrets)
@@ -1446,8 +1473,15 @@ class HostStateStore:
             item["is_default"] = bool(item["is_default"])
             item["extra_headers"] = json.loads(item.pop("extra_headers_json", "{}") or "{}")
             raw_key = secrets.get(item["id"], "")
-            item["has_api_key"] = bool(raw_key)
-            item["masked_api_key"] = mask_secret(raw_key)
+            keys = parse_api_keys(raw_key)
+            item["has_api_key"] = bool(keys)
+            item["key_count"] = len(keys)
+            item["masked_api_keys"] = [mask_secret(k) for k in keys[:10]]
+            item["masked_api_key"] = (
+                f"{mask_secret(keys[0])} ({len(keys)} keys)"
+                if len(keys) > 1
+                else (mask_secret(keys[0]) if keys else "")
+            )
             result.append(item)
         return result
 
@@ -1465,10 +1499,18 @@ class HostStateStore:
         item["is_vision"] = bool(item.get("is_vision", 0))
         item["extra_headers"] = json.loads(item.pop("extra_headers_json", "{}") or "{}")
         raw_key = self._read_secrets().get("providers", {}).get(item["id"], "")
-        item["has_api_key"] = bool(raw_key)
-        item["masked_api_key"] = mask_secret(raw_key)
+        keys = parse_api_keys(raw_key)
+        item["has_api_key"] = bool(keys)
+        item["key_count"] = len(keys)
+        item["masked_api_keys"] = [mask_secret(k) for k in keys[:10]]
+        item["masked_api_key"] = (
+            f"{mask_secret(keys[0])} ({len(keys)} keys)"
+            if len(keys) > 1
+            else (mask_secret(keys[0]) if keys else "")
+        )
         if include_secret:
-            item["api_key"] = raw_key
+            item["api_key"] = keys[0] if keys else ""
+            item["api_keys"] = keys
         return item
 
     def get_vision_provider(self, *, include_secret: bool = True) -> dict[str, Any] | None:
