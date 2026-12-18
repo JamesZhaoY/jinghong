@@ -1525,4 +1525,13 @@ export const english = {
   "同波并行 ×{0}": "Parallel in wave ×{0}",
   "硬依赖 ×{0}": "Hard deps ×{0}",
   "互斥排队 ×{0}": "Mutex-ordered ×{0}",
+  "Token 与上下文用量": "Token & context usage",
+  "关闭用量详情": "Close usage details",
+  "上下文 {0} / {1}（{2}%）· 累计 {3} tokens": "Context {0} / {1} ({2}%) · Total {3} tokens",
+  "累计 {0} tokens · {1} 次请求": "Total {0} tokens · {1} requests",
+  "输入 Token": "Prompt tokens",
+  "输出 Token": "Completion tokens",
+  "缓存命中": "Cached tokens",
+  "累计总计": "Total tokens",
+  "展开完整用量面板": "Open full usage panel",
 } as const;

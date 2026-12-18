@@ -22,6 +22,7 @@ import { useAttachments, type AttachmentRef } from "@/stores/attachments";
 import { useChatUploads, type PendingChatUpload } from "@/stores/uploads";
 import { FollowUpChips } from "@/chat/FollowUpChips";
 import { ReferencePicker } from "@/chat/ReferencePicker";
+import { TokenUsagePill } from "@/chat/TokenUsagePill";
 import type { ReferenceRef, Turn } from "@/lib/types";
 
 // Stable empty arrays: zustand v5 compares selector output by reference, and a fresh
@@ -559,6 +560,7 @@ export function Composer({ runId, draftKey, folderId, text, setText, onStart }: 
             </button>
           </div>
           <span className="flex-1" />
+          <TokenUsagePill runId={runId} />
           {pendingReference && (
             <span className="text-[10px] text-amber">{tr("请在上方授权卡片选择是否允许引用")}</span>
           )}
