@@ -174,9 +174,14 @@ function hasPendingReference(slice?: RunSlice): boolean {
   return false;
 }
 
+const deletedRunIds = new Set<string>();
+
 function isRunDeleted(runId: string): boolean {
-  const runsState = useRuns.getState();
-  return runsState.loadedAt > 0 && !runsState.archived && !runsState.runs.some((r) => r.id === runId);
+  return deletedRunIds.has(runId);
+}
+
+export function clearDeletedRunIdsForTest() {
+  deletedRunIds.clear();
 }
 
 function toChatReferences(refs?: AttachmentRef[]): ChatReference[] | undefined {
@@ -233,6 +238,7 @@ export const useMessageQueue = create<MessageQueueState>((set, get) => ({
 
   enqueue: (runId, payload) => {
     if (!runId) return null;
+    deletedRunIds.delete(runId);
     const current = get().byRun[runId] ?? [];
     if (current.length >= MAX_QUEUE_PER_RUN) {
       toast(tr("待发送队列最多保留 {0} 条指令", MAX_QUEUE_PER_RUN), true);
@@ -286,6 +292,7 @@ export const useMessageQueue = create<MessageQueueState>((set, get) => ({
 
   purgeRun: (runId) => {
     if (!runId) return;
+    deletedRunIds.add(runId);
     clearTimer(runId);
     prevStatusByRun.delete(runId);
     const existing = get().byRun[runId];

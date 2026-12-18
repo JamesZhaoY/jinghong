@@ -630,7 +630,9 @@ class UnifiedLLMGateway:
             raise ValueError("Base URL 不能为空")
         extra_headers = dict(prov.get("extra_headers") or {})
         should_mutate = bool(mutate_pool and str(prov.get("id") or "").strip())
+        has_key_pool = len(parse_provider_keys(prov)) > 1
         candidates = self.key_pool.pick_candidates(prov, mutate_pool=should_mutate)
+        can_rotate = len(candidates) > 1
         last_exc: Exception | None = None
 
         async with httpx.AsyncClient(**self._client_kwargs(prov, timeout)) as client:
@@ -700,9 +702,9 @@ class UnifiedLLMGateway:
                     safe_exc = _scrub_exception_keys(exc, candidates)
                     last_exc = safe_exc
                     rotatable, code = _extract_rotatable_error(exc)
-                    if rotatable and len(candidates) > 1:
+                    if rotatable and has_key_pool:
                         self.key_pool.mark_failed(prov, api_key, code, str(safe_exc), mutate_pool=should_mutate)
-                        if idx + 1 < len(candidates):
+                        if can_rotate and idx + 1 < len(candidates):
                             logger.warning(
                                 "fetch_models key #%d/%d failed (HTTP %s), rotating key",
                                 idx + 1,
@@ -810,14 +812,15 @@ class UnifiedLLMGateway:
         """Non-streaming completion (used for quick connectivity probe & tests)."""
         prov = self._normalize_provider(provider)
         protocol = str(prov.get("protocol") or "openai_chat").strip().lower()
+        has_key_pool = len(parse_provider_keys(prov)) > 1
         candidates = self.key_pool.pick_candidates(prov)
-        multi_key = len(candidates) > 1
+        can_rotate = len(candidates) > 1
         last_exc: Exception | None = None
         async with httpx.AsyncClient(**self._client_kwargs(prov, timeout)) as client:
             for idx, key in enumerate(candidates):
                 is_last = idx + 1 >= len(candidates)
                 retry_kw = {
-                    "max_attempts": (min(max_attempts, 2) if is_last else 1) if multi_key else max_attempts,
+                    "max_attempts": (min(max_attempts, 2) if is_last else 1) if has_key_pool else max_attempts,
                     "base_delay": base_delay,
                 }
                 attempt_prov = {**prov, "api_key": key}
@@ -846,9 +849,9 @@ class UnifiedLLMGateway:
                     safe_exc = _scrub_exception_keys(exc, candidates)
                     last_exc = safe_exc
                     rotatable, code = _extract_rotatable_error(exc)
-                    if rotatable and multi_key:
+                    if rotatable and has_key_pool:
                         self.key_pool.mark_failed(prov, key, code, str(safe_exc))
-                        if not is_last:
+                        if can_rotate and not is_last:
                             logger.warning(
                                 "complete(%s) key #%d/%d failed (HTTP %s), rotating to next key",
                                 prov.get("name") or protocol,
@@ -877,14 +880,15 @@ class UnifiedLLMGateway:
         """Real-time token streaming completion across all 4 protocols with automatic JSON fallback."""
         prov = self._normalize_provider(provider)
         protocol = str(prov.get("protocol") or "openai_chat").strip().lower()
+        has_key_pool = len(parse_provider_keys(prov)) > 1
         candidates = self.key_pool.pick_candidates(prov)
-        multi_key = len(candidates) > 1
+        can_rotate = len(candidates) > 1
         last_exc: Exception | None = None
         async with httpx.AsyncClient(**self._client_kwargs(prov, timeout)) as client:
             for idx, key in enumerate(candidates):
                 is_last = idx + 1 >= len(candidates)
                 retry_kw = {
-                    "max_attempts": (min(max_attempts, 2) if is_last else 1) if multi_key else max_attempts,
+                    "max_attempts": (min(max_attempts, 2) if is_last else 1) if has_key_pool else max_attempts,
                     "base_delay": base_delay,
                 }
                 attempt_prov = {**prov, "api_key": key}
@@ -902,8 +906,8 @@ class UnifiedLLMGateway:
                         emitted = True
                     await _emit_delta(on_reasoning_delta, chunk)
 
-                text_cb = _wrap_text if (multi_key and on_text_delta) else on_text_delta
-                reason_cb = _wrap_reasoning if (multi_key and on_reasoning_delta) else on_reasoning_delta
+                text_cb = _wrap_text if (can_rotate and on_text_delta) else on_text_delta
+                reason_cb = _wrap_reasoning if (can_rotate and on_reasoning_delta) else on_reasoning_delta
                 try:
                     if protocol == "openai_chat":
                         res = await self._stream_openai_chat(
@@ -931,9 +935,9 @@ class UnifiedLLMGateway:
                     if emitted:
                         raise safe_exc from None
                     rotatable, code = _extract_rotatable_error(exc)
-                    if rotatable and multi_key:
+                    if rotatable and has_key_pool:
                         self.key_pool.mark_failed(prov, key, code, str(safe_exc))
-                        if not is_last:
+                        if can_rotate and not is_last:
                             logger.warning(
                                 "stream_complete(%s) key #%d/%d failed before first delta (HTTP %s), rotating key",
                                 prov.get("name") or protocol,
@@ -1002,8 +1006,9 @@ class UnifiedLLMGateway:
         b64 = str(image_b64 or "").strip()
         if not b64:
             raise ValueError("缺少图片数据")
+        has_key_pool = len(parse_provider_keys(prov)) > 1
         candidates = self.key_pool.pick_candidates(prov)
-        multi_key = len(candidates) > 1
+        can_rotate = len(candidates) > 1
         last_exc: Exception | None = None
 
         async with httpx.AsyncClient(**self._client_kwargs(prov, timeout)) as client:
@@ -1011,7 +1016,7 @@ class UnifiedLLMGateway:
                 is_last = idx + 1 >= len(candidates)
                 retry_kw = {
                     "label": "Vision",
-                    "max_attempts": (min(max_attempts, 2) if is_last else 1) if multi_key else max_attempts,
+                    "max_attempts": (min(max_attempts, 2) if is_last else 1) if has_key_pool else max_attempts,
                     "base_delay": base_delay,
                 }
                 attempt_prov = {**prov, "api_key": key}
@@ -1095,9 +1100,9 @@ class UnifiedLLMGateway:
                     safe_exc = _scrub_exception_keys(exc, candidates)
                     last_exc = safe_exc
                     rotatable, code = _extract_rotatable_error(exc)
-                    if rotatable and multi_key:
+                    if rotatable and has_key_pool:
                         self.key_pool.mark_failed(prov, key, code, str(safe_exc))
-                        if not is_last:
+                        if can_rotate and not is_last:
                             logger.warning(
                                 "vision_complete(%s) key #%d/%d failed (HTTP %s), rotating key",
                                 prov.get("name") or protocol,

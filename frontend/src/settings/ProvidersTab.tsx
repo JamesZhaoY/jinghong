@@ -234,6 +234,7 @@ export function ProvidersTab() {
     setCtxWindowDraft("");
     setInPriceDraft("");
     setOutPriceDraft("");
+    setShowApiKeys(false);
     resetModels();
     setFormOpen(true);
   }

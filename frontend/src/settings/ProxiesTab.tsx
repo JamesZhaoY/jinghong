@@ -54,9 +54,11 @@ export function ProxiesTab() {
   const [region, setRegion] = useState("any");
   const [importing, setImporting] = useState(false);
   const [deduping, setDeduping] = useState(false);
+  const [startingBatch, setStartingBatch] = useState(false);
   const [batch, setBatch] = useState<ProxyBatchStatus | null>(null);
   const [checkingId, setCheckingId] = useState("");
   const pollRef = useRef<number | undefined>(undefined);
+  const mountedRef = useRef(true);
   const { confirm, confirmNode } = useConfirm();
 
   const load = useCallback(async () => {
@@ -81,10 +83,13 @@ export function ProxiesTab() {
   }, []);
 
   const poll = useCallback(async () => {
+    stopPolling();
     try {
       const st = await batchStatus();
+      if (!mountedRef.current) return;
       setBatch(st);
       if (st.running) {
+        stopPolling();
         pollRef.current = window.setTimeout(() => void poll(), 1200);
       } else {
         await load();
@@ -95,12 +100,13 @@ export function ProxiesTab() {
   }, [load, stopPolling]);
 
   useEffect(() => {
-    let alive = true;
+    mountedRef.current = true;
     batchStatus()
       .then((st) => {
-        if (!alive) return;
+        if (!mountedRef.current) return;
         setBatch(st);
         if (st.running) {
+          stopPolling();
           pollRef.current = window.setTimeout(() => void poll(), 1200);
         }
       })
@@ -108,7 +114,7 @@ export function ProxiesTab() {
         /* ignore */
       });
     return () => {
-      alive = false;
+      mountedRef.current = false;
       stopPolling();
     };
   }, [poll, stopPolling]);
@@ -150,12 +156,19 @@ export function ProxiesTab() {
   }
 
   async function doBatch() {
+    if (startingBatch || batch?.running) return;
+    setStartingBatch(true);
     try {
       await checkBatch({ limit: 0, concurrency: 6 });
+      if (!mountedRef.current) return;
       toast(tr("已开始全量测活"));
       await poll();
     } catch (err) {
-      toast(err instanceof Error ? err.message : tr("启动测活失败"), true);
+      if (mountedRef.current) {
+        toast(err instanceof Error ? err.message : tr("启动测活失败"), true);
+      }
+    } finally {
+      if (mountedRef.current) setStartingBatch(false);
     }
   }
 
@@ -243,9 +256,9 @@ export function ProxiesTab() {
               <Plus size={12} strokeWidth={1.7} />
               {tr("导入")}
             </Button>
-            <Button size="sm" onClick={() => void doBatch()} disabled={Boolean(batch?.running)}>
+            <Button size="sm" onClick={() => void doBatch()} disabled={startingBatch || Boolean(batch?.running)}>
               <Gauge size={12} strokeWidth={1.7} />
-              {batch?.running ? tr("测活中…") : tr("全量测活")}
+              {startingBatch || batch?.running ? tr("测活中…") : tr("全量测活")}
             </Button>
             <Button
               size="sm"

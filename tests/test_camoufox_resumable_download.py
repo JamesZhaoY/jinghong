@@ -283,3 +283,63 @@ def test_retries_transient_503_and_verifies_expected_sha256(
     assert calls == 2
     assert sha == expected
     assert size == len(payload)
+
+
+def test_blocks_cgnat_dns_rebinding_and_mismatched_416_total(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Literal Alibaba IMDS 100.100.100.200 (RFC 6598 CGNAT) and .internal suffixes must be blocked
+    with pytest.raises(RuntimeError, match="不被允许"):
+        cp._validate_download_url("https://100.100.100.200/latest/meta-data/")
+    with pytest.raises(RuntimeError, match="不被允许"):
+        cp._validate_download_url("https://proxy-gateway.internal/file.zip")
+
+    # DNS resolving to non-global IP (e.g. 127.0.0.1) must be blocked; Clash Fake-IP 198.18.0.1 allowed
+    monkeypatch.setattr(
+        cp.socket,
+        "getaddrinfo",
+        lambda host, *_a, **_k: [(cp.socket.AF_INET, cp.socket.SOCK_STREAM, 6, "", ("127.0.0.1", 443))],
+    )
+    with pytest.raises(RuntimeError, match="非公网|受限"):
+        asyncio.run(cp._validate_download_url_dns("https://rebind.example.test/camoufox.zip"))
+
+    monkeypatch.setattr(
+        cp.socket,
+        "getaddrinfo",
+        lambda host, *_a, **_k: [(cp.socket.AF_INET, cp.socket.SOCK_STREAM, 6, "", ("198.18.0.2", 443))],
+    )
+    assert asyncio.run(cp._validate_download_url_dns("https://github.com/file.zip")) == "https://github.com/file.zip"
+
+    # Mismatched 416 total must NOT overwrite known_total and accept truncated file
+    dest = tmp_path / "trunc.zip"
+    part = tmp_path / "trunc.zip.part"
+    part.write_bytes(b"half" * 10)  # 40 bytes, but expected known_total=80
+    full_payload = b"full" * 20
+    calls = 0
+
+    def handler_416_then_200(request: httpx.Request) -> httpx.Response:
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            return httpx.Response(416, headers={"content-range": "bytes */40"})
+        return httpx.Response(
+            200,
+            headers={"content-length": str(len(full_payload))},
+            stream=_DroppingStream(full_payload),
+        )
+
+    _patch_client(monkeypatch, handler_416_then_200)
+    prov = cp.CamoufoxProvisioner(data_dir=tmp_path)
+    _, size = asyncio.run(
+        prov._download_asset_resumable(
+            "https://example.test/camoufox.zip",
+            dest,
+            total_size=len(full_payload),
+            max_attempts=3,
+            retry_delay_sec=0.0,
+        )
+    )
+    assert calls == 2
+    assert size == len(full_payload)
+    assert dest.read_bytes() == full_payload
+

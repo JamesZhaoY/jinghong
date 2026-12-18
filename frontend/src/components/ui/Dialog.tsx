@@ -13,7 +13,10 @@ interface DialogProps {
   width?: number;
 }
 
+const openDialogStack: string[] = [];
+
 export function Dialog({ open, onClose, title, description, children, footer, width = 420 }: DialogProps) {
+  const dialogId = React.useId();
   const ref = React.useRef<HTMLDivElement>(null);
   const onCloseRef = React.useRef(onClose);
 
@@ -23,16 +26,26 @@ export function Dialog({ open, onClose, title, description, children, footer, wi
 
   React.useEffect(() => {
     if (!open) return;
+    openDialogStack.push(dialogId);
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape") onCloseRef.current?.();
+      if (e.isComposing || e.keyCode === 229) return;
+      if (e.key !== "Escape") return;
+      if (openDialogStack[openDialogStack.length - 1] !== dialogId) return;
+      e.preventDefault();
+      e.stopPropagation();
+      onCloseRef.current?.();
     };
-    document.addEventListener("keydown", onKey);
+    document.addEventListener("keydown", onKey, true);
     const first = ref.current?.querySelector<HTMLElement>(
       "input:not([disabled]),textarea:not([disabled]),select:not([disabled]),button:not([disabled])"
     );
     first?.focus();
-    return () => document.removeEventListener("keydown", onKey);
-  }, [open]);
+    return () => {
+      document.removeEventListener("keydown", onKey, true);
+      const idx = openDialogStack.lastIndexOf(dialogId);
+      if (idx >= 0) openDialogStack.splice(idx, 1);
+    };
+  }, [open, dialogId]);
 
   if (!open) return null;
   return createPortal(

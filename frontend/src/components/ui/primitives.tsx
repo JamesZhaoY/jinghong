@@ -164,6 +164,10 @@ export function Select({
   } | null>(null);
 
   const isOpen = open && !disabled;
+
+  React.useEffect(() => {
+    if (disabled) setOpen(false);
+  }, [disabled]);
   const triggerRef = React.useRef<HTMLButtonElement>(null);
   const searchRef = React.useRef<HTMLInputElement>(null);
   const listRef = React.useRef<HTMLDivElement>(null);

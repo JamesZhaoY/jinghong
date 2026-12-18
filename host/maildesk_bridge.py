@@ -482,6 +482,7 @@ class _WdmailHTMLParser(HTMLParser):
         super().__init__(convert_charrefs=True)
         self.articles: list[dict[str, Any]] = []
         self.outside_text: list[str] = []
+        self._in_head = False
         self._skip_depth = 0
         self._article_depth = 0
         self._heading_depth = 0
@@ -491,10 +492,18 @@ class _WdmailHTMLParser(HTMLParser):
 
     def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
         t = tag.lower()
-        if t in ("script", "style", "head"):
+        if t in ("script", "style"):
             self._skip_depth += 1
             return
         if self._skip_depth > 0:
+            return
+        if t == "head":
+            self._in_head = True
+            return
+        if t == "body":
+            self._in_head = False
+            return
+        if self._in_head:
             return
         if t == "article":
             if self._article_depth == 0 and len(self.articles) < _MAX_WDMAIL_ARTICLES:
@@ -531,11 +540,16 @@ class _WdmailHTMLParser(HTMLParser):
 
     def handle_endtag(self, tag: str) -> None:
         t = tag.lower()
-        if t in ("script", "style", "head"):
+        if t in ("script", "style"):
             if self._skip_depth > 0:
                 self._skip_depth -= 1
             return
         if self._skip_depth > 0:
+            return
+        if t == "head":
+            self._in_head = False
+            return
+        if self._in_head:
             return
         if t == "article" and self._article_depth > 0:
             self._article_depth -= 1
@@ -559,7 +573,7 @@ class _WdmailHTMLParser(HTMLParser):
             self._cur["body_parts"].append("\n")
 
     def handle_data(self, data: str) -> None:
-        if self._skip_depth > 0 or not data:
+        if self._in_head or self._skip_depth > 0 or not data:
             return
         if self._cur is None:
             self.outside_text.append(data)
@@ -593,10 +607,11 @@ def _parse_wdmail_html_messages(raw_html: str) -> list[dict[str, Any]]:
         body_fallback = "\n".join(
             line.strip() for line in "".join(art["body_parts"]).splitlines() if line.strip()
         ).strip()
-        # Neutralize any literal `<a ...>` strings inside `<pre>` plain text so they are not promoted as HTML anchors.
+        # Neutralize any literal `<a ...>` strings in plain text (`<pre>` or fallback) so escaped HTML is never promoted to an anchor.
         pre_text = _WDMAIL_ANCHOR_TAG_RE.sub(" ", raw_pre).strip() if raw_pre else ""
+        safe_fallback = _WDMAIL_ANCHOR_TAG_RE.sub(" ", body_fallback).strip() if body_fallback else ""
         body_html = "\n".join(s.strip() for s in art["srcdocs"] if s.strip()).strip()
-        plain_body = pre_text or body_fallback
+        plain_body = pre_text or safe_fallback
 
         if not subject and not plain_body and not body_html:
             continue
@@ -2022,7 +2037,21 @@ class MaildeskScopedGateway:
             if 300 <= resp_status < 400:
                 raise RuntimeError(f"iCloud 取件链接返回重定向 ({resp_status})，为防止 SSRF 已拒绝跟随")
             if resp_status != 200:
-                raise RuntimeError(f"iCloud 取件链接请求失败 ({resp_status})")
+                detail = ""
+                if not is_html_resp and resp_text:
+                    try:
+                        err_body = json.loads(resp_text)
+                        if isinstance(err_body, dict):
+                            detail = _redact_pickup_error(
+                                str(err_body.get("message") or err_body.get("detail") or err_body.get("error") or "").strip()
+                            )[:300]
+                    except ValueError:
+                        pass
+                raise RuntimeError(
+                    f"iCloud 取件链接请求失败 ({resp_status}): {detail}"
+                    if detail
+                    else f"iCloud 取件链接请求失败 ({resp_status})"
+                )
 
             if is_html_resp:
                 raw_messages = _parse_wdmail_html_messages(resp_text)

@@ -99,3 +99,10 @@ def test_dedupe_protects_leases_rotating_keys_invalid_ips_and_supports_dry_run(t
     assert "127.0.0.1:25002" not in remaining_labels
     assert "GhostKey1" in remaining_labels
     assert "127.0.0.1:25003" in remaining_labels and "127.0.0.1:25004" in remaining_labels
+
+    # CGNAT / RFC 6598 non-global IPs (e.g. 100.64.0.1, 100.100.100.200) must also be skipped
+    assert store._normalize_dedupe_exit_ip("100.64.0.1") == ""
+    assert store._normalize_dedupe_exit_ip("100.100.100.200") == ""
+    assert store._normalize_dedupe_exit_ip("::ffff:100.100.100.200") == ""
+    assert store._normalize_dedupe_exit_ip("2001:4860:4860:0000:0000:0000:0000:8888") == "2001:4860:4860::8888"
+

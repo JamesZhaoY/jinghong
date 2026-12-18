@@ -19,6 +19,7 @@ import os
 import platform
 import re
 import shutil
+import socket
 import time
 import urllib.parse
 import uuid
@@ -29,6 +30,7 @@ from typing import Any
 import httpx
 
 from .app_updater import is_newer_version
+from .cf_temp_email import _is_non_global_ip, _is_tun_fake_ip
 
 CAMOUFOX_CACHE_DIR_NAME = "camoufox_cache"
 SANDBOX_CAMOUFOX_CACHE = "/opt/camoufox-cache"
@@ -56,9 +58,16 @@ _BLOCKED_DOWNLOAD_HOSTS = frozenset({
     "localhost.localdomain",
     "host.docker.internal",
     "metadata.google.internal",
+    "metadata",
     "sandbox",
     "gateway",
+    "proxy-gateway",
+    "workbench",
+    "redis",
+    "maildesk",
+    "icloud-prime",
 })
+_BLOCKED_DOWNLOAD_SUFFIXES = (".localhost", ".local", ".localdomain", ".internal")
 
 
 def _redact_url_queries(text: str) -> str:
@@ -71,15 +80,55 @@ def _validate_download_url(raw_url: str) -> str:
     if (parsed.scheme or "").lower() != "https" or not parsed.netloc:
         raise RuntimeError("Camoufox 下载链接必须为有效的 HTTPS 地址")
     host = (parsed.hostname or "").strip().lower().rstrip(".")
-    if not host or host in _BLOCKED_DOWNLOAD_HOSTS:
+    if not host or "%" in host or host in _BLOCKED_DOWNLOAD_HOSTS or host.endswith(_BLOCKED_DOWNLOAD_SUFFIXES):
         raise RuntimeError(f"Camoufox 下载目标主机不被允许：{host or '(empty)'}")
     try:
         ip = ipaddress.ip_address(host)
-        if ip.is_private or ip.is_loopback or ip.is_link_local or ip.is_multicast or ip.is_unspecified or ip.is_reserved:
+        if _is_non_global_ip(ip):
             raise RuntimeError(f"Camoufox 下载目标 IP 不被允许：{host}")
     except ValueError:
         pass
     return url
+
+
+async def _validate_download_url_dns(raw_url: str) -> str:
+    url = _validate_download_url(raw_url)
+    host = (urllib.parse.urlsplit(url).hostname or "").strip().lower().rstrip(".")
+    try:
+        ipaddress.ip_address(host)
+        return url
+    except ValueError:
+        pass
+    try:
+        infos = await asyncio.to_thread(socket.getaddrinfo, host, None, 0, socket.SOCK_STREAM)
+    except OSError:
+        return url
+    for info in infos:
+        sockaddr = info[4]
+        if not sockaddr:
+            continue
+        ip_text = str(sockaddr[0]).split("%", 1)[0]
+        try:
+            ip_obj = ipaddress.ip_address(ip_text)
+        except ValueError:
+            continue
+        if _is_non_global_ip(ip_obj) and not _is_tun_fake_ip(ip_obj):
+            raise RuntimeError(f"Camoufox 下载域名解析到非公网或受限 IP，已拒绝连接：{host}")
+    return url
+
+
+def _ensure_disk_space(target_dir: Path, known_total: int) -> None:
+    if known_total <= 0:
+        return
+    try:
+        free_bytes = shutil.disk_usage(target_dir).free
+    except OSError:
+        return
+    required_bytes = known_total + 64 * 1024 * 1024
+    if free_bytes < required_bytes:
+        raise RuntimeError(
+            f"磁盘剩余空间不足（可用 {free_bytes // 1048576} MB，需至少 {required_bytes // 1048576} MB）"
+        )
 
 
 def _parse_positive_int(raw: str | None) -> int:
@@ -490,20 +539,14 @@ class CamoufoxProvisioner:
         retry_delay_sec: float = 2.0,
     ) -> tuple[str, int]:
         """Download a large release archive with validated HTTP Range resume and atomic `.part` swap."""
-        target_url = _validate_download_url(dl_url)
+        target_url = await _validate_download_url_dns(dl_url)
         known_total = max(0, int(total_size or 0))
         if known_total > _MAX_CAMOUFOX_ARCHIVE_BYTES:
             raise RuntimeError(f"Camoufox 安装包体积超出上限（{known_total} 字节）")
+        disk_checked_for = 0
         if known_total > 0:
-            try:
-                free_bytes = shutil.disk_usage(zip_dest.parent).free
-                required_bytes = known_total + 64 * 1024 * 1024
-                if free_bytes < required_bytes:
-                    raise RuntimeError(
-                        f"磁盘剩余空间不足（可用 {free_bytes // 1048576} MB，需至少 {required_bytes // 1048576} MB）"
-                    )
-            except OSError:
-                pass
+            _ensure_disk_space(zip_dest.parent, known_total)
+            disk_checked_for = known_total
 
         part_dest = zip_dest.with_name(f"{zip_dest.name}.part")
         eff_attempts = max(1, int(max_attempts))
@@ -544,13 +587,20 @@ class CamoufoxProvisioner:
                                 loc = (r.headers.get("location") or "").strip()
                                 if not loc or hops >= _MAX_REDIRECT_HOPS:
                                     raise RuntimeError("Camoufox 下载重定向次数过多或缺少 Location 头")
-                                cur_url = _validate_download_url(urllib.parse.urljoin(cur_url, loc))
+                                cur_url = await _validate_download_url_dns(urllib.parse.urljoin(cur_url, loc))
                                 hops += 1
                                 continue
 
                             if r.status_code == 416:
                                 cr416 = _CONTENT_RANGE_416_RE.match((r.headers.get("content-range") or "").strip())
-                                if cr416 and existing > 0 and int(cr416.group(1)) == existing:
+                                cr416_total = int(cr416.group(1)) if cr416 else 0
+                                if (
+                                    cr416
+                                    and existing > 0
+                                    and cr416_total == existing
+                                    and (known_total == 0 or cr416_total == known_total)
+                                    and _validator_matches(validator, r.headers)
+                                ):
                                     known_total = existing
                                     last_exc = None
                                     break
@@ -602,16 +652,26 @@ class CamoufoxProvisioner:
                                 resuming = True
                             else:
                                 # HTTP 200: full body overwrite from offset 0
+                                cl = _parse_positive_int(r.headers.get("content-length"))
+                                if known_total > 0 and cl > 0 and cl != known_total:
+                                    part_dest.unlink(missing_ok=True)
+                                    validator = ""
+                                    last_pct_logged = -5
+                                    raise httpx.RemoteProtocolError(
+                                        f"mismatched HTTP 200 Content-Length ({cl} != {known_total}); restarting"
+                                    )
                                 existing = 0
                                 last_pct_logged = -5
                                 validator = _extract_strong_validator(r.headers)
-                                cl = _parse_positive_int(r.headers.get("content-length"))
                                 if not known_total and cl > 0:
                                     known_total = cl
 
                             if known_total > _MAX_CAMOUFOX_ARCHIVE_BYTES:
                                 part_dest.unlink(missing_ok=True)
                                 raise RuntimeError(f"Camoufox 安装包体积超出上限（{known_total} 字节）")
+                            if known_total > disk_checked_for:
+                                _ensure_disk_space(zip_dest.parent, known_total)
+                                disk_checked_for = known_total
 
                             max_allowed = (
                                 min(_MAX_CAMOUFOX_ARCHIVE_BYTES, known_total)
@@ -625,6 +685,12 @@ class CamoufoxProvisioner:
                                     if not chunk:
                                         continue
                                     downloaded += len(chunk)
+                                    if downloaded > _MAX_CAMOUFOX_ARCHIVE_BYTES:
+                                        fh.close()
+                                        part_dest.unlink(missing_ok=True)
+                                        raise RuntimeError(
+                                            f"Camoufox 安装包流式体积超出上限（>{_MAX_CAMOUFOX_ARCHIVE_BYTES} 字节）"
+                                        )
                                     if downloaded > max_allowed:
                                         fh.close()
                                         part_dest.unlink(missing_ok=True)

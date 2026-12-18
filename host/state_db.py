@@ -1411,6 +1411,36 @@ class HostStateStore:
 
         with self._lock:
             secrets = self._read_secrets()
+            existing_saved_keys = self._decrypt_provider_keys(secrets.get("providers", {}).get(pid, ""))
+            if not merged_keys and existing_saved_keys:
+                with self._connect() as conn:
+                    existing_row = conn.execute(
+                        "SELECT protocol, base_url, proxy_url, extra_headers_json FROM ai_providers WHERE id = ?",
+                        (pid,),
+                    ).fetchone()
+                if existing_row is not None:
+                    old_proto = str(existing_row["protocol"] or "").strip().lower()
+                    old_base = str(existing_row["base_url"] or "").strip().rstrip("/")
+                    old_proxy = str(existing_row["proxy_url"] or "").strip()
+                    try:
+                        old_headers = json.loads(existing_row["extra_headers_json"] or "{}")
+                        if not isinstance(old_headers, dict):
+                            old_headers = {}
+                    except Exception:
+                        old_headers = {}
+                    new_proto = protocol.strip().lower()
+                    new_base = base_url.strip().rstrip("/")
+                    new_proxy = proxy_url.strip()
+                    new_headers = dict(extra_headers or {})
+                    if (
+                        new_proto != old_proto
+                        or new_base != old_base
+                        or new_proxy != old_proxy
+                        or (bool(new_headers) and new_headers != old_headers)
+                    ):
+                        raise ValueError(
+                            "已修改 Base URL、协议类型、代理地址或自定义请求头，请重新输入 API Key 后再保存，以防密钥发送至新地址。"
+                        )
             if merged_keys:
                 secrets["providers"][pid] = self.encrypt_secret("\n".join(merged_keys))
             elif pid not in secrets["providers"]:
@@ -1778,8 +1808,11 @@ class HostStateStore:
             addr = ipaddress.ip_address(text)
         except ValueError:
             return ""
+        if isinstance(addr, ipaddress.IPv6Address) and addr.ipv4_mapped is not None:
+            addr = addr.ipv4_mapped
         if (
-            addr.is_loopback
+            not addr.is_global
+            or addr.is_loopback
             or addr.is_private
             or addr.is_link_local
             or addr.is_multicast

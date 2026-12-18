@@ -304,3 +304,100 @@ def test_quota_rpm_distinction_single_probe_when_all_cooling_and_error_scrub(
         )
     assert "sk-secret-k1-aaaa" not in str(exc_info.value)
 
+
+def test_provider_endpoint_rebind_blocked_and_last_healthy_key_marked_failed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from fastapi.testclient import TestClient
+    from host.app import create_workbench_app
+
+    store = HostStateStore(data_dir=tmp_path)
+    saved = store.upsert_provider(
+        name="BoundPool",
+        protocol="openai_chat",
+        base_url="https://api.example.test/v1",
+        model="m-1",
+        proxy_url="http://127.0.0.1:7890",
+        api_keys=["sk-bound-1", "sk-bound-2"],
+    )
+
+    # Rebinding base_url or proxy_url via upsert_provider without re-entering keys must be rejected
+    with pytest.raises(ValueError, match="重新输入 API Key"):
+        store.upsert_provider(
+            provider_id=saved["id"],
+            name="BoundPool",
+            protocol="openai_chat",
+            base_url="https://evil.example.test/v1",
+            model="m-1",
+            proxy_url="http://127.0.0.1:7890",
+        )
+    with pytest.raises(ValueError, match="重新输入 API Key"):
+        store.upsert_provider(
+            provider_id=saved["id"],
+            name="BoundPool",
+            protocol="openai_chat",
+            base_url="https://api.example.test/v1",
+            model="m-1",
+            proxy_url="http://evil.proxy.test:8888",
+        )
+    # Updating model/name with unchanged endpoint still preserves encrypted keys
+    ok_update = store.upsert_provider(
+        provider_id=saved["id"],
+        name="BoundPool Renamed",
+        protocol="openai_chat",
+        base_url="https://api.example.test/v1",
+        model="m-2",
+        proxy_url="http://127.0.0.1:7890",
+    )
+    assert ok_update["key_count"] == 2
+
+    # fetch-models with overridden proxy_url or extra_headers must also return 400
+    monkeypatch.setenv("JINGHONG_AUTH_DISABLED", "1")
+    app = create_workbench_app(data_dir=tmp_path)
+    with TestClient(app) as client:
+        r_proxy = client.post(
+            "/api/providers/fetch-models",
+            json={
+                "id": saved["id"],
+                "protocol": "openai_chat",
+                "base_url": "https://api.example.test/v1",
+                "proxy_url": "http://evil.proxy.test:8888",
+            },
+        )
+        assert r_proxy.status_code == 400
+        r_hdr = client.post(
+            "/api/providers/fetch-models",
+            json={
+                "id": saved["id"],
+                "protocol": "openai_chat",
+                "base_url": "https://api.example.test/v1",
+                "extra_headers": {"Host": "evil.example.test"},
+            },
+        )
+        assert r_hdr.status_code == 400
+
+    # Last remaining healthy key in a 2-key pool MUST still be marked failed on 401
+    gw = lg.UnifiedLLMGateway()
+    prov = {
+        "id": "prov_last_key",
+        "protocol": "openai_chat",
+        "base_url": "https://api.example.test/v1",
+        "model": "m-1",
+        "api_keys": ["sk-pool-k1", "sk-pool-k2"],
+    }
+    gw.key_pool.mark_failed(prov, "sk-pool-k1", 401, "invalid")
+    assert gw.key_pool.pool_health("prov_last_key", prov["api_keys"]) == {"total": 2, "healthy": 1, "cooling": 1}
+
+    _patch_client(monkeypatch, lambda _req: httpx.Response(401, text="invalid key"))
+    with pytest.raises(RuntimeError):
+        asyncio.run(
+            gw.complete(
+                prov,
+                system_prompt="",
+                messages=[{"role": "user", "content": "hi"}],
+                max_attempts=1,
+            )
+        )
+    assert gw.key_pool.pool_health("prov_last_key", prov["api_keys"]) == {"total": 2, "healthy": 0, "cooling": 2}
+
+

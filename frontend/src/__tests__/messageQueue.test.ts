@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import * as api from "@/lib/api";
 import { useEvents } from "@/stores/events";
-import { sanitizeQueuedMessage, useMessageQueue } from "@/stores/messageQueue";
+import { clearDeletedRunIdsForTest, sanitizeQueuedMessage, useMessageQueue } from "@/stores/messageQueue";
 import { useRuns } from "@/stores/runs";
 
 describe("messageQueue & optimistic steer hardening", () => {
@@ -9,6 +9,7 @@ describe("messageQueue & optimistic steer hardening", () => {
     vi.restoreAllMocks();
     vi.useRealTimers();
     useMessageQueue.setState({ byRun: {}, dispatching: {} });
+    clearDeletedRunIdsForTest();
     useEvents.setState({ byRun: {} });
     useRuns.setState({ runs: [], loadedAt: 0, archived: false });
   });
@@ -164,5 +165,29 @@ describe("messageQueue & optimistic steer hardening", () => {
     useMessageQueue.getState().purgeRun(runId);
     expect(useMessageQueue.getState().byRun[runId]).toBeUndefined();
     expect(delSpy).toHaveBeenCalledWith("/api/agent/uploads/att_orphan");
+  });
+
+  it("still dispatches queued messages for archived or unloaded runs not in the 60-item sidebar page", async () => {
+    const postSpy = vi.spyOn(api, "post").mockResolvedValue({ ok: true });
+    vi.spyOn(useRuns.getState(), "load").mockResolvedValue();
+    // Simulate sidebar having loaded 60 other runs (so `run_archived_old` is absent from useRuns.runs)
+    useRuns.setState({ runs: [{ id: "run_other", title: "other", status: "completed", updated_at: 1 } as any], loadedAt: Date.now() });
+
+    const runId = "run_archived_old";
+    useEvents.getState().apply(runId, { kind: "status_change", status: "completed", ts: 1 });
+    useMessageQueue.getState().enqueue(runId, {
+      prompt: "resume archived run",
+      providerId: "p1",
+      folderId: "",
+      referenceTargets: [],
+      attachmentIds: [],
+    });
+
+    const sent = await useMessageQueue.getState().dispatchNext(runId);
+    expect(sent).toBe(true);
+    expect(postSpy).toHaveBeenCalledWith(
+      "/api/agent/start",
+      expect.objectContaining({ run_id: runId, prompt: "resume archived run" }),
+    );
   });
 });

@@ -2113,10 +2113,12 @@
     }
     if (route === "/api/proxies/check-batch") return jsonResponse({ checked: demo.proxies.length, ok: demo.proxies.length - 1 });
     if (route === "/api/proxies/dedupe-exit-ip" && method === "POST") {
-      const dryRun = Boolean(body && body.dry_run);
+      const qs = new URLSearchParams(String(path).split("?")[1] || "");
+      const dryRun = qs.get("dry_run") === "true" || qs.get("dry_run") === "1" || Boolean(body && body.dry_run);
+      const statusRank = (s) => (s === "active" ? 0 : s === "ready" || s === "ok" ? 1 : s === "pending" ? 2 : 3);
       const byIp = new Map();
       for (const p of demo.proxies) {
-        const ip = String(p.last_exit_ip || "").trim();
+        const ip = String(p.last_exit_ip || "").trim().toLowerCase();
         if (!ip || p.kind === "ghostproxies_key") continue;
         if (!byIp.has(ip)) byIp.set(ip, []);
         byIp.get(ip).push(p);
@@ -2126,7 +2128,11 @@
       for (const list of byIp.values()) {
         if (list.length <= 1) continue;
         groups += 1;
-        list.sort((a, b) => (a.status === "ok" ? 0 : 1) - (b.status === "ok" ? 0 : 1) || ((a.last_latency_ms || 999999) - (b.last_latency_ms || 999999)));
+        list.sort(
+          (a, b) =>
+            statusRank(a.status) - statusRank(b.status) ||
+            ((a.last_latency_ms > 0 ? a.last_latency_ms : 999999) - (b.last_latency_ms > 0 ? b.last_latency_ms : 999999))
+        );
         for (let i = 1; i < list.length; i += 1) removeIds.add(list[i].id);
       }
       if (!dryRun && removeIds.size > 0) {
@@ -2137,6 +2143,7 @@
         dry_run: dryRun,
         removed: removeIds.size,
         kept: byIp.size,
+        unique_ips: byIp.size,
         groups,
         removed_ids: Array.from(removeIds),
       });

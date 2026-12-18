@@ -161,3 +161,19 @@ def test_wdmail_json_mode_query_preservation_and_size_cap(
                 include_sanitized_body=False,
             )
         )
+
+
+def test_wdmail_html5_omitted_head_close_and_fallback_anchor_neutralization() -> None:
+    # HTML5 document omitting optional </head> tag before <body> must still parse <article>
+    html_no_head_close = (
+        '<!doctype html><html><head><meta charset="utf-8"><title>wdmail</title>'
+        '<body><article><h2>Verify Account</h2>'
+        '<p>Code: 987654 and escaped &lt;a href="https://evil.example/phish"&gt;click&lt;/a&gt;</p>'
+        "</article></body></html>"
+    )
+    msgs = mb._parse_wdmail_html_messages(html_no_head_close)
+    assert len(msgs) == 1
+    assert msgs[0]["subject"] == "Verify Account"
+    assert "987654" in msgs[0]["body"]
+    assert "<a " not in msgs[0]["body"].lower()
+

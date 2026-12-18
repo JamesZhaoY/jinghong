@@ -1821,6 +1821,8 @@ def create_workbench_app(data_dir: Path | None = None) -> FastAPI:
         using_draft = bool(draft_keys)
         resolved_keys = list(draft_keys)
         resolved_key = resolved_keys[0] if resolved_keys else ""
+        effective_proxy = (payload.proxy_url or "").strip()
+        effective_headers = dict(payload.extra_headers or {})
         if not using_draft and payload.id:
             saved = store.get_provider(payload.id, include_secret=True)
             if saved:
@@ -1828,13 +1830,19 @@ def create_workbench_app(data_dir: Path | None = None) -> FastAPI:
                 saved_base = str(saved.get("base_url") or "").strip().rstrip("/")
                 req_proto = (payload.protocol or "").strip().lower()
                 saved_proto = str(saved.get("protocol") or "").strip().lower()
-                if req_base != saved_base or req_proto != saved_proto:
+                saved_proxy = str(saved.get("proxy_url") or "").strip()
+                saved_headers = dict(saved.get("extra_headers") or {})
+                proxy_changed = bool(effective_proxy) and effective_proxy != saved_proxy
+                headers_changed = bool(effective_headers) and effective_headers != saved_headers
+                if req_base != saved_base or req_proto != saved_proto or proxy_changed or headers_changed:
                     raise HTTPException(
                         status_code=400,
-                        detail="已修改 Base URL 或协议类型，请重新输入 API Key 后再拉取模型，以防密钥发送至新地址。",
+                        detail="已修改 Base URL、协议类型、代理地址或自定义请求头，请重新输入 API Key 后再拉取模型，以防密钥发送至新地址。",
                     )
                 resolved_key = str(saved.get("api_key") or "")
                 resolved_keys = list(saved.get("api_keys") or [])
+                effective_proxy = saved_proxy
+                effective_headers = saved_headers
         try:
             models = await llm_gw.fetch_models(
                 {
@@ -1843,8 +1851,8 @@ def create_workbench_app(data_dir: Path | None = None) -> FastAPI:
                     "base_url": payload.base_url,
                     "api_key": resolved_key,
                     "api_keys": resolved_keys,
-                    "extra_headers": payload.extra_headers,
-                    "proxy_url": payload.proxy_url,
+                    "extra_headers": effective_headers,
+                    "proxy_url": effective_proxy,
                 },
                 mutate_pool=not using_draft,
             )

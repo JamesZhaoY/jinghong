@@ -1,6 +1,7 @@
 import { tr } from "@/i18n";
 import { useLocale } from "@/i18n/locale";
-import { useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
+import { createPortal } from "react-dom";
 import { ExternalLink, Gauge } from "lucide-react";
 import { cn } from "@/components/ui/cn";
 import { useEvents } from "@/stores/events";
@@ -41,17 +42,56 @@ export function TokenUsagePill({ runId }: { runId: string }) {
   const usage = useEvents((s) => (runId ? s.byRun[runId]?.usage : undefined));
   const openInspectorTab = useUi((s) => s.openInspectorTab);
   const [open, setOpen] = useState(false);
+  const [popoverStyle, setPopoverStyle] = useState<{ left: number; bottom: number; width: number } | null>(null);
   const containerRef = useRef<HTMLDivElement>(null);
+  const popoverRef = useRef<HTMLDivElement>(null);
+
+  const updatePosition = useCallback(() => {
+    const el = containerRef.current;
+    if (!el || typeof window === "undefined") return;
+    const rect = el.getBoundingClientRect();
+    const width = Math.min(260, Math.max(180, Math.round(window.innerWidth * 0.84)));
+    const margin = 10;
+    const left = Math.min(
+      Math.max(margin, rect.right - width),
+      Math.max(margin, window.innerWidth - width - margin),
+    );
+    const bottom = Math.max(margin, window.innerHeight - rect.top + 8);
+    setPopoverStyle({ left, bottom, width });
+  }, []);
+
+  useLayoutEffect(() => {
+    if (!open) {
+      setPopoverStyle(null);
+      return;
+    }
+    updatePosition();
+    const onScroll = (event: Event) => {
+      if (popoverRef.current?.contains(event.target as Node | null)) return;
+      updatePosition();
+    };
+    window.addEventListener("resize", updatePosition);
+    window.addEventListener("scroll", onScroll, true);
+    return () => {
+      window.removeEventListener("resize", updatePosition);
+      window.removeEventListener("scroll", onScroll, true);
+    };
+  }, [open, updatePosition]);
 
   useEffect(() => {
     if (!open) return;
     const onPointerDown = (event: PointerEvent) => {
       const target = event.target as Node | null;
-      if (target && !containerRef.current?.contains(target)) {
+      if (
+        target &&
+        !containerRef.current?.contains(target) &&
+        !popoverRef.current?.contains(target)
+      ) {
         setOpen(false);
       }
     };
     const onKeyDown = (event: KeyboardEvent) => {
+      if (event.isComposing || event.keyCode === 229) return;
       if (event.key !== "Escape") return;
       event.preventDefault();
       event.stopPropagation();
@@ -123,11 +163,13 @@ export function TokenUsagePill({ runId }: { runId: string }) {
         )}
       </button>
 
-      {open && (
+      {open && popoverStyle && typeof document !== "undefined" && createPortal(
         <div
+          ref={popoverRef}
           role="dialog"
           aria-label={tr("Token 与上下文用量")}
-          className="absolute bottom-[calc(100%+8px)] right-0 z-50 w-[min(260px,84vw)] rounded-lg border border-line-strong bg-elev p-2.5 shadow-xl"
+          style={{ left: popoverStyle.left, bottom: popoverStyle.bottom, width: popoverStyle.width }}
+          className="fixed z-[80] rounded-lg border border-line-strong bg-elev p-2.5 shadow-xl"
         >
             <div className="flex items-center justify-between gap-2 pb-1.5 text-[10.5px]">
               <span className="font-medium text-tx">{tr("Token 与上下文用量")}</span>
@@ -192,7 +234,8 @@ export function TokenUsagePill({ runId }: { runId: string }) {
               <span>{tr("展开完整用量面板")}</span>
               <ExternalLink size={11} strokeWidth={1.7} />
             </button>
-          </div>
+          </div>,
+        document.body,
       )}
     </div>
   );

@@ -136,18 +136,6 @@ export function Composer({ runId, draftKey, folderId, text, setText, onStart }: 
   }
 
   useEffect(() => {
-    if (!providerOpen) return;
-    const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key !== "Escape") return;
-      event.preventDefault();
-      event.stopPropagation();
-      setProviderOpen(false);
-    };
-    window.addEventListener("keydown", onKeyDown, true);
-    return () => window.removeEventListener("keydown", onKeyDown, true);
-  }, [providerOpen]);
-
-  useEffect(() => {
     const el = ref.current;
     if (!el) return;
     el.style.height = "auto";
@@ -432,18 +420,22 @@ export function Composer({ runId, draftKey, folderId, text, setText, onStart }: 
       }
     };
     const onKeyDown = (event: KeyboardEvent) => {
+      if (event.isComposing || event.keyCode === 229) return;
       if (event.key !== "Escape") return;
+      event.preventDefault();
+      event.stopPropagation();
       if (providerOpen) setProviderOpen(false);
       if (pickerOpen) {
         setPickerOpen(false);
         setMention(null);
+        requestAnimationFrame(() => ref.current?.focus());
       }
     };
     document.addEventListener("pointerdown", onPointerDown, true);
-    document.addEventListener("keydown", onKeyDown);
+    window.addEventListener("keydown", onKeyDown, true);
     return () => {
       document.removeEventListener("pointerdown", onPointerDown, true);
-      document.removeEventListener("keydown", onKeyDown);
+      window.removeEventListener("keydown", onKeyDown, true);
     };
   }, [pickerOpen, providerOpen]);
 
