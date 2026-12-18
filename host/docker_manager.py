@@ -253,6 +253,7 @@ class DockerSandboxManager:
         region: str = "",
         sticky_session: str = "",
         allow_direct_fallback: bool | None = None,
+        target_site: str = "",
     ) -> dict[str, Any]:
         """Configure a gateway proxy slot, probe its exit GeoIP, and return aligned Camoufox parameters."""
         settings = self.store.get_settings()
@@ -265,7 +266,8 @@ class DockerSandboxManager:
                 self.store.mark_proxy_used(entry["id"])
         else:
             entry, secret = self.store.pick_usable_proxy(
-                strategy=str(settings.get("proxy_rotation_strategy") or "round_robin")
+                strategy=str(settings.get("proxy_rotation_strategy") or "round_robin"),
+                site=target_site,
             )
 
         if entry and secret:

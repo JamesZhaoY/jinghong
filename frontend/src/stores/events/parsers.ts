@@ -28,6 +28,7 @@ import type {
   RawHistoryWindow,
   RawRunToolSummary,
   RunToolSummary,
+  SiteMemoryDoc,
   TaskCheckpoint,
 } from "./types";
 
@@ -856,4 +857,41 @@ export function isFresherCompaction(
     return next.coveredMessages > cur.coveredMessages;
   }
   return next.compactedAt > cur.compactedAt;
+}
+
+export function readSiteMemories(raw: unknown): SiteMemoryDoc[] {
+  if (!raw || typeof raw !== "object") return [];
+  const r = raw as Record<string, unknown>;
+  const docs = Array.isArray(r.documents) ? r.documents : [];
+  const out: SiteMemoryDoc[] = [];
+  for (const item of docs) {
+    if (!item || typeof item !== "object") continue;
+    const d = item as Record<string, unknown>;
+    const id = String(d.id ?? "").trim();
+    const title = String(d.title ?? "").trim();
+    const site = String(d.site ?? "").trim();
+    if (!id || !title) continue;
+    out.push({
+      id,
+      site,
+      title,
+      ...(d.confidence ? { confidence: String(d.confidence).trim() } : {}),
+    });
+  }
+  return out;
+}
+
+export function mergeSiteMemories(cur: SiteMemoryDoc[], incoming: SiteMemoryDoc[]): SiteMemoryDoc[] {
+  if (!incoming.length) return cur;
+  if (!cur.length) return incoming.slice(0, 12);
+  const seenIds = new Set(cur.map((d) => d.id));
+  let added = false;
+  const next = cur.slice();
+  for (const doc of incoming) {
+    if (seenIds.has(doc.id)) continue;
+    seenIds.add(doc.id);
+    next.push(doc);
+    added = true;
+  }
+  return added ? next.slice(0, 12) : cur;
 }

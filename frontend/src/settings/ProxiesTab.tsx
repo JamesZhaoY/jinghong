@@ -1,11 +1,13 @@
 import { tr } from "@/i18n";
 import { useLocale } from "@/i18n/locale";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { Eraser, Filter, Gauge, Plus, RefreshCw, Trash2 } from "lucide-react";
+import { Eraser, Filter, Gauge, Plus, RefreshCw, ShieldAlert, Trash2 } from "lucide-react";
 import { Button, EmptyState, IconButton, Input, Panel, Pill, Segment, Textarea } from "@/components/ui/primitives";
 import { Dialog, useConfirm } from "@/components/ui/Dialog";
 import { toast } from "@/stores/toast";
+import { get, listOf } from "@/lib/api";
 import { fmtRelative } from "@/lib/format";
+import type { SiteResourceStat } from "@/lib/types";
 import {
   batchStatus,
   checkBatch,
@@ -46,6 +48,7 @@ function statusTone(status: string): { tone: "ok" | "warn" | "err" | "idle"; tex
 export function ProxiesTab() {
   useLocale();
   const [data, setData] = useState<ProxiesPayload>({ proxies: [], slots: [] });
+  const [siteStats, setSiteStats] = useState<SiteResourceStat[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState("");
   const [importOpen, setImportOpen] = useState(false);
@@ -65,7 +68,12 @@ export function ProxiesTab() {
     setLoading(true);
     setError("");
     try {
-      setData(await loadProxies());
+      const [proxiesRes, healthRes] = await Promise.all([
+        loadProxies(),
+        get<{ stats?: SiteResourceStat[] }>("/api/site-health?kind=proxy&limit=24").catch(() => ({ stats: [] })),
+      ]);
+      setData(proxiesRes);
+      setSiteStats(listOf<SiteResourceStat>(healthRes, ["stats"]));
     } catch (err) {
       setError(err instanceof Error ? err.message : tr("代理池读取失败"));
     } finally {
@@ -329,6 +337,30 @@ export function ProxiesTab() {
                 {s.exit_ip ? ` · ${s.exit_ip}` : ""}
               </span>
             ))}
+          </div>
+        )}
+
+        {!!siteStats.length && (
+          <div className="mt-2.5 rounded-md border border-line bg-panel2/75 px-2.5 py-2">
+            <div className="mb-1.5 flex items-center gap-1.5 text-[10px] font-medium text-tx2">
+              <ShieldAlert size={11.5} className="text-accent" />
+              <span>{tr("站点级出口风控画像（自动降权冷却异常出口）")}</span>
+            </div>
+            <div className="flex flex-wrap gap-1.5">
+              {siteStats.slice(0, 12).map((item) => (
+                <span
+                  key={`${item.site}:${item.resource_key}`}
+                  title={item.last_reason || item.last_status}
+                  className="inline-flex items-center gap-1.5 rounded border border-line bg-bg/70 px-2 py-0.5 font-mono text-[9.5px] text-tx2"
+                >
+                  <b className="text-tx">{item.site}</b>
+                  <span className="text-tx3">{item.resource_key}</span>
+                  <span className="text-teal">✓{item.ok_count}</span>
+                  {item.fail_count > 0 && <span className="text-danger">✕{item.fail_count}</span>}
+                  {item.cooling && <Pill tone="warn">{tr("冷却中")}</Pill>}
+                </span>
+              ))}
+            </div>
           </div>
         )}
 

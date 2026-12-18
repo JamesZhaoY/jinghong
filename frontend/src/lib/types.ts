@@ -330,9 +330,12 @@ export interface Provider {
   model: string;
   protocol: string;
   is_vision?: number | boolean;
+  is_utility?: number | boolean;
   has_secret?: boolean;
   max_tokens?: number;
   context_window?: number;
+  resolved_context_window?: number;
+  context_window_estimated?: boolean;
   input_price_per_1m?: number;
   output_price_per_1m?: number;
 }
@@ -377,6 +380,9 @@ export interface SourceParamsSchema {
     uses_jinghong_runtime?: boolean;
     uses_proxy?: boolean;
     uses_mail?: boolean;
+    uses_vault_read?: boolean;
+    uses_vault_save?: boolean;
+    uses_output_emit?: boolean;
   };
   syntax_error?: string;
 }
@@ -395,6 +401,11 @@ export interface SourceScript {
   default_use_mail: boolean;
   default_mail_provider: string;
   default_mail_domain: string;
+  schedule_enabled?: boolean;
+  schedule_interval_min?: number;
+  schedule_params?: Record<string, unknown>;
+  last_scheduled_at?: number;
+  next_run_at?: number;
   version: number;
   source_run_id?: string;
   last_run_at?: number;
@@ -409,12 +420,27 @@ export interface SourceScript {
   params_schema?: SourceParamsSchema;
 }
 
+export interface SourceRevision {
+  id: string;
+  source_id: string;
+  version: number;
+  title: string;
+  filename: string;
+  language: string;
+  description: string;
+  code?: string;
+  code_chars?: number;
+  reason: string;
+  created_at: number;
+}
+
 export interface SourceExecution {
   id: string;
   source_id: string;
   source_title?: string;
   filename?: string;
   status: "running" | "succeeded" | "failed" | "stopped" | "timeout" | string;
+  trigger_kind?: "manual" | "schedule" | string;
   params?: Record<string, unknown>;
   extra_args?: string[];
   use_proxy?: boolean;
@@ -424,6 +450,9 @@ export interface SourceExecution {
   use_mail?: boolean;
   mail_provider?: string;
   mail_domain?: string;
+  outputs_count?: number;
+  outputs?: Record<string, unknown>[];
+  saved_credentials_count?: number;
   exit_code?: number | null;
   log_text?: string;
   log_seq?: number;
@@ -431,4 +460,18 @@ export interface SourceExecution {
   started_at: number;
   ended_at?: number;
   duration_ms?: number;
+}
+
+export interface SiteResourceStat {
+  kind: "proxy" | "mail" | string;
+  resource_key: string;
+  site: string;
+  ok_count: number;
+  fail_count: number;
+  consecutive_fails: number;
+  cooling: boolean;
+  cooldown_until: number;
+  last_status: string;
+  last_reason: string;
+  updated_at: number;
 }

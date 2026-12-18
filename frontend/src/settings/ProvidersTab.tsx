@@ -40,7 +40,18 @@ const EMPTY_FORM: ProviderInput = {
   input_price_per_1m: 0,
   output_price_per_1m: 0,
   is_vision: false,
+  is_utility: false,
 };
+
+function fmtWindowShort(tokens?: number): string {
+  const n = Number(tokens ?? 0);
+  if (!Number.isFinite(n) || n <= 0) return "";
+  if (n >= 1_000_000) {
+    const m = n / 1_000_000;
+    return `${Number.isInteger(m) ? m : m.toFixed(1)}M`;
+  }
+  return `${Math.round(n / 1000)}k`;
+}
 
 function protocolLabel(value: string) {
   return PROTOCOLS.find((p) => p.value === value)?.label ?? value;
@@ -66,6 +77,8 @@ export function ProvidersTab() {
   const [error, setError] = useState("");
   const [formOpen, setFormOpen] = useState(false);
   const [form, setForm] = useState<ProviderInput>(EMPTY_FORM);
+  const formModelRef = useRef(form.model);
+  formModelRef.current = form.model;
   const [editing, setEditing] = useState<ProviderRow | null>(null);
   const [showApiKeys, setShowApiKeys] = useState(false);
   const [saving, setSaving] = useState(false);
@@ -73,6 +86,7 @@ export function ProvidersTab() {
   const [fetchingModels, setFetchingModels] = useState(false);
   const modelRequest = useRef(0);
   const manualMaxTokens = useRef(false);
+  const manualCtxWindow = useRef(false);
   const [testingId, setTestingId] = useState("");
   const [switchingDefault, setSwitchingDefault] = useState(false);
   const [ycSettings, setYcSettings] = useState<SystemSettings>({});
@@ -229,6 +243,7 @@ export function ProvidersTab() {
 
   function openCreate() {
     manualMaxTokens.current = false;
+    manualCtxWindow.current = false;
     setEditing(null);
     setForm(EMPTY_FORM);
     setCtxWindowDraft("");
@@ -241,6 +256,7 @@ export function ProvidersTab() {
 
   function openEdit(row: ProviderRow) {
     manualMaxTokens.current = false;
+    manualCtxWindow.current = Boolean(row.context_window && row.context_window > 0);
     setEditing(row);
     setForm({
       id: row.id,
@@ -254,8 +270,10 @@ export function ProvidersTab() {
       input_price_per_1m: row.input_price_per_1m ?? 0,
       output_price_per_1m: row.output_price_per_1m ?? 0,
       is_vision: Boolean(row.is_vision),
+      is_utility: Boolean(row.is_utility),
       is_default: Boolean(row.is_default),
       proxy_url: row.proxy_url ?? "",
+      extra_headers: row.extra_headers,
     });
     setCtxWindowDraft(row.context_window ? String(row.context_window) : "");
     setInPriceDraft(row.input_price_per_1m ? String(row.input_price_per_1m) : "");
@@ -317,13 +335,40 @@ export function ProvidersTab() {
         base_url: row.base_url,
         model: row.model,
         is_vision: on,
+        is_utility: Boolean(row.is_utility),
         max_tokens: row.max_tokens ?? 0,
         context_window: row.context_window ?? 0,
         input_price_per_1m: row.input_price_per_1m ?? 0,
         output_price_per_1m: row.output_price_per_1m ?? 0,
+        proxy_url: row.proxy_url ?? "",
+        extra_headers: row.extra_headers,
       });
       setRows((prev) => prev.map((r) => (r.id === row.id ? { ...r, is_vision: on } : r)));
       toast(on ? tr("{0} 已设为视觉辅助模型", row.name) : tr("{0} 已取消视觉辅助", row.name));
+    } catch (err) {
+      toast(err instanceof Error ? err.message : tr("设置失败"), true);
+    }
+  }
+
+  async function toggleUtility(row: ProviderRow, on: boolean) {
+    try {
+      await saveProvider({
+        id: row.id,
+        name: row.name,
+        protocol: row.protocol,
+        base_url: row.base_url,
+        model: row.model,
+        is_vision: Boolean(row.is_vision),
+        is_utility: on,
+        max_tokens: row.max_tokens ?? 0,
+        context_window: row.context_window ?? 0,
+        input_price_per_1m: row.input_price_per_1m ?? 0,
+        output_price_per_1m: row.output_price_per_1m ?? 0,
+        proxy_url: row.proxy_url ?? "",
+        extra_headers: row.extra_headers,
+      });
+      await load();
+      toast(on ? tr("{0} 已设为轻量辅助模型（承接压缩与摘要）", row.name) : tr("{0} 已取消轻量辅助", row.name));
     } catch (err) {
       toast(err instanceof Error ? err.message : tr("设置失败"), true);
     }
@@ -334,7 +379,11 @@ export function ProvidersTab() {
     try {
       const res = await testProvider(row.id);
       const latency = res.latency_ms ? ` · ${Math.round(res.latency_ms)}ms` : "";
-      toast(tr("{0} 连通正常{1}", row.name, latency));
+      const backfilled =
+        !(row.context_window && row.context_window > 0) && res.provider?.context_window && res.provider.context_window > 0
+          ? ` · ${tr("已自动同步窗口 {0}", fmtWindowShort(res.provider.context_window))}`
+          : "";
+      toast(tr("{0} 连通正常{1}", row.name, `${latency}${backfilled}`));
       void load();
     } catch (err) {
       toast(err instanceof Error ? err.message : tr("连通性测试失败"), true);
@@ -364,8 +413,16 @@ export function ProvidersTab() {
       return;
     }
     manualMaxTokens.current = false;
-    const limit = models.find((item) => item.id === model.trim())?.max_output_tokens;
-    setForm({ ...form, model, max_tokens: limit ?? 0 });
+    manualCtxWindow.current = false;
+    const found = models.find((item) => item.id === model.trim());
+    const limit = found?.max_output_tokens;
+    const ctxWin = found?.context_window;
+    if (ctxWin && ctxWin > 0) {
+      setCtxWindowDraft(String(ctxWin));
+    } else {
+      setCtxWindowDraft("");
+    }
+    setForm({ ...form, model, max_tokens: limit ?? 0, context_window: ctxWin ?? 0 });
   }
 
   async function doFetchModels() {
@@ -384,11 +441,15 @@ export function ProvidersTab() {
       if (request !== modelRequest.current) return;
       const catalog = res.models ?? [];
       setModels(catalog);
-      if (!manualMaxTokens.current) {
-        setForm((current) => {
-          const limit = catalog.find((model) => model.id === current.model.trim())?.max_output_tokens;
-          return limit ? { ...current, max_tokens: limit } : current;
-        });
+      const matched = catalog.find((model) => model.id === formModelRef.current.trim());
+      if (matched) {
+        if (!manualMaxTokens.current && matched.max_output_tokens) {
+          setForm((current) => ({ ...current, max_tokens: matched.max_output_tokens! }));
+        }
+        if (!manualCtxWindow.current && matched.context_window && matched.context_window > 0) {
+          setCtxWindowDraft(String(matched.context_window));
+          setForm((current) => ({ ...current, context_window: matched.context_window! }));
+        }
       }
       toast(tr("拉到 {0} 个模型", catalog.length));
     } catch (err) {
@@ -478,17 +539,37 @@ export function ProvidersTab() {
                 <td className="px-2.5 py-2">
                   <Pill tone="idle">{protocolLabel(row.protocol)}</Pill>
                 </td>
-                <td className="truncate px-2.5 py-2 font-mono text-[10px] text-tx2" title={row.model}>
-                  {row.model}
+                <td className="px-2.5 py-2 font-mono text-[10px] text-tx2" title={row.model}>
+                  <div className="truncate">{row.model}</div>
+                  {(() => {
+                    const effWin = row.context_window && row.context_window > 0 ? row.context_window : row.resolved_context_window;
+                    if (!effWin) return null;
+                    const isExplicit = Boolean(row.context_window && row.context_window > 0);
+                    const suffix = isExplicit ? "" : row.context_window_estimated ? ` (${tr("估算")})` : ` (${tr("自动")})`;
+                    return (
+                      <div className="mt-0.5 text-[9.5px] text-tx3">
+                        {tr("窗口")} {fmtWindowShort(effWin)}{suffix}
+                      </div>
+                    );
+                  })()}
                 </td>
                 <td className="px-2.5 py-2">
-                  <LabeledSwitch
-                    on={Boolean(row.is_vision)}
-                    label={tr("{0} 视觉辅助", row.name)}
-                    onText={tr("辅助中")}
-                    offText={tr("未启用")}
-                    onToggle={() => void toggleVision(row, !row.is_vision)}
-                  />
+                  <div className="flex flex-col gap-1">
+                    <LabeledSwitch
+                      on={Boolean(row.is_vision)}
+                      label={tr("{0} 视觉辅助", row.name)}
+                      onText={tr("视觉辅助")}
+                      offText={tr("无视觉")}
+                      onToggle={() => void toggleVision(row, !row.is_vision)}
+                    />
+                    <LabeledSwitch
+                      on={Boolean(row.is_utility)}
+                      label={tr("{0} 轻量辅助", row.name)}
+                      onText={tr("轻量辅助")}
+                      offText={tr("无辅助")}
+                      onToggle={() => void toggleUtility(row, !row.is_utility)}
+                    />
+                  </div>
                 </td>
                 <td className="px-2.5 py-2">
                   {(row.key_count ?? 0) > 1 ? (() => {
@@ -804,7 +885,11 @@ export function ProvidersTab() {
               <Select
                 value={models.some((model) => model.id === form.model) ? form.model : ""}
                 onChange={(nextModel) => changeModel(nextModel)}
-                options={models.map((model) => ({ value: model.id, label: model.label || model.id }))}
+                options={models.map((model) => {
+                  const baseLbl = model.label || model.id;
+                  const winLbl = model.context_window ? ` · ${fmtWindowShort(model.context_window)} ctx` : "";
+                  return { value: model.id, label: `${baseLbl}${winLbl}` };
+                })}
                 placeholder={tr("选择模型")}
                 ariaLabel={tr("从拉取结果选择模型")}
                 searchable
@@ -892,7 +977,11 @@ export function ProvidersTab() {
                 type="text"
                 inputMode="numeric"
                 value={ctxWindowDraft}
-                onChange={(event) => setCtxWindowDraft(event.target.value.replace(/[^\d]/g, ""))}
+                onChange={(event) => {
+                  const cleaned = event.target.value.replace(/[^\d]/g, "");
+                  manualCtxWindow.current = cleaned !== "";
+                  setCtxWindowDraft(cleaned);
+                }}
                 placeholder="0 = auto"
                 className="font-mono"
               />
@@ -935,15 +1024,27 @@ export function ProvidersTab() {
                 }}
               />
             </label>
-            <div className="flex flex-1 items-center gap-2 pb-1.5 text-[10.5px] text-tx2">
-              <LabeledSwitch
-                on={Boolean(form.is_vision)}
-                label={tr("作为视觉辅助模型")}
-                onText={tr("已启用")}
-                offText={tr("未启用")}
-                onToggle={() => setForm({ ...form, is_vision: !form.is_vision })}
-              />
-              {tr("作为视觉辅助模型")}
+            <div className="flex flex-1 flex-wrap items-center gap-3 pb-1.5 text-[10.5px] text-tx2">
+              <span className="inline-flex items-center gap-1.5">
+                <LabeledSwitch
+                  on={Boolean(form.is_vision)}
+                  label={tr("作为视觉辅助模型")}
+                  onText={tr("已启用")}
+                  offText={tr("未启用")}
+                  onToggle={() => setForm({ ...form, is_vision: !form.is_vision })}
+                />
+                {tr("作为视觉辅助模型")}
+              </span>
+              <span className="inline-flex items-center gap-1.5">
+                <LabeledSwitch
+                  on={Boolean(form.is_utility)}
+                  label={tr("作为轻量辅助模型")}
+                  onText={tr("已启用")}
+                  offText={tr("未启用")}
+                  onToggle={() => setForm({ ...form, is_utility: !form.is_utility })}
+                />
+                {tr("作为轻量辅助模型")}
+              </span>
             </div>
           </div>
         </div>

@@ -35,6 +35,7 @@ interface UiState {
   activeRunId: string;
   draftFolderId: string;
   draftRevision: number;
+  pendingDraftText: string;
   panes: { id: string; runId: string; draftRevision?: number }[];
   findPane: string;
   setFindPane: (id: string) => void;
@@ -68,6 +69,8 @@ interface UiState {
   setPaletteOpen: (open: boolean) => void;
   setBanner: (text: string | null) => void;
   openRun: (runId: string, folderId?: string) => void;
+  startNewRunWithDraft: (prompt: string) => void;
+  consumePendingDraftText: () => string;
   addPane: (runId?: string) => void;
   closePane: (id: string) => void;
   setPaneRun: (id: string, runId: string) => void;
@@ -170,6 +173,7 @@ export const useUi = create<UiState>((set, get) => ({
   activeRunId: "",
   draftFolderId: "",
   draftRevision: 0,
+  pendingDraftText: "",
   panes: [],
   findPane: "",
   setFindPane: (findPane) => set({ findPane }),
@@ -354,11 +358,36 @@ export const useUi = create<UiState>((set, get) => ({
       stageBrowserId: "",
       draftFolderId: activeRunId ? "" : folderId,
       draftRevision: state.draftRevision + 1,
+      pendingDraftText: "",
       view: "chat",
       findPane: "",
       mobileSidebarOpen: false,
       mobileInspectorOpen: false,
     }));
+  },
+  startNewRunWithDraft: (prompt) => {
+    useAttachments.getState().clearPrefix("draft:main:");
+    set((state) => ({
+      activeRunId: "",
+      inspectorRunId: "",
+      inspectorTabRequest: null,
+      focusedTool: null,
+      stageOpen: false,
+      stageRunId: "",
+      stageBrowserId: "",
+      draftFolderId: "",
+      draftRevision: state.draftRevision + 1,
+      pendingDraftText: (prompt || "").trim(),
+      view: "chat",
+      findPane: "",
+      mobileSidebarOpen: false,
+      mobileInspectorOpen: false,
+    }));
+  },
+  consumePendingDraftText: () => {
+    const text = get().pendingDraftText;
+    if (text) set({ pendingDraftText: "" });
+    return text;
   },
   addPane: (runId = "") =>
     set((state) => state.panes.length + 1 >= MAX_PANES ? state : {

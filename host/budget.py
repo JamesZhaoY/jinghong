@@ -16,6 +16,7 @@ __all__ = [
     "MODEL_CONTEXT_WINDOWS",
     "BudgetLimits",
     "resolve_context_window",
+    "calibrate_observed_context_window",
     "compute_context_metrics",
     "estimate_cost_usd",
     "normalize_budget_limits",
@@ -37,6 +38,7 @@ _MAX_BUDGET_COST_USD = 10_000.0
 # (and longer family names above short 2-char prefixes like o1/o3/o4).
 MODEL_CONTEXT_WINDOWS: tuple[tuple[str, int], ...] = (
     ("gemini-1.5-pro", 2_000_000),
+    ("gemini-3", 1_000_000),
     ("gemini-2.5", 1_000_000),
     ("gemini-2", 1_000_000),
     ("gemini", 1_000_000),
@@ -47,11 +49,27 @@ MODEL_CONTEXT_WINDOWS: tuple[tuple[str, int], ...] = (
     ("gpt-4-turbo", 128_000),
     ("gpt-3.5", 16_385),
     ("llama-4", 1_000_000),
+    ("deepseek-v4", 1_000_000),
+    ("deepseek-r2", 256_000),
+    ("deepseek-v3.2", 163_840),
     ("deepseek", 128_000),
+    ("minimax-01", 1_000_000),
+    ("minimax-text-01", 1_000_000),
+    ("minimax-m2", 200_000),
     ("minimax", 128_000),
+    ("qwen-long", 1_000_000),
+    ("qwen3-coder", 256_000),
+    ("qwen3-max", 256_000),
+    ("qwen3", 131_072),
     ("qwen", 128_000),
+    ("kimi-k2.5", 256_000),
+    ("kimi-k2-5", 256_000),
     ("kimi", 128_000),
+    ("glm-4-long", 1_000_000),
+    ("glm-5", 200_000),
     ("glm", 128_000),
+    ("grok-4", 256_000),
+    ("grok-3", 131_072),
     ("o1", 200_000),
     ("o3", 200_000),
     ("o4", 200_000),
@@ -127,19 +145,51 @@ _SHORT_FAMILY_RES: dict[str, re.Pattern[str]] = {
     for prefix in ("o1", "o3", "o4")
 }
 
+# Explicit context tags inside model IDs such as `qwen2.5-1m`, `moonshot-v1-128k`, `doubao-pro-256k`, `model:200k`.
+# Only small `m` values (1..10M) are treated as context windows so parameter counts like `135m`/`500m` never match.
+_EXPLICIT_M_TAG_RE = re.compile(r"(?:^|[/:\-_.\s])([1-9]|10)m(?:$|[/:\-_.\s])")
+_EXPLICIT_K_TAG_RE = re.compile(r"(?:^|[/:\-_.\s])(\d{1,4})k(?:$|[/:\-_.\s])")
+_OBSERVED_WINDOW_TIERS: tuple[int, ...] = (
+    160_000,
+    200_000,
+    256_000,
+    400_000,
+    512_000,
+    1_000_000,
+    2_000_000,
+    4_000_000,
+    10_000_000,
+)
+
+
+def _extract_model_window_tag(mid: str) -> int:
+    m_match = _EXPLICIT_M_TAG_RE.search(mid)
+    if m_match:
+        return int(m_match.group(1)) * 1_000_000
+    k_match = _EXPLICIT_K_TAG_RE.search(mid)
+    if k_match:
+        val_k = int(k_match.group(1))
+        if 4 <= val_k <= 4096:
+            return val_k * 1_000
+    return 0
+
 
 def resolve_context_window(model: str, explicit_window: int = 0) -> tuple[int, bool]:
     """Resolve a model's context window size in tokens.
 
     Returns ``(window_tokens, estimated)`` where ``estimated`` is ``False`` when
-    ``explicit_window > 0`` or the model id matches ``MODEL_CONTEXT_WINDOWS``, and
-    ``(DEFAULT_FALLBACK_CONTEXT_WINDOW, True)`` when unmatched or empty.
+    ``explicit_window > 0``, the model id carries an explicit window suffix (e.g. ``-256k``/``-1m``),
+    or the model id matches ``MODEL_CONTEXT_WINDOWS``, and ``(DEFAULT_FALLBACK_CONTEXT_WINDOW, True)``
+    when unmatched or empty.
     """
     explicit = _safe_nonneg_int(explicit_window)
     if explicit > 0:
         return explicit, False
     mid = model.strip().lower() if isinstance(model, str) else ""
     if mid:
+        tagged = _extract_model_window_tag(mid)
+        if tagged > 0:
+            return tagged, False
         for needle, window in MODEL_CONTEXT_WINDOWS:
             pattern = _SHORT_FAMILY_RES.get(needle)
             if pattern is not None:
@@ -150,15 +200,48 @@ def resolve_context_window(model: str, explicit_window: int = 0) -> tuple[int, b
     return DEFAULT_FALLBACK_CONTEXT_WINDOW, True
 
 
+def calibrate_observed_context_window(
+    observed_prompt_tokens: int,
+    current_window: int,
+    *,
+    explicit_window: int = 0,
+    current_estimated: bool = False,
+) -> tuple[int, bool]:
+    """Promote an auto-resolved context window when real upstream prompt tokens exceed it.
+
+    Explicit operator-configured windows (`explicit_window > 0`) are never overridden.
+    """
+    explicit = _safe_nonneg_int(explicit_window)
+    if explicit > 0:
+        return explicit, False
+    win = max(1, _safe_nonneg_int(current_window) or DEFAULT_FALLBACK_CONTEXT_WINDOW)
+    obs = _safe_nonneg_int(observed_prompt_tokens)
+    if obs <= win:
+        return win, current_estimated
+    target = int(obs * 1.15)
+    for tier in _OBSERVED_WINDOW_TIERS:
+        if tier >= target:
+            return tier, True
+    return min(10_000_000, max(target, obs)), True
+
+
 def compute_context_metrics(
     last_turn_prompt_tokens: int,
     *,
     model: str = "",
     explicit_window: int = 0,
+    observed_max_prompt_tokens: int = 0,
 ) -> dict[str, Any]:
     """Compute context occupancy ratio, percentage, and warning level for the latest turn."""
     tokens = _safe_nonneg_int(last_turn_prompt_tokens)
     window, estimated = resolve_context_window(model, explicit_window=explicit_window)
+    peak_obs = max(tokens, _safe_nonneg_int(observed_max_prompt_tokens))
+    window, estimated = calibrate_observed_context_window(
+        peak_obs,
+        window,
+        explicit_window=explicit_window,
+        current_estimated=estimated,
+    )
     raw_ratio = tokens / window
     context_ratio = round(raw_ratio, 4)
     context_pct = round(raw_ratio * 100.0, 1)

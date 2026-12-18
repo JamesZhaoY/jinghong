@@ -457,7 +457,7 @@ export function Select({
               </div>
             </div>
           </>,
-          document.body
+          (typeof document !== "undefined" && (document.fullscreenElement as HTMLElement | null)) || document.body
         )}
     </>
   );

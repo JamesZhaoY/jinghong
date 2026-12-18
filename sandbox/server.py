@@ -205,6 +205,19 @@ class BrowserStartRequest(BaseModel):
     capture_id: str = ""
     block_heavy_media: bool = False
     reset: bool = False
+    profile_id: str = ""
+    storage_state: dict[str, Any] | None = None
+
+
+class BrowserNetworkSearchRequest(BaseModel):
+    session_id: str = ""
+    url_keyword: str = ""
+    method: str = ""
+    status_code: int = 0
+    body_keyword: str = ""
+    skip_static: bool = True
+    limit: int = 15
+    entry_index: int = -1
 
 
 class BrowserSessionRequest(BaseModel):
@@ -538,6 +551,8 @@ async def browser_start(req: BrowserStartRequest) -> dict[str, Any]:
                 task_id=task_id,
                 browser_id=eff_browser,
                 reset=req.reset,
+                profile_id=req.profile_id,
+                storage_state=req.storage_state,
             ),
             session_id=sid,
             run_id=task_id,
@@ -860,6 +875,43 @@ async def browser_export_artifacts(req: BrowserSessionRequest | None = None, ses
         if mgr is None:
             raise RuntimeError(f"No active Camoufox collector session for '{sid}'")
         return await _run_cancellable(mgr.export_artifacts(), session_id=sid, run_id=run_id)
+    except HTTPException:
+        raise
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=str(exc)) from exc
+
+
+@app.post("/browser/storage-state", dependencies=[Depends(verify_token)])
+async def browser_storage_state(req: BrowserSessionRequest | None = None, session_id: str = "") -> dict[str, Any]:
+    sid = normalize_session_key((req.session_id if req and req.session_id else session_id))
+    run_id, _ = parse_session_key(sid)
+    try:
+        mgr = camoufox_pool.get_existing(sid)
+        if mgr is None:
+            raise RuntimeError(f"当前没有运行的浏览器实例 ({sid})")
+        return await _run_cancellable(mgr.export_storage_state(), session_id=sid, run_id=run_id)
+    except HTTPException:
+        raise
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=str(exc)) from exc
+
+
+@app.post("/browser/network-search", dependencies=[Depends(verify_token)])
+async def browser_network_search(req: BrowserNetworkSearchRequest) -> dict[str, Any]:
+    sid = normalize_session_key(req.session_id)
+    try:
+        mgr = camoufox_pool.get_existing(sid)
+        if mgr is None:
+            raise RuntimeError(f"当前没有运行的浏览器抓包实例 ({sid})")
+        return mgr.search_network(
+            url_keyword=req.url_keyword,
+            method=req.method,
+            status_code=req.status_code,
+            body_keyword=req.body_keyword,
+            skip_static=req.skip_static,
+            limit=req.limit,
+            entry_index=req.entry_index,
+        )
     except HTTPException:
         raise
     except Exception as exc:

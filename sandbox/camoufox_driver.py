@@ -629,6 +629,224 @@ class LiveArtifactCollector:
         m_tmp.replace(self.manifest_path)
         return manifest_doc
 
+    def search_network(
+        self,
+        *,
+        url_keyword: str = "",
+        method: str = "",
+        status_code: int = 0,
+        body_keyword: str = "",
+        skip_static: bool = True,
+        limit: int = 15,
+        entry_index: int = -1,
+    ) -> dict[str, Any]:
+        """Filter captured XHR/API traffic, trace upstream token/cookie origins, and emit curl_cffi template."""
+        static_exts = (
+            ".png", ".jpg", ".jpeg", ".gif", ".webp", ".svg", ".ico", ".avif",
+            ".woff", ".woff2", ".ttf", ".otf", ".eot", ".css", ".mp4", ".webm", ".mp3", ".map",
+        )
+        noise_mime_prefixes = ("image/", "font/", "audio/", "video/", "text/css")
+        kw_url = (url_keyword or "").strip().lower()
+        kw_method = (method or "").strip().upper()
+        kw_body = (body_keyword or "").strip().lower()
+        capped_limit = max(1, min(int(limit or 15), 50))
+
+        snapshot_entries = list(self.entries)
+        matched: list[tuple[int, dict[str, Any]]] = []
+
+        if entry_index >= 0:
+            if entry_index < len(snapshot_entries):
+                matched.append((entry_index, snapshot_entries[entry_index]))
+        else:
+            for idx in range(len(snapshot_entries) - 1, -1, -1):
+                ent = snapshot_entries[idx]
+                req = ent.get("request") or {}
+                resp = ent.get("response") or {}
+                u = str(req.get("url") or "")
+                m = str(req.get("method") or "GET").upper()
+                st = int(resp.get("status") or 0)
+                content = resp.get("content") or {}
+                mime = str(content.get("mimeType") or "").lower()
+                if skip_static:
+                    path_low = urlsplit(u).path.lower()
+                    if path_low.endswith(static_exts) or mime.startswith(noise_mime_prefixes):
+                        continue
+                if kw_url and kw_url not in u.lower():
+                    continue
+                if kw_method and m != kw_method:
+                    continue
+                if status_code > 0 and st != status_code:
+                    continue
+                if kw_body:
+                    post_txt = str((req.get("postData") or {}).get("text") or "").lower()
+                    resp_txt = str(content.get("text") or "")[:65536].lower()
+                    if kw_body not in post_txt and kw_body not in resp_txt:
+                        continue
+                matched.append((idx, ent))
+                if len(matched) >= capped_limit:
+                    break
+
+        def _trace_token_origins(target_idx: int, req_obj: dict[str, Any]) -> list[dict[str, Any]]:
+            candidates: list[tuple[str, str]] = []
+            interesting_hdrs = {
+                "authorization", "x-csrf-token", "x-xsrf-token", "csrf-token",
+                "x-api-key", "x-auth-token", "x-token", "x-request-token",
+            }
+            for h in req_obj.get("headers") or []:
+                hname = str(h.get("name") or "").strip()
+                hval = str(h.get("value") or "").strip()
+                hlow = hname.lower()
+                if not hval or len(hval) < 8:
+                    continue
+                if hlow in interesting_hdrs or (hlow.startswith("x-") and "token" in hlow):
+                    tok = hval.split(" ", 1)[-1].strip() if hlow == "authorization" and " " in hval else hval
+                    if len(tok) >= 8:
+                        candidates.append((f"header:{hname}", tok[:96]))
+                elif hlow == "cookie":
+                    for part in hval.split(";"):
+                        if "=" not in part:
+                            continue
+                        ck_k, ck_v = part.split("=", 1)
+                        ck_k, ck_v = ck_k.strip(), ck_v.strip()
+                        if len(ck_v) >= 8 and any(t in ck_k.lower() for t in ("sess", "token", "csrf", "xsrf", "auth", "jwt", "sid")):
+                            candidates.append((f"cookie:{ck_k}", ck_v[:96]))
+
+            traces: list[dict[str, Any]] = []
+            seen_labels: set[str] = set()
+            for label, needle in candidates[:8]:
+                if label in seen_labels:
+                    continue
+                for prev_i in range(target_idx - 1, -1, -1):
+                    prev_ent = snapshot_entries[prev_i]
+                    prev_resp = prev_ent.get("response") or {}
+                    prev_url = str((prev_ent.get("request") or {}).get("url") or "")
+                    found_in = ""
+                    for rh in prev_resp.get("headers") or []:
+                        if str(rh.get("name") or "").lower() == "set-cookie" and needle in str(rh.get("value") or ""):
+                            found_in = "response.set-cookie"
+                            break
+                    if not found_in:
+                        prev_body = str((prev_resp.get("content") or {}).get("text") or "")[:131072]
+                        if needle in prev_body:
+                            found_in = "response.body"
+                    if found_in:
+                        seen_labels.add(label)
+                        traces.append(
+                            {
+                                "target": label,
+                                "origin_entry_index": prev_i,
+                                "origin_url": prev_url,
+                                "origin_method": str((prev_ent.get("request") or {}).get("method") or "GET"),
+                                "found_in": found_in,
+                            }
+                        )
+                        break
+            return traces
+
+        def _build_templates(req_obj: dict[str, Any]) -> dict[str, Any]:
+            skip_hdrs = {
+                "host", "content-length", "connection", "accept-encoding",
+                "sec-ch-ua", "sec-ch-ua-mobile", "sec-ch-ua-platform",
+                "sec-fetch-dest", "sec-fetch-mode", "sec-fetch-site", "sec-fetch-user",
+                "upgrade-insecure-requests", "priority", "te",
+            }
+            clean_headers: dict[str, str] = {}
+            cookies_dict: dict[str, str] = {}
+            for h in req_obj.get("headers") or []:
+                hn = str(h.get("name") or "").strip()
+                hv = str(h.get("value") or "").strip()
+                if not hn or hn.startswith(":") or hn.lower() in skip_hdrs:
+                    continue
+                if hn.lower() == "cookie":
+                    for part in hv.split(";"):
+                        if "=" in part:
+                            ck, cv = part.split("=", 1)
+                            cookies_dict[ck.strip()] = cv.strip()
+                    continue
+                clean_headers[hn] = hv
+
+            m = str(req_obj.get("method") or "GET").upper()
+            u = str(req_obj.get("url") or "")
+            pd = (req_obj.get("postData") or {}).get("text")
+            parsed_json: Any = None
+            if isinstance(pd, str) and pd.strip():
+                ct = str((req_obj.get("postData") or {}).get("mimeType") or "").lower()
+                if "json" in ct or pd.lstrip().startswith(("{", "[")):
+                    try:
+                        parsed_json = json.loads(pd)
+                    except Exception:
+                        parsed_json = None
+
+            proto_args: dict[str, Any] = {
+                "method": m,
+                "url": u,
+                "headers": clean_headers,
+            }
+            if cookies_dict:
+                proto_args["cookies"] = cookies_dict
+            if parsed_json is not None:
+                proto_args["json_body"] = parsed_json
+            elif isinstance(pd, str) and pd:
+                proto_args["body"] = pd[:4096]
+
+            py_lines = [
+                "from curl_cffi import requests",
+                "import jinghong_runtime as jh",
+                "",
+                "proxy = jh.get_proxy()",
+                "proxies = {'http': proxy, 'https': proxy} if proxy else None",
+                f"headers = {repr(clean_headers)}",
+            ]
+            if cookies_dict:
+                py_lines.append(f"cookies = {repr(cookies_dict)}")
+            call_kw = ["headers=headers", "impersonate='firefox'", "proxies=proxies", "timeout=30"]
+            if cookies_dict:
+                call_kw.append("cookies=cookies")
+            if parsed_json is not None:
+                py_lines.append(f"payload = {repr(parsed_json)}")
+                call_kw.append("json=payload")
+            elif isinstance(pd, str) and pd:
+                py_lines.append(f"raw_body = {repr(pd[:4096])}")
+                call_kw.append("data=raw_body")
+            py_lines.append(f"resp = requests.request({repr(m)}, {repr(u)}, {', '.join(call_kw)})")
+            py_lines.append("print(resp.status_code, resp.text[:500])")
+            return {
+                "protocol_http_request_args": proto_args,
+                "curl_cffi_python": "\n".join(py_lines),
+            }
+
+        items: list[dict[str, Any]] = []
+        for idx, ent in matched:
+            req = ent.get("request") or {}
+            resp = ent.get("response") or {}
+            content = resp.get("content") or {}
+            resp_text = str(content.get("text") or "")
+            if content.get("encoding") == "base64":
+                resp_preview = f"[binary base64, {content.get('size', 0)} bytes]"
+            else:
+                resp_preview = resp_text[:1200]
+            post_preview = str((req.get("postData") or {}).get("text") or "")[:800]
+            row_item: dict[str, Any] = {
+                "entry_index": idx,
+                "method": str(req.get("method") or "GET"),
+                "url": str(req.get("url") or ""),
+                "status": int(resp.get("status") or 0),
+                "mime_type": str(content.get("mimeType") or ""),
+                "time_ms": ent.get("time", 0),
+                "request_body_preview": post_preview,
+                "response_preview": resp_preview,
+            }
+            if len(items) == 0:
+                row_item["token_origins"] = _trace_token_origins(idx, req)
+                row_item["templates"] = _build_templates(req)
+            items.append(row_item)
+
+        return {
+            "total_captured": len(snapshot_entries),
+            "matched_count": len(items),
+            "matches": items,
+        }
+
 
 _XVFB_BOOT_LOCK = asyncio.Lock()
 
@@ -1035,12 +1253,15 @@ class CamoufoxManager:
         task_id: str = "",
         browser_id: str = "",
         reset: bool = False,
+        profile_id: str = "",
+        storage_state: dict[str, Any] | None = None,
         _reuse_any_running: bool = False,
     ) -> dict[str, Any]:
         async with self._lock:
             self.touch()
             self._sync_tabs()
             geo = geo_profile or {}
+            clean_prof_id = (profile_id or "").strip()
             is_running = self._page is not None and not self._page.is_closed()
             if is_running and not reset:
                 want_proxy = str(proxy_url or "")
@@ -1052,8 +1273,13 @@ class CamoufoxManager:
                 cur_exit_ip = str(cur_cfg.get("exit_ip") or "").strip()
                 cur_locale = str(cur_cfg.get("locale") or "").strip()
                 cur_tz = str(cur_cfg.get("timezone_id") or "").strip()
+                cur_prof = str(cur_cfg.get("profile_id") or "").strip()
+                prof_compatible = (not clean_prof_id and not storage_state) or (
+                    bool(clean_prof_id) and clean_prof_id == cur_prof
+                )
                 config_compatible = _reuse_any_running or (
-                    want_proxy == cur_proxy
+                    prof_compatible
+                    and want_proxy == cur_proxy
                     and (not want_exit_ip or not cur_exit_ip or want_exit_ip == cur_exit_ip)
                     and (not want_locale or not cur_locale or want_locale == cur_locale)
                     and (not want_tz or not cur_tz or want_tz == cur_tz)
@@ -1158,6 +1384,11 @@ class CamoufoxManager:
             if block_heavy_media:
                 await self._install_resource_filter(self._context)
 
+            hydrated_cookies = 0
+            hydrated_origins = 0
+            if isinstance(storage_state, dict):
+                hydrated_cookies, hydrated_origins = await self._apply_storage_state(self._context, storage_state)
+
             if hasattr(self._context, "on"):
                 def _on_ctx_page(new_page: Page) -> None:
                     try:
@@ -1185,10 +1416,85 @@ class CamoufoxManager:
                 "timezone_id": timezone_id,
                 "exit_ip": exit_ip,
                 "block_heavy_media": block_heavy_media,
+                "profile_id": clean_prof_id,
+                "hydrated_cookies": hydrated_cookies,
+                "hydrated_origins": hydrated_origins,
                 "capture_id": self._collector.capture_id,
                 "artifacts_dir": str(self._collector.base_dir),
             }
             return {**self.status(), "reused": False}
+
+    @staticmethod
+    async def _apply_storage_state(context: BrowserContext, state: dict[str, Any]) -> tuple[int, int]:
+        raw_cookies = state.get("cookies")
+        valid_cookies: list[dict[str, Any]] = []
+        if isinstance(raw_cookies, list):
+            for c in raw_cookies[:2000]:
+                if not isinstance(c, dict):
+                    continue
+                name = str(c.get("name") or "").strip()
+                if not name:
+                    continue
+                entry: dict[str, Any] = {
+                    "name": name,
+                    "value": str(c.get("value") or ""),
+                }
+                domain = str(c.get("domain") or "").strip()
+                url = str(c.get("url") or "").strip()
+                if domain:
+                    entry["domain"] = domain
+                    entry["path"] = str(c.get("path") or "/")
+                elif url:
+                    entry["url"] = url
+                else:
+                    continue
+                exp = c.get("expires")
+                if isinstance(exp, (int, float)) and exp > 0:
+                    entry["expires"] = float(exp)
+                if isinstance(c.get("httpOnly"), bool):
+                    entry["httpOnly"] = c["httpOnly"]
+                if isinstance(c.get("secure"), bool):
+                    entry["secure"] = c["secure"]
+                ss = str(c.get("sameSite") or "").strip().capitalize()
+                if ss in ("Strict", "Lax", "None"):
+                    entry["sameSite"] = ss
+                valid_cookies.append(entry)
+        if valid_cookies and hasattr(context, "add_cookies"):
+            try:
+                await context.add_cookies(valid_cookies)
+            except Exception as exc:
+                log_exception("CamoufoxManager._apply_storage_state:add_cookies", exc)
+
+        raw_origins = state.get("origins")
+        origin_map: dict[str, list[tuple[str, str]]] = {}
+        if isinstance(raw_origins, list):
+            for o in raw_origins[:200]:
+                if not isinstance(o, dict):
+                    continue
+                orig = str(o.get("origin") or "").strip()
+                ls = o.get("localStorage")
+                if not orig or not isinstance(ls, list):
+                    continue
+                pairs: list[tuple[str, str]] = []
+                for item in ls[:500]:
+                    if isinstance(item, dict) and item.get("name") is not None:
+                        pairs.append((str(item["name"]), str(item.get("value") or "")))
+                if pairs:
+                    origin_map[orig] = pairs
+        if origin_map and hasattr(context, "add_init_script"):
+            script = (
+                "(() => { try {"
+                f" const map = {json.dumps(origin_map, ensure_ascii=False)};"
+                " const items = map[window.location.origin];"
+                " if (!items) return;"
+                " for (const [k, v] of items) { if (localStorage.getItem(k) === null) localStorage.setItem(k, v); }"
+                "} catch (e) {} })();"
+            )
+            try:
+                await context.add_init_script(script)
+            except Exception as exc:
+                log_exception("CamoufoxManager._apply_storage_state:add_init_script", exc)
+        return len(valid_cookies), len(origin_map)
 
     async def _install_resource_filter(self, context: BrowserContext) -> None:
         async def _handler(route) -> None:
@@ -1809,6 +2115,46 @@ class CamoufoxManager:
         if self._collector is None:
             raise RuntimeError("No active Camoufox collector session")
         return await self._collector.flush_to_disk()
+
+    async def export_storage_state(self) -> dict[str, Any]:
+        if self._context is None or self._page is None or self._page.is_closed():
+            raise RuntimeError("当前没有正在运行的浏览器会话，无法导出环境档案")
+        state = await self._context.storage_state()
+        cur_url = ""
+        try:
+            cur_url = str(self._page.url or "")
+        except Exception:
+            cur_url = ""
+        cfg = self._current_config or {}
+        return {
+            "storage_state": state if isinstance(state, dict) else {"cookies": [], "origins": []},
+            "current_url": cur_url,
+            "locale": str(cfg.get("locale") or "en-US"),
+            "timezone_id": str(cfg.get("timezone_id") or "America/New_York"),
+        }
+
+    def search_network(
+        self,
+        *,
+        url_keyword: str = "",
+        method: str = "",
+        status_code: int = 0,
+        body_keyword: str = "",
+        skip_static: bool = True,
+        limit: int = 15,
+        entry_index: int = -1,
+    ) -> dict[str, Any]:
+        if self._collector is None:
+            raise RuntimeError("当前没有活跃的浏览器抓包会话")
+        return self._collector.search_network(
+            url_keyword=url_keyword,
+            method=method,
+            status_code=status_code,
+            body_keyword=body_keyword,
+            skip_static=skip_static,
+            limit=limit,
+            entry_index=entry_index,
+        )
 
     async def abort_inflight_navigation(self) -> bool:
         """Stop any in-progress page load inside Camoufox without closing the browser session."""

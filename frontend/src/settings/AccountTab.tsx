@@ -1,11 +1,19 @@
 import { tr } from "@/i18n";
-import { useCallback, useEffect, useMemo, useState } from "react";
-import { LogOut, RefreshCw, ShieldAlert, ShieldCheck } from "lucide-react";
-import { Button, EmptyState, Input, Panel, Pill } from "@/components/ui/primitives";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { Download, LogOut, RefreshCw, ShieldAlert, ShieldCheck, Upload } from "lucide-react";
+import { Button, EmptyState, Input, Panel, Pill, Segment } from "@/components/ui/primitives";
 import { useConfirm } from "@/components/ui/Dialog";
 import { toast } from "@/stores/toast";
 import { fmtRelative } from "@/lib/format";
-import { changePassword, loadSessions, revokeOthers, revokeSession, type AuthSession } from "./settingsApi";
+import {
+  changePassword,
+  exportEncryptedBackup,
+  importEncryptedBackup,
+  loadSessions,
+  revokeOthers,
+  revokeSession,
+  type AuthSession,
+} from "./settingsApi";
 
 function passwordIssue(password: string): string {
   if (password.length < 12) return tr("至少 12 位");
@@ -36,7 +44,96 @@ export function AccountTab() {
   const [newPassword, setNewPassword] = useState("");
   const [retype, setRetype] = useState("");
   const [saving, setSaving] = useState(false);
+
+  const [backupPw, setBackupPw] = useState("");
+  const [exporting, setExporting] = useState(false);
+  const [importPw, setImportPw] = useState("");
+  const [importMode, setImportMode] = useState<"merge" | "replace">("merge");
+  const [importBundle, setImportBundle] = useState("");
+  const [importFileName, setImportFileName] = useState("");
+  const [importing, setImporting] = useState(false);
+  const fileInputRef = useRef<HTMLInputElement>(null);
   const { confirm, confirmNode } = useConfirm();
+
+  async function doExportBackup() {
+    if (backupPw.length < 8) {
+      toast(tr("备份加密密码至少需要 8 位"), true);
+      return;
+    }
+    setExporting(true);
+    try {
+      const res = await exportEncryptedBackup(backupPw);
+      const blob = new Blob([res.bundle], { type: "text/plain;charset=utf-8" });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      const day = new Date().toISOString().slice(0, 10);
+      a.href = url;
+      a.download = `jinghong-backup-${day}.jhbak`;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      URL.revokeObjectURL(url);
+      setBackupPw("");
+      toast(
+        tr(
+          "已导出加密备份（供应商 {0} / 凭据 {1} / 文档 {2} / 源码 {3}）",
+          res.counts.providers,
+          res.counts.vault_entries,
+          res.counts.documents,
+          res.counts.sources
+        )
+      );
+    } catch (err) {
+      toast(err instanceof Error ? err.message : tr("导出备份失败"), true);
+    } finally {
+      setExporting(false);
+    }
+  }
+
+  async function doImportBackup() {
+    if (!importBundle.trim()) {
+      toast(tr("请先选择 .jhbak 备份文件"), true);
+      return;
+    }
+    if (importPw.length < 8) {
+      toast(tr("请输入至少 8 位备份解密密码"), true);
+      return;
+    }
+    if (importMode === "replace") {
+      const ok = await confirm({
+        title: tr("确认覆盖恢复整站数据？"),
+        text: tr("覆盖模式将清空当前模型供应商、保险库凭据、研究文档、源码脚本、环境档案与代理池，并用备份包完整替换。"),
+        okText: tr("确认覆盖恢复"),
+        tone: "danger",
+      });
+      if (!ok) return;
+    }
+    setImporting(true);
+    try {
+      const res = await importEncryptedBackup({
+        bundle: importBundle.trim(),
+        password: importPw,
+        mode: importMode,
+      });
+      setImportPw("");
+      setImportBundle("");
+      setImportFileName("");
+      toast(
+        tr(
+          "恢复完成：供应商 {0} / 凭据 {1} / 文档 {2} / 源码 {3} / 档案 {4}",
+          res.restored.providers,
+          res.restored.vault_entries,
+          res.restored.documents,
+          res.restored.sources,
+          res.restored.browser_profiles
+        )
+      );
+    } catch (err) {
+      toast(err instanceof Error ? err.message : tr("恢复备份失败"), true);
+    } finally {
+      setImporting(false);
+    }
+  }
 
   const load = useCallback(async () => {
     setLoading(true);
@@ -218,6 +315,91 @@ export function AccountTab() {
         ) : (
           <EmptyState title={loading ? tr("正在读取会话…") : tr("没有活跃会话")} desc={tr("登录后会在这里显示设备与到期时间。")} />
         )}
+      </Panel>
+
+      <Panel
+        title={tr("端到端加密备份与迁移恢复")}
+        extra={tr("PBKDF2-SHA256 独立密码加密，支持跨机器不同 vault.key 无损迁移")}
+      >
+        <div className="grid gap-3 md:grid-cols-2">
+          <div className="flex flex-col gap-2 rounded-lg border border-line bg-bg/40 p-2.5">
+            <div className="text-[11px] font-medium text-tx">{tr("导出加密备份 (.jhbak)")}</div>
+            <p className="text-[9.5px] leading-relaxed text-tx3">
+              {tr("打包模型供应商（含多 Key）、保险库密文凭据、研究文档、源码及版本、浏览器环境档案与代理池。")}
+            </p>
+            <Input
+              type="password"
+              value={backupPw}
+              onChange={(e) => setBackupPw(e.target.value)}
+              autoComplete="new-password"
+              placeholder={tr("设置备份加密密码（至少 8 位）")}
+            />
+            <div className="flex justify-end">
+              <Button
+                size="sm"
+                variant="primary"
+                disabled={exporting || backupPw.length < 8}
+                onClick={() => void doExportBackup()}
+              >
+                <Download size={12} strokeWidth={1.7} />
+                {exporting ? tr("正在加密导出…") : tr("导出加密备份")}
+              </Button>
+            </div>
+          </div>
+
+          <div className="flex flex-col gap-2 rounded-lg border border-line bg-bg/40 p-2.5">
+            <div className="flex items-center justify-between gap-2">
+              <span className="text-[11px] font-medium text-tx">{tr("导入恢复备份")}</span>
+              <Segment
+                value={importMode}
+                onChange={(v) => setImportMode(v as "merge" | "replace")}
+                options={[
+                  { value: "merge", label: tr("增量合并") },
+                  { value: "replace", label: tr("覆盖恢复") },
+                ]}
+              />
+            </div>
+            <input
+              ref={fileInputRef}
+              type="file"
+              accept=".jhbak,.txt"
+              className="hidden"
+              onChange={(e) => {
+                const file = e.target.files?.[0];
+                if (!file) return;
+                setImportFileName(file.name);
+                const reader = new FileReader();
+                reader.onload = () => setImportBundle(typeof reader.result === "string" ? reader.result : "");
+                reader.readAsText(file);
+                e.target.value = "";
+              }}
+            />
+            <div className="flex items-center gap-2">
+              <Button size="sm" onClick={() => fileInputRef.current?.click()}>
+                <Upload size={12} strokeWidth={1.7} />
+                {importFileName || tr("选择 .jhbak 备份文件")}
+              </Button>
+              {importBundle && <Pill tone="ok">{tr("已就绪")}</Pill>}
+            </div>
+            <Input
+              type="password"
+              value={importPw}
+              onChange={(e) => setImportPw(e.target.value)}
+              autoComplete="new-password"
+              placeholder={tr("输入备份加密密码")}
+            />
+            <div className="flex justify-end">
+              <Button
+                size="sm"
+                variant={importMode === "replace" ? "danger" : "primary"}
+                disabled={importing || !importBundle.trim() || importPw.length < 8}
+                onClick={() => void doImportBackup()}
+              >
+                {importing ? tr("正在校验恢复…") : tr("开始恢复")}
+              </Button>
+            </div>
+          </div>
+        </div>
       </Panel>
       {confirmNode}
     </div>

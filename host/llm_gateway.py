@@ -15,6 +15,7 @@ import html
 import inspect
 import json
 import logging
+import math
 import os
 import random
 import re
@@ -79,33 +80,101 @@ MAX_DELAY = 8.0
 DEFAULT_MAX_TOKENS = 8192
 MIN_MAX_TOKENS = 1
 MAX_MAX_TOKENS = 65536
+MAX_CONTEXT_WINDOW_TOKENS = 10_000_000
 
 
 class ModelCatalogItem(TypedDict):
     id: str
     label: str
     max_output_tokens: NotRequired[int]
+    context_window: NotRequired[int]
+
+
+def _coerce_pos_int(value: Any) -> int | None:
+    if isinstance(value, bool) or value is None:
+        return None
+    if isinstance(value, str):
+        s = value.strip()
+        if not s:
+            return None
+        try:
+            value = int(float(s)) if "." in s else int(s)
+        except ValueError:
+            return None
+    elif isinstance(value, float):
+        if not math.isfinite(value):
+            return None
+        value = int(value)
+    if type(value) is int and value > 0:
+        return value
+    return None
 
 
 def _model_output_limit(item: dict[str, Any]) -> int | None:
     top_provider = item.get("top_provider")
+    limits = item.get("limits")
     upstream_limit = top_provider.get("max_completion_tokens") if isinstance(top_provider, dict) else None
-    for value in (
+    limits_out = (
+        (limits.get("max_output_tokens") or limits.get("output_tokens"))
+        if isinstance(limits, dict)
+        else None
+    )
+    for raw in (
         item.get("outputTokenLimit"),
         item.get("output_token_limit"),
         item.get("max_output_tokens"),
         item.get("maxOutputTokens"),
         item.get("max_completion_tokens"),
         upstream_limit,
+        limits_out,
         item.get("max_tokens"),
     ):
-        if isinstance(value, str):
-            try:
-                value = int(value)
-            except ValueError:
-                continue
-        if type(value) is int and value > 0:
-            return min(MAX_MAX_TOKENS, value)
+        val = _coerce_pos_int(raw)
+        if val is not None:
+            return min(MAX_MAX_TOKENS, val)
+    return None
+
+
+def _model_context_window(item: dict[str, Any]) -> int | None:
+    """Extract total/input context window tokens from OpenAI-compat, OpenRouter, LiteLLM, vLLM, Anthropic, or Gemini model metadata."""
+    top_provider = item.get("top_provider")
+    limits = item.get("limits")
+    arch = item.get("architecture")
+    tp_ctx = (
+        (top_provider.get("context_length") or top_provider.get("context_window"))
+        if isinstance(top_provider, dict)
+        else None
+    )
+    lim_ctx = (
+        (limits.get("context_window") or limits.get("context_length") or limits.get("max_input_tokens") or limits.get("input_tokens"))
+        if isinstance(limits, dict)
+        else None
+    )
+    arch_ctx = (
+        (arch.get("context_length") or arch.get("context_window"))
+        if isinstance(arch, dict)
+        else None
+    )
+    for raw in (
+        item.get("context_window"),
+        item.get("context_length"),
+        item.get("contextLength"),
+        item.get("contextWindow"),
+        item.get("max_context_length"),
+        item.get("max_input_tokens"),
+        item.get("maxInputTokens"),
+        item.get("inputTokenLimit"),
+        item.get("input_token_limit"),
+        item.get("max_model_len"),
+        item.get("num_ctx"),
+        item.get("n_ctx"),
+        tp_ctx,
+        lim_ctx,
+        arch_ctx,
+    ):
+        val = _coerce_pos_int(raw)
+        if val is not None and val >= 1024:
+            return min(MAX_CONTEXT_WINDOW_TOKENS, val)
     return None
 
 
@@ -568,6 +637,11 @@ class _KeyRotationPool:
             for ck in [k for k in self._cooldowns if k[0] == pid]:
                 self._cooldowns.pop(ck, None)
 
+    def clear_all(self) -> None:
+        with self._lock:
+            self._cursors.clear()
+            self._cooldowns.clear()
+
     def pool_health(self, provider_id: str, total_or_keys: int | list[str] | tuple[str, ...]) -> dict[str, int]:
         active_fps: set[str] | None = None
         if isinstance(total_or_keys, (list, tuple)):
@@ -763,6 +837,9 @@ class UnifiedLLMGateway:
                 limit = _model_output_limit(item)
                 if limit is not None:
                     model["max_output_tokens"] = limit
+                ctx_win = _model_context_window(item)
+                if ctx_win is not None:
+                    model["context_window"] = ctx_win
                 out.append(model)
         if not out:
             raise RuntimeError("Gemini 接口未返回可用对话模型")
@@ -795,6 +872,9 @@ class UnifiedLLMGateway:
                     limit = _model_output_limit(item)
                     if limit is not None:
                         model["max_output_tokens"] = limit
+                    ctx_win = _model_context_window(item)
+                    if ctx_win is not None:
+                        model["context_window"] = ctx_win
                 out.append(model)
         return out
 

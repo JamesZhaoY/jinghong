@@ -776,6 +776,10 @@
       },
     ],
     sourceExecutions: [],
+    sourceRevisions: {},
+    browserProfiles: [
+      { id: "bprof_demo1", name: "Together 美区已登录主号", site: "chat.together.ai", cookie_count: 14, origin_count: 1, proxy_region: "us", created_at: NOW - 86400, updated_at: NOW - 1800 },
+    ],
     sourceExecTimers: {},
     proposals: [
       { id: "prop_demo1", kind: "credential", title: "chat.together.ai · 账号 + 密码", site: "chat.together.ai", summary: "批量注册产出", agent_label: "Agent", status: "pending", created_at: NOW - 120, payload_json: JSON.stringify({ label: "Chat 站点账号", account: "aaffdiwc@hotmail.com" }), content_hash: "9c1f7a3e5b2d48c0a6f1a2b3c4d5e6f7" },
@@ -1307,6 +1311,9 @@
           uses_jinghong_runtime: src.includes("jinghong_runtime"),
           uses_proxy: /proxy|HTTP_PROXY|get_proxy|rotate_proxy/i.test(src),
           uses_mail: /lease_email|wait_verification|mail/i.test(src),
+          uses_vault_read: /get_vault_secret|vault\/get/i.test(src),
+          uses_vault_save: /save_credential|vault\/save/i.test(src),
+          uses_output_emit: /emit_output|output\/emit/i.test(src),
         },
         syntax_error: "",
       };
@@ -1425,6 +1432,43 @@
       const sid = seg[2];
       const src = demo.sourceScripts.find((s) => s.id === sid);
       if (!src) return jsonResponse({ detail: "源码不存在" }, 404);
+      if (seg[3] === "revisions" && method === "GET" && !seg[4]) {
+        return jsonResponse({ revisions: clone(demo.sourceRevisions[sid] || []) });
+      }
+      if (seg[3] === "revisions" && seg[4] && method === "GET") {
+        const rev = (demo.sourceRevisions[sid] || []).find((r) => r.id === seg[4]);
+        if (!rev) return jsonResponse({ detail: "历史版本不存在" }, 404);
+        return jsonResponse({ revision: clone(rev) });
+      }
+      if (seg[3] === "revisions" && seg[4] && seg[5] === "restore" && method === "POST") {
+        const list = demo.sourceRevisions[sid] || [];
+        const rev = list.find((r) => r.id === seg[4]);
+        if (!rev) return jsonResponse({ detail: "历史版本不存在" }, 404);
+        list.unshift({
+          id: randomId("srev_"),
+          source_id: sid,
+          version: src.version || 1,
+          title: src.title,
+          filename: src.filename,
+          language: src.language,
+          description: src.description || "",
+          tags: clone(src.tags || []),
+          code: src.code || "",
+          code_chars: (src.code || "").length,
+          reason: `restore_from_v${rev.version}`,
+          created_at: Date.now() / 1000,
+        });
+        demo.sourceRevisions[sid] = list;
+        src.title = rev.title || src.title;
+        src.filename = rev.filename || src.filename;
+        src.language = rev.language || src.language;
+        src.description = rev.description !== undefined ? rev.description : src.description;
+        if (Array.isArray(rev.tags)) src.tags = clone(rev.tags);
+        src.code = rev.code !== undefined ? rev.code : src.code;
+        src.version = (src.version || 1) + 1;
+        src.updated_at = Date.now() / 1000;
+        return jsonResponse({ source: serializeSource(src, true) });
+      }
       if (seg[3] === "executions" && method === "GET") {
         return jsonResponse({
           executions: clone(demo.sourceExecutions.filter((e) => e.source_id === sid)),
@@ -1508,10 +1552,33 @@
         if (typeof cleanPatch.filename === "string" && !cleanPatch.filename.trim()) {
           delete cleanPatch.filename;
         }
+        if (cleanPatch.code !== undefined && cleanPatch.code !== prevCode) {
+          const list = demo.sourceRevisions[sid] || [];
+          list.unshift({
+            id: randomId("srev_"),
+            source_id: sid,
+            version: src.version || 1,
+            title: src.title,
+            filename: src.filename,
+            language: src.language,
+            description: src.description || "",
+            tags: clone(src.tags || []),
+            code: prevCode || "",
+            code_chars: (prevCode || "").length,
+            reason: "manual_edit",
+            created_at: Date.now() / 1000,
+          });
+          demo.sourceRevisions[sid] = list;
+        }
         Object.assign(src, cleanPatch, {
           updated_at: Date.now() / 1000,
           version: (src.version || 1) + (cleanPatch.code !== undefined && cleanPatch.code !== prevCode ? 1 : 0),
         });
+        if (cleanPatch.schedule_enabled !== undefined || cleanPatch.schedule_interval_min !== undefined) {
+          src.next_run_at = src.schedule_enabled
+            ? Date.now() / 1000 + Math.max(5, Number(src.schedule_interval_min) || 60) * 60
+            : 0;
+        }
         return jsonResponse({ source: serializeSource(src, true) });
       }
       if (method === "DELETE") {
@@ -1885,7 +1952,15 @@
           masked_bot_token: "",
           bot_token_unreadable: false,
           telegram_chat_id: "",
-          events: { waiting_for_human: true, reference_requested: true, proposal_created: true, run_finished: true },
+          public_base_url: "",
+          remote_action_enabled: true,
+          events: {
+            waiting_for_human: true,
+            reference_requested: true,
+            proposal_created: true,
+            run_finished: true,
+            source_exec_failed: true,
+          },
         };
       }
       if (method === "PUT") {
@@ -1898,6 +1973,8 @@
           channel: nextChannel,
           events: body.events ? { ...cur.events, ...body.events } : cur.events,
           telegram_chat_id: body.telegram_chat_id !== undefined ? String(body.telegram_chat_id) : cur.telegram_chat_id,
+          public_base_url: body.public_base_url !== undefined ? String(body.public_base_url).trim() : cur.public_base_url,
+          remote_action_enabled: body.remote_action_enabled !== undefined ? Boolean(body.remote_action_enabled) : cur.remote_action_enabled,
         };
         if (changed) {
           next.has_webhook_url = false;
@@ -2078,6 +2155,12 @@
       // 与 /api/providers 的真实语义一致：带 id 视为 upsert，否则新建。
       // 视觉辅助开关走的就是这条路径，漏掉 upsert 会让开关点了也不生效。
       const existing = body.id ? demo.providers.find((x) => x.id === body.id) : null;
+      const nextUtility = body.is_utility !== undefined ? Boolean(body.is_utility) : Boolean(existing?.is_utility);
+      if (nextUtility) {
+        demo.providers.forEach((item) => {
+          item.is_utility = false;
+        });
+      }
       if (existing) {
         Object.assign(existing, {
           name: body.name ?? existing.name,
@@ -2085,6 +2168,7 @@
           base_url: body.base_url ?? existing.base_url,
           model: body.model ?? existing.model,
           is_vision: Boolean(body.is_vision),
+          is_utility: nextUtility,
           max_tokens: body.max_tokens ?? existing.max_tokens ?? 0,
           context_window: body.context_window ?? existing.context_window ?? 0,
           input_price_per_1m: body.input_price_per_1m ?? existing.input_price_per_1m ?? 0,
@@ -2102,6 +2186,7 @@
         masked_api_key: body.api_key ? "••••••••" + String(body.api_key).slice(-4) : "",
         is_default: false,
         is_vision: Boolean(body.is_vision),
+        is_utility: nextUtility,
         max_tokens: body.max_tokens || 0,
         context_window: body.context_window || 0,
         input_price_per_1m: body.input_price_per_1m || 0,
@@ -2508,6 +2593,86 @@
     }
     if (seg[0] === "api" && seg[1] === "agent" && seg[2] === "runs" && seg[3] && seg[4] === "browser-frame" && method === "GET") {
       return jsonResponse({ detail: "暂无浏览器缩略帧" }, 404);
+    }
+    if (route === "/api/site-health" && method === "GET") {
+      return jsonResponse({
+        stats: [
+          { kind: "proxy", resource_key: "US · 198.51.100.12", site: "chat.together.ai", ok_count: 18, fail_count: 0, consecutive_fails: 0, cooling: false, cooldown_until: 0, last_status: "200", last_reason: "ok", updated_at: Date.now() / 1000 - 120 },
+        ],
+      });
+    }
+    if (route === "/api/browser-profiles" && method === "GET") {
+      return jsonResponse({ profiles: clone(demo.browserProfiles) });
+    }
+    if (route === "/api/browser-profiles" && method === "POST") {
+      const prof = {
+        id: randomId("bprof_"),
+        name: String(body.name || "演示环境档案"),
+        site: String(body.site || "acme-example.com"),
+        cookie_count: 8,
+        origin_count: 1,
+        proxy_region: "us",
+        created_at: Date.now() / 1000,
+        updated_at: Date.now() / 1000,
+      };
+      demo.browserProfiles.unshift(prof);
+      return jsonResponse({ profile: clone(prof) });
+    }
+    if (route.startsWith("/api/browser-profiles/") && method === "DELETE") {
+      const pid = decodeURIComponent(route.slice("/api/browser-profiles/".length));
+      demo.browserProfiles = demo.browserProfiles.filter((p) => p.id !== pid);
+      return jsonResponse({ deleted: true, id: pid });
+    }
+    if (route === "/api/system/backup/export" && method === "POST") {
+      return jsonResponse({
+        bundle: "jhbak1:demo_encrypted_payload",
+        exported_at: Date.now() / 1000,
+        counts: {
+          providers: demo.providers.length,
+          vault_entries: demo.vaultEntries.length,
+          documents: demo.documents.length,
+          sources: demo.sourceScripts.length,
+          browser_profiles: demo.browserProfiles.length,
+          proxies: demo.proxies.length,
+        },
+      });
+    }
+    if (route === "/api/system/backup/import" && method === "POST") {
+      return jsonResponse({
+        ok: true,
+        mode: body.mode || "merge",
+        exported_at: Date.now() / 1000,
+        restored: {
+          providers: demo.providers.length,
+          vault_entries: demo.vaultEntries.length,
+          documents: demo.documents.length,
+          sources: demo.sourceScripts.length,
+          browser_profiles: demo.browserProfiles.length,
+          proxies: demo.proxies.length,
+        },
+      });
+    }
+    if (seg[0] === "api" && seg[1] === "agent" && seg[2] === "runs" && seg[3] && seg[4] === "budget" && method === "PATCH") {
+      const rid = seg[3];
+      const limits = {
+        max_steps: Math.max(0, Math.min(10000, Math.round(Number(body.max_steps) || 0))),
+        max_tokens: Math.max(0, Math.round(Number(body.max_tokens) || 0)),
+        max_cost_usd: Math.max(0, Number(body.max_cost_usd) || 0),
+      };
+      const run = demo.runs.find((r) => r.id === rid);
+      const nextUsage = { ...(run?.usage || { calls: 0 }), budget_limits: limits };
+      if (run) {
+        run.usage = nextUsage;
+      }
+      emit("agent_event", {
+        ts: Date.now() / 1000,
+        run_id: rid,
+        kind: "usage",
+        step: 0,
+        reported: false,
+        totals: clone(nextUsage),
+      });
+      return jsonResponse({ run_id: rid, budget_limits: limits, usage: nextUsage });
     }
     if (seg[0] === "api" && seg[1] === "agent" && seg[2] === "runs" && seg[4] === "auto-title") {
       return jsonResponse({ title: "演示会话 · 自动命名" });

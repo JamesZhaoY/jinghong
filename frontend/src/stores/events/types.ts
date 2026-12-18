@@ -33,6 +33,13 @@ export interface ContextCompactionInfo {
   compactedAt: number;
 }
 
+export interface SiteMemoryDoc {
+  id: string;
+  site: string;
+  title: string;
+  confidence?: string;
+}
+
 export interface PlanRound {
   index: number;
   goal: string;
@@ -133,6 +140,7 @@ export interface RunSlice {
   checkpoint: TaskCheckpoint | null;
   workflowPlan: WorkflowPlan | null;
   compaction: ContextCompactionInfo | null;
+  siteMemories: SiteMemoryDoc[];
   compacting?: boolean;
   planActionBusy: { stepId: string; action: "focus" | "skip" | "retry" } | null;
   toolPlans: ToolPlanBatch[];
@@ -181,6 +189,7 @@ export interface EventsState {
     savedCompaction?: unknown
   ) => void;
   compactContext: (runId: string) => Promise<boolean>;
+  updateRunBudget: (runId: string, limits: BudgetLimits) => Promise<boolean>;
   prependHistory: (
     runId: string,
     events: any[],
@@ -233,6 +242,7 @@ export const emptySlice = (): RunSlice => ({
   checkpoint: null,
   workflowPlan: null,
   compaction: null,
+  siteMemories: [],
   planActionBusy: null,
   toolPlans: [],
   validationReport: null,

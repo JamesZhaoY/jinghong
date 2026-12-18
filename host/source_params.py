@@ -678,6 +678,9 @@ def inspect_source_parameters(code: str, language: str = "python") -> dict[str, 
             src,
         )
     )
+    uses_vault_read = bool(re.search(r"\bget_vault_secret\b", src))
+    uses_vault_save = bool(re.search(r"\bsave_credential\b", src))
+    uses_output_emit = bool(re.search(r"\bemit_output\b", src))
 
     if lang == "python":
         try:
@@ -802,6 +805,9 @@ def inspect_source_parameters(code: str, language: str = "python") -> dict[str, 
             "uses_jinghong_runtime": uses_jinghong_runtime,
             "uses_proxy": uses_proxy,
             "uses_mail": uses_mail,
+            "uses_vault_read": uses_vault_read,
+            "uses_vault_save": uses_vault_save,
+            "uses_output_emit": uses_output_emit,
         },
         "syntax_error": syntax_error,
     }
@@ -1198,4 +1204,40 @@ def generate_identity(*, country_code: str = "", count: int = 1, min_age: int = 
         },
         timeout=20.0,
     )
+
+
+def save_credential(
+    *,
+    site: str = "",
+    kind: str = "account",
+    label: str = "",
+    account: str = "",
+    secret: str,
+    note: str = "",
+) -> dict[str, Any]:
+    """Submit a newly produced account/API-key/token to Jinghong (auto-vault if authorized, else pending review)."""
+    return _bridge_call(
+        "vault/save",
+        {
+            "site": site,
+            "kind": kind,
+            "label": label,
+            "account": account,
+            "secret": secret,
+            "note": note,
+        },
+        timeout=20.0,
+    )
+
+
+def get_vault_secret(target: str = "") -> dict[str, Any]:
+    """Read a vault credential explicitly authorized by the operator for this execution."""
+    return _bridge_call("vault/get", {"target": target}, timeout=15.0)
+
+
+def emit_output(record: dict[str, Any]) -> dict[str, Any]:
+    """Append a structured output row to this execution's exportable result set (JSON/CSV)."""
+    if not isinstance(record, dict):
+        raise ValueError("emit_output(record) 参数必须为 dict")
+    return _bridge_call("output/emit", {"record": record}, timeout=15.0)
 '''

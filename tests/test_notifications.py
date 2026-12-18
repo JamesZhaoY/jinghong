@@ -200,6 +200,7 @@ def test_channel_and_event_normalization() -> None:
         "reference_requested",
         "proposal_created",
         "run_finished",
+        "source_exec_failed",
     )
     assert all(DEFAULT_NOTIFICATION_EVENTS[e] is True for e in NOTIFICATION_EVENTS)
     assert normalize_channel(" Feishu ") == "feishu"
@@ -210,6 +211,7 @@ def test_channel_and_event_normalization() -> None:
         "reference_requested": True,
         "proposal_created": True,
         "run_finished": False,
+        "source_exec_failed": True,
     }
 
 
