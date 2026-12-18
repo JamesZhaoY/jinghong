@@ -3831,6 +3831,31 @@ class AgentOrchestrator:
         self._record_event(run, "user_steer", ev_payload)
         return {"ok": True, "run_id": run_id, "steer_id": steer_id, "queued": len(run.steer_queue)}
 
+    def cancel_steer(self, run_id: str, steer_id: str) -> dict[str, Any]:
+        """Withdraw an undrained mid-run steering message before the next LLM step absorbs it."""
+        run = self.active_runs.get(run_id)
+        if not run:
+            raise KeyError(f"Active run not found: {run_id}")
+        target_id = (steer_id or "").strip()
+        if not target_id:
+            raise ValueError("缺少插话 ID")
+        idx = next((i for i, item in enumerate(run.steer_queue) if str(item.get("id") or "") == target_id), -1)
+        if idx < 0:
+            raise ValueError("该插话已生效或已取消，无法撤回。")
+        removed = run.steer_queue.pop(idx)
+        self._record_event(
+            run,
+            "steer_dropped",
+            {"steer_ids": [target_id], "reason": "user_cancelled"},
+        )
+        return {
+            "ok": True,
+            "run_id": run_id,
+            "steer_id": target_id,
+            "content": str(removed.get("content") or ""),
+            "remaining": len(run.steer_queue),
+        }
+
     def _drop_pending_steers(self, run: ActiveRunState, reason: str) -> None:
         """Clear undrained steers on terminal exit and emit `steer_dropped` so the UI clears them."""
         if not run.steer_queue:

@@ -185,11 +185,23 @@ export const useMessageQueue = create<MessageQueueState>((set, get) => ({
     const item = get().remove(runId, id);
     if (!item) return false;
     try {
-      await post(`/api/agent/runs/${encodeURIComponent(runId)}/steer`, {
-        content: item.prompt,
-        reference_targets: item.referenceTargets,
-        attachment_ids: item.attachmentIds,
-      });
+      const res = await post<{ ok?: boolean; steer_id?: string }>(
+        `/api/agent/runs/${encodeURIComponent(runId)}/steer`,
+        {
+          content: item.prompt,
+          reference_targets: item.referenceTargets,
+          attachment_ids: item.attachmentIds,
+        }
+      );
+      if (res?.steer_id) {
+        useEvents.getState().apply(runId, {
+          kind: "user_steer",
+          steer_id: String(res.steer_id),
+          content: item.prompt || tr("请查看我补充上传的附件。"),
+          queued: true,
+          ts: Date.now() / 1000,
+        });
+      }
       toast(tr("已转为运行中插话，将在下一步生效"));
       return true;
     } catch (err: any) {

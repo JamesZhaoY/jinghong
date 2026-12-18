@@ -2736,6 +2736,17 @@ def create_workbench_app(data_dir: Path | None = None) -> FastAPI:
             status_code = 409 if ("未在执行中" in msg or "正在结束" in msg or "队列已满" in msg) else 400
             raise HTTPException(status_code=status_code, detail=msg) from exc
 
+    @app.delete("/api/agent/runs/{run_id}/steer/{steer_id}")
+    async def agent_cancel_steer(run_id: str, steer_id: str) -> dict[str, Any]:
+        try:
+            return orchestrator.cancel_steer(run_id, steer_id)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail="Run not found") from exc
+        except ValueError as exc:
+            msg = str(exc)
+            status_code = 409 if ("已生效" in msg or "已取消" in msg) else 400
+            raise HTTPException(status_code=status_code, detail=msg) from exc
+
     @app.post("/api/agent/runs/{run_id}/resume")
     async def agent_resume(run_id: str, payload: AgentResumePayload) -> dict[str, Any]:
         try:
