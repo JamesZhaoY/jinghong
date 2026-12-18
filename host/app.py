@@ -2808,7 +2808,7 @@ def create_workbench_app(data_dir: Path | None = None) -> FastAPI:
             raise HTTPException(status_code=404, detail="Run not found") from exc
         except ValueError as exc:
             msg = str(exc)
-            status_code = 409 if ("已生效" in msg or "已取消" in msg) else 400
+            status_code = 409 if ("已生效" in msg or "已取消" in msg or "正在结束" in msg) else 400
             raise HTTPException(status_code=status_code, detail=msg) from exc
 
     @app.post("/api/agent/runs/{run_id}/resume")

@@ -595,7 +595,8 @@ export function applyLiveEvent(
       const steerRefs = normalizeChatReferences(ev.references);
       const steerAtts = normalizeChatAttachments(ev.attachments);
       const steerId = String(ev.steer_id ?? "");
-      if (!steerId || !pendingSteers.some((item) => item.steerId === steerId)) {
+      const existingIdx = steerId ? pendingSteers.findIndex((item) => item.steerId === steerId) : -1;
+      if (existingIdx < 0) {
         pendingSteers = [
           ...pendingSteers,
           {
@@ -613,6 +614,20 @@ export function applyLiveEvent(
             ts,
           },
         ];
+      } else if (steerRefs.length || steerAtts.length || (steerText && !pendingSteers[existingIdx].text)) {
+        const cur = pendingSteers[existingIdx];
+        const mergedRefs = mergeChatReferences(cur.references ?? [], steerRefs);
+        const mergedAtts = mergeChatAttachments(cur.attachments ?? [], steerAtts);
+        pendingSteers = pendingSteers.map((item, idx) =>
+          idx === existingIdx
+            ? {
+                ...item,
+                text: item.text || steerText,
+                ...(mergedRefs.length ? { references: mergedRefs } : {}),
+                ...(mergedAtts.length ? { attachments: mergedAtts } : {}),
+              }
+            : item,
+        );
       }
       break;
     }

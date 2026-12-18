@@ -3818,7 +3818,7 @@ class AgentOrchestrator:
             raise ValueError(f"插话内容过长（最多 {MAX_STEER_CONTENT_LEN} 字符）")
         if len(run.steer_queue) >= MAX_STEER_QUEUE_SIZE:
             raise ValueError(f"插话队列已满（最多排队 {MAX_STEER_QUEUE_SIZE} 条），请等待当前步骤消化后再发送。")
-        picked_refs = self._accept_reference_picks(run, reference_targets, merge=True)
+        picked_refs, ref_grants, ref_grant_kinds = self._resolve_reference_picks(reference_targets)
         bound_attachments, attachment_block = bind_and_prepare_chat_attachments(
             self.store.sandbox_root,
             attachment_ids,
@@ -3830,6 +3830,8 @@ class AgentOrchestrator:
             "id": steer_id,
             "content": text,
             "references": picked_refs,
+            "reference_grants": ref_grants,
+            "reference_grant_kinds": ref_grant_kinds,
             "attachments": bound_attachments,
             "attachment_block": attachment_block,
             "ts": ts,
@@ -3845,13 +3847,22 @@ class AgentOrchestrator:
         if bound_attachments:
             ev_payload["attachments"] = bound_attachments
         self._record_event(run, "user_steer", ev_payload)
-        return {"ok": True, "run_id": run_id, "steer_id": steer_id, "queued": len(run.steer_queue)}
+        return {
+            "ok": True,
+            "run_id": run_id,
+            "steer_id": steer_id,
+            "queued": len(run.steer_queue),
+            "references": picked_refs,
+            "attachments": bound_attachments,
+        }
 
     def cancel_steer(self, run_id: str, steer_id: str) -> dict[str, Any]:
         """Withdraw an undrained mid-run steering message before the next LLM step absorbs it."""
         run = self.active_runs.get(run_id)
-        if not run:
+        if not run or run.deleted:
             raise KeyError(f"Active run not found: {run_id}")
+        if run.finishing or run.stop_requested:
+            raise ValueError("当前会话正在结束，无法撤回插话。")
         target_id = (steer_id or "").strip()
         if not target_id:
             raise ValueError("缺少插话 ID")
@@ -3869,6 +3880,8 @@ class AgentOrchestrator:
             "run_id": run_id,
             "steer_id": target_id,
             "content": str(removed.get("content") or ""),
+            "references": list(removed.get("references") or []),
+            "attachments": list(removed.get("attachments") or []),
             "remaining": len(run.steer_queue),
         }
 
@@ -3900,6 +3913,12 @@ class AgentOrchestrator:
                 continue
             texts.append(text)
             latest_ts = float(item.get("ts") or latest_ts)
+            for rid, rkind in (item.get("reference_grants") or {}).items():
+                if rid:
+                    run.reference_picks[str(rid)] = str(rkind)
+            for rid, ekind in (item.get("reference_grant_kinds") or {}).items():
+                if rid and ekind:
+                    run.reference_pick_kinds[str(rid)] = str(ekind)
             for ref in item.get("references") or []:
                 rid = str(ref.get("id") or "")
                 if rid and rid not in seen_ref_ids:
@@ -3916,6 +3935,8 @@ class AgentOrchestrator:
             applied_ids.append(str(item.get("id") or ""))
         if not texts:
             return 0
+        if merged_refs:
+            self._record_event(run, "reference_picked", {"targets": merged_refs})
         combined = "\n\n".join(texts)
         body = f"[操作员运行中插话纠偏] {combined}"
         if merged_refs:
@@ -3951,19 +3972,13 @@ class AgentOrchestrator:
         )
         return len(applied_ids)
 
-    def _accept_reference_picks(
-        self, run: ActiveRunState, targets: list[dict[str, str]] | None, *, merge: bool = False
-    ) -> list[dict[str, str]]:
-        """Pre-authorize document/vault ids the operator picked in the composer.
-
-        Only ids that actually resolve to a stored record are kept, so a bogus pick cannot
-        turn into a blanket grant. Picks last for one turn: `_authorize_reference` pops them.
-        Returns non-secret metadata for rendering in the chat transcript.
-        """
-        if not merge:
-            run.reference_picks = {}
-            run.reference_pick_kinds = {}
+    def _resolve_reference_picks(
+        self, targets: list[dict[str, str]] | None
+    ) -> tuple[list[dict[str, str]], dict[str, str], dict[str, str]]:
+        """Validate composer reference picks against stored records without mutating run state."""
         resolved: list[dict[str, str]] = []
+        grants: dict[str, str] = {}
+        grant_kinds: dict[str, str] = {}
         seen_ids: set[str] = set()
         for item in (targets or [])[:20]:
             if not isinstance(item, dict):
@@ -3976,7 +3991,7 @@ class AgentOrchestrator:
                 if kind == "vault" or rid.startswith(("vault_", "cred_")):
                     entry = self.store.get_vault_entry(rid, reveal=False)
                     if entry:
-                        run.reference_picks[rid] = "vault"
+                        grants[rid] = "vault"
                         seen_ids.add(rid)
                         ref_item: dict[str, str] = {
                             "id": rid,
@@ -3987,7 +4002,7 @@ class AgentOrchestrator:
                         ekind = str(entry.get("kind") or "").strip()[:32]
                         if ekind:
                             ref_item["entry_kind"] = ekind
-                            run.reference_pick_kinds[rid] = ekind
+                            grant_kinds[rid] = ekind
                         if ekind == "bank_card" and isinstance(entry.get("card_info"), dict) and entry["card_info"].get("masked_number"):
                             ref_item["account_masked"] = str(entry["card_info"]["masked_number"])
                         else:
@@ -3998,7 +4013,7 @@ class AgentOrchestrator:
                 elif kind == "document" or rid.startswith("doc_"):
                     doc = self.store.get_document(rid)
                     if doc:
-                        run.reference_picks[rid] = "document"
+                        grants[rid] = "document"
                         seen_ids.add(rid)
                         resolved.append(
                             {
@@ -4010,6 +4025,23 @@ class AgentOrchestrator:
                         )
             except (ValueError, KeyError):
                 continue
+        return resolved, grants, grant_kinds
+
+    def _accept_reference_picks(
+        self, run: ActiveRunState, targets: list[dict[str, str]] | None, *, merge: bool = False
+    ) -> list[dict[str, str]]:
+        """Pre-authorize document/vault ids the operator picked in the composer.
+
+        Only ids that actually resolve to a stored record are kept, so a bogus pick cannot
+        turn into a blanket grant. Picks last for one turn: `_authorize_reference` pops them.
+        Returns non-secret metadata for rendering in the chat transcript.
+        """
+        if not merge:
+            run.reference_picks = {}
+            run.reference_pick_kinds = {}
+        resolved, grants, grant_kinds = self._resolve_reference_picks(targets)
+        run.reference_picks.update(grants)
+        run.reference_pick_kinds.update(grant_kinds)
         if resolved:
             self._record_event(
                 run,

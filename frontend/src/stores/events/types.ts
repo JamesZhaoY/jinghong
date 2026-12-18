@@ -1,5 +1,7 @@
 import type {
   BudgetLimits,
+  ChatAttachment,
+  ChatReference,
   HitlResumePayload,
   Prompt,
   RunStatus,
@@ -142,6 +144,15 @@ export interface EventsState {
   markProposalResolved: (proposalId: string, runId?: string) => void;
   hydrate: (runId: string, turns: Turn[], status?: RunStatus) => void;
   apply: (runId: string, ev: any) => void;
+  recordOptimisticSteer: (
+    runId: string,
+    payload: {
+      steerId: string;
+      content: string;
+      references?: ChatReference[];
+      attachments?: ChatAttachment[];
+    }
+  ) => void;
   replay: (
     runId: string,
     events: any[],

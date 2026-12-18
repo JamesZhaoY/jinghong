@@ -54,15 +54,24 @@ function rememberSeenKey(key: string) {
 }
 
 function markSteerSeen(runId: string, ev: any) {
-  if (ev?.kind !== "user_steer") return;
-  const sid = String(ev?.steer_id ?? "").trim();
-  if (!sid) return;
+  const kind = ev?.kind;
+  const ids: string[] = [];
+  if (kind === "user_steer") {
+    const sid = String(ev?.steer_id ?? "").trim();
+    if (sid) ids.push(sid);
+  } else if ((kind === "steer_applied" || kind === "steer_dropped") && Array.isArray(ev?.steer_ids)) {
+    for (const raw of ev.steer_ids) {
+      const sid = String(raw ?? "").trim();
+      if (sid) ids.push(sid);
+    }
+  }
+  if (!ids.length) return;
   let set = seenSteerIdsByRun.get(runId);
   if (!set) {
     set = new Set();
     seenSteerIdsByRun.set(runId, set);
   }
-  set.add(sid);
+  for (const sid of ids) set.add(sid);
 }
 
 function clearSeenForRun(runId: string) {
@@ -206,22 +215,10 @@ export const useEvents = create<EventsState>((set, get) => ({
         });
       }
       if (res?.steered && res.steer_id && res.steer_content) {
-        const sid = String(res.steer_id);
-        const latest = get().byRun[runId];
-        const wsSeen = Boolean(seenSteerIdsByRun.get(runId)?.has(sid));
-        const alreadyPresent = Boolean(
-          latest &&
-            (latest.pendingSteers.some((item) => item.steerId === sid) ||
-              latest.turns.some((item) => item.steerId === sid)),
-        );
-        if (latest && !terminalStatuses.has(latest.status) && !wsSeen && !alreadyPresent) {
-          get().apply(runId, {
-            kind: "user_steer",
-            steer_id: sid,
-            content: res.steer_content,
-            queued: true,
-          });
-        }
+        get().recordOptimisticSteer(runId, {
+          steerId: String(res.steer_id),
+          content: res.steer_content,
+        });
       }
       if (res?.continued) {
         void useRuns.getState().load();
@@ -423,6 +420,27 @@ export const useEvents = create<EventsState>((set, get) => ({
           }),
         },
       };
+    });
+  },
+  recordOptimisticSteer: (runId, payload) => {
+    const sid = String(payload?.steerId ?? "").trim();
+    if (!runId || !sid) return;
+    const latest = get().byRun[runId];
+    const wsSeen = Boolean(seenSteerIdsByRun.get(runId)?.has(sid));
+    const alreadyPresent = Boolean(
+      latest &&
+        (latest.pendingSteers.some((item) => item.steerId === sid) ||
+          latest.turns.some((item) => item.steerId === sid)),
+    );
+    if (!latest || terminalStatuses.has(latest.status) || wsSeen || alreadyPresent) return;
+    get().apply(runId, {
+      kind: "user_steer",
+      steer_id: sid,
+      content: payload.content,
+      queued: true,
+      ...(payload.references?.length ? { references: payload.references } : {}),
+      ...(payload.attachments?.length ? { attachments: payload.attachments } : {}),
+      ts: nowTs(),
     });
   },
   apply: (runId, ev) => {

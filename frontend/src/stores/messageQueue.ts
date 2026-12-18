@@ -1,9 +1,11 @@
 import { tr } from "@/i18n";
 import { create } from "zustand";
-import { post } from "@/lib/api";
-import { useEvents } from "@/stores/events";
-import { useRuns } from "@/stores/runs";
+import { del, post } from "@/lib/api";
+import type { AttachmentRef } from "@/stores/attachments";
+import { useEvents, type RunSlice } from "@/stores/events";
+import { onRunRemoved, useRuns } from "@/stores/runs";
 import { toast } from "@/stores/toast";
+import type { ChatAttachment, ChatReference } from "@/lib/types";
 
 export type BusySendMode = "steer" | "queue";
 
@@ -14,6 +16,8 @@ export interface QueuedMessage {
   folderId: string;
   referenceTargets: Array<{ id: string; kind: "vault" | "document" }>;
   attachmentIds: string[];
+  references?: AttachmentRef[];
+  attachments?: ChatAttachment[];
   createdAt: number;
 }
 
@@ -23,7 +27,8 @@ const MAX_QUEUE_PER_RUN = 20;
 
 function readBusyMode(): BusySendMode {
   try {
-    return localStorage.getItem(MODE_KEY) === "queue" ? "queue" : "steer";
+    if (typeof window === "undefined" || typeof window.localStorage === "undefined") return "steer";
+    return window.localStorage.getItem(MODE_KEY) === "queue" ? "queue" : "steer";
   } catch {
     return "steer";
   }
@@ -31,28 +36,101 @@ function readBusyMode(): BusySendMode {
 
 function saveBusyMode(mode: BusySendMode) {
   try {
-    localStorage.setItem(MODE_KEY, mode);
+    if (typeof window !== "undefined" && typeof window.localStorage !== "undefined") {
+      window.localStorage.setItem(MODE_KEY, mode);
+    }
   } catch {
     /* ignore */
   }
 }
 
+export function sanitizeQueuedMessage(raw: unknown): QueuedMessage | null {
+  if (!raw || typeof raw !== "object") return null;
+  const r = raw as Record<string, unknown>;
+  const id = typeof r.id === "string" ? r.id.trim() : "";
+  const prompt = typeof r.prompt === "string" ? r.prompt : "";
+  if (!id) return null;
+  const referenceTargets: Array<{ id: string; kind: "vault" | "document" }> = [];
+  if (Array.isArray(r.referenceTargets)) {
+    for (const item of r.referenceTargets) {
+      if (!item || typeof item !== "object") continue;
+      const obj = item as Record<string, unknown>;
+      const refId = typeof obj.id === "string" ? obj.id.trim() : "";
+      const kind = obj.kind === "vault" || obj.kind === "document" ? obj.kind : null;
+      if (refId && kind) referenceTargets.push({ id: refId, kind });
+    }
+  }
+  const attachmentIds: string[] = [];
+  if (Array.isArray(r.attachmentIds)) {
+    for (const aid of r.attachmentIds) {
+      if (typeof aid === "string" && aid.trim()) attachmentIds.push(aid.trim());
+    }
+  }
+  if (!prompt.trim() && attachmentIds.length === 0) return null;
+  const references: AttachmentRef[] = [];
+  if (Array.isArray(r.references)) {
+    for (const item of r.references) {
+      if (!item || typeof item !== "object") continue;
+      const obj = item as Record<string, unknown>;
+      const refId = typeof obj.id === "string" ? obj.id.trim() : "";
+      const kind = obj.kind === "vault" || obj.kind === "document" ? obj.kind : null;
+      if (!refId || !kind) continue;
+      references.push({
+        id: refId,
+        kind,
+        label: typeof obj.label === "string" && obj.label ? obj.label : refId,
+        detail: typeof obj.detail === "string" ? obj.detail : "",
+      });
+    }
+  }
+  const attachments: ChatAttachment[] = [];
+  if (Array.isArray(r.attachments)) {
+    for (const item of r.attachments) {
+      if (!item || typeof item !== "object") continue;
+      const obj = item as Record<string, unknown>;
+      const attId = typeof obj.id === "string" ? obj.id.trim() : "";
+      if (!attId) continue;
+      const kind = obj.kind === "image" ? "image" : "file";
+      attachments.push({
+        id: attId,
+        kind,
+        name: typeof obj.name === "string" && obj.name ? obj.name : "file",
+        mimeType: typeof obj.mimeType === "string" ? obj.mimeType : "application/octet-stream",
+        size: Number.isFinite(Number(obj.size)) ? Math.max(0, Number(obj.size)) : 0,
+        url: typeof obj.url === "string" && obj.url ? obj.url : `/api/agent/uploads/${encodeURIComponent(attId)}`,
+        ...(typeof obj.sandboxPath === "string" ? { sandboxPath: obj.sandboxPath } : {}),
+        ...(typeof obj.width === "number" ? { width: obj.width } : {}),
+        ...(typeof obj.height === "number" ? { height: obj.height } : {}),
+        ...(typeof obj.isText === "boolean" ? { isText: obj.isText } : {}),
+      });
+    }
+  }
+  return {
+    id,
+    prompt,
+    providerId: typeof r.providerId === "string" ? r.providerId : "",
+    folderId: typeof r.folderId === "string" ? r.folderId : "",
+    referenceTargets,
+    attachmentIds,
+    ...(references.length ? { references } : {}),
+    ...(attachments.length ? { attachments } : {}),
+    createdAt: Number.isFinite(Number(r.createdAt)) ? Number(r.createdAt) : Date.now(),
+  };
+}
+
 function readPersistedQueues(): Record<string, QueuedMessage[]> {
   try {
-    const raw = sessionStorage.getItem(QUEUE_KEY);
+    if (typeof window === "undefined" || typeof window.sessionStorage === "undefined") return {};
+    const raw = window.sessionStorage.getItem(QUEUE_KEY);
     if (!raw) return {};
     const parsed = JSON.parse(raw);
     if (!parsed || typeof parsed !== "object") return {};
     const out: Record<string, QueuedMessage[]> = {};
     for (const [runId, list] of Object.entries(parsed as Record<string, unknown>)) {
       if (!runId || !Array.isArray(list)) continue;
-      const valid = list.filter(
-        (item): item is QueuedMessage =>
-          Boolean(item) &&
-          typeof item === "object" &&
-          typeof (item as QueuedMessage).id === "string" &&
-          typeof (item as QueuedMessage).prompt === "string"
-      );
+      const valid = list
+        .map((item) => sanitizeQueuedMessage(item))
+        .filter((item): item is QueuedMessage => item !== null);
       if (valid.length) out[runId] = valid.slice(0, MAX_QUEUE_PER_RUN);
     }
     return out;
@@ -63,7 +141,9 @@ function readPersistedQueues(): Record<string, QueuedMessage[]> {
 
 function persistQueues(byRun: Record<string, QueuedMessage[]>) {
   try {
-    sessionStorage.setItem(QUEUE_KEY, JSON.stringify(byRun));
+    if (typeof window !== "undefined" && typeof window.sessionStorage !== "undefined") {
+      window.sessionStorage.setItem(QUEUE_KEY, JSON.stringify(byRun));
+    }
   } catch {
     /* ignore */
   }
@@ -71,8 +151,53 @@ function persistQueues(byRun: Record<string, QueuedMessage[]>) {
 
 function nextQueueId(): string {
   const bytes = new Uint8Array(4);
-  crypto.getRandomValues(bytes);
+  if (typeof crypto !== "undefined" && typeof crypto.getRandomValues === "function") {
+    crypto.getRandomValues(bytes);
+  } else {
+    for (let i = 0; i < bytes.length; i += 1) bytes[i] = Math.floor(Math.random() * 256);
+  }
   return "q_" + Array.from(bytes, (b) => b.toString(16).padStart(2, "0")).join("");
+}
+
+function bestEffortDiscardUploads(ids: string[]) {
+  for (const id of ids) {
+    if (!id) continue;
+    void del(`/api/agent/uploads/${encodeURIComponent(id)}`).catch(() => {});
+  }
+}
+
+function hasPendingReference(slice?: RunSlice): boolean {
+  if (!slice?.turns?.length) return false;
+  for (let i = slice.turns.length - 1; i >= 0; i -= 1) {
+    if (slice.turns[i].role === "assistant") return Boolean(slice.turns[i].reference);
+  }
+  return false;
+}
+
+function isRunDeleted(runId: string): boolean {
+  const runsState = useRuns.getState();
+  return runsState.loadedAt > 0 && !runsState.archived && !runsState.runs.some((r) => r.id === runId);
+}
+
+function toChatReferences(refs?: AttachmentRef[]): ChatReference[] | undefined {
+  if (!refs?.length) return undefined;
+  return refs.map((ref) => ({
+    id: ref.id,
+    kind: ref.kind,
+    label: ref.label,
+    site: ref.detail,
+  }));
+}
+
+const prevStatusByRun = new Map<string, string>();
+const pendingTimers = new Map<string, ReturnType<typeof setTimeout>>();
+
+function clearTimer(runId: string) {
+  const timer = pendingTimers.get(runId);
+  if (timer !== undefined) {
+    clearTimeout(timer);
+    pendingTimers.delete(runId);
+  }
 }
 
 interface MessageQueueState {
@@ -84,8 +209,14 @@ interface MessageQueueState {
     runId: string,
     payload: Omit<QueuedMessage, "id" | "createdAt">
   ) => QueuedMessage | null;
-  remove: (runId: string, id: string) => QueuedMessage | null;
+  remove: (
+    runId: string,
+    id: string,
+    opts?: { discardUploads?: boolean }
+  ) => QueuedMessage | null;
   clear: (runId: string) => void;
+  cancelPendingDispatch: (runId: string) => void;
+  purgeRun: (runId: string) => void;
   dispatchNext: (runId: string) => Promise<boolean>;
   promoteToSteer: (runId: string, id: string) => Promise<boolean>;
 }
@@ -118,30 +249,77 @@ export const useMessageQueue = create<MessageQueueState>((set, get) => ({
     return item;
   },
 
-  remove: (runId, id) => {
+  remove: (runId, id, opts) => {
     const current = get().byRun[runId] ?? [];
     const target = current.find((item) => item.id === id) ?? null;
     if (!target) return null;
     const remaining = current.filter((item) => item.id !== id);
+    if (!remaining.length) clearTimer(runId);
     const nextByRun = { ...get().byRun };
     if (remaining.length) nextByRun[runId] = remaining;
     else delete nextByRun[runId];
     persistQueues(nextByRun);
     set({ byRun: nextByRun });
+    if (opts?.discardUploads && target.attachmentIds.length) {
+      bestEffortDiscardUploads(target.attachmentIds);
+    }
     return target;
   },
 
   clear: (runId) => {
-    if (!get().byRun[runId]?.length) return;
+    clearTimer(runId);
+    const existing = get().byRun[runId];
+    if (!existing?.length) return;
+    for (const item of existing) {
+      if (item.attachmentIds.length) bestEffortDiscardUploads(item.attachmentIds);
+    }
     const nextByRun = { ...get().byRun };
     delete nextByRun[runId];
     persistQueues(nextByRun);
     set({ byRun: nextByRun });
   },
 
+  cancelPendingDispatch: (runId) => {
+    if (!runId) return;
+    clearTimer(runId);
+  },
+
+  purgeRun: (runId) => {
+    if (!runId) return;
+    clearTimer(runId);
+    prevStatusByRun.delete(runId);
+    const existing = get().byRun[runId];
+    if (existing?.length) {
+      for (const item of existing) {
+        if (item.attachmentIds.length) bestEffortDiscardUploads(item.attachmentIds);
+      }
+    }
+    if (!existing && !get().dispatching[runId]) return;
+    const nextByRun = { ...get().byRun };
+    delete nextByRun[runId];
+    persistQueues(nextByRun);
+    set((s) => {
+      const nextDispatching = { ...s.dispatching };
+      delete nextDispatching[runId];
+      return { byRun: nextByRun, dispatching: nextDispatching };
+    });
+  },
+
   dispatchNext: async (runId) => {
+    if (!runId) return false;
+    clearTimer(runId);
     const state = get();
-    if (!runId || state.dispatching[runId]) return false;
+    if (state.dispatching[runId]) return false;
+    const liveSlice = useEvents.getState().byRun[runId];
+    if (
+      liveSlice &&
+      (liveSlice.status === "running" ||
+        liveSlice.status === "waiting_for_human" ||
+        hasPendingReference(liveSlice))
+    ) {
+      return false;
+    }
+    if (isRunDeleted(runId)) return false;
     const list = state.byRun[runId] ?? [];
     if (!list.length) return false;
     const [head, ...rest] = list;
@@ -165,11 +343,13 @@ export const useMessageQueue = create<MessageQueueState>((set, get) => ({
       void useRuns.getState().load();
       return true;
     } catch (err: any) {
-      // Restore head item on error so user prompts are never lost.
-      const latest = get().byRun[runId] ?? [];
-      const restored = { ...get().byRun, [runId]: [head, ...latest] };
-      persistQueues(restored);
-      set({ byRun: restored });
+      // Restore head item on error so user prompts are never lost (unless run was purged).
+      if (!isRunDeleted(runId)) {
+        const latest = get().byRun[runId] ?? [];
+        const restored = { ...get().byRun, [runId]: [head, ...latest] };
+        persistQueues(restored);
+        set({ byRun: restored });
+      }
       toast(err?.message ?? tr("队列指令发送失败"), true);
       return false;
     } finally {
@@ -182,10 +362,18 @@ export const useMessageQueue = create<MessageQueueState>((set, get) => ({
   },
 
   promoteToSteer: async (runId, id) => {
-    const item = get().remove(runId, id);
+    const current = get().byRun[runId] ?? [];
+    const originalIndex = current.findIndex((entry) => entry.id === id);
+    if (originalIndex < 0) return false;
+    const item = get().remove(runId, id, { discardUploads: false });
     if (!item) return false;
     try {
-      const res = await post<{ ok?: boolean; steer_id?: string }>(
+      const res = await post<{
+        ok?: boolean;
+        steer_id?: string;
+        references?: ChatReference[];
+        attachments?: ChatAttachment[];
+      }>(
         `/api/agent/runs/${encodeURIComponent(runId)}/steer`,
         {
           content: item.prompt,
@@ -194,50 +382,71 @@ export const useMessageQueue = create<MessageQueueState>((set, get) => ({
         }
       );
       if (res?.steer_id) {
-        useEvents.getState().apply(runId, {
-          kind: "user_steer",
-          steer_id: String(res.steer_id),
+        useEvents.getState().recordOptimisticSteer(runId, {
+          steerId: String(res.steer_id),
           content: item.prompt || tr("请查看我补充上传的附件。"),
-          queued: true,
-          ts: Date.now() / 1000,
+          references: res.references?.length ? res.references : toChatReferences(item.references),
+          attachments: res.attachments?.length ? res.attachments : item.attachments,
         });
       }
       toast(tr("已转为运行中插话，将在下一步生效"));
       return true;
     } catch (err: any) {
-      const latest = get().byRun[runId] ?? [];
-      const restored = { ...get().byRun, [runId]: [item, ...latest] };
-      persistQueues(restored);
-      set({ byRun: restored });
+      if (!isRunDeleted(runId)) {
+        const latest = get().byRun[runId] ?? [];
+        const insertAt = Math.min(originalIndex, latest.length);
+        const restoredList = [...latest.slice(0, insertAt), item, ...latest.slice(insertAt)];
+        const restored = { ...get().byRun, [runId]: restoredList };
+        persistQueues(restored);
+        set({ byRun: restored });
+      }
       toast(err?.message ?? tr("插话发送失败"), true);
       return false;
     }
   },
 }));
 
-// Auto-dispatch the next queued follow-up message only when a run transitions cleanly
-// from `running` to `completed` (never on manual `stopped`, `error`, or `waiting_for_human`).
-const prevStatusByRun = new Map<string, string>();
-const pendingTimers = new Map<string, number>();
+onRunRemoved((runId) => {
+  useMessageQueue.getState().purgeRun(runId);
+});
 
-useEvents.subscribe((state) => {
+// Auto-dispatch the next queued follow-up message only when a run transitions cleanly
+// from `running` to `completed` (never on manual `stopped`, `error`, `waiting_for_human`,
+// `max_steps` budget pause, pending reference approval, or a deleted run).
+useEvents.subscribe((state, prevState) => {
+  if (state.byRun === prevState.byRun) return;
+  for (const runId of prevStatusByRun.keys()) {
+    if (!(runId in state.byRun)) {
+      prevStatusByRun.delete(runId);
+      clearTimer(runId);
+    }
+  }
   for (const [runId, slice] of Object.entries(state.byRun)) {
+    if (slice === prevState.byRun[runId]) continue;
     const prev = prevStatusByRun.get(runId);
     const cur = slice.status;
     prevStatusByRun.set(runId, cur);
 
-    if (prev !== "running" || cur !== "completed") continue;
-    const hasPendingRef = slice.turns.some((t, idx) => idx === slice.turns.length - 1 && t.role === "assistant" && Boolean(t.reference));
-    if (hasPendingRef) continue;
+    if (cur !== "completed") {
+      clearTimer(runId);
+      continue;
+    }
+    if (prev !== "running") continue;
+    if (slice.stopReason?.code === "max_steps") continue;
+    if (hasPendingReference(slice)) continue;
+    if (isRunDeleted(runId)) continue;
 
     const qState = useMessageQueue.getState();
     if (!(qState.byRun[runId]?.length) || qState.dispatching[runId]) continue;
     if (pendingTimers.has(runId)) continue;
 
-    const timerId = window.setTimeout(() => {
+    const timerId = setTimeout(() => {
       pendingTimers.delete(runId);
       const liveSlice = useEvents.getState().byRun[runId];
       if (!liveSlice || liveSlice.status !== "completed") return;
+      if (liveSlice.stopReason?.code === "max_steps") return;
+      if (hasPendingReference(liveSlice)) return;
+      if (isRunDeleted(runId)) return;
       void useMessageQueue.getState().dispatchNext(runId);
     }, 350);
     pendingTimers.set(runId, timerId);

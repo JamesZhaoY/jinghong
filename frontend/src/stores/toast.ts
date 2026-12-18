@@ -7,7 +7,7 @@ interface ToastState {
   show: (message: string, error?: boolean) => void;
 }
 
-let timer: number | undefined;
+let timer: ReturnType<typeof setTimeout> | undefined;
 
 export const useToast = create<ToastState>((set) => ({
   message: "",
@@ -15,8 +15,8 @@ export const useToast = create<ToastState>((set) => ({
   seq: 0,
   show: (message, error = false) => {
     set((s) => ({ message, error, seq: s.seq + 1 }));
-    if (timer) window.clearTimeout(timer);
-    timer = window.setTimeout(() => set((s) => ({ ...s, message: "" })), 2600);
+    if (timer !== undefined) clearTimeout(timer);
+    timer = setTimeout(() => set((s) => ({ ...s, message: "" })), 2600);
   },
 }));
 

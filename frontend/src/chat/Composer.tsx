@@ -23,12 +23,12 @@ import { toast } from "@/stores/toast";
 import { useEvents, useRunSlice } from "@/stores/events";
 import { useChatProviders, useSelectedProvider } from "@/stores/chatProviders";
 import { useAttachments, type AttachmentRef } from "@/stores/attachments";
-import { useChatUploads, type PendingChatUpload } from "@/stores/uploads";
+import { normalizeServerAttachment, useChatUploads, type PendingChatUpload } from "@/stores/uploads";
 import { useMessageQueue, type QueuedMessage } from "@/stores/messageQueue";
 import { FollowUpChips } from "@/chat/FollowUpChips";
 import { ReferencePicker } from "@/chat/ReferencePicker";
 import { TokenUsagePill } from "@/chat/TokenUsagePill";
-import type { ReferenceRef, Turn } from "@/lib/types";
+import type { ChatAttachment, ChatReference, ReferenceRef, Turn } from "@/lib/types";
 
 // Stable empty arrays: zustand v5 compares selector output by reference, and a fresh
 // `[]` per snapshot makes React 19 re-render forever (error #185).
@@ -157,15 +157,19 @@ export function Composer({ runId, draftKey, folderId, text, setText, onStart }: 
   const send = async (overridePrompt?: string, modeOverride?: "queue" | "steer") => {
     const prompt = (overridePrompt !== undefined ? overridePrompt : text).trim();
     const clearDraft = overridePrompt === undefined;
-    const attachmentIds = clearDraft ? readyUploads.map((item) => item.attachment!.id) : [];
+    const readyAttachmentItems = clearDraft
+      ? readyUploads.map((item) => item.attachment).filter((att): att is ChatAttachment => Boolean(att))
+      : [];
+    const attachmentIds = readyAttachmentItems.map((att) => att.id);
     if (clearDraft && uploadingCount > 0) {
       toast(tr("附件仍在上传中，请稍候"), true);
       return;
     }
-    if ((!prompt && attachmentIds.length === 0) || sending || resuming || pendingReference) return;
+    if ((!prompt && attachmentIds.length === 0) || sending || resuming || pendingReference || queueDispatching) return;
     if (running) {
       if (!runId) return;
       const refTargets = clearDraft ? picks.map((pick) => ({ id: pick.id, kind: pick.kind })) : [];
+      const draftRefs = clearDraft ? [...picks] : [];
       const effectiveMode = modeOverride ?? busyMode;
       if (effectiveMode === "queue") {
         const added = useMessageQueue.getState().enqueue(runId, {
@@ -174,6 +178,8 @@ export function Composer({ runId, draftKey, folderId, text, setText, onStart }: 
           folderId,
           referenceTargets: refTargets,
           attachmentIds,
+          references: draftRefs,
+          attachments: readyAttachmentItems,
         });
         if (added) {
           if (clearDraft) {
@@ -188,7 +194,12 @@ export function Composer({ runId, draftKey, folderId, text, setText, onStart }: 
       }
       setSending(true);
       try {
-        const res = await post<{ ok?: boolean; steer_id?: string }>(
+        const res = await post<{
+          ok?: boolean;
+          steer_id?: string;
+          references?: ChatReference[];
+          attachments?: Record<string, unknown>[];
+        }>(
           `/api/agent/runs/${encodeURIComponent(runId)}/steer`,
           {
             content: prompt,
@@ -197,12 +208,21 @@ export function Composer({ runId, draftKey, folderId, text, setText, onStart }: 
           }
         );
         if (res?.steer_id) {
-          useEvents.getState().apply(runId, {
-            kind: "user_steer",
-            steer_id: String(res.steer_id),
+          const optRefs: ChatReference[] | undefined = res.references?.length
+            ? res.references
+            : draftRefs.length
+              ? draftRefs.map((p) => ({ id: p.id, kind: p.kind, label: p.label, site: p.detail }))
+              : undefined;
+          const optAtts: ChatAttachment[] | undefined = res.attachments?.length
+            ? res.attachments.map((raw) => normalizeServerAttachment(raw))
+            : readyAttachmentItems.length
+              ? readyAttachmentItems
+              : undefined;
+          useEvents.getState().recordOptimisticSteer(runId, {
+            steerId: String(res.steer_id),
             content: prompt || tr("请查看我补充上传的附件。"),
-            queued: true,
-            ts: Date.now() / 1000,
+            references: optRefs,
+            attachments: optAtts,
           });
         }
         if (clearDraft) {
@@ -217,6 +237,9 @@ export function Composer({ runId, draftKey, folderId, text, setText, onStart }: 
         setSending(false);
       }
       return;
+    }
+    if (runId) {
+      useMessageQueue.getState().cancelPendingDispatch(runId);
     }
     const target = runId || generateRunId();
     setSending(true);
@@ -263,7 +286,12 @@ export function Composer({ runId, draftKey, folderId, text, setText, onStart }: 
     if (!runId || !sid || cancellingSteerId) return;
     setCancellingSteerId(sid);
     try {
-      const res = await del<{ ok?: boolean; content?: string }>(
+      const res = await del<{
+        ok?: boolean;
+        content?: string;
+        references?: Array<{ id?: string; kind?: string; label?: string; site?: string }>;
+        attachments?: Record<string, unknown>[];
+      }>(
         `/api/agent/runs/${encodeURIComponent(runId)}/steer/${encodeURIComponent(sid)}`
       );
       useEvents.getState().apply(runId, {
@@ -274,10 +302,34 @@ export function Composer({ runId, draftKey, folderId, text, setText, onStart }: 
       });
       if (restoreToInput) {
         const restored = (res?.content || steer.text || "").trim();
+        const liveText = ref.current?.value ?? text;
         if (restored) {
-          setText(text.trim() ? `${restored}\n${text}` : restored);
-          requestAnimationFrame(() => ref.current?.focus());
+          setText(liveText.trim() ? `${restored}\n${liveText}` : restored);
         }
+        const restoredRefs: AttachmentRef[] = [];
+        const rawRefs = Array.isArray(res?.references) && res.references.length ? res.references : steer.references ?? [];
+        for (const r of rawRefs) {
+          const rid = String(r?.id ?? "").trim();
+          const kind = r?.kind === "vault" || r?.kind === "document" ? r.kind : null;
+          if (rid && kind) {
+            restoredRefs.push({
+              id: rid,
+              kind,
+              label: String(r.label || rid),
+              detail: String(r.site || rid),
+            });
+          }
+        }
+        for (const item of restoredRefs) {
+          useAttachments.getState().add(composerKey, item);
+        }
+        const restoredAtts: ChatAttachment[] = Array.isArray(res?.attachments) && res.attachments.length
+          ? res.attachments.map((raw) => normalizeServerAttachment(raw))
+          : steer.attachments ?? [];
+        if (restoredAtts.length) {
+          useChatUploads.getState().restoreReady(composerKey, restoredAtts);
+        }
+        requestAnimationFrame(() => ref.current?.focus());
         toast(tr("已撤回插话并放回输入框"));
       } else {
         toast(tr("已撤回插话"));
@@ -402,7 +454,7 @@ export function Composer({ runId, draftKey, folderId, text, setText, onStart }: 
           <div className="mb-1.5 flex flex-col gap-1" data-pending-steers>
             {pendingSteers.map((steer) => {
               const sid = steer.steerId || "";
-              const cancelling = Boolean(sid && cancellingSteerId === sid);
+              const anyCancelling = Boolean(cancellingSteerId);
               return (
                 <div
                   key={steer.id}
@@ -414,28 +466,28 @@ export function Composer({ runId, draftKey, folderId, text, setText, onStart }: 
                   <span className="min-w-0 flex-1 truncate" title={steer.text}>
                     {steer.text}
                   </span>
-                  <span className="hidden shrink-0 text-[10px] text-amber/85 min-[480px]:inline">
+                  <span className="hidden shrink-0 text-[10px] text-amber/85 @[480px]:inline">
                     {tr("将在下一步生效")}
                   </span>
                   {sid && (
                     <div className="flex shrink-0 items-center gap-0.5">
                       <button
                         type="button"
-                        disabled={cancelling}
+                        disabled={anyCancelling}
                         title={tr("撤回并放回输入框编辑")}
                         aria-label={tr("撤回并放回输入框编辑")}
                         onClick={() => void cancelSteer(steer, true)}
-                        className="grid h-5 w-5 place-items-center rounded text-amber/85 outline-none hover:bg-amber/18 hover:text-tx disabled:opacity-45"
+                        className="grid h-5 w-5 place-items-center rounded text-amber/85 hover:bg-amber/18 hover:text-tx disabled:opacity-45"
                       >
                         <Pencil size={10} strokeWidth={1.8} />
                       </button>
                       <button
                         type="button"
-                        disabled={cancelling}
+                        disabled={anyCancelling}
                         title={tr("取消此条插话")}
                         aria-label={tr("取消此条插话")}
                         onClick={() => void cancelSteer(steer, false)}
-                        className="inline-flex h-5 items-center gap-0.5 rounded px-1.5 text-[10px] font-medium text-amber outline-none hover:bg-danger/15 hover:text-danger disabled:opacity-45"
+                        className="inline-flex h-5 items-center gap-0.5 rounded px-1.5 text-[10px] font-medium text-amber hover:bg-danger/15 hover:text-danger disabled:opacity-45"
                       >
                         <X size={11} strokeWidth={1.9} />
                         <span>{tr("撤回")}</span>
@@ -462,7 +514,7 @@ export function Composer({ runId, draftKey, folderId, text, setText, onStart }: 
                   type="button"
                   disabled={queueDispatching}
                   onClick={() => void useMessageQueue.getState().dispatchNext(runId)}
-                  className="inline-flex h-5 shrink-0 items-center gap-1 rounded border border-accent/35 bg-accent/12 px-1.5 text-[10px] font-medium text-accent outline-none hover:bg-accent/20 disabled:opacity-45"
+                  className="inline-flex h-5 shrink-0 items-center gap-1 rounded border border-accent/35 bg-accent/12 px-1.5 text-[10px] font-medium text-accent hover:bg-accent/20 disabled:opacity-45"
                 >
                   <Play size={9} strokeWidth={2} />
                   {tr("发下一条")}
@@ -471,7 +523,7 @@ export function Composer({ runId, draftKey, folderId, text, setText, onStart }: 
               <button
                 type="button"
                 onClick={() => useMessageQueue.getState().clear(runId)}
-                className="shrink-0 rounded px-1 py-0.5 text-[10px] text-tx3 outline-none hover:text-danger"
+                className="shrink-0 rounded px-1 py-0.5 text-[10px] text-tx3 hover:text-danger"
               >
                 {tr("清空")}
               </button>
@@ -486,6 +538,11 @@ export function Composer({ runId, draftKey, folderId, text, setText, onStart }: 
                   <span className="min-w-0 flex-1 truncate" title={item.prompt}>
                     {item.prompt || tr("（含附件）")}
                   </span>
+                  {item.referenceTargets.length > 0 && (
+                    <span className="shrink-0 rounded bg-panel2 px-1 py-px font-mono text-[9px] text-tx3" title={tr("引用")}>
+                      @{item.referenceTargets.length}
+                    </span>
+                  )}
                   {item.attachmentIds.length > 0 && (
                     <span className="shrink-0 rounded bg-panel2 px-1 py-px font-mono text-[9px] text-tx3">
                       +{item.attachmentIds.length}
@@ -497,7 +554,7 @@ export function Composer({ runId, draftKey, folderId, text, setText, onStart }: 
                       title={tr("改为运行中立即插话")}
                       aria-label={tr("改为运行中立即插话")}
                       onClick={() => void useMessageQueue.getState().promoteToSteer(runId, item.id)}
-                      className="inline-flex h-5 shrink-0 items-center gap-0.5 rounded px-1 text-[9.5px] text-amber outline-none hover:bg-amber/15"
+                      className="inline-flex h-5 shrink-0 items-center gap-0.5 rounded px-1 text-[9.5px] text-amber hover:bg-amber/15"
                     >
                       <CornerDownRight size={10} strokeWidth={1.8} />
                       <span>{tr("改插话")}</span>
@@ -508,13 +565,33 @@ export function Composer({ runId, draftKey, folderId, text, setText, onStart }: 
                     title={tr("放回输入框编辑")}
                     aria-label={tr("放回输入框编辑")}
                     onClick={() => {
-                      const removed = useMessageQueue.getState().remove(runId, item.id);
+                      const removed = useMessageQueue.getState().remove(runId, item.id, { discardUploads: false });
                       if (removed) {
-                        setText(text.trim() ? `${removed.prompt}\n${text}` : removed.prompt);
+                        const liveText = ref.current?.value ?? text;
+                        if (removed.prompt) {
+                          setText(liveText.trim() ? `${removed.prompt}\n${liveText}` : removed.prompt);
+                        }
+                        if (removed.references?.length) {
+                          for (const r of removed.references) {
+                            useAttachments.getState().add(composerKey, r);
+                          }
+                        } else if (removed.referenceTargets.length) {
+                          for (const t of removed.referenceTargets) {
+                            useAttachments.getState().add(composerKey, {
+                              id: t.id,
+                              kind: t.kind,
+                              label: t.id,
+                              detail: t.id,
+                            });
+                          }
+                        }
+                        if (removed.attachments?.length) {
+                          useChatUploads.getState().restoreReady(composerKey, removed.attachments);
+                        }
                         requestAnimationFrame(() => ref.current?.focus());
                       }
                     }}
-                    className="grid h-5 w-5 shrink-0 place-items-center rounded text-tx3 outline-none hover:bg-accent/10 hover:text-tx"
+                    className="grid h-5 w-5 shrink-0 place-items-center rounded text-tx3 hover:bg-accent/10 hover:text-tx"
                   >
                     <Pencil size={10} strokeWidth={1.8} />
                   </button>
@@ -522,8 +599,8 @@ export function Composer({ runId, draftKey, folderId, text, setText, onStart }: 
                     type="button"
                     title={tr("移除队列项")}
                     aria-label={tr("移除队列项")}
-                    onClick={() => useMessageQueue.getState().remove(runId, item.id)}
-                    className="grid h-5 w-5 shrink-0 place-items-center rounded text-tx3 outline-none hover:bg-danger/12 hover:text-danger"
+                    onClick={() => useMessageQueue.getState().remove(runId, item.id, { discardUploads: true })}
+                    className="grid h-5 w-5 shrink-0 place-items-center rounded text-tx3 hover:bg-danger/12 hover:text-danger"
                   >
                     <X size={11} strokeWidth={1.9} />
                   </button>
@@ -804,15 +881,15 @@ export function Composer({ runId, draftKey, folderId, text, setText, onStart }: 
                     ? tr("排队发送（⏎ 默认）：当前任务完成后自动按序发送；Ctrl+⏎ 可直接插话")
                     : tr("排队发送：当前任务完成后自动按序发送（点击后设为 ⏎ 默认）")
                 }
-                disabled={sending || uploadingCount > 0 || resuming || pendingReference || (!text.trim() && readyUploads.length === 0)}
+                disabled={sending || uploadingCount > 0 || resuming || pendingReference || queueDispatching || (!text.trim() && readyUploads.length === 0)}
                 onClick={() => {
                   setBusyMode("queue");
                   void send(undefined, "queue");
                 }}
                 className={
                   busyMode === "queue"
-                    ? "inline-flex h-[27px] items-center gap-1 rounded-[7px] border border-accent/55 bg-accent/18 px-2 text-[10.5px] font-semibold text-accent transition-colors outline-none hover:bg-accent/26 disabled:opacity-40"
-                    : "inline-flex h-[27px] items-center gap-1 rounded-[7px] border border-line-strong bg-panel px-2 text-[10.5px] font-medium text-tx2 transition-colors outline-none hover:border-accent/40 hover:text-tx disabled:opacity-40"
+                    ? "inline-flex h-[27px] items-center gap-1 rounded-[7px] border border-accent/55 bg-accent/18 px-1.5 @[420px]:px-2 text-[10.5px] font-semibold text-accent transition-colors hover:bg-accent/26 disabled:opacity-40"
+                    : "inline-flex h-[27px] items-center gap-1 rounded-[7px] border border-line-strong bg-panel px-1.5 @[420px]:px-2 text-[10.5px] font-medium text-tx2 transition-colors hover:border-accent/40 hover:text-tx disabled:opacity-40"
                 }
               >
                 <ListOrdered size={12} strokeWidth={1.9} />
@@ -826,7 +903,7 @@ export function Composer({ runId, draftKey, folderId, text, setText, onStart }: 
                     ? tr("插话纠偏（⏎ 默认）：不中断任务，下一步生效；Ctrl+⏎ 可改为排队")
                     : tr("插话纠偏：不中断任务，下一步生效（点击后设为 ⏎ 默认）")
                 }
-                disabled={sending || uploadingCount > 0 || resuming || pendingReference || (!text.trim() && readyUploads.length === 0)}
+                disabled={sending || uploadingCount > 0 || resuming || pendingReference || queueDispatching || (!text.trim() && readyUploads.length === 0)}
                 onClick={() => {
                   setBusyMode("steer");
                   void send(undefined, "steer");
@@ -845,7 +922,7 @@ export function Composer({ runId, draftKey, folderId, text, setText, onStart }: 
                 aria-label={tr("停止任务")}
                 title={tr("停止任务")}
                 onClick={() => void stop()}
-                className="grid h-[27px] w-[27px] place-items-center rounded-[7px] border border-danger/30 bg-danger/12 text-danger outline-none hover:bg-danger/20"
+                className="grid h-[27px] w-[27px] place-items-center rounded-[7px] border border-danger/30 bg-danger/12 text-danger hover:bg-danger/20"
               >
                 <Square size={12} strokeWidth={1.8} />
               </button>
@@ -855,7 +932,7 @@ export function Composer({ runId, draftKey, folderId, text, setText, onStart }: 
               type="button"
               aria-label={tr("发送")}
               title={tr("发送")}
-              disabled={sending || uploadingCount > 0 || resuming || pendingReference || (!text.trim() && readyUploads.length === 0)}
+              disabled={sending || uploadingCount > 0 || resuming || pendingReference || queueDispatching || (!text.trim() && readyUploads.length === 0)}
               onClick={() => void send()}
               className="ml-auto grid h-[27px] w-[27px] shrink-0 place-items-center rounded-[7px] bg-[image:var(--btn-primary-bg)] text-[color:var(--btn-primary-fg)] disabled:opacity-40 @[480px]:ml-0"
             >
