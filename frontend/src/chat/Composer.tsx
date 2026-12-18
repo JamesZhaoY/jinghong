@@ -281,7 +281,7 @@ export function Composer({ runId, draftKey, folderId, text, setText, onStart }: 
   };
 
   return (
-    <div className="flex-none px-5 pb-3.5 pt-1.5 max-[480px]:px-2.5 max-[480px]:pb-2">
+    <div className="@container flex-none px-2.5 pb-2.5 pt-1.5 @[520px]:px-5 @[520px]:pb-3.5">
       <div className="mx-auto w-full max-w-[780px]">
         {pendingSteers.length > 0 && (
           <div className="mb-1.5 flex flex-col gap-1" data-pending-steers>
@@ -498,12 +498,12 @@ export function Composer({ runId, draftKey, folderId, text, setText, onStart }: 
           }}
           className="max-h-[170px] min-h-[50px] w-full resize-none bg-transparent px-3 pb-0.5 pt-2.5 text-[13px] leading-relaxed text-tx outline-none"
         />
-        <div className="flex flex-wrap items-center gap-1.5 px-2 pb-1.5 pt-1">
-          <div className="relative min-w-0 max-w-[70%]">
+        <div className="flex flex-wrap items-center gap-1 @[460px]:gap-1.5 px-2 pb-1.5 pt-1">
+          <div className="relative min-w-0 flex-1 max-w-[260px] @[480px]:flex-initial @[480px]:max-w-[280px]">
             <button
               type="button"
               aria-expanded={providerOpen}
-              className="inline-flex h-[23px] max-w-[min(280px,100%)] items-center gap-1 rounded-md border border-line bg-panel2 px-2 text-[10.5px] text-tx2 hover:border-accent/35 hover:text-tx"
+              className="inline-flex h-[23px] w-full max-w-[280px] items-center gap-1 rounded-md border border-line bg-panel2 px-2 text-[10.5px] text-tx2 hover:border-accent/35 hover:text-tx"
               title={tr("切换模型供应商")}
               onClick={() => setProviderOpen((open) => !open)}
             >
@@ -534,39 +534,39 @@ export function Composer({ runId, draftKey, folderId, text, setText, onStart }: 
               </>
             )}
           </div>
-          <div className="flex items-center gap-1">
+          <div className="flex shrink-0 items-center gap-1">
             <button
               type="button"
               aria-label={tr("上传图片或文件")}
               title={tr("上传图片或文件（支持拖拽与粘贴截图）")}
               disabled={uploads.length >= 6}
-              className="inline-flex h-[23px] items-center gap-1 rounded-md border border-line bg-panel2 px-2 text-[10.5px] text-tx2 hover:border-accent/35 hover:text-tx disabled:opacity-50"
+              className="inline-flex h-[23px] items-center gap-1 rounded-md border border-line bg-panel2 px-1.5 @[470px]:px-2 text-[10.5px] text-tx2 hover:border-accent/35 hover:text-tx disabled:opacity-50"
               onClick={() => fileInputRef.current?.click()}
             >
               <Plus size={12} strokeWidth={1.7} />
-              <span className="hidden min-[520px]:inline">{tr("上传")}</span>
+              <span className="hidden @[470px]:inline">{tr("上传")}</span>
             </button>
             <button
               type="button"
               aria-expanded={pickerOpen}
               aria-label={tr("引用文档或密钥")}
               title={tr("引用文档或密钥")}
-              className="inline-flex h-[23px] items-center gap-1 rounded-md border border-line bg-panel2 px-2 text-[10.5px] text-tx2 hover:border-accent/35 hover:text-tx"
+              className="inline-flex h-[23px] items-center gap-1 rounded-md border border-line bg-panel2 px-1.5 @[470px]:px-2 text-[10.5px] text-tx2 hover:border-accent/35 hover:text-tx"
               onClick={() => setPickerOpen((open) => !open)}
             >
               <Paperclip size={12} strokeWidth={1.7} />
-              <span className="hidden min-[520px]:inline">{tr("引用")}</span>
+              <span className="hidden @[470px]:inline">{tr("引用")}</span>
             </button>
           </div>
-          <span className="flex-1" />
+          <span className="hidden @[480px]:block flex-1" />
           {pendingReference && (
             <span className="text-[10px] text-amber">{tr("请在上方授权卡片选择是否允许引用")}</span>
           )}
-          <span className="rounded border border-line-strong px-1.5 py-0.5 font-mono text-[10px] text-tx3">
+          <span className="hidden @[540px]:inline-flex rounded border border-line-strong px-1.5 py-0.5 font-mono text-[10px] text-tx3">
             {running ? tr("⏎ 插话") : tr("⏎ 发送")}
           </span>
           {running ? (
-            <div className="flex items-center gap-1">
+            <div className="ml-auto flex shrink-0 items-center gap-1 @[480px]:ml-0">
               <button
                 type="button"
                 aria-label={tr("插话纠偏")}
@@ -576,7 +576,7 @@ export function Composer({ runId, draftKey, folderId, text, setText, onStart }: 
                 className="inline-flex h-[27px] items-center gap-1 rounded-[7px] border border-amber/40 bg-amber/12 px-2 text-[10.5px] font-medium text-amber transition-colors hover:bg-amber/20 disabled:opacity-40"
               >
                 <ArrowUp size={13} strokeWidth={1.9} />
-                <span className="hidden min-[460px]:inline">{tr("插话")}</span>
+                <span className="hidden @[420px]:inline">{tr("插话")}</span>
               </button>
               <button
                 type="button"
@@ -595,7 +595,7 @@ export function Composer({ runId, draftKey, folderId, text, setText, onStart }: 
               title={tr("发送")}
               disabled={sending || uploadingCount > 0 || resuming || pendingReference || (!text.trim() && readyUploads.length === 0)}
               onClick={() => void send()}
-              className="grid h-[27px] w-[27px] place-items-center rounded-[7px] bg-[image:var(--btn-primary-bg)] text-[color:var(--btn-primary-fg)] disabled:opacity-40"
+              className="ml-auto grid h-[27px] w-[27px] shrink-0 place-items-center rounded-[7px] bg-[image:var(--btn-primary-bg)] text-[color:var(--btn-primary-fg)] disabled:opacity-40 @[480px]:ml-0"
             >
               <ArrowUp size={14} strokeWidth={1.9} />
             </button>

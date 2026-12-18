@@ -106,7 +106,7 @@ export function Topbar() {
 
   return (
     <>
-      <header className="flex min-h-12 flex-none flex-wrap items-center gap-2 border-b border-line bg-panel/80 px-3.5 py-1.5 backdrop-blur-md max-[480px]:gap-1.5 max-[480px]:px-2">
+      <header className="@container flex h-12 flex-none items-center gap-1.5 border-b border-line bg-panel/80 px-2.5 backdrop-blur-md @[520px]:gap-2 @[520px]:px-3.5">
         {isChat && narrow && (
           <button
             type="button"
@@ -155,19 +155,19 @@ export function Topbar() {
               <Pill tone="idle">{tr("待命")}</Pill>
             )}
 
-            <span className="flex min-w-0 max-w-[480px] items-center gap-1.5 max-[480px]:max-w-none max-[480px]:flex-1">
+            <span className="flex min-w-0 flex-1 items-center gap-1.5 @[640px]:max-w-[480px] @[640px]:flex-initial">
               {folderName && (
-                <span title={tr("所属目录：{0}", folderName)} className="inline-flex min-w-0 max-w-[40%] shrink-0 items-center gap-1 text-[10.5px] text-accent">
+                <span title={tr("所属目录：{0}", folderName)} className="hidden min-w-0 max-w-[40%] shrink-0 items-center gap-1 text-[10.5px] text-accent @[440px]:inline-flex">
                   <Folder size={12} aria-hidden="true" className="shrink-0" />
                   <span className="truncate">{folderName}</span>
                 </span>
               )}
-              {folderName && <span aria-hidden="true" className="text-tx3">/</span>}
+              {folderName && <span aria-hidden="true" className="hidden text-tx3 @[440px]:inline">/</span>}
               <span className="min-w-0 truncate text-[12.5px] font-medium">
                 {run?.title || (activeRunId ? tr("未命名任务") : tr("新任务"))}
               </span>
             </span>
-            <span className={`hidden items-center gap-1.5 whitespace-nowrap text-[10px] text-tx3 ${stageOpen ? "" : "xl:flex"}`}>
+            <span className="hidden items-center gap-1.5 whitespace-nowrap text-[10px] text-tx3 @[760px]:flex">
               {activeRunId && <span className="font-mono">{activeRunId}</span>}
               {activeRunId && <span>·</span>}
               <span>{tr("{0} 次调用", tools)}</span>
@@ -178,7 +178,7 @@ export function Topbar() {
                 </>
               )}
             </span>
-            <span className="flex-1" />
+            <span className="hidden flex-1 @[640px]:block" />
             <button
               type="button"
               aria-label={tr("实时画面")}

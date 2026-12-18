@@ -1607,4 +1607,5 @@ export const english = {
   "请选择": "Select…",
   "搜索选项…": "Search options…",
   "无匹配项": "No matching options",
+  "拖拽调整实时画面宽度（双击重置）": "Drag to resize live browser pane (double-click to reset)",
 } as const;
