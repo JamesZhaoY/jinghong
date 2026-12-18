@@ -5,10 +5,14 @@ import {
   Bot,
   Check,
   ChevronUp,
+  CornerDownRight,
   FileText,
   KeyRound,
+  ListOrdered,
   Loader2,
   Paperclip,
+  Pencil,
+  Play,
   Plus,
   Square,
   X,
@@ -20,6 +24,7 @@ import { useEvents, useRunSlice } from "@/stores/events";
 import { useChatProviders, useSelectedProvider } from "@/stores/chatProviders";
 import { useAttachments, type AttachmentRef } from "@/stores/attachments";
 import { useChatUploads, type PendingChatUpload } from "@/stores/uploads";
+import { useMessageQueue, type QueuedMessage } from "@/stores/messageQueue";
 import { FollowUpChips } from "@/chat/FollowUpChips";
 import { ReferencePicker } from "@/chat/ReferencePicker";
 import type { ReferenceRef, Turn } from "@/lib/types";
@@ -29,6 +34,7 @@ import type { ReferenceRef, Turn } from "@/lib/types";
 const EMPTY_PICKS: AttachmentRef[] = [];
 const EMPTY_UPLOADS: PendingChatUpload[] = [];
 const EMPTY_STEERS: Turn[] = [];
+const EMPTY_QUEUE: QueuedMessage[] = [];
 
 function fmtUploadSize(bytes: number): string {
   if (bytes < 1024) return `${bytes}B`;
@@ -105,6 +111,10 @@ export function Composer({ runId, draftKey, folderId, text, setText, onStart }: 
   const status = useEvents((state) => state.byRun[runId]?.status ?? "idle");
   const resuming = useEvents((state) => Boolean(state.byRun[runId]?.resuming));
   const pendingSteers = useEvents((state) => state.byRun[runId]?.pendingSteers ?? EMPTY_STEERS);
+  const busyMode = useMessageQueue((state) => state.busyMode);
+  const setBusyMode = useMessageQueue((state) => state.setBusyMode);
+  const queuedMessages = useMessageQueue((state) => (runId ? state.byRun[runId] ?? EMPTY_QUEUE : EMPTY_QUEUE));
+  const queueDispatching = useMessageQueue((state) => Boolean(runId && state.dispatching[runId]));
   // A pending citation gate owns the run: the composer must not resume it with free text.
   const pendingReference = useEvents((state) => Boolean(lastReference(state.byRun[runId]?.turns)));
   const loadRuns = useRuns((s) => s.load);
@@ -150,11 +160,31 @@ export function Composer({ runId, draftKey, folderId, text, setText, onStart }: 
     if ((!prompt && attachmentIds.length === 0) || sending || resuming || pendingReference) return;
     if (running) {
       if (!runId) return;
+      const refTargets = clearDraft ? picks.map((pick) => ({ id: pick.id, kind: pick.kind })) : [];
+      if (busyMode === "queue") {
+        const added = useMessageQueue.getState().enqueue(runId, {
+          prompt,
+          providerId: effectiveProviderId,
+          folderId,
+          referenceTargets: refTargets,
+          attachmentIds,
+        });
+        if (added) {
+          if (clearDraft) {
+            setText("");
+            clearPicks(composerKey);
+            clearUploads(composerKey);
+          }
+          const total = useMessageQueue.getState().byRun[runId]?.length ?? 1;
+          toast(tr("已加入待发送队列（共 {0} 条）", total));
+        }
+        return;
+      }
       setSending(true);
       try {
         await post(`/api/agent/runs/${encodeURIComponent(runId)}/steer`, {
           content: prompt,
-          reference_targets: clearDraft ? picks.map((pick) => ({ id: pick.id, kind: pick.kind })) : [],
+          reference_targets: refTargets,
           attachment_ids: attachmentIds,
         });
         if (clearDraft) {
@@ -297,6 +327,91 @@ export function Composer({ runId, draftKey, folderId, text, setText, onStart }: 
                 <span className="shrink-0 text-[10px] text-amber/85">{tr("将在下一步生效")}</span>
               </div>
             ))}
+          </div>
+        )}
+        {queuedMessages.length > 0 && (
+          <div className="mb-1.5 rounded-[10px] border border-accent/30 bg-accent/6 px-2.5 py-1.5" data-message-queue>
+            <div className="mb-1 flex items-center gap-1.5 text-[10px]">
+              <ListOrdered size={11} strokeWidth={1.8} className="shrink-0 text-accent" />
+              <span className="font-medium text-tx">
+                {tr("待发送队列 · {0} 条", queuedMessages.length)}
+              </span>
+              <span className="min-w-0 flex-1 truncate text-tx3">
+                {running ? tr("当前任务完成后自动按序发送") : tr("队列已暂停，可手动发送或清空")}
+              </span>
+              {!running && status !== "waiting_for_human" && !pendingReference && (
+                <button
+                  type="button"
+                  disabled={queueDispatching}
+                  onClick={() => void useMessageQueue.getState().dispatchNext(runId)}
+                  className="inline-flex h-5 shrink-0 items-center gap-1 rounded border border-accent/35 bg-accent/12 px-1.5 text-[10px] font-medium text-accent outline-none hover:bg-accent/20 disabled:opacity-45"
+                >
+                  <Play size={9} strokeWidth={2} />
+                  {tr("发下一条")}
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={() => useMessageQueue.getState().clear(runId)}
+                className="shrink-0 rounded px-1 py-0.5 text-[10px] text-tx3 outline-none hover:text-danger"
+              >
+                {tr("清空")}
+              </button>
+            </div>
+            <div className="flex flex-col gap-1">
+              {queuedMessages.map((item, idx) => (
+                <div
+                  key={item.id}
+                  className="flex items-center gap-1.5 rounded-md border border-line/80 bg-panel/85 px-2 py-1 text-[11px] text-tx"
+                >
+                  <span className="shrink-0 font-mono text-[9.5px] text-tx3">#{idx + 1}</span>
+                  <span className="min-w-0 flex-1 truncate" title={item.prompt}>
+                    {item.prompt || tr("（含附件）")}
+                  </span>
+                  {item.attachmentIds.length > 0 && (
+                    <span className="shrink-0 rounded bg-panel2 px-1 py-px font-mono text-[9px] text-tx3">
+                      +{item.attachmentIds.length}
+                    </span>
+                  )}
+                  {running && (
+                    <button
+                      type="button"
+                      title={tr("改为运行中立即插话")}
+                      aria-label={tr("改为运行中立即插话")}
+                      onClick={() => void useMessageQueue.getState().promoteToSteer(runId, item.id)}
+                      className="inline-flex h-5 shrink-0 items-center gap-0.5 rounded px-1 text-[9.5px] text-amber outline-none hover:bg-amber/15"
+                    >
+                      <CornerDownRight size={10} strokeWidth={1.8} />
+                      <span>{tr("改插话")}</span>
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    title={tr("放回输入框编辑")}
+                    aria-label={tr("放回输入框编辑")}
+                    onClick={() => {
+                      const removed = useMessageQueue.getState().remove(runId, item.id);
+                      if (removed) {
+                        setText(text.trim() ? `${removed.prompt}\n${text}` : removed.prompt);
+                        requestAnimationFrame(() => ref.current?.focus());
+                      }
+                    }}
+                    className="grid h-5 w-5 shrink-0 place-items-center rounded text-tx3 outline-none hover:bg-accent/10 hover:text-tx"
+                  >
+                    <Pencil size={10} strokeWidth={1.8} />
+                  </button>
+                  <button
+                    type="button"
+                    title={tr("移除队列项")}
+                    aria-label={tr("移除队列项")}
+                    onClick={() => useMessageQueue.getState().remove(runId, item.id)}
+                    className="grid h-5 w-5 shrink-0 place-items-center rounded text-tx3 outline-none hover:bg-danger/12 hover:text-danger"
+                  >
+                    <X size={11} strokeWidth={1.9} />
+                  </button>
+                </div>
+              ))}
+            </div>
           </div>
         )}
         {runId && status !== "running" && status !== "waiting_for_human" && status !== "idle" && (
@@ -448,7 +563,9 @@ export function Composer({ runId, draftKey, folderId, text, setText, onStart }: 
             pendingReference
               ? tr("请在上方授权卡片选择是否允许引用")
               : running
-                ? tr("任务运行中，输入插话纠偏指令（将在下一步生效）…")
+                ? busyMode === "queue"
+                  ? tr("任务运行中，输入后续指令加入待发送队列（完成后自动发送）…")
+                  : tr("任务运行中，输入插话纠偏指令（将在下一步生效）…")
                 : status === "waiting_for_human"
                   ? tr("也可在此补充说明以继续任务…")
                   : tr("输入指令，或按 ⌘K 打开命令面板…")
@@ -563,20 +680,52 @@ export function Composer({ runId, draftKey, folderId, text, setText, onStart }: 
             <span className="text-[10px] text-amber">{tr("请在上方授权卡片选择是否允许引用")}</span>
           )}
           <span className="rounded border border-line-strong px-1.5 py-0.5 font-mono text-[10px] text-tx3">
-            {running ? tr("⏎ 插话") : tr("⏎ 发送")}
+            {running ? (busyMode === "queue" ? tr("⏎ 排队") : tr("⏎ 插话")) : tr("⏎ 发送")}
           </span>
           {running ? (
             <div className="flex items-center gap-1">
+              <div
+                role="group"
+                aria-label={tr("运行中发送模式")}
+                className="inline-flex h-[27px] items-center rounded-[7px] border border-line bg-panel p-0.5 text-[10px]"
+              >
+                <button
+                  type="button"
+                  aria-pressed={busyMode === "steer"}
+                  title={tr("立即插话纠偏（不中断任务，下一步生效）")}
+                  onClick={() => setBusyMode("steer")}
+                  className={`h-full rounded-[5px] px-1.5 font-medium transition-colors outline-none ${
+                    busyMode === "steer" ? "bg-amber/18 text-amber" : "text-tx3 hover:text-tx2"
+                  }`}
+                >
+                  {tr("插话")}
+                </button>
+                <button
+                  type="button"
+                  aria-pressed={busyMode === "queue"}
+                  title={tr("加入待发送队列（当前任务完成后自动按序发送）")}
+                  onClick={() => setBusyMode("queue")}
+                  className={`h-full rounded-[5px] px-1.5 font-medium transition-colors outline-none ${
+                    busyMode === "queue" ? "bg-accent/18 text-accent" : "text-tx3 hover:text-tx2"
+                  }`}
+                >
+                  {tr("排队")}
+                </button>
+              </div>
               <button
                 type="button"
-                aria-label={tr("插话纠偏")}
-                title={tr("发送运行中插话纠偏（不中断任务）")}
+                aria-label={busyMode === "queue" ? tr("加入队列") : tr("插话纠偏")}
+                title={busyMode === "queue" ? tr("加入待发送队列（当前任务完成后自动发送）") : tr("发送运行中插话纠偏（不中断任务）")}
                 disabled={sending || uploadingCount > 0 || resuming || pendingReference || (!text.trim() && readyUploads.length === 0)}
                 onClick={() => void send()}
-                className="inline-flex h-[27px] items-center gap-1 rounded-[7px] border border-amber/40 bg-amber/12 px-2 text-[10.5px] font-medium text-amber transition-colors hover:bg-amber/20 disabled:opacity-40"
+                className={
+                  busyMode === "queue"
+                    ? "inline-flex h-[27px] items-center gap-1 rounded-[7px] border border-accent/40 bg-accent/14 px-2 text-[10.5px] font-medium text-accent transition-colors outline-none hover:bg-accent/22 disabled:opacity-40"
+                    : "inline-flex h-[27px] items-center gap-1 rounded-[7px] border border-amber/40 bg-amber/12 px-2 text-[10.5px] font-medium text-amber transition-colors outline-none hover:bg-amber/20 disabled:opacity-40"
+                }
               >
-                <ArrowUp size={13} strokeWidth={1.9} />
-                <span className="hidden min-[460px]:inline">{tr("插话")}</span>
+                {busyMode === "queue" ? <ListOrdered size={12} strokeWidth={1.9} /> : <ArrowUp size={13} strokeWidth={1.9} />}
+                <span className="hidden min-[460px]:inline">{busyMode === "queue" ? tr("入队") : tr("插话")}</span>
               </button>
               <button
                 type="button"
