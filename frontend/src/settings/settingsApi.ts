@@ -247,6 +247,10 @@ export function clearProxies(onlyFailed: boolean) {
   return post<{ removed: number }>("/api/proxies/clear", { only_failed: onlyFailed });
 }
 
+export function dedupeProxiesByExitIp() {
+  return post<{ removed: number; unique_ips: number; kept: number }>("/api/proxies/dedupe-exit-ip");
+}
+
 export function removeProxy(id: string) {
   return del<{ deleted: boolean }>(`/api/proxies/${encodeURIComponent(id)}`);
 }

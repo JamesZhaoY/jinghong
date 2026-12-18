@@ -1525,4 +1525,12 @@ export const english = {
   "同波并行 ×{0}": "Parallel in wave ×{0}",
   "硬依赖 ×{0}": "Hard deps ×{0}",
   "互斥排队 ×{0}": "Mutex-ordered ×{0}",
+  "当前已测出口 IP 无重复项": "No duplicate tested exit IPs found",
+  "按出口 IP 去重（预计移除 {0} 条）？": "Deduplicate by exit IP ({0} duplicates to remove)?",
+  "每个相同出口 IP 仅保留状态最佳且延迟最低的 1 个节点，未测活节点不受影响。": "Keeps the healthiest, lowest-latency node for each shared exit IP. Untested nodes are untouched.",
+  "确认去重": "Deduplicate",
+  "去重完成：移除 {0} 条 · 保留 {1} 个独立出口 IP": "Removed {0} duplicates · kept {1} unique exit IPs",
+  "去重失败": "Deduplication failed",
+  "出口 IP 去重 ({0})": "Dedupe IPs ({0})",
+  "出口 IP 去重": "Dedupe IPs",
 } as const;
