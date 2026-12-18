@@ -29,12 +29,13 @@ class _DroppingStream(httpx.AsyncByteStream):
         return None
 
 
-def _patch_client(monkeypatch: pytest.MonkeyPatch, handler: Any) -> None:
-    real_client = httpx.AsyncClient
+_REAL_ASYNC_CLIENT = httpx.AsyncClient
 
+
+def _patch_client(monkeypatch: pytest.MonkeyPatch, handler: Any) -> None:
     def _factory(*args: Any, **kwargs: Any) -> httpx.AsyncClient:
         kwargs["transport"] = httpx.MockTransport(handler)
-        return real_client(*args, **kwargs)
+        return _REAL_ASYNC_CLIENT(*args, **kwargs)
 
     monkeypatch.setattr(cp.httpx, "AsyncClient", _factory)
 
@@ -143,3 +144,142 @@ def test_raises_after_exhausting_retries(tmp_path: Path, monkeypatch: pytest.Mon
                 retry_delay_sec=0.0,
             )
         )
+    # Atomic .part guarantee: incomplete download must not leave a corrupt final zip_dest
+    assert not dest.exists()
+
+
+def test_rejects_mismatched_content_range_and_etag_then_restarts(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    payload = b"camoufox-verified-payload" * 512
+    calls = 0
+    seen_accept_enc: list[str] = []
+    seen_if_range: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal calls
+        calls += 1
+        seen_accept_enc.append(request.headers.get("accept-encoding", ""))
+        seen_if_range.append(request.headers.get("if-range", ""))
+        if calls == 1:
+            return httpx.Response(
+                200,
+                headers={"content-length": str(len(payload)), "etag": '"v1"'},
+                stream=_DroppingStream(payload, drop_after=400),
+            )
+        if calls == 2:
+            # Misaligned Content-Range offset -> must discard .part and restart cleanly
+            return httpx.Response(
+                206,
+                headers={
+                    "content-length": str(len(payload) - 100),
+                    "content-range": f"bytes 100-{len(payload) - 1}/{len(payload)}",
+                    "etag": '"v1"',
+                },
+                stream=_DroppingStream(payload[100:]),
+            )
+        return httpx.Response(
+            200,
+            headers={"content-length": str(len(payload)), "etag": '"v2"'},
+            stream=_DroppingStream(payload),
+        )
+
+    _patch_client(monkeypatch, handler)
+    prov = cp.CamoufoxProvisioner(data_dir=tmp_path)
+    dest = tmp_path / "camoufox.zip"
+    sha, size = asyncio.run(
+        prov._download_asset_resumable(
+            "https://example.test/camoufox.zip",
+            dest,
+            total_size=len(payload),
+            max_attempts=4,
+            retry_delay_sec=0.0,
+        )
+    )
+    assert calls == 3
+    assert size == len(payload)
+    assert dest.read_bytes() == payload
+    assert sha == hashlib.sha256(payload).hexdigest()
+    assert all(enc == "identity" for enc in seen_accept_enc)
+    assert seen_if_range[1] == '"v1"'
+
+
+def test_416_already_complete_and_blocks_insecure_redirects(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    payload = b"complete-bytes" * 200
+    dest = tmp_path / "camoufox.zip"
+    part = tmp_path / "camoufox.zip.part"
+    part.write_bytes(payload)
+
+    def handler_416(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            416,
+            headers={"content-range": f"bytes */{len(payload)}"},
+        )
+
+    _patch_client(monkeypatch, handler_416)
+    prov = cp.CamoufoxProvisioner(data_dir=tmp_path)
+    sha, size = asyncio.run(
+        prov._download_asset_resumable(
+            "https://example.test/camoufox.zip",
+            dest,
+            total_size=0,
+            max_attempts=2,
+            retry_delay_sec=0.0,
+        )
+    )
+    assert size == len(payload)
+    assert sha == hashlib.sha256(payload).hexdigest()
+    assert dest.read_bytes() == payload
+
+    # Redirect to http:// or internal host must be rejected
+    def handler_bad_redirect(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(302, headers={"location": "http://169.254.169.254/latest/meta-data/"})
+
+    _patch_client(monkeypatch, handler_bad_redirect)
+    with pytest.raises(RuntimeError, match="HTTPS|不被允许"):
+        asyncio.run(
+            prov._download_asset_resumable(
+                "https://example.test/camoufox.zip",
+                tmp_path / "bad.zip",
+                max_attempts=2,
+                retry_delay_sec=0.0,
+            )
+        )
+
+
+def test_retries_transient_503_and_verifies_expected_sha256(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    payload = b"valid-zip-bytes" * 64
+    calls = 0
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            return httpx.Response(503, headers={"retry-after": "0"})
+        return httpx.Response(
+            200,
+            headers={"content-length": str(len(payload))},
+            stream=_DroppingStream(payload),
+        )
+
+    _patch_client(monkeypatch, handler)
+    prov = cp.CamoufoxProvisioner(data_dir=tmp_path)
+    dest = tmp_path / "ok.zip"
+    expected = hashlib.sha256(payload).hexdigest()
+    sha, size = asyncio.run(
+        prov._download_asset_resumable(
+            "https://example.test/camoufox.zip",
+            dest,
+            total_size=len(payload),
+            expected_sha256=f"sha256:{expected}",
+            max_attempts=3,
+            retry_delay_sec=0.0,
+        )
+    )
+    assert calls == 2
+    assert sha == expected
+    assert size == len(payload)

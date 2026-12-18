@@ -7,11 +7,15 @@ import email as py_email
 import email.header
 import email.message
 import email.utils
+import hashlib
 import html
+from html.parser import HTMLParser
 import imaplib
+import ipaddress
 import json
 import os
 import re
+import socket
 import time
 import urllib.parse
 import uuid
@@ -24,6 +28,8 @@ from .cf_temp_email import (
     MAX_RAW_EMAIL_CHARS,
     CfTempEmailClient,
     CfTempEmailError,
+    _is_non_global_ip,
+    _is_tun_fake_ip,
     normalize_cf_email_base_url,
     normalize_domain_name,
     parse_cf_timestamp,
@@ -417,53 +423,212 @@ def build_graph_folder_url(folder: str = "inbox", top: int = 10, include_body: b
     return f"{GRAPH_ROOT}/mailFolders/{f_key}/messages?{qs}"
 
 
-_WDMAIL_ARTICLE_RE = re.compile(r"(?is)<article\b[^>]*>(.*?)</article>")
-_WDMAIL_H2_RE = re.compile(r"(?is)<h2\b[^>]*>(.*?)</h2>")
-_WDMAIL_PRE_RE = re.compile(r"(?is)<pre\b[^>]*>(.*?)</pre>")
-_WDMAIL_SRCDOC_RE = re.compile(r"""(?is)<iframe\b[^>]*\bsrcdoc\s*=\s*(?:"([^"]*)"|'([^']*)')""")
-_WDMAIL_EMPTY_RE = re.compile(r"(?i)暂无邮件|没有邮件|尚无邮件|no\s+(?:new\s+)?(?:mail|messages)")
+_WDMAIL_EMPTY_RE = re.compile(
+    r"(?i)暂无邮件|没有邮件|尚无邮件|\bno\s+(?:new\s+)?(?:mail|messages)\b"
+)
+_WDMAIL_FROM_LINE_RE = re.compile(r"(?im)^\s*(?:from|发件人)\s*[:：]\s*(.+?)\s*$")
+_WDMAIL_DATE_LINE_RE = re.compile(r"(?im)^\s*(?:date|time|received|时间|日期)\s*[:：]\s*(.+?)\s*$")
+_WDMAIL_ANCHOR_TAG_RE = re.compile(r"(?i)</?a\b[^>]*>")
+_PICKUP_URL_QUERY_REDACT_RE = re.compile(r"(https?://[^\s'\"?]+)\?[^\s'\"]+")
+_MAX_PICKUP_HTML_BYTES = 2 * 1024 * 1024
+_MAX_PICKUP_JSON_BYTES = 8 * 1024 * 1024
+_MAX_WDMAIL_ARTICLES = 30
+_BLOCKED_PICKUP_HOSTS = frozenset({"metadata.google.internal", "sandbox", "gateway"})
+
+
+def _redact_pickup_error(detail: str) -> str:
+    return _PICKUP_URL_QUERY_REDACT_RE.sub(r"\1?<redacted>", str(detail or ""))
+
+
+async def _validate_external_pickup_dns(host: str) -> None:
+    """Reject external pickup hostnames that resolve to private/loopback/link-local/metadata IPs."""
+    clean = (host or "").strip().lower().rstrip(".")
+    if not clean or clean in ("127.0.0.1", "localhost", "::1", "host.docker.internal"):
+        return
+    if clean in _BLOCKED_PICKUP_HOSTS:
+        raise RuntimeError("iCloud 取件链接指向受限内部主机，已拒绝请求")
+    try:
+        ip_obj = ipaddress.ip_address(clean)
+        if (
+            ip_obj.is_link_local
+            or ip_obj.is_multicast
+            or ip_obj.is_unspecified
+            or ip_obj.is_reserved
+            or str(ip_obj) in ("169.254.169.254", "100.100.100.200")
+        ):
+            raise RuntimeError("iCloud 取件链接指向受限地址，已拒绝请求")
+        return
+    except ValueError:
+        pass
+    try:
+        infos = await asyncio.to_thread(socket.getaddrinfo, clean, None, 0, socket.SOCK_STREAM)
+    except OSError:
+        # Unresolvable hostnames fall through to httpx (fails on real sockets, allows MockTransport in tests).
+        return
+    for info in infos:
+        addr_str = info[4][0]
+        try:
+            ip_obj = ipaddress.ip_address(addr_str)
+        except ValueError:
+            continue
+        if _is_non_global_ip(ip_obj) and not _is_tun_fake_ip(ip_obj):
+            raise RuntimeError("iCloud 取件链接域名解析到内网或受限 IP，已拒绝请求")
+
+
+class _WdmailHTMLParser(HTMLParser):
+    """Linear-time O(N) HTML parser extracting all `<article>` messages safely without regex backtracking."""
+
+    def __init__(self) -> None:
+        super().__init__(convert_charrefs=True)
+        self.articles: list[dict[str, Any]] = []
+        self.outside_text: list[str] = []
+        self._skip_depth = 0
+        self._article_depth = 0
+        self._heading_depth = 0
+        self._pre_depth = 0
+        self._time_depth = 0
+        self._cur: dict[str, Any] | None = None
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        t = tag.lower()
+        if t in ("script", "style", "head"):
+            self._skip_depth += 1
+            return
+        if self._skip_depth > 0:
+            return
+        if t == "article":
+            if self._article_depth == 0 and len(self.articles) < _MAX_WDMAIL_ARTICLES:
+                self._cur = {
+                    "subject_parts": [],
+                    "pre_parts": [],
+                    "body_parts": [],
+                    "srcdocs": [],
+                    "date_attr": "",
+                    "time_parts": [],
+                }
+            self._article_depth += 1
+            return
+        if self._cur is None:
+            return
+        if t in ("h1", "h2", "h3") and not self._cur["subject_parts"]:
+            self._heading_depth += 1
+        elif t == "pre":
+            self._pre_depth += 1
+        elif t == "time":
+            self._time_depth += 1
+            if not self._cur["date_attr"]:
+                for k, v in attrs:
+                    if k.lower() == "datetime" and v and v.strip():
+                        self._cur["date_attr"] = v.strip()
+                        break
+        elif t == "iframe":
+            for k, v in attrs:
+                if k.lower() == "srcdoc" and v and v.strip():
+                    self._cur["srcdocs"].append(v)
+                    break
+        elif t in ("br", "p", "div", "li", "tr"):
+            self._cur["body_parts"].append("\n")
+
+    def handle_endtag(self, tag: str) -> None:
+        t = tag.lower()
+        if t in ("script", "style", "head"):
+            if self._skip_depth > 0:
+                self._skip_depth -= 1
+            return
+        if self._skip_depth > 0:
+            return
+        if t == "article" and self._article_depth > 0:
+            self._article_depth -= 1
+            if self._article_depth == 0 and self._cur is not None:
+                self.articles.append(self._cur)
+                self._cur = None
+                self._heading_depth = 0
+                self._pre_depth = 0
+                self._time_depth = 0
+            return
+        if self._cur is None:
+            return
+        if t in ("h1", "h2", "h3") and self._heading_depth > 0:
+            self._heading_depth -= 1
+        elif t == "pre" and self._pre_depth > 0:
+            self._pre_depth -= 1
+        elif t == "time" and self._time_depth > 0:
+            self._time_depth -= 1
+            self._cur["body_parts"].append("\n")
+        elif t in ("p", "div", "li", "tr"):
+            self._cur["body_parts"].append("\n")
+
+    def handle_data(self, data: str) -> None:
+        if self._skip_depth > 0 or not data:
+            return
+        if self._cur is None:
+            self.outside_text.append(data)
+            return
+        if self._heading_depth > 0:
+            self._cur["subject_parts"].append(data)
+        elif self._pre_depth > 0:
+            self._cur["pre_parts"].append(data)
+        else:
+            if self._time_depth > 0:
+                self._cur["time_parts"].append(data)
+            self._cur["body_parts"].append(data)
 
 
 def _parse_wdmail_html_messages(raw_html: str) -> list[dict[str, Any]]:
     """Parse `api.wdmail.top/m?e=...&f=html` HTML pickup page into normalized raw message dicts."""
-    doc = re.sub(r"(?is)<(script|style|head)\b[^>]*>.*?</\1>", " ", raw_html or "")
-    art_m = _WDMAIL_ARTICLE_RE.search(doc)
-    if not art_m:
-        plain = re.sub(r"<[^>]+>", " ", doc)
-        if _WDMAIL_EMPTY_RE.search(html.unescape(plain)):
+    parser = _WdmailHTMLParser()
+    parser.feed(raw_html or "")
+    parser.close()
+
+    if not parser.articles:
+        plain = " ".join(parser.outside_text)
+        if _WDMAIL_EMPTY_RE.search(plain):
             return []
         raise RuntimeError("iCloud 接码页面未返回可识别邮件内容，请检查链接是否有效")
 
-    article_html = art_m.group(1)
-    h2_m = _WDMAIL_H2_RE.search(article_html)
-    subject = re.sub(r"\s+", " ", html.unescape(re.sub(r"<[^>]+>", " ", h2_m.group(1)))).strip() if h2_m else ""
-    pre_m = _WDMAIL_PRE_RE.search(article_html)
-    pre_text = html.unescape(re.sub(r"<[^>]+>", " ", pre_m.group(1))).strip() if pre_m else ""
+    results: list[dict[str, Any]] = []
+    for art in parser.articles:
+        subject = re.sub(r"\s+", " ", "".join(art["subject_parts"])).strip()
+        raw_pre = "".join(art["pre_parts"]).strip()
+        body_fallback = "\n".join(
+            line.strip() for line in "".join(art["body_parts"]).splitlines() if line.strip()
+        ).strip()
+        # Neutralize any literal `<a ...>` strings inside `<pre>` plain text so they are not promoted as HTML anchors.
+        pre_text = _WDMAIL_ANCHOR_TAG_RE.sub(" ", raw_pre).strip() if raw_pre else ""
+        body_html = "\n".join(s.strip() for s in art["srcdocs"] if s.strip()).strip()
+        plain_body = pre_text or body_fallback
 
-    srcdocs: list[str] = []
-    for fm in _WDMAIL_SRCDOC_RE.finditer(article_html):
-        val = fm.group(1) if fm.group(1) is not None else (fm.group(2) or "")
-        if val.strip():
-            srcdocs.append(html.unescape(val))
-    body_html = "\n".join(srcdocs).strip()
+        if not subject and not plain_body and not body_html:
+            continue
 
-    if not subject and not pre_text and not body_html:
-        return []
+        meta_blob = f"{body_fallback}\n{raw_pre}"
+        from_m = _WDMAIL_FROM_LINE_RE.search(meta_blob)
+        from_addr = from_m.group(1).strip()[:200] if from_m else ""
+        date_str = str(art["date_attr"] or "").strip()
+        if not date_str:
+            time_txt = re.sub(r"\s+", " ", "".join(art["time_parts"])).strip()
+            if time_txt:
+                date_str = time_txt[:100]
+            else:
+                date_m = _WDMAIL_DATE_LINE_RE.search(meta_blob)
+                if date_m:
+                    date_str = date_m.group(1).strip()[:100]
 
-    msg_seed = f"{subject}|{len(body_html)}|{pre_text[:120]}"
-    msg_id = f"wdm_{abs(hash(msg_seed)) & 0xFFFFFFFF:08x}"
-    return [
-        {
-            "id": msg_id,
-            "folder": "inbox",
-            "subject": subject or "（无主题）",
-            "from": "",
-            "date": "",
-            "html": body_html,
-            "body": pre_text,
-            "preview": pre_text[:300],
-        }
-    ]
+        seed = f"{subject}\0{from_addr}\0{date_str}\0{plain_body}\0{body_html}".encode("utf-8", errors="replace")
+        msg_id = f"wdm_{hashlib.sha256(seed).hexdigest()[:12]}"
+        results.append(
+            {
+                "id": msg_id,
+                "folder": "inbox",
+                "subject": subject or "（无主题）",
+                "from": from_addr,
+                "date": date_str,
+                "html": body_html,
+                "body": plain_body,
+                "preview": plain_body[:300],
+            }
+        )
+    return results
 
 
 def _decode_mime_header(raw_val: str | None) -> str:
@@ -590,25 +755,31 @@ class MaildeskScopedGateway:
 
     @staticmethod
     def _docker_host_url(url: str) -> str:
-        s = (url or "").strip().rstrip("/")
-        if not s or os.environ.get("WORKBENCH_IN_DOCKER") != "1":
+        s = (url or "").strip()
+        if not s:
             return s
         try:
             parsed = urllib.parse.urlsplit(s)
-            host = (parsed.hostname or "").strip().lower()
-            if host not in ("127.0.0.1", "localhost", "::1"):
-                return s
-            port = parsed.port
-            userinfo = ""
-            if parsed.username is not None:
-                userinfo = parsed.username
-                if parsed.password is not None:
-                    userinfo += f":{parsed.password}"
-                userinfo += "@"
-            netloc = f"{userinfo}host.docker.internal:{port}" if port is not None else f"{userinfo}host.docker.internal"
-            return urllib.parse.urlunsplit((parsed.scheme, netloc, parsed.path, parsed.query, parsed.fragment)).rstrip("/")
         except ValueError:
+            return s.rstrip("/")
+        if not parsed.query and not parsed.fragment:
+            s = s.rstrip("/")
+            parsed = urllib.parse.urlsplit(s)
+        if os.environ.get("WORKBENCH_IN_DOCKER") != "1":
             return s
+        host = (parsed.hostname or "").strip().lower()
+        if host not in ("127.0.0.1", "localhost", "::1"):
+            return s
+        port = parsed.port
+        userinfo = ""
+        if parsed.username is not None:
+            userinfo = parsed.username
+            if parsed.password is not None:
+                userinfo += f":{parsed.password}"
+            userinfo += "@"
+        netloc = f"{userinfo}host.docker.internal:{port}" if port is not None else f"{userinfo}host.docker.internal"
+        rebuilt = urllib.parse.urlunsplit((parsed.scheme, netloc, parsed.path, parsed.query, parsed.fragment))
+        return rebuilt if (parsed.query or parsed.fragment) else rebuilt.rstrip("/")
 
     @property
     def _raw_icloud_prime_url(self) -> str:
@@ -1794,51 +1965,80 @@ class MaildeskScopedGateway:
 
         raw_messages: list[dict[str, Any]] = []
         if pickup_url:
-            if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in pickup_url):
-                raise RuntimeError("iCloud 取件链接包含非法控制字符")
+            if any(ch.isspace() or ord(ch) < 0x20 or ord(ch) == 0x7F for ch in pickup_url):
+                raise RuntimeError("iCloud 取件链接包含非法控制或空白字符")
             parsed_pick = urllib.parse.urlsplit(pickup_url)
             if (parsed_pick.scheme or "").lower() not in ("http", "https") or not parsed_pick.netloc:
                 raise RuntimeError("iCloud 取件链接格式无效")
+            # Strip URL fragment before issuing HTTP request.
+            if parsed_pick.fragment:
+                pickup_url = urllib.parse.urlunsplit(
+                    (parsed_pick.scheme, parsed_pick.netloc, parsed_pick.path, parsed_pick.query, "")
+                )
             # Validate scheme/host/port against the same SSRF boundary (preserving pickup query params).
             try:
                 normalize_icloud_prime_url(f"{parsed_pick.scheme}://{parsed_pick.netloc}")
             except ValueError as exc:
                 raise RuntimeError(f"iCloud 取件链接不安全: {exc}") from exc
             pick_host = (parsed_pick.hostname or "").strip().lower()
+            await _validate_external_pickup_dns(pick_host)
             use_trust_env = pick_host not in ("127.0.0.1", "localhost", "::1", "host.docker.internal")
-            is_wdmail_html = (
-                pick_host == "api.wdmail.top"
-                or (
-                    bool(parsed_pick.query)
-                    and urllib.parse.parse_qs(parsed_pick.query).get("f", [""])[0].lower() == "html"
-                )
+            qs_map = urllib.parse.parse_qs(parsed_pick.query, keep_blank_values=True) if parsed_pick.query else {}
+            fmt_param = (qs_map.get("f") or qs_map.get("format") or [""])[0].strip().lower()
+            prefer_html = fmt_param == "html" or (pick_host == "api.wdmail.top" and fmt_param != "json")
+            has_existing_query = bool(parsed_pick.query)
+            req_headers = {"Accept": "text/html, application/json;q=0.9"} if prefer_html else {"Accept": "application/json, text/html;q=0.8"}
+            req_params = (
+                None
+                if (prefer_html or has_existing_query or pick_host == "api.wdmail.top")
+                else {"limit": str(min(max(top, 1), 30)), "days": "14", "body": "1", "format": "json"}
             )
             try:
                 async with httpx.AsyncClient(timeout=30.0, trust_env=use_trust_env, follow_redirects=False) as client:
-                    if is_wdmail_html:
-                        resp = await client.get(pickup_url, headers={"Accept": "text/html"})
-                    else:
-                        resp = await client.get(
-                            pickup_url,
-                            params={"limit": str(min(max(top, 1), 30)), "days": "14", "body": "1", "format": "json"},
-                        )
+                    async with client.stream("GET", pickup_url, headers=req_headers, params=req_params) as resp:
+                        resp_status = resp.status_code
+                        resp_ct = (resp.headers.get("content-type") or "").lower()
+                        is_html_resp = "text/html" in resp_ct or (prefer_html and "json" not in resp_ct)
+                        byte_cap = _MAX_PICKUP_HTML_BYTES if is_html_resp else _MAX_PICKUP_JSON_BYTES
+                        chunks: list[bytes] = []
+                        total_bytes = 0
+                        async for chunk in resp.aiter_bytes():
+                            if not chunk:
+                                continue
+                            total_bytes += len(chunk)
+                            if total_bytes > byte_cap:
+                                raise RuntimeError(
+                                    f"iCloud 取件响应体超过上限（>{byte_cap // 1048576} MB），已中止读取"
+                                )
+                            chunks.append(chunk)
+                        raw_bytes = b"".join(chunks)
+                        resp_text = raw_bytes.decode(resp.encoding or "utf-8", errors="replace")
             except httpx.TimeoutException as exc:
                 raise RuntimeError(f"iCloud 取件链接请求超时 ({type(exc).__name__})，请稍后重试") from exc
             except httpx.HTTPError as exc:
-                detail = str(exc).strip() or type(exc).__name__
+                detail = _redact_pickup_error(str(exc).strip() or type(exc).__name__)
                 raise RuntimeError(f"iCloud 取件链接网络请求失败: {detail}") from exc
-            if is_wdmail_html or "text/html" in (resp.headers.get("content-type") or "").lower():
-                if resp.status_code != 200:
-                    raise RuntimeError(f"iCloud 取件链接请求失败 ({resp.status_code})")
-                raw_messages = _parse_wdmail_html_messages(resp.text)
+
+            if 300 <= resp_status < 400:
+                raise RuntimeError(f"iCloud 取件链接返回重定向 ({resp_status})，为防止 SSRF 已拒绝跟随")
+            if resp_status != 200:
+                raise RuntimeError(f"iCloud 取件链接请求失败 ({resp_status})")
+
+            if is_html_resp:
+                raw_messages = _parse_wdmail_html_messages(resp_text)
             else:
-                payload = self._parse_json_dict(resp, context="iCloud 取件链接请求失败：")
-                if resp.status_code != 200 or payload.get("success") is False:
+                try:
+                    payload = json.loads(resp_text)
+                except ValueError as exc:
+                    raise RuntimeError(f"iCloud 取件链接请求失败：服务端返回非 JSON 响应 ({resp_ct or 'unknown'})") from exc
+                if not isinstance(payload, dict):
+                    raise RuntimeError("iCloud 取件链接请求失败：服务端返回 JSON 格式异常")
+                if payload.get("success") is False:
                     detail = str(payload.get("message") or "").strip()
                     raise RuntimeError(
-                        f"iCloud 取件链接请求失败 ({resp.status_code}): {detail}"
+                        f"iCloud 取件链接请求失败 ({resp_status}): {detail}"
                         if detail
-                        else f"iCloud 取件链接请求失败 ({resp.status_code})"
+                        else f"iCloud 取件链接请求失败 ({resp_status})"
                     )
                 data_obj = payload.get("data") if "data" in payload else payload
                 raw_messages = (data_obj.get("messages") if isinstance(data_obj, dict) else None) or []

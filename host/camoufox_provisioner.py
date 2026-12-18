@@ -13,12 +13,14 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import ipaddress
 import json
 import os
 import platform
 import re
 import shutil
 import time
+import urllib.parse
 import uuid
 import zipfile
 from pathlib import Path
@@ -43,6 +45,71 @@ DEFAULT_PIN: dict[str, str] = {
 # Non-Windows font directories skipped during extraction (~1.06 GB saved; Camoufox launches with os="windows").
 _SKIP_FONT_PREFIXES = ("fonts/L/", "fonts/LM/", "fonts/M/")
 _SHA8_SUFFIX_RE = re.compile(r"-[0-9a-f]{8}$", re.IGNORECASE)
+_CONTENT_RANGE_RE = re.compile(r"^bytes\s+(\d+)-(\d+)/(\d+|\*)$", re.IGNORECASE)
+_CONTENT_RANGE_416_RE = re.compile(r"^bytes\s+\*/(\d+)$", re.IGNORECASE)
+_URL_QUERY_REDACT_RE = re.compile(r"(https?://[^\s'\"?]+)\?[^\s'\"]+")
+_MAX_CAMOUFOX_ARCHIVE_BYTES = 4 * 1024 * 1024 * 1024  # 4 GiB hard ceiling
+_RETRYABLE_HTTP_STATUSES = frozenset({429, 500, 502, 503, 504})
+_MAX_REDIRECT_HOPS = 6
+_BLOCKED_DOWNLOAD_HOSTS = frozenset({
+    "localhost",
+    "localhost.localdomain",
+    "host.docker.internal",
+    "metadata.google.internal",
+    "sandbox",
+    "gateway",
+})
+
+
+def _redact_url_queries(text: str) -> str:
+    return _URL_QUERY_REDACT_RE.sub(r"\1?<redacted>", str(text or ""))
+
+
+def _validate_download_url(raw_url: str) -> str:
+    url = (raw_url or "").strip()
+    parsed = urllib.parse.urlsplit(url)
+    if (parsed.scheme or "").lower() != "https" or not parsed.netloc:
+        raise RuntimeError("Camoufox 下载链接必须为有效的 HTTPS 地址")
+    host = (parsed.hostname or "").strip().lower().rstrip(".")
+    if not host or host in _BLOCKED_DOWNLOAD_HOSTS:
+        raise RuntimeError(f"Camoufox 下载目标主机不被允许：{host or '(empty)'}")
+    try:
+        ip = ipaddress.ip_address(host)
+        if ip.is_private or ip.is_loopback or ip.is_link_local or ip.is_multicast or ip.is_unspecified or ip.is_reserved:
+            raise RuntimeError(f"Camoufox 下载目标 IP 不被允许：{host}")
+    except ValueError:
+        pass
+    return url
+
+
+def _parse_positive_int(raw: str | None) -> int:
+    s = (raw or "").strip()
+    return int(s) if s.isdigit() else 0
+
+
+def _extract_strong_validator(headers: httpx.Headers) -> str:
+    etag = (headers.get("etag") or "").strip()
+    if etag and not etag.startswith("W/") and not etag.startswith("w/"):
+        return etag
+    last_mod = (headers.get("last-modified") or "").strip()
+    return last_mod
+
+
+def _validator_matches(expected: str, headers: httpx.Headers) -> bool:
+    if not expected:
+        return True
+    if expected.startswith('"') or expected.startswith("'"):
+        got = (headers.get("etag") or "").strip()
+        return not got or got == expected
+    got_lm = (headers.get("last-modified") or "").strip()
+    return not got_lm or got_lm == expected
+
+
+def _parse_retry_after(headers: httpx.Headers, fallback: float) -> float:
+    raw = (headers.get("retry-after") or "").strip()
+    if raw.isdigit():
+        return min(max(0.0, float(int(raw))), 15.0)
+    return fallback
 
 
 def _is_compatible_camoufox_asset(name: str, suffix: str) -> bool:
@@ -418,108 +485,206 @@ class CamoufoxProvisioner:
         zip_dest: Path,
         *,
         total_size: int = 0,
+        expected_sha256: str = "",
         max_attempts: int = 8,
         retry_delay_sec: float = 2.0,
     ) -> tuple[str, int]:
-        """Download a large release archive with HTTP Range resume and retry on mid-stream drops."""
+        """Download a large release archive with validated HTTP Range resume and atomic `.part` swap."""
+        target_url = _validate_download_url(dl_url)
         known_total = max(0, int(total_size or 0))
+        if known_total > _MAX_CAMOUFOX_ARCHIVE_BYTES:
+            raise RuntimeError(f"Camoufox 安装包体积超出上限（{known_total} 字节）")
+        if known_total > 0:
+            try:
+                free_bytes = shutil.disk_usage(zip_dest.parent).free
+                required_bytes = known_total + 64 * 1024 * 1024
+                if free_bytes < required_bytes:
+                    raise RuntimeError(
+                        f"磁盘剩余空间不足（可用 {free_bytes // 1048576} MB，需至少 {required_bytes // 1048576} MB）"
+                    )
+            except OSError:
+                pass
+
+        part_dest = zip_dest.with_name(f"{zip_dest.name}.part")
+        eff_attempts = max(1, int(max_attempts))
         last_pct_logged = -5
         last_exc: Exception | None = None
+        validator = ""
 
-        for attempt in range(1, max(1, int(max_attempts)) + 1):
-            existing = zip_dest.stat().st_size if zip_dest.exists() else 0
+        for attempt in range(1, eff_attempts + 1):
+            existing = part_dest.stat().st_size if part_dest.exists() else 0
             if known_total > 0 and existing == known_total:
+                last_exc = None
                 break
             if known_total > 0 and existing > known_total:
-                zip_dest.unlink(missing_ok=True)
+                part_dest.unlink(missing_ok=True)
                 existing = 0
+                validator = ""
+                last_pct_logged = -5
 
-            req_headers: dict[str, str] = {"User-Agent": "jinghong/1.0"}
+            req_headers: dict[str, str] = {
+                "User-Agent": "jinghong/1.0",
+                "Accept-Encoding": "identity",
+            }
             if existing > 0:
                 req_headers["Range"] = f"bytes={existing}-"
+                if validator:
+                    req_headers["If-Range"] = validator
 
             try:
                 async with httpx.AsyncClient(
                     timeout=httpx.Timeout(30.0, read=180.0),
-                    follow_redirects=True,
+                    follow_redirects=False,
                 ) as client:
-                    async with client.stream("GET", dl_url, headers=req_headers) as r:
-                        if r.status_code == 416:
-                            if known_total > 0 and existing >= known_total:
-                                break
-                            zip_dest.unlink(missing_ok=True)
-                            existing = 0
-                            continue
-                        r.raise_for_status()
+                    cur_url = target_url
+                    hops = 0
+                    while True:
+                        async with client.stream("GET", cur_url, headers=req_headers) as r:
+                            if r.status_code in (301, 302, 303, 307, 308):
+                                loc = (r.headers.get("location") or "").strip()
+                                if not loc or hops >= _MAX_REDIRECT_HOPS:
+                                    raise RuntimeError("Camoufox 下载重定向次数过多或缺少 Location 头")
+                                cur_url = _validate_download_url(urllib.parse.urljoin(cur_url, loc))
+                                hops += 1
+                                continue
 
-                        resuming = existing > 0 and r.status_code == 206
-                        if not resuming:
-                            existing = 0
-                        if not known_total:
-                            if resuming:
-                                cr = str(r.headers.get("content-range") or "")
-                                if "/" in cr:
-                                    tail = cr.rsplit("/", 1)[-1].strip()
-                                    if tail.isdigit():
-                                        known_total = int(tail)
+                            if r.status_code == 416:
+                                cr416 = _CONTENT_RANGE_416_RE.match((r.headers.get("content-range") or "").strip())
+                                if cr416 and existing > 0 and int(cr416.group(1)) == existing:
+                                    known_total = existing
+                                    last_exc = None
+                                    break
+                                if existing == 0:
+                                    raise RuntimeError("服务端返回 HTTP 416（非断点续传请求）")
+                                part_dest.unlink(missing_ok=True)
+                                validator = ""
+                                last_pct_logged = -5
+                                raise httpx.RemoteProtocolError("HTTP 416 range not satisfiable; restarting from 0")
+
+                            if r.status_code in _RETRYABLE_HTTP_STATUSES:
+                                wait_override = _parse_retry_after(r.headers, 0.0)
+                                exc = httpx.RemoteProtocolError(f"transient HTTP {r.status_code}")
+                                exc._retry_after = wait_override  # type: ignore[attr-defined]
+                                raise exc
+
+                            if r.status_code not in (200, 206):
+                                raise RuntimeError(f"Camoufox 下载失败 (HTTP {r.status_code})")
+
+                            resuming = False
+                            if r.status_code == 206:
+                                content_enc = (r.headers.get("content-encoding") or "").strip().lower()
+                                cr_match = _CONTENT_RANGE_RE.match((r.headers.get("content-range") or "").strip())
+                                if existing <= 0 or content_enc not in ("", "identity") or not cr_match:
+                                    part_dest.unlink(missing_ok=True)
+                                    validator = ""
+                                    last_pct_logged = -5
+                                    raise httpx.RemoteProtocolError("invalid HTTP 206 Content-Range or encoding; restarting")
+                                cr_start = int(cr_match.group(1))
+                                cr_end = int(cr_match.group(2))
+                                cr_total_raw = cr_match.group(3)
+                                cr_total = int(cr_total_raw) if cr_total_raw.isdigit() else 0
+                                if (
+                                    cr_start != existing
+                                    or cr_end < cr_start
+                                    or (known_total > 0 and cr_total > 0 and cr_total != known_total)
+                                    or not _validator_matches(validator, r.headers)
+                                ):
+                                    part_dest.unlink(missing_ok=True)
+                                    validator = ""
+                                    last_pct_logged = -5
+                                    raise httpx.RemoteProtocolError(
+                                        f"mismatched HTTP 206 range ({cr_start}-{cr_end}/{cr_total_raw}) or validator; restarting"
+                                    )
+                                if not known_total and cr_total > 0:
+                                    known_total = cr_total
+                                if not validator:
+                                    validator = _extract_strong_validator(r.headers)
+                                resuming = True
                             else:
-                                cl = int(r.headers.get("content-length") or 0)
-                                if cl > 0:
+                                # HTTP 200: full body overwrite from offset 0
+                                existing = 0
+                                last_pct_logged = -5
+                                validator = _extract_strong_validator(r.headers)
+                                cl = _parse_positive_int(r.headers.get("content-length"))
+                                if not known_total and cl > 0:
                                     known_total = cl
 
-                        mode = "ab" if resuming else "wb"
-                        downloaded = existing
-                        with zip_dest.open(mode) as fh:
-                            async for chunk in r.aiter_bytes():
-                                if not chunk:
-                                    continue
-                                fh.write(chunk)
-                                downloaded += len(chunk)
-                                if known_total > 0:
-                                    pct = int(downloaded * 100 / known_total)
-                                    self.progress = max(8, min(72, 8 + int(pct * 0.64)))
-                                    if pct >= last_pct_logged + 5:
-                                        last_pct_logged = pct
-                                        self._say(
-                                            f"[camoufox] 下载进度：{pct}%（{downloaded // 1048576} / {known_total // 1048576} MB）"
-                                        )
+                            if known_total > _MAX_CAMOUFOX_ARCHIVE_BYTES:
+                                part_dest.unlink(missing_ok=True)
+                                raise RuntimeError(f"Camoufox 安装包体积超出上限（{known_total} 字节）")
 
-                actual = zip_dest.stat().st_size if zip_dest.exists() else 0
+                            max_allowed = (
+                                min(_MAX_CAMOUFOX_ARCHIVE_BYTES, known_total)
+                                if known_total > 0
+                                else _MAX_CAMOUFOX_ARCHIVE_BYTES
+                            )
+                            mode = "ab" if resuming else "wb"
+                            downloaded = existing
+                            with part_dest.open(mode) as fh:
+                                async for chunk in r.aiter_bytes():
+                                    if not chunk:
+                                        continue
+                                    downloaded += len(chunk)
+                                    if downloaded > max_allowed:
+                                        fh.close()
+                                        part_dest.unlink(missing_ok=True)
+                                        validator = ""
+                                        last_pct_logged = -5
+                                        raise httpx.RemoteProtocolError(
+                                            f"download exceeded expected ceiling ({downloaded} > {max_allowed} bytes)"
+                                        )
+                                    fh.write(chunk)
+                                    if known_total > 0:
+                                        pct = int(downloaded * 100 / known_total)
+                                        self.progress = max(8, min(72, 8 + int(pct * 0.64)))
+                                        if pct >= last_pct_logged + 5:
+                                            last_pct_logged = pct
+                                            self._say(
+                                                f"[camoufox] 下载进度：{pct}%（{downloaded // 1048576} / {known_total // 1048576} MB）"
+                                            )
+                            break
+
+                actual = part_dest.stat().st_size if part_dest.exists() else 0
                 if known_total > 0 and actual < known_total:
                     raise httpx.RemoteProtocolError(
                         f"incomplete download ({actual}/{known_total} bytes)"
                     )
+                if actual <= 0:
+                    raise httpx.RemoteProtocolError("empty download body")
                 last_exc = None
                 break
             except (
-                httpx.RemoteProtocolError,
-                httpx.ReadError,
-                httpx.ReadTimeout,
-                httpx.ConnectError,
-                httpx.ConnectTimeout,
+                httpx.NetworkError,
+                httpx.TimeoutException,
+                httpx.ProtocolError,
+                httpx.ProxyError,
             ) as exc:
                 last_exc = exc
-                actual = zip_dest.stat().st_size if zip_dest.exists() else 0
-                if attempt >= max_attempts:
+                safe_detail = _redact_url_queries(str(exc) or type(exc).__name__)
+                actual = part_dest.stat().st_size if part_dest.exists() else 0
+                if attempt >= eff_attempts:
                     raise RuntimeError(
-                        f"下载 Camoufox 在重试 {max_attempts} 次后仍中断（已下 {actual // 1048576} MB）：{exc}"
+                        f"下载 Camoufox 在重试 {eff_attempts} 次后仍中断（已下 {actual // 1048576} MB）：{safe_detail}"
                     ) from exc
                 self._say(
-                    f"[camoufox] 连接中断，已保留 {actual // 1048576} MB，准备断点续传（第 {attempt + 1}/{max_attempts} 次）…"
+                    f"[camoufox] 连接中断，已保留 {actual // 1048576} MB，准备断点续传（第 {attempt + 1}/{eff_attempts} 次）…"
                 )
-                if retry_delay_sec > 0:
-                    await asyncio.sleep(min(retry_delay_sec * attempt, 10.0))
+                retry_after = float(getattr(exc, "_retry_after", 0.0) or 0.0)
+                if retry_delay_sec > 0 or retry_after > 0:
+                    delay = retry_after if retry_after > 0 else min(retry_delay_sec * (2 ** (attempt - 1)), 30.0)
+                    await asyncio.sleep(delay)
 
         if last_exc is not None:
-            raise RuntimeError(f"下载 Camoufox 失败：{last_exc}") from last_exc
+            raise RuntimeError(f"下载 Camoufox 失败：{_redact_url_queries(str(last_exc))}") from last_exc
 
-        final_size = zip_dest.stat().st_size if zip_dest.exists() else 0
-        if known_total > 0 and final_size != known_total:
+        final_size = part_dest.stat().st_size if part_dest.exists() else 0
+        if final_size <= 0 or (known_total > 0 and final_size != known_total):
+            part_dest.unlink(missing_ok=True)
             raise RuntimeError(f"安装包大小校验失败（期望 {known_total}，实际 {final_size} 字节）")
 
         def _hash_file() -> str:
             hasher = hashlib.sha256()
-            with zip_dest.open("rb") as fh:
+            with part_dest.open("rb") as fh:
                 while True:
                     block = fh.read(4 * 1024 * 1024)
                     if not block:
@@ -528,12 +693,21 @@ class CamoufoxProvisioner:
             return hasher.hexdigest()
 
         sha256_hex = await asyncio.to_thread(_hash_file)
+        clean_expected = (expected_sha256 or "").strip().lower()
+        if clean_expected.startswith("sha256:"):
+            clean_expected = clean_expected[7:].strip()
+        if clean_expected and sha256_hex.lower() != clean_expected:
+            part_dest.unlink(missing_ok=True)
+            raise RuntimeError("安装包 SHA-256 校验失败，已丢弃损坏文件")
+
+        part_dest.replace(zip_dest)
         return sha256_hex, final_size
 
     async def _install(self, override_tag: str = "") -> None:
         async with self._lock:
             staging = self.data_dir / f".camoufox_staging_{uuid.uuid4().hex[:8]}"
             install_path: Path | None = None
+            tmp_extract: Path | None = None
             try:
                 staging.mkdir(parents=True, exist_ok=True)
                 self.camoufox_dir.mkdir(parents=True, exist_ok=True)
@@ -567,6 +741,7 @@ class CamoufoxProvisioner:
                 dl_url = str(asset["browser_download_url"])
                 asset_name = str(asset["name"])
                 total_size = int(asset.get("size") or 0)
+                expected_digest = str(asset.get("digest") or "").strip()
                 zip_dest = staging / asset_name
                 self._say(
                     f"下载 {asset_name}（{round(total_size / (1024 * 1024), 1)} MB）…"
@@ -578,7 +753,10 @@ class CamoufoxProvisioner:
                     dl_url,
                     zip_dest,
                     total_size=total_size,
+                    expected_sha256=expected_digest,
                 )
+                if not zipfile.is_zipfile(zip_dest):
+                    raise RuntimeError("下载的 Camoufox 安装包不是有效的 ZIP 文件")
                 sha8 = sha256_hex[:8]
                 stripped_tag = tag.lstrip("v")
                 if override_tag:
@@ -626,6 +804,8 @@ class CamoufoxProvisioner:
                     return extracted
 
                 count = await asyncio.to_thread(_extract_pruned)
+                if not (tmp_extract / "camoufox-bin").exists():
+                    raise RuntimeError("解压后的 Camoufox 目录缺少 camoufox-bin 可执行文件")
                 self.progress = 92
                 self._say(f"[camoufox] 解压完成（{count} 个文件），写入版本清单…")
 
@@ -678,11 +858,14 @@ class CamoufoxProvisioner:
                 self.mode = ""
                 self._say(f"[camoufox] 安装完成：Camoufox {version}-{build}（沙盒已立即可用）")
             except Exception as exc:
+                if tmp_extract is not None and tmp_extract.exists():
+                    shutil.rmtree(tmp_extract, ignore_errors=True)
                 if install_path is not None and not (install_path / "version.json").exists():
                     shutil.rmtree(install_path, ignore_errors=True)
+                safe_msg = _redact_url_queries(str(exc))
                 self.phase = "error"
                 self.mode = ""
-                self.message = str(exc)
-                self._say(f"[camoufox] 失败：{exc}")
+                self.message = safe_msg
+                self._say(f"[camoufox] 失败：{safe_msg}")
             finally:
                 shutil.rmtree(staging, ignore_errors=True)
