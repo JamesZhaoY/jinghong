@@ -380,7 +380,11 @@ def compute_plan_summary(plan: Mapping[str, Any] | None) -> dict[str, Any]:
             "pending": 0,
             "blocked": 0,
             "skipped": 0,
+            "done": 0,
             "percent": 0,
+            "completion_percent": 0,
+            "progress_percent": 0,
+            "outcome": "empty",
             "current_step": None,
             "ready_steps": [],
             "blocked_steps": [],
@@ -397,7 +401,22 @@ def compute_plan_summary(plan: Mapping[str, Any] | None) -> dict[str, Any]:
 
     total = len(steps)
     done = counts["completed"] + counts["skipped"]
-    percent = int(round((done / total) * 100)) if total > 0 else 0
+    completion_percent = int(round((counts["completed"] / total) * 100)) if total > 0 else 0
+    progress_percent = int(round((done / total) * 100)) if total > 0 else 0
+    percent = completion_percent
+
+    if total == 0:
+        outcome = "empty"
+    elif done == total and counts["skipped"] == 0:
+        outcome = "completed"
+    elif done == total and counts["completed"] == 0:
+        outcome = "all_skipped"
+    elif done == total and counts["skipped"] > 0:
+        outcome = "partial"
+    elif counts["blocked"] > 0:
+        outcome = "blocked"
+    else:
+        outcome = "in_progress"
 
     current_step: dict[str, Any] | None = None
     ready_steps: list[dict[str, str]] = []
@@ -426,7 +445,11 @@ def compute_plan_summary(plan: Mapping[str, Any] | None) -> dict[str, Any]:
         "pending": counts["pending"],
         "blocked": counts["blocked"],
         "skipped": counts["skipped"],
+        "done": done,
         "percent": percent,
+        "completion_percent": completion_percent,
+        "progress_percent": progress_percent,
+        "outcome": outcome,
         "current_step": current_step,
         "ready_steps": ready_steps,
         "blocked_steps": blocked_steps,

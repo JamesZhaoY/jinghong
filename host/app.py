@@ -1662,6 +1662,10 @@ def create_workbench_app(data_dir: Path | None = None) -> FastAPI:
             raise HTTPException(status_code=502, detail=str(exc)) from exc
 
     # --- Approval Proposals (Agent 提案 → 用户批准后才落库) ---
+    @app.get("/api/search")
+    async def global_search_api(q: str = "", limit: int = 6) -> dict[str, Any]:
+        return await asyncio.to_thread(store.global_search, q, limit=limit)
+
     @app.get("/api/proposals")
     async def proposals_list(status: str = "pending") -> dict[str, Any]:
         try:
@@ -1680,6 +1684,14 @@ def create_workbench_app(data_dir: Path | None = None) -> FastAPI:
         if not proposal:
             raise HTTPException(status_code=404, detail="提案不存在")
         return {"proposal": proposal}
+
+    @app.get("/api/proposals/{proposal_id}/baseline")
+    async def proposals_baseline(proposal_id: str) -> dict[str, Any]:
+        try:
+            baseline = await asyncio.to_thread(store.get_proposal_baseline, proposal_id)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail="提案不存在") from exc
+        return {"baseline": baseline}
 
     @app.patch("/api/proposals/{proposal_id}")
     async def proposals_update(proposal_id: str, payload: ProposalPatchPayload) -> dict[str, Any]:

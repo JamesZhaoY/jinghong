@@ -11,6 +11,7 @@ import { ProposalCard } from "./ProposalCard";
 import { ReasoningChain } from "./ReasoningChain";
 import { ProcessTimeline, partitionTurnSteps } from "./ProcessTimeline";
 import { WorkflowPlanCard } from "./WorkflowPlanCard";
+import { DeliverySummaryCard } from "./DeliverySummaryCard";
 import { useEvents } from "@/stores/events";
 import { useUi } from "@/stores/ui";
 import type { ChatAttachment, ChatReference } from "@/lib/types";
@@ -344,6 +345,7 @@ export const TurnCard = memo(function TurnCard({
         {turn.proposals?.map((proposal) => (
           <ProposalCard key={proposal.proposalId} runId={runId} proposal={proposal} />
         ))}
+        {isLatestAssistant && !isLive && <DeliverySummaryCard runId={runId} />}
       </div>
     </div>
   );

@@ -578,6 +578,7 @@ function WorkflowPlanSection({
   return (
     <section
       aria-label={tr("工作流计划")}
+      data-plan-outcome={summary.outcome}
       className="space-y-2 rounded-lg border border-line bg-panel2/50 p-2.5"
     >
       <div className="flex items-center justify-between gap-2">
@@ -594,7 +595,7 @@ function WorkflowPlanSection({
           )}
         </div>
         <span className="shrink-0 font-mono text-[10px] text-tx2">
-          {summary.doneCount}/{summary.total} ({summary.percent}%)
+          {summary.completed}/{summary.total} ({summary.completedPercent}%)
         </span>
       </div>
 
@@ -605,19 +606,61 @@ function WorkflowPlanSection({
       <div
         role="progressbar"
         aria-label={tr("工作流计划进度")}
-        aria-valuenow={summary.percent}
+        aria-valuenow={summary.completedPercent}
         aria-valuemin={0}
         aria-valuemax={100}
-        className="h-1.5 w-full overflow-hidden rounded-full bg-line"
+        className="flex h-1.5 w-full overflow-hidden rounded-full bg-line"
       >
-        <div
-          className={cn(
-            "h-full rounded-full transition-all duration-300",
-            summary.allDone ? "bg-teal" : summary.blocked > 0 ? "bg-amber" : "bg-accent",
-          )}
-          style={{ width: `${summary.percent}%` }}
-        />
+        {summary.completedPercent > 0 && (
+          <div
+            className={cn(
+              "h-full transition-all duration-300",
+              summary.fullyCompleted || summary.skipped > 0
+                ? "bg-teal"
+                : summary.blocked > 0
+                  ? "bg-amber"
+                  : "bg-accent",
+            )}
+            style={{ width: `${summary.completedPercent}%` }}
+          />
+        )}
+        {summary.skippedPercent > 0 && (
+          <div
+            className="h-full bg-amber/45 transition-all duration-300"
+            style={{ width: `${summary.skippedPercent}%` }}
+          />
+        )}
       </div>
+
+      {(summary.skipped > 0 || summary.blocked > 0 || summary.fullyCompleted) && (
+        <div className="flex flex-wrap items-center gap-1.5 text-[9.5px]">
+          {summary.fullyCompleted && (
+            <span className="rounded border border-teal/30 bg-teal/10 px-1.5 py-px font-medium text-teal">
+              {tr("全部完成")}
+            </span>
+          )}
+          {summary.partiallyCompleted && (
+            <span className="rounded border border-amber/30 bg-amber/10 px-1.5 py-px font-medium text-amber">
+              {tr("部分完成")}
+            </span>
+          )}
+          {summary.allSkipped && (
+            <span className="rounded border border-amber/30 bg-amber/10 px-1.5 py-px font-medium text-amber">
+              {tr("全部跳过")}
+            </span>
+          )}
+          {summary.skipped > 0 && (
+            <span className="rounded border border-line bg-bg/70 px-1.5 py-px font-mono text-tx3">
+              {tr("已跳过 {0}", summary.skipped)}
+            </span>
+          )}
+          {summary.blocked > 0 && (
+            <span className="rounded border border-amber/30 bg-amber/10 px-1.5 py-px font-mono text-amber">
+              {tr("已阻塞 {0}", summary.blocked)}
+            </span>
+          )}
+        </div>
+      )}
 
       <ol className="space-y-1.5">
         {plan.steps.map((step) => {

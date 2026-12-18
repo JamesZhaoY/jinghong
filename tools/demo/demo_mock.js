@@ -1548,6 +1548,43 @@
         secret_masked: item.kind === "credential" ? "••••••••demo" : "",
       };
     };
+    if (route === "/api/search" && method === "GET") {
+      const params = new URLSearchParams(String(path).split("?")[1] || "");
+      const q = (params.get("q") || "").trim().toLowerCase();
+      const limit = Math.max(1, Math.min(Number(params.get("limit") || 6) || 6, 20));
+      if (!q) {
+        return jsonResponse({ query: "", runs: [], documents: [], sources: [], vault: [] });
+      }
+      const match = (...vals) => vals.some((v) => String(v || "").toLowerCase().includes(q));
+      return jsonResponse({
+        query: params.get("q") || "",
+        runs: demo.runs
+          .filter((r) => !r.is_archived && match(r.title, r.id))
+          .slice(0, limit)
+          .map((r) => ({ id: r.id, title: r.title, status: r.status, updated_at: r.updated_at })),
+        documents: demo.documents
+          .filter((d) => match(d.title, d.site, d.summary, (d.tags || []).join(" ")))
+          .slice(0, limit)
+          .map((d) => ({ id: d.id, site: d.site, title: d.title, summary: d.summary || "", version: d.version || 1, updated_at: d.updated_at })),
+        sources: demo.sourceScripts
+          .filter((s) => match(s.title, s.site, s.filename, s.description, (s.tags || []).join(" ")))
+          .slice(0, limit)
+          .map((s) => ({ id: s.id, site: s.site, title: s.title, filename: s.filename, language: s.language, version: s.version || 1, updated_at: s.updated_at })),
+        vault: demo.vaultEntries
+          .filter((v) => match(v.label, v.site, v.account, v.note, v.card_info?.brand, v.card_info?.last4))
+          .slice(0, limit)
+          .map((v) => ({
+            id: v.id,
+            site: v.site,
+            kind: v.kind,
+            label: v.label,
+            account: v.account,
+            ...(v.card_info ? { card_info: clone(v.card_info) } : {}),
+            status: v.status,
+            updated_at: v.updated_at,
+          })),
+      });
+    }
     if (route === "/api/proposals") {
       const params = new URLSearchParams(String(path).split("?")[1] || "");
       const statusFilter = (params.get("status") || "pending").trim();
@@ -1565,6 +1602,72 @@
       const item = demo.proposals.find((p) => p.id === id);
       if (!seg[3] && method === "GET") {
         return item ? jsonResponse({ proposal: serializeProposal(item) }) : jsonResponse({ detail: "提案不存在" }, 404);
+      }
+      if (seg[3] === "baseline" && method === "GET") {
+        if (!item) return jsonResponse({ detail: "提案不存在" }, 404);
+        if (item.kind !== "document" && item.kind !== "source_code") {
+          return jsonResponse({ baseline: null });
+        }
+        const p = serializeProposal(item).payload || {};
+        const site = String(p.site || item.site || "").trim().toLowerCase();
+        const title = String(p.title || item.title || "").trim().toLowerCase();
+        if (item.kind === "document") {
+          const exact = title
+            ? demo.documents.find(
+                (d) =>
+                  (site ? String(d.site || "").toLowerCase() === site : !String(d.site || "").trim()) &&
+                  String(d.title || "").toLowerCase() === title
+              )
+            : null;
+          const sameSite = !exact && site
+            ? demo.documents.find((d) => String(d.site || "").toLowerCase() === site)
+            : null;
+          const hit = exact || sameSite;
+          return jsonResponse({
+            baseline: hit
+              ? {
+                  kind: "document",
+                  match_kind: exact ? "exact" : "same_site",
+                  id: hit.id,
+                  site: hit.site || "",
+                  title: hit.title || "",
+                  summary: hit.summary || "",
+                  body_md: hit.body_md || "",
+                  version: hit.version || 1,
+                  updated_at: hit.updated_at || 0,
+                }
+              : null,
+          });
+        }
+        const filename = String(p.filename || "").trim().toLowerCase();
+        const genericNames = new Set(["script.py", "main.py", "index.js", "script.sh", "script.js", "script.ts", "script.txt"]);
+        const isGeneric = genericNames.has(filename);
+        const siteMatches = (s) => (site ? String(s.site || "").toLowerCase() === site : !String(s.site || "").trim());
+        const exact =
+          (filename && !isGeneric && demo.sourceScripts.find((s) => siteMatches(s) && String(s.filename || "").toLowerCase() === filename)) ||
+          (title && demo.sourceScripts.find((s) => siteMatches(s) && String(s.title || "").toLowerCase() === title)) ||
+          null;
+        const sameSite = !exact && site
+          ? demo.sourceScripts.find((s) => String(s.site || "").toLowerCase() === site)
+          : null;
+        const hit = exact || sameSite;
+        return jsonResponse({
+          baseline: hit
+            ? {
+                kind: "source_code",
+                match_kind: exact ? "exact" : "same_site",
+                id: hit.id,
+                site: hit.site || "",
+                title: hit.title || "",
+                filename: hit.filename || "",
+                language: hit.language || "python",
+                description: hit.description || "",
+                code: hit.code || "",
+                version: hit.version || 1,
+                updated_at: hit.updated_at || 0,
+              }
+            : null,
+        });
       }
       if (seg[3] === "reveal") {
         if (!body.confirm) return jsonResponse({ detail: "需要二次确认" }, 400);

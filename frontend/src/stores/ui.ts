@@ -68,7 +68,8 @@ interface UiState {
 
 function readTheme(): "dark" | "light" {
   try {
-    const t = localStorage.getItem(THEME_KEY);
+    if (typeof window === "undefined" || typeof window.localStorage === "undefined") return "dark";
+    const t = window.localStorage.getItem(THEME_KEY);
     if (t === "light" || t === "dark") return t;
   } catch {
     /* ignore */
@@ -78,25 +79,34 @@ function readTheme(): "dark" | "light" {
 
 function readMotion(): MotionMode {
   try {
-    return localStorage.getItem(MOTION_KEY) === "reduced" ? "reduced" : "auto";
+    if (typeof window === "undefined" || typeof window.localStorage === "undefined") return "auto";
+    return window.localStorage.getItem(MOTION_KEY) === "reduced" ? "reduced" : "auto";
   } catch {
     return "auto";
   }
 }
 
 function applyTheme(theme: "dark" | "light") {
-  document.documentElement.dataset.theme = theme;
+  if (typeof document !== "undefined") {
+    document.documentElement.dataset.theme = theme;
+  }
   try {
-    localStorage.setItem(THEME_KEY, theme);
+    if (typeof window !== "undefined" && typeof window.localStorage !== "undefined") {
+      window.localStorage.setItem(THEME_KEY, theme);
+    }
   } catch {
     /* ignore */
   }
 }
 
 function applyMotion(mode: MotionMode) {
-  document.documentElement.dataset.motion = mode === "reduced" ? "reduced" : "";
+  if (typeof document !== "undefined") {
+    document.documentElement.dataset.motion = mode === "reduced" ? "reduced" : "";
+  }
   try {
-    localStorage.setItem(MOTION_KEY, mode);
+    if (typeof window !== "undefined" && typeof window.localStorage !== "undefined") {
+      window.localStorage.setItem(MOTION_KEY, mode);
+    }
   } catch {
     /* ignore */
   }
@@ -382,7 +392,9 @@ export const useUi = create<UiState>((set, get) => ({
   setSettingsTab: (settingsTab) => set({ settingsTab }),
 }));
 
-document.documentElement.dataset.view = useUi.getState().view;
-useUi.subscribe((state, previous) => {
-  if (state.view !== previous.view) document.documentElement.dataset.view = state.view;
-});
+if (typeof document !== "undefined") {
+  document.documentElement.dataset.view = useUi.getState().view;
+  useUi.subscribe((state, previous) => {
+    if (state.view !== previous.view) document.documentElement.dataset.view = state.view;
+  });
+}

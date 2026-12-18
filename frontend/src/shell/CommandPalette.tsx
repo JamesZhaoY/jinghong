@@ -1,9 +1,13 @@
 import { tr } from "@/i18n";
-import { useEffect, useState } from "react";
+import { useLocale, bilingual, toggleLocale } from "@/i18n/locale";
+import { useEffect, useMemo, useState } from "react";
 import { createPortal } from "react-dom";
 import { Command } from "cmdk";
 import {
   type LucideIcon,
+  Code2,
+  FileText,
+  KeyRound,
   MessagesSquare,
   Languages,
   SunMoon,
@@ -13,58 +17,130 @@ import {
   Plus,
 } from "lucide-react";
 import { useUi } from "@/stores/ui";
-import { bilingual, toggleLocale } from "@/i18n/locale";
 import { viewNames, views } from "./navigation";
 import { get } from "@/lib/api";
 import { toast } from "@/stores/toast";
-import type { RunMeta } from "@/lib/types";
+
+interface GlobalSearchRun {
+  id: string;
+  title: string;
+  status: string;
+}
+
+interface GlobalSearchDoc {
+  id: string;
+  site: string;
+  title: string;
+  summary: string;
+  version: number;
+}
+
+interface GlobalSearchSource {
+  id: string;
+  site: string;
+  title: string;
+  filename: string;
+  language: string;
+  version: number;
+}
+
+interface GlobalSearchVault {
+  id: string;
+  site: string;
+  kind: string;
+  label: string;
+  account: string;
+  card_info?: {
+    masked_number?: string;
+    last4?: string;
+    brand?: string;
+  };
+}
+
+interface GlobalSearchResponse {
+  query?: string;
+  runs?: GlobalSearchRun[];
+  documents?: GlobalSearchDoc[];
+  sources?: GlobalSearchSource[];
+  vault?: GlobalSearchVault[];
+}
+
+const EMPTY_SEARCH: Required<Omit<GlobalSearchResponse, "query">> = {
+  runs: [],
+  documents: [],
+  sources: [],
+  vault: [],
+};
+
+const GROUP_CLS =
+  "[&_[cmdk-group-heading]]:px-2 [&_[cmdk-group-heading]]:py-1 [&_[cmdk-group-heading]]:text-[9.5px] [&_[cmdk-group-heading]]:uppercase [&_[cmdk-group-heading]]:tracking-[.05em] [&_[cmdk-group-heading]]:text-tx3";
 
 export function CommandPalette() {
+  const locale = useLocale();
   const open = useUi((s) => s.paletteOpen);
   const setOpen = useUi((s) => s.setPaletteOpen);
   const setView = useUi((s) => s.setView);
   const openRun = useUi((s) => s.openRun);
+  const openDocument = useUi((s) => s.openDocument);
+  const openSource = useUi((s) => s.openSource);
+  const openVaultEntry = useUi((s) => s.openVaultEntry);
   const toggleTheme = useUi((s) => s.toggleTheme);
   const setStageOpen = useUi((s) => s.setStageOpen);
   const [query, setQuery] = useState("");
-  const [results, setResults] = useState<RunMeta[]>([]);
+  const [searching, setSearching] = useState(false);
+  const [resultsQuery, setResultsQuery] = useState("");
+  const [results, setResults] = useState(EMPTY_SEARCH);
+  const [selectedValue, setSelectedValue] = useState("");
+
+  const trimmedQuery = query.trim();
+  const qLower = trimmedQuery.toLowerCase();
 
   useEffect(() => {
     if (!open) {
       setQuery("");
-      setResults([]);
+      setResultsQuery("");
+      setResults(EMPTY_SEARCH);
+      setSearching(false);
+      setSelectedValue("");
     }
   }, [open]);
 
   useEffect(() => {
     if (!open) return;
-    const q = query.trim();
-    if (!q) {
-      setResults([]);
+    if (!trimmedQuery) {
+      setResultsQuery("");
+      setResults(EMPTY_SEARCH);
+      setSearching(false);
       return;
     }
-    let alive = true;
+    const controller = new AbortController();
+    setSearching(true);
     const id = window.setTimeout(() => {
-      get<{ runs?: RunMeta[] }>(`/api/agent/runs?search=${encodeURIComponent(q)}&limit=20`)
+      get<GlobalSearchResponse>(`/api/search?q=${encodeURIComponent(trimmedQuery)}&limit=6`, controller.signal)
         .then((d) => {
-          if (alive) setResults(Array.isArray(d.runs) ? d.runs : []);
+          if (controller.signal.aborted) return;
+          setResultsQuery(trimmedQuery);
+          setResults({
+            runs: Array.isArray(d.runs) ? d.runs : [],
+            documents: Array.isArray(d.documents) ? d.documents : [],
+            sources: Array.isArray(d.sources) ? d.sources : [],
+            vault: Array.isArray(d.vault) ? d.vault : [],
+          });
         })
         .catch(() => {
-          if (alive) setResults([]);
+          if (controller.signal.aborted) return;
+          setResultsQuery(trimmedQuery);
+          setResults(EMPTY_SEARCH);
+        })
+        .finally(() => {
+          if (!controller.signal.aborted) setSearching(false);
         });
     }, 180);
     return () => {
-      alive = false;
+      controller.abort();
       window.clearTimeout(id);
     };
-  }, [query, open]);
-
-  if (!open) return null;
-
-  const run = (fn: () => void) => {
-    setOpen(false);
-    fn();
-  };
+  }, [trimmedQuery, open]);
 
   const checkUpdate = async () => {
     try {
@@ -77,6 +153,76 @@ export function CommandPalette() {
     }
   };
 
+  const staticActions = useMemo(
+    () => [
+      { id: "new-run", icon: Plus, label: tr("新建任务"), hint: "⌘N", keywords: "new task run", onSelect: () => openRun("") },
+      { id: "theme", icon: SunMoon, label: tr("切换主题"), hint: "⌘J", keywords: "dark light theme", onSelect: () => toggleTheme() },
+      { id: "lang", icon: Languages, label: bilingual("切换到 English", "Switch to 简体中文"), keywords: "language locale english chinese", onSelect: () => toggleLocale() },
+      {
+        id: "find",
+        icon: Search,
+        label: tr("会话内查找"),
+        hint: "⌘F",
+        keywords: "find in chat search",
+        onSelect: () => {
+          setView("chat");
+          useUi.getState().setFindPane("main");
+        },
+      },
+      { id: "stage", icon: MonitorPlay, label: tr("打开实时画面"), keywords: "browser live stage", onSelect: () => setStageOpen(true) },
+      { id: "update", icon: RefreshCw, label: tr("检查版本更新"), keywords: "check update version", onSelect: () => void checkUpdate() },
+    ],
+    [locale, openRun, setStageOpen, setView, toggleTheme],
+  );
+
+  const matchedActions = useMemo(() => {
+    if (!qLower) return staticActions;
+    return staticActions.filter(
+      (a) => a.label.toLowerCase().includes(qLower) || a.keywords.includes(qLower),
+    );
+  }, [qLower, staticActions]);
+
+  const matchedViews = useMemo(() => {
+    if (!qLower) return viewNames;
+    return viewNames.filter(
+      (name) => name.includes(qLower) || views[name].label().toLowerCase().includes(qLower),
+    );
+  }, [locale, qLower]);
+
+  const freshRemote = Boolean(trimmedQuery && resultsQuery === trimmedQuery);
+  const isPendingRemote = Boolean(trimmedQuery && (searching || !freshRemote));
+  const visibleResults = freshRemote ? results : EMPTY_SEARCH;
+
+  const firstVisibleValue = useMemo(() => {
+    if (freshRemote) {
+      if (visibleResults.runs[0]) return `run-${visibleResults.runs[0].id}`;
+      if (visibleResults.documents[0]) return `doc-${visibleResults.documents[0].id}`;
+      if (visibleResults.sources[0]) return `src-${visibleResults.sources[0].id}`;
+      if (visibleResults.vault[0]) return `vault-${visibleResults.vault[0].id}`;
+    }
+    if (matchedActions[0]) return matchedActions[0].id;
+    if (matchedViews[0]) return `view-${matchedViews[0]}`;
+    return "";
+  }, [freshRemote, visibleResults, matchedActions, matchedViews]);
+
+  useEffect(() => {
+    if (!open) return;
+    setSelectedValue(firstVisibleValue);
+  }, [open, firstVisibleValue, trimmedQuery]);
+
+  if (!open) return null;
+
+  const run = (fn: () => void) => {
+    setOpen(false);
+    fn();
+  };
+
+  const hasRemoteResults =
+    visibleResults.runs.length > 0 ||
+    visibleResults.documents.length > 0 ||
+    visibleResults.sources.length > 0 ||
+    visibleResults.vault.length > 0;
+
   return createPortal(
     <div
       className="fixed inset-0 z-[75] grid place-items-start justify-center bg-[rgba(5,6,10,.55)] pt-[12vh] backdrop-blur-[2px]"
@@ -86,8 +232,10 @@ export function CommandPalette() {
     >
       <Command
         label={tr("命令面板")}
-        shouldFilter={!query}
-        className="w-[min(520px,92vw)] overflow-hidden rounded-xl border border-line-strong bg-elev shadow-[0_30px_70px_-28px_rgba(0,0,0,.9)]"
+        value={selectedValue}
+        onValueChange={setSelectedValue}
+        shouldFilter={false}
+        className="w-[min(560px,92vw)] overflow-hidden rounded-xl border border-line-strong bg-elev shadow-[0_30px_70px_-28px_rgba(0,0,0,.9)]"
       >
         <div className="flex items-center gap-2 border-b border-line px-3 py-2.5">
           <Search size={14} strokeWidth={1.7} className="text-tx3" />
@@ -95,48 +243,109 @@ export function CommandPalette() {
             autoFocus
             value={query}
             onValueChange={setQuery}
-            placeholder={tr("搜索命令或会话…")}
+            placeholder={tr("搜索命令、会话、文档、源码或保险库…")}
             className="h-6 w-full bg-transparent text-[12.5px] text-tx outline-none placeholder:text-tx3"
           />
-          <button type="button" onClick={() => setOpen(false)} className="rounded border border-line-strong px-1.5 py-0.5 font-mono text-[10px] text-tx3 hover:text-tx">Esc</button>
+          {isPendingRemote && (
+            <span className="shrink-0 font-mono text-[10px] text-tx3">{tr("搜索中…")}</span>
+          )}
+          <button
+            type="button"
+            onClick={() => setOpen(false)}
+            className="rounded border border-line-strong px-1.5 py-0.5 font-mono text-[10px] text-tx3 hover:text-tx"
+          >
+            Esc
+          </button>
         </div>
         <Command.List className="max-h-[64vh] overflow-auto p-1.5">
-          <Command.Empty className="px-3 py-6 text-center text-[11px] text-tx3">{tr("没有匹配结果")}</Command.Empty>
+          {!isPendingRemote && !hasRemoteResults && matchedActions.length === 0 && matchedViews.length === 0 && (
+            <div className="px-3 py-6 text-center text-[11px] text-tx3">{tr("没有匹配结果")}</div>
+          )}
 
-          <Command.Group heading={tr("操作")} className="[&_[cmdk-group-heading]]:px-2 [&_[cmdk-group-heading]]:py-1 [&_[cmdk-group-heading]]:text-[9.5px] [&_[cmdk-group-heading]]:uppercase [&_[cmdk-group-heading]]:tracking-[.05em] [&_[cmdk-group-heading]]:text-tx3">
-            <Item icon={Plus} label={tr("新建任务")} hint="⌘N" onSelect={() => run(() => openRun(""))} />
-            <Item icon={SunMoon} label={tr("切换主题")} hint="⌘J" onSelect={() => run(toggleTheme)} />
-            <Item icon={Languages} label={bilingual("切换到 English", "Switch to 简体中文")} onSelect={() => run(toggleLocale)} />
-            <Item
-              icon={Search}
-              label={tr("会话内查找")}
-              hint="⌘F"
-              onSelect={() =>
-                run(() => {
-                  setView("chat");
-                  useUi.getState().setFindPane("main");
-                })
-              }
-            />
-            <Item icon={MonitorPlay} label={tr("打开实时画面")} onSelect={() => run(() => setStageOpen(true))} />
-            <Item icon={RefreshCw} label={tr("检查版本更新")} onSelect={() => run(checkUpdate)} />
-          </Command.Group>
-
-          <Command.Group heading={tr("前往")} className="[&_[cmdk-group-heading]]:px-2 [&_[cmdk-group-heading]]:py-1 [&_[cmdk-group-heading]]:text-[9.5px] [&_[cmdk-group-heading]]:uppercase [&_[cmdk-group-heading]]:tracking-[.05em] [&_[cmdk-group-heading]]:text-tx3">
-            {viewNames.map((name) => (
-              <Item key={name} icon={views[name].icon} label={views[name].label()} onSelect={() => run(() => setView(name))} />
-            ))}
-          </Command.Group>
-
-          {results.length > 0 && (
-            <Command.Group heading={tr("会话")} className="[&_[cmdk-group-heading]]:px-2 [&_[cmdk-group-heading]]:py-1 [&_[cmdk-group-heading]]:text-[9.5px] [&_[cmdk-group-heading]]:uppercase [&_[cmdk-group-heading]]:tracking-[.05em] [&_[cmdk-group-heading]]:text-tx3">
-              {results.map((r) => (
+          {freshRemote && visibleResults.runs.length > 0 && (
+            <Command.Group heading={tr("会话")} className={GROUP_CLS} data-palette-group="runs">
+              {visibleResults.runs.map((r) => (
                 <Item
-                  key={r.id}
+                  key={`run-${r.id}`}
+                  value={`run-${r.id}`}
                   icon={MessagesSquare}
                   label={r.title || tr("未命名任务")}
                   hint={r.id.slice(0, 12)}
                   onSelect={() => run(() => openRun(r.id))}
+                />
+              ))}
+            </Command.Group>
+          )}
+
+          {freshRemote && visibleResults.documents.length > 0 && (
+            <Command.Group heading={tr("研究文档")} className={GROUP_CLS} data-palette-group="documents">
+              {visibleResults.documents.map((d) => (
+                <Item
+                  key={`doc-${d.id}`}
+                  value={`doc-${d.id}`}
+                  icon={FileText}
+                  label={d.title || d.id}
+                  hint={[d.site, `v${d.version}`].filter(Boolean).join(" · ")}
+                  onSelect={() => run(() => openDocument(d.id))}
+                />
+              ))}
+            </Command.Group>
+          )}
+
+          {freshRemote && visibleResults.sources.length > 0 && (
+            <Command.Group heading={tr("源码脚本")} className={GROUP_CLS} data-palette-group="sources">
+              {visibleResults.sources.map((s) => (
+                <Item
+                  key={`src-${s.id}`}
+                  value={`src-${s.id}`}
+                  icon={Code2}
+                  label={s.title || s.filename || s.id}
+                  hint={[s.filename, s.site].filter(Boolean).join(" · ")}
+                  onSelect={() => run(() => openSource(s.id))}
+                />
+              ))}
+            </Command.Group>
+          )}
+
+          {freshRemote && visibleResults.vault.length > 0 && (
+            <Command.Group heading={tr("密钥保险库")} className={GROUP_CLS} data-palette-group="vault">
+              {visibleResults.vault.map((v) => (
+                <Item
+                  key={`vault-${v.id}`}
+                  value={`vault-${v.id}`}
+                  icon={KeyRound}
+                  label={v.label || v.site || v.id}
+                  hint={[v.card_info?.masked_number || v.account, v.site].filter(Boolean).join(" · ")}
+                  onSelect={() => run(() => openVaultEntry({ id: v.id, site: v.site, label: v.label }))}
+                />
+              ))}
+            </Command.Group>
+          )}
+
+          {matchedActions.length > 0 && (
+            <Command.Group heading={tr("操作")} className={GROUP_CLS}>
+              {matchedActions.map((a) => (
+                <Item
+                  key={a.id}
+                  value={a.id}
+                  icon={a.icon}
+                  label={a.label}
+                  hint={a.hint}
+                  onSelect={() => run(a.onSelect)}
+                />
+              ))}
+            </Command.Group>
+          )}
+
+          {matchedViews.length > 0 && (
+            <Command.Group heading={tr("前往")} className={GROUP_CLS}>
+              {matchedViews.map((name) => (
+                <Item
+                  key={`view-${name}`}
+                  value={`view-${name}`}
+                  icon={views[name].icon}
+                  label={views[name].label()}
+                  onSelect={() => run(() => setView(name))}
                 />
               ))}
             </Command.Group>
@@ -152,21 +361,24 @@ function Item({
   icon: Icon,
   label,
   hint,
+  value,
   onSelect,
 }: {
   icon: LucideIcon;
   label: string;
   hint?: string;
+  value?: string;
   onSelect: () => void;
 }) {
   return (
     <Command.Item
+      value={value ?? label}
       onSelect={onSelect}
       className="flex h-8 cursor-pointer items-center gap-2 rounded-md px-2 text-[11.5px] text-tx2 data-[selected=true]:bg-accent/13 data-[selected=true]:text-tx"
     >
-      <Icon size={13} strokeWidth={1.7} className="text-tx3" />
+      <Icon size={13} strokeWidth={1.7} className="shrink-0 text-tx3" />
       <span className="flex-1 truncate">{label}</span>
-      {hint && <span className="font-mono text-[10px] text-tx3">{hint}</span>}
+      {hint && <span className="max-w-[200px] truncate font-mono text-[10px] text-tx3">{hint}</span>}
     </Command.Item>
   );
 }

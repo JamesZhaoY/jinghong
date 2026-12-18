@@ -1,17 +1,49 @@
 import { tr } from "@/i18n";
-import { getLocale } from "@/i18n/locale";
+import { getLocale, useLocale } from "@/i18n/locale";
 import { useCallback, useEffect, useMemo, useState } from "react";
-import { AlertTriangle, Check, Code2, CreditCard, Eye, EyeOff, FileText, Maximize2, RefreshCw, ShieldCheck, X } from "lucide-react";
+import {
+  AlertTriangle,
+  Check,
+  Code2,
+  CreditCard,
+  ExternalLink,
+  Eye,
+  EyeOff,
+  FileText,
+  GitCompareArrows,
+  Maximize2,
+  RefreshCw,
+  ShieldCheck,
+  X,
+} from "lucide-react";
 import { ApiError, get, listOf, patch, post } from "@/lib/api";
 import type { BankCardSecret, Prompt } from "@/lib/types";
 import { fmtRelative } from "@/lib/format";
 import { toast } from "@/stores/toast";
 import { useEvents } from "@/stores/events";
+import { useUi } from "@/stores/ui";
 import { Button, EmptyState, IconButton, Input, Pill, Switch, Textarea } from "@/components/ui/primitives";
 import { Dialog } from "@/components/ui/Dialog";
 import { SecretCell, useSecretReveal } from "@/components/SecretReveal";
+import { TextDiffView } from "@/components/TextDiffView";
 import { DocMarkdown } from "@/docs/DocMarkdown";
 import { cn } from "@/components/ui/cn";
+
+interface ProposalBaseline {
+  kind: "document" | "source_code";
+  match_kind: "exact" | "same_site";
+  id: string;
+  site: string;
+  title: string;
+  summary?: string;
+  body_md?: string;
+  filename?: string;
+  language?: string;
+  description?: string;
+  code?: string;
+  version: number;
+  updated_at: number;
+}
 
 interface ProposalRow {
   id: string;
@@ -219,6 +251,7 @@ function computeThreeWayDraft(
 }
 
 export function ReviewView() {
+  useLocale();
   const [items, setItems] = useState<ProposalRow[]>([]);
   const [selectedId, setSelectedId] = useState("");
   const [loading, setLoading] = useState(true);
@@ -233,7 +266,8 @@ export function ReviewView() {
   const [draftsById, setDraftsById] = useState<Record<string, ProposalDraftSession>>({});
   const [editingById, setEditingById] = useState<Record<string, boolean>>({});
   const [showDiffById, setShowDiffById] = useState<Record<string, boolean>>({});
-  const [docTab, setDocTab] = useState<"preview" | "fields">("preview");
+  const [docTab, setDocTab] = useState<"preview" | "diff" | "fields">("preview");
+  const [baselineState, setBaselineState] = useState<{ proposalId: string; data: ProposalBaseline } | null>(null);
   const [previewModalOpen, setPreviewModalOpen] = useState(false);
   const secret = useSecretReveal();
 
@@ -270,6 +304,8 @@ export function ReviewView() {
   }, [load]);
 
   const selected = useMemo(() => items.find((p) => p.id === selectedId) ?? null, [items, selectedId]);
+  const baseline =
+    baselineState && selected && baselineState.proposalId === selected.id ? baselineState.data : null;
   const savedDraft = useMemo(() => buildPayloadDraft(selected?.payload, selected?.kind), [selected]);
   const merged = useMemo(
     () => computeThreeWayDraft(selected ? draftsById[selected.id] : undefined, savedDraft),
@@ -372,8 +408,43 @@ export function ReviewView() {
     setNote("");
     setAskingSecret(false);
     setDocTab("preview");
+    setBaselineState(null);
     setPreviewModalOpen(false);
   }, [selectedId]);
+
+  const selectedBaselineId = selected?.id ?? "";
+  const selectedBaselineKind = selected?.kind ?? "";
+  const selectedBaselineHash = selected?.content_hash ?? "";
+  useEffect(() => {
+    if (!selectedBaselineId || (selectedBaselineKind !== "document" && selectedBaselineKind !== "source_code")) {
+      setBaselineState(null);
+      setDocTab((cur) => (cur === "diff" ? "preview" : cur));
+      return;
+    }
+    const controller = new AbortController();
+    get<{ baseline?: ProposalBaseline | null }>(
+      `/api/proposals/${encodeURIComponent(selectedBaselineId)}/baseline`,
+      controller.signal,
+    )
+      .then((res) => {
+        if (controller.signal.aborted) return;
+        const b = res?.baseline ?? null;
+        if (b && b.kind === selectedBaselineKind) {
+          setBaselineState({ proposalId: selectedBaselineId, data: b });
+        } else {
+          setBaselineState(null);
+          setDocTab((cur) => (cur === "diff" ? "preview" : cur));
+        }
+      })
+      .catch(() => {
+        if (controller.signal.aborted) return;
+        setBaselineState(null);
+        setDocTab((cur) => (cur === "diff" ? "preview" : cur));
+      });
+    return () => {
+      controller.abort();
+    };
+  }, [selectedBaselineId, selectedBaselineKind, selectedBaselineHash]);
 
   const cancelEdit = () => {
     if (!selected) return;
@@ -707,6 +778,9 @@ export function ReviewView() {
                   | undefined;
                 const rawParams = rawSchema?.params ?? [];
                 const srcSyntaxError = typeof rawSchema?.syntax_error === "string" ? rawSchema.syntax_error.trim() : "";
+                const hasSrcBaseline = Boolean(baseline && baseline.kind === "source_code");
+                const srcTab: "preview" | "diff" | "fields" =
+                  docTab === "diff" && !hasSrcBaseline ? "preview" : docTab;
                 return (
                   <div className="mb-2.5 flex flex-col gap-2">
                     <div className="flex flex-wrap items-center gap-2">
@@ -718,24 +792,43 @@ export function ReviewView() {
                         <button
                           type="button"
                           role="tab"
-                          aria-selected={docTab === "preview"}
+                          aria-selected={srcTab === "preview"}
                           onClick={() => setDocTab("preview")}
                           className={cn(
                             "inline-flex h-6 items-center gap-1.5 rounded-[5px] px-2.5 text-[11px] font-medium transition-colors",
-                            docTab === "preview" ? "bg-panel text-tx shadow-xs" : "text-tx3 hover:text-tx"
+                            srcTab === "preview" ? "bg-panel text-tx shadow-xs" : "text-tx3 hover:text-tx"
                           )}
                         >
                           <Code2 size={12} strokeWidth={1.7} />
                           {tr("源码预览")}
                         </button>
+                        {hasSrcBaseline && baseline && (
+                          <button
+                            type="button"
+                            role="tab"
+                            data-review-diff-tab
+                            aria-selected={srcTab === "diff"}
+                            onClick={() => setDocTab("diff")}
+                            className={cn(
+                              "inline-flex h-6 items-center gap-1.5 rounded-[5px] px-2.5 text-[11px] font-medium transition-colors",
+                              srcTab === "diff" ? "bg-panel text-tx shadow-xs" : "text-tx3 hover:text-tx"
+                            )}
+                          >
+                            <GitCompareArrows size={12} strokeWidth={1.7} />
+                            {tr("版本对比")}
+                            <span className="rounded bg-accent/12 px-1 font-mono text-[9.5px] text-accent">
+                              v{baseline.version}
+                            </span>
+                          </button>
+                        )}
                         <button
                           type="button"
                           role="tab"
-                          aria-selected={docTab === "fields"}
+                          aria-selected={srcTab === "fields"}
                           onClick={() => setDocTab("fields")}
                           className={cn(
                             "inline-flex h-6 items-center gap-1.5 rounded-[5px] px-2.5 text-[11px] font-medium transition-colors",
-                            docTab === "fields" ? "bg-panel text-tx shadow-xs" : "text-tx3 hover:text-tx"
+                            srcTab === "fields" ? "bg-panel text-tx shadow-xs" : "text-tx3 hover:text-tx"
                           )}
                         >
                           <FileText size={12} strokeWidth={1.7} />
@@ -743,7 +836,7 @@ export function ReviewView() {
                         </button>
                       </div>
                       <span className="flex-1" />
-                      {docTab === "fields" && (
+                      {srcTab === "fields" && (
                         editing ? (
                           <>
                             <Button size="sm" onClick={cancelEdit} disabled={busy}>
@@ -766,12 +859,24 @@ export function ReviewView() {
                       )}
                     </div>
 
-                    {docTab === "preview" ? (
+                    {srcTab === "preview" ? (
                       <div className="overflow-hidden rounded-[8px] border border-line bg-bg/70">
                         <div className="flex flex-wrap items-center gap-1.5 border-b border-line bg-panel2/50 px-3 py-2">
                           <span className="min-w-0 flex-1 truncate text-[12px] font-semibold text-tx" title={srcTitle}>
                             {srcTitle}
                           </span>
+                          {baseline && baseline.kind === "source_code" && (
+                            <button
+                              type="button"
+                              onClick={() => setDocTab("diff")}
+                              className="inline-flex items-center gap-1 rounded border border-accent/35 bg-accent/10 px-1.5 py-0.5 text-[10px] font-medium text-accent hover:bg-accent/18"
+                            >
+                              <GitCompareArrows size={10} />
+                              {baseline.match_kind === "exact"
+                                ? tr("对比已有 v{0}", baseline.version)
+                                : tr("对比同站点 v{0}", baseline.version)}
+                            </button>
+                          )}
                           {isDirty && <Pill tone="warn">{tr("未保存草稿")}</Pill>}
                           {srcSite && <Pill tone="idle">{srcSite}</Pill>}
                           <Pill tone="idle">{srcFile}</Pill>
@@ -809,6 +914,31 @@ export function ReviewView() {
                         <pre className="max-h-[420px] overflow-auto px-4 py-3 font-mono text-[11px] leading-[1.6] text-tx">
                           {srcCode || tr("（源码为空）")}
                         </pre>
+                      </div>
+                    ) : srcTab === "diff" && baseline && baseline.kind === "source_code" ? (
+                      <div className="flex flex-col gap-2" data-review-baseline-diff>
+                        <div className="flex flex-wrap items-center gap-2 rounded-[8px] border border-line bg-panel2/50 px-3 py-2 text-[11px]">
+                          <GitCompareArrows size={13} className="shrink-0 text-accent" aria-hidden="true" />
+                          <span className="min-w-0 flex-1 truncate text-tx2">
+                            {baseline.match_kind === "exact"
+                              ? tr("对比已有版本：{0} (v{1})", baseline.title || baseline.filename || baseline.id, baseline.version)
+                              : tr("对比同站点最近版本：{0} (v{1})", baseline.title || baseline.filename || baseline.id, baseline.version)}
+                          </span>
+                          <button
+                            type="button"
+                            onClick={() => useUi.getState().openSource(baseline.id)}
+                            className="inline-flex shrink-0 items-center gap-1 rounded border border-line bg-bg/80 px-2 py-0.5 text-[10px] text-tx2 hover:border-line-strong hover:text-tx"
+                          >
+                            {tr("查看原版本")}
+                            <ExternalLink size={10} />
+                          </button>
+                        </div>
+                        <TextDiffView
+                          oldText={baseline.code ?? ""}
+                          newText={srcCode}
+                          oldLabel={`${baseline.filename || baseline.title} (v${baseline.version})`}
+                          newLabel={`${srcFile} (${tr("本次提案")})`}
+                        />
                       </div>
                     ) : (
                       <div className="grid grid-cols-1 gap-1.5">
@@ -862,6 +992,9 @@ export function ReviewView() {
                 const docConfidence = (payloadDraft.confidence || String(selected.payload?.confidence ?? "medium")).toLowerCase();
                 const docTags = parseTagsInput(payloadDraft.tags);
                 const docBody = payloadDraft.body_md ?? String(selected.payload?.body_md ?? "");
+                const hasDocBaseline = Boolean(baseline && baseline.kind === "document");
+                const effectiveDocTab: "preview" | "diff" | "fields" =
+                  docTab === "diff" && !hasDocBaseline ? "preview" : docTab;
                 return (
                   <div className="mb-2.5 flex flex-col gap-2">
                     <div className="flex flex-wrap items-center gap-2">
@@ -873,24 +1006,43 @@ export function ReviewView() {
                         <button
                           type="button"
                           role="tab"
-                          aria-selected={docTab === "preview"}
+                          aria-selected={effectiveDocTab === "preview"}
                           onClick={() => setDocTab("preview")}
                           className={cn(
                             "inline-flex h-6 items-center gap-1.5 rounded-[5px] px-2.5 text-[11px] font-medium transition-colors",
-                            docTab === "preview" ? "bg-panel text-tx shadow-xs" : "text-tx3 hover:text-tx"
+                            effectiveDocTab === "preview" ? "bg-panel text-tx shadow-xs" : "text-tx3 hover:text-tx"
                           )}
                         >
                           <FileText size={12} strokeWidth={1.7} />
                           {tr("文档预览")}
                         </button>
+                        {hasDocBaseline && baseline && (
+                          <button
+                            type="button"
+                            role="tab"
+                            data-review-diff-tab
+                            aria-selected={effectiveDocTab === "diff"}
+                            onClick={() => setDocTab("diff")}
+                            className={cn(
+                              "inline-flex h-6 items-center gap-1.5 rounded-[5px] px-2.5 text-[11px] font-medium transition-colors",
+                              effectiveDocTab === "diff" ? "bg-panel text-tx shadow-xs" : "text-tx3 hover:text-tx"
+                            )}
+                          >
+                            <GitCompareArrows size={12} strokeWidth={1.7} />
+                            {tr("版本对比")}
+                            <span className="rounded bg-accent/12 px-1 font-mono text-[9.5px] text-accent">
+                              v{baseline.version}
+                            </span>
+                          </button>
+                        )}
                         <button
                           type="button"
                           role="tab"
-                          aria-selected={docTab === "fields"}
+                          aria-selected={effectiveDocTab === "fields"}
                           onClick={() => setDocTab("fields")}
                           className={cn(
                             "inline-flex h-6 items-center gap-1.5 rounded-[5px] px-2.5 text-[11px] font-medium transition-colors",
-                            docTab === "fields" ? "bg-panel text-tx shadow-xs" : "text-tx3 hover:text-tx"
+                            effectiveDocTab === "fields" ? "bg-panel text-tx shadow-xs" : "text-tx3 hover:text-tx"
                           )}
                         >
                           <Code2 size={12} strokeWidth={1.7} />
@@ -898,39 +1050,53 @@ export function ReviewView() {
                         </button>
                       </div>
                       <span className="flex-1" />
-                      {docTab === "preview" ? (
+                      {effectiveDocTab === "preview" ? (
                         <Button size="sm" onClick={() => setPreviewModalOpen(true)}>
                           <Maximize2 size={12} strokeWidth={1.7} />
                           {tr("全屏预览")}
                         </Button>
-                      ) : editing ? (
-                        <>
-                          <Button size="sm" onClick={cancelEdit} disabled={busy}>
-                            {tr("取消")}
+                      ) : effectiveDocTab === "fields" ? (
+                        editing ? (
+                          <>
+                            <Button size="sm" onClick={cancelEdit} disabled={busy}>
+                              {tr("取消")}
+                            </Button>
+                            <Button
+                              size="sm"
+                              variant="primary"
+                              onClick={savePayload}
+                              disabled={busy || unresolvedConflicts.length > 0}
+                              title={unresolvedConflicts.length > 0 ? tr("请先解决同字段冲突后再保存") : undefined}
+                            >
+                              {tr("保存载荷")}
+                            </Button>
+                          </>
+                        ) : (
+                          <Button size="sm" onClick={() => setEditing(true)}>
+                            {tr("编辑")}
                           </Button>
-                          <Button
-                            size="sm"
-                            variant="primary"
-                            onClick={savePayload}
-                            disabled={busy || unresolvedConflicts.length > 0}
-                            title={unresolvedConflicts.length > 0 ? tr("请先解决同字段冲突后再保存") : undefined}
-                          >
-                            {tr("保存载荷")}
-                          </Button>
-                        </>
-                      ) : (
-                        <Button size="sm" onClick={() => setEditing(true)}>
-                          {tr("编辑")}
-                        </Button>
-                      )}
+                        )
+                      ) : null}
                     </div>
 
-                    {docTab === "preview" ? (
+                    {effectiveDocTab === "preview" ? (
                       <div className="overflow-hidden rounded-[8px] border border-line bg-bg/70">
                         <div className="flex flex-wrap items-center gap-1.5 border-b border-line bg-panel2/50 px-3 py-2">
                           <span className="min-w-0 flex-1 truncate text-[12px] font-semibold text-tx" title={docTitle}>
                             {docTitle}
                           </span>
+                          {baseline && baseline.kind === "document" && (
+                            <button
+                              type="button"
+                              onClick={() => setDocTab("diff")}
+                              className="inline-flex items-center gap-1 rounded border border-accent/35 bg-accent/10 px-1.5 py-0.5 text-[10px] font-medium text-accent hover:bg-accent/18"
+                            >
+                              <GitCompareArrows size={10} />
+                              {baseline.match_kind === "exact"
+                                ? tr("对比已有 v{0}", baseline.version)
+                                : tr("对比同站点 v{0}", baseline.version)}
+                            </button>
+                          )}
                           {isDirty && <Pill tone="warn">{tr("未保存草稿")}</Pill>}
                           {docSite && <Pill tone="idle">{docSite}</Pill>}
                           <Pill tone={CONFIDENCE_TONE[docConfidence] ?? "idle"}>
@@ -957,6 +1123,31 @@ export function ReviewView() {
                         <div className="max-h-[380px] overflow-auto px-4 py-3 text-[12px] leading-[1.75] text-tx">
                           <DocMarkdown text={docBody || tr("_（正文为空）_")} />
                         </div>
+                      </div>
+                    ) : effectiveDocTab === "diff" && baseline && baseline.kind === "document" ? (
+                      <div className="flex flex-col gap-2" data-review-baseline-diff>
+                        <div className="flex flex-wrap items-center gap-2 rounded-[8px] border border-line bg-panel2/50 px-3 py-2 text-[11px]">
+                          <GitCompareArrows size={13} className="shrink-0 text-accent" aria-hidden="true" />
+                          <span className="min-w-0 flex-1 truncate text-tx2">
+                            {baseline.match_kind === "exact"
+                              ? tr("对比已有版本：{0} (v{1})", baseline.title || baseline.id, baseline.version)
+                              : tr("对比同站点最近版本：{0} (v{1})", baseline.title || baseline.id, baseline.version)}
+                          </span>
+                          <button
+                            type="button"
+                            onClick={() => useUi.getState().openDocument(baseline.id)}
+                            className="inline-flex shrink-0 items-center gap-1 rounded border border-line bg-bg/80 px-2 py-0.5 text-[10px] text-tx2 hover:border-line-strong hover:text-tx"
+                          >
+                            {tr("查看原版本")}
+                            <ExternalLink size={10} />
+                          </button>
+                        </div>
+                        <TextDiffView
+                          oldText={baseline.body_md ?? ""}
+                          newText={docBody}
+                          oldLabel={`${baseline.title} (v${baseline.version})`}
+                          newLabel={`${docTitle} (${tr("本次提案")})`}
+                        />
                       </div>
                     ) : (
                       <div className="grid grid-cols-1 gap-1.5">

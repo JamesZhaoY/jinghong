@@ -1597,6 +1597,7 @@ class ActiveRunState:
     persist_retry_task: asyncio.Task[Any] | None = None
     checkpoint: dict[str, Any] = field(default_factory=dict)
     workflow_plan: dict[str, Any] = field(default_factory=dict)
+    event_seq: int = 0
     tools_executed: bool = False
     validation_passed: bool = False
     validation_attempted: bool = False
@@ -3229,10 +3230,23 @@ class AgentOrchestrator:
             await asyncio.sleep(0.01)
         return True, ""
 
+    @staticmethod
+    def _next_event_seq_seed(events: list[dict[str, Any]]) -> int:
+        max_seq = 0
+        for ev in events:
+            if isinstance(ev, dict):
+                raw_seq = ev.get("event_seq")
+                if isinstance(raw_seq, int) and not isinstance(raw_seq, bool) and raw_seq > max_seq:
+                    max_seq = raw_seq
+        return max(max_seq, len(events))
+
     def _record_event(self, run: ActiveRunState, kind: str, payload: dict[str, Any]) -> None:
         if run.deleted:
             return
-        entry = {"ts": time.time(), "run_id": run.run_id, "kind": kind, **payload}
+        if run.event_seq < len(run.events):
+            run.event_seq = self._next_event_seq_seed(run.events)
+        run.event_seq += 1
+        entry = {"ts": time.time(), "run_id": run.run_id, "kind": kind, **payload, "event_seq": run.event_seq}
         run.events.append(entry)
         if len(run.events) > 600:
             # Trim in place: a worker thread may be iterating this list to persist a
@@ -3320,6 +3334,7 @@ class AgentOrchestrator:
             is_new_run = saved is None
             initial_title = saved["title"] if saved else build_default_run_title(effective_prompt)
             saved_usage = saved.get("usage") if saved and isinstance(saved.get("usage"), dict) else {}
+            saved_events = list(saved.get("events") or []) if saved else []
             run = ActiveRunState(
                 run_id=rid,
                 title=initial_title,
@@ -3327,9 +3342,10 @@ class AgentOrchestrator:
                 status="running",
                 folder_id=str(saved.get("folder_id") or "") if saved else (folder_id or "").strip(),
                 messages=saved["messages"] if saved else [],
-                events=saved["events"] if saved else [],
+                events=saved_events,
                 checkpoint=saved.get("checkpoint") or {} if saved else {},
                 workflow_plan=saved.get("workflow_plan") or {} if saved else {},
+                event_seq=self._next_event_seq_seed(saved_events),
             )
             if saved_usage:
                 for uk in ("prompt_tokens", "completion_tokens", "cached_tokens", "calls", "last_turn_prompt_tokens"):
@@ -4147,10 +4163,12 @@ class AgentOrchestrator:
                 recovery_note = "服务重启导致任务中断；未自动重放操作。外部副作用状态未知，继续前请检查实时状态。"
                 recovery_hint = "继续前请先核对外部实时状态，确认无误后再输入「继续」。"
                 evs = list(full.get("events") or [])
+                seq_seed = self._next_event_seq_seed(evs)
                 evs.append(
                     {
                         "ts": time.time(),
                         "run_id": row["id"],
+                        "event_seq": seq_seed + 1,
                         "kind": "recovery_interrupted",
                         "status": "stopped",
                         "stop_code": "server_restarted",
@@ -4163,6 +4181,7 @@ class AgentOrchestrator:
                     {
                         "ts": time.time(),
                         "run_id": row["id"],
+                        "event_seq": seq_seed + 2,
                         "kind": "status_change",
                         "status": "stopped",
                         "stop_code": "server_restarted",
@@ -4322,17 +4341,19 @@ class AgentOrchestrator:
             raise KeyError(f"Run not found: {run_id}")
         evs = list(saved.get("events") or [])
         stop_reason = "已由操作员手动停止任务。"
-        stop_ev = {
-            "ts": time.time(),
-            "run_id": run_id,
-            "kind": "status_change",
-            "status": "stopped",
-            "stop_code": "user_stopped",
-            "reason": stop_reason,
-            "note": stop_reason,
-            "hint": "可输入「继续」从当前进度恢复执行。",
-        }
         if saved.get("status") != "stopped":
+            seq_seed = self._next_event_seq_seed(evs)
+            stop_ev = {
+                "ts": time.time(),
+                "run_id": run_id,
+                "kind": "status_change",
+                "status": "stopped",
+                "stop_code": "user_stopped",
+                "reason": stop_reason,
+                "note": stop_reason,
+                "hint": "可输入「继续」从当前进度恢复执行。",
+                "event_seq": seq_seed + 1,
+            }
             evs.append(stop_ev)
             self.store.save_agent_run(
                 run_id,
@@ -4342,7 +4363,7 @@ class AgentOrchestrator:
                 messages=saved.get("messages") or [],
                 events=evs,
             )
-        self._broadcast("agent_event", stop_ev)
+            self._broadcast("agent_event", stop_ev)
         return {"run_id": run_id, "status": "stopped", "stop_code": "user_stopped", "reason": stop_reason}
 
     def update_run_meta(

@@ -5402,3 +5402,320 @@ class HostStateStore:
                 "UPDATE source_scripts SET last_run_status = 'stopped' WHERE last_run_status = 'running'"
             )
             return int(cur.rowcount or 0)
+
+    @staticmethod
+    def _escape_like(text: str) -> str:
+        return text.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+
+    def global_search(self, query: str, *, limit: int = 6) -> dict[str, Any]:
+        """Cross-entity search across runs, documents, source scripts, and vault metadata.
+
+        Strictly never queries, matches, or returns `secret_enc` or plaintext secrets.
+        """
+        kw = (query or "").strip()[:120]
+        capped = max(1, min(int(limit or 6), 20))
+        if not kw:
+            return {"query": "", "runs": [], "documents": [], "sources": [], "vault": []}
+
+        like_pat = f"%{self._escape_like(kw)}%"
+        with self._lock, self._connect() as conn:
+            run_rows = conn.execute(
+                """
+                SELECT id, title, status, folder_id, is_pinned, updated_at
+                FROM agent_runs
+                WHERE is_archived = 0
+                  AND (title LIKE ? ESCAPE '\\' OR id LIKE ? ESCAPE '\\')
+                ORDER BY is_pinned DESC, updated_at DESC
+                LIMIT ?
+                """,
+                (like_pat, like_pat, capped),
+            ).fetchall()
+
+            doc_rows = conn.execute(
+                """
+                SELECT id, site, title, summary, version, updated_at
+                FROM research_documents
+                WHERE title LIKE ? ESCAPE '\\'
+                   OR site LIKE ? ESCAPE '\\'
+                   OR summary LIKE ? ESCAPE '\\'
+                   OR EXISTS (SELECT 1 FROM json_each(tags_json) WHERE value LIKE ? ESCAPE '\\')
+                ORDER BY updated_at DESC
+                LIMIT ?
+                """,
+                (like_pat, like_pat, like_pat, like_pat, capped),
+            ).fetchall()
+
+            src_rows = conn.execute(
+                """
+                SELECT id, site, title, filename, language, version, updated_at
+                FROM source_scripts
+                WHERE title LIKE ? ESCAPE '\\'
+                   OR site LIKE ? ESCAPE '\\'
+                   OR filename LIKE ? ESCAPE '\\'
+                   OR description LIKE ? ESCAPE '\\'
+                   OR EXISTS (SELECT 1 FROM json_each(tags_json) WHERE value LIKE ? ESCAPE '\\')
+                ORDER BY updated_at DESC
+                LIMIT ?
+                """,
+                (like_pat, like_pat, like_pat, like_pat, like_pat, capped),
+            ).fetchall()
+
+            # Deliberately omit `secret_enc` from SELECT and WHERE so secrets are never touched.
+            vault_rows = conn.execute(
+                """
+                SELECT id, site, kind, label, account, meta_json, status, updated_at
+                FROM vault_entries
+                WHERE label LIKE ? ESCAPE '\\'
+                   OR site LIKE ? ESCAPE '\\'
+                   OR account LIKE ? ESCAPE '\\'
+                   OR note LIKE ? ESCAPE '\\'
+                   OR json_extract(meta_json, '$.brand') LIKE ? ESCAPE '\\'
+                   OR json_extract(meta_json, '$.last4') LIKE ? ESCAPE '\\'
+                ORDER BY updated_at DESC
+                LIMIT ?
+                """,
+                (like_pat, like_pat, like_pat, like_pat, like_pat, like_pat, capped),
+            ).fetchall()
+
+        vault_items: list[dict[str, Any]] = []
+        for r in vault_rows:
+            kind = str(r["kind"] or "account")
+            entry: dict[str, Any] = {
+                "id": str(r["id"]),
+                "site": str(r["site"] or ""),
+                "kind": kind,
+                "label": str(r["label"] or ""),
+                "account": str(r["account"] or ""),
+                "status": str(r["status"] or "active"),
+                "updated_at": float(r["updated_at"] or 0.0),
+            }
+            if kind == "bank_card":
+                meta = self._json_load(r["meta_json"], {})
+                if isinstance(meta, dict):
+                    entry["card_info"] = {
+                        "masked_number": str(meta.get("masked_number") or "•••• ••••"),
+                        "last4": str(meta.get("last4") or ""),
+                        "expiry": str(meta.get("expiry") or ""),
+                        "brand": str(meta.get("brand") or ""),
+                        "has_cvv": bool(meta.get("has_cvv")),
+                    }
+            vault_items.append(entry)
+
+        return {
+            "query": kw,
+            "runs": [
+                {
+                    "id": str(r["id"]),
+                    "title": str(r["title"] or ""),
+                    "status": str(r["status"] or "idle"),
+                    "folder_id": str(r["folder_id"] or ""),
+                    "is_pinned": bool(r["is_pinned"]),
+                    "updated_at": float(r["updated_at"] or 0.0),
+                }
+                for r in run_rows
+            ],
+            "documents": [
+                {
+                    "id": str(r["id"]),
+                    "site": str(r["site"] or ""),
+                    "title": str(r["title"] or ""),
+                    "summary": str(r["summary"] or "")[:160],
+                    "version": int(r["version"] or 1),
+                    "updated_at": float(r["updated_at"] or 0.0),
+                }
+                for r in doc_rows
+            ],
+            "sources": [
+                {
+                    "id": str(r["id"]),
+                    "site": str(r["site"] or ""),
+                    "title": str(r["title"] or ""),
+                    "filename": str(r["filename"] or ""),
+                    "language": str(r["language"] or "python"),
+                    "version": int(r["version"] or 1),
+                    "updated_at": float(r["updated_at"] or 0.0),
+                }
+                for r in src_rows
+            ],
+            "vault": vault_items,
+        }
+
+    _GENERIC_SOURCE_FILENAMES = frozenset({
+        "script.py",
+        "main.py",
+        "index.js",
+        "script.sh",
+        "script.js",
+        "script.ts",
+        "script.txt",
+    })
+
+    def get_proposal_baseline(self, proposal_id: str) -> dict[str, Any] | None:
+        """Return the closest existing archived document/source version for read-only diff review.
+
+        Always returns None for credential proposals so secrets are never compared or exposed.
+        Raises KeyError when the proposal itself does not exist.
+        """
+        with self._lock, self._connect() as conn:
+            row = conn.execute(
+                """
+                SELECT id, kind, title, site, payload_json, status, target_id, reviewed_at
+                FROM approval_proposals
+                WHERE id = ?
+                """,
+                (proposal_id,),
+            ).fetchone()
+            if not row:
+                raise KeyError(proposal_id)
+
+            kind = str(row["kind"] or "")
+            if kind not in ("document", "source_code"):
+                return None
+
+            payload = self._json_load(row["payload_json"], {})
+            if not isinstance(payload, dict):
+                payload = {}
+            is_approved = str(row["status"] or "") == "approved"
+            exclude_id = str(row["target_id"] or "").strip() if is_approved else ""
+            reviewed_cutoff = (
+                float(row["reviewed_at"])
+                if is_approved and row["reviewed_at"] is not None
+                else None
+            )
+            cutoff_sql = " AND created_at <= ?" if reviewed_cutoff is not None else ""
+            cutoff_params: tuple[Any, ...] = (reviewed_cutoff,) if reviewed_cutoff is not None else ()
+
+            raw_site = str(payload.get("site") or row["site"] or "").strip()
+            site = normalize_document_site(raw_site) or raw_site
+
+            if kind == "document":
+                title = str(payload.get("title") or row["title"] or "").strip()
+                doc = None
+                match_kind = "exact"
+                if title and site:
+                    doc = conn.execute(
+                        f"""
+                        SELECT id, site, title, summary, body_md, tags_json, version, updated_at
+                        FROM research_documents
+                        WHERE LOWER(site) = LOWER(?) AND LOWER(title) = LOWER(?) AND id != ?{cutoff_sql}
+                        ORDER BY updated_at DESC, version DESC
+                        LIMIT 1
+                        """,
+                        (site, title, exclude_id, *cutoff_params),
+                    ).fetchone()
+                elif title:
+                    doc = conn.execute(
+                        f"""
+                        SELECT id, site, title, summary, body_md, tags_json, version, updated_at
+                        FROM research_documents
+                        WHERE site = '' AND LOWER(title) = LOWER(?) AND id != ?{cutoff_sql}
+                        ORDER BY updated_at DESC, version DESC
+                        LIMIT 1
+                        """,
+                        (title, exclude_id, *cutoff_params),
+                    ).fetchone()
+                if not doc and site:
+                    match_kind = "same_site"
+                    doc = conn.execute(
+                        f"""
+                        SELECT id, site, title, summary, body_md, tags_json, version, updated_at
+                        FROM research_documents
+                        WHERE LOWER(site) = LOWER(?) AND id != ?{cutoff_sql}
+                        ORDER BY updated_at DESC, version DESC
+                        LIMIT 1
+                        """,
+                        (site, exclude_id, *cutoff_params),
+                    ).fetchone()
+                if not doc:
+                    return None
+                return {
+                    "kind": "document",
+                    "match_kind": match_kind,
+                    "id": str(doc["id"]),
+                    "site": str(doc["site"] or ""),
+                    "title": str(doc["title"] or ""),
+                    "summary": str(doc["summary"] or ""),
+                    "body_md": str(doc["body_md"] or ""),
+                    "tags": self._json_load(doc["tags_json"], []),
+                    "version": int(doc["version"] or 1),
+                    "updated_at": float(doc["updated_at"] or 0.0),
+                }
+
+            # kind == "source_code"
+            title = str(payload.get("title") or row["title"] or "").strip()
+            filename = str(payload.get("filename") or "").strip()
+            is_generic_filename = filename.lower() in self._GENERIC_SOURCE_FILENAMES
+            src = None
+            match_kind = "exact"
+            if site and filename and not is_generic_filename:
+                src = conn.execute(
+                    f"""
+                    SELECT id, site, title, filename, language, description, code, tags_json, version, updated_at
+                    FROM source_scripts
+                    WHERE LOWER(site) = LOWER(?) AND LOWER(filename) = LOWER(?) AND id != ?{cutoff_sql}
+                    ORDER BY updated_at DESC, version DESC
+                    LIMIT 1
+                    """,
+                    (site, filename, exclude_id, *cutoff_params),
+                ).fetchone()
+            elif filename and not site and not is_generic_filename:
+                src = conn.execute(
+                    f"""
+                    SELECT id, site, title, filename, language, description, code, tags_json, version, updated_at
+                    FROM source_scripts
+                    WHERE site = '' AND LOWER(filename) = LOWER(?) AND id != ?{cutoff_sql}
+                    ORDER BY updated_at DESC, version DESC
+                    LIMIT 1
+                    """,
+                    (filename, exclude_id, *cutoff_params),
+                ).fetchone()
+            if not src and title and site:
+                src = conn.execute(
+                    f"""
+                    SELECT id, site, title, filename, language, description, code, tags_json, version, updated_at
+                    FROM source_scripts
+                    WHERE LOWER(site) = LOWER(?) AND LOWER(title) = LOWER(?) AND id != ?{cutoff_sql}
+                    ORDER BY updated_at DESC, version DESC
+                    LIMIT 1
+                    """,
+                    (site, title, exclude_id, *cutoff_params),
+                ).fetchone()
+            elif not src and title and not site:
+                src = conn.execute(
+                    f"""
+                    SELECT id, site, title, filename, language, description, code, tags_json, version, updated_at
+                    FROM source_scripts
+                    WHERE site = '' AND LOWER(title) = LOWER(?) AND id != ?{cutoff_sql}
+                    ORDER BY updated_at DESC, version DESC
+                    LIMIT 1
+                    """,
+                    (title, exclude_id, *cutoff_params),
+                ).fetchone()
+            if not src and site:
+                match_kind = "same_site"
+                src = conn.execute(
+                    f"""
+                    SELECT id, site, title, filename, language, description, code, tags_json, version, updated_at
+                    FROM source_scripts
+                    WHERE LOWER(site) = LOWER(?) AND id != ?{cutoff_sql}
+                    ORDER BY updated_at DESC, version DESC
+                    LIMIT 1
+                    """,
+                    (site, exclude_id, *cutoff_params),
+                ).fetchone()
+            if not src:
+                return None
+            return {
+                "kind": "source_code",
+                "match_kind": match_kind,
+                "id": str(src["id"]),
+                "site": str(src["site"] or ""),
+                "title": str(src["title"] or ""),
+                "filename": str(src["filename"] or ""),
+                "language": str(src["language"] or "python"),
+                "description": str(src["description"] or ""),
+                "code": str(src["code"] or ""),
+                "tags": self._json_load(src["tags_json"], []),
+                "version": int(src["version"] or 1),
+                "updated_at": float(src["updated_at"] or 0.0),
+            }
