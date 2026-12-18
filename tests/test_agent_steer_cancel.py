@@ -224,6 +224,7 @@ def test_cancel_steer_does_not_leak_reference_grants(tmp_path: Path) -> None:
             content="只看这个文档",
             reference_targets=[{"id": doc["id"], "kind": "document"}],
         )
+        assert s_doc["queued"] == 2
         assert doc["id"] not in run.reference_picks
 
         cancelled = orch.cancel_steer(run_id, s_vault["steer_id"])
