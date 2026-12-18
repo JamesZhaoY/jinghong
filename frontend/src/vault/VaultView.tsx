@@ -7,7 +7,7 @@ import type { BankCardSecret, VaultEntry } from "@/lib/types";
 import { copyAsyncText, copyText, fmtDay } from "@/lib/format";
 import { toast } from "@/stores/toast";
 import { useUi } from "@/stores/ui";
-import { Button, EmptyState, IconButton, Input, Pill, Segment, Textarea } from "@/components/ui/primitives";
+import { Button, EmptyState, IconButton, Input, Pill, Segment, Select, Textarea } from "@/components/ui/primitives";
 import { Dialog, useConfirm } from "@/components/ui/Dialog";
 import { SecretCell, useSecretReveal } from "@/components/SecretReveal";
 import { TotpCodeCell } from "@/components/TotpCodeCell";
@@ -795,37 +795,27 @@ export function VaultView() {
                   placeholder={form.kind === "bank_card" ? tr("发卡行或适用站点（如 stripe.com / 招商银行）") : "example.com"}
                 />
               </label>
-              <label className="flex flex-col gap-1">
+              <div className="flex flex-col gap-1">
                 <span className="text-[10px] text-tx3">{tr("类型")}</span>
-                <select
-                  className="h-[29px] rounded-md border border-line-strong bg-bg px-2 text-[11.5px]"
+                <Select
                   value={form.kind}
-                  onChange={(e) => {
+                  onChange={(v) => {
                     setShowCardNumInput(false);
-                    setForm({ ...form, kind: e.target.value as VaultKind });
+                    setForm({ ...form, kind: v as VaultKind });
                   }}
-                >
-                  {VAULT_KINDS.map((k) => (
-                    <option key={k} value={k}>
-                      {KIND_LABEL[k]}
-                    </option>
-                  ))}
-                </select>
-              </label>
-              <label className="flex flex-col gap-1">
+                  ariaLabel={tr("类型")}
+                  options={VAULT_KINDS.map((k) => ({ value: k, label: KIND_LABEL[k] }))}
+                />
+              </div>
+              <div className="flex flex-col gap-1">
                 <span className="text-[10px] text-tx3">{tr("状态")}</span>
-                <select
-                  className="h-[29px] rounded-md border border-line-strong bg-bg px-2 text-[11.5px]"
+                <Select
                   value={form.status}
-                  onChange={(e) => setForm({ ...form, status: e.target.value as VaultStatus })}
-                >
-                  {VAULT_STATUSES.map((s) => (
-                    <option key={s} value={s}>
-                      {STATUS_LABEL[s]}
-                    </option>
-                  ))}
-                </select>
-              </label>
+                  onChange={(v) => setForm({ ...form, status: v as VaultStatus })}
+                  ariaLabel={tr("状态")}
+                  options={VAULT_STATUSES.map((s) => ({ value: s, label: STATUS_LABEL[s] }))}
+                />
+              </div>
               <label className="col-span-2 flex flex-col gap-1">
                 <span className="text-[10px] text-tx3">{tr("条目名称")}</span>
                 <Input

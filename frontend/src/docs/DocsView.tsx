@@ -8,7 +8,7 @@ import type { DocEntry } from "@/lib/types";
 import { fmtDay } from "@/lib/format";
 import { toast } from "@/stores/toast";
 import { useUi } from "@/stores/ui";
-import { Button, EmptyState, IconButton, Input, Pill, Textarea } from "@/components/ui/primitives";
+import { Button, EmptyState, IconButton, Input, Pill, Select, Textarea } from "@/components/ui/primitives";
 import { Dialog, useConfirm } from "@/components/ui/Dialog";
 import { siteInitial } from "@/vault/vaultMeta";
 
@@ -537,20 +537,19 @@ export function DocsView() {
                 <span className="text-[10px] text-tx3">{tr("站点")}</span>
                 <Input value={editor.site} onChange={(e) => setEditor({ ...editor, site: e.target.value })} placeholder="example.com" />
               </label>
-              <label className="flex flex-col gap-1">
+              <div className="flex flex-col gap-1">
                 <span className="text-[10px] text-tx3">{tr("置信度")}</span>
-                <select
-                  className="h-[29px] rounded-md border border-line-strong bg-bg px-2 text-[11.5px]"
+                <Select
                   value={editor.confidence}
-                  onChange={(e) =>
-                    setEditor({ ...editor, confidence: e.target.value as "low" | "medium" | "high" })
-                  }
-                >
-                  <option value="low">{tr("低")}</option>
-                  <option value="medium">{tr("中")}</option>
-                  <option value="high">{tr("高")}</option>
-                </select>
-              </label>
+                  onChange={(v) => setEditor({ ...editor, confidence: v as "low" | "medium" | "high" })}
+                  ariaLabel={tr("置信度")}
+                  options={[
+                    { value: "low", label: tr("低") },
+                    { value: "medium", label: tr("中") },
+                    { value: "high", label: tr("高") },
+                  ]}
+                />
+              </div>
               <label className="col-span-2 flex flex-col gap-1">
                 <span className="text-[10px] text-tx3">{tr("标题")}</span>
                 <Input value={editor.title} onChange={(e) => setEditor({ ...editor, title: e.target.value })} placeholder={tr("例如：登录接口分析与验证流程")} />

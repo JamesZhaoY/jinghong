@@ -1604,4 +1604,7 @@ export const english = {
   "确认替换": "Replace keys",
   "显示密钥": "Show keys",
   "隐藏密钥": "Hide keys",
+  "请选择": "Select…",
+  "搜索选项…": "Search options…",
+  "无匹配项": "No matching options",
 } as const;

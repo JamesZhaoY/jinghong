@@ -539,7 +539,7 @@ export function HitlCard({
                 type="button"
                 disabled={disabled || !canSubmitChoice}
                 onClick={submitChoice}
-                className="inline-flex h-7 items-center gap-1 rounded-[7px] bg-accent px-3 text-[11.5px] font-semibold text-[#0b0c16] hover:brightness-105 disabled:opacity-45"
+                className="inline-flex h-7 items-center gap-1 rounded-[7px] bg-accent px-3 text-[11.5px] font-semibold text-[color:var(--btn-primary-fg)] hover:brightness-105 disabled:opacity-45"
               >
                 <Check size={12} />
                 {hitl.submitLabel || (kind === "multi_choice" ? tr("提交所选") : tr("确认选择"))}
@@ -551,7 +551,7 @@ export function HitlCard({
                 type="button"
                 disabled={disabled || !freeInput.trim()}
                 onClick={submitFreeInput}
-                className="inline-flex h-7 items-center gap-1 rounded-[7px] bg-accent px-3 text-[11.5px] font-semibold text-[#0b0c16] hover:brightness-105 disabled:opacity-45"
+                className="inline-flex h-7 items-center gap-1 rounded-[7px] bg-accent px-3 text-[11.5px] font-semibold text-[color:var(--btn-primary-fg)] hover:brightness-105 disabled:opacity-45"
               >
                 <Check size={12} />
                 {hitl.submitLabel || tr("提交并继续")}

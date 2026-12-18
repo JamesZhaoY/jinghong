@@ -26,6 +26,10 @@
   --teal: #3ecfb2; --teal-soft: rgba(62,207,178,.12);
   --amber: #e3a54a; --amber-soft: rgba(227,165,74,.13);
   --red: #e2607a; --red-soft: rgba(226,96,122,.12);
+  --btn-primary-bg: linear-gradient(180deg,#8794f5,#6f7de9);
+  --btn-primary-fg: #0b0c16;
+  --scrollbar-thumb: rgba(255,255,255,.14);
+  --scrollbar-thumb-hover: rgba(255,255,255,.26);
   --mono: "SF Mono", ui-monospace, Menlo, Consolas, monospace;
   color-scheme: dark;
 }
@@ -38,6 +42,10 @@
   --teal: #0d9d84; --teal-soft: rgba(13,157,132,.10);
   --amber: #a9741a; --amber-soft: rgba(169,116,26,.12);
   --red: #c33a56; --red-soft: rgba(195,58,86,.10);
+  --btn-primary-bg: linear-gradient(180deg,#5b67e1,#4854cc);
+  --btn-primary-fg: #ffffff;
+  --scrollbar-thumb: rgba(15,23,42,.16);
+  --scrollbar-thumb-hover: rgba(15,23,42,.30);
   color-scheme: light;
 }
 
@@ -56,8 +64,33 @@ body {
   button { font: inherit; color: inherit; background: none; border: none; cursor: pointer; }
   input, textarea, select { font: inherit; color: inherit; }
 }
-:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+:focus-visible { outline: 1.5px solid color-mix(in srgb, var(--accent) 55%, transparent); outline-offset: 1px; }
 textarea[data-composer]:focus-visible { outline: none; }
+
+/* Unified thin custom scrollbars across dark/light themes (replaces bulky OS default bars) */
+* {
+  scrollbar-width: thin;
+  scrollbar-color: var(--scrollbar-thumb) transparent;
+}
+*::-webkit-scrollbar { width: 6px; height: 6px; }
+*::-webkit-scrollbar-track { background: transparent; }
+*::-webkit-scrollbar-thumb {
+  background: var(--scrollbar-thumb);
+  border-radius: 999px;
+}
+*::-webkit-scrollbar-thumb:hover { background: var(--scrollbar-thumb-hover); }
+*::-webkit-scrollbar-corner { background: transparent; }
+
+/* Remove clunky OS native number input spinners */
+input[type="number"]::-webkit-inner-spin-button,
+input[type="number"]::-webkit-outer-spin-button {
+  -webkit-appearance: none;
+  margin: 0;
+}
+input[type="number"] {
+  -moz-appearance: textfield;
+  appearance: textfield;
+}
 
 @keyframes ring { 0% { transform: scale(.7); opacity: .75 } 70%,100% { transform: scale(1.9); opacity: 0 } }
 @keyframes breath { 0%,100% { opacity: 1 } 50% { opacity: .42 } }

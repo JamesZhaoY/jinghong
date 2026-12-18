@@ -52,7 +52,7 @@ export function Dialog({ open, onClose, title, description, children, footer, wi
       >
         <h3 className="mb-1.5 shrink-0 text-[13px] font-semibold">{title}</h3>
         {description && <p className="shrink-0 text-[11px] leading-relaxed text-tx3">{description}</p>}
-        <div className="min-h-0 flex-1 overflow-y-auto">{children}</div>
+        <div className="min-h-0 flex-1 overflow-y-auto pr-0.5">{children}</div>
         <div className={cn("mt-3 flex shrink-0 justify-end gap-2")}>{footer}</div>
       </div>
     </div>,
@@ -110,7 +110,7 @@ export function useConfirm() {
             type="button"
             className={cn(
               "h-7 rounded-[7px] px-3 text-[11.5px] font-medium text-white",
-              state.tone === "primary" ? "bg-accent text-[#0b0c16]" : "bg-danger"
+              state.tone === "primary" ? "bg-accent text-[color:var(--btn-primary-fg)]" : "bg-danger"
             )}
             onClick={() => {
               state.resolve?.(true);

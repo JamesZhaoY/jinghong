@@ -595,7 +595,7 @@ export function Composer({ runId, draftKey, folderId, text, setText, onStart }: 
               title={tr("发送")}
               disabled={sending || uploadingCount > 0 || resuming || pendingReference || (!text.trim() && readyUploads.length === 0)}
               onClick={() => void send()}
-              className="grid h-[27px] w-[27px] place-items-center rounded-[7px] bg-[linear-gradient(180deg,#8794f5,#6f7de9)] text-[#0b0c16] disabled:opacity-40"
+              className="grid h-[27px] w-[27px] place-items-center rounded-[7px] bg-[image:var(--btn-primary-bg)] text-[color:var(--btn-primary-fg)] disabled:opacity-40"
             >
               <ArrowUp size={14} strokeWidth={1.9} />
             </button>

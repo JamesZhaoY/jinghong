@@ -2,7 +2,7 @@ import { tr } from "@/i18n";
 import { useLocale } from "@/i18n/locale";
 import { useCallback, useEffect, useId, useRef, useState } from "react";
 import { Eye, EyeOff, Gauge, Pencil, Plus, RefreshCw, Star, Trash2 } from "lucide-react";
-import { Button, EmptyState, IconButton, Input, LabeledSwitch, Panel, Pill, Segment } from "@/components/ui/primitives";
+import { Button, EmptyState, IconButton, Input, LabeledSwitch, Panel, Pill, Segment, Select } from "@/components/ui/primitives";
 import { Dialog, useConfirm } from "@/components/ui/Dialog";
 import { useChatProviders } from "@/stores/chatProviders";
 import { toast } from "@/stores/toast";
@@ -798,19 +798,18 @@ export function ProvidersTab() {
             </Button>
           </div>
           {!!models.length && (
-            <label className="flex min-w-0 flex-col gap-1 text-[10px] text-tx3">
-              {tr("从拉取结果选择模型")}
-              <select
+            <div className="flex min-w-0 flex-col gap-1 text-[10px] text-tx3">
+              <span>{tr("从拉取结果选择模型")}</span>
+              <Select
                 value={models.some((model) => model.id === form.model) ? form.model : ""}
-                onChange={(event) => changeModel(event.target.value)}
-                className="h-[29px] w-full min-w-0 rounded-md border border-line-strong bg-bg px-2 font-mono text-[11.5px] text-tx"
-              >
-                <option value="" disabled>{tr("选择模型")}</option>
-                {models.map((model) => (
-                  <option key={model.id} value={model.id}>{model.label || model.id}</option>
-                ))}
-              </select>
-            </label>
+                onChange={(nextModel) => changeModel(nextModel)}
+                options={models.map((model) => ({ value: model.id, label: model.label || model.id }))}
+                placeholder={tr("选择模型")}
+                ariaLabel={tr("从拉取结果选择模型")}
+                searchable
+                mono
+              />
+            </div>
           )}
           {(() => {
             const draftKeys = parseApiKeyLines(form.api_key ?? "");
