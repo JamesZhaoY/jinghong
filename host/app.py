@@ -1903,6 +1903,10 @@ def create_workbench_app(data_dir: Path | None = None) -> FastAPI:
         removed = store.clear_proxies(only_failed=payload.only_failed)
         return {"removed": removed}
 
+    @app.post("/api/proxies/dedupe-exit-ip")
+    async def dedupe_proxies_by_exit_ip() -> dict[str, Any]:
+        return store.dedupe_proxies_by_exit_ip()
+
     @app.post("/api/proxies/{proxy_id}/check")
     async def check_proxy(proxy_id: str) -> dict[str, Any]:
         try:

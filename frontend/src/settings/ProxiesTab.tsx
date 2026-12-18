@@ -1,6 +1,6 @@
 import { tr } from "@/i18n";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { Eraser, Gauge, Plus, RefreshCw, Trash2 } from "lucide-react";
+import { Eraser, Filter, Gauge, Plus, RefreshCw, Trash2 } from "lucide-react";
 import { Button, EmptyState, IconButton, Input, Panel, Pill, Segment, Textarea } from "@/components/ui/primitives";
 import { Dialog, useConfirm } from "@/components/ui/Dialog";
 import { toast } from "@/stores/toast";
@@ -10,6 +10,7 @@ import {
   checkBatch,
   checkOne,
   clearProxies,
+  dedupeProxiesByExitIp,
   importProxies,
   loadProxies,
   removeProxy,
@@ -97,7 +98,15 @@ export function ProxiesTab() {
     const ok = data.proxies.filter((p) => p.status === "ok" || p.status === "ready" || p.status === "active").length;
     const failed = data.proxies.filter((p) => p.status === "error" || p.status === "failed").length;
     const active = data.proxies.find((p) => p.status === "active");
-    return { total, ok, failed, pending: total - ok - failed, active };
+    const seenIps = new Set<string>();
+    let duplicateIps = 0;
+    for (const p of data.proxies) {
+      const ip = (p.last_exit_ip ?? "").trim();
+      if (!ip) continue;
+      if (seenIps.has(ip)) duplicateIps += 1;
+      else seenIps.add(ip);
+    }
+    return { total, ok, failed, pending: total - ok - failed, active, duplicateIps };
   }, [data.proxies]);
 
   async function doImport() {
@@ -159,6 +168,27 @@ export function ProxiesTab() {
     }
   }
 
+  async function doDedupeExitIp() {
+    if (stats.duplicateIps <= 0) {
+      toast(tr("当前已测出口 IP 无重复项"));
+      return;
+    }
+    const ok = await confirm({
+      title: tr("按出口 IP 去重（预计移除 {0} 条）？", stats.duplicateIps),
+      text: tr("每个相同出口 IP 仅保留状态最佳且延迟最低的 1 个节点，未测活节点不受影响。"),
+      okText: tr("确认去重"),
+      tone: "primary",
+    });
+    if (!ok) return;
+    try {
+      const res = await dedupeProxiesByExitIp();
+      toast(tr("去重完成：移除 {0} 条 · 保留 {1} 个独立出口 IP", res.removed, res.unique_ips));
+      await load();
+    } catch (err) {
+      toast(err instanceof Error ? err.message : tr("去重失败"), true);
+    }
+  }
+
   async function doRemove(id: string, label: string) {
     const ok = await confirm({ title: tr("删除 {0}？", label), text: tr("该代理条目会从池中移除。"), okText: tr("删除"), tone: "danger" });
     if (!ok) return;
@@ -190,6 +220,10 @@ export function ProxiesTab() {
             <Button size="sm" onClick={() => void doBatch()} disabled={Boolean(batch?.running)}>
               <Gauge size={12} strokeWidth={1.7} />
               {batch?.running ? tr("测活中…") : tr("全量测活")}
+            </Button>
+            <Button size="sm" onClick={() => void doDedupeExitIp()} disabled={stats.duplicateIps === 0 || Boolean(batch?.running)}>
+              <Filter size={12} strokeWidth={1.7} />
+              {stats.duplicateIps > 0 ? tr("出口 IP 去重 ({0})", stats.duplicateIps) : tr("出口 IP 去重")}
             </Button>
             <Button size="sm" onClick={() => void doClear(true)}>
               <Eraser size={12} strokeWidth={1.7} />

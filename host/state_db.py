@@ -1715,6 +1715,57 @@ class HostStateStore:
                 cur = conn.execute("DELETE FROM proxy_entries WHERE id = ?", (proxy_id,))
                 return cur.rowcount > 0
 
+    def dedupe_proxies_by_exit_ip(self) -> dict[str, int]:
+        """Deduplicate tested proxies sharing the same `last_exit_ip`, keeping the best node per IP."""
+        status_rank = {"active": 0, "ok": 1, "ready": 1, "pending": 2}
+        with self._lock:
+            with self._connect() as conn:
+                rows = conn.execute(
+                    """
+                    SELECT id, status, last_exit_ip, last_latency_ms, created_at
+                    FROM proxy_entries
+                    WHERE TRIM(COALESCE(last_exit_ip, '')) != ''
+                    """
+                ).fetchall()
+            groups: dict[str, list[dict[str, Any]]] = {}
+            for r in rows:
+                ip = str(r["last_exit_ip"] or "").strip()
+                if ip:
+                    groups.setdefault(ip, []).append(dict(r))
+
+            to_remove: list[str] = []
+            for entries in groups.values():
+                if len(entries) <= 1:
+                    continue
+
+                def _rank(item: dict[str, Any]) -> tuple[int, float, float, str]:
+                    st = str(item.get("status") or "").strip().lower()
+                    lat = item.get("last_latency_ms")
+                    lat_val = float(lat) if isinstance(lat, (int, float)) and lat >= 0 else float("inf")
+                    created = float(item.get("created_at") or 0.0)
+                    return (status_rank.get(st, 3), lat_val, created, str(item.get("id") or ""))
+
+                entries.sort(key=_rank)
+                to_remove.extend(str(item["id"]) for item in entries[1:])
+
+            if to_remove:
+                secrets = self._read_secrets()
+                for pid in to_remove:
+                    secrets["proxies"].pop(pid, None)
+                with self._connect() as conn:
+                    conn.executemany("DELETE FROM proxy_entries WHERE id = ?", [(pid,) for pid in to_remove])
+                self._write_secrets(secrets)
+                self.log_audit(
+                    "proxy_pool",
+                    "dedupe_exit_ip",
+                    {"removed": len(to_remove), "unique_ips": len(groups)},
+                )
+            return {
+                "removed": len(to_remove),
+                "unique_ips": len(groups),
+                "kept": len(groups),
+            }
+
     def _effective_stored_icloud_prime_url(self, sec: dict[str, Any]) -> str:
         raw_url = str((sec.get("settings") or {}).get("icloud_prime_url") or "").strip()
         if not raw_url:

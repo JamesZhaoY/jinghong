@@ -1589,4 +1589,12 @@ export const english = {
   "当前已保存 {0} 个 Key": "{0} keys currently saved",
   "留空保持现有密钥；填写新密钥将替换原池（每行一个，支持多 Key 轮询）": "Leave blank to keep existing keys; paste new keys (one per line) to replace the pool",
   "每行一个 API Key（或逗号分隔），填写多个时自动轮询并在 401/402/403/429 时故障切换": "One API key per line (or comma-separated). Multiple keys rotate automatically with failover on 401/402/403/429",
+  "当前已测出口 IP 无重复项": "No duplicate tested exit IPs found",
+  "按出口 IP 去重（预计移除 {0} 条）？": "Deduplicate by exit IP ({0} duplicates to remove)?",
+  "每个相同出口 IP 仅保留状态最佳且延迟最低的 1 个节点，未测活节点不受影响。": "Keeps the healthiest, lowest-latency node for each shared exit IP. Untested nodes are untouched.",
+  "确认去重": "Deduplicate",
+  "去重完成：移除 {0} 条 · 保留 {1} 个独立出口 IP": "Removed {0} duplicates · kept {1} unique exit IPs",
+  "去重失败": "Deduplication failed",
+  "出口 IP 去重 ({0})": "Dedupe IPs ({0})",
+  "出口 IP 去重": "Dedupe IPs",
 } as const;
