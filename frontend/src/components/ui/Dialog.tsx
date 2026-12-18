@@ -110,7 +110,7 @@ export function useConfirm() {
             type="button"
             className={cn(
               "h-7 rounded-[7px] px-3 text-[11.5px] font-medium text-white",
-              state.tone === "primary" ? "bg-accent text-[#0b0c16]" : "bg-danger"
+              state.tone === "primary" ? "bg-accent text-[color:var(--btn-primary-fg)]" : "bg-danger"
             )}
             onClick={() => {
               state.resolve?.(true);
