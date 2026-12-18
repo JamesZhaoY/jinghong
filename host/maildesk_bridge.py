@@ -417,6 +417,55 @@ def build_graph_folder_url(folder: str = "inbox", top: int = 10, include_body: b
     return f"{GRAPH_ROOT}/mailFolders/{f_key}/messages?{qs}"
 
 
+_WDMAIL_ARTICLE_RE = re.compile(r"(?is)<article\b[^>]*>(.*?)</article>")
+_WDMAIL_H2_RE = re.compile(r"(?is)<h2\b[^>]*>(.*?)</h2>")
+_WDMAIL_PRE_RE = re.compile(r"(?is)<pre\b[^>]*>(.*?)</pre>")
+_WDMAIL_SRCDOC_RE = re.compile(r"""(?is)<iframe\b[^>]*\bsrcdoc\s*=\s*(?:"([^"]*)"|'([^']*)')""")
+_WDMAIL_EMPTY_RE = re.compile(r"(?i)暂无邮件|没有邮件|尚无邮件|no\s+(?:new\s+)?(?:mail|messages)")
+
+
+def _parse_wdmail_html_messages(raw_html: str) -> list[dict[str, Any]]:
+    """Parse `api.wdmail.top/m?e=...&f=html` HTML pickup page into normalized raw message dicts."""
+    doc = re.sub(r"(?is)<(script|style|head)\b[^>]*>.*?</\1>", " ", raw_html or "")
+    art_m = _WDMAIL_ARTICLE_RE.search(doc)
+    if not art_m:
+        plain = re.sub(r"<[^>]+>", " ", doc)
+        if _WDMAIL_EMPTY_RE.search(html.unescape(plain)):
+            return []
+        raise RuntimeError("iCloud 接码页面未返回可识别邮件内容，请检查链接是否有效")
+
+    article_html = art_m.group(1)
+    h2_m = _WDMAIL_H2_RE.search(article_html)
+    subject = re.sub(r"\s+", " ", html.unescape(re.sub(r"<[^>]+>", " ", h2_m.group(1)))).strip() if h2_m else ""
+    pre_m = _WDMAIL_PRE_RE.search(article_html)
+    pre_text = html.unescape(re.sub(r"<[^>]+>", " ", pre_m.group(1))).strip() if pre_m else ""
+
+    srcdocs: list[str] = []
+    for fm in _WDMAIL_SRCDOC_RE.finditer(article_html):
+        val = fm.group(1) if fm.group(1) is not None else (fm.group(2) or "")
+        if val.strip():
+            srcdocs.append(html.unescape(val))
+    body_html = "\n".join(srcdocs).strip()
+
+    if not subject and not pre_text and not body_html:
+        return []
+
+    msg_seed = f"{subject}|{len(body_html)}|{pre_text[:120]}"
+    msg_id = f"wdm_{abs(hash(msg_seed)) & 0xFFFFFFFF:08x}"
+    return [
+        {
+            "id": msg_id,
+            "folder": "inbox",
+            "subject": subject or "（无主题）",
+            "from": "",
+            "date": "",
+            "html": body_html,
+            "body": pre_text,
+            "preview": pre_text[:300],
+        }
+    ]
+
+
 def _decode_mime_header(raw_val: str | None) -> str:
     if not raw_val:
         return ""
@@ -1757,27 +1806,42 @@ class MaildeskScopedGateway:
                 raise RuntimeError(f"iCloud 取件链接不安全: {exc}") from exc
             pick_host = (parsed_pick.hostname or "").strip().lower()
             use_trust_env = pick_host not in ("127.0.0.1", "localhost", "::1", "host.docker.internal")
+            is_wdmail_html = (
+                pick_host == "api.wdmail.top"
+                or (
+                    bool(parsed_pick.query)
+                    and urllib.parse.parse_qs(parsed_pick.query).get("f", [""])[0].lower() == "html"
+                )
+            )
             try:
                 async with httpx.AsyncClient(timeout=30.0, trust_env=use_trust_env, follow_redirects=False) as client:
-                    resp = await client.get(
-                        pickup_url,
-                        params={"limit": str(min(max(top, 1), 30)), "days": "14", "body": "1", "format": "json"},
-                    )
+                    if is_wdmail_html:
+                        resp = await client.get(pickup_url, headers={"Accept": "text/html"})
+                    else:
+                        resp = await client.get(
+                            pickup_url,
+                            params={"limit": str(min(max(top, 1), 30)), "days": "14", "body": "1", "format": "json"},
+                        )
             except httpx.TimeoutException as exc:
                 raise RuntimeError(f"iCloud 取件链接请求超时 ({type(exc).__name__})，请稍后重试") from exc
             except httpx.HTTPError as exc:
                 detail = str(exc).strip() or type(exc).__name__
                 raise RuntimeError(f"iCloud 取件链接网络请求失败: {detail}") from exc
-            payload = self._parse_json_dict(resp, context="iCloud 取件链接请求失败：")
-            if resp.status_code != 200 or payload.get("success") is False:
-                detail = str(payload.get("message") or "").strip()
-                raise RuntimeError(
-                    f"iCloud 取件链接请求失败 ({resp.status_code}): {detail}"
-                    if detail
-                    else f"iCloud 取件链接请求失败 ({resp.status_code})"
-                )
-            data_obj = payload.get("data") if "data" in payload else payload
-            raw_messages = (data_obj.get("messages") if isinstance(data_obj, dict) else None) or []
+            if is_wdmail_html or "text/html" in (resp.headers.get("content-type") or "").lower():
+                if resp.status_code != 200:
+                    raise RuntimeError(f"iCloud 取件链接请求失败 ({resp.status_code})")
+                raw_messages = _parse_wdmail_html_messages(resp.text)
+            else:
+                payload = self._parse_json_dict(resp, context="iCloud 取件链接请求失败：")
+                if resp.status_code != 200 or payload.get("success") is False:
+                    detail = str(payload.get("message") or "").strip()
+                    raise RuntimeError(
+                        f"iCloud 取件链接请求失败 ({resp.status_code}): {detail}"
+                        if detail
+                        else f"iCloud 取件链接请求失败 ({resp.status_code})"
+                    )
+                data_obj = payload.get("data") if "data" in payload else payload
+                raw_messages = (data_obj.get("messages") if isinstance(data_obj, dict) else None) or []
         elif prime_acc_id:
             raw_base = self._raw_icloud_prime_url
             eff_url = self._docker_host_url(raw_base)
