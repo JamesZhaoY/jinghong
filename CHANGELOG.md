@@ -3,6 +3,38 @@
 本文件记录 `jinghong` 的版本变更。每次发布同时在 GitHub Releases 打标签，
 应用内的「版本与环境 → 版本更新日志」会读取本文件。
 
+## v1.7.6 · 2026-12-19
+
+**九大工作台核心能力升级、模型真实上下文窗口识别、事务化端到端加密备份恢复与前端按需加载分包优化**
+
+### 新增
+
+- **源码管理全生命周期工程化闭环（[host/source_runner.py](host/source_runner.py)、[host/source_params.py](host/source_params.py)、[host/state_db.py](host/state_db.py)、[frontend/src/sources/SourcesView.tsx](frontend/src/sources/SourcesView.tsx)）**：
+  - 沙盒运行时桥接新增会话级最小权限保险库读取（`jh.get_credential`，仅限显式授权条目且实时日志自动脱敏）、凭据沉淀（`jh.save_credential`，支持审批提案或授权直存）与结构化产出上报（`jh.emit_output`，一键导出 JSON / CSV）。
+  - 支持定时 Cron 周期调度（`schedule_params` 静态密文存储，列表接口严格剥离防泄露）、自动保存 `source_revisions` 历史快照（支持行级代码 Diff 与一键回滚）、AI 提案 `source_id` 原地版本升级以及报错日志一键「交给 AI 诊断修复」。
+- **持久化加密浏览器环境档案与网络协议检索（[sandbox/camoufox_driver.py](sandbox/camoufox_driver.py)、[sandbox/server.py](sandbox/server.py)、[frontend/src/stage/StageDrawer.tsx](frontend/src/stage/StageDrawer.tsx)）**：
+  - 新增 `browser_profiles` 加密存储 Cookie 与 `localStorage`，支持跨任务一键挂载免重复登录及实时画面顶栏一键归档当前登录态。
+  - 新增 `browser_search_network` 网络抓包检索工具，支持按 URL / 状态码 / Header / 响应体关键字定位请求、追踪动态 Token 首次签发响应并直接导出 `curl` 与 `requests` 协议代码模板。
+- **站点历史经验自动挂载与出口风控画像（[host/state_db.py](host/state_db.py)、[host/agent_orchestrator.py](host/agent_orchestrator.py)、[frontend/src/chat/Thread.tsx](frontend/src/chat/Thread.tsx)、[frontend/src/settings/ProxiesTab.tsx](frontend/src/settings/ProxiesTab.tsx)）**：
+  - 新任务识别出目标域名时非侵入式自动挂载历史研究文档摘要与凭据统计（`Site Memory`），对话顶部胶囊支持一键查看或单轮退订。
+  - 新增 `site_resource_stats` 记录代理节点与邮箱在各站点的成功/拦截频次，对连续触发 `403` / 验证码的出口自动执行站点级指数退避冷却与选路降权。
+- **移动端远程快捷审批与端到端加密备份恢复（[host/remote_approval.py](host/remote_approval.py)、[host/backup_manager.py](host/backup_manager.py)、[frontend/src/settings/NotificationsTab.tsx](frontend/src/settings/NotificationsTab.tsx)、[frontend/src/settings/AccountTab.tsx](frontend/src/settings/AccountTab.tsx)）**：
+  - 通知渠道支持附带 HMAC 绑定、一次性消费、严格 CSP 无会话泄漏的移动端远程审批链接（`/remote-action/{token}`），手机端可直接填写验证码、选择交互项或审批单次引用授权。
+  - 新增零第三方依赖 `jhbak1:`（PBKDF2-HMAC-SHA256 + Encrypt-then-MAC）整站跨 `vault.key` 加密备份导出与恢复：导出端与导入端统一执行 `32 MiB / 64 MiB` 容量上限与往返可恢复性自检；恢复端采用独立临时 SQLite 数据库校验切换、恢复前快照保留与异常自动原子回滚；覆盖模式 100% 保留原始记录 ID，合并模式按原始 ID + 规范内容哈希幂等去重、保留同标题差异双版本并同步重映射悬空聊天引用、提案与执行记录。
+- **轻量辅助模型路由与会话实时预算调控（[host/budget.py](host/budget.py)、[frontend/src/chat/TokenUsagePill.tsx](frontend/src/chat/TokenUsagePill.tsx)、[frontend/src/settings/ProvidersTab.tsx](frontend/src/settings/ProvidersTab.tsx)）**：
+  - 供应商支持标记 `is_utility` 轻量辅助模型，自动接管上下文摘要压缩与标题归纳以节省旗舰模型成本；`TokenUsagePill` 浮层支持运行中实时调整单会话步数、Token 与美元费用护栏上限。
+
+### 优化与修复
+
+- **修复模型上下文窗口默认回退 128K 问题（[host/llm_gateway.py](host/llm_gateway.py)、[host/budget.py](host/budget.py)、[host/agent_orchestrator.py](host/agent_orchestrator.py)）**：
+  - 扩展 OpenAI GPT-5.x / o3 / o4、Claude 4.x、Gemini 2.5/3.x、DeepSeek、Qwen3、Kimi、GLM、Grok 等主流模型及 `:1m` / `-256k` 后缀的真实上下文窗口映射，从上游 `/models` 动态解析上下文长度并在配置页支持自定义覆盖与实测下界校准。
+- **前端按需加载分包与构建清洁优化（[frontend/src/App.tsx](frontend/src/App.tsx)、[frontend/src/main.tsx](frontend/src/main.tsx)、[frontend/vite.config.ts](frontend/vite.config.ts)）**：
+  - 将低频二级视图、实时画面抽屉与命令面板升级为 `lazyRetry` 按需加载，配合 `LazyErrorBoundary` 与 `vite:preloadError` 热更新重载保护，前端主包由 `1,118 KB` 降至 `465 KB`，消除构建体积与空白字符告警。
+
+### 测试
+
+- 新增 `tests/test_capabilities_upgrade.py` 全链路回归套件（覆盖备份写入失败回滚、同名异文合并保留、历史引用同步、远程一次性审批防混淆代理及上下文窗口校准），后端全量 693 项 `pytest`、前端 25 项 Vitest、双通道独立代码审查（0 issues）及实时浏览器 E2E 全部通过。
+
 ## v1.7.5 · 2026-12-18
 
 **对话上下文自动/手动压缩与超限自愈、系统通知统一顶部展示、前端事件 Store 统一架构与全局搜索/审批 Diff 升级，以及社区 PR #1–#8 全面安全加固合入**
