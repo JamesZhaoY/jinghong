@@ -80,6 +80,72 @@ def normalize_browser_id(raw: Any) -> str:
     return cleaned if cleaned and cleaned.lower() != "default" else "default"
 
 
+def _normalize_fs_key(raw: Any) -> str:
+    text = str(raw or "").strip().replace("\\", "/")
+    while text.startswith("./"):
+        text = text[2:]
+    if text.startswith("/sandbox/"):
+        text = text[len("/sandbox/"):]
+    elif text.startswith("sandbox/"):
+        text = text[len("sandbox/"):]
+    parts = [p for p in text.lstrip("/").split("/") if p and p != "."]
+    return "/".join(parts)
+
+
+_APPROVAL_TOOLS = frozenset(
+    {
+        "vault_reference",
+        "vault_totp_code",
+        "vault_card_cvv",
+        "document_reference",
+    }
+)
+
+_REA_ANALYSIS_TOOLS = frozenset(
+    {
+        "rea_inspect_har_capture",
+        "rea_analyze_js_bundle",
+        "rea_call_any_tool",
+        "rea_build_agent_env",
+    }
+)
+
+_REA_PATH_KEYS = (
+    "input_path",
+    "capture_path",
+    "har_path",
+    "output_dir",
+    "path",
+    "file_path",
+    "bundle_path",
+    "target",
+)
+
+
+def _extract_rea_fs_paths(raw_args: dict[str, Any]) -> list[str]:
+    found: list[str] = []
+
+    def _collect(mapping: Any) -> None:
+        if not isinstance(mapping, dict):
+            return
+        for key in _REA_PATH_KEYS:
+            rp = _normalize_fs_key(mapping.get(key))
+            if rp and rp not in found:
+                found.append(rp)
+        src_paths = mapping.get("source_paths")
+        if isinstance(src_paths, (list, tuple)):
+            for item in src_paths:
+                rp = _normalize_fs_key(item)
+                if rp and rp not in found:
+                    found.append(rp)
+
+    _collect(raw_args)
+    nested = raw_args.get("arguments")
+    if isinstance(nested, dict):
+        _collect(nested)
+    return found
+
+
 def resource_keys(tool: str, arguments: dict[str, Any]) -> tuple[str, ...]:
     """Resource identifiers a call holds while it runs.
 
@@ -106,20 +172,26 @@ def resource_keys(tool: str, arguments: dict[str, Any]) -> tuple[str, ...]:
     if tool in _EXCLUSIVE_TOOLS:
         keys.append("exclusive")
     if tool == "sandbox_fs":
-        path = str(args.get("path") or "").strip()
+        path = _normalize_fs_key(args.get("path"))
         if path:
-            keys.append(f"fs:{path.lstrip('/')}")
+            keys.append(f"fs:{path}")
+    if tool == "protocol_http_request":
+        save_path = _normalize_fs_key(args.get("save_to_path"))
+        if save_path:
+            keys.append(f"fs:{save_path}")
     if tool == "sandbox_run_python":
-        path = str(args.get("script_path") or "").strip()
+        path = _normalize_fs_key(args.get("script_path"))
         # `code_runner` writes each ad-hoc snippet to its own unique temp file, so calls
         # without a script path do not collide. Two calls that name the same script still
         # serialize, since they would rewrite the same file.
         if path:
-            keys.append(f"py:{path.lstrip('/')}")
+            keys.append(f"py:{path}")
+        if bool(args.get("use_active_proxy")):
+            keys.append(f"browser:{normalize_browser_id(args.get('browser_id'))}")
     if tool == "source_propose_code":
-        sp = str(args.get("sandbox_path") or "").strip()
+        sp = _normalize_fs_key(args.get("sandbox_path"))
         if sp:
-            keys.append(f"fs:{sp.lstrip('/')}")
+            keys.append(f"fs:{sp}")
     return tuple(dict.fromkeys(keys))
 
 
@@ -142,6 +214,8 @@ def serialization_keys(tool: str, arguments: dict[str, Any]) -> tuple[str, ...]:
         rep = str(args.get("replace_proposal_id") or "").strip()
         if rep:
             keys.append(f"proposal:id:{rep}")
+    if tool in _APPROVAL_TOOLS:
+        keys.append("approval:reference")
     return tuple(dict.fromkeys(keys))
 
 
@@ -174,8 +248,9 @@ def _explicit_deps(arguments: dict[str, Any]) -> tuple[list[str], DependencyPoli
         deps = [raw]
     elif isinstance(raw, (list, tuple)):
         deps = [str(x) for x in raw if str(x).strip()]
+    raw_join = str(arguments.get("_join") or "").strip().lower()
     policy = DependencyPolicy.ALL_SUCCEEDED
-    if str(arguments.get("_join") or "").strip().lower() in ("all_settled", "allsettled", "settled"):
+    if raw_join in ("all_settled", "allsettled", "settled"):
         policy = DependencyPolicy.ALL_SETTLED
     return deps, policy
 
@@ -184,14 +259,17 @@ def build_dag(tool_calls: Sequence[Any]) -> list[ToolNode]:
     """Infer ordering edges for one turn's calls.
 
     Explicit `_depends_on` is honored as given. Without it, a call depends on the
-    previous call that shares any of its resource keys. The directive keys are
-    removed from the arguments the tool will receive.
+    previous call that shares any of its resource keys. Cross-tool file/artifact
+    dependencies (`sandbox_fs` <-> `sandbox_run_python`, `browser_export_artifacts`
+    -> `rea_*`) are also inferred so writes settle before reads/executions.
+    The directive keys are removed from the arguments the tool will receive.
     """
     nodes: list[ToolNode] = []
     last_holder: dict[str, str] = {}
     last_order_holder: dict[str, str] = {}
     by_id: dict[str, ToolNode] = {}
     last_barrier = ""
+    last_artifact_export = ""
 
     for idx, call in enumerate(tool_calls):
         raw_args = dict(getattr(call, "arguments", None) or {})
@@ -199,9 +277,10 @@ def build_dag(tool_calls: Sequence[Any]) -> list[ToolNode]:
         raw_args.pop("_depends_on", None)
         raw_args.pop("_join", None)
 
+        tool_name = str(getattr(call, "name", "") or "")
         node = ToolNode(
             id=str(getattr(call, "id", "") or f"call_{idx}"),
-            tool=str(getattr(call, "name", "") or ""),
+            tool=tool_name,
             arguments=raw_args,
             index=idx,
             policy=policy,
@@ -216,6 +295,42 @@ def build_dag(tool_calls: Sequence[Any]) -> list[ToolNode]:
             holder = last_holder.get(key)
             if holder and holder not in dependencies:
                 dependencies.append(holder)
+
+        # Cross-tool file hazard edges: writing a script via `sandbox_fs` / `protocol_http_request`
+        # must complete before `sandbox_run_python` runs that exact path (and vice versa).
+        if node.tool == "sandbox_run_python":
+            sp = _normalize_fs_key(raw_args.get("script_path"))
+            if sp:
+                fs_holder = last_holder.get(f"fs:{sp}")
+                if fs_holder and fs_holder not in dependencies:
+                    dependencies.append(fs_holder)
+        elif node.tool in ("sandbox_fs", "source_propose_code", "protocol_http_request"):
+            if node.tool == "sandbox_fs":
+                fp = _normalize_fs_key(raw_args.get("path"))
+            elif node.tool == "source_propose_code":
+                fp = _normalize_fs_key(raw_args.get("sandbox_path"))
+            else:
+                fp = _normalize_fs_key(raw_args.get("save_to_path"))
+            if fp:
+                py_holder = last_holder.get(f"py:{fp}")
+                if py_holder and py_holder not in dependencies:
+                    dependencies.append(py_holder)
+        elif node.tool in _REA_ANALYSIS_TOOLS:
+            if last_artifact_export and last_artifact_export not in dependencies:
+                dependencies.append(last_artifact_export)
+            for rp in _extract_rea_fs_paths(raw_args):
+                exact_holder = last_holder.get(f"fs:{rp}")
+                if exact_holder and exact_holder not in dependencies:
+                    dependencies.append(exact_holder)
+                rp_prefix = f"{rp}/"
+                for k, holder_id in last_holder.items():
+                    if not k.startswith("fs:"):
+                        continue
+                    held_path = k[3:]
+                    if held_path.startswith(rp_prefix) or rp.startswith(f"{held_path}/"):
+                        if holder_id and holder_id not in dependencies:
+                            dependencies.append(holder_id)
+
         node.depends_on = dependencies
 
         ordered_after: list[str] = []
@@ -229,7 +344,9 @@ def build_dag(tool_calls: Sequence[Any]) -> list[ToolNode]:
             last_holder[key] = node.id
         for okey in node.order_keys:
             last_order_holder[okey] = node.id
-        if node.tool in {"task_checkpoint", "task_validate"}:
+        if node.tool == "browser_export_artifacts":
+            last_artifact_export = node.id
+        if node.tool in {"task_plan", "task_checkpoint", "task_validate"}:
             for prior in nodes:
                 if prior.id != node.id and prior.id not in node.depends_on:
                     node.depends_on.append(prior.id)
@@ -419,7 +536,25 @@ class ToolDagScheduler:
 
 
 def preview_edges(nodes: Sequence[ToolNode]) -> list[dict[str, Any]]:
-    """Flat description of the graph, for logs and tests."""
+    """Flat description of the graph (including parallel execution wave), for logs, UI, and tests."""
+    by_id = {n.id: n for n in nodes}
+    waves: dict[str, int] = {}
+
+    def _wave_of(node_id: str, visiting: set[str] | None = None) -> int:
+        if node_id in waves:
+            return waves[node_id]
+        node = by_id.get(node_id)
+        if node is None:
+            return 0
+        seen = set(visiting) if visiting else set()
+        if node_id in seen:
+            return 0
+        seen.add(node_id)
+        parents = (*node.depends_on, *node.ordered_after)
+        w = (max((_wave_of(pid, seen) for pid in parents if pid in by_id), default=-1) + 1) if parents else 0
+        waves[node_id] = w
+        return w
+
     return [
         {
             "id": n.id,
@@ -428,6 +563,7 @@ def preview_edges(nodes: Sequence[ToolNode]) -> list[dict[str, Any]]:
             "ordered_after": list(n.ordered_after),
             "policy": n.policy.value,
             "resources": list(n.keys),
+            "wave": _wave_of(n.id),
         }
         for n in nodes
     ]

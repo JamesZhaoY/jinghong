@@ -3,6 +3,32 @@
 本文件记录 `jinghong` 的版本变更。每次发布同时在 GitHub Releases 打标签，
 应用内的「版本与环境 → 版本更新日志」会读取本文件。
 
+## v1.7.4 · 2026-12-18
+
+**工作台结构化多步骤工作流规划引擎、工具 DAG 跨工具依赖与波次调度、策略停滞检测及前端交互式计划卡片全面升级**
+
+### 新增
+
+- **结构化多步骤工作流计划引擎与持久化（[host/workflow_plan.py](host/workflow_plan.py)、[host/state_db.py](host/state_db.py)、[host/agent_orchestrator.py](host/agent_orchestrator.py)、[host/app.py](host/app.py)）**：
+  - 新增 `task_plan` 工具与标准化计划引擎：支持全量声明与增量推进步骤状态（`pending` / `in_progress` / `completed` / `blocked` / `skipped`）、步骤依赖自动去环、大小写不敏感 ID 去重与 16KB 体积保护，并从 `task_checkpoint` 自动归纳计划（不覆盖显式计划）。
+  - 为 `agent_runs` 增加 `plan_json` 持久化列与自动迁移，纳入保险库密钥自动脱敏与清理（`scrub_vault_secrets_from_runs`）；中断/重启恢复时自动带入未完成工作流计划，长程上下文压缩（`_fit_context`）时保护最新有效的 `task_plan` / `task_checkpoint` / `task_validate` 工具输出。
+  - 新增操作员交互接口 `POST /api/agent/runs/{run_id}/plan/action`：支持对任意计划步骤一键**聚焦 / 继续此步 / 重试 / 跳过**；运行中与等待人工态自动向任务排队注入纠偏指令并即时返回 `steer_id`/`steer_content`，空闲态可直接从此步续跑。
+- **前端对话计划卡片与检查器「计划 / 执行」视图升级（[frontend/src/chat/WorkflowPlanCard.tsx](frontend/src/chat/WorkflowPlanCard.tsx)、[frontend/src/chat/TurnCard.tsx](frontend/src/chat/TurnCard.tsx)、[frontend/src/chat/ChatInspector.tsx](frontend/src/chat/ChatInspector.tsx)、[frontend/src/stores/events.ts](frontend/src/stores/events.ts)、[frontend/src/i18n/en.ts](frontend/src/i18n/en.ts)）**：
+  - 对话流内嵌安静折叠式 `WorkflowPlanCard`：折叠态展示当前步骤、进度条与「建议换路」提示，展开后可查看目标、版本号、依赖标签、策略停滞建议，并一键执行步骤干预操作。
+  - 检查器「计划」页签聚合展示策略停滞提示、交互式工作流计划、证据核验报告（点击「查看调用」可自动补载更早历史轮次并定位高亮目标工具调用）与最近工具 DAG 调度波次；「执行」页签展示波次、并行与依赖/互斥排队标记；完整补齐中英文词条与实时切换。
+
+### 优化与修复
+
+- **工具 DAG 跨工具依赖与波次调度升级（[host/tool_dag.py](host/tool_dag.py)、[host/app.py](host/app.py)）**：
+  - 自动推导 `sandbox_fs` / `source_propose_code` / `protocol_http_request(save_to_path)` 与 `sandbox_run_python` 之间的规范化路径读写依赖，以及 `browser_export_artifacts` / 文件产物到 `rea_*`（含目录前缀与嵌套参数）的依赖边；`sandbox_run_python(use_active_proxy=True)` 与同 `browser_id` 代理槽位串行。
+  - 为密钥/文档引用审批工具增加互斥排队键（避免同批次并发弹框且单条拒绝不误取消后续授权），并在 `preview_edges` 中计算并行执行波次 `wave`；历史分片加载全链路保留 `tool_plan` 事件。
+- **策略停滞守卫升级（[host/failure_guard.py](host/failure_guard.py)）**：
+  - 新增同工具变参连续失败（阈值 4）与全局跨工具连续失败（阈值 5）的策略停滞检测（带 `window_sec` 过期与节流冷却），按工具类别给出结构化换路建议并推送 `workflow_stall` 事件；记账工具成功不误清真实执行停滞状态，前后端清除规则保持一致。
+
+### 测试
+
+- 新增 `tests/test_workflow_planning.py`（14 组计划引擎、跨工具 DAG、策略停滞、压缩保护、脱敏持久化与步骤干预 API 回归测试），完成 3 轮前后端代码审查（0 issues）、全量 `pytest`（640 passed）及真实浏览器端到端 UI 验收。
+
 ## v1.7.3 · 2026-12-17
 
 **单浏览器实例默认复用与原生多标签页管理、VNC / WebSocket 全链路低延迟传输与画质切换，以及前端流式渲染与重绘性能全面优化**

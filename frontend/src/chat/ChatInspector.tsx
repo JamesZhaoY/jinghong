@@ -1,17 +1,41 @@
 import { tr } from "@/i18n";
+import { useLocale } from "@/i18n/locale";
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
-import { ChevronDown, ChevronRight, GitBranch, ListTree, Gauge, Copy, Check, ArrowRight, ArrowDown, Radio } from "lucide-react";
+import {
+  AlertTriangle,
+  ArrowDown,
+  ArrowRight,
+  Check,
+  CheckCircle2,
+  ChevronDown,
+  ChevronRight,
+  Copy,
+  Gauge,
+  GitBranch,
+  Layers,
+  ListChecks,
+  ListTree,
+  Play,
+  Radio,
+  RotateCcw,
+  ShieldCheck,
+  SkipForward,
+  Target,
+  XCircle,
+} from "lucide-react";
 import { cn } from "@/components/ui/cn";
 import { useUi } from "@/stores/ui";
 import { fmtMs, describeTool, toolMeta, summarizeResult } from "./toolMeta";
 import { getJournal, subscribeJournal } from "./toolJournal";
 import { flattenTools } from "./eventsView";
 import { toast } from "@/stores/toast";
-import { useRunSlice, type PlanRound, type TaskCheckpoint } from "@/stores/events";
+import { useEvents, useRunSlice, type PlanRound, type TaskCheckpoint } from "@/stores/events";
 import { useTurnViews } from "./eventsView";
 import { loadOlderHistory } from "./runHistory";
 import { copyText, fmtTime } from "@/lib/format";
 import { RunElapsed } from "./RunElapsed";
+import { StepStatusIcon, stepStatusLabel, summarizeWorkflowPlan } from "./WorkflowPlanCard";
+import type { TaskValidationReport, ToolPlanBatch, WorkflowPlan, WorkflowStallInfo } from "@/lib/types";
 
 type Tab = "exec" | "plan" | "usage";
 
@@ -28,6 +52,7 @@ function fmtTokens(n: number) {
 }
 
 export function ChatInspector({ sheet = false }: { sheet?: boolean }) {
+  useLocale();
   const runId = useUi((s) => s.inspectorRunId || s.activeRunId);
   const toggleInspector = useUi((s) => s.toggleInspector);
   const setMobileInspectorOpen = useUi((s) => s.setMobileInspectorOpen);
@@ -48,6 +73,8 @@ export function ChatInspector({ sheet = false }: { sheet?: boolean }) {
   const [openId, setOpenId] = useState("");
   const [following, setFollowing] = useState(true);
   const listRef = useRef<HTMLDivElement>(null);
+  const focusLoadAttemptedRef = useRef("");
+  const focusMissingToastRef = useRef("");
   const slice = useRunSlice(runId);
   const { turns, usage } = useTurnViews(runId);
   const hasMoreHistory = Boolean(slice?.historyWindow?.hasMore);
@@ -58,6 +85,8 @@ export function ChatInspector({ sheet = false }: { sheet?: boolean }) {
     setOpenId("");
     setFocusId("");
     setFollowing(true);
+    focusLoadAttemptedRef.current = "";
+    focusMissingToastRef.current = "";
   }, [runId]);
 
   useEffect(() => {
@@ -124,15 +153,60 @@ export function ChatInspector({ sheet = false }: { sheet?: boolean }) {
     return totals;
   }, [timeline]);
 
+  const dagInfoByCallId = useMemo(() => {
+    const map = new Map<
+      string,
+      { wave: number; parallelCount: number; depCount: number; orderedCount: number; resources: string[] }
+    >();
+    const batches = slice?.toolPlans ?? [];
+    for (const batch of batches) {
+      const waveCounts = new Map<number, number>();
+      for (const edge of batch.edges) {
+        waveCounts.set(edge.wave, (waveCounts.get(edge.wave) ?? 0) + 1);
+      }
+      for (const edge of batch.edges) {
+        map.set(edge.id, {
+          wave: edge.wave,
+          parallelCount: waveCounts.get(edge.wave) ?? 1,
+          depCount: edge.dependsOn.length,
+          orderedCount: edge.orderedAfter.length,
+          resources: edge.resources,
+        });
+      }
+    }
+    return map;
+  }, [slice?.toolPlans]);
+
+  const focusedInTimeline = useMemo(
+    () => Boolean(focusId && timeline.some((entry) => entry.callId === focusId)),
+    [focusId, timeline],
+  );
+
   useLayoutEffect(() => {
     const list = listRef.current;
     if (tab === "exec" && following && list) list.scrollTop = list.scrollHeight;
   }, [tab, following, timeline, runId]);
 
   useLayoutEffect(() => {
-    if (tab !== "exec" || !focusId) return;
+    if (tab !== "exec" || !focusId || !focusedInTimeline) return;
     document.getElementById(`ev-${focusId}`)?.scrollIntoView({ block: "nearest" });
-  }, [tab, focusId]);
+  }, [tab, focusId, focusedInTimeline]);
+
+  useEffect(() => {
+    if (tab !== "exec" || !focusId || focusedInTimeline || !runId) return;
+    const focusKey = `${runId}:${focusId}`;
+    if (hasMoreHistory && !loadingOlder) {
+      if (focusLoadAttemptedRef.current !== focusKey) {
+        focusLoadAttemptedRef.current = focusKey;
+        void loadOlderHistory(runId, { loadAll: true });
+      }
+      return;
+    }
+    if (!hasMoreHistory && !loadingOlder && focusMissingToastRef.current !== focusKey) {
+      focusMissingToastRef.current = focusKey;
+      toast(tr("未找到对应工具调用记录（可能尚未开始执行或已被裁剪）"));
+    }
+  }, [tab, focusId, focusedInTimeline, hasMoreHistory, loadingOlder, runId]);
 
   return (
     <aside aria-label={tr("会话执行记录")} className="flex h-full min-h-0 min-w-0 flex-col border-l border-line bg-panel">
@@ -180,7 +254,7 @@ export function ChatInspector({ sheet = false }: { sheet?: boolean }) {
               <span className="text-accent">{tr("运行")} {counts.running}</span>
               <span className="text-teal">{tr("完成")} {counts.ok}</span>
               <span className="text-danger">{tr("异常")} {counts.fail}</span>
-              {counts.skipped > 0 && <span className="text-amber">{tr("跳过")} {counts.skipped}</span>}
+              {counts.skipped > 0 && <span className="text-amber">{tr("已跳过")} {counts.skipped}</span>}
               {timeline.length > 0 && (
                 <button
                   type="button"
@@ -231,6 +305,7 @@ export function ChatInspector({ sheet = false }: { sheet?: boolean }) {
               const target = describeTool(ev.name, ev.args);
               const sum = summarizeResult(ev.name, ev.resultPreview);
               const open = openId === ev.callId;
+              const dagInfo = ev.callId ? dagInfoByCallId.get(ev.callId) : undefined;
               const statusText = ev.status === "skipped"
                 ? tr("已跳过")
                 : ev.status === "running"
@@ -268,6 +343,16 @@ export function ChatInspector({ sheet = false }: { sheet?: boolean }) {
                     <span className="min-w-0 flex-1">
                       <span className="flex items-center gap-1.5">
                         <span className="truncate text-[11px] font-medium text-tx/90">{meta.label || ev.name}</span>
+                        {dagInfo && dagInfo.parallelCount > 1 && (
+                          <span className="shrink-0 rounded bg-accent/10 px-1 py-px font-mono text-[8.5px] text-accent">
+                            W{dagInfo.wave + 1} · {tr("并行")}
+                          </span>
+                        )}
+                        {dagInfo && dagInfo.parallelCount <= 1 && (dagInfo.depCount > 0 || dagInfo.orderedCount > 0) && (
+                          <span className="shrink-0 rounded bg-panel2 px-1 py-px font-mono text-[8.5px] text-tx3">
+                            W{dagInfo.wave + 1}
+                          </span>
+                        )}
                         <span className="ml-auto flex-none font-mono text-[9px] text-tx3">{fmtMs(ev.durationMs)}</span>
                       </span>
                       {subline && (
@@ -281,6 +366,21 @@ export function ChatInspector({ sheet = false }: { sheet?: boolean }) {
                     <div className="mx-1 mb-2 rounded-md border border-line bg-bg">
                       {ev.name && ev.name !== meta.label && (
                         <p className="px-2 py-1 font-mono text-[9.5px] text-tx3">{ev.name}</p>
+                      )}
+                      {dagInfo && (
+                        <div className="flex flex-wrap items-center gap-1.5 border-t border-line/70 px-2 py-1 text-[9.5px] text-tx3">
+                          <span className="font-mono">{tr("第 {0} 波", dagInfo.wave + 1)}</span>
+                          {dagInfo.parallelCount > 1 && (
+                            <span className="text-accent">{tr("同波并行 ×{0}", dagInfo.parallelCount)}</span>
+                          )}
+                          {dagInfo.depCount > 0 && <span>{tr("硬依赖 ×{0}", dagInfo.depCount)}</span>}
+                          {dagInfo.orderedCount > 0 && <span>{tr("互斥排队 ×{0}", dagInfo.orderedCount)}</span>}
+                          {dagInfo.resources.map((resKey) => (
+                            <span key={resKey} className="rounded bg-panel2 px-1 py-px font-mono text-[9px] text-tx2">
+                              {resKey}
+                            </span>
+                          ))}
+                        </div>
                       )}
                       {ev.repeatFailure && <p className="px-2 py-1 text-[10px] text-danger">{tr("重复失败熔断")}</p>}
                       <ToolDetail label={tr("参数")} value={ev.args} />
@@ -453,9 +553,358 @@ function CheckpointDetail({ checkpoint, showNext }: { checkpoint: TaskCheckpoint
   );
 }
 
+function WorkflowPlanSection({
+  runId,
+  plan,
+  status,
+}: {
+  runId: string;
+  plan: WorkflowPlan;
+  status: PlanRound["status"];
+}) {
+  const planActionBusy = useEvents((s) => s.byRun[runId]?.planActionBusy ?? null);
+  const summary = useMemo(() => summarizeWorkflowPlan(plan), [plan]);
+  const isRunning = status === "running";
+  const canAct = status !== "waiting_for_human";
+
+  const handleAction = (
+    stepId: string,
+    action: "focus" | "skip" | "retry",
+    continueRun: boolean,
+  ) => {
+    void useEvents.getState().planAction(runId, stepId, action, { continueRun });
+  };
+
+  return (
+    <section
+      aria-label={tr("工作流计划")}
+      className="space-y-2 rounded-lg border border-line bg-panel2/50 p-2.5"
+    >
+      <div className="flex items-center justify-between gap-2">
+        <div className="flex min-w-0 items-center gap-1.5 text-[10.5px]">
+          <ListChecks size={13} className="shrink-0 text-accent" aria-hidden="true" />
+          <h4 className="truncate font-medium text-tx">{tr("工作流计划")}</h4>
+          <span className="shrink-0 rounded border border-line bg-bg/70 px-1 py-px font-mono text-[9px] text-tx3">
+            v{plan.revision}
+          </span>
+          {plan.source === "auto" && (
+            <span className="shrink-0 rounded border border-line bg-bg/70 px-1 py-px text-[9px] text-tx3">
+              {tr("自动归纳")}
+            </span>
+          )}
+        </div>
+        <span className="shrink-0 font-mono text-[10px] text-tx2">
+          {summary.doneCount}/{summary.total} ({summary.percent}%)
+        </span>
+      </div>
+
+      {plan.goal && (
+        <p className="text-[11px] leading-snug text-tx2">{plan.goal}</p>
+      )}
+
+      <div
+        role="progressbar"
+        aria-label={tr("工作流计划进度")}
+        aria-valuenow={summary.percent}
+        aria-valuemin={0}
+        aria-valuemax={100}
+        className="h-1.5 w-full overflow-hidden rounded-full bg-line"
+      >
+        <div
+          className={cn(
+            "h-full rounded-full transition-all duration-300",
+            summary.allDone ? "bg-teal" : summary.blocked > 0 ? "bg-amber" : "bg-accent",
+          )}
+          style={{ width: `${summary.percent}%` }}
+        />
+      </div>
+
+      <ol className="space-y-1.5">
+        {plan.steps.map((step) => {
+          const disabled = Boolean(planActionBusy) || !canAct;
+          const isFocusBusy = planActionBusy?.stepId === step.id && planActionBusy.action === "focus";
+          const isRetryBusy = planActionBusy?.stepId === step.id && planActionBusy.action === "retry";
+          const isSkipBusy = planActionBusy?.stepId === step.id && planActionBusy.action === "skip";
+          const showFocus =
+            canAct &&
+            (step.status === "pending" || (step.status === "in_progress" && !isRunning));
+          const showRetry = canAct && (step.status === "blocked" || step.status === "skipped");
+          const showSkip =
+            canAct &&
+            (step.status === "pending" ||
+              step.status === "in_progress" ||
+              step.status === "blocked");
+
+          return (
+            <li
+              key={step.id}
+              className={cn(
+                "rounded-md border px-2 py-1.5 text-[10.5px]",
+                step.status === "in_progress"
+                  ? "border-accent/35 bg-accent/[0.06]"
+                  : step.status === "blocked"
+                    ? "border-amber/35 bg-amber/[0.06]"
+                    : "border-line/70 bg-bg/60",
+              )}
+            >
+              <div className="flex items-start gap-1.5">
+                <StepStatusIcon status={step.status} />
+                <div className="min-w-0 flex-1">
+                  <div className="flex flex-wrap items-center gap-1">
+                    <span className="font-mono text-[9.5px] text-tx3">{step.id}</span>
+                    <span
+                      className={cn(
+                        "leading-snug",
+                        step.status === "skipped"
+                          ? "text-tx3 line-through"
+                          : step.status === "completed"
+                            ? "text-tx2"
+                            : "font-medium text-tx",
+                      )}
+                    >
+                      {step.title}
+                    </span>
+                    <span className="ml-auto shrink-0 font-mono text-[9px] text-tx3">
+                      {stepStatusLabel(step.status)}
+                    </span>
+                  </div>
+                  {step.dependsOn.length > 0 && (
+                    <div className="mt-0.5 text-[9.5px] text-tx3">
+                      {tr("依赖 {0}", step.dependsOn.join(", "))}
+                    </div>
+                  )}
+                  {step.note && (
+                    <p className="mt-0.5 text-[10px] leading-relaxed text-tx3">{step.note}</p>
+                  )}
+                  {(showFocus || showRetry || showSkip) && (
+                    <div className="mt-1.5 flex flex-wrap items-center gap-1">
+                      {showFocus && (
+                        <button
+                          type="button"
+                          disabled={disabled}
+                          title={isRunning ? tr("优先聚焦此步骤") : tr("从此步骤继续执行")}
+                          aria-label={`${isRunning ? tr("优先聚焦此步骤") : tr("从此步骤继续执行")}: ${step.title}`}
+                          onClick={() => handleAction(step.id, "focus", !isRunning)}
+                          className="inline-flex h-5 items-center gap-0.5 rounded border border-accent/30 bg-accent/10 px-1.5 text-[9.5px] text-accent hover:bg-accent/18 disabled:opacity-45"
+                        >
+                          {isRunning ? <Target size={10} aria-hidden="true" /> : <Play size={10} aria-hidden="true" />}
+                          <span>{isFocusBusy ? tr("处理中…") : isRunning ? tr("聚焦") : tr("继续此步")}</span>
+                        </button>
+                      )}
+                      {showRetry && (
+                        <button
+                          type="button"
+                          disabled={disabled}
+                          title={tr("重新尝试此步骤")}
+                          aria-label={`${tr("重新尝试此步骤")}: ${step.title}`}
+                          onClick={() => handleAction(step.id, "retry", !isRunning)}
+                          className="inline-flex h-5 items-center gap-0.5 rounded border border-amber/35 bg-amber/10 px-1.5 text-[9.5px] text-amber hover:bg-amber/18 disabled:opacity-45"
+                        >
+                          <RotateCcw size={10} aria-hidden="true" />
+                          <span>{isRetryBusy ? tr("处理中…") : tr("重试")}</span>
+                        </button>
+                      )}
+                      {showSkip && (
+                        <button
+                          type="button"
+                          disabled={disabled}
+                          title={tr("跳过此步骤")}
+                          aria-label={`${tr("跳过此步骤")}: ${step.title}`}
+                          onClick={() => handleAction(step.id, "skip", false)}
+                          className="inline-flex h-5 items-center gap-0.5 rounded border border-line-strong bg-panel px-1.5 text-[9.5px] text-tx3 hover:text-tx disabled:opacity-45"
+                        >
+                          <SkipForward size={10} aria-hidden="true" />
+                          <span>{isSkipBusy ? tr("处理中…") : tr("跳过")}</span>
+                        </button>
+                      )}
+                    </div>
+                  )}
+                </div>
+              </div>
+            </li>
+          );
+        })}
+      </ol>
+    </section>
+  );
+}
+
+function WorkflowStallCard({ stall }: { stall: WorkflowStallInfo }) {
+  return (
+    <section
+      role="status"
+      aria-label={tr("策略停滞提示")}
+      className="flex items-start gap-2 rounded-lg border border-amber/40 bg-amber/10 p-2.5 text-[10.5px] leading-relaxed"
+    >
+      <AlertTriangle size={14} className="mt-0.5 shrink-0 text-amber" aria-hidden="true" />
+      <div className="min-w-0 flex-1 space-y-1">
+        <div className="font-medium text-amber">
+          {stall.scope === "tool" && stall.tool
+            ? tr("策略停滞提示 · 同一工具连续失败 {0} 次", stall.toolStreak)
+            : tr("策略停滞提示 · 连续失败 {0} 次", stall.globalStreak)}
+        </div>
+        {stall.tool && (
+          <div className="font-mono text-[9.5px] text-tx3">
+            {toolMeta(stall.tool).label} ({stall.tool})
+          </div>
+        )}
+        {stall.suggestedPivot && <p className="text-tx2">{stall.suggestedPivot}</p>}
+      </div>
+    </section>
+  );
+}
+
+function ValidationReportCard({ runId, report }: { runId: string; report: TaskValidationReport }) {
+  return (
+    <section
+      aria-label={tr("证据核验报告")}
+      className={cn(
+        "space-y-2 rounded-lg border p-2.5 text-[10.5px]",
+        report.ok
+          ? "border-teal/35 bg-teal/[0.04]"
+          : "border-amber/40 bg-amber/[0.05]",
+      )}
+    >
+      <div className="flex items-center justify-between gap-2">
+        <div className="flex items-center gap-1.5">
+          <ShieldCheck
+            size={13}
+            className={report.ok ? "shrink-0 text-teal" : "shrink-0 text-amber"}
+            aria-hidden="true"
+          />
+          <h4 className="font-medium text-tx">{tr("证据核验报告")}</h4>
+        </div>
+        <span
+          className={cn(
+            "shrink-0 rounded-md border px-1.5 py-0.5 font-mono text-[9.5px]",
+            report.ok
+              ? "border-teal/30 bg-teal/10 text-teal"
+              : "border-amber/35 bg-amber/10 text-amber",
+          )}
+        >
+          {report.ok ? tr("校验通过") : tr("校验未通过")} · {report.passed}/{report.total}
+        </span>
+      </div>
+      {report.issue && <p className="text-[10px] text-amber">{report.issue}</p>}
+      {report.checks.length > 0 && (
+        <ul className="space-y-1.5">
+          {report.checks.map((chk, idx) => (
+            <li
+              key={`${chk.name}-${idx}`}
+              className="rounded-md border border-line/70 bg-bg/65 px-2 py-1.5"
+            >
+              <div className="flex items-start gap-1.5">
+                {chk.passed ? (
+                  <CheckCircle2 size={12} className="mt-0.5 shrink-0 text-teal" aria-hidden="true" />
+                ) : (
+                  <XCircle size={12} className="mt-0.5 shrink-0 text-danger" aria-hidden="true" />
+                )}
+                <div className="min-w-0 flex-1">
+                  <div className="flex flex-wrap items-center gap-1">
+                    <span className="font-medium text-tx">{chk.name || tr("检查项 {0}", idx + 1)}</span>
+                    {!chk.required && (
+                      <span className="rounded bg-panel2 px-1 py-px text-[9px] text-tx3">
+                        {tr("非必选")}
+                      </span>
+                    )}
+                    {chk.evidenceToolCallId && (
+                      <button
+                        type="button"
+                        onClick={() => useUi.getState().focusToolCall(runId, chk.evidenceToolCallId)}
+                        className="ml-auto shrink-0 rounded border border-accent/30 bg-accent/8 px-1.5 py-px font-mono text-[9px] text-accent hover:bg-accent/16"
+                      >
+                        {tr("查看调用")}
+                      </button>
+                    )}
+                  </div>
+                  {chk.evidence && (
+                    <p className="mt-0.5 text-[10px] leading-relaxed text-tx2">{chk.evidence}</p>
+                  )}
+                  {chk.issue && (
+                    <p className="mt-0.5 text-[10px] leading-relaxed text-danger">{chk.issue}</p>
+                  )}
+                </div>
+              </div>
+            </li>
+          ))}
+        </ul>
+      )}
+    </section>
+  );
+}
+
+function ToolDagScheduleCard({ runId, batches }: { runId: string; batches: ToolPlanBatch[] }) {
+  const latest = batches[batches.length - 1];
+  const waves = useMemo(() => {
+    if (!latest) return [];
+    const grouped = new Map<number, ToolPlanBatch["edges"]>();
+    for (const edge of latest.edges) {
+      const list = grouped.get(edge.wave) ?? [];
+      list.push(edge);
+      grouped.set(edge.wave, list);
+    }
+    return Array.from(grouped.entries()).sort((a, b) => a[0] - b[0]);
+  }, [latest]);
+
+  if (!latest || waves.length === 0) return null;
+
+  return (
+    <section
+      aria-label={tr("最近工具 DAG 调度")}
+      className="space-y-1.5 rounded-lg border border-line bg-panel2/40 p-2.5 text-[10.5px]"
+    >
+      <div className="flex items-center justify-between gap-2">
+        <div className="flex items-center gap-1.5">
+          <Layers size={12} className="shrink-0 text-accent" aria-hidden="true" />
+          <h4 className="font-medium text-tx">{tr("最近工具 DAG 调度")}</h4>
+        </div>
+        <span className="font-mono text-[9.5px] text-tx3">
+          {tr("{0} 波 · {1} 个调用", waves.length, latest.edges.length)}
+        </span>
+      </div>
+      <div className="space-y-1">
+        {waves.map(([waveIdx, edges]) => (
+          <div key={waveIdx} className="flex items-start gap-1.5 rounded-md bg-bg/55 px-2 py-1">
+            <span className="mt-0.5 shrink-0 font-mono text-[9px] text-tx3">
+              W{waveIdx + 1}
+              {edges.length > 1 ? ` ×${edges.length}` : ""}
+            </span>
+            <div className="flex min-w-0 flex-1 flex-wrap gap-1">
+              {edges.map((edge) => (
+                <button
+                  key={edge.id}
+                  type="button"
+                  onClick={() => useUi.getState().focusToolCall(runId, edge.id)}
+                  title={
+                    edge.resources.length > 0
+                      ? `${edge.tool} · ${edge.resources.join(", ")}`
+                      : edge.tool
+                  }
+                  className="inline-flex items-center gap-1 rounded border border-line bg-panel px-1.5 py-0.5 text-[9.5px] text-tx2 hover:border-accent/40 hover:text-tx"
+                >
+                  <span>{toolMeta(edge.tool).label}</span>
+                  {edge.dependsOn.length > 0 && (
+                    <span className="font-mono text-[8.5px] text-amber">
+                      ←{edge.dependsOn.length}
+                    </span>
+                  )}
+                </button>
+              ))}
+            </div>
+          </div>
+        ))}
+      </div>
+    </section>
+  );
+}
+
 function TaskProgress({ runId }: { runId: string }) {
   const slice = useRunSlice(runId);
   const status = slice?.status ?? "idle";
+  const workflowPlan = slice?.workflowPlan ?? null;
+  const workflowStall = slice?.workflowStall ?? null;
+  const validationReport = slice?.validationReport ?? null;
+  const toolPlans = slice?.toolPlans ?? [];
   const rounds = useMemo<PlanRound[]>(() => {
     if (slice?.planRounds?.length) return slice.planRounds;
     const users = (slice?.turns ?? []).filter((turn) => turn.role === "user");
@@ -491,6 +940,7 @@ function TaskProgress({ runId }: { runId: string }) {
   const hasMoreHistory = Boolean(slice?.historyWindow?.hasMore);
   const remainingRounds = slice?.historyWindow?.remainingRounds ?? 0;
   const loadingOlder = Boolean(slice?.loadingOlder);
+  const hasAnyStructuredPlan = Boolean(workflowPlan?.steps?.length || workflowStall || validationReport || toolPlans.length);
 
   return (
     <div className="flex flex-col gap-2.5 [overflow-wrap:anywhere]">
@@ -503,6 +953,13 @@ function TaskProgress({ runId }: { runId: string }) {
         </div>
         <span className={statusPillCls(status)}>{statusLabel(status)}</span>
       </div>
+
+      {workflowStall && <WorkflowStallCard stall={workflowStall} />}
+      {workflowPlan && workflowPlan.steps.length > 0 && (
+        <WorkflowPlanSection runId={runId} plan={workflowPlan} status={status} />
+      )}
+      {validationReport && <ValidationReportCard runId={runId} report={validationReport} />}
+      {toolPlans.length > 0 && <ToolDagScheduleCard runId={runId} batches={toolPlans} />}
 
       {hasMoreHistory && (
         <div className="flex items-center justify-between gap-2 rounded-md border border-line bg-panel2/70 px-2 py-1.5 text-[10px] text-tx3">
@@ -518,11 +975,11 @@ function TaskProgress({ runId }: { runId: string }) {
         </div>
       )}
 
-      {rounds.length === 0 ? (
+      {rounds.length === 0 && !hasAnyStructuredPlan ? (
         <p className="px-1 text-[11px] leading-relaxed text-tx3">
           {runId ? tr("本轮暂无已记录的任务检查点。") : tr("发起任务后，这里会按轮次记录任务目标、工具调用与阶段检查点。")}
         </p>
-      ) : (
+      ) : rounds.length > 0 ? (
         <div className="flex flex-col gap-2">
           {rounds.map((round) => {
             const isLatest = round.index === latestIndex;
@@ -597,7 +1054,7 @@ function TaskProgress({ runId }: { runId: string }) {
             );
           })}
         </div>
-      )}
+      ) : null}
     </div>
   );
 }

@@ -10,6 +10,7 @@ import { ReferenceCard } from "./ReferenceCard";
 import { ProposalCard } from "./ProposalCard";
 import { ReasoningChain } from "./ReasoningChain";
 import { ProcessTimeline, partitionTurnSteps } from "./ProcessTimeline";
+import { WorkflowPlanCard } from "./WorkflowPlanCard";
 import { useEvents } from "@/stores/events";
 import { useUi } from "@/stores/ui";
 import type { ChatAttachment, ChatReference } from "@/lib/types";
@@ -282,6 +283,10 @@ export const TurnCard = memo(function TurnCard({
             </span>
           )}
         </div>
+
+        {isLatestAssistant && (
+          <WorkflowPlanCard runId={runId} isLive={isLive} />
+        )}
 
         {hasSteps ? (
           <ProcessTimeline
