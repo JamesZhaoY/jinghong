@@ -1,6 +1,7 @@
 import { tr } from "@/i18n";
-import { useCallback, useEffect, useRef, useState } from "react";
-import { Gauge, Pencil, Plus, RefreshCw, Star, Trash2 } from "lucide-react";
+import { useLocale } from "@/i18n/locale";
+import { useCallback, useEffect, useId, useRef, useState } from "react";
+import { Eye, EyeOff, Gauge, Pencil, Plus, RefreshCw, Star, Trash2 } from "lucide-react";
 import { Button, EmptyState, IconButton, Input, LabeledSwitch, Panel, Pill, Segment } from "@/components/ui/primitives";
 import { Dialog, useConfirm } from "@/components/ui/Dialog";
 import { useChatProviders } from "@/stores/chatProviders";
@@ -58,12 +59,15 @@ function parseApiKeyLines(raw: string): string[] {
 }
 
 export function ProvidersTab() {
+  useLocale();
+  const apiKeyFieldId = useId();
   const [rows, setRows] = useState<ProviderRow[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState("");
   const [formOpen, setFormOpen] = useState(false);
   const [form, setForm] = useState<ProviderInput>(EMPTY_FORM);
   const [editing, setEditing] = useState<ProviderRow | null>(null);
+  const [showApiKeys, setShowApiKeys] = useState(false);
   const [saving, setSaving] = useState(false);
   const [models, setModels] = useState<ProviderModel[]>([]);
   const [fetchingModels, setFetchingModels] = useState(false);
@@ -255,6 +259,7 @@ export function ProvidersTab() {
     setCtxWindowDraft(row.context_window ? String(row.context_window) : "");
     setInPriceDraft(row.input_price_per_1m ? String(row.input_price_per_1m) : "");
     setOutPriceDraft(row.output_price_per_1m ? String(row.output_price_per_1m) : "");
+    setShowApiKeys(false);
     resetModels();
     setFormOpen(true);
   }
@@ -272,6 +277,16 @@ export function ProvidersTab() {
       return;
     }
     const parsedKeys = parseApiKeyLines(form.api_key ?? "");
+    const existingCount = editing?.key_count ?? (editing?.has_api_key ? 1 : 0);
+    if (editing && existingCount > 1 && parsedKeys.length > 0 && parsedKeys.length < existingCount) {
+      const ok = await confirm({
+        title: tr("确认替换现有 {0} 个 Key？", existingCount),
+        text: tr("当前已保存 {0} 个 Key，保存后将被新输入的 {1} 个 Key 完整替换。", existingCount, parsedKeys.length),
+        okText: tr("确认替换"),
+        tone: "danger",
+      });
+      if (!ok) return;
+    }
     setSaving(true);
     try {
       await saveProvider({
@@ -319,8 +334,10 @@ export function ProvidersTab() {
       const res = await testProvider(row.id);
       const latency = res.latency_ms ? ` · ${Math.round(res.latency_ms)}ms` : "";
       toast(tr("{0} 连通正常{1}", row.name, latency));
+      void load();
     } catch (err) {
       toast(err instanceof Error ? err.message : tr("连通性测试失败"), true);
+      void load();
     } finally {
       setTestingId("");
     }
@@ -802,19 +819,32 @@ export function ProvidersTab() {
             return (
               <div className="flex flex-col gap-1">
                 <div className="flex items-center justify-between gap-2 text-[10px] text-tx3">
-                  <span>
+                  <label htmlFor={apiKeyFieldId} className="cursor-pointer">
                     API Key{" "}
                     {editing && <span className="text-tx3">{tr("（留空表示不修改）")}</span>}
-                  </span>
-                  {draftKeys.length > 1 ? (
-                    <span className="font-mono text-accent">{tr("将写入 {0} 个 Key 轮询", draftKeys.length)}</span>
-                  ) : draftKeys.length === 1 ? (
-                    <span className="font-mono text-tx2">{tr("将写入 1 个 Key")}</span>
-                  ) : existingCount > 1 ? (
-                    <span className="font-mono text-teal">{tr("当前已保存 {0} 个 Key", existingCount)}</span>
-                  ) : null}
+                  </label>
+                  <div className="flex items-center gap-2">
+                    {draftKeys.length > 1 ? (
+                      <span className="font-mono text-accent">{tr("将写入 {0} 个 Key 轮询", draftKeys.length)}</span>
+                    ) : draftKeys.length === 1 ? (
+                      <span className="font-mono text-tx2">{tr("将写入 1 个 Key")}</span>
+                    ) : existingCount > 1 ? (
+                      <span className="font-mono text-teal">{tr("当前已保存 {0} 个 Key", existingCount)}</span>
+                    ) : null}
+                    <button
+                      type="button"
+                      onClick={() => setShowApiKeys((v) => !v)}
+                      aria-label={showApiKeys ? tr("隐藏密钥") : tr("显示密钥")}
+                      className="inline-flex items-center gap-1 rounded border border-line bg-panel2 px-1.5 py-0.5 text-[9.5px] text-tx3 hover:text-tx"
+                    >
+                      {showApiKeys ? <EyeOff size={10} /> : <Eye size={10} />}
+                      {showApiKeys ? tr("隐藏") : tr("显示")}
+                    </button>
+                  </div>
                 </div>
                 <textarea
+                  id={apiKeyFieldId}
+                  aria-label="API Key"
                   rows={3}
                   spellCheck={false}
                   autoComplete="off"
@@ -823,6 +853,11 @@ export function ProvidersTab() {
                     resetModels();
                     setForm({ ...form, api_key: event.target.value });
                   }}
+                  style={
+                    !showApiKeys && (form.api_key ?? "").length > 0
+                      ? ({ WebkitTextSecurity: "disc" } as React.CSSProperties)
+                      : undefined
+                  }
                   placeholder={
                     editing?.has_api_key
                       ? tr("留空保持现有密钥；填写新密钥将替换原池（每行一个，支持多 Key 轮询）")

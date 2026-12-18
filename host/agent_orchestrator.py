@@ -5920,6 +5920,13 @@ class AgentOrchestrator:
                     _add(entry_id, secret)
             except Exception as exc:
                 log_exception("AgentOrchestrator._collect_redaction_pairs", exc)
+        get_prov_pairs = getattr(self.store, "get_provider_secret_pairs", None)
+        if callable(get_prov_pairs):
+            try:
+                for entry_id, secret in get_prov_pairs():
+                    _add(entry_id, secret)
+            except Exception as exc:
+                log_exception("AgentOrchestrator._collect_redaction_pairs.providers", exc)
         for entry_id, secret in run.seen_vault_secrets.items():
             _add(entry_id, secret)
         for grant in run.vault_handles.values():

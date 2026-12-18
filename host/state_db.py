@@ -192,7 +192,21 @@ def mask_secret(val: str) -> str:
         return ""
     if len(s) <= 8:
         return s[:2] + "***"
-    return f"{s[:6]}...{s[-4:]}"
+    if len(s) <= 14:
+        return f"{s[:2]}...{s[-2:]}"
+    return f"{s[:4]}...{s[-4:]}"
+
+
+MAX_PROVIDER_API_KEYS = 64
+
+
+def validate_provider_api_keys(keys: list[str]) -> list[str]:
+    if len(keys) > MAX_PROVIDER_API_KEYS:
+        raise ValueError(f"单个供应商最多配置 {MAX_PROVIDER_API_KEYS} 个 API Key")
+    for k in keys:
+        if any(ord(ch) < 0x21 or ord(ch) > 0x7E for ch in k):
+            raise ValueError("API Key 包含非法空白、控制字符或非 ASCII 字符")
+    return keys
 
 
 def parse_api_keys(raw: Any) -> list[str]:
@@ -532,6 +546,7 @@ class HostStateStore:
         self._init_secrets_file()
         self._migrate_plaintext_yescaptcha_key()
         self._migrate_plaintext_icloud_prime_token()
+        self._migrate_plaintext_provider_keys()
         self._init_db()
         self._init_mail_vault()
 
@@ -1196,7 +1211,8 @@ class HostStateStore:
             providers = sec_data.get("providers")
             if isinstance(providers, dict):
                 for pkey in providers.values():
-                    for single_key in parse_api_keys(pkey):
+                    plain_blob, _, _ = self._inspect_encrypted_field(pkey)
+                    for single_key in parse_api_keys(plain_blob):
                         _add(single_key)
             yc_plain, _, _ = self._inspect_encrypted_field(sec_data.get("yescaptcha_client_key"))
             _add(yc_plain)
@@ -1391,12 +1407,12 @@ class HostStateStore:
         clean_ctx = self._clean_nonneg_int(context_window, cap=10_000_000)
         clean_in_price = self._clean_nonneg_float(input_price_per_1m, cap=10_000.0)
         clean_out_price = self._clean_nonneg_float(output_price_per_1m, cap=10_000.0)
-        merged_keys = parse_api_keys([*(api_keys or []), api_key])
+        merged_keys = validate_provider_api_keys(parse_api_keys([*(api_keys or []), api_key]))
 
         with self._lock:
             secrets = self._read_secrets()
             if merged_keys:
-                secrets["providers"][pid] = "\n".join(merged_keys)
+                secrets["providers"][pid] = self.encrypt_secret("\n".join(merged_keys))
             elif pid not in secrets["providers"]:
                 secrets["providers"][pid] = ""
             self._write_secrets(secrets)
@@ -1462,7 +1478,45 @@ class HostStateStore:
         self.log_audit("ai_provider", "set_default", {"provider_id": provider_id})
         return True
 
-    def list_providers(self) -> list[dict[str, Any]]:
+    def _decrypt_provider_keys(self, raw_stored: Any) -> list[str]:
+        plain_blob, _, _ = self._inspect_encrypted_field(raw_stored)
+        return parse_api_keys(plain_blob)
+
+    def _migrate_plaintext_provider_keys(self) -> int:
+        """One-time migration: encrypt legacy plaintext `secrets['providers'][pid]` entries at rest."""
+        migrated = 0
+        with self._lock:
+            sec = self._read_secrets()
+            provs = sec.get("providers")
+            if not isinstance(provs, dict):
+                return 0
+            changed = False
+            for pid, raw in list(provs.items()):
+                s = str(raw or "").strip()
+                if not s or s.startswith(VAULT_PREFIX):
+                    continue
+                provs[pid] = self.encrypt_secret(s)
+                migrated += 1
+                changed = True
+            if changed:
+                self._write_secrets(sec)
+        return migrated
+
+    def get_provider_secret_pairs(self) -> list[tuple[str, str]]:
+        """Return `(provider_id, api_key)` pairs solely for in-memory output/trace redaction."""
+        provs = self._read_secrets().get("providers", {})
+        if not isinstance(provs, dict):
+            return []
+        pairs: list[tuple[str, str]] = []
+        seen: set[str] = set()
+        for pid, raw in provs.items():
+            for single_key in self._decrypt_provider_keys(raw):
+                if len(single_key) >= MIN_REDACT_SECRET_LEN and single_key not in seen:
+                    seen.add(single_key)
+                    pairs.append((f"provider:{pid}", single_key))
+        return pairs
+
+    def list_providers(self, *, include_key_list: bool = False) -> list[dict[str, Any]]:
         secrets = self._read_secrets().get("providers", {})
         with self._lock, self._connect() as conn:
             rows = conn.execute("SELECT * FROM ai_providers ORDER BY is_default DESC, created_at ASC").fetchall()
@@ -1472,8 +1526,7 @@ class HostStateStore:
             item.pop("temperature", None)
             item["is_default"] = bool(item["is_default"])
             item["extra_headers"] = json.loads(item.pop("extra_headers_json", "{}") or "{}")
-            raw_key = secrets.get(item["id"], "")
-            keys = parse_api_keys(raw_key)
+            keys = self._decrypt_provider_keys(secrets.get(item["id"], ""))
             item["has_api_key"] = bool(keys)
             item["key_count"] = len(keys)
             item["masked_api_keys"] = [mask_secret(k) for k in keys[:10]]
@@ -1482,6 +1535,8 @@ class HostStateStore:
                 if len(keys) > 1
                 else (mask_secret(keys[0]) if keys else "")
             )
+            if include_key_list:
+                item["_keys_internal"] = keys
             result.append(item)
         return result
 
@@ -1498,8 +1553,7 @@ class HostStateStore:
         item["is_default"] = bool(item["is_default"])
         item["is_vision"] = bool(item.get("is_vision", 0))
         item["extra_headers"] = json.loads(item.pop("extra_headers_json", "{}") or "{}")
-        raw_key = self._read_secrets().get("providers", {}).get(item["id"], "")
-        keys = parse_api_keys(raw_key)
+        keys = self._decrypt_provider_keys(self._read_secrets().get("providers", {}).get(item["id"], ""))
         item["has_api_key"] = bool(keys)
         item["key_count"] = len(keys)
         item["masked_api_keys"] = [mask_secret(k) for k in keys[:10]]
@@ -1715,55 +1769,117 @@ class HostStateStore:
                 cur = conn.execute("DELETE FROM proxy_entries WHERE id = ?", (proxy_id,))
                 return cur.rowcount > 0
 
-    def dedupe_proxies_by_exit_ip(self) -> dict[str, int]:
-        """Deduplicate tested proxies sharing the same `last_exit_ip`, keeping the best node per IP."""
-        status_rank = {"active": 0, "ok": 1, "ready": 1, "pending": 2}
-        with self._lock:
-            with self._connect() as conn:
-                rows = conn.execute(
-                    """
-                    SELECT id, status, last_exit_ip, last_latency_ms, created_at
-                    FROM proxy_entries
-                    WHERE TRIM(COALESCE(last_exit_ip, '')) != ''
-                    """
-                ).fetchall()
+    @staticmethod
+    def _normalize_dedupe_exit_ip(raw_ip: Any) -> str:
+        text = str(raw_ip or "").strip()
+        if not text:
+            return ""
+        try:
+            addr = ipaddress.ip_address(text)
+        except ValueError:
+            return ""
+        if (
+            addr.is_loopback
+            or addr.is_private
+            or addr.is_link_local
+            or addr.is_multicast
+            or addr.is_unspecified
+            or addr.is_reserved
+        ):
+            return ""
+        return addr.compressed
+
+    def dedupe_proxies_by_exit_ip(
+        self,
+        *,
+        protected_ids: set[str] | frozenset[str] | None = None,
+        dry_run: bool = False,
+    ) -> dict[str, Any]:
+        """Atomically deduplicate tested static proxies sharing the same public `last_exit_ip`.
+
+        - Excludes rotating `ghostproxies_key` entries (whose sampled exit IP is transient).
+        - Validates and normalizes IPs (skipping private/loopback/link-local/invalid values).
+        - Never deletes proxies listed in `protected_ids` (e.g. active gateway slot leases).
+        """
+        status_rank = {
+            "active": 0,
+            "ok": 1,
+            "ready": 1,
+            "unchecked": 2,
+            "pending": 2,
+            "error": 3,
+            "failed": 3,
+        }
+        protected = {str(pid).strip() for pid in (protected_ids or ()) if str(pid or "").strip()}
+        with self._lock, self._connect(immediate=not dry_run) as conn:
+            rows = conn.execute(
+                """
+                SELECT id, kind, status, last_exit_ip, last_latency_ms, checked_at, created_at
+                FROM proxy_entries
+                WHERE kind != 'ghostproxies_key'
+                  AND TRIM(COALESCE(last_exit_ip, '')) != ''
+                """
+            ).fetchall()
             groups: dict[str, list[dict[str, Any]]] = {}
             for r in rows:
-                ip = str(r["last_exit_ip"] or "").strip()
-                if ip:
-                    groups.setdefault(ip, []).append(dict(r))
+                norm_ip = self._normalize_dedupe_exit_ip(r["last_exit_ip"])
+                if norm_ip:
+                    groups.setdefault(norm_ip, []).append(dict(r))
 
             to_remove: list[str] = []
+            skipped_protected = 0
             for entries in groups.values():
                 if len(entries) <= 1:
                     continue
 
-                def _rank(item: dict[str, Any]) -> tuple[int, float, float, str]:
+                def _rank(item: dict[str, Any]) -> tuple[int, int, float, float, float, str]:
+                    pid = str(item.get("id") or "")
+                    is_prot = 0 if pid in protected else 1
                     st = str(item.get("status") or "").strip().lower()
                     lat = item.get("last_latency_ms")
-                    lat_val = float(lat) if isinstance(lat, (int, float)) and lat >= 0 else float("inf")
+                    lat_val = (
+                        float(lat)
+                        if isinstance(lat, (int, float))
+                        and not isinstance(lat, bool)
+                        and math.isfinite(lat)
+                        and lat > 0
+                        else float("inf")
+                    )
+                    checked = float(item.get("checked_at") or 0.0)
                     created = float(item.get("created_at") or 0.0)
-                    return (status_rank.get(st, 3), lat_val, created, str(item.get("id") or ""))
+                    return (is_prot, status_rank.get(st, 3), lat_val, -checked, created, pid)
 
                 entries.sort(key=_rank)
-                to_remove.extend(str(item["id"]) for item in entries[1:])
+                for candidate in entries[1:]:
+                    cid = str(candidate["id"])
+                    if cid in protected:
+                        skipped_protected += 1
+                    else:
+                        to_remove.append(cid)
 
-            if to_remove:
+            if to_remove and not dry_run:
+                conn.executemany("DELETE FROM proxy_entries WHERE id = ?", [(pid,) for pid in to_remove])
+                self._insert_audit_in_conn(
+                    conn,
+                    "proxy_pool",
+                    "dedupe_exit_ip",
+                    {
+                        "removed": len(to_remove),
+                        "unique_ips": len(groups),
+                        "skipped_protected": skipped_protected,
+                    },
+                )
                 secrets = self._read_secrets()
                 for pid in to_remove:
                     secrets["proxies"].pop(pid, None)
-                with self._connect() as conn:
-                    conn.executemany("DELETE FROM proxy_entries WHERE id = ?", [(pid,) for pid in to_remove])
                 self._write_secrets(secrets)
-                self.log_audit(
-                    "proxy_pool",
-                    "dedupe_exit_ip",
-                    {"removed": len(to_remove), "unique_ips": len(groups)},
-                )
+
             return {
                 "removed": len(to_remove),
                 "unique_ips": len(groups),
-                "kept": len(groups),
+                "kept": len(groups) + skipped_protected,
+                "skipped_protected": skipped_protected,
+                "dry_run": bool(dry_run),
             }
 
     def _effective_stored_icloud_prime_url(self, sec: dict[str, Any]) -> str:

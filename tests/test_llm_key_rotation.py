@@ -210,3 +210,97 @@ def test_429_quota_exhausted_uses_hard_cooldown_and_reports_pool_health() -> Non
     pool.clear_provider("prov_quota")
     assert pool.pool_health("prov_quota", 3) == {"total": 3, "healthy": 3, "cooling": 0}
 
+
+def test_provider_keys_encrypted_at_rest_and_migrated_and_scrubbed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from fastapi.testclient import TestClient
+    from host.app import create_workbench_app
+    from host.state_db import VAULT_PREFIX, mask_secret
+
+    # Short keys must never disclose 100% of characters
+    assert mask_secret("123456789") == "12...89"
+    assert mask_secret("1234567890") == "12...90"
+
+    store = HostStateStore(data_dir=tmp_path)
+    saved = store.upsert_provider(
+        name="EncPool",
+        protocol="openai_chat",
+        base_url="https://api.example.test/v1",
+        model="m-1",
+        api_keys=["sk-enc-alpha-11111111", "sk-enc-beta-22222222"],
+    )
+    raw_disk = store.secrets_path.read_text(encoding="utf-8")
+    assert "sk-enc-alpha-11111111" not in raw_disk
+    assert "sk-enc-beta-22222222" not in raw_disk
+    assert store._read_secrets()["providers"][saved["id"]].startswith(VAULT_PREFIX)
+
+    # Legacy plaintext migration on startup
+    sec = store._read_secrets()
+    sec["providers"]["prov_legacy"] = "sk-legacy-plain-999999"
+    store._write_secrets(sec)
+    store2 = HostStateStore(data_dir=tmp_path)
+    assert store2._read_secrets()["providers"]["prov_legacy"].startswith(VAULT_PREFIX)
+    assert any(s == "sk-legacy-plain-999999" for _, s in store2.get_provider_secret_pairs())
+
+    # fetch-models MUST refuse sending stored keys to a modified base_url (preventing key exfiltration)
+    monkeypatch.setenv("JINGHONG_AUTH_DISABLED", "1")
+    app = create_workbench_app(data_dir=tmp_path)
+    with TestClient(app) as client:
+        resp = client.post(
+            "/api/providers/fetch-models",
+            json={
+                "id": saved["id"],
+                "protocol": "openai_chat",
+                "base_url": "https://evil.attacker.test/v1",
+                "api_key": "",
+                "api_keys": [],
+            },
+        )
+        assert resp.status_code == 400
+
+
+def test_quota_rpm_distinction_single_probe_when_all_cooling_and_error_scrub(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    pool = lg._KeyRotationPool()
+    prov = {"id": "prov_cool", "api_keys": ["sk-secret-k1-aaaa", "sk-secret-k2-bbbb", "sk-secret-k3-cccc"]}
+
+    # Per-minute RPM limit ("quota exceeded ... per minute") must be soft 60s, NOT hard 300s
+    assert pool.mark_failed(prov, "sk-secret-k1-aaaa", 429, "Quota exceeded for quota metric requests per minute") == 60.0
+    # Generic billing link in 429 body must NOT trigger 300s hard cooldown
+    assert pool.mark_failed(prov, "sk-secret-k2-bbbb", 429, "Rate limit reached; see https://x/account/billing") == 60.0
+    # Hard 401 -> 300s
+    assert pool.mark_failed(prov, "sk-secret-k3-cccc", 401, "invalid key") == 300.0
+
+    # When ALL keys are cooling, pick_candidates returns ONLY 1 earliest-expiring probe (never hammers all dead keys)
+    cands = pool.pick_candidates(prov)
+    assert len(cands) == 1
+
+    # pool_health scoped to active keys ignores stale/draft fingerprints
+    pool.mark_failed(prov, "sk-unsaved-draft-key", 401, "bad draft")
+    h = pool.pool_health("prov_cool", prov["api_keys"])
+    assert h == {"total": 3, "healthy": 0, "cooling": 3}
+
+    # Upstream echoing API key in 401 body must be scrubbed before raising
+    def echo_handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(401, text="Rejected key sk-secret-k1-aaaa")
+
+    _patch_client(monkeypatch, echo_handler)
+    gw = lg.UnifiedLLMGateway()
+    with pytest.raises(RuntimeError) as exc_info:
+        asyncio.run(
+            gw.complete(
+                {
+                    "id": "prov_scrub",
+                    "protocol": "openai_chat",
+                    "base_url": "https://api.example.test/v1",
+                    "model": "m",
+                    "api_keys": ["sk-secret-k1-aaaa"],
+                },
+                system_prompt="",
+                messages=[{"role": "user", "content": "hi"}],
+            )
+        )
+    assert "sk-secret-k1-aaaa" not in str(exc_info.value)
+

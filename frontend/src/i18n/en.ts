@@ -1597,4 +1597,11 @@ export const english = {
   "去重失败": "Deduplication failed",
   "出口 IP 去重 ({0})": "Dedupe IPs ({0})",
   "出口 IP 去重": "Dedupe IPs",
+  "去重中…": "Deduplicating…",
+  "每个相同出口 IP 仅保留状态最佳且延迟最低的 1 个节点，未测活节点、轮换密钥与活跃租约不受影响。": "Keeps the healthiest, lowest-latency node per shared exit IP. Untested nodes, rotating keys, and active leases are preserved.",
+  "确认替换现有 {0} 个 Key？": "Replace existing {0} keys?",
+  "当前已保存 {0} 个 Key，保存后将被新输入的 {1} 个 Key 完整替换。": "{0} keys are currently saved and will be replaced by the {1} newly entered keys.",
+  "确认替换": "Replace keys",
+  "显示密钥": "Show keys",
+  "隐藏密钥": "Hide keys",
 } as const;

@@ -251,8 +251,14 @@ export function clearProxies(onlyFailed: boolean) {
   return post<{ removed: number }>("/api/proxies/clear", { only_failed: onlyFailed });
 }
 
-export function dedupeProxiesByExitIp() {
-  return post<{ removed: number; unique_ips: number; kept: number }>("/api/proxies/dedupe-exit-ip");
+export function dedupeProxiesByExitIp(dryRun = false) {
+  return post<{
+    removed: number;
+    unique_ips: number;
+    kept: number;
+    skipped_protected?: number;
+    dry_run?: boolean;
+  }>(dryRun ? "/api/proxies/dedupe-exit-ip?dry_run=true" : "/api/proxies/dedupe-exit-ip");
 }
 
 export function removeProxy(id: string) {

@@ -48,14 +48,14 @@ from .chat_uploads import (
 )
 from .docker_manager import DockerSandboxManager
 from .document_parser import parse_builtin_document
-from .llm_gateway import UnifiedLLMGateway
+from .llm_gateway import UnifiedLLMGateway, _scrub_keys_from_text
 from .log_utils import log_exception
 from .maildesk_bridge import MaildeskScopedGateway
 from .notifications import NotificationError
 from .rea_provisioner import ReaProvisioner
 from .source_params import inspect_source_parameters
 from .source_runner import SourceExecutionRunner
-from .state_db import PROJECT_ROOT, HostStateStore, redact_secret_values
+from .state_db import PROJECT_ROOT, HostStateStore, parse_api_keys, redact_secret_values
 from .tls_policy import allow_domain
 from .totp import generate_totp
 from .yescaptcha import DEFAULT_API_BASE, YesCaptchaClient, YesCaptchaError, normalize_api_base
@@ -1782,60 +1782,76 @@ def create_workbench_app(data_dir: Path | None = None) -> FastAPI:
     # --- Custom AI Providers ---
     @app.get("/api/providers")
     async def list_providers() -> dict[str, Any]:
-        items = store.list_providers()
+        items = store.list_providers(include_key_list=True)
         for item in items:
-            kc = int(item.get("key_count") or 0)
-            if kc > 1:
-                item["key_pool_health"] = llm_gw.key_pool.pool_health(str(item.get("id") or ""), kc)
+            keys = item.pop("_keys_internal", [])
+            if len(keys) > 1:
+                item["key_pool_health"] = llm_gw.key_pool.pool_health(str(item.get("id") or ""), keys)
         return {"providers": items}
 
     @app.post("/api/providers")
     async def save_provider(payload: ProviderPayload) -> dict[str, Any]:
-        item = store.upsert_provider(
-            provider_id=payload.id,
-            name=payload.name,
-            protocol=payload.protocol,
-            base_url=payload.base_url,
-            model=payload.model,
-            api_key=payload.api_key,
-            api_keys=payload.api_keys,
-            extra_headers=payload.extra_headers,
-            proxy_url=payload.proxy_url,
-            max_tokens=payload.max_tokens,
-            context_window=payload.context_window,
-            input_price_per_1m=payload.input_price_per_1m,
-            output_price_per_1m=payload.output_price_per_1m,
-            is_default=payload.is_default,
-            is_vision=payload.is_vision,
-        )
-        if payload.api_key.strip() or payload.api_keys:
+        try:
+            item = store.upsert_provider(
+                provider_id=payload.id,
+                name=payload.name,
+                protocol=payload.protocol,
+                base_url=payload.base_url,
+                model=payload.model,
+                api_key=payload.api_key,
+                api_keys=payload.api_keys,
+                extra_headers=payload.extra_headers,
+                proxy_url=payload.proxy_url,
+                max_tokens=payload.max_tokens,
+                context_window=payload.context_window,
+                input_price_per_1m=payload.input_price_per_1m,
+                output_price_per_1m=payload.output_price_per_1m,
+                is_default=payload.is_default,
+                is_vision=payload.is_vision,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        if parse_api_keys([*(payload.api_keys or []), payload.api_key]):
             llm_gw.key_pool.clear_provider(str(item.get("id") or ""))
         return {"provider": item}
 
     @app.post("/api/providers/fetch-models")
     async def fetch_provider_models(payload: ProviderFetchModelsPayload) -> dict[str, Any]:
-        resolved_key = payload.api_key.strip()
-        resolved_keys = list(payload.api_keys or [])
-        if not resolved_key and not resolved_keys and payload.id:
+        draft_keys = parse_api_keys([*(payload.api_keys or []), payload.api_key])
+        using_draft = bool(draft_keys)
+        resolved_keys = list(draft_keys)
+        resolved_key = resolved_keys[0] if resolved_keys else ""
+        if not using_draft and payload.id:
             saved = store.get_provider(payload.id, include_secret=True)
             if saved:
+                req_base = (payload.base_url or "").strip().rstrip("/")
+                saved_base = str(saved.get("base_url") or "").strip().rstrip("/")
+                req_proto = (payload.protocol or "").strip().lower()
+                saved_proto = str(saved.get("protocol") or "").strip().lower()
+                if req_base != saved_base or req_proto != saved_proto:
+                    raise HTTPException(
+                        status_code=400,
+                        detail="已修改 Base URL 或协议类型，请重新输入 API Key 后再拉取模型，以防密钥发送至新地址。",
+                    )
                 resolved_key = str(saved.get("api_key") or "")
                 resolved_keys = list(saved.get("api_keys") or [])
         try:
             models = await llm_gw.fetch_models(
                 {
-                    "id": payload.id,
+                    "id": "" if using_draft else payload.id,
                     "protocol": payload.protocol,
                     "base_url": payload.base_url,
                     "api_key": resolved_key,
                     "api_keys": resolved_keys,
                     "extra_headers": payload.extra_headers,
                     "proxy_url": payload.proxy_url,
-                }
+                },
+                mutate_pool=not using_draft,
             )
             return {"count": len(models), "models": models}
         except Exception as exc:
-            raise HTTPException(status_code=502, detail=str(exc)) from exc
+            safe_detail = _scrub_keys_from_text(str(exc), resolved_keys)
+            raise HTTPException(status_code=502, detail=safe_detail) from exc
 
     @app.post("/api/providers/{provider_id}/test")
     async def test_provider(provider_id: str) -> dict[str, Any]:
@@ -1845,7 +1861,8 @@ def create_workbench_app(data_dir: Path | None = None) -> FastAPI:
         try:
             return await llm_gw.test_provider(prov)
         except Exception as exc:
-            raise HTTPException(status_code=502, detail=str(exc)) from exc
+            safe_detail = _scrub_keys_from_text(str(exc), list(prov.get("api_keys") or []))
+            raise HTTPException(status_code=502, detail=safe_detail) from exc
 
     @app.post("/api/providers/{provider_id}/default")
     async def set_default_provider(provider_id: str) -> dict[str, Any]:
@@ -1904,8 +1921,24 @@ def create_workbench_app(data_dir: Path | None = None) -> FastAPI:
         return {"removed": removed}
 
     @app.post("/api/proxies/dedupe-exit-ip")
-    async def dedupe_proxies_by_exit_ip() -> dict[str, Any]:
-        return store.dedupe_proxies_by_exit_ip()
+    async def dedupe_proxies_by_exit_ip(dry_run: bool = False) -> dict[str, Any]:
+        if not dry_run and docker_mgr.proxy_batch_status().get("running"):
+            raise HTTPException(status_code=409, detail="正在全量测活中，请待测活完成后再执行出口 IP 去重。")
+        protected_ids: set[str] = set()
+        try:
+            s_res = await docker_mgr.gateway_request("GET", "slots", timeout=4.0)
+            for slot in s_res.get("slots", []) if isinstance(s_res, dict) else []:
+                if isinstance(slot, dict):
+                    kid = str(slot.get("key_id") or "").strip()
+                    if kid:
+                        protected_ids.add(kid)
+        except Exception as exc:
+            log_exception("dedupe_proxies_by_exit_ip: gateway slots", exc)
+        return await asyncio.to_thread(
+            store.dedupe_proxies_by_exit_ip,
+            protected_ids=protected_ids,
+            dry_run=dry_run,
+        )
 
     @app.post("/api/proxies/{proxy_id}/check")
     async def check_proxy(proxy_id: str) -> dict[str, Any]:
@@ -2488,7 +2521,7 @@ def create_workbench_app(data_dir: Path | None = None) -> FastAPI:
 
             def _build_active() -> dict[str, Any]:
                 saved_meta = store.get_agent_run_meta(run_id)
-                secret_pairs = store.get_vault_secret_pairs()
+                secret_pairs = store.get_vault_secret_pairs() + store.get_provider_secret_pairs()
                 raw_msgs = active_snap["messages"]
                 raw_evs = active_snap["events"]
                 sliced_msgs, sliced_evs, history_window = _slice_run_history(
@@ -2531,7 +2564,7 @@ def create_workbench_app(data_dir: Path | None = None) -> FastAPI:
             saved = store.get_agent_run(run_id, include_messages=include_messages)
             if not saved:
                 return None
-            secret_pairs = store.get_vault_secret_pairs()
+            secret_pairs = store.get_vault_secret_pairs() + store.get_provider_secret_pairs()
             raw_msgs = saved.get("messages") or [] if include_messages else []
             raw_evs = saved.get("events") or []
             sliced_msgs, sliced_evs, history_window = _slice_run_history(
