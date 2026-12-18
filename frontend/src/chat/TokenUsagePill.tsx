@@ -1,5 +1,6 @@
 import { tr } from "@/i18n";
-import { useEffect, useState } from "react";
+import { useLocale } from "@/i18n/locale";
+import { useEffect, useRef, useState } from "react";
 import { ExternalLink, Gauge } from "lucide-react";
 import { cn } from "@/components/ui/cn";
 import { useEvents } from "@/stores/events";
@@ -36,20 +37,32 @@ function ContextRing({ pct, tone }: { pct: number; tone: string }) {
 }
 
 export function TokenUsagePill({ runId }: { runId: string }) {
+  useLocale();
   const usage = useEvents((s) => (runId ? s.byRun[runId]?.usage : undefined));
   const openInspectorTab = useUi((s) => s.openInspectorTab);
   const [open, setOpen] = useState(false);
+  const containerRef = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
     if (!open) return;
+    const onPointerDown = (event: PointerEvent) => {
+      const target = event.target as Node | null;
+      if (target && !containerRef.current?.contains(target)) {
+        setOpen(false);
+      }
+    };
     const onKeyDown = (event: KeyboardEvent) => {
       if (event.key !== "Escape") return;
       event.preventDefault();
       event.stopPropagation();
       setOpen(false);
     };
+    document.addEventListener("pointerdown", onPointerDown, true);
     window.addEventListener("keydown", onKeyDown, true);
-    return () => window.removeEventListener("keydown", onKeyDown, true);
+    return () => {
+      document.removeEventListener("pointerdown", onPointerDown, true);
+      window.removeEventListener("keydown", onKeyDown, true);
+    };
   }, [open]);
 
   useEffect(() => {
@@ -58,30 +71,40 @@ export function TokenUsagePill({ runId }: { runId: string }) {
 
   if (!runId || !usage) return null;
 
-  const prompt = Number(usage.prompt_tokens ?? 0) || 0;
-  const completion = Number(usage.completion_tokens ?? 0) || 0;
-  const cached = Number(usage.cached_tokens ?? 0) || 0;
+  const nonNeg = (v: unknown) => {
+    const n = Number(v ?? 0);
+    return Number.isFinite(n) && n > 0 ? n : 0;
+  };
+  const prompt = nonNeg(usage.prompt_tokens);
+  const completion = nonNeg(usage.completion_tokens);
+  const cached = nonNeg(usage.cached_tokens);
   const total = prompt + completion;
-  const calls = Number(usage.calls ?? 0) || 0;
-  const lastPrompt = Number(usage.last_turn_prompt_tokens ?? 0) || 0;
-  const ctxWindow = Number(usage.context_window ?? 0) || 0;
-  const hasUsage = calls > 0 || total > 0 || lastPrompt > 0;
+  const calls = nonNeg(usage.calls);
+  const lastPrompt = nonNeg(usage.last_turn_prompt_tokens);
+  const ctxWindow = nonNeg(usage.context_window);
+  const hasUsage = total > 0 || lastPrompt > 0;
   if (!hasUsage) return null;
 
-  const hasCtx = ctxWindow > 0;
+  const hasCtx = ctxWindow > 0 && lastPrompt > 0;
   const ctxPct = hasCtx ? Math.round((lastPrompt / ctxWindow) * 1000) / 10 : 0;
   const barWidth = Math.min(100, Math.max(0, ctxPct));
   const toneText = ctxPct >= 90 ? "text-danger" : ctxPct >= 75 ? "text-amber" : "text-tx2";
   const toneBar = ctxPct >= 90 ? "bg-danger" : ctxPct >= 75 ? "bg-amber" : "bg-accent";
   const toneRing = ctxPct >= 90 ? "text-danger" : ctxPct >= 75 ? "text-amber" : "text-accent";
   const cachePct = prompt > 0 && cached > 0 ? Math.min(100, Math.round((cached / prompt) * 100)) : 0;
+  const estimatedCost =
+    typeof usage.estimated_cost_usd === "number" &&
+    Number.isFinite(usage.estimated_cost_usd) &&
+    usage.estimated_cost_usd >= 0
+      ? usage.estimated_cost_usd
+      : null;
 
   const summaryTitle = hasCtx
     ? tr("上下文 {0} / {1}（{2}%）· 累计 {3} tokens", fmtTokens(lastPrompt), fmtTokens(ctxWindow), ctxPct.toFixed(1), fmtTokens(total))
     : tr("累计 {0} tokens · {1} 次请求", fmtTokens(total), calls);
 
   return (
-    <div className="relative shrink-0">
+    <div ref={containerRef} className="relative shrink-0">
       <button
         type="button"
         aria-expanded={open}
@@ -89,30 +112,23 @@ export function TokenUsagePill({ runId }: { runId: string }) {
         title={summaryTitle}
         onClick={() => setOpen((v) => !v)}
         className={cn(
-          "inline-flex h-[23px] items-center gap-1 rounded-md border border-line bg-panel2 px-1.5 font-mono text-[10px] transition-colors outline-none hover:border-accent/35 hover:text-tx",
+          "inline-flex h-[23px] items-center gap-1 rounded-md border border-line bg-panel2 px-1.5 font-mono text-[10px] transition-colors hover:border-accent/35 hover:text-tx",
           open ? "border-accent/45 text-tx" : toneText
         )}
       >
         {hasCtx ? <ContextRing pct={ctxPct} tone={toneRing} /> : <Gauge size={11} strokeWidth={1.7} className="shrink-0 text-accent" />}
         <span>{hasCtx ? `${ctxPct >= 10 ? Math.round(ctxPct) : ctxPct.toFixed(1)}%` : fmtTokens(total)}</span>
         {hasCtx && total > 0 && (
-          <span className="hidden text-tx3 min-[680px]:inline">· {fmtTokens(total)}</span>
+          <span className="hidden text-tx3 @[560px]:inline">· {fmtTokens(total)}</span>
         )}
       </button>
 
       {open && (
-        <>
-          <button
-            type="button"
-            aria-label={tr("关闭用量详情")}
-            className="fixed inset-0 z-40 cursor-default"
-            onClick={() => setOpen(false)}
-          />
-          <div
-            role="dialog"
-            aria-label={tr("Token 与上下文用量")}
-            className="absolute bottom-[calc(100%+8px)] right-0 z-50 w-[min(260px,84vw)] rounded-lg border border-line-strong bg-elev p-2.5 shadow-xl"
-          >
+        <div
+          role="dialog"
+          aria-label={tr("Token 与上下文用量")}
+          className="absolute bottom-[calc(100%+8px)] right-0 z-50 w-[min(260px,84vw)] rounded-lg border border-line-strong bg-elev p-2.5 shadow-xl"
+        >
             <div className="flex items-center justify-between gap-2 pb-1.5 text-[10.5px]">
               <span className="font-medium text-tx">{tr("Token 与上下文用量")}</span>
               <span className="font-mono text-[9.5px] text-tx3">{tr("{0} 次请求", calls)}</span>
@@ -157,10 +173,10 @@ export function TokenUsagePill({ runId }: { runId: string }) {
                 <span>{tr("累计总计")}</span>
                 <b className="font-mono text-tx">{fmtTokens(total)}</b>
               </div>
-              {usage.estimated_cost_usd != null && (
+              {estimatedCost !== null && (
                 <div className="flex justify-between text-tx3">
                   <span>{tr("估算费用")}</span>
-                  <b className="font-mono text-tx">${usage.estimated_cost_usd.toFixed(4)}</b>
+                  <b className="font-mono text-tx">${estimatedCost.toFixed(4)}</b>
                 </div>
               )}
             </div>
@@ -171,13 +187,12 @@ export function TokenUsagePill({ runId }: { runId: string }) {
                 setOpen(false);
                 openInspectorTab("usage", runId);
               }}
-              className="mt-2 inline-flex h-[26px] w-full items-center justify-center gap-1 rounded-md border border-line bg-panel2 text-[10.5px] text-tx2 transition-colors outline-none hover:border-accent/40 hover:text-tx"
+              className="mt-2 inline-flex h-[26px] w-full items-center justify-center gap-1 rounded-md border border-line bg-panel2 text-[10.5px] text-tx2 transition-colors hover:border-accent/40 hover:text-tx"
             >
               <span>{tr("展开完整用量面板")}</span>
               <ExternalLink size={11} strokeWidth={1.7} />
             </button>
           </div>
-        </>
       )}
     </div>
   );
