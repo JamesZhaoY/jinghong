@@ -27,7 +27,7 @@ from .bank_card import (
     parse_bank_card_secret,
     serialize_bank_card_secret,
 )
-from .budget import normalize_budget_limits
+from .budget import normalize_budget_limits, resolve_context_window
 from .cf_temp_email import (
     DEFAULT_LOCAL_PART_LEN,
     CfTempEmailError,
@@ -62,6 +62,7 @@ from .notifications import (
     mask_webhook_url,
     normalize_channel,
     normalize_events,
+    normalize_public_base_url,
     normalize_webhook_url,
     validate_telegram_chat_id,
     validate_telegram_token,
@@ -809,6 +810,7 @@ class HostStateStore:
                     temperature REAL NOT NULL DEFAULT 0.2,
                     max_tokens INTEGER NOT NULL DEFAULT 8192,
                     is_vision INTEGER NOT NULL DEFAULT 0,
+                    is_utility INTEGER NOT NULL DEFAULT 0,
                     is_default INTEGER NOT NULL DEFAULT 0,
                     created_at REAL NOT NULL
                 );
@@ -958,6 +960,11 @@ class HostStateStore:
                     runtime_hints_json TEXT NOT NULL DEFAULT '{}',
                     version INTEGER NOT NULL DEFAULT 1,
                     source_run_id TEXT NOT NULL DEFAULT '',
+                    schedule_enabled INTEGER NOT NULL DEFAULT 0,
+                    schedule_interval_min INTEGER NOT NULL DEFAULT 0,
+                    schedule_params_json TEXT NOT NULL DEFAULT '{}',
+                    last_scheduled_at REAL NOT NULL DEFAULT 0,
+                    next_run_at REAL NOT NULL DEFAULT 0,
                     last_run_at REAL NOT NULL DEFAULT 0,
                     last_run_status TEXT NOT NULL DEFAULT '',
                     created_at REAL NOT NULL,
@@ -965,12 +972,28 @@ class HostStateStore:
                 );
                 CREATE INDEX IF NOT EXISTS idx_source_scripts_site ON source_scripts(site, updated_at DESC);
 
+                CREATE TABLE IF NOT EXISTS source_revisions (
+                    id TEXT PRIMARY KEY,
+                    source_id TEXT NOT NULL,
+                    version INTEGER NOT NULL,
+                    title TEXT NOT NULL,
+                    filename TEXT NOT NULL DEFAULT 'script.py',
+                    language TEXT NOT NULL DEFAULT 'python',
+                    description TEXT NOT NULL DEFAULT '',
+                    code TEXT NOT NULL DEFAULT '',
+                    tags_json TEXT NOT NULL DEFAULT '[]',
+                    reason TEXT NOT NULL DEFAULT 'edit',
+                    created_at REAL NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS idx_source_revisions_src ON source_revisions(source_id, version DESC, created_at DESC);
+
                 CREATE TABLE IF NOT EXISTS source_executions (
                     id TEXT PRIMARY KEY,
                     source_id TEXT NOT NULL,
                     source_title TEXT NOT NULL DEFAULT '',
                     filename TEXT NOT NULL DEFAULT '',
                     status TEXT NOT NULL DEFAULT 'running',
+                    trigger_kind TEXT NOT NULL DEFAULT 'manual',
                     params_json TEXT NOT NULL DEFAULT '{}',
                     extra_args_json TEXT NOT NULL DEFAULT '[]',
                     use_proxy INTEGER NOT NULL DEFAULT 1,
@@ -980,6 +1003,8 @@ class HostStateStore:
                     use_mail INTEGER NOT NULL DEFAULT 1,
                     mail_provider TEXT NOT NULL DEFAULT 'any',
                     mail_domain TEXT NOT NULL DEFAULT '',
+                    outputs_json TEXT NOT NULL DEFAULT '[]',
+                    saved_credentials_count INTEGER NOT NULL DEFAULT 0,
                     exit_code INTEGER DEFAULT NULL,
                     log_text TEXT NOT NULL DEFAULT '',
                     error_message TEXT NOT NULL DEFAULT '',
@@ -988,6 +1013,37 @@ class HostStateStore:
                     duration_ms REAL NOT NULL DEFAULT 0
                 );
                 CREATE INDEX IF NOT EXISTS idx_source_executions_source ON source_executions(source_id, started_at DESC);
+
+                CREATE TABLE IF NOT EXISTS browser_profiles (
+                    id TEXT PRIMARY KEY,
+                    name TEXT NOT NULL,
+                    site TEXT NOT NULL DEFAULT '',
+                    proxy_region TEXT NOT NULL DEFAULT 'any',
+                    locale TEXT NOT NULL DEFAULT 'en-US',
+                    timezone TEXT NOT NULL DEFAULT 'America/New_York',
+                    notes TEXT NOT NULL DEFAULT '',
+                    cookie_count INTEGER NOT NULL DEFAULT 0,
+                    origin_count INTEGER NOT NULL DEFAULT 0,
+                    storage_state_enc TEXT NOT NULL DEFAULT '',
+                    created_at REAL NOT NULL,
+                    updated_at REAL NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS idx_browser_profiles_site ON browser_profiles(site, updated_at DESC);
+
+                CREATE TABLE IF NOT EXISTS site_resource_stats (
+                    kind TEXT NOT NULL,
+                    resource_key TEXT NOT NULL,
+                    site TEXT NOT NULL,
+                    ok_count INTEGER NOT NULL DEFAULT 0,
+                    fail_count INTEGER NOT NULL DEFAULT 0,
+                    consecutive_fails INTEGER NOT NULL DEFAULT 0,
+                    cooldown_until REAL NOT NULL DEFAULT 0,
+                    last_status TEXT NOT NULL DEFAULT '',
+                    last_reason TEXT NOT NULL DEFAULT '',
+                    updated_at REAL NOT NULL,
+                    PRIMARY KEY (kind, resource_key, site)
+                );
+                CREATE INDEX IF NOT EXISTS idx_site_resource_stats_site ON site_resource_stats(site, kind, updated_at DESC);
 
                 CREATE TABLE IF NOT EXISTS approval_proposals (
                     id TEXT PRIMARY KEY,
@@ -1038,6 +1094,24 @@ class HostStateStore:
                 conn.execute("ALTER TABLE source_scripts ADD COLUMN params_count INTEGER NOT NULL DEFAULT 0")
             if "runtime_hints_json" not in src_cols:
                 conn.execute("ALTER TABLE source_scripts ADD COLUMN runtime_hints_json TEXT NOT NULL DEFAULT '{}'")
+            if "schedule_enabled" not in src_cols:
+                conn.execute("ALTER TABLE source_scripts ADD COLUMN schedule_enabled INTEGER NOT NULL DEFAULT 0")
+            if "schedule_interval_min" not in src_cols:
+                conn.execute("ALTER TABLE source_scripts ADD COLUMN schedule_interval_min INTEGER NOT NULL DEFAULT 0")
+            if "schedule_params_json" not in src_cols:
+                conn.execute("ALTER TABLE source_scripts ADD COLUMN schedule_params_json TEXT NOT NULL DEFAULT '{}'")
+            if "last_scheduled_at" not in src_cols:
+                conn.execute("ALTER TABLE source_scripts ADD COLUMN last_scheduled_at REAL NOT NULL DEFAULT 0")
+            if "next_run_at" not in src_cols:
+                conn.execute("ALTER TABLE source_scripts ADD COLUMN next_run_at REAL NOT NULL DEFAULT 0")
+
+            exec_cols = {r["name"] for r in conn.execute("PRAGMA table_info(source_executions)").fetchall()}
+            if "outputs_json" not in exec_cols:
+                conn.execute("ALTER TABLE source_executions ADD COLUMN outputs_json TEXT NOT NULL DEFAULT '[]'")
+            if "saved_credentials_count" not in exec_cols:
+                conn.execute("ALTER TABLE source_executions ADD COLUMN saved_credentials_count INTEGER NOT NULL DEFAULT 0")
+            if "trigger_kind" not in exec_cols:
+                conn.execute("ALTER TABLE source_executions ADD COLUMN trigger_kind TEXT NOT NULL DEFAULT 'manual'")
             backfill_rows = conn.execute(
                 "SELECT id, language, code FROM source_scripts WHERE code_bytes = 0 AND LENGTH(code) > 0"
             ).fetchall()
@@ -1081,6 +1155,8 @@ class HostStateStore:
             prov_cols = {r["name"] for r in conn.execute("PRAGMA table_info(ai_providers)").fetchall()}
             if "is_vision" not in prov_cols:
                 conn.execute("ALTER TABLE ai_providers ADD COLUMN is_vision INTEGER NOT NULL DEFAULT 0")
+            if "is_utility" not in prov_cols:
+                conn.execute("ALTER TABLE ai_providers ADD COLUMN is_utility INTEGER NOT NULL DEFAULT 0")
             if "context_window" not in prov_cols:
                 conn.execute("ALTER TABLE ai_providers ADD COLUMN context_window INTEGER NOT NULL DEFAULT 0")
             if "input_price_per_1m" not in prov_cols:
@@ -1393,6 +1469,7 @@ class HostStateStore:
         output_price_per_1m: float = 0.0,
         is_default: bool = False,
         is_vision: bool = False,
+        is_utility: bool | None = None,
         provider_id: str = "",
     ) -> dict[str, Any]:
         pid = provider_id or f"prov_{uuid.uuid4().hex[:10]}"
@@ -1455,14 +1532,18 @@ class HostStateStore:
                 make_def = 1 if (is_default or existing_count == 0) else 0
                 if make_def:
                     conn.execute("UPDATE ai_providers SET is_default = 0")
+                if is_utility is True:
+                    conn.execute("UPDATE ai_providers SET is_utility = 0 WHERE id != ?", (pid,))
+                insert_util = 1 if is_utility else 0
+                update_util_arg = None if is_utility is None else (1 if is_utility else 0)
                 conn.execute(
                     """
                     INSERT INTO ai_providers (
                         id, name, protocol, base_url, model, extra_headers_json,
                         proxy_url, temperature, max_tokens, context_window,
                         input_price_per_1m, output_price_per_1m,
-                        is_vision, is_default, created_at
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        is_vision, is_utility, is_default, created_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     ON CONFLICT(id) DO UPDATE SET
                         name=excluded.name,
                         protocol=excluded.protocol,
@@ -1476,6 +1557,7 @@ class HostStateStore:
                         input_price_per_1m=excluded.input_price_per_1m,
                         output_price_per_1m=excluded.output_price_per_1m,
                         is_vision=excluded.is_vision,
+                        is_utility=CASE WHEN ? IS NULL THEN ai_providers.is_utility ELSE ? END,
                         is_default=CASE WHEN excluded.is_default=1 THEN 1 ELSE ai_providers.is_default END
                     """,
                     (
@@ -1492,8 +1574,11 @@ class HostStateStore:
                         clean_in_price,
                         clean_out_price,
                         1 if is_vision else 0,
+                        insert_util,
                         make_def,
                         now,
+                        update_util_arg,
+                        update_util_arg,
                     ),
                 )
         self.log_audit("ai_provider", "upsert", {"provider_id": pid, "name": name, "protocol": protocol, "model": model})
@@ -1549,6 +1634,25 @@ class HostStateStore:
                     pairs.append((f"provider:{pid}", single_key))
         return pairs
 
+    def update_provider_context_window(
+        self, provider_id: str, context_window: int, *, only_if_unset: bool = True
+    ) -> bool:
+        clean_ctx = self._clean_nonneg_int(context_window, cap=10_000_000)
+        if clean_ctx < 1024:
+            return False
+        with self._lock, self._connect() as conn:
+            if only_if_unset:
+                cur = conn.execute(
+                    "UPDATE ai_providers SET context_window = ? WHERE id = ? AND COALESCE(context_window, 0) <= 0",
+                    (clean_ctx, provider_id),
+                )
+            else:
+                cur = conn.execute(
+                    "UPDATE ai_providers SET context_window = ? WHERE id = ?",
+                    (clean_ctx, provider_id),
+                )
+            return cur.rowcount > 0
+
     def list_providers(self, *, include_key_list: bool = False) -> list[dict[str, Any]]:
         secrets = self._read_secrets().get("providers", {})
         with self._lock, self._connect() as conn:
@@ -1558,6 +1662,13 @@ class HostStateStore:
             item = dict(r)
             item.pop("temperature", None)
             item["is_default"] = bool(item["is_default"])
+            item["is_vision"] = bool(item.get("is_vision", 0))
+            item["is_utility"] = bool(item.get("is_utility", 0))
+            res_win, res_est = resolve_context_window(
+                str(item.get("model") or ""), int(item.get("context_window") or 0)
+            )
+            item["resolved_context_window"] = res_win
+            item["context_window_estimated"] = res_est
             item["extra_headers"] = json.loads(item.pop("extra_headers_json", "{}") or "{}")
             keys = self._decrypt_provider_keys(secrets.get(item["id"], ""))
             item["has_api_key"] = bool(keys)
@@ -1585,6 +1696,12 @@ class HostStateStore:
         item.pop("temperature", None)
         item["is_default"] = bool(item["is_default"])
         item["is_vision"] = bool(item.get("is_vision", 0))
+        item["is_utility"] = bool(item.get("is_utility", 0))
+        res_win, res_est = resolve_context_window(
+            str(item.get("model") or ""), int(item.get("context_window") or 0)
+        )
+        item["resolved_context_window"] = res_win
+        item["context_window_estimated"] = res_est
         item["extra_headers"] = json.loads(item.pop("extra_headers_json", "{}") or "{}")
         keys = self._decrypt_provider_keys(self._read_secrets().get("providers", {}).get(item["id"], ""))
         item["has_api_key"] = bool(keys)
@@ -1609,6 +1726,18 @@ class HostStateStore:
         if not row:
             return None
         return self.get_provider(str(row["id"]), include_secret=include_secret)
+
+    def get_utility_provider(self, *, include_secret: bool = True) -> dict[str, Any] | None:
+        """Return the designated lightweight utility provider (used for context compaction & summaries)."""
+        with self._lock, self._connect() as conn:
+            rows = conn.execute(
+                "SELECT id FROM ai_providers WHERE is_utility = 1 ORDER BY created_at ASC"
+            ).fetchall()
+        for row in rows:
+            prov = self.get_provider(str(row["id"]), include_secret=include_secret)
+            if prov and prov.get("has_api_key"):
+                return prov
+        return None
 
     def delete_provider(self, provider_id: str) -> bool:
         with self._lock:
@@ -1705,26 +1834,51 @@ class HostStateStore:
         secret = self._read_secrets().get("proxies", {}).get(proxy_id, "")
         return dict(row), secret
 
-    def pick_usable_proxy(self, strategy: str = "") -> tuple[dict[str, Any] | None, str]:
+    def pick_usable_proxy(self, strategy: str = "", *, site: str = "") -> tuple[dict[str, Any] | None, str]:
         strat = (strategy or self.get_settings().get("proxy_rotation_strategy") or "round_robin").strip().lower()
-        order_sql = (
-            "CASE WHEN status='active' THEN 0 ELSE 1 END, RANDOM()"
+        base_order = (
+            "CASE WHEN proxy_entries.status='active' THEN 0 ELSE 1 END, RANDOM()"
             if strat == "random"
-            else "last_used_at ASC, CASE WHEN status='active' THEN 0 ELSE 1 END, created_at ASC"
+            else "proxy_entries.last_used_at ASC, CASE WHEN proxy_entries.status='active' THEN 0 ELSE 1 END, proxy_entries.created_at ASC"
         )
+        raw_site = (site or "").strip()
+        clean_site = (normalize_document_site(raw_site) or raw_site.lower()[:120]) if raw_site else ""
+        if clean_site in ("通用", "general", "manual", "default"):
+            clean_site = ""
+        now = time.time()
         with self._lock, self._connect() as conn:
-            row = conn.execute(
-                f"""
-                SELECT * FROM proxy_entries
-                WHERE status IN ('active', 'unchecked')
-                ORDER BY {order_sql}
-                LIMIT 1
-                """
-            ).fetchone()
+            if clean_site:
+                row = conn.execute(
+                    f"""
+                    SELECT proxy_entries.*
+                    FROM proxy_entries
+                    LEFT JOIN site_resource_stats srs
+                      ON srs.kind = 'proxy'
+                     AND srs.resource_key = proxy_entries.id
+                     AND LOWER(srs.site) = LOWER(?)
+                    WHERE proxy_entries.status IN ('active', 'unchecked')
+                    ORDER BY
+                        CASE WHEN COALESCE(srs.cooldown_until, 0) > ? THEN 1 ELSE 0 END ASC,
+                        COALESCE(srs.consecutive_fails, 0) ASC,
+                        COALESCE(srs.ok_count, 0) DESC,
+                        {base_order}
+                    LIMIT 1
+                    """,
+                    (clean_site, now),
+                ).fetchone()
+            else:
+                row = conn.execute(
+                    f"""
+                    SELECT * FROM proxy_entries
+                    WHERE status IN ('active', 'unchecked')
+                    ORDER BY {base_order}
+                    LIMIT 1
+                    """
+                ).fetchone()
             if not row:
                 return None, ""
             d = dict(row)
-            conn.execute("UPDATE proxy_entries SET last_used_at = ? WHERE id = ?", (time.time(), d["id"]))
+            conn.execute("UPDATE proxy_entries SET last_used_at = ? WHERE id = ?", (now, d["id"]))
         return d, self._read_secrets().get("proxies", {}).get(d["id"], "")
 
     def mark_proxy_used(self, proxy_id: str) -> None:
@@ -2243,6 +2397,11 @@ class HostStateStore:
         sig_plain, _, sig_bad = self._inspect_encrypted_field(stored.get("signing_secret_enc"))
         tok_plain, _, tok_bad = self._inspect_encrypted_field(stored.get("bot_token_enc"))
         chat_id = str(stored.get("telegram_chat_id") or "").strip()
+        pub_url_raw = str(stored.get("public_base_url") or "").strip()
+        try:
+            pub_url = normalize_public_base_url(pub_url_raw) if pub_url_raw else ""
+        except Exception:
+            pub_url = ""
         out: dict[str, Any] = {
             "enabled": bool(stored.get("enabled", False)),
             "channel": channel,
@@ -2256,6 +2415,8 @@ class HostStateStore:
             "masked_bot_token": mask_secret(tok_plain) if tok_plain else "",
             "bot_token_unreadable": tok_bad,
             "telegram_chat_id": chat_id,
+            "public_base_url": pub_url,
+            "remote_action_enabled": bool(stored.get("remote_action_enabled", True)),
             "events": events,
         }
         if include_secrets:
@@ -2350,6 +2511,19 @@ class HostStateStore:
                     if next_channel in SIGNING_CHANNELS and sig_bad:
                         raise ValueError("已保存的签名密钥无法解密，请先清除或重新填写")
 
+            next_pub_url = (
+                normalize_public_base_url(str(patch.get("public_base_url") or ""))
+                if "public_base_url" in patch and patch["public_base_url"] is not None
+                else str(cur.get("public_base_url") or "").strip()
+            )
+            if next_pub_url:
+                next_pub_url = normalize_public_base_url(next_pub_url)
+            next_remote_action = (
+                bool(patch["remote_action_enabled"])
+                if "remote_action_enabled" in patch and patch["remote_action_enabled"] is not None
+                else bool(cur.get("remote_action_enabled", True))
+            )
+
             sec["notifications"] = {
                 "enabled": next_enabled,
                 "channel": next_channel,
@@ -2357,6 +2531,8 @@ class HostStateStore:
                 "signing_secret_enc": next_sig_enc,
                 "bot_token_enc": next_tok_enc,
                 "telegram_chat_id": next_chat_id,
+                "public_base_url": next_pub_url,
+                "remote_action_enabled": next_remote_action,
                 "events": next_events,
             }
             self._write_secrets(sec)
@@ -3594,7 +3770,7 @@ class HostStateStore:
     # --- Vault Entries (ciphertext at rest, plaintext only on explicit reveal) ---
     VAULT_KINDS = ("account", "api_key", "token", "cookie", "totp", "bank_card")
     VAULT_STATUSES = ("active", "review", "expired")
-    VAULT_SOURCES = ("manual", "agent")
+    VAULT_SOURCES = ("manual", "agent", "source_exec", "backup")
     CONFIDENCE_LEVELS = ("low", "medium", "high")
     PROPOSAL_KINDS = ("document", "credential", "source_code")
     PROPOSAL_STATUSES = ("pending", "approved", "rejected")
@@ -3814,6 +3990,10 @@ class HostStateStore:
         status: str = "active",
         source: str = "manual",
         now: float | None = None,
+        entry_id: str = "",
+        created_at: float | None = None,
+        updated_at: float | None = None,
+        last_used_at: float = 0.0,
     ) -> tuple[str, str, str]:
         site_val = (site or "").strip()
         kind_val = (kind or "").strip() or "account"
@@ -3852,17 +4032,20 @@ class HostStateStore:
                 )
             meta_json = json.dumps(build_bank_card_info(card), ensure_ascii=False)
 
-        entry_id = f"vault_{uuid.uuid4().hex[:12]}"
+        resolved_id = (entry_id or "").strip() or f"vault_{uuid.uuid4().hex[:12]}"
         ts = time.time() if now is None else now
+        created_ts = ts if created_at is None else float(created_at)
+        updated_ts = ts if updated_at is None else float(updated_at)
+        used_ts = max(0.0, float(last_used_at or 0.0))
         conn.execute(
             """
             INSERT INTO vault_entries (
                 id, site, kind, label, account, secret_enc, meta_json, note, status, source,
                 created_at, updated_at, last_used_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0)
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
-                entry_id,
+                resolved_id,
                 site_val,
                 kind_val,
                 label_val,
@@ -3872,11 +4055,12 @@ class HostStateStore:
                 (note or "").strip(),
                 status_val,
                 source_val,
-                ts,
-                ts,
+                created_ts,
+                updated_ts,
+                used_ts,
             ),
         )
-        return entry_id, site_val, source_val
+        return resolved_id, site_val, source_val
 
     def create_vault_entry(
         self,
@@ -4116,6 +4300,10 @@ class HostStateStore:
         source_run_id: str = "",
         evidence: list[Any] | None = None,
         now: float | None = None,
+        doc_id: str = "",
+        version: int = 1,
+        created_at: float | None = None,
+        updated_at: float | None = None,
     ) -> tuple[str, str]:
         title_val = (title or "").strip()
         summary_val = (summary or "").strip()
@@ -4136,30 +4324,34 @@ class HostStateStore:
         field_errors = validate_document_fields(title=title_val, summary=summary_val, tags=clean_tags)
         if field_errors:
             raise ValueError("；".join(field_errors))
-        doc_id = f"doc_{uuid.uuid4().hex[:12]}"
+        resolved_id = (doc_id or "").strip() or f"doc_{uuid.uuid4().hex[:12]}"
         ts = time.time() if now is None else now
+        created_ts = ts if created_at is None else float(created_at)
+        updated_ts = ts if updated_at is None else float(updated_at)
+        ver_val = max(1, int(version or 1))
         conn.execute(
             """
             INSERT INTO research_documents (
                 id, site, title, summary, body_md, tags_json, version, confidence,
                 source_run_id, evidence_json, created_at, updated_at
-            ) VALUES (?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?, ?)
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
-                doc_id,
+                resolved_id,
                 site_val,
                 title_val,
                 (summary or "").strip(),
                 body_md or "",
                 json.dumps(clean_tags, ensure_ascii=False),
+                ver_val,
                 confidence_val,
                 (source_run_id or "").strip(),
                 json.dumps(evidence or [], ensure_ascii=False),
-                ts,
-                ts,
+                created_ts,
+                updated_ts,
             ),
         )
-        return doc_id, site_val
+        return resolved_id, site_val
 
     def create_document(
         self,
@@ -4971,6 +5163,12 @@ class HostStateStore:
                     else prev_payload.get("default_mail_domain")
                 )
                 clean_payload["default_mail_domain"] = str(raw_md or "").strip().lower()
+                preserved_source_id = str(clean_payload.get("source_id") or prev_payload.get("source_id") or "").strip()
+                if preserved_source_id:
+                    clean_payload["source_id"] = preserved_source_id
+                preserved_run_id = str(clean_payload.get("source_run_id") or prev_payload.get("source_run_id") or "").strip()
+                if preserved_run_id:
+                    clean_payload["source_run_id"] = preserved_run_id
                 clean_payload["params_schema"] = inspect_source_parameters(code_str, language=lang)
             if kind_val == "credential":
                 for forbidden in ("card_number", "card_cvv", "cvv", "cvc", "security_code", "pan", "secret"):
@@ -5070,26 +5268,93 @@ class HostStateStore:
                 self._insert_audit_in_conn(conn, "document", "create", {"doc_id": target_id, "site": doc_site}, ts=now)
             elif kind_val == "source_code":
                 src_desc = str(row["summary"] or payload.get("description") or "").strip()
-                target_id, src_site = self._insert_source_script_in_conn(
-                    conn,
-                    site=str(payload.get("site") or row["site"] or ""),
-                    title=str(payload.get("title") or row["title"]),
-                    filename=str(payload.get("filename") or ""),
-                    language=str(payload.get("language") or "python"),
-                    description=src_desc,
-                    code=str(payload.get("code") or ""),
-                    tags=self._normalize_tags(payload.get("tags")),
-                    default_use_proxy=bool(payload.get("default_use_proxy", True)),
-                    default_proxy_region=str(payload.get("default_proxy_region") or "any"),
-                    default_use_mail=bool(payload.get("default_use_mail", True)),
-                    default_mail_provider=str(payload.get("default_mail_provider") or "any"),
-                    default_mail_domain=str(payload.get("default_mail_domain") or ""),
-                    source_run_id=str(row["run_id"] or ""),
-                    now=now,
+                existing_src_id = str(payload.get("source_id") or "").strip()
+                existing_src_row = (
+                    conn.execute("SELECT * FROM source_scripts WHERE id = ?", (existing_src_id,)).fetchone()
+                    if existing_src_id
+                    else None
                 )
-                self._insert_audit_in_conn(
-                    conn, "source", "create", {"source_id": target_id, "site": src_site}, ts=now
-                )
+                if existing_src_row is not None:
+                    raw_site = str(payload.get("site") or row["site"] or existing_src_row["site"] or "").strip()
+                    src_site = (normalize_document_site(raw_site) or raw_site[:120]) if raw_site else ""
+                    title_val = str(payload.get("title") or row["title"] or existing_src_row["title"]).strip()
+                    raw_lang = str(payload.get("language") or existing_src_row["language"] or "python").strip()
+                    raw_fname = str(payload.get("filename") or existing_src_row["filename"] or "").strip()
+                    lang_val = infer_language_from_filename(raw_fname, explicit=raw_lang)
+                    fname_val = normalize_source_filename(raw_fname, language=lang_val, title=title_val)
+                    code_val = str(payload.get("code") or "")
+                    clean_tags = self._normalize_tags(payload.get("tags"))
+                    errors = validate_source_fields(
+                        title=title_val,
+                        filename=fname_val,
+                        language=lang_val,
+                        description=src_desc,
+                        code=code_val,
+                        tags=clean_tags,
+                    )
+                    if errors:
+                        raise ValueError("；".join(errors))
+                    self._snapshot_source_revision_in_conn(conn, existing_src_row, reason="proposal", now=now)
+                    next_ver = int(existing_src_row["version"] or 1) + 1
+                    schema = inspect_source_parameters(code_val, language=lang_val)
+                    conn.execute(
+                        """
+                        UPDATE source_scripts
+                        SET site = ?, title = ?, filename = ?, language = ?, description = ?, code = ?, tags_json = ?,
+                            default_use_proxy = ?, default_proxy_region = ?, default_use_mail = ?,
+                            default_mail_provider = ?, default_mail_domain = ?,
+                            code_lines = ?, code_bytes = ?, params_count = ?, runtime_hints_json = ?,
+                            source_run_id = ?, version = ?, updated_at = ?
+                        WHERE id = ?
+                        """,
+                        (
+                            src_site,
+                            title_val,
+                            fname_val,
+                            lang_val,
+                            src_desc,
+                            code_val,
+                            json.dumps(clean_tags, ensure_ascii=False),
+                            1 if bool(payload.get("default_use_proxy", existing_src_row["default_use_proxy"])) else 0,
+                            str(payload.get("default_proxy_region") or existing_src_row["default_proxy_region"] or "any").strip().lower() or "any",
+                            1 if bool(payload.get("default_use_mail", existing_src_row["default_use_mail"])) else 0,
+                            str(payload.get("default_mail_provider") or existing_src_row["default_mail_provider"] or "any").strip().lower() or "any",
+                            str(payload.get("default_mail_domain") if payload.get("default_mail_domain") is not None else existing_src_row["default_mail_domain"] or "").strip().lower(),
+                            len(code_val.splitlines()),
+                            len(code_val.encode("utf-8")),
+                            len(schema.get("params") or []),
+                            json.dumps(schema.get("runtime_hints") or {}, ensure_ascii=False),
+                            str(row["run_id"] or existing_src_row["source_run_id"] or ""),
+                            next_ver,
+                            now,
+                            existing_src_id,
+                        ),
+                    )
+                    target_id = existing_src_id
+                    self._insert_audit_in_conn(
+                        conn, "source", "proposal_update", {"source_id": target_id, "site": src_site, "version": next_ver}, ts=now
+                    )
+                else:
+                    target_id, src_site = self._insert_source_script_in_conn(
+                        conn,
+                        site=str(payload.get("site") or row["site"] or ""),
+                        title=str(payload.get("title") or row["title"]),
+                        filename=str(payload.get("filename") or ""),
+                        language=str(payload.get("language") or "python"),
+                        description=src_desc,
+                        code=str(payload.get("code") or ""),
+                        tags=self._normalize_tags(payload.get("tags")),
+                        default_use_proxy=bool(payload.get("default_use_proxy", True)),
+                        default_proxy_region=str(payload.get("default_proxy_region") or "any"),
+                        default_use_mail=bool(payload.get("default_use_mail", True)),
+                        default_mail_provider=str(payload.get("default_mail_provider") or "any"),
+                        default_mail_domain=str(payload.get("default_mail_domain") or ""),
+                        source_run_id=str(row["run_id"] or ""),
+                        now=now,
+                    )
+                    self._insert_audit_in_conn(
+                        conn, "source", "create", {"source_id": target_id, "site": src_site}, ts=now
+                    )
             elif kind_val == "credential":
                 secret_plain = self.decrypt_secret(str(row["secret_enc"] or ""))
                 if not secret_plain:
@@ -5241,6 +5506,10 @@ class HostStateStore:
             "default_mail_domain": str(row["default_mail_domain"] or ""),
             "version": int(row["version"] or 1),
             "source_run_id": str(row["source_run_id"] or ""),
+            "schedule_enabled": bool(row["schedule_enabled"]) if "schedule_enabled" in keys else False,
+            "schedule_interval_min": int(row["schedule_interval_min"] or 0) if "schedule_interval_min" in keys else 0,
+            "last_scheduled_at": float(row["last_scheduled_at"] or 0.0) if "last_scheduled_at" in keys else 0.0,
+            "next_run_at": float(row["next_run_at"] or 0.0) if "next_run_at" in keys else 0.0,
             "last_run_at": float(row["last_run_at"] or 0.0),
             "last_run_status": str(row["last_run_status"] or ""),
             "created_at": float(row["created_at"] or 0.0),
@@ -5251,10 +5520,26 @@ class HostStateStore:
             "executable": executable,
             "runtime_hints": runtime_hints,
         }
-        if include_code and schema is not None:
-            item["code"] = code_str
-            item["params_schema"] = schema
+        if include_code:
+            item["schedule_params"] = (
+                self._decode_schedule_params(row["schedule_params_json"])
+                if "schedule_params_json" in keys
+                else {}
+            )
+            if schema is not None:
+                item["code"] = code_str
+                item["params_schema"] = schema
         return item
+
+    def _decode_schedule_params(self, raw_stored: Any) -> dict[str, Any]:
+        raw_str = str(raw_stored or "").strip()
+        if not raw_str or raw_str == "{}":
+            return {}
+        plain, _, unreadable = self._inspect_encrypted_field(raw_str)
+        if unreadable or not plain:
+            return {}
+        parsed = self._json_load(plain, {})
+        return parsed if isinstance(parsed, dict) else {}
 
     def _insert_source_script_in_conn(
         self,
@@ -5274,6 +5559,17 @@ class HostStateStore:
         default_mail_domain: str = "",
         source_run_id: str = "",
         now: float | None = None,
+        source_id: str = "",
+        version: int = 1,
+        schedule_enabled: bool = False,
+        schedule_interval_min: int = 0,
+        schedule_params: dict[str, Any] | None = None,
+        last_scheduled_at: float = 0.0,
+        next_run_at: float = 0.0,
+        last_run_at: float = 0.0,
+        last_run_status: str = "",
+        created_at: float | None = None,
+        updated_at: float | None = None,
     ) -> tuple[str, str]:
         raw_site = (site or "").strip()
         site_val = (normalize_document_site(raw_site) or raw_site[:120]) if raw_site else ""
@@ -5293,8 +5589,26 @@ class HostStateStore:
         )
         if errors:
             raise ValueError("；".join(errors))
-        src_id = f"src_{uuid.uuid4().hex[:12]}"
+        resolved_id = (source_id or "").strip() or f"src_{uuid.uuid4().hex[:12]}"
         ts = time.time() if now is None else now
+        created_ts = ts if created_at is None else float(created_at)
+        updated_ts = ts if updated_at is None else float(updated_at)
+        ver_val = max(1, int(version or 1))
+        sched_enabled_val = bool(schedule_enabled)
+        sched_interval_val = self._clean_nonneg_int(schedule_interval_min, cap=43200)
+        if sched_enabled_val and sched_interval_val < 5:
+            sched_interval_val = 60
+        sched_params_dict = dict(schedule_params) if isinstance(schedule_params, dict) else {}
+        sched_params_raw = json.dumps(sched_params_dict, ensure_ascii=False)
+        if len(sched_params_raw.encode("utf-8")) > 65536:
+            raise ValueError("定时调度参数体积超出上限（最大 64KB）")
+        stored_sched_params = self.encrypt_secret(sched_params_raw) if sched_params_dict else "{}"
+        if not sched_enabled_val or sched_interval_val <= 0:
+            resolved_next_run = 0.0
+        elif next_run_at and float(next_run_at) > 0:
+            resolved_next_run = float(next_run_at)
+        else:
+            resolved_next_run = ts + sched_interval_val * 60.0
         schema = inspect_source_parameters(code_val, language=lang_val)
         conn.execute(
             """
@@ -5303,11 +5617,13 @@ class HostStateStore:
                 default_use_proxy, default_proxy_region, default_use_mail,
                 default_mail_provider, default_mail_domain,
                 code_lines, code_bytes, params_count, runtime_hints_json,
+                schedule_enabled, schedule_interval_min, schedule_params_json,
+                last_scheduled_at, next_run_at,
                 version, source_run_id, last_run_at, last_run_status, created_at, updated_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, 0, '', ?, ?)
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
-                src_id,
+                resolved_id,
                 site_val,
                 title_val,
                 fname_val,
@@ -5324,12 +5640,20 @@ class HostStateStore:
                 len(code_val.encode("utf-8")),
                 len(schema.get("params") or []),
                 json.dumps(schema.get("runtime_hints") or {}, ensure_ascii=False),
+                1 if sched_enabled_val else 0,
+                sched_interval_val,
+                stored_sched_params,
+                max(0.0, float(last_scheduled_at or 0.0)),
+                resolved_next_run,
+                ver_val,
                 (source_run_id or "").strip(),
-                ts,
-                ts,
+                max(0.0, float(last_run_at or 0.0)),
+                str(last_run_status or "")[:40],
+                created_ts,
+                updated_ts,
             ),
         )
-        return src_id, site_val
+        return resolved_id, site_val
 
     def create_source_script(
         self,
@@ -5403,6 +5727,8 @@ class HostStateStore:
                        default_use_proxy, default_proxy_region, default_use_mail,
                        default_mail_provider, default_mail_domain,
                        code_lines, code_bytes, params_count, runtime_hints_json,
+                       schedule_enabled, schedule_interval_min,
+                       last_scheduled_at, next_run_at,
                        version, source_run_id, last_run_at, last_run_status, created_at, updated_at
                 FROM source_scripts
                 {where_sql}
@@ -5502,15 +5828,54 @@ class HostStateStore:
                 if patch.get("default_mail_domain") is not None
                 else str(row["default_mail_domain"] or "").strip().lower()
             )
-            next_version = int(row["version"] or 1) + (1 if next_code != str(row["code"] or "") else 0)
-            next_schema = inspect_source_parameters(next_code, language=next_lang)
+            row_keys = set(row.keys())
+            old_sched_enabled = bool(row["schedule_enabled"]) if "schedule_enabled" in row_keys else False
+            old_sched_interval = int(row["schedule_interval_min"] or 0) if "schedule_interval_min" in row_keys else 0
+            old_sched_params = self._decode_schedule_params(row["schedule_params_json"]) if "schedule_params_json" in row_keys else {}
+            old_next_run = float(row["next_run_at"] or 0.0) if "next_run_at" in row_keys else 0.0
+
+            next_sched_enabled = (
+                bool(patch["schedule_enabled"])
+                if patch.get("schedule_enabled") is not None
+                else old_sched_enabled
+            )
+            next_sched_interval = (
+                self._clean_nonneg_int(patch["schedule_interval_min"], cap=43200)
+                if patch.get("schedule_interval_min") is not None
+                else old_sched_interval
+            )
+            if next_sched_enabled and next_sched_interval < 5:
+                next_sched_interval = 60
+            raw_sched_params = patch.get("schedule_params")
+            next_sched_params = (
+                dict(raw_sched_params)
+                if isinstance(raw_sched_params, dict)
+                else (old_sched_params if isinstance(old_sched_params, dict) else {})
+            )
+            sched_params_raw_json = json.dumps(next_sched_params, ensure_ascii=False)
+            if len(sched_params_raw_json.encode("utf-8")) > 65536:
+                raise ValueError("定时调度参数体积超出上限（最大 64KB）")
+            stored_sched_params = self.encrypt_secret(sched_params_raw_json) if next_sched_params else "{}"
             now = time.time()
+            if not next_sched_enabled or next_sched_interval <= 0:
+                next_run_at = 0.0
+            elif not old_sched_enabled or next_sched_interval != old_sched_interval or old_next_run <= 0.0:
+                next_run_at = now + next_sched_interval * 60.0
+            else:
+                next_run_at = old_next_run
+
+            code_changed = next_code != str(row["code"] or "")
+            if code_changed:
+                self._snapshot_source_revision_in_conn(conn, row, reason=str(patch.get("_revision_reason") or "edit"), now=now)
+            next_version = int(row["version"] or 1) + (1 if code_changed else 0)
+            next_schema = inspect_source_parameters(next_code, language=next_lang)
             conn.execute(
                 """
                 UPDATE source_scripts
                 SET site = ?, title = ?, filename = ?, language = ?, description = ?, code = ?, tags_json = ?,
                     default_use_proxy = ?, default_proxy_region = ?, default_use_mail = ?,
                     default_mail_provider = ?, default_mail_domain = ?,
+                    schedule_enabled = ?, schedule_interval_min = ?, schedule_params_json = ?, next_run_at = ?,
                     code_lines = ?, code_bytes = ?, params_count = ?, runtime_hints_json = ?,
                     version = ?, updated_at = ?
                 WHERE id = ?
@@ -5528,6 +5893,10 @@ class HostStateStore:
                     1 if next_use_mail else 0,
                     next_mail_provider,
                     next_mail_domain,
+                    1 if next_sched_enabled else 0,
+                    next_sched_interval,
+                    stored_sched_params,
+                    next_run_at,
                     len(next_code.splitlines()),
                     len(next_code.encode("utf-8")),
                     len(next_schema.get("params") or []),
@@ -5540,11 +5909,159 @@ class HostStateStore:
             self._insert_audit_in_conn(conn, "source", "update", {"source_id": source_id, "version": next_version}, ts=now)
         return self.get_source_script(source_id)
 
+    def _snapshot_source_revision_in_conn(
+        self,
+        conn: sqlite3.Connection,
+        row: sqlite3.Row,
+        *,
+        reason: str = "edit",
+        now: float | None = None,
+    ) -> str:
+        rev_id = f"srev_{uuid.uuid4().hex[:12]}"
+        ts = time.time() if now is None else now
+        conn.execute(
+            """
+            INSERT INTO source_revisions (
+                id, source_id, version, title, filename, language, description, code, tags_json, reason, created_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                rev_id,
+                str(row["id"]),
+                int(row["version"] or 1),
+                str(row["title"] or ""),
+                str(row["filename"] or "script.py"),
+                str(row["language"] or "python"),
+                str(row["description"] or ""),
+                str(row["code"] or ""),
+                str(row["tags_json"] or "[]"),
+                (reason or "edit")[:40],
+                ts,
+            ),
+        )
+        conn.execute(
+            """
+            DELETE FROM source_revisions
+            WHERE source_id = ? AND id NOT IN (
+                SELECT id FROM source_revisions
+                WHERE source_id = ?
+                ORDER BY version DESC, created_at DESC
+                LIMIT 25
+            )
+            """,
+            (str(row["id"]), str(row["id"])),
+        )
+        return rev_id
+
+    def list_source_revisions(self, source_id: str, *, limit: int = 25) -> list[dict[str, Any]]:
+        capped = max(1, min(int(limit or 25), 50))
+        with self._lock, self._connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT id, source_id, version, title, filename, language, description,
+                       LENGTH(code) AS code_chars, reason, created_at
+                FROM source_revisions
+                WHERE source_id = ?
+                ORDER BY version DESC, created_at DESC
+                LIMIT ?
+                """,
+                (source_id, capped),
+            ).fetchall()
+        return [
+            {
+                "id": str(r["id"]),
+                "source_id": str(r["source_id"]),
+                "version": int(r["version"] or 1),
+                "title": str(r["title"] or ""),
+                "filename": str(r["filename"] or ""),
+                "language": str(r["language"] or "python"),
+                "description": str(r["description"] or ""),
+                "code_chars": int(r["code_chars"] or 0),
+                "reason": str(r["reason"] or "edit"),
+                "created_at": float(r["created_at"] or 0.0),
+            }
+            for r in rows
+        ]
+
+    def get_source_revision(self, source_id: str, rev_id: str) -> dict[str, Any] | None:
+        with self._lock, self._connect() as conn:
+            row = conn.execute(
+                "SELECT * FROM source_revisions WHERE source_id = ? AND id = ?",
+                (source_id, rev_id),
+            ).fetchone()
+        if not row:
+            return None
+        return {
+            "id": str(row["id"]),
+            "source_id": str(row["source_id"]),
+            "version": int(row["version"] or 1),
+            "title": str(row["title"] or ""),
+            "filename": str(row["filename"] or ""),
+            "language": str(row["language"] or "python"),
+            "description": str(row["description"] or ""),
+            "code": str(row["code"] or ""),
+            "tags": self._json_load(row["tags_json"], []),
+            "reason": str(row["reason"] or "edit"),
+            "created_at": float(row["created_at"] or 0.0),
+        }
+
+    def restore_source_revision(self, source_id: str, rev_id: str) -> dict[str, Any] | None:
+        rev = self.get_source_revision(source_id, rev_id)
+        if not rev:
+            return None
+        return self.update_source_script(
+            source_id,
+            {
+                "title": rev["title"],
+                "filename": rev["filename"],
+                "language": rev["language"],
+                "description": rev["description"],
+                "code": rev["code"],
+                "tags": rev["tags"],
+                "_revision_reason": f"rollback_v{rev['version']}",
+            },
+        )
+
+    def claim_due_scheduled_sources(self, *, now: float | None = None) -> list[dict[str, Any]]:
+        """Atomically advance `next_run_at` for due scheduled scripts and return their full specs."""
+        ts = time.time() if now is None else now
+        claimed_ids: list[str] = []
+        with self._lock, self._connect(immediate=True) as conn:
+            rows = conn.execute(
+                """
+                SELECT id, schedule_interval_min
+                FROM source_scripts
+                WHERE schedule_enabled = 1
+                  AND schedule_interval_min >= 5
+                  AND next_run_at > 0
+                  AND next_run_at <= ?
+                  AND language IN ('python', 'bash')
+                ORDER BY next_run_at ASC
+                LIMIT 10
+                """,
+                (ts,),
+            ).fetchall()
+            for r in rows:
+                sid = str(r["id"])
+                interval_sec = max(300.0, float(int(r["schedule_interval_min"] or 60) * 60))
+                conn.execute(
+                    "UPDATE source_scripts SET last_scheduled_at = ?, next_run_at = ? WHERE id = ?",
+                    (ts, ts + interval_sec, sid),
+                )
+                claimed_ids.append(sid)
+        out: list[dict[str, Any]] = []
+        for sid in claimed_ids:
+            item = self.get_source_script(sid)
+            if item:
+                out.append(item)
+        return out
+
     def delete_source_script(self, source_id: str) -> bool:
         with self._lock, self._connect() as conn:
             cur = conn.execute("DELETE FROM source_scripts WHERE id = ?", (source_id,))
             if cur.rowcount > 0:
                 conn.execute("DELETE FROM source_executions WHERE source_id = ?", (source_id,))
+                conn.execute("DELETE FROM source_revisions WHERE source_id = ?", (source_id,))
                 self._insert_audit_in_conn(conn, "source", "delete", {"source_id": source_id})
                 return True
         return False
@@ -5563,21 +6080,24 @@ class HostStateStore:
         use_mail: bool,
         mail_provider: str,
         mail_domain: str,
+        trigger_kind: str = "manual",
     ) -> dict[str, Any]:
         now = time.time()
+        clean_trigger = (trigger_kind or "manual").strip().lower()[:32] or "manual"
         with self._lock, self._connect() as conn:
             conn.execute(
                 """
                 INSERT INTO source_executions (
-                    id, source_id, source_title, filename, status, params_json, extra_args_json,
+                    id, source_id, source_title, filename, status, trigger_kind, params_json, extra_args_json,
                     use_proxy, proxy_region, use_mail, mail_provider, mail_domain, started_at
-                ) VALUES (?, ?, ?, ?, 'running', ?, ?, ?, ?, ?, ?, ?, ?)
+                ) VALUES (?, ?, ?, ?, 'running', ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     exec_id,
                     source_id,
                     source_title,
                     filename,
+                    clean_trigger,
                     json.dumps(params or {}, ensure_ascii=False),
                     json.dumps(extra_args or [], ensure_ascii=False),
                     1 if use_proxy else 0,
@@ -5619,9 +6139,16 @@ class HostStateStore:
         log_text: str,
         duration_ms: float,
         error_message: str = "",
+        outputs: list[dict[str, Any]] | None = None,
+        saved_credentials_count: int = 0,
     ) -> dict[str, Any] | None:
         now = time.time()
         capped_log = (log_text or "")[-524288:]
+        safe_outputs = list(outputs or [])[:500]
+        outputs_json = json.dumps(safe_outputs, ensure_ascii=False)
+        if len(outputs_json) > 524288:
+            outputs_json = json.dumps(safe_outputs[:50], ensure_ascii=False)
+        cred_cnt = max(0, int(saved_credentials_count or 0))
         with self._lock, self._connect() as conn:
             row = conn.execute("SELECT source_id FROM source_executions WHERE id = ?", (exec_id,)).fetchone()
             if not row:
@@ -5630,10 +6157,21 @@ class HostStateStore:
             conn.execute(
                 """
                 UPDATE source_executions
-                SET status = ?, exit_code = ?, log_text = ?, error_message = ?, ended_at = ?, duration_ms = ?
+                SET status = ?, exit_code = ?, log_text = ?, error_message = ?,
+                    outputs_json = ?, saved_credentials_count = ?, ended_at = ?, duration_ms = ?
                 WHERE id = ?
                 """,
-                (status, exit_code, capped_log, (error_message or "")[:1000], now, float(duration_ms or 0.0), exec_id),
+                (
+                    status,
+                    exit_code,
+                    capped_log,
+                    (error_message or "")[:1000],
+                    outputs_json,
+                    cred_cnt,
+                    now,
+                    float(duration_ms or 0.0),
+                    exec_id,
+                ),
             )
             conn.execute(
                 "UPDATE source_scripts SET last_run_at = ?, last_run_status = ? WHERE id = ?",
@@ -5643,18 +6181,32 @@ class HostStateStore:
                 conn,
                 "source_exec",
                 "finish",
-                {"exec_id": exec_id, "source_id": source_id, "status": status, "exit_code": exit_code},
+                {
+                    "exec_id": exec_id,
+                    "source_id": source_id,
+                    "status": status,
+                    "exit_code": exit_code,
+                    "outputs_count": len(safe_outputs),
+                    "saved_credentials_count": cred_cnt,
+                },
                 ts=now,
             )
         return self.get_source_execution(exec_id)
 
-    def _row_to_source_execution(self, row: sqlite3.Row, *, include_log: bool = True) -> dict[str, Any]:
+    def _row_to_source_execution(
+        self, row: sqlite3.Row, *, include_log: bool = True, include_outputs: bool = False
+    ) -> dict[str, Any]:
+        keys = set(row.keys())
+        parsed_outputs = self._json_load(row["outputs_json"], []) if "outputs_json" in keys else []
+        if not isinstance(parsed_outputs, list):
+            parsed_outputs = []
         item: dict[str, Any] = {
             "id": str(row["id"]),
             "source_id": str(row["source_id"]),
             "source_title": str(row["source_title"] or ""),
             "filename": str(row["filename"] or ""),
             "status": str(row["status"] or "running"),
+            "trigger_kind": str(row["trigger_kind"] or "manual") if "trigger_kind" in keys else "manual",
             "params": self._json_load(row["params_json"], {}),
             "extra_args": self._json_load(row["extra_args_json"], []),
             "use_proxy": bool(row["use_proxy"]),
@@ -5664,12 +6216,16 @@ class HostStateStore:
             "use_mail": bool(row["use_mail"]),
             "mail_provider": str(row["mail_provider"] or "any"),
             "mail_domain": str(row["mail_domain"] or ""),
+            "outputs_count": len(parsed_outputs),
+            "saved_credentials_count": int(row["saved_credentials_count"] or 0) if "saved_credentials_count" in keys else 0,
             "exit_code": row["exit_code"],
             "error_message": str(row["error_message"] or ""),
             "started_at": float(row["started_at"] or 0.0),
             "ended_at": float(row["ended_at"] or 0.0),
             "duration_ms": float(row["duration_ms"] or 0.0),
         }
+        if include_outputs:
+            item["outputs"] = parsed_outputs
         if include_log:
             item["log_text"] = str(row["log_text"] or "")
         return item
@@ -5679,7 +6235,7 @@ class HostStateStore:
             row = conn.execute("SELECT * FROM source_executions WHERE id = ?", (exec_id,)).fetchone()
         if not row:
             return None
-        return self._row_to_source_execution(row, include_log=True)
+        return self._row_to_source_execution(row, include_log=True, include_outputs=True)
 
     def list_source_executions(self, source_id: str, *, limit: int = 20) -> list[dict[str, Any]]:
         capped = max(1, min(int(limit or 20), 100))
@@ -5950,6 +6506,60 @@ class HostStateStore:
                 }
 
             # kind == "source_code"
+            target_source_id = str(payload.get("source_id") or "").strip()
+            if target_source_id:
+                if is_approved:
+                    rev = conn.execute(
+                        f"""
+                        SELECT source_id, version, title, filename, language, description, code, tags_json, created_at
+                        FROM source_revisions
+                        WHERE source_id = ?{cutoff_sql}
+                        ORDER BY created_at DESC, version DESC
+                        LIMIT 1
+                        """,
+                        (target_source_id, *cutoff_params),
+                    ).fetchone()
+                    if rev:
+                        return {
+                            "kind": "source_code",
+                            "match_kind": "exact",
+                            "id": str(rev["source_id"]),
+                            "site": site,
+                            "title": str(rev["title"] or ""),
+                            "filename": str(rev["filename"] or ""),
+                            "language": str(rev["language"] or "python"),
+                            "description": str(rev["description"] or ""),
+                            "code": str(rev["code"] or ""),
+                            "tags": self._json_load(rev["tags_json"], []),
+                            "version": int(rev["version"] or 1),
+                            "updated_at": float(rev["created_at"] or 0.0),
+                        }
+                else:
+                    direct_src = conn.execute(
+                        """
+                        SELECT id, site, title, filename, language, description, code, tags_json, version, updated_at
+                        FROM source_scripts
+                        WHERE id = ?
+                        LIMIT 1
+                        """,
+                        (target_source_id,),
+                    ).fetchone()
+                    if direct_src:
+                        return {
+                            "kind": "source_code",
+                            "match_kind": "exact",
+                            "id": str(direct_src["id"]),
+                            "site": str(direct_src["site"] or ""),
+                            "title": str(direct_src["title"] or ""),
+                            "filename": str(direct_src["filename"] or ""),
+                            "language": str(direct_src["language"] or "python"),
+                            "description": str(direct_src["description"] or ""),
+                            "code": str(direct_src["code"] or ""),
+                            "tags": self._json_load(direct_src["tags_json"], []),
+                            "version": int(direct_src["version"] or 1),
+                            "updated_at": float(direct_src["updated_at"] or 0.0),
+                        }
+
             title = str(payload.get("title") or row["title"] or "").strip()
             filename = str(payload.get("filename") or "").strip()
             is_generic_filename = filename.lower() in self._GENERIC_SOURCE_FILENAMES
@@ -6027,3 +6637,405 @@ class HostStateStore:
                 "version": int(src["version"] or 1),
                 "updated_at": float(src["updated_at"] or 0.0),
             }
+
+    # --- Per-run live budget update ---
+    def update_agent_run_budget(
+        self,
+        run_id: str,
+        *,
+        max_steps: int = 0,
+        max_tokens: int = 0,
+        max_cost_usd: float = 0.0,
+    ) -> dict[str, Any] | None:
+        normalized = normalize_budget_limits(
+            max_steps=max_steps,
+            max_tokens=max_tokens,
+            max_cost_usd=max_cost_usd,
+        )
+        limits_dict = {
+            "max_steps": normalized.max_steps,
+            "max_tokens": normalized.max_tokens,
+            "max_cost_usd": normalized.max_cost_usd,
+        }
+        with self._lock, self._connect(immediate=True) as conn:
+            row = conn.execute("SELECT usage_json FROM agent_runs WHERE id = ?", (run_id,)).fetchone()
+            if not row:
+                return None
+            usage = self._json_load(row["usage_json"], {})
+            if not isinstance(usage, dict):
+                usage = {}
+            usage["budget_limits"] = limits_dict
+            usage["budget_limits_custom"] = True
+            conn.execute(
+                "UPDATE agent_runs SET usage_json = ?, updated_at = ? WHERE id = ?",
+                (json.dumps(usage, ensure_ascii=False), time.time(), run_id),
+            )
+        return usage
+
+    # --- Persistent Browser Profiles (encrypted storage_state at rest) ---
+    def upsert_browser_profile(
+        self,
+        *,
+        profile_id: str = "",
+        name: str,
+        site: str = "",
+        proxy_region: str = "any",
+        locale: str = "en-US",
+        timezone: str = "America/New_York",
+        notes: str = "",
+        storage_state: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        clean_name = (name or "").strip()[:120]
+        if not clean_name:
+            raise ValueError("环境档案名称不能为空")
+        raw_site = (site or "").strip()
+        clean_site = (normalize_document_site(raw_site) or raw_site[:120]) if raw_site else ""
+        clean_region = (proxy_region or "any").strip().lower()[:32] or "any"
+        clean_locale = (locale or "en-US").strip()[:32] or "en-US"
+        clean_tz = (timezone or "America/New_York").strip()[:64] or "America/New_York"
+        clean_notes = (notes or "").strip()[:1000]
+        pid = (profile_id or "").strip() or f"bprof_{uuid.uuid4().hex[:12]}"
+        now = time.time()
+
+        with self._lock, self._connect(immediate=True) as conn:
+            existing = conn.execute("SELECT * FROM browser_profiles WHERE id = ?", (pid,)).fetchone()
+            if storage_state is not None:
+                if not isinstance(storage_state, dict):
+                    raise ValueError("storage_state 必须为 JSON 对象")
+                raw_cookies = storage_state.get("cookies")
+                raw_origins = storage_state.get("origins")
+                cookies = [c for c in raw_cookies if isinstance(c, dict)] if isinstance(raw_cookies, list) else []
+                origins = [o for o in raw_origins if isinstance(o, dict)] if isinstance(raw_origins, list) else []
+                normalized_state = {"cookies": cookies[:2000], "origins": origins[:200]}
+                serialized = json.dumps(normalized_state, ensure_ascii=False)
+                if len(serialized.encode("utf-8")) > 2 * 1024 * 1024:
+                    raise ValueError("浏览器环境档案存储态超出 2MB 上限")
+                state_enc = self.encrypt_secret(serialized)
+                cookie_count = len(cookies)
+                origin_count = len(origins)
+            elif existing is not None:
+                state_enc = str(existing["storage_state_enc"] or "")
+                cookie_count = int(existing["cookie_count"] or 0)
+                origin_count = int(existing["origin_count"] or 0)
+            else:
+                state_enc = self.encrypt_secret(json.dumps({"cookies": [], "origins": []}))
+                cookie_count = 0
+                origin_count = 0
+
+            created_at = float(existing["created_at"]) if existing is not None else now
+            conn.execute(
+                """
+                INSERT INTO browser_profiles (
+                    id, name, site, proxy_region, locale, timezone, notes,
+                    cookie_count, origin_count, storage_state_enc, created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(id) DO UPDATE SET
+                    name=excluded.name,
+                    site=excluded.site,
+                    proxy_region=excluded.proxy_region,
+                    locale=excluded.locale,
+                    timezone=excluded.timezone,
+                    notes=excluded.notes,
+                    cookie_count=excluded.cookie_count,
+                    origin_count=excluded.origin_count,
+                    storage_state_enc=excluded.storage_state_enc,
+                    updated_at=excluded.updated_at
+                """,
+                (
+                    pid,
+                    clean_name,
+                    clean_site,
+                    clean_region,
+                    clean_locale,
+                    clean_tz,
+                    clean_notes,
+                    cookie_count,
+                    origin_count,
+                    state_enc,
+                    created_at,
+                    now,
+                ),
+            )
+            self._insert_audit_in_conn(
+                conn,
+                "browser_profile",
+                "upsert",
+                {"profile_id": pid, "name": clean_name, "site": clean_site, "cookie_count": cookie_count},
+                ts=now,
+            )
+        prof = self.get_browser_profile(pid, include_state=False)
+        assert prof is not None
+        return prof
+
+    def list_browser_profiles(self, *, site: str = "") -> list[dict[str, Any]]:
+        clean_site = (normalize_document_site(site) or site.strip().lower()) if (site or "").strip() else ""
+        with self._lock, self._connect() as conn:
+            if clean_site:
+                rows = conn.execute(
+                    "SELECT * FROM browser_profiles WHERE LOWER(site) = LOWER(?) ORDER BY updated_at DESC",
+                    (clean_site,),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    "SELECT * FROM browser_profiles ORDER BY updated_at DESC"
+                ).fetchall()
+        return [self._row_to_browser_profile(r, include_state=False) for r in rows]
+
+    def get_browser_profile(self, profile_id: str, *, include_state: bool = False) -> dict[str, Any] | None:
+        with self._lock, self._connect() as conn:
+            row = conn.execute("SELECT * FROM browser_profiles WHERE id = ?", (profile_id,)).fetchone()
+        if not row:
+            return None
+        return self._row_to_browser_profile(row, include_state=include_state)
+
+    def _row_to_browser_profile(self, row: sqlite3.Row, *, include_state: bool = False) -> dict[str, Any]:
+        enc = str(row["storage_state_enc"] or "")
+        plain, _, unreadable = self._inspect_encrypted_field(enc)
+        item: dict[str, Any] = {
+            "id": str(row["id"]),
+            "name": str(row["name"] or ""),
+            "site": str(row["site"] or ""),
+            "proxy_region": str(row["proxy_region"] or "any"),
+            "locale": str(row["locale"] or "en-US"),
+            "timezone": str(row["timezone"] or "America/New_York"),
+            "notes": str(row["notes"] or ""),
+            "cookie_count": int(row["cookie_count"] or 0),
+            "origin_count": int(row["origin_count"] or 0),
+            "state_unreadable": bool(unreadable),
+            "created_at": float(row["created_at"] or 0.0),
+            "updated_at": float(row["updated_at"] or 0.0),
+        }
+        if include_state:
+            if unreadable:
+                raise ValueError("浏览器环境档案密钥材料已变更或损坏，无法解密存储态")
+            parsed = self._json_load(plain, {"cookies": [], "origins": []}) if plain else {"cookies": [], "origins": []}
+            item["storage_state"] = parsed if isinstance(parsed, dict) else {"cookies": [], "origins": []}
+        return item
+
+    def delete_browser_profile(self, profile_id: str) -> bool:
+        with self._lock, self._connect() as conn:
+            cur = conn.execute("DELETE FROM browser_profiles WHERE id = ?", (profile_id,))
+            if cur.rowcount > 0:
+                self._insert_audit_in_conn(conn, "browser_profile", "delete", {"profile_id": profile_id})
+                return True
+        return False
+
+    # --- Site-level Resource Risk Profiling & Site Memory ---
+    def record_site_resource_outcome(
+        self,
+        kind: str,
+        resource_key: str,
+        site: str,
+        *,
+        ok: bool,
+        reason: str = "",
+    ) -> None:
+        clean_kind = (kind or "").strip().lower()[:32]
+        clean_key = (resource_key or "").strip()[:160]
+        raw_site = (site or "").strip()
+        clean_site = (normalize_document_site(raw_site) or raw_site.lower()[:120]) if raw_site else ""
+        if clean_kind not in ("proxy", "mail_domain") or not clean_key or not clean_site:
+            return
+        if clean_site in ("通用", "general", "manual", "default"):
+            return
+        now = time.time()
+        clean_reason = (reason or "").strip()[:240]
+        with self._lock, self._connect(immediate=True) as conn:
+            row = conn.execute(
+                "SELECT ok_count, fail_count, consecutive_fails FROM site_resource_stats WHERE kind = ? AND resource_key = ? AND site = ?",
+                (clean_kind, clean_key, clean_site),
+            ).fetchone()
+            ok_cnt = int(row["ok_count"] or 0) if row else 0
+            fail_cnt = int(row["fail_count"] or 0) if row else 0
+            consec = int(row["consecutive_fails"] or 0) if row else 0
+            if ok:
+                ok_cnt += 1
+                consec = 0
+                cooldown_until = 0.0
+                status = "ok"
+            else:
+                fail_cnt += 1
+                consec += 1
+                status = "blocked"
+                if consec >= 3:
+                    cooldown_until = now + min(3600.0, 300.0 * (2 ** min(consec - 3, 4)))
+                else:
+                    cooldown_until = 0.0
+            conn.execute(
+                """
+                INSERT INTO site_resource_stats (
+                    kind, resource_key, site, ok_count, fail_count, consecutive_fails,
+                    cooldown_until, last_status, last_reason, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(kind, resource_key, site) DO UPDATE SET
+                    ok_count=excluded.ok_count,
+                    fail_count=excluded.fail_count,
+                    consecutive_fails=excluded.consecutive_fails,
+                    cooldown_until=excluded.cooldown_until,
+                    last_status=excluded.last_status,
+                    last_reason=excluded.last_reason,
+                    updated_at=excluded.updated_at
+                """,
+                (
+                    clean_kind,
+                    clean_key,
+                    clean_site,
+                    ok_cnt,
+                    fail_cnt,
+                    consec,
+                    cooldown_until,
+                    status,
+                    clean_reason,
+                    now,
+                ),
+            )
+
+    def get_site_resource_penalties(self, kind: str, site: str) -> dict[str, dict[str, Any]]:
+        clean_kind = (kind or "").strip().lower()
+        raw_site = (site or "").strip()
+        clean_site = (normalize_document_site(raw_site) or raw_site.lower()) if raw_site else ""
+        if not clean_kind or not clean_site:
+            return {}
+        now = time.time()
+        with self._lock, self._connect() as conn:
+            rows = conn.execute(
+                "SELECT * FROM site_resource_stats WHERE kind = ? AND LOWER(site) = LOWER(?)",
+                (clean_kind, clean_site),
+            ).fetchall()
+        out: dict[str, dict[str, Any]] = {}
+        for r in rows:
+            cd = float(r["cooldown_until"] or 0.0)
+            out[str(r["resource_key"])] = {
+                "ok_count": int(r["ok_count"] or 0),
+                "fail_count": int(r["fail_count"] or 0),
+                "consecutive_fails": int(r["consecutive_fails"] or 0),
+                "cooling": cd > now,
+                "cooldown_until": cd,
+                "last_status": str(r["last_status"] or ""),
+            }
+        return out
+
+    def list_site_resource_stats(self, *, site: str = "", kind: str = "", limit: int = 100) -> list[dict[str, Any]]:
+        clauses: list[str] = []
+        params: list[Any] = []
+        if (kind or "").strip():
+            clauses.append("kind = ?")
+            params.append(kind.strip().lower())
+        if (site or "").strip():
+            norm_site = normalize_document_site(site) or site.strip().lower()
+            clauses.append("LOWER(site) = LOWER(?)")
+            params.append(norm_site)
+        where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        capped = max(1, min(int(limit or 100), 300))
+        now = time.time()
+        with self._lock, self._connect() as conn:
+            rows = conn.execute(
+                f"SELECT * FROM site_resource_stats {where_sql} ORDER BY updated_at DESC LIMIT ?",
+                (*params, capped),
+            ).fetchall()
+        return [
+            {
+                "kind": str(r["kind"]),
+                "resource_key": str(r["resource_key"]),
+                "site": str(r["site"]),
+                "ok_count": int(r["ok_count"] or 0),
+                "fail_count": int(r["fail_count"] or 0),
+                "consecutive_fails": int(r["consecutive_fails"] or 0),
+                "cooling": float(r["cooldown_until"] or 0.0) > now,
+                "cooldown_until": float(r["cooldown_until"] or 0.0),
+                "last_status": str(r["last_status"] or ""),
+                "last_reason": str(r["last_reason"] or ""),
+                "updated_at": float(r["updated_at"] or 0.0),
+            }
+            for r in rows
+        ]
+
+    def find_site_memory_documents(
+        self,
+        prompt_text: str,
+        *,
+        explicit_sites: list[str] | None = None,
+        limit: int = 3,
+    ) -> list[dict[str, Any]]:
+        """Match archived site research documents mentioned in `prompt_text` or `explicit_sites`."""
+        text_low = (prompt_text or "").lower()
+        explicit_norm: set[str] = set()
+        for raw_s in explicit_sites or []:
+            ns = normalize_document_site(str(raw_s or ""))
+            if ns and ns not in ("通用", "general"):
+                explicit_norm.add(ns.lower())
+        # Extract domain-like tokens from prompt text
+        for m in re.finditer(r"(?:https?://)?([a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+)", text_low):
+            dom = normalize_document_site(m.group(1))
+            if dom and dom not in ("通用", "general"):
+                explicit_norm.add(dom.lower())
+
+        with self._lock, self._connect() as conn:
+            distinct_sites = [
+                str(r["site"] or "").strip()
+                for r in conn.execute(
+                    "SELECT DISTINCT site FROM research_documents WHERE TRIM(site) != '' AND LOWER(TRIM(site)) NOT IN ('通用', 'general')"
+                ).fetchall()
+            ]
+            matched_sites: set[str] = set()
+            for ds in distinct_sites:
+                ds_low = ds.lower()
+                if ds_low in explicit_norm:
+                    matched_sites.add(ds_low)
+                    continue
+                for cand in explicit_norm:
+                    if cand == ds_low or cand.endswith(f".{ds_low}") or ds_low.endswith(f".{cand}"):
+                        matched_sites.add(ds_low)
+                        break
+                else:
+                    if len(ds_low) >= 4 and ds_low in text_low:
+                        matched_sites.add(ds_low)
+
+            if not matched_sites:
+                return []
+            placeholders = ",".join("?" for _ in matched_sites)
+            capped = max(1, min(int(limit or 3), 6))
+            rows = conn.execute(
+                f"""
+                SELECT id, site, title, summary, body_md, confidence, updated_at
+                FROM research_documents
+                WHERE LOWER(TRIM(site)) IN ({placeholders})
+                ORDER BY
+                    CASE confidence WHEN 'high' THEN 0 WHEN 'medium' THEN 1 ELSE 2 END,
+                    updated_at DESC
+                LIMIT ?
+                """,
+                (*tuple(matched_sites), capped),
+            ).fetchall()
+
+        secret_pairs = [*self.get_vault_secret_pairs(), *self.get_provider_secret_pairs()]
+        inline_secret_re = re.compile(
+            r"(?:\bsk-[A-Za-z0-9_\-]{16,}\b|\bgh[pousr]_[A-Za-z0-9]{20,}\b|\bBearer\s+[A-Za-z0-9._\-]{20,}\b)"
+        )
+        results: list[dict[str, Any]] = []
+        for r in rows:
+            body_excerpt = str(r["body_md"] or "").strip()[:600]
+            clean_title = inline_secret_re.sub(
+                "[REDACTED]",
+                str(redact_secret_values(str(r["title"] or ""), secret_pairs, apply_patterns=True)),
+            )
+            clean_summary = inline_secret_re.sub(
+                "[REDACTED]",
+                str(redact_secret_values(str(r["summary"] or ""), secret_pairs, apply_patterns=True)),
+            )[:300]
+            clean_excerpt = inline_secret_re.sub(
+                "[REDACTED]",
+                str(redact_secret_values(body_excerpt, secret_pairs, apply_patterns=True)),
+            )
+            results.append(
+                {
+                    "id": str(r["id"]),
+                    "site": str(r["site"] or ""),
+                    "title": clean_title,
+                    "summary": clean_summary,
+                    "excerpt": clean_excerpt,
+                    "confidence": str(r["confidence"] or "medium"),
+                    "updated_at": float(r["updated_at"] or 0.0),
+                }
+            )
+        return results

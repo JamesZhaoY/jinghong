@@ -7,6 +7,19 @@ import { useUi } from "@/stores/ui";
 import { enqueueStreamDelta, flushPendingDeltas, useEvents } from "@/stores/events";
 import { useRuns } from "@/stores/runs";
 
+const PRELOAD_RELOAD_KEY = "jh.vite.preloadReloadAt";
+window.addEventListener("vite:preloadError", (event) => {
+  try {
+    const last = Number(sessionStorage.getItem(PRELOAD_RELOAD_KEY) || "0");
+    if (Date.now() - last < 15_000) return;
+    sessionStorage.setItem(PRELOAD_RELOAD_KEY, String(Date.now()));
+    event.preventDefault();
+    window.location.reload();
+  } catch {
+    // Ignore storage access errors in restricted webviews
+  }
+});
+
 events.onBanner((text) => useUi.getState().setBanner(text));
 events.subscribe((msg) => {
   if (msg.event === "agent_event") {

@@ -31,6 +31,8 @@ from .state_db import HostStateStore
 
 _MAX_LIVE_LOG_CHARS = 512 * 1024
 _MAX_LEASES_PER_EXEC = 30
+_MAX_SAVED_CREDS_PER_EXEC = 50
+_MAX_OUTPUT_ROWS_PER_EXEC = 500
 _DEFAULT_BRIDGE_URL = "http://proxy-gateway:10001/internal/exec-bridge"
 
 
@@ -47,6 +49,11 @@ class ActiveSourceExecution:
     use_mail: bool
     mail_provider: str
     mail_domain: str
+    trigger_kind: str = "manual"
+    authorized_vault_ids: list[str] = field(default_factory=list)
+    auto_save_vault: bool = False
+    outputs: list[dict[str, Any]] = field(default_factory=list)
+    saved_credentials_count: int = 0
     secret_values: list[str] = field(default_factory=list)
     slot_id: int = 0
     proxy_url: str = ""
@@ -79,12 +86,52 @@ class SourceExecutionRunner:
         docker_mgr: DockerSandboxManager,
         mail_gw: MaildeskScopedGateway,
         event_broadcaster: Callable[[str, dict[str, Any]], None],
+        notifier: Any = None,
     ) -> None:
         self.store = store
         self.docker_mgr = docker_mgr
         self.mail_gw = mail_gw
         self._emit = event_broadcaster
+        self.notifier = notifier
         self._active: dict[str, ActiveSourceExecution] = {}
+        self._scheduler_task: asyncio.Task[Any] | None = None
+        self._stopping = False
+
+    def start_scheduler(self, poll_sec: float = 20.0) -> None:
+        """Start background loop that dispatches due scheduled source scripts."""
+        if self._scheduler_task is not None and not self._scheduler_task.done():
+            return
+        self._stopping = False
+
+        async def _loop() -> None:
+            while not self._stopping:
+                try:
+                    await asyncio.sleep(max(5.0, poll_sec))
+                    if self._stopping:
+                        break
+                    due_list = self.store.claim_due_scheduled_sources()
+                    for item in due_list:
+                        sid = str(item.get("id") or "")
+                        if not sid or self.list_active_executions(source_id=sid):
+                            continue
+                        sched_params = item.get("schedule_params")
+                        try:
+                            await self.start_execution(
+                                sid,
+                                params=sched_params if isinstance(sched_params, dict) else {},
+                                trigger_kind="schedule",
+                            )
+                        except Exception as exc:
+                            log_exception(f"SourceExecutionRunner.schedule_start({sid})", exc)
+                except asyncio.CancelledError:
+                    break
+                except Exception as exc:
+                    log_exception("SourceExecutionRunner._scheduler_loop", exc)
+
+        try:
+            self._scheduler_task = asyncio.get_running_loop().create_task(_loop())
+        except RuntimeError:
+            self._scheduler_task = None
 
     def _broadcast(self, event: str, payload: dict[str, Any]) -> None:
         try:
@@ -191,6 +238,9 @@ class SourceExecutionRunner:
                 "started_at": sess.started_at,
                 "ended_at": sess.ended_at,
                 "duration_ms": sess.duration_ms,
+                "outputs_count": len(sess.outputs),
+                "saved_credentials_count": sess.saved_credentials_count,
+                "trigger_kind": sess.trigger_kind,
                 "log_seq": sess.log_seq,
                 "ts": time.time(),
             },
@@ -264,6 +314,10 @@ class SourceExecutionRunner:
             "mail_domain": sess.mail_domain,
             "exit_code": sess.exit_code,
             "error_message": sess.error_message,
+            "trigger_kind": sess.trigger_kind,
+            "outputs_count": len(sess.outputs),
+            "outputs": list(sess.outputs),
+            "saved_credentials_count": sess.saved_credentials_count,
             "log_text": self._scrub_text(sess, "".join(sess.log_parts)),
             "log_seq": sess.log_seq,
             "started_at": sess.started_at,
@@ -301,6 +355,9 @@ class SourceExecutionRunner:
         mail_provider: str | None = None,
         mail_domain: str | None = None,
         timeout_sec: float = 300.0,
+        vault_ids: list[str] | None = None,
+        auto_save_vault: bool = False,
+        trigger_kind: str = "manual",
     ) -> dict[str, Any]:
         script = self.store.get_source_script(source_id)
         if not script:
@@ -347,6 +404,16 @@ class SourceExecutionRunner:
             raise ValueError("执行超时时间必须为有效数字")
         capped_timeout = min(max(raw_timeout, 5.0), 600.0)
 
+        clean_vault_ids: list[str] = []
+        seen_vids: set[str] = set()
+        for raw_vid in vault_ids or []:
+            vid = str(raw_vid or "").strip()
+            if vid and vid not in seen_vids:
+                seen_vids.add(vid)
+                clean_vault_ids.append(vid)
+                if len(clean_vault_ids) >= 20:
+                    break
+
         exec_id = f"exec_{uuid.uuid4().hex[:12]}"
         # Only Python scripts run under the post-exec PR_SET_DUMPABLE=0 wrapper and can safely
         # receive a scoped runtime bridge token; Bash scripts must never receive an exec token.
@@ -363,6 +430,9 @@ class SourceExecutionRunner:
             use_mail=eff_use_mail,
             mail_provider=eff_mail_provider,
             mail_domain=eff_mail_domain,
+            trigger_kind=(trigger_kind or "manual").strip().lower()[:32] or "manual",
+            authorized_vault_ids=clean_vault_ids,
+            auto_save_vault=bool(auto_save_vault),
             secret_values=secret_values,
         )
 
@@ -403,6 +473,7 @@ class SourceExecutionRunner:
                 use_mail=eff_use_mail,
                 mail_provider=eff_mail_provider,
                 mail_domain=eff_mail_domain,
+                trigger_kind=sess.trigger_kind,
             )
             db_created = True
             if sess.geo_profile:
@@ -664,9 +735,24 @@ class SourceExecutionRunner:
                         log_text=full_scrubbed_log,
                         duration_ms=sess.duration_ms,
                         error_message=sess.error_message,
+                        outputs=sess.outputs,
+                        saved_credentials_count=sess.saved_credentials_count,
                     )
                 except Exception as exc:
                     log_exception(f"SourceExecutionRunner.finish_source_execution({sess.exec_id})", exc)
+                if sess.status in ("failed", "timeout") and self.notifier is not None:
+                    try:
+                        err_summary = sess.error_message or f"脚本退出码 {sess.exit_code}，请前往源码管理查看日志或一键交给 AI 修复。"
+                        self.notifier.emit(
+                            "source_exec_failed",
+                            title=f"源码执行失败：{sess.source_title or sess.filename}",
+                            summary=self._scrub_text(sess, err_summary)[:400],
+                            run_id=sess.exec_id,
+                            site=sess.site,
+                            status=sess.status,
+                        )
+                    except Exception as exc:
+                        log_exception("SourceExecutionRunner.notify_failed", exc)
                 slot_to_release = 0
                 try:
                     async with sess.slot_lock:
@@ -887,9 +973,153 @@ class SourceExecutionRunner:
                 max_age=max_age,
             )
 
+        if clean_action == "vault/get":
+            if not sess.authorized_vault_ids:
+                raise PermissionError("本次执行未授权读取任何保险库条目（请在运行面板勾选授权条目后再执行）")
+            target = str(
+                payload.get("target")
+                or payload.get("vault_id")
+                or payload.get("entry_id")
+                or payload.get("id")
+                or ""
+            ).strip()
+            if not target and len(sess.authorized_vault_ids) > 1:
+                raise ValueError("本次执行已授权多条保险库凭据，调用 get_vault_secret(target) 时请明确指定条目 ID、名称或账号")
+            matched_id = ""
+            for vid in sess.authorized_vault_ids:
+                meta = self.store.get_vault_entry(vid, reveal=False)
+                if not meta:
+                    continue
+                if not target or target in (
+                    str(meta.get("id") or ""),
+                    str(meta.get("label") or ""),
+                    str(meta.get("account") or ""),
+                ):
+                    matched_id = str(meta.get("id") or vid)
+                    break
+            if not matched_id:
+                raise PermissionError("未在本次已授权的保险库条目中找到目标凭据")
+            matched_entry = self.store.get_vault_entry(matched_id, reveal=True)
+            if not matched_entry:
+                raise PermissionError("未在本次已授权的保险库条目中找到目标凭据")
+            sec_plain = str(matched_entry.get("secret") or "")
+            if len(sec_plain) >= 4 and sec_plain not in sess.secret_values:
+                sess.secret_values.append(sec_plain)
+            card_sec = matched_entry.get("card_secret")
+            if isinstance(card_sec, dict):
+                for ck in ("card_number", "card_number_formatted", "cvv"):
+                    cval = str(card_sec.get(ck) or "").strip()
+                    if len(cval) >= 3 and cval not in sess.secret_values:
+                        sess.secret_values.append(cval)
+            self.store.log_audit(
+                "vault",
+                "source_exec_read",
+                {"exec_id": sess.exec_id, "source_id": sess.source_id, "entry_id": matched_entry["id"]},
+            )
+            self._append_log(
+                sess,
+                "system",
+                f"[jinghong] 已读取授权保险库凭据：{matched_entry.get('label') or matched_entry.get('id')}\n",
+            )
+            return {
+                "id": matched_entry["id"],
+                "site": matched_entry.get("site") or "",
+                "kind": matched_entry.get("kind") or "account",
+                "label": matched_entry.get("label") or "",
+                "account": matched_entry.get("account") or "",
+                "secret": sec_plain,
+                "note": matched_entry.get("note") or "",
+            }
+
+        if clean_action == "vault/save":
+            if sess.saved_credentials_count >= _MAX_SAVED_CREDS_PER_EXEC:
+                raise ValueError(f"单次执行最多保存 {_MAX_SAVED_CREDS_PER_EXEC} 条凭据")
+            sec_val = str(payload.get("secret") or "").strip()
+            if not sec_val:
+                raise ValueError("凭据 secret 不能为空")
+            if len(sec_val) >= 4 and sec_val not in sess.secret_values:
+                sess.secret_values.append(sec_val)
+            site_val = str(payload.get("site") or sess.site or "general").strip()[:120] or "general"
+            kind_val = str(payload.get("kind") or "account").strip().lower()
+            if kind_val not in ("account", "api_key", "token", "cookie", "totp"):
+                kind_val = "account"
+            acct_val = str(payload.get("account") or "").strip()[:200]
+            label_val = str(payload.get("label") or acct_val or f"{sess.source_title or sess.filename} 产出").strip()[:160]
+            note_val = str(payload.get("note") or f"由源码 {sess.filename} ({sess.exec_id}) 自动产出").strip()[:1000]
+            sess.saved_credentials_count += 1
+            if sess.auto_save_vault:
+                entry = self.store.create_vault_entry(
+                    site=site_val,
+                    kind=kind_val,
+                    label=label_val,
+                    account=acct_val,
+                    secret=sec_val,
+                    note=note_val,
+                    status="active",
+                    source="source_exec",
+                )
+                self._append_log(
+                    sess,
+                    "system",
+                    f"[jinghong] 产出凭据已直存保险库：{site_val} / {label_val} ({entry['id']})\n",
+                )
+                self._broadcast_status(sess)
+                return {"saved": True, "mode": "vault", "entry_id": entry["id"], "site": site_val}
+            prop = self.store.create_proposal(
+                kind="credential",
+                title=label_val,
+                site=site_val,
+                summary=f"源码「{sess.source_title or sess.filename}」执行产出的凭据（待审核入库）",
+                payload={
+                    "site": site_val,
+                    "kind": kind_val,
+                    "label": label_val,
+                    "account": acct_val,
+                    "note": note_val,
+                    "status": "active",
+                },
+                secret=sec_val,
+                agent_label=f"Source:{sess.filename}",
+                dedupe_pending=False,
+            )
+            self._broadcast("proposal_created", {"proposal": prop})
+            self._append_log(
+                sess,
+                "system",
+                f"[jinghong] 产出凭据已提交待审核提案：{site_val} / {label_val} ({prop['id']})\n",
+            )
+            self._broadcast_status(sess)
+            return {"saved": True, "mode": "proposal", "proposal_id": prop["id"], "site": site_val}
+
+        if clean_action == "output/emit":
+            if len(sess.outputs) >= _MAX_OUTPUT_ROWS_PER_EXEC:
+                raise ValueError(f"单次执行最多记录 {_MAX_OUTPUT_ROWS_PER_EXEC} 条结构化结果")
+            rec = payload.get("record")
+            if not isinstance(rec, dict):
+                raise ValueError("record 必须为 JSON 对象")
+            raw_json = json.dumps(rec, ensure_ascii=False)
+            if len(raw_json) > 16384:
+                raise ValueError("单条结果记录不能超过 16KB")
+            scrubbed_json = self._scrub_text(sess, raw_json)
+            try:
+                safe_rec = json.loads(scrubbed_json)
+            except Exception:
+                safe_rec = {"value": scrubbed_json}
+            sess.outputs.append(safe_rec)
+            self._broadcast_status(sess)
+            return {"ok": True, "index": len(sess.outputs), "count": len(sess.outputs)}
+
         raise PermissionError(f"不支持的运行时桥接操作：{clean_action}")
 
     async def shutdown(self) -> None:
+        self._stopping = True
+        if self._scheduler_task is not None and not self._scheduler_task.done():
+            self._scheduler_task.cancel()
+            try:
+                await self._scheduler_task
+            except BaseException:
+                pass
+        self._scheduler_task = None
         for eid in list(self._active.keys()):
             try:
                 await self.stop_execution(eid)

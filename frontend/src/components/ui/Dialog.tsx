@@ -69,7 +69,7 @@ export function Dialog({ open, onClose, title, description, children, footer, wi
         <div className={cn("mt-3 flex shrink-0 justify-end gap-2")}>{footer}</div>
       </div>
     </div>,
-    document.body
+    (typeof document !== "undefined" && (document.fullscreenElement as HTMLElement | null)) || document.body
   );
 }
 

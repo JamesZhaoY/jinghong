@@ -6,6 +6,7 @@ import {
   Check,
   ChevronDown,
   ChevronRight,
+  Clock,
   Code2,
   Copy,
   Download,
@@ -14,13 +15,16 @@ import {
   FilePlus2,
   Globe,
   History,
+  KeyRound,
   Loader2,
   Mail,
   Pencil,
   Play,
   RefreshCw,
+  RotateCcw,
   Search,
   SlidersHorizontal,
+  Sparkles,
   Square,
   Terminal,
   Trash2,
@@ -28,9 +32,17 @@ import {
 import { ApiError, del, get, listOf, patch, post } from "@/lib/api";
 import { events } from "@/lib/ws";
 import { copyText, fmtDay, fmtDuration, fmtRelative } from "@/lib/format";
-import type { SourceExecution, SourceParamSpec, SourceParamsSchema, SourceScript } from "@/lib/types";
+import type {
+  SourceExecution,
+  SourceParamSpec,
+  SourceParamsSchema,
+  SourceRevision,
+  SourceScript,
+  VaultEntry,
+} from "@/lib/types";
 import { toast } from "@/stores/toast";
 import { useUi } from "@/stores/ui";
+import { TextDiffView } from "@/components/TextDiffView";
 import { Button, EmptyState, IconButton, Input, Pill, Select, Switch, Textarea } from "@/components/ui/primitives";
 import { Dialog, useConfirm } from "@/components/ui/Dialog";
 import { cn } from "@/components/ui/cn";
@@ -97,6 +109,42 @@ const MAIL_PROVIDERS = [
 ];
 
 const TIMEOUT_OPTIONS = [60, 180, 300, 600];
+
+const SCHEDULE_INTERVAL_OPTIONS = [
+  { value: "15", label: () => tr("每 15 分钟") },
+  { value: "30", label: () => tr("每 30 分钟") },
+  { value: "60", label: () => tr("每 1 小时") },
+  { value: "180", label: () => tr("每 3 小时") },
+  { value: "360", label: () => tr("每 6 小时") },
+  { value: "720", label: () => tr("每 12 小时") },
+  { value: "1440", label: () => tr("每 24 小时") },
+];
+
+function serializeOutputsCsv(rows: Record<string, unknown>[]): string {
+  const keys: string[] = [];
+  const seen = new Set<string>();
+  for (const row of rows) {
+    if (!row || typeof row !== "object") continue;
+    for (const k of Object.keys(row)) {
+      if (!seen.has(k)) {
+        seen.add(k);
+        keys.push(k);
+      }
+    }
+  }
+  const esc = (val: unknown): string => {
+    if (val === null || val === undefined) return "";
+    const raw = typeof val === "object" ? JSON.stringify(val) : String(val);
+    if (/[",\r\n]/.test(raw)) return `"${raw.replace(/"/g, '""')}"`;
+    return raw;
+  };
+  const lines = [keys.map(esc).join(",")];
+  for (const row of rows) {
+    if (!row || typeof row !== "object") continue;
+    lines.push(keys.map((k) => esc((row as Record<string, unknown>)[k])).join(","));
+  }
+  return `\uFEFF${lines.join("\r\n")}`;
+}
 
 const PYTHON_STARTER_TEMPLATE = `#!/usr/bin/env python3
 """示例脚本：自动识别参数，默认使用系统代理池与系统邮箱池。"""
@@ -260,6 +308,24 @@ export function SourcesView() {
   const [showAdvanced, setShowAdvanced] = useState(false);
   const [extraArgs, setExtraArgs] = useState("");
   const [extraEnvText, setExtraEnvText] = useState("");
+  const [vaultEntries, setVaultEntries] = useState<VaultEntry[]>([]);
+  const [selectedVaultIds, setSelectedVaultIds] = useState<string[]>([]);
+  const [showVaultPicker, setShowVaultPicker] = useState(false);
+  const [autoSaveVault, setAutoSaveVault] = useState(false);
+  const [exportingOutputs, setExportingOutputs] = useState(false);
+
+  // Schedule & Revision History modals
+  const [scheduleModalOpen, setScheduleModalOpen] = useState(false);
+  const [scheduleEnabled, setScheduleEnabled] = useState(false);
+  const [scheduleIntervalMin, setScheduleIntervalMin] = useState(60);
+  const [savingSchedule, setSavingSchedule] = useState(false);
+
+  const [revisionsOpen, setRevisionsOpen] = useState(false);
+  const [revisions, setRevisions] = useState<SourceRevision[]>([]);
+  const [revisionsLoading, setRevisionsLoading] = useState(false);
+  const [activeRevision, setActiveRevision] = useState<SourceRevision | null>(null);
+  const [revisionDetailLoading, setRevisionDetailLoading] = useState(false);
+  const [restoringRevId, setRestoringRevId] = useState("");
 
   // Live execution & streaming terminal logs
   const [currentExec, setCurrentExec] = useState<SourceExecution | null>(null);
@@ -288,6 +354,8 @@ export function SourcesView() {
   const detailReqSeq = useRef(0);
   const execReqSeq = useRef(0);
   const execListSeqRef = useRef(0);
+  const revListSeqRef = useRef(0);
+  const revReqSeqRef = useRef(0);
   const focusSeqRef = useRef(0);
   const skipDetailLoadIdRef = useRef("");
   const { confirm, confirmNode } = useConfirm();
@@ -347,7 +415,21 @@ export function SourcesView() {
 
   const syncRuntimeFromSource = useCallback((src: SourceScript) => {
     const schemaParams = src.params_schema?.params ?? [];
-    setParamValues(initParamValues(schemaParams));
+    const baseValues = initParamValues(schemaParams);
+    if (src.schedule_params && typeof src.schedule_params === "object") {
+      for (const spec of schemaParams) {
+        if (!(spec.name in src.schedule_params)) continue;
+        const savedVal = src.schedule_params[spec.name];
+        if (spec.type === "bool") {
+          baseValues[spec.name] = Boolean(savedVal);
+        } else if (Array.isArray(savedVal)) {
+          baseValues[spec.name] = savedVal.map((item) => String(item)).join(", ");
+        } else if (savedVal !== null && savedVal !== undefined) {
+          baseValues[spec.name] = String(savedVal);
+        }
+      }
+    }
+    setParamValues(baseValues);
     setRevealedSecrets({});
     setUseProxy(src.default_use_proxy !== false);
     setProxyRegion((src.default_proxy_region || "any").trim().toLowerCase() || "any");
@@ -355,7 +437,16 @@ export function SourcesView() {
     const nextProvider = (src.default_mail_provider || "any").trim().toLowerCase() || "any";
     setMailProvider(nextProvider);
     setMailDomain(nextProvider === "domain" || nextProvider === "any" ? src.default_mail_domain || "" : "");
+    setSelectedVaultIds([]);
+    setAutoSaveVault(false);
+    setShowVaultPicker(Boolean(src.runtime_hints?.uses_vault_read));
     setActiveTab(src.executable === false ? "code" : "runner");
+  }, []);
+
+  useEffect(() => {
+    get<{ entries?: VaultEntry[] }>("/api/vault/entries")
+      .then((d) => setVaultEntries(listOf<VaultEntry>(d, ["entries"])))
+      .catch(() => {});
   }, []);
 
   const loadExecutionDetail = useCallback(
@@ -404,6 +495,10 @@ export function SourcesView() {
         detailReqSeq.current += 1;
         execReqSeq.current += 1;
         execListSeqRef.current += 1;
+        revListSeqRef.current += 1;
+        revReqSeqRef.current += 1;
+        setScheduleModalOpen(false);
+        setRevisionsOpen(false);
         setDetailLoading(false);
         const prevSelectedId = selectedIdRef.current;
         if (prevSelectedId !== src.id) {
@@ -483,6 +578,8 @@ export function SourcesView() {
       const seq = ++detailReqSeq.current;
       execReqSeq.current += 1;
       execListSeqRef.current += 1;
+      revListSeqRef.current += 1;
+      revReqSeqRef.current += 1;
       // Always clear previous script's detail/execution state immediately on switch or empty selection
       // so stale Run/Edit/Delete controls or WS streams can never act on a different script.
       currentExecIdRef.current = "";
@@ -493,6 +590,11 @@ export function SourcesView() {
       setLogChunks([]);
       setParamValues({});
       setRevealedSecrets({});
+      setSelectedVaultIds([]);
+      setAutoSaveVault(false);
+      setShowVaultPicker(false);
+      setScheduleModalOpen(false);
+      setRevisionsOpen(false);
       setExtraArgs("");
       setExtraEnvText("");
       if (!id) {
@@ -591,6 +693,11 @@ export function SourcesView() {
           ...(msg.data.error_message !== undefined ? { error_message: String(msg.data.error_message || "") } : {}),
           ...(msg.data.proxy_exit_ip !== undefined ? { proxy_exit_ip: String(msg.data.proxy_exit_ip || "") } : {}),
           ...(msg.data.proxy_country !== undefined ? { proxy_country: String(msg.data.proxy_country || "") } : {}),
+          ...(msg.data.outputs_count !== undefined ? { outputs_count: Number(msg.data.outputs_count || 0) } : {}),
+          ...(msg.data.saved_credentials_count !== undefined
+            ? { saved_credentials_count: Number(msg.data.saved_credentials_count || 0) }
+            : {}),
+          ...(msg.data.trigger_kind ? { trigger_kind: String(msg.data.trigger_kind) } : {}),
           ...(msg.data.ended_at ? { ended_at: Number(msg.data.ended_at) } : {}),
           ...(msg.data.duration_ms ? { duration_ms: Number(msg.data.duration_ms) } : {}),
         };
@@ -740,6 +847,8 @@ export function SourcesView() {
           mail_provider: mailProvider || "any",
           mail_domain: effMailDomain,
           timeout_sec: timeoutSec,
+          vault_ids: selectedVaultIds,
+          auto_save_vault: autoSaveVault,
         }
       );
       const exec = res?.execution;
@@ -921,6 +1030,205 @@ export function SourcesView() {
     } else {
       toast(tr("复制失败"), true);
     }
+  };
+
+  const buildCurrentParamsObject = (): Record<string, unknown> => {
+    const out: Record<string, unknown> = {};
+    for (const spec of detectedParams) {
+      const val = paramValues[spec.name];
+      if (spec.type === "bool") {
+        out[spec.name] = Boolean(val);
+      } else if (typeof val === "string" && val !== "") {
+        out[spec.name] = spec.multiple
+          ? val.split(/[\n,，]+/).map((s) => s.trim()).filter(Boolean)
+          : val;
+      }
+    }
+    return out;
+  };
+
+  const openScheduleModal = () => {
+    if (!detail) return;
+    setScheduleEnabled(Boolean(detail.schedule_enabled));
+    setScheduleIntervalMin(Math.max(15, Number(detail.schedule_interval_min || 60)));
+    setScheduleModalOpen(true);
+  };
+
+  const saveSchedule = async () => {
+    if (!detail || savingSchedule) return;
+    if (scheduleEnabled) {
+      for (const spec of detectedParams) {
+        if (spec.type === "bool") continue;
+        const val = paramValues[spec.name];
+        const s = typeof val === "string" ? val.trim() : "";
+        if (!s && spec.required && (spec.default === null || spec.default === undefined)) {
+          toast(tr("启用定时前请先填写必填参数：{0}", spec.cli_flag || spec.env_var || spec.name), true);
+          return;
+        }
+      }
+    }
+    const targetId = detail.id;
+    setSavingSchedule(true);
+    try {
+      const res = await patch<{ source?: SourceScript }>(`/api/sources/${encodeURIComponent(targetId)}`, {
+        schedule_enabled: scheduleEnabled,
+        schedule_interval_min: Math.max(5, Number(scheduleIntervalMin) || 60),
+        schedule_params: buildCurrentParamsObject(),
+      });
+      if (res?.source && selectedIdRef.current === targetId) {
+        setDetail(res.source);
+      }
+      await loadList();
+      setScheduleModalOpen(false);
+      toast(scheduleEnabled ? tr("已启用定时调度") : tr("已关闭定时调度"));
+    } catch (err) {
+      toast(err instanceof ApiError ? err.detail : tr("定时调度保存失败"), true);
+    } finally {
+      setSavingSchedule(false);
+    }
+  };
+
+  const loadRevisionCode = async (sourceId: string, revId: string) => {
+    const seq = ++revReqSeqRef.current;
+    setRevisionDetailLoading(true);
+    try {
+      const d = await get<{ revision?: SourceRevision }>(
+        `/api/sources/${encodeURIComponent(sourceId)}/revisions/${encodeURIComponent(revId)}`
+      );
+      if (seq !== revReqSeqRef.current || selectedIdRef.current !== sourceId) return;
+      if (d?.revision) {
+        setActiveRevision(d.revision);
+      }
+    } catch (err) {
+      if (seq !== revReqSeqRef.current) return;
+      toast(err instanceof ApiError ? err.detail : tr("读取历史版本失败"), true);
+    } finally {
+      if (seq === revReqSeqRef.current) setRevisionDetailLoading(false);
+    }
+  };
+
+  const openRevisionsModal = async () => {
+    if (!detail) return;
+    const sourceId = detail.id;
+    const listSeq = ++revListSeqRef.current;
+    revReqSeqRef.current += 1;
+    setRevisionsOpen(true);
+    setRevisionsLoading(true);
+    setRevisionDetailLoading(false);
+    setRevisions([]);
+    setActiveRevision(null);
+    try {
+      const d = await get<{ revisions?: SourceRevision[] }>(
+        `/api/sources/${encodeURIComponent(sourceId)}/revisions?limit=25`
+      );
+      if (listSeq !== revListSeqRef.current || selectedIdRef.current !== sourceId) return;
+      const list = listOf<SourceRevision>(d, ["revisions"]);
+      setRevisions(list);
+      setRevisionsLoading(false);
+      if (list[0]) {
+        await loadRevisionCode(sourceId, list[0].id);
+      }
+    } catch (err) {
+      if (listSeq !== revListSeqRef.current) return;
+      toast(err instanceof ApiError ? err.detail : tr("读取版本记录失败"), true);
+    } finally {
+      if (listSeq === revListSeqRef.current) setRevisionsLoading(false);
+    }
+  };
+
+  const restoreRevision = async () => {
+    if (!detail || !activeRevision || restoringRevId) return;
+    const ok = await confirm({
+      title: tr("回滚到历史版本 v{0}？", activeRevision.version),
+      text: tr("当前版本代码会自动备份为一条新的历史快照，随后回滚为 v{0} 的代码内容。", activeRevision.version),
+      okText: tr("确认回滚"),
+    });
+    if (!ok) return;
+    const sourceId = detail.id;
+    const revId = activeRevision.id;
+    setRestoringRevId(revId);
+    try {
+      const res = await post<{ source?: SourceScript }>(
+        `/api/sources/${encodeURIComponent(sourceId)}/revisions/${encodeURIComponent(revId)}/restore`,
+        {}
+      );
+      if (res?.source && selectedIdRef.current === sourceId) {
+        setDetail(res.source);
+        syncRuntimeFromSource(res.source);
+      }
+      await loadList();
+      setRevisionsOpen(false);
+      toast(tr("已回滚到历史版本 v{0}", activeRevision.version));
+    } catch (err) {
+      toast(err instanceof ApiError ? err.detail : tr("版本回滚失败"), true);
+    } finally {
+      setRestoringRevId("");
+    }
+  };
+
+  const exportExecutionOutputs = async (format: "json" | "csv") => {
+    if (!currentExec || exportingOutputs) return;
+    const execId = currentExec.id;
+    const exportFilename = detail?.filename || currentExec.filename || "output";
+    const expectedCount = currentExec.outputs_count ?? 0;
+    setExportingOutputs(true);
+    try {
+      let rows = currentExec.outputs;
+      if (!Array.isArray(rows) || rows.length === 0 || rows.length < expectedCount) {
+        const d = await get<{ execution?: SourceExecution }>(
+          `/api/sources/executions/${encodeURIComponent(execId)}`
+        );
+        rows = d?.execution?.outputs ?? [];
+        if (d?.execution && currentExecIdRef.current === execId) {
+          setCurrentExec((prev) => (prev && prev.id === execId ? { ...prev, outputs: rows } : prev));
+        }
+      }
+      if (!rows || rows.length === 0) {
+        toast(tr("当前执行暂无结构化产出数据"), true);
+        return;
+      }
+      const content =
+        format === "json" ? JSON.stringify(rows, null, 2) : serializeOutputsCsv(rows);
+      const mime =
+        format === "json" ? "application/json;charset=utf-8" : "text/csv;charset=utf-8";
+      const blob = new Blob([content], { type: mime });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      a.href = url;
+      a.download = `${exportFilename.replace(/\.[^.]+$/, "")}-${execId}.${format}`;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      URL.revokeObjectURL(url);
+      toast(tr("已导出 {0} 条产出记录（{1}）", rows.length, format.toUpperCase()));
+    } catch (err) {
+      toast(err instanceof ApiError ? err.detail : tr("导出产出数据失败"), true);
+    } finally {
+      setExportingOutputs(false);
+    }
+  };
+
+  const askAiToDiagnose = () => {
+    if (!detail || !currentExec) return;
+    const rawLog = logChunks.map((c) => c.text).join("") || currentExec.log_text || "";
+    const tailLines = rawLog.trim().split(/\r?\n/).slice(-40).join("\n").slice(-3000);
+    const prompt = [
+      `请帮我诊断并修复源码管理中的脚本执行故障：`,
+      `- 源码 ID: \`${detail.id}\``,
+      `- 标题 / 文件: ${detail.title} (\`${detail.filename}\`)`,
+      `- 关联站点: ${detail.site || "通用"}`,
+      `- 执行状态: ${currentExec.status}${currentExec.exit_code !== null && currentExec.exit_code !== undefined ? ` (exit=${currentExec.exit_code})` : ""}`,
+      ...(currentExec.error_message ? [`- 错误摘要: ${currentExec.error_message}`] : []),
+      ``,
+      `最近执行日志尾部：`,
+      "```text",
+      tailLines || "(无日志输出)",
+      "```",
+      ``,
+      `请先读取原脚本代码定位根因，在沙盒内验证修复后，通过 \`source_propose_code\` 传入 \`source_id="${detail.id}"\` 原地提交升级提案。`,
+    ].join("\n");
+    useUi.getState().startNewRunWithDraft(prompt);
+    toast(tr("已携带报错日志生成诊断草稿，可直接发送给 AI 修复"));
   };
 
   const handleTerminalScroll = () => {
@@ -1114,6 +1422,11 @@ export function SourcesView() {
                   </div>
                   <div className="mt-1 flex items-center gap-1.5 text-[9.5px] text-tx3">
                     <span className="truncate">{formatSiteLabel(item.site)}</span>
+                    {item.schedule_enabled && (
+                      <span className="shrink-0 rounded bg-teal/12 px-1 py-px font-mono text-[8.5px] text-teal">
+                        {tr("定时 {0}m", item.schedule_interval_min || 60)}
+                      </span>
+                    )}
                     <span className="ml-auto font-mono">{fmtDay(item.updated_at)}</span>
                   </div>
                 </button>
@@ -1147,6 +1460,12 @@ export function SourcesView() {
                     <Pill tone="idle">{detail.filename}</Pill>
                     <Pill tone="accent">{LANG_LABELS[detail.language] ?? detail.language}</Pill>
                     {detail.site && <Pill tone="idle">{formatSiteLabel(detail.site)}</Pill>}
+                    {detail.schedule_enabled && (
+                      <Pill tone="ok">
+                        <Clock size={10} />
+                        {tr("每 {0}m", detail.schedule_interval_min || 60)}
+                      </Pill>
+                    )}
                     <span className="font-mono text-[10px] text-tx3">v{detail.version}</span>
                   </div>
                   {detail.description && (
@@ -1177,6 +1496,16 @@ export function SourcesView() {
                   <Button size="sm" onClick={openEdit}>
                     <Pencil size={12} strokeWidth={1.7} />
                     {tr("编辑")}
+                  </Button>
+                  {detail.executable !== false && (
+                    <Button size="sm" onClick={openScheduleModal} data-testid="source-schedule-btn">
+                      <Clock size={12} strokeWidth={1.7} />
+                      {tr("定时")}
+                    </Button>
+                  )}
+                  <Button size="sm" onClick={() => void openRevisionsModal()} data-testid="source-revisions-btn">
+                    <History size={12} strokeWidth={1.7} />
+                    {tr("历史版本")}
                   </Button>
                   <IconButton label={tr("下载源码")} onClick={downloadSource}>
                     <Download size={13} strokeWidth={1.7} />
@@ -1251,6 +1580,46 @@ export function SourcesView() {
                         {currentExec.proxy_country ? `${currentExec.proxy_country} ` : ""}
                         {currentExec.proxy_exit_ip}
                       </Pill>
+                    )}
+                    {(currentExec.saved_credentials_count ?? 0) > 0 && (
+                      <Pill tone="ok">
+                        <KeyRound size={10} />
+                        {tr("凭据 +{0}", currentExec.saved_credentials_count ?? 0)}
+                      </Pill>
+                    )}
+                    {(currentExec.outputs_count ?? 0) > 0 && (
+                      <>
+                        <Button
+                          size="sm"
+                          className="h-[22px] px-2 text-[10px]"
+                          onClick={() => void exportExecutionOutputs("json")}
+                          disabled={exportingOutputs}
+                        >
+                          <Download size={10.5} />
+                          {tr("导出 JSON ({0})", currentExec.outputs_count ?? 0)}
+                        </Button>
+                        <Button
+                          size="sm"
+                          className="h-[22px] px-2 text-[10px]"
+                          onClick={() => void exportExecutionOutputs("csv")}
+                          disabled={exportingOutputs}
+                        >
+                          <Download size={10.5} />
+                          CSV
+                        </Button>
+                      </>
+                    )}
+                    {(currentExec.status === "failed" || currentExec.status === "timeout") && (
+                      <Button
+                        size="sm"
+                        variant="primary"
+                        className="h-[22px] px-2 text-[10px]"
+                        onClick={askAiToDiagnose}
+                        data-testid="source-ai-diagnose-btn"
+                      >
+                        <Sparkles size={10.5} />
+                        {tr("交给 AI 诊断修复")}
+                      </Button>
                     )}
                   </div>
                 )}
@@ -1340,6 +1709,84 @@ export function SourcesView() {
                               />
                             )}
                           </div>
+                        )}
+                      </div>
+
+                      {/* Vault Credential Bridge Controls */}
+                      <div className="flex flex-col gap-1.5 rounded-md border border-line bg-panel/60 px-2.5 py-2">
+                        <div className="flex items-center gap-2">
+                          <KeyRound size={13} className="shrink-0 text-amber" />
+                          <span className="flex-1 text-[11px] font-medium text-tx">{tr("产出凭据直存保险库")}</span>
+                          <Switch
+                            on={autoSaveVault}
+                            onToggle={() => setAutoSaveVault((v) => !v)}
+                            label={tr("产出凭据直存保险库")}
+                          />
+                        </div>
+                        <span className="text-[10px] text-tx3">
+                          {autoSaveVault
+                            ? tr("脚本调用 save_credential 时直接加密入库（日志自动脱敏）")
+                            : tr("默认生成待审批凭据提案，确认后再入库")}
+                        </span>
+                      </div>
+
+                      {/* Scoped Vault Read Authorization */}
+                      <div className="flex flex-col gap-1.5 rounded-md border border-line bg-panel/60 px-2.5 py-2">
+                        <div className="flex items-center gap-2">
+                          <KeyRound size={13} className="shrink-0 text-accent" />
+                          <span className="flex-1 text-[11px] font-medium text-tx">
+                            {tr("授权读取保险库条目")}
+                            {selectedVaultIds.length > 0 ? ` (${selectedVaultIds.length})` : ""}
+                          </span>
+                          <button
+                            type="button"
+                            onClick={() => setShowVaultPicker((v) => !v)}
+                            className="rounded border border-line bg-bg px-2 py-0.5 text-[10px] text-tx2 hover:border-accent/40 hover:text-tx"
+                          >
+                            {showVaultPicker ? tr("收起") : tr("选择条目")}
+                          </button>
+                        </div>
+                        {showVaultPicker ? (
+                          vaultEntries.length === 0 ? (
+                            <span className="text-[10px] text-tx3">{tr("当前保险库暂无可授权条目")}</span>
+                          ) : (
+                            <div className="flex max-h-24 flex-wrap gap-1 overflow-auto pt-0.5">
+                              {vaultEntries.slice(0, 40).map((entry) => {
+                                const checked = selectedVaultIds.includes(entry.id);
+                                return (
+                                  <button
+                                    key={entry.id}
+                                    type="button"
+                                    onClick={() =>
+                                      setSelectedVaultIds((prev) =>
+                                        prev.includes(entry.id)
+                                          ? prev.filter((id) => id !== entry.id)
+                                          : [...prev, entry.id]
+                                      )
+                                    }
+                                    className={cn(
+                                      "inline-flex max-w-[200px] items-center gap-1 truncate rounded border px-1.5 py-0.5 text-[10px] transition-colors",
+                                      checked
+                                        ? "border-accent/50 bg-accent/14 font-medium text-accent"
+                                        : "border-line bg-bg/70 text-tx2 hover:border-line-strong"
+                                    )}
+                                    title={`${entry.site ? `[${entry.site}] ` : ""}${entry.label || entry.account || entry.id}`}
+                                  >
+                                    <span className="truncate">
+                                      {entry.site ? `${entry.site}: ` : ""}
+                                      {entry.label || entry.account || entry.id}
+                                    </span>
+                                  </button>
+                                );
+                              })}
+                            </div>
+                          )
+                        ) : (
+                          <span className="text-[10px] text-tx3">
+                            {selectedVaultIds.length > 0
+                              ? tr("已授权 {0} 条，仅本轮脚本可读取且输出自动脱敏", selectedVaultIds.length)
+                              : tr("未授权任何条目（最小权限隔离）")}
+                          </span>
                         )}
                       </div>
                     </div>
@@ -1611,6 +2058,16 @@ export function SourcesView() {
                           >
                             <Pill tone={statusTone(ex.status)}>{statusLabel(ex.status)}</Pill>
                             <span className="font-mono text-[10px] text-tx3">{ex.id}</span>
+                            {ex.trigger_kind === "schedule" && (
+                              <span className="rounded bg-teal/12 px-1 py-px font-mono text-[9px] text-teal">
+                                {tr("定时")}
+                              </span>
+                            )}
+                            {(ex.outputs_count ?? 0) > 0 && (
+                              <span className="rounded bg-accent/10 px-1 py-px font-mono text-[9px] text-accent">
+                                {tr("{0} 产出", ex.outputs_count ?? 0)}
+                              </span>
+                            )}
                             {ex.proxy_exit_ip && (
                               <span className="font-mono text-[10px] text-tx3">
                                 {ex.proxy_country ? `${ex.proxy_country} ` : ""}
@@ -1805,6 +2262,134 @@ export function SourcesView() {
             </label>
           </div>
         )}
+      </Dialog>
+
+      {/* Schedule Configuration Modal */}
+      <Dialog
+        open={scheduleModalOpen}
+        onClose={() => !savingSchedule && setScheduleModalOpen(false)}
+        title={tr("定时自动执行")}
+        description={tr("按固定周期在后台隔离沙盒中运行此脚本，使用脚本默认代理/邮箱策略及当前参数快照。")}
+        width={460}
+        footer={
+          <>
+            <Button size="sm" onClick={() => setScheduleModalOpen(false)} disabled={savingSchedule}>
+              {tr("取消")}
+            </Button>
+            <Button size="sm" variant="primary" onClick={() => void saveSchedule()} disabled={savingSchedule}>
+              {savingSchedule ? tr("保存中…") : tr("保存配置")}
+            </Button>
+          </>
+        }
+      >
+        <div className="mt-2 flex flex-col gap-3">
+          <div className="flex items-center justify-between rounded-md border border-line bg-bg/60 px-3 py-2.5">
+            <div>
+              <div className="text-[11.5px] font-medium text-tx">{tr("启用后台定时调度")}</div>
+              <div className="text-[10px] text-tx3">{tr("失败或超时时将自动触发「源码执行失败」通知推送")}</div>
+            </div>
+            <Switch
+              on={scheduleEnabled}
+              onToggle={() => setScheduleEnabled((v) => !v)}
+              label={tr("启用后台定时调度")}
+            />
+          </div>
+          <div className="flex flex-col gap-1">
+            <span className="text-[10.5px] text-tx3">{tr("执行周期")}</span>
+            <Select
+              value={String(scheduleIntervalMin)}
+              onChange={(v) => setScheduleIntervalMin(Number(v) || 60)}
+              ariaLabel={tr("执行周期")}
+              options={SCHEDULE_INTERVAL_OPTIONS.map((opt) => ({ value: opt.value, label: opt.label() }))}
+            />
+          </div>
+          {detail?.next_run_at ? (
+            <div className="rounded-md border border-line bg-panel2/60 px-2.5 py-1.5 text-[10.5px] text-tx3">
+              {tr("下次计划运行：")} <span className="font-mono text-tx2">{fmtRelative(detail.next_run_at)}</span>
+            </div>
+          ) : null}
+        </div>
+      </Dialog>
+
+      {/* Revision History & Diff Rollback Modal */}
+      <Dialog
+        open={revisionsOpen}
+        onClose={() => !restoringRevId && setRevisionsOpen(false)}
+        title={tr("历史版本与差异回滚")}
+        description={tr("每次手动编辑或审批合并 AI 升级提案前，系统都会自动保留历史快照。")}
+        width={900}
+        footer={
+          <>
+            <span className="text-[10.5px] text-tx3">
+              {activeRevision
+                ? tr("对比：历史 v{0} → 当前 v{1}", activeRevision.version, detail?.version ?? 1)
+                : ""}
+            </span>
+            <span className="flex-1" />
+            <Button size="sm" onClick={() => setRevisionsOpen(false)} disabled={Boolean(restoringRevId)}>
+              {tr("关闭")}
+            </Button>
+            {activeRevision && (
+              <Button
+                size="sm"
+                variant="primary"
+                onClick={() => void restoreRevision()}
+                disabled={Boolean(restoringRevId) || revisionDetailLoading}
+              >
+                <RotateCcw size={12} />
+                {restoringRevId ? tr("回滚中…") : tr("回滚到 v{0}", activeRevision.version)}
+              </Button>
+            )}
+          </>
+        }
+      >
+        <div className="mt-2 grid min-h-[340px] grid-cols-1 gap-3 md:grid-cols-[220px_minmax(0,1fr)]">
+          <div className="flex max-h-[420px] flex-col gap-1 overflow-auto rounded-md border border-line bg-bg/60 p-1.5">
+            {revisionsLoading && <p className="p-2 text-[11px] text-tx3">{tr("正在读取历史版本…")}</p>}
+            {!revisionsLoading && revisions.length === 0 && (
+              <p className="p-3 text-[11px] text-tx3">{tr("暂无历史版本快照（编辑或升级源码后自动生成）。")}</p>
+            )}
+            {revisions.map((rev) => {
+              const selected = activeRevision?.id === rev.id;
+              return (
+                <button
+                  key={rev.id}
+                  type="button"
+                  onClick={() => detail && void loadRevisionCode(detail.id, rev.id)}
+                  className={cn(
+                    "flex flex-col gap-0.5 rounded border px-2 py-1.5 text-left text-[10.5px] transition-colors",
+                    selected ? "border-accent/45 bg-accent/12 text-tx" : "border-line bg-panel/60 text-tx2 hover:bg-accent/6"
+                  )}
+                >
+                  <div className="flex items-center justify-between font-mono">
+                    <b className="text-accent">v{rev.version}</b>
+                    <span className="text-[9.5px] text-tx3">{fmtRelative(rev.created_at)}</span>
+                  </div>
+                  <span className="truncate text-[10px] text-tx3">{rev.reason || "edit"}</span>
+                </button>
+              );
+            })}
+          </div>
+          <div className="min-w-0">
+            {revisionDetailLoading ? (
+              <div className="grid h-full min-h-[260px] place-items-center rounded-md border border-line text-[11px] text-tx3">
+                {tr("正在加载版本源码对比…")}
+              </div>
+            ) : activeRevision && detail ? (
+              <TextDiffView
+                oldText={activeRevision.code ?? ""}
+                newText={detail.code ?? ""}
+                oldLabel={`v${activeRevision.version} (${activeRevision.reason})`}
+                newLabel={`${tr("当前")} v${detail.version}`}
+                maxHeightClass="max-h-[380px]"
+              />
+            ) : (
+              <div className="grid h-full min-h-[260px] place-items-center rounded-md border border-dashed border-line text-[11px] text-tx3">
+                {tr("选择左侧历史版本查看行级代码差异")}
+              </div>
+            )}
+          </div>
+        </div>
       </Dialog>
 
       {confirmNode}

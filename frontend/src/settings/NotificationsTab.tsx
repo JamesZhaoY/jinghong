@@ -13,6 +13,7 @@ export interface NotificationEvents {
   reference_requested: boolean;
   proposal_created: boolean;
   run_finished: boolean;
+  source_exec_failed: boolean;
 }
 
 export interface NotificationSettings {
@@ -28,6 +29,8 @@ export interface NotificationSettings {
   masked_bot_token: string;
   bot_token_unreadable?: boolean;
   telegram_chat_id: string;
+  public_base_url?: string;
+  remote_action_enabled?: boolean;
   events: NotificationEvents;
 }
 
@@ -41,6 +44,8 @@ interface NotificationUpdatePayload {
   bot_token?: string;
   clear_bot_token?: boolean;
   telegram_chat_id?: string;
+  public_base_url?: string;
+  remote_action_enabled?: boolean;
   events: NotificationEvents;
 }
 
@@ -56,6 +61,7 @@ const DEFAULT_EVENTS: NotificationEvents = {
   reference_requested: true,
   proposal_created: true,
   run_finished: true,
+  source_exec_failed: true,
 };
 
 const SUPPORTS_SIGNING = new Set<NotificationChannel>(["generic", "feishu", "dingtalk"]);
@@ -91,6 +97,7 @@ function normalizeEvents(raw?: Partial<NotificationEvents>): NotificationEvents 
     reference_requested: raw?.reference_requested ?? true,
     proposal_created: raw?.proposal_created ?? true,
     run_finished: raw?.run_finished ?? true,
+    source_exec_failed: raw?.source_exec_failed ?? true,
   };
 }
 
@@ -113,6 +120,8 @@ export function NotificationsTab() {
   const [signingSecret, setSigningSecret] = useState("");
   const [botToken, setBotToken] = useState("");
   const [telegramChatId, setTelegramChatId] = useState("");
+  const [publicBaseUrl, setPublicBaseUrl] = useState("");
+  const [remoteActionEnabled, setRemoteActionEnabled] = useState(true);
   const [events, setEvents] = useState<NotificationEvents>(DEFAULT_EVENTS);
 
   const loadReq = useRef(0);
@@ -122,6 +131,8 @@ export function NotificationsTab() {
     setEnabled(Boolean(next.enabled));
     setChannel(next.channel || "generic");
     setTelegramChatId(next.telegram_chat_id ?? "");
+    setPublicBaseUrl(next.public_base_url ?? "");
+    setRemoteActionEnabled(next.remote_action_enabled !== false);
     setEvents(normalizeEvents(next.events));
     setWebhookUrl("");
     setSigningSecret("");
@@ -202,6 +213,11 @@ export function NotificationsTab() {
       title: tr("任务运行结束"),
       desc: tr("任务执行完成、失败或中止时推送结果摘要。"),
     },
+    {
+      key: "source_exec_failed",
+      title: tr("源码执行失败"),
+      desc: tr("源码管理一键执行或定时调度运行失败/超时时推送告警。"),
+    },
   ];
 
   function handleSelectChannel(next: NotificationChannel) {
@@ -231,6 +247,8 @@ export function NotificationsTab() {
     const payload: NotificationUpdatePayload = {
       enabled,
       channel,
+      public_base_url: publicBaseUrl.trim(),
+      remote_action_enabled: remoteActionEnabled,
       events,
     };
 
@@ -614,6 +632,41 @@ export function NotificationsTab() {
             </div>
           </div>
         ))}
+      </Panel>
+      <Panel
+        title={tr("移动端远程快捷审批")}
+        extra={tr("15 分钟单次有效签名链接，免登录完整桌面端即可回复验证码或审批引用。")}
+      >
+        <div className="flex flex-col gap-2 px-2.5 py-2.5">
+          <div className="flex items-center justify-between gap-2">
+            <div className="min-w-0 flex-1">
+              <div className="text-[11px] font-medium text-tx">{tr("附带移动端快捷处理链接")}</div>
+              <div className="text-[9.5px] text-tx3">
+                {tr("当触发「需要人工介入」或「引用授权申请」时，自动在 Telegram 按钮 / Bark 跳转 / 飞书企微钉钉消息中附带一次性处理页链接。")}
+              </div>
+            </div>
+            <LabeledSwitch
+              on={remoteActionEnabled}
+              label={tr("附带移动端快捷处理链接")}
+              onText={tr("已启用")}
+              offText={tr("未启用")}
+              onToggle={() => {
+                if (!ready || saving) return;
+                setRemoteActionEnabled((v) => !v);
+              }}
+            />
+          </div>
+          <label className="flex flex-col gap-1 text-[10px] text-tx3">
+            {tr("外部访问根地址（Public Base URL）")}
+            <Input
+              value={publicBaseUrl}
+              disabled={!ready || saving}
+              onChange={(e) => setPublicBaseUrl(e.target.value)}
+              placeholder="https://jinghong.example.com"
+              className="font-mono"
+            />
+          </label>
+        </div>
       </Panel>
     </div>
   );

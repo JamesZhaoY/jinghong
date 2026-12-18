@@ -1,12 +1,24 @@
 import { tr } from "@/i18n";
 import { useEffect, useMemo, useRef, useState } from "react";
-import { ChevronsDown, ChevronsUp, Expand, Maximize, Minimize, Monitor, Power, PowerOff, Ratio, X } from "lucide-react";
-import { get, post } from "@/lib/api";
+import { BookmarkPlus, ChevronsDown, ChevronsUp, Expand, Maximize, Minimize, Monitor, Power, PowerOff, Ratio, Trash2, X } from "lucide-react";
+import { del, get, post } from "@/lib/api";
 import { LiveDesktop } from "./LiveDesktop";
 import type { VncQuality } from "@/lib/novnc";
 import { MAX_STAGE_RATIO, MIN_STAGE_RATIO, useUi } from "@/stores/ui";
 import { toast } from "@/stores/toast";
 import { cn } from "@/components/ui/cn";
+import { Dialog } from "@/components/ui/Dialog";
+import { Button, Input, Select } from "@/components/ui/primitives";
+
+interface BrowserProfileRow {
+  id: string;
+  name: string;
+  site: string;
+  proxy_region: string;
+  cookie_count: number;
+  origin_count: number;
+  updated_at: number;
+}
 
 interface BrowserInfo {
   session_id?: string;
@@ -65,6 +77,12 @@ export function StageDrawer({ mobile }: { mobile: boolean }) {
   const [selected, setSelected] = useState("");
   const [starting, setStarting] = useState(false);
   const [closingBrowser, setClosingBrowser] = useState(false);
+  const [profiles, setProfiles] = useState<BrowserProfileRow[]>([]);
+  const [selectedProfileId, setSelectedProfileId] = useState("");
+  const [saveProfileOpen, setSaveProfileOpen] = useState(false);
+  const [profNameDraft, setProfNameDraft] = useState("");
+  const [profSiteDraft, setProfSiteDraft] = useState("");
+  const [savingProfile, setSavingProfile] = useState(false);
   const stageRef = useRef<HTMLDivElement>(null);
   const [fill, setFill] = useState(true);
   const [quality, setQuality] = useState<VncQuality>(loadSavedQuality);
@@ -178,6 +196,13 @@ export function StageDrawer({ mobile }: { mobile: boolean }) {
 
   useEffect(() => {
     if (!open) return;
+    get<{ profiles?: BrowserProfileRow[] }>("/api/browser-profiles")
+      .then((res) => setProfiles(res.profiles ?? []))
+      .catch(() => {});
+  }, [open]);
+
+  useEffect(() => {
+    if (!open) return;
     let alive = true;
     const tick = () => {
       if (document.hidden) return;
@@ -281,6 +306,8 @@ export function StageDrawer({ mobile }: { mobile: boolean }) {
         use_slot_id: 0,
         use_proxy: true,
         block_heavy_media: false,
+        profile_id: selectedProfileId || "",
+        reset: Boolean(selectedProfileId),
       });
       toast(tr("实时浏览器已开机{0}", r?.display ? `（${r.display}）` : ""));
       const next = await get<StatusResp>("/api/system/status");
@@ -322,6 +349,34 @@ export function StageDrawer({ mobile }: { mobile: boolean }) {
       toast(err?.message ?? tr("关闭浏览器失败"), true);
     } finally {
       setClosingBrowser(false);
+    }
+  };
+
+  const saveCurrentProfile = async () => {
+    if (!activeKey || !profNameDraft.trim() || savingProfile) return;
+    setSavingProfile(true);
+    try {
+      const sepIdx = activeKey.indexOf("::");
+      const targetRun = sepIdx >= 0 ? activeKey.slice(0, sepIdx) : base;
+      const targetBid = sepIdx >= 0 ? activeKey.slice(sepIdx + 2) : "default";
+      const res = await post<{ profile: BrowserProfileRow }>("/api/browser-profiles", {
+        name: profNameDraft.trim(),
+        site: profSiteDraft.trim(),
+        capture_from_session: true,
+        session_id: activeKey,
+        run_id: targetRun,
+        browser_id: targetBid,
+      });
+      toast(tr("已保存环境档案「{0}」（{1} 条 Cookie）", res.profile.name, res.profile.cookie_count));
+      setSaveProfileOpen(false);
+      setProfNameDraft("");
+      setProfSiteDraft("");
+      const listRes = await get<{ profiles?: BrowserProfileRow[] }>("/api/browser-profiles").catch(() => null);
+      if (listRes) setProfiles(listRes.profiles ?? []);
+    } catch (err: any) {
+      toast(err?.message ?? tr("保存环境档案失败"), true);
+    } finally {
+      setSavingProfile(false);
     }
   };
 
@@ -383,6 +438,17 @@ export function StageDrawer({ mobile }: { mobile: boolean }) {
               </button>
             ))}
           </div>
+          {ready && (
+            <button
+              type="button"
+              className={buttonClass}
+              aria-label={tr("保存当前登录态为环境档案")}
+              title={tr("将当前浏览器 Cookie 与本地存储加密保存为可复用环境档案")}
+              onClick={() => setSaveProfileOpen(true)}
+            >
+              <BookmarkPlus size={15} strokeWidth={1.7} />
+            </button>
+          )}
           {ready && (
             <button
               type="button"
@@ -490,6 +556,44 @@ export function StageDrawer({ mobile }: { mobile: boolean }) {
               <p className="text-[10.5px] leading-relaxed text-tx3">
                 {tr("点击启动后在此接管浏览器。画面支持鼠标与键盘，验证码可直接在画布上操作。")}
               </p>
+              {profiles.length > 0 && (
+                <div className="mt-1 flex w-full items-center gap-1 text-left">
+                  <div className="min-w-0 flex-1">
+                    <Select
+                      value={selectedProfileId}
+                      onChange={(val) => setSelectedProfileId(val)}
+                      options={[
+                        { value: "", label: tr("纯净临时环境（不挂载档案）") },
+                        ...profiles.map((p) => ({
+                          value: p.id,
+                          label: `${p.name}${p.site ? ` · ${p.site}` : ""} (${p.cookie_count})`,
+                        })),
+                      ]}
+                      ariaLabel={tr("选择浏览器环境档案")}
+                    />
+                  </div>
+                  {selectedProfileId && (
+                    <button
+                      type="button"
+                      title={tr("删除选中环境档案")}
+                      aria-label={tr("删除选中环境档案")}
+                      onClick={async () => {
+                        try {
+                          await del(`/api/browser-profiles/${encodeURIComponent(selectedProfileId)}`);
+                          setProfiles((prev) => prev.filter((p) => p.id !== selectedProfileId));
+                          setSelectedProfileId("");
+                          toast(tr("已删除环境档案"));
+                        } catch (err: any) {
+                          toast(err?.message ?? tr("删除失败"), true);
+                        }
+                      }}
+                      className="grid size-7 shrink-0 place-items-center rounded-md border border-line text-tx3 hover:border-danger/40 hover:text-danger"
+                    >
+                      <Trash2 size={12} />
+                    </button>
+                  )}
+                </div>
+              )}
               <button
                 type="button"
                 onClick={() => void boot()}
@@ -503,6 +607,48 @@ export function StageDrawer({ mobile }: { mobile: boolean }) {
           </div>
         )}
       </div>
+      <Dialog
+        open={saveProfileOpen}
+        onClose={() => setSaveProfileOpen(false)}
+        title={tr("保存浏览器环境档案")}
+        description={tr("当前会话的 Cookie 与 localStorage 将加密归档至本地数据库，后续新任务可直接挂载免重登。")}
+        width={400}
+        footer={
+          <>
+            <Button size="sm" onClick={() => setSaveProfileOpen(false)}>
+              {tr("取消")}
+            </Button>
+            <Button
+              size="sm"
+              variant="primary"
+              disabled={!activeKey || !profNameDraft.trim() || savingProfile}
+              onClick={() => void saveCurrentProfile()}
+            >
+              {savingProfile ? tr("保存中…") : tr("加密保存")}
+            </Button>
+          </>
+        }
+      >
+        <div className="mt-2 flex flex-col gap-2">
+          <label className="flex flex-col gap-1 text-[10px] text-tx3">
+            {tr("档案名称")}
+            <Input
+              value={profNameDraft}
+              onChange={(e) => setProfNameDraft(e.target.value)}
+              placeholder={tr("例如：GitHub 美区已登录主号")}
+            />
+          </label>
+          <label className="flex flex-col gap-1 text-[10px] text-tx3">
+            {tr("所属站点（可选，留空自动识别当前域名）")}
+            <Input
+              value={profSiteDraft}
+              onChange={(e) => setProfSiteDraft(e.target.value)}
+              placeholder="example.com"
+              className="font-mono"
+            />
+          </label>
+        </div>
+      </Dialog>
     </div>
   );
 }

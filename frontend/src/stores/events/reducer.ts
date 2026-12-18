@@ -25,6 +25,7 @@ import {
   isFresherWorkflowPlan,
   mergeChatAttachments,
   mergeChatReferences,
+  mergeSiteMemories,
   mergeStopReason,
   normalizeChatAttachments,
   normalizeChatReferences,
@@ -36,6 +37,7 @@ import {
   readContextCompaction,
   readEventSeq,
   readReferenceRequest,
+  readSiteMemories,
   readToolPlanBatch,
   readValidationReport,
   readWorkflowPlan,
@@ -46,7 +48,7 @@ import {
   stripOperatorNote,
   syncTurnDerived,
 } from "./parsers";
-import { terminalStatuses, type ContextCompactionInfo, type RunSlice } from "./types";
+import { terminalStatuses, type ContextCompactionInfo, type RunSlice, type SiteMemoryDoc } from "./types";
 
 export interface ControlEventState {
   status: RunStatus;
@@ -54,6 +56,7 @@ export interface ControlEventState {
   lastBudgetMessage: string;
   workflowPlan: WorkflowPlan | null;
   compaction: ContextCompactionInfo | null;
+  siteMemories: SiteMemoryDoc[];
   toolPlans: ToolPlanBatch[];
   validationReport: TaskValidationReport | null;
   workflowStall: WorkflowStallInfo | null;
@@ -156,6 +159,13 @@ export function reduceControlEvent(
       const parsed = readContextCompaction(ev);
       if (parsed && isFresherCompaction(parsed, state.compaction)) {
         state.compaction = parsed;
+      }
+      break;
+    }
+    case "site_memory": {
+      const docs = readSiteMemories(ev);
+      if (docs.length) {
+        state.siteMemories = mergeSiteMemories(state.siteMemories, docs);
       }
       break;
     }
@@ -320,6 +330,7 @@ export function applyLiveEvent(
     lastBudgetMessage: cur.lastBudgetMessage ?? "",
     workflowPlan: cur.workflowPlan,
     compaction: cur.compaction ?? null,
+    siteMemories: cur.siteMemories ?? [],
     toolPlans: cur.toolPlans ?? [],
     validationReport: cur.validationReport ?? null,
     workflowStall: cur.workflowStall ?? null,
@@ -960,6 +971,7 @@ export function applyLiveEvent(
       checkpoint,
       workflowPlan: control.workflowPlan,
       compaction: control.compaction,
+      siteMemories: control.siteMemories,
       toolPlans: control.toolPlans,
       validationReport: control.validationReport,
       workflowStall: control.workflowStall,

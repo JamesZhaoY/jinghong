@@ -46,6 +46,7 @@ NOTIFICATION_EVENTS: tuple[str, ...] = (
     "reference_requested",
     "proposal_created",
     "run_finished",
+    "source_exec_failed",
 )
 DEFAULT_NOTIFICATION_EVENTS: dict[str, bool] = {event: True for event in NOTIFICATION_EVENTS}
 
@@ -260,6 +261,36 @@ def validate_telegram_chat_id(raw: str) -> str:
     return chat_id
 
 
+def normalize_public_base_url(raw: str) -> str:
+    """Validate an optional external base URL used to mint mobile remote-approval links."""
+    url = (raw or "").strip()
+    if not url:
+        return ""
+    if _CONTROL_OR_SPACE_RE.search(url):
+        raise NotificationError("外部访问地址不能包含空白或控制字符", code="INVALID_PUBLIC_URL")
+    if "?" in url or "#" in url:
+        raise NotificationError("外部访问地址不能包含查询参数或锚点", code="INVALID_PUBLIC_URL")
+    try:
+        parsed = urlsplit(url)
+    except ValueError:
+        raise NotificationError("外部访问地址格式无效", code="INVALID_PUBLIC_URL") from None
+    scheme = (parsed.scheme or "").lower()
+    if scheme not in ("http", "https"):
+        raise NotificationError("外部访问地址仅支持 http:// 或 https:// 协议", code="INVALID_PUBLIC_URL")
+    if parsed.username is not None or parsed.password is not None or "@" in (parsed.netloc or ""):
+        raise NotificationError("外部访问地址不能包含用户名或密码", code="INVALID_PUBLIC_URL")
+    if not (parsed.hostname or "").strip():
+        raise NotificationError("外部访问地址缺少有效主机名", code="INVALID_PUBLIC_URL")
+    try:
+        port = parsed.port
+    except ValueError:
+        raise NotificationError("外部访问地址端口无效", code="INVALID_PUBLIC_URL") from None
+    if port is not None and not (1 <= port <= 65535):
+        raise NotificationError("外部访问地址端口超出合法范围", code="INVALID_PUBLIC_URL")
+    clean_path = parsed.path.rstrip("/")
+    return urlunsplit((scheme, parsed.netloc, clean_path, "", "")).rstrip("/")
+
+
 def _clean_text(value: str, limit: int) -> str:
     text = str(value or "").strip()
     if len(text) <= limit:
@@ -275,6 +306,7 @@ def _format_plain_text(
     run_id: str,
     site: str,
     status: str,
+    action_url: str = "",
 ) -> str:
     lines: list[str] = [f"[jinghong] {title}" if title else "[jinghong] 通知"]
     if summary:
@@ -290,6 +322,8 @@ def _format_plain_text(
         meta.append(f"运行 ID: {run_id}")
     if meta:
         lines.append(" | ".join(meta))
+    if action_url:
+        lines.append(f"快捷处理: {action_url}")
     return "\n".join(lines)
 
 
@@ -301,6 +335,7 @@ def _format_markdown_text(
     run_id: str,
     site: str,
     status: str,
+    action_url: str = "",
 ) -> str:
     heading = f"### {title}" if title else "### Jinghong 通知"
     lines: list[str] = [heading]
@@ -315,6 +350,8 @@ def _format_markdown_text(
         meta.append(f"- **状态**: `{status}`")
     if run_id:
         meta.append(f"- **运行 ID**: `{run_id}`")
+    if action_url:
+        meta.append(f"- **快捷处理**: [打开移动端交互审批]({action_url})")
     if meta:
         lines.extend(meta)
     return "\n".join(lines)
@@ -333,6 +370,7 @@ def build_request_spec(
     run_id: str = "",
     site: str = "",
     status: str = "",
+    action_url: str = "",
     timestamp: float | None = None,
 ) -> dict[str, Any]:
     """Build ``{url, headers, content_bytes, json_body}`` for the requested channel."""
@@ -347,6 +385,11 @@ def build_request_spec(
     clean_run_id = _clean_text(run_id, 128)
     clean_site = _clean_text(site, 256)
     clean_status = _clean_text(status, 64)
+    clean_action_url = ""
+    if action_url and str(action_url).strip():
+        raw_act = str(action_url).strip()
+        if not _CONTROL_OR_SPACE_RE.search(raw_act) and raw_act.startswith(("http://", "https://")):
+            clean_action_url = raw_act[:1024]
 
     headers: dict[str, str] = {
         "Content-Type": "application/json; charset=utf-8",
@@ -366,9 +409,14 @@ def build_request_spec(
                 run_id=clean_run_id,
                 site=clean_site,
                 status=clean_status,
+                action_url=clean_action_url,
             ),
             "disable_web_page_preview": True,
         }
+        if clean_action_url.startswith("https://"):
+            json_body["reply_markup"] = {
+                "inline_keyboard": [[{"text": "立即处理审批 / 验证", "url": clean_action_url}]]
+            }
     else:
         url = normalize_webhook_url(webhook_url)
         if norm_channel == "generic":
@@ -382,6 +430,8 @@ def build_request_spec(
                 "ts": ts_sec,
                 "source": "jinghong",
             }
+            if clean_action_url:
+                json_body["action_url"] = clean_action_url
         elif norm_channel == "feishu":
             json_body = {
                 "msg_type": "text",
@@ -393,6 +443,7 @@ def build_request_spec(
                         run_id=clean_run_id,
                         site=clean_site,
                         status=clean_status,
+                        action_url=clean_action_url,
                     )
                 },
             }
@@ -416,6 +467,7 @@ def build_request_spec(
                         run_id=clean_run_id,
                         site=clean_site,
                         status=clean_status,
+                        action_url=clean_action_url,
                     )
                 },
             }
@@ -431,6 +483,7 @@ def build_request_spec(
                         run_id=clean_run_id,
                         site=clean_site,
                         status=clean_status,
+                        action_url=clean_action_url,
                     ),
                 },
             }
@@ -458,6 +511,8 @@ def build_request_spec(
                 "body": "\n".join(bark_parts) if bark_parts else (clean_title or "Jinghong 通知"),
                 "group": "jinghong",
             }
+            if clean_action_url:
+                json_body["url"] = clean_action_url
 
     content_bytes = json.dumps(json_body, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
     if norm_channel == "generic" and secret:
@@ -684,6 +739,7 @@ async def send_notification(
     run_id: str = "",
     site: str = "",
     status: str = "",
+    action_url: str = "",
     client: httpx.AsyncClient | None = None,
     dns_resolver: DNSResolver | None = None,
     timeout_sec: float = DEFAULT_TIMEOUT_SEC,
@@ -706,6 +762,7 @@ async def send_notification(
         run_id=run_id,
         site=site,
         status=status,
+        action_url=action_url,
     )
 
     owns_client = client is None
@@ -768,10 +825,12 @@ class NotificationDispatcher:
         on_result: Callable[[str, bool, str], None] | None = None,
         *,
         sender: Callable[..., Awaitable[dict[str, Any]]] | None = None,
+        action_url_builder: Callable[[str, str, dict[str, Any]], str] | None = None,
     ) -> None:
         self._config_loader = config_loader
         self._on_result = on_result
         self._sender = sender
+        self._action_url_builder = action_url_builder
         self._pending_tasks: set[asyncio.Task[Any]] = set()
         self._sem: asyncio.Semaphore | None = None
         self._sem_loop: asyncio.AbstractEventLoop | None = None
@@ -818,6 +877,7 @@ class NotificationDispatcher:
         run_id: str = "",
         site: str = "",
         status: str = "",
+        action_url: str = "",
     ) -> asyncio.Task[Any] | None:
         """Schedule a non-blocking notification if enabled and subscribed to ``event``."""
         if self._closed:
@@ -865,9 +925,17 @@ class NotificationDispatcher:
         send_fn = self._sender or send_notification
         sem = self._get_semaphore(loop)
 
+        resolved_action_url = (action_url or "").strip()
+        if not resolved_action_url and self._action_url_builder is not None and run_id:
+            try:
+                resolved_action_url = str(self._action_url_builder(event, run_id, cfg) or "").strip()
+            except Exception:
+                resolved_action_url = ""
+
         async def _deliver() -> None:
             try:
                 async with sem:
+                    extra_kw = {"action_url": resolved_action_url} if resolved_action_url else {}
                     await send_fn(
                         channel,
                         webhook_url=webhook_url,
@@ -880,6 +948,7 @@ class NotificationDispatcher:
                         run_id=run_id,
                         site=site,
                         status=status,
+                        **extra_kw,
                     )
             except asyncio.CancelledError:
                 return

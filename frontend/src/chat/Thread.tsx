@@ -5,6 +5,7 @@ import {
   AlertTriangle,
   ArrowDown,
   ArrowUp,
+  BookOpen,
   ChevronDown,
   ChevronUp,
   CircleStop,
@@ -15,7 +16,7 @@ import {
   X,
 } from "lucide-react";
 import { useUi } from "@/stores/ui";
-import { useRunSlice, type ContextCompactionInfo } from "@/stores/events";
+import { useRunSlice, type ContextCompactionInfo, type SiteMemoryDoc } from "@/stores/events";
 import type { StopReasonInfo } from "@/lib/types";
 import { useTurnViews } from "./eventsView";
 import { loadOlderHistory } from "./runHistory";
@@ -162,6 +163,33 @@ function ContextCompactionBanner({ info }: { info: ContextCompactionInfo }) {
           {info.summary}
         </div>
       )}
+    </div>
+  );
+}
+
+function SiteMemoryBanner({ docs }: { docs: SiteMemoryDoc[] }) {
+  if (!docs.length) return null;
+  return (
+    <div
+      data-site-memory-banner
+      className="flex min-w-0 flex-wrap items-center gap-1.5 rounded-xl border border-teal/25 bg-teal/[0.06] px-3 py-2 text-[11px] text-tx2"
+    >
+      <BookOpen size={12} strokeWidth={1.8} className="shrink-0 text-teal" aria-hidden="true" />
+      <span className="shrink-0 font-medium text-tx">{tr("已自动挂载站点历史经验")}</span>
+      <div className="flex min-w-0 flex-wrap items-center gap-1">
+        {docs.map((doc) => (
+          <button
+            key={doc.id}
+            type="button"
+            onClick={() => useUi.getState().openDocument(doc.id)}
+            title={`${doc.site ? `[${doc.site}] ` : ""}${doc.title}`}
+            className="inline-flex max-w-[240px] items-center gap-1 truncate rounded-md border border-teal/30 bg-panel/80 px-1.5 py-0.5 text-[10px] text-tx2 transition-colors hover:border-teal/55 hover:text-tx"
+          >
+            {doc.site && <span className="shrink-0 font-mono text-[9.5px] text-teal">{doc.site}</span>}
+            <span className="truncate">{doc.title}</span>
+          </button>
+        ))}
+      </div>
     </div>
   );
 }
@@ -456,6 +484,9 @@ export function Thread({ runId, findOpen, children }: { runId: string; findOpen:
               </button>
             )}
             {slice?.compaction && <ContextCompactionBanner info={slice.compaction} />}
+            {slice?.siteMemories && slice.siteMemories.length > 0 && (
+              <SiteMemoryBanner docs={slice.siteMemories} />
+            )}
             {visible.map((turn) => (
               <div key={turn.id} className="min-w-0">
                 <TurnCard

@@ -33,6 +33,7 @@ from .agent_orchestrator import (
 )
 from .app_updater import AppReleaseChecker, read_app_version
 from .auth import AuthManager, FAILURE_DELAY, auth_disabled, client_key, request_ip
+from .backup_manager import BackupRestoreError, export_encrypted_backup, import_encrypted_backup
 from .camoufox_provisioner import CamoufoxProvisioner
 from .cf_temp_email import CfTempEmailError
 from .changelog import read_changelog
@@ -53,6 +54,7 @@ from .log_utils import log_exception
 from .maildesk_bridge import MaildeskScopedGateway
 from .notifications import NotificationError
 from .rea_provisioner import ReaProvisioner
+from .remote_approval import RemoteApprovalManager, render_mobile_approval_html
 from .source_params import inspect_source_parameters
 from .source_runner import SourceExecutionRunner
 from .state_db import PROJECT_ROOT, HostStateStore, parse_api_keys, redact_secret_values
@@ -483,6 +485,7 @@ class ProviderPayload(BaseModel):
     output_price_per_1m: float = Field(default=0.0, ge=0.0, allow_inf_nan=False)
     is_default: bool = False
     is_vision: bool = False
+    is_utility: bool | None = None
 
 
 class ProviderFetchModelsPayload(BaseModel):
@@ -753,6 +756,12 @@ class AgentAutoTitlePayload(BaseModel):
     provider_id: str = ""
 
 
+class AgentRunBudgetPayload(BaseModel):
+    max_steps: int = Field(default=0, ge=0)
+    max_tokens: int = Field(default=0, ge=0)
+    max_cost_usd: float = Field(default=0.0, ge=0.0, allow_inf_nan=False)
+
+
 class AgentFolderPayload(BaseModel):
     name: str
 
@@ -785,6 +794,31 @@ class BrowserStartPayload(BaseModel):
     capture_id: str = ""
     block_heavy_media: bool = False
     reset: bool = False
+    profile_id: str = ""
+
+
+class BrowserProfileUpsertPayload(BaseModel):
+    id: str = ""
+    name: str
+    site: str = ""
+    proxy_region: str = "any"
+    locale: str = "en-US"
+    timezone: str = "America/New_York"
+    notes: str = ""
+    capture_from_session: bool = False
+    session_id: str = ""
+    run_id: str = ""
+    browser_id: str = ""
+
+
+class BackupExportPayload(BaseModel):
+    password: str
+
+
+class BackupImportPayload(BaseModel):
+    bundle: str
+    password: str
+    mode: Literal["merge", "replace"] = "merge"
 
 
 class BrowserSessionPayload(BaseModel):
@@ -843,6 +877,9 @@ class SourceScriptPatchPayload(BaseModel):
     default_use_mail: bool | None = None
     default_mail_provider: str | None = None
     default_mail_domain: str | None = None
+    schedule_enabled: bool | None = None
+    schedule_interval_min: int | None = None
+    schedule_params: dict[str, Any] | None = None
 
 
 class SourceInspectPayload(BaseModel):
@@ -860,6 +897,8 @@ class SourceRunPayload(BaseModel):
     mail_provider: str | None = None
     mail_domain: str | None = None
     timeout_sec: float = 300.0
+    vault_ids: list[str] = Field(default_factory=list)
+    auto_save_vault: bool = False
 
 
 class EventHub:
@@ -894,6 +933,7 @@ def create_workbench_app(data_dir: Path | None = None) -> FastAPI:
     docker_mgr = DockerSandboxManager(store=store)
     mail_gw = MaildeskScopedGateway(store=store)
     llm_gw = UnifiedLLMGateway()
+    remote_approval = RemoteApprovalManager(signing_key=store._vault_master_key)
     orchestrator = AgentOrchestrator(
         store=store,
         docker_mgr=docker_mgr,
@@ -901,11 +941,14 @@ def create_workbench_app(data_dir: Path | None = None) -> FastAPI:
         llm_gw=llm_gw,
         event_broadcaster=hub.emit,
     )
+    remote_approval.bind_orchestrator(orchestrator)
+    orchestrator.notifier._action_url_builder = remote_approval.build_action_url
     source_runner = SourceExecutionRunner(
         store=store,
         docker_mgr=docker_mgr,
         mail_gw=mail_gw,
         event_broadcaster=hub.emit,
+        notifier=orchestrator.notifier,
     )
     rea_provisioner = ReaProvisioner(store.data_dir)
     camoufox_provisioner = CamoufoxProvisioner(store.data_dir, docker_mgr=docker_mgr)
@@ -926,6 +969,7 @@ def create_workbench_app(data_dir: Path | None = None) -> FastAPI:
         store.scrub_vault_secrets_from_runs()
         store.mark_stale_source_executions_stopped()
         orchestrator.recover_interrupted_runs()
+        source_runner.start_scheduler()
         try:
             yield
         finally:
@@ -946,6 +990,7 @@ def create_workbench_app(data_dir: Path | None = None) -> FastAPI:
     app.state.camoufox_provisioner = camoufox_provisioner
     app.state.app_updater = app_updater
     app.state.auth = auth
+    app.state.remote_approval = remote_approval
 
     # --- Authentication (session cookie issued by /api/auth/login) ---
     def _secure(request: Request) -> bool:
@@ -1098,6 +1143,99 @@ def create_workbench_app(data_dir: Path | None = None) -> FastAPI:
         try:
             return {"settings": store.update_settings(patch)}
         except (ValueError, YesCaptchaError) as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.post("/api/system/backup/export")
+    async def system_backup_export(payload: BackupExportPayload) -> dict[str, Any]:
+        try:
+            return await asyncio.to_thread(export_encrypted_backup, store, password=payload.password)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    backup_import_lock = asyncio.Lock()
+
+    @app.post("/api/system/backup/import")
+    async def system_backup_import(payload: BackupImportPayload) -> dict[str, Any]:
+        if backup_import_lock.locked():
+            raise HTTPException(status_code=409, detail="备份恢复正在执行中，请勿重复提交")
+        async with backup_import_lock:
+            if any(
+                run.status in {"running", "waiting_for_human"}
+                or (run.task and not run.task.done())
+                or bool(getattr(run, "persist_inflight", False))
+                for run in orchestrator.active_runs.values()
+            ) or bool(source_runner.list_active_executions()):
+                raise HTTPException(status_code=409, detail="仍有任务或源码脚本正在执行中，请等待结束或停止后再导入备份")
+            try:
+                res = await asyncio.to_thread(
+                    import_encrypted_backup,
+                    store,
+                    bundle=payload.bundle,
+                    password=payload.password,
+                    mode=payload.mode,
+                )
+                llm_gw.key_pool.clear_all() if hasattr(llm_gw.key_pool, "clear_all") else None
+                for rid, rstate in list(orchestrator.active_runs.items()):
+                    if (
+                        rstate.status not in {"running", "waiting_for_human"}
+                        and not (rstate.task and not rstate.task.done())
+                        and not getattr(rstate, "persist_inflight", False)
+                    ):
+                        orchestrator.active_runs.pop(rid, None)
+                return res
+            except ValueError as exc:
+                raise HTTPException(status_code=400, detail=str(exc)) from exc
+            except BackupRestoreError as exc:
+                raise HTTPException(status_code=500, detail=str(exc)) from exc
+
+    @app.get("/api/site-health")
+    async def site_health_list(site: str = "", kind: str = "", limit: int = 100) -> dict[str, Any]:
+        return {"stats": store.list_site_resource_stats(site=site, kind=kind, limit=limit)}
+
+    @app.get("/remote-action/{token}")
+    async def remote_action_page(token: str) -> Response:
+        state = remote_approval.inspect_pending_state(token, orchestrator)
+        page_html = render_mobile_approval_html(token, state)
+        return Response(
+            content=page_html,
+            media_type="text/html; charset=utf-8",
+            headers={
+                "Cache-Control": "no-store, no-cache, must-revalidate",
+                "Referrer-Policy": "no-referrer",
+                "X-Frame-Options": "DENY",
+                "Content-Security-Policy": "default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'",
+            },
+        )
+
+    @app.post("/api/public/remote-action/{token}")
+    async def remote_action_submit(
+        token: str,
+        request: Request,
+        x_remote_confirm: str = Header(default=""),
+    ) -> dict[str, Any]:
+        ip = request_ip(request)
+        if not remote_approval.check_rate_limit(ip):
+            raise HTTPException(status_code=429, detail="请求过于频繁，请稍后再试")
+        if x_remote_confirm.strip() != "1":
+            remote_approval.record_failure(ip)
+            raise HTTPException(status_code=400, detail="缺少交互确认请求头")
+        try:
+            body = await request.json()
+            if not isinstance(body, dict):
+                body = {}
+        except Exception:
+            body = {}
+        try:
+            return await remote_approval.submit_action(
+                token,
+                body,
+                orchestrator=orchestrator,
+                store=store,
+                client_ip=ip,
+            )
+        except PermissionError as exc:
+            raise HTTPException(status_code=403, detail=str(exc)) from exc
+        except (ValueError, KeyError) as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     @app.post("/api/system/yescaptcha/test")
@@ -1628,6 +1766,8 @@ def create_workbench_app(data_dir: Path | None = None) -> FastAPI:
                 mail_provider=req.mail_provider,
                 mail_domain=req.mail_domain,
                 timeout_sec=req.timeout_sec,
+                vault_ids=req.vault_ids,
+                auto_save_vault=req.auto_save_vault,
             )
         except KeyError as exc:
             raise HTTPException(status_code=404, detail="源码不存在") from exc
@@ -1636,6 +1776,29 @@ def create_workbench_app(data_dir: Path | None = None) -> FastAPI:
         except RuntimeError as exc:
             raise HTTPException(status_code=502, detail=str(exc)) from exc
         return {"execution": execution}
+
+    @app.get("/api/sources/{source_id}/revisions")
+    async def sources_revisions_list(source_id: str, limit: int = 25) -> dict[str, Any]:
+        if not store.get_source_script(source_id):
+            raise HTTPException(status_code=404, detail="源码不存在")
+        return {"revisions": store.list_source_revisions(source_id, limit=limit)}
+
+    @app.get("/api/sources/{source_id}/revisions/{rev_id}")
+    async def sources_revision_get(source_id: str, rev_id: str) -> dict[str, Any]:
+        rev = store.get_source_revision(source_id, rev_id)
+        if not rev:
+            raise HTTPException(status_code=404, detail="历史版本不存在")
+        return {"revision": rev}
+
+    @app.post("/api/sources/{source_id}/revisions/{rev_id}/restore")
+    async def sources_revision_restore(source_id: str, rev_id: str) -> dict[str, Any]:
+        try:
+            restored = store.restore_source_revision(source_id, rev_id)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        if not restored:
+            raise HTTPException(status_code=404, detail="源码或历史版本不存在")
+        return {"source": restored}
 
     @app.post("/internal/exec-bridge/{action:path}")
     async def internal_exec_bridge(
@@ -1808,6 +1971,7 @@ def create_workbench_app(data_dir: Path | None = None) -> FastAPI:
                 output_price_per_1m=payload.output_price_per_1m,
                 is_default=payload.is_default,
                 is_vision=payload.is_vision,
+                is_utility=payload.is_utility,
             )
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
@@ -1867,10 +2031,24 @@ def create_workbench_app(data_dir: Path | None = None) -> FastAPI:
         if not prov:
             raise HTTPException(status_code=404, detail="Provider not found")
         try:
-            return await llm_gw.test_provider(prov)
+            res = await llm_gw.test_provider(prov)
         except Exception as exc:
             safe_detail = _scrub_keys_from_text(str(exc), list(prov.get("api_keys") or []))
             raise HTTPException(status_code=502, detail=safe_detail) from exc
+        # Best-effort auto-backfill of `context_window` from upstream `/models` when currently 0 (auto)
+        if int(prov.get("context_window") or 0) <= 0:
+            try:
+                catalog = await llm_gw.fetch_models(prov, timeout=8.0, mutate_pool=False)
+                target_mid = str(prov.get("model") or "").strip()
+                matched_m = next((m for m in catalog if m.get("id") == target_mid), None)
+                if matched_m and int(matched_m.get("context_window") or 0) >= 1024:
+                    store.update_provider_context_window(
+                        provider_id, int(matched_m["context_window"]), only_if_unset=True
+                    )
+            except Exception:
+                pass
+        updated_prov = store.get_provider(provider_id, include_secret=False)
+        return {**res, "provider": updated_prov}
 
     @app.post("/api/providers/{provider_id}/default")
     async def set_default_provider(provider_id: str) -> dict[str, Any]:
@@ -2190,6 +2368,56 @@ def create_workbench_app(data_dir: Path | None = None) -> FastAPI:
             raise HTTPException(status_code=502, detail=str(exc)) from exc
 
     # --- Live Browser Power-On & Sandbox Workspace Explorer ---
+    @app.get("/api/browser-profiles")
+    async def browser_profiles_list(site: str = "") -> dict[str, Any]:
+        return {"profiles": store.list_browser_profiles(site=site)}
+
+    @app.post("/api/browser-profiles")
+    async def browser_profiles_upsert(payload: BrowserProfileUpsertPayload) -> dict[str, Any]:
+        storage_state: dict[str, Any] | None = None
+        locale = payload.locale
+        timezone = payload.timezone
+        site = payload.site
+        if payload.capture_from_session:
+            rid = (payload.run_id or "").strip()
+            bid = normalize_browser_id(payload.browser_id) if (payload.browser_id or "").strip() else "default"
+            sid = (payload.session_id or "").strip() or (make_browser_session_key(rid, bid) if rid else "default")
+            try:
+                exported = await docker_mgr.sandbox_rpc("POST", "browser/storage-state", json_body={"session_id": sid})
+            except Exception as exc:
+                raise HTTPException(status_code=400, detail=f"导出当前浏览器会话状态失败：{exc}") from exc
+            storage_state = exported.get("storage_state") if isinstance(exported.get("storage_state"), dict) else {"cookies": [], "origins": []}
+            if exported.get("locale"):
+                locale = str(exported["locale"])
+            if exported.get("timezone_id"):
+                timezone = str(exported["timezone_id"])
+            if not site.strip() and exported.get("current_url"):
+                try:
+                    from urllib.parse import urlsplit as _us
+                    site = (_us(str(exported["current_url"])).hostname or "").strip().lower()
+                except Exception:
+                    pass
+        try:
+            prof = store.upsert_browser_profile(
+                profile_id=payload.id,
+                name=payload.name,
+                site=site,
+                proxy_region=payload.proxy_region,
+                locale=locale,
+                timezone=timezone,
+                notes=payload.notes,
+                storage_state=storage_state,
+            )
+            return {"profile": prof}
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.delete("/api/browser-profiles/{profile_id}")
+    async def browser_profiles_delete(profile_id: str) -> dict[str, Any]:
+        if not store.delete_browser_profile(profile_id):
+            raise HTTPException(status_code=404, detail="环境档案不存在")
+        return {"deleted": True, "id": profile_id}
+
     @app.post("/api/browser/start")
     async def browser_start(payload: BrowserStartPayload) -> dict[str, Any]:
         try:
@@ -2199,6 +2427,11 @@ def create_workbench_app(data_dir: Path | None = None) -> FastAPI:
             parsed_rid, parsed_bid = parse_browser_session_key(sid) if sid else ("", "default")
             eff_rid = rid or (parsed_rid if parsed_rid and parsed_rid != "default" else "")
             eff_bid = normalize_browser_id(bid) if bid else parsed_bid
+            loaded_prof: dict[str, Any] | None = None
+            if (payload.profile_id or "").strip():
+                loaded_prof = store.get_browser_profile(payload.profile_id.strip(), include_state=True)
+                if not loaded_prof:
+                    raise ValueError(f"未找到浏览器环境档案：{payload.profile_id}")
             slot_id = payload.use_slot_id or orchestrator.get_slot_id_for_session(sid, run_id=eff_rid)
             proxy_url = ""
             geo_profile: dict[str, Any] = {}
@@ -2209,10 +2442,13 @@ def create_workbench_app(data_dir: Path | None = None) -> FastAPI:
                     None,
                 )
                 if not slot or slot["mode"] == "disabled":
-                    alloc = await docker_mgr.allocate_working_slot(slot_id=slot_id)
+                    alloc_kw: dict[str, Any] = {"slot_id": slot_id}
+                    if loaded_prof and loaded_prof.get("proxy_region") and loaded_prof["proxy_region"] != "any":
+                        alloc_kw["region"] = loaded_prof["proxy_region"]
+                    alloc = await docker_mgr.allocate_working_slot(**alloc_kw)
                     slot = alloc["slot"]
                 proxy_url = slot.get("proxy_url", "")
-                geo_profile = slot.get("geo_profile") or {}
+                geo_profile = dict(slot.get("geo_profile") or {})
                 if slot_id > 0:
                     orchestrator.register_session_slot(
                         sid or make_browser_session_key(eff_rid or "default", eff_bid),
@@ -2226,21 +2462,30 @@ def create_workbench_app(data_dir: Path | None = None) -> FastAPI:
                     run_id=eff_rid,
                     browser_id=eff_bid,
                 )
+            if loaded_prof:
+                if loaded_prof.get("locale") and not geo_profile.get("locale"):
+                    geo_profile["locale"] = loaded_prof["locale"]
+                if loaded_prof.get("timezone") and not geo_profile.get("timezone"):
+                    geo_profile["timezone"] = loaded_prof["timezone"]
             if eff_rid:
                 orchestrator.mark_browser_opened(eff_rid, eff_bid)
+            start_body: dict[str, Any] = {
+                "session_id": sid,
+                "run_id": rid,
+                "browser_id": bid,
+                "proxy_url": proxy_url,
+                "geo_profile": geo_profile,
+                "capture_id": payload.capture_id or (f"{rid}_{bid or 'default'}" if rid else sid),
+                "block_heavy_media": payload.block_heavy_media,
+                "reset": payload.reset,
+            }
+            if loaded_prof:
+                start_body["profile_id"] = loaded_prof["id"]
+                start_body["storage_state"] = loaded_prof.get("storage_state") or {"cookies": [], "origins": []}
             res = await docker_mgr.sandbox_rpc(
                 "POST",
                 "browser/start",
-                json_body={
-                    "session_id": sid,
-                    "run_id": rid,
-                    "browser_id": bid,
-                    "proxy_url": proxy_url,
-                    "geo_profile": geo_profile,
-                    "capture_id": payload.capture_id or (f"{rid}_{bid or 'default'}" if rid else sid),
-                    "block_heavy_media": payload.block_heavy_media,
-                    "reset": payload.reset,
-                },
+                json_body=start_body,
             )
             if eff_rid:
                 actual_sid = str(res.get("session_id") or sid) if isinstance(res, dict) else sid
@@ -2635,6 +2880,20 @@ def create_workbench_app(data_dir: Path | None = None) -> FastAPI:
         except KeyError as exc:
             raise HTTPException(status_code=404, detail="Run not found") from exc
         except Exception as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.patch("/api/agent/runs/{run_id}/budget")
+    async def agent_update_run_budget(run_id: str, payload: AgentRunBudgetPayload) -> dict[str, Any]:
+        try:
+            return orchestrator.update_run_budget(
+                run_id,
+                max_steps=payload.max_steps,
+                max_tokens=payload.max_tokens,
+                max_cost_usd=payload.max_cost_usd,
+            )
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail="Run not found") from exc
+        except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     _last_upload_gc: list[float] = [0.0]
@@ -3170,6 +3429,10 @@ def create_workbench_app(data_dir: Path | None = None) -> FastAPI:
                 return await call_next(request)
             return JSONResponse({"detail": "Unauthorized internal exec-bridge"}, status_code=401)
         if auth.is_public(path):
+            return await call_next(request)
+        if path.startswith("/remote-action/") and request.method in ("GET", "HEAD"):
+            return await call_next(request)
+        if path.startswith("/api/public/remote-action/") and request.method == "POST":
             return await call_next(request)
 
         sid = auth.sid_from_cookie(request.headers.get("cookie", ""))

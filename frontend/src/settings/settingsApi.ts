@@ -8,10 +8,13 @@ export interface ProviderRow {
   model: string;
   max_tokens?: number;
   context_window?: number;
+  resolved_context_window?: number;
+  context_window_estimated?: boolean;
   input_price_per_1m?: number;
   output_price_per_1m?: number;
   is_default?: boolean;
   is_vision?: boolean | number;
+  is_utility?: boolean | number;
   has_api_key?: boolean;
   key_count?: number;
   key_pool_health?: { total: number; healthy: number; cooling: number };
@@ -34,8 +37,10 @@ export interface ProviderInput {
   input_price_per_1m?: number;
   output_price_per_1m?: number;
   is_vision?: boolean;
+  is_utility?: boolean;
   is_default?: boolean;
   proxy_url?: string;
+  extra_headers?: Record<string, string>;
 }
 
 export interface ProxyRow {
@@ -201,7 +206,7 @@ export function setDefaultProvider(id: string) {
 }
 
 export function testProvider(id: string) {
-  return post<{ ok?: boolean; latency_ms?: number; model?: string; reply?: string }>(
+  return post<{ ok?: boolean; latency_ms?: number; model?: string; reply?: string; provider?: ProviderRow }>(
     `/api/providers/${encodeURIComponent(id)}/test`
   );
 }
@@ -210,6 +215,7 @@ export interface ProviderModel {
   id: string;
   label: string;
   max_output_tokens?: number;
+  context_window?: number;
 }
 
 export function fetchModels(payload: { id?: string; protocol: string; base_url: string; api_key?: string; api_keys?: string[] }) {
@@ -333,5 +339,47 @@ export function changePassword(oldPassword: string, newPassword: string) {
     old_password: oldPassword,
     new_password: newPassword,
   });
+}
+
+export interface BackupCounts {
+  providers: number;
+  vault_entries: number;
+  documents: number;
+  sources: number;
+  browser_profiles: number;
+  proxies: number;
+}
+
+export interface BackupConflictItem {
+  kind: string;
+  reason: string;
+  original_id: string;
+  existing_id: string;
+  restored_id: string;
+  site?: string;
+  title?: string;
+  filename?: string;
+}
+
+export interface BackupImportResult {
+  ok: boolean;
+  mode: string;
+  exported_at?: number;
+  snapshot_id?: string;
+  restored: BackupCounts;
+  skipped?: BackupCounts;
+  conflicts?: BackupConflictItem[];
+  id_map?: Record<string, Record<string, string>>;
+  updated_references?: number;
+}
+
+export function exportEncryptedBackup(password: string) {
+  return post<{ bundle: string; exported_at: number; counts: BackupCounts }>("/api/system/backup/export", {
+    password,
+  });
+}
+
+export function importEncryptedBackup(payload: { bundle: string; password: string; mode: "merge" | "replace" }) {
+  return post<BackupImportResult>("/api/system/backup/import", payload);
 }
 

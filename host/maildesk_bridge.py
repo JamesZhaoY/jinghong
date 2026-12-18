@@ -37,6 +37,7 @@ from .cf_temp_email import (
 from .state_db import (
     DEFAULT_ICLOUD_PRIME_URL,
     HostStateStore,
+    normalize_document_site,
     normalize_icloud_prime_url,
     validate_icloud_prime_token,
 )
@@ -1548,9 +1549,15 @@ class MaildeskScopedGateway:
                     chosen_email = specific_email.strip().lower()
                 else:
                     order_clause = "RANDOM()" if strategy == "random" else "a.email ASC"
+                    now_ts = time.time()
+                    site_key = (normalize_document_site(scope) or scope).strip().lower()
                     row = conn.execute(
                         f"""
                         SELECT a.email FROM mail_accounts a
+                        LEFT JOIN site_resource_stats srs
+                          ON srs.kind = 'mail_domain'
+                         AND srs.resource_key = LOWER(SUBSTR(a.email, INSTR(a.email, '@') + 1))
+                         AND LOWER(srs.site) = LOWER(?)
                         WHERE a.has_token = 1
                           AND a.status != 'invalid'
                           {src_clause}
@@ -1559,10 +1566,14 @@ class MaildeskScopedGateway:
                               SELECT 1 FROM mail_leases l
                               WHERE l.email = a.email AND l.target_scope = ? AND l.status != 'released'
                           )
-                        ORDER BY {order_clause}
+                        ORDER BY
+                            CASE WHEN COALESCE(srs.cooldown_until, 0) > ? THEN 1 ELSE 0 END ASC,
+                            COALESCE(srs.consecutive_fails, 0) ASC,
+                            COALESCE(srs.ok_count, 0) DESC,
+                            {order_clause}
                         LIMIT 1
                         """,
-                        query_params,
+                        [site_key, *query_params, now_ts],
                     ).fetchone()
                     if row:
                         chosen_email = row["email"]
@@ -2352,6 +2363,10 @@ class MaildeskScopedGateway:
                 if msgs:
                     top_msg = msgs[0]
                     with self.store._lock, self.store._connect() as conn:
+                        lease_scope_row = conn.execute(
+                            "SELECT target_scope FROM mail_leases WHERE email = ? ORDER BY leased_at DESC LIMIT 1",
+                            (email.strip().lower(),),
+                        ).fetchone()
                         conn.execute(
                             """
                             UPDATE mail_leases
@@ -2364,6 +2379,15 @@ class MaildeskScopedGateway:
                                 top_msg["primary_link"][:500],
                                 email.strip().lower(),
                             ),
+                        )
+                    if lease_scope_row and "@" in email:
+                        mail_dom = email.strip().lower().rsplit("@", 1)[-1]
+                        self.store.record_site_resource_outcome(
+                            "mail_domain",
+                            mail_dom,
+                            str(lease_scope_row["target_scope"] or ""),
+                            ok=True,
+                            reason="verification_received",
                         )
                     return {"found": True, "email": email, "message": top_msg}
             except Exception as exc:

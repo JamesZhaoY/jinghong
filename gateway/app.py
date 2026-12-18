@@ -37,6 +37,9 @@ _EXEC_BRIDGE_ALLOWED_ACTIONS = frozenset(
         "mail/lease",
         "mail/wait-verification",
         "identity/generate",
+        "vault/save",
+        "vault/get",
+        "output/emit",
     }
 )
 

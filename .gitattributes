@@ -5,6 +5,7 @@
 *.sh   text eol=lf
 *.py   text eol=lf
 *.js   text eol=lf
+web/assets/** text eol=lf -whitespace
 *.css  text eol=lf
 *.html text eol=lf
 *.md   text eol=lf

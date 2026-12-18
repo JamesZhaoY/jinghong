@@ -1,7 +1,7 @@
 import { create } from "zustand";
 import { tr } from "@/i18n";
-import { ApiError, post } from "@/lib/api";
-import type { HitlResumePayload } from "@/lib/types";
+import { ApiError, patch, post } from "@/lib/api";
+import type { BudgetLimits, HitlResumePayload } from "@/lib/types";
 import { toast } from "./toast";
 import { useRuns } from "./runs";
 import {
@@ -35,6 +35,7 @@ export type {
   RunSlice,
   RunToolSummary,
   RunUsageState,
+  SiteMemoryDoc,
   TaskCheckpoint,
 } from "./events/types";
 export { dropPendingDeltas, enqueueStreamDelta, flushPendingDeltas } from "./events/deltaBatcher";
@@ -493,6 +494,39 @@ export const useEvents = create<EventsState>((set, get) => ({
         if (!cur || !cur.compacting) return s;
         return { byRun: { ...s.byRun, [runId]: { ...cur, compacting: false } } };
       });
+    }
+  },
+  updateRunBudget: async (runId, limits) => {
+    if (!runId) return false;
+    try {
+      const res = await patch<{
+        budget_limits?: BudgetLimits;
+        usage?: Record<string, unknown>;
+      }>(`/api/agent/runs/${encodeURIComponent(runId)}/budget`, limits);
+      set((s) => {
+        const cur = s.byRun[runId] ?? emptySlice();
+        const nextLimits =
+          res?.budget_limits && typeof res.budget_limits === "object"
+            ? res.budget_limits
+            : (res?.usage?.budget_limits as BudgetLimits | undefined) ?? limits;
+        return {
+          byRun: {
+            ...s.byRun,
+            [runId]: {
+              ...cur,
+              usage: {
+                ...cur.usage,
+                budget_limits: nextLimits,
+              },
+            },
+          },
+        };
+      });
+      toast(tr("已更新当前会话预算上限"));
+      return true;
+    } catch (error) {
+      toast(error instanceof Error ? error.message : tr("预算上限更新失败"), true);
+      return false;
     }
   },
   prependHistory: (runId, raw, messages, rawHistoryWindow, opts) => {

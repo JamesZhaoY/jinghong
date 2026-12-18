@@ -58,6 +58,8 @@ _BROWSER_TOOLS = {
     "browser_press_key",
     "browser_scroll",
     "browser_export_artifacts",
+    "browser_save_profile",
+    "browser_search_network",
     "protocol_http_request",
     "proxy_allocate_slot",
     "captcha_driver",

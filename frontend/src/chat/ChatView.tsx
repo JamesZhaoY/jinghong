@@ -123,7 +123,14 @@ function RunHistory({ runId }: { runId: string }) {
 }
 
 function ChatPane({ runId, paneId, draftKey }: { runId: string; paneId: string; draftKey: string }) {
-  const [text, setText] = useState("");
+  const [text, setText] = useState(() =>
+    paneId === "main" && !runId ? useUi.getState().pendingDraftText : ""
+  );
+  useEffect(() => {
+    if (paneId === "main" && !runId && useUi.getState().pendingDraftText) {
+      useUi.getState().consumePendingDraftText();
+    }
+  }, [paneId, runId]);
   const findOpen = useUi((state) => state.findPane === paneId);
   const folderId = useUi((state) => paneId === "main" && !runId ? state.draftFolderId : "");
   const draftRevision = useUi((state) => paneId === "main" && !runId ? state.draftRevision : 0);

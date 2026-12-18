@@ -479,4 +479,92 @@ describe("events live vs replay parity", () => {
     expect(staleRes.next.compaction?.summary).toBe("【持久化摘要】保留关键结论");
     expect(staleRes.notify).toBeUndefined();
   });
+
+  it("hydrates and deduplicates site_memory documents across live, replay, and prependHistory", () => {
+    const events = [
+      { kind: "user_message", content: "分析 chat.together.ai 注册流程", ts: 100, event_seq: 1 },
+      {
+        kind: "site_memory",
+        ts: 101,
+        event_seq: 2,
+        sites: ["chat.together.ai"],
+        documents: [
+          { id: "doc_1", site: "chat.together.ai", title: "Clerk 表单与 Turnstile 经验", confidence: "high" },
+          { id: "doc_2", site: "chat.together.ai", title: "邮箱验证码规律", confidence: "medium" },
+        ],
+      },
+      {
+        kind: "site_memory",
+        ts: 105,
+        event_seq: 3,
+        sites: ["chat.together.ai"],
+        documents: [
+          { id: "doc_1", site: "chat.together.ai", title: "Clerk 表单与 Turnstile 经验", confidence: "high" },
+          { id: "doc_3", site: "api.together.ai", title: "API Key 推理验证", confidence: "high" },
+        ],
+      },
+      { kind: "assistant_message", ts: 110, event_seq: 4, content: "已结合历史经验完成。" },
+      { kind: "status_change", ts: 111, event_seq: 5, status: "completed" },
+    ];
+
+    let live = emptySlice();
+    for (const ev of events) {
+      live = applyLiveEvent(live, ev).next;
+    }
+    const replayed = buildReplaySlice({
+      runId: "run_site_mem",
+      events,
+      messages: [
+        { role: "user", content: "分析 chat.together.ai 注册流程", ts: 100 },
+        { role: "assistant", content: "已结合历史经验完成。", ts: 110 },
+      ],
+      rawHistoryWindow: {
+        mode: "tail",
+        msg_start: 2,
+        msg_end: 4,
+        total_messages: 4,
+        round_start: 1,
+        round_end: 2,
+        total_rounds: 2,
+        has_more: true,
+        remaining_rounds: 1,
+      },
+      status: "completed",
+    });
+
+    expect(live.siteMemories.map((d) => d.id)).toEqual(["doc_1", "doc_2", "doc_3"]);
+    expect(replayed.siteMemories).toEqual(live.siteMemories);
+
+    const prepended = buildPrependedHistory({
+      latest: replayed,
+      events: [
+        { kind: "user_message", content: "早先一轮", ts: 50, event_seq: 1 },
+        {
+          kind: "site_memory",
+          ts: 51,
+          event_seq: 2,
+          documents: [
+            { id: "doc_0", site: "stripe.com", title: "早期归档文档" },
+            { id: "doc_1", site: "chat.together.ai", title: "Clerk 表单与 Turnstile 经验" },
+          ],
+        },
+      ],
+      messages: [
+        { role: "user", content: "早先一轮", ts: 50 },
+        { role: "assistant", content: "完成。", ts: 60 },
+      ],
+      rawHistoryWindow: {
+        mode: "before",
+        msg_start: 0,
+        msg_end: 2,
+        total_messages: 4,
+        round_start: 0,
+        round_end: 1,
+        total_rounds: 2,
+        has_more: false,
+        remaining_rounds: 0,
+      },
+    });
+    expect(prepended.siteMemories.map((d) => d.id)).toEqual(["doc_0", "doc_1", "doc_2", "doc_3"]);
+  });
 });

@@ -17,6 +17,7 @@ import {
   extractToolReference,
   lastAssistant,
   mergeChatReferences,
+  mergeSiteMemories,
   normalizeChatAttachments,
   normalizeChatReferences,
   normalizeHistoryWindow,
@@ -26,6 +27,7 @@ import {
   readCheckpoint,
   readContextCompaction,
   readReferenceRequest,
+  readSiteMemories,
   readToolPlanBatch,
   readWorkflowPlan,
   resolveToolEndStatus,
@@ -42,6 +44,7 @@ import {
   type RawHistoryWindow,
   type RunSlice,
   type RunUsageState,
+  type SiteMemoryDoc,
   type TaskCheckpoint,
 } from "./types";
 
@@ -96,6 +99,7 @@ export function buildReplaySlice(input: ReplayInput): RunSlice {
     lastBudgetMessage: "",
     workflowPlan: readWorkflowPlan(savedWorkflowPlan),
     compaction: readContextCompaction(savedCompaction),
+    siteMemories: [],
     toolPlans: [],
     validationReport: null,
     workflowStall: null,
@@ -682,6 +686,7 @@ export function buildReplaySlice(input: ReplayInput): RunSlice {
     checkpoint: checkpoint && checkpoint.savedAt >= latestRequestAt ? checkpoint : null,
     workflowPlan: control.workflowPlan,
     compaction: control.compaction,
+    siteMemories: mergeSiteMemories(base.siteMemories ?? [], control.siteMemories),
     toolPlans: control.toolPlans,
     validationReport: control.validationReport,
     workflowStall: terminalStatuses.has(runStatus) ? null : control.workflowStall,
@@ -760,6 +765,7 @@ export function buildPrependedHistory(input: PrependHistoryInput): RunSlice {
   const roundUsedRefs: ChatReference[][] = [];
   const eventRounds: PlanRound[] = [];
   let olderToolPlans: ToolPlanBatch[] = [];
+  let olderSiteMemories: SiteMemoryDoc[] = [];
   let pendingPickedRefs: ChatReference[] = [];
   let roundStatus: RunStatus = "completed";
 
@@ -824,6 +830,10 @@ export function buildPrependedHistory(input: PrependHistoryInput): RunSlice {
     if (kind === "tool_plan") {
       const batch = readToolPlanBatch(ev);
       if (batch) olderToolPlans = appendToolPlanBatch(olderToolPlans, batch);
+    }
+    if (kind === "site_memory") {
+      const docs = readSiteMemories(ev);
+      if (docs.length) olderSiteMemories = mergeSiteMemories(olderSiteMemories, docs);
     }
     if (kind === "tool_start") {
       const activeRound = eventRounds[eventRounds.length - 1];
@@ -1089,6 +1099,7 @@ export function buildPrependedHistory(input: PrependHistoryInput): RunSlice {
     turns: [...uniqueOlderTurns, ...latest.turns],
     planRounds: [...uniqueOlderRounds, ...latest.planRounds],
     toolPlans: mergedToolPlans,
+    siteMemories: mergeSiteMemories(olderSiteMemories, latest.siteMemories ?? []),
     toolCallsCount: Math.max(latest.toolCallsCount, mergedWin.totalToolCalls),
     loadingOlder: keepLoading ? latest.loadingOlder : false,
     historyWindow: mergedWin,

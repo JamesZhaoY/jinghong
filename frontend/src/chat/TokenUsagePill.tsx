@@ -2,7 +2,7 @@ import { tr } from "@/i18n";
 import { useLocale } from "@/i18n/locale";
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
-import { ExternalLink, Gauge, Loader2, Minimize2 } from "lucide-react";
+import { Check, ExternalLink, Gauge, Loader2, Minimize2, SlidersHorizontal } from "lucide-react";
 import { cn } from "@/components/ui/cn";
 import { useEvents } from "@/stores/events";
 import { useUi } from "@/stores/ui";
@@ -45,6 +45,11 @@ export function TokenUsagePill({ runId }: { runId: string }) {
   const status = useEvents((s) => (runId ? s.byRun[runId]?.status ?? "idle" : "idle"));
   const openInspectorTab = useUi((s) => s.openInspectorTab);
   const [open, setOpen] = useState(false);
+  const [budgetOpen, setBudgetOpen] = useState(false);
+  const [savingBudget, setSavingBudget] = useState(false);
+  const [maxStepsInput, setMaxStepsInput] = useState("0");
+  const [maxTokensInput, setMaxTokensInput] = useState("0");
+  const [maxCostInput, setMaxCostInput] = useState("0");
   const [popoverStyle, setPopoverStyle] = useState<{ left: number; bottom: number; width: number } | null>(null);
   const containerRef = useRef<HTMLDivElement>(null);
   const popoverRef = useRef<HTMLDivElement>(null);
@@ -110,7 +115,16 @@ export function TokenUsagePill({ runId }: { runId: string }) {
 
   useEffect(() => {
     setOpen(false);
+    setBudgetOpen(false);
   }, [runId]);
+
+  useEffect(() => {
+    if (!open) return;
+    const lim = usage?.budget_limits;
+    setMaxStepsInput(String(lim?.max_steps ?? 0));
+    setMaxTokensInput(String(lim?.max_tokens ?? 0));
+    setMaxCostInput(String(lim?.max_cost_usd ?? 0));
+  }, [open, usage?.budget_limits?.max_steps, usage?.budget_limits?.max_tokens, usage?.budget_limits?.max_cost_usd]);
 
   if (!runId || !usage) return null;
 
@@ -231,6 +245,90 @@ export function TokenUsagePill({ runId }: { runId: string }) {
                   <b className="min-w-0 truncate font-mono text-accent">
                     {tr("已折叠 {0} 条 · ×{1}", compaction.coveredMessages, compaction.compactionCount)}
                   </b>
+                </div>
+              )}
+            </div>
+
+            <div className="mt-2 rounded-md border border-line bg-panel2/50 px-2 py-1.5 text-[10px]">
+              <button
+                type="button"
+                data-toggle-budget-editor
+                onClick={() => setBudgetOpen((v) => !v)}
+                className="flex w-full items-center justify-between gap-1 text-left text-tx2 hover:text-tx"
+              >
+                <span className="inline-flex items-center gap-1 font-medium">
+                  <SlidersHorizontal size={10.5} className="text-accent" />
+                  {tr("预算护栏上限")}
+                </span>
+                <span className="font-mono text-[9.5px] text-tx3">
+                  {(usage.budget_limits?.max_steps ?? 0) > 0
+                    ? tr("{0} 步", usage.budget_limits?.max_steps ?? 0)
+                    : tr("不限")}
+                  {(usage.budget_limits?.max_tokens ?? 0) > 0
+                    ? ` · ${fmtTokens(usage.budget_limits?.max_tokens ?? 0)}`
+                    : ""}
+                  {(usage.budget_limits?.max_cost_usd ?? 0) > 0
+                    ? ` · $${Number(usage.budget_limits?.max_cost_usd).toFixed(2)}`
+                    : ""}
+                </span>
+              </button>
+              {budgetOpen && (
+                <div className="mt-1.5 flex flex-col gap-1.5 border-t border-line/70 pt-1.5">
+                  <label className="flex items-center justify-between gap-2">
+                    <span className="text-tx3">{tr("单轮步数 (0=不限)")}</span>
+                    <input
+                      type="number"
+                      min={0}
+                      max={10000}
+                      value={maxStepsInput}
+                      onChange={(e) => setMaxStepsInput(e.target.value)}
+                      className="h-5 w-20 rounded border border-line bg-bg px-1.5 text-right font-mono text-[10px] text-tx outline-none focus:border-accent"
+                    />
+                  </label>
+                  <label className="flex items-center justify-between gap-2">
+                    <span className="text-tx3">{tr("Token 上限 (0=不限)")}</span>
+                    <input
+                      type="number"
+                      min={0}
+                      step={10000}
+                      value={maxTokensInput}
+                      onChange={(e) => setMaxTokensInput(e.target.value)}
+                      className="h-5 w-20 rounded border border-line bg-bg px-1.5 text-right font-mono text-[10px] text-tx outline-none focus:border-accent"
+                    />
+                  </label>
+                  <label className="flex items-center justify-between gap-2">
+                    <span className="text-tx3">{tr("费用 USD (0=不限)")}</span>
+                    <input
+                      type="number"
+                      min={0}
+                      step="0.5"
+                      value={maxCostInput}
+                      onChange={(e) => setMaxCostInput(e.target.value)}
+                      className="h-5 w-20 rounded border border-line bg-bg px-1.5 text-right font-mono text-[10px] text-tx outline-none focus:border-accent"
+                    />
+                  </label>
+                  <button
+                    type="button"
+                    data-save-budget-btn
+                    disabled={savingBudget}
+                    onClick={async () => {
+                      setSavingBudget(true);
+                      try {
+                        const ok = await useEvents.getState().updateRunBudget(runId, {
+                          max_steps: Math.max(0, Math.min(10000, Math.round(Number(maxStepsInput) || 0))),
+                          max_tokens: Math.max(0, Math.round(Number(maxTokensInput) || 0)),
+                          max_cost_usd: Math.max(0, Number(maxCostInput) || 0),
+                        });
+                        if (ok) setBudgetOpen(false);
+                      } finally {
+                        setSavingBudget(false);
+                      }
+                    }}
+                    className="inline-flex h-6 items-center justify-center gap-1 rounded border border-accent/40 bg-accent/12 text-[10px] font-medium text-accent hover:bg-accent/20 disabled:opacity-50"
+                  >
+                    {savingBudget ? <Loader2 size={10} className="animate-spin" /> : <Check size={10} />}
+                    <span>{tr("应用预算上限")}</span>
+                  </button>
                 </div>
               )}
             </div>
