@@ -191,3 +191,22 @@ def test_stream_rotates_key_before_first_delta(monkeypatch: pytest.MonkeyPatch) 
     assert "".join(deltas) == "hello"
     assert seen_auth == ["Bearer sk-bad", "Bearer sk-good"]
 
+
+def test_429_quota_exhausted_uses_hard_cooldown_and_reports_pool_health() -> None:
+    pool = lg._KeyRotationPool()
+    prov = {"id": "prov_quota", "api_keys": ["sk-q1", "sk-q2", "sk-q3"]}
+
+    ttl_rate = pool.mark_failed(prov, "sk-q1", 429, "HTTP 429: too many requests")
+    ttl_quota = pool.mark_failed(prov, "sk-q2", 429, "HTTP 429: insufficient_quota / 余额不足")
+    assert ttl_rate == 60.0
+    assert ttl_quota == 300.0
+
+    health = pool.pool_health("prov_quota", 3)
+    assert health == {"total": 3, "healthy": 1, "cooling": 2}
+
+    pool.mark_success(prov, "sk-q1")
+    assert pool.pool_health("prov_quota", 3) == {"total": 3, "healthy": 2, "cooling": 1}
+
+    pool.clear_provider("prov_quota")
+    assert pool.pool_health("prov_quota", 3) == {"total": 3, "healthy": 3, "cooling": 0}
+

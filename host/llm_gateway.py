@@ -402,6 +402,18 @@ def _extract_rotatable_error(exc: BaseException) -> tuple[bool, int | None]:
     return False, None
 
 
+_QUOTA_EXHAUSTED_MARKERS = (
+    "insufficient_quota",
+    "credit balance",
+    "quota exceeded",
+    "exceeded your current quota",
+    "billing",
+    "余额不足",
+    "额度不足",
+    "欠费",
+)
+
+
 class _KeyRotationPool:
     """Thread-safe round-robin API key rotator with per-key error cooldowns."""
 
@@ -448,20 +460,29 @@ class _KeyRotationPool:
             combined = healthy + [k for _, k in cooling]
         return combined[: max(1, min(len(combined), max_keys))]
 
-    def mark_failed(self, provider: dict[str, Any], key: str, status_code: int | None = None) -> None:
+    def mark_failed(
+        self,
+        provider: dict[str, Any],
+        key: str,
+        status_code: int | None = None,
+        error_text: str = "",
+    ) -> float:
         if not key:
-            return
-        if status_code in (401, 402, 403):
+            return 0.0
+        low_err = (error_text or "").lower()
+        is_quota_exhausted = status_code == 429 and any(m in low_err for m in _QUOTA_EXHAUSTED_MARKERS)
+        if status_code in (401, 402, 403) or is_quota_exhausted:
             ttl = 300.0
         elif status_code == 429:
             ttl = 60.0
         elif status_code is None or status_code in _RETRYABLE_STATUS:
             ttl = 20.0
         else:
-            return
+            return 0.0
         pid = self._pool_id(provider)
         with self._lock:
             self._cooldowns[(pid, self._key_fp(key))] = time.monotonic() + ttl
+        return ttl
 
     def mark_success(self, provider: dict[str, Any], key: str) -> None:
         if not key:
@@ -469,6 +490,35 @@ class _KeyRotationPool:
         pid = self._pool_id(provider)
         with self._lock:
             self._cooldowns.pop((pid, self._key_fp(key)), None)
+
+    def clear_provider(self, provider_id: str) -> None:
+        pid = (provider_id or "").strip()
+        if not pid:
+            return
+        with self._lock:
+            for ck in [k for k in self._cooldowns if k[0] == pid]:
+                self._cooldowns.pop(ck, None)
+
+    def pool_health(self, provider_id: str, total_keys: int) -> dict[str, int]:
+        total = max(0, int(total_keys or 0))
+        pid = (provider_id or "").strip()
+        if not pid or total <= 0:
+            return {"total": total, "healthy": total, "cooling": 0}
+        now = time.monotonic()
+        cooling = 0
+        with self._lock:
+            expired: list[tuple[str, str]] = []
+            for ck, until in self._cooldowns.items():
+                if ck[0] != pid:
+                    continue
+                if until > now:
+                    cooling += 1
+                else:
+                    expired.append(ck)
+            for ck in expired:
+                self._cooldowns.pop(ck, None)
+        cooling = min(total, cooling)
+        return {"total": total, "healthy": max(0, total - cooling), "cooling": cooling}
 
 
 class UnifiedLLMGateway:
@@ -548,7 +598,7 @@ class UnifiedLLMGateway:
                     last_exc = exc
                     rotatable, code = _extract_rotatable_error(exc)
                     if rotatable and len(candidates) > 1:
-                        self.key_pool.mark_failed(prov, api_key, code)
+                        self.key_pool.mark_failed(prov, api_key, code, str(exc))
                         if idx + 1 < len(candidates):
                             logger.warning(
                                 "fetch_models key #%d/%d failed (HTTP %s), rotating key",
@@ -685,7 +735,7 @@ class UnifiedLLMGateway:
                     last_exc = exc
                     rotatable, code = _extract_rotatable_error(exc)
                     if rotatable and multi_key:
-                        self.key_pool.mark_failed(prov, key, code)
+                        self.key_pool.mark_failed(prov, key, code, str(exc))
                         if idx + 1 < len(candidates):
                             logger.warning(
                                 "complete(%s) key #%d/%d failed (HTTP %s), rotating to next key",
@@ -768,7 +818,7 @@ class UnifiedLLMGateway:
                         raise
                     rotatable, code = _extract_rotatable_error(exc)
                     if rotatable and multi_key:
-                        self.key_pool.mark_failed(prov, key, code)
+                        self.key_pool.mark_failed(prov, key, code, str(exc))
                         if idx + 1 < len(candidates):
                             logger.warning(
                                 "stream_complete(%s) key #%d/%d failed before first delta (HTTP %s), rotating key",
@@ -930,7 +980,7 @@ class UnifiedLLMGateway:
                     last_exc = exc
                     rotatable, code = _extract_rotatable_error(exc)
                     if rotatable and multi_key:
-                        self.key_pool.mark_failed(prov, key, code)
+                        self.key_pool.mark_failed(prov, key, code, str(exc))
                         if idx + 1 < len(candidates):
                             continue
                     raise

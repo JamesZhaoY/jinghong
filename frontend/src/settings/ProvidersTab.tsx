@@ -473,11 +473,30 @@ export function ProvidersTab() {
                   />
                 </td>
                 <td className="px-2.5 py-2">
-                  {(row.key_count ?? 0) > 1 ? (
-                    <span title={row.masked_api_keys?.join("\n") || row.masked_api_key || undefined}>
-                      <Pill tone="ok">{tr("{0} 个 Key 轮询", row.key_count ?? 0)}</Pill>
-                    </span>
-                  ) : (
+                  {(row.key_count ?? 0) > 1 ? (() => {
+                    const kc = row.key_count ?? 0;
+                    const health = row.key_pool_health;
+                    const cooling = health?.cooling ?? 0;
+                    const healthy = health?.healthy ?? kc;
+                    const tone = cooling <= 0 ? "ok" : healthy > 0 ? "warn" : "err";
+                    const label =
+                      cooling <= 0
+                        ? tr("{0} 个 Key 轮询", kc)
+                        : healthy > 0
+                          ? tr("{0}/{1} Key 可用", healthy, kc)
+                          : tr("0/{0} Key 冷却中", kc);
+                    const tip = [
+                      cooling > 0 ? tr("当前 {0} 个可用 · {1} 个冷却中", healthy, cooling) : "",
+                      row.masked_api_keys?.join("\n") || row.masked_api_key || "",
+                    ]
+                      .filter(Boolean)
+                      .join("\n");
+                    return (
+                      <span title={tip || undefined}>
+                        <Pill tone={tone}>{label}</Pill>
+                      </span>
+                    );
+                  })() : (
                     <Pill tone={row.has_api_key ? "ok" : "warn"}>{row.has_api_key ? tr("已配置密钥") : tr("缺少密钥")}</Pill>
                   )}
                 </td>

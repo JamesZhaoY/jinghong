@@ -1770,7 +1770,12 @@ def create_workbench_app(data_dir: Path | None = None) -> FastAPI:
     # --- Custom AI Providers ---
     @app.get("/api/providers")
     async def list_providers() -> dict[str, Any]:
-        return {"providers": store.list_providers()}
+        items = store.list_providers()
+        for item in items:
+            kc = int(item.get("key_count") or 0)
+            if kc > 1:
+                item["key_pool_health"] = llm_gw.key_pool.pool_health(str(item.get("id") or ""), kc)
+        return {"providers": items}
 
     @app.post("/api/providers")
     async def save_provider(payload: ProviderPayload) -> dict[str, Any]:
@@ -1791,6 +1796,8 @@ def create_workbench_app(data_dir: Path | None = None) -> FastAPI:
             is_default=payload.is_default,
             is_vision=payload.is_vision,
         )
+        if payload.api_key.strip() or payload.api_keys:
+            llm_gw.key_pool.clear_provider(str(item.get("id") or ""))
         return {"provider": item}
 
     @app.post("/api/providers/fetch-models")
@@ -1836,6 +1843,7 @@ def create_workbench_app(data_dir: Path | None = None) -> FastAPI:
 
     @app.delete("/api/providers/{provider_id}")
     async def remove_provider(provider_id: str) -> dict[str, Any]:
+        llm_gw.key_pool.clear_provider(provider_id)
         return {"deleted": store.delete_provider(provider_id)}
 
     # --- Multi-Protocol Custom Proxy Pool ---

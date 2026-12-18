@@ -14,6 +14,7 @@ export interface ProviderRow {
   is_vision?: boolean | number;
   has_api_key?: boolean;
   key_count?: number;
+  key_pool_health?: { total: number; healthy: number; cooling: number };
   masked_api_key?: string;
   masked_api_keys?: string[];
   proxy_url?: string;
