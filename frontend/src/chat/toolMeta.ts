@@ -45,6 +45,7 @@ const META: Record<string, ToolMeta> = {
   sandbox_fs: { glyph: "▤", get label() { return tr("沙盒文件"); } },
   sandbox_run_python: { glyph: "λ", get label() { return tr("运行 Python"); } },
   result_read: { glyph: "▷", get label() { return tr("读取结果"); } },
+  task_plan: { glyph: "☰", get label() { return tr("工作流计划"); } },
   task_checkpoint: { glyph: "⚑", get label() { return tr("任务检查点"); } },
   task_validate: { glyph: "✓", get label() { return tr("任务校验"); } },
   password_generate: { glyph: "✳", get label() { return tr("生成密码"); } },
@@ -200,6 +201,20 @@ export function describeTool(name: string, rawArgs: unknown): string {
     case "vault_card_cvv":
       target = [str(a.entry_id), str(a.site)].filter(Boolean).join(" · ");
       break;
+    case "task_plan": {
+      if (Array.isArray(a.steps) && a.steps.length > 0) {
+        const g = str(a.goal).slice(0, 32);
+        target = g ? tr("{0}（{1}）", g, tr("{0} 步", a.steps.length)) : tr("规划 {0} 步", a.steps.length);
+      } else if (str(a.step_id)) {
+        const st = str(a.status);
+        target = st ? `${str(a.step_id)} → ${st}` : str(a.step_id);
+      } else if (Array.isArray(a.updates) && a.updates.length > 0) {
+        target = tr("更新 {0} 步", a.updates.length);
+      } else {
+        target = str(a.goal).slice(0, 40);
+      }
+      break;
+    }
     case "task_checkpoint":
       target = str(a.label);
       break;

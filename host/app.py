@@ -117,6 +117,23 @@ def _event_call_id(ev: Any) -> str:
     return str(ev.get("tool_call_id") or ev.get("call_id") or ev.get("id") or "").strip()
 
 
+def _event_matches_call_ids(ev: Any, call_ids: set[str]) -> bool:
+    if not isinstance(ev, dict) or not call_ids:
+        return False
+    cid = _event_call_id(ev)
+    if cid and cid in call_ids:
+        return True
+    if ev.get("kind") == "tool_plan":
+        edges = ev.get("edges")
+        if isinstance(edges, list):
+            for edge in edges:
+                if isinstance(edge, dict):
+                    eid = str(edge.get("id") or "").strip()
+                    if eid and eid in call_ids:
+                        return True
+    return False
+
+
 def _slice_run_history(
     messages: list[Any],
     events: list[Any],
@@ -288,10 +305,9 @@ def _slice_run_history(
         for idx, ev in enumerate(events):
             if not isinstance(ev, dict):
                 continue
-            cid = _event_call_id(ev)
             mid = str(ev.get("msg_id") or "").strip()
             in_range = ev_lo >= 0 and ev_lo <= idx < ev_hi
-            if in_range or (cid and cid in slice_call_ids) or (mid and mid in slice_msg_ids):
+            if in_range or _event_matches_call_ids(ev, slice_call_ids) or (mid and mid in slice_msg_ids):
                 sliced_events.append(ev)
         has_more = msg_start > 0 and round_start > 0
         return (
@@ -342,18 +358,16 @@ def _slice_run_history(
                 if idx >= tail_ev_start:
                     sliced_events.append(ev)
                     continue
-                cid = _event_call_id(ev)
                 mid = str(ev.get("msg_id") or "").strip()
-                if (cid and cid in slice_call_ids) or (mid and mid in slice_msg_ids):
+                if _event_matches_call_ids(ev, slice_call_ids) or (mid and mid in slice_msg_ids):
                     sliced_events.append(ev)
         else:
             last_older_ev_idx = -1
             for idx, ev in enumerate(events):
                 if not isinstance(ev, dict):
                     continue
-                cid = _event_call_id(ev)
                 mid = str(ev.get("msg_id") or "").strip()
-                if (cid and cid in older_call_ids) or (mid and mid in older_msg_ids):
+                if _event_matches_call_ids(ev, older_call_ids) or (mid and mid in older_msg_ids):
                     last_older_ev_idx = idx
             if last_older_ev_idx >= 0:
                 first_slice_ev_idx = -1
@@ -361,9 +375,8 @@ def _slice_run_history(
                     ev = events[idx]
                     if not isinstance(ev, dict):
                         continue
-                    cid = _event_call_id(ev)
                     mid = str(ev.get("msg_id") or "").strip()
-                    if (cid and cid in slice_call_ids) or (mid and mid in slice_msg_ids):
+                    if _event_matches_call_ids(ev, slice_call_ids) or (mid and mid in slice_msg_ids):
                         first_slice_ev_idx = idx
                         break
                 tail_cut = first_slice_ev_idx if first_slice_ev_idx >= 0 else last_older_ev_idx + 1
@@ -379,11 +392,10 @@ def _slice_run_history(
             for idx, ev in enumerate(events):
                 if not isinstance(ev, dict):
                     continue
-                cid = _event_call_id(ev)
                 mid = str(ev.get("msg_id") or "").strip()
                 if (
                     idx >= tail_cut
-                    or (cid and cid in slice_call_ids)
+                    or _event_matches_call_ids(ev, slice_call_ids)
                     or (mid and mid in slice_msg_ids)
                 ):
                     sliced_events.append(ev)
@@ -725,6 +737,14 @@ class AgentRunPatchPayload(BaseModel):
     is_pinned: bool | None = None
     is_archived: bool | None = None
     folder_id: str | None = None
+
+
+class AgentPlanActionPayload(BaseModel):
+    step_id: str
+    action: str  # focus | skip | retry
+    note: str = ""
+    continue_run: bool = False
+    provider_id: str = ""
 
 
 class AgentAutoTitlePayload(BaseModel):
@@ -1861,7 +1881,8 @@ def create_workbench_app(data_dir: Path | None = None) -> FastAPI:
         try:
             return await docker_mgr.check_proxy_entry(proxy_id)
         except KeyError as exc:
-            raise HTTPException(status_code=404, detail=str(exc)) from exc
+            detail = str(exc.args[0]) if exc.args else "Not found"
+            raise HTTPException(status_code=404, detail=detail) from exc
         except Exception as exc:
             raise HTTPException(status_code=502, detail=str(exc)) from exc
 
@@ -2431,6 +2452,7 @@ def create_workbench_app(data_dir: Path | None = None) -> FastAPI:
                 "messages": [dict(m) if isinstance(m, dict) else m for m in active.messages] if include_messages else [],
                 "usage": dict(active.usage_totals),
                 "checkpoint": dict(active.checkpoint) if isinstance(active.checkpoint, dict) else active.checkpoint,
+                "workflow_plan": dict(active.workflow_plan) if isinstance(active.workflow_plan, dict) else active.workflow_plan,
             }
 
             def _build_active() -> dict[str, Any]:
@@ -2449,6 +2471,7 @@ def create_workbench_app(data_dir: Path | None = None) -> FastAPI:
                     {
                         "events": sliced_evs,
                         "checkpoint": active_snap["checkpoint"],
+                        "workflow_plan": active_snap["workflow_plan"],
                         "messages": sliced_msgs if include_messages else [],
                     },
                     secret_pairs,
@@ -2464,6 +2487,7 @@ def create_workbench_app(data_dir: Path | None = None) -> FastAPI:
                     "events": bundle["events"],
                     "usage": active_snap["usage"],
                     "checkpoint": bundle["checkpoint"],
+                    "workflow_plan": bundle["workflow_plan"],
                     "history_window": history_window,
                 }
                 if include_messages:
@@ -2490,12 +2514,14 @@ def create_workbench_app(data_dir: Path | None = None) -> FastAPI:
                 {
                     "events": sliced_evs,
                     "checkpoint": saved.get("checkpoint") or {},
+                    "workflow_plan": saved.get("workflow_plan") or {},
                     "messages": sliced_msgs if include_messages else [],
                 },
                 secret_pairs,
             )
             saved["events"] = bundle["events"]
             saved["checkpoint"] = bundle["checkpoint"]
+            saved["workflow_plan"] = bundle["workflow_plan"]
             saved["history_window"] = history_window
             if include_messages and "messages" in saved:
                 saved["messages"] = bundle["messages"]
@@ -2675,6 +2701,25 @@ def create_workbench_app(data_dir: Path | None = None) -> FastAPI:
             },
         )
 
+    @app.post("/api/agent/runs/{run_id}/plan/action")
+    async def agent_plan_action(run_id: str, payload: AgentPlanActionPayload) -> dict[str, Any]:
+        try:
+            return await orchestrator.apply_plan_step_action(
+                run_id,
+                step_id=payload.step_id,
+                action=payload.action,
+                note=payload.note,
+                continue_run=payload.continue_run,
+                provider_id=payload.provider_id,
+            )
+        except KeyError as exc:
+            detail = str(exc.args[0]) if exc.args else "Not found"
+            raise HTTPException(status_code=404, detail=detail) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except RuntimeError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+
     @app.post("/api/agent/runs/{run_id}/steer")
     async def agent_steer(run_id: str, payload: AgentSteerPayload) -> dict[str, Any]:
         try:
@@ -2702,7 +2747,8 @@ def create_workbench_app(data_dir: Path | None = None) -> FastAPI:
                 custom_text=payload.custom_text,
             )
         except KeyError as exc:
-            raise HTTPException(status_code=404, detail=str(exc)) from exc
+            detail = str(exc.args[0]) if exc.args else "Not found"
+            raise HTTPException(status_code=404, detail=detail) from exc
 
     @app.post("/api/agent/runs/{run_id}/reference-approval")
     async def agent_reference_approval(run_id: str, payload: AgentReferenceApprovalPayload) -> dict[str, Any]:
@@ -2716,7 +2762,8 @@ def create_workbench_app(data_dir: Path | None = None) -> FastAPI:
                 request_id=payload.request_id,
             )
         except KeyError as exc:
-            raise HTTPException(status_code=404, detail=str(exc)) from exc
+            detail = str(exc.args[0]) if exc.args else "Not found"
+            raise HTTPException(status_code=404, detail=detail) from exc
         except ValueError as exc:
             raise HTTPException(status_code=409, detail=str(exc)) from exc
 
@@ -2725,7 +2772,8 @@ def create_workbench_app(data_dir: Path | None = None) -> FastAPI:
         try:
             return await orchestrator.stop_run(run_id)
         except KeyError as exc:
-            raise HTTPException(status_code=404, detail=str(exc)) from exc
+            detail = str(exc.args[0]) if exc.args else "Not found"
+            raise HTTPException(status_code=404, detail=detail) from exc
 
     @app.delete("/api/agent/runs/{run_id}")
     async def agent_delete_run(run_id: str) -> dict[str, Any]:

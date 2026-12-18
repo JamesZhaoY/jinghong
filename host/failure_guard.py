@@ -53,12 +53,14 @@ def error_class(result: Any) -> str:
     """
     if not isinstance(result, dict):
         return "unknown"
-    failed = bool(result.get("error")) or result.get("ok") is False
+    failed = bool(result.get("error")) or result.get("ok") is False or bool(result.get("aborted"))
     if not failed:
         return ""  # not a failure
     kind = str(result.get("error_kind") or result.get("reason") or "").strip()
     if kind:
         return kind
+    if result.get("aborted"):
+        return "aborted"
     message = str(result.get("error") or result.get("message") or result.get("reason") or "").strip().lower()
     for marker in ("403", "401", "404", "429", "500", "502", "503", "timeout", "captcha"):
         if marker in message:
@@ -101,14 +103,39 @@ class BreakerVerdict:
         }
 
 
-class RepeatFailureGuard:
-    """Per-run counter of identical failed calls."""
+_STALL_BOOKKEEPING_TOOLS = frozenset(
+    {"task_plan", "task_checkpoint", "task_validate", "result_read"}
+)
 
-    def __init__(self, *, threshold: int = 3, window_sec: float = 1800.0) -> None:
+_GLOBAL_PIVOT_HINT = (
+    "当前路线已连续多步无进展；建议用 task_plan 修订计划并将阻塞步骤标记为 blocked，切换备选路线或请求人工介入。"
+)
+
+
+class RepeatFailureGuard:
+    """Per-run counter of identical failed calls plus strategy-stall detection."""
+
+    def __init__(
+        self,
+        *,
+        threshold: int = 3,
+        window_sec: float = 1800.0,
+        tool_stall_threshold: int = 4,
+        global_stall_threshold: int = 5,
+    ) -> None:
         self.threshold = max(2, int(threshold))
         self.window_sec = max(60.0, float(window_sec))
+        self.tool_stall_threshold = max(3, int(tool_stall_threshold))
+        self.global_stall_threshold = max(4, int(global_stall_threshold))
         self._records: dict[str, FailureRecord] = {}
         self._suppressed: dict[str, int] = {}
+        self._tool_streaks: dict[str, int] = {}
+        self._tool_fail_ts: dict[str, float] = {}
+        self._tool_recent_kinds: dict[str, list[str]] = {}
+        self._global_fail_streak: int = 0
+        self._global_fail_ts: float = 0.0
+        self._global_recent_kinds: list[str] = []
+        self._last_stall_at: dict[str, int] = {}
 
     # -- recording ---------------------------------------------------------
 
@@ -124,9 +151,44 @@ class RepeatFailureGuard:
         if not kind:
             self._records.pop(fp, None)
             self._suppressed.pop(fp, None)
+            if tool in _STALL_BOOKKEEPING_TOOLS:
+                self._tool_streaks.pop(tool, None)
+                self._tool_fail_ts.pop(tool, None)
+                self._tool_recent_kinds.pop(tool, None)
+                self._last_stall_at.pop(tool, None)
+            else:
+                self._tool_streaks.clear()
+                self._tool_fail_ts.clear()
+                self._tool_recent_kinds.clear()
+                self._last_stall_at.clear()
+                self._global_fail_streak = 0
+                self._global_fail_ts = 0.0
+                self._global_recent_kinds.clear()
             return BreakerVerdict(False, 0, self.threshold, "", tool)
 
         now = time.time()
+        prev_tool_ts = self._tool_fail_ts.get(tool, 0.0)
+        if prev_tool_ts and now - prev_tool_ts > self.window_sec:
+            self._tool_streaks.pop(tool, None)
+            self._tool_recent_kinds.pop(tool, None)
+            self._last_stall_at.pop(tool, None)
+        if self._global_fail_ts and now - self._global_fail_ts > self.window_sec:
+            self._global_fail_streak = 0
+            self._global_recent_kinds.clear()
+            self._last_stall_at.pop("__global__", None)
+
+        self._tool_streaks[tool] = self._tool_streaks.get(tool, 0) + 1
+        self._tool_fail_ts[tool] = now
+        self._global_fail_streak += 1
+        self._global_fail_ts = now
+        recent = self._tool_recent_kinds.setdefault(tool, [])
+        recent.append(kind)
+        if len(recent) > 6:
+            del recent[:-6]
+        self._global_recent_kinds.append(kind)
+        if len(self._global_recent_kinds) > 6:
+            del self._global_recent_kinds[:-6]
+
         record = self._records.get(fp)
         if record is None or now - record.last_at > self.window_sec:
             record = FailureRecord(count=0, first_at=now, tool=tool, kind=kind)
@@ -204,3 +266,64 @@ class RepeatFailureGuard:
             record = self._records.get(fp)
             if record:
                 yield {"tool": record.tool, "kind": record.kind, "count": count}
+
+    def check_strategy_stall(self, tool: str = "") -> dict[str, Any] | None:
+        """Detect same-tool or global consecutive failure streaks even when arguments vary slightly.
+
+        Emits at threshold, then every +2 failures until a successful call clears the streak.
+        """
+        now = time.time()
+        t_name = str(tool or "").strip()
+        if t_name and self._tool_fail_ts.get(t_name, 0.0) and now - self._tool_fail_ts[t_name] > self.window_sec:
+            self._tool_streaks.pop(t_name, None)
+            self._tool_fail_ts.pop(t_name, None)
+            self._tool_recent_kinds.pop(t_name, None)
+            self._last_stall_at.pop(t_name, None)
+        if self._global_fail_ts and now - self._global_fail_ts > self.window_sec:
+            self._global_fail_streak = 0
+            self._global_fail_ts = 0.0
+            self._global_recent_kinds.clear()
+            self._last_stall_at.pop("__global__", None)
+
+        t_streak = self._tool_streaks.get(t_name, 0) if t_name else 0
+        g_streak = self._global_fail_streak
+
+        if t_name and t_streak >= self.tool_stall_threshold:
+            prev = self._last_stall_at.get(t_name, 0)
+            if t_streak - prev >= 2 or prev == 0:
+                self._last_stall_at[t_name] = t_streak
+                self._last_stall_at["__global__"] = max(self._last_stall_at.get("__global__", 0), g_streak)
+                return {
+                    "scope": "tool",
+                    "tool": t_name,
+                    "tool_streak": t_streak,
+                    "global_streak": g_streak,
+                    "recent_kinds": list(self._tool_recent_kinds.get(t_name) or []),
+                    "suggested_pivot": _pivot_hint_for_tool(t_name),
+                }
+
+        if g_streak >= self.global_stall_threshold:
+            prev_g = self._last_stall_at.get("__global__", 0)
+            if g_streak - prev_g >= 2 or prev_g == 0:
+                self._last_stall_at["__global__"] = g_streak
+                return {
+                    "scope": "global",
+                    "tool": t_name,
+                    "tool_streak": t_streak,
+                    "global_streak": g_streak,
+                    "recent_kinds": list(self._global_recent_kinds),
+                    "suggested_pivot": _GLOBAL_PIVOT_HINT,
+                }
+        return None
+
+
+def _pivot_hint_for_tool(tool: str) -> str:
+    if tool == "protocol_http_request":
+        return "协议层请求已连续多次失败；建议检查响应头/Cookie 或切换代理槽位，若存在 JS/TLS 强校验可转入 Camoufox 浏览器执行。"
+    if tool in ("browser_click", "browser_type", "browser_press_key"):
+        return "页面交互已连续失败；建议先重新 browser_snapshot 检查元素 ref、弹窗遮罩、iframe 或标签页切换，再更新计划步骤。"
+    if tool in ("captcha_driver", "vision_solve_captcha", "captcha_solve_external"):
+        return "验证码自动识别已连续失败；建议切换识别通道或刷新验证控件，确属不可解时调用 browser_wait_for_human 请求人工协助。"
+    if tool == "mail_wait_verification":
+        return "等待验证邮件连续超时；建议核对发件人/主题关键词、确认网页是否实际触发重发，或切换其他邮箱通道。"
+    return _GLOBAL_PIVOT_HINT

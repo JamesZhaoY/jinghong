@@ -12,12 +12,21 @@ import type {
   RunStatus,
   StopReasonCode,
   StopReasonInfo,
+  TaskValidationCheck,
+  TaskValidationReport,
   ToolCall,
+  ToolPlanBatch,
+  ToolPlanEdge,
   Turn,
   TurnStep,
+  WorkflowPlan,
+  WorkflowPlanStep,
+  WorkflowPlanStepStatus,
+  WorkflowStallInfo,
 } from "@/lib/types";
 import { ApiError, post } from "@/lib/api";
 import { toast } from "./toast";
+import { useRuns } from "./runs";
 import { isToolResultFailure } from "@/chat/toolMeta";
 import { VAULT_KINDS } from "@/vault/vaultMeta";
 
@@ -174,6 +183,173 @@ function readCheckpoint(value: unknown): TaskCheckpoint | null {
   return { label, completed, nextAction, acceptanceCriteria, savedAt: Number(checkpoint.saved_at) || 0 };
 }
 
+const VALID_PLAN_STEP_STATUSES = new Set<WorkflowPlanStepStatus>([
+  "pending",
+  "in_progress",
+  "completed",
+  "blocked",
+  "skipped",
+]);
+
+function readWorkflowPlan(value: unknown): WorkflowPlan | null {
+  if (!value || typeof value !== "object") return null;
+  const raw = value as Record<string, unknown>;
+  const rawSteps = Array.isArray(raw.steps) ? raw.steps : [];
+  const steps: WorkflowPlanStep[] = [];
+  for (let i = 0; i < rawSteps.length; i += 1) {
+    const item = rawSteps[i];
+    if (!item || typeof item !== "object") continue;
+    const s = item as Record<string, unknown>;
+    const title = typeof s.title === "string" ? s.title.trim() : "";
+    if (!title) continue;
+    const id = typeof s.id === "string" && s.id.trim() ? s.id.trim() : `s${i + 1}`;
+    const rawSt = typeof s.status === "string" ? s.status.trim().toLowerCase() : "pending";
+    const status: WorkflowPlanStepStatus = VALID_PLAN_STEP_STATUSES.has(rawSt as WorkflowPlanStepStatus)
+      ? (rawSt as WorkflowPlanStepStatus)
+      : "pending";
+    const rawDeps = Array.isArray(s.depends_on)
+      ? s.depends_on
+      : Array.isArray(s.dependsOn)
+        ? s.dependsOn
+        : [];
+    const dependsOn = rawDeps
+      .map((d) => (typeof d === "string" ? d.trim() : ""))
+      .filter(Boolean);
+    const note = typeof s.note === "string" ? s.note.trim() : "";
+    const updatedAt = Number(s.updated_at ?? s.updatedAt ?? 0) || 0;
+    steps.push({ id, title, status, dependsOn, note, updatedAt });
+  }
+  if (!steps.length) return null;
+  const goal = typeof raw.goal === "string" ? raw.goal.trim() : "";
+  const revision = Math.max(1, Number(raw.revision ?? 1) || 1);
+  const source = raw.source === "auto" ? "auto" : "explicit";
+  const updatedAt = Number(raw.updated_at ?? raw.updatedAt ?? 0) || 0;
+  return { goal, revision, source, steps, updatedAt };
+}
+
+function readToolPlanBatch(ev: Record<string, unknown>): ToolPlanBatch | null {
+  const rawEdges = Array.isArray(ev.edges) ? ev.edges : [];
+  if (!rawEdges.length) return null;
+  const edges: ToolPlanEdge[] = [];
+  for (const item of rawEdges) {
+    if (!item || typeof item !== "object") continue;
+    const e = item as Record<string, unknown>;
+    const id = String(e.id ?? "").trim();
+    const tool = String(e.tool ?? "").trim();
+    if (!id || !tool) continue;
+    const strList = (v: unknown) =>
+      Array.isArray(v) ? v.map((x) => String(x ?? "").trim()).filter(Boolean) : [];
+    edges.push({
+      id,
+      tool,
+      dependsOn: strList(e.depends_on ?? e.dependsOn),
+      orderedAfter: strList(e.ordered_after ?? e.orderedAfter),
+      policy: String(e.policy ?? "all_succeeded"),
+      resources: strList(e.resources),
+      wave: Math.max(0, Number(e.wave ?? 0) || 0),
+    });
+  }
+  if (!edges.length) return null;
+  return {
+    step: Number(ev.step ?? 0) || 0,
+    ts: Number(ev.ts ?? 0) || 0,
+    edges,
+  };
+}
+
+function isFresherWorkflowPlan(candidate: WorkflowPlan, current: WorkflowPlan | null): boolean {
+  if (!current) return true;
+  if (candidate.revision !== current.revision) return candidate.revision > current.revision;
+  return candidate.updatedAt > current.updatedAt;
+}
+
+const MAX_TOOL_PLAN_BATCHES = 80;
+
+function appendToolPlanBatch(list: ToolPlanBatch[], next: ToolPlanBatch): ToolPlanBatch[] {
+  const nextIds = next.edges.map((e) => e.id).join(",");
+  const idx = list.findIndex((item) => item.step === next.step && item.edges.map((e) => e.id).join(",") === nextIds);
+  if (idx >= 0) {
+    const existing = list[idx];
+    if (existing.ts === next.ts || (existing.ts > 0 && next.ts > 0 && Math.abs(existing.ts - next.ts) < 0.001)) {
+      const copy = list.slice();
+      copy[idx] = next;
+      return copy;
+    }
+    if (next.ts > existing.ts) {
+      const merged = [...list.slice(0, idx), ...list.slice(idx + 1), next];
+      return merged.length > MAX_TOOL_PLAN_BATCHES ? merged.slice(-MAX_TOOL_PLAN_BATCHES) : merged;
+    }
+    return list;
+  }
+  const merged = [...list, next];
+  return merged.length > MAX_TOOL_PLAN_BATCHES ? merged.slice(-MAX_TOOL_PLAN_BATCHES) : merged;
+}
+
+function readValidationReport(value: unknown, ts = 0): TaskValidationReport | null {
+  if (!value || typeof value !== "object") return null;
+  const r = value as Record<string, unknown>;
+  const rawChecks = Array.isArray(r.checks) ? r.checks : [];
+  const checks: TaskValidationCheck[] = [];
+  for (const item of rawChecks) {
+    if (!item || typeof item !== "object") continue;
+    const c = item as Record<string, unknown>;
+    checks.push({
+      name: String(c.name ?? "").trim(),
+      passed: Boolean(c.passed),
+      required: c.required !== false,
+      evidence: String(c.evidence ?? "").trim(),
+      evidenceToolCallId: String(c.evidence_tool_call_id ?? c.evidenceToolCallId ?? "").trim(),
+      ...(c.issue ? { issue: String(c.issue).trim() } : {}),
+    });
+  }
+  const goal = String(r.goal ?? "").trim();
+  const issue = r.issue ? String(r.issue).trim() : "";
+  if (!goal && !checks.length && !issue) return null;
+  return {
+    goal,
+    ok: Boolean(r.ok),
+    passed: Number(r.passed ?? checks.filter((c) => c.passed).length) || 0,
+    total: Number(r.total ?? checks.length) || checks.length,
+    requiredTotal: Number(r.required_total ?? r.requiredTotal ?? checks.filter((c) => c.required).length) || 0,
+    requiredFailed:
+      Number(r.required_failed ?? r.requiredFailed ?? checks.filter((c) => c.required && !c.passed).length) || 0,
+    ...(issue ? { issue } : {}),
+    checks,
+    ts: ts || undefined,
+  };
+}
+
+const STALL_BOOKKEEPING_TOOLS = new Set([
+  "task_plan",
+  "task_checkpoint",
+  "task_validate",
+  "result_read",
+]);
+
+function shouldClearStallOnToolOk(toolName: string, stall: WorkflowStallInfo | null): boolean {
+  if (!stall) return false;
+  if (!STALL_BOOKKEEPING_TOOLS.has(toolName)) return true;
+  return stall.scope === "tool" && stall.tool === toolName;
+}
+
+function readWorkflowStall(ev: Record<string, unknown>): WorkflowStallInfo | null {
+  const suggestedPivot = String(ev.suggested_pivot ?? ev.suggestedPivot ?? "").trim();
+  const tool = String(ev.tool ?? "").trim();
+  if (!suggestedPivot && !tool) return null;
+  return {
+    scope: ev.scope === "global" ? "global" : "tool",
+    tool,
+    toolStreak: Number(ev.tool_streak ?? ev.toolStreak ?? 0) || 0,
+    globalStreak: Number(ev.global_streak ?? ev.globalStreak ?? 0) || 0,
+    recentKinds: Array.isArray(ev.recent_kinds)
+      ? ev.recent_kinds.map((k) => String(k ?? "").trim()).filter(Boolean)
+      : [],
+    suggestedPivot,
+    step: ev.step != null ? Number(ev.step) : undefined,
+    ts: Number(ev.ts ?? 0) || undefined,
+  };
+}
+
 interface RunUsageState {
   prompt_tokens: number;
   completion_tokens: number;
@@ -211,6 +387,11 @@ interface RunSlice {
   endedAt: number;
   pendingProposals: number;
   checkpoint: TaskCheckpoint | null;
+  workflowPlan: WorkflowPlan | null;
+  planActionBusy: { stepId: string; action: "focus" | "skip" | "retry" } | null;
+  toolPlans: ToolPlanBatch[];
+  validationReport: TaskValidationReport | null;
+  workflowStall: WorkflowStallInfo | null;
   planRounds: PlanRound[];
   activity: "thinking" | "tools";
   resuming?: boolean;
@@ -246,6 +427,11 @@ const emptySlice = (): RunSlice => ({
   endedAt: 0,
   pendingProposals: 0,
   checkpoint: null,
+  workflowPlan: null,
+  planActionBusy: null,
+  toolPlans: [],
+  validationReport: null,
+  workflowStall: null,
   planRounds: [],
   activity: "thinking",
 });
@@ -274,7 +460,8 @@ interface EventsState {
     pendingProposals?: Prompt[],
     savedCheckpoint?: unknown,
     historyWindow?: RawHistoryWindow,
-    updatedAt?: number
+    updatedAt?: number,
+    savedWorkflowPlan?: unknown
   ) => void;
   prependHistory: (
     runId: string,
@@ -283,6 +470,12 @@ interface EventsState {
     historyWindow?: RawHistoryWindow,
     opts?: { keepLoading?: boolean }
   ) => void;
+  planAction: (
+    runId: string,
+    stepId: string,
+    action: "focus" | "skip" | "retry",
+    opts?: { note?: string; continueRun?: boolean; providerId?: string }
+  ) => Promise<boolean>;
   resume: (runId: string, noteOrPayload: string | HitlResumePayload) => Promise<boolean>;
   resolveReference: (runId: string, decision: "approve" | "deny", scope: "once" | "session", requestId?: string) => Promise<boolean>;
   reset: (runId: string) => void;
@@ -873,6 +1066,90 @@ export const useEvents = create<EventsState>((set, get) => ({
     dropPendingDeltas(runId);
     set((s) => ({ byRun: { ...s.byRun, [runId]: emptySlice() } }));
   },
+  planAction: async (runId, stepId, action, opts) => {
+    if (!runId || !stepId) return false;
+    if (get().byRun[runId]?.planActionBusy) return false;
+    set((state) => {
+      const cur = state.byRun[runId] ?? emptySlice();
+      return {
+        byRun: {
+          ...state.byRun,
+          [runId]: { ...cur, planActionBusy: { stepId, action } },
+        },
+      };
+    });
+    try {
+      const res = await post<{
+        workflow_plan?: unknown;
+        steered?: boolean;
+        steer_id?: string;
+        steer_content?: string;
+        continued?: boolean;
+      }>(`/api/agent/runs/${encodeURIComponent(runId)}/plan/action`, {
+        step_id: stepId,
+        action,
+        note: opts?.note ?? "",
+        continue_run: Boolean(opts?.continueRun),
+        provider_id: opts?.providerId ?? "",
+      });
+      const nextPlan = readWorkflowPlan(res?.workflow_plan);
+      if (nextPlan) {
+        set((state) => {
+          const cur = state.byRun[runId] ?? emptySlice();
+          if (!isFresherWorkflowPlan(nextPlan, cur.workflowPlan)) return state;
+          return {
+            byRun: {
+              ...state.byRun,
+              [runId]: { ...cur, workflowPlan: nextPlan },
+            },
+          };
+        });
+      }
+      if (res?.steered && res.steer_id && res.steer_content) {
+        const sid = String(res.steer_id);
+        const latest = get().byRun[runId];
+        const wsSeen = Array.from(seen.keys()).some(
+          (k) => k.startsWith(`${runId}|user_steer|`) && k.includes(`|${sid}|`),
+        );
+        const alreadyPresent = Boolean(
+          latest &&
+            (latest.pendingSteers.some((item) => item.steerId === sid) ||
+              latest.turns.some((item) => item.steerId === sid)),
+        );
+        if (latest && !terminalStatuses.has(latest.status) && !wsSeen && !alreadyPresent) {
+          get().apply(runId, {
+            kind: "user_steer",
+            steer_id: sid,
+            content: res.steer_content,
+            queued: true,
+          });
+        }
+      }
+      if (res?.continued) {
+        void useRuns.getState().load();
+        toast(tr("已按选定步骤继续执行"));
+      } else if (res?.steered) {
+        toast(action === "skip" ? tr("已标记跳过并通知当前任务") : tr("已向当前任务发送步骤调整指令"));
+      } else {
+        toast(action === "skip" ? tr("已标记跳过该步骤") : tr("已更新计划步骤状态"));
+      }
+      return true;
+    } catch (error) {
+      toast(error instanceof Error ? error.message : tr("更新计划步骤失败"), true);
+      return false;
+    } finally {
+      set((state) => {
+        const cur = state.byRun[runId];
+        if (!cur || !cur.planActionBusy) return state;
+        return {
+          byRun: {
+            ...state.byRun,
+            [runId]: { ...cur, planActionBusy: null },
+          },
+        };
+      });
+    }
+  },
   resume: async (runId, noteOrPayload) => {
     const current = get().byRun[runId];
     if (current?.status !== "waiting_for_human" || current.resuming) return false;
@@ -988,7 +1265,7 @@ export const useEvents = create<EventsState>((set, get) => ({
       setBusy(false);
     }
   },
-  replay: (runId, raw, status, usage, messages, pendingProposals, savedCheckpoint, rawHistoryWindow, updatedAt) => {
+  replay: (runId, raw, status, usage, messages, pendingProposals, savedCheckpoint, rawHistoryWindow, updatedAt, savedWorkflowPlan) => {
     dropPendingDeltas(runId);
     for (const key of seen.keys()) if (key.startsWith(`${runId}|`)) seen.delete(key);
     const list = Array.isArray(raw) ? raw : [];
@@ -998,6 +1275,10 @@ export const useEvents = create<EventsState>((set, get) => ({
     let handoff: Turn["hitl"];
     let inferred: RunStatus = "idle";
     let checkpoint = readCheckpoint(savedCheckpoint);
+    let workflowPlan = readWorkflowPlan(savedWorkflowPlan);
+    let toolPlans: ToolPlanBatch[] = [];
+    let validationReport: TaskValidationReport | null = null;
+    let workflowStall: WorkflowStallInfo | null = null;
     let latestRequestAt = 0;
     let endedAt = 0;
     let reference: Turn["reference"];
@@ -1047,6 +1328,8 @@ export const useEvents = create<EventsState>((set, get) => ({
       if (ev.kind === "user_message") {
         lastBudgetMessage = "";
         stopReason = null;
+        workflowStall = null;
+        validationReport = null;
         const ts = Number(ev.ts) || 0;
         const rawUserText = String(ev.content ?? ev.text ?? "");
         const evRefs = mergeChatReferences(
@@ -1094,6 +1377,24 @@ export const useEvents = create<EventsState>((set, get) => ({
           else orphan.checkpoints = appendCheckpoint(orphan.checkpoints, recorded);
         }
       }
+      if (ev.kind === "workflow_plan") {
+        const parsedPlan = readWorkflowPlan(ev.plan ?? ev.workflow_plan);
+        if (parsedPlan && isFresherWorkflowPlan(parsedPlan, workflowPlan)) {
+          workflowPlan = parsedPlan;
+        }
+      }
+      if (ev.kind === "tool_plan") {
+        const batch = readToolPlanBatch(ev);
+        if (batch) toolPlans = appendToolPlanBatch(toolPlans, batch);
+      }
+      if (ev.kind === "task_validation") {
+        const parsedReport = readValidationReport(ev.report, Number(ev.ts ?? 0) || 0);
+        if (parsedReport) validationReport = parsedReport;
+      }
+      if (ev.kind === "workflow_stall") {
+        const parsedStall = readWorkflowStall(ev);
+        if (parsedStall) workflowStall = parsedStall;
+      }
       if (ev.kind === "tool_start") {
         toolCallsCount += 1;
         const active = eventRounds[eventRounds.length - 1];
@@ -1116,20 +1417,25 @@ export const useEvents = create<EventsState>((set, get) => ({
       }
       if (ev.kind === "tool_end") {
         const callId = String(ev.tool_call_id ?? ev.call_id ?? ev.id ?? "");
+        const prev = callId ? toolEventsById.get(callId) : undefined;
+        const endedTool = String(ev.tool ?? ev.name ?? prev?.name ?? "").trim();
+        const rawRes = String(ev.result_preview ?? ev.result ?? ev.error ?? "");
+        const toolStatus: ToolCall["status"] = ev.skipped
+          ? "skipped"
+          : ev.repeat_failure || ev.ok === false || (ev.ok !== true && isToolResultFailure(rawRes, ev.error))
+            ? "fail"
+            : "ok";
+        if (toolStatus === "ok" && shouldClearStallOnToolOk(endedTool, workflowStall)) {
+          workflowStall = null;
+        }
         if (callId) {
-          const prev = toolEventsById.get(callId);
-          const rawRes = String(ev.result_preview ?? ev.result ?? ev.error ?? "");
           toolEventsById.set(callId, {
             callId,
-            name: String(ev.tool ?? prev?.name ?? "tool"),
+            name: endedTool || "tool",
             args: prev?.args,
             result: rawRes,
             durationMs: Number(ev.duration_ms ?? prev?.durationMs ?? 0) || 0,
-            status: ev.skipped
-              ? "skipped"
-              : ev.repeat_failure || ev.ok === false || (ev.ok !== true && isToolResultFailure(rawRes, ev.error))
-                ? "fail"
-                : "ok",
+            status: toolStatus,
             repeatFailure: Boolean(ev.repeat_failure),
             step: ev.step != null ? Number(ev.step) : prev?.step,
             ts: prev?.ts || Number(ev.ts ?? 0) || 0,
@@ -1250,6 +1556,9 @@ export const useEvents = create<EventsState>((set, get) => ({
         terminalStatuses.has(inferred) &&
         (ev.kind === "status_change" || ev.kind === "task_completion" || ev.kind === "error")
       ) endedAt ||= Number(ev.ts) || 0;
+      if (terminalStatuses.has(inferred)) {
+        workflowStall = null;
+      }
       if (inferred !== "waiting_for_human") {
         handoff = undefined;
         reference = undefined;
@@ -1619,6 +1928,10 @@ export const useEvents = create<EventsState>((set, get) => ({
           endedAt: terminalStatuses.has(runStatus) ? endedAt : 0,
           activity,
           checkpoint: checkpoint && checkpoint.savedAt >= latestRequestAt ? checkpoint : null,
+          workflowPlan,
+          toolPlans,
+          validationReport,
+          workflowStall: terminalStatuses.has(runStatus) ? null : workflowStall,
           planRounds,
           pendingProposals: pending.length,
           resolvedProposalIds: {},
@@ -1691,6 +2004,7 @@ export const useEvents = create<EventsState>((set, get) => ({
     const userEventRefs: ChatReference[][] = [];
     const roundUsedRefs: ChatReference[][] = [];
     const eventRounds: PlanRound[] = [];
+    let olderToolPlans: ToolPlanBatch[] = [];
     let pendingPickedRefs: ChatReference[] = [];
     let roundStatus: RunStatus = "completed";
 
@@ -1750,6 +2064,10 @@ export const useEvents = create<EventsState>((set, get) => ({
         if (recorded && activeRound) {
           activeRound.checkpoints = appendCheckpoint(activeRound.checkpoints, recorded);
         }
+      }
+      if (ev.kind === "tool_plan") {
+        const batch = readToolPlanBatch(ev);
+        if (batch) olderToolPlans = appendToolPlanBatch(olderToolPlans, batch);
       }
       if (ev.kind === "tool_start") {
         const activeRound = eventRounds[eventRounds.length - 1];
@@ -1991,6 +2309,10 @@ export const useEvents = create<EventsState>((set, get) => ({
       const uniqueOlderTurns = olderTurns.filter((t) => !existingTurnIds.has(t.id));
       const existingRoundIdxs = new Set(latest.planRounds.map((r) => r.index));
       const uniqueOlderRounds = olderPlanRounds.filter((r) => !existingRoundIdxs.has(r.index));
+      let mergedToolPlans = olderToolPlans.slice();
+      for (const batch of latest.toolPlans) {
+        mergedToolPlans = appendToolPlanBatch(mergedToolPlans, batch);
+      }
       const mergedToolSummary = nextWin.toolSummary ?? latestWin?.toolSummary;
       const mergedWin: HistoryWindow = {
         msgStart: nextWin.msgStart,
@@ -2011,6 +2333,7 @@ export const useEvents = create<EventsState>((set, get) => ({
             ...latest,
             turns: [...uniqueOlderTurns, ...latest.turns],
             planRounds: [...uniqueOlderRounds, ...latest.planRounds],
+            toolPlans: mergedToolPlans,
             toolCallsCount: Math.max(latest.toolCallsCount, mergedWin.totalToolCalls),
             loadingOlder: opts?.keepLoading ? latest.loadingOlder : false,
             historyWindow: mergedWin,
@@ -2053,6 +2376,10 @@ export const useEvents = create<EventsState>((set, get) => ({
     let resolvedProposalIds = cur.resolvedProposalIds ?? {};
     let toolCallsCount = cur.toolCallsCount;
     let checkpoint = cur.checkpoint;
+    let workflowPlan = cur.workflowPlan;
+    let toolPlans = cur.toolPlans ?? [];
+    let validationReport = cur.validationReport ?? null;
+    let workflowStall = cur.workflowStall ?? null;
     let activity = cur.activity;
     let historyWindow = cur.historyWindow;
     let planRounds = cur.planRounds;
@@ -2088,6 +2415,8 @@ export const useEvents = create<EventsState>((set, get) => ({
         startedAt = Number(ev.ts) || nowTs();
         activity = "thinking";
         checkpoint = null;
+        workflowStall = null;
+        validationReport = null;
         pendingSteers = [];
         lastBudgetMessage = "";
         stopReason = null;
@@ -2250,13 +2579,15 @@ export const useEvents = create<EventsState>((set, get) => ({
         const rawResult = String(ev.result_preview ?? ev.result ?? "");
         const nextStatus: ToolCall["status"] = ev.skipped
           ? "skipped"
-          : ev.repeat_failure || isToolResultFailure(rawResult, ev.error)
+          : ev.repeat_failure || ev.ok === false || (ev.ok !== true && isToolResultFailure(rawResult, ev.error))
             ? "fail"
             : "ok";
         let matched = false;
+        let matchedToolName = "";
         stepObj.tools = stepObj.tools.map((c) => {
           if (c.callId === id || (!id && !matched && c.status === "running")) {
             matched = true;
+            matchedToolName = c.name;
             const durationMs = Number(ev.duration_ms ?? 0) || (c.startedAt ? Math.max(1, Math.round((ts - c.startedAt) * 1000)) : 0);
             return {
               ...c,
@@ -2287,7 +2618,11 @@ export const useEvents = create<EventsState>((set, get) => ({
         }
         t.steps = steps;
         if (nextStatus === "ok") {
-          const usedRef = extractToolReference(String(ev.tool ?? ev.name ?? ""), rawResult);
+          const endedTool = String(ev.tool ?? ev.name ?? matchedToolName ?? "").trim();
+          if (shouldClearStallOnToolOk(endedTool, workflowStall)) {
+            workflowStall = null;
+          }
+          const usedRef = extractToolReference(endedTool, rawResult);
           if (usedRef) t.references = mergeChatReferences(t.references, [usedRef]);
         }
         syncTurnDerived(t);
@@ -2618,6 +2953,34 @@ export const useEvents = create<EventsState>((set, get) => ({
         }
         break;
       }
+      case "workflow_plan": {
+        const parsedPlan = readWorkflowPlan(ev.plan ?? ev.workflow_plan);
+        if (parsedPlan && isFresherWorkflowPlan(parsedPlan, workflowPlan)) {
+          workflowPlan = parsedPlan;
+        }
+        break;
+      }
+      case "tool_plan": {
+        const batch = readToolPlanBatch(ev);
+        if (batch) {
+          toolPlans = appendToolPlanBatch(toolPlans, batch);
+        }
+        break;
+      }
+      case "task_validation": {
+        const parsedReport = readValidationReport(ev.report, Number(ev.ts ?? 0) || nowTs());
+        if (parsedReport) {
+          validationReport = parsedReport;
+        }
+        break;
+      }
+      case "workflow_stall": {
+        const parsedStall = readWorkflowStall(ev);
+        if (parsedStall) {
+          workflowStall = parsedStall;
+        }
+        break;
+      }
       case "vault_proposal_created":
       case "document_proposal_created":
       case "source_proposal_created": {
@@ -2736,6 +3099,7 @@ export const useEvents = create<EventsState>((set, get) => ({
     }
     const terminal = terminalStatuses.has(status);
     if (terminal && pendingSteers.length) pendingSteers = [];
+    if (terminal) workflowStall = null;
     if (terminal) {
       const assistant = cloneLastAssistant(ensureTurns());
       if (assistant) {
@@ -2755,7 +3119,7 @@ export const useEvents = create<EventsState>((set, get) => ({
       if (terminal) latestRound.endedAt ||= endedAt;
     }
     set((s) => ({
-      byRun: { ...s.byRun, [runId]: { ...cur, turns, pendingSteers, browserPreviews, resolvedProposalIds, lastBudgetMessage, stopReason, status, startedAt, endedAt, usage, pendingProposals: pending, toolCallsCount, checkpoint, planRounds, activity, historyWindow } },
+      byRun: { ...s.byRun, [runId]: { ...cur, turns, pendingSteers, browserPreviews, resolvedProposalIds, lastBudgetMessage, stopReason, status, startedAt, endedAt, usage, pendingProposals: pending, toolCallsCount, checkpoint, workflowPlan, toolPlans, validationReport, workflowStall, planRounds, activity, historyWindow } },
     }));
   },
 }));

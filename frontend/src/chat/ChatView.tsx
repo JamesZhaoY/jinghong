@@ -19,6 +19,7 @@ interface History {
   usage?: Usage;
   messages?: unknown[];
   checkpoint?: unknown;
+  workflow_plan?: unknown;
   updated_at?: number;
   history_window?: RawHistoryWindow;
 }
@@ -90,7 +91,8 @@ function RunHistory({ runId }: { runId: string }) {
         listOf<Prompt>(proposals, ["proposals", "items"]),
         run.checkpoint,
         run.history_window,
-        latestUpdatedAt
+        latestUpdatedAt,
+        run.workflow_plan
       );
       const lastTimestamp = Number(history.at(-1)?.ts ?? 0);
       const recent = buffered.filter(

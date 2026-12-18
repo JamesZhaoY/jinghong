@@ -20,6 +20,73 @@ export interface StopReasonInfo {
   ts?: number;
 }
 
+export type WorkflowPlanStepStatus = "pending" | "in_progress" | "completed" | "blocked" | "skipped";
+
+export interface WorkflowPlanStep {
+  id: string;
+  title: string;
+  status: WorkflowPlanStepStatus;
+  dependsOn: string[];
+  note: string;
+  updatedAt: number;
+}
+
+export interface WorkflowPlan {
+  goal: string;
+  revision: number;
+  source: "explicit" | "auto";
+  steps: WorkflowPlanStep[];
+  updatedAt: number;
+}
+
+export interface ToolPlanEdge {
+  id: string;
+  tool: string;
+  dependsOn: string[];
+  orderedAfter: string[];
+  policy: string;
+  resources: string[];
+  wave: number;
+}
+
+export interface ToolPlanBatch {
+  step: number;
+  ts: number;
+  edges: ToolPlanEdge[];
+}
+
+export interface TaskValidationCheck {
+  name: string;
+  passed: boolean;
+  required: boolean;
+  evidence: string;
+  evidenceToolCallId: string;
+  issue?: string;
+}
+
+export interface TaskValidationReport {
+  goal: string;
+  ok: boolean;
+  passed: number;
+  total: number;
+  requiredTotal: number;
+  requiredFailed: number;
+  issue?: string;
+  checks: TaskValidationCheck[];
+  ts?: number;
+}
+
+export interface WorkflowStallInfo {
+  scope: "tool" | "global";
+  tool: string;
+  toolStreak: number;
+  globalStreak: number;
+  recentKinds: string[];
+  suggestedPivot: string;
+  step?: number;
+  ts?: number;
+}
+
 export interface RunMeta {
   id: string;
   title: string;
