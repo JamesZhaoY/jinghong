@@ -3,6 +3,36 @@
 本文件记录 `jinghong` 的版本变更。每次发布同时在 GitHub Releases 打标签，
 应用内的「版本与环境 → 版本更新日志」会读取本文件。
 
+## v1.7.5 · 2026-12-18
+
+**对话上下文自动/手动压缩与超限自愈、系统通知统一顶部展示、前端事件 Store 统一架构与全局搜索/审批 Diff 升级，以及社区 PR #1–#8 全面安全加固合入**
+
+### 新增
+
+- **非破坏性对话上下文自动压缩、超限自愈与一键手动压缩（[host/context_compactor.py](host/context_compactor.py)、[host/state_db.py](host/state_db.py)、[host/agent_orchestrator.py](host/agent_orchestrator.py)、[host/app.py](host/app.py)）**：
+  - 新增 CJK 感知 Token 估算引擎（计入工具入参、推理、图像附件及 System Prompt + 工具声明固定开销）、原子工具调用组切分（保护并行 `tool_calls`/`tool` 对不割裂、防御性过滤孤儿 `tool` 消息）、安全协议交接摘要拼装（含当前工作流计划与检查点、防提示注入边界及零模型确定性兜底摘要）以及跨 OpenAI / Anthropic（含 HTTP 413）/ Gemini 的上下文超限错误识别。
+  - `agent_runs` 新增 `compaction_json` 列与自动迁移，完整历史消息零损保留；提供原子 `commit_run_compaction` 防并发覆盖与删除态复活，并纳入保险库密文清理流程。
+  - 支持单轮上下文占用达阈值（实测 ≥80% / 估算 ≥78%，含 55% 迟滞回落与小窗口防抖）自动压缩、捕获上下文超限时一次强力压缩自愈重试，以及 `POST /api/agent/runs/{run_id}/compact` 手动一键压缩接口。
+  - 前端在会话流顶部展示可折叠「上下文压缩摘要横幅」，并在 **Token 用量浮层**、右侧检查器 **「用量」页签** 与 **`⌘K` 命令面板**（「压缩当前会话上下文」）提供一键压缩入口。
+- **系统通知统一顶部居中展示（[frontend/src/components/Toast.tsx](frontend/src/components/Toast.tsx)、[frontend/src/styles/tokens.css](frontend/src/styles/tokens.css)）**：
+  - 所有系统 Toast 通知与 WebSocket 重连横幅通过 Portal 统一展示于视口顶部居中安全区，保持无障碍实时播报、支持减弱动效，全程 `pointer-events-none` 不遮挡顶栏操作。
+- **工作台体验与前端架构升级（[frontend/src/stores/events/](frontend/src/stores/events/)、[frontend/src/shell/CommandPalette.tsx](frontend/src/shell/CommandPalette.tsx)）**：
+  - 前端事件 Store 拆分为 `types` / `parsers` / `reducer` / `replay` 模块并统一实时流与历史回放归约口径；接入 Vitest 单元测试至 GitHub Actions CI。
+  - 升级计划真实完成度口径与交付物卡片、全局 `⌘K` 会话跨轮检索、以及审批弹窗实时 Diff 预览。
+- **社区贡献 PR #1–#8 审查加固合入（感谢 @waw666waw666）**：
+  - **PR #1**：Camoufox 浏览器镜像下载支持 HTTP Range 断点续传与断流重试（加固 Range 校验、防截断与原子落盘）。
+  - **PR #2**：兼容 `api.wdmail.top` 等 HTML 形态 iCloud 转发取件链接（加固线性 HTML 解析与取件安全边界）。
+  - **PR #3**：全站自定义 Select / Checkbox、主题细滚动条与浅色主题主按钮对比度统一（加固 IME / ARIA / Tab / 禁用态与焦点对比度）。
+  - **PR #4**：实时画面分屏支持拖拽调宽与 `@container` 窄列防挤压布局（加固叠层层级、外部点击、Lightbox Portal 与无障碍清理）。
+  - **PR #5**：单模型供应商支持多 Key 轮询故障切换、429 欠费归一化长冷却与健康度展示（加固多 Key 密文存储、防外泄与轮询策略）。
+  - **PR #6**：代理池支持按实测 `exit_ip` 一键去重保留最优节点（加固租约保护与 SQLite 原子事务）。
+  - **PR #7**：对话输入栏新增实时 Token 与上下文占用胶囊（加固外部点击、非负校验、容器查询与多语言切换）。
+  - **PR #8**：对话输入栏支持运行中排队（Queue）/ 插话（Steer）直出双按钮及待注入插话一键撤回与编辑（加固引用延迟授权、防僵尸插话、队列附件恢复与自动派发边界）。
+
+### 测试
+
+- 新增 `tests/test_context_compaction.py` 与前端 Vitest 回归套件（[events.parity.test.ts](frontend/src/__tests__/events.parity.test.ts) 等），后端全量 680 项 `pytest`、前端 24 项 Vitest、Ruff 静态检查、双路独立代码审查（0 issues）及实时浏览器 E2E 全部通过。
+
 ## v1.7.4 · 2026-12-18
 
 **工作台结构化多步骤工作流规划引擎、工具 DAG 跨工具依赖与波次调度、策略停滞检测及前端交互式计划卡片全面升级**
