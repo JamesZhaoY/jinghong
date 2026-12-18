@@ -21,6 +21,7 @@ import {
 } from "lucide-react";
 import {
   Button,
+  Checkbox,
   EmptyState,
   IconButton,
   Input,
@@ -1359,15 +1360,19 @@ export function MailView() {
           </>
         }
       >
-        <label className="mt-3 flex cursor-pointer items-start gap-2 rounded-md border border-line bg-panel2 px-2.5 py-2 text-[11px] text-tx2">
-          <input
-            type="checkbox"
+        <div
+          onClick={() => setDeleteRemoteChecked((v) => !v)}
+          className="mt-3 flex cursor-pointer select-none items-start gap-2 rounded-md border border-line bg-panel2 px-2.5 py-2 text-[11px] text-tx2 hover:border-line-strong"
+        >
+          <Checkbox
             checked={deleteRemoteChecked}
-            onChange={(e) => setDeleteRemoteChecked(e.target.checked)}
-            className="mt-0.5 accent-danger"
+            onChange={setDeleteRemoteChecked}
+            tone="danger"
+            label={tr("同时从 Cloudflare 服务端删除该地址与邮件（不可恢复）")}
+            className="mt-0.5"
           />
           <span>{tr("同时从 Cloudflare 服务端删除该地址与邮件（不可恢复）")}</span>
-        </label>
+        </div>
       </Dialog>
 
       {/* 导入账号弹窗 */}

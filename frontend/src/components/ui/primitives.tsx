@@ -11,7 +11,7 @@ type BtnSize = "sm" | "md" | "icon";
 
 const variantCls: Record<BtnVariant, string> = {
   ghost: "text-tx2 hover:text-tx hover:bg-accent/10",
-  primary: "bg-[linear-gradient(180deg,#8794f5,#6f7de9)] text-[#0b0c16] font-semibold hover:brightness-105",
+  primary: "bg-[image:var(--btn-primary-bg)] text-[color:var(--btn-primary-fg)] font-semibold hover:brightness-105",
   danger: "bg-danger text-white hover:brightness-105",
   amber: "bg-amber text-[#1c1305] font-semibold hover:brightness-105",
   outline: "border border-line-strong text-tx2 hover:text-tx hover:bg-accent/10",
@@ -395,6 +395,47 @@ export function Select({
   );
 }
 
+export function Checkbox({
+  checked,
+  onChange,
+  label,
+  tone = "accent",
+  disabled = false,
+  className,
+}: {
+  checked: boolean;
+  onChange: (checked: boolean) => void;
+  label?: string;
+  tone?: "accent" | "danger";
+  disabled?: boolean;
+  className?: string;
+}) {
+  const checkedCls =
+    tone === "danger"
+      ? "border-danger bg-danger text-white"
+      : "border-accent bg-accent text-[color:var(--btn-primary-fg)]";
+  return (
+    <button
+      type="button"
+      role="checkbox"
+      aria-checked={checked}
+      aria-label={label}
+      disabled={disabled}
+      onClick={(e) => {
+        e.stopPropagation();
+        if (!disabled) onChange(!checked);
+      }}
+      className={cn(
+        "grid h-4 w-4 shrink-0 place-items-center rounded-[4px] border transition-colors outline-none disabled:pointer-events-none disabled:opacity-50",
+        checked ? checkedCls : "border-line-strong bg-bg hover:border-tx3/70",
+        className
+      )}
+    >
+      {checked && <Check size={11} strokeWidth={2.6} />}
+    </button>
+  );
+}
+
 export function Switch({
   on,
   onToggle,
@@ -462,7 +503,7 @@ export function LabeledSwitch({
       className={cn(
         "inline-flex h-[22px] flex-none items-center gap-1.5 rounded-full border px-2 text-[10px] font-semibold transition-colors",
         on
-          ? "border-transparent bg-accent text-[#0b0c16] shadow-[0_0_0_1px_var(--accent)]"
+          ? "border-transparent bg-accent text-[color:var(--btn-primary-fg)] shadow-[0_0_0_1px_var(--accent)]"
           : "border-line-strong bg-panel2 text-tx3 hover:border-tx3/40 hover:text-tx2"
       )}
     >
