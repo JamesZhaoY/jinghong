@@ -1608,4 +1608,13 @@ export const english = {
   "搜索选项…": "Search options…",
   "无匹配项": "No matching options",
   "拖拽调整实时画面宽度（双击重置）": "Drag to resize live browser pane (double-click to reset)",
+  "Token 与上下文用量": "Token & context usage",
+  "关闭用量详情": "Close usage details",
+  "上下文 {0} / {1}（{2}%）· 累计 {3} tokens": "Context {0} / {1} ({2}%) · Total {3} tokens",
+  "累计 {0} tokens · {1} 次请求": "Total {0} tokens · {1} requests",
+  "输入 Token": "Prompt tokens",
+  "输出 Token": "Completion tokens",
+  "缓存命中": "Cached tokens",
+  "累计总计": "Total tokens",
+  "展开完整用量面板": "Open full usage panel",
 } as const;
