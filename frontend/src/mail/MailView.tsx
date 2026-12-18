@@ -1621,6 +1621,7 @@ export function MailView() {
                 />
               ) : (
                 <Input
+                  aria-label={tr("默认域名")}
                   value={domainForm.default_domain}
                   onChange={(e) => setDomainForm({ ...domainForm, default_domain: e.target.value })}
                   placeholder="example.com"
@@ -1741,6 +1742,7 @@ export function MailView() {
               />
             ) : (
               <Input
+                aria-label={tr("域名")}
                 value={createAddrForm.domain}
                 onChange={(e) => setCreateAddrForm({ ...createAddrForm, domain: e.target.value })}
                 placeholder="example.com"

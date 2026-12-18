@@ -151,9 +151,10 @@ export function Select({
   size?: keyof typeof selectSizeCls;
   mono?: boolean;
 }) {
+  const listboxId = React.useId();
   const [open, setOpen] = React.useState(false);
   const [query, setQuery] = React.useState("");
-  const [highlightIdx, setHighlightIdx] = React.useState(0);
+  const [highlightIdx, setHighlightIdx] = React.useState(-1);
   const [menuStyle, setMenuStyle] = React.useState<{
     left: number;
     width: number;
@@ -162,9 +163,14 @@ export function Select({
     maxHeight: number;
   } | null>(null);
 
+  const isOpen = open && !disabled;
   const triggerRef = React.useRef<HTMLButtonElement>(null);
   const searchRef = React.useRef<HTMLInputElement>(null);
   const listRef = React.useRef<HTMLDivElement>(null);
+  const optionsRef = React.useRef(options);
+  optionsRef.current = options;
+  const valueRef = React.useRef(value);
+  valueRef.current = value;
 
   const showSearch = searchable ?? options.length >= 8;
 
@@ -181,6 +187,16 @@ export function Select({
     );
   }, [options, query]);
 
+  const findNextEnabled = React.useCallback((list: SelectOption[], start: number, step: 1 | -1): number => {
+    const len = list.length;
+    if (!len) return -1;
+    for (let i = 0; i < len; i += 1) {
+      const idx = ((start + step * i) % len + len) % len;
+      if (!list[idx]?.disabled) return idx;
+    }
+    return -1;
+  }, []);
+
   const updatePosition = React.useCallback(() => {
     const el = triggerRef.current;
     if (!el) return;
@@ -195,7 +211,7 @@ export function Select({
     const spaceAbove = rect.top - margin - gap;
     const openBelow = spaceBelow >= 180 || spaceBelow >= spaceAbove;
     const avail = Math.max(120, openBelow ? spaceBelow : spaceAbove);
-    const maxHeight = Math.min(280, avail);
+    const maxHeight = Math.min(316, avail);
     setMenuStyle(
       openBelow
         ? { left, width: menuWidth, top: rect.bottom + gap, maxHeight }
@@ -203,13 +219,40 @@ export function Select({
     );
   }, []);
 
-  React.useEffect(() => {
-    if (!open) return;
+  React.useLayoutEffect(() => {
+    if (!isOpen) {
+      setMenuStyle(null);
+      return;
+    }
     updatePosition();
-    const activeIdx = Math.max(0, options.findIndex((o) => o.value === value && !o.disabled));
-    setHighlightIdx(activeIdx);
-    const onReflow = () => updatePosition();
+  }, [isOpen, updatePosition]);
+
+  // Initialize highlight & search focus ONLY on open transitions (never on unstable parent `options` re-renders).
+  React.useEffect(() => {
+    if (!isOpen) {
+      setQuery("");
+      return;
+    }
+    const opts = optionsRef.current;
+    const val = valueRef.current;
+    const selIdx = opts.findIndex((o) => o.value === val && !o.disabled);
+    const initial = selIdx >= 0 ? selIdx : findNextEnabled(opts, 0, 1);
+    setHighlightIdx(initial);
+    if (showSearch) {
+      const raf = requestAnimationFrame(() => searchRef.current?.focus());
+      return () => cancelAnimationFrame(raf);
+    }
+  }, [isOpen, showSearch, findNextEnabled]);
+
+  React.useEffect(() => {
+    if (!isOpen) return;
+    const onResize = () => updatePosition();
+    const onScroll = (event: Event) => {
+      if (event.target === listRef.current) return;
+      updatePosition();
+    };
     const onKeyDown = (event: KeyboardEvent) => {
+      if (event.isComposing || event.keyCode === 229) return;
       if (event.key === "Escape") {
         event.preventDefault();
         event.stopPropagation();
@@ -217,32 +260,30 @@ export function Select({
         triggerRef.current?.focus();
       }
     };
-    window.addEventListener("resize", onReflow);
-    window.addEventListener("scroll", onReflow, true);
+    window.addEventListener("resize", onResize);
+    window.addEventListener("scroll", onScroll, true);
     window.addEventListener("keydown", onKeyDown, true);
-    requestAnimationFrame(() => {
-      if (showSearch) searchRef.current?.focus();
-    });
     return () => {
-      window.removeEventListener("resize", onReflow);
-      window.removeEventListener("scroll", onReflow, true);
+      window.removeEventListener("resize", onResize);
+      window.removeEventListener("scroll", onScroll, true);
       window.removeEventListener("keydown", onKeyDown, true);
     };
-  }, [open, updatePosition, showSearch, options, value]);
+  }, [isOpen, updatePosition]);
 
   React.useEffect(() => {
-    if (!open) setQuery("");
-  }, [open]);
+    if (!isOpen) return;
+    setHighlightIdx((idx) => {
+      if (!filtered.length) return -1;
+      if (idx >= 0 && idx < filtered.length && !filtered[idx]?.disabled) return idx;
+      return findNextEnabled(filtered, 0, 1);
+    });
+  }, [isOpen, filtered, findNextEnabled]);
 
   React.useEffect(() => {
-    setHighlightIdx((idx) => (filtered.length ? Math.min(idx, filtered.length - 1) : 0));
-  }, [filtered.length]);
-
-  React.useEffect(() => {
-    if (!open) return;
+    if (!isOpen || highlightIdx < 0) return;
     const item = listRef.current?.children[highlightIdx] as HTMLElement | undefined;
     item?.scrollIntoView({ block: "nearest" });
-  }, [open, highlightIdx]);
+  }, [isOpen, highlightIdx]);
 
   const pick = (opt: SelectOption) => {
     if (opt.disabled) return;
@@ -252,20 +293,33 @@ export function Select({
   };
 
   const handleMenuKeyDown = (event: React.KeyboardEvent) => {
+    if (event.nativeEvent.isComposing || event.keyCode === 229) return;
     if (event.key === "ArrowDown") {
       event.preventDefault();
       if (!filtered.length) return;
-      setHighlightIdx((idx) => (idx + 1) % filtered.length);
+      setHighlightIdx((idx) => findNextEnabled(filtered, idx < 0 ? 0 : idx + 1, 1));
     } else if (event.key === "ArrowUp") {
       event.preventDefault();
       if (!filtered.length) return;
-      setHighlightIdx((idx) => (idx - 1 + filtered.length) % filtered.length);
+      setHighlightIdx((idx) => findNextEnabled(filtered, idx < 0 ? filtered.length - 1 : idx - 1, -1));
     } else if (event.key === "Enter") {
       event.preventDefault();
-      const target = filtered[highlightIdx];
-      if (target) pick(target);
+      const target = highlightIdx >= 0 ? filtered[highlightIdx] : undefined;
+      if (target && !target.disabled) pick(target);
+    } else if (event.key === " " && !showSearch) {
+      event.preventDefault();
+      const target = highlightIdx >= 0 ? filtered[highlightIdx] : undefined;
+      if (target && !target.disabled) pick(target);
+    } else if (event.key === "Tab") {
+      setOpen(false);
+      if (showSearch) triggerRef.current?.focus();
     }
   };
+
+  const activeOptionId =
+    isOpen && highlightIdx >= 0 && highlightIdx < filtered.length && !filtered[highlightIdx]?.disabled
+      ? `${listboxId}-opt-${highlightIdx}`
+      : undefined;
 
   return (
     <>
@@ -273,40 +327,43 @@ export function Select({
         ref={triggerRef}
         type="button"
         role="combobox"
-        aria-expanded={open}
+        aria-expanded={isOpen}
         aria-haspopup="listbox"
+        aria-controls={isOpen ? listboxId : undefined}
+        aria-activedescendant={!showSearch ? activeOptionId : undefined}
         aria-label={ariaLabel}
         disabled={disabled}
         onClick={() => {
           if (!disabled) setOpen((v) => !v);
         }}
         onKeyDown={(e) => {
-          if (!open && (e.key === "ArrowDown" || e.key === "ArrowUp" || e.key === "Enter" || e.key === " ")) {
+          if (e.nativeEvent.isComposing || e.keyCode === 229) return;
+          if (!isOpen && (e.key === "ArrowDown" || e.key === "ArrowUp" || e.key === "Enter" || e.key === " ")) {
             e.preventDefault();
             setOpen(true);
             return;
           }
-          if (open) handleMenuKeyDown(e);
+          if (isOpen) handleMenuKeyDown(e);
         }}
         className={cn(
           "inline-flex w-full min-w-0 items-center justify-between gap-1.5 rounded-md border border-line-strong bg-bg text-left text-tx transition-colors outline-none hover:border-tx3/55 focus:border-accent/55 disabled:pointer-events-none disabled:opacity-50",
           selectSizeCls[size],
           mono && "font-mono",
-          open && "border-accent/55",
+          isOpen && "border-accent/55",
           className
         )}
       >
-        <span className={cn("min-w-0 flex-1 truncate", !selected && "text-tx3")}>
-          {selected ? selected.label : placeholder || tr("请选择")}
+        <span className={cn("min-w-0 flex-1 truncate", !selected && !value && "text-tx3")}>
+          {selected ? selected.label : value || placeholder || tr("请选择")}
         </span>
         <ChevronDown
           size={13}
           strokeWidth={1.8}
-          className={cn("shrink-0 text-tx3 transition-transform duration-150", open && "rotate-180 text-tx2")}
+          className={cn("shrink-0 text-tx3 transition-transform duration-150", isOpen && "rotate-180 text-tx2")}
         />
       </button>
 
-      {open &&
+      {isOpen &&
         menuStyle &&
         createPortal(
           <>
@@ -318,23 +375,25 @@ export function Select({
               }}
             />
             <div
-              role="listbox"
-              aria-label={ariaLabel}
               onKeyDown={handleMenuKeyDown}
               style={{
                 left: menuStyle.left,
                 width: menuStyle.width,
                 top: menuStyle.top,
                 bottom: menuStyle.bottom,
+                maxHeight: menuStyle.maxHeight,
               }}
               className="fixed z-[90] flex flex-col overflow-hidden rounded-lg border border-line-strong bg-elev shadow-[0_18px_42px_-16px_rgba(0,0,0,.65)]"
             >
               {showSearch && (
-                <div className="flex items-center gap-1.5 border-b border-line px-2 py-1.5">
+                <div className="flex shrink-0 items-center gap-1.5 border-b border-line px-2 py-1.5">
                   <Search size={12} strokeWidth={1.8} className="shrink-0 text-tx3" />
                   <input
                     ref={searchRef}
                     type="text"
+                    aria-label={searchPlaceholder || ariaLabel || tr("搜索选项…")}
+                    aria-controls={listboxId}
+                    aria-activedescendant={activeOptionId}
                     value={query}
                     onChange={(e) => {
                       setQuery(e.target.value);
@@ -347,8 +406,10 @@ export function Select({
               )}
               <div
                 ref={listRef}
-                style={{ maxHeight: menuStyle.maxHeight }}
-                className="overflow-y-auto overscroll-contain p-1"
+                id={listboxId}
+                role="listbox"
+                aria-label={ariaLabel}
+                className="min-h-0 flex-1 overflow-y-auto overscroll-contain p-1"
               >
                 {filtered.length === 0 ? (
                   <div className="px-2.5 py-3 text-center text-[11px] text-tx3">{tr("无匹配项")}</div>
@@ -359,15 +420,18 @@ export function Select({
                     return (
                       <button
                         key={`${opt.value}-${idx}`}
+                        id={`${listboxId}-opt-${idx}`}
                         type="button"
+                        tabIndex={-1}
                         role="option"
                         aria-selected={isSelected}
+                        aria-disabled={opt.disabled || undefined}
                         disabled={opt.disabled}
-                        onMouseEnter={() => setHighlightIdx(idx)}
-                        onMouseDown={(e) => {
-                          e.preventDefault();
-                          pick(opt);
+                        onMouseEnter={() => {
+                          if (!opt.disabled) setHighlightIdx(idx);
                         }}
+                        onMouseDown={(e) => e.preventDefault()}
+                        onClick={() => pick(opt)}
                         className={cn(
                           "flex w-full items-center gap-2 rounded-md px-2 py-1.5 text-left text-[11.5px] transition-colors outline-none disabled:opacity-45",
                           mono && "font-mono text-[11px]",
