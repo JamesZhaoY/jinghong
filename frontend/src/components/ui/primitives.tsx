@@ -1,6 +1,8 @@
 import { tr } from "@/i18n";
 import { bilingual } from "@/i18n/locale";
 import * as React from "react";
+import { createPortal } from "react-dom";
+import { Check, ChevronDown, Search } from "lucide-react";
 import { cn } from "./cn";
 import { BlinkingEye } from "./BlinkingEye";
 
@@ -105,6 +107,291 @@ export function Textarea(props: React.TextareaHTMLAttributes<HTMLTextAreaElement
       )}
       {...rest}
     />
+  );
+}
+
+export interface SelectOption {
+  value: string;
+  label: string;
+  disabled?: boolean;
+}
+
+const selectSizeCls = {
+  xs: "h-[24px] px-2 text-[10.5px]",
+  sm: "h-[26px] px-2 text-[11px]",
+  md: "h-[29px] px-2.5 text-[11.5px]",
+} as const;
+
+/**
+ * 统一主题化自定义下拉框（Portal 定位 + 自动上下翻转 + 超长列表搜索 + 键盘导航），
+ * 替代样式割裂的浏览器原生 <select>。
+ */
+export function Select({
+  value,
+  onChange,
+  options,
+  placeholder,
+  disabled = false,
+  searchable,
+  searchPlaceholder,
+  ariaLabel,
+  className,
+  size = "md",
+  mono = false,
+}: {
+  value: string;
+  onChange: (value: string) => void;
+  options: SelectOption[];
+  placeholder?: string;
+  disabled?: boolean;
+  searchable?: boolean;
+  searchPlaceholder?: string;
+  ariaLabel?: string;
+  className?: string;
+  size?: keyof typeof selectSizeCls;
+  mono?: boolean;
+}) {
+  const [open, setOpen] = React.useState(false);
+  const [query, setQuery] = React.useState("");
+  const [highlightIdx, setHighlightIdx] = React.useState(0);
+  const [menuStyle, setMenuStyle] = React.useState<{
+    left: number;
+    width: number;
+    top?: number;
+    bottom?: number;
+    maxHeight: number;
+  } | null>(null);
+
+  const triggerRef = React.useRef<HTMLButtonElement>(null);
+  const searchRef = React.useRef<HTMLInputElement>(null);
+  const listRef = React.useRef<HTMLDivElement>(null);
+
+  const showSearch = searchable ?? options.length >= 8;
+
+  const selected = React.useMemo(
+    () => options.find((opt) => opt.value === value) ?? null,
+    [options, value]
+  );
+
+  const filtered = React.useMemo(() => {
+    const q = query.trim().toLowerCase();
+    if (!q) return options;
+    return options.filter(
+      (opt) => opt.label.toLowerCase().includes(q) || opt.value.toLowerCase().includes(q)
+    );
+  }, [options, query]);
+
+  const updatePosition = React.useCallback(() => {
+    const el = triggerRef.current;
+    if (!el) return;
+    const rect = el.getBoundingClientRect();
+    const vw = window.innerWidth;
+    const vh = window.innerHeight;
+    const gap = 6;
+    const margin = 10;
+    const menuWidth = Math.min(Math.max(rect.width, 140), vw - margin * 2);
+    const left = Math.max(margin, Math.min(rect.left, vw - menuWidth - margin));
+    const spaceBelow = vh - rect.bottom - margin - gap;
+    const spaceAbove = rect.top - margin - gap;
+    const openBelow = spaceBelow >= 180 || spaceBelow >= spaceAbove;
+    const avail = Math.max(120, openBelow ? spaceBelow : spaceAbove);
+    const maxHeight = Math.min(280, avail);
+    setMenuStyle(
+      openBelow
+        ? { left, width: menuWidth, top: rect.bottom + gap, maxHeight }
+        : { left, width: menuWidth, bottom: vh - rect.top + gap, maxHeight }
+    );
+  }, []);
+
+  React.useEffect(() => {
+    if (!open) return;
+    updatePosition();
+    const activeIdx = Math.max(0, options.findIndex((o) => o.value === value && !o.disabled));
+    setHighlightIdx(activeIdx);
+    const onReflow = () => updatePosition();
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === "Escape") {
+        event.preventDefault();
+        event.stopPropagation();
+        setOpen(false);
+        triggerRef.current?.focus();
+      }
+    };
+    window.addEventListener("resize", onReflow);
+    window.addEventListener("scroll", onReflow, true);
+    window.addEventListener("keydown", onKeyDown, true);
+    requestAnimationFrame(() => {
+      if (showSearch) searchRef.current?.focus();
+    });
+    return () => {
+      window.removeEventListener("resize", onReflow);
+      window.removeEventListener("scroll", onReflow, true);
+      window.removeEventListener("keydown", onKeyDown, true);
+    };
+  }, [open, updatePosition, showSearch, options, value]);
+
+  React.useEffect(() => {
+    if (!open) setQuery("");
+  }, [open]);
+
+  React.useEffect(() => {
+    setHighlightIdx((idx) => (filtered.length ? Math.min(idx, filtered.length - 1) : 0));
+  }, [filtered.length]);
+
+  React.useEffect(() => {
+    if (!open) return;
+    const item = listRef.current?.children[highlightIdx] as HTMLElement | undefined;
+    item?.scrollIntoView({ block: "nearest" });
+  }, [open, highlightIdx]);
+
+  const pick = (opt: SelectOption) => {
+    if (opt.disabled) return;
+    onChange(opt.value);
+    setOpen(false);
+    triggerRef.current?.focus();
+  };
+
+  const handleMenuKeyDown = (event: React.KeyboardEvent) => {
+    if (event.key === "ArrowDown") {
+      event.preventDefault();
+      if (!filtered.length) return;
+      setHighlightIdx((idx) => (idx + 1) % filtered.length);
+    } else if (event.key === "ArrowUp") {
+      event.preventDefault();
+      if (!filtered.length) return;
+      setHighlightIdx((idx) => (idx - 1 + filtered.length) % filtered.length);
+    } else if (event.key === "Enter") {
+      event.preventDefault();
+      const target = filtered[highlightIdx];
+      if (target) pick(target);
+    }
+  };
+
+  return (
+    <>
+      <button
+        ref={triggerRef}
+        type="button"
+        role="combobox"
+        aria-expanded={open}
+        aria-haspopup="listbox"
+        aria-label={ariaLabel}
+        disabled={disabled}
+        onClick={() => {
+          if (!disabled) setOpen((v) => !v);
+        }}
+        onKeyDown={(e) => {
+          if (!open && (e.key === "ArrowDown" || e.key === "ArrowUp" || e.key === "Enter" || e.key === " ")) {
+            e.preventDefault();
+            setOpen(true);
+            return;
+          }
+          if (open) handleMenuKeyDown(e);
+        }}
+        className={cn(
+          "inline-flex w-full min-w-0 items-center justify-between gap-1.5 rounded-md border border-line-strong bg-bg text-left text-tx transition-colors outline-none hover:border-tx3/55 focus:border-accent/55 disabled:pointer-events-none disabled:opacity-50",
+          selectSizeCls[size],
+          mono && "font-mono",
+          open && "border-accent/55",
+          className
+        )}
+      >
+        <span className={cn("min-w-0 flex-1 truncate", !selected && "text-tx3")}>
+          {selected ? selected.label : placeholder || tr("请选择")}
+        </span>
+        <ChevronDown
+          size={13}
+          strokeWidth={1.8}
+          className={cn("shrink-0 text-tx3 transition-transform duration-150", open && "rotate-180 text-tx2")}
+        />
+      </button>
+
+      {open &&
+        menuStyle &&
+        createPortal(
+          <>
+            <div
+              className="fixed inset-0 z-[85] cursor-default"
+              onMouseDown={(e) => {
+                e.preventDefault();
+                setOpen(false);
+              }}
+            />
+            <div
+              role="listbox"
+              aria-label={ariaLabel}
+              onKeyDown={handleMenuKeyDown}
+              style={{
+                left: menuStyle.left,
+                width: menuStyle.width,
+                top: menuStyle.top,
+                bottom: menuStyle.bottom,
+              }}
+              className="fixed z-[90] flex flex-col overflow-hidden rounded-lg border border-line-strong bg-elev shadow-[0_18px_42px_-16px_rgba(0,0,0,.65)]"
+            >
+              {showSearch && (
+                <div className="flex items-center gap-1.5 border-b border-line px-2 py-1.5">
+                  <Search size={12} strokeWidth={1.8} className="shrink-0 text-tx3" />
+                  <input
+                    ref={searchRef}
+                    type="text"
+                    value={query}
+                    onChange={(e) => {
+                      setQuery(e.target.value);
+                      setHighlightIdx(0);
+                    }}
+                    placeholder={searchPlaceholder || tr("搜索选项…")}
+                    className="w-full min-w-0 bg-transparent text-[11px] text-tx outline-none placeholder:text-tx3"
+                  />
+                </div>
+              )}
+              <div
+                ref={listRef}
+                style={{ maxHeight: menuStyle.maxHeight }}
+                className="overflow-y-auto overscroll-contain p-1"
+              >
+                {filtered.length === 0 ? (
+                  <div className="px-2.5 py-3 text-center text-[11px] text-tx3">{tr("无匹配项")}</div>
+                ) : (
+                  filtered.map((opt, idx) => {
+                    const isSelected = opt.value === value;
+                    const isActive = idx === highlightIdx;
+                    return (
+                      <button
+                        key={`${opt.value}-${idx}`}
+                        type="button"
+                        role="option"
+                        aria-selected={isSelected}
+                        disabled={opt.disabled}
+                        onMouseEnter={() => setHighlightIdx(idx)}
+                        onMouseDown={(e) => {
+                          e.preventDefault();
+                          pick(opt);
+                        }}
+                        className={cn(
+                          "flex w-full items-center gap-2 rounded-md px-2 py-1.5 text-left text-[11.5px] transition-colors outline-none disabled:opacity-45",
+                          mono && "font-mono text-[11px]",
+                          isSelected
+                            ? "bg-accent/14 font-medium text-tx"
+                            : isActive
+                              ? "bg-accent/9 text-tx"
+                              : "text-tx2 hover:bg-accent/8 hover:text-tx"
+                        )}
+                      >
+                        <span className="min-w-0 flex-1 truncate" title={opt.label}>
+                          {opt.label}
+                        </span>
+                        {isSelected && <Check size={12} strokeWidth={2} className="shrink-0 text-accent" />}
+                      </button>
+                    );
+                  })
+                )}
+              </div>
+            </div>
+          </>,
+          document.body
+        )}
+    </>
   );
 }
 

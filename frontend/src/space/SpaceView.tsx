@@ -197,7 +197,7 @@ export function SpaceView() {
   const parent = parentOf(listing);
 
   return (
-    <div className="min-h-0 flex-1 overflow-auto">
+    <div className="min-h-0 flex-1 overflow-auto [scrollbar-gutter:stable]">
       <div className="mx-auto grid w-full max-w-[1180px] grid-cols-1 gap-3 px-5 py-4 lg:grid-cols-[minmax(0,1.15fr)_minmax(320px,.85fr)] lg:items-start">
         <header className="col-span-full flex flex-wrap items-end gap-3">
           <div>

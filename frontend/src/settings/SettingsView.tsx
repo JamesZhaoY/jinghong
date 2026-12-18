@@ -24,7 +24,7 @@ export function SettingsView() {
   const setTab = useUi((state) => state.setSettingsTab);
 
   return (
-    <div className="min-h-0 flex-1 overflow-auto">
+    <div className="min-h-0 flex-1 overflow-auto [scrollbar-gutter:stable]">
       <div className="mx-auto flex w-full max-w-[1180px] flex-col gap-3 px-5 py-4">
         <header>
           <h2 className="text-[17px] font-semibold tracking-tight">{tr("系统设置")}</h2>

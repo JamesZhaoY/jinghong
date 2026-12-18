@@ -31,7 +31,7 @@ import { copyText, fmtDay, fmtDuration, fmtRelative } from "@/lib/format";
 import type { SourceExecution, SourceParamSpec, SourceParamsSchema, SourceScript } from "@/lib/types";
 import { toast } from "@/stores/toast";
 import { useUi } from "@/stores/ui";
-import { Button, EmptyState, IconButton, Input, Pill, Switch, Textarea } from "@/components/ui/primitives";
+import { Button, EmptyState, IconButton, Input, Pill, Select, Switch, Textarea } from "@/components/ui/primitives";
 import { Dialog, useConfirm } from "@/components/ui/Dialog";
 import { cn } from "@/components/ui/cn";
 import { siteInitial } from "@/vault/vaultMeta";
@@ -1298,18 +1298,14 @@ export function SourcesView() {
                         {useProxy && (
                           <div className="flex items-center gap-2 pt-0.5">
                             <span className="text-[10px] text-tx3">{tr("出口地区")}</span>
-                            <select
+                            <Select
                               value={proxyRegion}
-                              onChange={(e) => setProxyRegion(e.target.value)}
-                              aria-label={tr("出口地区")}
-                              className="h-[26px] flex-1 rounded-md border border-line-strong bg-bg px-2 text-[11px] text-tx outline-none focus:border-accent/55"
-                            >
-                              {regionOptions.map((r) => (
-                                <option key={r.value} value={r.value}>
-                                  {r.label()}
-                                </option>
-                              ))}
-                            </select>
+                              onChange={setProxyRegion}
+                              ariaLabel={tr("出口地区")}
+                              size="sm"
+                              className="flex-1"
+                              options={regionOptions.map((r) => ({ value: r.value, label: r.label() }))}
+                            />
                           </div>
                         )}
                       </div>
@@ -1323,22 +1319,17 @@ export function SourcesView() {
                         </div>
                         {useMail && (
                           <div className="flex flex-wrap items-center gap-1.5 pt-0.5">
-                            <select
+                            <Select
                               value={mailProvider}
-                              onChange={(e) => {
-                                const next = e.target.value;
+                              onChange={(next) => {
                                 setMailProvider(next);
                                 if (next !== "domain" && next !== "any") setMailDomain("");
                               }}
-                              aria-label={tr("系统邮箱通道")}
-                              className="h-[26px] min-w-[120px] flex-1 rounded-md border border-line-strong bg-bg px-2 text-[11px] text-tx outline-none focus:border-accent/55"
-                            >
-                              {MAIL_PROVIDERS.map((p) => (
-                                <option key={p.value} value={p.value}>
-                                  {p.label()}
-                                </option>
-                              ))}
-                            </select>
+                              ariaLabel={tr("系统邮箱通道")}
+                              size="sm"
+                              className="min-w-[120px] flex-1"
+                              options={MAIL_PROVIDERS.map((p) => ({ value: p.value, label: p.label() }))}
+                            />
                             {(mailProvider === "domain" || mailProvider === "any") && (
                               <Input
                                 value={mailDomain}
@@ -1361,21 +1352,18 @@ export function SourcesView() {
                       <span className="text-[11px] font-semibold text-tx">{tr("脚本运行参数（自动识别）")}</span>
                       <Pill tone="idle">{tr("共 {0} 项", detectedParams.length)}</Pill>
                       <span className="flex-1" />
-                      <label className="flex items-center gap-1.5 text-[10.5px] text-tx3">
+                      <div className="flex items-center gap-1.5 text-[10.5px] text-tx3">
                         <span>{tr("超时")}</span>
-                        <select
-                          value={timeoutSec}
-                          onChange={(e) => setTimeoutSec(Number(e.target.value))}
-                          aria-label={tr("超时")}
-                          className="h-[24px] rounded border border-line-strong bg-bg px-1.5 font-mono text-[10.5px] text-tx outline-none"
-                        >
-                          {TIMEOUT_OPTIONS.map((sec) => (
-                            <option key={sec} value={sec}>
-                              {sec}s
-                            </option>
-                          ))}
-                        </select>
-                      </label>
+                        <Select
+                          value={String(timeoutSec)}
+                          onChange={(v) => setTimeoutSec(Number(v))}
+                          ariaLabel={tr("超时")}
+                          size="xs"
+                          mono
+                          className="w-[74px]"
+                          options={TIMEOUT_OPTIONS.map((sec) => ({ value: String(sec), label: `${sec}s` }))}
+                        />
+                      </div>
                     </div>
 
                     {detectedParams.length === 0 ? (
@@ -1433,21 +1421,15 @@ export function SourcesView() {
                                   </span>
                                 </div>
                               ) : spec.type === "choice" && spec.choices.length > 0 && !spec.multiple ? (
-                                <select
+                                <Select
                                   value={typeof val === "string" ? val : ""}
-                                  onChange={(e) =>
-                                    setParamValues((prev) => ({ ...prev, [spec.name]: e.target.value }))
-                                  }
-                                  aria-label={displayKey}
-                                  className="h-[29px] rounded-md border border-line-strong bg-bg px-2 text-[11.5px] text-tx outline-none focus:border-accent/55"
-                                >
-                                  {!spec.required && <option value="">{tr("（默认）")}</option>}
-                                  {spec.choices.map((c) => (
-                                    <option key={c} value={c}>
-                                      {c}
-                                    </option>
-                                  ))}
-                                </select>
+                                  onChange={(v) => setParamValues((prev) => ({ ...prev, [spec.name]: v }))}
+                                  ariaLabel={displayKey}
+                                  options={[
+                                    ...(!spec.required ? [{ value: "", label: tr("（默认）") }] : []),
+                                    ...spec.choices.map((c) => ({ value: c, label: c })),
+                                  ]}
+                                />
                               ) : (
                                 <div className="flex items-center gap-1">
                                   <Input
@@ -1727,20 +1709,21 @@ export function SourcesView() {
                   className="font-mono"
                 />
               </label>
-              <label className="flex flex-col gap-1">
+              <div className="flex flex-col gap-1">
                 <span className="text-[10.5px] text-tx3">{tr("语言")}</span>
-                <select
+                <Select
                   value={editor.language}
-                  onChange={(e) => setEditor({ ...editor, language: e.target.value })}
-                  className="h-[29px] rounded-md border border-line-strong bg-bg px-2 text-[11.5px] text-tx outline-none focus:border-accent/55"
-                >
-                  <option value="python">Python</option>
-                  <option value="bash">Bash</option>
-                  <option value="javascript">JavaScript</option>
-                  <option value="typescript">TypeScript</option>
-                  <option value="other">Other</option>
-                </select>
-              </label>
+                  onChange={(v) => setEditor({ ...editor, language: v })}
+                  ariaLabel={tr("语言")}
+                  options={[
+                    { value: "python", label: "Python" },
+                    { value: "bash", label: "Bash" },
+                    { value: "javascript", label: "JavaScript" },
+                    { value: "typescript", label: "TypeScript" },
+                    { value: "other", label: "Other" },
+                  ]}
+                />
+              </div>
             </div>
 
             <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">

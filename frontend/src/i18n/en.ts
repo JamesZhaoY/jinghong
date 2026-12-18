@@ -1525,4 +1525,7 @@ export const english = {
   "同波并行 ×{0}": "Parallel in wave ×{0}",
   "硬依赖 ×{0}": "Hard deps ×{0}",
   "互斥排队 ×{0}": "Mutex-ordered ×{0}",
+  "请选择": "Select…",
+  "搜索选项…": "Search options…",
+  "无匹配项": "No matching options",
 } as const;

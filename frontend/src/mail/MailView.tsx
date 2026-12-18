@@ -27,6 +27,7 @@ import {
   Panel,
   Pill,
   Segment,
+  Select,
   Switch,
   Textarea,
 } from "@/components/ui/primitives";
@@ -824,7 +825,7 @@ export function MailView() {
   );
 
   return (
-    <div className="min-h-0 flex-1 overflow-auto">
+    <div className="min-h-0 flex-1 overflow-auto [scrollbar-gutter:stable]">
       <div className="mx-auto flex w-full max-w-[1180px] flex-col gap-3 px-5 py-4">
         <header className="flex flex-wrap items-end gap-3">
           <div>
@@ -1415,19 +1416,17 @@ export function MailView() {
               ]}
             />
             {!!masters.length && (
-              <select
+              <Select
                 value={importMaster}
-                onChange={(e) => setImportMaster(e.target.value)}
-                aria-label={tr("绑定 iCloud 主账号")}
-                className="h-[26px] rounded-md border border-line-strong bg-bg px-2 text-[11px] text-tx2"
-              >
-                <option value="">{tr("不绑定主账号")}</option>
-                {masters.map((m) => (
-                  <option key={m.email} value={m.email}>
-                    {m.email}
-                  </option>
-                ))}
-              </select>
+                onChange={setImportMaster}
+                ariaLabel={tr("绑定 iCloud 主账号")}
+                size="sm"
+                className="w-auto min-w-[150px] max-w-[240px]"
+                options={[
+                  { value: "", label: tr("不绑定主账号") },
+                  ...masters.map((m) => ({ value: m.email, label: m.email })),
+                ]}
+              />
             )}
           </div>
         </div>
@@ -1598,13 +1597,12 @@ export function MailView() {
           </div>
 
           <div className="grid gap-2 sm:grid-cols-3">
-            <label className="flex flex-col gap-1 text-[10px] text-tx3 sm:col-span-1">
-              {tr("默认域名")}
+            <div className="flex flex-col gap-1 text-[10px] text-tx3 sm:col-span-1">
+              <span>{tr("默认域名")}</span>
               {domainForm.domains.length > 0 ? (
-                <select
+                <Select
                   value={domainForm.default_domain}
-                  onChange={(e) => {
-                    const nextDom = e.target.value;
+                  onChange={(nextDom) => {
                     setDomainForm((prev) => ({
                       ...prev,
                       default_domain: nextDom,
@@ -1612,14 +1610,10 @@ export function MailView() {
                         prev.enable_random_subdomain && prev.random_subdomain_domains.includes(nextDom),
                     }));
                   }}
-                  className="h-[29px] rounded-md border border-line-strong bg-bg px-2 font-mono text-[11px] text-tx"
-                >
-                  {domainForm.domains.map((dom) => (
-                    <option key={dom} value={dom}>
-                      {dom}
-                    </option>
-                  ))}
-                </select>
+                  ariaLabel={tr("默认域名")}
+                  mono
+                  options={domainForm.domains.map((dom) => ({ value: dom, label: dom }))}
+                />
               ) : (
                 <Input
                   value={domainForm.default_domain}
@@ -1628,7 +1622,7 @@ export function MailView() {
                   className="font-mono"
                 />
               )}
-            </label>
+            </div>
 
             <label className="flex flex-col gap-1 text-[10px] text-tx3">
               {tr("随机名前缀（可选）")}
@@ -1723,13 +1717,12 @@ export function MailView() {
         }
       >
         <div className="mt-3 flex flex-col gap-2">
-          <label className="flex flex-col gap-1 text-[10px] text-tx3">
-            {tr("域名")}
+          <div className="flex flex-col gap-1 text-[10px] text-tx3">
+            <span>{tr("域名")}</span>
             {createAddrProvider && createAddrProvider.domains.length > 0 ? (
-              <select
+              <Select
                 value={createAddrForm.domain}
-                onChange={(e) => {
-                  const nextDom = e.target.value;
+                onChange={(nextDom) => {
                   const canRand = Boolean(createAddrProvider?.random_subdomain_domains.includes(nextDom));
                   setCreateAddrForm((prev) => ({
                     ...prev,
@@ -1737,14 +1730,10 @@ export function MailView() {
                     enable_random_subdomain: prev.enable_random_subdomain && canRand,
                   }));
                 }}
-                className="h-[29px] rounded-md border border-line-strong bg-bg px-2 font-mono text-[11px] text-tx"
-              >
-                {createAddrProvider.domains.map((dom) => (
-                  <option key={dom} value={dom}>
-                    @{dom}
-                  </option>
-                ))}
-              </select>
+                ariaLabel={tr("域名")}
+                mono
+                options={createAddrProvider.domains.map((dom) => ({ value: dom, label: `@${dom}` }))}
+              />
             ) : (
               <Input
                 value={createAddrForm.domain}
@@ -1753,7 +1742,7 @@ export function MailView() {
                 className="font-mono"
               />
             )}
-          </label>
+          </div>
           <label className="flex flex-col gap-1 text-[10px] text-tx3">
             {tr("用户名（可选，留空自动随机）")}
             <Input
