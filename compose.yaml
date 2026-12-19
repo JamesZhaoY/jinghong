@@ -19,14 +19,14 @@ services:
     volumes:
       - ./data/sandbox_root:/sandbox:rw
       - ./data/rea_env:/opt/rea:ro
-      - ./data/camoufox_cache:/opt/camoufox-cache:rw
+      - ./data/camoucat_cache:/opt/camoucat-cache:rw
       - ./data/app_runtime:/opt/jinghong-runtime:ro
     environment:
       DISPLAY: ":99"
       SANDBOX_ROOT: "/sandbox"
       SANDBOX_MAX_BROWSERS: "${SANDBOX_MAX_BROWSERS:-8}"
       REA_HOME: "/opt/rea"
-      XDG_CACHE_HOME: "/opt/camoufox-cache"
+      XDG_CACHE_HOME: "/opt/camoucat-cache"
       JINGHONG_RUNTIME_DIR: "/opt/jinghong-runtime"
       REA_WABT_BIN_DIRECTORY: "/usr/bin"
       PROXY_BROKER_HOST: "proxy-gateway"

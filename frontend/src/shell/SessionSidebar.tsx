@@ -8,7 +8,7 @@ import { toast } from "@/stores/toast";
 import { get } from "@/lib/api";
 import { copyText } from "@/lib/format";
 import type { Folder, RunMeta } from "@/lib/types";
-import { IconButton, Input } from "@/components/ui/primitives";
+import { Button, IconButton, Input } from "@/components/ui/primitives";
 import { Dialog, useConfirm } from "@/components/ui/Dialog";
 import { FolderGroup } from "@/sessions/FolderGroup";
 import { ContextMenu, icons, type MenuAction } from "@/sessions/ContextMenu";
@@ -327,16 +327,16 @@ export function SessionSidebar() {
           {tr("新建任务")}
         </button>
 
-        <label className="flex h-[30px] items-center gap-1.5 rounded-lg border border-line bg-panel2 px-2 text-tx3">
-          <Search size={14} strokeWidth={1.7} />
+        <label className="flex h-[30px] max-sm:h-9 items-center gap-1.5 rounded-lg border border-line bg-panel2 px-2 text-tx3 transition-[border-color,box-shadow] focus-within:border-accent/65 focus-within:shadow-[0_0_0_3px_var(--accent-soft)]">
+          <Search size={14} strokeWidth={1.7} className="shrink-0" />
           <Input
             value={query}
             onChange={(e) => setQuery(e.target.value)}
             placeholder={tr("搜索会话…")}
             aria-label={tr("搜索会话")}
-            className="h-auto border-0 bg-transparent p-0 text-[12px] focus:border-0"
+            className="h-auto max-sm:h-auto border-0 bg-transparent p-0 text-[12px] focus:border-0 focus:shadow-none"
           />
-          <span className="rounded border border-line-strong px-1 py-0.5 font-mono text-[10px] text-tx3">⌘K</span>
+          <span className="shrink-0 rounded border border-line-strong px-1 py-0.5 font-mono text-[10px] text-tx3">⌘K</span>
         </label>
 
         <div role="tablist" aria-label={tr("会话范围")} className="flex gap-0.5 rounded-[7px] border border-line bg-panel2 p-0.5">
@@ -419,12 +419,12 @@ export function SessionSidebar() {
         title={renaming?.kind === "folder" ? tr("重命名目录") : tr("重命名会话")}
         footer={
           <>
-            <button type="button" className="h-7 rounded-[7px] border border-line-strong px-3 text-[11.5px] text-tx2" onClick={() => setRenaming(null)}>
+            <Button size="sm" variant="outline" onClick={() => setRenaming(null)}>
               {tr("取消")}
-            </button>
-            <button type="button" className="h-7 rounded-[7px] bg-accent px-3 text-[11.5px] font-medium text-[color:var(--btn-primary-fg)]" onClick={commitRename}>
+            </Button>
+            <Button size="sm" variant="primary" onClick={commitRename}>
               {tr("保存")}
-            </button>
+            </Button>
           </>
         }
       >
@@ -433,6 +433,7 @@ export function SessionSidebar() {
           value={renaming?.value ?? ""}
           onChange={(e) => setRenaming((r) => (r ? { ...r, value: e.target.value } : r))}
           onKeyDown={(e) => {
+            if (e.nativeEvent.isComposing || e.keyCode === 229) return;
             if (e.key === "Enter") commitRename();
           }}
           className="mt-2"
@@ -446,12 +447,12 @@ export function SessionSidebar() {
         description={tr("目录用于归类会话，可拖拽移动。")}
         footer={
           <>
-            <button type="button" className="h-7 rounded-[7px] border border-line-strong px-3 text-[11.5px] text-tx2" onClick={() => setFolderDialog(false)}>
+            <Button size="sm" variant="outline" onClick={() => setFolderDialog(false)}>
               {tr("取消")}
-            </button>
-            <button type="button" className="h-7 rounded-[7px] bg-accent px-3 text-[11.5px] font-medium text-[color:var(--btn-primary-fg)]" onClick={submitFolder}>
+            </Button>
+            <Button size="sm" variant="primary" onClick={submitFolder}>
               {tr("创建")}
-            </button>
+            </Button>
           </>
         }
       >
@@ -461,6 +462,7 @@ export function SessionSidebar() {
           placeholder={tr("目录名称")}
           onChange={(e) => setFolderName(e.target.value)}
           onKeyDown={(e) => {
+            if (e.nativeEvent.isComposing || e.keyCode === 229) return;
             if (e.key === "Enter") submitFolder();
           }}
           className="mt-2"

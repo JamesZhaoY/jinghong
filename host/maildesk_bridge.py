@@ -34,10 +34,10 @@ from .cf_temp_email import (
     normalize_domain_name,
     parse_cf_timestamp,
 )
+from .mail_site_usage import MailSiteUsageConflictError, normalize_purpose, normalize_site_key, try_parse_legacy_scope_to_site_key
 from .state_db import (
     DEFAULT_ICLOUD_PRIME_URL,
     HostStateStore,
-    normalize_document_site,
     normalize_icloud_prime_url,
     validate_icloud_prime_token,
 )
@@ -823,31 +823,59 @@ class MaildeskScopedGateway:
         return counts
 
     def list_cached_accounts(
-        self, search: str = "", source: str = "", limit: int = 100, offset: int = 0
+        self,
+        search: str = "",
+        source: str = "",
+        limit: int = 100,
+        offset: int = 0,
+        tag_ids: list[str] | None = None,
+        exclude_tag_ids: list[str] | None = None,
     ) -> dict[str, Any]:
         q = search.strip().lower()
         src_filter = source.strip().lower()
         clauses: list[str] = []
         params: list[Any] = []
         if q:
-            clauses.append("(email LIKE ? OR master_email LIKE ? OR label LIKE ?)")
+            clauses.append("(a.email LIKE ? OR a.master_email LIKE ? OR a.label LIKE ?)")
             params.extend([f"%{q}%", f"%{q}%", f"%{q}%"])
         if src_filter in ("hotmail", "microsoft"):
-            clauses.append("source = 'hotmail'")
+            clauses.append("a.source = 'hotmail'")
         elif src_filter == "icloud":
-            clauses.append("source = 'icloud'")
+            clauses.append("a.source = 'icloud'")
         elif src_filter in ("domain", "cf_temp_email", "cloudflare"):
-            clauses.append("source = 'domain'")
+            clauses.append("a.source = 'domain'")
 
-        where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
         with self.store._lock, self.store._connect() as conn:
-            total = int(conn.execute(f"SELECT COUNT(*) FROM mail_accounts {where_sql}", params).fetchone()[0])
+            resolved_inc = self.store.resolve_mail_tag_ids(tag_ids, conn=conn) if tag_ids else []
+            resolved_exc = self.store.resolve_mail_tag_ids(exclude_tag_ids, conn=conn) if exclude_tag_ids else []
+            for tid in resolved_inc:
+                clauses.append(
+                    "EXISTS (SELECT 1 FROM mail_account_tags mat WHERE mat.email = a.email AND mat.tag_id = ?)"
+                )
+                params.append(tid)
+            for tid in resolved_exc:
+                clauses.append(
+                    "NOT EXISTS (SELECT 1 FROM mail_account_tags xat WHERE xat.email = a.email AND xat.tag_id = ?)"
+                )
+                params.append(tid)
+            where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+            total = int(conn.execute(f"SELECT COUNT(*) FROM mail_accounts a {where_sql}", params).fetchone()[0])
             rows = conn.execute(
-                f"SELECT * FROM mail_accounts {where_sql} ORDER BY synced_at DESC, email ASC LIMIT ? OFFSET ?",
+                f"SELECT a.* FROM mail_accounts a {where_sql} ORDER BY a.synced_at DESC, a.email ASC LIMIT ? OFFSET ?",
                 [*params, limit, offset],
             ).fetchall()
 
         accounts = [dict(r) for r in rows]
+        page_emails = [a["email"] for a in accounts]
+        tags_map = self.store.get_mail_tags_map(page_emails)
+        usage_map = self.store.get_mail_usage_summary_map(page_emails)
+        for acc in accounts:
+            em = acc["email"]
+            acc["tags"] = tags_map.get(em, [])
+            acc["usage_summary"] = usage_map.get(
+                em,
+                {"total": 0, "reserved": 0, "registered": 0, "unknown": 0, "failed": 0, "active": 0, "recent_sites": []},
+            )
         domain_providers = self.store.list_cf_temp_email_providers()
         admin_provider_ids = {
             p["id"]
@@ -877,6 +905,7 @@ class MaildeskScopedGateway:
             "counts": self.count_by_kind(),
             "icloud_masters": self.store.list_icloud_masters(),
             "domain_providers": domain_providers,
+            "mail_tags": self.store.list_mail_tags(),
             "accounts": accounts,
         }
 
@@ -1254,6 +1283,7 @@ class MaildeskScopedGateway:
         label: str = "",
         enable_prefix: bool | None = None,
         enable_random_subdomain: bool | None = None,
+        initial_status: str = "ready",
     ) -> dict[str, Any]:
         provider = self.store.get_cf_temp_email_provider(provider_id, include_secrets=True)
         if not provider:
@@ -1298,24 +1328,25 @@ class MaildeskScopedGateway:
             "jwt_enc": self.store.encrypt_secret(created["jwt"]) if created.get("jwt") else "",
         }
         now = time.time()
+        init_st = "pending_lease" if initial_status == "pending_lease" else "ready"
         with self.store._lock:
             self.store.upsert_mailbox_credentials([(addr, cred_payload)])
             with self.store._connect() as conn:
                 conn.execute(
                     """
                     INSERT INTO mail_accounts (email, source, kind, master_email, label, status, last_error, has_token, synced_at)
-                    VALUES (?, 'domain', 'cf_temp_email', ?, ?, 'ready', '', 1, ?)
+                    VALUES (?, 'domain', 'cf_temp_email', ?, ?, ?, '', 1, ?)
                     ON CONFLICT(email) DO UPDATE SET
                         source='domain',
                         kind='cf_temp_email',
                         master_email=excluded.master_email,
                         label=CASE WHEN excluded.label != '' THEN excluded.label ELSE mail_accounts.label END,
-                        status='ready',
+                        status=excluded.status,
                         last_error='',
                         has_token=1,
                         synced_at=excluded.synced_at
                     """,
-                    (addr, provider["host"], final_label, now),
+                    (addr, provider["host"], final_label, init_st, now),
                 )
         self.store.log_audit(
             "mailbox",
@@ -1478,14 +1509,97 @@ class MaildeskScopedGateway:
                     admin_password=str(provider.get("admin_password") or ""),
                     site_password=str(provider.get("site_password") or ""),
                 )
-        deleted = self.store.delete_mailbox(addr)
+        report = self.store.delete_mailbox_with_report(addr)
+        deleted = bool(report["deleted"])
         if deleted or remote_deleted:
             self.store.log_audit(
                 "mailbox",
                 "delete",
-                {"email": addr, "deleted": deleted, "remote_deleted": remote_deleted},
+                {
+                    "email": addr,
+                    "deleted": deleted,
+                    "remote_deleted": remote_deleted,
+                    "preserved_usage_count": report["preserved_usage_count"],
+                },
             )
-        return {"deleted": deleted, "remote_deleted": remote_deleted}
+        out_del: dict[str, Any] = {
+            "deleted": deleted,
+            "remote_deleted": remote_deleted,
+        }
+        if report["preserved_usage_count"] > 0:
+            out_del["preserved_usage_count"] = report["preserved_usage_count"]
+            out_del["active_usage_count"] = report["active_usage_count"]
+        return out_del
+
+    async def _cleanup_race_created_address(self, email: str, provider_id: str, remote_address_id: Any) -> bool:
+        """Delete an auto-created race-loser address ONLY after proving it has no active owner.
+
+        Two-phase: verify ownership and mark `cleanup_pending` BEFORE calling remote delete,
+        and remove local metadata/credentials ONLY AFTER remote cleanup succeeds so failed
+        remote deletions retain local state and `remote_address_id` for manual recovery.
+        """
+        addr = email.strip().lower()
+        clean_pid = str(provider_id or "").strip()
+        remote_cleaned = False
+        try:
+            staged = self.store.stage_unowned_mailbox_for_cleanup(
+                addr,
+                expected_provider_id=clean_pid,
+                expected_remote_address_id=remote_address_id,
+            )
+            if not staged.get("staged"):
+                self.store.log_audit(
+                    "mailbox",
+                    "cleanup_skipped",
+                    {
+                        "email": addr,
+                        "reason": str(staged.get("reason") or "ownership_unverified"),
+                        "provider_id": clean_pid,
+                    },
+                )
+                return False
+
+            verified_rid = staged.get("remote_address_id")
+            if isinstance(verified_rid, int) and not isinstance(verified_rid, bool) and verified_rid > 0:
+                provider = self.store.get_cf_temp_email_provider(provider_id, include_secrets=True)
+                if provider and (provider.get("admin_password") or provider.get("disable_admin_password_check")):
+                    remote_cleaned = await self.cf_client.delete_address_admin(
+                        provider["base_url"],
+                        address_id=verified_rid,
+                        admin_password=str(provider.get("admin_password") or ""),
+                        site_password=str(provider.get("site_password") or ""),
+                    )
+
+            claim = self.store.claim_and_delete_unowned_mailbox(
+                addr,
+                expected_provider_id=clean_pid,
+                expected_remote_address_id=verified_rid,
+            )
+            if not claim.get("deleted"):
+                self.store.log_audit(
+                    "mailbox",
+                    "cleanup_skipped",
+                    {
+                        "email": addr,
+                        "reason": str(claim.get("reason") or "ownership_unverified"),
+                        "provider_id": clean_pid,
+                    },
+                )
+                return False
+            self.store.log_audit(
+                "mailbox",
+                "cleanup",
+                {"email": addr, "reason": "lease_race", "remote_deleted": remote_cleaned},
+            )
+            return True
+        except Exception as exc:
+            self.store.mark_mailbox_cleanup_failed(addr, str(exc))
+            self.store.log_audit(
+                "mailbox",
+                "cleanup_failed",
+                {"email": addr, "reason": "lease_race", "error": str(exc)[:200]},
+            )
+            return False
 
     # --- Atomic Mailbox Leasing ---
     async def lease_address(
@@ -1496,133 +1610,114 @@ class MaildeskScopedGateway:
         specific_email: str = "",
         provider: str = "any",
         domain: str = "",
+        site_key: str = "",
+        purpose: str = "register",
+        include_tag_ids: list[str] | None = None,
+        exclude_tag_ids: list[str] | None = None,
+        run_id: str = "",
+        browser_id: str = "",
+        reuse_existing: bool = True,
     ) -> dict[str, Any]:
-        """Atomically allocate 1 unused email address (`any` | `microsoft` | `icloud` | `domain`) for `target_scope`."""
+        """Atomically allocate 1 unused email address with optional structured `(site_key, purpose)` deduplication."""
         scope = (target_scope or "general").strip().lower()
         prov = (provider or "any").strip().lower()
         raw_domain = (domain or "").strip().lstrip("@")
         req_domain = normalize_domain_name(raw_domain) if raw_domain else ""
         if raw_domain and not req_domain:
             raise ValueError(f"指定的邮箱域名格式无效: {domain}")
-        chosen_email = ""
-        lease_id = ""
-        auto_created = False
+        eff_site_key = normalize_site_key(site_key) if str(site_key or "").strip() else try_parse_legacy_scope_to_site_key(scope)
+        eff_purpose = normalize_purpose(purpose)
+        spec = specific_email.strip().lower()
 
-        if prov in ("domain", "cf_temp_email", "cloudflare") and not specific_email.strip():
-            cf_provider = self._select_auto_create_cf_provider(domain=req_domain)
-            if cf_provider is not None:
-                created = await self.create_cf_email_address(
-                    cf_provider["id"],
-                    domain=req_domain,
-                    label=f"自动租用 · {scope[:24]}",
-                )
-                chosen_email = created["email"]
-                auto_created = True
-
-        src_clause = ""
-        if prov in ("microsoft", "hotmail", "outlook"):
-            src_clause = "AND a.source = 'hotmail'"
-        elif prov == "icloud":
-            src_clause = "AND a.source = 'icloud'"
-        elif prov in ("domain", "cf_temp_email", "cloudflare"):
-            src_clause = "AND a.source = 'domain'"
-
-        domain_clause = "AND a.email LIKE ?" if req_domain else ""
-        query_params: list[Any] = [scope]
-        if req_domain:
-            query_params.insert(0, f"%@{req_domain}")
-
-        if chosen_email:
-            with self.store._lock, self.store._connect() as conn:
-                lease_id = f"mail_{uuid.uuid4().hex[:10]}"
-                conn.execute(
-                    """
-                    INSERT INTO mail_leases (id, email, target_scope, status, leased_at)
-                    VALUES (?, ?, ?, 'leased', ?)
-                    """,
-                    (lease_id, chosen_email, scope, time.time()),
-                )
-        else:
-            # Atomic pool SELECT + INSERT within a single lock & connection to prevent concurrent double-lease.
-            with self.store._lock, self.store._connect() as conn:
-                if specific_email.strip():
-                    chosen_email = specific_email.strip().lower()
-                else:
-                    order_clause = "RANDOM()" if strategy == "random" else "a.email ASC"
-                    now_ts = time.time()
-                    site_key = (normalize_document_site(scope) or scope).strip().lower()
-                    row = conn.execute(
-                        f"""
-                        SELECT a.email FROM mail_accounts a
-                        LEFT JOIN site_resource_stats srs
-                          ON srs.kind = 'mail_domain'
-                         AND srs.resource_key = LOWER(SUBSTR(a.email, INSTR(a.email, '@') + 1))
-                         AND LOWER(srs.site) = LOWER(?)
-                        WHERE a.has_token = 1
-                          AND a.status != 'invalid'
-                          {src_clause}
-                          {domain_clause}
-                          AND NOT EXISTS (
-                              SELECT 1 FROM mail_leases l
-                              WHERE l.email = a.email AND l.target_scope = ? AND l.status != 'released'
-                          )
-                        ORDER BY
-                            CASE WHEN COALESCE(srs.cooldown_until, 0) > ? THEN 1 ELSE 0 END ASC,
-                            COALESCE(srs.consecutive_fails, 0) ASC,
-                            COALESCE(srs.ok_count, 0) DESC,
-                            {order_clause}
-                        LIMIT 1
-                        """,
-                        [site_key, *query_params, now_ts],
-                    ).fetchone()
-                    if row:
-                        chosen_email = row["email"]
-                if chosen_email:
-                    lease_id = f"mail_{uuid.uuid4().hex[:10]}"
-                    conn.execute(
-                        """
-                        INSERT INTO mail_leases (id, email, target_scope, status, leased_at)
-                        VALUES (?, ?, ?, 'leased', ?)
-                        """,
-                        (lease_id, chosen_email, scope, time.time()),
-                    )
-
-        if not chosen_email and prov == "any" and not specific_email.strip():
-            cf_provider = self._select_auto_create_cf_provider(domain=req_domain)
-            if cf_provider is not None:
-                created = await self.create_cf_email_address(
-                    cf_provider["id"],
-                    domain=req_domain,
-                    label=f"自动租用 · {scope[:24]}",
-                )
-                chosen_email = created["email"]
-                auto_created = True
-                with self.store._lock, self.store._connect() as conn:
-                    lease_id = f"mail_{uuid.uuid4().hex[:10]}"
-                    conn.execute(
-                        """
-                        INSERT INTO mail_leases (id, email, target_scope, status, leased_at)
-                        VALUES (?, ?, ?, 'leased', ?)
-                        """,
-                        (lease_id, chosen_email, scope, time.time()),
-                    )
-
-        if not chosen_email or not lease_id:
-            raise RuntimeError(
-                f"邮箱库中暂无可用的未占用邮箱（分类: {prov}，作用域: {scope}），请先在「邮箱管理」导入账号或配置域名邮箱服务。"
-            )
-
-        self.store.log_audit(
-            "mailbox",
-            "lease",
-            {"lease_id": lease_id, "email": chosen_email, "scope": scope, "auto_created": auto_created},
+        # First: ALWAYS try same-run resume and idle local pool allocation atomically inside SQLite
+        # (never holds a DB lock during external calls). External auto-creation runs only when exhausted.
+        res = self.store.acquire_mail_lease_atomic(
+            target_scope=scope,
+            site_key=eff_site_key,
+            purpose=eff_purpose,
+            strategy=strategy,
+            specific_email=spec,
+            provider=prov,
+            domain=req_domain,
+            include_tag_ids=include_tag_ids,
+            exclude_tag_ids=exclude_tag_ids,
+            run_id=run_id,
+            browser_id=browser_id,
+            reuse_existing=reuse_existing,
         )
-        return {
-            "lease_id": lease_id,
-            "email": chosen_email,
-            "target_scope": scope,
-            "auto_created": auto_created,
-        }
+        if not res.get("exhausted"):
+            res.pop("exhausted", None)
+            if res.get("first_allocated"):
+                self.store.log_audit(
+                    "mailbox",
+                    "lease",
+                    {
+                        "lease_id": res["lease_id"],
+                        "usage_id": res.get("usage_id", ""),
+                        "email": res["email"],
+                        "scope": scope,
+                        "site_key": res.get("site_key", ""),
+                        "purpose": res.get("purpose", ""),
+                        "auto_created": False,
+                    },
+                )
+            return res
+
+        # External auto-creation runs OUTSIDE any DB transaction; uniqueness is enforced in the subsequent
+        # short `BEGIN IMMEDIATE` transaction, with best-effort cleanup if a concurrent race wins.
+        # Never auto-create an untagged address when caller explicitly required `include_tag_ids`.
+        if prov in ("any", "domain", "cf_temp_email", "cloudflare") and not spec and not include_tag_ids:
+            cf_provider = self._select_auto_create_cf_provider(domain=req_domain)
+            if cf_provider is not None:
+                created = await self.create_cf_email_address(
+                    cf_provider["id"],
+                    domain=req_domain,
+                    label=f"自动租用 · {(eff_site_key or scope)[:24]}",
+                    initial_status="pending_lease",
+                )
+                created_email = created["email"]
+                try:
+                    res = self.store.acquire_mail_lease_atomic(
+                        target_scope=scope,
+                        site_key=eff_site_key,
+                        purpose=eff_purpose,
+                        strategy=strategy,
+                        candidate_email=created_email,
+                        provider=prov,
+                        domain=req_domain,
+                        include_tag_ids=include_tag_ids,
+                        exclude_tag_ids=exclude_tag_ids,
+                        run_id=run_id,
+                        browser_id=browser_id,
+                        auto_created=True,
+                        reuse_existing=False,
+                    )
+                except MailSiteUsageConflictError:
+                    await self._cleanup_race_created_address(
+                        created_email, cf_provider["id"], created.get("address_id")
+                    )
+                    raise
+                if not res.get("exhausted"):
+                    res.pop("exhausted", None)
+                    self.store.log_audit(
+                        "mailbox",
+                        "lease",
+                        {
+                            "lease_id": res["lease_id"],
+                            "usage_id": res.get("usage_id", ""),
+                            "email": res["email"],
+                            "scope": scope,
+                            "site_key": res.get("site_key", ""),
+                            "purpose": res.get("purpose", ""),
+                            "auto_created": True,
+                        },
+                    )
+                    return res
+
+        site_hint = f"站点: {eff_site_key}，用途: {eff_purpose}" if eff_site_key else f"作用域: {scope}（未启用站点防重）"
+        raise RuntimeError(
+            f"邮箱库中暂无可用的未占用邮箱（分类: {prov}，{site_hint}）。请检查标签筛选条件、核实待确认占用记录，或在「邮箱管理」导入账号/配置域名邮箱服务。"
+        )
 
     # --- Engine 1: Native Microsoft Graph OAuth2 Token Exchange & Mail Reading ---
     def _get_ms_lock(self, email_addr: str) -> asyncio.Lock:

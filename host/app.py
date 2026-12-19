@@ -34,7 +34,7 @@ from .agent_orchestrator import (
 from .app_updater import AppReleaseChecker, read_app_version
 from .auth import AuthManager, FAILURE_DELAY, auth_disabled, client_key, request_ip
 from .backup_manager import BackupRestoreError, export_encrypted_backup, import_encrypted_backup
-from .camoufox_provisioner import CamoufoxProvisioner
+from .camoucat_provisioner import CamoucatProvisioner
 from .cf_temp_email import CfTempEmailError
 from .changelog import read_changelog
 from .chat_uploads import (
@@ -49,10 +49,13 @@ from .chat_uploads import (
 )
 from .docker_manager import DockerSandboxManager
 from .document_parser import parse_builtin_document
+from .feishu_app import FeishuCallbackService, FeishuLongConnectionManager
 from .llm_gateway import UnifiedLLMGateway, _scrub_keys_from_text
 from .log_utils import log_exception
 from .maildesk_bridge import MaildeskScopedGateway
+from .mail_site_usage import MailSiteUsageConflictError
 from .notifications import NotificationError
+from .watchdog import SystemWatchdog
 from .rea_provisioner import ReaProvisioner
 from .remote_approval import RemoteApprovalManager, render_mobile_approval_html
 from .source_params import inspect_source_parameters
@@ -486,6 +489,8 @@ class ProviderPayload(BaseModel):
     is_default: bool = False
     is_vision: bool = False
     is_utility: bool | None = None
+    reasoning_effort: str = ""
+    reasoning_efforts: list[str] = Field(default_factory=list)
 
 
 class ProviderFetchModelsPayload(BaseModel):
@@ -535,6 +540,41 @@ class MailLeasePayload(BaseModel):
     specific_email: str = ""
     provider: str = "any"
     domain: str = ""
+    site_key: str = ""
+    purpose: str = "register"
+    include_tag_ids: list[str] = Field(default_factory=list)
+    exclude_tag_ids: list[str] = Field(default_factory=list)
+    run_id: str = ""
+    browser_id: str = ""
+
+
+class MailTagCreatePayload(BaseModel):
+    name: str
+    color: str = "slate"
+    sort_order: int = 0
+
+
+class MailTagUpdatePayload(BaseModel):
+    name: str | None = None
+    color: str | None = None
+    sort_order: int | None = None
+
+
+class MailAccountTagsSetPayload(BaseModel):
+    tag_ids: list[str] = Field(default_factory=list)
+
+
+class MailAccountTagsBatchPayload(BaseModel):
+    emails: list[str] = Field(default_factory=list)
+    add_tag_ids: list[str] = Field(default_factory=list)
+    remove_tag_ids: list[str] = Field(default_factory=list)
+
+
+class MailSiteUsageReportPayload(BaseModel):
+    status: str
+    run_id: str = ""
+    evidence: str = ""
+    note: str = ""
 
 
 class MailQueryPayload(BaseModel):
@@ -932,7 +972,8 @@ def create_workbench_app(data_dir: Path | None = None) -> FastAPI:
     hub = EventHub()
     docker_mgr = DockerSandboxManager(store=store)
     mail_gw = MaildeskScopedGateway(store=store)
-    llm_gw = UnifiedLLMGateway()
+    watchdog = SystemWatchdog(store=store)
+    llm_gw = UnifiedLLMGateway(watchdog=watchdog)
     remote_approval = RemoteApprovalManager(signing_key=store._vault_master_key)
     orchestrator = AgentOrchestrator(
         store=store,
@@ -940,9 +981,20 @@ def create_workbench_app(data_dir: Path | None = None) -> FastAPI:
         mail_gw=mail_gw,
         llm_gw=llm_gw,
         event_broadcaster=hub.emit,
+        watchdog=watchdog,
     )
     remote_approval.bind_orchestrator(orchestrator)
     orchestrator.notifier._action_url_builder = remote_approval.build_action_url
+    orchestrator.notifier._card_context_builder = remote_approval.build_card_context
+    feishu_callback = FeishuCallbackService(
+        remote_approval=remote_approval,
+        store=store,
+        orchestrator=orchestrator,
+    )
+    feishu_ws = FeishuLongConnectionManager(
+        config_loader=lambda: store.get_notification_settings(include_secrets=True),
+        callback_service=feishu_callback,
+    )
     source_runner = SourceExecutionRunner(
         store=store,
         docker_mgr=docker_mgr,
@@ -951,7 +1003,7 @@ def create_workbench_app(data_dir: Path | None = None) -> FastAPI:
         notifier=orchestrator.notifier,
     )
     rea_provisioner = ReaProvisioner(store.data_dir)
-    camoufox_provisioner = CamoufoxProvisioner(store.data_dir, docker_mgr=docker_mgr)
+    camoucat_provisioner = CamoucatProvisioner(store.data_dir, docker_mgr=docker_mgr)
     app_updater = AppReleaseChecker(
         PROJECT_ROOT,
         data_dir=store.data_dir,
@@ -970,9 +1022,11 @@ def create_workbench_app(data_dir: Path | None = None) -> FastAPI:
         store.mark_stale_source_executions_stopped()
         orchestrator.recover_interrupted_runs()
         source_runner.start_scheduler()
+        await feishu_ws.reconcile()
         try:
             yield
         finally:
+            await feishu_ws.stop()
             await source_runner.shutdown()
             await orchestrator.notifier.aclose()
             if novnc_http_client is not None:
@@ -983,14 +1037,25 @@ def create_workbench_app(data_dir: Path | None = None) -> FastAPI:
     app.state.store = store
     app.state.docker_mgr = docker_mgr
     app.state.mail_gw = mail_gw
+    app.state.watchdog = watchdog
     app.state.llm_gw = llm_gw
     app.state.orchestrator = orchestrator
     app.state.source_runner = source_runner
     app.state.rea_provisioner = rea_provisioner
-    app.state.camoufox_provisioner = camoufox_provisioner
+    app.state.camoucat_provisioner = camoucat_provisioner
     app.state.app_updater = app_updater
+    bg_tasks: set[asyncio.Task[Any]] = set()
+    app.state._bg_tasks = bg_tasks
+
+    def _spawn_bg_task(coro: Any) -> asyncio.Task[Any]:
+        t = asyncio.create_task(coro)
+        bg_tasks.add(t)
+        t.add_done_callback(bg_tasks.discard)
+        return t
     app.state.auth = auth
     app.state.remote_approval = remote_approval
+    app.state.feishu_callback = feishu_callback
+    app.state.feishu_ws = feishu_ws
 
     # --- Authentication (session cookie issued by /api/auth/login) ---
     def _secure(request: Request) -> bool:
@@ -1115,7 +1180,7 @@ def create_workbench_app(data_dir: Path | None = None) -> FastAPI:
         docker_st = await docker_mgr.health()
         mail_counts = mail_gw.count_by_kind()
         cf_st, rea_st = await asyncio.gather(
-            camoufox_provisioner.status_async(),
+            camoucat_provisioner.status_async(),
             rea_provisioner.status_async(),
         )
         return {
@@ -1127,8 +1192,8 @@ def create_workbench_app(data_dir: Path | None = None) -> FastAPI:
             "providers_count": len(store.list_providers()),
             "proxies_count": len(store.list_proxies()),
             "runtimes": {
-                "camoufox_installed": bool(cf_st.get("installed")),
-                "camoufox_update_available": bool(cf_st.get("update_available")),
+                "camoucat_installed": bool(cf_st.get("installed")),
+                "camoucat_update_available": bool(cf_st.get("update_available")),
                 "rea_installed": bool(rea_st.get("installed")),
                 "rea_update_available": bool(rea_st.get("update_available")),
                 "ready_count": int(bool(cf_st.get("installed"))) + int(bool(rea_st.get("installed"))),
@@ -1141,7 +1206,21 @@ def create_workbench_app(data_dir: Path | None = None) -> FastAPI:
     @app.put("/api/system/settings")
     async def update_settings(patch: dict[str, Any]) -> dict[str, Any]:
         try:
-            return {"settings": store.update_settings(patch)}
+            if not isinstance(patch, dict):
+                raise ValueError("配置参数须为 JSON 对象")
+            wd_keys = {k: v for k, v in patch.items() if str(k).startswith("watchdog_")}
+            other_keys = {k: v for k, v in patch.items() if not str(k).startswith("watchdog_")}
+            if wd_keys:
+                from .watchdog.policy import validate_config_patch
+
+                validate_config_patch(wd_keys, actor="host_api")
+            if other_keys:
+                store.update_settings(other_keys)
+            if wd_keys:
+                await asyncio.to_thread(watchdog.update_config, wd_keys, actor="host_api")
+            return {"settings": store.get_settings()}
+        except PermissionError as exc:
+            raise HTTPException(status_code=403, detail=str(exc)) from exc
         except (ValueError, YesCaptchaError) as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
@@ -1238,6 +1317,26 @@ def create_workbench_app(data_dir: Path | None = None) -> FastAPI:
         except (ValueError, KeyError) as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
+    @app.post("/api/public/feishu/callback")
+    async def feishu_card_callback(request: Request) -> JSONResponse:
+        ip = request_ip(request)
+        if not remote_approval.check_rate_limit(ip, bucket="feishu"):
+            return JSONResponse({"detail": "请求过于频繁，请稍后再试"}, status_code=429)
+        content_len = request.headers.get("content-length") or ""
+        if content_len.isdigit() and int(content_len) > 1024 * 1024:
+            return JSONResponse({"detail": "请求体过大"}, status_code=413)
+        raw_body = await request.body()
+        if len(raw_body) > 1024 * 1024:
+            return JSONResponse({"detail": "请求体过大"}, status_code=413)
+        cfg = store.get_notification_settings(include_secrets=True)
+        status_code, resp_body = await feishu_callback.handle_http_callback(
+            raw_body,
+            dict(request.headers),
+            cfg,
+            client_ip=ip,
+        )
+        return JSONResponse(resp_body, status_code=status_code)
+
     @app.post("/api/system/yescaptcha/test")
     async def yescaptcha_test(payload: YesCaptchaTestPayload | None = None) -> dict[str, Any]:
         settings = store.get_settings()
@@ -1277,14 +1376,25 @@ def create_workbench_app(data_dir: Path | None = None) -> FastAPI:
 
     @app.get("/api/system/notifications")
     async def get_notifications() -> dict[str, Any]:
-        return {"notifications": store.get_notification_settings(include_secrets=False)}
+        return {
+            "notifications": store.get_notification_settings(include_secrets=False),
+            "feishu_ws_status": feishu_ws.status(),
+        }
 
     @app.put("/api/system/notifications")
     async def update_notifications(patch: dict[str, Any]) -> dict[str, Any]:
         try:
-            return {"notifications": store.update_notification_settings(patch)}
+            updated = store.update_notification_settings(patch)
         except (ValueError, NotificationError) as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
+        await feishu_ws.reconcile()
+        return {"notifications": updated, "feishu_ws_status": feishu_ws.status()}
+
+    @app.post("/api/system/notifications/feishu/reconnect")
+    async def reconnect_feishu_ws() -> dict[str, Any]:
+        await feishu_ws.stop()
+        await feishu_ws.reconcile()
+        return {"ok": True, "feishu_ws_status": feishu_ws.status()}
 
     @app.post("/api/system/notifications/test")
     async def test_notifications(payload: dict[str, Any] | None = None) -> dict[str, Any]:
@@ -1310,24 +1420,59 @@ def create_workbench_app(data_dir: Path | None = None) -> FastAPI:
             offset=offset,
         )
 
+    # --- System Watchdog Policy & Redacted Ledger (Auth-protected; never exposed to model tools) ---
+    @app.get("/api/system/watchdog/status")
+    async def get_watchdog_status() -> dict[str, Any]:
+        return await asyncio.to_thread(watchdog.status)
+
+    @app.put("/api/system/watchdog/config")
+    async def update_watchdog_config(patch: dict[str, Any]) -> dict[str, Any]:
+        try:
+            return await asyncio.to_thread(watchdog.update_config, patch, actor="host_api")
+        except PermissionError as exc:
+            raise HTTPException(status_code=403, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.get("/api/system/watchdog/ledger")
+    async def get_watchdog_ledger(
+        direction: str = "",
+        action: str = "",
+        rule_id: str = "",
+        run_id: str = "",
+        q: str = "",
+        limit: int = 50,
+        offset: int = 0,
+    ) -> dict[str, Any]:
+        return await asyncio.to_thread(
+            watchdog.list_ledger,
+            direction=direction,
+            action=action,
+            rule_id=rule_id,
+            run_id=run_id,
+            query=q,
+            limit=limit,
+            offset=offset,
+        )
+
     @app.post("/api/system/docker/up")
     async def docker_up(build: bool = False) -> dict[str, Any]:
         return await docker_mgr.compose_up(build=build)
 
-    # --- On-Demand Runtimes (Camoufox Browser + REA, persisted in data/ volumes, never baked into images) ---
-    @app.get("/api/system/camoufox/status")
-    async def camoufox_status() -> dict[str, Any]:
-        return await camoufox_provisioner.status_async()
+    # --- On-Demand Runtimes (Camoucat Browser + REA, persisted in data/ volumes, never baked into images) ---
+    @app.get("/api/system/camoucat/status")
+    async def camoucat_status() -> dict[str, Any]:
+        return await camoucat_provisioner.status_async()
 
-    @app.post("/api/system/camoufox/install")
-    async def camoufox_install(payload: RuntimeInstallPayload | None = None) -> dict[str, Any]:
+    @app.post("/api/system/camoucat/install")
+    async def camoucat_install(payload: RuntimeInstallPayload | None = None) -> dict[str, Any]:
         ver = payload.version if payload else ""
         mode = payload.mode if payload else "install"
-        return camoufox_provisioner.start_install(version_tag=ver, mode=mode)
+        return camoucat_provisioner.start_install(version_tag=ver, mode=mode)
 
-    @app.post("/api/system/camoufox/repair")
-    async def camoufox_repair() -> dict[str, Any]:
-        return await camoufox_provisioner.repair_async()
+    @app.post("/api/system/camoucat/repair")
+    async def camoucat_repair() -> dict[str, Any]:
+        return await camoucat_provisioner.repair_async()
 
     @app.get("/api/system/rea/status")
     async def rea_status() -> dict[str, Any]:
@@ -1383,10 +1528,10 @@ def create_workbench_app(data_dir: Path | None = None) -> FastAPI:
     async def runtimes_check_updates() -> dict[str, Any]:
         app_st, cf, rea = await asyncio.gather(
             app_updater.check_update_async(),
-            camoufox_provisioner.check_update_async(),
+            camoucat_provisioner.check_update_async(),
             rea_provisioner.check_update_async(),
         )
-        return {"app": app_st, "camoufox": cf, "rea": rea}
+        return {"app": app_st, "camoucat": cf, "rea": rea}
 
     @app.get("/api/system/rea/log")
     async def rea_log() -> dict[str, Any]:
@@ -1972,6 +2117,8 @@ def create_workbench_app(data_dir: Path | None = None) -> FastAPI:
                 is_default=payload.is_default,
                 is_vision=payload.is_vision,
                 is_utility=payload.is_utility,
+                reasoning_effort=payload.reasoning_effort,
+                reasoning_efforts=payload.reasoning_efforts,
             )
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
@@ -2156,9 +2303,149 @@ def create_workbench_app(data_dir: Path | None = None) -> FastAPI:
     # --- Built-in Dual-Mailbox Manager (Microsoft Graph OAuth2 + iCloud IMAP / Pickup / Prime) ---
     @app.get("/api/mail/accounts")
     async def mail_list_accounts(
-        search: str = "", source: str = "", limit: int = 100, offset: int = 0
+        search: str = "",
+        source: str = "",
+        limit: int = 100,
+        offset: int = 0,
+        tag_id: str = "",
+        tag_ids: str = "",
+        exclude_tag_ids: str = "",
     ) -> dict[str, Any]:
-        return mail_gw.list_cached_accounts(search=search, source=source, limit=limit, offset=offset)
+        inc_list = [x.strip() for x in f"{tag_id},{tag_ids}".split(",") if x.strip()]
+        exc_list = [x.strip() for x in exclude_tag_ids.split(",") if x.strip()]
+        try:
+            return mail_gw.list_cached_accounts(
+                search=search,
+                source=source,
+                limit=limit,
+                offset=offset,
+                tag_ids=inc_list or None,
+                exclude_tag_ids=exc_list or None,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.get("/api/mail/tags")
+    async def mail_list_tags() -> dict[str, Any]:
+        return {"tags": store.list_mail_tags()}
+
+    @app.post("/api/mail/tags")
+    async def mail_create_tag(payload: MailTagCreatePayload) -> dict[str, Any]:
+        try:
+            return {"tag": store.create_mail_tag(payload.name, color=payload.color, sort_order=payload.sort_order)}
+        except ValueError as exc:
+            msg = str(exc)
+            code = 409 if "已存在" in msg else 400
+            raise HTTPException(status_code=code, detail=msg) from exc
+
+    @app.put("/api/mail/tags/{tag_id}")
+    async def mail_update_tag(tag_id: str, payload: MailTagUpdatePayload) -> dict[str, Any]:
+        try:
+            return {
+                "tag": store.update_mail_tag(
+                    tag_id,
+                    name=payload.name,
+                    color=payload.color,
+                    sort_order=payload.sort_order,
+                )
+            }
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except ValueError as exc:
+            msg = str(exc)
+            code = 409 if "已存在" in msg else 400
+            raise HTTPException(status_code=code, detail=msg) from exc
+
+    @app.delete("/api/mail/tags/{tag_id}")
+    async def mail_delete_tag(tag_id: str) -> dict[str, Any]:
+        try:
+            return store.delete_mail_tag(tag_id)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.post("/api/mail/accounts/tags/batch")
+    async def mail_batch_update_account_tags(payload: MailAccountTagsBatchPayload) -> dict[str, Any]:
+        try:
+            return store.batch_update_mail_account_tags(
+                emails=payload.emails,
+                add_tag_ids=payload.add_tag_ids,
+                remove_tag_ids=payload.remove_tag_ids,
+            )
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.put("/api/mail/accounts/{email:path}/tags")
+    async def mail_set_account_tags(email: str, payload: MailAccountTagsSetPayload) -> dict[str, Any]:
+        try:
+            tags = store.set_mail_account_tags(email, payload.tag_ids)
+            return {"email": email.strip().lower(), "tags": tags}
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.get("/api/mail/site-usages")
+    async def mail_list_site_usages(
+        email: str = "",
+        site_key: str = "",
+        purpose: str = "",
+        status: str = "",
+        run_id: str = "",
+        limit: int = 60,
+        offset: int = 0,
+    ) -> dict[str, Any]:
+        try:
+            return store.list_mail_site_usages(
+                email=email,
+                site_key=site_key,
+                purpose=purpose,
+                status=status,
+                run_id=run_id,
+                limit=limit,
+                offset=offset,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.get("/api/mail/accounts/{email:path}/site-usages")
+    async def mail_get_account_site_usages(email: str, limit: int = 60, offset: int = 0) -> dict[str, Any]:
+        addr = email.strip().lower()
+        listing = store.list_mail_site_usages(email=addr, limit=limit, offset=offset)
+        return {**listing, "email": addr, "counts": store.count_mail_site_usages(addr)}
+
+    @app.post("/api/mail/site-usages/{usage_id}/report")
+    async def mail_report_site_usage(usage_id: str, payload: MailSiteUsageReportPayload) -> dict[str, Any]:
+        try:
+            return store.report_mail_site_usage(
+                usage_id=usage_id,
+                status=payload.status,
+                run_id=payload.run_id,
+                actor="operator",
+                evidence=payload.evidence,
+                note=payload.note,
+                allow_manual_override=True,
+            )
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except PermissionError as exc:
+            raise HTTPException(status_code=403, detail=str(exc)) from exc
+        except MailSiteUsageConflictError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.post("/api/mail/leases/{lease_id}/release")
+    async def mail_release_temp_lease(lease_id: str) -> dict[str, Any]:
+        try:
+            return store.release_mail_lease(lease_id)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     @app.post("/api/mail/import")
     async def mail_import_accounts(payload: MailImportPayload) -> dict[str, Any]:
@@ -2349,7 +2636,15 @@ def create_workbench_app(data_dir: Path | None = None) -> FastAPI:
                 specific_email=payload.specific_email,
                 provider=payload.provider,
                 domain=payload.domain,
+                site_key=payload.site_key,
+                purpose=payload.purpose,
+                include_tag_ids=payload.include_tag_ids or None,
+                exclude_tag_ids=payload.exclude_tag_ids or None,
+                run_id=payload.run_id,
+                browser_id=payload.browser_id,
             )
+        except MailSiteUsageConflictError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
         except Exception as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
@@ -2490,6 +2785,15 @@ def create_workbench_app(data_dir: Path | None = None) -> FastAPI:
             if eff_rid:
                 actual_sid = str(res.get("session_id") or sid) if isinstance(res, dict) else sid
                 orchestrator.mark_browser_opened(eff_rid, eff_bid, session_id=actual_sid)
+                has_known_run = eff_rid in orchestrator.active_runs or store.get_agent_run_meta(eff_rid) is not None
+                if has_known_run and isinstance(res, dict) and res.get("running"):
+                    async def _capture_initial_preview(rid_val: str = eff_rid, bid_val: str = eff_bid) -> None:
+                        try:
+                            await orchestrator.refresh_browser_preview(rid_val, browser_id=bid_val)
+                        except Exception:
+                            pass
+
+                    _spawn_bg_task(_capture_initial_preview())
             return res
         except Exception as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
@@ -3108,6 +3412,8 @@ def create_workbench_app(data_dir: Path | None = None) -> FastAPI:
                 selected=payload.selected,
                 custom_text=payload.custom_text,
             )
+        except ValueError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
         except KeyError as exc:
             detail = str(exc.args[0]) if exc.args else "Not found"
             raise HTTPException(status_code=404, detail=detail) from exc
@@ -3197,7 +3503,7 @@ def create_workbench_app(data_dir: Path | None = None) -> FastAPI:
                                 await upstream.send(msg["bytes"])
                             elif msg.get("text") is not None:
                                 await upstream.send(msg["text"])
-                    except WebSocketDisconnect:
+                    except (WebSocketDisconnect, websockets.exceptions.ConnectionClosed):
                         pass
                     except Exception as exc:
                         log_exception("proxy_novnc_websocket: client->upstream relay", exc)
@@ -3209,6 +3515,8 @@ def create_workbench_app(data_dir: Path | None = None) -> FastAPI:
                                 await ws.send_bytes(data)
                             else:
                                 await ws.send_text(data)
+                    except (WebSocketDisconnect, websockets.exceptions.ConnectionClosed):
+                        pass
                     except Exception as exc:
                         log_exception("proxy_novnc_websocket: upstream->client relay", exc)
 
@@ -3233,7 +3541,7 @@ def create_workbench_app(data_dir: Path | None = None) -> FastAPI:
 <html lang="zh-CN">
 <head>
   <meta charset="utf-8" />
-  <title>Camoufox Live Stage</title>
+  <title>Camoucat Live Stage</title>
   <style>
     html, body {
       margin: 0; padding: 0; width: 100%; height: 100%;
@@ -3287,6 +3595,11 @@ def create_workbench_app(data_dir: Path | None = None) -> FastAPI:
     let scaleMode = 'fit';
     let qualityMode = resolveQuality(initParams.get('quality'));
     let autoRetryTimer = null;
+    let retryAttempt = 0;
+    let connState = 'disconnected';
+    let lastDisconnectClean = false;
+    const MAX_AUTO_RETRIES = 8;
+    const RETRY_DELAYS_MS = [500, 1000, 1500, 2200, 3500, 5000];
     const screenEl = document.getElementById('screen');
     const banner = document.getElementById('banner');
     const msgEl = document.getElementById('msg');
@@ -3320,48 +3633,75 @@ def create_workbench_app(data_dir: Path | None = None) -> FastAPI:
       } catch (_) {}
     }
 
-    function connect() {
+    function connect(resetBackoff = false) {
       clearTimeout(autoRetryTimer);
+      autoRetryTimer = null;
+      if (resetBackoff) retryAttempt = 0;
       if (rfb) {
         try { rfb.disconnect(); } catch (_) {}
         rfb = null;
       }
+      connState = 'connecting';
+      lastDisconnectClean = false;
       banner.classList.remove('hidden');
       retryBtn.style.display = 'none';
       msgEl.textContent = '正在连接实时画面...';
+      notifyParent({ type: 'novnc_state', state: 'connecting', scaleMode, qualityMode });
       const proto = location.protocol === 'https:' ? 'wss' : 'ws';
       const sid = new URLSearchParams(location.search).get('session_id') || '';
       const wsQs = sid ? `?session_id=${encodeURIComponent(sid)}` : '';
       const wsUrl = `${proto}://${location.host}/novnc/websockify${wsQs}`;
       const preset = QUALITY_PRESETS[resolveQuality(qualityMode)];
-      rfb = new RFB(screenEl, wsUrl, { wsProtocols: ['binary'] });
+      const curRfb = new RFB(screenEl, wsUrl, { wsProtocols: ['binary'] });
+      rfb = curRfb;
       try {
-        rfb.qualityLevel = preset.qualityLevel;
-        rfb.compressionLevel = preset.compressionLevel;
+        curRfb.qualityLevel = preset.qualityLevel;
+        curRfb.compressionLevel = preset.compressionLevel;
       } catch (_) {}
-      rfb.scaleViewport = scaleMode === 'fit';
-      rfb.clipViewport = false;
-      rfb.background = '#0f0f12';
-      rfb.focusOnClick = true;
+      curRfb.scaleViewport = scaleMode === 'fit';
+      curRfb.clipViewport = false;
+      curRfb.background = '#0f0f12';
+      curRfb.focusOnClick = true;
 
-      rfb.addEventListener('connect', () => {
+      curRfb.addEventListener('connect', () => {
+        if (rfb !== curRfb) return;
+        retryAttempt = 0;
+        connState = 'connected';
         banner.classList.add('hidden');
         notifyParent({ type: 'novnc_state', state: 'connected', scaleMode, qualityMode });
       });
 
-      rfb.addEventListener('disconnect', (e) => {
+      curRfb.addEventListener('disconnect', (e) => {
+        if (rfb !== curRfb) return;
+        connState = 'disconnected';
+        lastDisconnectClean = Boolean(e.detail && e.detail.clean);
         banner.classList.remove('hidden');
-        notifyParent({ type: 'novnc_state', state: 'disconnected', clean: Boolean(e.detail?.clean) });
-        if (e.detail && e.detail.clean) {
+        notifyParent({ type: 'novnc_state', state: 'disconnected', clean: lastDisconnectClean });
+        if (lastDisconnectClean) {
           msgEl.textContent = '实时画面连接已关闭';
           retryBtn.style.display = 'inline-block';
-        } else {
-          msgEl.textContent = '连接中断，正在尝试自动重连...';
+        } else if (retryAttempt >= MAX_AUTO_RETRIES) {
+          msgEl.textContent = '连接已断开，请确认浏览器仍在运行后点击重连';
           retryBtn.style.display = 'inline-block';
-          autoRetryTimer = setTimeout(connect, 2200);
+        } else {
+          retryBtn.style.display = 'inline-block';
+          if (!document.hidden) {
+            const delay = RETRY_DELAYS_MS[Math.min(retryAttempt, RETRY_DELAYS_MS.length - 1)];
+            retryAttempt += 1;
+            msgEl.textContent = `连接中断，正在尝试自动重连（${retryAttempt}/${MAX_AUTO_RETRIES}）...`;
+            autoRetryTimer = setTimeout(() => connect(false), delay);
+          } else {
+            msgEl.textContent = '连接中断，切回页面后将自动重连';
+          }
         }
       });
     }
+
+    document.addEventListener('visibilitychange', () => {
+      if (!document.hidden && connState === 'disconnected' && !lastDisconnectClean) {
+        connect(true);
+      }
+    });
 
     window.addEventListener('message', (ev) => {
       if (!location.origin || location.origin === 'null' || ev.origin !== location.origin || ev.source !== window.parent) return;
@@ -3372,14 +3712,14 @@ def create_workbench_app(data_dir: Path | None = None) -> FastAPI:
         applyQuality(d.quality);
         notifyParent({ type: 'novnc_quality', qualityMode });
       } else if (d.type === 'reconnect') {
-        connect();
+        connect(true);
       } else if (d.type === 'focus' && rfb) {
         rfb.focus();
       }
     });
 
-    retryBtn.addEventListener('click', connect);
-    connect();
+    retryBtn.addEventListener('click', () => connect(true));
+    connect(true);
   </script>
 </head>
 <body>
@@ -3433,6 +3773,8 @@ def create_workbench_app(data_dir: Path | None = None) -> FastAPI:
         if path.startswith("/remote-action/") and request.method in ("GET", "HEAD"):
             return await call_next(request)
         if path.startswith("/api/public/remote-action/") and request.method == "POST":
+            return await call_next(request)
+        if path == "/api/public/feishu/callback" and request.method == "POST":
             return await call_next(request)
 
         sid = auth.sid_from_cookie(request.headers.get("cookie", ""))

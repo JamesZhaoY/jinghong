@@ -1,6 +1,6 @@
 import { tr } from "@/i18n";
 import { getLocale, useLocale } from "@/i18n/locale";
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   AlertTriangle,
   Check,
@@ -269,7 +269,12 @@ export function ReviewView() {
   const [docTab, setDocTab] = useState<"preview" | "diff" | "fields">("preview");
   const [baselineState, setBaselineState] = useState<{ proposalId: string; data: ProposalBaseline } | null>(null);
   const [previewModalOpen, setPreviewModalOpen] = useState(false);
+  const focusedProposalId = useUi((s) => s.focusedProposalId);
+  const clearFocusedProposal = useUi((s) => s.clearFocusedProposal);
+  const selectedIdRef = useRef("");
+  const focusHandledRef = useRef(focusedProposalId);
   const secret = useSecretReveal();
+  selectedIdRef.current = selectedId;
 
   const load = useCallback(async () => {
     setLoading(true);
@@ -279,7 +284,22 @@ export function ReviewView() {
       const list = listOf<Prompt>(data, ["proposals", "items"]).map(parseProposal);
       const validIds = new Set(list.map((p) => p.id));
       setItems(list);
-      setSelectedId((cur) => (cur && validIds.has(cur) ? cur : list[0]?.id ?? ""));
+      const wantedId = useUi.getState().focusedProposalId;
+      if (wantedId) {
+        if (validIds.has(wantedId)) {
+          setSelectedId(wantedId);
+          setNote("");
+          clearFocusedProposal();
+        } else {
+          if (selectedIdRef.current !== wantedId) {
+            toast(tr("该提案已处理或已不存在，已显示当前待审核列表"), true);
+          }
+          setSelectedId(list[0]?.id ?? "");
+          clearFocusedProposal();
+        }
+      } else {
+        setSelectedId((cur) => (cur && validIds.has(cur) ? cur : list[0]?.id ?? ""));
+      }
       // Drop cached state only for proposals that are no longer pending; preserve drafts for active ones.
       const prune = <T,>(prev: Record<string, T>) => {
         const next: Record<string, T> = {};
@@ -297,11 +317,21 @@ export function ReviewView() {
     } finally {
       setLoading(false);
     }
-  }, []);
+  }, [clearFocusedProposal]);
 
   useEffect(() => {
     void load();
   }, [load]);
+
+  useEffect(() => {
+    if (!focusedProposalId) {
+      focusHandledRef.current = "";
+      return;
+    }
+    if (focusHandledRef.current === focusedProposalId) return;
+    focusHandledRef.current = focusedProposalId;
+    void load();
+  }, [focusedProposalId, load]);
 
   const selected = useMemo(() => items.find((p) => p.id === selectedId) ?? null, [items, selectedId]);
   const baseline =
@@ -625,7 +655,7 @@ export function ReviewView() {
   };
 
   return (
-    <div className="mx-auto flex min-h-0 w-full max-w-[1120px] flex-1 flex-col gap-3 overflow-hidden p-5 max-[720px]:p-3">
+    <div className="mx-auto flex min-h-0 w-full max-w-[1120px] flex-1 flex-col gap-3 overflow-hidden p-5 max-[980px]:overflow-y-auto max-[720px]:p-3">
       <div className="flex flex-wrap items-end gap-2.5">
         <div className="min-w-0">
           <h2 className="text-[17px] font-semibold tracking-[-.01em]">{tr("待审核")}</h2>
@@ -647,8 +677,8 @@ export function ReviewView() {
         </div>
       )}
 
-      <div className={`grid min-h-0 flex-1 gap-3 ${items.length ? "grid-cols-[280px_minmax(0,1fr)] max-[980px]:grid-cols-1" : "grid-cols-1"}`}>
-        <div className="min-h-0 overflow-auto rounded-[9px] border border-line bg-panel p-2">
+      <div className={`grid min-h-0 flex-1 gap-3 ${items.length ? "grid-cols-[280px_minmax(0,1fr)] max-[980px]:flex max-[980px]:flex-none max-[980px]:flex-col" : "grid-cols-1"}`}>
+        <div className="min-h-0 overflow-auto rounded-[9px] border border-line bg-panel p-2 max-[980px]:max-h-[220px]">
           {loading && <p className="p-2 text-[11px] text-tx3">{tr("正在读取提案…")}</p>}
           {!loading && !items.length && <EmptyState title={tr("暂无待审核提案")} desc={tr("jinghong 提交凭据、文档或源码时会出现在这里。")} />}
           {items.map((p) => {
@@ -677,7 +707,7 @@ export function ReviewView() {
           })}
         </div>
 
-        <div hidden={!items.length} className="min-h-0 overflow-auto rounded-[9px] border border-line bg-panel p-3">
+        <div hidden={!items.length} className="min-h-0 overflow-auto rounded-[9px] border border-line bg-panel p-3 max-[980px]:min-h-[420px]">
           {!selected && !loading && items.length > 0 && <EmptyState title={tr("选择提案开始核对")} />}
           {selected && (
             <>
@@ -976,7 +1006,7 @@ export function ReviewView() {
                                   value={v}
                                   readOnly={!editing}
                                   onChange={(e) => updateDraftField(k, e.target.value)}
-                                  className={editing ? "" : "border-transparent bg-transparent px-0"}
+                                  className={editing ? "" : "border-transparent bg-transparent px-0 hover:border-transparent focus:border-transparent focus:shadow-none"}
                                 />
                               )}
                             </label>
@@ -1226,7 +1256,7 @@ export function ReviewView() {
                             onChange={(e) => {
                               if (!lockedField) updateDraftField(k, e.target.value);
                             }}
-                            className={isReadOnly ? "border-transparent bg-transparent px-0 text-tx2" : ""}
+                            className={isReadOnly ? "border-transparent bg-transparent px-0 text-tx2 hover:border-transparent focus:border-transparent focus:shadow-none" : ""}
                           />
                         </label>
                       );
@@ -1336,8 +1366,8 @@ export function ReviewView() {
                                   {baseVal || tr("（空）")}
                                 </pre>
                               </div>
-                              <div className="rounded border border-ok/30 bg-ok/5 p-1.5">
-                                <div className="mb-0.5 text-[9.5px] text-ok">{tr("服务端最新（已保留）")}</div>
+                              <div className="rounded border border-teal/30 bg-teal/5 p-1.5">
+                                <div className="mb-0.5 text-[9.5px] text-teal">{tr("服务端最新（已保留）")}</div>
                                 <pre className="max-h-20 overflow-auto whitespace-pre-wrap break-all font-mono text-[10px] text-tx">
                                   {serverVal || tr("（空）")}
                                 </pre>
@@ -1438,7 +1468,7 @@ export function ReviewView() {
             <span>{tr("当前有未保存的编辑修改，批准前请先保存载荷或放弃修改，以免预览与实际归档内容不一致。")}</span>
           </div>
         )}
-        <div className="mt-2 max-h-[68vh] overflow-auto rounded-[8px] border border-line bg-bg/70 px-5 py-4 text-[12.5px] leading-[1.75] text-tx">
+        <div className="mt-2 rounded-[8px] border border-line bg-bg/70 px-3 py-4 text-[12.5px] leading-[1.75] text-tx sm:px-5">
           <DocMarkdown text={(payloadDraft.body_md ?? String(selected?.payload?.body_md ?? "")) || tr("_（正文为空）_")} />
         </div>
       </Dialog>

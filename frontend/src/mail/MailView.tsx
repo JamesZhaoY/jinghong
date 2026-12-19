@@ -16,6 +16,7 @@ import {
   RefreshCw,
   Server,
   Settings2,
+  Tag,
   Trash2,
   Upload,
 } from "lucide-react";
@@ -60,9 +61,19 @@ import {
   type ICloudMaster,
   type MailAccountRow,
   type MailMessage,
+  type MailTag,
   type PrimeAccount,
   type PrimeServiceSettings,
 } from "./mailApi";
+import {
+  AccountTagsDialog,
+  BatchTagsDialog,
+  SiteUsageDialog,
+  TagChip,
+  TagFilterBar,
+  TagManagerDialog,
+  UsageSummaryCell,
+} from "./MailTagsAndUsage";
 
 type MailTab = "accounts" | "domain" | "icloud";
 type SourceFilter = "all" | "microsoft" | "icloud" | "domain";
@@ -335,6 +346,13 @@ export function MailView() {
   const [deleteRemoteChecked, setDeleteRemoteChecked] = useState(false);
   const [deletingAccount, setDeletingAccount] = useState(false);
 
+  const [filterTagIds, setFilterTagIds] = useState<string[]>([]);
+  const [selectedEmails, setSelectedEmails] = useState<string[]>([]);
+  const [tagManagerOpen, setTagManagerOpen] = useState(false);
+  const [editingTagsAccount, setEditingTagsAccount] = useState<MailAccountRow | null>(null);
+  const [batchTagsMode, setBatchTagsMode] = useState<"add" | "remove" | null>(null);
+  const [usageDetailEmail, setUsageDetailEmail] = useState("");
+
   const [pickEmail, setPickEmail] = useState("");
   const [messages, setMessages] = useState<MailMessage[]>([]);
   const [pickBusy, setPickBusy] = useState(false);
@@ -359,6 +377,7 @@ export function MailView() {
         loadAccounts({
           search,
           source: source === "all" ? "" : source,
+          tagIds: filterTagIds.length > 0 ? filterTagIds : undefined,
           limit: PAGE,
           offset,
         }),
@@ -373,6 +392,7 @@ export function MailView() {
       setPayload(accounts);
       setMasters(masterList);
       setDomainProviders(providerList);
+      setSelectedEmails((prev) => prev.filter((em) => accounts.accounts.some((r) => r.email === em)));
     } catch (err) {
       if (seq === loadSeqRef.current) {
         setError(err instanceof Error ? err.message : tr("邮箱账号读取失败"));
@@ -382,7 +402,7 @@ export function MailView() {
         setLoading(false);
       }
     }
-  }, [search, source, offset]);
+  }, [search, source, filterTagIds, offset]);
 
   useEffect(() => {
     const timer = window.setTimeout(() => void load(), 200);
@@ -678,16 +698,26 @@ export function MailView() {
       setDeleteRemoteChecked(false);
       return;
     }
+    const activeUsages = row.usage_summary?.active ?? 0;
+    const totalUsages = row.usage_summary?.total ?? 0;
+    const usageNote =
+      totalUsages > 0
+        ? tr("该邮箱存在 {0} 条站点注册记录（含 {1} 条有效占用）。删除本地邮箱后将保留历史占用，重新导入同名地址仍不会重复分配给同一站点。", totalUsages, activeUsages)
+        : tr("账号及其凭据会从本地缓存移除，无法撤销。");
     const ok = await confirm({
       title: tr("删除 {0}？", row.email),
-      text: tr("账号及其凭据会从本地缓存移除，无法撤销。"),
+      text: usageNote,
       okText: tr("删除"),
       tone: "danger",
     });
     if (!ok) return;
     try {
-      await deleteAccount(row.email, false);
-      toast(tr("已删除"));
+      const res = await deleteAccount(row.email, false);
+      toast(
+        (res.preserved_usage_count ?? 0) > 0
+          ? tr("已删除本地账号，已保留 {0} 条站点占用历史", res.preserved_usage_count ?? 0)
+          : tr("已删除")
+      );
       await load();
     } catch (err) {
       toast(err instanceof Error ? err.message : tr("删除失败"), true);
@@ -699,7 +729,13 @@ export function MailView() {
     setDeletingAccount(true);
     try {
       const res = await deleteAccount(deleteTarget.email, deleteRemoteChecked);
-      toast(res.remote_deleted ? tr("已从本地与 Cloudflare 服务端删除") : tr("已删除"));
+      toast(
+        res.remote_deleted
+          ? tr("已从本地与 Cloudflare 服务端删除")
+          : (res.preserved_usage_count ?? 0) > 0
+            ? tr("已删除本地账号，已保留 {0} 条站点占用历史", res.preserved_usage_count ?? 0)
+            : tr("已删除")
+      );
       setDeleteTarget(null);
       await load();
     } catch (err) {
@@ -827,7 +863,7 @@ export function MailView() {
 
   return (
     <div className="min-h-0 flex-1 overflow-auto [scrollbar-gutter:stable]">
-      <div className="mx-auto flex w-full max-w-[1180px] flex-col gap-3 px-5 py-4">
+      <div className="mx-auto flex w-full max-w-[1180px] flex-col gap-3 px-3 py-4 sm:px-5">
         <header className="flex flex-wrap items-end gap-3">
           <div>
             <h2 className="text-[17px] font-semibold tracking-tight">{tr("邮箱管理")}</h2>
@@ -880,141 +916,254 @@ export function MailView() {
 
         {tab === "accounts" && (
           <>
-            <div className="flex flex-wrap items-center gap-2">
-              <Segment
-                value={source}
-                onChange={(v) => {
-                  setSource(v);
-                  setOffset(0);
-                }}
-                options={[
-                  { value: "all", label: tr("全部") },
-                  { value: "microsoft", label: "Microsoft" },
-                  { value: "icloud", label: "iCloud" },
-                  { value: "domain", label: tr("域名邮箱") },
-                ]}
-              />
-              <Input
-                value={search}
-                onChange={(e) => {
-                  setSearch(e.target.value);
-                  setOffset(0);
-                }}
-                placeholder={tr("搜索邮箱 / 标签 / 来源…")}
-                className="max-w-[260px]"
-                aria-label={tr("搜索邮箱账号")}
-              />
-            </div>
+            {(() => {
+              const allTags: MailTag[] = payload?.mail_tags ?? [];
+              const allVisibleSelected = rows.length > 0 && rows.every((r) => selectedEmails.includes(r.email));
+              return (
+                <>
+                  <div className="flex flex-wrap items-center gap-2">
+                    <Segment
+                      value={source}
+                      onChange={(v) => {
+                        setSource(v);
+                        setOffset(0);
+                      }}
+                      options={[
+                        { value: "all", label: tr("全部") },
+                        { value: "microsoft", label: "Microsoft" },
+                        { value: "icloud", label: "iCloud" },
+                        { value: "domain", label: tr("域名邮箱") },
+                      ]}
+                    />
+                    <Input
+                      value={search}
+                      onChange={(e) => {
+                        setSearch(e.target.value);
+                        setOffset(0);
+                      }}
+                      placeholder={tr("搜索邮箱 / 备注 / 来源…")}
+                      className="max-w-[260px]"
+                      aria-label={tr("搜索邮箱账号")}
+                    />
+                  </div>
 
-            <p className="text-[10px] text-tx3 min-[720px]:hidden">{tr("左右滑动查看邮箱状态和操作")}</p>
-            <div className="overflow-auto rounded-[9px] border border-line bg-panel">
-              <table className="w-full min-w-[720px] table-fixed border-collapse text-left">
-                <thead>
-                  <tr>
-                    {[
-                      [tr("邮箱 / 标签"), "33%"],
-                      [tr("类型"), "12%"],
-                      [tr("状态"), "10%"],
-                      [tr("来源 / 主账号"), "19%"],
-                      [tr("同步"), "11%"],
-                      ["", "15%"],
-                    ].map(([label, w]) => (
-                      <th
-                        key={label}
-                        style={{ width: w }}
-                        className="h-8 border-b border-line bg-accent/5 px-2.5 text-[9.5px] font-semibold tracking-wide text-tx3"
+                  <TagFilterBar
+                    allTags={allTags}
+                    selectedTagIds={filterTagIds}
+                    onToggleTag={(tid) => {
+                      setFilterTagIds((prev) =>
+                        prev.includes(tid) ? prev.filter((x) => x !== tid) : [...prev, tid]
+                      );
+                      setOffset(0);
+                    }}
+                    onClear={() => {
+                      setFilterTagIds([]);
+                      setOffset(0);
+                    }}
+                    onOpenManager={() => setTagManagerOpen(true)}
+                  />
+
+                  {selectedEmails.length > 0 && (
+                    <div className="flex flex-wrap items-center gap-2 rounded-lg border border-accent/35 bg-accent/8 px-3 py-1.5 text-[11px]">
+                      <span className="font-medium text-tx">{tr("已选 {0} 个邮箱", selectedEmails.length)}</span>
+                      <Button size="sm" onClick={() => setBatchTagsMode("add")}>
+                        <Tag size={11} strokeWidth={1.7} />
+                        {tr("批量添加标签")}
+                      </Button>
+                      <Button size="sm" onClick={() => setBatchTagsMode("remove")}>
+                        {tr("批量移除标签")}
+                      </Button>
+                      <button
+                        type="button"
+                        onClick={() => setSelectedEmails([])}
+                        className="ml-auto text-[10.5px] text-tx3 hover:text-tx"
                       >
-                        {label}
-                      </th>
-                    ))}
-                  </tr>
-                </thead>
-                <tbody>
-                  {rows.map((row) => {
-                    const st = statusTone(row);
-                    return (
-                      <tr key={row.email} className="border-b border-line last:border-0 hover:bg-accent/6">
-                        <td className="px-2.5 py-2">
-                          <div className="truncate font-mono text-[10.5px] text-tx" title={row.email}>
-                            {row.email}
-                          </div>
-                          {row.label && <div className="truncate text-[9.5px] text-tx3">{row.label}</div>}
-                        </td>
-                        <td className="px-2.5 py-2">
-                          <Pill tone={row.source === "domain" ? "accent" : "idle"}>{kindLabel(row)}</Pill>
-                        </td>
-                        <td className="px-2.5 py-2">
-                          <Pill tone={st.tone}>{st.text}</Pill>
-                          {row.last_error && (
-                            <div className="mt-1 truncate text-[9px] text-danger" title={row.last_error}>
-                              {row.last_error}
-                            </div>
-                          )}
-                        </td>
-                        <td className="truncate px-2.5 py-2 font-mono text-[10px] text-tx3" title={row.master_email}>
-                          {row.master_email || "—"}
-                        </td>
-                        <td className="px-2.5 py-2 font-mono text-[10px] text-tx3">
-                          {row.synced_at ? fmtRelative(row.synced_at) : "—"}
-                        </td>
-                        <td className="px-2.5 py-2">
-                          <div className="flex justify-end gap-0.5">
-                            <IconButton label={tr("复制 {0}", row.email)} onClick={() => void doCopyEmail(row.email)}>
-                              {copiedEmail === row.email ? <Check size={13} strokeWidth={1.7} /> : <Copy size={13} strokeWidth={1.7} />}
-                            </IconButton>
-                            <IconButton label={tr("取件 {0}", row.email)} onClick={() => void doPickup(row.email)}>
-                              <Inbox size={13} strokeWidth={1.7} />
-                            </IconButton>
-                            <IconButton
-                              label={tr("删除 {0}", row.email)}
-                              onClick={() => void doDelete(row)}
-                              className="hover:bg-danger/12 hover:text-danger"
-                            >
-                              <Trash2 size={13} strokeWidth={1.7} />
-                            </IconButton>
-                          </div>
-                        </td>
-                      </tr>
-                    );
-                  })}
-                  {!rows.length && (
-                    <tr>
-                      <td colSpan={6}>
-                        {loading ? (
-                          <div className="py-8 text-center text-[11px] text-tx3">{tr("正在读取账号池…")}</div>
-                        ) : (
-                          <EmptyState
-                            title={search || source !== "all" ? tr("没有匹配的账号") : tr("账号池为空")}
-                            desc={tr("导入 Microsoft / iCloud / 域名 JWT 账号，或配置 Cloudflare 域名邮箱服务后即可取件。")}
-                          >
-                            <div className="flex flex-wrap justify-center gap-1.5">
-                              <Button size="sm" onClick={() => setImportOpen(true)}>
-                                {tr("导入账号")}
-                              </Button>
-                              <Button size="sm" variant="primary" onClick={openNewDomainProvider}>
-                                {tr("配置域名邮箱")}
-                              </Button>
-                            </div>
-                          </EmptyState>
-                        )}
-                      </td>
-                    </tr>
+                        {tr("取消选择")}
+                      </button>
+                    </div>
                   )}
-                </tbody>
-              </table>
-              <div className="flex flex-wrap items-center gap-2 px-2.5 py-2 text-[9.5px] text-tx3">
-                <span>
-                  {total ? tr("第 {0} / {1} 页 · {2}–{3} / {4}", Math.floor(offset / PAGE) + 1, Math.ceil(total / PAGE), offset + 1, pageEnd, total) : tr("共 0 条")}
-                </span>
-                <span className="flex-1" />
-                <Button size="sm" disabled={offset === 0} onClick={() => setOffset(Math.max(0, offset - PAGE))}>
-                  {tr("上一页")}
-                </Button>
-                <Button size="sm" disabled={pageEnd >= total} onClick={() => setOffset(offset + PAGE)}>
-                  {tr("下一页")}
-                </Button>
-              </div>
-            </div>
+
+                  <p className="text-[10px] text-tx3 min-[720px]:hidden">{tr("左右滑动查看邮箱状态和操作")}</p>
+                  <div className="overflow-hidden rounded-[9px] border border-line bg-panel">
+                    <div className="overflow-x-auto">
+                    <table className="w-full min-w-[940px] table-fixed border-collapse text-left">
+                      <thead>
+                        <tr>
+                          <th style={{ width: "4%" }} className="h-8 border-b border-line bg-accent/5 px-2.5">
+                            <Checkbox
+                              checked={allVisibleSelected}
+                              onChange={(checked) => {
+                                if (checked) {
+                                  setSelectedEmails(rows.map((r) => r.email));
+                                } else {
+                                  setSelectedEmails([]);
+                                }
+                              }}
+                              label={tr("全选当前页")}
+                            />
+                          </th>
+                          {[
+                            [tr("邮箱 / 备注"), "24%"],
+                            [tr("标签"), "16%"],
+                            [tr("站点占用"), "13%"],
+                            [tr("类型"), "10%"],
+                            [tr("账户状态"), "9%"],
+                            [tr("同步"), "8%"],
+                            ["", "16%"],
+                          ].map(([label, w]) => (
+                            <th
+                              key={label || "actions"}
+                              style={{ width: w }}
+                              className="h-8 border-b border-line bg-accent/5 px-2.5 text-[9.5px] font-semibold tracking-wide text-tx3"
+                            >
+                              {label}
+                            </th>
+                          ))}
+                        </tr>
+                      </thead>
+                      <tbody>
+                        {rows.map((row) => {
+                          const st = statusTone(row);
+                          const isChecked = selectedEmails.includes(row.email);
+                          const rowTags = row.tags ?? [];
+                          return (
+                            <tr key={row.email} className="border-b border-line last:border-0 hover:bg-accent/6">
+                              <td className="px-2.5 py-2">
+                                <Checkbox
+                                  checked={isChecked}
+                                  onChange={(checked) =>
+                                    setSelectedEmails((prev) =>
+                                      checked
+                                        ? prev.includes(row.email)
+                                          ? prev
+                                          : [...prev, row.email]
+                                        : prev.filter((x) => x !== row.email)
+                                    )
+                                  }
+                                  label={tr("选择 {0}", row.email)}
+                                />
+                              </td>
+                              <td className="px-2.5 py-2">
+                                <div className="truncate font-mono text-[10.5px] text-tx" title={row.email}>
+                                  {row.email}
+                                </div>
+                                {row.label && (
+                                  <div className="truncate text-[9.5px] text-tx3" title={row.label}>
+                                    {row.label}
+                                  </div>
+                                )}
+                              </td>
+                              <td className="px-2.5 py-2">
+                                <div className="flex flex-wrap items-center gap-1">
+                                  {rowTags.slice(0, 3).map((tag) => (
+                                    <TagChip key={tag.id} tag={tag} />
+                                  ))}
+                                  {rowTags.length > 3 && (
+                                    <span className="text-[9.5px] text-tx3">+{rowTags.length - 3}</span>
+                                  )}
+                                  <button
+                                    type="button"
+                                    onClick={() => setEditingTagsAccount(row)}
+                                    className="rounded px-1 text-[9.5px] text-tx3 hover:bg-accent/10 hover:text-accent"
+                                    aria-label={tr("编辑 {0} 的标签", row.email)}
+                                  >
+                                    {rowTags.length ? "+" : tr("打标签")}
+                                  </button>
+                                </div>
+                              </td>
+                              <td className="px-2.5 py-2">
+                                <UsageSummaryCell
+                                  summary={row.usage_summary}
+                                  onClick={() => setUsageDetailEmail(row.email)}
+                                />
+                              </td>
+                              <td className="px-2.5 py-2">
+                                <Pill tone={row.source === "domain" ? "accent" : "idle"}>{kindLabel(row)}</Pill>
+                              </td>
+                              <td className="px-2.5 py-2">
+                                <Pill tone={st.tone}>{st.text}</Pill>
+                                {row.last_error && (
+                                  <div className="mt-1 truncate text-[9px] text-danger" title={row.last_error}>
+                                    {row.last_error}
+                                  </div>
+                                )}
+                              </td>
+                              <td className="px-2.5 py-2 font-mono text-[10px] text-tx3">
+                                {row.synced_at ? fmtRelative(row.synced_at) : "—"}
+                              </td>
+                              <td className="px-2.5 py-2">
+                                <div className="flex justify-end gap-0.5">
+                                  <IconButton
+                                    label={tr("编辑 {0} 的标签", row.email)}
+                                    onClick={() => setEditingTagsAccount(row)}
+                                  >
+                                    <Tag size={13} strokeWidth={1.7} />
+                                  </IconButton>
+                                  <IconButton label={tr("复制 {0}", row.email)} onClick={() => void doCopyEmail(row.email)}>
+                                    {copiedEmail === row.email ? <Check size={13} strokeWidth={1.7} /> : <Copy size={13} strokeWidth={1.7} />}
+                                  </IconButton>
+                                  <IconButton label={tr("取件 {0}", row.email)} onClick={() => void doPickup(row.email)}>
+                                    <Inbox size={13} strokeWidth={1.7} />
+                                  </IconButton>
+                                  <IconButton
+                                    label={tr("删除 {0}", row.email)}
+                                    onClick={() => void doDelete(row)}
+                                    className="hover:bg-danger/12 hover:text-danger"
+                                  >
+                                    <Trash2 size={13} strokeWidth={1.7} />
+                                  </IconButton>
+                                </div>
+                              </td>
+                            </tr>
+                          );
+                        })}
+                        {!rows.length && (
+                          <tr>
+                            <td colSpan={8}>
+                              {loading ? (
+                                <div className="py-8 text-center text-[11px] text-tx3">{tr("正在读取账号池…")}</div>
+                              ) : (
+                                <EmptyState
+                                  title={search || source !== "all" || filterTagIds.length > 0 ? tr("没有匹配的账号") : tr("账号池为空")}
+                                  desc={tr("导入 Microsoft / iCloud / 域名 JWT 账号，或配置 Cloudflare 域名邮箱服务后即可取件。")}
+                                >
+                                  <div className="flex flex-wrap justify-center gap-1.5">
+                                    {filterTagIds.length > 0 && (
+                                      <Button size="sm" onClick={() => setFilterTagIds([])}>
+                                        {tr("清除筛选")}
+                                      </Button>
+                                    )}
+                                    <Button size="sm" onClick={() => setImportOpen(true)}>
+                                      {tr("导入账号")}
+                                    </Button>
+                                    <Button size="sm" variant="primary" onClick={openNewDomainProvider}>
+                                      {tr("配置域名邮箱")}
+                                    </Button>
+                                  </div>
+                                </EmptyState>
+                              )}
+                            </td>
+                          </tr>
+                        )}
+                      </tbody>
+                    </table>
+                    </div>
+                    <div className="flex flex-wrap items-center gap-2 border-t border-line px-2.5 py-2 text-[9.5px] text-tx3">
+                      <span>
+                        {total ? tr("第 {0} / {1} 页 · {2}–{3} / {4}", Math.floor(offset / PAGE) + 1, Math.ceil(total / PAGE), offset + 1, pageEnd, total) : tr("共 0 条")}
+                      </span>
+                      <span className="flex-1" />
+                      <Button size="sm" disabled={offset === 0} onClick={() => setOffset(Math.max(0, offset - PAGE))}>
+                        {tr("上一页")}
+                      </Button>
+                      <Button size="sm" disabled={pageEnd >= total} onClick={() => setOffset(offset + PAGE)}>
+                        {tr("下一页")}
+                      </Button>
+                    </div>
+                  </div>
+                </>
+              );
+            })()}
           </>
         )}
 
@@ -1231,7 +1380,7 @@ export function MailView() {
                 {prime.length ? (
                   <>
                     {prime.map((p) => (
-                      <div key={p.id} className="flex items-center gap-2 border-b border-line py-1.5 last:border-0">
+                      <div key={p.id} className="flex flex-wrap items-center gap-2 border-b border-line py-1.5 last:border-0">
                         <div className="min-w-0 flex-1">
                           <div className="truncate text-[11px] text-tx">{p.name || p.email || p.id}</div>
                           <div className="truncate font-mono text-[9.5px] text-tx3">{p.email}</div>
@@ -1330,7 +1479,7 @@ export function MailView() {
           </>
         }
       >
-        <div className="mt-3 flex max-h-[55dvh] flex-col gap-2 overflow-y-auto" aria-busy={pickBusy}>
+        <div className="mt-3 flex flex-col gap-2" aria-busy={pickBusy}>
           {pickBusy ? (
             <p role="status" className="py-6 text-center text-[11px] text-tx3">{tr("正在连接邮箱服务…")}</p>
           ) : pickError ? (
@@ -1348,7 +1497,11 @@ export function MailView() {
         open={Boolean(deleteTarget)}
         onClose={() => !deletingAccount && setDeleteTarget(null)}
         title={tr("删除 {0}？", deleteTarget?.email ?? "")}
-        description={tr("默认仅移除本机缓存记录，不影响 Cloudflare 服务端已收邮件。")}
+        description={
+          (deleteTarget?.usage_summary?.total ?? 0) > 0
+            ? tr("默认仅移除本机缓存记录，不影响 Cloudflare 服务端已收邮件。该邮箱有 {0} 条站点注册记录，删除本地账号后仍会保留历史占用以防重新导入重复注册。", deleteTarget?.usage_summary?.total ?? 0)
+            : tr("默认仅移除本机缓存记录，不影响 Cloudflare 服务端已收邮件。")
+        }
         footer={
           <>
             <Button size="sm" disabled={deletingAccount} onClick={() => setDeleteTarget(null)}>
@@ -1455,7 +1608,7 @@ export function MailView() {
           </>
         }
       >
-        <div className="mt-3 flex max-h-[65dvh] flex-col gap-2.5 overflow-y-auto pr-0.5">
+        <div className="mt-3 flex flex-col gap-2.5">
           <div className="grid gap-2 sm:grid-cols-2">
             <label className="flex flex-col gap-1 text-[10px] text-tx3">
               {tr("服务名称（可选）")}
@@ -1827,7 +1980,7 @@ export function MailView() {
             />
           </label>
           <div className="flex gap-2">
-            <label className="flex flex-1 flex-col gap-1 text-[10px] text-tx3">
+            <label className="flex min-w-0 flex-1 flex-col gap-1 text-[10px] text-tx3">
               {tr("IMAP 主机")}
               <Input
                 value={masterForm.imap_host}
@@ -1926,6 +2079,38 @@ export function MailView() {
           </div>
         </div>
       </Dialog>
+
+      <TagManagerDialog
+        open={tagManagerOpen}
+        onClose={() => setTagManagerOpen(false)}
+        tags={payload?.mail_tags ?? []}
+        onChanged={load}
+      />
+
+      <AccountTagsDialog
+        account={editingTagsAccount}
+        allTags={payload?.mail_tags ?? []}
+        onClose={() => setEditingTagsAccount(null)}
+        onSaved={load}
+      />
+
+      <BatchTagsDialog
+        open={batchTagsMode !== null}
+        mode={batchTagsMode ?? "add"}
+        emails={selectedEmails}
+        allTags={payload?.mail_tags ?? []}
+        onClose={() => setBatchTagsMode(null)}
+        onSaved={async () => {
+          setSelectedEmails([]);
+          await load();
+        }}
+      />
+
+      <SiteUsageDialog
+        email={usageDetailEmail}
+        onClose={() => setUsageDetailEmail("")}
+        onChanged={load}
+      />
 
       {confirmNode}
     </div>

@@ -23,8 +23,8 @@ import { cn } from "@/components/ui/cn";
 import {
   appVersion,
   applyUpdate,
-  camoufoxAction,
-  camoufoxStatus,
+  camoucatAction,
+  camoucatStatus,
   changelog,
   checkAllUpdates,
   reaAction,
@@ -37,7 +37,7 @@ import {
 } from "./settingsApi";
 
 type LogTab = "changelog" | "exec";
-type LogSource = "app" | "camoufox" | "rea";
+type LogSource = "app" | "camoucat" | "rea";
 
 function RuntimeCard({
   title,
@@ -98,7 +98,7 @@ function RuntimeCard({
       {running && (
         <div className="mt-2 h-[3px] overflow-hidden rounded-full bg-accent/15">
           <div
-            className="h-full rounded-full bg-[linear-gradient(90deg,#7e8bf0,#9aa6fb)] transition-[width] duration-300"
+            className="h-full rounded-full bg-[image:var(--btn-primary-bg)] transition-[width] duration-300"
             style={{ width: `${Math.max(0, Math.min(100, status?.progress ?? 0))}%` }}
           />
         </div>
@@ -163,7 +163,7 @@ export function RuntimesTab() {
     try {
       const [a, c, r] = await Promise.all([
         appVersion().catch(() => null),
-        camoufoxStatus().catch(() => null),
+        camoucatStatus().catch(() => null),
         reaStatus().catch(() => null),
       ]);
       setApp(a);
@@ -209,7 +209,7 @@ export function RuntimesTab() {
         void checkAllUpdates()
           .then((all) => {
             setApp(all.app);
-            setCf(all.camoufox);
+            setCf(all.camoucat);
             setRea(all.rea);
             syncShared(
               String(all.app.latest_version ?? ""),
@@ -257,7 +257,7 @@ export function RuntimesTab() {
     try {
       const res = await checkAllUpdates();
       setApp(res.app);
-      setCf(res.camoufox);
+      setCf(res.camoucat);
       setRea(res.rea);
       syncShared(
         String(res.app.latest_version ?? ""),
@@ -266,8 +266,8 @@ export function RuntimesTab() {
       );
       const updates: string[] = [];
       if (res.app.update_available && res.app.latest_version) updates.push(`jinghong v${normVer(res.app.latest_version)}`);
-      if (res.camoufox.installed && res.camoufox.update_available && res.camoufox.latest_version) {
-        updates.push(`Camoufox ${res.camoufox.latest_version}`);
+      if (res.camoucat.installed && res.camoucat.update_available && res.camoucat.latest_version) {
+        updates.push(`Camoucat ${res.camoucat.latest_version}`);
       }
       if (res.rea.installed && res.rea.update_available && res.rea.latest_version) {
         updates.push(`REA ${res.rea.latest_version}`);
@@ -322,18 +322,18 @@ export function RuntimesTab() {
     }
   }
 
-  async function runRuntime(kind: "camoufox" | "rea", action: "install" | "repair") {
+  async function runRuntime(kind: "camoucat" | "rea", action: "install" | "repair") {
     setBusy(`${kind}:${action}`);
     void openExecLog(kind);
     try {
-      const cur = kind === "camoufox" ? cf : rea;
+      const cur = kind === "camoucat" ? cf : rea;
       const installPayload =
         action === "install" && cur?.installed && cur?.update_available && cur?.latest_version
           ? { version: cur.latest_version, mode: "update" }
           : undefined;
       const res =
-        kind === "camoufox"
-          ? await camoufoxAction(action, installPayload)
+        kind === "camoucat"
+          ? await camoucatAction(action, installPayload)
           : await reaAction(action, installPayload);
       toast(res.message || (action === "install" ? tr("已开始安装/更新") : tr("已开始修复")));
       await load();
@@ -357,7 +357,7 @@ export function RuntimesTab() {
   const reaLogs = rea?.log?.length ? rea.log : reaLogLines;
   const totalExecLogs = appLogs.length + cfLogs.length + reaLogs.length;
 
-  const activeExecLines = logSource === "app" ? appLogs : logSource === "camoufox" ? cfLogs : reaLogs;
+  const activeExecLines = logSource === "app" ? appLogs : logSource === "camoucat" ? cfLogs : reaLogs;
   const activeExecEmpty =
     logSource === "app"
       ? app?.last_update_result?.message ||
@@ -394,7 +394,7 @@ export function RuntimesTab() {
         {appRunning && (
           <div className="mt-2 h-[3px] overflow-hidden rounded-full bg-accent/15">
             <div
-              className="h-full rounded-full bg-[linear-gradient(90deg,#7e8bf0,#9aa6fb)] transition-[width] duration-300"
+              className="h-full rounded-full bg-[image:var(--btn-primary-bg)] transition-[width] duration-300"
               style={{ width: `${Math.max(0, Math.min(100, app?.progress ?? 0))}%` }}
             />
           </div>
@@ -496,14 +496,14 @@ export function RuntimesTab() {
 
       <div className="grid items-stretch gap-2.5 lg:grid-cols-2">
         <RuntimeCard
-          title="Camoufox"
+          title="Camoucat"
           status={cf}
           loading={loading}
-          onInstall={() => void runRuntime("camoufox", "install")}
-          onRepair={() => void runRuntime("camoufox", "repair")}
-          onLog={() => void openExecLog("camoufox")}
+          onInstall={() => void runRuntime("camoucat", "install")}
+          onRepair={() => void runRuntime("camoucat", "repair")}
+          onLog={() => void openExecLog("camoucat")}
           logCount={cfLogs.length}
-          logActive={logTab === "exec" && logSource === "camoufox"}
+          logActive={logTab === "exec" && logSource === "camoucat"}
         />
         <RuntimeCard
           title="REA"
@@ -517,7 +517,7 @@ export function RuntimesTab() {
         />
       </div>
 
-      {busy === "camoufox:repair" || busy === "rea:repair" ? (
+      {busy === "camoucat:repair" || busy === "rea:repair" ? (
         <p className="flex items-center gap-1.5 text-[10px] text-tx3">
           <Stethoscope size={12} strokeWidth={1.7} />
           {tr("正在修复运行环境，页面会自动刷新状态。")}
@@ -575,7 +575,7 @@ export function RuntimesTab() {
               {(
                 [
                   { id: "app", label: "jinghong", count: appLogs.length, running: appRunning },
-                  { id: "camoufox", label: "Camoufox", count: cfLogs.length, running: Boolean(cf?.running) },
+                  { id: "camoucat", label: "Camoucat", count: cfLogs.length, running: Boolean(cf?.running) },
                   { id: "rea", label: "REA", count: reaLogs.length, running: Boolean(rea?.running) },
                 ] as const
               ).map((src) => (

@@ -17,6 +17,7 @@ import {
   X,
 } from "lucide-react";
 import { useUi } from "@/stores/ui";
+import { Input } from "@/components/ui/primitives";
 import type { HitlKind, HitlResumePayload, HitlSpec } from "@/lib/types";
 
 const CUSTOM_SENTINEL = "__jinghong_custom__";
@@ -386,12 +387,13 @@ export function HitlCard({
                       placeholder={hitl.placeholder || tr("请输入自定义选项或说明…")}
                       onChange={(e) => setCustomText(e.target.value)}
                       onKeyDown={(e) => {
+                        if (e.nativeEvent.isComposing || e.keyCode === 229) return;
                         if (e.key === "Enter" && !e.shiftKey) {
                           e.preventDefault();
                           submitChoice();
                         }
                       }}
-                      className="h-8 w-full rounded-md border border-line-strong bg-bg px-2.5 text-[12px] text-tx outline-none focus:border-accent/60"
+                      className="h-8 max-sm:h-9 w-full min-w-0 rounded-[7px] border border-line-strong bg-bg px-2.5 text-[12px] text-tx outline-none transition-[border-color,box-shadow] placeholder:text-tx3 hover:border-accent/35 focus:border-accent/65 focus:shadow-[0_0_0_3px_var(--accent-soft)] disabled:cursor-not-allowed disabled:opacity-50"
                     />
                   </div>
                 )}
@@ -403,20 +405,21 @@ export function HitlCard({
         {/* Free-text / secret input */}
         {kind === "input" && (
           <div className="flex items-center gap-1.5">
-            <div className="relative flex-1">
-              <input
+            <div className="relative min-w-0 flex-1">
+              <Input
                 type={hitl.secret && !showSecret ? "password" : "text"}
                 value={freeInput}
                 disabled={disabled}
                 placeholder={hitl.placeholder || tr("请输入回复内容…")}
                 onChange={(e) => setFreeInput(e.target.value)}
                 onKeyDown={(e) => {
+                  if (e.nativeEvent.isComposing || e.keyCode === 229) return;
                   if (e.key === "Enter" && !e.shiftKey) {
                     e.preventDefault();
                     submitFreeInput();
                   }
                 }}
-                className="h-8 w-full rounded-md border border-line-strong bg-bg px-2.5 pr-8 text-[12px] text-tx outline-none focus:border-accent/60"
+                className="h-8 max-sm:h-9 pr-8"
               />
               {hitl.secret && (
                 <button
@@ -450,13 +453,14 @@ export function HitlCard({
                   disabled={disabled}
                   onChange={(e) => setOtpAt(i, e.target.value)}
                   onKeyDown={(e) => {
+                    if (e.nativeEvent.isComposing || e.keyCode === 229) return;
                     if (e.key === "Backspace" && !digits[i] && i > 0) otpRefs.current[i - 1]?.focus();
                     if (e.key === "Enter" && otpCode.length >= 4) {
                       e.preventDefault();
                       submitOtp();
                     }
                   }}
-                  className="grid h-[34px] w-7 place-items-center rounded-md border border-line-strong bg-bg text-center font-mono text-[13px] text-tx outline-none focus:border-accent/55"
+                  className="block h-9 w-9 rounded-[7px] border border-line-strong bg-bg text-center font-mono text-[14px] text-tx outline-none transition-[border-color,box-shadow] hover:border-accent/35 focus:border-accent/65 focus:shadow-[0_0_0_3px_var(--accent-soft)] disabled:cursor-not-allowed disabled:opacity-50"
                 />
               ))}
             </div>
@@ -470,13 +474,14 @@ export function HitlCard({
 
         {/* Optional supplementary note for confirm / browser modes */}
         {(kind === "confirm" || kind === "browser") && (
-          <input
+          <Input
             type="text"
             value={freeInput}
             disabled={disabled}
             placeholder={hitl.placeholder || tr("补充说明（可选）…")}
             onChange={(e) => setFreeInput(e.target.value)}
             onKeyDown={(e) => {
+              if (e.nativeEvent.isComposing || e.keyCode === 229) return;
               if (e.key === "Enter" && !e.shiftKey) {
                 e.preventDefault();
                 onResume({
@@ -487,7 +492,7 @@ export function HitlCard({
                 });
               }
             }}
-            className="h-8 w-full rounded-md border border-line bg-bg/75 px-2.5 text-[11.5px] text-tx outline-none focus:border-accent/55"
+            className="h-8 max-sm:h-9 bg-bg/75"
           />
         )}
 
@@ -568,7 +573,7 @@ export function HitlCard({
                     note: freeInput.trim() || tr("操作员已确认继续"),
                   })
                 }
-                className="inline-flex h-7 items-center gap-1 rounded-[7px] bg-amber px-3 text-[11.5px] font-semibold text-[#1c1305] hover:brightness-105 disabled:opacity-50"
+                className="inline-flex h-7 items-center gap-1 rounded-[7px] bg-amber px-3 text-[11.5px] font-semibold text-[color:var(--amber-fg)] hover:brightness-105 disabled:opacity-50"
               >
                 <Check size={12} />
                 {hitl.submitLabel || tr("确认并继续")}
@@ -580,7 +585,7 @@ export function HitlCard({
                 type="button"
                 disabled={disabled || (!showBrowser ? otpCode.length < 4 : otpCode.length > 0 && otpCode.length < 4)}
                 onClick={submitOtp}
-                className="inline-flex h-7 items-center gap-1 rounded-[7px] bg-amber px-3 text-[11.5px] font-semibold text-[#1c1305] hover:brightness-105 disabled:opacity-50"
+                className="inline-flex h-7 items-center gap-1 rounded-[7px] bg-amber px-3 text-[11.5px] font-semibold text-[color:var(--amber-fg)] hover:brightness-105 disabled:opacity-50"
               >
                 <Check size={12} />
                 {hitl.submitLabel || (otpCode || !showBrowser ? tr("提交验证码") : tr("已手动输入，继续"))}
@@ -597,7 +602,7 @@ export function HitlCard({
                     note: freeInput.trim() || tr("已在浏览器完成操作，请继续"),
                   })
                 }
-                className="inline-flex h-7 items-center gap-1 rounded-[7px] bg-amber px-3 text-[11.5px] font-semibold text-[#1c1305] hover:brightness-105 disabled:opacity-50"
+                className="inline-flex h-7 items-center gap-1 rounded-[7px] bg-amber px-3 text-[11.5px] font-semibold text-[color:var(--amber-fg)] hover:brightness-105 disabled:opacity-50"
               >
                 <Check size={12} />
                 {hitl.submitLabel || tr("已处理，继续")}

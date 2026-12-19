@@ -67,10 +67,10 @@ export function Rail() {
             <button
               type="button"
               aria-label={tr("关闭导航菜单")}
-              className="fixed inset-0 z-40 bg-black/35"
+              className="fixed inset-0 z-40 bg-[var(--backdrop)]"
               onClick={() => setMoreOpen(false)}
             />
-            <div className="fixed inset-x-2 bottom-[calc(58px+env(safe-area-inset-bottom)+8px)] z-50 grid max-h-[calc(100dvh-80px-env(safe-area-inset-bottom))] grid-cols-2 gap-1 overflow-y-auto rounded-xl border border-line-strong bg-elev p-2 shadow-xl">
+            <div className="fixed inset-x-2 bottom-[calc(58px+env(safe-area-inset-bottom)+8px)] z-50 grid max-h-[calc(100dvh-80px-env(safe-area-inset-bottom))] grid-cols-2 gap-1 overflow-y-auto rounded-xl border border-line-strong bg-elev p-2 shadow-[var(--shadow-overlay)]">
               {viewNames.filter((name) => !MOBILE_PRIMARY.includes(name)).map((name) => (
                 <NavButton
                   key={name}
@@ -127,7 +127,7 @@ export function Rail() {
 
       <div
         className="flex flex-col gap-1.5 pb-1.5"
-        aria-label={tr("运行环境：自上而下为工作台、代理网关、Camoufox 浏览器")}
+        aria-label={tr("运行环境：自上而下为工作台、代理网关、Camoucat 浏览器")}
       >
         <Dot ok={status.appOk} label={status.appOk ? tr("工作台在线") : tr("工作台离线")} />
         <Dot ok={status.gatewayOk} label={status.gatewayOk ? tr("代理网关在线") : tr("代理网关离线")} />
@@ -194,7 +194,7 @@ function NavButton({
         <span className="absolute right-1 top-1 h-[6px] w-[6px] rounded-full bg-danger ring-2 ring-panel" aria-label={tr("有新版本")} />
       )}
       {badge > 0 && (
-        <span className="absolute right-1 top-0.5 grid h-[14px] min-w-[14px] place-items-center rounded-full bg-amber px-1 text-[9px] font-bold text-[#1a1205]">
+        <span className="absolute right-1 top-0.5 grid h-[14px] min-w-[14px] place-items-center rounded-full bg-amber px-1 text-[9px] font-bold text-[color:var(--amber-fg)]">
           {badge > 99 ? "99+" : badge}
         </span>
       )}

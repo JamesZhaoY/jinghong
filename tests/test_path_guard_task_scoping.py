@@ -244,13 +244,13 @@ def test_structured_session_key_and_pools_never_collide_with_legacy_double_under
     import sys
     import types
 
-    # Host CI does not install the sandbox container's camoufox/playwright binaries;
-    # stub the module boundaries only if absent so the real CamoufoxSessionPool logic runs.
+    # Host CI does not install the sandbox container's camoucat/playwright binaries;
+    # stub the module boundaries only if absent so the real CamoucatSessionPool logic runs.
     for mod_name, attrs in (
-        ("camoufox", {}),
-        ("camoufox.async_api", {"AsyncCamoufox": object}),
-        ("camoufox.browser_pin", {"load_pin": lambda: None}),
-        ("camoufox.pkgman", {"camoufox_path": lambda: ""}),
+        ("camoucat", {}),
+        ("camoucat.async_api", {"AsyncCamoucat": object}),
+        ("camoucat.browser_pin", {"load_pin": lambda: None}),
+        ("camoucat.pkgman", {"camoucat_path": lambda: ""}),
         ("playwright", {}),
         (
             "playwright.async_api",
@@ -263,7 +263,7 @@ def test_structured_session_key_and_pools_never_collide_with_legacy_double_under
                 setattr(stub, k, v)
             monkeypatch.setitem(sys.modules, mod_name, stub)
 
-    from sandbox.camoufox_driver import CamoufoxManager, CamoufoxSessionPool, _SessionDisplay
+    from sandbox.camoucat_driver import CamoucatManager, CamoucatSessionPool, _SessionDisplay
     from sandbox.protocol_client import ProtocolHttpSessionPool
 
     child_key = path_guard.make_session_key("run_legacy", "case1")
@@ -287,8 +287,8 @@ def test_structured_session_key_and_pools_never_collide_with_legacy_double_under
     assert "run_legacy__case1::default" in proto._jars
     assert proto._jars["run_legacy__case1::default"].get("sid") == "legacy_own"
 
-    # Camoufox pool close_session & abort_inflight_navigation isolate `run_legacy` from `run_legacy__case1`.
-    class _StubMgr(CamoufoxManager):
+    # Camoucat pool close_session & abort_inflight_navigation isolate `run_legacy` from `run_legacy__case1`.
+    class _StubMgr(CamoucatManager):
         def __init__(self, sid: str, rid: str, bid: str) -> None:
             super().__init__(sid, _SessionDisplay(99, 5900, managed=False), run_id=rid, browser_id=bid)
             self.closed = False
@@ -302,7 +302,7 @@ def test_structured_session_key_and_pools_never_collide_with_legacy_double_under
             return True
 
     async def _run_pool_checks() -> None:
-        pool = CamoufoxSessionPool()
+        pool = CamoucatSessionPool()
         m_def = _StubMgr("run_legacy::default", "run_legacy", "default")
         m_child = _StubMgr("run_legacy::case1", "run_legacy", "case1")
         m_legacy = _StubMgr("run_legacy__case1::default", "run_legacy__case1", "default")

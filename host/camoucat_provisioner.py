@@ -1,12 +1,12 @@
-"""On-demand Camoufox browser runtime provisioner.
+"""On-demand Camoucat browser runtime provisioner.
 
-Instead of running `python -m camoufox fetch` during every Docker image build,
-this provisioner downloads and extracts the exact pinned Camoufox browser release
-into `data/camoufox_cache/camoufox`, which `jinghong-sandbox` mounts at
-`/opt/camoufox-cache` (`XDG_CACHE_HOME=/opt/camoufox-cache`).
+Instead of running `camoucat fetch` during every Docker image build,
+this provisioner downloads and extracts the pinned Camoucat browser release
+into `data/camoucat_cache/camoucat`, which `jinghong-sandbox` mounts at
+`/opt/camoucat-cache` (`XDG_CACHE_HOME=/opt/camoucat-cache`).
 
-As long as `data/camoufox_cache` stays on disk, rebuilding the sandbox image
-never re-downloads Camoufox and loads the cached browser immediately.
+As long as `data/camoucat_cache` stays on disk, rebuilding the sandbox image
+never re-downloads Camoucat and loads the cached runtime immediately.
 """
 
 from __future__ import annotations
@@ -32,25 +32,31 @@ import httpx
 from .app_updater import is_newer_version
 from .cf_temp_email import _is_non_global_ip, _is_tun_fake_ip
 
-CAMOUFOX_CACHE_DIR_NAME = "camoufox_cache"
-SANDBOX_CAMOUFOX_CACHE = "/opt/camoufox-cache"
+CAMOUCAT_CACHE_DIR_NAME = "camoucat_cache"
+SANDBOX_CAMOUCAT_CACHE = "/opt/camoucat-cache"
 
-# Default pin matching camoufox>=0.4.11; dynamically overridden by sandbox `/health` pin when reachable.
-DEFAULT_PIN: dict[str, str] = {
-    "tag": "v158.0.1-beta.41",
-    "repo": "daijro/camoufox",
+# Default pin matching camoucat>=0.5.12; dynamically overridden by sandbox `/health` pin when reachable.
+DEFAULT_PIN: dict[str, Any] = {
+    "tag": "v159.0-beta.48",
+    "repo": "daijro/camoucat",
     "repo_name": "official",
-    "version": "158.0.1",
-    "build": "beta.41",
+    "version": "159.0",
+    "build": "beta.48",
+    "engine": "camoucat",
+    "interface_min": 1,
+    "interface_max": 1,
 }
 
-# Non-Windows font directories skipped during extraction (~1.06 GB saved; Camoufox launches with os="windows").
+_BROWSER_BIN_NAMES = ("camoucat-bin", "camoucat")
+_BROWSER_EXEC_FILES = ("camoucat-bin", "camoucat", "plugin-container", "updater")
+
+# Non-Windows font directories skipped during extraction (~1.06 GB saved; Camoucat launches with os="windows").
 _SKIP_FONT_PREFIXES = ("fonts/L/", "fonts/LM/", "fonts/M/")
 _SHA8_SUFFIX_RE = re.compile(r"-[0-9a-f]{8}$", re.IGNORECASE)
 _CONTENT_RANGE_RE = re.compile(r"^bytes\s+(\d+)-(\d+)/(\d+|\*)$", re.IGNORECASE)
 _CONTENT_RANGE_416_RE = re.compile(r"^bytes\s+\*/(\d+)$", re.IGNORECASE)
 _URL_QUERY_REDACT_RE = re.compile(r"(https?://[^\s'\"?]+)\?[^\s'\"]+")
-_MAX_CAMOUFOX_ARCHIVE_BYTES = 4 * 1024 * 1024 * 1024  # 4 GiB hard ceiling
+_MAX_CAMOUCAT_ARCHIVE_BYTES = 4 * 1024 * 1024 * 1024  # 4 GiB hard ceiling
 _RETRYABLE_HTTP_STATUSES = frozenset({429, 500, 502, 503, 504})
 _MAX_REDIRECT_HOPS = 6
 _BLOCKED_DOWNLOAD_HOSTS = frozenset({
@@ -78,14 +84,14 @@ def _validate_download_url(raw_url: str) -> str:
     url = (raw_url or "").strip()
     parsed = urllib.parse.urlsplit(url)
     if (parsed.scheme or "").lower() != "https" or not parsed.netloc:
-        raise RuntimeError("Camoufox 下载链接必须为有效的 HTTPS 地址")
+        raise RuntimeError("Camoucat 下载链接必须为有效的 HTTPS 地址")
     host = (parsed.hostname or "").strip().lower().rstrip(".")
     if not host or "%" in host or host in _BLOCKED_DOWNLOAD_HOSTS or host.endswith(_BLOCKED_DOWNLOAD_SUFFIXES):
-        raise RuntimeError(f"Camoufox 下载目标主机不被允许：{host or '(empty)'}")
+        raise RuntimeError(f"Camoucat 下载目标主机不被允许：{host or '(empty)'}")
     try:
         ip = ipaddress.ip_address(host)
         if _is_non_global_ip(ip):
-            raise RuntimeError(f"Camoufox 下载目标 IP 不被允许：{host}")
+            raise RuntimeError(f"Camoucat 下载目标 IP 不被允许：{host}")
     except ValueError:
         pass
     return url
@@ -113,7 +119,7 @@ async def _validate_download_url_dns(raw_url: str) -> str:
         except ValueError:
             continue
         if _is_non_global_ip(ip_obj) and not _is_tun_fake_ip(ip_obj):
-            raise RuntimeError(f"Camoufox 下载域名解析到非公网或受限 IP，已拒绝连接：{host}")
+            raise RuntimeError(f"Camoucat 下载域名解析到非公网或受限 IP，已拒绝连接：{host}")
     return url
 
 
@@ -161,25 +167,52 @@ def _parse_retry_after(headers: httpx.Headers, fallback: float) -> float:
     return fallback
 
 
-def _is_compatible_camoufox_asset(name: str, suffix: str) -> bool:
-    """Only match `camoufox-*` release archives compatible with the sandbox `camoufox-bin` launcher.
-
-    Upstream `daijro/camoufox` transitioned newer tags (e.g. beta.45+) to `camoucat-*` zips that
-    ship `camoucat-bin` instead of `camoufox-bin`, which the installed `camoufox` Python package
-    cannot launch.
-    """
+def _is_compatible_camoucat_asset(name: str, suffix: str) -> bool:
+    """Match `camoucat-*` release zip archives for the current Linux architecture."""
     low = (name or "").strip().lower()
-    return low.startswith("camoufox-") and low.endswith(suffix.lower())
+    return low.startswith("camoucat-") and low.endswith(suffix.lower())
 
 
-class CamoufoxProvisioner:
-    """Downloads, prunes, and activates the Camoufox browser bundle inside `data/camoufox_cache`."""
+def _select_release_asset(assets: list[Any], suffix: str) -> dict[str, Any] | None:
+    """Select the matching `camoucat-*` release asset for `suffix`."""
+    return next(
+        (
+            a
+            for a in assets
+            if isinstance(a, dict) and _is_compatible_camoucat_asset(str(a.get("name") or ""), suffix)
+        ),
+        None,
+    )
+
+
+def _has_browser_binary(install_dir: Path) -> bool:
+    if any((install_dir / fn).is_file() for fn in _BROWSER_BIN_NAMES):
+        return True
+    try:
+        return any(p.is_file() and p.name.endswith("-bin") for p in install_dir.iterdir())
+    except OSError:
+        return False
+
+
+def _flatten_single_root(extract_dir: Path) -> None:
+    """Move contents of a single top-level directory inside an extracted archive up one level."""
+    entries = list(extract_dir.iterdir())
+    if len(entries) != 1 or not entries[0].is_dir() or entries[0].suffix == ".app":
+        return
+    inner = entries[0]
+    for child in inner.iterdir():
+        os.replace(child, extract_dir / child.name)
+    inner.rmdir()
+
+
+class CamoucatProvisioner:
+    """Downloads, prunes, and activates the Camoucat browser bundle inside `data/camoucat_cache`."""
 
     def __init__(self, data_dir: Path, docker_mgr: Any = None) -> None:
         self.data_dir = data_dir.resolve()
         self.docker_mgr = docker_mgr
-        self.cache_root = (self.data_dir / CAMOUFOX_CACHE_DIR_NAME).resolve()
-        self.camoufox_dir = self.cache_root / "camoufox"
+        self.cache_root = (self.data_dir / CAMOUCAT_CACHE_DIR_NAME).resolve()
+        self.camoucat_dir = self.cache_root / "camoucat"
         self.cache_root.mkdir(parents=True, exist_ok=True)
         self.phase = "idle"  # idle | installing | ready | error
         self.mode = ""  # "" | install | update | repair
@@ -196,48 +229,86 @@ class CamoufoxProvisioner:
         self._cached_size_bytes = 0
         self._task: asyncio.Task[None] | None = None
         self._lock = asyncio.Lock()
+        self._migrate_legacy_cache_sync()
 
-    def _calc_dir_size_sync(self) -> int:
-        if not self.camoufox_dir.exists():
-            self._cached_size_mtime = -1.0
-            self._cached_size_bytes = 0
-            return 0
-        cfg = self.camoufox_dir / "config.json"
-        mtime = 0.0
+    def _migrate_legacy_cache_sync(self) -> bool:
+        """One-time zero-copy migration from any sibling `data/*_cache` dir into `data/camoucat_cache/camoucat`."""
+        if (self.camoucat_dir / "config.json").is_file():
+            return False
+        if not self.data_dir.is_dir():
+            return False
         try:
-            mtime = cfg.stat().st_mtime if cfg.exists() else self.camoufox_dir.stat().st_mtime
+            siblings = sorted(self.data_dir.iterdir(), key=lambda p: p.name)
         except OSError:
-            mtime = 0.0
-        if mtime and mtime == self._cached_size_mtime and self._cached_size_bytes > 0:
-            return self._cached_size_bytes
-        total = 0
-        for root_str, _, files in os.walk(self.camoufox_dir):
-            for fn in files:
+            return False
+        for sibling in siblings:
+            if (
+                sibling.name == CAMOUCAT_CACHE_DIR_NAME
+                or not sibling.name.endswith("_cache")
+                or sibling.is_symlink()
+                or not sibling.is_dir()
+            ):
+                continue
+            try:
+                children = sorted(sibling.iterdir(), key=lambda p: p.name)
+            except OSError:
+                continue
+            for child in children:
+                if child.is_symlink() or not child.is_dir():
+                    continue
+                info = self._inspect_dir_sync(child)
+                if not info["installed"]:
+                    continue
                 try:
-                    total += os.path.getsize(os.path.join(root_str, fn))
-                except OSError:
-                    pass
-        self._cached_size_mtime = mtime
-        self._cached_size_bytes = total
-        return total
+                    self.cache_root.mkdir(parents=True, exist_ok=True)
+                    if self.camoucat_dir.exists():
+                        if self.camoucat_dir.is_dir() and not any(self.camoucat_dir.iterdir()):
+                            self.camoucat_dir.rmdir()
+                        else:
+                            return False
+                    shutil.move(str(child), str(self.camoucat_dir))
+                    (self.camoucat_dir / ".0.5_FLAG").touch()
+                    pin_spec = (
+                        f"{DEFAULT_PIN['version']}-{DEFAULT_PIN['build']}"
+                        if DEFAULT_PIN.get("version") and DEFAULT_PIN.get("build")
+                        else str(DEFAULT_PIN.get("tag") or "").lstrip("v")
+                    )
+                    cfg_path = self.camoucat_dir / "config.json"
+                    if cfg_path.is_file() and info["version"] and pin_spec and info["version"] != pin_spec:
+                        try:
+                            cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
+                            if isinstance(cfg, dict) and not cfg.get("pinned") and not cfg.get("channel"):
+                                cfg["pinned"] = info["version"]
+                                tmp_cfg = self.camoucat_dir / f".config.{uuid.uuid4().hex[:6]}.json"
+                                tmp_cfg.write_text(
+                                    json.dumps(cfg, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
+                                )
+                                tmp_cfg.replace(cfg_path)
+                        except Exception:
+                            pass
+                    self._cached_size_mtime = -1.0
+                    self._say(f"[camoucat] 已自动迁移本地旧浏览器缓存（{info['version']}）")
+                    return True
+                except Exception:
+                    return False
+        return False
 
-    def _inspect_installed_sync(self) -> dict[str, Any]:
-        cfg_path = self.camoufox_dir / "config.json"
+    def _inspect_dir_sync(self, root_dir: Path) -> dict[str, Any]:
+        cfg_path = root_dir / "config.json"
         if not cfg_path.is_file():
-            return {"installed": False, "version": "", "active_rel": ""}
+            return {"installed": False, "version": "", "active_rel": "", "root_dir": root_dir}
         try:
             cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
         except Exception:
-            return {"installed": False, "version": "", "active_rel": ""}
+            return {"installed": False, "version": "", "active_rel": "", "root_dir": root_dir}
         active_rel = str(cfg.get("active_version") or "").strip()
         if not active_rel:
-            return {"installed": False, "version": "", "active_rel": ""}
-        install_dir = (self.camoufox_dir / active_rel).resolve()
-        if not str(install_dir).startswith(str(self.camoufox_dir.resolve()) + os.sep):
-            return {"installed": False, "version": "", "active_rel": ""}
-        bin_ok = (install_dir / "camoufox-bin").is_file() or (install_dir / "camoufox").is_file()
-        if not bin_ok:
-            return {"installed": False, "version": "", "active_rel": ""}
+            return {"installed": False, "version": "", "active_rel": "", "root_dir": root_dir}
+        install_dir = (root_dir / active_rel).resolve()
+        if not str(install_dir).startswith(str(root_dir.resolve()) + os.sep):
+            return {"installed": False, "version": "", "active_rel": "", "root_dir": root_dir}
+        if not _has_browser_binary(install_dir):
+            return {"installed": False, "version": "", "active_rel": "", "root_dir": root_dir}
 
         ver_label = _SHA8_SUFFIX_RE.sub("", install_dir.name)
         ver_file = install_dir / "version.json"
@@ -252,21 +323,57 @@ class CamoufoxProvisioner:
                     ver_label = v
             except Exception:
                 pass
-        return {"installed": True, "version": ver_label, "active_rel": active_rel}
+        return {"installed": True, "version": ver_label, "active_rel": active_rel, "root_dir": root_dir}
 
-    async def _resolve_target_pin(self) -> dict[str, str]:
+    def _calc_dir_size_sync(self) -> int:
+        active_dir = self.camoucat_dir
+        if not active_dir.exists():
+            self._cached_size_mtime = -1.0
+            self._cached_size_bytes = 0
+            return 0
+        cfg = active_dir / "config.json"
+        mtime = 0.0
+        try:
+            mtime = cfg.stat().st_mtime if cfg.exists() else active_dir.stat().st_mtime
+        except OSError:
+            mtime = 0.0
+        if mtime and mtime == self._cached_size_mtime and self._cached_size_bytes > 0:
+            return self._cached_size_bytes
+        total = 0
+        for root_str, _, files in os.walk(active_dir):
+            for fn in files:
+                try:
+                    total += os.path.getsize(os.path.join(root_str, fn))
+                except OSError:
+                    pass
+        self._cached_size_mtime = mtime
+        self._cached_size_bytes = total
+        return total
+
+    def _inspect_installed_sync(self) -> dict[str, Any]:
+        if not (self.camoucat_dir / "config.json").is_file():
+            self._migrate_legacy_cache_sync()
+        return self._inspect_dir_sync(self.camoucat_dir)
+
+    async def _resolve_target_pin(self) -> dict[str, Any]:
         if self.docker_mgr is not None:
             try:
                 st = await self.docker_mgr.health()
-                pin = (st.get("sandbox") or {}).get("camoufox_pin")
+                pin = (st.get("sandbox") or {}).get("camoucat_pin")
                 if isinstance(pin, dict) and pin.get("tag") and pin.get("repo"):
-                    return {
+                    resolved: dict[str, Any] = {
                         "tag": str(pin["tag"]),
                         "repo": str(pin["repo"]),
                         "repo_name": str(pin.get("repo_name") or "official").lower(),
                         "version": str(pin.get("version") or ""),
                         "build": str(pin.get("build") or ""),
+                        "engine": str(pin.get("engine") or "camoucat").strip().lower(),
                     }
+                    if pin.get("interface_min") is not None:
+                        resolved["interface_min"] = int(pin["interface_min"])
+                    if pin.get("interface_max") is not None:
+                        resolved["interface_max"] = int(pin["interface_max"])
+                    return resolved
             except Exception:
                 pass
         return dict(DEFAULT_PIN)
@@ -313,7 +420,7 @@ class CamoufoxProvisioner:
             "size_bytes": size_bytes,
             "last_checked_at": self.last_checked_at,
             "check_error": self.check_error,
-            "home": SANDBOX_CAMOUFOX_CACHE,
+            "home": SANDBOX_CAMOUCAT_CACHE,
             "host_home": str(self.cache_root),
             "message": self.message,
             "log": self.log[-120:],
@@ -335,7 +442,7 @@ class CamoufoxProvisioner:
                 "size_bytes": self._cached_size_bytes,
                 "last_checked_at": self.last_checked_at,
                 "check_error": self.check_error,
-                "home": SANDBOX_CAMOUFOX_CACHE,
+                "home": SANDBOX_CAMOUCAT_CACHE,
                 "message": self.message,
                 "log": self.log[-120:],
                 "running": True,
@@ -347,7 +454,7 @@ class CamoufoxProvisioner:
         self.mode = mode or "install"
         self.progress = 2
         self.installing_version = effective_tag.lstrip("v") or f"{DEFAULT_PIN['version']}-{DEFAULT_PIN['build']}"
-        self.message = "准备下载 Camoufox 浏览器…"
+        self.message = "准备下载 Camoucat 浏览器…"
         self.log = []
         self._cached_size_mtime = -1.0
         self._task = asyncio.create_task(self._install(override_tag=effective_tag))
@@ -364,7 +471,7 @@ class CamoufoxProvisioner:
             "size_bytes": self._cached_size_bytes,
             "last_checked_at": self.last_checked_at,
             "check_error": self.check_error,
-            "home": SANDBOX_CAMOUFOX_CACHE,
+            "home": SANDBOX_CAMOUCAT_CACHE,
             "message": self.message,
             "log": self.log[-120:],
             "running": True,
@@ -377,9 +484,35 @@ class CamoufoxProvisioner:
             headers["Authorization"] = f"Bearer {token}"
         return headers
 
+    async def _fetch_release_interface(
+        self,
+        client: httpx.AsyncClient,
+        release: dict[str, Any],
+        headers: dict[str, str],
+    ) -> int:
+        assets = release.get("assets") or []
+        manifest = next(
+            (a for a in assets if isinstance(a, dict) and str(a.get("name") or "").strip() == "manifest.json"),
+            None,
+        )
+        if not manifest or not manifest.get("browser_download_url"):
+            return 1
+        try:
+            url = await _validate_download_url_dns(str(manifest["browser_download_url"]))
+            resp = await client.get(url, headers=headers, timeout=15.0)
+            if resp.status_code == 200:
+                data = resp.json()
+                if isinstance(data, dict) and data.get("interface") is not None:
+                    return int(data["interface"])
+        except Exception:
+            return 1
+        return 1
+
     async def check_update_async(self) -> dict[str, Any]:
         pin = await self._resolve_target_pin()
-        repo = pin["repo"]
+        repo = str(pin["repo"])
+        iface_min = int(pin.get("interface_min", 1))
+        iface_max = int(pin.get("interface_max", 1))
         arch = "arm64" if platform.machine().lower() in ("arm64", "aarch64") else "x86_64"
         suffix = f"lin.{arch}.zip"
         info = await asyncio.to_thread(self._inspect_installed_sync)
@@ -393,26 +526,47 @@ class CamoufoxProvisioner:
                 if resp.status_code == 200:
                     payload = resp.json()
                     if isinstance(payload, list):
+                        stable_cands: list[tuple[str, str, dict[str, Any]]] = []
+                        pre_cands: list[tuple[str, str, dict[str, Any]]] = []
                         for rel in payload:
                             if not isinstance(rel, dict) or rel.get("draft"):
                                 continue
                             assets = rel.get("assets") or []
-                            if not any(_is_compatible_camoufox_asset(str(a.get("name") or ""), suffix) for a in assets):
+                            if _select_release_asset(assets, suffix) is None:
                                 continue
                             cand_tag = str(rel.get("tag_name") or "").strip()
                             cand_ver = cand_tag.lstrip("v")
-                            if cand_ver and (not best_ver or is_newer_version(cand_ver, best_ver)):
-                                best_tag = cand_tag
+                            if not cand_ver:
+                                continue
+                            bucket = pre_cands if rel.get("prerelease") else stable_cands
+                            bucket.append((cand_ver, cand_tag, rel))
+                        candidates = stable_cands or pre_cands
+                        # Pick the highest compatible semver whose manifest interface is supported by sandbox.
+                        ordered: list[tuple[str, str, dict[str, Any]]] = []
+                        for item in candidates:
+                            inserted = False
+                            for idx, existing in enumerate(ordered):
+                                if is_newer_version(item[0], existing[0]):
+                                    ordered.insert(idx, item)
+                                    inserted = True
+                                    break
+                            if not inserted:
+                                ordered.append(item)
+                        for cand_ver, cand_tag, rel in ordered:
+                            rel_iface = await self._fetch_release_interface(client, rel, headers)
+                            if iface_min <= rel_iface <= iface_max:
                                 best_ver = cand_ver
+                                best_tag = cand_tag
+                                break
                 elif resp.status_code == 403:
                     self.check_error = "GitHub API 触发匿名限流（HTTP 403），可配置 JINGHONG_GITHUB_TOKEN 后重试"
-                    self._say(f"[camoufox] 检查上游版本失败：{self.check_error}")
+                    self._say(f"[camoucat] 检查上游版本失败：{self.check_error}")
                 else:
                     self.check_error = f"GitHub API 返回 HTTP {resp.status_code}"
-                    self._say(f"[camoufox] 检查上游版本失败：{self.check_error}")
+                    self._say(f"[camoucat] 检查上游版本失败：{self.check_error}")
         except Exception as exc:
             self.check_error = str(exc)
-            self._say(f"[camoufox] 检查上游版本失败：{exc}")
+            self._say(f"[camoucat] 检查上游版本失败：{exc}")
         if best_ver:
             self.latest_version = best_ver
             self.latest_tag = best_tag
@@ -424,21 +578,42 @@ class CamoufoxProvisioner:
         self.last_checked_at = time.time()
         if not self.check_error:
             if info["installed"]:
-                self._say(f"[camoufox] 本地 {info['version']} · 上游 {self.latest_version or info['version']}")
+                self._say(f"[camoucat] 本地 {info['version']} · 上游 {self.latest_version or info['version']}")
             else:
-                self._say(f"[camoufox] 尚未安装 · 目标 {self.latest_version}")
+                self._say(f"[camoucat] 尚未安装 · 目标 {self.latest_version}")
         return await self.status_async()
 
     async def repair_async(self) -> dict[str, Any]:
         if self._task and not self._task.done():
             return await self.status_async()
 
+        pin = await self._resolve_target_pin()
+        pin_spec = (
+            f"{pin['version']}-{pin['build']}"
+            if pin.get("version") and pin.get("build")
+            else str(pin.get("tag") or "").lstrip("v")
+        )
+
         def _verify_and_fix() -> tuple[bool, str]:
             info = self._inspect_installed_sync()
             if not info["installed"]:
-                return False, "未检测到已安装的 Camoufox 缓存，请先初始化"
-            install_dir = (self.camoufox_dir / info["active_rel"]).resolve()
-            (self.camoufox_dir / ".0.5_FLAG").touch()
+                return False, "未检测到已安装的 Camoucat 缓存，请先安装"
+            active_root = Path(info["root_dir"])
+            install_dir = (active_root / info["active_rel"]).resolve()
+            (active_root / ".0.5_FLAG").touch()
+            # If the locally verified build differs from the package's default pin and config.json
+            # has no explicit `pinned` field yet, pin it so Camoucat launches the local build cleanly.
+            cfg_path = active_root / "config.json"
+            if cfg_path.is_file() and info["version"] and pin_spec and info["version"] != pin_spec:
+                try:
+                    cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
+                    if isinstance(cfg, dict) and not cfg.get("pinned") and not cfg.get("channel"):
+                        cfg["pinned"] = info["version"]
+                        tmp_cfg = active_root / f".config.{uuid.uuid4().hex[:6]}.json"
+                        tmp_cfg.write_text(json.dumps(cfg, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+                        tmp_cfg.replace(cfg_path)
+                except Exception:
+                    pass
             fixed = 0
             for root_str, dirs, files in os.walk(install_dir):
                 os.chmod(root_str, 0o755)
@@ -446,14 +621,14 @@ class CamoufoxProvisioner:
                     os.chmod(os.path.join(root_str, d), 0o755)
                 for fn in files:
                     fp = os.path.join(root_str, fn)
-                    if fn in ("camoufox-bin", "camoufox", "plugin-container", "updater"):
+                    if fn in _BROWSER_EXEC_FILES or fn.endswith("-bin"):
                         os.chmod(fp, 0o755)
                         fixed += 1
-            return True, f"校验通过 · Camoufox {info['version']}（权限已对齐 {fixed} 项，无需重下）"
+            return True, f"校验通过 · Camoucat {info['version']}（权限已对齐 {fixed} 项，无需重下）"
 
-        self._say("[camoufox] 开始校验 config.json 与二进制权限…")
+        self._say("[camoucat] 开始校验 config.json 与二进制权限…")
         ok, msg = await asyncio.to_thread(_verify_and_fix)
-        self._say(f"[camoufox] {msg}")
+        self._say(f"[camoucat] {msg}")
 
         # Files and permissions can be intact while the browser still refuses to launch
         # (missing shared library, stale X display, corrupt profile). Ask the sandbox to
@@ -463,7 +638,7 @@ class CamoufoxProvisioner:
         launch_detail = "已跳过启动探测（基础校验未通过）"
         if ok:
             launch_ok, launch_detail = await self._probe_launch()
-            self._say(f"[camoufox] 启动探测：{launch_detail}")
+            self._say(f"[camoucat] 启动探测：{launch_detail}")
 
         self._cached_size_mtime = -1.0
         st = await self.status_async()
@@ -474,7 +649,7 @@ class CamoufoxProvisioner:
         return st
 
     async def _probe_launch(self, timeout_sec: float = 20.0) -> tuple[bool, str]:
-        """Start a disposable sandbox browser session to prove Camoufox actually launches.
+        """Start a disposable sandbox browser session to prove Camoucat actually launches.
 
         Uses a dedicated session id so a probe can never disturb an operator's live
         session. The probe session is always closed, even when startup fails.
@@ -519,7 +694,7 @@ class CamoufoxProvisioner:
                     timeout=10.0,
                 )
             except Exception:
-                self._say(f"[camoufox] 探测会话 {probe_sid} 清理超时，已忽略")
+                self._say(f"[camoucat] 探测会话 {probe_sid} 清理超时，已忽略")
 
     def _say(self, line: str) -> None:
         stamp = time.strftime("%H:%M:%S")
@@ -541,8 +716,8 @@ class CamoufoxProvisioner:
         """Download a large release archive with validated HTTP Range resume and atomic `.part` swap."""
         target_url = await _validate_download_url_dns(dl_url)
         known_total = max(0, int(total_size or 0))
-        if known_total > _MAX_CAMOUFOX_ARCHIVE_BYTES:
-            raise RuntimeError(f"Camoufox 安装包体积超出上限（{known_total} 字节）")
+        if known_total > _MAX_CAMOUCAT_ARCHIVE_BYTES:
+            raise RuntimeError(f"Camoucat 安装包体积超出上限（{known_total} 字节）")
         disk_checked_for = 0
         if known_total > 0:
             _ensure_disk_space(zip_dest.parent, known_total)
@@ -586,7 +761,7 @@ class CamoufoxProvisioner:
                             if r.status_code in (301, 302, 303, 307, 308):
                                 loc = (r.headers.get("location") or "").strip()
                                 if not loc or hops >= _MAX_REDIRECT_HOPS:
-                                    raise RuntimeError("Camoufox 下载重定向次数过多或缺少 Location 头")
+                                    raise RuntimeError("Camoucat 下载重定向次数过多或缺少 Location 头")
                                 cur_url = await _validate_download_url_dns(urllib.parse.urljoin(cur_url, loc))
                                 hops += 1
                                 continue
@@ -618,7 +793,7 @@ class CamoufoxProvisioner:
                                 raise exc
 
                             if r.status_code not in (200, 206):
-                                raise RuntimeError(f"Camoufox 下载失败 (HTTP {r.status_code})")
+                                raise RuntimeError(f"Camoucat 下载失败 (HTTP {r.status_code})")
 
                             resuming = False
                             if r.status_code == 206:
@@ -666,17 +841,17 @@ class CamoufoxProvisioner:
                                 if not known_total and cl > 0:
                                     known_total = cl
 
-                            if known_total > _MAX_CAMOUFOX_ARCHIVE_BYTES:
+                            if known_total > _MAX_CAMOUCAT_ARCHIVE_BYTES:
                                 part_dest.unlink(missing_ok=True)
-                                raise RuntimeError(f"Camoufox 安装包体积超出上限（{known_total} 字节）")
+                                raise RuntimeError(f"Camoucat 安装包体积超出上限（{known_total} 字节）")
                             if known_total > disk_checked_for:
                                 _ensure_disk_space(zip_dest.parent, known_total)
                                 disk_checked_for = known_total
 
                             max_allowed = (
-                                min(_MAX_CAMOUFOX_ARCHIVE_BYTES, known_total)
+                                min(_MAX_CAMOUCAT_ARCHIVE_BYTES, known_total)
                                 if known_total > 0
-                                else _MAX_CAMOUFOX_ARCHIVE_BYTES
+                                else _MAX_CAMOUCAT_ARCHIVE_BYTES
                             )
                             mode = "ab" if resuming else "wb"
                             downloaded = existing
@@ -685,11 +860,11 @@ class CamoufoxProvisioner:
                                     if not chunk:
                                         continue
                                     downloaded += len(chunk)
-                                    if downloaded > _MAX_CAMOUFOX_ARCHIVE_BYTES:
+                                    if downloaded > _MAX_CAMOUCAT_ARCHIVE_BYTES:
                                         fh.close()
                                         part_dest.unlink(missing_ok=True)
                                         raise RuntimeError(
-                                            f"Camoufox 安装包流式体积超出上限（>{_MAX_CAMOUFOX_ARCHIVE_BYTES} 字节）"
+                                            f"Camoucat 安装包流式体积超出上限（>{_MAX_CAMOUCAT_ARCHIVE_BYTES} 字节）"
                                         )
                                     if downloaded > max_allowed:
                                         fh.close()
@@ -706,7 +881,7 @@ class CamoufoxProvisioner:
                                         if pct >= last_pct_logged + 5:
                                             last_pct_logged = pct
                                             self._say(
-                                                f"[camoufox] 下载进度：{pct}%（{downloaded // 1048576} / {known_total // 1048576} MB）"
+                                                f"[camoucat] 下载进度：{pct}%（{downloaded // 1048576} / {known_total // 1048576} MB）"
                                             )
                             break
 
@@ -730,10 +905,10 @@ class CamoufoxProvisioner:
                 actual = part_dest.stat().st_size if part_dest.exists() else 0
                 if attempt >= eff_attempts:
                     raise RuntimeError(
-                        f"下载 Camoufox 在重试 {eff_attempts} 次后仍中断（已下 {actual // 1048576} MB）：{safe_detail}"
+                        f"下载 Camoucat 在重试 {eff_attempts} 次后仍中断（已下 {actual // 1048576} MB）：{safe_detail}"
                     ) from exc
                 self._say(
-                    f"[camoufox] 连接中断，已保留 {actual // 1048576} MB，准备断点续传（第 {attempt + 1}/{eff_attempts} 次）…"
+                    f"[camoucat] 连接中断，已保留 {actual // 1048576} MB，准备断点续传（第 {attempt + 1}/{eff_attempts} 次）…"
                 )
                 retry_after = float(getattr(exc, "_retry_after", 0.0) or 0.0)
                 if retry_delay_sec > 0 or retry_after > 0:
@@ -741,7 +916,7 @@ class CamoufoxProvisioner:
                     await asyncio.sleep(delay)
 
         if last_exc is not None:
-            raise RuntimeError(f"下载 Camoufox 失败：{_redact_url_queries(str(last_exc))}") from last_exc
+            raise RuntimeError(f"下载 Camoucat 失败：{_redact_url_queries(str(last_exc))}") from last_exc
 
         final_size = part_dest.stat().st_size if part_dest.exists() else 0
         if final_size <= 0 or (known_total > 0 and final_size != known_total):
@@ -771,38 +946,42 @@ class CamoufoxProvisioner:
 
     async def _install(self, override_tag: str = "") -> None:
         async with self._lock:
-            staging = self.data_dir / f".camoufox_staging_{uuid.uuid4().hex[:8]}"
+            staging = self.cache_root / f".staging_{uuid.uuid4().hex[:8]}"
             install_path: Path | None = None
             tmp_extract: Path | None = None
             try:
                 staging.mkdir(parents=True, exist_ok=True)
-                self.camoufox_dir.mkdir(parents=True, exist_ok=True)
 
                 pin = await self._resolve_target_pin()
-                repo = pin["repo"]
-                repo_name = pin["repo_name"].lower()
-                tag = override_tag or pin["tag"]
+                repo = str(pin["repo"])
+                repo_name = str(pin["repo_name"]).lower()
+                iface_min = int(pin.get("interface_min", 1))
+                iface_max = int(pin.get("interface_max", 1))
+                target_root = self.camoucat_dir
+                tag = override_tag or str(pin["tag"])
                 if tag and not tag.startswith("v"):
                     tag = f"v{tag}"
                 arch = "arm64" if platform.machine().lower() in ("arm64", "aarch64") else "x86_64"
                 self.progress = 5
-                self._say(f"[camoufox] 查询 GitHub Release: {repo} @ {tag} (lin.{arch})…")
+                self._say(f"[camoucat] 查询 GitHub Release: {repo} @ {tag} (lin.{arch})…")
 
                 api_url = f"https://api.github.com/repos/{repo}/releases/tags/{tag}"
                 headers = self._github_headers()
                 async with httpx.AsyncClient(timeout=30.0, follow_redirects=True) as client:
                     resp = await client.get(api_url, headers=headers)
                     if resp.status_code != 200:
-                        raise RuntimeError(f"拉取 Camoufox Release 失败 (HTTP {resp.status_code}): {resp.text[:200]}")
+                        raise RuntimeError(f"拉取 Camoucat Release 失败 (HTTP {resp.status_code}): {resp.text[:200]}")
                     release = resp.json()
+                    rel_interface = await self._fetch_release_interface(client, release, headers)
+                    if not (iface_min <= rel_interface <= iface_max):
+                        raise RuntimeError(
+                            f"Release {tag} 的浏览器接口版本 ({rel_interface}) 超出当前沙盒支持范围 ({iface_min}-{iface_max})，请先重建沙盒镜像升级 camoucat"
+                        )
 
                 suffix = f"lin.{arch}.zip"
-                asset = next(
-                    (a for a in release.get("assets", []) if _is_compatible_camoufox_asset(str(a.get("name") or ""), suffix)),
-                    None,
-                )
+                asset = _select_release_asset(release.get("assets", []), suffix)
                 if not asset:
-                    raise RuntimeError(f"Release {tag} 中未找到兼容的 Camoufox 安装包 (camoufox-*{suffix})")
+                    raise RuntimeError(f"Release {tag} 中未找到兼容的安装包 (camoucat-*{suffix})")
 
                 dl_url = str(asset["browser_download_url"])
                 asset_name = str(asset["name"])
@@ -822,23 +1001,23 @@ class CamoufoxProvisioner:
                     expected_sha256=expected_digest,
                 )
                 if not zipfile.is_zipfile(zip_dest):
-                    raise RuntimeError("下载的 Camoufox 安装包不是有效的 ZIP 文件")
+                    raise RuntimeError("下载的 Camoucat 安装包不是有效的 ZIP 文件")
                 sha8 = sha256_hex[:8]
                 stripped_tag = tag.lstrip("v")
                 if override_tag:
                     version = stripped_tag.split("-", 1)[0]
                     build = stripped_tag.split("-", 1)[1] if "-" in stripped_tag else "release"
                 else:
-                    version = pin["version"] or stripped_tag.split("-", 1)[0]
-                    build = pin["build"] or (stripped_tag.split("-", 1)[1] if "-" in stripped_tag else "release")
+                    version = str(pin.get("version") or "") or stripped_tag.split("-", 1)[0]
+                    build = str(pin.get("build") or "") or (
+                        stripped_tag.split("-", 1)[1] if "-" in stripped_tag else "release"
+                    )
                 folder_name = f"{version}-{build}-{sha8}"
-                browsers_repo_dir = self.camoufox_dir / "browsers" / repo_name
-                browsers_repo_dir.mkdir(parents=True, exist_ok=True)
-                install_path = browsers_repo_dir / folder_name
-                tmp_extract = browsers_repo_dir / f".tmp_{folder_name}_{uuid.uuid4().hex[:6]}"
+                # Extract inside staging first so a failed install never leaves a partial target dir.
+                tmp_extract = staging / f".tmp_{folder_name}_{uuid.uuid4().hex[:6]}"
 
                 self.progress = 76
-                self._say("[camoufox] 正在解压并自动裁剪非 Windows 字体组（节省 ~1.06 GB）…")
+                self._say("[camoucat] 正在解压并自动裁剪非 Windows 字体组（节省 ~1.06 GB）…")
 
                 def _extract_pruned() -> int:
                     extracted = 0
@@ -848,7 +1027,7 @@ class CamoufoxProvisioner:
                             rel = info.filename.lstrip("/")
                             if not rel or ".." in Path(rel).parts:
                                 continue
-                            if any(rel.startswith(pref) for pref in _SKIP_FONT_PREFIXES):
+                            if any(rel.startswith(pref) or f"/{pref}" in rel for pref in _SKIP_FONT_PREFIXES):
                                 continue
                             dest = (tmp_extract / rel).resolve()
                             if not str(dest).startswith(str(tmp_extract.resolve()) + os.sep) and dest != tmp_extract.resolve():
@@ -860,7 +1039,8 @@ class CamoufoxProvisioner:
                                 with zf.open(info, "r") as src, dest.open("wb") as dst:
                                     shutil.copyfileobj(src, dst)
                                 extracted += 1
-                    # Apply 0755 permissions matching Camoufox's own installer
+                    _flatten_single_root(tmp_extract)
+                    # Apply 0755 permissions matching Camoucat's own installer
                     for root_str, dirs, files in os.walk(tmp_extract):
                         os.chmod(root_str, 0o755)
                         for d in dirs:
@@ -870,10 +1050,10 @@ class CamoufoxProvisioner:
                     return extracted
 
                 count = await asyncio.to_thread(_extract_pruned)
-                if not (tmp_extract / "camoufox-bin").exists():
-                    raise RuntimeError("解压后的 Camoufox 目录缺少 camoufox-bin 可执行文件")
+                if not _has_browser_binary(tmp_extract):
+                    raise RuntimeError("解压后的 Camoucat 目录缺少 camoucat-bin 可执行文件")
                 self.progress = 92
-                self._say(f"[camoufox] 解压完成（{count} 个文件），写入版本清单…")
+                self._say(f"[camoucat] 解压完成（{count} 个文件），写入版本清单…")
 
                 meta = {
                     "version": version,
@@ -884,11 +1064,14 @@ class CamoufoxProvisioner:
                     "asset_updated_at": asset.get("updated_at") or "",
                     "sha256": sha256_hex,
                     "created_at": asset.get("created_at") or release.get("published_at") or "",
-                    "interface": 1,
+                    "interface": rel_interface,
                 }
                 (tmp_extract / "version.json").write_text(json.dumps(meta, ensure_ascii=False), encoding="utf-8")
 
-                # Swap inside `browsers/<repo_name>` without touching `self.cache_root` inode
+                # Only create target_root now that the new build is verified and ready to activate.
+                browsers_repo_dir = target_root / "browsers" / repo_name
+                browsers_repo_dir.mkdir(parents=True, exist_ok=True)
+                install_path = browsers_repo_dir / folder_name
                 if install_path.exists():
                     old_same = browsers_repo_dir / f".old_{uuid.uuid4().hex[:6]}"
                     install_path.rename(old_same)
@@ -897,20 +1080,24 @@ class CamoufoxProvisioner:
                 else:
                     tmp_extract.rename(install_path)
 
-                (self.camoufox_dir / ".0.5_FLAG").touch()
+                (target_root / ".0.5_FLAG").touch()
                 active_rel = f"browsers/{repo_name}/{folder_name}"
                 cfg_payload: dict[str, Any] = {"active_version": active_rel}
-                pin_spec = f"{pin['version']}-{pin['build']}" if pin.get("version") and pin.get("build") else pin["tag"].lstrip("v")
+                pin_spec = (
+                    f"{pin['version']}-{pin['build']}"
+                    if pin.get("version") and pin.get("build")
+                    else str(pin["tag"]).lstrip("v")
+                )
                 installed_spec = f"{version}-{build}"
                 if override_tag or (pin_spec and installed_spec != pin_spec):
                     cfg_payload["pinned"] = installed_spec
                     cfg_payload["pinned_sha"] = sha256_hex
-                cfg_tmp = self.camoufox_dir / f".config.{uuid.uuid4().hex[:6]}.json"
+                cfg_tmp = target_root / f".config.{uuid.uuid4().hex[:6]}.json"
                 cfg_tmp.write_text(
                     json.dumps(cfg_payload, ensure_ascii=False, indent=2) + "\n",
                     encoding="utf-8",
                 )
-                cfg_tmp.replace(self.camoufox_dir / "config.json")
+                cfg_tmp.replace(target_root / "config.json")
 
                 # Prune older browser versions to keep volume slim
                 for child in browsers_repo_dir.iterdir():
@@ -922,7 +1109,7 @@ class CamoufoxProvisioner:
                 self.progress = 100
                 self.phase = "ready"
                 self.mode = ""
-                self._say(f"[camoufox] 安装完成：Camoufox {version}-{build}（沙盒已立即可用）")
+                self._say(f"[camoucat] 安装完成：Camoucat {version}-{build}（沙盒已立即可用）")
             except Exception as exc:
                 if tmp_extract is not None and tmp_extract.exists():
                     shutil.rmtree(tmp_extract, ignore_errors=True)
@@ -932,6 +1119,6 @@ class CamoufoxProvisioner:
                 self.phase = "error"
                 self.mode = ""
                 self.message = safe_msg
-                self._say(f"[camoufox] 失败：{safe_msg}")
+                self._say(f"[camoucat] 失败：{safe_msg}")
             finally:
                 shutil.rmtree(staging, ignore_errors=True)

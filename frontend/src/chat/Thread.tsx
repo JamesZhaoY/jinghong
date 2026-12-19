@@ -420,8 +420,8 @@ export function Thread({ runId, findOpen, children }: { runId: string; findOpen:
   return (
     <div className="relative flex min-h-0 flex-1 flex-col">
       {findOpen && (
-        <div className="absolute right-2 top-2 z-10 flex max-w-[calc(100%-16px)] items-center gap-1 rounded-lg border border-line-strong bg-elev p-1 shadow-lg">
-          <Search size={13} className="ml-1 text-tx3" />
+        <div className="absolute right-2 top-2 z-10 flex max-w-[calc(100%-16px)] items-center gap-1 rounded-lg border border-line-strong bg-elev p-1 shadow-[var(--shadow-overlay)] transition-[border-color,box-shadow] focus-within:border-accent/65 focus-within:shadow-[0_0_0_3px_var(--accent-soft)]">
+          <Search size={13} className="ml-1 shrink-0 text-tx3" />
           <input
             ref={inputRef}
             type="search"
@@ -432,7 +432,7 @@ export function Thread({ runId, findOpen, children }: { runId: string; findOpen:
               if (event.key === "Enter" && !event.nativeEvent.isComposing) { event.preventDefault(); step(event.shiftKey ? -1 : 1); }
             }}
             placeholder={tr("查找当前会话…")}
-            className="h-6 w-[180px] min-w-0 bg-transparent px-1 text-[11px] outline-none placeholder:text-tx3"
+            className="min-h-6 max-sm:min-h-8 w-[180px] min-w-0 bg-transparent px-1 text-[11px] outline-none placeholder:text-tx3"
           />
           <span aria-live="polite" className="min-w-[36px] text-center text-[9px] text-tx3">{matches.length ? `${active + 1}/${matches.length}` : query ? "0/0" : "—"}</span>
           <button type="button" aria-label={tr("上一个匹配")} onClick={() => step(-1)} className="grid h-6 w-6 place-items-center rounded hover:bg-accent/10"><ChevronUp size={13} /></button>
@@ -452,7 +452,7 @@ export function Thread({ runId, findOpen, children }: { runId: string; findOpen:
           role="log"
           aria-live="polite"
         >
-          <div className="mx-auto flex max-w-[780px] flex-col gap-5 px-5">
+          <div className="mx-auto flex max-w-[780px] flex-col gap-5 px-3 sm:px-5">
             {hasMoreHistory && (
               <button
                 type="button"

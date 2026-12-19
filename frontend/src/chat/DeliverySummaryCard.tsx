@@ -372,7 +372,7 @@ export const DeliverySummaryCard = memo(function DeliverySummaryCard({
           {summary.pendingProposals > 0 && (
             <button
               type="button"
-              onClick={() => useUi.getState().setView("review")}
+              onClick={() => useUi.getState().openReview("")}
               className="rounded border border-accent/35 bg-accent/10 px-1.5 py-px text-accent hover:bg-accent/18"
             >
               {tr("{0} 项待审", summary.pendingProposals)}
@@ -456,7 +456,7 @@ export const DeliverySummaryCard = memo(function DeliverySummaryCard({
                   <button
                     key={p.proposalId}
                     type="button"
-                    onClick={() => useUi.getState().setView("review")}
+                    onClick={() => useUi.getState().openReview(p.proposalId)}
                     className="inline-flex max-w-[260px] items-center gap-1.5 rounded-md border border-line bg-bg/75 px-2 py-0.5 text-[10.5px] text-tx hover:border-accent/45 hover:bg-accent/8"
                   >
                     <ProposalKindIcon kind={p.kind} />

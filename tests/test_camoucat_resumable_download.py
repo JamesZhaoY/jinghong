@@ -1,4 +1,4 @@
-"""Tests for HTTP Range resumable download and retry in CamoufoxProvisioner."""
+"""Tests for HTTP Range resumable download and retry in CamoucatProvisioner."""
 
 from __future__ import annotations
 
@@ -10,7 +10,7 @@ from typing import Any, AsyncIterator
 import httpx
 import pytest
 
-from host import camoufox_provisioner as cp
+from host import camoucat_provisioner as cp
 
 
 class _DroppingStream(httpx.AsyncByteStream):
@@ -66,11 +66,11 @@ def test_resumes_from_range_after_mid_stream_drop(tmp_path: Path, monkeypatch: p
         )
 
     _patch_client(monkeypatch, handler)
-    prov = cp.CamoufoxProvisioner(data_dir=tmp_path)
-    dest = tmp_path / "camoufox.zip"
+    prov = cp.CamoucatProvisioner(data_dir=tmp_path)
+    dest = tmp_path / "camoucat.zip"
     sha, size = asyncio.run(
         prov._download_asset_resumable(
-            "https://example.test/camoufox.zip",
+            "https://example.test/camoucat.zip",
             dest,
             total_size=len(payload),
             max_attempts=4,
@@ -84,7 +84,7 @@ def test_resumes_from_range_after_mid_stream_drop(tmp_path: Path, monkeypatch: p
 
 
 def test_fallback_200_overwrites_without_duplicating(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    payload = b"camoufox-full-payload" * 512
+    payload = b"camoucat-full-payload" * 512
     calls = 0
 
     def handler(request: httpx.Request) -> httpx.Response:
@@ -104,11 +104,11 @@ def test_fallback_200_overwrites_without_duplicating(tmp_path: Path, monkeypatch
         )
 
     _patch_client(monkeypatch, handler)
-    prov = cp.CamoufoxProvisioner(data_dir=tmp_path)
-    dest = tmp_path / "camoufox.zip"
+    prov = cp.CamoucatProvisioner(data_dir=tmp_path)
+    dest = tmp_path / "camoucat.zip"
     sha, size = asyncio.run(
         prov._download_asset_resumable(
-            "https://example.test/camoufox.zip",
+            "https://example.test/camoucat.zip",
             dest,
             total_size=len(payload),
             max_attempts=3,
@@ -132,12 +132,12 @@ def test_raises_after_exhausting_retries(tmp_path: Path, monkeypatch: pytest.Mon
         )
 
     _patch_client(monkeypatch, handler)
-    prov = cp.CamoufoxProvisioner(data_dir=tmp_path)
-    dest = tmp_path / "camoufox.zip"
+    prov = cp.CamoucatProvisioner(data_dir=tmp_path)
+    dest = tmp_path / "camoucat.zip"
     with pytest.raises(RuntimeError, match="重试 2 次后仍中断"):
         asyncio.run(
             prov._download_asset_resumable(
-                "https://example.test/camoufox.zip",
+                "https://example.test/camoucat.zip",
                 dest,
                 total_size=len(payload),
                 max_attempts=2,
@@ -151,7 +151,7 @@ def test_raises_after_exhausting_retries(tmp_path: Path, monkeypatch: pytest.Mon
 def test_rejects_mismatched_content_range_and_etag_then_restarts(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    payload = b"camoufox-verified-payload" * 512
+    payload = b"camoucat-verified-payload" * 512
     calls = 0
     seen_accept_enc: list[str] = []
     seen_if_range: list[str] = []
@@ -185,11 +185,11 @@ def test_rejects_mismatched_content_range_and_etag_then_restarts(
         )
 
     _patch_client(monkeypatch, handler)
-    prov = cp.CamoufoxProvisioner(data_dir=tmp_path)
-    dest = tmp_path / "camoufox.zip"
+    prov = cp.CamoucatProvisioner(data_dir=tmp_path)
+    dest = tmp_path / "camoucat.zip"
     sha, size = asyncio.run(
         prov._download_asset_resumable(
-            "https://example.test/camoufox.zip",
+            "https://example.test/camoucat.zip",
             dest,
             total_size=len(payload),
             max_attempts=4,
@@ -208,8 +208,8 @@ def test_416_already_complete_and_blocks_insecure_redirects(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     payload = b"complete-bytes" * 200
-    dest = tmp_path / "camoufox.zip"
-    part = tmp_path / "camoufox.zip.part"
+    dest = tmp_path / "camoucat.zip"
+    part = tmp_path / "camoucat.zip.part"
     part.write_bytes(payload)
 
     def handler_416(request: httpx.Request) -> httpx.Response:
@@ -219,10 +219,10 @@ def test_416_already_complete_and_blocks_insecure_redirects(
         )
 
     _patch_client(monkeypatch, handler_416)
-    prov = cp.CamoufoxProvisioner(data_dir=tmp_path)
+    prov = cp.CamoucatProvisioner(data_dir=tmp_path)
     sha, size = asyncio.run(
         prov._download_asset_resumable(
-            "https://example.test/camoufox.zip",
+            "https://example.test/camoucat.zip",
             dest,
             total_size=0,
             max_attempts=2,
@@ -241,7 +241,7 @@ def test_416_already_complete_and_blocks_insecure_redirects(
     with pytest.raises(RuntimeError, match="HTTPS|不被允许"):
         asyncio.run(
             prov._download_asset_resumable(
-                "https://example.test/camoufox.zip",
+                "https://example.test/camoucat.zip",
                 tmp_path / "bad.zip",
                 max_attempts=2,
                 retry_delay_sec=0.0,
@@ -267,12 +267,12 @@ def test_retries_transient_503_and_verifies_expected_sha256(
         )
 
     _patch_client(monkeypatch, handler)
-    prov = cp.CamoufoxProvisioner(data_dir=tmp_path)
+    prov = cp.CamoucatProvisioner(data_dir=tmp_path)
     dest = tmp_path / "ok.zip"
     expected = hashlib.sha256(payload).hexdigest()
     sha, size = asyncio.run(
         prov._download_asset_resumable(
-            "https://example.test/camoufox.zip",
+            "https://example.test/camoucat.zip",
             dest,
             total_size=len(payload),
             expected_sha256=f"sha256:{expected}",
@@ -301,7 +301,7 @@ def test_blocks_cgnat_dns_rebinding_and_mismatched_416_total(
         lambda host, *_a, **_k: [(cp.socket.AF_INET, cp.socket.SOCK_STREAM, 6, "", ("127.0.0.1", 443))],
     )
     with pytest.raises(RuntimeError, match="非公网|受限"):
-        asyncio.run(cp._validate_download_url_dns("https://rebind.example.test/camoufox.zip"))
+        asyncio.run(cp._validate_download_url_dns("https://rebind.example.test/camoucat.zip"))
 
     monkeypatch.setattr(
         cp.socket,
@@ -329,10 +329,10 @@ def test_blocks_cgnat_dns_rebinding_and_mismatched_416_total(
         )
 
     _patch_client(monkeypatch, handler_416_then_200)
-    prov = cp.CamoufoxProvisioner(data_dir=tmp_path)
+    prov = cp.CamoucatProvisioner(data_dir=tmp_path)
     _, size = asyncio.run(
         prov._download_asset_resumable(
-            "https://example.test/camoufox.zip",
+            "https://example.test/camoucat.zip",
             dest,
             total_size=len(full_payload),
             max_attempts=3,

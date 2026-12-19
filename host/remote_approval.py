@@ -18,7 +18,7 @@ import secrets
 import threading
 import time
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, Callable
 
 DEFAULT_TOKEN_TTL_SEC = 900.0  # 15 minutes
 MAX_ACTIVE_TOKENS = 256
@@ -36,6 +36,70 @@ class RemoteActionRecord:
     request_id: str = ""
     event_seq: int = 0
     consumed: bool = False
+
+
+def _extract_watchdog_meta(
+    pending_ref: dict[str, Any],
+) -> tuple[bool, bool, str, str, str, str, str, str]:
+    """Return `(is_cvv, is_watchdog, ref_kind, rule_id, risk_level, risk_note, action_target, reason_text)`."""
+    detail = pending_ref.get("detail") if isinstance(pending_ref.get("detail"), dict) else {}
+    tool_name = str(pending_ref.get("tool") or "")
+    raw_kind = str(pending_ref.get("kind") or "vault")
+    is_cvv = tool_name == "vault_card_cvv"
+    is_watchdog = raw_kind == "watchdog" or tool_name.startswith("watchdog")
+    ref_kind = "watchdog" if is_watchdog else raw_kind
+    wd_rule = str(detail.get("rule_id") or "").strip() if is_watchdog else ""
+    wd_level = str(detail.get("risk_level") or "").strip() if is_watchdog else ""
+    wd_note = (
+        str(detail.get("risk_note") or detail.get("reason") or detail.get("summary") or "").strip()
+        if is_watchdog
+        else ""
+    )
+    wd_target = str(detail.get("target") or pending_ref.get("target") or "").strip() if is_watchdog else ""
+    if is_cvv:
+        reason_text = "AI 请求一次性读取银行卡安全码（CVV）"
+    elif is_watchdog:
+        if wd_rule and wd_note:
+            reason_text = f"系统看门狗拦截到高风险动作（{wd_rule}）：{wd_note}；本次确认仅对当前动作生效。"
+        elif wd_note:
+            reason_text = f"系统看门狗拦截到高风险动作：{wd_note}；本次确认仅对当前动作生效。"
+        elif wd_rule:
+            reason_text = f"系统看门狗拦截到高风险动作（{wd_rule}）；本次确认仅对当前动作生效。"
+        else:
+            reason_text = "检测到高风险动作，请人工确认是否仅本次放行。"
+    else:
+        reason_text = "AI 请求在当前会话中受控引用该条目。"
+    return is_cvv, is_watchdog, ref_kind, wd_rule, wd_level, wd_note, wd_target, reason_text
+
+
+class RemoteActionValidationError(ValueError):
+    """Retryable input validation error: the single-use token was NOT consumed."""
+
+
+def _clean_hitl_options(raw_opts: Any) -> list[dict[str, str]]:
+    clean_opts: list[dict[str, str]] = []
+    if isinstance(raw_opts, list):
+        for item in raw_opts[:12]:
+            if isinstance(item, dict):
+                val = str(item.get("value") or item.get("label") or "").strip()
+                lbl = str(item.get("label") or val).strip()
+                if val:
+                    # Preserve full option value (engine cap = 200) so long values never collide; truncate display label only.
+                    clean_opts.append({"value": val[:200], "label": lbl[:120]})
+            elif isinstance(item, str) and item.strip():
+                raw_s = item.strip()
+                clean_opts.append({"value": raw_s[:200], "label": raw_s[:120]})
+    return clean_opts
+
+
+def _external_sanitizer(orchestrator: Any, run: Any) -> Callable[[Any, int], str]:
+    factory = getattr(orchestrator, "_external_sanitizer", None)
+    if callable(factory):
+        return factory(run)
+    sanitize = getattr(orchestrator, "_sanitize_for_external", None)
+    if callable(sanitize):
+        return lambda value, limit: sanitize(str(value or ""), run, limit=limit)
+    return lambda value, limit: str(value or "")[:limit]
 
 
 class RemoteApprovalManager:
@@ -82,27 +146,43 @@ class RemoteApprovalManager:
             for r in oldest:
                 self._records.pop(r.token_id, None)
 
-    def check_rate_limit(self, client_ip: str) -> bool:
-        ip = (client_ip or "unknown").strip()[:80]
+    def _prune_fail_window_unlocked(self, now: float) -> None:
+        stale = [k for k, vals in self._fail_window.items() if not vals or (now - vals[-1]) >= 60.0]
+        for k in stale:
+            self._fail_window.pop(k, None)
+        if len(self._fail_window) > 2048:
+            oldest = sorted(self._fail_window.items(), key=lambda kv: kv[1][-1] if kv[1] else 0.0)[
+                : len(self._fail_window) - 2048
+            ]
+            for k, _ in oldest:
+                self._fail_window.pop(k, None)
+
+    def check_rate_limit(self, client_ip: str, *, bucket: str = "remote") -> bool:
+        ip = f"{bucket}:{(client_ip or 'unknown').strip()[:80]}"
         now = time.time()
         with self._lock:
-            recent = [ts for ts in self._fail_window.get(ip, []) if now - ts < 60.0]
-            if len(recent) >= 15:
-                self._fail_window[ip] = recent
-                return False
+            existing = self._fail_window.get(ip)
+            if not existing:
+                return True
+            recent = [ts for ts in existing if now - ts < 60.0]
+            if not recent:
+                self._fail_window.pop(ip, None)
+                return True
             self._fail_window[ip] = recent
-            return True
+            return len(recent) < 15
 
-    def _record_failure_unlocked(self, client_ip: str, now: float) -> None:
-        ip = (client_ip or "unknown").strip()[:80]
+    def _record_failure_unlocked(self, client_ip: str, now: float, *, bucket: str = "remote") -> None:
+        ip = f"{bucket}:{(client_ip or 'unknown').strip()[:80]}"
         recent = [ts for ts in self._fail_window.get(ip, []) if now - ts < 60.0]
         recent.append(now)
         self._fail_window[ip] = recent[-30:]
+        if len(self._fail_window) > 2048:
+            self._prune_fail_window_unlocked(now)
 
-    def record_failure(self, client_ip: str) -> None:
+    def record_failure(self, client_ip: str, *, bucket: str = "remote") -> None:
         now = time.time()
         with self._lock:
-            self._record_failure_unlocked(client_ip, now)
+            self._record_failure_unlocked(client_ip, now, bucket=bucket)
 
     def mint_token(
         self,
@@ -139,8 +219,92 @@ class RemoteApprovalManager:
             )
         return f"{token_id}.{exp_ms}.{mac_hex}"
 
+    def build_card_context(
+        self, event: str, run_id: str, _cfg: dict[str, Any] | None = None,
+        *, sanitizer: Callable[[Any, int], str] | None = None,
+    ) -> dict[str, Any]:
+        """Mint a single-use token and return non-secret card metadata for IM interactive cards."""
+        if event not in ("waiting_for_human", "reference_requested") or not run_id:
+            return {}
+        req_id = ""
+        ev_seq = 0
+        orch = self._orchestrator
+        run = orch.active_runs.get(run_id) if orch is not None else None
+        if run is None:
+            return {}
+        if event == "reference_requested":
+            pref = getattr(run, "pending_reference", None)
+            if not isinstance(pref, dict) or not pref.get("request_id") or pref.get("resolved"):
+                return {}
+            req_id = str(pref.get("request_id") or "").strip()
+            detail = pref.get("detail") if isinstance(pref.get("detail"), dict) else {}
+            is_cvv, is_watchdog, ref_kind, wd_rule, wd_level, wd_note, wd_target, reason_text = _extract_watchdog_meta(pref)
+            tok = self.mint_token(event=event, run_id=run_id, request_id=req_id, event_seq=0)
+            if not tok:
+                return {}
+            _s = sanitizer or _external_sanitizer(orch, run)
+            return {
+                "token": tok,
+                "mode": "reference",
+                "request_id": req_id,
+                "ref_kind": ref_kind,
+                "is_cvv": is_cvv,
+                "is_watchdog": is_watchdog,
+                "allow_session_scope": not (is_cvv or is_watchdog),
+                "target_label": _s(pref.get("label") or pref.get("target") or "", 120),
+                "site": _s(detail.get("site") or detail.get("origin") or "", 120),
+                "rule_id": _s(wd_rule, 64),
+                "risk_level": _s(wd_level, 24),
+                "risk_note": _s(wd_note, 400),
+                "action_target": _s(wd_target, 160),
+                "reason_text": _s(reason_text, 400),
+            }
+
+        wait_meta: dict[str, Any] = {}
+        for ev in reversed(getattr(run, "events", []) or []):
+            if isinstance(ev, dict) and ev.get("kind") in ("human_wait", "waiting_for_human"):
+                wait_meta = ev
+                break
+        ev_seq = int(wait_meta.get("event_seq") or 0)
+        if wait_meta.get("secret"):
+            return {"mode": "human_wait", "secret": True}
+        tok = self.mint_token(event=event, run_id=run_id, request_id="", event_seq=ev_seq)
+        if not tok:
+            return {}
+        _s = sanitizer or _external_sanitizer(orch, run)
+        raw_opts = _clean_hitl_options(wait_meta.get("options"))
+        clean_opts = [
+            {"value": o["value"], "label": _s(o["label"], 120)}
+            for o in raw_opts
+            if _s(o["value"], 200) == o["value"]
+        ]
+        options_redacted_all = bool(raw_opts) and not clean_opts
+        hitl_kind = str(wait_meta.get("hitl_kind") or "").strip().lower()
+        return {
+            "token": tok,
+            "mode": "human_wait",
+            "hitl_kind": hitl_kind,
+            "input_mode": str(wait_meta.get("input_mode") or "code"),
+            "message": _s(wait_meta.get("reason") or wait_meta.get("message") or "任务暂停，等待输入验证码或确认指令。", 600),
+            "options": clean_opts,
+            "options_redacted_all": options_redacted_all,
+            "allow_custom": bool(wait_meta.get("allow_custom", True)),
+            "allow_skip": bool(wait_meta.get("allow_skip", True)),
+            "secret": False,
+            "skip_label": _s(wait_meta.get("skip_label") or "", 40).strip(),
+            "cancel_label": _s(wait_meta.get("cancel_label") or "", 40).strip(),
+            "submit_label": _s(wait_meta.get("submit_label") or "", 40).strip(),
+        }
+
     def build_action_url(self, event: str, run_id: str, cfg: dict[str, Any]) -> str:
         if event not in ("waiting_for_human", "reference_requested") or not run_id:
+            return ""
+        # Feishu/Lark Self-Built App approvals enforce operator allowlists on card callbacks;
+        # do not mint anonymous webpage links that bypass that identity check.
+        if (
+            str(cfg.get("channel") or "").strip().lower() == "feishu"
+            and str(cfg.get("feishu_mode") or "webhook").strip().lower() == "app"
+        ):
             return ""
         if not cfg.get("remote_action_enabled", True):
             return ""
@@ -234,19 +398,24 @@ class RemoteApprovalManager:
                     "reason": "该授权请求已被处理，当前等待的是新的授权请求",
                 }
             detail = pending_ref.get("detail") if isinstance(pending_ref.get("detail"), dict) else {}
-            is_cvv = pending_ref.get("tool") == "vault_card_cvv"
+            is_cvv, is_watchdog, ref_kind, wd_rule, wd_level, wd_note, wd_target, reason_text = _extract_watchdog_meta(pending_ref)
+            _s = _external_sanitizer(orchestrator, run)
             return {
                 "valid": True,
                 "active": True,
                 "mode": "reference",
                 "run_id": run_id,
-                "title": str(getattr(run, "title", "") or "任务授权确认")[:160],
+                "title": _s(getattr(run, "title", "") or "任务授权确认", 160),
                 "request_id": cur_req_id,
-                "ref_kind": str(pending_ref.get("kind") or "vault"),
-                "allow_session_scope": not is_cvv,
-                "target_label": str(pending_ref.get("label") or pending_ref.get("target") or ""),
-                "site": str(detail.get("site") or ""),
-                "reason_text": "AI 请求一次性读取银行卡安全码（CVV）" if is_cvv else "AI 请求在当前会话中受控引用该条目。",
+                "ref_kind": ref_kind,
+                "allow_session_scope": not (is_cvv or is_watchdog),
+                "target_label": _s(pending_ref.get("label") or pending_ref.get("target") or "", 120),
+                "site": _s(detail.get("site") or detail.get("origin") or "", 120),
+                "rule_id": _s(wd_rule, 64),
+                "risk_level": _s(wd_level, 24),
+                "risk_note": _s(wd_note, 400),
+                "action_target": _s(wd_target, 160),
+                "reason_text": _s(reason_text, 400),
                 "expires_at": expires_at,
             }
 
@@ -266,27 +435,28 @@ class RemoteApprovalManager:
                     "run_id": run_id,
                     "reason": "该人工等待步骤已被处理，请查看最新通知链接",
                 }
-            raw_opts = wait_meta.get("options")
-            clean_opts: list[dict[str, str]] = []
-            if isinstance(raw_opts, list):
-                for item in raw_opts[:12]:
-                    if isinstance(item, dict):
-                        val = str(item.get("value") or item.get("label") or "").strip()
-                        lbl = str(item.get("label") or val).strip()
-                        if val:
-                            clean_opts.append({"value": val[:120], "label": lbl[:120]})
-                    elif isinstance(item, str) and item.strip():
-                        clean_opts.append({"value": item.strip()[:120], "label": item.strip()[:120]})
+            _s = _external_sanitizer(orchestrator, run)
+            raw_opts = _clean_hitl_options(wait_meta.get("options"))
+            clean_opts = [
+                {"value": o["value"], "label": _s(o["label"], 120)}
+                for o in raw_opts
+                if _s(o["value"], 200) == o["value"]
+            ]
+            options_redacted_all = bool(raw_opts) and not clean_opts
             return {
                 "valid": True,
                 "active": True,
                 "mode": "human_wait",
                 "run_id": run_id,
-                "title": str(getattr(run, "title", "") or "人工协助处理")[:160],
+                "title": _s(getattr(run, "title", "") or "人工协助处理", 160),
+                "hitl_kind": str(wait_meta.get("hitl_kind") or ""),
                 "input_mode": str(wait_meta.get("input_mode") or "code"),
-                "message": str(wait_meta.get("reason") or wait_meta.get("message") or "任务暂停，等待输入验证码或确认指令。")[:600],
+                "message": _s(wait_meta.get("reason") or wait_meta.get("message") or "任务暂停，等待输入验证码或确认指令。", 600),
                 "options": clean_opts,
+                "options_redacted_all": options_redacted_all,
                 "allow_custom": bool(wait_meta.get("allow_custom", True)),
+                "allow_skip": bool(wait_meta.get("allow_skip", True)),
+                "secret": bool(wait_meta.get("secret", False)),
                 "expires_at": expires_at,
             }
 
@@ -332,7 +502,7 @@ class RemoteApprovalManager:
         if state.get("mode") == "reference":
             decision = str(payload.get("decision") or "").strip().lower()
             if decision not in ("approve", "deny", "reject"):
-                raise ValueError("无效的授权操作，请明确选择允许或拒绝")
+                raise RemoteActionValidationError("无效的授权操作，请明确选择允许或拒绝")
             client_req_id = str(payload.get("request_id") or "").strip()
             live_req_id = str(state.get("request_id") or "")
             if client_req_id and client_req_id != live_req_id:
@@ -340,9 +510,38 @@ class RemoteApprovalManager:
             raw_scope = str(payload.get("scope") or "once").strip().lower()
             scope = "session" if raw_scope in ("session", "run") and state.get("allow_session_scope", True) else "once"
         else:
+            raw_scope = ""
             action = str(payload.get("action") or "").strip().lower()
             if action not in ("submit", "confirm", "skip", "cancel"):
-                raise ValueError("无效的人工协助指令")
+                raise RemoteActionValidationError("无效的人工协助指令")
+            if action == "skip" and state.get("allow_skip") is False:
+                raise RemoteActionValidationError("当前步骤不允许跳过，请选择选项或提交说明")
+            note = str(payload.get("note") or "").strip()[:500]
+            custom_text = str(payload.get("custom_text") or "").strip()[:500]
+            raw_sel = payload.get("selected")
+            if raw_sel is not None and not isinstance(raw_sel, list):
+                raise RemoteActionValidationError("选项参数格式无效")
+            if isinstance(raw_sel, list) and len(raw_sel) > 12:
+                raise RemoteActionValidationError("最多允许选择 12 个选项")
+            selected = [str(x).strip()[:200] for x in (raw_sel or []) if str(x).strip()]
+            state_opts = state.get("options") if isinstance(state.get("options"), list) else []
+            allowed_opt_vals = {str(o.get("value") or "").strip() for o in state_opts if isinstance(o, dict) and str(o.get("value") or "").strip()}
+            hitl_kind = str(state.get("hitl_kind") or "").strip().lower()
+            is_multi = hitl_kind == "multi_choice"
+            allow_custom = bool(state.get("allow_custom", True))
+            options_redacted_all = bool(state.get("options_redacted_all", False))
+            if action in ("submit", "confirm"):
+                if options_redacted_all and not allow_custom:
+                    raise RemoteActionValidationError("选项包含敏感信息，请返回 Jinghong 工作台处理此步骤")
+                if allowed_opt_vals or hitl_kind in ("choice", "multi_choice"):
+                    if not allow_custom and (note or custom_text):
+                        raise RemoteActionValidationError("当前步骤不允许自定义输入，请从给定选项中选择")
+                    if selected and any(s not in allowed_opt_vals for s in selected):
+                        raise RemoteActionValidationError("所选选项无效，请重新选择")
+                    if not is_multi and len(selected) > 1:
+                        raise RemoteActionValidationError("当前步骤仅支持单选")
+                    if not selected and not (allow_custom and (note or custom_text)):
+                        raise RemoteActionValidationError("请先选择至少一个选项或填写说明")
 
         # Atomically consume single-use token only AFTER validating mode, request_id, and payload
         with self._lock:
@@ -353,23 +552,33 @@ class RemoteApprovalManager:
             rec_commit.consumed = True
 
         if state.get("mode") == "reference":
+            eff_req_decision = "deny" if decision in ("deny", "reject") else "approve"
             res = orchestrator.resolve_reference_approval(
                 run_id,
-                decision="deny" if decision in ("deny", "reject") else "approve",
+                decision=eff_req_decision,
                 scope=scope,
                 request_id=live_req_id,
             )
+            eff_decision = str((res or {}).get("decision") or eff_req_decision)
+            eff_scope = str((res or {}).get("scope") or (scope if eff_decision == "approve" else "once"))
             if store is not None:
                 store.log_audit(
                     "remote_action",
                     "reference_decision",
-                    {"run_id": run_id, "decision": decision, "scope": scope, "ip": client_ip[:64]},
+                    {
+                        "run_id": run_id,
+                        "request_id": live_req_id,
+                        "decision": eff_decision,
+                        "scope": eff_scope,
+                        "requested_scope": raw_scope or scope,
+                        "ip": client_ip[:64],
+                    },
                 )
             return {"ok": True, "mode": "reference", "result": res}
 
         note = str(payload.get("note") or "").strip()[:500]
         raw_sel = payload.get("selected")
-        selected = [str(x).strip()[:200] for x in raw_sel[:10] if str(x).strip()] if isinstance(raw_sel, list) else []
+        selected = [str(x).strip()[:200] for x in (raw_sel or [])[:12] if str(x).strip()] if isinstance(raw_sel, list) else []
         custom_text = str(payload.get("custom_text") or "").strip()[:500]
         res = orchestrator.resume_from_human(
             run_id,
@@ -409,34 +618,72 @@ class RemoteApprovalManager:
             if expected_request_id and cur_req_id != expected_request_id:
                 return {"active": False, "reason": "该授权请求已被处理"}
             is_cvv = pending_ref.get("tool") == "vault_card_cvv"
+            is_watchdog = pending_ref.get("kind") == "watchdog" or str(pending_ref.get("tool") or "").startswith("watchdog")
             return {
                 "active": True,
                 "mode": "reference",
                 "request_id": cur_req_id,
-                "allow_session_scope": not is_cvv,
+                "allow_session_scope": not (is_cvv or is_watchdog),
             }
         if expected_event == "waiting_for_human":
             if has_pending_ref or getattr(run, "status", "") != "waiting_for_human":
                 return {"active": False, "reason": "该人工等待步骤已结束或状态已变更"}
+            latest_wait: dict[str, Any] = {}
+            for ev in reversed(getattr(run, "events", []) or []):
+                if isinstance(ev, dict) and ev.get("kind") in ("human_wait", "waiting_for_human"):
+                    latest_wait = ev
+                    break
             if expected_event_seq > 0:
-                cur_seq = 0
-                for ev in reversed(getattr(run, "events", []) or []):
-                    if isinstance(ev, dict) and ev.get("kind") in ("human_wait", "waiting_for_human"):
-                        cur_seq = int(ev.get("event_seq") or 0)
-                        break
+                cur_seq = int(latest_wait.get("event_seq") or 0)
                 if cur_seq != expected_event_seq:
                     return {"active": False, "reason": "该人工等待步骤已被处理"}
-            return {"active": True, "mode": "human_wait"}
+            _s = _external_sanitizer(orchestrator, run)
+            raw_opts = _clean_hitl_options(latest_wait.get("options"))
+            clean_opts = [
+                {"value": o["value"], "label": _s(o["label"], 120)}
+                for o in raw_opts
+                if _s(o["value"], 200) == o["value"]
+            ]
+            return {
+                "active": True,
+                "mode": "human_wait",
+                "hitl_kind": str(latest_wait.get("hitl_kind") or "").strip().lower(),
+                "allow_skip": bool(latest_wait.get("allow_skip", True)),
+                "allow_custom": bool(latest_wait.get("allow_custom", True)),
+                "options": clean_opts,
+                "options_redacted_all": bool(raw_opts) and not clean_opts,
+            }
         if has_pending_ref:
             is_cvv = pending_ref.get("tool") == "vault_card_cvv"
+            is_watchdog = pending_ref.get("kind") == "watchdog" or str(pending_ref.get("tool") or "").startswith("watchdog")
             return {
                 "active": True,
                 "mode": "reference",
                 "request_id": str(pending_ref.get("request_id") or ""),
-                "allow_session_scope": not is_cvv,
+                "allow_session_scope": not (is_cvv or is_watchdog),
             }
         if getattr(run, "status", "") == "waiting_for_human":
-            return {"active": True, "mode": "human_wait"}
+            latest_wait = {}
+            for ev in reversed(getattr(run, "events", []) or []):
+                if isinstance(ev, dict) and ev.get("kind") in ("human_wait", "waiting_for_human"):
+                    latest_wait = ev
+                    break
+            _s = _external_sanitizer(orchestrator, run)
+            raw_opts = _clean_hitl_options(latest_wait.get("options"))
+            clean_opts = [
+                {"value": o["value"], "label": _s(o["label"], 120)}
+                for o in raw_opts
+                if _s(o["value"], 200) == o["value"]
+            ]
+            return {
+                "active": True,
+                "mode": "human_wait",
+                "hitl_kind": str(latest_wait.get("hitl_kind") or "").strip().lower(),
+                "allow_skip": bool(latest_wait.get("allow_skip", True)),
+                "allow_custom": bool(latest_wait.get("allow_custom", True)),
+                "options": clean_opts,
+                "options_redacted_all": bool(raw_opts) and not clean_opts,
+            }
         return {"active": False, "reason": "任务已恢复运行"}
 
 
@@ -458,7 +705,12 @@ def render_mobile_approval_html(raw_token: str, state: dict[str, Any] | None) ->
     else:
         title = esc(str(state.get("title") or "Jinghong 远程处理"))
         if state.get("mode") == "reference":
-            kind_lbl = "保险库凭据" if state.get("ref_kind") == "vault" else "研究文档"
+            ref_kind_val = str(state.get("ref_kind") or "")
+            kind_lbl = (
+                "保险库凭据"
+                if ref_kind_val == "vault"
+                else ("系统看门狗" if ref_kind_val == "watchdog" else "研究文档")
+            )
             target_lbl = esc(str(state.get("target_label") or "-"))
             site_lbl = esc(str(state.get("site") or "通用"))
             reason_lbl = esc(str(state.get("reason_text") or "AI 请求在当前任务中受控引用该条目。"))
@@ -491,25 +743,58 @@ def render_mobile_approval_html(raw_token: str, state: dict[str, Any] | None) ->
                     for o in opts
                 )
                 opts_html = f'<div class="opts" id="opts">{btns}</div>'
-            body_html = f"""
-            <div class="card" id="act-card">
-              <div class="badge">等待人工协助</div>
-              <h1>{title}</h1>
-              <p class="desc">{msg_lbl}</p>
-              {opts_html}
-              <input id="note-in" class="inp" type="text" autocomplete="one-time-code" placeholder="输入验证码或补充说明（可选）" />
-              <div class="btn-row">
-                <button type="button" class="btn primary" id="btn-submit">提交并继续</button>
-                <button type="button" class="btn" id="btn-skip">跳过此步</button>
-              </div>
-              <p id="msg" class="status" role="status"></p>
-            </div>
-            """
+            allow_custom = bool(state.get("allow_custom", True))
+            allow_skip = bool(state.get("allow_skip", True))
+            options_redacted_all = bool(state.get("options_redacted_all", False))
+            if options_redacted_all and not allow_custom:
+                notice_html = '<p class="desc">选项包含敏感信息，已在移动端隐藏；请返回 Jinghong 工作台处理此步骤。</p>'
+                skip_html = '<button type="button" class="btn" id="btn-skip">跳过此步</button>' if allow_skip else ""
+                body_html = f"""
+                <div class="card" id="act-card">
+                  <div class="badge">等待人工协助</div>
+                  <h1>{title}</h1>
+                  <p class="desc">{msg_lbl}</p>
+                  {notice_html}
+                  {f'<div class="btn-row">{skip_html}</div>' if skip_html else ''}
+                  <p id="msg" class="status" role="status"></p>
+                </div>
+                """
+            else:
+                input_type = "password" if bool(state.get("secret", False)) else "text"
+                autocomplete = "new-password" if input_type == "password" else "one-time-code"
+                placeholder = "请输入敏感内容" if input_type == "password" else "输入验证码或补充说明（可选）"
+                inp_html = (
+                    f'<input id="note-in" class="inp" type="{input_type}" autocomplete="{autocomplete}" placeholder="{placeholder}" />'
+                    if (allow_custom or not opts)
+                    else ""
+                )
+                skip_html = '<button type="button" class="btn" id="btn-skip">跳过此步</button>' if allow_skip else ""
+                redacted_hint = (
+                    '<p class="desc">预设选项包含敏感信息，已在移动端隐藏；您可直接输入自定义说明，或返回 Jinghong 工作台查看。</p>'
+                    if options_redacted_all
+                    else ""
+                )
+                body_html = f"""
+                <div class="card" id="act-card">
+                  <div class="badge">等待人工协助</div>
+                  <h1>{title}</h1>
+                  <p class="desc">{msg_lbl}</p>
+                  {redacted_hint}
+                  {opts_html}
+                  {inp_html}
+                  <div class="btn-row">
+                    <button type="button" class="btn primary" id="btn-submit">提交并继续</button>
+                    {skip_html}
+                  </div>
+                  <p id="msg" class="status" role="status"></p>
+                </div>
+                """
         boot_json = json.dumps(
             {
                 "token": raw_token,
                 "mode": state.get("mode"),
                 "request_id": str(state.get("request_id") or ""),
+                "is_multi": str(state.get("hitl_kind") or "").strip().lower() == "multi_choice",
             }
         ).replace("<", "\\u003c")
 
@@ -554,12 +839,18 @@ def render_mobile_approval_html(raw_token: str, state: dict[str, Any] | None) ->
   const msg = document.getElementById('msg');
   const setStatus = (t, err) => {{ if (!msg) return; msg.textContent = t; msg.className = err ? 'status err' : 'status'; }};
   const lockAll = (dis) => document.querySelectorAll('button,input').forEach((el) => {{ el.disabled = dis; }});
-  let selectedOpt = '';
+  let selectedOpts = [];
   document.querySelectorAll('.opt-btn').forEach((btn) => {{
     btn.addEventListener('click', () => {{
       const v = btn.getAttribute('data-opt') || '';
-      selectedOpt = selectedOpt === v ? '' : v;
-      document.querySelectorAll('.opt-btn').forEach((b) => b.classList.toggle('active', b.getAttribute('data-opt') === selectedOpt));
+      if (boot.is_multi) {{
+        const idx = selectedOpts.indexOf(v);
+        if (idx >= 0) selectedOpts.splice(idx, 1);
+        else if (selectedOpts.length < 12) selectedOpts.push(v);
+      }} else {{
+        selectedOpts = selectedOpts[0] === v ? [] : [v];
+      }}
+      document.querySelectorAll('.opt-btn').forEach((b) => b.classList.toggle('active', selectedOpts.includes(b.getAttribute('data-opt') || '')));
     }});
   }});
   async function send(body) {{
@@ -593,7 +884,7 @@ def render_mobile_approval_html(raw_token: str, state: dict[str, Any] | None) ->
   const subBtn = document.getElementById('btn-submit');
   if (subBtn) subBtn.addEventListener('click', () => {{
     const val = (document.getElementById('note-in') || {{}}).value || '';
-    send({{ action: 'submit', note: val, selected: selectedOpt ? [selectedOpt] : [] }});
+    send({{ action: 'submit', note: val, selected: selectedOpts.slice(0, 12) }});
   }});
   const skipBtn = document.getElementById('btn-skip');
   if (skipBtn) skipBtn.addEventListener('click', () => send({{ action: 'skip', note: '' }}));

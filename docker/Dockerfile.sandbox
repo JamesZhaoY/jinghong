@@ -6,8 +6,8 @@ RUN apt-get update && apt-get install -y --no-install-recommends novnc \
     && cp -r /usr/share/novnc/core /usr/share/novnc/vendor /opt/novnc/ \
     && rm -rf /var/lib/apt/lists/*
 
-# Stage 2: Ultra-slim air-gapped Sandbox runtime (Xvfb/Fluxbox/x11vnc + Playwright + Camoufox library)
-# Both Camoufox browser binary (/opt/camoufox-cache) and REA (/opt/rea) are provisioned on demand
+# Stage 2: Ultra-slim air-gapped Sandbox runtime (Xvfb/Fluxbox/x11vnc + Playwright + Camoucat library)
+# Both Camoucat browser binary (/opt/camoucat-cache) and REA (/opt/rea) are provisioned on demand
 # into persistent host volumes so rebuilding this image never re-downloads 1GB+ artifacts.
 FROM python:3.12-slim-bookworm
 
@@ -15,13 +15,13 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
     DISPLAY=:99 \
     NOVNC_WEB_DIR=/opt/novnc \
-    XDG_CACHE_HOME=/opt/camoufox-cache \
+    XDG_CACHE_HOME=/opt/camoucat-cache \
     REA_WABT_BIN_DIRECTORY=/usr/bin
 
 # Copy lightweight static noVNC core assets
 COPY --from=novnc_assets /opt/novnc /opt/novnc
 
-# Install minimal Xvfb/Fluxbox/x11vnc, Firefox/Camoufox GTK3 runtime libs, wabt & sqlite3
+# Install minimal Xvfb/Fluxbox/x11vnc, Firefox/Camoucat GTK3 runtime libs, wabt & sqlite3
 RUN apt-get update && apt-get install -y --no-install-recommends \
     tini \
     xvfb \
@@ -61,15 +61,16 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 # Create unprivileged sandbox user (uid=1000) and mount points
 RUN groupadd -g 1000 sandbox \
     && useradd -m -u 1000 -g 1000 -s /bin/bash sandbox \
-    && mkdir -p /sandbox /app /opt/camoufox-cache /opt/rea /opt/jinghong-runtime \
-    && chown -R sandbox:sandbox /sandbox /app /opt/camoufox-cache /opt/rea /opt/jinghong-runtime /home/sandbox
+    && mkdir -p /sandbox /app /opt/camoucat-cache /opt/rea /opt/jinghong-runtime \
+    && chown -R sandbox:sandbox /sandbox /app /opt/camoucat-cache /opt/rea /opt/jinghong-runtime /home/sandbox
 
 WORKDIR /app
 COPY docker/requirements-sandbox.txt /tmp/requirements-sandbox.txt
 RUN pip install --no-cache-dir -r /tmp/requirements-sandbox.txt \
     && rm -f /tmp/requirements-sandbox.txt \
-    && python -c "from camoufox.fpgen_model import ensure_fpgen_model; ensure_fpgen_model()" \
-    && chmod -R a+rX /usr/local/lib/python3.12/site-packages/fpgen
+    && python -c "import importlib, importlib.util; m = importlib.import_module('camoucore.fpgen_model') if importlib.util.find_spec('camoucore.fpgen_model') else None; (m.ensure_fpgen_model() if m else importlib.import_module('camoucore.browserforge_model').ensure_browserforge_data())" \
+    && (chmod -R a+rX /usr/local/lib/python3.12/site-packages/fpgen 2>/dev/null || true) \
+    && (chmod -R a+rX /usr/local/lib/python3.12/site-packages/browserforge 2>/dev/null || true)
 
 COPY compose.yaml /tmp/_jh_fp/compose.yaml
 COPY docker /tmp/_jh_fp/docker

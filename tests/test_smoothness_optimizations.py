@@ -25,14 +25,14 @@ def test_uvicorn_and_x11vnc_low_latency_flags() -> None:
     for flag in ("-wait 5", "-defer 5", "-nonap", "-nobell", "-nodpms", "-noscr", "-nowf", "-nowcr"):
         assert flag in entrypoint, f"missing x11vnc flag {flag} in entrypoint-sandbox.sh"
 
-    driver_src = (ROOT / "sandbox" / "camoufox_driver.py").read_text(encoding="utf-8")
+    driver_src = (ROOT / "sandbox" / "camoucat_driver.py").read_text(encoding="utf-8")
     compact = " ".join(driver_src.split())
     for flag in ('"-wait", "5"', '"-defer", "5"', '"-nonap"', '"-nobell"', '"-nodpms"', '"-noscr"', '"-nowf"', '"-nowcr"'):
-        assert flag in compact, f"missing x11vnc flag {flag} in sandbox/camoufox_driver.py"
+        assert flag in compact, f"missing x11vnc flag {flag} in sandbox/camoucat_driver.py"
 
 
-def test_camoufox_chrome_animation_prefs_preserve_web_fingerprint() -> None:
-    launch_src = (ROOT / "sandbox" / "camoufox_driver.py").read_text(encoding="utf-8")
+def test_camoucat_chrome_animation_prefs_preserve_web_fingerprint() -> None:
+    launch_src = (ROOT / "sandbox" / "camoucat_driver.py").read_text(encoding="utf-8")
     assert '"general.smoothScroll": False' in launch_src
     assert '"browser.tabs.animate": False' in launch_src
     assert '"toolkit.cosmeticAnimations.enabled": False' in launch_src

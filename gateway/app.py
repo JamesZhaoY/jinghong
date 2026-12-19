@@ -35,6 +35,7 @@ _EXEC_BRIDGE_ALLOWED_ACTIONS = frozenset(
         "proxy/info",
         "proxy/rotate",
         "mail/lease",
+        "mail/report-usage",
         "mail/wait-verification",
         "identity/generate",
         "vault/save",

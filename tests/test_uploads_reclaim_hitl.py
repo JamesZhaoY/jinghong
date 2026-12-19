@@ -381,10 +381,10 @@ def test_sandbox_browser_close_reclaims_memory_temp_profiles_and_captcha_dir(
     import types
 
     for mod_name, attrs in (
-        ("camoufox", {}),
-        ("camoufox.async_api", {"AsyncCamoufox": object}),
-        ("camoufox.browser_pin", {"load_pin": lambda: None}),
-        ("camoufox.pkgman", {"camoufox_path": lambda: ""}),
+        ("camoucat", {}),
+        ("camoucat.async_api", {"AsyncCamoucat": object}),
+        ("camoucat.browser_pin", {"load_pin": lambda: None}),
+        ("camoucat.pkgman", {"camoucat_path": lambda: ""}),
         ("playwright", {}),
         (
             "playwright.async_api",
@@ -397,11 +397,11 @@ def test_sandbox_browser_close_reclaims_memory_temp_profiles_and_captcha_dir(
                 setattr(stub, k, v)
             monkeypatch.setitem(sys.modules, mod_name, stub)
 
-    import sandbox.camoufox_driver as cd
+    import sandbox.camoucat_driver as cd
     import sandbox.path_guard as pg
-    from sandbox.camoufox_driver import (
-        CamoufoxManager,
-        CamoufoxSessionPool,
+    from sandbox.camoucat_driver import (
+        CamoucatManager,
+        CamoucatSessionPool,
         LiveArtifactCollector,
         _SessionDisplay,
         _cleanup_orphan_temp_profiles,
@@ -427,9 +427,9 @@ def test_sandbox_browser_close_reclaims_memory_temp_profiles_and_captcha_dir(
     assert not orphan_profile.exists()
     assert keep_file.exists()
 
-    # Test LiveArtifactCollector memory release + empty dir cleanup + CamoufoxManager._close_unlocked
+    # Test LiveArtifactCollector memory release + empty dir cleanup + CamoucatManager._close_unlocked
     async def _run_close() -> None:
-        mgr = CamoufoxManager(session_id="run_reclaim1::default", display=_SessionDisplay(99, 5900, managed=False))
+        mgr = CamoucatManager(session_id="run_reclaim1::default", display=_SessionDisplay(99, 5900, managed=False))
         col = LiveArtifactCollector("cap_empty", "run_reclaim1")
         col.entries.append({"request": {"url": "https://example.com"}})
         mgr._collector = col
@@ -448,7 +448,7 @@ def test_sandbox_browser_close_reclaims_memory_temp_profiles_and_captcha_dir(
         mgr._page = fake_page
         mgr._context = fake_ctx
         mgr._browser = fake_browser
-        mgr._camoufox_cm = fake_cm
+        mgr._camoucat_cm = fake_cm
         mgr._current_config = {"proxy_url": "http://proxy-gateway:19001"}
 
         stats = await mgr.close(stop_display=False, flush_artifacts=True)
@@ -465,10 +465,10 @@ def test_sandbox_browser_close_reclaims_memory_temp_profiles_and_captcha_dir(
         fake_cm.__aexit__.assert_awaited_once()
 
         # Idle session reaper closes stale sessions and keeps active ones
-        pool = CamoufoxSessionPool(max_sessions=4)
-        stale_mgr = CamoufoxManager(session_id="run_old::default", display=_SessionDisplay(99, 5900, managed=False))
+        pool = CamoucatSessionPool(max_sessions=4)
+        stale_mgr = CamoucatManager(session_id="run_old::default", display=_SessionDisplay(99, 5900, managed=False))
         stale_mgr.last_active_at = time.time() - 1200
-        fresh_mgr = CamoufoxManager(session_id="run_new::default", display=_SessionDisplay(99, 5900, managed=False))
+        fresh_mgr = CamoucatManager(session_id="run_new::default", display=_SessionDisplay(99, 5900, managed=False))
         fresh_mgr.last_active_at = time.time()
         pool.sessions[stale_mgr.session_id] = stale_mgr
         pool.sessions[fresh_mgr.session_id] = fresh_mgr
@@ -482,9 +482,9 @@ def test_sandbox_browser_close_reclaims_memory_temp_profiles_and_captcha_dir(
         sib_captcha = tmp_path / "tmp" / "run_multi" / "captcha"
         sib_captcha.mkdir(parents=True, exist_ok=True)
         (sib_captcha / "tile.jpg").write_bytes(b"tile")
-        idle_tab = CamoufoxManager(session_id="run_multi::b1", display=_SessionDisplay(101, 5902, managed=False))
+        idle_tab = CamoucatManager(session_id="run_multi::b1", display=_SessionDisplay(101, 5902, managed=False))
         idle_tab.last_active_at = time.time() - 1200
-        active_tab = CamoufoxManager(session_id="run_multi::b2", display=_SessionDisplay(102, 5903, managed=False))
+        active_tab = CamoucatManager(session_id="run_multi::b2", display=_SessionDisplay(102, 5903, managed=False))
         active_tab.last_active_at = time.time()
         pool.sessions[idle_tab.session_id] = idle_tab
         pool.sessions[active_tab.session_id] = active_tab

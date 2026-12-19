@@ -1,0 +1,918 @@
+"""Isolated outbound placeholder scope and recursive pre-send sanitizer."""
+
+from __future__ import annotations
+
+import contextlib
+import json
+import re
+import threading
+from contextvars import ContextVar
+from dataclasses import dataclass, field
+from typing import Any, Iterator
+
+from .detectors import detect_secrets, is_placeholder_token, secret_digest
+from .policy import RESTORABLE_PLACEHOLDER_PREFIXES, RESTORATION_ALLOWED_ACTIONS
+
+
+class WatchdogThinkingIntegrityError(RuntimeError):
+    """Raised when redacting a signed Anthropic thinking block would break signature integrity."""
+
+    def __init__(self, message: str, *, findings: list[Any] | None = None) -> None:
+        super().__init__(message)
+        self.findings = list(findings or [])
+
+_DATA_IMAGE_BLOB_RE = re.compile(
+    r"(data:image/[a-zA-Z0-9.+-]+;base64,)([A-Za-z0-9+/]+={0,2})",
+    re.IGNORECASE,
+)
+_DATA_IMAGE_FULL_RE = re.compile(
+    r"^data:image/[a-zA-Z0-9.+-]+;base64,[A-Za-z0-9+/]+={0,2}$",
+    re.IGNORECASE,
+)
+_PLACEHOLDER_RE = re.compile(r"\[(?:EMAIL|CARD|PHONE|KEY|TOKEN|AUTH|COOKIE|SECRET|OTP)_[A-Z]+\d*\]")
+_OPAQUE_REF_RE = re.compile(r"^@?[eE]\d+$")
+_COMPOUND_SELECTOR_RE = re.compile(r"[,>+~\s]|:(?:not|is|where|has)\s*\(", re.IGNORECASE)
+_UNTRUSTED_USER_SUFFIX_RE = re.compile(
+    r"(\n\n\[用户上传附件\]|\[附件数据[^\]]*\]|<UPLOADED_FILE_CONTENT\b|<site_experience_reference\b)"
+)
+_SENSITIVE_DICT_KEY_RE = re.compile(
+    r"(?i)^(?:password|passwd|pwd|passphrase|client[_-]?secret|api[_-]?secret|api[_-]?key|apikey|"
+    r"access[_-]?token|refresh[_-]?token|id[_-]?token|auth[_-]?token|session[_-]?token|bearer[_-]?token|"
+    r"private[_-]?key|secret[_-]?key|signing[_-]?secret|encrypt[_-]?key|verification[_-]?token|"
+    r"authorization|x-api-key|x-auth-token|set-cookie|cookie|cvv|cvc|security[_-]?code|secret)$"
+)
+_SAFE_DICT_VALUE_WORDS = frozenset(
+    {"", "none", "null", "true", "false", "redacted", "[redacted]", "[masked]", "undefined", "unknown", "empty"}
+)
+_NON_CREDENTIAL_TARGET_RE = re.compile(
+    r"(?i)(?:\b(?:search|query|keyword|comment|message|chat|prompt|note|memo|bio|description|textarea|feedback|reply|post|tweet|title|subject)\b|"
+    r"搜索|查询|评论|留言|备注|聊天|对话|反馈|回复|发帖|标题|主题)"
+)
+_EMAIL_TARGET_RE = re.compile(
+    r"(?i)(?:\b(?:e-?mail|mail|username|user[_-]?name|user[_-]?id|account|login|signin|sign[_-]?in|identifier)\b|"
+    r"邮箱|邮件|账号|用户名|登录名)"
+)
+_OTP_TARGET_RE = re.compile(
+    r"(?i)(?:\b(?:otp|verification|verify|passcode|pin|2fa|mfa|totp|one[_-]?time)\b|\bcode\b|"
+    r"验证码|动态码|校验码|安全码)"
+)
+_PHONE_TARGET_RE = re.compile(r"(?i)(?:\b(?:phone|tel|telephone|mobile|cell|sms)\b|手机|电话)")
+_PASSWORD_TARGET_RE = re.compile(r"(?i)(?:\b(?:password|passwd|pwd|passphrase)\b|密码)")
+_PURE_IMAGE_WIRE_PATHS = (".image_url.url", ".data_b64", ".inlineData.data", ".source.data")
+_PROPOSAL_SENSITIVE_KEYS = frozenset(
+    {"secret", "_raw", "card_number", "card_cvv", "cvv", "cvc", "security_code", "pan"}
+)
+_STRUCTURAL_KEYS_SKIP = frozenset(
+    {
+        "role",
+        "type",
+        "tool_call_id",
+        "id",
+        "msg_id",
+        "mime_type",
+        "media_type",
+        "format",
+        "finish_reason",
+        "stop_reason",
+    }
+)
+
+
+def _extract_origin(url: str) -> str:
+    raw = str(url or "").strip()
+    if not raw or "://" not in raw:
+        return ""
+    import urllib.parse
+
+    parsed = urllib.parse.urlsplit(raw)
+    if parsed.scheme.lower() not in ("http", "https") or not parsed.netloc:
+        return ""
+    return f"{parsed.scheme.lower()}://{parsed.netloc.lower()}"
+
+
+def _normalize_bound_origin(bound: str) -> str:
+    raw = str(bound or "").strip()
+    if not raw:
+        return ""
+    if "://" in raw:
+        return _extract_origin(raw)
+    if raw.lower().startswith("site:"):
+        host = raw[5:].strip().lower().strip(".")
+        return f"site:{host}" if host else ""
+    host = raw.lower().strip(".")
+    return f"site:{host}" if ("." in host and "/" not in host and " " not in host) else ""
+
+
+def _url_matches_bound_origin(url: str, bound_origin: str) -> bool:
+    if not bound_origin:
+        return True
+    cur_origin = _extract_origin(url)
+    if not cur_origin:
+        return False
+    if bound_origin.startswith(("http://", "https://")):
+        return cur_origin == bound_origin
+    if bound_origin.startswith("site:"):
+        bound_host = bound_origin[5:].strip().lower().strip(".")
+        if not bound_host:
+            return False
+        import urllib.parse
+
+        cur_host = (urllib.parse.urlsplit(cur_origin).hostname or "").strip().lower().strip(".")
+        if not cur_host:
+            return False
+        return cur_host == bound_host or cur_host.endswith("." + bound_host)
+    return False
+
+
+def _classify_target_field_kind(
+    target: str,
+    element_meta: dict[str, Any] | None = None,
+    *,
+    has_page_elements: bool = False,
+) -> str:
+    """Classify the target input strictly from host element metadata + safe simple selector hints.
+
+    - When host DOM metadata (`element_meta`) exists, classify strictly from verified DOM attributes
+      (never letting an attacker-controlled CSS selector override a `<textarea>` or search box).
+    - Compound CSS selectors (`#box1, #email`, `#box1:not(#email)`, combinators) fail closed to `"unknown"`.
+    - Opaque snapshot refs (`e3`, `@e3`) without host element metadata fail closed to `"unknown"`.
+    - When the page already has a verified `elements` map and a raw selector is not present in it,
+      fail closed to `"unknown"`.
+    """
+    pieces: list[str] = []
+    input_type = ""
+    tag_name = ""
+    has_meta = isinstance(element_meta, dict) and bool(element_meta)
+    if has_meta:
+        tag_name = str(element_meta.get("tag") or element_meta.get("role") or "").strip().lower()
+        input_type = str(element_meta.get("type") or "").strip().lower()
+        for k in ("name", "id", "label", "placeholder", "aria_label", "text", "autocomplete"):
+            v = element_meta.get(k)
+            if v:
+                pieces.append(str(v))
+    raw_target = str(target or "").strip()
+    is_opaque_ref = bool(_OPAQUE_REF_RE.fullmatch(raw_target))
+    if not has_meta:
+        if is_opaque_ref:
+            return "unknown"
+        if not raw_target or _COMPOUND_SELECTOR_RE.search(raw_target):
+            return "unknown"
+        if has_page_elements:
+            return "unknown"
+        pieces.append(raw_target)
+
+    combined = " ".join(pieces)
+    if input_type == "search" or tag_name == "textarea" or (combined and _NON_CREDENTIAL_TARGET_RE.search(combined)):
+        return "non_credential"
+    if input_type == "password" or (combined and _PASSWORD_TARGET_RE.search(combined)):
+        return "password"
+    if input_type == "email" or (combined and _EMAIL_TARGET_RE.search(combined)):
+        return "email"
+    if input_type == "tel" or (combined and _PHONE_TARGET_RE.search(combined)):
+        return "phone"
+    if combined and _OTP_TARGET_RE.search(combined):
+        return "otp"
+    if is_opaque_ref:
+        return "unknown"
+    return "generic"
+
+
+def _field_kind_for_prefix(prefix: str) -> str:
+    up = str(prefix or "").upper()
+    if up == "EMAIL":
+        return "email"
+    if up == "OTP":
+        return "otp"
+    if up == "PHONE":
+        return "phone"
+    return ""
+
+
+def _suffix_for_index(idx: int) -> str:
+    """Convert 0-based counter to compact deterministic suffix: A..Z, AA..AZ, ..."""
+    n = idx
+    chars: list[str] = []
+    while True:
+        chars.append(chr(ord("A") + (n % 26)))
+        n = n // 26 - 1
+        if n < 0:
+            break
+    return "".join(reversed(chars))
+
+
+@dataclass(frozen=True)
+class OutboundFindingRecord:
+    rule_id: str
+    data_type: str
+    placeholder: str
+    digest_sha256: str
+    field_path: str
+    action: str
+
+
+@dataclass
+class WatchdogScope:
+    """In-memory isolated placeholder mapping bound to one run or request.
+
+    Mappings MUST NEVER be written into model context, run.messages, events,
+    ordinary logs, or SQLite. `__repr__` deliberately hides all stored values.
+    """
+
+    run_id: str = ""
+    known_secrets: list[tuple[str, str]] = field(default_factory=list)
+    _value_to_placeholder: dict[str, str] = field(default_factory=dict, repr=False)
+    _placeholder_to_value: dict[str, str] = field(default_factory=dict, repr=False)
+    _placeholder_meta: dict[str, dict[str, Any]] = field(default_factory=dict, repr=False)
+    _counters: dict[str, int] = field(default_factory=dict, repr=False)
+    _lock: threading.RLock = field(default_factory=threading.RLock, repr=False)
+
+    def __repr__(self) -> str:
+        with self._lock:
+            count = len(self._placeholder_to_value)
+        return f"WatchdogScope(run_id={self.run_id!r}, mapped_count={count})"
+
+    def merge_known_secrets(self, pairs: list[tuple[str, str]]) -> None:
+        if not pairs:
+            return
+        with self._lock:
+            existing = {(lbl, val) for lbl, val in self.known_secrets}
+            for lbl, val in pairs:
+                sval = str(val or "")
+                if not sval:
+                    continue
+                key = (str(lbl or ""), sval)
+                if key not in existing:
+                    existing.add(key)
+                    self.known_secrets.append(key)
+
+    def snapshot_known_secrets(self) -> list[tuple[str, str]]:
+        with self._lock:
+            return list(self.known_secrets)
+
+    def snapshot_redacted_values(self) -> list[str]:
+        """Return raw sensitive strings redacted in this scope solely for exception scrubbing."""
+        with self._lock:
+            out: list[str] = []
+            seen: set[str] = set()
+            for val in self._placeholder_to_value.values():
+                if val and len(val) >= 6 and val not in seen:
+                    seen.add(val)
+                    out.append(val)
+            for _lbl, val in self.known_secrets:
+                if val and len(val) >= 6 and val not in seen:
+                    seen.add(val)
+                    out.append(val)
+            return out
+
+    def register_restorable(
+        self,
+        prefix: str,
+        value: str,
+        *,
+        kind: str,
+        source_trust: str = "trusted_operator",
+        source: str = "trusted_operator",
+        bound_target: str = "",
+        bound_origin: str = "",
+        max_uses: int | None = None,
+    ) -> str:
+        """Explicitly bind a trusted operator or leased mailbox value to a placeholder."""
+        return self.allocate_placeholder(
+            prefix,
+            value,
+            kind=kind,
+            rule_id=f"WD-BOUND-{prefix}",
+            restorable=(prefix in RESTORABLE_PLACEHOLDER_PREFIXES and source_trust != "untrusted_external"),
+            source_trust=source_trust,
+            source=source,
+            bound_target=bound_target,
+            bound_origin=bound_origin,
+            max_uses=max_uses,
+        )
+
+    def allocate_placeholder(
+        self,
+        prefix: str,
+        value: str,
+        *,
+        kind: str,
+        rule_id: str,
+        restorable: bool = False,
+        source_trust: str = "unknown",
+        source: str = "",
+        bound_target: str = "",
+        bound_origin: str = "",
+        max_uses: int | None = None,
+    ) -> str:
+        clean_prefix = str(prefix or "SECRET").upper()
+        with self._lock:
+            existing = self._value_to_placeholder.get(value)
+            if existing:
+                # Never allow an untrusted or later scan to widen/upgrade restoration permissions!
+                return existing
+            idx = self._counters.get(clean_prefix, 0)
+            self._counters[clean_prefix] = idx + 1
+            placeholder = f"[{clean_prefix}_{_suffix_for_index(idx)}]"
+            self._value_to_placeholder[value] = placeholder
+            self._placeholder_to_value[placeholder] = value
+            self._placeholder_meta[placeholder] = {
+                "prefix": clean_prefix,
+                "kind": kind,
+                "rule_id": rule_id,
+                "restorable": bool(
+                    restorable
+                    and clean_prefix in RESTORABLE_PLACEHOLDER_PREFIXES
+                    and source_trust != "untrusted_external"
+                ),
+                "source_trust": source_trust,
+                "source": source or source_trust,
+                "allowed_field_kind": _field_kind_for_prefix(clean_prefix),
+                "bound_target": str(bound_target or "").strip(),
+                "bound_origin": _normalize_bound_origin(bound_origin) if bound_origin else "",
+                "remaining_uses": int(max_uses) if max_uses is not None else None,
+            }
+            return placeholder
+
+    def restore_for_action(
+        self,
+        tool_name: str,
+        args: dict[str, Any],
+        *,
+        target_context: dict[str, Any] | None = None,
+    ) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+        """Restore placeholders ONLY on explicitly allowed tool fields AND matching credential targets.
+
+        Returns `(patched_args, events_metadata)` without ever including plaintext values.
+        Placeholders fabricated by the model, targeting disallowed actions/fields, mismatched
+        target origins, or non-credential inputs (search box, comment, textarea, opaque refs
+        without verified host DOM metadata, compound CSS selectors) stay inert literal text.
+        """
+        if not isinstance(args, dict):
+            return args, []
+        clean_tool = str(tool_name or "").strip()
+        allowed_fields = RESTORATION_ALLOWED_ACTIONS.get(clean_tool)
+        events: list[dict[str, Any]] = []
+        patched = dict(args)
+
+        ctx = target_context if isinstance(target_context, dict) else {}
+        cur_url = str(ctx.get("url") or "")
+        elem_meta = ctx.get("element") if isinstance(ctx.get("element"), dict) else None
+        has_page_elements = isinstance(ctx.get("elements"), dict) and bool(ctx.get("elements"))
+        raw_target = str(args.get("target") or "").strip()
+        req_url = str(args.get("url") or "").strip() if clean_tool == "protocol_http_request" else ""
+        target_field_kind = (
+            _classify_target_field_kind(raw_target, elem_meta, has_page_elements=has_page_elements)
+            if clean_tool == "browser_type"
+            else ""
+        )
+
+        def _restore_str_value(key: str, val: str) -> str:
+            if "[" not in val:
+                return val
+            matches = _PLACEHOLDER_RE.findall(val)
+            if not matches:
+                return val
+            if allowed_fields is None or key not in allowed_fields:
+                events.append(
+                    {
+                        "action": "denied_restore",
+                        "tool": clean_tool,
+                        "field": key,
+                        "count": len(matches),
+                    }
+                )
+                return val
+            restored_text = val
+            restored_count = 0
+            for ph in matches:
+                meta = self._placeholder_meta.get(ph)
+                real_val = self._placeholder_to_value.get(ph)
+                if not meta or real_val is None:
+                    continue
+                if not meta.get("restorable"):
+                    events.append(
+                        {
+                            "action": "denied_restore_policy",
+                            "tool": clean_tool,
+                            "field": key,
+                            "data_type": meta.get("kind", ""),
+                            "count": 1,
+                        }
+                    )
+                    continue
+                rem = meta.get("remaining_uses")
+                if rem is not None and rem <= 0:
+                    events.append(
+                        {
+                            "action": "denied_restore_exhausted",
+                            "tool": clean_tool,
+                            "field": key,
+                            "data_type": meta.get("kind", ""),
+                            "count": 1,
+                        }
+                    )
+                    continue
+                if clean_tool == "mail_wait_verification":
+                    if meta.get("prefix") != "EMAIL" or meta.get("source") not in ("mail_lease", "trusted_operator"):
+                        events.append(
+                            {
+                                "action": "denied_restore_target",
+                                "tool": clean_tool,
+                                "field": key,
+                                "data_type": meta.get("kind", ""),
+                                "count": 1,
+                            }
+                        )
+                        continue
+                elif clean_tool == "vault_propose_credential":
+                    if meta.get("prefix") != "EMAIL" or meta.get("source") != "mail_lease":
+                        events.append(
+                            {
+                                "action": "denied_restore",
+                                "tool": clean_tool,
+                                "field": key,
+                                "data_type": meta.get("kind", ""),
+                                "count": 1,
+                            }
+                        )
+                        continue
+                elif clean_tool == "protocol_http_request":
+                    # Strictly allow ONLY leased-mailbox EMAIL / mail OTP / mail token bound to the matching target site.
+                    src = str(meta.get("source") or "")
+                    bound_origin = str(meta.get("bound_origin") or "")
+                    if (
+                        src not in ("mail_lease", "mail_code", "mail_token")
+                        or not bound_origin
+                        or not _url_matches_bound_origin(req_url, bound_origin)
+                    ):
+                        events.append(
+                            {
+                                "action": "denied_restore",
+                                "tool": clean_tool,
+                                "field": key,
+                                "data_type": meta.get("kind", ""),
+                                "count": 1,
+                            }
+                        )
+                        continue
+                elif clean_tool == "browser_type":
+                    req_kind = str(meta.get("allowed_field_kind") or "")
+                    bound_target = str(meta.get("bound_target") or "")
+                    bound_origin = str(meta.get("bound_origin") or "")
+                    target_ok = bool(bound_target and bound_target == raw_target) or (
+                        bool(req_kind) and target_field_kind == req_kind
+                    )
+                    origin_ok = _url_matches_bound_origin(cur_url, bound_origin)
+                    if not target_ok or not origin_ok:
+                        events.append(
+                            {
+                                "action": "denied_restore_target",
+                                "tool": clean_tool,
+                                "field": key,
+                                "data_type": meta.get("kind", ""),
+                                "count": 1,
+                            }
+                        )
+                        continue
+                restored_text = restored_text.replace(ph, real_val, 1)
+                restored_count += 1
+                if rem is not None:
+                    meta["remaining_uses"] = rem - 1
+            if restored_count > 0:
+                events.append(
+                    {
+                        "action": "restored_controlled",
+                        "tool": clean_tool,
+                        "field": key,
+                        "count": restored_count,
+                    }
+                )
+            return restored_text
+
+        def _restore_nested(key: str, node: Any) -> Any:
+            if isinstance(node, str):
+                return _restore_str_value(key, node)
+            if isinstance(node, dict):
+                return {nk: _restore_nested(key, nv) for nk, nv in node.items()}
+            if isinstance(node, list):
+                return [_restore_nested(key, item) for item in node]
+            return node
+
+        with self._lock:
+            for key, val in args.items():
+                if isinstance(val, str):
+                    patched[key] = _restore_str_value(key, val)
+                elif clean_tool == "protocol_http_request" and key in ("json_body", "params") and isinstance(val, (dict, list)):
+                    patched[key] = _restore_nested(key, val)
+        return patched, events
+
+    def clear(self) -> None:
+        with self._lock:
+            self.known_secrets.clear()
+            self._value_to_placeholder.clear()
+            self._placeholder_to_value.clear()
+            self._placeholder_meta.clear()
+            self._counters.clear()
+
+
+_CURRENT_SCOPE: ContextVar[WatchdogScope | None] = ContextVar("jinghong_watchdog_scope", default=None)
+
+
+def current_watchdog_scope() -> WatchdogScope | None:
+    return _CURRENT_SCOPE.get()
+
+
+@contextlib.contextmanager
+def watchdog_scope(scope: WatchdogScope) -> Iterator[WatchdogScope]:
+    """Bind `scope` as the active watchdog memory scope for this task/context."""
+    token = _CURRENT_SCOPE.set(scope)
+    try:
+        yield scope
+    finally:
+        _CURRENT_SCOPE.reset(token)
+
+
+def sanitize_for_outbound(
+    payload: Any,
+    *,
+    scope: WatchdogScope,
+    mode: str = "protect",
+    known_secrets: list[tuple[str, str]] | None = None,
+    redact_pii: bool = True,
+    field_path: str = "payload",
+    source_trust: str = "unknown",
+) -> tuple[Any, list[OutboundFindingRecord]]:
+    """Return `(sanitized_copy, findings)` without mutating `payload`.
+
+    In `audit` mode, detectors still run and emit findings with `action="flagged"`,
+    while the returned copy leaves content untouched.
+    """
+    all_secrets = scope.snapshot_known_secrets()
+    if known_secrets:
+        seen = set(all_secrets)
+        for pair in known_secrets:
+            if pair not in seen:
+                seen.add(pair)
+                all_secrets.append(pair)
+
+    findings: list[OutboundFindingRecord] = []
+    should_redact = mode in ("protect", "strict")
+    eff_redact_pii = True if mode == "strict" else bool(redact_pii)
+
+    def _scrub_plain_segment(text: str, path: str, trust: str) -> str:
+        if not text:
+            return text
+        found = detect_secrets(
+            text,
+            known_secrets=all_secrets,
+            redact_pii=eff_redact_pii,
+            source_trust=trust,
+        )
+        if not found:
+            return text
+        if not should_redact:
+            for f in found:
+                findings.append(
+                    OutboundFindingRecord(
+                        rule_id=f.rule_id,
+                        data_type=f.data_type,
+                        placeholder="",
+                        digest_sha256=secret_digest(f.value),
+                        field_path=path,
+                        action="flagged",
+                    )
+                )
+            return text
+        parts: list[str] = []
+        cursor = 0
+        for f in found:
+            if f.start < cursor:
+                continue
+            ph = scope.allocate_placeholder(
+                f.placeholder_prefix,
+                f.value,
+                kind=f.data_type,
+                rule_id=f.rule_id,
+                restorable=f.restorable,
+                source_trust=f.source_trust or trust,
+            )
+            parts.append(text[cursor : f.start])
+            parts.append(ph)
+            cursor = f.end
+            findings.append(
+                OutboundFindingRecord(
+                    rule_id=f.rule_id,
+                    data_type=f.data_type,
+                    placeholder=ph,
+                    digest_sha256=secret_digest(f.value),
+                    field_path=path,
+                    action="redacted",
+                )
+            )
+        parts.append(text[cursor:])
+        return "".join(parts)
+
+    def _scrub_str(text: str, path: str, trust: str) -> str:
+        if not text:
+            return text
+        # Only a pure validated image URI inside an explicit image wire field skips scanning.
+        if path.endswith(_PURE_IMAGE_WIRE_PATHS) and _DATA_IMAGE_FULL_RE.fullmatch(text):
+            return text
+        if "data:image/" not in text.lower():
+            return _scrub_plain_segment(text, path, trust)
+        # Preserve strictly the base64 image payload boundary, while ALWAYS scanning
+        # every text segment before/between/after image URIs AND checking exact known secrets.
+        parts: list[str] = []
+        cursor = 0
+        for m in _DATA_IMAGE_BLOB_RE.finditer(text):
+            if m.start() > cursor:
+                parts.append(_scrub_plain_segment(text[cursor : m.start()], path, trust))
+            prefix_uri = m.group(1)
+            b64_blob = m.group(2)
+            # Even inside a glued base64 suffix on a text field, exact known secrets MUST be caught.
+            blob_scrubbed = b64_blob
+            if all_secrets and not path.endswith(_PURE_IMAGE_WIRE_PATHS):
+                for lbl, sec in sorted(all_secrets, key=lambda kv: len(kv[1]), reverse=True):
+                    if len(sec) >= 6 and sec in blob_scrubbed:
+                        ph = (
+                            scope.allocate_placeholder("SECRET", sec, kind="secret", rule_id="WD-KNOWN-SECRET", restorable=False, source_trust="known_secret")
+                            if should_redact
+                            else ""
+                        )
+                        findings.append(
+                            OutboundFindingRecord(
+                                rule_id="WD-KNOWN-SECRET",
+                                data_type="secret",
+                                placeholder=ph,
+                                digest_sha256=secret_digest(sec),
+                                field_path=path,
+                                action="redacted" if should_redact else "flagged",
+                            )
+                        )
+                        if should_redact:
+                            blob_scrubbed = blob_scrubbed.replace(sec, ph)
+            parts.append(prefix_uri + blob_scrubbed)
+            cursor = m.end()
+        if cursor < len(text):
+            parts.append(_scrub_plain_segment(text[cursor:], path, trust))
+        return "".join(parts)
+
+    def _scrub_sensitive_kv_value(key: str, raw_val: str, path: str) -> str:
+        val = raw_val.strip()
+        low_k = key.strip().lower()
+        min_len = 3 if low_k in ("cvv", "cvc", "security_code") else 4
+        if len(val) < min_len or val.lower() in _SAFE_DICT_VALUE_WORDS or is_placeholder_token(val):
+            return raw_val
+        if low_k == "authorization":
+            parts = val.split(None, 1)
+            scheme_prefix = f"{parts[0]} " if len(parts) == 2 and parts[0].lower() in ("bearer", "basic", "token", "digest") else ""
+            secret_part = parts[1].strip() if scheme_prefix else val
+            if len(secret_part) < 4 or is_placeholder_token(secret_part):
+                return raw_val
+            ph = (
+                scope.allocate_placeholder("AUTH", secret_part, kind="auth_header", rule_id="WD-STRUCT-AUTH", restorable=False, source_trust="known_secret")
+                if should_redact
+                else ""
+            )
+            findings.append(
+                OutboundFindingRecord(
+                    rule_id="WD-STRUCT-AUTH",
+                    data_type="auth_header",
+                    placeholder=ph,
+                    digest_sha256=secret_digest(secret_part),
+                    field_path=path,
+                    action="redacted" if should_redact else "flagged",
+                )
+            )
+            return f"{scheme_prefix}{ph}" if should_redact else raw_val
+        if low_k in ("cookie", "set-cookie"):
+            ph = (
+                scope.allocate_placeholder("COOKIE", val, kind="cookie", rule_id="WD-STRUCT-COOKIE", restorable=False, source_trust="known_secret")
+                if should_redact
+                else ""
+            )
+            findings.append(
+                OutboundFindingRecord(
+                    rule_id="WD-STRUCT-COOKIE",
+                    data_type="cookie",
+                    placeholder=ph,
+                    digest_sha256=secret_digest(val),
+                    field_path=path,
+                    action="redacted" if should_redact else "flagged",
+                )
+            )
+            return ph if should_redact else raw_val
+        if "token" in low_k:
+            prefix, dtype, rid = "TOKEN", "token", "WD-STRUCT-TOKEN"
+        elif "key" in low_k:
+            prefix, dtype, rid = "KEY", "api_key", "WD-STRUCT-KEY"
+        elif low_k in ("cvv", "cvc", "security_code"):
+            prefix, dtype, rid = "CARD", "card", "WD-STRUCT-CARD"
+        else:
+            prefix, dtype, rid = "SECRET", "secret", "WD-STRUCT-SECRET"
+        ph = (
+            scope.allocate_placeholder(prefix, val, kind=dtype, rule_id=rid, restorable=False, source_trust="known_secret")
+            if should_redact
+            else ""
+        )
+        findings.append(
+            OutboundFindingRecord(
+                rule_id=rid,
+                data_type=dtype,
+                placeholder=ph,
+                digest_sha256=secret_digest(val),
+                field_path=path,
+                action="redacted" if should_redact else "flagged",
+            )
+        )
+        return ph if should_redact else raw_val
+
+    def _scrub_user_content_with_trust_split(text: str, path: str, trust: str) -> str:
+        """Scan operator prompt text as `trusted_operator`, but downgrade appended attachments/references."""
+        if not text:
+            return text
+        m = _UNTRUSTED_USER_SUFFIX_RE.search(text)
+        if not m:
+            return _scrub_str(text, path, trust)
+        prefix = text[: m.start()]
+        suffix = text[m.start() :]
+        return _scrub_str(prefix, path, trust) + _scrub_str(suffix, f"{path}.untrusted_suffix", "untrusted_external")
+
+    def _walk(node: Any, path: str, trust: str, *, allow_drop_thinking: bool = False) -> Any:
+        if isinstance(node, str):
+            return _scrub_str(node, path, trust)
+        if isinstance(node, list):
+            # When walking a chat message list, only assistant messages AFTER the latest
+            # user message belong to the active turn and require strict signed-thinking preservation.
+            # Historical completed turns may safely omit conflicting thinking blocks without
+            # permanently bricking the conversation when policy tightens.
+            is_msg_list = bool(node) and all(isinstance(it, dict) and "role" in it for it in node)
+            last_user_idx = -1
+            if is_msg_list:
+                for i, it in enumerate(node):
+                    if str(it.get("role") or "") == "user":
+                        last_user_idx = i
+            return [
+                _walk(
+                    item,
+                    f"{path}[{idx}]",
+                    trust,
+                    allow_drop_thinking=(allow_drop_thinking or (is_msg_list and last_user_idx >= 0 and idx < last_user_idx)),
+                )
+                for idx, item in enumerate(node)
+            ]
+        if isinstance(node, tuple):
+            return tuple(_walk(item, f"{path}[{idx}]", trust, allow_drop_thinking=allow_drop_thinking) for idx, item in enumerate(node))
+        if isinstance(node, dict):
+            # Inherit trust downgrade when encountering an isolated untrusted tool envelope.
+            next_trust = trust
+            wd_meta = node.get("_watchdog")
+            if isinstance(wd_meta, dict) and wd_meta.get("trust_level") == "untrusted_external":
+                next_trust = "untrusted_external"
+            role = str(node.get("role") or "")
+            if role == "tool":
+                next_trust = "untrusted_external"
+            elif role == "user" and next_trust == "unknown":
+                next_trust = "trusted_operator"
+
+            fn_obj = node.get("function") if isinstance(node.get("function"), dict) else None
+            is_proposal = (
+                node.get("name") == "vault_propose_credential"
+                or node.get("tool") == "vault_propose_credential"
+                or (fn_obj is not None and fn_obj.get("name") == "vault_propose_credential")
+            )
+
+            out: dict[str, Any] = {}
+            for k, v in node.items():
+                sk = str(k)
+                child_path = f"{path}.{sk}"
+                if sk in _STRUCTURAL_KEYS_SKIP and isinstance(v, str):
+                    out[k] = v
+                elif sk == "data_b64" and isinstance(v, str):
+                    out[k] = v
+                elif is_proposal and sk == "arguments":
+                    out[k] = _scrub_proposal_arguments(v, child_path, next_trust)
+                elif is_proposal and sk == "function" and isinstance(v, dict):
+                    fn_copy = dict(v)
+                    if "arguments" in fn_copy:
+                        fn_copy["arguments"] = _scrub_proposal_arguments(fn_copy["arguments"], f"{child_path}.arguments", next_trust)
+                    out[k] = fn_copy
+                elif sk == "content" and isinstance(v, str) and role == "user":
+                    out[k] = _scrub_user_content_with_trust_split(v, child_path, next_trust)
+                elif sk == "content" and isinstance(v, str) and role == "tool":
+                    out[k] = _scrub_maybe_json_str(v, child_path, next_trust)
+                elif sk == "arguments" and isinstance(v, str):
+                    out[k] = _scrub_maybe_json_str(v, child_path, next_trust)
+                elif sk == "url" and isinstance(v, str) and child_path.endswith(".image_url.url") and _DATA_IMAGE_FULL_RE.fullmatch(v):
+                    out[k] = v
+                elif _SENSITIVE_DICT_KEY_RE.fullmatch(sk) and isinstance(v, str):
+                    out[k] = _scrub_sensitive_kv_value(sk, v, child_path)
+                elif sk.lower() == "set-cookie" and isinstance(v, list):
+                    out[k] = [
+                        _scrub_sensitive_kv_value(sk, item, f"{child_path}[{i}]") if isinstance(item, str) else _walk(item, f"{child_path}[{i}]", next_trust)
+                        for i, item in enumerate(v)
+                    ]
+                elif sk == "thinking_blocks" and isinstance(v, list):
+                    # Signed Anthropic thinking blocks are cryptographically immutable:
+                    # NEVER mutate `thinking` text while retaining `signature`.
+                    # On prior completed turns (`allow_drop_thinking=True`), safely omit the
+                    # historical thinking_blocks so policy tightening never bricks old sessions.
+                    # On the active turn, fail closed with WatchdogThinkingIntegrityError.
+                    safe_blocks: list[Any] = []
+                    dropped_history_turn = False
+                    for idx, tb in enumerate(v):
+                        if not isinstance(tb, dict):
+                            continue
+                        tb_type = tb.get("type")
+                        if tb_type == "redacted_thinking" and tb.get("data"):
+                            safe_blocks.append(dict(tb))
+                        elif tb_type == "thinking" and tb.get("signature"):
+                            raw_th = str(tb.get("thinking") or "")
+                            before_hits = len(findings)
+                            scrubbed_th = _scrub_str(raw_th, f"{child_path}[{idx}].thinking", next_trust)
+                            if should_redact and (scrubbed_th != raw_th or len(findings) > before_hits):
+                                if allow_drop_thinking:
+                                    findings.append(
+                                        OutboundFindingRecord(
+                                            rule_id="WD-THINKING-BLOCK-PRUNED",
+                                            data_type="signed_thinking",
+                                            placeholder="[OMITTED_HISTORICAL_THINKING]",
+                                            digest_sha256=secret_digest(raw_th),
+                                            field_path=f"{child_path}[{idx}]",
+                                            action="redacted",
+                                        )
+                                    )
+                                    dropped_history_turn = True
+                                    break
+                                findings.append(
+                                    OutboundFindingRecord(
+                                        rule_id="WD-THINKING-BLOCK-CONFLICT",
+                                        data_type="signed_thinking",
+                                        placeholder="[BLOCKED_SIGNED_THINKING]",
+                                        digest_sha256=secret_digest(raw_th),
+                                        field_path=f"{child_path}[{idx}]",
+                                        action="blocked",
+                                    )
+                                )
+                                raise WatchdogThinkingIntegrityError(
+                                    "看门狗策略命中签名思考块中的敏感内容；为同时保障敏感信息不外泄且不破坏 Anthropic 签名校验，已安全中止本次请求，请新开会话或调整策略后重试。",
+                                    findings=findings,
+                                )
+                            safe_blocks.append(dict(tb))
+                    if not dropped_history_turn:
+                        out[k] = safe_blocks
+                elif sk == "_watchdog":
+                    out[k] = v
+                else:
+                    out[k] = _walk(v, child_path, next_trust, allow_drop_thinking=allow_drop_thinking)
+            return out
+        return node
+
+    def _scrub_proposal_arguments(val: Any, path: str, trust: str) -> Any:
+        if isinstance(val, dict):
+            res: dict[str, Any] = {}
+            for ak, av in val.items():
+                if should_redact and ak in _PROPOSAL_SENSITIVE_KEYS and av:
+                    ph = scope.allocate_placeholder("SECRET", str(av), kind="proposal_secret", rule_id="WD-PROPOSAL-FIELD", restorable=False, source_trust="known_secret")
+                    findings.append(
+                        OutboundFindingRecord(
+                            rule_id="WD-PROPOSAL-FIELD",
+                            data_type="proposal_secret",
+                            placeholder=ph,
+                            digest_sha256=secret_digest(str(av)),
+                            field_path=f"{path}.{ak}",
+                            action="redacted",
+                        )
+                    )
+                    res[ak] = ph
+                else:
+                    res[ak] = _walk(av, f"{path}.{ak}", trust)
+            return res
+        if isinstance(val, str):
+            try:
+                parsed = json.loads(val)
+            except (TypeError, ValueError):
+                return _scrub_str(val, path, trust)
+            if isinstance(parsed, dict):
+                scrubbed = _scrub_proposal_arguments(parsed, path, trust)
+                if scrubbed != parsed:
+                    return json.dumps(scrubbed, ensure_ascii=False)
+                return _scrub_str(val, path, trust)
+            return _scrub_str(val, path, trust)
+        return _walk(val, path, trust)
+
+    def _scrub_maybe_json_str(raw: str, path: str, trust: str) -> str:
+        stripped = raw.strip()
+        if (stripped.startswith("{") and stripped.endswith("}")) or (stripped.startswith("[") and stripped.endswith("]")):
+            try:
+                parsed = json.loads(raw)
+            except (TypeError, ValueError):
+                return _scrub_str(raw, path, trust)
+            cleaned = _walk(parsed, path, trust)
+            if cleaned == parsed:
+                return raw
+            return json.dumps(cleaned, ensure_ascii=False)
+        return _scrub_str(raw, path, trust)
+
+    result = _walk(payload, field_path, source_trust)
+    return result, findings

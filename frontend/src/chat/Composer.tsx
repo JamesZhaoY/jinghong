@@ -1,5 +1,6 @@
 import { tr } from "@/i18n";
-import { useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
+import { createPortal } from "react-dom";
 import {
   ArrowUp,
   Bot,
@@ -93,10 +94,13 @@ export function Composer({ runId, draftKey, folderId, text, setText, onStart }: 
   onStart: (id: string) => void;
 }) {
   const ref = useRef<HTMLTextAreaElement>(null);
+  const composerBoxRef = useRef<HTMLDivElement>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
   const pickerPanelRef = useRef<HTMLDivElement>(null);
   const pickerTriggerRef = useRef<HTMLButtonElement>(null);
   const providerWrapperRef = useRef<HTMLDivElement>(null);
+  const providerTriggerRef = useRef<HTMLButtonElement>(null);
+  const providerMenuRef = useRef<HTMLDivElement>(null);
   const composing = useRef(false);
   const [sending, setSending] = useState(false);
   const [cancellingSteerId, setCancellingSteerId] = useState("");
@@ -104,7 +108,10 @@ export function Composer({ runId, draftKey, folderId, text, setText, onStart }: 
   const providers = useChatProviders((state) => state.providers);
   const [providerId, setProviderId] = useState("");
   const [providerOpen, setProviderOpen] = useState(false);
+  const [providerHighlightIdx, setProviderHighlightIdx] = useState(-1);
+  const [providerPos, setProviderPos] = useState<{ left: number; bottom: number; width: number; maxHeight: number } | null>(null);
   const [pickerOpen, setPickerOpen] = useState(false);
+  const [pickerPos, setPickerPos] = useState<{ left: number; bottom: number; width: number } | null>(null);
   const [mention, setMention] = useState<{ start: number; query: string } | null>(null);
   const composerKey = runId || draftKey;
   const picks = useAttachments((state) => state.byComposer[composerKey] ?? EMPTY_PICKS);
@@ -399,11 +406,48 @@ export function Composer({ runId, draftKey, folderId, text, setText, onStart }: 
     setPickerOpen(true);
   };
 
-  // Close popovers on outside click or Escape. Using a document capture listener instead of
-  // `fixed inset-0` backdrops ensures dismissal works reliably inside `@container` wrappers
-  // (where `container-type: inline-size` creates a new containing block for `position: fixed`).
+  const updatePopoverPositions = useCallback(() => {
+    const vw = window.visualViewport?.width ?? window.innerWidth;
+    const vh = window.innerHeight;
+    const margin = 8;
+    if (pickerOpen && composerBoxRef.current) {
+      const rect = composerBoxRef.current.getBoundingClientRect();
+      const width = Math.min(360, vw - margin * 2);
+      const left = Math.max(margin, Math.min(rect.left, vw - width - margin));
+      setPickerPos({ left, bottom: Math.max(margin, vh - rect.top + 8), width });
+    }
+    if (providerOpen && providerWrapperRef.current) {
+      const rect = providerWrapperRef.current.getBoundingClientRect();
+      const width = Math.min(320, vw - margin * 2);
+      const left = Math.max(margin, Math.min(rect.left, vw - width - margin));
+      const maxHeight = Math.max(120, Math.min(256, rect.top - 16));
+      setProviderPos({ left, bottom: Math.max(margin, vh - rect.top + 8), width, maxHeight });
+    }
+  }, [pickerOpen, providerOpen]);
+
+  useLayoutEffect(() => {
+    if (!pickerOpen) setPickerPos(null);
+    if (!providerOpen) setProviderPos(null);
+    if (!pickerOpen && !providerOpen) return;
+    updatePopoverPositions();
+    if (providerOpen) {
+      const idx = providers.findIndex((p) => p.id === effectiveProviderId);
+      setProviderHighlightIdx(idx >= 0 ? idx : providers.length > 0 ? 0 : -1);
+    }
+  }, [pickerOpen, providerOpen, updatePopoverPositions, providers, effectiveProviderId]);
+
+  // Close popovers on outside click or Escape, and keep portaled positions synced.
   useEffect(() => {
     if (!pickerOpen && !providerOpen) return;
+    const onResizeOrScroll = (event?: Event) => {
+      if (
+        event?.target instanceof Node &&
+        (providerMenuRef.current?.contains(event.target) || pickerPanelRef.current?.contains(event.target))
+      ) {
+        return;
+      }
+      updatePopoverPositions();
+    };
     const onPointerDown = (event: PointerEvent) => {
       const target = event.target as Node | null;
       if (!target) return;
@@ -415,29 +459,59 @@ export function Composer({ runId, draftKey, folderId, text, setText, onStart }: 
         setPickerOpen(false);
         setMention(null);
       }
-      if (providerOpen && !providerWrapperRef.current?.contains(target)) {
+      if (
+        providerOpen &&
+        !providerWrapperRef.current?.contains(target) &&
+        !providerMenuRef.current?.contains(target)
+      ) {
         setProviderOpen(false);
       }
     };
     const onKeyDown = (event: KeyboardEvent) => {
       if (event.isComposing || event.keyCode === 229) return;
-      if (event.key !== "Escape") return;
-      event.preventDefault();
-      event.stopPropagation();
-      if (providerOpen) setProviderOpen(false);
-      if (pickerOpen) {
-        setPickerOpen(false);
-        setMention(null);
-        requestAnimationFrame(() => ref.current?.focus());
+      if (event.key === "Escape") {
+        event.preventDefault();
+        event.stopPropagation();
+        if (providerOpen) {
+          setProviderOpen(false);
+          providerTriggerRef.current?.focus();
+        }
+        if (pickerOpen) {
+          setPickerOpen(false);
+          setMention(null);
+          requestAnimationFrame(() => ref.current?.focus());
+        }
+        return;
+      }
+      if (providerOpen && providers.length > 0) {
+        if (event.key === "ArrowDown") {
+          event.preventDefault();
+          setProviderHighlightIdx((idx) => (idx + 1 + providers.length) % providers.length);
+        } else if (event.key === "ArrowUp") {
+          event.preventDefault();
+          setProviderHighlightIdx((idx) => (idx - 1 + providers.length) % providers.length);
+        } else if (event.key === "Enter" && providerHighlightIdx >= 0 && providers[providerHighlightIdx]) {
+          event.preventDefault();
+          selectProvider(providers[providerHighlightIdx].id);
+          providerTriggerRef.current?.focus();
+        }
       }
     };
     document.addEventListener("pointerdown", onPointerDown, true);
     window.addEventListener("keydown", onKeyDown, true);
+    window.addEventListener("resize", onResizeOrScroll);
+    window.addEventListener("scroll", onResizeOrScroll, true);
+    window.visualViewport?.addEventListener("resize", onResizeOrScroll);
+    window.visualViewport?.addEventListener("scroll", onResizeOrScroll);
     return () => {
       document.removeEventListener("pointerdown", onPointerDown, true);
       window.removeEventListener("keydown", onKeyDown, true);
+      window.removeEventListener("resize", onResizeOrScroll);
+      window.removeEventListener("scroll", onResizeOrScroll, true);
+      window.visualViewport?.removeEventListener("resize", onResizeOrScroll);
+      window.visualViewport?.removeEventListener("scroll", onResizeOrScroll);
     };
-  }, [pickerOpen, providerOpen]);
+  }, [pickerOpen, providerOpen, providers, providerHighlightIdx, updatePopoverPositions]);
 
   return (
     <div className="@container relative z-20 flex-none px-2.5 pb-2.5 pt-1.5 @[520px]:px-5 @[520px]:pb-3.5">
@@ -609,6 +683,7 @@ export function Composer({ runId, draftKey, folderId, text, setText, onStart }: 
           />
         )}
         <div
+          ref={composerBoxRef}
           className={`relative w-full rounded-[14px] border bg-panel2 transition-colors duration-150 focus-within:border-accent/45 ${
             dragActive ? "border-accent/80 ring-2 ring-accent/25" : "border-line-strong"
           }`}
@@ -647,8 +722,12 @@ export function Composer({ runId, draftKey, folderId, text, setText, onStart }: 
             </span>
           </div>
         )}
-        {pickerOpen && (
-          <div ref={pickerPanelRef} className="absolute bottom-[calc(100%+8px)] left-0 z-50 max-[640px]:inset-x-0">
+        {pickerOpen && pickerPos && typeof document !== "undefined" && createPortal(
+          <div
+            ref={pickerPanelRef}
+            style={{ left: pickerPos.left, bottom: pickerPos.bottom, width: pickerPos.width }}
+            className="fixed z-[85]"
+          >
             <ReferencePicker
               onPick={addPick}
               initialQuery={mention?.query ?? ""}
@@ -658,7 +737,8 @@ export function Composer({ runId, draftKey, folderId, text, setText, onStart }: 
                 requestAnimationFrame(() => ref.current?.focus());
               }}
             />
-          </div>
+          </div>,
+          document.body
         )}
         {(picks.length > 0 || uploads.length > 0) && (
           <div className="flex flex-wrap items-center gap-1.5 px-2.5 pt-2">
@@ -800,9 +880,12 @@ export function Composer({ runId, draftKey, folderId, text, setText, onStart }: 
         <div className="flex flex-wrap items-center gap-1 @[460px]:gap-1.5 px-2 pb-1.5 pt-1">
           <div ref={providerWrapperRef} className="relative min-w-0 flex-1 max-w-[260px] @[480px]:flex-initial @[480px]:max-w-[280px]">
             <button
+              ref={providerTriggerRef}
               type="button"
+              role="combobox"
+              aria-haspopup="listbox"
               aria-expanded={providerOpen}
-              className="inline-flex h-[23px] w-full max-w-[280px] items-center gap-1 rounded-md border border-line bg-panel2 px-2 text-[10.5px] text-tx2 hover:border-accent/35 hover:text-tx"
+              className="inline-flex h-[24px] max-sm:h-7 w-full max-w-[280px] items-center gap-1 rounded-md border border-line bg-panel2 px-2 text-[10.5px] text-tx2 hover:border-accent/35 hover:text-tx"
               title={tr("切换模型供应商")}
               onClick={() => setProviderOpen((open) => !open)}
             >
@@ -810,24 +893,47 @@ export function Composer({ runId, draftKey, folderId, text, setText, onStart }: 
               <span className="truncate">{selectedProvider ? `${selectedProvider.name} · ${selectedProvider.model}` : tr("配置模型")}</span>
               <ChevronUp size={11} className={`flex-none transition-transform ${providerOpen ? "" : "rotate-180"}`} />
             </button>
-            {providerOpen && (
-              <div className="absolute bottom-[calc(100%+8px)] left-0 z-50 max-h-64 w-[min(320px,80vw)] overflow-auto rounded-lg border border-line-strong bg-elev p-1.5 shadow-xl">
-                {providers.map((provider) => (
-                  <button
-                    key={provider.id}
-                    type="button"
-                    onClick={() => selectProvider(provider.id)}
-                    className="flex w-full items-center gap-2 rounded-md px-2 py-2 text-left hover:bg-accent/8"
-                  >
-                    <span className="min-w-0 flex-1">
-                      <span className="block truncate text-[11px] text-tx">{provider.name}{provider.is_default ? tr(" · 默认") : ""}</span>
-                      <span className="block truncate font-mono text-[9.5px] text-tx3">{provider.model}</span>
-                    </span>
-                    {provider.id === effectiveProviderId && <Check size={13} className="flex-none text-accent" />}
-                  </button>
-                ))}
+            {providerOpen && providerPos && typeof document !== "undefined" && createPortal(
+              <div
+                ref={providerMenuRef}
+                role="listbox"
+                aria-label={tr("切换模型供应商")}
+                style={{ left: providerPos.left, bottom: providerPos.bottom, width: providerPos.width, maxHeight: providerPos.maxHeight }}
+                className="fixed z-[85] overflow-auto overscroll-contain rounded-lg border border-line-strong bg-elev p-1.5 shadow-[var(--shadow-overlay)]"
+              >
+                {providers.map((provider, idx) => {
+                  const isSelected = provider.id === effectiveProviderId;
+                  const isActive = idx === providerHighlightIdx;
+                  return (
+                    <button
+                      key={provider.id}
+                      type="button"
+                      role="option"
+                      aria-selected={isSelected}
+                      onMouseEnter={() => setProviderHighlightIdx(idx)}
+                      onClick={() => {
+                        selectProvider(provider.id);
+                        providerTriggerRef.current?.focus();
+                      }}
+                      className={`flex w-full items-center gap-2 rounded-md px-2 py-2 text-left transition-colors ${
+                        isSelected
+                          ? "bg-accent/14"
+                          : isActive
+                            ? "bg-accent/9"
+                            : "hover:bg-accent/8"
+                      }`}
+                    >
+                      <span className="min-w-0 flex-1">
+                        <span className="block truncate text-[11px] font-medium text-tx">{provider.name}{provider.is_default ? tr(" · 默认") : ""}</span>
+                        <span className="block truncate font-mono text-[9.5px] text-tx3">{provider.model}</span>
+                      </span>
+                      {isSelected && <Check size={13} className="flex-none text-accent" />}
+                    </button>
+                  );
+                })}
                 {!providers.length && <p className="px-2 py-3 text-[10.5px] text-tx3">{tr("请先在系统设置中配置模型供应商。")}</p>}
-              </div>
+              </div>,
+              document.body
             )}
           </div>
           <div className="flex shrink-0 items-center gap-1">

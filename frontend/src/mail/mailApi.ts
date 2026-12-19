@@ -1,5 +1,53 @@
 import { del, get, listOf, post, put } from "@/lib/api";
 
+export type MailTagColor = "slate" | "blue" | "teal" | "emerald" | "amber" | "orange" | "rose" | "violet";
+
+export interface MailTag {
+  id: string;
+  name: string;
+  name_norm: string;
+  color: MailTagColor;
+  sort_order: number;
+  is_system: boolean;
+  account_count?: number;
+  created_at?: number;
+  updated_at?: number;
+}
+
+export type MailSiteUsageStatus = "reserved" | "registered" | "unknown" | "failed";
+
+export interface MailSiteUsageRecentItem {
+  site_key: string;
+  purpose: string;
+  status: MailSiteUsageStatus;
+}
+
+export interface MailUsageSummary {
+  total: number;
+  reserved: number;
+  registered: number;
+  unknown: number;
+  failed: number;
+  active: number;
+  recent_sites: MailSiteUsageRecentItem[];
+}
+
+export interface MailSiteUsageRow {
+  id: string;
+  email: string;
+  site_key: string;
+  purpose: string;
+  status: MailSiteUsageStatus;
+  run_id: string;
+  browser_id: string;
+  lease_id: string;
+  note: string;
+  evidence: string;
+  registered_at: number | null;
+  created_at: number;
+  updated_at: number;
+}
+
 export interface MailAccountRow {
   email: string;
   source: string;
@@ -13,6 +61,8 @@ export interface MailAccountRow {
   last_checked_at?: number;
   provider_id?: string;
   can_delete_remote?: boolean;
+  tags?: MailTag[];
+  usage_summary?: MailUsageSummary;
 }
 
 export interface ICloudMaster {
@@ -135,16 +185,85 @@ export interface AccountsPayload {
   counts: { total: number; microsoft: number; icloud: number; domain?: number };
   icloud_masters: ICloudMaster[];
   domain_providers?: DomainMailProvider[];
+  mail_tags?: MailTag[];
   accounts: MailAccountRow[];
 }
 
-export function loadAccounts(params: { search?: string; source?: string; limit?: number; offset?: number }) {
+export function loadAccounts(params: {
+  search?: string;
+  source?: string;
+  tagIds?: string[];
+  excludeTagIds?: string[];
+  limit?: number;
+  offset?: number;
+}) {
   const qs = new URLSearchParams();
   if (params.search) qs.set("search", params.search);
   if (params.source) qs.set("source", params.source);
+  if (params.tagIds && params.tagIds.length > 0) qs.set("tag_ids", params.tagIds.join(","));
+  if (params.excludeTagIds && params.excludeTagIds.length > 0) qs.set("exclude_tag_ids", params.excludeTagIds.join(","));
   qs.set("limit", String(params.limit ?? 200));
   qs.set("offset", String(params.offset ?? 0));
   return get<AccountsPayload>(`/api/mail/accounts?${qs.toString()}`);
+}
+
+export async function loadMailTags(): Promise<MailTag[]> {
+  const data = await get<unknown>("/api/mail/tags");
+  return listOf<MailTag>(data, ["tags"]);
+}
+
+export function createMailTag(payload: { name: string; color: MailTagColor; sort_order?: number }) {
+  return post<{ tag: MailTag }>("/api/mail/tags", payload);
+}
+
+export function updateMailTag(tagId: string, payload: { name?: string; color?: MailTagColor; sort_order?: number }) {
+  return put<{ tag: MailTag }>(`/api/mail/tags/${encodeURIComponent(tagId)}`, payload);
+}
+
+export function deleteMailTag(tagId: string) {
+  return del<{ deleted: boolean; tag_id: string; detached_count: number }>(
+    `/api/mail/tags/${encodeURIComponent(tagId)}`
+  );
+}
+
+export function setAccountTags(email: string, tagIds: string[]) {
+  return put<{ email: string; tags: MailTag[] }>(`/api/mail/accounts/${encodeURIComponent(email)}/tags`, {
+    tag_ids: tagIds,
+  });
+}
+
+export function batchUpdateAccountTags(payload: {
+  emails: string[];
+  add_tag_ids?: string[];
+  remove_tag_ids?: string[];
+}) {
+  return post<{
+    updated_emails: number;
+    added_links: number;
+    removed_links: number;
+    add_tag_ids: string[];
+    remove_tag_ids: string[];
+  }>("/api/mail/accounts/tags/batch", payload);
+}
+
+export function loadAccountSiteUsages(email: string, limit = 60, offset = 0) {
+  const qs = new URLSearchParams({ limit: String(limit), offset: String(offset) });
+  return get<{
+    email: string;
+    total: number;
+    usages: MailSiteUsageRow[];
+    counts: { total: number; reserved: number; registered: number; unknown: number; failed: number; active: number };
+  }>(`/api/mail/accounts/${encodeURIComponent(email)}/site-usages?${qs.toString()}`);
+}
+
+export function reportSiteUsageStatus(
+  usageId: string,
+  payload: { status: MailSiteUsageStatus; evidence?: string; note?: string }
+) {
+  return post<{ updated: boolean; reason?: string; prev_status?: string; usage: MailSiteUsageRow }>(
+    `/api/mail/site-usages/${encodeURIComponent(usageId)}/report`,
+    payload
+  );
 }
 
 export function importAccounts(rawText: string, defaultKind: string, icloudMasterEmail: string) {
@@ -157,9 +276,12 @@ export function importAccounts(rawText: string, defaultKind: string, icloudMaste
 
 export function deleteAccount(email: string, deleteRemote = false) {
   const suffix = deleteRemote ? "?delete_remote=true" : "";
-  return del<{ deleted: boolean; remote_deleted?: boolean }>(
-    `/api/mail/accounts/${encodeURIComponent(email)}${suffix}`
-  );
+  return del<{
+    deleted: boolean;
+    remote_deleted?: boolean;
+    preserved_usage_count?: number;
+    active_usage_count?: number;
+  }>(`/api/mail/accounts/${encodeURIComponent(email)}${suffix}`);
 }
 
 export async function loadMasters(): Promise<ICloudMaster[]> {

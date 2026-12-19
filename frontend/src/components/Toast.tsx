@@ -20,7 +20,7 @@ export function Toast() {
         {banner && (
           <div
             data-system-banner
-            className="flex max-w-[min(520px,100%)] items-center gap-2 rounded-lg border border-amber/40 bg-elev/95 px-3 py-2 text-[11.5px] text-amber shadow-[0_14px_30px_-14px_rgba(0,0,0,.8)] backdrop-blur-md"
+            className="flex max-w-[min(520px,100%)] items-center gap-2 rounded-lg border border-amber/40 bg-elev/95 px-3 py-2 text-[11.5px] text-amber shadow-[var(--shadow-overlay)] backdrop-blur-md"
             style={{ animation: "toast-in 180ms ease-out" }}
           >
             <WifiOff size={13} strokeWidth={1.8} className="shrink-0" aria-hidden="true" />
@@ -31,7 +31,7 @@ export function Toast() {
           <div
             key={seq}
             data-system-toast
-            className="flex max-w-[min(520px,100%)] items-center gap-2 rounded-lg border border-line-strong bg-elev/95 px-3 py-2 text-[11.5px] text-tx shadow-[0_14px_30px_-14px_rgba(0,0,0,.8)] backdrop-blur-md"
+            className="flex max-w-[min(520px,100%)] items-center gap-2 rounded-lg border border-line-strong bg-elev/95 px-3 py-2 text-[11.5px] text-tx shadow-[var(--shadow-overlay)] backdrop-blur-md"
             style={{ animation: "toast-in 180ms ease-out" }}
           >
             <CheckCircle2 size={13} strokeWidth={1.9} className="shrink-0 text-accent" aria-hidden="true" />
@@ -44,7 +44,7 @@ export function Toast() {
           <div
             key={seq}
             data-system-toast
-            className="flex max-w-[min(520px,100%)] items-center gap-2 rounded-lg border border-danger/40 bg-elev/95 px-3 py-2 text-[11.5px] text-danger shadow-[0_14px_30px_-14px_rgba(0,0,0,.8)] backdrop-blur-md"
+            className="flex max-w-[min(520px,100%)] items-center gap-2 rounded-lg border border-danger/40 bg-elev/95 px-3 py-2 text-[11.5px] text-danger shadow-[var(--shadow-overlay)] backdrop-blur-md"
             style={{ animation: "toast-in 180ms ease-out" }}
           >
             <AlertCircle size={13} strokeWidth={1.9} className="shrink-0 text-danger" aria-hidden="true" />

@@ -10,16 +10,16 @@ type BtnVariant = "ghost" | "primary" | "danger" | "amber" | "outline";
 type BtnSize = "sm" | "md" | "icon";
 
 const variantCls: Record<BtnVariant, string> = {
-  ghost: "text-tx2 hover:text-tx hover:bg-accent/10",
-  primary: "bg-[image:var(--btn-primary-bg)] text-[color:var(--btn-primary-fg)] font-semibold hover:brightness-105",
-  danger: "bg-danger text-white hover:brightness-105",
-  amber: "bg-amber text-[#1c1305] font-semibold hover:brightness-105",
-  outline: "border border-line-strong text-tx2 hover:text-tx hover:bg-accent/10",
+  ghost: "text-tx2 hover:bg-accent/10 hover:text-tx active:bg-accent/15",
+  primary: "border border-transparent bg-[image:var(--btn-primary-bg)] text-[color:var(--btn-primary-fg)] font-semibold shadow-[inset_0_1px_0_rgba(255,255,255,.14)] hover:brightness-105 active:brightness-95",
+  danger: "border border-transparent bg-danger text-white hover:brightness-105 active:brightness-95",
+  amber: "border border-transparent bg-amber text-[color:var(--amber-fg)] font-semibold hover:brightness-105 active:brightness-95",
+  outline: "border border-line-strong bg-panel text-tx2 shadow-[0_1px_0_rgba(0,0,0,.06)] hover:border-accent/35 hover:bg-accent/8 hover:text-tx active:bg-accent/13",
 };
 
 const sizeCls: Record<BtnSize, string> = {
-  sm: "h-6 px-2 text-[10.5px] rounded-md",
-  md: "h-7 px-3 text-[11.5px] rounded-[7px]",
+  sm: "h-7 px-2.5 text-[11px] rounded-md",
+  md: "h-[30px] px-3 text-[11.5px] rounded-[7px]",
   icon: "h-[26px] w-[26px] rounded-md grid place-items-center",
 };
 
@@ -32,7 +32,7 @@ export const Button = React.forwardRef<
       ref={ref}
       type={type}
       className={cn(
-        "inline-flex items-center gap-1.5 transition-[background,color,border-color] duration-150 disabled:opacity-50 disabled:pointer-events-none",
+        "inline-flex shrink-0 items-center justify-center gap-1.5 whitespace-nowrap font-medium transition-[background,color,border-color,filter,transform] duration-150 active:translate-y-px disabled:pointer-events-none disabled:opacity-45",
         variantCls[variant],
         sizeCls[size],
         className
@@ -45,15 +45,20 @@ export const Button = React.forwardRef<
 export function IconButton({
   className,
   label,
+  size = "md",
   children,
   ...rest
-}: React.ButtonHTMLAttributes<HTMLButtonElement> & { label: string }) {
+}: React.ButtonHTMLAttributes<HTMLButtonElement> & { label: string; size?: "sm" | "md" }) {
   return (
     <button
       type="button"
       aria-label={label}
       title={label}
-      className={cn("grid h-[26px] w-[26px] place-items-center rounded-md text-tx3 transition-colors hover:bg-accent/10 hover:text-tx", className)}
+      className={cn(
+        "grid shrink-0 place-items-center text-tx3 transition-[background,color,border-color] duration-150 hover:bg-accent/10 hover:text-tx active:bg-accent/15 disabled:pointer-events-none disabled:opacity-45",
+        size === "sm" ? "h-[26px] w-[26px] rounded-md" : "h-[30px] w-[30px] rounded-[7px]",
+        className
+      )}
       {...rest}
     >
       {children}
@@ -78,7 +83,7 @@ export function Pill({
     accent: "bg-accent/13 text-accent border-accent/25",
   } as const;
   return (
-    <span className={cn("inline-flex h-[21px] items-center gap-1 rounded-md border px-2 text-[10px] font-medium whitespace-nowrap", map[tone], className)}>
+    <span className={cn("inline-flex h-[22px] items-center gap-1 whitespace-nowrap rounded-md border px-2 text-[10.5px] font-medium leading-none", map[tone], className)}>
       {children}
     </span>
   );
@@ -89,7 +94,7 @@ export function Input(props: React.InputHTMLAttributes<HTMLInputElement>) {
   return (
     <input
       className={cn(
-        "h-[29px] w-full min-w-0 rounded-md border border-line-strong bg-bg px-2 text-[11.5px] text-tx outline-none transition-colors focus:border-accent/55",
+        "h-[30px] max-sm:h-9 w-full min-w-0 rounded-[7px] border border-line-strong bg-bg px-2.5 text-[12px] text-tx outline-none transition-[border-color,box-shadow] placeholder:text-tx3 hover:border-accent/35 focus:border-accent/65 focus:shadow-[0_0_0_3px_var(--accent-soft)] disabled:cursor-not-allowed disabled:opacity-50",
         className
       )}
       {...rest}
@@ -102,7 +107,7 @@ export function Textarea(props: React.TextareaHTMLAttributes<HTMLTextAreaElement
   return (
     <textarea
       className={cn(
-        "w-full resize-none rounded-md border border-line-strong bg-bg px-2 py-1.5 text-[11.5px] leading-relaxed text-tx outline-none transition-colors focus:border-accent/55",
+        "w-full min-w-0 resize-none rounded-[7px] border border-line-strong bg-bg px-2.5 py-2 text-[12px] leading-relaxed text-tx outline-none transition-[border-color,box-shadow] placeholder:text-tx3 hover:border-accent/35 focus:border-accent/65 focus:shadow-[0_0_0_3px_var(--accent-soft)] disabled:cursor-not-allowed disabled:opacity-50",
         className
       )}
       {...rest}
@@ -117,9 +122,9 @@ export interface SelectOption {
 }
 
 const selectSizeCls = {
-  xs: "h-[24px] px-2 text-[10.5px]",
-  sm: "h-[26px] px-2 text-[11px]",
-  md: "h-[29px] px-2.5 text-[11.5px]",
+  xs: "h-[26px] max-sm:h-8 px-2 text-[11px] max-sm:text-[13px]",
+  sm: "h-7 max-sm:h-9 px-2.5 text-[11px] max-sm:text-[13px]",
+  md: "h-[30px] max-sm:h-9 px-2.5 text-[12px] max-sm:text-[14px]",
 } as const;
 
 /**
@@ -176,7 +181,7 @@ export function Select({
   const valueRef = React.useRef(value);
   valueRef.current = value;
 
-  const showSearch = searchable ?? options.length >= 8;
+  const showSearch = searchable ?? options.length >= 10;
 
   const selected = React.useMemo(
     () => options.find((opt) => opt.value === value) ?? null,
@@ -205,21 +210,23 @@ export function Select({
     const el = triggerRef.current;
     if (!el) return;
     const rect = el.getBoundingClientRect();
-    const vw = window.innerWidth;
-    const vh = window.innerHeight;
+    const vv = window.visualViewport;
+    const vw = vv ? vv.width : window.innerWidth;
+    const vvTop = vv ? vv.offsetTop : 0;
+    const vvBottom = vv ? vv.offsetTop + vv.height : window.innerHeight;
     const gap = 6;
     const margin = 10;
-    const menuWidth = Math.min(Math.max(rect.width, 140), vw - margin * 2);
+    const menuWidth = Math.min(Math.max(rect.width, 168), vw - margin * 2);
     const left = Math.max(margin, Math.min(rect.left, vw - menuWidth - margin));
-    const spaceBelow = vh - rect.bottom - margin - gap;
-    const spaceAbove = rect.top - margin - gap;
+    const spaceBelow = vvBottom - rect.bottom - margin - gap;
+    const spaceAbove = rect.top - vvTop - margin - gap;
     const openBelow = spaceBelow >= 180 || spaceBelow >= spaceAbove;
     const avail = Math.max(120, openBelow ? spaceBelow : spaceAbove);
     const maxHeight = Math.min(316, avail);
     setMenuStyle(
       openBelow
         ? { left, width: menuWidth, top: rect.bottom + gap, maxHeight }
-        : { left, width: menuWidth, bottom: vh - rect.top + gap, maxHeight }
+        : { left, width: menuWidth, bottom: window.innerHeight - rect.top + gap, maxHeight }
     );
   }, []);
 
@@ -242,7 +249,7 @@ export function Select({
     const selIdx = opts.findIndex((o) => o.value === val && !o.disabled);
     const initial = selIdx >= 0 ? selIdx : findNextEnabled(opts, 0, 1);
     setHighlightIdx(initial);
-    if (showSearch) {
+    if (showSearch && !window.matchMedia?.("(pointer: coarse)").matches) {
       const raf = requestAnimationFrame(() => searchRef.current?.focus());
       return () => cancelAnimationFrame(raf);
     }
@@ -252,7 +259,7 @@ export function Select({
     if (!isOpen) return;
     const onResize = () => updatePosition();
     const onScroll = (event: Event) => {
-      if (event.target === listRef.current) return;
+      if (event.target instanceof Node && listRef.current?.contains(event.target)) return;
       updatePosition();
     };
     const onKeyDown = (event: KeyboardEvent) => {
@@ -267,10 +274,14 @@ export function Select({
     window.addEventListener("resize", onResize);
     window.addEventListener("scroll", onScroll, true);
     window.addEventListener("keydown", onKeyDown, true);
+    window.visualViewport?.addEventListener("resize", onResize);
+    window.visualViewport?.addEventListener("scroll", onResize);
     return () => {
       window.removeEventListener("resize", onResize);
       window.removeEventListener("scroll", onScroll, true);
       window.removeEventListener("keydown", onKeyDown, true);
+      window.visualViewport?.removeEventListener("resize", onResize);
+      window.visualViewport?.removeEventListener("scroll", onResize);
     };
   }, [isOpen, updatePosition]);
 
@@ -350,10 +361,10 @@ export function Select({
           if (isOpen) handleMenuKeyDown(e);
         }}
         className={cn(
-          "inline-flex w-full min-w-0 items-center justify-between gap-1.5 rounded-md border border-line-strong bg-bg text-left text-tx transition-colors outline-none hover:border-tx3/55 focus:border-accent/55 disabled:pointer-events-none disabled:opacity-50",
+          "inline-flex w-full min-w-0 items-center justify-between gap-1.5 rounded-[7px] border border-line-strong bg-bg text-left text-tx transition-[border-color,box-shadow,background-color] outline-none hover:border-accent/35 focus:border-accent/65 focus:shadow-[0_0_0_3px_var(--accent-soft)] disabled:pointer-events-none disabled:opacity-45",
           selectSizeCls[size],
           mono && "font-mono",
-          isOpen && "border-accent/55",
+          isOpen && "border-accent/65 bg-panel",
           className
         )}
       >
@@ -377,6 +388,7 @@ export function Select({
                 e.preventDefault();
                 setOpen(false);
               }}
+              onClick={() => setOpen(false)}
             />
             <div
               onKeyDown={handleMenuKeyDown}
@@ -387,7 +399,7 @@ export function Select({
                 bottom: menuStyle.bottom,
                 maxHeight: menuStyle.maxHeight,
               }}
-              className="fixed z-[90] flex flex-col overflow-hidden rounded-lg border border-line-strong bg-elev shadow-[0_18px_42px_-16px_rgba(0,0,0,.65)]"
+              className="fixed z-[90] flex flex-col overflow-hidden rounded-lg border border-line-strong bg-elev shadow-[var(--shadow-overlay)]"
             >
               {showSearch && (
                 <div className="flex shrink-0 items-center gap-1.5 border-b border-line px-2 py-1.5">
@@ -437,8 +449,8 @@ export function Select({
                         onMouseDown={(e) => e.preventDefault()}
                         onClick={() => pick(opt)}
                         className={cn(
-                          "flex w-full items-center gap-2 rounded-md px-2 py-1.5 text-left text-[11.5px] transition-colors outline-none disabled:opacity-45",
-                          mono && "font-mono text-[11px]",
+                          "flex w-full items-center gap-2 rounded-md px-2 py-1.5 max-sm:py-2 text-left text-[11.5px] max-sm:text-[13px] transition-colors outline-none disabled:opacity-45",
+                          mono && "font-mono text-[11px] max-sm:text-[12.5px]",
                           isSelected
                             ? "bg-accent/14 font-medium text-tx"
                             : isActive
@@ -494,7 +506,7 @@ export function Checkbox({
         if (!disabled) onChange(!checked);
       }}
       className={cn(
-        "grid h-4 w-4 shrink-0 place-items-center rounded-[4px] border transition-colors outline-none disabled:pointer-events-none disabled:opacity-50",
+        "grid h-4 w-4 shrink-0 place-items-center rounded-[4px] border transition-[background-color,border-color,box-shadow] outline-none focus-visible:ring-2 focus-visible:ring-accent/45 disabled:pointer-events-none disabled:opacity-50",
         checked ? checkedCls : "border-line-strong bg-bg hover:border-tx3/70",
         className
       )}
@@ -551,12 +563,14 @@ export function LabeledSwitch({
   label,
   onText = tr("开启"),
   offText = tr("关闭"),
+  disabled = false,
 }: {
   on: boolean;
   onToggle: () => void;
   label: string;
   onText?: string;
   offText?: string;
+  disabled?: boolean;
 }) {
   const stateText = on ? onText : offText;
   const accessibleLabel = bilingual(`${label}：${stateText}`, `${label}: ${stateText}`);
@@ -565,11 +579,15 @@ export function LabeledSwitch({
       type="button"
       role="switch"
       aria-checked={on}
+      aria-disabled={disabled || undefined}
       aria-label={accessibleLabel}
       title={accessibleLabel}
-      onClick={onToggle}
+      disabled={disabled}
+      onClick={() => {
+        if (!disabled) onToggle();
+      }}
       className={cn(
-        "inline-flex h-[22px] flex-none items-center gap-1.5 rounded-full border px-2 text-[10px] font-semibold transition-colors",
+        "inline-flex h-[22px] flex-none items-center gap-1.5 rounded-full border px-2 text-[10px] font-semibold transition-colors disabled:pointer-events-none disabled:opacity-50",
         on
           ? "border-transparent bg-accent text-[color:var(--btn-primary-fg)] shadow-[0_0_0_1px_var(--accent)]"
           : "border-line-strong bg-panel2 text-tx3 hover:border-tx3/40 hover:text-tx2"
@@ -593,7 +611,7 @@ export function Segment<T extends string>({
   className?: string;
 }) {
   return (
-    <div className={cn("inline-flex gap-1", className)}>
+    <div className={cn("inline-flex max-w-full flex-wrap gap-1", className)}>
       {options.map((o) => (
         <button
           key={o.value}
@@ -628,14 +646,14 @@ export function Panel({
   bodyClassName?: string;
 }) {
   return (
-    <section className={cn("overflow-hidden rounded-[9px] border border-line bg-panel", className)}>
+    <section className={cn("overflow-hidden rounded-[10px] border border-line bg-panel shadow-[0_1px_2px_rgba(0,0,0,.06)]", className)}>
       {title && (
-        <header className="flex flex-wrap items-center justify-between gap-1.5 border-b border-line px-2.5 py-2 text-[11px] font-semibold">
+        <header className="flex min-h-[38px] flex-wrap items-center justify-between gap-1.5 border-b border-line px-3 py-2 text-[12px] font-semibold">
           <span className="flex-none">{title}</span>
           {extra && <span className="min-w-0 max-w-full text-[9.5px] font-normal text-tx3 [overflow-wrap:anywhere]">{extra}</span>}
         </header>
       )}
-      <div className={cn("p-2.5", bodyClassName)}>{children}</div>
+      <div className={cn("p-3", bodyClassName)}>{children}</div>
     </section>
   );
 }

@@ -727,6 +727,16 @@ class SourceExecutionRunner:
                 except Exception:
                     pass
                 full_scrubbed_log = self._scrub_text(sess, "".join(sess.log_parts))
+                if sess.status != "running":
+                    mark_unknown = getattr(self.store, "mark_run_reserved_usages_unknown", None)
+                    if callable(mark_unknown):
+                        try:
+                            mark_unknown(
+                                sess.exec_id,
+                                note=f"源码脚本执行结束（{sess.status}）但未上报邮箱注册结果，请人工核实。",
+                            )
+                        except Exception:
+                            pass
                 try:
                     self.store.finish_source_execution(
                         sess.exec_id,
@@ -894,6 +904,12 @@ class SourceExecutionRunner:
 
             strategy = str(payload.get("strategy") or "least_used").strip()
             target_scope = str(payload.get("target_scope") or sess.site or sess.filename).strip()[:120]
+            raw_site_key = str(payload.get("site_key") or "").strip()[:200]
+            raw_purpose = str(payload.get("purpose") or "register").strip()[:32]
+            raw_inc = payload.get("include_tag_ids")
+            raw_exc = payload.get("exclude_tag_ids")
+            inc_tags = [str(x).strip() for x in raw_inc] if isinstance(raw_inc, list) else None
+            exc_tags = [str(x).strip() for x in raw_exc] if isinstance(raw_exc, list) else None
             lease_ts = time.time()
             # Reserve quota slot synchronously before awaiting so concurrent requests cannot race past the cap.
             sess.lease_attempts += 1
@@ -903,6 +919,12 @@ class SourceExecutionRunner:
                     strategy=strategy,
                     provider=provider,
                     domain=domain,
+                    site_key=raw_site_key,
+                    purpose=raw_purpose,
+                    include_tag_ids=inc_tags or None,
+                    exclude_tag_ids=exc_tags or None,
+                    run_id=sess.exec_id,
+                    reuse_existing=False,
                 )
             except BaseException:
                 sess.lease_attempts = max(0, sess.lease_attempts - 1)
@@ -916,6 +938,23 @@ class SourceExecutionRunner:
                     f"[jinghong] 已从系统邮箱池分配：{email_addr} ({leased.get('kind') or provider})\n",
                 )
             return leased
+
+        if clean_action == "mail/report-usage":
+            if not sess.use_mail:
+                raise ValueError("本次执行未启用系统邮箱池")
+            usage_id = str(payload.get("usage_id") or "").strip()
+            status = str(payload.get("status") or "").strip().lower()
+            evidence = str(payload.get("evidence") or "").strip()
+            note = str(payload.get("note") or "").strip()
+            return self.store.report_mail_site_usage(
+                usage_id=usage_id,
+                status=status,
+                run_id=sess.exec_id,
+                actor="task",
+                evidence=evidence,
+                note=note,
+                allow_manual_override=False,
+            )
 
         if clean_action == "mail/wait-verification":
             if not sess.use_mail:

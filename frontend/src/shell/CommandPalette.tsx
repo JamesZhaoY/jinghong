@@ -239,6 +239,19 @@ export function CommandPalette() {
     setSelectedValue(firstVisibleValue);
   }, [open, firstVisibleValue, trimmedQuery]);
 
+  useEffect(() => {
+    if (!open) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.isComposing || e.keyCode === 229) return;
+      if (e.key !== "Escape") return;
+      e.preventDefault();
+      e.stopPropagation();
+      setOpen(false);
+    };
+    window.addEventListener("keydown", onKey, true);
+    return () => window.removeEventListener("keydown", onKey, true);
+  }, [open, setOpen]);
+
   if (!open) return null;
 
   const run = (fn: () => void) => {
@@ -254,7 +267,7 @@ export function CommandPalette() {
 
   return createPortal(
     <div
-      className="fixed inset-0 z-[75] grid place-items-start justify-center bg-[rgba(5,6,10,.55)] pt-[12vh] backdrop-blur-[2px]"
+      className="fixed inset-0 z-[75] grid place-items-start justify-center bg-[var(--backdrop)] pt-[12vh] backdrop-blur-[3px]"
       onMouseDown={(e) => {
         if (e.target === e.currentTarget) setOpen(false);
       }}
@@ -264,16 +277,16 @@ export function CommandPalette() {
         value={selectedValue}
         onValueChange={setSelectedValue}
         shouldFilter={false}
-        className="w-[min(560px,92vw)] overflow-hidden rounded-xl border border-line-strong bg-elev shadow-[0_30px_70px_-28px_rgba(0,0,0,.9)]"
+        className="w-[min(560px,92vw)] overflow-hidden rounded-xl border border-line-strong bg-elev shadow-[var(--shadow-overlay)]"
       >
         <div className="flex items-center gap-2 border-b border-line px-3 py-2.5">
-          <Search size={14} strokeWidth={1.7} className="text-tx3" />
+          <Search size={14} strokeWidth={1.7} className="shrink-0 text-tx3" />
           <Command.Input
             autoFocus
             value={query}
             onValueChange={setQuery}
             placeholder={tr("搜索命令、会话、文档、源码或保险库…")}
-            className="h-6 w-full bg-transparent text-[12.5px] text-tx outline-none placeholder:text-tx3"
+            className="min-h-6 max-sm:min-h-8 w-full min-w-0 bg-transparent text-[12.5px] text-tx outline-none placeholder:text-tx3"
           />
           {isPendingRemote && (
             <span className="shrink-0 font-mono text-[10px] text-tx3">{tr("搜索中…")}</span>

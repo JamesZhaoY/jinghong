@@ -43,7 +43,7 @@ class NodeState(str, Enum):
     CANCELLED = "cancelled"
 
 
-# Tools that own a Camoufox instance / protocol cookie jar keyed by browser_id.
+# Tools that own a Camoucat instance / protocol cookie jar keyed by browser_id.
 _BROWSER_TOOLS = {
     "browser_open_session",
     "browser_close_session",

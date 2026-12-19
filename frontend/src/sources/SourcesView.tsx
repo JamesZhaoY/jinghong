@@ -1312,7 +1312,7 @@ export function SourcesView() {
                 onChange={(e) => setSiteQuery(e.target.value)}
                 placeholder={tr("筛选站点…")}
                 aria-label={tr("筛选站点…")}
-                className="h-[26px] pl-7 text-[11px]"
+                className="h-7 pl-7 text-[11px]"
               />
             </div>
           </div>
@@ -1362,7 +1362,7 @@ export function SourcesView() {
                 onChange={(e) => setQuery(e.target.value)}
                 placeholder={tr("搜索标题、文件名或标签…")}
                 aria-label={tr("搜索标题、文件名或标签…")}
-                className="h-[27px] pl-7 text-[11px]"
+                className="h-7 pl-7 text-[11px]"
               />
             </div>
           </div>
@@ -1564,7 +1564,7 @@ export function SourcesView() {
                 ))}
                 <span className="flex-1" />
                 {currentExec && (
-                  <div className="flex items-center gap-1.5">
+                  <div className="flex flex-wrap items-center gap-1.5">
                     <Pill tone={statusTone(currentExec.status)}>
                       {currentExec.status === "running" && <Loader2 size={10} className="animate-spin" />}
                       {statusLabel(currentExec.status)}
@@ -1705,7 +1705,7 @@ export function SourcesView() {
                                 onChange={(e) => setMailDomain(e.target.value)}
                                 placeholder={tr("限定域名（可选）")}
                                 aria-label={tr("限定域名（可选）")}
-                                className="h-[26px] min-w-[120px] flex-1 text-[11px]"
+                                className="h-7 min-w-[120px] flex-1 text-[11px]"
                               />
                             )}
                           </div>
@@ -1969,11 +1969,11 @@ export function SourcesView() {
 
                   {/* Live Real-Time Log Terminal */}
                   <div className="flex min-h-[240px] flex-1 flex-col overflow-hidden rounded-[9px] border border-line-strong bg-[#0c0f16] text-[#e5e7eb]">
-                    <div className="flex items-center gap-2 border-b border-white/10 bg-white/[0.03] px-3 py-1.5 text-[11px]">
-                      <Terminal size={12} className="text-teal" />
-                      <span className="font-medium text-white/90">{tr("实时执行日志")}</span>
+                    <div className="flex flex-wrap items-center gap-2 border-b border-white/10 bg-white/[0.03] px-3 py-1.5 text-[11px]">
+                      <Terminal size={12} className="shrink-0 text-teal" />
+                      <span className="shrink-0 font-medium text-white/90">{tr("实时执行日志")}</span>
                       {currentExec && (
-                        <span className="font-mono text-[10px] text-white/45">{currentExec.id}</span>
+                        <span className="min-w-0 truncate font-mono text-[10px] text-white/45">{currentExec.id}</span>
                       )}
                       <span className="flex-1" />
                       {!pinnedBottom && (

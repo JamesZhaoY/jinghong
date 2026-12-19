@@ -33,7 +33,7 @@ export function useSystemStatus(pollMs = 20000) {
         setStatus({
           appOk: true,
           gatewayOk: readDockerHealth(docker).gateway,
-          browserOk: Boolean(runtimes.camoufox_installed),
+          browserOk: Boolean(runtimes.camoucat_installed),
           version: String(app.current_version ?? ""),
           updateAvailable: Boolean(app.update_available),
         });

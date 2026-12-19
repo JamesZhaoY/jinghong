@@ -45,6 +45,9 @@ interface UiState {
   clearInspectorTabRequest: () => void;
   focusedDocId: string;
   focusedSourceId: string;
+  focusedProposalId: string;
+  openReview: (proposalId: string) => void;
+  clearFocusedProposal: () => void;
   focusedVault: { id: string; site?: string; query?: string } | null;
   openDocument: (docId: string) => void;
   openSource: (sourceId: string) => void;
@@ -52,7 +55,7 @@ interface UiState {
   clearFocusedDoc: () => void;
   clearFocusedSource: () => void;
   clearFocusedVault: () => void;
-  settingsTab: "providers" | "proxies" | "runtimes" | "notifications" | "audit" | "account";
+  settingsTab: "providers" | "proxies" | "runtimes" | "notifications" | "watchdog" | "audit" | "account";
   setView: (v: ViewName) => void;
   toggleTheme: () => void;
   setMotion: (m: MotionMode) => void;
@@ -200,6 +203,22 @@ export const useUi = create<UiState>((set, get) => ({
   clearInspectorTabRequest: () => set({ inspectorTabRequest: null }),
   focusedDocId: "",
   focusedSourceId: "",
+  focusedProposalId: "",
+  openReview: (proposalId) =>
+    set((state) => ({
+      view: "review",
+      focusedProposalId: (proposalId || "").trim(),
+      mobileSidebarOpen: false,
+      mobileInspectorOpen: false,
+      stageOpen: false,
+      stageRunId: "",
+      stageBrowserId: "",
+      findPane: "",
+      ...(state.mobileInspectorOpen && !state.inspectorOpen
+        ? { inspectorRunId: "", inspectorTabRequest: null, focusedTool: null }
+        : {}),
+    })),
+  clearFocusedProposal: () => set({ focusedProposalId: "" }),
   focusedVault: null,
   openDocument: (docId) => {
     const id = (docId || "").trim();

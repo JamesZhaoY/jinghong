@@ -16,13 +16,13 @@ from host.state_db import HostStateStore
 from host.tool_dag import resource_keys
 
 
-def _import_camoufox_driver(monkeypatch: pytest.MonkeyPatch, tmp_path: Path):
-    """Import sandbox.camoufox_driver cleanly even on host venvs without camoufox/playwright installed."""
+def _import_camoucat_driver(monkeypatch: pytest.MonkeyPatch, tmp_path: Path):
+    """Import sandbox.camoucat_driver cleanly even on host venvs without camoucat/playwright installed."""
     for mod_name, attrs in (
-        ("camoufox", {}),
-        ("camoufox.async_api", {"AsyncCamoufox": object}),
-        ("camoufox.browser_pin", {"load_pin": lambda: None}),
-        ("camoufox.pkgman", {"camoufox_path": lambda: ""}),
+        ("camoucat", {}),
+        ("camoucat.async_api", {"AsyncCamoucat": object}),
+        ("camoucat.browser_pin", {"load_pin": lambda: None}),
+        ("camoucat.pkgman", {"camoucat_path": lambda: ""}),
         ("playwright", {}),
         (
             "playwright.async_api",
@@ -34,7 +34,7 @@ def _import_camoufox_driver(monkeypatch: pytest.MonkeyPatch, tmp_path: Path):
             for k, v in attrs.items():
                 setattr(stub, k, v)
             monkeypatch.setitem(sys.modules, mod_name, stub)
-    import sandbox.camoufox_driver as cd
+    import sandbox.camoucat_driver as cd
     import sandbox.path_guard as pg
 
     monkeypatch.setattr(pg, "SANDBOX_ROOT", tmp_path)
@@ -160,10 +160,10 @@ class _FakeBrowser:
         self.closed = True
 
 
-def _patch_camoufox_runtime(monkeypatch: pytest.MonkeyPatch, cd: Any) -> dict[str, Any]:
+def _patch_camoucat_runtime(monkeypatch: pytest.MonkeyPatch, cd: Any) -> dict[str, Any]:
     state: dict[str, Any] = {"launches": 0, "browsers": []}
 
-    class _FakeAsyncCamoufox:
+    class _FakeAsyncCamoucat:
         def __init__(self, **kwargs: Any) -> None:
             self.kwargs = kwargs
             self._browser: _FakeBrowser | None = None
@@ -178,8 +178,8 @@ def _patch_camoufox_runtime(monkeypatch: pytest.MonkeyPatch, cd: Any) -> dict[st
             if self._browser is not None:
                 await self._browser.close()
 
-    monkeypatch.setattr(cd, "AsyncCamoufox", _FakeAsyncCamoufox)
-    monkeypatch.setattr(cd, "get_camoufox_runtime_info", lambda: {"installed": True})
+    monkeypatch.setattr(cd, "AsyncCamoucat", _FakeAsyncCamoucat)
+    monkeypatch.setattr(cd, "get_camoucat_runtime_info", lambda: {"installed": True})
     monkeypatch.setattr(cd, "_snapshot_browser_pids", lambda display_str="": set())
     monkeypatch.setattr(cd, "_sweep_session_browser_processes", AsyncMock(return_value=0))
     monkeypatch.setattr(cd, "_cleanup_orphan_temp_profiles", lambda: (0, 0))
@@ -187,15 +187,15 @@ def _patch_camoufox_runtime(monkeypatch: pytest.MonkeyPatch, cd: Any) -> dict[st
     return state
 
 
-def test_camoufox_manager_reuses_running_instance_by_default_and_resets_when_needed(
+def test_camoucat_manager_reuses_running_instance_by_default_and_resets_when_needed(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ):
-    cd = _import_camoufox_driver(monkeypatch, tmp_path)
-    state = _patch_camoufox_runtime(monkeypatch, cd)
+    cd = _import_camoucat_driver(monkeypatch, tmp_path)
+    state = _patch_camoucat_runtime(monkeypatch, cd)
 
     disp = cd._SessionDisplay(99, 5900, managed=False)
     monkeypatch.setattr(disp, "ensure_started", AsyncMock(return_value=None))
-    mgr = cd.CamoufoxManager(session_id="run_reuse1::default", display=disp)
+    mgr = cd.CamoucatManager(session_id="run_reuse1::default", display=disp)
 
     async def _run() -> None:
         geo_us = {"ip": "1.2.3.4", "timezone": "America/New_York", "locale": "en-US"}
@@ -250,15 +250,15 @@ def test_camoufox_manager_reuses_running_instance_by_default_and_resets_when_nee
     asyncio.run(_run())
 
 
-def test_camoufox_manager_multi_tab_a_to_b_popup_and_return_to_a(
+def test_camoucat_manager_multi_tab_a_to_b_popup_and_return_to_a(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ):
-    cd = _import_camoufox_driver(monkeypatch, tmp_path)
-    state = _patch_camoufox_runtime(monkeypatch, cd)
+    cd = _import_camoucat_driver(monkeypatch, tmp_path)
+    state = _patch_camoucat_runtime(monkeypatch, cd)
 
     disp = cd._SessionDisplay(99, 5900, managed=False)
     monkeypatch.setattr(disp, "ensure_started", AsyncMock(return_value=None))
-    mgr = cd.CamoufoxManager(session_id="run_tabs1::default", display=disp)
+    mgr = cd.CamoucatManager(session_id="run_tabs1::default", display=disp)
 
     async def _run() -> None:
         # Listing tabs before launch does NOT spawn a browser
@@ -619,12 +619,12 @@ def test_per_tab_taint_isolation_and_slot_preservation(tmp_path: Path) -> None:
     asyncio.run(_run())
 
 
-def test_camoufox_close_tab_failure_and_require_page_race(
+def test_camoucat_close_tab_failure_and_require_page_race(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
     """Verify _require_page race cannot replace a proxied browser and failed close_tab never pops/duplicates."""
-    cd = _import_camoufox_driver(monkeypatch, tmp_path)
-    monkeypatch.setattr(cd, "get_camoufox_runtime_info", lambda: {"installed": True})
+    cd = _import_camoucat_driver(monkeypatch, tmp_path)
+    monkeypatch.setattr(cd, "get_camoucat_runtime_info", lambda: {"installed": True})
     monkeypatch.setattr(cd, "_snapshot_browser_pids", lambda **_kw: set())
     monkeypatch.setattr(cd, "_sweep_session_browser_processes", AsyncMock(return_value=0))
     monkeypatch.setattr(cd, "_cleanup_orphan_temp_profiles", lambda: (0, 0))
@@ -632,7 +632,7 @@ def test_camoufox_close_tab_failure_and_require_page_race(
     launches: list[dict[str, Any]] = []
     launch_gate = asyncio.Event()
 
-    class _SlowFakeCamoufox:
+    class _SlowFakeCamoucat:
         def __init__(self, **kwargs: Any) -> None:
             self._kwargs = kwargs
             launches.append(kwargs)
@@ -646,12 +646,12 @@ def test_camoufox_close_tab_failure_and_require_page_race(
         async def __aexit__(self, *args: Any) -> None:
             return None
 
-    monkeypatch.setattr(cd, "AsyncCamoufox", _SlowFakeCamoufox)
+    monkeypatch.setattr(cd, "AsyncCamoucat", _SlowFakeCamoucat)
 
     async def _run() -> None:
         disp = cd._SessionDisplay(99, 5900, managed=False)
         monkeypatch.setattr(disp, "ensure_started", AsyncMock(return_value=None))
-        mgr = cd.CamoufoxManager("run_race::default", display=disp)
+        mgr = cd.CamoucatManager("run_race::default", display=disp)
 
         # Start a proxied browser in background, then race _require_page() while launch is in-flight
         t_start = asyncio.create_task(

@@ -26,8 +26,13 @@
   --teal: #3ecfb2; --teal-soft: rgba(62,207,178,.12);
   --amber: #e3a54a; --amber-soft: rgba(227,165,74,.13);
   --red: #e2607a; --red-soft: rgba(226,96,122,.12);
+  --tag-emerald: #4ade80; --tag-orange: #fb923c; --tag-violet: #c084fc;
   --btn-primary-bg: linear-gradient(180deg,#8794f5,#6f7de9);
   --btn-primary-fg: #0b0c16;
+  --amber-fg: #140d03;
+  --teal-fg: #041c17;
+  --backdrop: rgba(5, 6, 10, .64);
+  --shadow-overlay: 0 24px 64px -24px rgba(0, 0, 0, .86), 0 0 0 1px rgba(255, 255, 255, .025);
   --scrollbar-thumb: rgba(255,255,255,.14);
   --scrollbar-thumb-hover: rgba(255,255,255,.26);
   --mono: "SF Mono", ui-monospace, Menlo, Consolas, monospace;
@@ -42,30 +47,43 @@
   --teal: #0d9d84; --teal-soft: rgba(13,157,132,.10);
   --amber: #a9741a; --amber-soft: rgba(169,116,26,.12);
   --red: #c33a56; --red-soft: rgba(195,58,86,.10);
+  --tag-emerald: #15803d; --tag-orange: #c2410c; --tag-violet: #7e22ce;
   --btn-primary-bg: linear-gradient(180deg,#5b67e1,#4854cc);
   --btn-primary-fg: #ffffff;
+  --amber-fg: #140d03;
+  --teal-fg: #041c17;
+  --backdrop: rgba(16, 23, 38, .32);
+  --shadow-overlay: 0 24px 56px -24px rgba(35, 42, 76, .32), 0 2px 8px rgba(25, 32, 60, .08);
   --scrollbar-thumb: rgba(15,23,42,.16);
   --scrollbar-thumb-hover: rgba(15,23,42,.30);
   color-scheme: light;
 }
 
-* { box-sizing: border-box; }
-html, body, #root, #login-root { height: 100%; }
-body {
-  margin: 0; background: var(--bg); color: var(--tx);
-  font: 13px/1.55 -apple-system, BlinkMacSystemFont, "Inter", "Segoe UI", system-ui, sans-serif;
-  -webkit-font-smoothing: antialiased; overflow: hidden;
+@layer base {
+  * { box-sizing: border-box; }
+  html, body, #root, #login-root { height: 100%; }
+  body {
+    margin: 0; background: var(--bg); color: var(--tx);
+    font: 13px/1.55 -apple-system, BlinkMacSystemFont, "Inter", "Segoe UI", system-ui, sans-serif;
+    -webkit-font-smoothing: antialiased; overflow: hidden;
+  }
+  button { font: inherit; color: inherit; background: none; border: none; cursor: pointer; }
+  button, [role="button"] { -webkit-tap-highlight-color: transparent; }
+  button:disabled { cursor: not-allowed; }
+  input, textarea, select { font: inherit; color: inherit; }
+  input::placeholder, textarea::placeholder { color: var(--tx-3); opacity: .8; }
+  input:disabled, textarea:disabled, select:disabled { cursor: not-allowed; }
+  :focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+  textarea[data-composer]:focus-visible { outline: none; }
+}
+@media (max-width: 639px) {
+  input:not([type="checkbox"]):not([type="radio"]):not([type="range"]),
+  select, textarea { font-size: 16px !important; }
 }
 ::selection { background: rgba(126,139,240,.28); }
 ::highlight(conversation) { background-color: rgba(227,165,74,.28); }
 ::highlight(current-match) { background-color: var(--amber); color: var(--bg); }
 [data-message][data-match] { outline: 1px solid var(--amber); }
-@layer base {
-  button { font: inherit; color: inherit; background: none; border: none; cursor: pointer; }
-  input, textarea, select { font: inherit; color: inherit; }
-}
-:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
-textarea[data-composer]:focus-visible { outline: none; }
 
 /* Unified thin custom scrollbars across dark/light themes (replaces bulky OS default bars) */
 @supports not selector(::-webkit-scrollbar) {

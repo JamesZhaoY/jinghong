@@ -39,12 +39,12 @@ from host.source_runner import ActiveSourceExecution, SourceExecutionRunner
 from host.state_db import HostStateStore
 
 
-def _import_camoufox_driver(monkeypatch: pytest.MonkeyPatch, tmp_path: Path):
+def _import_camoucat_driver(monkeypatch: pytest.MonkeyPatch, tmp_path: Path):
     for mod_name, attrs in (
-        ("camoufox", {}),
-        ("camoufox.async_api", {"AsyncCamoufox": object}),
-        ("camoufox.browser_pin", {"load_pin": lambda: None}),
-        ("camoufox.pkgman", {"camoufox_path": lambda: ""}),
+        ("camoucat", {}),
+        ("camoucat.async_api", {"AsyncCamoucat": object}),
+        ("camoucat.browser_pin", {"load_pin": lambda: None}),
+        ("camoucat.pkgman", {"camoucat_path": lambda: ""}),
         ("playwright", {}),
         (
             "playwright.async_api",
@@ -56,7 +56,7 @@ def _import_camoufox_driver(monkeypatch: pytest.MonkeyPatch, tmp_path: Path):
             for k, v in attrs.items():
                 setattr(stub, k, v)
             monkeypatch.setitem(sys.modules, mod_name, stub)
-    import sandbox.camoufox_driver as cd
+    import sandbox.camoucat_driver as cd
     import sandbox.path_guard as pg
 
     monkeypatch.setattr(pg, "SANDBOX_ROOT", tmp_path)
@@ -357,7 +357,7 @@ async def test_source_revisions_inplace_proposal_vault_bridge_and_schedule(tmp_p
 def test_browser_profiles_encryption_and_network_protocol_extraction(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
-    cd = _import_camoufox_driver(monkeypatch, tmp_path)
+    cd = _import_camoucat_driver(monkeypatch, tmp_path)
     store = _make_store(tmp_path)
     state_payload = {
         "cookies": [
