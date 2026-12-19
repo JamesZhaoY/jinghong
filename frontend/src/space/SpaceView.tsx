@@ -198,7 +198,7 @@ export function SpaceView() {
 
   return (
     <div className="min-h-0 flex-1 overflow-auto [scrollbar-gutter:stable]">
-      <div className="mx-auto grid w-full max-w-[1180px] grid-cols-1 gap-3 px-5 py-4 lg:grid-cols-[minmax(0,1.15fr)_minmax(320px,.85fr)] lg:items-start">
+      <div className="mx-auto grid w-full max-w-[1180px] grid-cols-1 gap-3 px-3 py-4 sm:px-5 lg:grid-cols-[minmax(0,1.15fr)_minmax(320px,.85fr)] lg:items-start">
         <header className="col-span-full flex flex-wrap items-end gap-3">
           <div>
             <h2 className="text-[17px] font-semibold tracking-tight">{tr("工作空间")}</h2>
@@ -286,7 +286,7 @@ export function SpaceView() {
         </div>
 
         <div className="min-w-0 overflow-auto rounded-[9px] border border-line bg-panel lg:max-h-[66dvh]">
-          <table className="w-full min-w-[460px] table-fixed border-collapse text-left">
+          <table className="w-full min-w-[490px] table-fixed border-collapse text-left">
             <thead>
               <tr>
                 <th className="h-8 border-b border-line bg-accent/5 px-3 text-[9.5px] font-semibold tracking-wide text-tx3">
@@ -298,7 +298,7 @@ export function SpaceView() {
                 <th className="h-8 w-[115px] border-b border-line bg-accent/5 px-3 text-[9.5px] font-semibold tracking-wide text-tx3">
                   {tr("修改时间")}
                 </th>
-                <th className="h-8 w-[110px] border-b border-line bg-accent/5 px-3 text-right text-[9.5px] font-semibold tracking-wide text-tx3">
+                <th className="h-8 w-[124px] border-b border-line bg-accent/5 px-3 text-right text-[9.5px] font-semibold tracking-wide text-tx3">
                   {tr("操作")}
                 </th>
               </tr>

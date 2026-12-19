@@ -3,8 +3,9 @@ import { LanguageToggle } from "@/components/ui/LanguageToggle";
 import { useEffect, useState } from "react";
 import { createRoot } from "react-dom/client";
 import "@/styles/tokens.css";
+import { Button, Checkbox, Input } from "@/components/ui/primitives";
 import { post } from "@/lib/api";
-import { Check, Eye, EyeOff } from "lucide-react";
+import { Eye, EyeOff } from "lucide-react";
 
 const VERSION = String((window as any).__JINGHONG_VERSION__ ?? "");
 
@@ -44,7 +45,7 @@ function LoginPage() {
     <div className="grid h-full place-items-center px-5">
       <form
         onSubmit={submit}
-        className="w-full max-w-[340px] rounded-xl border border-line bg-panel p-6 shadow-[0_30px_80px_-40px_rgba(0,0,0,.9)]"
+        className="w-full max-w-[340px] rounded-xl border border-line-strong bg-panel p-6 shadow-[var(--shadow-overlay)]"
       >
         <div className="mb-5 flex items-center gap-2.5">
           <img src={`${import.meta.env.BASE_URL}logo.svg`} alt={bilingual("翩若惊鸿", "jinghong")} width={32} height={32} className="rounded-lg" />
@@ -61,25 +62,25 @@ function LoginPage() {
         <label className="mt-5 block text-[10.5px] text-tx3" htmlFor="login-user">
           {bilingual("用户名", "Username")}
         </label>
-        <input
+        <Input
           id="login-user"
           value={username}
           onChange={(e) => setUsername(e.target.value)}
           autoComplete="username"
-          className="mt-1 h-9 w-full rounded-md border border-line-strong bg-bg px-2.5 text-[12px] outline-none focus:border-accent/55"
+          className="mt-1 h-9"
         />
 
         <label className="mt-3 block text-[10.5px] text-tx3" htmlFor="login-pass">
           {bilingual("密码", "Password")}
         </label>
         <div className="relative mt-1">
-          <input
+          <Input
             id="login-pass"
             type={peek ? "text" : "password"}
             value={password}
             onChange={(e) => setPassword(e.target.value)}
             autoComplete="current-password"
-            className="h-9 w-full rounded-md border border-line-strong bg-bg px-2.5 pr-9 text-[12px] outline-none focus:border-accent/55"
+            className="h-9 pr-9"
           />
           <button
             type="button"
@@ -97,23 +98,11 @@ function LoginPage() {
           onClick={() => setRemember((v) => !v)}
           className="mt-3 flex cursor-pointer select-none items-center gap-2 text-[10.5px] text-tx3 hover:text-tx2"
         >
-          <button
-            type="button"
-            role="checkbox"
-            aria-checked={remember}
-            aria-label={bilingual("在此设备上保持登录 30 天", "Keep me signed in for 30 days")}
-            onClick={(e) => {
-              e.stopPropagation();
-              setRemember((v) => !v);
-            }}
-            className={`grid h-4 w-4 shrink-0 place-items-center rounded-[4px] border transition-colors outline-none ${
-              remember
-                ? "border-accent bg-accent text-[color:var(--btn-primary-fg)]"
-                : "border-line-strong bg-bg hover:border-tx3/70"
-            }`}
-          >
-            {remember && <Check size={11} strokeWidth={2.6} />}
-          </button>
+          <Checkbox
+            checked={remember}
+            onChange={setRemember}
+            label={bilingual("在此设备上保持登录 30 天", "Keep me signed in for 30 days")}
+          />
           <span>{bilingual("在此设备上保持登录 30 天", "Keep me signed in for 30 days")}</span>
         </div>
 
@@ -123,13 +112,14 @@ function LoginPage() {
           </p>
         )}
 
-        <button
+        <Button
           type="submit"
+          variant="primary"
           disabled={busy || !password}
-          className="mt-4 h-9 w-full rounded-md bg-[image:var(--btn-primary-bg)] text-[12px] font-semibold text-[color:var(--btn-primary-fg)] transition hover:brightness-105 disabled:opacity-50"
+          className="mt-4 h-9 w-full text-[12px]"
         >
           {busy ? bilingual("正在登录…", "Signing in…") : bilingual("登录", "Sign in")}
-        </button>
+        </Button>
 
         <p className="mt-4 text-center text-[10px] text-tx3">{bilingual("局域网 HTTP 连接 · 会话存储在服务端", "Local HTTP connection · Server-side sessions")}</p>
       </form>

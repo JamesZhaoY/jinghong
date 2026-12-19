@@ -86,7 +86,7 @@ def log_exception(context: str, exc: BaseException | None = None) -> str:
     """Log an exception to stderr and return the formatted text.
 
     Args:
-        context: Where it happened, e.g. ``"CamoufoxManager._close_unlocked"``.
+        context: Where it happened, e.g. ``"CamoucatManager._close_unlocked"``.
         exc: The exception. Omit it inside an ``except`` block to let
             ``traceback.format_exc()`` pick up the active one.
 

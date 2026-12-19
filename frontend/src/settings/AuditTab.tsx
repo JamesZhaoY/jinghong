@@ -17,10 +17,16 @@ const KNOWN_CATEGORIES = [
   "proxy_pool",
   "mail_vault",
   "mailbox",
+  "mail_tag",
+  "mail_site_usage",
   "notification",
+  "remote_action",
+  "backup",
   "sandbox_fs",
+  "chat_upload",
   "agent_run",
   "run_folder",
+  "watchdog",
 ] as const;
 
 export interface AuditLogRow {
@@ -60,19 +66,33 @@ function categoryLabel(category: string): string {
       return tr("代理池");
     case "mail_vault":
       return tr("邮箱库");
+    case "maildesk":
+      return tr("邮箱同步");
     case "mailbox":
     case "mail":
       return tr("邮箱租约");
+    case "mail_tag":
+      return tr("邮箱标签");
+    case "mail_site_usage":
+      return tr("站点占用");
     case "notification":
       return tr("通知");
+    case "remote_action":
+      return tr("远程审批");
+    case "backup":
+      return tr("备份恢复");
     case "sandbox_fs":
       return tr("工作空间");
+    case "chat_upload":
+      return tr("会话附件");
     case "agent_run":
       return tr("任务运行");
     case "run_folder":
       return tr("会话目录");
     case "system_update":
       return tr("系统更新");
+    case "watchdog":
+      return tr("系统看门狗");
     default:
       return category;
   }
@@ -82,6 +102,7 @@ function categoryTone(category: string): "ok" | "warn" | "err" | "idle" | "accen
   switch (category) {
     case "auth":
     case "system_update":
+    case "watchdog":
       return "accent";
     case "vault":
       return "warn";
@@ -140,6 +161,46 @@ function actionLabel(action: string): string {
       return tr("清理");
     case "cleanup_failed":
       return tr("清理失败");
+    case "cleanup_skipped":
+      return tr("跳过清理");
+    case "set_account_tags":
+      return tr("设置标签");
+    case "batch_update":
+      return tr("批量更新");
+    case "report_status":
+      return tr("上报状态");
+    case "mark_unknown":
+      return tr("标记待核实");
+    case "release_lease":
+      return tr("释放租约");
+    case "reference_decision":
+      return tr("远程授权决定");
+    case "human_resume":
+      return tr("远程人工恢复");
+    case "export":
+      return tr("导出");
+    case "restore":
+      return tr("恢复备份");
+    case "upload":
+      return tr("上传");
+    case "password_changed":
+      return tr("修改密码");
+    case "update_meta":
+      return tr("更新元信息");
+    case "auto_cleanup_intermediate":
+      return tr("自动清理中间文件");
+    case "scrub_run_secrets":
+      return tr("清洗会话敏感信息");
+    case "source_exec_read":
+      return tr("脚本读取凭据");
+    case "create_cf_address":
+      return tr("新建域名邮箱");
+    case "sync_cf_addresses":
+      return tr("同步域名邮箱");
+    case "upsert_cf_provider":
+      return tr("保存域名邮箱服务");
+    case "delete_cf_provider":
+      return tr("删除域名邮箱服务");
     case "test":
       return tr("测试");
     case "start":
@@ -150,6 +211,8 @@ function actionLabel(action: string): string {
       return tr("已发送");
     case "failed":
       return tr("失败");
+    case "config_update":
+      return tr("策略变更");
     default:
       return action;
   }
@@ -360,7 +423,7 @@ export function AuditTab() {
       >
         <div className="flex flex-col gap-2 border-b border-line px-2.5 py-2">
           <div className="flex flex-wrap items-center gap-1.5">
-            <div className="flex min-w-0 flex-1 flex-wrap items-center gap-1">
+            <div className="flex min-w-0 flex-1 items-center gap-1 max-sm:flex-nowrap max-sm:overflow-x-auto max-sm:pb-1 sm:flex-wrap">
               {categories.map((cat) => {
                 const active = category === cat;
                 return (
@@ -370,7 +433,7 @@ export function AuditTab() {
                     onClick={() => selectCategory(cat)}
                     aria-pressed={active}
                     title={cat || undefined}
-                    className={`h-[24px] rounded-md border px-2 text-[10.5px] transition-colors ${
+                    className={`h-[24px] shrink-0 whitespace-nowrap rounded-md border px-2 text-[10.5px] transition-colors ${
                       active
                         ? "border-accent/35 bg-accent/13 font-medium text-tx"
                         : "border-line bg-panel2 text-tx3 hover:text-tx2"

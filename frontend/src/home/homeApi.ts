@@ -7,7 +7,7 @@ export interface RuntimeLights {
   app: { ok: boolean; label: string };
   sandbox: { ok: boolean; label: string };
   gateway: { ok: boolean; label: string };
-  camoufox: { ok: boolean; label: string };
+  camoucat: { ok: boolean; label: string };
 }
 
 interface SystemStatus {
@@ -20,8 +20,8 @@ interface SystemStatus {
     gateway?: { online?: boolean; status?: string } | string | boolean;
   };
   runtimes?: {
-    camoufox_installed?: boolean;
-    camoufox_update_available?: boolean;
+    camoucat_installed?: boolean;
+    camoucat_update_available?: boolean;
     rea_installed?: boolean;
     rea_update_available?: boolean;
   };
@@ -56,18 +56,18 @@ export async function loadSystemStatus(): Promise<{
   const sandboxLabel = () => sandboxDetail && sandboxDetail.toLowerCase() !== "ok"
     ? sandboxDetail
     : sandboxOk ? tr("运行正常") : tr("未连接");
-  const cfInstalled = Boolean(status.runtimes?.camoufox_installed);
+  const cfInstalled = Boolean(status.runtimes?.camoucat_installed);
   return {
     status,
     lights: {
       app: { ok: true, get label() { return tr("工作台在线"); } },
       sandbox: { ok: sandboxOk, get label() { return sandboxLabel(); } },
       gateway: { ok: gatewayOk, get label() { return gatewayOk ? tr("心跳正常") : tr("未连接"); } },
-      camoufox: {
+      camoucat: {
         ok: cfInstalled,
         get label() {
           if (!cfInstalled) return tr("未安装");
-          return status.runtimes?.camoufox_update_available ? tr("有可用更新") : tr("已就绪");
+          return status.runtimes?.camoucat_update_available ? tr("有可用更新") : tr("已就绪");
         },
       },
     },

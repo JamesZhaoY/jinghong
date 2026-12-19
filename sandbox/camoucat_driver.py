@@ -1,4 +1,4 @@
-"""Camoufox Stealth Browser Driver + Live HAR 1.2 & JS/WASM Artifact Collector."""
+"""Camoucat Stealth Browser Driver + Live HAR 1.2 & JS/WASM Artifact Collector."""
 
 from __future__ import annotations
 
@@ -18,9 +18,14 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import parse_qsl, urlsplit
 
-from camoufox.async_api import AsyncCamoufox
-from camoufox.browser_pin import load_pin
-from camoufox.pkgman import camoufox_path
+from camoucat.async_api import AsyncCamoucat
+from camoucat.browser_pin import load_pin
+from camoucat.pkgman import camoucat_path
+try:
+    from camoucat.__version__ import CONSTRAINTS as _CAMOU_CONSTRAINTS
+except Exception:
+    _CAMOU_CONSTRAINTS = None
+_BROWSER_ENGINE = "camoucat"
 from playwright.async_api import Browser, BrowserContext, Page, Request, Response
 
 from .log_utils import log_exception
@@ -58,7 +63,7 @@ def _encode_jpeg_b64(raw: bytes, max_side: int) -> tuple[str, str, int, int]:
 
 
 _BROWSER_PROC_MARKERS = (
-    "camoufox",
+    "camoucat",
     "firefox",
     "plugin-container",
     "geckodriver",
@@ -78,7 +83,7 @@ _ORPHAN_TMP_PREFIXES = (
 
 
 def _snapshot_browser_pids(*, display_str: str = "") -> set[int]:
-    """Snapshot PIDs of live browser/Camoufox child processes via /proc (Linux sandbox)."""
+    """Snapshot PIDs of live browser/Camoucat child processes via /proc (Linux sandbox)."""
     proc_root = Path("/proc")
     if not proc_root.is_dir():
         return set()
@@ -162,7 +167,7 @@ def _reap_zombies_nonblocking() -> int:
 
 
 async def _sweep_session_browser_processes(display_str: str, tracked_pids: set[int]) -> int:
-    """SIGTERM then SIGKILL any surviving Camoufox/Firefox subprocesses for a closed session."""
+    """SIGTERM then SIGKILL any surviving Camoucat/Firefox subprocesses for a closed session."""
     pids = _find_session_browser_pids(display_str, tracked_pids)
     if not pids:
         _reap_zombies_nonblocking()
@@ -195,7 +200,7 @@ async def _sweep_session_browser_processes(display_str: str, tracked_pids: set[i
 
 
 def _cleanup_orphan_temp_profiles(*, tmp_root: Path | None = None, min_age_sec: float = 3.0) -> tuple[int, int]:
-    """Delete unreferenced Camoufox/Playwright temporary profile dirs in /tmp; return (removed_dirs, freed_bytes)."""
+    """Delete unreferenced Camoucat/Playwright temporary profile dirs in /tmp; return (removed_dirs, freed_bytes)."""
     root = tmp_root or Path(tempfile.gettempdir())
     if not root.is_dir():
         return 0, 0
@@ -284,10 +289,10 @@ def _display_in_use(display_num: int) -> bool:
     return Path(f"/tmp/.X11-unix/X{display_num}").exists()
 
 
-def get_camoufox_runtime_info() -> dict[str, Any]:
-    """Check whether the Camoufox browser binary is present on the mounted cache volume without triggering network fetch."""
+def get_camoucat_runtime_info() -> dict[str, Any]:
+    """Check whether the Camoucat browser binary is present on the mounted cache volume without triggering network fetch."""
     pin = load_pin()
-    pin_info: dict[str, str] = {}
+    pin_info: dict[str, Any] = {}
     if pin is not None:
         pin_info = {
             "tag": pin.tag,
@@ -296,17 +301,21 @@ def get_camoufox_runtime_info() -> dict[str, Any]:
             "version": pin.version,
             "build": pin.build,
             "spec": pin.spec,
+            "engine": _BROWSER_ENGINE,
         }
+        if _CAMOU_CONSTRAINTS is not None:
+            pin_info["interface_min"] = int(getattr(_CAMOU_CONSTRAINTS, "MIN_INTERFACE", 1))
+            pin_info["interface_max"] = int(getattr(_CAMOU_CONSTRAINTS, "INTERFACE", 1))
     installed = False
     resolved_path = ""
     try:
-        p = camoufox_path(download_if_missing=False)
+        p = camoucat_path(download_if_missing=False)
         if p and Path(p).exists():
             installed = True
             resolved_path = str(p)
     except Exception:
         installed = False
-    return {"installed": installed, "path": resolved_path, "pin": pin_info}
+    return {"installed": installed, "path": resolved_path, "pin": pin_info, "engine": _BROWSER_ENGINE}
 
 from .path_guard import (
     SANDBOX_ROOT,
@@ -598,7 +607,7 @@ class LiveArtifactCollector:
         har_doc = {
             "log": {
                 "version": "1.2",
-                "creator": {"name": "jinghong Camoufox Collector", "version": "1.0.0"},
+                "creator": {"name": "jinghong Camoucat Collector", "version": "1.0.0"},
                 "pages": [
                     {
                         "startedDateTime": _iso_now(self.started_at),
@@ -1031,8 +1040,8 @@ class _SessionDisplay:
                 log_exception("_SessionDisplay._stop_unlocked: unlink lock", exc)
 
 
-class CamoufoxManager:
-    """Controls an isolated live Camoufox browser process on its own virtual display with GeoIP alignment."""
+class CamoucatManager:
+    """Controls an isolated live Camoucat browser process on its own virtual display with GeoIP alignment."""
 
     def __init__(
         self,
@@ -1049,7 +1058,7 @@ class CamoufoxManager:
         self.display = display or _SessionDisplay(99, 5900, managed=False)
         self._lock = asyncio.Lock()
         self._tab_lock = asyncio.Lock()
-        self._camoufox_cm: Any = None
+        self._camoucat_cm: Any = None
         self._browser: Browser | None = None
         self._context: BrowserContext | None = None
         self._page: Page | None = None
@@ -1296,9 +1305,9 @@ class CamoufoxManager:
                     st["reused"] = True
                     return st
 
-            rt = get_camoufox_runtime_info()
+            rt = get_camoucat_runtime_info()
             if not rt["installed"]:
-                raise RuntimeError("Camoufox 浏览器尚未初始化，请先在「系统设置 → 运行时环境」点击初始化。")
+                raise RuntimeError("Camoucat 浏览器尚未初始化，请先在「系统设置 → 版本与环境」点击安装或修复。")
             await self._close_unlocked()
             await self.display.ensure_started()
             locale = str(geo.get("locale") or "en-US")
@@ -1315,7 +1324,7 @@ class CamoufoxManager:
                 "general.smoothScroll": False,
                 "browser.tabs.animate": False,
                 "toolkit.cosmeticAnimations.enabled": False,
-                # Keep ephemeral Camoufox sessions lean in RAM and disk footprint.
+                # Keep ephemeral Camoucat sessions lean in RAM and disk footprint.
                 "browser.cache.disk.enable": False,
                 "browser.cache.memory.capacity": 65536,
                 "browser.sessionstore.interval": 3600000,
@@ -1347,9 +1356,9 @@ class CamoufoxManager:
                 launch_kwargs["proxy"] = {"server": proxy_url}
 
             pids_before = _snapshot_browser_pids(display_str=self.display.display_str)
-            cm = AsyncCamoufox(**launch_kwargs)
+            cm = AsyncCamoucat(**launch_kwargs)
             launched_obj: Any = await cm.__aenter__()
-            self._camoufox_cm = cm
+            self._camoucat_cm = cm
             self._tracked_pids = _snapshot_browser_pids(display_str=self.display.display_str) - pids_before
 
             ctx_kwargs: dict[str, Any] = {
@@ -1463,7 +1472,7 @@ class CamoufoxManager:
             try:
                 await context.add_cookies(valid_cookies)
             except Exception as exc:
-                log_exception("CamoufoxManager._apply_storage_state:add_cookies", exc)
+                log_exception("CamoucatManager._apply_storage_state:add_cookies", exc)
 
         raw_origins = state.get("origins")
         origin_map: dict[str, list[tuple[str, str]]] = {}
@@ -1493,7 +1502,7 @@ class CamoufoxManager:
             try:
                 await context.add_init_script(script)
             except Exception as exc:
-                log_exception("CamoufoxManager._apply_storage_state:add_init_script", exc)
+                log_exception("CamoucatManager._apply_storage_state:add_init_script", exc)
         return len(valid_cookies), len(origin_map)
 
     async def _install_resource_filter(self, context: BrowserContext) -> None:
@@ -1511,7 +1520,7 @@ class CamoufoxManager:
             except Exception as exc:
                 # The request may have been cancelled by navigation; without a trace a
                 # blocked load looks like a network failure.
-                log_exception("CamoufoxManager._install_request_routing: route handler", exc)
+                log_exception("CamoucatManager._install_request_routing: route handler", exc)
 
         await context.route("**/*", _handler)
 
@@ -1551,7 +1560,7 @@ class CamoufoxManager:
                     await asyncio.wait_for(collector.flush_to_disk(), timeout=5.0)
                 except Exception as exc:
                     # HAR/artifact loss is silent evidence loss; always worth a line.
-                    log_exception("CamoufoxManager._close_unlocked: flush_to_disk", exc)
+                    log_exception("CamoucatManager._close_unlocked: flush_to_disk", exc)
             else:
                 removed_empty_capture = collector.remove_if_empty()
             mem_stats = await collector.release_memory()
@@ -1582,13 +1591,13 @@ class CamoufoxManager:
                 if not p.is_closed():
                     await asyncio.wait_for(p.close(), timeout=3.0)
             except Exception as exc:
-                log_exception("CamoufoxManager._close_unlocked: page.close", exc)
+                log_exception("CamoucatManager._close_unlocked: page.close", exc)
 
         if ctx_to_close is not None:
             try:
                 await asyncio.wait_for(ctx_to_close.close(), timeout=5.0)
             except Exception as exc:
-                log_exception("CamoufoxManager._close_unlocked: context.close", exc)
+                log_exception("CamoucatManager._close_unlocked: context.close", exc)
 
         self._tabs.clear()
         self._tab_titles.clear()
@@ -1600,21 +1609,21 @@ class CamoufoxManager:
             try:
                 await asyncio.wait_for(self._browser.close(), timeout=5.0)
             except Exception as exc:
-                log_exception("CamoufoxManager._close_unlocked: browser.close", exc)
+                log_exception("CamoucatManager._close_unlocked: browser.close", exc)
             self._browser = None
 
-        if self._camoufox_cm is not None:
+        if self._camoucat_cm is not None:
             try:
-                await asyncio.wait_for(self._camoufox_cm.__aexit__(None, None, None), timeout=6.0)
+                await asyncio.wait_for(self._camoucat_cm.__aexit__(None, None, None), timeout=6.0)
             except Exception as exc:
-                log_exception("CamoufoxManager._close_unlocked: camoufox __aexit__", exc)
-            self._camoufox_cm = None
+                log_exception("CamoucatManager._close_unlocked: camoucat __aexit__", exc)
+            self._camoucat_cm = None
 
         self._element_refs.clear()
         self._last_title = ""
         self._current_config = {}
 
-        # Sweep any orphaned Camoufox/Firefox child processes that survived Playwright close.
+        # Sweep any orphaned Camoucat/Firefox child processes that survived Playwright close.
         tracked = set(self._tracked_pids)
         self._tracked_pids.clear()
         killed_orphan_pids = await _sweep_session_browser_processes(self.display.display_str, tracked)
@@ -1774,7 +1783,7 @@ class CamoufoxManager:
                     await asyncio.wait_for(target_page.close(), timeout=5.0)
             except Exception as exc:
                 close_err = str(exc)
-                log_exception("CamoufoxManager.close_tab: page.close", exc)
+                log_exception("CamoucatManager.close_tab: page.close", exc)
             if not target_page.is_closed():
                 tabs = await self._collect_tab_summaries()
                 return {
@@ -1971,6 +1980,13 @@ class CamoufoxManager:
                     tag: el.tagName.toLowerCase(),
                     type: el.getAttribute('type') || '',
                     role: el.getAttribute('role') || '',
+                    name: el.getAttribute('name') || '',
+                    id: el.id || '',
+                    placeholder: (el.getAttribute('placeholder') || '').slice(0, 90),
+                    aria_label: (el.getAttribute('aria-label') || '').slice(0, 90),
+                    autocomplete: (el.getAttribute('autocomplete') || '').slice(0, 40),
+                    text: (el.innerText || '').trim().replace(/\\s+/g, ' ').slice(0, 90),
+                    href: el.tagName.toLowerCase() === 'a' ? (el.getAttribute('href') || '').slice(0, 200) : '',
                     label,
                     value: sensitive ? (rawVal ? '[masked]' : '') : rawVal.slice(0, 60),
                     disabled: Boolean(el.disabled || el.getAttribute('aria-disabled') === 'true'),
@@ -2113,7 +2129,7 @@ class CamoufoxManager:
 
     async def export_artifacts(self) -> dict[str, Any]:
         if self._collector is None:
-            raise RuntimeError("No active Camoufox collector session")
+            raise RuntimeError("No active Camoucat collector session")
         return await self._collector.flush_to_disk()
 
     async def export_storage_state(self) -> dict[str, Any]:
@@ -2157,7 +2173,7 @@ class CamoufoxManager:
         )
 
     async def abort_inflight_navigation(self) -> bool:
-        """Stop any in-progress page load inside Camoufox without closing the browser session."""
+        """Stop any in-progress page load inside Camoucat without closing the browser session."""
         page = self._page
         if page is None or page.is_closed():
             return False
@@ -2168,13 +2184,13 @@ class CamoufoxManager:
             return False
 
 
-class CamoufoxSessionPool:
-    """Manages one dedicated Camoufox OS process + isolated Xvfb/x11vnc display per conversation session."""
+class CamoucatSessionPool:
+    """Manages one dedicated Camoucat OS process + isolated Xvfb/x11vnc display per conversation session."""
 
     def __init__(self, *, max_sessions: int | None = None) -> None:
         self.max_sessions = max(1, min(int(max_sessions or os.environ.get("SANDBOX_MAX_BROWSERS", "8")), 16))
         self._pool_lock = asyncio.Lock()
-        self.sessions: dict[str, CamoufoxManager] = {}
+        self.sessions: dict[str, CamoucatManager] = {}
         self._display_pool = list(range(100, 116))  # :100..:115 -> VNC 5901..5916; :99/5900 reserved for 'default'
         self._used_displays: set[int] = set()
 
@@ -2195,7 +2211,7 @@ class CamoufoxSessionPool:
 
     async def get_or_create(
         self, session_id: str = "", *, run_id: str = "", browser_id: str = ""
-    ) -> CamoufoxManager:
+    ) -> CamoucatManager:
         sid = normalize_session_key(session_id)
         async with self._pool_lock:
             existing = self.sessions.get(sid)
@@ -2218,11 +2234,11 @@ class CamoufoxSessionPool:
                         self._release_display(victim.display)
 
             disp = self._allocate_display_for(sid)
-            mgr = CamoufoxManager(session_id=sid, display=disp, run_id=run_id, browser_id=browser_id)
+            mgr = CamoucatManager(session_id=sid, display=disp, run_id=run_id, browser_id=browser_id)
             self.sessions[sid] = mgr
             return mgr
 
-    def get_existing(self, session_id: str = "") -> CamoufoxManager | None:
+    def get_existing(self, session_id: str = "") -> CamoucatManager | None:
         sid = normalize_session_key(session_id)
         return self.sessions.get(sid)
 
@@ -2367,7 +2383,7 @@ class CamoufoxSessionPool:
                     except TypeError:
                         await mgr.close(stop_display=True)
             except Exception as exc:
-                log_exception("CamoufoxSessionPool.reap_idle_sessions: mgr.close", exc)
+                log_exception("CamoucatSessionPool.reap_idle_sessions: mgr.close", exc)
             finally:
                 self._release_display(mgr.display)
             reaped.append(k)
@@ -2382,7 +2398,7 @@ class CamoufoxSessionPool:
                 await mgr.close(stop_display=True)
             except Exception as exc:
                 # One stuck browser must not block closing the rest of the pool.
-                log_exception("CamoufoxSessionPool.close_all: mgr.close", exc)
+                log_exception("CamoucatSessionPool.close_all: mgr.close", exc)
             finally:
                 self._release_display(mgr.display)
 

@@ -67,7 +67,8 @@ def build(out_dir: Path) -> None:
         '<script src="./demo.js"></script>\n    <link rel="stylesheet" href="./demo.css" />\n    <script type="module"',
         1,
     )
-    html.write_text(text, encoding="utf-8", newline="\n")
+    with html.open("w", encoding="utf-8", newline="\n") as handle:
+        handle.write(text)
 
     files = sum(1 for p in out_dir.rglob("*") if p.is_file())
     print(f"demo built: {out_dir} ({files} files)")

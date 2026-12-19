@@ -270,7 +270,7 @@
       version: "v1.0.2",
       date: "2026-12-11",
       headline: "协议优先逆向分析与免重打镜像一键热更新",
-      body: "- 协议优先的逆向分析工作流。\n- 应用内热更新：无需重打镜像即可更新自身、Camoufox 与 REA。",
+      body: "- 协议优先的逆向分析工作流。\n- 应用内热更新：无需重打镜像即可更新自身、Camoucat 与 REA。",
     },
     {
       version: "v1.0.1",
@@ -282,7 +282,7 @@
       version: "v1.0",
       date: "2026-12-11",
       headline: "翩若惊鸿，落地无声",
-      body: "首个版本。纯 Docker 三容器隔离架构、Camoufox × REA、多协议代理池、内置双引擎邮箱、多协议流式 AI 核心。",
+      body: "首个版本。纯 Docker 三容器隔离架构、Camoucat × REA、多协议代理池、内置双引擎邮箱、多协议流式 AI 核心。",
     },
   ];
 
@@ -360,7 +360,7 @@
       log: ["[12:00:00] [jinghong] 演示环境已就绪"],
       docker_rebuild_command: "git pull && docker compose up -d --build",
     },
-    camoufox: {
+    camoucat: {
       installed: true,
       version: "144.0",
       latest_version: "144.0",
@@ -391,8 +391,8 @@
   };
 
   const runtimeLog = [
-    "本演示不会真正初始化运行时：Camoufox 与 REA 显示为已就绪仅为界面演示。",
-    "Camoufox 144.0 · REA 2.4.1",
+    "本演示不会真正初始化运行时：Camoucat 与 REA 显示为已就绪仅为界面演示。",
+    "Camoucat 144.0 · REA 2.4.1",
   ];
 
   /* ------------------------------------------------------------------- helpers */
@@ -551,7 +551,7 @@
         step: 1,
         msg_id: "m1",
         text:
-          "目标接口带一个 sign 参数。先按协议优先策略：分配代理槽位 → 直接取页面与 JS 资源 → 用 REA 分析签名逻辑。只有在协议层不可行时才降级到 Camoufox。",
+          "目标接口带一个 sign 参数。先按协议优先策略：分配代理槽位 → 直接取页面与 JS 资源 → 用 REA 分析签名逻辑。只有在协议层不可行时才降级到 Camoucat。",
       },
       700
     );
@@ -808,7 +808,15 @@
       maildesk_cached_accounts: demo.mailAccounts.length,
       providers_count: demo.providers.length,
       proxies_count: demo.proxies.length,
-      runtimes: { ready_count: 2, total_count: 2, updates_count: 0, camoufox_installed: true, rea_installed: true },
+      runtimes: {
+        ready_count: 2,
+        total_count: 2,
+        updates_count: 0,
+        camoucat_installed: true,
+        camoucat_update_available: false,
+        rea_installed: true,
+        rea_update_available: false,
+      },
       settings: clone(demo.settings),
     };
   }
@@ -1828,13 +1836,16 @@
     if (route === "/api/system/changelog") {
       return jsonResponse({ entries: clone(changelogEntries), available: true, path: "CHANGELOG.md", current: rtState.app.current_version });
     }
-    if (route === "/api/system/camoufox/status") return jsonResponse(clone(rtState.camoufox));
+    if (route === "/api/system/camoucat/status") return jsonResponse(clone(rtState.camoucat));
     if (route === "/api/system/rea/status") return jsonResponse(clone(rtState.rea));
-    if (route === "/api/system/camoufox/install" || route === "/api/system/rea/install" || route === "/api/system/camoufox/repair" || route === "/api/system/rea/repair") {
-      return jsonResponse({ ...clone(rtState.camoufox), running: false, message: "演示环境不会真正安装运行时。" });
+    if (route === "/api/system/camoucat/install" || route === "/api/system/camoucat/repair") {
+      return jsonResponse({ ...clone(rtState.camoucat), running: false, message: "演示环境不会真正安装运行时。" });
+    }
+    if (route === "/api/system/rea/install" || route === "/api/system/rea/repair") {
+      return jsonResponse({ ...clone(rtState.rea), running: false, message: "演示环境不会真正安装运行时。" });
     }
     if (route === "/api/system/runtimes/check-updates") {
-      return jsonResponse({ app: clone(rtState.app), camoufox: clone(rtState.camoufox), rea: clone(rtState.rea) });
+      return jsonResponse({ app: clone(rtState.app), camoucat: clone(rtState.camoucat), rea: clone(rtState.rea) });
     }
     if (route === "/api/system/settings") {
       const DEFAULT_YC_BASE = "https://api.yescaptcha.com";
@@ -1952,6 +1963,22 @@
           masked_bot_token: "",
           bot_token_unreadable: false,
           telegram_chat_id: "",
+          feishu_mode: "webhook",
+          feishu_domain: "lark",
+          feishu_callback_mode: "long_connection",
+          feishu_app_id: "",
+          has_feishu_app_secret: false,
+          masked_feishu_app_secret: "",
+          feishu_app_secret_unreadable: false,
+          feishu_receive_id_type: "open_id",
+          feishu_receive_id: "",
+          has_feishu_verification_token: false,
+          masked_feishu_verification_token: "",
+          feishu_verification_token_unreadable: false,
+          has_feishu_encrypt_key: false,
+          masked_feishu_encrypt_key: "",
+          feishu_encrypt_key_unreadable: false,
+          feishu_allowed_open_ids: [],
           public_base_url: "",
           remote_action_enabled: true,
           events: {
@@ -1963,16 +1990,64 @@
           },
         };
       }
+      const makeWsStatus = (n) => {
+        const active =
+          Boolean(n.enabled) &&
+          n.channel === "feishu" &&
+          n.feishu_mode === "app" &&
+          n.feishu_callback_mode === "long_connection" &&
+          Boolean(n.feishu_app_id) &&
+          Boolean(n.has_feishu_app_secret);
+        return {
+          state: active ? "connected" : "stopped",
+          connected: active,
+          last_error: "",
+          last_connected_at: active ? Math.floor(Date.now() / 1000) : null,
+          last_event_at: null,
+          reconnect_attempts: 0,
+        };
+      };
       if (method === "PUT") {
         const cur = demo.notifications;
         const nextChannel = body.channel || cur.channel;
         const changed = nextChannel !== cur.channel;
+        const nextFeishuMode =
+          nextChannel === "feishu" ? (body.feishu_mode === "app" ? "app" : body.feishu_mode === "webhook" ? "webhook" : cur.feishu_mode || "webhook") : "webhook";
+        const nextFeishuDomain =
+          body.feishu_domain === "feishu" || body.feishu_domain === "lark" ? body.feishu_domain : (changed ? "lark" : cur.feishu_domain || "lark");
+        const nextFeishuAppId =
+          body.feishu_app_id !== undefined ? String(body.feishu_app_id || "").trim() : (changed ? "" : cur.feishu_app_id || "");
+        const nextFeishuCbMode =
+          body.feishu_callback_mode === "webhook" || body.feishu_callback_mode === "long_connection"
+            ? body.feishu_callback_mode
+            : (changed ? "long_connection" : cur.feishu_callback_mode || "long_connection");
+        const nextFeishuRecvType =
+          ["open_id", "chat_id", "user_id", "email"].includes(body.feishu_receive_id_type)
+            ? body.feishu_receive_id_type
+            : (changed ? "open_id" : cur.feishu_receive_id_type || "open_id");
+        const nextFeishuRecvId =
+          body.feishu_receive_id !== undefined ? String(body.feishu_receive_id || "").trim() : (changed ? "" : cur.feishu_receive_id || "");
+        const nextAllowedRaw = body.feishu_allowed_open_ids;
+        const nextFeishuAllowed =
+          nextAllowedRaw === undefined
+            ? (changed ? [] : cur.feishu_allowed_open_ids || [])
+            : Array.isArray(nextAllowedRaw)
+              ? nextAllowedRaw.map((x) => String(x || "").trim()).filter(Boolean)
+              : String(nextAllowedRaw || "").split(/[\s,;]+/).map((x) => x.trim()).filter(Boolean);
+        const appCredRotated = nextFeishuAppId !== (cur.feishu_app_id || "") || nextFeishuDomain !== (cur.feishu_domain || "lark");
         const next = {
           ...cur,
           enabled: body.enabled !== undefined ? Boolean(body.enabled) : cur.enabled,
           channel: nextChannel,
           events: body.events ? { ...cur.events, ...body.events } : cur.events,
           telegram_chat_id: body.telegram_chat_id !== undefined ? String(body.telegram_chat_id) : cur.telegram_chat_id,
+          feishu_mode: nextFeishuMode,
+          feishu_domain: nextFeishuDomain,
+          feishu_callback_mode: nextFeishuCbMode,
+          feishu_app_id: nextFeishuAppId,
+          feishu_receive_id_type: nextFeishuRecvType,
+          feishu_receive_id: nextFeishuRecvId,
+          feishu_allowed_open_ids: nextFeishuAllowed,
           public_base_url: body.public_base_url !== undefined ? String(body.public_base_url).trim() : cur.public_base_url,
           remote_action_enabled: body.remote_action_enabled !== undefined ? Boolean(body.remote_action_enabled) : cur.remote_action_enabled,
         };
@@ -1983,6 +2058,19 @@
           next.masked_signing_secret = "";
           next.has_bot_token = false;
           next.masked_bot_token = "";
+          next.has_feishu_app_secret = false;
+          next.masked_feishu_app_secret = "";
+          next.has_feishu_verification_token = false;
+          next.masked_feishu_verification_token = "";
+          next.has_feishu_encrypt_key = false;
+          next.masked_feishu_encrypt_key = "";
+        } else if (appCredRotated) {
+          next.has_feishu_app_secret = false;
+          next.masked_feishu_app_secret = "";
+          next.has_feishu_verification_token = false;
+          next.masked_feishu_verification_token = "";
+          next.has_feishu_encrypt_key = false;
+          next.masked_feishu_encrypt_key = "";
         }
         if (body.clear_webhook_url) { next.has_webhook_url = false; next.masked_webhook_url = ""; }
         else if (body.webhook_url) { next.has_webhook_url = true; next.masked_webhook_url = "https://open.feishu.cn/...***"; }
@@ -1990,12 +2078,134 @@
         else if (body.signing_secret) { next.has_signing_secret = true; next.masked_signing_secret = "se***"; }
         if (body.clear_bot_token) { next.has_bot_token = false; next.masked_bot_token = ""; }
         else if (body.bot_token) { next.has_bot_token = true; next.masked_bot_token = "12***"; }
+        if (body.clear_feishu_app_secret) { next.has_feishu_app_secret = false; next.masked_feishu_app_secret = ""; }
+        else if (body.feishu_app_secret) { next.has_feishu_app_secret = true; next.masked_feishu_app_secret = "fs***"; }
+        if (body.clear_feishu_verification_token) { next.has_feishu_verification_token = false; next.masked_feishu_verification_token = ""; }
+        else if (body.feishu_verification_token) { next.has_feishu_verification_token = true; next.masked_feishu_verification_token = "vt***"; }
+        if (body.clear_feishu_encrypt_key) { next.has_feishu_encrypt_key = false; next.masked_feishu_encrypt_key = ""; }
+        else if (body.feishu_encrypt_key) { next.has_feishu_encrypt_key = true; next.masked_feishu_encrypt_key = "ek***"; }
         demo.notifications = next;
       }
-      return jsonResponse({ notifications: clone(demo.notifications) });
+      return jsonResponse({ notifications: clone(demo.notifications), feishu_ws_status: makeWsStatus(demo.notifications) });
+    }
+    if (route === "/api/system/notifications/feishu/reconnect" && method === "POST") {
+      const n = demo.notifications || {};
+      const active =
+        Boolean(n.enabled) &&
+        n.channel === "feishu" &&
+        n.feishu_mode === "app" &&
+        n.feishu_callback_mode === "long_connection" &&
+        Boolean(n.feishu_app_id) &&
+        Boolean(n.has_feishu_app_secret);
+      return jsonResponse({
+        ok: true,
+        feishu_ws_status: {
+          state: active ? "connected" : "stopped",
+          connected: active,
+          last_error: "",
+          last_connected_at: active ? Math.floor(Date.now() / 1000) : null,
+          last_event_at: null,
+          reconnect_attempts: 0,
+        },
+      });
     }
     if (route === "/api/system/notifications/test" && method === "POST") {
       return jsonResponse({ ok: true, channel: body.channel || "generic", status_code: 200, latency_ms: 42 });
+    }
+    if (route === "/api/system/watchdog/status" && method === "GET") {
+      const wd = rtState.watchdog || (rtState.watchdog = {
+        watchdog_mode: "protect",
+        watchdog_inbound_isolation: true,
+        watchdog_action_gate: true,
+        watchdog_redact_pii: true,
+        watchdog_log_allowed: false,
+      });
+      return jsonResponse({
+        enabled: wd.watchdog_mode !== "audit",
+        mode: wd.watchdog_mode,
+        config: clone(wd),
+        model_can_disable: false,
+        policy_notes: [
+          "看门狗策略在宿主控制面强制执行，提示词不是安全边界，模型无法关闭或降级保护。",
+          "支持纵深防护（出口敏感值占位脱敏、入站隔离与注入检测、动作门禁与人工审批），不承诺绝对零泄露。",
+        ],
+        summary: {
+          total_all: 2,
+          total_24h: 2,
+          last_event_ts: Date.now() / 1000 - 180,
+          by_direction_24h: { outbound: 1, inbound: 1, gate: 0, config: 0 },
+          by_action_24h: { redacted: 1, isolated: 1 },
+          redacted_24h: 1,
+          blocked_24h: 0,
+          approval_required_24h: 0,
+          flagged_24h: 0,
+        },
+      });
+    }
+    if (route === "/api/system/watchdog/config" && method === "PUT") {
+      const wd = rtState.watchdog || (rtState.watchdog = {
+        watchdog_mode: "protect",
+        watchdog_inbound_isolation: true,
+        watchdog_action_gate: true,
+        watchdog_redact_pii: true,
+        watchdog_log_allowed: false,
+      });
+      if (!rtState.watchdogLedger) {
+        const nowSeed = Date.now() / 1000;
+        rtState.watchdogLedger = [
+          { id: 2, ts: nowSeed - 180, run_id: "demo_run_1", direction: "outbound", data_type: "email", rule_id: "WD-PII-EMAIL", action: "redacted", target: "stream_complete:openai_chat", digest_sha256: "9b1a2f4c8e7d", mode: "protect", outcome: "sanitized", detail: { count: 1 } },
+          { id: 1, ts: nowSeed - 420, run_id: "demo_run_1", direction: "inbound", data_type: "prompt_injection", rule_id: "WD-INJ-OVERRIDE", action: "isolated", target: "browser_snapshot", digest_sha256: "4e8d2c1b0a9f", mode: "protect", outcome: "high", detail: { count: 1 } },
+        ];
+      }
+      const prevMode = wd.watchdog_mode;
+      for (const k of ["watchdog_mode", "watchdog_inbound_isolation", "watchdog_action_gate", "watchdog_redact_pii", "watchdog_log_allowed"]) {
+        if (k in body) wd[k] = body[k];
+      }
+      const nextId = (rtState.watchdogLedger[0]?.id || 0) + 1;
+      rtState.watchdogLedger.unshift({
+        id: nextId,
+        ts: Date.now() / 1000,
+        run_id: "",
+        direction: "config",
+        data_type: "policy",
+        rule_id: "WD-CFG-UPDATE",
+        action: "config_update",
+        target: "watchdog_config",
+        digest_sha256: "cfg_demo",
+        mode: wd.watchdog_mode,
+        outcome: "applied",
+        detail: { prev_mode: prevMode, new_mode: wd.watchdog_mode },
+      });
+      return jsonResponse({
+        enabled: wd.watchdog_mode !== "audit",
+        mode: wd.watchdog_mode,
+        config: clone(wd),
+        model_can_disable: false,
+        policy_notes: [],
+        summary: { total_all: rtState.watchdogLedger.length, total_24h: rtState.watchdogLedger.length, last_event_ts: Date.now() / 1000, by_direction_24h: {}, by_action_24h: {}, redacted_24h: 1, blocked_24h: 0, approval_required_24h: 0, flagged_24h: 0 },
+      });
+    }
+    if (route === "/api/system/watchdog/ledger" && method === "GET") {
+      if (!rtState.watchdogLedger) {
+        const nowSec = Date.now() / 1000;
+        rtState.watchdogLedger = [
+          { id: 2, ts: nowSec - 180, run_id: "demo_run_1", direction: "outbound", data_type: "email", rule_id: "WD-PII-EMAIL", action: "redacted", target: "stream_complete:openai_chat", digest_sha256: "9b1a2f4c8e7d", mode: "protect", outcome: "sanitized", detail: { count: 1 } },
+          { id: 1, ts: nowSec - 420, run_id: "demo_run_1", direction: "inbound", data_type: "prompt_injection", rule_id: "WD-INJ-OVERRIDE", action: "isolated", target: "browser_snapshot", digest_sha256: "4e8d2c1b0a9f", mode: "protect", outcome: "high", detail: { count: 1 } },
+        ];
+      }
+      const qs = new URLSearchParams(String(path).split("?")[1] || "");
+      const dir = (qs.get("direction") || "").trim().toLowerCase();
+      const act = (qs.get("action") || "").trim().toLowerCase();
+      const q = (qs.get("q") || "").trim().toLowerCase();
+      const limit = Math.max(1, Math.min(Number(qs.get("limit")) || 30, 200));
+      const offset = Math.max(0, Number(qs.get("offset")) || 0);
+      const filtered = rtState.watchdogLedger.filter((ev) => {
+        if (dir && String(ev.direction || "").toLowerCase() !== dir) return false;
+        if (act && String(ev.action || "").toLowerCase() !== act) return false;
+        if (q && !`${ev.rule_id} ${ev.target} ${ev.data_type} ${ev.outcome} ${JSON.stringify(ev.detail || {})}`.toLowerCase().includes(q)) return false;
+        return true;
+      });
+      return jsonResponse({ events: clone(filtered.slice(offset, offset + limit)), total: filtered.length, limit, offset });
     }
     if (route === "/api/system/audit-logs" && method === "GET") {
       const params = new URLSearchParams(String(path).split("?")[1] || "");
@@ -2174,6 +2384,8 @@
           input_price_per_1m: body.input_price_per_1m ?? existing.input_price_per_1m ?? 0,
           output_price_per_1m: body.output_price_per_1m ?? existing.output_price_per_1m ?? 0,
           proxy_url: body.proxy_url ?? existing.proxy_url ?? "",
+          reasoning_effort: body.reasoning_effort !== undefined ? String(body.reasoning_effort || "") : (existing.reasoning_effort ?? ""),
+          reasoning_efforts: Array.isArray(body.reasoning_efforts) ? body.reasoning_efforts : (existing.reasoning_efforts ?? []),
         });
         return jsonResponse({ provider: clone(existing) });
       }
@@ -2192,6 +2404,8 @@
         input_price_per_1m: body.input_price_per_1m || 0,
         output_price_per_1m: body.output_price_per_1m || 0,
         proxy_url: body.proxy_url || "",
+        reasoning_effort: String(body.reasoning_effort || ""),
+        reasoning_efforts: Array.isArray(body.reasoning_efforts) ? body.reasoning_efforts : [],
       };
       demo.providers.push(p);
       return jsonResponse({ provider: clone(p) });
@@ -2219,7 +2433,7 @@
       return jsonResponse({
         count: 2,
         models: [
-          { id: "demo-large", label: "demo-large", max_output_tokens: 16384 },
+          { id: "demo-large", label: "demo-large", max_output_tokens: 16384, reasoning_efforts: ["low", "medium", "high"] },
           { id: "demo-small", label: "demo-small" },
         ],
       });
@@ -2715,16 +2929,64 @@
     }
 
     // --- mail
+    const ensureDemoMailMeta = () => {
+      if (!demo.mailTags) {
+        const nowSec = Date.now() / 1000;
+        demo.mailTags = [
+          { id: "tag_sys_prefer", name: "优先使用", name_norm: "优先使用", color: "emerald", sort_order: -20, is_system: true, created_at: nowSec, updated_at: nowSec },
+          { id: "tag_sys_pause", name: "暂停使用", name_norm: "暂停使用", color: "rose", sort_order: -10, is_system: true, created_at: nowSec, updated_at: nowSec },
+          { id: "mtag_demo_vip", name: "主力注册", name_norm: "主力注册", color: "blue", sort_order: 0, is_system: false, created_at: nowSec, updated_at: nowSec },
+        ];
+      }
+      if (!demo.mailTagLinks) demo.mailTagLinks = {};
+      if (!demo.mailSiteUsages) {
+        const nowSec = Date.now() / 1000;
+        const firstEmail = demo.mailAccounts[0] ? demo.mailAccounts[0].email.toLowerCase() : "demo@example.com";
+        demo.mailSiteUsages = [
+          { id: "musg_demo_1", email: firstEmail, site_key: "example.com", purpose: "register", status: "registered", run_id: "", browser_id: "", lease_id: "", note: "演示已注册记录", evidence: "", registered_at: nowSec - 3600, created_at: nowSec - 3800, updated_at: nowSec - 3600 },
+        ];
+      }
+    };
     if (route === "/api/mail/accounts") {
+      ensureDemoMailMeta();
       const qs = new URLSearchParams(String(path).split("?")[1] || "");
       const src = (qs.get("source") || "").toLowerCase();
       const q = (qs.get("search") || "").toLowerCase();
+      const singleTag = (qs.get("tag_id") || "").trim();
+      const reqTags = [
+        ...(qs.get("tag_ids") || "").split(",").map((x) => x.trim()).filter(Boolean),
+        ...(singleTag ? [singleTag] : []),
+      ];
+      const excTags = (qs.get("exclude_tag_ids") || "").split(",").map((x) => x.trim()).filter(Boolean);
+      const limit = Math.max(1, Math.min(Number(qs.get("limit")) || 200, 500));
+      const offset = Math.max(0, Number(qs.get("offset")) || 0);
       const filtered = demo.mailAccounts.filter((a) => {
         if (src === "microsoft" && a.source !== "hotmail") return false;
         if (src === "icloud" && a.source !== "icloud") return false;
         if (src === "domain" && a.source !== "domain") return false;
         if (q && !`${a.email} ${a.label || ""} ${a.master_email || ""}`.toLowerCase().includes(q)) return false;
+        const linked = demo.mailTagLinks[a.email.toLowerCase()] || [];
+        if (reqTags.length && !reqTags.every((tid) => linked.includes(tid))) return false;
+        if (excTags.length && excTags.some((tid) => linked.includes(tid))) return false;
         return true;
+      }).map((a) => {
+        const em = a.email.toLowerCase();
+        const linked = demo.mailTagLinks[em] || [];
+        const tags = demo.mailTags.filter((t) => linked.includes(t.id));
+        const us = demo.mailSiteUsages.filter((u) => u.email === em);
+        return {
+          ...a,
+          tags,
+          usage_summary: {
+            total: us.length,
+            reserved: us.filter((u) => u.status === "reserved").length,
+            registered: us.filter((u) => u.status === "registered").length,
+            unknown: us.filter((u) => u.status === "unknown").length,
+            failed: us.filter((u) => u.status === "failed").length,
+            active: us.filter((u) => u.status !== "failed").length,
+            recent_sites: us.slice(0, 3).map((u) => ({ site_key: u.site_key, purpose: u.purpose, status: u.status })),
+          },
+        };
       });
       const counts = {
         total: demo.mailAccounts.length,
@@ -2732,20 +2994,147 @@
         icloud: demo.mailAccounts.filter((a) => a.source === "icloud").length,
         domain: demo.mailAccounts.filter((a) => a.source === "domain").length,
       };
+      const mailTagsWithCount = demo.mailTags.map((t) => ({
+        ...t,
+        account_count: Object.values(demo.mailTagLinks).filter((arr) => arr.includes(t.id)).length,
+      }));
       return jsonResponse({
         total: filtered.length,
-        accounts: clone(filtered),
+        accounts: clone(filtered.slice(offset, offset + limit)),
         counts,
         icloud_masters: [],
         domain_providers: clone(demo.domainProviders),
+        mail_tags: clone(mailTagsWithCount),
       });
     }
+    if (route === "/api/mail/tags" && method === "GET") {
+      ensureDemoMailMeta();
+      return jsonResponse({
+        tags: clone(demo.mailTags.map((t) => ({
+          ...t,
+          account_count: Object.values(demo.mailTagLinks).filter((arr) => arr.includes(t.id)).length,
+        }))),
+      });
+    }
+    if (route === "/api/mail/tags" && method === "POST") {
+      ensureDemoMailMeta();
+      const name = String(body.name || "").trim();
+      if (!name) return jsonResponse({ detail: "标签名称不能为空" }, 400);
+      const norm = name.toLowerCase();
+      if (demo.mailTags.some((t) => t.name_norm === norm)) return jsonResponse({ detail: "标签已存在" }, 409);
+      const tag = { id: `mtag_${Math.random().toString(16).slice(2, 10)}`, name, name_norm: norm, color: body.color || "slate", sort_order: 0, is_system: false, account_count: 0, created_at: Date.now() / 1000, updated_at: Date.now() / 1000 };
+      demo.mailTags.push(tag);
+      return jsonResponse({ tag: clone(tag) });
+    }
+    if (route.startsWith("/api/mail/tags/") && method === "PUT") {
+      ensureDemoMailMeta();
+      const tid = decodeURIComponent(route.slice("/api/mail/tags/".length));
+      const tag = demo.mailTags.find((t) => t.id === tid);
+      if (!tag) return jsonResponse({ detail: "标签不存在" }, 404);
+      if (body.name && !tag.is_system) {
+        tag.name = String(body.name).trim();
+        tag.name_norm = tag.name.toLowerCase();
+      }
+      if (body.color) tag.color = body.color;
+      return jsonResponse({ tag: clone(tag) });
+    }
+    if (route.startsWith("/api/mail/tags/") && method === "DELETE") {
+      ensureDemoMailMeta();
+      const tid = decodeURIComponent(route.slice("/api/mail/tags/".length));
+      demo.mailTags = demo.mailTags.filter((t) => t.id !== tid);
+      for (const em of Object.keys(demo.mailTagLinks)) {
+        demo.mailTagLinks[em] = demo.mailTagLinks[em].filter((x) => x !== tid);
+      }
+      return jsonResponse({ deleted: true, tag_id: tid, detached_count: 0 });
+    }
+    if (route === "/api/mail/accounts/tags/batch" && method === "POST") {
+      ensureDemoMailMeta();
+      const emails = Array.isArray(body.emails) ? body.emails.map((e) => String(e).toLowerCase()) : [];
+      const addIds = Array.isArray(body.add_tag_ids) ? body.add_tag_ids : [];
+      const rmIds = Array.isArray(body.remove_tag_ids) ? body.remove_tag_ids : [];
+      let added = 0;
+      let removed = 0;
+      for (const em of emails) {
+        const cur = new Set(demo.mailTagLinks[em] || []);
+        for (const id of addIds) { if (!cur.has(id)) { cur.add(id); added += 1; } }
+        for (const id of rmIds) { if (cur.delete(id)) removed += 1; }
+        demo.mailTagLinks[em] = Array.from(cur);
+      }
+      return jsonResponse({ updated_emails: emails.length, added_links: added, removed_links: removed, add_tag_ids: addIds, remove_tag_ids: rmIds });
+    }
+    if (route.startsWith("/api/mail/accounts/") && route.endsWith("/tags") && method === "PUT") {
+      ensureDemoMailMeta();
+      const em = decodeURIComponent(route.slice("/api/mail/accounts/".length, -"/tags".length)).toLowerCase();
+      demo.mailTagLinks[em] = Array.isArray(body.tag_ids) ? body.tag_ids : [];
+      return jsonResponse({ email: em, tags: clone(demo.mailTags.filter((t) => demo.mailTagLinks[em].includes(t.id))) });
+    }
+    if (route.startsWith("/api/mail/accounts/") && route.endsWith("/site-usages") && method === "GET") {
+      ensureDemoMailMeta();
+      const em = decodeURIComponent(route.slice("/api/mail/accounts/".length, -"/site-usages".length)).toLowerCase();
+      const us = demo.mailSiteUsages.filter((u) => u.email === em);
+      return jsonResponse({ email: em, total: us.length, usages: clone(us), counts: { total: us.length, reserved: us.filter((u) => u.status === "reserved").length, registered: us.filter((u) => u.status === "registered").length, unknown: us.filter((u) => u.status === "unknown").length, failed: us.filter((u) => u.status === "failed").length, active: us.filter((u) => u.status !== "failed").length } });
+    }
+    if (route === "/api/mail/site-usages" && method === "GET") {
+      ensureDemoMailMeta();
+      const qs = new URLSearchParams(String(path).split("?")[1] || "");
+      const em = (qs.get("email") || "").trim().toLowerCase();
+      const sk = (qs.get("site_key") || "").trim().toLowerCase();
+      const st = (qs.get("status") || "").trim().toLowerCase();
+      const list = demo.mailSiteUsages.filter((u) => {
+        if (em && u.email !== em) return false;
+        if (sk && u.site_key !== sk) return false;
+        if (st && u.status !== st) return false;
+        return true;
+      });
+      return jsonResponse({ total: list.length, usages: clone(list) });
+    }
+    if (route === "/api/mail/lease" && method === "POST") {
+      ensureDemoMailMeta();
+      const sk = String(body.site_key || body.target_scope || "example.com").trim().toLowerCase();
+      const purp = String(body.purpose || "register").trim().toLowerCase();
+      const avail = demo.mailAccounts.find((a) => !demo.mailSiteUsages.some((u) => u.email === a.email.toLowerCase() && u.site_key === sk && u.purpose === purp && u.status !== "failed"));
+      if (!avail) return jsonResponse({ detail: "邮箱库中暂无可用的未占用邮箱" }, 409);
+      const nowSec = Date.now() / 1000;
+      const leaseId = `mail_${Math.random().toString(16).slice(2, 10)}`;
+      const usageId = `musg_${Math.random().toString(16).slice(2, 12)}`;
+      demo.mailSiteUsages.unshift({ id: usageId, email: avail.email.toLowerCase(), site_key: sk, purpose: purp, status: "reserved", run_id: String(body.run_id || ""), browser_id: "", lease_id: leaseId, note: "", evidence: "", registered_at: null, created_at: nowSec, updated_at: nowSec });
+      return jsonResponse({ lease_id: leaseId, usage_id: usageId, email: avail.email.toLowerCase(), site_key: sk, purpose: purp, usage_status: "reserved", site_dedup_enabled: true });
+    }
+    if (route.startsWith("/api/mail/leases/") && route.endsWith("/release") && method === "POST") {
+      ensureDemoMailMeta();
+      const lid = decodeURIComponent(route.slice("/api/mail/leases/".length, -"/release".length));
+      const kept = demo.mailSiteUsages.filter((u) => u.lease_id === lid && u.status !== "failed").length;
+      return jsonResponse({ released: true, lease_id: lid, active_site_usages_kept: kept });
+    }
+    if (route.startsWith("/api/mail/site-usages/") && route.endsWith("/report") && method === "POST") {
+      ensureDemoMailMeta();
+      const uid = decodeURIComponent(route.slice("/api/mail/site-usages/".length, -"/report".length));
+      const u = demo.mailSiteUsages.find((x) => x.id === uid);
+      if (!u) return jsonResponse({ detail: "记录不存在" }, 404);
+      const nextSt = String(body.status || u.status).trim().toLowerCase();
+      const note = String(body.note || "").trim();
+      const ev = String(body.evidence || "").trim();
+      if (u.status === "registered" && nextSt !== "registered" && !note && !ev) {
+        return jsonResponse({ detail: "更正已注册记录时必须填写备注或证据说明" }, 400);
+      }
+      u.status = nextSt;
+      if (note) u.note = note;
+      if (ev) u.evidence = ev;
+      if (nextSt === "registered" && !u.registered_at) u.registered_at = Date.now() / 1000;
+      u.updated_at = Date.now() / 1000;
+      return jsonResponse({ updated: true, usage: clone(u) });
+    }
     if (route.startsWith("/api/mail/accounts/") && method === "DELETE") {
+      ensureDemoMailMeta();
       const targetEmail = decodeURIComponent(route.slice("/api/mail/accounts/".length)).toLowerCase();
       const before = demo.mailAccounts.length;
       demo.mailAccounts = demo.mailAccounts.filter((a) => a.email.toLowerCase() !== targetEmail);
+      delete demo.mailTagLinks[targetEmail];
+      const emailUsages = demo.mailSiteUsages.filter((u) => u.email === targetEmail);
+      const preserved = emailUsages.length;
+      const activeCount = emailUsages.filter((u) => u.status !== "failed").length;
       const delRemote = String(path).includes("delete_remote=true");
-      return jsonResponse({ deleted: demo.mailAccounts.length < before, remote_deleted: delRemote });
+      return jsonResponse({ deleted: demo.mailAccounts.length < before, remote_deleted: delRemote, preserved_usage_count: preserved, active_usage_count: activeCount });
     }
     if (route === "/api/mail/domain/providers" && method === "GET") {
       return jsonResponse({ providers: clone(demo.domainProviders) });

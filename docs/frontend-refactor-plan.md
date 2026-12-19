@@ -43,7 +43,7 @@
 - `tests/test_workbench_core.py` 的静态 DOM 断言同步迁移为：构建产物断言（`assets/` 入口 chunk 存在、HTML 引用的每个资源都能解析、`login.html` 与主入口不共享重型 chunk）+ API 契约测试（88 端点按路由表遍历）。**不能**断言 React CSR 产物 HTML 里出现 `data-view`，那只会落在 JS 里。
 
 ### G4 构建与资产（P0）
-- 静态资源迁 `frontend/public/`：`logo.svg`、`camoufox-avatar.png`、`rea-avatar.png`、`manifest.webmanifest`，避免 `emptyOutDir` 误删。兼容入口 `web/app.js` 也必须作为 `frontend/public/app.js`（或显式 rollup entry）参与构建，否则 `emptyOutDir: true` 每次都会删掉它。
+- 静态资源迁 `frontend/public/`：`logo.svg`、`camoucat-avatar.png`、`rea-avatar.png`、`manifest.webmanifest`，避免 `emptyOutDir` 误删。兼容入口 `web/app.js` 也必须作为 `frontend/public/app.js`（或显式 rollup entry）参与构建，否则 `emptyOutDir: true` 每次都会删掉它。
 - 版本注入：`index.html` 内联 `<script>window.__JINGHONG_VERSION__="__APP_VERSION__"</script>`，React 读该全局；`login.html` 同样处理。服务端替换逻辑不变。
 - `login.html` 独立多页入口，不得引入 Markdown/高亮等重型 chunk。
 - shiki 用 `shiki/core` + 10 种语言白名单，产物 <120KB。

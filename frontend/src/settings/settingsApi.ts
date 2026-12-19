@@ -15,6 +15,8 @@ export interface ProviderRow {
   is_default?: boolean;
   is_vision?: boolean | number;
   is_utility?: boolean | number;
+  reasoning_effort?: string;
+  reasoning_efforts?: string[];
   has_api_key?: boolean;
   key_count?: number;
   key_pool_health?: { total: number; healthy: number; cooling: number };
@@ -22,6 +24,7 @@ export interface ProviderRow {
   masked_api_keys?: string[];
   proxy_url?: string;
   extra_headers?: Record<string, string>;
+  created_at?: number;
 }
 
 export interface ProviderInput {
@@ -38,6 +41,8 @@ export interface ProviderInput {
   output_price_per_1m?: number;
   is_vision?: boolean;
   is_utility?: boolean;
+  reasoning_effort?: string;
+  reasoning_efforts?: string[];
   is_default?: boolean;
   proxy_url?: string;
   extra_headers?: Record<string, string>;
@@ -158,7 +163,7 @@ export interface RuntimeStatus {
 
 export interface AllUpdatesPayload {
   app: AppVersionPayload;
-  camoufox: RuntimeStatus;
+  camoucat: RuntimeStatus;
   rea: RuntimeStatus;
 }
 
@@ -216,6 +221,7 @@ export interface ProviderModel {
   label: string;
   max_output_tokens?: number;
   context_window?: number;
+  reasoning_efforts?: string[];
 }
 
 export function fetchModels(payload: { id?: string; protocol: string; base_url: string; api_key?: string; api_keys?: string[] }) {
@@ -295,13 +301,13 @@ export function changelog() {
   return get<ChangelogPayload>("/api/system/changelog");
 }
 
-export function camoufoxStatus() {
-  return get<RuntimeStatus>("/api/system/camoufox/status");
+export function camoucatStatus() {
+  return get<RuntimeStatus>("/api/system/camoucat/status");
 }
 
-export function camoufoxAction(action: "install" | "repair", payload?: { version?: string; mode?: string }) {
+export function camoucatAction(action: "install" | "repair", payload?: { version?: string; mode?: string }) {
   return post<{ started?: boolean; message?: string }>(
-    `/api/system/camoufox/${action}`,
+    `/api/system/camoucat/${action}`,
     action === "install" && payload ? payload : undefined
   );
 }
@@ -381,5 +387,89 @@ export function exportEncryptedBackup(password: string) {
 
 export function importEncryptedBackup(payload: { bundle: string; password: string; mode: "merge" | "replace" }) {
   return post<BackupImportResult>("/api/system/backup/import", payload);
+}
+
+export type WatchdogMode = "protect" | "audit" | "strict";
+
+export interface WatchdogConfigState {
+  watchdog_mode: WatchdogMode;
+  watchdog_inbound_isolation: boolean;
+  watchdog_action_gate: boolean;
+  watchdog_redact_pii: boolean;
+  watchdog_log_allowed: boolean;
+}
+
+export interface WatchdogSummary {
+  total_all: number;
+  total_24h: number;
+  last_event_ts: number;
+  by_direction_24h: Record<string, number>;
+  by_action_24h: Record<string, number>;
+  redacted_24h: number;
+  blocked_24h: number;
+  approval_required_24h: number;
+  flagged_24h: number;
+}
+
+export interface WatchdogStatusPayload {
+  enabled: boolean;
+  mode: WatchdogMode;
+  config: WatchdogConfigState;
+  model_can_disable: boolean;
+  policy_notes: string[];
+  summary: WatchdogSummary;
+  ledger_health?: {
+    degraded: boolean;
+    write_failures: number;
+    last_error: string;
+    last_error_ts: number;
+  };
+}
+
+export interface WatchdogLedgerEvent {
+  id: number;
+  ts: number;
+  run_id: string;
+  direction: string;
+  data_type: string;
+  rule_id: string;
+  action: string;
+  target: string;
+  digest_sha256: string;
+  mode: string;
+  outcome: string;
+  detail: Record<string, unknown>;
+}
+
+export interface WatchdogLedgerPayload {
+  events: WatchdogLedgerEvent[];
+  total: number;
+  limit: number;
+  offset: number;
+}
+
+export function loadWatchdogStatus() {
+  return get<WatchdogStatusPayload>("/api/system/watchdog/status");
+}
+
+export function updateWatchdogConfig(patch: Partial<WatchdogConfigState>) {
+  return put<WatchdogStatusPayload>("/api/system/watchdog/config", patch);
+}
+
+export function loadWatchdogLedger(params: {
+  direction?: string;
+  action?: string;
+  q?: string;
+  limit?: number;
+  offset?: number;
+}) {
+  const qs = new URLSearchParams();
+  if (params.direction) qs.set("direction", params.direction);
+  if (params.action) qs.set("action", params.action);
+  if (params.q) qs.set("q", params.q);
+  if (params.limit) qs.set("limit", String(params.limit));
+  if (params.offset) qs.set("offset", String(params.offset));
+  const suffix = qs.toString();
+  return get<WatchdogLedgerPayload>(`/api/system/watchdog/ledger${suffix ? `?${suffix}` : ""}`);
 }
 

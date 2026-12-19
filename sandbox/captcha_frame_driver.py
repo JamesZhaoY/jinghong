@@ -1,4 +1,4 @@
-"""Controlled Camoufox driver for frame-based human-verification widgets.
+"""Controlled Camoucat driver for frame-based human-verification widgets.
 
 The main model never gets raw browser control here. Instead it talks to this driver
 through a command file, and the driver only ever performs a small whitelisted set of
@@ -24,7 +24,7 @@ from urllib.parse import parse_qs, urlsplit
 
 from playwright.async_api import Locator, Page
 
-from .camoufox_driver import _jpeg_size
+from .camoucat_driver import _jpeg_size
 from .path_guard import parse_session_key, resolve_output_path
 
 ANCHOR_SELECTOR = "iframe[src*='recaptcha/api2/anchor']"

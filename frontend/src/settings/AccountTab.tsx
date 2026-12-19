@@ -107,7 +107,7 @@ export function AccountTab() {
     if (importMode === "replace") {
       const ok = await confirm({
         title: tr("确认覆盖恢复整站数据？"),
-        text: tr("覆盖模式将清空当前模型供应商、保险库凭据、研究文档、源码脚本、环境档案与代理池，并用备份包完整替换。"),
+        text: tr("覆盖模式将清空并替换当前模型供应商、保险库凭据、研究文档、源码脚本、环境档案、代理池、邮箱标签及站点使用记录。"),
         okText: tr("确认覆盖恢复"),
         tone: "danger",
       });
@@ -140,9 +140,17 @@ export function AccountTab() {
         void useRuns.getState().load();
       }
       if (conflicts.length > 0) {
+        const hasNonDualConflict = conflicts.some(
+          (c) =>
+            c.kind === "mail_site_usage" ||
+            c.reason === "state_conflict" ||
+            c.reason === "active_usage_exists",
+        );
         toast(
           tr(
-            "恢复完成：供应商 {0} / 凭据 {1} / 文档 {2} / 源码 {3} / 档案 {4}（已保留 {5} 项差异版本）",
+            hasNonDualConflict
+              ? "恢复完成：供应商 {0} / 凭据 {1} / 文档 {2} / 源码 {3} / 档案 {4}（发现 {5} 项冲突，请核对明细）"
+              : "恢复完成：供应商 {0} / 凭据 {1} / 文档 {2} / 源码 {3} / 档案 {4}（已保留 {5} 项差异版本）",
             res.restored.providers,
             res.restored.vault_entries,
             res.restored.documents,
@@ -383,7 +391,7 @@ export function AccountTab() {
           </div>
 
           <div className="flex flex-col gap-2 rounded-lg border border-line bg-bg/40 p-2.5">
-            <div className="flex items-center justify-between gap-2">
+            <div className="flex flex-wrap items-center justify-between gap-2">
               <span className="text-[11px] font-medium text-tx">{tr("导入恢复备份")}</span>
               <Segment
                 value={importMode}
@@ -410,10 +418,10 @@ export function AccountTab() {
                 e.target.value = "";
               }}
             />
-            <div className="flex items-center gap-2">
-              <Button size="sm" onClick={() => fileInputRef.current?.click()}>
-                <Upload size={12} strokeWidth={1.7} />
-                {importFileName || tr("选择 .jhbak 备份文件")}
+            <div className="flex flex-wrap items-center gap-2">
+              <Button size="sm" className="min-w-0 max-w-full" onClick={() => fileInputRef.current?.click()}>
+                <Upload size={12} strokeWidth={1.7} className="shrink-0" />
+                <span className="truncate">{importFileName || tr("选择 .jhbak 备份文件")}</span>
               </Button>
               {importBundle && <Pill tone="ok">{tr("已就绪")}</Pill>}
             </div>
@@ -436,26 +444,37 @@ export function AccountTab() {
             </div>
           </div>
         </div>
-        {importConflicts.length > 0 && (
-          <div className="mt-2.5 rounded-lg border border-amber/35 bg-amber/8 p-2.5 text-[10.5px]" data-backup-conflicts>
-            <div className="mb-1.5 flex items-center justify-between gap-2">
-              <span className="font-medium text-amber">
-                {tr("合并冲突明细（共 {0} 项，已同时保留双版本）", importConflicts.length)}
-              </span>
-              <Button size="sm" onClick={() => setImportConflicts([])}>
-                {tr("收起")}
-              </Button>
+        {importConflicts.length > 0 && (() => {
+          const hasNonDualConflict = importConflicts.some(
+            (c) =>
+              c.kind === "mail_site_usage" ||
+              c.reason === "state_conflict" ||
+              c.reason === "active_usage_exists",
+          );
+          return (
+            <div className="mt-2.5 rounded-lg border border-amber/35 bg-amber/8 p-2.5 text-[10.5px]" data-backup-conflicts>
+              <div className="mb-1.5 flex items-center justify-between gap-2">
+                <span className="font-medium text-amber">
+                  {hasNonDualConflict
+                    ? tr("合并冲突明细（共 {0} 项，请逐项核对处理结果）", importConflicts.length)
+                    : tr("合并冲突明细（共 {0} 项，已同时保留双版本）", importConflicts.length)}
+                </span>
+                <Button size="sm" onClick={() => setImportConflicts([])}>
+                  {tr("收起")}
+                </Button>
+              </div>
+              <ul className="max-h-36 space-y-1 overflow-auto font-mono text-[10px] text-tx2">
+                {importConflicts.map((c, idx) => (
+                  <li key={`${c.kind}-${c.restored_id || c.original_id}-${idx}`} className="truncate">
+                    [{c.kind}] {c.site ? `${c.site} · ` : ""}
+                    {c.title || c.original_id}
+                    {c.restored_id ? ` (${c.existing_id} / ${c.restored_id})` : ` (${tr("保留本地记录")})`}
+                  </li>
+                ))}
+              </ul>
             </div>
-            <ul className="max-h-36 space-y-1 overflow-auto font-mono text-[10px] text-tx2">
-              {importConflicts.map((c, idx) => (
-                <li key={`${c.kind}-${c.restored_id}-${idx}`} className="truncate">
-                  [{c.kind}] {c.site ? `${c.site} · ` : ""}
-                  {c.title || c.original_id} ({c.existing_id} / {c.restored_id})
-                </li>
-              ))}
-            </ul>
-          </div>
-        )}
+          );
+        })()}
       </Panel>
       {confirmNode}
     </div>

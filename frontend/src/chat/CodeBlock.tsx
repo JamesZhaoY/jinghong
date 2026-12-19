@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from "react";
+import { useUi } from "@/stores/ui";
 
 interface HighlighterLike {
   codeToHtml: (code: string, opts: { lang: string; theme: string }) => string;
@@ -95,13 +96,14 @@ function witness(lang: string): string {
 }
 
 export default function CodeBlock({ code, lang }: { code: string; lang: string }) {
+  const uiTheme = useUi((s) => s.theme);
   const [html, setHtml] = useState("");
   const [failed, setFailed] = useState(false);
   const timer = useRef<number | undefined>(undefined);
 
   useEffect(() => {
     let alive = true;
-    const theme = document.documentElement.dataset.theme === "light" ? "github-light" : "github-dark";
+    const theme = uiTheme === "light" ? "github-light" : "github-dark";
     const render = () => {
       loadHighlighter()
         .then((hl) => {
@@ -122,7 +124,7 @@ export default function CodeBlock({ code, lang }: { code: string; lang: string }
       alive = false;
       if (timer.current) window.clearTimeout(timer.current);
     };
-  }, [code, lang]);
+  }, [code, lang, uiTheme]);
 
   if (failed || !html) {
     return (

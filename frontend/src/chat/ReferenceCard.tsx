@@ -16,13 +16,15 @@ export function ReferenceCard({
   const [busy, setBusy] = useState(false);
   if (!reference) return null;
   const vault = reference.kind === "vault";
+  const isWatchdog = reference.kind === "watchdog" || reference.tool?.startsWith("watchdog:");
   const isCardCvv = reference.tool === "vault_card_cvv";
+  const isHighRisk = isCardCvv || isWatchdog;
   const isBankCard = isCardCvv || reference.detail?.entry_kind === "bank_card";
-  const Icon = isBankCard ? CreditCard : vault ? KeyRound : FileText;
+  const Icon = isWatchdog ? ShieldAlert : isBankCard ? CreditCard : vault ? KeyRound : FileText;
 
   const answer = async (decision: "approve" | "deny", scope: "once" | "session") => {
     setBusy(true);
-    await useEvents.getState().resolveReference(runId, decision, isCardCvv ? "once" : scope, reference.requestId);
+    await useEvents.getState().resolveReference(runId, decision, isHighRisk ? "once" : scope, reference.requestId);
     setBusy(false);
   };
 
@@ -30,45 +32,57 @@ export function ReferenceCard({
     <div
       data-reference-card={reference.tool || "reference"}
       className={
-        isCardCvv
+        isHighRisk
           ? "my-3 overflow-hidden rounded-[10px] border border-danger/38 bg-[linear-gradient(180deg,rgba(232,102,115,.10),rgba(227,165,74,.03))]"
           : "my-3 overflow-hidden rounded-[10px] border border-amber/32 bg-[linear-gradient(180deg,rgba(227,165,74,.08),rgba(227,165,74,.02))]"
       }
     >
       <div
         className={
-          isCardCvv
+          isHighRisk
             ? "flex items-center gap-2 border-b border-danger/20 px-3 py-2 text-[11.5px] font-medium text-danger"
             : "flex items-center gap-2 border-b border-amber/16 px-3 py-2 text-[11.5px] font-medium text-amber"
         }
       >
-        {isCardCvv ? <ShieldAlert size={14} strokeWidth={1.7} /> : <ShieldQuestion size={14} strokeWidth={1.7} />}
-        {isCardCvv ? tr("高敏感审批 · 银行卡 CVV") : tr("引用授权")}
+        {isHighRisk ? <ShieldAlert size={14} strokeWidth={1.7} /> : <ShieldQuestion size={14} strokeWidth={1.7} />}
+        {isWatchdog
+          ? tr("系统看门狗 · 高风险动作确认")
+          : isCardCvv
+            ? tr("高敏感审批 · 银行卡 CVV")
+            : tr("引用授权")}
       </div>
       <div className="flex flex-col gap-2.5 px-3 py-2.5">
         <div className="flex items-start gap-2">
           <Icon
             size={14}
             strokeWidth={1.7}
-            className={`mt-0.5 flex-none ${isCardCvv ? "text-danger" : "text-amber"}`}
+            className={`mt-0.5 flex-none ${isHighRisk ? "text-danger" : "text-amber"}`}
           />
           <div className="min-w-0 text-[11.5px] leading-relaxed text-tx2">
             <p>
               jinghong{" "}
               {tr(
-                isCardCvv
-                  ? "申请获取银行卡 CVV 安全码"
-                  : reference.tool === "vault_totp_code"
-                    ? "申请获取 2FA 动态码"
-                    : isBankCard
-                      ? "申请读取银行卡号与有效期"
-                      : vault
-                        ? "申请读取保险库密钥"
-                        : "申请引用归档文档"
+                isWatchdog
+                  ? "申请执行高风险动作"
+                  : isCardCvv
+                    ? "申请获取银行卡 CVV 安全码"
+                    : reference.tool === "vault_totp_code"
+                      ? "申请获取 2FA 动态码"
+                      : isBankCard
+                        ? "申请读取银行卡号与有效期"
+                        : vault
+                          ? "申请读取保险库密钥"
+                          : "申请引用归档文档"
               )}
               ：
               <b className="font-medium text-tx"> {reference.label || reference.target}</b>
             </p>
+            {isWatchdog && (reference.detail?.risk_note || reference.detail?.rule_id) && (
+              <p className="mt-1 text-[10.5px] text-danger/90">
+                {reference.detail?.risk_note || ""}
+                {reference.detail?.rule_id ? ` (${reference.detail.rule_id})` : ""}
+              </p>
+            )}
             {isBankCard && (reference.detail?.card_masked || reference.detail?.card_expiry) && (
               <div className="mt-1.5 inline-flex flex-wrap items-center gap-2 rounded-md border border-line bg-bg/70 px-2 py-1 font-mono text-[10.5px]">
                 {reference.detail?.card_brand && (
@@ -91,9 +105,16 @@ export function ReferenceCard({
                 </span>
               </div>
             )}
-            <p className="mt-0.5 font-mono text-[10px] text-tx3">{reference.target}</p>
+            <p className="mt-0.5 break-all font-mono text-[10px] text-tx3">
+              {isWatchdog && reference.detail?.target ? reference.detail.target : reference.target}
+            </p>
           </div>
         </div>
+        {isWatchdog && (
+          <p className="text-[10.5px] leading-relaxed text-danger/90">
+            {tr("本次确认仅针对当前动作与目标生效，不会关闭或降级本会话的系统看门狗保护。")}
+          </p>
+        )}
         {vault && (
           <p className={`text-[10.5px] leading-relaxed ${isCardCvv ? "text-danger/90" : "text-amber/90"}`}>
             {tr(
@@ -121,19 +142,19 @@ export function ReferenceCard({
             disabled={disabled || busy}
             onClick={() => void answer("approve", "once")}
             className={
-              isCardCvv
+              isHighRisk
                 ? "h-7 rounded-[7px] bg-danger px-2.5 text-[11px] font-semibold text-white hover:brightness-105 disabled:opacity-50"
                 : "h-7 rounded-[7px] border border-amber/40 px-2.5 text-[11px] font-medium text-amber hover:bg-amber/10 disabled:opacity-50"
             }
           >
-            {isCardCvv ? tr("仅本次批准获取 CVV") : tr("仅本次")}
+            {isWatchdog ? tr("仅本次确认执行") : isCardCvv ? tr("仅本次批准获取 CVV") : tr("仅本次")}
           </button>
-          {!isCardCvv && (
+          {!isHighRisk && (
             <button
               type="button"
               disabled={disabled || busy}
               onClick={() => void answer("approve", "session")}
-              className="h-7 rounded-[7px] bg-amber px-2.5 text-[11px] font-semibold text-[#1c1305] hover:brightness-105 disabled:opacity-50"
+              className="h-7 rounded-[7px] bg-amber px-2.5 text-[11px] font-semibold text-[color:var(--amber-fg)] hover:brightness-105 disabled:opacity-50"
             >
               {tr(vault ? "本会话允许此条目" : "本会话允许")}
             </button>

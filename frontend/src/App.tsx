@@ -127,10 +127,10 @@ export function App() {
           <button
             type="button"
             aria-label={tr("关闭会话列表")}
-            className="fixed inset-0 z-40 bg-black/50"
+            className="fixed inset-0 z-40 bg-[var(--backdrop)]"
             onClick={() => setMobileSidebarOpen(false)}
           />
-          <div className="fixed inset-y-0 left-0 z-50 h-[100dvh] w-[min(86vw,360px)] shadow-2xl">
+          <div className="fixed inset-y-0 left-0 z-50 h-[100dvh] w-[min(86vw,360px)] shadow-[var(--shadow-overlay)]">
             <SessionSidebar />
           </div>
         </>
@@ -157,10 +157,10 @@ export function App() {
           <button
             type="button"
             aria-label={tr("关闭执行记录")}
-            className="fixed inset-0 z-40 bg-black/50"
+            className="fixed inset-0 z-40 bg-[var(--backdrop)]"
             onClick={() => setMobileInspectorOpen(false)}
           />
-          <div className={`fixed z-50 overflow-hidden border border-line-strong bg-panel shadow-2xl ${narrow ? "inset-x-0 bottom-[calc(58px+env(safe-area-inset-bottom))] h-[min(62dvh,520px)] rounded-t-xl" : "inset-y-0 right-0 w-[340px]"}`}>
+          <div className={`fixed z-50 overflow-hidden border border-line-strong bg-panel shadow-[var(--shadow-overlay)] ${narrow ? "inset-x-0 bottom-[calc(58px+env(safe-area-inset-bottom))] h-[min(62dvh,520px)] rounded-t-xl" : "inset-y-0 right-0 w-[340px]"}`}>
             <ChatInspector sheet />
           </div>
         </>

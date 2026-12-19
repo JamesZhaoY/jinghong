@@ -98,7 +98,7 @@ export function ReferencePicker({ onPick, onClose, initialQuery = "" }: {
   };
 
   return (
-    <div data-picker className="w-[360px] max-w-full overflow-hidden rounded-lg border border-line-strong bg-elev shadow-xl max-[640px]:w-full">
+    <div data-picker className="w-full overflow-hidden rounded-lg border border-line-strong bg-elev shadow-[var(--shadow-overlay)]">
       <div className="flex items-center gap-1 border-b border-line px-1.5 py-1.5">
         {(["document", "vault"] as const).map((key) => (
           <button
@@ -117,12 +117,12 @@ export function ReferencePicker({ onPick, onClose, initialQuery = "" }: {
       <div className="flex items-center gap-1.5 border-b border-line px-2.5 py-1.5">
         <Search size={12} className="flex-none text-tx3" strokeWidth={1.7} />
         <input
-          autoFocus
+          autoFocus={typeof window !== "undefined" && !window.matchMedia?.("(pointer: coarse)").matches}
           value={query}
           onChange={(event) => setQuery(event.target.value)}
           onKeyDown={onKeyDown}
           placeholder={tr(tab === "document" ? "搜索归档文档…" : "搜索保险库条目…")}
-          className="h-6 min-w-0 flex-1 bg-transparent text-[11.5px] text-tx outline-none"
+          className="min-h-6 max-sm:min-h-8 min-w-0 flex-1 bg-transparent text-[11.5px] text-tx outline-none placeholder:text-tx3"
         />
       </div>
       <div ref={listRef} className="max-h-60 overflow-auto p-1">

@@ -1,1 +1,1 @@
-"""Air-gapped Sandbox runtime package (Camoufox + REA + VFS + Code Executor)."""
+"""Air-gapped Sandbox runtime package (Camoucat + REA + VFS + Code Executor)."""

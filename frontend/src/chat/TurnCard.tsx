@@ -94,11 +94,11 @@ function AttachmentStrip({ items }: { items: ChatAttachment[] }) {
           role="dialog"
           aria-modal="true"
           aria-label={lightbox.name}
-          className="fixed inset-0 z-[80] grid place-items-center bg-black/75 p-4 backdrop-blur-[2px]"
+          className="fixed inset-0 z-[80] grid place-items-center bg-[var(--backdrop)] p-4 backdrop-blur-[3px]"
           onClick={() => setLightbox(null)}
         >
           <div
-            className="relative flex max-h-[90dvh] max-w-[92vw] flex-col overflow-hidden rounded-xl border border-line-strong bg-elev shadow-2xl"
+            className="relative flex max-h-[90dvh] max-w-[92vw] flex-col overflow-hidden rounded-xl border border-line-strong bg-elev shadow-[var(--shadow-overlay)]"
             onClick={(e) => e.stopPropagation()}
           >
             <div className="flex items-center justify-between gap-3 border-b border-line px-3 py-2 text-[11.5px]">

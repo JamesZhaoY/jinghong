@@ -1,7 +1,7 @@
 import { tr } from "@/i18n";
 import * as React from "react";
 import { createPortal } from "react-dom";
-import { cn } from "./cn";
+import { Button } from "./primitives";
 
 interface DialogProps {
   open: boolean;
@@ -36,8 +36,11 @@ export function Dialog({ open, onClose, title, description, children, footer, wi
       onCloseRef.current?.();
     };
     document.addEventListener("keydown", onKey, true);
+    const isCoarsePointer = typeof window !== "undefined" && window.matchMedia?.("(pointer: coarse)").matches;
     const first = ref.current?.querySelector<HTMLElement>(
-      "input:not([disabled]),textarea:not([disabled]),select:not([disabled]),button:not([disabled])"
+      isCoarsePointer
+        ? "button:not([disabled])"
+        : "input:not([disabled]),textarea:not([disabled]),select:not([disabled]),button:not([disabled])"
     );
     first?.focus();
     return () => {
@@ -50,7 +53,7 @@ export function Dialog({ open, onClose, title, description, children, footer, wi
   if (!open) return null;
   return createPortal(
     <div
-      className="fixed inset-0 z-[70] grid place-items-center bg-[rgba(5,6,10,.55)] p-5 backdrop-blur-[2px]"
+      className="fixed inset-0 z-[70] grid place-items-center bg-[var(--backdrop)] p-3 backdrop-blur-[3px] sm:p-5"
       onMouseDown={(e) => {
         if (e.target === e.currentTarget) onClose?.();
       }}
@@ -61,12 +64,14 @@ export function Dialog({ open, onClose, title, description, children, footer, wi
         aria-modal="true"
         aria-label={title}
         style={{ width: `min(${width}px,100%)` }}
-        className="flex max-h-[calc(100dvh-2.5rem)] flex-col rounded-[11px] border border-line-strong bg-elev p-3.5 shadow-[0_26px_60px_-24px_rgba(0,0,0,.85)]"
+        className="flex max-h-[calc(100dvh-1.5rem)] flex-col overflow-hidden rounded-xl border border-line-strong bg-elev shadow-[var(--shadow-overlay)] sm:max-h-[calc(100dvh-2.5rem)]"
       >
-        <h3 className="mb-1.5 shrink-0 text-[13px] font-semibold">{title}</h3>
-        {description && <p className="shrink-0 text-[11px] leading-relaxed text-tx3">{description}</p>}
-        <div className="min-h-0 flex-1 overflow-y-auto pr-0.5">{children}</div>
-        <div className={cn("mt-3 flex shrink-0 justify-end gap-2")}>{footer}</div>
+        <header className="shrink-0 px-4 pb-3 pt-4">
+          <h3 className="text-[14px] font-semibold tracking-[-0.01em] [overflow-wrap:anywhere]">{title}</h3>
+          {description && <p className="mt-1 text-[11.5px] leading-relaxed text-tx3 [overflow-wrap:anywhere]">{description}</p>}
+        </header>
+        {children != null && <div className="min-h-0 flex-1 overflow-y-auto px-4 pb-4">{children}</div>}
+        {footer && <div className="flex shrink-0 flex-wrap justify-end gap-2 border-t border-line bg-panel/35 px-4 py-3">{footer}</div>}
       </div>
     </div>,
     (typeof document !== "undefined" && (document.fullscreenElement as HTMLElement | null)) || document.body
@@ -109,29 +114,24 @@ export function useConfirm() {
       description={state.text}
       footer={
         <>
-          <button
-            type="button"
-            className="h-7 rounded-[7px] border border-line-strong px-3 text-[11.5px] text-tx2 hover:text-tx"
+          <Button
+            variant="outline"
             onClick={() => {
               state.resolve?.(false);
               setState((s) => ({ ...s, open: false }));
             }}
           >
             {tr("取消")}
-          </button>
-          <button
-            type="button"
-            className={cn(
-              "h-7 rounded-[7px] px-3 text-[11.5px] font-medium text-white",
-              state.tone === "primary" ? "bg-accent text-[color:var(--btn-primary-fg)]" : "bg-danger"
-            )}
+          </Button>
+          <Button
+            variant={state.tone}
             onClick={() => {
               state.resolve?.(true);
               setState((s) => ({ ...s, open: false }));
             }}
           >
             {state.okText}
-          </button>
+          </Button>
         </>
       }
     />

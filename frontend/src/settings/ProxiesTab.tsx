@@ -320,7 +320,7 @@ export function ProxiesTab() {
             </div>
             <div className="mt-1.5 h-[3px] overflow-hidden rounded-full bg-accent/15">
               <div
-                className="h-full rounded-full bg-[linear-gradient(90deg,#7e8bf0,#9aa6fb)] transition-[width] duration-300"
+                className="h-full rounded-full bg-[image:var(--btn-primary-bg)] transition-[width] duration-300"
                 style={{ width: `${progress}%` }}
               />
             </div>

@@ -243,6 +243,12 @@ export interface ReferenceRef {
     card_masked?: string;
     card_expiry?: string;
     card_brand?: string;
+    rule_id?: string;
+    risk_level?: string;
+    category?: string;
+    risk_note?: string;
+    target?: string;
+    action_tool?: string;
   };
 }
 

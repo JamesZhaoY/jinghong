@@ -19,6 +19,7 @@ import { loadOverview, loadPending, loadSystemStatus, type RuntimeLights } from 
 interface LoadedState {
   overview: OverviewCounts | null;
   pending: Prompt[];
+  pendingTotal: number;
   lights: RuntimeLights | null;
   version: string;
   mode: string;
@@ -31,6 +32,7 @@ interface LoadedState {
 const EMPTY: LoadedState = {
   overview: null,
   pending: [],
+  pendingTotal: 0,
   lights: null,
   version: "",
   mode: "",
@@ -81,11 +83,12 @@ function PendingRow({ item, onOpen }: { item: Prompt; onOpen: () => void }) {
     <button
       type="button"
       onClick={onOpen}
-      className="flex w-full items-center gap-2 border-b border-line px-0 py-1.5 text-left last:border-0 hover:bg-accent/6"
+      className="group flex w-full items-center gap-2 rounded-md border-b border-line px-1.5 py-2.5 text-left last:border-0 hover:bg-accent/8"
     >
       <Pill tone={tone}>{label}</Pill>
       <span className="min-w-0 flex-1 truncate text-[10.5px] text-tx2">{item.title || item.site || tr("未命名提案")}</span>
       <span className="flex-none font-mono text-[9.5px] text-tx3">{fmtRelative(item.created_at)}</span>
+      <span aria-hidden="true" className="flex-none text-[11px] text-tx3 transition-colors group-hover:text-accent">→</span>
     </button>
   );
 }
@@ -94,34 +97,64 @@ export function HomeView() {
   const [data, setData] = useState<LoadedState>(EMPTY);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState("");
+  const [pendingError, setPendingError] = useState("");
   const setView = useUi((s) => s.setView);
   const openRun = useUi((s) => s.openRun);
+  const openReview = useUi((s) => s.openReview);
   const setSettingsTab = useUi((s) => s.setSettingsTab);
 
   const refresh = useCallback(async () => {
     setLoading(true);
     setError("");
-    try {
-      const [overview, pending, system] = await Promise.all([
-        loadOverview(),
-        loadPending(5).catch(() => [] as Prompt[]),
-        loadSystemStatus(),
-      ]);
-      setData({
-        overview,
-        pending,
+    setPendingError("");
+    const [overviewResult, pendingResult, systemResult] = await Promise.allSettled([
+      loadOverview(),
+      loadPending(5),
+      loadSystemStatus(),
+    ]);
+    if (pendingResult.status === "fulfilled") {
+      const pending = pendingResult.value;
+      setData((current) => ({ ...current, pending, pendingTotal: pending.length }));
+    } else {
+      setPendingError(pendingResult.reason instanceof Error ? pendingResult.reason.message : tr("待审核列表读取失败"));
+    }
+    if (systemResult.status === "fulfilled") {
+      const system = systemResult.value;
+      setData((current) => ({
+        ...current,
         lights: system.lights,
-        version: String(system.status.app?.current_version ?? overview.app_version ?? ""),
+        version: String(system.status.app?.current_version ?? current.overview?.app_version ?? ""),
         mode: String(system.status.app?.runtime_mode ?? ""),
         providers: Number(system.status.providers_count ?? 0),
         proxies: Number(system.status.proxies_count ?? 0),
         mailboxes: Number(system.status.maildesk_cached_accounts ?? 0),
+      }));
+    }
+    if (overviewResult.status === "fulfilled") {
+      const overview = overviewResult.value;
+      setData((current) => ({
+        ...current,
+        overview,
+        version: current.version || String(overview.app_version ?? ""),
         fetchedAt: Date.now(),
-      });
+      }));
+    }
+    const primaryFailure = overviewResult.status === "rejected" ? overviewResult.reason : systemResult.status === "rejected" ? systemResult.reason : null;
+    if (primaryFailure) {
+      setError(primaryFailure instanceof Error ? primaryFailure.message : tr("状态读取失败"));
+    } else {
+      setData((current) => ({ ...current, fetchedAt: Date.now() }));
+    }
+    setLoading(false);
+  }, []);
+
+  const retryPending = useCallback(async () => {
+    setPendingError("");
+    try {
+      const pending = await loadPending(5);
+      setData((current) => ({ ...current, pending, pendingTotal: pending.length }));
     } catch (err) {
-      setError(err instanceof Error ? err.message : tr("状态读取失败"));
-    } finally {
-      setLoading(false);
+      setPendingError(err instanceof Error ? err.message : tr("待审核列表读取失败"));
     }
   }, []);
 
@@ -134,18 +167,18 @@ export function HomeView() {
   const lights = data.lights;
   const allHealthy = useMemo(() => {
     if (!lights) return false;
-    return lights.app.ok && lights.sandbox.ok && lights.gateway.ok && lights.camoufox.ok;
+    return lights.app.ok && lights.sandbox.ok && lights.gateway.ok && lights.camoucat.ok;
   }, [lights]);
 
   const counts = data.overview;
 
   return (
     <div className="min-h-0 flex-1 overflow-auto [scrollbar-gutter:stable]">
-      <div className="mx-auto flex w-full max-w-[1180px] flex-col gap-3 px-5 py-4">
+      <div className="mx-auto flex w-full max-w-[1180px] flex-col gap-3 px-3 py-4 sm:px-5">
         <header className="flex flex-wrap items-end gap-3">
           <div>
-            <h2 className="text-[17px] font-semibold tracking-tight">{tr("首页")}</h2>
-            <p className="mt-0.5 text-[11px] text-tx3">{tr("本地工作台、自动化环境与知识库状态一览。")}</p>
+            <h2 className="text-[21px] font-semibold tracking-[-0.02em]">{tr("首页")}</h2>
+            <p className="mt-1 text-[11.5px] text-tx3">{tr("本地工作台、自动化环境与知识库状态一览。")}</p>
           </div>
           <span className="flex-1" />
           {data.fetchedAt > 0 && (
@@ -163,8 +196,8 @@ export function HomeView() {
           </p>
         )}
 
-        <div className="flex items-center gap-3 rounded-[11px] border border-line bg-[linear-gradient(120deg,rgba(126,139,240,.10),transparent_60%)] px-4 py-3">
-          <span className="grid h-[34px] w-[34px] flex-none place-items-center rounded-[9px] border border-accent/30 bg-accent/12 text-accent">
+        <div className="flex items-center gap-3 rounded-[11px] border border-line bg-panel px-4 py-3.5">
+          <span className={`grid h-[36px] w-[36px] flex-none place-items-center rounded-[9px] border ${allHealthy ? "border-teal/25 bg-teal/10 text-teal" : "border-accent/30 bg-accent/12 text-accent"}`}>
             <ShieldCheck size={18} strokeWidth={1.7} />
           </span>
           <div className="min-w-0 flex-1">
@@ -173,7 +206,7 @@ export function HomeView() {
             </b>
             <p className="mt-0.5 truncate text-[10.5px] text-tx3">
               {lights
-                ? tr("沙盒{0} · 网关{1} · Camoufox {2}", lights.sandbox.ok ? tr("在线") : tr("离线"), lights.gateway.ok ? tr("在线") : tr("离线"), lights.camoufox.label)
+                ? tr("沙盒{0} · 网关{1} · Camoucat {2}", lights.sandbox.ok ? tr("在线") : tr("离线"), lights.gateway.ok ? tr("在线") : tr("离线"), lights.camoucat.label)
                 : tr("正在检测工作台、沙盒与网关")}
             </p>
           </div>
@@ -218,22 +251,36 @@ export function HomeView() {
                   <HealthRow ok={lights.app.ok} name={tr("工作台服务")} detail={lights.app.label} />
                   <HealthRow ok={lights.sandbox.ok} name={tr("自动化沙盒")} detail={lights.sandbox.label} />
                   <HealthRow ok={lights.gateway.ok} name={tr("代理网关")} detail={lights.gateway.label} />
-                  <HealthRow ok={lights.camoufox.ok} name="Camoufox" detail={lights.camoufox.label} />
+                  <HealthRow ok={lights.camoucat.ok} name="Camoucat" detail={lights.camoucat.label} />
                 </>
               ) : (
                 <div className="py-3 text-[10.5px] text-tx3">{tr("正在检测…")}</div>
               )}
             </Panel>
 
-            <Panel title={tr("待处理")} extra={tr("{0} 条待审核", counts?.pending_approvals ?? data.pending.length)}>
-              {data.pending.length ? (
+            <Panel title={tr("待处理")} extra={tr("{0} 条待审核", Math.max(counts?.pending_approvals ?? 0, data.pendingTotal))}>
+              {pendingError ? (
+                <div role="alert" className="flex flex-wrap items-center gap-2 py-2 text-[11px] text-danger">
+                  <span>{tr("待审核列表读取失败")}</span>
+                  <Button size="sm" onClick={() => void retryPending()}>{tr("重试")}</Button>
+                </div>
+              ) : data.pending.length ? (
                 data.pending.map((item) => (
-                  <PendingRow key={item.id} item={item} onOpen={() => setView("review")} />
+                  <PendingRow key={item.id} item={item} onOpen={() => openReview(item.id)} />
                 ))
+              ) : loading && !counts ? (
+                <div className="py-2 text-[11px] text-tx3">{tr("正在读取待审核提案…")}</div>
               ) : (
                 <div className="flex items-center gap-2 py-2 text-[10.5px] text-tx3">
                   <CheckCircle2 size={14} strokeWidth={1.7} className="text-teal" />
                   {tr("暂无待审核提案")}
+                </div>
+              )}
+              {data.pending.length > 0 && (
+                <div className="flex justify-end border-t border-line pt-2">
+                  <Button size="sm" variant="ghost" onClick={() => openReview("")}>
+                    {tr("查看全部待审核")}
+                  </Button>
                 </div>
               )}
             </Panel>

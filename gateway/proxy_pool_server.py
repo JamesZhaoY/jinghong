@@ -15,7 +15,7 @@ import httpx
 from python_socks import ProxyType
 from python_socks.async_.asyncio import Proxy
 
-# Country code -> primary BCP-47 locale mapping for Camoufox alignment
+# Country code -> primary BCP-47 locale mapping for Camoucat alignment
 _COUNTRY_LOCALE_MAP: dict[str, str] = {
     "US": "en-US",
     "GB": "en-GB",

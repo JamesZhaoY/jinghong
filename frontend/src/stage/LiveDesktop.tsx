@@ -2,14 +2,20 @@ import { useEffect, useLayoutEffect, useRef } from "react";
 import { tr } from "@/i18n";
 import { viewerUrl, type VncQuality } from "@/lib/novnc";
 
+export type VncConnState = "connecting" | "connected" | "disconnected";
+
 export function LiveDesktop({
   sessionId,
   fill,
   quality = "balanced",
+  reconnectSeq = 0,
+  onStateChange,
 }: {
   sessionId: string;
   fill: boolean;
   quality?: VncQuality;
+  reconnectSeq?: number;
+  onStateChange?: (state: VncConnState) => void;
 }) {
   const frameRef = useRef<HTMLIFrameElement>(null);
   // Capture initial quality per sessionId so switching quality uses live postMessage
@@ -20,8 +26,11 @@ export function LiveDesktop({
   }
   const latestQualityRef = useRef<VncQuality>(quality);
   latestQualityRef.current = quality;
+  const onStateChangeRef = useRef(onStateChange);
+  onStateChangeRef.current = onStateChange;
 
   useEffect(() => {
+    onStateChangeRef.current?.("connecting");
     const frame = frameRef.current;
     if (!frame) return;
     const syncQuality = () => {
@@ -34,18 +43,32 @@ export function LiveDesktop({
     };
     const onMessage = (event: MessageEvent) => {
       if (event.source !== frame.contentWindow || event.origin !== window.location.origin) return;
-      if (
-        event.data?.source === "autowb_novnc" &&
-        event.data.type === "novnc_state" &&
-        event.data.state === "connected" &&
-        event.data.qualityMode !== latestQualityRef.current
-      ) {
-        syncQuality();
+      if (event.data?.source === "autowb_novnc" && event.data.type === "novnc_state") {
+        const st = event.data.state;
+        if (st === "connecting" || st === "connected" || st === "disconnected") {
+          onStateChangeRef.current?.(st);
+        }
+        if (st === "connected" && event.data.qualityMode !== latestQualityRef.current) {
+          syncQuality();
+        }
       }
     };
     window.addEventListener("message", onMessage);
     return () => window.removeEventListener("message", onMessage);
   }, [sessionId]);
+
+  useEffect(() => {
+    if (!reconnectSeq) return;
+    const frame = frameRef.current;
+    if (!frame?.contentWindow) return;
+    try {
+      if (new URL(frame.src).origin !== window.location.origin) return;
+      onStateChangeRef.current?.("connecting");
+      frame.contentWindow.postMessage({ type: "reconnect" }, window.location.origin);
+    } catch {
+      /* ignore cross-origin demo frame */
+    }
+  }, [reconnectSeq]);
 
   useEffect(() => {
     const frame = frameRef.current;
@@ -111,7 +134,7 @@ export function LiveDesktop({
   return (
     <iframe
       ref={frameRef}
-      title={tr("Camoufox 实时画面")}
+      title={tr("Camoucat 实时画面")}
       src={viewerUrl(sessionId, { quality: initialRef.current.quality })}
       className="absolute inset-0 block h-full w-full origin-top-left border-0"
       allow="clipboard-read; clipboard-write"

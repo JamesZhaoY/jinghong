@@ -187,7 +187,7 @@ export function TokenUsagePill({ runId }: { runId: string }) {
           role="dialog"
           aria-label={tr("Token 与上下文用量")}
           style={{ left: popoverStyle.left, bottom: popoverStyle.bottom, width: popoverStyle.width }}
-          className="fixed z-[80] rounded-lg border border-line-strong bg-elev p-2.5 shadow-xl"
+          className="fixed z-[80] max-h-[calc(100dvh-20px)] overflow-y-auto rounded-lg border border-line-strong bg-elev p-2.5 shadow-[var(--shadow-overlay)]"
         >
             <div className="flex items-center justify-between gap-2 pb-1.5 text-[10.5px]">
               <span className="font-medium text-tx">{tr("Token 与上下文用量")}</span>
@@ -282,7 +282,7 @@ export function TokenUsagePill({ runId }: { runId: string }) {
                       max={10000}
                       value={maxStepsInput}
                       onChange={(e) => setMaxStepsInput(e.target.value)}
-                      className="h-5 w-20 rounded border border-line bg-bg px-1.5 text-right font-mono text-[10px] text-tx outline-none focus:border-accent"
+                      className="h-7 max-sm:h-8 w-24 rounded-md border border-line-strong bg-bg px-2 text-right font-mono text-[11px] text-tx outline-none transition-[border-color,box-shadow] focus:border-accent/65 focus:shadow-[0_0_0_3px_var(--accent-soft)]"
                     />
                   </label>
                   <label className="flex items-center justify-between gap-2">
@@ -293,7 +293,7 @@ export function TokenUsagePill({ runId }: { runId: string }) {
                       step={10000}
                       value={maxTokensInput}
                       onChange={(e) => setMaxTokensInput(e.target.value)}
-                      className="h-5 w-20 rounded border border-line bg-bg px-1.5 text-right font-mono text-[10px] text-tx outline-none focus:border-accent"
+                      className="h-7 max-sm:h-8 w-24 rounded-md border border-line-strong bg-bg px-2 text-right font-mono text-[11px] text-tx outline-none transition-[border-color,box-shadow] focus:border-accent/65 focus:shadow-[0_0_0_3px_var(--accent-soft)]"
                     />
                   </label>
                   <label className="flex items-center justify-between gap-2">
@@ -304,7 +304,7 @@ export function TokenUsagePill({ runId }: { runId: string }) {
                       step="0.5"
                       value={maxCostInput}
                       onChange={(e) => setMaxCostInput(e.target.value)}
-                      className="h-5 w-20 rounded border border-line bg-bg px-1.5 text-right font-mono text-[10px] text-tx outline-none focus:border-accent"
+                      className="h-7 max-sm:h-8 w-24 rounded-md border border-line-strong bg-bg px-2 text-right font-mono text-[11px] text-tx outline-none transition-[border-color,box-shadow] focus:border-accent/65 focus:shadow-[0_0_0_3px_var(--accent-soft)]"
                     />
                   </label>
                   <button

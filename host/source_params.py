@@ -1150,20 +1150,48 @@ def rotate_proxy(*, region: str = "") -> dict[str, Any]:
 def lease_email(
     *,
     target_scope: str = "",
+    site_key: str = "",
+    purpose: str = "register",
     provider: str = "",
     domain: str = "",
     strategy: str = "least_used",
+    include_tag_ids: list[str] | None = None,
+    exclude_tag_ids: list[str] | None = None,
 ) -> dict[str, Any]:
     """Lease a fresh email address from jinghong's built-in system mailbox pool."""
+    payload: dict[str, Any] = {
+        "target_scope": target_scope,
+        "provider": provider or os.environ.get("JINGHONG_MAIL_PROVIDER", "any"),
+        "domain": domain or os.environ.get("JINGHONG_MAIL_DOMAIN", ""),
+        "strategy": strategy,
+        "purpose": purpose or "register",
+    }
+    if site_key:
+        payload["site_key"] = site_key
+    if include_tag_ids:
+        payload["include_tag_ids"] = list(include_tag_ids)
+    if exclude_tag_ids:
+        payload["exclude_tag_ids"] = list(exclude_tag_ids)
+    return _bridge_call("mail/lease", payload, timeout=45.0)
+
+
+def report_mail_usage(
+    usage_id: str,
+    status: str,
+    *,
+    evidence: str = "",
+    note: str = "",
+) -> dict[str, Any]:
+    """Report a task's mailbox site-usage outcome (`registered`, `unknown`, or `failed` with evidence)."""
     return _bridge_call(
-        "mail/lease",
+        "mail/report-usage",
         {
-            "target_scope": target_scope,
-            "provider": provider or os.environ.get("JINGHONG_MAIL_PROVIDER", "any"),
-            "domain": domain or os.environ.get("JINGHONG_MAIL_DOMAIN", ""),
-            "strategy": strategy,
+            "usage_id": str(usage_id or "").strip(),
+            "status": str(status or "").strip().lower(),
+            "evidence": str(evidence or "").strip(),
+            "note": str(note or "").strip(),
         },
-        timeout=45.0,
+        timeout=20.0,
     )
 
 

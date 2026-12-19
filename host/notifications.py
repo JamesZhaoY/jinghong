@@ -826,11 +826,16 @@ class NotificationDispatcher:
         *,
         sender: Callable[..., Awaitable[dict[str, Any]]] | None = None,
         action_url_builder: Callable[[str, str, dict[str, Any]], str] | None = None,
+        card_context_builder: Callable[..., dict[str, Any]] | None = None,
+        feishu_app_sender: Any | None = None,
     ) -> None:
         self._config_loader = config_loader
         self._on_result = on_result
         self._sender = sender
         self._action_url_builder = action_url_builder
+        self._card_context_builder = card_context_builder
+        self._feishu_app_sender = feishu_app_sender
+        self._feishu_app_client: Any | None = None
         self._pending_tasks: set[asyncio.Task[Any]] = set()
         self._sem: asyncio.Semaphore | None = None
         self._sem_loop: asyncio.AbstractEventLoop | None = None
@@ -842,6 +847,15 @@ class NotificationDispatcher:
             self._sem_loop = loop
         return self._sem
 
+    def _get_feishu_app_client(self) -> Any:
+        if self._feishu_app_sender is not None:
+            return self._feishu_app_sender
+        if self._feishu_app_client is None:
+            from .feishu_app import FeishuAppClient
+
+            self._feishu_app_client = FeishuAppClient()
+        return self._feishu_app_client
+
     async def aclose(self) -> None:
         """Cancel and drain any pending background notification tasks on shutdown."""
         self._closed = True
@@ -851,6 +865,7 @@ class NotificationDispatcher:
         if pending:
             await asyncio.gather(*pending, return_exceptions=True)
         self._pending_tasks.clear()
+        self._feishu_app_client = None
 
     def _notify_result(self, event: str, ok: bool, detail: str) -> None:
         if self._on_result is None:
@@ -878,6 +893,7 @@ class NotificationDispatcher:
         site: str = "",
         status: str = "",
         action_url: str = "",
+        card_sanitizer: Callable[[Any, int], str] | None = None,
     ) -> asyncio.Task[Any] | None:
         """Schedule a non-blocking notification if enabled and subscribed to ``event``."""
         if self._closed:
@@ -900,11 +916,17 @@ class NotificationDispatcher:
             return None
 
         channel = str(cfg.get("channel") or DEFAULT_NOTIFICATION_CHANNEL).strip().lower()
+        feishu_mode = str(cfg.get("feishu_mode") or "webhook").strip().lower() if channel == "feishu" else "webhook"
+        is_feishu_app = channel == "feishu" and feishu_mode == "app"
         # Fail closed when any stored secret for the active channel cannot be decrypted
         # (never silently downgrade signed webhooks to unsigned delivery).
         if channel == "telegram":
             if cfg.get("bot_token_unreadable"):
                 self._notify_result(event, False, "已保存的 Bot Token 无法解密，已跳过推送")
+                return None
+        elif is_feishu_app:
+            if cfg.get("feishu_app_secret_unreadable"):
+                self._notify_result(event, False, "已保存的飞书/Lark App Secret 无法解密，已跳过推送")
                 return None
         else:
             if cfg.get("webhook_url_unreadable"):
@@ -926,37 +948,74 @@ class NotificationDispatcher:
         sem = self._get_semaphore(loop)
 
         resolved_action_url = (action_url or "").strip()
-        if not resolved_action_url and self._action_url_builder is not None and run_id:
+        if is_feishu_app and event in ("waiting_for_human", "reference_requested"):
+            # Feishu/Lark Self-Built App approvals must stay strictly inside identity-verified cards;
+            # never attach an anonymous webpage approval URL that bypasses operator allowlists.
+            resolved_action_url = ""
+        elif not resolved_action_url and self._action_url_builder is not None and run_id:
             try:
                 resolved_action_url = str(self._action_url_builder(event, run_id, cfg) or "").strip()
             except Exception:
                 resolved_action_url = ""
 
+        resolved_card_ctx: dict[str, Any] = {}
+        if is_feishu_app and self._card_context_builder is not None and run_id:
+            try:
+                options = {"sanitizer": card_sanitizer} if card_sanitizer is not None else {}
+                built = self._card_context_builder(event, run_id, cfg, **options)
+                if isinstance(built, dict):
+                    resolved_card_ctx = built
+            except Exception:
+                resolved_card_ctx = {}
+
         async def _deliver() -> None:
             try:
                 async with sem:
-                    extra_kw = {"action_url": resolved_action_url} if resolved_action_url else {}
-                    await send_fn(
-                        channel,
-                        webhook_url=webhook_url,
-                        bot_token=bot_token,
-                        chat_id=chat_id,
-                        signing_secret=signing_secret,
-                        event=event,
-                        title=title,
-                        summary=summary,
-                        run_id=run_id,
-                        site=site,
-                        status=status,
-                        **extra_kw,
-                    )
+                    if is_feishu_app:
+                        from .feishu_app import build_notification_card
+
+                        card = build_notification_card(
+                            event=event,
+                            title=title,
+                            summary=summary,
+                            run_id=run_id,
+                            site=site,
+                            status=status,
+                            action_url=resolved_action_url,
+                            card_ctx=resolved_card_ctx,
+                        )
+                        app_client = self._get_feishu_app_client()
+                        await app_client.send_card(
+                            domain=str(cfg.get("feishu_domain") or "lark"),
+                            app_id=str(cfg.get("feishu_app_id") or ""),
+                            app_secret=str(cfg.get("feishu_app_secret") or ""),
+                            receive_id_type=str(cfg.get("feishu_receive_id_type") or "open_id"),
+                            receive_id=str(cfg.get("feishu_receive_id") or ""),
+                            card=card,
+                        )
+                    else:
+                        extra_kw = {"action_url": resolved_action_url} if resolved_action_url else {}
+                        await send_fn(
+                            channel,
+                            webhook_url=webhook_url,
+                            bot_token=bot_token,
+                            chat_id=chat_id,
+                            signing_secret=signing_secret,
+                            event=event,
+                            title=title,
+                            summary=summary,
+                            run_id=run_id,
+                            site=site,
+                            status=status,
+                            **extra_kw,
+                        )
             except asyncio.CancelledError:
                 return
             except Exception as exc:
                 detail = str(exc) if isinstance(exc, NotificationError) else "通知发送失败"
                 self._notify_result(event, False, detail)
                 return
-            self._notify_result(event, True, channel)
+            self._notify_result(event, True, "feishu_app" if is_feishu_app else channel)
 
         task = loop.create_task(_deliver())
         self._pending_tasks.add(task)
@@ -987,6 +1046,64 @@ class NotificationDispatcher:
                 ov_chat_id = str(ov.get("telegram_chat_id") or "").strip()
             else:
                 ov_chat_id = str(ov.get("chat_id") or "").strip()
+
+            ov_feishu_mode = (
+                str(ov.get("feishu_mode") or "").strip().lower()
+                if "feishu_mode" in ov and ov.get("feishu_mode") is not None
+                else (str(saved.get("feishu_mode") or "webhook").strip().lower() if same_channel else "webhook")
+            )
+            if target_channel == "feishu" and ov_feishu_mode == "app":
+                from .feishu_app import (
+                    build_notification_card,
+                    normalize_feishu_domain,
+                    normalize_feishu_receive_id_type,
+                )
+
+                saved_domain = str(saved.get("feishu_domain") or "lark").strip().lower() if same_channel else "lark"
+                saved_app_id = str(saved.get("feishu_app_id") or "").strip() if same_channel else ""
+                saved_recv_type = (
+                    str(saved.get("feishu_receive_id_type") or "open_id").strip().lower() if same_channel else "open_id"
+                )
+                saved_recv_id = str(saved.get("feishu_receive_id") or "").strip() if same_channel else ""
+
+                eff_domain = normalize_feishu_domain(str(ov.get("feishu_domain") or saved_domain))
+                eff_app_id = str(ov.get("feishu_app_id") or saved_app_id).strip()
+                eff_recv_type = normalize_feishu_receive_id_type(
+                    str(ov.get("feishu_receive_id_type") or saved_recv_type)
+                )
+                eff_recv_id = str(ov.get("feishu_receive_id") or saved_recv_id).strip()
+                ov_app_secret = str(ov.get("feishu_app_secret") or "").strip()
+
+                # Never reuse a saved app_secret with a different app_id or domain.
+                if ov_app_secret:
+                    eff_app_secret = ov_app_secret
+                elif same_channel and eff_app_id == saved_app_id and eff_domain == saved_domain:
+                    if saved.get("feishu_app_secret_unreadable"):
+                        raise NotificationError(
+                            "已保存的飞书/Lark App Secret 无法解密，请重新填写或清除",
+                            code="SECRET_UNREADABLE",
+                        )
+                    eff_app_secret = str(saved.get("feishu_app_secret") or "").strip()
+                else:
+                    eff_app_secret = ""
+
+                test_card = build_notification_card(
+                    event="test",
+                    title="Jinghong 通知测试",
+                    summary="这是一条来自 Jinghong 的飞书/Lark 交互卡片测试通知。配置长连接或 HTTP 回调后，审批通知将支持卡片内一键处理。",
+                    status="ok",
+                )
+                app_client = self._get_feishu_app_client()
+                result = await app_client.send_card(
+                    domain=eff_domain,
+                    app_id=eff_app_id,
+                    app_secret=eff_app_secret,
+                    receive_id_type=eff_recv_type,
+                    receive_id=eff_recv_id,
+                    card=test_card,
+                )
+                self._notify_result("test", True, "feishu_app")
+                return result
 
             if same_channel:
                 if target_channel == "telegram":

@@ -20,7 +20,7 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 from starlette.background import BackgroundTask
 
-from .camoufox_driver import CamoufoxSessionPool, get_camoufox_runtime_info, normalize_session_id, session_matches_scope
+from .camoucat_driver import CamoucatSessionPool, get_camoucat_runtime_info, normalize_session_id, session_matches_scope
 from . import captcha_frame_driver
 from .code_runner import abort_active_python_procs, run_python_script, source_exec_manager
 from .desktop import configure_browser_desktop
@@ -118,7 +118,7 @@ def _allowed_gateway_ips() -> frozenset[str]:
 
 _SELF_IPS = _collect_self_ips()
 
-camoufox_pool = CamoufoxSessionPool()
+camoucat_pool = CamoucatSessionPool()
 protocol_pool = ProtocolHttpSessionPool()
 rea_client = ReaMcpClient()
 _active_action_tasks: dict[asyncio.Task[Any], tuple[str, str]] = {}
@@ -169,7 +169,7 @@ async def lifespan(_app: FastAPI):
         while True:
             await asyncio.sleep(60.0)
             try:
-                reaped = await camoufox_pool.reap_idle_sessions(idle_ttl_sec=idle_ttl)
+                reaped = await camoucat_pool.reap_idle_sessions(idle_ttl_sec=idle_ttl)
                 for sid in reaped:
                     protocol_pool.clear_session(sid)
             except asyncio.CancelledError:
@@ -188,7 +188,7 @@ async def lifespan(_app: FastAPI):
                 await reaper_task
             except asyncio.CancelledError:
                 pass
-        await camoufox_pool.close_all()
+        await camoucat_pool.close_all()
         await source_exec_manager.stop_all()
         await rea_client.stop()
 
@@ -366,7 +366,7 @@ def _sandbox_runtime_info() -> dict[str, Any]:
 
 @app.get("/health", dependencies=[Depends(verify_token)])
 async def health() -> dict[str, Any]:
-    cf_info = get_camoufox_runtime_info()
+    cf_info = get_camoucat_runtime_info()
     rt = _sandbox_runtime_info()
     return {
         "status": "ok",
@@ -374,10 +374,10 @@ async def health() -> dict[str, Any]:
         "code_root": rt["code_root"],
         "reload_supported": rt["reload_supported"],
         "sandbox_root": str(SANDBOX_ROOT),
-        "browser": camoufox_pool.summary_status(),
-        "browser_sessions": camoufox_pool.all_sessions_status(),
-        "camoufox_installed": cf_info["installed"],
-        "camoufox_pin": cf_info["pin"],
+        "browser": camoucat_pool.summary_status(),
+        "browser_sessions": camoucat_pool.all_sessions_status(),
+        "camoucat_installed": cf_info["installed"],
+        "camoucat_pin": cf_info["pin"],
         "rea_evidence_count": len(rea_client.evidence_ledger),
         "rea_installed": bool(resolve_rea_bin()),
     }
@@ -417,7 +417,7 @@ async def vnc_websockify_bridge(ws: WebSocket) -> None:
     chosen = "binary" if "binary" in offered else (offered[0] if offered else None)
     await ws.accept(subprotocol=chosen)
     session_id = ws.query_params.get("session_id", "")
-    vnc_port = camoufox_pool.get_vnc_port(session_id)
+    vnc_port = camoucat_pool.get_vnc_port(session_id)
     try:
         reader, writer = await asyncio.open_connection("127.0.0.1", vnc_port)
         raw_sock = writer.get_extra_info("socket")
@@ -507,7 +507,7 @@ async def abort_inflight_actions(req: AbortRequest | None = None) -> dict[str, A
         if (not target_run and not target_sid) or len(tasks) > 0
         else {"killed_env_procs": 0, "reset_mcp": False}
     )
-    browser_stopped = await camoufox_pool.abort_inflight_navigation(session_id=raw_sid, run_id=target_run)
+    browser_stopped = await camoucat_pool.abort_inflight_navigation(session_id=raw_sid, run_id=target_run)
     if tasks:
         try:
             await asyncio.wait_for(asyncio.gather(*tasks, return_exceptions=True), timeout=2.5)
@@ -523,14 +523,14 @@ async def abort_inflight_actions(req: AbortRequest | None = None) -> dict[str, A
     }
 
 
-# --- Per-Session Camoufox Browser Endpoints ---
+# --- Per-Session Camoucat Browser Endpoints ---
 @app.get("/browser/status", dependencies=[Depends(verify_token)])
 async def browser_status(session_id: str = "") -> dict[str, Any]:
     if session_id.strip():
-        return camoufox_pool.status(session_id)
+        return camoucat_pool.status(session_id)
     return {
-        **camoufox_pool.summary_status(),
-        "sessions": camoufox_pool.all_sessions_status(),
+        **camoucat_pool.summary_status(),
+        "sessions": camoucat_pool.all_sessions_status(),
     }
 
 
@@ -541,7 +541,7 @@ async def browser_start(req: BrowserStartRequest) -> dict[str, Any]:
     task_id = normalize_session_id(req.run_id) if (req.run_id or "").strip() else parsed_run
     eff_browser = (req.browser_id or "").strip() or ("" if parsed_bid == "default" else parsed_bid)
     try:
-        mgr = await camoufox_pool.get_or_create(sid, run_id=task_id, browser_id=eff_browser)
+        mgr = await camoucat_pool.get_or_create(sid, run_id=task_id, browser_id=eff_browser)
         return await _run_cancellable(
             mgr.start_or_reset_session(
                 proxy_url=req.proxy_url,
@@ -568,7 +568,7 @@ async def browser_close(req: BrowserSessionRequest | None = None) -> dict[str, A
     sid = normalize_session_key(req.session_id if req else "")
     run_id = (req.run_id if req else "").strip()
     include_children = bool(req.include_children) if req else False
-    closed_keys, reclaimed = await camoufox_pool.close_session_detailed(
+    closed_keys, reclaimed = await camoucat_pool.close_session_detailed(
         sid, run_id=run_id, include_children=include_children
     )
     cleared_jars = protocol_pool.clear_session(sid, run_id=run_id, include_children=include_children)
@@ -627,14 +627,14 @@ async def browser_goto(req: BrowserGotoRequest) -> dict[str, Any]:
     run_id, _ = parse_session_key(sid)
     try:
         if req.tab_id.strip() or req.new_tab:
-            mgr = camoufox_pool.get_existing(sid)
+            mgr = camoucat_pool.get_existing(sid)
             if mgr is None or not mgr.status().get("running"):
                 raise HTTPException(
                     status_code=400,
                     detail="当前浏览器未运行，请先调用 browser_open_session 启动浏览器后再操作标签页",
                 )
         else:
-            mgr = await camoufox_pool.get_or_create(sid)
+            mgr = await camoucat_pool.get_or_create(sid)
         return await _run_cancellable(
             mgr.goto(req.url, wait_until=req.wait_until, new_tab=req.new_tab, tab_id=req.tab_id),
             session_id=sid,
@@ -652,7 +652,7 @@ async def browser_goto(req: BrowserGotoRequest) -> dict[str, Any]:
 async def browser_list_tabs(session_id: str = "") -> dict[str, Any]:
     sid = normalize_session_key(session_id)
     run_id, _ = parse_session_key(sid)
-    mgr = camoufox_pool.get_existing(sid)
+    mgr = camoucat_pool.get_existing(sid)
     if mgr is None:
         return {
             "session_id": sid,
@@ -674,7 +674,7 @@ async def browser_list_tabs(session_id: str = "") -> dict[str, Any]:
 async def browser_new_tab(req: BrowserTabNewRequest) -> dict[str, Any]:
     sid = normalize_session_key(req.session_id)
     run_id, _ = parse_session_key(sid)
-    mgr = camoufox_pool.get_existing(sid)
+    mgr = camoucat_pool.get_existing(sid)
     if mgr is None or not mgr.status().get("running"):
         raise HTTPException(
             status_code=400,
@@ -698,7 +698,7 @@ async def browser_new_tab(req: BrowserTabNewRequest) -> dict[str, Any]:
 async def browser_switch_tab(req: BrowserTabSwitchRequest) -> dict[str, Any]:
     sid = normalize_session_key(req.session_id)
     run_id, _ = parse_session_key(sid)
-    mgr = camoufox_pool.get_existing(sid)
+    mgr = camoucat_pool.get_existing(sid)
     if mgr is None:
         raise HTTPException(status_code=400, detail="当前浏览器未运行，无法切换标签页")
     try:
@@ -715,7 +715,7 @@ async def browser_switch_tab(req: BrowserTabSwitchRequest) -> dict[str, Any]:
 async def browser_close_tab(req: BrowserTabCloseRequest) -> dict[str, Any]:
     sid = normalize_session_key(req.session_id)
     run_id, _ = parse_session_key(sid)
-    mgr = camoufox_pool.get_existing(sid)
+    mgr = camoucat_pool.get_existing(sid)
     if mgr is None:
         return {
             "session_id": sid,
@@ -740,7 +740,7 @@ async def browser_snapshot(session_id: str = "") -> dict[str, Any]:
     sid = normalize_session_key(session_id)
     run_id, _ = parse_session_key(sid)
     try:
-        mgr = await camoufox_pool.get_or_create(sid)
+        mgr = await camoucat_pool.get_or_create(sid)
         return await _run_cancellable(mgr.snapshot(), session_id=sid, run_id=run_id)
     except HTTPException:
         raise
@@ -755,7 +755,7 @@ async def browser_screenshot(
     sid = normalize_session_key(session_id)
     run_id, _ = parse_session_key(sid)
     try:
-        mgr = await camoufox_pool.get_or_create(sid)
+        mgr = await camoucat_pool.get_or_create(sid)
         return await _run_cancellable(
             mgr.screenshot(full_page=full_page, quality=quality), session_id=sid, run_id=run_id
         )
@@ -777,7 +777,7 @@ async def browser_captcha_driver(req: BrowserCaptchaDriverRequest) -> dict[str, 
     run_id, _ = parse_session_key(sid)
     action = (req.action or "probe").strip().lower()
     try:
-        mgr = await camoufox_pool.get_or_create(sid)
+        mgr = await camoucat_pool.get_or_create(sid)
         page = await mgr._require_page()
         if action == "probe":
             return await _run_cancellable(
@@ -809,7 +809,7 @@ async def browser_click(req: BrowserClickRequest) -> dict[str, Any]:
     sid = normalize_session_key(req.session_id)
     run_id, _ = parse_session_key(sid)
     try:
-        mgr = await camoufox_pool.get_or_create(sid)
+        mgr = await camoucat_pool.get_or_create(sid)
         return await _run_cancellable(mgr.click(req.target), session_id=sid, run_id=run_id)
     except HTTPException:
         raise
@@ -822,7 +822,7 @@ async def browser_type(req: BrowserTypeRequest) -> dict[str, Any]:
     sid = normalize_session_key(req.session_id)
     run_id, _ = parse_session_key(sid)
     try:
-        mgr = await camoufox_pool.get_or_create(sid)
+        mgr = await camoucat_pool.get_or_create(sid)
         return await _run_cancellable(
             mgr.type_text(
                 req.target,
@@ -845,7 +845,7 @@ async def browser_press(req: BrowserKeyRequest) -> dict[str, Any]:
     sid = normalize_session_key(req.session_id)
     run_id, _ = parse_session_key(sid)
     try:
-        mgr = await camoufox_pool.get_or_create(sid)
+        mgr = await camoucat_pool.get_or_create(sid)
         return await _run_cancellable(mgr.press_key(req.key), session_id=sid, run_id=run_id)
     except HTTPException:
         raise
@@ -858,7 +858,7 @@ async def browser_scroll(req: BrowserScrollRequest) -> dict[str, Any]:
     sid = normalize_session_key(req.session_id)
     run_id, _ = parse_session_key(sid)
     try:
-        mgr = await camoufox_pool.get_or_create(sid)
+        mgr = await camoucat_pool.get_or_create(sid)
         return await _run_cancellable(mgr.scroll(req.delta_y), session_id=sid, run_id=run_id)
     except HTTPException:
         raise
@@ -871,9 +871,9 @@ async def browser_export_artifacts(req: BrowserSessionRequest | None = None, ses
     sid = normalize_session_key((req.session_id if req and req.session_id else session_id))
     run_id, _ = parse_session_key(sid)
     try:
-        mgr = camoufox_pool.get_existing(sid)
+        mgr = camoucat_pool.get_existing(sid)
         if mgr is None:
-            raise RuntimeError(f"No active Camoufox collector session for '{sid}'")
+            raise RuntimeError(f"No active Camoucat collector session for '{sid}'")
         return await _run_cancellable(mgr.export_artifacts(), session_id=sid, run_id=run_id)
     except HTTPException:
         raise
@@ -886,7 +886,7 @@ async def browser_storage_state(req: BrowserSessionRequest | None = None, sessio
     sid = normalize_session_key((req.session_id if req and req.session_id else session_id))
     run_id, _ = parse_session_key(sid)
     try:
-        mgr = camoufox_pool.get_existing(sid)
+        mgr = camoucat_pool.get_existing(sid)
         if mgr is None:
             raise RuntimeError(f"当前没有运行的浏览器实例 ({sid})")
         return await _run_cancellable(mgr.export_storage_state(), session_id=sid, run_id=run_id)
@@ -900,7 +900,7 @@ async def browser_storage_state(req: BrowserSessionRequest | None = None, sessio
 async def browser_network_search(req: BrowserNetworkSearchRequest) -> dict[str, Any]:
     sid = normalize_session_key(req.session_id)
     try:
-        mgr = camoufox_pool.get_existing(sid)
+        mgr = camoucat_pool.get_existing(sid)
         if mgr is None:
             raise RuntimeError(f"当前没有运行的浏览器抓包实例 ({sid})")
         return mgr.search_network(

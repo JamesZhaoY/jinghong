@@ -1,9 +1,10 @@
 import { tr } from "@/i18n";
 import { useEffect, useMemo, useRef, useState } from "react";
-import { BookmarkPlus, ChevronsDown, ChevronsUp, Expand, Maximize, Minimize, Monitor, Power, PowerOff, Ratio, Trash2, X } from "lucide-react";
+import { BookmarkPlus, ChevronsDown, ChevronsUp, Expand, Maximize, Minimize, Monitor, Power, PowerOff, Ratio, RefreshCw, Trash2, X } from "lucide-react";
 import { del, get, post } from "@/lib/api";
-import { LiveDesktop } from "./LiveDesktop";
+import { LiveDesktop, type VncConnState } from "./LiveDesktop";
 import type { VncQuality } from "@/lib/novnc";
+import { useEvents } from "@/stores/events";
 import { MAX_STAGE_RATIO, MIN_STAGE_RATIO, useUi } from "@/stores/ui";
 import { toast } from "@/stores/toast";
 import { cn } from "@/components/ui/cn";
@@ -90,7 +91,19 @@ export function StageDrawer({ mobile }: { mobile: boolean }) {
   const [controlsOpen, setControlsOpen] = useState(true);
   const [usingControls, setUsingControls] = useState(false);
   const [resizing, setResizing] = useState(false);
+  const [vncState, setVncState] = useState<VncConnState>("connecting");
+  const [reconnectSeq, setReconnectSeq] = useState(0);
+  const [statusFetchedAt, setStatusFetchedAt] = useState(0);
+  const [statusProbeSeq, setStatusProbeSeq] = useState(0);
   const cleanupDragRef = useRef<(() => void) | null>(null);
+  const previewsMap = useEvents((s) => (runId ? s.byRun[runId]?.browserPreviews : undefined));
+  const previewLifecycleSig = useMemo(() => {
+    if (!previewsMap) return "";
+    return Object.entries(previewsMap)
+      .map(([bid, p]) => `${bid}:${p.active ? 1 : 0}`)
+      .sort()
+      .join("|");
+  }, [previewsMap]);
 
   useEffect(() => {
     if (mobile || fullscreen || !open) {
@@ -208,7 +221,10 @@ export function StageDrawer({ mobile }: { mobile: boolean }) {
       if (document.hidden) return;
       get<StatusResp>("/api/system/status")
         .then((d) => {
-          if (alive) setStatus(d);
+          if (alive) {
+            setStatus(d);
+            setStatusFetchedAt(Date.now() / 1000);
+          }
         })
         .catch(() => {
           if (alive) setStatus(null);
@@ -218,14 +234,14 @@ export function StageDrawer({ mobile }: { mobile: boolean }) {
       if (!document.hidden) tick();
     };
     tick();
-    const t = window.setInterval(tick, 8000);
+    const t = window.setInterval(tick, 4000);
     document.addEventListener("visibilitychange", onVisibility);
     return () => {
       alive = false;
       window.clearInterval(t);
       document.removeEventListener("visibilitychange", onVisibility);
     };
-  }, [open, stageRequestSeq]);
+  }, [open, stageRequestSeq, previewLifecycleSig, statusProbeSeq]);
 
   const sessions = useMemo(() => collectSessions(status), [status]);
 
@@ -265,7 +281,23 @@ export function StageDrawer({ mobile }: { mobile: boolean }) {
   const activeKey = selected && runningList.some((r) => r.key === selected)
     ? selected
     : requestedKey || runningList[0]?.key || "";
+  const activeSession = runningList.find((r) => r.key === activeKey);
+  const activePreviewMeta = activeSession ? previewsMap?.[activeSession.label] : undefined;
+  const sessionUrl = String(activeSession?.info.current_url || "");
+  const previewUrl = activePreviewMeta?.active ? String(activePreviewMeta.url || "") : "";
+  // Prefer sandbox's live `current_url` when status polling is fresher than the paused mini-preview.
+  const liveUrl =
+    previewUrl && (activePreviewMeta?.ts ?? 0) > statusFetchedAt
+      ? previewUrl
+      : sessionUrl || previewUrl;
   const ready = Boolean(status?.docker?.online && status?.docker?.sandbox_reachable && activeKey);
+
+  const handleVncStateChange = (nextState: VncConnState) => {
+    setVncState(nextState);
+    if (nextState === "disconnected") {
+      setStatusProbeSeq((n) => (n + 1) & 0xffff);
+    }
+  };
 
   useEffect(() => {
     const onChange = () => setFullscreen(document.fullscreenElement === stageRef.current);
@@ -312,6 +344,7 @@ export function StageDrawer({ mobile }: { mobile: boolean }) {
       toast(tr("实时浏览器已开机{0}", r?.display ? `（${r.display}）` : ""));
       const next = await get<StatusResp>("/api/system/status");
       setStatus(next);
+      setStatusFetchedAt(Date.now() / 1000);
       setSelected(typeof r?.session_id === "string" && r.session_id ? r.session_id : target);
     } catch (err: any) {
       toast(err?.message ?? tr("启动浏览器失败"), true);
@@ -343,7 +376,10 @@ export function StageDrawer({ mobile }: { mobile: boolean }) {
           : tr("已关闭浏览器并回收进程与临时资源")
       );
       const next = await get<StatusResp>("/api/system/status").catch(() => null);
-      if (next) setStatus(next);
+      if (next) {
+        setStatus(next);
+        setStatusFetchedAt(Date.now() / 1000);
+      }
       setSelected("");
     } catch (err: any) {
       toast(err?.message ?? tr("关闭浏览器失败"), true);
@@ -387,6 +423,12 @@ export function StageDrawer({ mobile }: { mobile: boolean }) {
   const screenLabel = fullscreen ? tr("退出全屏") : tr("进入全屏");
   const controlsLabel = controlsOpen ? tr("收起画面工具栏") : tr("展开画面工具栏");
   const buttonClass = "grid size-8 shrink-0 place-items-center rounded-md text-tx2 hover:bg-accent/10 hover:text-tx";
+  const vncStateTitle =
+    vncState === "connected"
+      ? tr("实时画面已连接")
+      : vncState === "connecting"
+        ? tr("实时连接中")
+        : tr("实时画面已断开");
   const online = status?.docker?.sandbox_reachable;
 
   return (
@@ -394,7 +436,7 @@ export function StageDrawer({ mobile }: { mobile: boolean }) {
       ref={stageRef}
       role="dialog"
       aria-modal={mobile || fullscreen}
-      aria-label={tr("Camoufox 实时画面")}
+      aria-label={tr("Camoucat 实时画面")}
       className={cn(
         "isolate min-h-0 min-w-0 overflow-hidden bg-[#0a0b10]",
         mobile ? "fixed inset-0 z-50" : "relative h-full",
@@ -416,9 +458,21 @@ export function StageDrawer({ mobile }: { mobile: boolean }) {
         >
           <span
             className="flex shrink-0 items-center gap-1.5 px-1 text-tx2"
-            title={`${online ? tr("沙盒在线") : tr("沙盒未就绪")} · ${runId || tr("无活动会话")} · browser_id: ${activeKey || "default"}`}
+            title={`${online ? tr("沙盒在线") : tr("沙盒未就绪")} · ${ready ? vncStateTitle : tr("会话尚未启动")} · ${runId || tr("无活动会话")} · browser_id: ${activeKey || "default"}`}
           >
             <Monitor size={15} strokeWidth={1.7} className={online ? "text-teal" : "text-tx3"} />
+            {ready && (
+              <span
+                className={cn(
+                  "h-1.5 w-1.5 rounded-full",
+                  vncState === "connected"
+                    ? "bg-teal"
+                    : vncState === "connecting"
+                      ? "animate-[breath_1.4s_ease-in-out_infinite] bg-amber"
+                      : "bg-danger"
+                )}
+              />
+            )}
             <b className="text-[11.5px] whitespace-nowrap max-[480px]:hidden">{tr("实时画面")}</b>
           </span>
           <div className="flex min-w-0 gap-0.5 overflow-x-auto">
@@ -427,7 +481,7 @@ export function StageDrawer({ mobile }: { mobile: boolean }) {
                 key={session.key}
                 type="button"
                 onClick={() => setSelected(session.key)}
-                title={String(session.info.current_url ?? tr("空闲"))}
+                title={String(session.info.current_url || previewsMap?.[session.label]?.url || tr("空闲"))}
                 aria-pressed={session.key === activeKey}
                 className={cn(
                   "h-7 max-w-40 shrink-0 truncate rounded-md px-2 font-mono text-[10px]",
@@ -438,6 +492,25 @@ export function StageDrawer({ mobile }: { mobile: boolean }) {
               </button>
             ))}
           </div>
+          {ready && liveUrl && (
+            <span
+              className="hidden max-w-[180px] truncate rounded-md border border-line/70 bg-panel2/80 px-2 py-0.5 font-mono text-[10px] text-tx2 md:inline-block"
+              title={liveUrl}
+            >
+              {liveUrl.replace(/^https?:\/\//i, "")}
+            </span>
+          )}
+          {ready && (
+            <button
+              type="button"
+              className={buttonClass}
+              aria-label={tr("重新连接实时画面")}
+              title={tr("重新连接实时画面")}
+              onClick={() => setReconnectSeq((n) => n + 1)}
+            >
+              <RefreshCw size={14} strokeWidth={1.7} className={vncState === "connecting" ? "animate-spin" : undefined} />
+            </button>
+          )}
           {ready && (
             <button
               type="button"
@@ -548,7 +621,14 @@ export function StageDrawer({ mobile }: { mobile: boolean }) {
 
       <div className={cn("absolute inset-0 overflow-clip", resizing && "pointer-events-none select-none")}>
         {ready ? (
-          <LiveDesktop key={activeKey} sessionId={activeKey} fill={fill} quality={quality} />
+          <LiveDesktop
+            key={activeKey}
+            sessionId={activeKey}
+            fill={fill}
+            quality={quality}
+            reconnectSeq={reconnectSeq}
+            onStateChange={handleVncStateChange}
+          />
         ) : (
           <div className="absolute inset-0 flex overflow-auto bg-[repeating-linear-gradient(45deg,#0c0d13_0_10px,#0e1017_10px_20px)] px-3 py-12">
             <div className="m-auto flex w-full max-w-[300px] flex-col items-center gap-2 rounded-xl border border-line-strong bg-elev p-4 text-center">
@@ -587,7 +667,7 @@ export function StageDrawer({ mobile }: { mobile: boolean }) {
                           toast(err?.message ?? tr("删除失败"), true);
                         }
                       }}
-                      className="grid size-7 shrink-0 place-items-center rounded-md border border-line text-tx3 hover:border-danger/40 hover:text-danger"
+                      className="grid h-[30px] w-[30px] max-sm:h-9 max-sm:w-9 shrink-0 place-items-center rounded-[7px] border border-line-strong text-tx3 hover:border-danger/40 hover:text-danger"
                     >
                       <Trash2 size={12} />
                     </button>
@@ -598,7 +678,7 @@ export function StageDrawer({ mobile }: { mobile: boolean }) {
                 type="button"
                 onClick={() => void boot()}
                 disabled={starting}
-                className="mt-1 inline-flex h-7 items-center gap-1.5 rounded-[7px] bg-amber px-3 text-[11.5px] font-semibold text-[#1c1305] disabled:opacity-60"
+                className="mt-1 inline-flex h-[30px] items-center gap-1.5 rounded-[7px] bg-amber px-3 text-[11.5px] font-semibold text-[color:var(--amber-fg)] hover:brightness-105 disabled:opacity-60"
               >
                 <Power size={13} strokeWidth={1.8} />
                 {starting ? tr("正在启动…") : tr("启动浏览器")}

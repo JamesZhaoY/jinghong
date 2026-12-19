@@ -492,8 +492,8 @@ export function VaultView() {
   return (
     <div className="grid min-h-0 flex-1 grid-cols-[196px_minmax(0,1fr)] max-[980px]:grid-cols-1 max-[980px]:grid-rows-[auto_minmax(0,1fr)]">
       <aside className="flex min-h-0 flex-col gap-2 overflow-auto border-r border-line bg-panel p-2.5 max-[980px]:overflow-visible max-[980px]:border-r-0 max-[980px]:border-b" aria-label={tr("站点筛选")}>
-        <label className="flex h-[27px] w-full flex-none items-center gap-1.5 rounded-md border border-line bg-panel2 px-2 text-tx3">
-          <Search size={13} strokeWidth={1.7} />
+        <label className="flex min-h-[28px] max-sm:h-9 w-full flex-none items-center gap-1.5 rounded-md border border-line bg-panel2 px-2 text-tx3 transition-[border-color,box-shadow] focus-within:border-accent/65 focus-within:shadow-[0_0_0_3px_var(--accent-soft)]">
+          <Search size={13} strokeWidth={1.7} className="shrink-0" />
           <input
             className="min-w-0 flex-1 bg-transparent text-[11.5px] text-tx outline-none placeholder:text-tx3"
             placeholder={tr("搜索站点")}
@@ -563,8 +563,8 @@ export function VaultView() {
             options={[{ value: "all" as const, label: tr("全部") }, ...VAULT_KINDS.map((k) => ({ value: k, label: KIND_LABEL[k] }))]}
           />
           <span className="flex-1" />
-          <label className="flex h-[27px] w-[190px] items-center gap-1.5 rounded-md border border-line bg-panel2 px-2 text-tx3">
-            <Search size={13} strokeWidth={1.7} />
+          <label className="flex min-h-[28px] max-sm:h-9 w-full sm:w-[190px] items-center gap-1.5 rounded-md border border-line bg-panel2 px-2 text-tx3 transition-[border-color,box-shadow] focus-within:border-accent/65 focus-within:shadow-[0_0_0_3px_var(--accent-soft)]">
+            <Search size={13} strokeWidth={1.7} className="shrink-0" />
             <input
               className="min-w-0 flex-1 bg-transparent text-[11.5px] text-tx outline-none placeholder:text-tx3"
               placeholder={tr("搜索标签 / 账号")}
@@ -588,8 +588,9 @@ export function VaultView() {
         )}
 
         <p className="text-[10px] text-tx3 min-[720px]:hidden">{tr("左右滑动查看凭据详情和操作")}</p>
-        <div className="min-w-0 overflow-auto rounded-[9px] border border-line bg-panel">
-          <table ref={tableRef} className="w-full table-fixed border-collapse text-left" style={{ minWidth: 820 }}>
+        <div className="min-w-0 overflow-hidden rounded-[9px] border border-line bg-panel">
+          <div className="overflow-x-auto">
+          <table ref={tableRef} className="w-full table-fixed border-collapse text-left" style={{ minWidth: 840 }}>
             <colgroup>
               <col style={{ width: "22%" }} />
               <col style={{ width: 92 }} />
@@ -597,7 +598,7 @@ export function VaultView() {
               <col style={{ width: 256 }} />
               <col style={{ width: 74 }} />
               <col style={{ width: 64 }} />
-              <col style={{ width: 80 }} />
+              <col style={{ width: 92 }} />
             </colgroup>
             <thead>
               <tr className="h-8 bg-accent/5 text-[9.5px] font-semibold tracking-[.04em] text-tx3">
@@ -720,7 +721,8 @@ export function VaultView() {
                 ))}
             </tbody>
           </table>
-          <div className="flex h-8 items-center gap-2 border-t border-line px-2.5 text-[9.5px] text-tx3">
+          </div>
+          <div className="flex min-h-8 flex-wrap items-center gap-2 border-t border-line px-2.5 py-1.5 text-[9.5px] text-tx3">
             <span>{tr("显示 {0} 条", entries.length)}</span>
             <span>·</span>
             <span>{tr("密钥值从不写入会话记录")}</span>
@@ -786,8 +788,8 @@ export function VaultView() {
           }
         >
           {form && (
-            <div className="mt-2 grid grid-cols-2 gap-2">
-              <label className="col-span-2 flex flex-col gap-1">
+            <div className="mt-2 grid grid-cols-1 gap-2 sm:grid-cols-2">
+              <label className="flex flex-col gap-1 sm:col-span-2">
                 <span className="text-[10px] text-tx3">{tr("站点")}</span>
                 <Input
                   value={form.site}
@@ -816,7 +818,7 @@ export function VaultView() {
                   options={VAULT_STATUSES.map((s) => ({ value: s, label: STATUS_LABEL[s] }))}
                 />
               </div>
-              <label className="col-span-2 flex flex-col gap-1">
+              <label className="flex flex-col gap-1 sm:col-span-2">
                 <span className="text-[10px] text-tx3">{tr("条目名称")}</span>
                 <Input
                   value={form.label}
@@ -824,7 +826,7 @@ export function VaultView() {
                   placeholder={form.kind === "bank_card" ? tr("Visa 美元主卡 / 订阅虚拟卡") : tr("主账号 / 控制台访问")}
                 />
               </label>
-              <label className="col-span-2 flex flex-col gap-1">
+              <label className="flex flex-col gap-1 sm:col-span-2">
                 <span className="text-[10px] text-tx3">
                   {form.kind === "bank_card" ? tr("持卡人姓名（可选）") : tr("账号标识")}
                 </span>
@@ -840,7 +842,7 @@ export function VaultView() {
               </label>
               {form.kind === "bank_card" ? (
                 <>
-                  <label className="col-span-2 flex flex-col gap-1">
+                  <label className="flex flex-col gap-1 sm:col-span-2">
                     <span className="flex items-center gap-1 text-[10px] text-tx3">
                       <CreditCard size={11} strokeWidth={1.7} />
                       {tr("银行卡号（保存后脱敏显示）")}
@@ -901,7 +903,7 @@ export function VaultView() {
                   </label>
                 </>
               ) : (
-                <label className="col-span-2 flex flex-col gap-1">
+                <label className="flex flex-col gap-1 sm:col-span-2">
                   <span className="text-[10px] text-tx3">
                     {form.kind === "totp" ? tr("TOTP 密钥 / otpauth:// 链接") : tr("密钥值")}
                   </span>
@@ -920,7 +922,7 @@ export function VaultView() {
                   />
                 </label>
               )}
-              <label className="col-span-2 flex flex-col gap-1">
+              <label className="flex flex-col gap-1 sm:col-span-2">
                 <span className="text-[10px] text-tx3">{tr("备注")}</span>
                 <Textarea rows={3} value={form.note} onChange={(e) => setForm({ ...form, note: e.target.value })} placeholder={tr("用途、环境、有效期等非敏感说明")} />
               </label>

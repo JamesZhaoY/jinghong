@@ -2,11 +2,20 @@
 <html lang="zh-CN" data-theme="dark">
   <head>
     <meta charset="utf-8" />
-    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+    <meta name="color-scheme" content="dark light" />
     <title>登录 · jinghong</title>
     <link rel="icon" href="/logo.svg" type="image/svg+xml" />
     <link rel="apple-touch-icon" href="/logo.svg" />
     <script>window.__JINGHONG_VERSION__ = "__APP_VERSION__";</script>
+    <script>
+      (function () {
+        try {
+          var t = localStorage.getItem("awb.theme");
+          if (t === "light" || t === "dark") document.documentElement.dataset.theme = t;
+        } catch (e) {}
+      })();
+    </script>
   </head>
   <body class="login-body">
     <div id="login-root"></div>

@@ -75,7 +75,7 @@ print("Administrator account created.")
 '
 ```
 
-In **Settings → Models → Add provider** (系统设置 → 模型配置 → 新增供应商), enter the base URL, API key, and model name. Choose the matching protocol and test the connection. The workbench supports OpenAI Chat, OpenAI Responses, Anthropic Messages, and Gemini Native. Both **Camoufox** (for browser tasks) and the **REA environment** (for JS bundle analysis, HAR inspection, and local environment reconstruction) can be installed on demand under **Settings → Version & environment** (系统设置 → 版本与环境); both are cached under `data/` so the runtime image stays slim without bundling a browser or Node.js.
+In **Settings → Models → Add provider** (系统设置 → 模型配置 → 新增供应商), enter the base URL, API key, and model name. Choose the matching protocol and test the connection. The workbench supports OpenAI Chat, OpenAI Responses, Anthropic Messages, and Gemini Native. Both **Camoucat** (for browser tasks) and the **REA environment** (for JS bundle analysis, HAR inspection, and local environment reconstruction) can be installed on demand under **Settings → Version & environment** (系统设置 → 版本与环境); both are cached under `data/` so the runtime image stays slim without bundling a browser or Node.js.
 
 ### 3. Run your first task
 
@@ -144,7 +144,7 @@ flowchart LR
 | Setting or path | Purpose |
 | --- | --- |
 | `.env` | Bind address, console port, and internal service token. See [.env.example](.env.example) for additional settings. |
-| `data/` | Databases, encryption keys, persistent runtime caches (including `camoufox_cache` and `rea_env`, reused across image rebuilds), and task files. Before migrating, stop the services and back up this directory together with `.env`. Restrict access to the backup. |
+| `data/` | Databases, encryption keys, persistent runtime caches (including `camoucat_cache` and `rea_env`, reused across image rebuilds), and task files. Before migrating, stop the services and back up this directory together with `.env`. Restrict access to the backup. |
 | `data/sandbox_root/` | The workspace on the host, including `tmp`, `workspace`, and `artifacts`. |
 | `data/app_runtime/current` | Points to the active release after an in-app update. |
 
@@ -160,7 +160,7 @@ The quick start binds the console to `127.0.0.1:10000`. Running Compose directly
 | Start services again | `./start.sh` |
 | Check for updates, apply a release, or roll back | **Settings → Version & environment** (系统设置 → 版本与环境) |
 
-**Finish active tasks and resolve pending human interventions before updating.** The updater checks whether the release is compatible with the installed images, then reloads the sandbox, gateway, and console in sequence. If a rebuild is required, check out the target release locally and run `docker compose up -d --build`.
+**Finish active tasks and resolve pending human interventions before updating.** The updater checks whether the release is compatible with the installed images, then reloads the sandbox, gateway, and console in sequence. If a rebuild is required (for example, when Docker dependencies or the Camoucat browser runtime change), check out the target release locally and run `docker compose up -d --build`. Existing local browser caches under `data/` are automatically migrated into `data/camoucat_cache` on startup; once verified ready, any leftover empty cache directory can be removed.
 
 <details>
 <summary><strong>Why does the console still show the previous UI after a rebuild?</strong></summary>
@@ -214,4 +214,4 @@ Join the **jinghong QQ Group** (`1109587710`) to share setup tips, feedback, and
 
 1. **Authorized and lawful use**: Use jinghong only on websites, APIs, and systems that you own or have explicit written authorization to test. You must comply with all applicable local and international laws, cybersecurity and privacy regulations, and target service terms (ToS). Unauthorized access, malicious scraping, bulk abuse, circumvention of security or anti-abuse controls, or any infringement of third-party rights is strictly prohibited.
 2. **No warranty and user responsibility**: This software is provided "AS IS", without warranty of any kind, express or implied, including but not limited to merchantability, fitness for a particular purpose, or non-infringement. AI-generated outputs and automated actions may make mistakes or cause unintended side effects; always review changes manually before approving external writes, credential actions, or production operations, and safeguard your `.env`, encryption keys, and `data/` directory. You assume sole responsibility for all actions and outcomes—the authors and contributors accept no liability for any direct or indirect damages, account restrictions, data loss, or legal consequences arising from the use or misuse of this project.
-3. **Open-source license and third-party components**: jinghong is released under the [MIT License](LICENSE). This project does not supply model API keys, proxy nodes, or email accounts; any integrated or on-demand third-party components (such as Camoufox and REA) remain subject to their respective licenses and terms.
+3. **Open-source license and third-party components**: jinghong is released under the [MIT License](LICENSE). This project does not supply model API keys, proxy nodes, or email accounts; any integrated or on-demand third-party components (such as Camoucat and REA) remain subject to their respective licenses and terms.

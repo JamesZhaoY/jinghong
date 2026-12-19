@@ -563,10 +563,10 @@ def test_captcha_frame_driver_validation_and_probe_sitekey_branches(
     import types
 
     for mod_name, attrs in (
-        ("camoufox", {}),
-        ("camoufox.async_api", {"AsyncCamoufox": object}),
-        ("camoufox.browser_pin", {"load_pin": lambda: None}),
-        ("camoufox.pkgman", {"camoufox_path": lambda: ""}),
+        ("camoucat", {}),
+        ("camoucat.async_api", {"AsyncCamoucat": object}),
+        ("camoucat.browser_pin", {"load_pin": lambda: None}),
+        ("camoucat.pkgman", {"camoucat_path": lambda: ""}),
         ("playwright", {}),
         (
             "playwright.async_api",

@@ -19,11 +19,11 @@
 ### 1. 缺失的既有视图与核心能力
 - **4 个一级视图缺失**：`design/prototype-v2/index.html:604-610` 的 `views` 仅映射 `home / chat / vault / settings`，Rail 上的 `space`（工作空间）、`docs`（文档管理）、`review`（待审核）、`mail`（邮箱管理）点击后全部回落到 `v-chat`。
 - **首页总览被空白对话态覆盖**：`v-home` 画成了工作台空白页，覆盖了现有 `web/js/home.js` 对接 `GET /api/overview` + `GET /api/proposals?status=pending` 的首页总览（运行中/今日/累计任务、待审核数、知识库与凭据指标、四项健康灯、待处理提案列表、部署版本）。「首页总览」与「新建任务空白态」必须独立存在。
-- **noVNC 实时画面整块缺失**：原型 `.inspector` 仅含 `执行 / 用量 / 计划`（`index.html:574`），丢失了 noVNC 画布、居中开机门控（`stagePowerGate`）及单会话多 `browser_id` 切换条（`stageInstanceBar`），与 HITL 卡片文案 *"右侧 Camoufox 画面已接管该会话"*（`index.html:434`）直接矛盾。
+- **noVNC 实时画面整块缺失**：原型 `.inspector` 仅含 `执行 / 用量 / 计划`（`index.html:574`），丢失了 noVNC 画布、居中开机门控（`stagePowerGate`）及单会话多 `browser_id` 切换条（`stageInstanceBar`），与 HITL 卡片文案 *"右侧 Camoucat 画面已接管该会话"*（`index.html:434`）直接矛盾。
 - **工作台高频控制缺失**：缺少运行中「停止」按钮（`POST /api/agent/runs/{id}/stop`）、会话内查找 `⌘F`（`chatFindbar`）、侧栏「活跃/归档」Tab、目录折叠树与拖拽归类、会话右键菜单（重命名/智能命名/置顶/归档/分窗/独立窗口/复制 ID/删除）、侧栏收起 `⌘B` 与拖拽调宽，以及 Rail 底部 4 个系统环境状态灯与 `__APP_VERSION__` 更新徽章入口。
 - **保险库与系统设置过度简化**：
   - `v-vault` 缺失站点侧栏（`/api/vault/sites`）、搜索与 4 类型分段筛选、「立即锁定」（`POST /api/vault/lock`）及二次确认 + 8 秒倒计时掩码弹窗（后端 `host/app.py:687-690` 强制 `confirm: true`）；
-  - `v-settings` 把多供应商表格（四协议、远端拉取模型清单、`max_tokens`、视觉辅助勾选、连通性测试）退化为单 Endpoint 表单，且缺少代理池全量并发测活与策略、Camoufox/REA 安装更新修复与日志、`CHANGELOG.md` 展示、账户安全（改密强度 + 会话列表与单点踢下线）。
+  - `v-settings` 把多供应商表格（四协议、远端拉取模型清单、`max_tokens`、视觉辅助勾选、连通性测试）退化为单 Endpoint 表单，且缺少代理池全量并发测活与策略、Camoucat/REA 安装更新修复与日志、`CHANGELOG.md` 展示、账户安全（改密强度 + 会话列表与单点踢下线）。
 
 ### 2. 原型中「后端不存在 / 已废弃」的虚构字段
 | 原型位置 | 原型展示 | 代码实证 | 处理建议 |
@@ -73,7 +73,7 @@
    - **对策**：未完成全量 8 视图前，Vite 先输出到独立预览目录（如 `web-next/` 挂 `/next` 路由，或在特性分支内一次迁完再原子替换 `web/`），并同步将旧静态 HTML 正则测试迁移为 API/契约或构建产物验证。
 
 4. **【P0】Vite `emptyOutDir` 布尔语义、`__APP_VERSION__` 注入与 `login.html` Chunk 隔离**
-   - Vite 的 `build.emptyOutDir` 只能是布尔值，无法“只清带 hash 文件”：`true` 会误删 `logo.svg`、`camoufox-avatar.png`、`rea-avatar.png`、`manifest.webmanifest`（必须移入 `frontend/public/`），`false` 会导致旧 hash 文件无限堆积污染 Git 与热更新包；
+   - Vite 的 `build.emptyOutDir` 只能是布尔值，无法“只清带 hash 文件”：`true` 会误删 `logo.svg`、`camoucat-avatar.png`、`rea-avatar.png`、`manifest.webmanifest`（必须移入 `frontend/public/`），`false` 会导致旧 hash 文件无限堆积污染 Git 与热更新包；
    - `host/app.py:1683-1693` 在 `/` 与 `/login` 执行 `__APP_VERSION__` 字符串替换，新入口需在 HTML 中注入 `<script>window.__JINGHONG_VERSION__="__APP_VERSION__"</script>` 供 React 读取；
    - `host/auth.py:48` 放行 `/static/` 全前缀，多页构建时 `login.html` 必须与主应用的重型 chunk（Markdown/高亮等）严格隔离。
 

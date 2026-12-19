@@ -10,7 +10,7 @@ BIND="${WORKBENCH_BIND:-127.0.0.1}"
 mkdir -p data/sandbox_root/workspace data/sandbox_root/tmp \
          data/sandbox_root/artifacts \
          data/rea_env \
-         data/camoufox_cache
+         data/camoucat_cache
 
 # Persist a stable random internal HMAC token in .env so direct `docker compose up` also shares it
 ENV_FILE="${ROOT_DIR}/.env"

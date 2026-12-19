@@ -27,6 +27,7 @@ const META: Record<string, ToolMeta> = {
   captcha_solve_external: { glyph: "❖", get label() { return tr("外部验证码服务"); } },
   mail_lease_address: { glyph: "✉", get label() { return tr("租用邮箱"); } },
   mail_wait_verification: { glyph: "🔑", get label() { return tr("等待验证码"); } },
+  mail_report_usage: { glyph: "✓", get label() { return tr("上报邮箱状态"); } },
   vault_propose_credential: { glyph: "⛁", get label() { return tr("提交凭据提案"); } },
   document_propose_archive: { glyph: "▤", get label() { return tr("提交文档提案"); } },
   source_propose_code: { glyph: "⟨/⟩", get label() { return tr("提交源码提案"); } },
@@ -128,10 +129,13 @@ export function describeTool(name: string, rawArgs: unknown): string {
       target = str(a.reason).slice(0, 36);
       break;
     case "mail_lease_address":
-      target = str(a.target_scope) || tr("受管邮箱");
+      target = str(a.site_key || a.target_scope) || tr("受管邮箱");
       break;
     case "mail_wait_verification":
       target = str(a.email);
+      break;
+    case "mail_report_usage":
+      target = [str(a.status), str(a.usage_id)].filter(Boolean).join(" · ");
       break;
     case "rea_analyze_js_bundle":
       target = str(a.input_path);

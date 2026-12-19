@@ -1142,6 +1142,76 @@ def test_agent_run_tail_and_before_round_pagination_with_redaction(env) -> None:
     assert not any(e.get("kind") == "reference_picked" for e in r_ref_prev.json()["events"])
 
 
+def test_browser_preview_dedupe_and_novnc_realtime_viewer(env, monkeypatch: pytest.MonkeyPatch) -> None:
+    client, _store, orch = env
+    run_id = "run_preview_dedupe"
+    _store.save_agent_run(run_id, title="Preview Dedupe", provider_id="p1", status="running", messages=[], events=[])
 
+    current_shot: dict[str, Any] = {
+        "image_b64": base64.b64encode(TINY_JPEG_1).decode("ascii"),
+        "url": "https://example.test/page-1",
+        "title": "Page 1",
+    }
+    emitted: list[dict[str, Any]] = []
+    monkeypatch.setattr(orch, "_broadcast", lambda ev, data: emitted.append(data) if ev == "agent_event" else None)
+
+    async def _fake_rpc(method: str, path: str, **kwargs: Any) -> dict[str, Any]:
+        if path == "health":
+            return {"browser_sessions": {f"{run_id}::default": {"running": True, "current_url": current_shot["url"]}}}
+        if path == "browser/screenshot":
+            return dict(current_shot)
+        return {"ok": True}
+
+    monkeypatch.setattr(orch.docker_mgr, "sandbox_rpc", AsyncMock(side_effect=_fake_rpc))
+
+    r1 = client.get(f"/api/agent/runs/{run_id}/browser-preview?refresh=1")
+    assert r1.status_code == 200
+    p1 = r1.json()["preview"]
+    assert p1["active"] is True
+    assert p1["has_image"] is True
+    assert len([e for e in emitted if e.get("kind") == "browser_frame"]) == 1
+
+    # Identical frame + URL + title on background refresh must NOT bump seq or spam WS browser_frame.
+    emitted.clear()
+    r2 = client.get(f"/api/agent/runs/{run_id}/browser-preview?refresh=1")
+    assert r2.status_code == 200
+    p2 = r2.json()["preview"]
+    assert p2["seq"] == p1["seq"]
+    assert p2["ts"] >= p1["ts"]
+    assert emitted == []
+
+    # Changed JPEG pixels bump seq and broadcast browser_frame immediately.
+    current_shot["image_b64"] = base64.b64encode(TINY_JPEG_2).decode("ascii")
+    r3 = client.get(f"/api/agent/runs/{run_id}/browser-preview?refresh=1")
+    assert r3.status_code == 200
+    p3 = r3.json()["preview"]
+    assert p3["seq"] > p2["seq"]
+    assert len([e for e in emitted if e.get("kind") == "browser_frame"]) == 1
+
+    # Changed URL with same pixels also bumps seq and broadcasts browser_frame immediately.
+    emitted.clear()
+    current_shot["url"] = "https://example.test/page-2"
+    r4 = client.get(f"/api/agent/runs/{run_id}/browser-preview?refresh=1")
+    assert r4.status_code == 200
+    p4 = r4.json()["preview"]
+    assert p4["seq"] > p3["seq"]
+    assert p4["url"] == "https://example.test/page-2"
+    assert len([e for e in emitted if e.get("kind") == "browser_frame"]) == 1
+
+    # Clean noVNC viewer reflects Camoucat branding and bounded progressive reconnect + visibility recovery.
+    viewer = client.get("/novnc/viewer.html")
+    assert viewer.status_code == 200
+    assert "Camoucat Live Stage" in viewer.text
+    assert "RETRY_DELAYS_MS" in viewer.text
+    assert "MAX_AUTO_RETRIES" in viewer.text
+    assert "visibilitychange" in viewer.text
+
+    # POST /api/browser/start for unknown/scratch run_id ("default") must NOT pollute _browser_frames.
+    r_scratch = client.post(
+        "/api/browser/start",
+        json={"session_id": "default::default", "run_id": "default", "browser_id": "default", "use_proxy": False},
+    )
+    assert r_scratch.status_code == 200
+    assert orch.get_browser_preview_meta("default", "default") is None
 
 

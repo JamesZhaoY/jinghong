@@ -255,7 +255,7 @@ class DockerSandboxManager:
         allow_direct_fallback: bool | None = None,
         target_site: str = "",
     ) -> dict[str, Any]:
-        """Configure a gateway proxy slot, probe its exit GeoIP, and return aligned Camoufox parameters."""
+        """Configure a gateway proxy slot, probe its exit GeoIP, and return aligned Camoucat parameters."""
         settings = self.store.get_settings()
         reg = region or settings.get("default_proxy_region") or "any"
         sid = sticky_session or uuid.uuid4().hex[:10]

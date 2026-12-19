@@ -2,7 +2,7 @@ import { tr } from "@/i18n";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { Check, ChevronDown, ChevronUp, Code2, ExternalLink, FileText, KeyRound, X } from "lucide-react";
 import { ApiError, get, post } from "@/lib/api";
-import { Pill } from "@/components/ui/primitives";
+import { Input, Pill } from "@/components/ui/primitives";
 import { useUi } from "@/stores/ui";
 import { useEvents } from "@/stores/events";
 import { toast } from "@/stores/toast";
@@ -350,7 +350,7 @@ export function ProposalCard({
             type="button"
             disabled={busy || loading}
             onClick={() => void handleApprove()}
-            className="inline-flex h-[27px] items-center gap-1 rounded-[7px] bg-teal px-2.5 text-[11px] font-semibold text-[#061b16] transition-all hover:brightness-106 disabled:opacity-50"
+            className="inline-flex h-[27px] items-center gap-1 rounded-[7px] bg-teal px-2.5 text-[11px] font-semibold text-[color:var(--teal-fg)] transition-all hover:brightness-106 disabled:opacity-50"
           >
             <Check size={12} strokeWidth={2.1} />
             {busy ? tr("处理中…") : tr("批准写入")}
@@ -358,19 +358,20 @@ export function ProposalCard({
         </div>
 
         {rejecting && (
-          <div className="flex items-center gap-1.5 border-t border-dashed border-line pt-2">
-            <input
+          <div className="flex flex-wrap items-center gap-1.5 border-t border-dashed border-line pt-2">
+            <Input
               type="text"
               value={rejectNote}
               onChange={(e) => setRejectNote(e.target.value)}
               onKeyDown={(e) => {
-                if (e.key === "Enter" && !e.nativeEvent.isComposing) {
+                if (e.nativeEvent.isComposing || e.keyCode === 229) return;
+                if (e.key === "Enter") {
                   e.preventDefault();
                   void handleReject();
                 }
               }}
               placeholder={tr("输入驳回原因（必填）…")}
-              className="h-[28px] min-w-0 flex-1 rounded-md border border-line-strong bg-bg px-2.5 text-[11px] text-tx outline-none focus:border-danger/60"
+              className="h-[28px] min-w-[160px] flex-1 text-[11px] focus:border-danger/60 focus:shadow-[0_0_0_3px_var(--red-soft)]"
             />
             <button
               type="button"

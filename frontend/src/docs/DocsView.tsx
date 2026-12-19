@@ -353,8 +353,8 @@ export function DocsView() {
         className="flex min-h-0 flex-col gap-2 overflow-auto border-r border-line bg-panel p-2.5 max-[980px]:overflow-visible max-[980px]:border-r-0 max-[980px]:border-b"
         aria-label={tr("文档站点")}
       >
-        <label className="flex h-[27px] w-full flex-none items-center gap-1.5 rounded-md border border-line bg-panel2 px-2 text-tx3">
-          <Search size={13} strokeWidth={1.7} />
+        <label className="flex min-h-[28px] max-sm:h-9 w-full flex-none items-center gap-1.5 rounded-md border border-line bg-panel2 px-2 text-tx3 transition-[border-color,box-shadow] focus-within:border-accent/65 focus-within:shadow-[0_0_0_3px_var(--accent-soft)]">
+          <Search size={13} strokeWidth={1.7} className="shrink-0" />
           <input
             className="min-w-0 flex-1 bg-transparent text-[11.5px] text-tx outline-none placeholder:text-tx3"
             placeholder={tr("搜索站点")}
@@ -395,7 +395,7 @@ export function DocsView() {
         </div>
       </aside>
 
-      <div className="flex min-h-0 flex-1 flex-col gap-3 overflow-hidden p-4 max-[720px]:p-3">
+      <div className="flex min-h-0 flex-1 flex-col gap-3 overflow-hidden p-4 max-[980px]:overflow-y-auto max-[720px]:p-3">
         <div className="flex flex-wrap items-end gap-2.5">
           <div className="min-w-0">
             <h2 className="text-[17px] font-semibold tracking-[-.01em]">{tr("文档管理")}</h2>
@@ -430,11 +430,11 @@ export function DocsView() {
           </div>
         )}
 
-        <div className="grid min-h-0 flex-1 grid-cols-[280px_minmax(0,1fr)] gap-3 max-[980px]:grid-cols-1">
-          <div className="flex min-h-0 flex-col overflow-hidden rounded-[9px] border border-line bg-panel">
+        <div className="grid min-h-0 flex-1 grid-cols-[280px_minmax(0,1fr)] gap-3 max-[980px]:flex max-[980px]:flex-none max-[980px]:flex-col">
+          <div className="flex min-h-0 flex-col overflow-hidden rounded-[9px] border border-line bg-panel max-[980px]:max-h-[220px]">
             <div className="border-b border-line p-2">
-              <label className="flex h-[27px] items-center gap-1.5 rounded-md border border-line bg-panel2 px-2 text-tx3">
-                <Search size={13} strokeWidth={1.7} />
+              <label className="flex min-h-[28px] max-sm:h-9 items-center gap-1.5 rounded-md border border-line bg-panel2 px-2 text-tx3 transition-[border-color,box-shadow] focus-within:border-accent/65 focus-within:shadow-[0_0_0_3px_var(--accent-soft)]">
+                <Search size={13} strokeWidth={1.7} className="shrink-0" />
                 <input
                   className="min-w-0 flex-1 bg-transparent text-[11.5px] text-tx outline-none placeholder:text-tx3"
                   placeholder={tr("搜索标题 / 摘要")}
@@ -470,7 +470,7 @@ export function DocsView() {
             </div>
           </div>
 
-          <div className="flex min-h-0 flex-col overflow-hidden rounded-[9px] border border-line bg-panel">
+          <div className="flex min-h-0 flex-col overflow-hidden rounded-[9px] border border-line bg-panel max-[980px]:min-h-[420px]">
             {!detail && !detailLoading && (
               <EmptyState title={tr("选择左侧文档查看正文")} desc={tr("正文以本地安全渲染方式呈现，仅支持有限 Markdown 语法。")} />
             )}
@@ -496,7 +496,7 @@ export function DocsView() {
                   </IconButton>
                 </div>
                 <div className="min-h-0 flex-1 overflow-auto">
-                  <article className="mx-auto w-full max-w-[780px] px-5 py-4 text-[12.5px] leading-[1.75] text-tx">
+                  <article className="mx-auto w-full max-w-[780px] px-3 py-4 text-[12.5px] leading-[1.75] text-tx sm:px-5">
                     <p className="mb-3 text-[10.5px] text-tx3">
                       {tr("站点")} <b className="text-tx2">{detail.site || tr("未标站点")}</b>
                       {detail.source_run_id ? (
@@ -532,7 +532,7 @@ export function DocsView() {
           }
         >
           {editor && (
-            <div className="mt-2 grid grid-cols-2 gap-2">
+            <div className="mt-2 grid grid-cols-1 gap-2 sm:grid-cols-2">
               <label className="flex flex-col gap-1">
                 <span className="text-[10px] text-tx3">{tr("站点")}</span>
                 <Input value={editor.site} onChange={(e) => setEditor({ ...editor, site: e.target.value })} placeholder="example.com" />
@@ -550,19 +550,19 @@ export function DocsView() {
                   ]}
                 />
               </div>
-              <label className="col-span-2 flex flex-col gap-1">
+              <label className="flex flex-col gap-1 sm:col-span-2">
                 <span className="text-[10px] text-tx3">{tr("标题")}</span>
                 <Input value={editor.title} onChange={(e) => setEditor({ ...editor, title: e.target.value })} placeholder={tr("例如：登录接口分析与验证流程")} />
               </label>
-              <label className="col-span-2 flex flex-col gap-1">
+              <label className="flex flex-col gap-1 sm:col-span-2">
                 <span className="text-[10px] text-tx3">{tr("摘要")}</span>
                 <Input value={editor.summary} onChange={(e) => setEditor({ ...editor, summary: e.target.value })} placeholder={tr("用一两句话概括关键发现")} />
               </label>
-              <label className="col-span-2 flex flex-col gap-1">
+              <label className="flex flex-col gap-1 sm:col-span-2">
                 <span className="text-[10px] text-tx3">{tr("标签（逗号分隔）")}</span>
                 <Input value={editor.tags} onChange={(e) => setEditor({ ...editor, tags: e.target.value })} placeholder="sign, har, register" />
               </label>
-              <label className="col-span-2 flex flex-col gap-1">
+              <label className="flex flex-col gap-1 sm:col-span-2">
                 <span className="text-[10px] text-tx3">{tr("正文（Markdown）")}</span>
                 <Textarea
                   rows={14}

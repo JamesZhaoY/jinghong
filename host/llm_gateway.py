@@ -10,6 +10,7 @@ Normalizes real-time streaming chat turns, structured Tool Calling, and remote m
 from __future__ import annotations
 
 import contextlib
+import copy
 import hashlib
 import html
 import inspect
@@ -27,6 +28,8 @@ from dataclasses import dataclass, field
 from typing import Any, Awaitable, Callable, NotRequired, TypedDict
 
 import httpx
+
+from .watchdog import SystemWatchdog, WatchdogScope, current_watchdog_scope
 
 DeltaCallback = Callable[[str], Any | Awaitable[Any]] | None
 
@@ -88,6 +91,88 @@ class ModelCatalogItem(TypedDict):
     label: str
     max_output_tokens: NotRequired[int]
     context_window: NotRequired[int]
+    reasoning_efforts: NotRequired[list[str]]
+
+
+_REASONING_EFFORT_TOKEN_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,23}$")
+_MAX_REASONING_EFFORTS = 16
+
+
+def normalize_reasoning_effort_token(raw: Any) -> str:
+    val = str(raw or "").strip().lower()
+    if not val:
+        return ""
+    if not _REASONING_EFFORT_TOKEN_RE.fullmatch(val):
+        raise ValueError(f"无效的思考强度标识：{raw}")
+    return val
+
+
+def normalize_reasoning_efforts(raw_list: Any) -> list[str]:
+    if not isinstance(raw_list, (list, tuple)):
+        return []
+    out: list[str] = []
+    for item in raw_list:
+        if isinstance(item, dict):
+            item = item.get("value") or item.get("id") or item.get("effort") or item.get("level")
+        if not isinstance(item, str):
+            continue
+        tok = item.strip().lower()
+        if tok and _REASONING_EFFORT_TOKEN_RE.fullmatch(tok) and tok not in out:
+            out.append(tok)
+        if len(out) >= _MAX_REASONING_EFFORTS:
+            break
+    return out
+
+
+def _model_reasoning_efforts(item: dict[str, Any]) -> list[str] | None:
+    """Extract provider-advertised thinking/reasoning effort options without inventing hardcoded fallbacks."""
+    caps = item.get("capabilities") if isinstance(item.get("capabilities"), dict) else {}
+    reasoning = item.get("reasoning") if isinstance(item.get("reasoning"), dict) else {}
+    thinking = item.get("thinking") if isinstance(item.get("thinking"), dict) else {}
+    limits = item.get("limits") if isinstance(item.get("limits"), dict) else {}
+
+    cap_re = caps.get("reasoning_effort")
+    cap_re_vals = (
+        cap_re.get("values") or cap_re.get("options") or cap_re.get("enum") or cap_re.get("supported")
+        if isinstance(cap_re, dict)
+        else cap_re
+    )
+    re_eff = reasoning.get("effort")
+    re_eff_vals = (
+        re_eff.get("values") or re_eff.get("options") or re_eff.get("enum") or re_eff.get("supported")
+        if isinstance(re_eff, dict)
+        else re_eff
+    )
+    candidates = (
+        item.get("reasoning_efforts"),
+        item.get("supported_reasoning_efforts"),
+        item.get("reasoning_effort_options"),
+        item.get("reasoning_effort_levels"),
+        item.get("thinking_levels"),
+        item.get("thinkingLevels"),
+        item.get("supported_thinking_levels"),
+        item.get("thinking_efforts"),
+        item.get("effort_levels"),
+        item.get("supported_efforts"),
+        reasoning.get("efforts"),
+        reasoning.get("supported_efforts"),
+        reasoning.get("levels"),
+        re_eff_vals,
+        thinking.get("levels"),
+        thinking.get("supported_levels"),
+        thinking.get("efforts"),
+        caps.get("reasoning_efforts"),
+        caps.get("supported_reasoning_efforts"),
+        caps.get("thinking_levels"),
+        caps.get("effort_levels"),
+        cap_re_vals,
+        limits.get("reasoning_efforts"),
+    )
+    for raw in candidates:
+        norm = normalize_reasoning_efforts(raw)
+        if norm:
+            return norm
+    return None
 
 
 def _coerce_pos_int(value: Any) -> int | None:
@@ -358,6 +443,8 @@ class NormalizedToolCall:
 class NormalizedLLMResponse:
     content: str = ""
     reasoning: str = ""
+    # Signed Anthropic `thinking` / `redacted_thinking` blocks required for multi-turn replay.
+    thinking_blocks: list[dict[str, Any]] = field(default_factory=list)
     tool_calls: list[NormalizedToolCall] = field(default_factory=list)
     usage: dict[str, Any] = field(default_factory=dict)
     raw_model: str = ""
@@ -672,8 +759,65 @@ class _KeyRotationPool:
 class UnifiedLLMGateway:
     """Executes streaming tool-enabled LLM turns and model discovery on the Control Plane."""
 
-    def __init__(self) -> None:
+    def __init__(self, *, watchdog: SystemWatchdog | None = None) -> None:
         self.key_pool = _KeyRotationPool()
+        self.watchdog: SystemWatchdog = watchdog if watchdog is not None else SystemWatchdog()
+
+    def _prepare_outbound_payload(
+        self,
+        *,
+        protocol: str,
+        system_prompt: str,
+        messages: list[dict[str, Any]],
+        tools: list[dict[str, Any]] | None,
+        extra_keys: list[str] | None = None,
+        target: str = "llm",
+    ) -> tuple[str, list[dict[str, Any]], list[dict[str, Any]], WatchdogScope, bool]:
+        """Run unified pre-send watchdog inspection on a deep-copied payload.
+
+        Returns `(safe_sys, safe_messages, safe_tools, active_scope, owns_scope)`.
+        """
+        existing_scope = current_watchdog_scope()
+        owns_scope = existing_scope is None
+        scope = existing_scope if existing_scope is not None else WatchdogScope()
+        extra_pairs = [(f"provider_key:{idx}", k) for idx, k in enumerate(extra_keys or []) if k]
+        known = self.watchdog.collect_known_secrets(extra_pairs=extra_pairs) if self.watchdog else extra_pairs
+        if known:
+            scope.merge_known_secrets(known)
+
+        sys_copy = str(system_prompt or "")
+        msgs_copy = copy.deepcopy(messages)
+        tools_copy = copy.deepcopy(tools or [])
+        # Non-Anthropic protocols never send `thinking_blocks` on the wire; strip them
+        # before outbound inspection so switching providers never bricks a session on
+        # historical Anthropic signed thinking blocks.
+        if not str(protocol or "").strip().lower().startswith("anthropic"):
+            for m in msgs_copy:
+                if isinstance(m, dict) and "thinking_blocks" in m:
+                    m.pop("thinking_blocks", None)
+
+        safe_bundle, _ = self.watchdog.inspect_outbound(
+            {"system_prompt": sys_copy, "messages": msgs_copy, "tools": tools_copy},
+            scope=scope,
+            target=f"{target}:{protocol}",
+            field_path="request",
+        )
+        return (
+            str(safe_bundle.get("system_prompt") or ""),
+            list(safe_bundle.get("messages") or []),
+            list(safe_bundle.get("tools") or []),
+            scope,
+            owns_scope,
+        )
+
+    @staticmethod
+    def _scrub_exc_with_scope(exc: Exception, keys: list[str], scope: WatchdogScope | None) -> Exception:
+        all_keys = list(keys)
+        if scope is not None:
+            for val in scope.snapshot_redacted_values():
+                if val not in all_keys:
+                    all_keys.append(val)
+        return _scrub_exception_keys(exc, all_keys)
 
     def _normalize_provider(self, provider: dict[str, Any]) -> dict[str, Any]:
         return {
@@ -840,6 +984,9 @@ class UnifiedLLMGateway:
                 ctx_win = _model_context_window(item)
                 if ctx_win is not None:
                     model["context_window"] = ctx_win
+                efforts = _model_reasoning_efforts(item)
+                if efforts:
+                    model["reasoning_efforts"] = efforts
                 out.append(model)
         if not out:
             raise RuntimeError("Gemini 接口未返回可用对话模型")
@@ -875,6 +1022,9 @@ class UnifiedLLMGateway:
                     ctx_win = _model_context_window(item)
                     if ctx_win is not None:
                         model["context_window"] = ctx_win
+                    efforts = _model_reasoning_efforts(item)
+                    if efforts:
+                        model["reasoning_efforts"] = efforts
                 out.append(model)
         return out
 
@@ -896,53 +1046,65 @@ class UnifiedLLMGateway:
         candidates = self.key_pool.pick_candidates(prov)
         can_rotate = len(candidates) > 1
         last_exc: Exception | None = None
-        async with httpx.AsyncClient(**self._client_kwargs(prov, timeout)) as client:
-            for idx, key in enumerate(candidates):
-                is_last = idx + 1 >= len(candidates)
-                retry_kw = {
-                    "max_attempts": (min(max_attempts, 2) if is_last else 1) if has_key_pool else max_attempts,
-                    "base_delay": base_delay,
-                }
-                attempt_prov = {**prov, "api_key": key}
-                try:
-                    if protocol == "openai_chat":
-                        res = await self._call_openai_chat(
-                            client, attempt_prov, system_prompt, messages, tools or [], **retry_kw
-                        )
-                    elif protocol == "openai_responses":
-                        res = await self._call_openai_responses(
-                            client, attempt_prov, system_prompt, messages, tools or [], **retry_kw
-                        )
-                    elif protocol == "anthropic_messages":
-                        res = await self._call_anthropic(
-                            client, attempt_prov, system_prompt, messages, tools or [], **retry_kw
-                        )
-                    elif protocol == "gemini_native":
-                        res = await self._call_gemini(
-                            client, attempt_prov, system_prompt, messages, tools or [], **retry_kw
-                        )
-                    else:
-                        raise ValueError(f"Unsupported AI provider protocol: {protocol}")
-                    self.key_pool.mark_success(prov, key)
-                    return res
-                except Exception as exc:
-                    safe_exc = _scrub_exception_keys(exc, candidates)
-                    last_exc = safe_exc
-                    rotatable, code = _extract_rotatable_error(exc)
-                    if rotatable and has_key_pool:
-                        self.key_pool.mark_failed(prov, key, code, str(safe_exc))
-                        if can_rotate and not is_last:
-                            logger.warning(
-                                "complete(%s) key #%d/%d failed (HTTP %s), rotating to next key",
-                                prov.get("name") or protocol,
-                                idx + 1,
-                                len(candidates),
-                                code or type(exc).__name__,
+        safe_sys, safe_msgs, safe_tools, active_scope, owns_scope = self._prepare_outbound_payload(
+            protocol=protocol,
+            system_prompt=system_prompt,
+            messages=messages,
+            tools=tools,
+            extra_keys=candidates,
+            target="complete",
+        )
+        try:
+            async with httpx.AsyncClient(**self._client_kwargs(prov, timeout)) as client:
+                for idx, key in enumerate(candidates):
+                    is_last = idx + 1 >= len(candidates)
+                    retry_kw = {
+                        "max_attempts": (min(max_attempts, 2) if is_last else 1) if has_key_pool else max_attempts,
+                        "base_delay": base_delay,
+                    }
+                    attempt_prov = {**prov, "api_key": key}
+                    try:
+                        if protocol == "openai_chat":
+                            res = await self._call_openai_chat(
+                                client, attempt_prov, safe_sys, safe_msgs, safe_tools, **retry_kw
                             )
-                            continue
-                    raise safe_exc from None
-        assert last_exc is not None
-        raise last_exc
+                        elif protocol == "openai_responses":
+                            res = await self._call_openai_responses(
+                                client, attempt_prov, safe_sys, safe_msgs, safe_tools, **retry_kw
+                            )
+                        elif protocol == "anthropic_messages":
+                            res = await self._call_anthropic(
+                                client, attempt_prov, safe_sys, safe_msgs, safe_tools, **retry_kw
+                            )
+                        elif protocol == "gemini_native":
+                            res = await self._call_gemini(
+                                client, attempt_prov, safe_sys, safe_msgs, safe_tools, **retry_kw
+                            )
+                        else:
+                            raise ValueError(f"Unsupported AI provider protocol: {protocol}")
+                        self.key_pool.mark_success(prov, key)
+                        return res
+                    except Exception as exc:
+                        safe_exc = self._scrub_exc_with_scope(exc, candidates, active_scope)
+                        last_exc = safe_exc
+                        rotatable, code = _extract_rotatable_error(exc)
+                        if rotatable and has_key_pool:
+                            self.key_pool.mark_failed(prov, key, code, str(safe_exc))
+                            if can_rotate and not is_last:
+                                logger.warning(
+                                    "complete(%s) key #%d/%d failed (HTTP %s), rotating to next key",
+                                    prov.get("name") or protocol,
+                                    idx + 1,
+                                    len(candidates),
+                                    code or type(exc).__name__,
+                                )
+                                continue
+                        raise safe_exc from None
+            assert last_exc is not None
+            raise last_exc
+        finally:
+            if owns_scope:
+                active_scope.clear()
 
     async def stream_complete(
         self,
@@ -964,71 +1126,83 @@ class UnifiedLLMGateway:
         candidates = self.key_pool.pick_candidates(prov)
         can_rotate = len(candidates) > 1
         last_exc: Exception | None = None
-        async with httpx.AsyncClient(**self._client_kwargs(prov, timeout)) as client:
-            for idx, key in enumerate(candidates):
-                is_last = idx + 1 >= len(candidates)
-                retry_kw = {
-                    "max_attempts": (min(max_attempts, 2) if is_last else 1) if has_key_pool else max_attempts,
-                    "base_delay": base_delay,
-                }
-                attempt_prov = {**prov, "api_key": key}
-                emitted = False
+        safe_sys, safe_msgs, safe_tools, active_scope, owns_scope = self._prepare_outbound_payload(
+            protocol=protocol,
+            system_prompt=system_prompt,
+            messages=messages,
+            tools=tools,
+            extra_keys=candidates,
+            target="stream_complete",
+        )
+        try:
+            async with httpx.AsyncClient(**self._client_kwargs(prov, timeout)) as client:
+                for idx, key in enumerate(candidates):
+                    is_last = idx + 1 >= len(candidates)
+                    retry_kw = {
+                        "max_attempts": (min(max_attempts, 2) if is_last else 1) if has_key_pool else max_attempts,
+                        "base_delay": base_delay,
+                    }
+                    attempt_prov = {**prov, "api_key": key}
+                    emitted = False
 
-                async def _wrap_text(chunk: str) -> None:
-                    nonlocal emitted
-                    if chunk:
-                        emitted = True
-                    await _emit_delta(on_text_delta, chunk)
+                    async def _wrap_text(chunk: str) -> None:
+                        nonlocal emitted
+                        if chunk:
+                            emitted = True
+                        await _emit_delta(on_text_delta, chunk)
 
-                async def _wrap_reasoning(chunk: str) -> None:
-                    nonlocal emitted
-                    if chunk:
-                        emitted = True
-                    await _emit_delta(on_reasoning_delta, chunk)
+                    async def _wrap_reasoning(chunk: str) -> None:
+                        nonlocal emitted
+                        if chunk:
+                            emitted = True
+                        await _emit_delta(on_reasoning_delta, chunk)
 
-                text_cb = _wrap_text if (can_rotate and on_text_delta) else on_text_delta
-                reason_cb = _wrap_reasoning if (can_rotate and on_reasoning_delta) else on_reasoning_delta
-                try:
-                    if protocol == "openai_chat":
-                        res = await self._stream_openai_chat(
-                            client, attempt_prov, system_prompt, messages, tools or [], text_cb, reason_cb, **retry_kw
-                        )
-                    elif protocol == "openai_responses":
-                        res = await self._stream_openai_responses(
-                            client, attempt_prov, system_prompt, messages, tools or [], text_cb, reason_cb, **retry_kw
-                        )
-                    elif protocol == "anthropic_messages":
-                        res = await self._stream_anthropic(
-                            client, attempt_prov, system_prompt, messages, tools or [], text_cb, reason_cb, **retry_kw
-                        )
-                    elif protocol == "gemini_native":
-                        res = await self._stream_gemini(
-                            client, attempt_prov, system_prompt, messages, tools or [], text_cb, reason_cb, **retry_kw
-                        )
-                    else:
-                        raise ValueError(f"Unsupported AI provider protocol: {protocol}")
-                    self.key_pool.mark_success(prov, key)
-                    return res
-                except Exception as exc:
-                    safe_exc = _scrub_exception_keys(exc, candidates)
-                    last_exc = safe_exc
-                    if emitted:
-                        raise safe_exc from None
-                    rotatable, code = _extract_rotatable_error(exc)
-                    if rotatable and has_key_pool:
-                        self.key_pool.mark_failed(prov, key, code, str(safe_exc))
-                        if can_rotate and not is_last:
-                            logger.warning(
-                                "stream_complete(%s) key #%d/%d failed before first delta (HTTP %s), rotating key",
-                                prov.get("name") or protocol,
-                                idx + 1,
-                                len(candidates),
-                                code or type(exc).__name__,
+                    text_cb = _wrap_text if (can_rotate and on_text_delta) else on_text_delta
+                    reason_cb = _wrap_reasoning if (can_rotate and on_reasoning_delta) else on_reasoning_delta
+                    try:
+                        if protocol == "openai_chat":
+                            res = await self._stream_openai_chat(
+                                client, attempt_prov, safe_sys, safe_msgs, safe_tools, text_cb, reason_cb, **retry_kw
                             )
-                            continue
-                    raise safe_exc from None
-        assert last_exc is not None
-        raise last_exc
+                        elif protocol == "openai_responses":
+                            res = await self._stream_openai_responses(
+                                client, attempt_prov, safe_sys, safe_msgs, safe_tools, text_cb, reason_cb, **retry_kw
+                            )
+                        elif protocol == "anthropic_messages":
+                            res = await self._stream_anthropic(
+                                client, attempt_prov, safe_sys, safe_msgs, safe_tools, text_cb, reason_cb, **retry_kw
+                            )
+                        elif protocol == "gemini_native":
+                            res = await self._stream_gemini(
+                                client, attempt_prov, safe_sys, safe_msgs, safe_tools, text_cb, reason_cb, **retry_kw
+                            )
+                        else:
+                            raise ValueError(f"Unsupported AI provider protocol: {protocol}")
+                        self.key_pool.mark_success(prov, key)
+                        return res
+                    except Exception as exc:
+                        safe_exc = self._scrub_exc_with_scope(exc, candidates, active_scope)
+                        last_exc = safe_exc
+                        if emitted:
+                            raise safe_exc from None
+                        rotatable, code = _extract_rotatable_error(exc)
+                        if rotatable and has_key_pool:
+                            self.key_pool.mark_failed(prov, key, code, str(safe_exc))
+                            if can_rotate and not is_last:
+                                logger.warning(
+                                    "stream_complete(%s) key #%d/%d failed before first delta (HTTP %s), rotating key",
+                                    prov.get("name") or protocol,
+                                    idx + 1,
+                                    len(candidates),
+                                    code or type(exc).__name__,
+                                )
+                                continue
+                        raise safe_exc from None
+            assert last_exc is not None
+            raise last_exc
+        finally:
+            if owns_scope:
+                active_scope.clear()
 
     async def test_provider(self, provider: dict[str, Any]) -> dict[str, Any]:
         """Verify live connectivity and structured Tool Calling capability of a custom provider."""
@@ -1090,110 +1264,122 @@ class UnifiedLLMGateway:
         candidates = self.key_pool.pick_candidates(prov)
         can_rotate = len(candidates) > 1
         last_exc: Exception | None = None
-
-        async with httpx.AsyncClient(**self._client_kwargs(prov, timeout)) as client:
-            for idx, key in enumerate(candidates):
-                is_last = idx + 1 >= len(candidates)
-                retry_kw = {
-                    "label": "Vision",
-                    "max_attempts": (min(max_attempts, 2) if is_last else 1) if has_key_pool else max_attempts,
-                    "base_delay": base_delay,
-                }
-                attempt_prov = {**prov, "api_key": key}
-                try:
-                    if protocol == "openai_chat":
-                        url, headers, body = self._build_openai_chat_request(
-                            attempt_prov, system_prompt, [{"role": "user", "content": user_prompt}], [], stream=False
-                        )
-                        last = next(m for m in body["messages"] if m["role"] == "user")
-                        last["content"] = [
-                            {"type": "text", "text": user_prompt},
-                            {"type": "image_url", "image_url": {"url": f"data:{mime};base64,{b64}"}},
-                        ]
-                        resp = await _post_with_retry(
-                            client, url, headers=headers, body=body, **{**retry_kw, "label": "Vision (OpenAI Chat)"}
-                        )
-                        res = self._parse_openai_chat_json(resp.json(), str(attempt_prov.get("model") or ""))
-                    elif protocol == "openai_responses":
-                        url, headers, body = self._build_openai_responses_request(
-                            attempt_prov, system_prompt, [{"role": "user", "content": user_prompt}], [], stream=False
-                        )
-                        body["input"] = [
-                            {
-                                "role": "user",
-                                "content": [
-                                    {"type": "input_text", "text": user_prompt},
-                                    {"type": "input_image", "image_url": f"data:{mime};base64,{b64}"},
-                                ],
-                            }
-                        ]
-                        resp = await _post_with_retry(
-                            client,
-                            url,
-                            headers=headers,
-                            body=body,
-                            **{**retry_kw, "label": "Vision (OpenAI Responses)"},
-                        )
-                        res = self._parse_openai_responses_json(resp.json(), str(attempt_prov.get("model") or ""))
-                    elif protocol == "anthropic_messages":
-                        url, headers, body = self._build_anthropic_request(
-                            attempt_prov, system_prompt, [{"role": "user", "content": user_prompt}], [], stream=False
-                        )
-                        body["messages"] = [
-                            {
-                                "role": "user",
-                                "content": [
-                                    {
-                                        "type": "image",
-                                        "source": {"type": "base64", "media_type": mime, "data": b64},
-                                    },
-                                    {"type": "text", "text": user_prompt},
-                                ],
-                            }
-                        ]
-                        resp = await _post_with_retry(
-                            client, url, headers=headers, body=body, **{**retry_kw, "label": "Vision (Anthropic)"}
-                        )
-                        res = self._parse_anthropic_json(resp.json(), str(attempt_prov.get("model") or ""))
-                    elif protocol == "gemini_native":
-                        url, headers, body = self._build_gemini_request(
-                            attempt_prov, system_prompt, [{"role": "user", "content": user_prompt}], [], stream=False
-                        )
-                        body["contents"] = [
-                            {
-                                "role": "user",
-                                "parts": [
-                                    {"text": user_prompt},
-                                    {"inlineData": {"mimeType": mime, "data": b64}},
-                                ],
-                            }
-                        ]
-                        resp = await _post_with_retry(
-                            client, url, headers=headers, body=body, **{**retry_kw, "label": "Vision (Gemini)"}
-                        )
-                        res = self._parse_gemini_json(resp.json(), str(attempt_prov.get("model") or ""))
-                    else:
-                        raise ValueError(f"Unsupported AI provider protocol: {protocol}")
-                    self.key_pool.mark_success(prov, key)
-                    return res
-                except Exception as exc:
-                    safe_exc = _scrub_exception_keys(exc, candidates)
-                    last_exc = safe_exc
-                    rotatable, code = _extract_rotatable_error(exc)
-                    if rotatable and has_key_pool:
-                        self.key_pool.mark_failed(prov, key, code, str(safe_exc))
-                        if can_rotate and not is_last:
-                            logger.warning(
-                                "vision_complete(%s) key #%d/%d failed (HTTP %s), rotating key",
-                                prov.get("name") or protocol,
-                                idx + 1,
-                                len(candidates),
-                                code or type(exc).__name__,
+        safe_sys, safe_msgs, _unused_tools, active_scope, owns_scope = self._prepare_outbound_payload(
+            protocol=protocol,
+            system_prompt=system_prompt,
+            messages=[{"role": "user", "content": user_prompt}],
+            tools=[],
+            extra_keys=candidates,
+            target="vision_complete",
+        )
+        safe_user_prompt = str((safe_msgs[0] or {}).get("content") if safe_msgs else user_prompt)
+        try:
+            async with httpx.AsyncClient(**self._client_kwargs(prov, timeout)) as client:
+                for idx, key in enumerate(candidates):
+                    is_last = idx + 1 >= len(candidates)
+                    retry_kw = {
+                        "label": "Vision",
+                        "max_attempts": (min(max_attempts, 2) if is_last else 1) if has_key_pool else max_attempts,
+                        "base_delay": base_delay,
+                    }
+                    attempt_prov = {**prov, "api_key": key}
+                    try:
+                        if protocol == "openai_chat":
+                            url, headers, body = self._build_openai_chat_request(
+                                attempt_prov, safe_sys, [{"role": "user", "content": safe_user_prompt}], [], stream=False
                             )
-                            continue
-                    raise safe_exc from None
-        assert last_exc is not None
-        raise last_exc
+                            last = next(m for m in body["messages"] if m["role"] == "user")
+                            last["content"] = [
+                                {"type": "text", "text": safe_user_prompt},
+                                {"type": "image_url", "image_url": {"url": f"data:{mime};base64,{b64}"}},
+                            ]
+                            resp = await _post_with_retry(
+                                client, url, headers=headers, body=body, **{**retry_kw, "label": "Vision (OpenAI Chat)"}
+                            )
+                            res = self._parse_openai_chat_json(resp.json(), str(attempt_prov.get("model") or ""))
+                        elif protocol == "openai_responses":
+                            url, headers, body = self._build_openai_responses_request(
+                                attempt_prov, safe_sys, [{"role": "user", "content": safe_user_prompt}], [], stream=False
+                            )
+                            body["input"] = [
+                                {
+                                    "role": "user",
+                                    "content": [
+                                        {"type": "input_text", "text": safe_user_prompt},
+                                        {"type": "input_image", "image_url": f"data:{mime};base64,{b64}"},
+                                    ],
+                                }
+                            ]
+                            resp = await _post_with_retry(
+                                client,
+                                url,
+                                headers=headers,
+                                body=body,
+                                **{**retry_kw, "label": "Vision (OpenAI Responses)"},
+                            )
+                            res = self._parse_openai_responses_json(resp.json(), str(attempt_prov.get("model") or ""))
+                        elif protocol == "anthropic_messages":
+                            url, headers, body = self._build_anthropic_request(
+                                attempt_prov, safe_sys, [{"role": "user", "content": safe_user_prompt}], [], stream=False
+                            )
+                            body["messages"] = [
+                                {
+                                    "role": "user",
+                                    "content": [
+                                        {
+                                            "type": "image",
+                                            "source": {"type": "base64", "media_type": mime, "data": b64},
+                                        },
+                                        {"type": "text", "text": safe_user_prompt},
+                                    ],
+                                }
+                            ]
+                            resp = await _post_with_retry(
+                                client, url, headers=headers, body=body, **{**retry_kw, "label": "Vision (Anthropic)"}
+                            )
+                            res = self._parse_anthropic_json(resp.json(), str(attempt_prov.get("model") or ""))
+                        elif protocol == "gemini_native":
+                            url, headers, body = self._build_gemini_request(
+                                attempt_prov, safe_sys, [{"role": "user", "content": safe_user_prompt}], [], stream=False
+                            )
+                            body["contents"] = [
+                                {
+                                    "role": "user",
+                                    "parts": [
+                                        {"text": safe_user_prompt},
+                                        {"inlineData": {"mimeType": mime, "data": b64}},
+                                    ],
+                                }
+                            ]
+                            resp = await _post_with_retry(
+                                client, url, headers=headers, body=body, **{**retry_kw, "label": "Vision (Gemini)"}
+                            )
+                            res = self._parse_gemini_json(resp.json(), str(attempt_prov.get("model") or ""))
+                        else:
+                            raise ValueError(f"Unsupported AI provider protocol: {protocol}")
+                        self.key_pool.mark_success(prov, key)
+                        return res
+                    except Exception as exc:
+                        safe_exc = self._scrub_exc_with_scope(exc, candidates, active_scope)
+                        last_exc = safe_exc
+                        rotatable, code = _extract_rotatable_error(exc)
+                        if rotatable and has_key_pool:
+                            self.key_pool.mark_failed(prov, key, code, str(safe_exc))
+                            if can_rotate and not is_last:
+                                logger.warning(
+                                    "vision_complete(%s) key #%d/%d failed (HTTP %s), rotating key",
+                                    prov.get("name") or protocol,
+                                    idx + 1,
+                                    len(candidates),
+                                    code or type(exc).__name__,
+                                )
+                                continue
+                        raise safe_exc from None
+            assert last_exc is not None
+            raise last_exc
+        finally:
+            if owns_scope:
+                active_scope.clear()
 
     @staticmethod
     def _extract_user_images(msg: dict[str, Any]) -> list[tuple[str, str]]:
@@ -1311,7 +1497,15 @@ class UnifiedLLMGateway:
                 }
                 for t in tools
             ]
+        effort = self._normalize_reasoning_effort(provider)
+        if effort:
+            body["reasoning_effort"] = "none" if effort == "off" else effort
         return url, headers, body
+
+    @staticmethod
+    def _normalize_reasoning_effort(provider: dict[str, Any]) -> str:
+        val = str(provider.get("reasoning_effort") or "").strip().lower()
+        return val if val and _REASONING_EFFORT_TOKEN_RE.fullmatch(val) else ""
 
     @staticmethod
     def _parse_openai_chat_json(data: dict[str, Any], default_model: str) -> NormalizedLLMResponse:
@@ -1529,6 +1723,9 @@ class UnifiedLLMGateway:
                 }
                 for t in tools
             ]
+        effort = self._normalize_reasoning_effort(provider)
+        if effort:
+            body["reasoning"] = {"effort": "none" if effort == "off" else effort}
         return url, headers, body
 
     @staticmethod
@@ -1657,7 +1854,7 @@ class UnifiedLLMGateway:
                     iid = str(ev.get("item_id") or "")
                     if iid in fc_map and ev.get("delta"):
                         fc_map[iid]["args"] += str(ev["delta"])
-                elif etype == "response.completed" and isinstance(ev.get("response"), dict):
+                elif etype in ("response.completed", "response.incomplete") and isinstance(ev.get("response"), dict):
                     completed_resp = ev["response"]
 
         if completed_resp is not None:
@@ -1666,6 +1863,10 @@ class UnifiedLLMGateway:
                 final_parsed.content = "".join(content_parts)
             if reasoning_parts and not final_parsed.reasoning:
                 final_parsed.reasoning = "".join(reasoning_parts)
+            if str(completed_resp.get("status") or "").lower() == "incomplete":
+                final_parsed.finish_reason = "length"
+                if not final_parsed.content.strip() and not final_parsed.tool_calls:
+                    final_parsed.empty_turn = True
             return final_parsed
 
         tcs = [
@@ -1729,6 +1930,25 @@ class UnifiedLLMGateway:
                     anth_msgs.append({"role": "user", "content": user_blocks})
             elif role == "assistant":
                 blocks: list[dict[str, Any]] = []
+                for tb in m.get("thinking_blocks") or []:
+                    if not isinstance(tb, dict):
+                        continue
+                    tb_type = tb.get("type")
+                    if tb_type == "thinking" and tb.get("signature"):
+                        blocks.append(
+                            {
+                                "type": "thinking",
+                                "thinking": str(tb.get("thinking") or ""),
+                                "signature": str(tb["signature"]),
+                            }
+                        )
+                    elif tb_type == "redacted_thinking" and tb.get("data"):
+                        blocks.append(
+                            {
+                                "type": "redacted_thinking",
+                                "data": str(tb["data"]),
+                            }
+                        )
                 if m.get("content"):
                     blocks.append({"type": "text", "text": str(m["content"])})
                 for tc in m.get("tool_calls") or []:
@@ -1771,19 +1991,66 @@ class UnifiedLLMGateway:
                 }
                 for t in tools
             ]
+        effort = self._normalize_reasoning_effort(provider)
+        model_id = str(provider.get("model") or "").strip().lower()
+        is_adaptive_claude = bool(
+            re.search(r"claude-(?:opus|sonnet)-4[-.](?:[6-9]|\d{2,})\b|claude-4[-.](?:[6-9]|\d{2,})\b", model_id)
+        )
+        if effort in ("off", "none"):
+            body["thinking"] = {"type": "disabled"}
+        elif effort:
+            budget_map = {"minimal": 1024, "low": 2048, "medium": 8192, "high": 16384, "xhigh": 24576, "max": 24576}
+            if is_adaptive_claude and effort in budget_map:
+                body["thinking"] = {"type": "adaptive"}
+                body["output_config"] = {"effort": "low" if effort == "minimal" else effort}
+            elif effort in budget_map:
+                max_tok = int(body["max_tokens"])
+                # Reserve meaningful output headroom so thinking never starves text/tool_use to 1 token.
+                reserved_output = min(2048, max(1024, max_tok // 4))
+                max_budget = max_tok - reserved_output
+                if max_budget >= 1024:
+                    body["thinking"] = {"type": "enabled", "budget_tokens": min(budget_map[effort], max_budget)}
+                elif max_tok > 1024:
+                    body["thinking"] = {"type": "enabled", "budget_tokens": max(1024, max_tok - 256)}
+            else:
+                body["output_config"] = {"effort": effort}
         return url, headers, body
+
+    @staticmethod
+    def _map_anthropic_stop_reason(raw: Any) -> str:
+        val = str(raw or "").strip().lower()
+        if val == "max_tokens":
+            return "length"
+        if val == "end_turn":
+            return "stop"
+        if val == "tool_use":
+            return "tool_calls"
+        return val
 
     @staticmethod
     def _parse_anthropic_json(data: dict[str, Any], default_model: str) -> NormalizedLLMResponse:
         texts: list[str] = []
         reasonings: list[str] = []
+        thinking_blocks: list[dict[str, Any]] = []
         tcs: list[NormalizedToolCall] = []
         for block in data.get("content") or []:
             btype = block.get("type")
             if btype == "text" and block.get("text"):
                 texts.append(block["text"])
-            elif btype == "thinking" and block.get("thinking"):
-                reasonings.append(block["thinking"])
+            elif btype == "thinking":
+                if block.get("thinking"):
+                    reasonings.append(block["thinking"])
+                sig = str(block.get("signature") or "")
+                if sig:
+                    thinking_blocks.append(
+                        {
+                            "type": "thinking",
+                            "thinking": str(block.get("thinking") or ""),
+                            "signature": sig,
+                        }
+                    )
+            elif btype == "redacted_thinking" and block.get("data"):
+                thinking_blocks.append({"type": "redacted_thinking", "data": str(block["data"])})
             elif btype == "tool_use":
                 tcs.append(
                     NormalizedToolCall(
@@ -1792,12 +2059,18 @@ class UnifiedLLMGateway:
                         arguments=_safe_parse_json_args(block.get("input")),
                     )
                 )
+        content_str = "\n".join(texts)
+        finish_reason = UnifiedLLMGateway._map_anthropic_stop_reason(data.get("stop_reason"))
+        empty_turn = bool(finish_reason == "length" and not content_str.strip() and not tcs)
         return NormalizedLLMResponse(
-            content="\n".join(texts),
+            content=content_str,
             reasoning="\n".join(reasonings),
+            thinking_blocks=thinking_blocks,
             tool_calls=tcs,
             usage=data.get("usage") or {},
             raw_model=str(data.get("model") or default_model),
+            finish_reason=finish_reason,
+            empty_turn=empty_turn,
         )
 
     async def _call_anthropic(
@@ -1839,9 +2112,11 @@ class UnifiedLLMGateway:
         url, headers, body = self._build_anthropic_request(provider, system_prompt, messages, tools, stream=True)
         content_parts: list[str] = []
         reasoning_parts: list[str] = []
+        thinking_blocks_map: dict[int, dict[str, Any]] = {}
         tool_blocks: dict[int, dict[str, Any]] = {}
         raw_model = str(provider["model"])
         usage: dict[str, Any] = {}
+        stop_reason = ""
 
         async with _stream_with_retry(
             client,
@@ -1889,6 +2164,17 @@ class UnifiedLLMGateway:
                             "name": str(cb.get("name") or ""),
                             "json_buf": "" if not initial_in else json.dumps(initial_in),
                         }
+                    elif cb.get("type") == "thinking":
+                        thinking_blocks_map[idx] = {
+                            "type": "thinking",
+                            "thinking": str(cb.get("thinking") or ""),
+                            "signature": str(cb.get("signature") or ""),
+                        }
+                    elif cb.get("type") == "redacted_thinking" and cb.get("data"):
+                        thinking_blocks_map[idx] = {
+                            "type": "redacted_thinking",
+                            "data": str(cb["data"]),
+                        }
                 elif etype == "content_block_delta":
                     idx = int(ev.get("index") or 0)
                     delta = ev.get("delta") or {}
@@ -1900,14 +2186,23 @@ class UnifiedLLMGateway:
                     elif dtype == "thinking_delta" and delta.get("thinking"):
                         th = str(delta["thinking"])
                         reasoning_parts.append(th)
+                        if idx in thinking_blocks_map and thinking_blocks_map[idx].get("type") == "thinking":
+                            thinking_blocks_map[idx]["thinking"] += th
                         await _emit_delta(on_reasoning_delta, th)
+                    elif dtype == "signature_delta" and delta.get("signature"):
+                        if idx in thinking_blocks_map and thinking_blocks_map[idx].get("type") == "thinking":
+                            thinking_blocks_map[idx]["signature"] += str(delta["signature"])
                     elif dtype == "input_json_delta" and idx in tool_blocks:
                         partial = str(delta.get("partial_json") or "")
                         if tool_blocks[idx]["json_buf"] == "{}":
                             tool_blocks[idx]["json_buf"] = ""
                         tool_blocks[idx]["json_buf"] += partial
-                elif etype == "message_delta" and ev.get("usage"):
-                    usage.update(ev["usage"])
+                elif etype == "message_delta":
+                    delta = ev.get("delta") or {}
+                    if isinstance(delta, dict) and delta.get("stop_reason"):
+                        stop_reason = str(delta["stop_reason"])
+                    if ev.get("usage"):
+                        usage.update(ev["usage"])
 
         tcs = [
             NormalizedToolCall(
@@ -1918,12 +2213,24 @@ class UnifiedLLMGateway:
             for _, tb in sorted(tool_blocks.items())
             if tb["name"]
         ]
+        thinking_blocks = [
+            tb
+            for _, tb in sorted(thinking_blocks_map.items())
+            if (tb.get("type") == "thinking" and tb.get("signature"))
+            or (tb.get("type") == "redacted_thinking" and tb.get("data"))
+        ]
+        content_str = "".join(content_parts)
+        finish_reason = self._map_anthropic_stop_reason(stop_reason)
+        empty_turn = bool(finish_reason == "length" and not content_str.strip() and not tcs)
         return NormalizedLLMResponse(
-            content="".join(content_parts),
+            content=content_str,
             reasoning="".join(reasoning_parts),
+            thinking_blocks=thinking_blocks,
             tool_calls=tcs,
             usage=usage,
             raw_model=raw_model,
+            finish_reason=finish_reason,
+            empty_turn=empty_turn,
         )
 
     # =========================================================================
@@ -2008,6 +2315,37 @@ class UnifiedLLMGateway:
                 "maxOutputTokens": resolve_max_tokens(provider),
             },
         }
+        effort = self._normalize_reasoning_effort(provider)
+        low_model = model_name.strip().lower()
+        is_gemini_3plus = bool(re.search(r"\bgemini-(?:[3-9]|\d{2,})(?:\.\d+)?(?:-|$)", low_model))
+        is_gemini_25_pro = "gemini-2.5-pro" in low_model
+        is_gemini_25_flash = "gemini-2.5-flash" in low_model
+        if effort in ("off", "none"):
+            if is_gemini_3plus:
+                body["generationConfig"]["thinkingConfig"] = {"thinkingLevel": "MINIMAL"}
+            elif is_gemini_25_pro:
+                body["generationConfig"]["thinkingConfig"] = {"thinkingBudget": 128}
+            else:
+                body["generationConfig"]["thinkingConfig"] = {"thinkingBudget": 0}
+        elif effort:
+            level_map = {
+                "minimal": "MINIMAL",
+                "low": "LOW",
+                "medium": "MEDIUM",
+                "high": "HIGH",
+                "xhigh": "HIGH",
+                "max": "HIGH",
+            }
+            budget_map = {"minimal": 512, "low": 1024, "medium": 8192, "high": 24576, "xhigh": 32768, "max": 32768}
+            if is_gemini_3plus:
+                body["generationConfig"]["thinkingConfig"] = {"thinkingLevel": level_map.get(effort, effort)}
+            elif effort in budget_map:
+                bval = budget_map[effort]
+                if is_gemini_25_flash:
+                    bval = min(bval, 24576)
+                body["generationConfig"]["thinkingConfig"] = {"thinkingBudget": bval}
+            else:
+                body["generationConfig"]["thinkingConfig"] = {"thinkingLevel": effort}
         if system_prompt:
             body["systemInstruction"] = {"parts": [{"text": system_prompt}]}
         if tools:
@@ -2050,12 +2388,18 @@ class UnifiedLLMGateway:
                         thought_signature=str(p.get("thoughtSignature") or ""),
                     )
                 )
+        content_str = "".join(texts)
+        raw_fr = str(cand.get("finishReason") or "").strip().upper()
+        finish_reason = "length" if raw_fr == "MAX_TOKENS" else ("stop" if raw_fr == "STOP" else raw_fr.lower())
+        empty_turn = bool(finish_reason == "length" and not content_str.strip() and not tcs)
         return NormalizedLLMResponse(
-            content="".join(texts),
+            content=content_str,
             reasoning="".join(reasonings),
             tool_calls=tcs,
             usage=data.get("usageMetadata") or {},
             raw_model=str(data.get("modelVersion") or default_model),
+            finish_reason=finish_reason,
+            empty_turn=empty_turn,
         )
 
     async def _call_gemini(
@@ -2100,6 +2444,7 @@ class UnifiedLLMGateway:
         tcs: list[NormalizedToolCall] = []
         usage: dict[str, Any] = {}
         raw_model = str(provider["model"])
+        raw_finish_reason = ""
 
         async with _stream_with_retry(
             client,
@@ -2135,6 +2480,8 @@ class UnifiedLLMGateway:
                 if ev.get("usageMetadata"):
                     usage = ev["usageMetadata"]
                 cand = (ev.get("candidates") or [{}])[0]
+                if cand.get("finishReason"):
+                    raw_finish_reason = str(cand["finishReason"]).strip().upper()
                 for p in (cand.get("content") or {}).get("parts") or []:
                     if p.get("thought") and p.get("text"):
                         th = str(p["text"])
@@ -2155,10 +2502,15 @@ class UnifiedLLMGateway:
                             )
                         )
 
+        content_str = "".join(content_parts)
+        finish_reason = "length" if raw_finish_reason == "MAX_TOKENS" else ("stop" if raw_finish_reason == "STOP" else raw_finish_reason.lower())
+        empty_turn = bool(finish_reason == "length" and not content_str.strip() and not tcs)
         return NormalizedLLMResponse(
-            content="".join(content_parts),
+            content=content_str,
             reasoning="".join(reasoning_parts),
             tool_calls=tcs,
             usage=usage,
             raw_model=raw_model,
+            finish_reason=finish_reason,
+            empty_turn=empty_turn,
         )

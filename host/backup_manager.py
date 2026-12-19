@@ -37,7 +37,13 @@ from typing import Any, Literal
 from .bank_card import parse_bank_card_secret, serialize_bank_card_secret
 from .budget import normalize_budget_limits
 from .document_parser import normalize_document_site
-from .llm_gateway import DEFAULT_MAX_TOKENS, resolve_max_tokens
+from .llm_gateway import (
+    DEFAULT_MAX_TOKENS,
+    normalize_reasoning_effort_token,
+    normalize_reasoning_efforts,
+    resolve_max_tokens,
+)
+from .mail_site_usage import normalize_purpose, normalize_site_key, normalize_tag_name
 from .source_params import infer_language_from_filename, normalize_source_filename
 from .state_db import (
     SUPPORTED_PROXY_PROTOCOLS,
@@ -242,6 +248,8 @@ def _provider_content_hash(
     input_price_per_1m: float,
     output_price_per_1m: float,
     is_vision: bool,
+    reasoning_effort: str = "",
+    reasoning_efforts: list[str] | None = None,
 ) -> str:
     """Hash provider configuration excluding singleton host-routing flags (``is_default`` / ``is_utility``)."""
     return _stable_hash(
@@ -258,6 +266,8 @@ def _provider_content_hash(
             "input_price_per_1m": round(float(input_price_per_1m or 0.0), 6),
             "output_price_per_1m": round(float(output_price_per_1m or 0.0), 6),
             "is_vision": bool(is_vision),
+            "reasoning_effort": normalize_reasoning_effort_token(reasoning_effort),
+            "reasoning_efforts": normalize_reasoning_efforts(reasoning_efforts),
         }
     )
 
@@ -460,6 +470,8 @@ def export_encrypted_backup(store: HostStateStore, *, password: str) -> dict[str
                         "is_default": bool(full_p.get("is_default")),
                         "is_vision": bool(full_p.get("is_vision")),
                         "is_utility": bool(full_p.get("is_utility")),
+                        "reasoning_effort": str(full_p.get("reasoning_effort") or ""),
+                        "reasoning_efforts": list(full_p.get("reasoning_efforts") or []),
                         "created_at": float(full_p.get("created_at") or 0.0),
                     }
                 )
@@ -553,6 +565,30 @@ def export_encrypted_backup(store: HostStateStore, *, password: str) -> dict[str
         # 7. Non-secret system settings
         raw_settings = store.get_settings()
         safe_settings = {k: raw_settings[k] for k in SAFE_BACKUP_KEYS if k in raw_settings}
+        # 8. Mailbox tags, tag associations, and site usage facts (never raw mailbox credentials!)
+        mail_tags_out: list[dict[str, Any]] = []
+        mail_account_tags_out: list[dict[str, Any]] = []
+        mail_site_usages_out: list[dict[str, Any]] = []
+        mail_tags_seeded = False
+        with store._lock, store._connect() as conn:
+            seeded_row = conn.execute("SELECT value FROM mail_meta WHERE key = 'tags_seeded_v1'").fetchone()
+            mail_tags_seeded = bool(seeded_row and str(seeded_row["value"] or "") == "1")
+            for r in conn.execute(
+                "SELECT id, name_norm, name, color, sort_order, is_system, created_at, updated_at FROM mail_tags ORDER BY sort_order ASC, created_at ASC"
+            ).fetchall():
+                mail_tags_out.append(dict(r))
+            for r in conn.execute(
+                "SELECT email, tag_id, created_at FROM mail_account_tags ORDER BY email ASC, tag_id ASC"
+            ).fetchall():
+                mail_account_tags_out.append(dict(r))
+            for r in conn.execute(
+                """
+                SELECT id, email, site_key, purpose, status, run_id, browser_id, lease_id, note, evidence, registered_at, created_at, updated_at
+                FROM mail_site_usages
+                ORDER BY created_at ASC, id ASC
+                """
+            ).fetchall():
+                mail_site_usages_out.append(dict(r))
         now = time.time()
 
     payload = {
@@ -565,6 +601,10 @@ def export_encrypted_backup(store: HostStateStore, *, password: str) -> dict[str
         "browser_profiles": profiles_out,
         "proxies": proxies_out,
         "settings": safe_settings,
+        "mail_tags": mail_tags_out,
+        "mail_tags_seeded": mail_tags_seeded,
+        "mail_account_tags": mail_account_tags_out,
+        "mail_site_usages": mail_site_usages_out,
     }
     bundle = seal_backup_payload(payload, pw)
 
@@ -1107,7 +1147,17 @@ def import_encrypted_backup(
         raise ValueError("恢复模式仅支持 merge（合并）或 replace（覆盖）")
     payload = unseal_backup_payload(bundle, password)
 
-    for list_section in ("providers", "vault_entries", "documents", "sources", "browser_profiles", "proxies"):
+    for list_section in (
+        "providers",
+        "vault_entries",
+        "documents",
+        "sources",
+        "browser_profiles",
+        "proxies",
+        "mail_tags",
+        "mail_account_tags",
+        "mail_site_usages",
+    ):
         sec_val = payload.get(list_section)
         if sec_val is not None and not isinstance(sec_val, list):
             raise ValueError(f"备份包结构损坏：{list_section} 必须为数组")
@@ -1221,6 +1271,13 @@ def import_encrypted_backup(
                     else:
                         ekeys = parse_api_keys(plain_ep_sec)
                         ehdrs = store._json_load(r["extra_headers_json"], {})
+                        r_keys = r.keys() if hasattr(r, "keys") else ()
+                        e_effort = str(r["reasoning_effort"] or "") if "reasoning_effort" in r_keys else ""
+                        e_efforts = (
+                            normalize_reasoning_efforts(store._json_load(r["reasoning_efforts_json"], []))
+                            if "reasoning_efforts_json" in r_keys
+                            else []
+                        )
                         ehash = _provider_content_hash(
                             name=str(r["name"] or ""),
                             protocol=str(r["protocol"] or ""),
@@ -1234,6 +1291,8 @@ def import_encrypted_backup(
                             input_price_per_1m=float(r["input_price_per_1m"] or 0.0),
                             output_price_per_1m=float(r["output_price_per_1m"] or 0.0),
                             is_vision=bool(r["is_vision"]),
+                            reasoning_effort=e_effort,
+                            reasoning_efforts=e_efforts,
                         )
                     existing_provs_by_id[epid] = ehash
                     meta_k = (
@@ -1281,6 +1340,10 @@ def import_encrypted_backup(
                     want_vision = bool(p.get("is_vision"))
                     want_utility = bool(p.get("is_utility"))
                     want_default = bool(p.get("is_default"))
+                    p_efforts = normalize_reasoning_efforts(p.get("reasoning_efforts"))
+                    p_effort = normalize_reasoning_effort_token(p.get("reasoning_effort"))
+                    if p_effort and p_efforts and p_effort not in p_efforts:
+                        p_effort = ""
 
                     phash = _provider_content_hash(
                         name=p_name,
@@ -1295,6 +1358,8 @@ def import_encrypted_backup(
                         input_price_per_1m=clean_in_p,
                         output_price_per_1m=clean_out_p,
                         is_vision=want_vision,
+                        reasoning_effort=p_effort,
+                        reasoning_efforts=p_efforts,
                     )
                     meta_k = (p_proto.lower(), p_base.lower(), p_model.lower(), p_name.lower())
 
@@ -1361,8 +1426,9 @@ def import_encrypted_backup(
                             id, name, protocol, base_url, model, extra_headers_json,
                             proxy_url, temperature, max_tokens, context_window,
                             input_price_per_1m, output_price_per_1m,
-                            is_vision, is_utility, is_default, created_at
-                        ) VALUES (?, ?, ?, ?, ?, ?, ?, 0.0, ?, ?, ?, ?, ?, ?, ?, ?)
+                            is_vision, is_utility, is_default, reasoning_effort,
+                            reasoning_efforts_json, created_at
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, 0.0, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                         """,
                         (
                             target_pid,
@@ -1379,6 +1445,8 @@ def import_encrypted_backup(
                             1 if want_vision else 0,
                             make_util,
                             make_def,
+                            p_effort,
+                            json.dumps(p_efforts, ensure_ascii=False),
                             p_created,
                         ),
                     )
@@ -2114,6 +2182,307 @@ def import_encrypted_backup(
                 saved_settings = payload.get("settings")
                 if isinstance(saved_settings, dict) and saved_settings:
                     _apply_safe_settings(staged_secrets, saved_settings)
+
+                # --- 7b. Mailbox Tags & Site Usages (backward-compatible: skip if legacy backup lacks keys) ---
+                has_mail_tags_sec = isinstance(payload.get("mail_tags"), list)
+                has_mail_links_sec = isinstance(payload.get("mail_account_tags"), list)
+                has_mail_usages_sec = isinstance(payload.get("mail_site_usages"), list)
+                if mode == "replace" and has_mail_tags_sec:
+                    stage_conn.execute("DELETE FROM mail_account_tags")
+                    stage_conn.execute("DELETE FROM mail_tags")
+                    src_seeded = bool(payload.get("mail_tags_seeded"))
+                    has_nonempty_tags = any(isinstance(t, dict) and str(t.get("name") or "").strip() for t in (payload.get("mail_tags") or []))
+                    if src_seeded or has_nonempty_tags:
+                        stage_conn.execute("INSERT OR REPLACE INTO mail_meta (key, value) VALUES ('tags_seeded_v1', '1')")
+                    else:
+                        stage_conn.execute("DELETE FROM mail_meta WHERE key = 'tags_seeded_v1'")
+                if mode == "replace" and has_mail_usages_sec:
+                    stage_conn.execute("DELETE FROM mail_site_usages")
+
+                tag_id_map: dict[str, str] = {}
+                if has_mail_tags_sec:
+                    existing_tags_by_norm = {
+                        str(r["name_norm"]): str(r["id"])
+                        for r in stage_conn.execute("SELECT id, name_norm FROM mail_tags").fetchall()
+                    }
+                    existing_tag_ids = set(existing_tags_by_norm.values())
+                    for t in payload.get("mail_tags") or []:
+                        if not isinstance(t, dict):
+                            continue
+                        raw_tid = str(t.get("id") or "").strip()
+                        _, clean_tid = _sanitize_record_id(raw_tid, "mtag", hex_len=10)
+                        orig_tid = clean_tid if raw_tid else ""
+                        try:
+                            t_norm, t_name = normalize_tag_name(str(t.get("name") or ""))
+                        except ValueError:
+                            continue
+                        if not t_name or not t_norm:
+                            continue
+                        if t_norm in existing_tags_by_norm:
+                            if raw_tid:
+                                tag_id_map[raw_tid] = existing_tags_by_norm[t_norm]
+                            if orig_tid:
+                                tag_id_map[orig_tid] = existing_tags_by_norm[t_norm]
+                            continue
+                        target_tid = orig_tid if (orig_tid and orig_tid not in existing_tag_ids) else f"mtag_{uuid.uuid4().hex[:10]}"
+                        t_color = str(t.get("color") or "slate").strip().lower()
+                        if t_color not in ("slate", "blue", "teal", "emerald", "amber", "orange", "rose", "violet"):
+                            t_color = "slate"
+                        stage_conn.execute(
+                            """
+                            INSERT INTO mail_tags (id, name_norm, name, color, sort_order, is_system, created_at, updated_at)
+                            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                            """,
+                            (
+                                target_tid,
+                                t_norm,
+                                t_name[:40],
+                                t_color,
+                                _safe_int(t.get("sort_order"), "mail_tag.sort_order", 0),
+                                1 if t.get("is_system") else 0,
+                                _safe_float(t.get("created_at"), "mail_tag.created_at", now) or now,
+                                _safe_float(t.get("updated_at"), "mail_tag.updated_at", now) or now,
+                            ),
+                        )
+                        existing_tags_by_norm[t_norm] = target_tid
+                        existing_tag_ids.add(target_tid)
+                        if raw_tid:
+                            tag_id_map[raw_tid] = target_tid
+                        if orig_tid:
+                            tag_id_map[orig_tid] = target_tid
+
+                if has_mail_links_sec:
+                    valid_tag_ids = {
+                        str(r["id"]) for r in stage_conn.execute("SELECT id FROM mail_tags").fetchall()
+                    }
+                    for lnk in payload.get("mail_account_tags") or []:
+                        if not isinstance(lnk, dict):
+                            continue
+                        em = str(lnk.get("email") or "").strip().lower()
+                        raw_tid = str(lnk.get("tag_id") or "").strip()
+                        mapped_tid = tag_id_map.get(raw_tid, raw_tid)
+                        if not em or mapped_tid not in valid_tag_ids:
+                            continue
+                        stage_conn.execute(
+                            "INSERT OR IGNORE INTO mail_account_tags (email, tag_id, created_at) VALUES (?, ?, ?)",
+                            (em, mapped_tid, _safe_float(lnk.get("created_at"), "mail_account_tag.created_at", now) or now),
+                        )
+
+                if has_mail_usages_sec:
+                    existing_usages_by_id: dict[str, dict[str, Any]] = {
+                        str(r["id"]): dict(r)
+                        for r in stage_conn.execute(
+                            "SELECT id, email, site_key, purpose, status, note, evidence, registered_at, updated_at FROM mail_site_usages"
+                        ).fetchall()
+                    }
+                    existing_usage_ids = set(existing_usages_by_id.keys())
+                    normalized_usages: list[dict[str, Any]] = []
+                    for u in payload.get("mail_site_usages") or []:
+                        if not isinstance(u, dict):
+                            continue
+                        raw_uid = str(u.get("id") or "").strip()
+                        _, clean_uid = _sanitize_record_id(raw_uid, "musg", hex_len=12)
+                        orig_uid = clean_uid if raw_uid else ""
+                        em = str(u.get("email") or "").strip().lower()
+                        raw_sk = str(u.get("site_key") or "").strip()
+                        sk = normalize_site_key(raw_sk)
+                        purp = normalize_purpose(str(u.get("purpose") or "register"))
+                        st = str(u.get("status") or "unknown").strip().lower()
+                        u_note = str(u.get("note") or "")[:300]
+                        u_ev = str(u.get("evidence") or "")[:500]
+                        u_reg_at = (
+                            _safe_float(u.get("registered_at"), "mail_site_usage.registered_at", None)
+                            if u.get("registered_at") is not None
+                            else None
+                        )
+                        u_cre_at = _safe_float(u.get("created_at"), "mail_site_usage.created_at", now) or now
+                        u_upd_at = _safe_float(u.get("updated_at"), "mail_site_usage.updated_at", now) or now
+                        if not em or not sk or st not in ("reserved", "registered", "unknown", "failed"):
+                            continue
+                        normalized_usages.append(
+                            {
+                                "orig_uid": orig_uid,
+                                "em": em,
+                                "sk": sk,
+                                "purp": purp,
+                                "st": st,
+                                "note": u_note,
+                                "ev": u_ev,
+                                "reg_at": u_reg_at,
+                                "cre_at": u_cre_at,
+                                "upd_at": u_upd_at,
+                                "run_id": str(u.get("run_id") or "") or None,
+                                "browser_id": str(u.get("browser_id") or "") or None,
+                                "lease_id": str(u.get("lease_id") or "") or None,
+                            }
+                        )
+
+                    # Two-pass merge:
+                    # Pass 1 applies all existing-ID UPDATEs first (e.g. `reserved -> failed`),
+                    # freeing active unique slots BEFORE Pass 2 inserts new retry records (`registered`).
+                    pending_inserts: list[dict[str, Any]] = []
+                    for item in normalized_usages:
+                        orig_uid = item["orig_uid"]
+                        em = item["em"]
+                        sk = item["sk"]
+                        purp = item["purp"]
+                        st = item["st"]
+                        u_note = item["note"]
+                        u_ev = item["ev"]
+                        u_reg_at = item["reg_at"]
+                        u_upd_at = item["upd_at"]
+                        if mode == "merge" and orig_uid and orig_uid in existing_usages_by_id:
+                            cur_u = existing_usages_by_id[orig_uid]
+                            cur_em = str(cur_u["email"] or "").strip().lower()
+                            cur_sk = str(cur_u["site_key"] or "").strip().lower()
+                            cur_purp = str(cur_u["purpose"] or "register").strip().lower()
+                            cur_st = str(cur_u["status"] or "unknown").strip().lower()
+                            cur_note = str(cur_u.get("note") or "")
+                            cur_ev = str(cur_u.get("evidence") or "")
+                            cur_reg_at = float(cur_u["registered_at"]) if cur_u.get("registered_at") is not None else None
+                            cur_upd_at = float(cur_u.get("updated_at") or 0.0)
+                            if (cur_em, cur_sk, cur_purp) != (em, sk, purp):
+                                conflicts.append(
+                                    {
+                                        "kind": "mail_site_usage",
+                                        "reason": "id_content_diverged",
+                                        "original_id": orig_uid,
+                                        "existing_id": orig_uid,
+                                        "restored_id": "",
+                                        "site": sk,
+                                        "title": f"{em} ({purp})",
+                                    }
+                                )
+                                continue
+                            if (cur_st, cur_note, cur_ev, cur_reg_at) == (st, u_note, u_ev, u_reg_at):
+                                continue
+                            # Monotonic state merge precedence:
+                            # reserved -> {unknown, failed, registered}; unknown -> registered
+                            safe_upgrade = (
+                                (cur_st == "reserved" and st in ("unknown", "failed", "registered"))
+                                or (cur_st == "unknown" and st == "registered")
+                            )
+                            if safe_upgrade:
+                                next_note = u_note or cur_note
+                                next_ev = u_ev or cur_ev
+                                next_reg_at = u_reg_at if u_reg_at is not None else (cur_reg_at if cur_reg_at is not None else (now if st == "registered" else None))
+                                next_upd_at = max(cur_upd_at, u_upd_at)
+                                stage_conn.execute(
+                                    """
+                                    UPDATE mail_site_usages
+                                    SET status = ?, note = ?, evidence = ?, registered_at = ?, updated_at = ?
+                                    WHERE id = ?
+                                    """,
+                                    (st, next_note, next_ev, next_reg_at, next_upd_at, orig_uid),
+                                )
+                                existing_usages_by_id[orig_uid] = {
+                                    **cur_u,
+                                    "status": st,
+                                    "note": next_note,
+                                    "evidence": next_ev,
+                                    "registered_at": next_reg_at,
+                                    "updated_at": next_upd_at,
+                                }
+                                continue
+                            if cur_st == st and u_upd_at > cur_upd_at:
+                                next_note = u_note or cur_note
+                                next_ev = u_ev or cur_ev
+                                next_reg_at = u_reg_at if u_reg_at is not None else cur_reg_at
+                                stage_conn.execute(
+                                    """
+                                    UPDATE mail_site_usages
+                                    SET note = ?, evidence = ?, registered_at = ?, updated_at = ?
+                                    WHERE id = ?
+                                    """,
+                                    (next_note, next_ev, next_reg_at, u_upd_at, orig_uid),
+                                )
+                                existing_usages_by_id[orig_uid] = {
+                                    **cur_u,
+                                    "note": next_note,
+                                    "evidence": next_ev,
+                                    "registered_at": next_reg_at,
+                                    "updated_at": u_upd_at,
+                                }
+                                continue
+                            # Contradictory or regressive state: keep existing record and explicitly surface conflict.
+                            if cur_st != st or (u_note != cur_note and u_note) or (u_ev != cur_ev and u_ev):
+                                conflicts.append(
+                                    {
+                                        "kind": "mail_site_usage",
+                                        "reason": "state_conflict",
+                                        "original_id": orig_uid,
+                                        "existing_id": orig_uid,
+                                        "restored_id": "",
+                                        "site": sk,
+                                        "title": f"{em} ({purp}: {cur_st} vs {st})",
+                                    }
+                                )
+                            continue
+                        pending_inserts.append(item)
+
+                    for item in pending_inserts:
+                        orig_uid = item["orig_uid"]
+                        em = item["em"]
+                        sk = item["sk"]
+                        purp = item["purp"]
+                        st = item["st"]
+                        u_note = item["note"]
+                        u_ev = item["ev"]
+                        u_reg_at = item["reg_at"]
+                        u_cre_at = item["cre_at"]
+                        u_upd_at = item["upd_at"]
+                        target_uid = orig_uid if (orig_uid and orig_uid not in existing_usage_ids) else f"musg_{uuid.uuid4().hex[:12]}"
+                        try:
+                            stage_conn.execute(
+                                """
+                                INSERT INTO mail_site_usages
+                                    (id, email, site_key, purpose, status, run_id, browser_id, lease_id, note, evidence, registered_at, created_at, updated_at)
+                                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                                """,
+                                (
+                                    target_uid,
+                                    em,
+                                    sk,
+                                    purp,
+                                    st,
+                                    item["run_id"],
+                                    item["browser_id"],
+                                    item["lease_id"],
+                                    u_note,
+                                    u_ev,
+                                    u_reg_at,
+                                    u_cre_at,
+                                    u_upd_at,
+                                ),
+                            )
+                            existing_usage_ids.add(target_uid)
+                            existing_usages_by_id[target_uid] = {
+                                "id": target_uid,
+                                "email": em,
+                                "site_key": sk,
+                                "purpose": purp,
+                                "status": st,
+                                "note": u_note,
+                                "evidence": u_ev,
+                                "registered_at": u_reg_at,
+                                "updated_at": u_upd_at,
+                            }
+                        except sqlite3.IntegrityError as exc:
+                            if mode == "replace":
+                                raise ValueError(
+                                    f"备份包中存在重复或冲突的邮箱站点占用记录：{em} @ {sk} ({purp})"
+                                ) from exc
+                            conflicts.append(
+                                {
+                                    "kind": "mail_site_usage",
+                                    "reason": "active_usage_exists",
+                                    "original_id": orig_uid,
+                                    "existing_id": "",
+                                    "restored_id": "",
+                                    "site": sk,
+                                    "title": f"{em} ({purp})",
+                                }
+                            )
 
                 # --- 8. Synchronize Dangling Historical References, THEN Prune Orphan Executions ---
                 updated_references = _sync_associated_references_in_conn(
