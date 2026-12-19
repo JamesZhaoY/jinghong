@@ -3,6 +3,41 @@
 本文件记录 `jinghong` 的版本变更。每次发布同时在 GitHub Releases 打标签，
 应用内的「版本与环境 → 版本更新日志」会读取本文件。
 
+## v1.8.0 · 2026-12-19
+
+**系统看门狗安全边界、飞书/Lark 交互式卡片远程审批、邮箱标签与站点注册防重复、全量切换 Camoucat 浏览器内核、动态思考强度选择、小屏预览实时同步与全局桌面/移动端 UI 升级**
+
+> **升级提示**：本版本包含沙盒基础镜像与浏览器运行时升级（`camoucat>=0.5.12`），需在宿主机执行 `git pull && docker compose up -d --build` 重建镜像；启动后会自动将 `data/` 下已有的旧浏览器缓存零拷贝迁移至 `data/camoucat_cache`，无需重复下载。
+
+### 新增
+
+- **系统看门狗安全边界（[host/watchdog/](host/watchdog/)、[frontend/src/settings/WatchdogTab.tsx](frontend/src/settings/WatchdogTab.tsx)）**：
+  - 全链路覆盖出站敏感值占位与精确目标还原绑定、图像 data-URI 载荷边界分离扫描、所有外部工具输出统一入站来源隔离标记、基于页面上下文/表单字段/动作类型的支付与安全配置门禁，以及带降级状态显式感知的专用审计账本。
+  - 与 Anthropic 签名思考块（`thinking_blocks`）全链路协同：编排层与网关层采用一致检测口径，在写入消息历史与执行工具前完成策略校验，避免策略冲突时破坏签名校验或残留异常会话历史。
+- **飞书 / Lark 自建应用交互式卡片与长连接远程审批（[host/feishu_app.py](host/feishu_app.py)、[host/remote_approval.py](host/remote_approval.py)、[host/notifications.py](host/notifications.py)、[frontend/src/settings/NotificationsTab.tsx](frontend/src/settings/NotificationsTab.tsx)）**：
+  - 支持飞书 / Lark 自建应用 WebSocket 长连接与交互式审批卡片，可在聊天窗口直接审批单次高风险授权、选择多选/单选人工介入项或提交验证码；支持成员白名单校验、群聊禁用匿名网页审批入口、参数错误原卡片保留重试以及旧版 `websockets` 参数兼容。
+  - 统一桌面端、移动端网页与飞书卡片的风险说明、目标与授权范围展示，并将运行时临时敏感值一并纳入外部通知脱敏源；切换飞书 App ID 或区域时自动清理旧回调凭据并同步前端状态。
+- **邮箱自定义标签与站点注册防重复状态机（[host/mail_site_usage.py](host/mail_site_usage.py)、[host/maildesk_bridge.py](host/maildesk_bridge.py)、[host/state_db.py](host/state_db.py)、[frontend/src/mail/MailTagsAndUsage.tsx](frontend/src/mail/MailTagsAndUsage.tsx)）**：
+  - 新增多标签管理（创建、重命名、删除、批量打标/移除、按标签筛选），独立于原有备注字段。
+  - 新增跨会话/跨进程事务化站点使用记录（`reserved` / `registered` / `unknown` / `failed`），接入 `lease_address`、`/api/mail/lease` 与沙盒脚本 `mail/report-usage` 桥接：本地池优先分配、自动创建与指定邮箱均强制唯一性、两阶段所有权核验防并发误删、`registered` 终态仅允许操作员显式更正并记入审计、同步接入加密备份与合并冲突明细。
+- **动态模型思考强度选择（[host/llm_gateway.py](host/llm_gateway.py)、[host/backup_manager.py](host/backup_manager.py)、[frontend/src/settings/ProvidersTab.tsx](frontend/src/settings/ProvidersTab.tsx)）**：
+  - 从供应商模型元数据动态识别支持的思考强度列表（`reasoning_efforts`），在模型配置中按需选择并透传至对应协议，同步纳入加密备份导出、恢复与内容哈希校验。
+
+### 优化与修复
+
+- **全仓库彻底切换至 Camoucat 浏览器内核（[host/camoucat_provisioner.py](host/camoucat_provisioner.py)、[sandbox/camoucat_driver.py](sandbox/camoucat_driver.py)、[compose.yaml](compose.yaml)、[docker/Dockerfile.sandbox](docker/Dockerfile.sandbox)）**：
+  - 全面适配 `camoucat>=0.5.12` 与 `camoucore` 指纹模型预热，统一路由 `/api/system/camoucat/*`、数据卷 `./data/camoucat_cache`、模块名、测试、静态 Demo 与中英文文档；内置一次性旧浏览器缓存零拷贝自动迁移与跨版本自动锁定。
+- **浏览器小屏预览与 noVNC 实时画面同步升级（[frontend/src/chat/MiniBrowserCard.tsx](frontend/src/chat/MiniBrowserCard.tsx)、[frontend/src/stage/StageDrawer.tsx](frontend/src/stage/StageDrawer.tsx)、[frontend/src/stage/LiveDesktop.tsx](frontend/src/stage/LiveDesktop.tsx)、[host/agent_orchestrator.py](host/agent_orchestrator.py)、[host/app.py](host/app.py)）**：
+  - 后端预览缩略帧提质至 `quality=62` 并引入 SHA-1 帧内容去重（画面与 URL 未变时不重复推帧下载），真实会话开机后即时抓取首帧。
+  - 小屏预览卡片升级为双缓冲无闪烁换帧（跨会话隔离）、`16:10` 清晰视窗与自适应实时自动同步（滚出视口、隐藏标签页或打开 noVNC 抽屉时自动暂停，关闭 noVNC 后瞬时回刷）。
+  - 实时画面抽屉接入事件流生命周期实时同步、工具栏实时 VNC 连接状态灯、动态最新 URL 展示与一键重连；`/novnc/viewer.html` 支持有界渐进快速重连（`500ms → 5s`）与前台自动恢复。
+- **全局桌面与移动端 UI 统一与细节优化（[frontend/src/styles/tokens.css](frontend/src/styles/tokens.css)、[frontend/src/components/ui/primitives.tsx](frontend/src/components/ui/primitives.tsx)、[frontend/src/components/ui/Dialog.tsx](frontend/src/components/ui/Dialog.tsx)）**：
+  - 统一深浅主题、下拉框、输入框、按钮、弹窗及表格样式，完善 `390×844` 移动端窄屏兼容（零横向溢出），优化模型配置中的辅助能力标签交互与审计日志中文映射。
+
+### 测试
+
+- 新增 `tests/test_watchdog.py`、`tests/test_feishu_app.py`、`tests/test_mail_tags_and_site_usage.py`、`tests/test_hitl_notification_privacy.py`、`tests/test_review_regressions.py` 及前端 Vitest 用例；全量后端 **778 项 `pytest`**、前端 **30 项 Vitest**、TypeScript/Vite/Demo 构建、多轮独立安全复审（0 issues）及真机桌面/移动端 E2E 回归全部通过。
+
 ## v1.7.6 · 2026-12-19
 
 **九大工作台核心能力升级、模型真实上下文窗口识别、事务化端到端加密备份恢复与前端按需加载分包优化**
@@ -12,7 +47,7 @@
 - **源码管理全生命周期工程化闭环（[host/source_runner.py](host/source_runner.py)、[host/source_params.py](host/source_params.py)、[host/state_db.py](host/state_db.py)、[frontend/src/sources/SourcesView.tsx](frontend/src/sources/SourcesView.tsx)）**：
   - 沙盒运行时桥接新增会话级最小权限保险库读取（`jh.get_credential`，仅限显式授权条目且实时日志自动脱敏）、凭据沉淀（`jh.save_credential`，支持审批提案或授权直存）与结构化产出上报（`jh.emit_output`，一键导出 JSON / CSV）。
   - 支持定时 Cron 周期调度（`schedule_params` 静态密文存储，列表接口严格剥离防泄露）、自动保存 `source_revisions` 历史快照（支持行级代码 Diff 与一键回滚）、AI 提案 `source_id` 原地版本升级以及报错日志一键「交给 AI 诊断修复」。
-- **持久化加密浏览器环境档案与网络协议检索（[sandbox/camoufox_driver.py](sandbox/camoufox_driver.py)、[sandbox/server.py](sandbox/server.py)、[frontend/src/stage/StageDrawer.tsx](frontend/src/stage/StageDrawer.tsx)）**：
+- **持久化加密浏览器环境档案与网络协议检索（[sandbox/camoucat_driver.py](sandbox/camoucat_driver.py)、[sandbox/server.py](sandbox/server.py)、[frontend/src/stage/StageDrawer.tsx](frontend/src/stage/StageDrawer.tsx)）**：
   - 新增 `browser_profiles` 加密存储 Cookie 与 `localStorage`，支持跨任务一键挂载免重复登录及实时画面顶栏一键归档当前登录态。
   - 新增 `browser_search_network` 网络抓包检索工具，支持按 URL / 状态码 / Header / 响应体关键字定位请求、追踪动态 Token 首次签发响应并直接导出 `curl` 与 `requests` 协议代码模板。
 - **站点历史经验自动挂载与出口风控画像（[host/state_db.py](host/state_db.py)、[host/agent_orchestrator.py](host/agent_orchestrator.py)、[frontend/src/chat/Thread.tsx](frontend/src/chat/Thread.tsx)、[frontend/src/settings/ProxiesTab.tsx](frontend/src/settings/ProxiesTab.tsx)）**：
@@ -52,7 +87,7 @@
   - 前端事件 Store 拆分为 `types` / `parsers` / `reducer` / `replay` 模块并统一实时流与历史回放归约口径；接入 Vitest 单元测试至 GitHub Actions CI。
   - 升级计划真实完成度口径与交付物卡片、全局 `⌘K` 会话跨轮检索、以及审批弹窗实时 Diff 预览。
 - **社区贡献 PR #1–#8 审查加固合入（感谢 @waw666waw666）**：
-  - **PR #1**：Camoufox 浏览器镜像下载支持 HTTP Range 断点续传与断流重试（加固 Range 校验、防截断与原子落盘）。
+  - **PR #1**：Camoucat 浏览器镜像下载支持 HTTP Range 断点续传与断流重试（加固 Range 校验、防截断与原子落盘）。
   - **PR #2**：兼容 `api.wdmail.top` 等 HTML 形态 iCloud 转发取件链接（加固线性 HTML 解析与取件安全边界）。
   - **PR #3**：全站自定义 Select / Checkbox、主题细滚动条与浅色主题主按钮对比度统一（加固 IME / ARIA / Tab / 禁用态与焦点对比度）。
   - **PR #4**：实时画面分屏支持拖拽调宽与 `@container` 窄列防挤压布局（加固叠层层级、外部点击、Lightbox Portal 与无障碍清理）。
@@ -97,8 +132,8 @@
 
 ### 新增
 
-- **单浏览器实例默认复用与原生多标签页管理（[sandbox/camoufox_driver.py](sandbox/camoufox_driver.py)、[sandbox/server.py](sandbox/server.py)、[host/agent_orchestrator.py](host/agent_orchestrator.py)）**：
-  - `browser_open_session` 与 `/api/browser/start` 默认 `reset=False`：当当前会话的 Camoufox 浏览器已在运行且代理/地理配置兼容时直接复用现有实例，保留所有已打开标签页、Cookie 与登录态，不再因跨站取数重建浏览器；仅在显式传 `reset=True` 或代理/地理环境变更时重建。
+- **单浏览器实例默认复用与原生多标签页管理（[sandbox/camoucat_driver.py](sandbox/camoucat_driver.py)、[sandbox/server.py](sandbox/server.py)、[host/agent_orchestrator.py](host/agent_orchestrator.py)）**：
+  - `browser_open_session` 与 `/api/browser/start` 默认 `reset=False`：当当前会话的 Camoucat 浏览器已在运行且代理/地理配置兼容时直接复用现有实例，保留所有已打开标签页、Cookie 与登录态，不再因跨站取数重建浏览器；仅在显式传 `reset=True` 或代理/地理环境变更时重建。
   - 新增原生多标签页工具与端点：`browser_new_tab`（支持前/后台打开）、`browser_list_tabs`、`browser_switch_tab`、`browser_close_tab`，并为 `browser_goto` 增加 `new_tab` 与 `tab_id` 参数；自动监听弹窗新标签页，保护最后一个标签页不被误关，同步接入 `host/tool_dag.py` 资源串行锁与前端工具胶囊展示。
 - **noVNC 实时画面三档画质即时切换（[host/app.py](host/app.py)、[frontend/src/stage/LiveDesktop.tsx](frontend/src/stage/LiveDesktop.tsx)、[frontend/src/stage/StageDrawer.tsx](frontend/src/stage/StageDrawer.tsx)）**：
   - 将原先写死的近无损档位（`qualityLevel=9 / compressionLevel=2`）升级为 **流畅（4/1）**、**均衡（6/1，默认）**、**高清（8/2）** 三档预设，实时画面工具栏一键切换并通过 `postMessage` 动态下发 RFB `SetEncodings` 即时生效，无需断开重连，偏好持久化至本地存储。
@@ -107,7 +142,7 @@
 
 - **实时画面传输链路低延迟优化（[docker/run-service.sh](docker/run-service.sh)、[docker/sandbox-pid1.py](docker/sandbox-pid1.py)、[docker/entrypoint-sandbox.sh](docker/entrypoint-sandbox.sh)、[sandbox/server.py](sandbox/server.py)、[gateway/app.py](gateway/app.py)、[host/app.py](host/app.py)）**：
   - 全链路三个容器统一禁用 `uvicorn` 的 `--ws-per-message-deflate` 并在 `gateway`/`host` WebSocket 代理显式设置 `compression=None, max_queue=64`，消除 Tight/JPEG 画面帧在多跳之间被重复 zlib 压缩/解压的 CPU 与延迟损耗。
-  - 在 `sandbox` 本地 VNC TCP 桥接启用 `TCP_NODELAY` 并将读缓冲提至 256 KiB；调优 `x11vnc` 为低延迟参数（`-wait 5 -defer 5 -nonap -nobell -nodpms -noscr -nowf -nowcr`）；在 Camoufox 内关闭 Firefox 内部软件平滑滚动与壳层动画（不触碰对外反爬指纹）。
+  - 在 `sandbox` 本地 VNC TCP 桥接启用 `TCP_NODELAY` 并将读缓冲提至 256 KiB；调优 `x11vnc` 为低延迟参数（`-wait 5 -defer 5 -nonap -nobell -nodpms -noscr -nowf -nowcr`）；在 Camoucat 内关闭 Firefox 内部软件平滑滚动与壳层动画（不触碰对外反爬指纹）。
   - `host` 与 `gateway` 复用长连接 `httpx.AsyncClient`（显式 `trust_env=False` 与完整生命周期重入管理），为非 HTML 的 `/novnc/*` 静态模块返回 `Cache-Control: private, max-age=3600`，二次打开实时画面秒开；标签页隐藏时暂停 `StageDrawer` 状态轮询。
 - **前端流式对话批量渲染与重绘隔离（[frontend/src/stores/events.ts](frontend/src/stores/events.ts)、[frontend/src/main.tsx](frontend/src/main.tsx)、[frontend/src/chat/TurnCard.tsx](frontend/src/chat/TurnCard.tsx)、[frontend/src/chat/Composer.tsx](frontend/src/chat/Composer.tsx)、[frontend/src/chat/ProcessTimeline.tsx](frontend/src/chat/ProcessTimeline.tsx)、[frontend/src/chat/markdown.tsx](frontend/src/chat/markdown.tsx)、[frontend/src/shell/Topbar.tsx](frontend/src/shell/Topbar.tsx)、[frontend/src/chat/RunElapsed.tsx](frontend/src/chat/RunElapsed.tsx)）**：
   - 将高频 `assistant_delta` / `reasoning_delta` 合并至 `requestAnimationFrame`（后台 50ms 兜底）按帧提交，并与 `replay`/`reset`/非增量事件生命周期严格同步，跳过临时 delta 写入全局去重表消除长会话内存增长。
@@ -191,7 +226,7 @@
 
 - **浏览器关闭后的网络 / 内存 / 磁盘 / 进程全链路资源回收**：
   - **代理网关（`gateway`）**：槽位引入 `generation` 代际与活跃连接追踪，释放或切换槽位时主动关闭残留 TCP 隧道并返回 `closed_connections`，中继增加 300s 读超时与建连期代际二次校验；
-  - **沙盒运行时（`sandbox`）**：优化 Firefox 低膨胀 prefs（禁磁盘缓存/telemetry/safebrowsing、限内存缓存 64MB），关闭浏览器时逐阶段超时清理、按专属 `DISPLAY` 清扫孤儿 Camoufox/Firefox 子进程与僵尸进程、释放 HAR 内存收集器并清理空抓包目录、验证码临时目录（保护同会话兄弟标签页）及 `/tmp` 孤儿配置目录，新增后台空闲浏览器定时回收（默认 `1800s`，`SANDBOX_BROWSER_IDLE_TTL_SEC` 可配）；
+  - **沙盒运行时（`sandbox`）**：优化 Firefox 低膨胀 prefs（禁磁盘缓存/telemetry/safebrowsing、限内存缓存 64MB），关闭浏览器时逐阶段超时清理、按专属 `DISPLAY` 清扫孤儿 Camoucat/Firefox 子进程与僵尸进程、释放 HAR 内存收集器并清理空抓包目录、验证码临时目录（保护同会话兄弟标签页）及 `/tmp` 孤儿配置目录，新增后台空闲浏览器定时回收（默认 `1800s`，`SANDBOX_BROWSER_IDLE_TTL_SEC` 可配）；
   - **Host 编排与界面**：新增 `release_browser_resources()` 统一释放未被引用的网关代理槽位并同步清理 `active_slot` 与预览帧，实时画面抽屉新增「关闭浏览器并回收资源」按钮。
 - **任务中途停止原因清晰展示**：
   - 后端为全部 8 类中途停止/中断路径（手动停止、预算上限、步数上限、输出 `max_tokens` 截断、模型空回复、服务重启中断、验收未通过及运行期异常）统一写入结构化 `stop_code`、`reason` 与可操作修复建议 `hint`（自动识别 401/403 密钥、429 限流、上下文超窗、网络超时断流等常见错误）；
@@ -376,10 +411,10 @@
 ### 优化与修复
 
 - **版本与环境页重构与运行时检测修复**：
-  - 页面调整为「上组件卡片、下统一日志」布局，底部合并展示结构化「版本更新日志」与按 `jinghong` / `Camoufox` / `REA` 分源的「执行日志」（修复此前更新日志读取空白的问题）；
-  - 无可用新版本时自动隐藏主程序「应用更新」以及 Camoufox / REA 的「更新」按钮，并将「REA 还原环境」简化命名为「REA」；
-  - 修复 `is_newer_version` 对预发布后缀（如 `beta.9` / `beta.10`、`beta.44` / `beta.100`）按字符串比较的缺陷，修正 Camoufox 上游检测（过滤不含 `camoufox-bin` 的 `camoucat-*` 包、多 Release 按最高版本选取、支持 GitHub Token 与限流提示），联合检测主程序 / Camoufox / REA 上游版本并在点击更新时精准安装目标版本。
-- **实时画面全屏适配**：沙盒内置 `sandbox/desktop.py` 规则，使 Camoufox 在 noVNC 内自动无边框最大化显示。
+  - 页面调整为「上组件卡片、下统一日志」布局，底部合并展示结构化「版本更新日志」与按 `jinghong` / `Camoucat` / `REA` 分源的「执行日志」（修复此前更新日志读取空白的问题）；
+  - 无可用新版本时自动隐藏主程序「应用更新」以及 Camoucat / REA 的「更新」按钮，并将「REA 还原环境」简化命名为「REA」；
+  - 修复 `is_newer_version` 对预发布后缀（如 `beta.9` / `beta.10`、`beta.44` / `beta.100`）按字符串比较的缺陷，修正 Camoucat 上游检测（过滤不兼容架构/前缀的安装包、多 Release 按最高版本选取、支持 GitHub Token 与限流提示），联合检测主程序 / Camoucat / REA 上游版本并在点击更新时精准安装目标版本。
+- **实时画面全屏适配**：沙盒内置 `sandbox/desktop.py` 规则，使 Camoucat 在 noVNC 内自动无边框最大化显示。
 - **侧栏分组与实时状态同步**：左侧会话列表实时订阅运行状态，任务完成、等待人工或中断时立即刷新；无未分组会话时自动隐藏「未分组」分组（拖拽移出目录时自动显示为落区），统一对齐各目录会话数并支持悬停原地切换「新建任务」按钮。
 - **模型配置与工作空间细节**：支持从供应商目录自动识别模型 `max_output_tokens` 上限与一键设默认供应商；工作空间目录递归统计真实大小；清理顶栏冗余胶囊；修复历史回放内部 `[提示]` 泄漏、引用选择器定位及移动端布局细节。
 - **文档与社区**：完善 `README.md` / `README.en.md` 免责声明、REA 说明与 QQ 交流群（`1109587710`）入口。
@@ -454,7 +489,7 @@
 - **删除任务自动清理**：删除会话时调用 `POST /fs/purge_task`，只删本任务那一层
   的 `tmp` / `workspace` / `artifacts`，公共根目录与其它任务互不影响。以 `/` 开头
   的 id、`..` 越界、被替换成软链接的桶都会被拒绝。
-- **采集文件同样按任务归位**：Camoufox 的 `network.har` 与 `web_bundle/` 落到
+- **采集文件同样按任务归位**：Camoucat 的 `network.har` 与 `web_bundle/` 落到
   `artifacts/run_<id>/<capture_id>/`，`protocol_http_request` 的 `save_to_path`
   也走同一套路由，不再散落在公共 artifacts 根下。
 
@@ -584,8 +619,8 @@
 
 ### 修复
 
-- **运行时自检只看文件存在**：REA 与 Camoufox 的「修复」现在会真实启动一次
-  （REA 跑 `doctor`，Camoufox 起一个临时会话再关闭），暴露缺动态库、显示号损坏
+- **运行时自检只看文件存在**：REA 与 Camoucat 的「修复」现在会真实启动一次
+  （REA 跑 `doctor`，Camoucat 起一个临时会话再关闭），暴露缺动态库、显示号损坏
   这类只在真正运行时才发作的问题，结果通过 `launch_ok` / `launch_detail` 返回。
 - **验证码分类漏项**：驱动实际返回的 `recaptcha_grid` / `recaptcha_challenge`
   未纳入策略表，导致宫格站点全部落入「未知」；成功记录也改用真实挑战类型而非空值。
@@ -693,7 +728,7 @@
 
 ### 变更
 
-- `camoufox_driver.py` 被动检测注释与 README 说明同步为「先自解、再移交」策略；
+- `camoucat_driver.py` 被动检测注释与 README 说明同步为「先自解、再移交」策略；
   退出镜像无需重建，`版本与环境 → 检查更新` 即可热更新到本版本。
 
 ## v1.2.0 · 2026-12-11
@@ -790,7 +825,7 @@
 **协议优先逆向分析与免重打镜像一键热更新**
 
 - 协议优先的逆向分析工作流。
-- 应用内热更新：无需重打镜像即可更新自身、Camoufox 与 REA。
+- 应用内热更新：无需重打镜像即可更新自身、Camoucat 与 REA。
 
 ## v1.0.1 · 2026-12-11
 
@@ -800,5 +835,5 @@
 
 **翩若惊鸿，落地无声**
 
-首个版本。纯 Docker 三容器隔离架构、Camoufox × REA、多协议代理池、
+首个版本。纯 Docker 三容器隔离架构、Camoucat × REA、多协议代理池、
 内置双引擎邮箱、多协议流式 AI 核心。
