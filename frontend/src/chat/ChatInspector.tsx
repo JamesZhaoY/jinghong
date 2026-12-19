@@ -2,6 +2,7 @@ import { tr } from "@/i18n";
 import { useLocale } from "@/i18n/locale";
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import {
+  Activity,
   AlertTriangle,
   ArrowDown,
   ArrowRight,
@@ -20,6 +21,7 @@ import {
   Play,
   Radio,
   RotateCcw,
+  Search,
   ShieldCheck,
   SkipForward,
   Target,
@@ -37,13 +39,17 @@ import { loadOlderHistory } from "./runHistory";
 import { copyText, fmtTime } from "@/lib/format";
 import { RunElapsed } from "./RunElapsed";
 import { StepStatusIcon, stepStatusLabel, summarizeWorkflowPlan } from "./WorkflowPlanCard";
+import { EvidencePanel } from "./EvidencePanel";
+import { DiagnosticsPanel } from "./DiagnosticsPanel";
 import type { TaskValidationReport, ToolPlanBatch, WorkflowPlan, WorkflowStallInfo } from "@/lib/types";
 
-type Tab = "exec" | "plan" | "usage";
+type Tab = "exec" | "plan" | "usage" | "evidence" | "diagnostics";
 
 const TABS: Array<{ id: Tab; label: string; icon: typeof ListTree }> = [
   { id: "exec", get label() { return tr("执行"); }, icon: ListTree },
   { id: "plan", get label() { return tr("计划"); }, icon: GitBranch },
+  { id: "evidence", get label() { return tr("证据"); }, icon: Search },
+  { id: "diagnostics", get label() { return tr("诊断"); }, icon: Activity },
   { id: "usage", get label() { return tr("用量"); }, icon: Gauge },
 ];
 
@@ -213,7 +219,11 @@ export function ChatInspector({ sheet = false }: { sheet?: boolean }) {
   return (
     <aside aria-label={tr("会话执行记录")} className="flex h-full min-h-0 min-w-0 flex-col border-l border-line bg-panel">
       <div className="flex h-12 flex-none items-center gap-1 border-b border-line px-2.5">
-        <div role="tablist" aria-label={tr("执行检查器视图")} className="flex flex-1 gap-px">
+        <div
+          role="tablist"
+          aria-label={tr("执行检查器视图")}
+          className="flex min-w-0 flex-1 gap-px overflow-x-auto [scrollbar-width:none] [&::-webkit-scrollbar]:hidden"
+        >
           {TABS.map((t) => {
             const Icon = t.icon;
             return (
@@ -224,7 +234,7 @@ export function ChatInspector({ sheet = false }: { sheet?: boolean }) {
                 aria-selected={tab === t.id}
                 onClick={() => setTab(t.id)}
                 className={cn(
-                  "inline-flex h-[25px] items-center gap-1 rounded-md px-2 text-[10.5px] transition-colors",
+                  "inline-flex h-[25px] shrink-0 items-center gap-1 rounded-md px-1.5 text-[10px] transition-colors",
                   tab === t.id ? "bg-accent/12 text-tx" : "text-tx3 hover:text-tx2"
                 )}
               >
@@ -396,7 +406,10 @@ export function ChatInspector({ sheet = false }: { sheet?: boolean }) {
         </>
       )}
 
-      {tab !== "exec" && <div className="min-h-0 flex-1 overflow-auto p-2 pb-3.5">
+      {tab === "evidence" && <EvidencePanel key={`evidence-${runId}`} runId={runId} />}
+      {tab === "diagnostics" && <DiagnosticsPanel key={`diagnostics-${runId}`} runId={runId} />}
+
+      {(tab === "plan" || tab === "usage") && <div className="min-h-0 flex-1 overflow-auto p-2 pb-3.5">
         {tab === "plan" && <TaskProgress runId={runId} />}
 
         {tab === "usage" && (() => {

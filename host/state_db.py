@@ -1048,6 +1048,12 @@ class HostStateStore:
                 CREATE INDEX IF NOT EXISTS idx_agent_runs_list
                     ON agent_runs(is_archived, is_pinned DESC, updated_at DESC);
 
+                CREATE TABLE IF NOT EXISTS run_analysis (
+                    run_id TEXT PRIMARY KEY,
+                    mode TEXT NOT NULL,
+                    selected_json TEXT NOT NULL DEFAULT '[]'
+                );
+
                 CREATE TABLE IF NOT EXISTS vault_entries (
                     id TEXT PRIMARY KEY,
                     site TEXT NOT NULL DEFAULT '',
@@ -5226,10 +5232,33 @@ class HostStateStore:
         )
         return result
 
+    def get_run_analysis(self, run_id: str) -> tuple[str, list[str]]:
+        with self._connect() as conn:
+            row = conn.execute('SELECT mode, selected_json FROM run_analysis WHERE run_id=?', (run_id,)).fetchone()
+        return (row['mode'], self._json_load(row['selected_json'], [])) if row else ('auto', [])
+
+    def set_run_analysis(self, run_id: str, mode: str, selected: list[str]) -> None:
+        with self._lock, self._connect(immediate=True) as conn:
+            if not conn.execute('SELECT 1 FROM agent_runs WHERE id=?', (run_id,)).fetchone():
+                raise KeyError(run_id)
+            conn.execute(
+                'INSERT INTO run_analysis VALUES (?,?,?) ON CONFLICT(run_id) DO UPDATE SET '
+                'mode=excluded.mode, selected_json=excluded.selected_json',
+                (run_id, mode, json.dumps(selected)),
+            )
+
     def delete_agent_run(self, run_id: str) -> bool:
         with self._lock, self._connect() as conn:
             cur = conn.execute("DELETE FROM agent_runs WHERE id = ?", (run_id,))
             deleted = cur.rowcount > 0
+            conn.execute('DELETE FROM run_analysis WHERE run_id=?', (run_id,))
+            for doc in conn.execute(
+                "SELECT id, evidence_json, source_run_id FROM research_documents WHERE evidence_json != '[]'"
+            ).fetchall():
+                refs = self._json_load(doc['evidence_json'], [])
+                kept = [ref for ref in refs if self.document_reference(ref, doc['source_run_id'])[0] != run_id]
+                if len(kept) != len(refs):
+                    conn.execute('UPDATE research_documents SET evidence_json=? WHERE id=?', (json.dumps(kept), doc['id']))
         if deleted:
             self.log_audit("agent_run", "delete", {"run_id": run_id})
         return deleted
@@ -5916,6 +5945,40 @@ class HostStateStore:
             )
         self.log_audit("document", "update", {"doc_id": doc_id, "version": next_version})
         return self.get_document(doc_id)
+
+    @staticmethod
+    def document_reference(ref: Any, source: str) -> tuple[str, str]:
+        run_id = ref.get('run_id', source) if isinstance(ref, dict) else source
+        evidence_id = ref.get('evidence_id') if isinstance(ref, dict) else ref
+        if not re.fullmatch(r'ev_[A-Za-z0-9]{8,40}', str(evidence_id)):
+            return '', ''
+        return str(run_id), str(evidence_id)
+
+    def evidence_documents(self, run_id: str) -> dict[str, list[dict[str, str]]]:
+        links: dict[str, list[dict[str, str]]] = {}
+        with self._connect() as conn:
+            rows = conn.execute(
+                "SELECT id, title, source_run_id, evidence_json FROM research_documents "
+                "WHERE evidence_json != '[]' AND (source_run_id=? OR instr(evidence_json,?)>0)", (run_id, run_id)
+            ).fetchall()
+        for row in rows:
+            for ref in self._json_load(row['evidence_json'], []):
+                owner, evidence_id = self.document_reference(ref, row['source_run_id'])
+                if owner == run_id:
+                    links.setdefault(evidence_id, []).append({'id': row['id'], 'title': row['title']})
+        return links
+
+    def link_document(self, doc_id: str, run_id: str, evidence_id: str, linked: bool) -> None:
+        with self._lock, self._connect(immediate=True) as conn:
+            row = conn.execute('SELECT source_run_id, evidence_json FROM research_documents WHERE id=?', (doc_id,)).fetchone()
+            if not row or not conn.execute('SELECT 1 FROM agent_runs WHERE id=?', (run_id,)).fetchone():
+                raise KeyError(doc_id)
+            refs = [ref for ref in self._json_load(row['evidence_json'], [])
+                    if self.document_reference(ref, row['source_run_id']) != (run_id, evidence_id)]
+            if linked:
+                refs.append({'run_id': run_id, 'evidence_id': evidence_id})
+            conn.execute('UPDATE research_documents SET evidence_json=?, updated_at=? WHERE id=?',
+                         (json.dumps(refs, ensure_ascii=False), time.time(), doc_id))
 
     def delete_document(self, doc_id: str) -> bool:
         with self._lock, self._connect() as conn:

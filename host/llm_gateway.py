@@ -9,7 +9,9 @@ Normalizes real-time streaming chat turns, structured Tool Calling, and remote m
 
 from __future__ import annotations
 
+import asyncio
 import contextlib
+import contextvars
 import copy
 import hashlib
 import html
@@ -29,11 +31,104 @@ from typing import Any, Awaitable, Callable, NotRequired, TypedDict
 
 import httpx
 
+from .ai_diagnostics import Diagnostics, classify_error, current_trace
+from .context_compactor import estimate_wire_tokens
 from .watchdog import SystemWatchdog, WatchdogScope, current_watchdog_scope
 
 DeltaCallback = Callable[[str], Any | Awaitable[Any]] | None
 
 logger = logging.getLogger(__name__)
+
+
+@dataclass
+class _CallStats:
+    started_perf: float = field(default_factory=time.perf_counter)
+    retries: int = 0
+    http_status: int | None = None
+    first_token_at: float | None = None
+
+
+_CALL_STATS: contextvars.ContextVar[_CallStats | None] = contextvars.ContextVar(
+    "llm_gateway_call_stats", default=None
+)
+
+
+def _note_http_status(status: Any) -> None:
+    stats = _CALL_STATS.get()
+    if stats is None:
+        return
+    try:
+        code = int(status)
+    except (TypeError, ValueError):
+        return
+    if 100 <= code <= 599:
+        stats.http_status = code
+
+
+def _note_retry(status: Any = None) -> None:
+    stats = _CALL_STATS.get()
+    if stats is None:
+        return
+    stats.retries += 1
+    if status is not None:
+        _note_http_status(status)
+
+
+def _note_first_token() -> None:
+    stats = _CALL_STATS.get()
+    if stats is not None and stats.first_token_at is None:
+        stats.first_token_at = time.perf_counter()
+
+
+def _provider_protocol(provider: dict[str, Any]) -> str:
+    return str((provider or {}).get("protocol") or "openai_chat").strip().lower()
+
+
+def _estimate_call_tokens(
+    *,
+    system_prompt: str,
+    messages: list[dict[str, Any]] | None,
+    tools: list[dict[str, Any]] | None,
+    image_count: int = 0,
+) -> int:
+    try:
+        total = estimate_wire_tokens(
+            list(messages or []),
+            system_prompt=str(system_prompt or ""),
+            tools=tools,
+        )
+        extra_images = 0
+        for msg in messages or []:
+            if not isinstance(msg, dict):
+                continue
+            imgs = msg.get("images")
+            if isinstance(imgs, list) and imgs:
+                atts = msg.get("attachments")
+                att_images = (
+                    sum(1 for a in atts if isinstance(a, dict) and a.get("kind") == "image")
+                    if isinstance(atts, list)
+                    else 0
+                )
+                extra_images += max(0, len(imgs) - att_images)
+        total += max(0, int(image_count or 0)) * 1200 + extra_images * 1200
+        return max(0, int(total))
+    except Exception:
+        return 0
+
+
+class _DiagCall:
+    __slots__ = ("diagnostics", "trace", "stats", "response", "finished")
+
+    def __init__(self, diagnostics: Diagnostics, trace: Any, stats: _CallStats) -> None:
+        self.diagnostics = diagnostics
+        self.trace = trace
+        self.stats = stats
+        self.response: Any = None
+        self.finished = False
+
+    def observe_response(self, response: Any) -> None:
+        self.response = response
+
 
 # Transient status codes worth retrying (including Cloudflare 520-524 origin/timeout errors
 # and 408 Request Timeout). Everything else in the 4xx/5xx space is either a bug in the
@@ -320,14 +415,17 @@ async def _post_with_retry(
             last_exc = exc
             if attempt >= attempts:
                 raise
+            _note_retry()
             logger.warning("%s: attempt %d/%d failed (%s), retrying", label, attempt, attempts, type(exc).__name__)
             await asyncio_sleep(_retry_delay(attempt, base_delay))
             continue
 
+        _note_http_status(resp.status_code)
         if resp.status_code < 400:
             return resp
 
         if resp.status_code in _RETRYABLE_STATUS and attempt < attempts:
+            _note_retry(resp.status_code)
             logger.warning(
                 "%s: attempt %d/%d got HTTP %d, retrying", label, attempt, attempts, resp.status_code
             )
@@ -383,18 +481,21 @@ async def _stream_with_retry(
                 last_exc = exc
                 if attempt >= attempts:
                     raise
+                _note_retry()
                 logger.warning(
                     "%s: stream attempt %d/%d failed (%s), retrying", label, attempt, attempts, type(exc).__name__
                 )
                 await asyncio_sleep(_retry_delay(attempt, base_delay))
                 continue
 
+            _note_http_status(resp.status_code)
             if resp.status_code < 400:
                 # Close the response *and* exit the stream context, in that order.
                 stack.push_async_callback(stream_cm.__aexit__, None, None, None)
                 break
 
             if resp.status_code in _RETRYABLE_STATUS and attempt < attempts:
+                _note_retry(resp.status_code)
                 logger.warning(
                     "%s: stream attempt %d/%d got HTTP %d, retrying", label, attempt, attempts, resp.status_code
                 )
@@ -418,7 +519,10 @@ async def _stream_with_retry(
 
 
 async def _emit_delta(cb: DeltaCallback, chunk: str) -> None:
-    if not cb or not chunk:
+    if not chunk:
+        return
+    _note_first_token()
+    if not cb:
         return
     res = cb(chunk)
     if inspect.isawaitable(res):
@@ -759,9 +863,130 @@ class _KeyRotationPool:
 class UnifiedLLMGateway:
     """Executes streaming tool-enabled LLM turns and model discovery on the Control Plane."""
 
-    def __init__(self, *, watchdog: SystemWatchdog | None = None) -> None:
+    def __init__(
+        self,
+        *,
+        watchdog: SystemWatchdog | None = None,
+        diagnostics: Diagnostics | None = None,
+    ) -> None:
         self.key_pool = _KeyRotationPool()
         self.watchdog: SystemWatchdog = watchdog if watchdog is not None else SystemWatchdog()
+        self.diagnostics = diagnostics
+
+    @contextlib.asynccontextmanager
+    async def _diagnostics_call(
+        self,
+        *,
+        provider: dict[str, Any],
+        protocol: str,
+        system_prompt: str,
+        messages: list[dict[str, Any]] | None,
+        tools: list[dict[str, Any]] | None,
+        image_count: int = 0,
+        phase: str | None = None,
+    ):
+        """Wrap one real gateway call in a diagnostics trace; never affects the call itself."""
+        call: _DiagCall | None = None
+        stats_token: contextvars.Token[Any] | None = None
+        try:
+            scope = current_trace()
+            diag = getattr(scope, "diagnostics", None) if scope is not None else None
+            if diag is None:
+                diag = self.diagnostics
+            if diag is not None:
+                estimated = _estimate_call_tokens(
+                    system_prompt=system_prompt,
+                    messages=messages,
+                    tools=tools,
+                    image_count=image_count,
+                )
+                trace = diag.mark_started(
+                    run_id=getattr(scope, "run_id", "") if scope is not None else "",
+                    phase=(
+                        phase
+                        if phase is not None
+                        else (getattr(scope, "phase", "model") if scope is not None else "model")
+                    ),
+                    step=getattr(scope, "step", 0) if scope is not None else 0,
+                    provider=provider,
+                    protocol=protocol,
+                    estimated_tokens=estimated,
+                )
+                stats = _CallStats(started_perf=trace.started_perf)
+                call = _DiagCall(diag, trace, stats)
+                stats_token = _CALL_STATS.set(stats)
+        except Exception:
+            call = None
+            if stats_token is not None:
+                try:
+                    _CALL_STATS.reset(stats_token)
+                except Exception:
+                    pass
+                stats_token = None
+        try:
+            yield call
+        except asyncio.CancelledError as exc:
+            await self._finish_diag_call(call, "cancelled", exc, None)
+            raise
+        except Exception as exc:
+            await self._finish_diag_call(call, "error", exc, None)
+            raise
+        else:
+            await self._finish_diag_call(call, "ok", None, call.response if call is not None else None)
+        finally:
+            if stats_token is not None:
+                try:
+                    _CALL_STATS.reset(stats_token)
+                except Exception:
+                    pass
+
+    @staticmethod
+    async def _finish_diag_call(
+        call: _DiagCall | None,
+        status: str,
+        exc: BaseException | None,
+        response: Any,
+    ) -> None:
+        if call is None or call.finished:
+            return
+        call.finished = True
+        try:
+            trace = call.trace
+            stats = call.stats
+            final_response = response if response is not None else call.response
+            if final_response is not None:
+                trace.observe_response(final_response)
+            http_status = stats.http_status
+            if http_status is None and exc is not None:
+                code = getattr(exc, "status_code", None)
+                if isinstance(code, int) and not isinstance(code, bool) and 100 <= code <= 599:
+                    http_status = code
+            error_kind = ""
+            if status == "cancelled":
+                error_kind = "cancelled"
+            elif status == "error":
+                error_kind = classify_error(exc) if exc is not None else "unknown"
+            first_token_ms = None
+            if stats.first_token_at is not None:
+                first_token_ms = int(
+                    round(max(0.0, (stats.first_token_at - stats.started_perf) * 1000.0))
+                )
+            duration_ms = int(
+                round(max(0.0, (time.perf_counter() - trace.started_perf) * 1000.0))
+            )
+            await asyncio.to_thread(
+                call.diagnostics.finish,
+                trace,
+                status=status,
+                duration_ms=duration_ms,
+                first_token_ms=first_token_ms,
+                retries=stats.retries,
+                http_status=http_status,
+                error_kind=error_kind,
+                usage=getattr(final_response, "usage", None) if final_response is not None else None,
+            )
+        except Exception:
+            pass
 
     def _prepare_outbound_payload(
         self,
@@ -1039,6 +1264,38 @@ class UnifiedLLMGateway:
         max_attempts: int = DEFAULT_MAX_ATTEMPTS,
         base_delay: float = DEFAULT_BASE_DELAY,
     ) -> NormalizedLLMResponse:
+        protocol = _provider_protocol(provider)
+        async with self._diagnostics_call(
+            provider=provider,
+            protocol=protocol,
+            system_prompt=system_prompt,
+            messages=messages,
+            tools=tools,
+        ) as call:
+            res = await self._complete_impl(
+                provider,
+                system_prompt=system_prompt,
+                messages=messages,
+                tools=tools,
+                timeout=timeout,
+                max_attempts=max_attempts,
+                base_delay=base_delay,
+            )
+            if call is not None:
+                call.observe_response(res)
+            return res
+
+    async def _complete_impl(
+        self,
+        provider: dict[str, Any],
+        *,
+        system_prompt: str,
+        messages: list[dict[str, Any]],
+        tools: list[dict[str, Any]] | None = None,
+        timeout: float = 120.0,
+        max_attempts: int = DEFAULT_MAX_ATTEMPTS,
+        base_delay: float = DEFAULT_BASE_DELAY,
+    ) -> NormalizedLLMResponse:
         """Non-streaming completion (used for quick connectivity probe & tests)."""
         prov = self._normalize_provider(provider)
         protocol = str(prov.get("protocol") or "openai_chat").strip().lower()
@@ -1091,6 +1348,7 @@ class UnifiedLLMGateway:
                         if rotatable and has_key_pool:
                             self.key_pool.mark_failed(prov, key, code, str(safe_exc))
                             if can_rotate and not is_last:
+                                _note_retry(code)
                                 logger.warning(
                                     "complete(%s) key #%d/%d failed (HTTP %s), rotating to next key",
                                     prov.get("name") or protocol,
@@ -1107,6 +1365,42 @@ class UnifiedLLMGateway:
                 active_scope.clear()
 
     async def stream_complete(
+        self,
+        provider: dict[str, Any],
+        *,
+        system_prompt: str,
+        messages: list[dict[str, Any]],
+        tools: list[dict[str, Any]] | None = None,
+        on_text_delta: DeltaCallback = None,
+        on_reasoning_delta: DeltaCallback = None,
+        timeout: float = 150.0,
+        max_attempts: int = DEFAULT_MAX_ATTEMPTS,
+        base_delay: float = DEFAULT_BASE_DELAY,
+    ) -> NormalizedLLMResponse:
+        protocol = _provider_protocol(provider)
+        async with self._diagnostics_call(
+            provider=provider,
+            protocol=protocol,
+            system_prompt=system_prompt,
+            messages=messages,
+            tools=tools,
+        ) as call:
+            res = await self._stream_complete_impl(
+                provider,
+                system_prompt=system_prompt,
+                messages=messages,
+                tools=tools,
+                on_text_delta=on_text_delta,
+                on_reasoning_delta=on_reasoning_delta,
+                timeout=timeout,
+                max_attempts=max_attempts,
+                base_delay=base_delay,
+            )
+            if call is not None:
+                call.observe_response(res)
+            return res
+
+    async def _stream_complete_impl(
         self,
         provider: dict[str, Any],
         *,
@@ -1189,6 +1483,7 @@ class UnifiedLLMGateway:
                         if rotatable and has_key_pool:
                             self.key_pool.mark_failed(prov, key, code, str(safe_exc))
                             if can_rotate and not is_last:
+                                _note_retry(code)
                                 logger.warning(
                                     "stream_complete(%s) key #%d/%d failed before first delta (HTTP %s), rotating key",
                                     prov.get("name") or protocol,
@@ -1238,6 +1533,43 @@ class UnifiedLLMGateway:
         }
 
     async def vision_complete(
+        self,
+        provider: dict[str, Any],
+        *,
+        system_prompt: str,
+        user_prompt: str,
+        image_b64: str,
+        image_mime: str = "image/png",
+        timeout: float = 90.0,
+        max_attempts: int = DEFAULT_MAX_ATTEMPTS,
+        base_delay: float = DEFAULT_BASE_DELAY,
+    ) -> NormalizedLLMResponse:
+        protocol = _provider_protocol(provider)
+        image_count = 1 if str(image_b64 or "").strip() else 0
+        async with self._diagnostics_call(
+            provider=provider,
+            protocol=protocol,
+            system_prompt=system_prompt,
+            messages=[{"role": "user", "content": str(user_prompt or "")}],
+            tools=[],
+            image_count=image_count,
+            phase="vision",
+        ) as call:
+            res = await self._vision_complete_impl(
+                provider,
+                system_prompt=system_prompt,
+                user_prompt=user_prompt,
+                image_b64=image_b64,
+                image_mime=image_mime,
+                timeout=timeout,
+                max_attempts=max_attempts,
+                base_delay=base_delay,
+            )
+            if call is not None:
+                call.observe_response(res)
+            return res
+
+    async def _vision_complete_impl(
         self,
         provider: dict[str, Any],
         *,
@@ -1366,6 +1698,7 @@ class UnifiedLLMGateway:
                         if rotatable and has_key_pool:
                             self.key_pool.mark_failed(prov, key, code, str(safe_exc))
                             if can_rotate and not is_last:
+                                _note_retry(code)
                                 logger.warning(
                                     "vision_complete(%s) key #%d/%d failed (HTTP %s), rotating key",
                                     prov.get("name") or protocol,
@@ -1614,6 +1947,7 @@ class UnifiedLLMGateway:
                         content_parts.append(str(c_tok))
                         await _emit_delta(on_text_delta, str(c_tok))
                     for tc in delta.get("tool_calls") or []:
+                        _note_first_token()
                         idx = int(tc.get("index") or 0)
                         slot = tc_acc.setdefault(idx, {"id": "", "name": "", "args": ""})
                         if tc.get("id"):
@@ -1853,6 +2187,7 @@ class UnifiedLLMGateway:
                 elif etype == "response.function_call_arguments.delta":
                     iid = str(ev.get("item_id") or "")
                     if iid in fc_map and ev.get("delta"):
+                        _note_first_token()
                         fc_map[iid]["args"] += str(ev["delta"])
                 elif etype in ("response.completed", "response.incomplete") and isinstance(ev.get("response"), dict):
                     completed_resp = ev["response"]
@@ -2190,9 +2525,11 @@ class UnifiedLLMGateway:
                             thinking_blocks_map[idx]["thinking"] += th
                         await _emit_delta(on_reasoning_delta, th)
                     elif dtype == "signature_delta" and delta.get("signature"):
+                        _note_first_token()
                         if idx in thinking_blocks_map and thinking_blocks_map[idx].get("type") == "thinking":
                             thinking_blocks_map[idx]["signature"] += str(delta["signature"])
                     elif dtype == "input_json_delta" and idx in tool_blocks:
+                        _note_first_token()
                         partial = str(delta.get("partial_json") or "")
                         if tool_blocks[idx]["json_buf"] == "{}":
                             tool_blocks[idx]["json_buf"] = ""
@@ -2492,6 +2829,7 @@ class UnifiedLLMGateway:
                         content_parts.append(tx)
                         await _emit_delta(on_text_delta, tx)
                     if "functionCall" in p:
+                        _note_first_token()
                         fc = p["functionCall"]
                         tcs.append(
                             NormalizedToolCall(

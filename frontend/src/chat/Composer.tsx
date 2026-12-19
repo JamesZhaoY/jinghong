@@ -24,10 +24,12 @@ import { toast } from "@/stores/toast";
 import { useEvents, useRunSlice } from "@/stores/events";
 import { useChatProviders, useSelectedProvider } from "@/stores/chatProviders";
 import { useAttachments, type AttachmentRef } from "@/stores/attachments";
+import { useUi } from "@/stores/ui";
 import { normalizeServerAttachment, useChatUploads, type PendingChatUpload } from "@/stores/uploads";
 import { useMessageQueue, type QueuedMessage } from "@/stores/messageQueue";
 import { FollowUpChips } from "@/chat/FollowUpChips";
 import { ReferencePicker } from "@/chat/ReferencePicker";
+import { appendEvidenceMarker } from "@/chat/evidenceModel";
 import { TokenUsagePill } from "@/chat/TokenUsagePill";
 import type { ChatAttachment, ChatReference, ReferenceRef, Turn } from "@/lib/types";
 
@@ -127,6 +129,8 @@ export function Composer({ runId, draftKey, folderId, text, setText, onStart }: 
   const setBusyMode = useMessageQueue((state) => state.setBusyMode);
   const queuedMessages = useMessageQueue((state) => (runId ? state.byRun[runId] ?? EMPTY_QUEUE : EMPTY_QUEUE));
   const queueDispatching = useMessageQueue((state) => Boolean(runId && state.dispatching[runId]));
+  const quoteRequest = useUi((state) => state.evidenceQuoteRequest);
+  const handledQuoteSeq = useRef(0);
   // A pending citation gate owns the run: the composer must not resume it with free text.
   const pendingReference = useEvents((state) => Boolean(lastReference(state.byRun[runId]?.turns)));
   const loadRuns = useRuns((s) => s.load);
@@ -148,6 +152,29 @@ export function Composer({ runId, draftKey, folderId, text, setText, onStart }: 
     el.style.height = "auto";
     el.style.height = `${Math.min(170, Math.max(50, el.scrollHeight))}px`;
   }, [text]);
+
+  useEffect(() => {
+    if (!quoteRequest || quoteRequest.runId !== runId) return;
+    if (handledQuoteSeq.current === quoteRequest.seq) return;
+    const currentRequest = useUi.getState().evidenceQuoteRequest;
+    if (!currentRequest || currentRequest.seq !== quoteRequest.seq || currentRequest.runId !== runId) return;
+    handledQuoteSeq.current = quoteRequest.seq;
+    useUi.getState().consumeEvidenceQuote(quoteRequest.seq);
+    const current = ref.current?.value ?? text;
+    const next = appendEvidenceMarker(current, quoteRequest.evidenceId);
+    if (next === current) {
+      toast(tr("该证据已在输入框中引用"));
+    } else {
+      setText(next);
+      toast(tr("已引用到输入框"));
+    }
+    requestAnimationFrame(() => {
+      const el = ref.current;
+      if (!el) return;
+      el.focus();
+      el.setSelectionRange(next.length, next.length);
+    });
+  }, [quoteRequest, runId, text, setText]);
 
   const send = async (overridePrompt?: string, modeOverride?: "queue" | "steer") => {
     const prompt = (overridePrompt !== undefined ? overridePrompt : text).trim();

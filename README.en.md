@@ -125,6 +125,14 @@ On smaller desktop screens, open the inspector from the top bar using **Executio
 | Toggle light and dark themes | `⌘ J` | `Ctrl J` |
 | Close the find bar, command palette, or live view | `Esc` | `Esc` |
 
+### Review evidence and diagnostics
+
+Open **Execution history → Evidence** to filter large results by ID, tool, type or structural summary. Read a field by path, page through results, compare A/B, or insert a citation ID into the composer without sending it. Link a document to jump back to the original task. Linking does not pin the result: unpinned evidence expires after seven days and is capped at 200 items per task. Deleting a task also removes pinned evidence, but leaves documents intact.
+
+Settings apply on the next turn. **Auto** considers result size and remaining context; **Two-stage** switches to summaries earlier and reads details on demand. **Deep** prioritizes selected evidence; **Manual** restricts evidence reads to the selection. Select up to six items. Changing modes does not erase conversation history.
+
+**Diagnostics** displays per-call model, first-token latency, duration, retries, error category and usage without storing prompts or replies in traces. Cost depends on configured pricing and reported usage. Token estimates adapt per provider, model and protocol without changing explicit context windows.
+
 ## Deployment and maintenance
 
 ```mermaid

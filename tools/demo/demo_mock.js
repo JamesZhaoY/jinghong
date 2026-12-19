@@ -659,6 +659,7 @@
   /* ------------------------------------------------------------------- routing */
 
   const demo = {
+    analysis: new Map(),
     providers: clone(providers),
     proxies: clone(proxies),
     runs: clone(runs),
@@ -921,6 +922,19 @@
   }
 
   /* -------------------------------------------------------------------- fetch */
+
+  function analysisFor(runId) {
+    if (!demo.analysis.has(runId)) {
+      const items = [1, 2].map((step) => {
+        const content = JSON.stringify({ step, result: "ok", records: step * 12 }, null, 2);
+        return { run_id: runId, evidence_id: "ev_demo000" + step, tool: "task_checkpoint", kind: "task",
+          summary: { records: "number", result: "string" }, content, chars: content.length,
+          retained: false, documents: [], created_at: NOW - 90 + step, expires_at: NOW + 604800 };
+      });
+      demo.analysis.set(runId, { items, mode: "auto", selected_ids: [] });
+    }
+    return demo.analysis.get(runId);
+  }
 
   window.__demoFetch = async function (path, opts) {
     const method = String((opts && opts.method) || "GET").toUpperCase();
@@ -1249,6 +1263,10 @@
     if (seg[1] === "documents" && seg[2]) {
       const id = seg[2];
       const doc = demo.documents.find((d) => d.id === id);
+      if (seg[3] === "evidence" && doc) {
+        return jsonResponse({items: [...demo.analysis.values()].flatMap((state) =>
+          state.items.filter((item) => item.documents.some((entry) => entry.id === id)))});
+      }
       if (method === "PATCH" && doc) {
         Object.assign(doc, body, { version: (doc.version || 1) + 1, updated_at: Date.now() / 1000 });
         return jsonResponse({ document: doc });
@@ -2231,6 +2249,63 @@
         categories: ["approval", "auth", "notification", "vault"],
       });
     }
+    if (seg[1] === "agent" && seg[2] === "runs" && ["diagnostics", "evidence"].includes(seg[4])) {
+      const run = demo.runs.find((entry) => entry.id === seg[3]);
+      if (!run) return notFound(route);
+      const params = new URLSearchParams(String(path).split("?")[1] || "");
+      const offset = Number(params.get("offset")) || 0;
+      const limit = Number(params.get("limit")) || 50;
+      if (seg[4] === "diagnostics") {
+        const trace = { id: "demo_call", run_id: run.id, phase: "model", step: 1, started_at: NOW - 90,
+          provider: "Demo", model: "Demo", protocol: "openai_chat", status: "ok", duration_ms: 1450,
+          first_token_ms: 320, retries: 0, http_status: 200, prompt_tokens: 1200, completion_tokens: 320,
+          estimated_tokens: 1150, cached_tokens: 100, cost_usd: null, error_kind: "" };
+        return jsonResponse({ items: offset ? [] : [trace], total: 1, latest_by_phase: [trace], persist_pending: false,
+          outcome: { status: run.status, persisted: true } });
+      }
+      const state = analysisFor(run.id);
+      const find = (key) => state.items.find((item) => item.evidence_id === key);
+      const field = (key, name) => {
+        const content = find(key)?.content;
+        if (!content || !name) return content;
+        const record = JSON.parse(content);
+        return Object.hasOwn(record, name) ? String(record[name]) : undefined;
+      };
+      if (!seg[5]) {
+        const query = (params.get("query") || "").toLowerCase();
+        const kind = params.get("kind");
+        const items = state.items.filter((item) => (!kind || item.kind === kind) &&
+          [item.evidence_id, item.tool, item.kind, JSON.stringify(item.summary)].join(" ").toLowerCase().includes(query));
+        return jsonResponse({ ...state, total: items.length, items: items.slice(offset, offset + limit)
+          .map(({content, ...item}) => item), memory: {read_ids: [], recent_refs: []} });
+      }
+      if (seg[5] === "mode") {
+        state.mode = body.mode;
+        state.selected_ids = body.evidence_ids;
+        return jsonResponse({mode: state.mode, selected_ids: state.selected_ids});
+      }
+      if (seg[5] === "compare") {
+        const left = field(body.left_id, body.path), right = field(body.right_id, body.path);
+        return left == null || right == null ? notFound(route) : jsonResponse({left, right, truncated: false});
+      }
+      const item = find(seg[5]);
+      if (!item) return notFound(route);
+      if (seg[6] === "retain") {
+        item.retained = body.retained;
+        return jsonResponse({retained: item.retained, expires_at: item.expires_at});
+      }
+      if (seg[6] === "documents") {
+        const doc = demo.documents.find((entry) => entry.id === body.doc_id);
+        if (!doc) return notFound(route);
+        item.documents = item.documents.filter((entry) => entry.id !== doc.id);
+        if (body.linked) item.documents.push({id: doc.id, title: doc.title});
+        return jsonResponse({linked: body.linked});
+      }
+      const content = field(seg[5], params.get("path"));
+      if (content == null) return notFound(route);
+      return jsonResponse({content: content.slice(offset, offset + limit), total_chars: content.length, offset,
+        next_offset: offset + limit < content.length ? offset + limit : undefined});
+    }
     if (seg[0] === "api" && seg[1] === "agent" && seg[2] === "runs" && seg[3] && seg[4] === "compact" && seg.length === 5 && method === "POST") {
       const rid = seg[3];
       const run = demo.runs.find((r) => r.id === rid);
@@ -2639,6 +2714,7 @@
       if (!run) return notFound(route);
       if (method === "DELETE") {
         demo.runs = demo.runs.filter((r) => r.id !== seg[3]);
+        demo.analysis.delete(seg[3]);
         return jsonResponse({ ok: true });
       }
       if (method === "PATCH") {

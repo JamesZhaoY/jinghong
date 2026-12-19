@@ -310,6 +310,103 @@ export interface DocEntry {
   updated_at: number;
 }
 
+export type EvidenceMode = "auto" | "index_first" | "deep" | "manual";
+
+export interface EvidenceDocumentRef {
+  id: string;
+  title: string;
+}
+
+export interface EvidenceItem {
+  evidence_id: string;
+  tool?: string;
+  kind?: string;
+  chars?: number;
+  sha256?: string;
+  source_call_id?: string;
+  created_at?: number;
+  retained?: boolean;
+  expires_at?: number | null;
+  summary?: unknown;
+  documents?: EvidenceDocumentRef[];
+}
+
+export interface EvidenceMemory {
+  read_ids?: string[];
+  recent_refs?: string[];
+}
+
+export interface EvidenceListResponse {
+  items?: EvidenceItem[];
+  total?: number;
+  mode?: string;
+  selected_ids?: string[];
+  evidence_ids?: string[];
+  memory?: EvidenceMemory;
+}
+
+export interface EvidenceContentResponse {
+  content?: string;
+  total_chars?: number;
+  offset?: number;
+  next_offset?: number | null;
+  item?: EvidenceItem;
+  documents?: EvidenceDocumentRef[];
+}
+
+export interface EvidenceCompareResponse {
+  left: string;
+  right: string;
+  truncated?: boolean;
+}
+
+export interface DocEvidenceLink {
+  run_id: string;
+  evidence_id: string;
+  tool?: string;
+  created_at?: number;
+}
+
+export type DiagnosticStatus = "ok" | "error" | "cancelled" | "running";
+
+export interface DiagnosticItem {
+  id: string;
+  run_id?: string;
+  phase?: string;
+  step?: number | string | null;
+  provider?: string | null;
+  model?: string | null;
+  protocol?: string | null;
+  status?: string;
+  started_at?: number;
+  duration_ms?: number;
+  first_token_ms?: number | null;
+  retries?: number;
+  http_status?: number | null;
+  error_kind?: string | null;
+  prompt_tokens?: number | null;
+  completion_tokens?: number | null;
+  cached_tokens?: number | null;
+  estimated_tokens?: number | boolean | null;
+  cost_usd?: number | null;
+}
+
+export interface DiagnosticsOutcome {
+  status?: string;
+  error_kind?: string | null;
+  persisted?: boolean | null;
+  stop_code?: string | null;
+  validation?: "passed" | "failed" | "not_run" | string | null;
+}
+
+export interface DiagnosticsResponse {
+  items?: DiagnosticItem[];
+  latest_by_phase?: DiagnosticItem[];
+  persist_pending?: boolean;
+  total?: number;
+  outcome?: DiagnosticsOutcome | null;
+}
+
 export interface MailAccount {
   email: string;
   kind: string;

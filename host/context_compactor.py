@@ -559,7 +559,7 @@ def build_deterministic_summary(
         role = str(m.get("role") or "")
         raw_c = str(m.get("content") or "").strip()
         for ev_id in _EVIDENCE_ID_RE.findall(raw_c):
-            if ev_id not in seen_ev and len(evidence_ids) < 20:
+            if ev_id not in seen_ev:
                 seen_ev.add(ev_id)
                 evidence_ids.append(ev_id)
         if role == "user" and raw_c:
@@ -589,7 +589,7 @@ def build_deterministic_summary(
         top_tools = sorted(tool_counts.items(), key=lambda kv: (-kv[1], kv[0]))[:14]
         sections.append("【已调用工具统计】" + "、".join(f"{k}×{v}" for k, v in top_tools))
     if evidence_ids:
-        sections.append("【可按需读取的证据 ID】" + ", ".join(evidence_ids))
+        sections.append("【可按需读取的证据 ID】" + ", ".join(evidence_ids[-20:]))
 
     appendix = _format_plan_and_checkpoint_appendix(workflow_plan, checkpoint)
     if appendix:
@@ -648,6 +648,28 @@ def build_summarizer_transcript(
     return "\n\n".join(parts)
 
 
+_SUMMARY_ERROR = re.compile(
+    r'^[\s#>*\x60-]*(?:\{\s*"(?:error|detail)"\s*:|<!doctype|<html|HTTP(?:/\S+)?\s+[45]\d\d|'
+    r'[45]\d\d\b|(?:api|server|internal server|upstream|network|request|model)?[ _-]*(?:error|failed|timeout)\b|'
+    r'rate limit|too many requests|bad gateway|service unavailable|unauthorized|insufficient_quota|'
+    r'(?:请求|调用|服务|接口|模型|API)(?:失败|异常|错误|超时)|错误[:：])', re.I,
+)
+
+
+def _required_evidence(transcript: str, previous_summary: str) -> list[str]:
+    return list(dict.fromkeys(_EVIDENCE_ID_RE.findall(previous_summary) + _EVIDENCE_ID_RE.findall(transcript)[-12:]))
+
+
+def valid_summary(text: str, transcript: str, previous_summary: str) -> bool:
+    if not text or text == previous_summary.strip() or _SUMMARY_ERROR.match(text):
+        return False
+    meaningful = re.sub(r"[\W_]", "", text)
+    if len(meaningful) < (24 if len(transcript) > 800 else 8) or len(set(meaningful)) < 5:
+        return False
+    required = set(_required_evidence(transcript, previous_summary))
+    return required.issubset(_EVIDENCE_ID_RE.findall(text))
+
+
 async def generate_compaction_summary(
     *,
     llm_gw: Any,
@@ -688,8 +710,9 @@ async def generate_compaction_summary(
                 max_attempts=2,
             )
             raw_text = str(getattr(resp, "content", "") or "").strip()
-            if raw_text:
-                summary = raw_text[:MAX_COMPACTION_SUMMARY_CHARS]
+            candidate = (sanitizer(raw_text) if sanitizer else raw_text).strip()[:MAX_COMPACTION_SUMMARY_CHARS]
+            if valid_summary(candidate, transcript, previous_summary):
+                summary = candidate
                 used_llm = True
             raw_usage = getattr(resp, "usage", None)
             if isinstance(raw_usage, dict) and raw_usage:
@@ -705,9 +728,19 @@ async def generate_compaction_summary(
             checkpoint=checkpoint,
         )
 
-    if sanitizer is not None:
-        summary = sanitizer(summary)
-    return summary.strip()[:MAX_COMPACTION_SUMMARY_CHARS], used_llm, llm_usage
+        required = _required_evidence(transcript, previous_summary)
+        if not set(required).issubset(_EVIDENCE_ID_RE.findall(summary)):
+            appendix = "\n【需保留的证据 ID】" + ", ".join(required)
+            budget = MAX_COMPACTION_SUMMARY_CHARS - len(appendix)
+            if budget <= 0:
+                return "", False, llm_usage
+            summary = summary[:budget] + appendix
+        if sanitizer is not None:
+            summary = sanitizer(summary)
+        summary = summary.strip()[:MAX_COMPACTION_SUMMARY_CHARS]
+        if not valid_summary(summary, transcript, previous_summary):
+            return "", False, llm_usage
+    return summary, used_llm, llm_usage
 
 
 def count_user_turns(messages: list[dict[str, Any]], end_idx: int) -> int:

@@ -31,6 +31,7 @@ from .agent_orchestrator import (
     normalize_browser_id,
     parse_browser_session_key,
 )
+from .analysis_api import analysis_router
 from .app_updater import AppReleaseChecker, read_app_version
 from .auth import AuthManager, FAILURE_DELAY, auth_disabled, client_key, request_ip
 from .backup_manager import BackupRestoreError, export_encrypted_backup, import_encrypted_backup
@@ -1021,6 +1022,11 @@ def create_workbench_app(data_dir: Path | None = None) -> FastAPI:
         store.scrub_vault_secrets_from_runs()
         store.mark_stale_source_executions_stopped()
         orchestrator.recover_interrupted_runs()
+        for cleanup in (orchestrator.diagnostics.recover_stale_running, orchestrator.evidence_center.purge_expired):
+            try:
+                await asyncio.to_thread(cleanup)
+            except Exception as exc:
+                log_exception("analysis startup maintenance", exc)
         source_runner.start_scheduler()
         await feishu_ws.reconcile()
         try:
@@ -1034,6 +1040,7 @@ def create_workbench_app(data_dir: Path | None = None) -> FastAPI:
                 novnc_http_client = None
 
     app = FastAPI(title="jinghong Web Console", lifespan=lifespan)
+    app.include_router(analysis_router(orchestrator))
     app.state.store = store
     app.state.docker_mgr = docker_mgr
     app.state.mail_gw = mail_gw

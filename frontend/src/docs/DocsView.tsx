@@ -4,6 +4,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { AlertTriangle, Download, FilePlus2, Pencil, RefreshCw, Search, Trash2, Upload } from "lucide-react";
 import { ApiError, del, get, listOf, patch, post } from "@/lib/api";
 import { DocMarkdown } from "./DocMarkdown";
+import { DocEvidencePanel } from "./DocEvidencePanel";
 import type { DocEntry } from "@/lib/types";
 import { fmtDay } from "@/lib/format";
 import { toast } from "@/stores/toast";
@@ -496,6 +497,9 @@ export function DocsView() {
                   </IconButton>
                 </div>
                 <div className="min-h-0 flex-1 overflow-auto">
+                  <div className="mx-auto w-full max-w-[780px] px-3 pt-3 sm:px-5">
+                    <DocEvidencePanel key={detail.id} docId={detail.id} />
+                  </div>
                   <article className="mx-auto w-full max-w-[780px] px-3 py-4 text-[12.5px] leading-[1.75] text-tx sm:px-5">
                     <p className="mb-3 text-[10.5px] text-tx3">
                       {tr("站点")} <b className="text-tx2">{detail.site || tr("未标站点")}</b>

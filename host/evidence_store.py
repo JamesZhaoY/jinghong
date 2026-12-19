@@ -10,26 +10,476 @@ cannot grow without bound.
 
 from __future__ import annotations
 
+import base64
 import hashlib
 import json
+import math
 import os
 import re
+import tempfile
+import threading
 import time
+import urllib.parse
 import uuid
+from functools import wraps
 from pathlib import Path
-from typing import Any
+from typing import Any, Iterable
 
 _EVIDENCE_RE = re.compile(r"^ev_[A-Za-z0-9]{8,40}$")
+_RUN_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,160}$")
 _MAX_AGE_SECONDS = 7 * 24 * 3600
 _MAX_FILES_PER_RUN = 200
+DEFAULT_EVIDENCE_TTL_SECONDS = _MAX_AGE_SECONDS
+_MAX_PATH_CHARS = 512
+_MAX_TOOL_CHARS = 120
+_MAX_KIND_CHARS = 64
+_MAX_SOURCE_CALL_ID_CHARS = 160
+_MAX_RETAIN_REASON_CHARS = 240
+_MAX_TAG_COUNT = 16
+_MAX_TAG_CHARS = 64
+_RUN_LOCKS = tuple(threading.RLock() for _ in range(128))
+
+
+def run_lock(run_id: str):
+    return _RUN_LOCKS[hash(str(run_id).casefold()) % len(_RUN_LOCKS)]
+
+
+def serialized_run(method):
+    @wraps(method)
+    def locked(self, run_id, *args, **kwargs):
+        with run_lock(run_id):
+            return method(self, run_id, *args, **kwargs)
+    return locked
+
+_RECORD_META_KEYS = frozenset(
+    {
+        "evidence_id",
+        "tool",
+        "created_at",
+        "chars",
+        "sha256",
+        "kind",
+        "tags",
+        "source_call_id",
+        "expires_at",
+        "retained",
+        "retain_reason",
+        "payload",
+    }
+)
+
+_SAFE_EXACT_PLACEHOLDERS = frozenset(
+    {
+        "",
+        "redacted",
+        "[redacted]",
+        "[masked]",
+        "<redacted>",
+        "<masked>",
+        "masked",
+        "hidden",
+        "omitted",
+        "null",
+        "none",
+        "true",
+        "false",
+        "undefined",
+    }
+)
+
+_SENSITIVE_KEY_EXACT = frozenset(
+    {
+        "password",
+        "passwd",
+        "pwd",
+        "pass",
+        "secret",
+        "secret_key",
+        "client_secret",
+        "api_key",
+        "apikey",
+        "passphrase",
+        "access_token",
+        "refresh_token",
+        "id_token",
+        "auth_token",
+        "token",
+        "bearer",
+        "authorization",
+        "cookie",
+        "cookies",
+        "set_cookie",
+        "cvv",
+        "card_cvv",
+        "private_key",
+        "privatekey",
+        "otp",
+        "totp",
+        "verification_code",
+        "csrf",
+        "csrf_token",
+        "xsrf_token",
+    }
+)
+_SENSITIVE_KEY_SUFFIXES = (
+    "_password",
+    "_passwd",
+    "_pwd",
+    "_secret",
+    "_secret_key",
+    "_client_secret",
+    "_api_key",
+    "_apikey",
+    "_passphrase",
+    "_access_token",
+    "_refresh_token",
+    "_id_token",
+    "_auth_token",
+    "_authorization",
+    "_cookie",
+    "_cookies",
+    "_cvv",
+    "_private_key",
+    "_otp",
+    "_totp",
+    "_verification_code",
+    "_csrf",
+    "_csrf_token",
+    "_xsrf_token",
+)
+_SENSITIVE_KEY_PREFIXES = ("password_", "passwd_", "secret_", "passphrase_")
+
+_SECRET_TOKEN_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
+    (re.compile(r"(?i)(\botpauth://)[^\s\"'<>]+"), r"\1[redacted]"),
+    (
+        re.compile(
+            r"(?i)\b((?:proxy-)?authorization\s*[:=]\s*)Bearer\s+[A-Za-z0-9._~+/=-]{8,}"
+        ),
+        r"\1[redacted]",
+    ),
+    (
+        re.compile(
+            r"(?i)\b((?:proxy-)?authorization\s*[:=]\s*)Basic\s+[A-Za-z0-9+/]{8,}={0,2}"
+        ),
+        r"\1[redacted]",
+    ),
+    (re.compile(r"(?i)\bBearer\s+[A-Za-z0-9._~+/=-]{8,}"), "Bearer [redacted]"),
+    (re.compile(r"\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b"), "[redacted]"),
+    (re.compile(r"(?i)\b(?:sk|pk|rk|gh[pousr]|glpat|xox[baprs])[-_A-Za-z0-9]{8,}\b"), "[redacted]"),
+    (re.compile(r"\bAKIA[0-9A-Z]{16}\b"), "[redacted]"),
+    # Bound scheme/userinfo lengths so a long non-URL string cannot trigger quadratic backtracking.
+    (
+        re.compile(r"(?i)([a-z][a-z0-9+.-]{0,15}://[^/\s:@]{1,128}:)[^@\s/]{1,256}@"),
+        r"\1[redacted]@",
+    ),
+)
+
+_SECRET_KEY_WORDS = (
+    r"proxy[_-]?authorization|api[_-]?key|apikey|access[_-]?token|refresh[_-]?token|id[_-]?token|"
+    r"auth[_-]?token|password|passwd|pwd|secret[_-]?key|client[_-]?secret|secret|"
+    r"token|authorization|passphrase|cookie|set[_-]?cookie|cvv|private[_-]?key|otp|totp|"
+    r"csrf[_-]?token|xsrf[_-]?token|csrf|xsrf"
+)
+_QUOTED_SECRET_ASSIGN_RE = re.compile(
+    r"(?i)(?P<prefix>[\"']?(?:" + _SECRET_KEY_WORDS + r")[\"']?\s*[:=：]\s*)"
+    r"(?P<quote>[\"'])(?P<value>.*?)(?P=quote)"
+)
+_UNQUOTED_SECRET_ASSIGN_RE = re.compile(
+    r"(?i)(?P<prefix>(?<![A-Za-z0-9_-])(?:" + _SECRET_KEY_WORDS + r")\s*[:=：]\s*)"
+    r"(?P<value>[^\s,;，。&]+)"
+)
+_CN_SECRET_ASSIGN_RE = re.compile(
+    r"(?P<prefix>(?:密码|口令|密钥|令牌|验证码)\s*[:=：]\s*)(?P<value>[^\s,;，。]+)"
+)
+_HEADER_LINE_RE = re.compile(
+    r"(?im)(?P<prefix>\b(?:(?:set-)?cookie|(?:proxy-)?authorization)[ \t]*:[ \t]*)[^\r\n]+"
+)
+
+
+def _coerce_float(value: Any) -> float | None:
+    if isinstance(value, bool) or value is None:
+        return None
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        return None
+    return number if math.isfinite(number) else None
+
+
+def _clean_text(value: Any, max_len: int) -> str:
+    text = re.sub(r"[\x00-\x1f\x7f]+", " ", str(value or "")).strip()
+    return text[:max_len]
+
+
+def _looks_safe_placeholder(raw: str) -> bool:
+    text = str(raw or "").strip()
+    if len(text) >= 2 and text[0] == text[-1] and text[0] in ("'", '"', "`"):
+        text = text[1:-1].strip()
+    if text.lower() in _SAFE_EXACT_PLACEHOLDERS:
+        return True
+    if re.fullmatch(r"\{\{(?:vault|cred):[A-Za-z0-9_.:-]{1,160}\}\}", text, re.IGNORECASE):
+        return True
+    if re.fullmatch(
+        r"[\[<](?:redacted|masked|hidden|omitted|secret|password|passwd|token|"
+        r"api[_-]?key|credential|credentials)[\]>]",
+        text,
+        re.IGNORECASE,
+    ):
+        return True
+    if re.fullmatch(r"(?:vault|cred)_[A-Za-z0-9_-]{4,}", text, re.IGNORECASE):
+        return True
+    if re.fullmatch(r"[*•…]{3,}", text):
+        return True
+    return False
+
+
+def _is_sensitive_key(key: Any) -> bool:
+    raw = str(key or "")
+    norm = re.sub(r"(?<=[a-z0-9])(?=[A-Z])", "_", raw).lower().replace("-", "_").strip()
+    if norm in _SENSITIVE_KEY_EXACT:
+        return True
+    if norm.startswith(_SENSITIVE_KEY_PREFIXES):
+        return True
+    return norm.endswith(_SENSITIVE_KEY_SUFFIXES)
+
+
+def _build_secret_replacements(secret_pairs: Iterable[tuple[str, str]] | None) -> list[tuple[str, str]]:
+    if not secret_pairs:
+        return []
+    replacements: list[tuple[str, str]] = []
+    seen: set[str] = set()
+    for pair in secret_pairs:
+        try:
+            entry_id, secret = pair
+        except (TypeError, ValueError):
+            continue
+        secret_text = str(secret or "")
+        if len(secret_text) < 4:
+            continue
+        token = f"{{{{vault:{entry_id}}}}}" if entry_id else "{{vault:redacted}}"
+        variants = (
+            secret_text,
+            urllib.parse.quote(secret_text, safe=""),
+            urllib.parse.quote_plus(secret_text),
+            json.dumps(secret_text, ensure_ascii=False)[1:-1],
+            json.dumps(secret_text, ensure_ascii=True)[1:-1],
+            base64.b64encode(secret_text.encode("utf-8")).decode("ascii"),
+        )
+        for variant in variants:
+            if len(variant) >= 4 and variant not in seen:
+                seen.add(variant)
+                replacements.append((variant, token))
+    replacements.sort(key=lambda item: len(item[0]), reverse=True)
+    return replacements
+
+
+def _redact_quoted_assignment(match: re.Match[str]) -> str:
+    value = match.group("value")
+    if _looks_safe_placeholder(value):
+        return match.group(0)
+    quote = match.group("quote")
+    return f"{match.group('prefix')}{quote}[redacted]{quote}"
+
+
+def _redact_unquoted_assignment(match: re.Match[str]) -> str:
+    value = match.group("value")
+    if _looks_safe_placeholder(value):
+        return match.group(0)
+    return f"{match.group('prefix')}[redacted]"
+
+
+def _redact_text(text: str, replacements: list[tuple[str, str]]) -> str:
+    out = text
+    for needle, token in replacements:
+        if needle in out:
+            out = out.replace(needle, token)
+    lowered = out.lower()
+    if "cookie" in lowered or "authorization" in lowered:
+        out = _HEADER_LINE_RE.sub(r"\g<prefix>[redacted]", out)
+    if "otpauth://" in lowered:
+        out = _SECRET_TOKEN_PATTERNS[0][0].sub(_SECRET_TOKEN_PATTERNS[0][1], out)
+    if "authorization" in lowered and "bearer" in lowered:
+        out = _SECRET_TOKEN_PATTERNS[1][0].sub(_SECRET_TOKEN_PATTERNS[1][1], out)
+    if "authorization" in lowered and "basic" in lowered:
+        out = _SECRET_TOKEN_PATTERNS[2][0].sub(_SECRET_TOKEN_PATTERNS[2][1], out)
+    if "bearer" in lowered:
+        out = _SECRET_TOKEN_PATTERNS[3][0].sub(_SECRET_TOKEN_PATTERNS[3][1], out)
+    if "eyj" in lowered:
+        out = _SECRET_TOKEN_PATTERNS[4][0].sub(_SECRET_TOKEN_PATTERNS[4][1], out)
+    if any(
+        marker in lowered
+        for marker in ("sk-", "pk-", "rk-", "ghp_", "gho_", "ghu_", "ghs_", "ghr_", "glpat", "xox")
+    ):
+        out = _SECRET_TOKEN_PATTERNS[5][0].sub(_SECRET_TOKEN_PATTERNS[5][1], out)
+    if "AKIA" in out:
+        out = _SECRET_TOKEN_PATTERNS[6][0].sub(_SECRET_TOKEN_PATTERNS[6][1], out)
+    if "://" in out:
+        out = _SECRET_TOKEN_PATTERNS[7][0].sub(_SECRET_TOKEN_PATTERNS[7][1], out)
+    out = _QUOTED_SECRET_ASSIGN_RE.sub(_redact_quoted_assignment, out)
+    out = _UNQUOTED_SECRET_ASSIGN_RE.sub(_redact_unquoted_assignment, out)
+    out = _CN_SECRET_ASSIGN_RE.sub(_redact_unquoted_assignment, out)
+    return out
+
+
+def _redact_sensitive_subtree(value: Any, replacements: list[tuple[str, str]]) -> Any:
+    if value is None or isinstance(value, bool):
+        return value
+    if isinstance(value, str):
+        return value if _looks_safe_placeholder(value) else "[redacted]"
+    if isinstance(value, dict):
+        out: dict[str, Any] = {}
+        for key, item in value.items():
+            redacted_key = _redact_text(str(key), replacements)
+            out[redacted_key] = _redact_sensitive_subtree(item, replacements)
+        return out
+    if isinstance(value, (list, tuple)):
+        return [_redact_sensitive_subtree(v, replacements) for v in value]
+    return "[redacted]"
+
+
+def redact_evidence_value(
+    value: Any,
+    *,
+    secret_pairs: Iterable[tuple[str, str]] | None = None,
+) -> Any:
+    """Return a JSON-safe copy with credential-shaped values removed.
+
+    The redactor is deliberately conservative for normal payloads: it only rewrites
+    sensitive object keys, well-known token shapes, and known vault/provider secrets.
+    Structured references and structural summaries never depend on secret values.
+    """
+    replacements = _build_secret_replacements(secret_pairs)
+
+    def _walk(node: Any) -> Any:
+        if isinstance(node, str):
+            return _redact_text(node, replacements)
+        if isinstance(node, dict):
+            out: dict[str, Any] = {}
+            sensitive_pair = any(
+                str(key).casefold() == "name" and isinstance(item, str) and _is_sensitive_key(item)
+                for key, item in node.items()
+            )
+            for key, item in node.items():
+                key_text = str(key)
+                redacted_key = _redact_text(key_text, replacements)
+                if _is_sensitive_key(key_text) or (sensitive_pair and key_text.casefold() == "value"):
+                    out[redacted_key] = _redact_sensitive_subtree(item, replacements)
+                else:
+                    out[redacted_key] = _walk(item)
+            return out
+        if isinstance(node, (list, tuple)):
+            return [_walk(item) for item in node]
+        return node
+
+    return _walk(value)
+
+
+def _clean_tags(tags: Iterable[Any] | str | None, *, secret_pairs: Iterable[tuple[str, str]] | None = None) -> list[str]:
+    if tags is None:
+        raw_items: list[Any] = []
+    elif isinstance(tags, str):
+        raw_items = re.split(r"[,，\n]+", tags)
+    elif isinstance(tags, (list, tuple, set)):
+        raw_items = list(tags)
+    elif hasattr(tags, "__iter__"):
+        raw_items = list(tags)
+    else:
+        raw_items = [tags]
+    out: list[str] = []
+    seen: set[str] = set()
+    for item in raw_items:
+        clean = _clean_text(redact_evidence_value(str(item or ""), secret_pairs=secret_pairs), _MAX_TAG_CHARS)
+        if not clean or clean in seen:
+            continue
+        seen.add(clean)
+        out.append(clean)
+        if len(out) >= _MAX_TAG_COUNT:
+            break
+    return out
+
+
+def build_evidence_ref(
+    run_id: str,
+    evidence_id: str,
+    *,
+    tool: str = "",
+    created_at: float = 0.0,
+    chars: int = 0,
+    sha256: str = "",
+    kind: str = "tool",
+    tags: Iterable[str] | None = None,
+    source_call_id: str = "",
+    expires_at: float | None = None,
+    retained: bool = False,
+) -> dict[str, Any]:
+    """Build the stable, payload-free reference shared across APIs and citations."""
+    expires = _coerce_float(expires_at)
+    if expires is None:
+        expires = float(created_at) + _MAX_AGE_SECONDS
+    return {
+        "run_id": str(run_id),
+        "evidence_id": str(evidence_id),
+        "tool": _clean_text(tool, _MAX_TOOL_CHARS),
+        "created_at": float(created_at),
+        "chars": int(chars),
+        "sha256": str(sha256 or ""),
+        "kind": _clean_text(kind, _MAX_KIND_CHARS) or "tool",
+        "tags": list(tags or []),
+        "source_call_id": _clean_text(source_call_id, _MAX_SOURCE_CALL_ID_CHARS),
+        "expires_at": expires,
+        "retained": bool(retained),
+    }
+
+
+def _extract_payload(record: Any) -> Any:
+    if isinstance(record, dict):
+        if "payload" in record:
+            return record["payload"]
+        if any(key in record for key in ("evidence_id", "sha256", "created_at", "chars")):
+            return None
+        return record
+    return record
+
+
+def _serialize_payload(payload: Any) -> str:
+    return json.dumps(payload, ensure_ascii=False)
+
+
+def _payload_sha256(serialized: str) -> str:
+    return hashlib.sha256(serialized.encode("utf-8")).hexdigest()
+
+
+def _validate_path(path: Any) -> str:
+    text = "" if path is None else str(path)
+    if len(text) > _MAX_PATH_CHARS or "\x00" in text:
+        raise ValueError("非法的路径")
+    if "\\" in text:
+        raise ValueError("非法的路径")
+    normalized = text.replace("\\", "/")
+    if normalized.startswith("/") or re.match(r"^[A-Za-z]:", normalized):
+        raise ValueError("非法的路径")
+    if any(part in (".", "..") for part in normalized.split("/")):
+        raise ValueError("非法的路径")
+    if any(part in (".", "..") for part in text.split(".")):
+        raise ValueError("非法的路径")
+    return text
 
 
 def _safe_run_dir(root: Path, run_id: str) -> Path:
     """Resolve the per-run directory, refusing anything that could escape `root`."""
-    clean = re.sub(r"[^A-Za-z0-9_-]+", "_", run_id or "").strip("._-") or "unknown"
-    target = (root / clean).resolve()
-    root_resolved = root.resolve()
-    if not str(target).startswith(str(root_resolved) + os.sep):
+    raw = "" if run_id is None else str(run_id)
+    if not _RUN_ID_RE.fullmatch(raw):
+        raise ValueError("非法的 run_id")
+    root_resolved = Path(root).resolve()
+    candidate = root_resolved / raw
+    if candidate.is_symlink():
+        raise ValueError("非法的 run_id")
+    target = candidate.resolve()
+    try:
+        target.relative_to(root_resolved)
+    except ValueError:
+        raise ValueError("非法的 run_id") from None
+    if target == root_resolved or target.parent != root_resolved:
         raise ValueError("非法的 run_id")
     return target
 
@@ -105,40 +555,169 @@ class EvidenceStore:
 
     def __init__(self, root: Path) -> None:
         self.root = Path(root)
+        self._retention_cache: dict[str, tuple[float, int, bool, float]] = {}
 
     def _run_dir(self, run_id: str) -> Path:
         return _safe_run_dir(self.root, run_id)
 
-    def put(self, run_id: str, payload: Any, *, tool: str) -> dict[str, Any]:
+    def _evidence_path(self, run_id: str, evidence_id: str) -> Path:
+        if not isinstance(evidence_id, str) or not _EVIDENCE_RE.fullmatch(evidence_id):
+            raise ValueError("非法的 evidence_id")
+        run_dir = self._run_dir(run_id)
+        candidate = run_dir / f"{evidence_id}.json"
+        if candidate.is_symlink():
+            raise ValueError("非法的证据路径")
+        resolved = candidate.resolve()
+        run_dir_resolved = run_dir.resolve()
+        try:
+            resolved.relative_to(run_dir_resolved)
+        except ValueError:
+            raise ValueError("非法的证据路径") from None
+        if resolved.parent != run_dir_resolved:
+            raise ValueError("非法的证据路径")
+        return candidate
+
+    @staticmethod
+    def _write_json_atomic(fp: Path, record: dict[str, Any]) -> None:
+        fd, tmp_name = tempfile.mkstemp(prefix=f".{fp.stem}.", suffix=".tmp", dir=str(fp.parent))
+        tmp_path = Path(tmp_name)
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as handle:
+                json.dump(record, handle, ensure_ascii=False)
+                handle.flush()
+                os.fsync(handle.fileno())
+            os.chmod(tmp_path, 0o600)
+            os.replace(tmp_path, fp)
+        except Exception:
+            try:
+                tmp_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+            raise
+
+    @serialized_run
+    def put(
+        self,
+        run_id: str,
+        payload: Any,
+        *,
+        tool: str,
+        kind: str = "tool",
+        tags: Iterable[str] | None = None,
+        source_call_id: str = "",
+        expires_at: float | None = None,
+        retained: bool = False,
+        secret_pairs: Iterable[tuple[str, str]] | None = None,
+    ) -> dict[str, Any]:
         """Persist one oversized result and return the reference the model receives."""
         run_dir = self._run_dir(run_id)
         run_dir.mkdir(parents=True, exist_ok=True)
         ev_id = f"ev_{uuid.uuid4().hex[:16]}"
-        serialized = json.dumps(payload, ensure_ascii=False)
+        pairs = list(secret_pairs) if secret_pairs is not None else None
+        clean_payload = redact_evidence_value(payload, secret_pairs=pairs)
+        serialized = _serialize_payload(clean_payload)
+        created_at = time.time()
+        expires = _coerce_float(expires_at)
+        if expires is None:
+            expires = created_at + _MAX_AGE_SECONDS
+        clean_tool = _clean_text(
+            redact_evidence_value(str(tool or ""), secret_pairs=pairs), _MAX_TOOL_CHARS
+        ) or "tool"
+        clean_kind = _clean_text(
+            redact_evidence_value(str(kind or ""), secret_pairs=pairs), _MAX_KIND_CHARS
+        ) or "tool"
+        clean_tags = _clean_tags(tags, secret_pairs=pairs)
+        clean_source_call = _clean_text(
+            redact_evidence_value(str(source_call_id or ""), secret_pairs=pairs),
+            _MAX_SOURCE_CALL_ID_CHARS,
+        )
         record = {
             "evidence_id": ev_id,
-            "tool": tool,
-            "created_at": time.time(),
+            "tool": clean_tool,
+            "created_at": created_at,
             "chars": len(serialized),
-            "sha256": hashlib.sha256(serialized.encode("utf-8")).hexdigest()[:16],
-            "payload": payload,
+            "sha256": _payload_sha256(serialized),
+            "payload": clean_payload,
+            "kind": clean_kind,
+            "tags": clean_tags,
+            "source_call_id": clean_source_call,
+            "expires_at": expires,
+            "retained": bool(retained),
+            "retain_reason": "",
         }
-        (run_dir / f"{ev_id}.json").write_text(
-            json.dumps(record, ensure_ascii=False), encoding="utf-8"
-        )
+        self._write_json_atomic(run_dir / f"{ev_id}.json", record)
+        self._retention_cache.pop(str(run_dir / f"{ev_id}.json"), None)
         self._prune(run_dir)
+        evidence_ref = build_evidence_ref(
+            run_id,
+            ev_id,
+            tool=clean_tool,
+            created_at=created_at,
+            chars=len(serialized),
+            sha256=record["sha256"],
+            kind=clean_kind,
+            tags=clean_tags,
+            source_call_id=clean_source_call,
+            expires_at=expires,
+            retained=bool(retained),
+        )
         return {
             "truncated": True,
             "evidence_id": ev_id,
-            "tool": tool,
+            "tool": clean_tool,
             "total_chars": len(serialized),
-            "summary": summarize(payload),
+            "summary": summarize(clean_payload),
+            "evidence_ref": evidence_ref,
             "hint": (
                 "完整结果已保存在服务端。用 result_read(evidence_id, path) 按路径取具体字段，"
                 "例如 path='network.entries.3'；先用 summary 判断该取哪一块，不要整份读取。"
             ),
         }
 
+    def _ref_from_record(
+        self,
+        run_id: str,
+        evidence_id: str,
+        record: Any,
+        clean_payload: Any,
+        fallback_mtime: float,
+        secret_pairs: Iterable[tuple[str, str]] | None = None,
+    ) -> dict[str, Any]:
+        meta = record if isinstance(record, dict) and "payload" in record else {}
+        created_at = _coerce_float(meta.get("created_at"))
+        if created_at is None or created_at <= 0:
+            created_at = fallback_mtime
+        serialized = _serialize_payload(clean_payload)
+        sha256 = _payload_sha256(serialized)
+        expires_at = _coerce_float(meta.get("expires_at"))
+        if expires_at is None:
+            expires_at = created_at + _MAX_AGE_SECONDS
+        return build_evidence_ref(
+            run_id,
+            evidence_id,
+            tool=_clean_text(
+                redact_evidence_value(str(meta.get("tool") or ""), secret_pairs=secret_pairs),
+                _MAX_TOOL_CHARS,
+            ),
+            created_at=created_at,
+            chars=len(serialized),
+            sha256=sha256,
+            kind=_clean_text(
+                redact_evidence_value(str(meta.get("kind") or "tool"), secret_pairs=secret_pairs),
+                _MAX_KIND_CHARS,
+            ) or "tool",
+            tags=_clean_tags(meta.get("tags"), secret_pairs=secret_pairs),
+            source_call_id=_clean_text(
+                redact_evidence_value(
+                    str(meta.get("source_call_id") or ""), secret_pairs=secret_pairs
+                ),
+                _MAX_SOURCE_CALL_ID_CHARS,
+            ),
+            expires_at=expires_at,
+            retained=bool(meta.get("retained", False)),
+        )
+
+    @serialized_run
     def read(
         self,
         run_id: str,
@@ -147,14 +726,19 @@ class EvidenceStore:
         path: str = "",
         offset: int = 0,
         limit: int = 8000,
+        secret_pairs: Iterable[tuple[str, str]] | None = None,
     ) -> dict[str, Any]:
-        if not _EVIDENCE_RE.match(evidence_id or ""):
-            raise ValueError("非法的 evidence_id")
-        fp = self._run_dir(run_id) / f"{evidence_id}.json"
+        path = _validate_path(path)
+        fp = self._evidence_path(run_id, evidence_id)
         if not fp.is_file():
             raise KeyError(f"证据不存在或已过期：{evidence_id}")
         record = json.loads(fp.read_text(encoding="utf-8"))
-        node = _dig(record.get("payload"), path)
+        retained, expires_at = self._retention_state(record, fp.stat().st_mtime)
+        if not retained and expires_at <= time.time():
+            raise KeyError(f"证据不存在或已过期：{evidence_id}")
+        pairs = list(secret_pairs) if secret_pairs is not None else None
+        payload = redact_evidence_value(_extract_payload(record), secret_pairs=pairs)
+        node = _dig(payload, path)
         if isinstance(node, str):
             text = node
         else:
@@ -170,35 +754,247 @@ class EvidenceStore:
             "returned_chars": len(chunk),
             "total_chars": total,
             "content": chunk,
+            "evidence_ref": self._ref_from_record(
+                run_id,
+                evidence_id,
+                record,
+                payload,
+                fp.stat().st_mtime,
+                secret_pairs=pairs,
+            ),
         }
         if start + len(chunk) < total:
             result["next_offset"] = start + len(chunk)
             result["note"] = f"还有 {total - start - len(chunk)} 字符，继续读取请用 offset={start + len(chunk)}。"
         return result
 
+    def load_record(self, run_id: str, evidence_id: str) -> tuple[Path, Any, float] | None:
+        fp = self._evidence_path(run_id, evidence_id)
+        if not fp.is_file():
+            return None
+        try:
+            record = json.loads(fp.read_text(encoding="utf-8"))
+            mtime = fp.stat().st_mtime
+        except (OSError, ValueError):
+            return None
+        return fp, record, mtime
+
+    def iter_records(self, run_id: str) -> list[tuple[Path, Any, float]]:
+        run_dir = self._run_dir(run_id)
+        if not run_dir.is_dir():
+            return []
+        records: list[tuple[Path, Any, float]] = []
+        for fp in sorted(run_dir.glob("ev_*.json")):
+            evidence_id = fp.stem
+            if not _EVIDENCE_RE.fullmatch(evidence_id):
+                continue
+            try:
+                if fp.is_symlink():
+                    continue
+                resolved = fp.resolve()
+                resolved.relative_to(run_dir.resolve())
+                if resolved.parent != run_dir.resolve():
+                    continue
+                mtime = fp.stat().st_mtime
+                raw = json.loads(fp.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                continue
+            records.append((fp, raw, mtime))
+        return records
+
+    @serialized_run
+    def update_metadata(
+        self,
+        run_id: str,
+        evidence_id: str,
+        *,
+        tool: str | None = None,
+        kind: str | None = None,
+        tags: Iterable[str] | None = None,
+        source_call_id: str | None = None,
+        expires_at: float | None = None,
+        retained: bool | None = None,
+        retain_reason: str | None = None,
+    ) -> dict[str, Any]:
+        fp = self._evidence_path(run_id, evidence_id)
+        if not fp.is_file():
+            raise KeyError(f"证据不存在或已过期：{evidence_id}")
+        raw = json.loads(fp.read_text(encoding="utf-8"))
+        mtime = fp.stat().st_mtime
+        clean_payload = redact_evidence_value(_extract_payload(raw))
+        ref = self._ref_from_record(run_id, evidence_id, raw, clean_payload, mtime)
+        record: dict[str, Any] = dict(raw) if isinstance(raw, dict) and "payload" in raw else {}
+        record.update(
+            {
+                "evidence_id": evidence_id,
+                "tool": ref["tool"],
+                "created_at": ref["created_at"],
+                "chars": ref["chars"],
+                "sha256": ref["sha256"],
+                "payload": clean_payload,
+                "kind": ref["kind"],
+                "tags": ref["tags"],
+                "source_call_id": ref["source_call_id"],
+                "expires_at": ref["expires_at"],
+                "retained": ref["retained"],
+                "retain_reason": _clean_text(
+                    redact_evidence_value(str(
+                        (raw.get("retain_reason") if isinstance(raw, dict) else "") or ""
+                    )),
+                    _MAX_RETAIN_REASON_CHARS,
+                ),
+            }
+        )
+        if tool is not None:
+            record["tool"] = _clean_text(redact_evidence_value(str(tool)), _MAX_TOOL_CHARS) or "tool"
+        if kind is not None:
+            record["kind"] = _clean_text(redact_evidence_value(str(kind)), _MAX_KIND_CHARS) or "tool"
+        if tags is not None:
+            record["tags"] = _clean_tags(tags)
+        if source_call_id is not None:
+            record["source_call_id"] = _clean_text(
+                redact_evidence_value(str(source_call_id)), _MAX_SOURCE_CALL_ID_CHARS
+            )
+        if expires_at is not None:
+            expires = _coerce_float(expires_at)
+            if expires is not None:
+                record["expires_at"] = expires
+        if retained is not None:
+            record["retained"] = bool(retained)
+        if retain_reason is not None:
+            record["retain_reason"] = _clean_text(
+                redact_evidence_value(str(retain_reason)), _MAX_RETAIN_REASON_CHARS
+            )
+        self._write_json_atomic(fp, record)
+        self._retention_cache.pop(str(fp), None)
+        return record
+
+    @serialized_run
+    def save_record(self, run_id: str, evidence_id: str, record: dict[str, Any]) -> tuple[dict[str, Any], float]:
+        """Validate, normalize and atomically persist a full evidence record."""
+        fp = self._evidence_path(run_id, evidence_id)
+        if not fp.is_file():
+            raise KeyError(f"证据不存在或已过期：{evidence_id}")
+        clean_payload = redact_evidence_value(_extract_payload(record))
+        serialized = _serialize_payload(clean_payload)
+        created_at = _coerce_float(record.get("created_at"))
+        if created_at is None or created_at <= 0:
+            created_at = time.time()
+        expires_at = _coerce_float(record.get("expires_at"))
+        if expires_at is None:
+            expires_at = created_at + _MAX_AGE_SECONDS
+        normalized = dict(record) if isinstance(record, dict) else {}
+        normalized.update(
+            {
+                "evidence_id": evidence_id,
+                "tool": _clean_text(redact_evidence_value(str(record.get("tool") or "")), _MAX_TOOL_CHARS) or "unknown",
+                "created_at": created_at,
+                "chars": len(serialized),
+                "sha256": _payload_sha256(serialized),
+                "payload": clean_payload,
+                "kind": _clean_text(redact_evidence_value(str(record.get("kind") or "")), _MAX_KIND_CHARS) or "tool",
+                "tags": _clean_tags(record.get("tags")),
+                "source_call_id": _clean_text(
+                    redact_evidence_value(str(record.get("source_call_id") or "")),
+                    _MAX_SOURCE_CALL_ID_CHARS,
+                ),
+                "expires_at": expires_at,
+                "retained": bool(record.get("retained", False)),
+                "retain_reason": _clean_text(
+                    redact_evidence_value(str(record.get("retain_reason") or "")),
+                    _MAX_RETAIN_REASON_CHARS,
+                ),
+            }
+        )
+        self._write_json_atomic(fp, normalized)
+        self._retention_cache.pop(str(fp), None)
+        return normalized, fp.stat().st_mtime
+
+    @serialized_run
+    def delete_evidence(self, run_id: str, evidence_id: str) -> bool:
+        fp = self._evidence_path(run_id, evidence_id)
+        try:
+            fp.unlink(missing_ok=True)
+            return True
+        except OSError:
+            return False
+
+    @staticmethod
+    def _retention_state(record: Any, mtime: float) -> tuple[bool, float]:
+        if isinstance(record, dict) and "payload" in record:
+            retained = bool(record.get("retained", False))
+            expires_at = _coerce_float(record.get("expires_at"))
+            created_at = _coerce_float(record.get("created_at"))
+            if expires_at is None:
+                expires_at = (created_at if created_at is not None else mtime) + _MAX_AGE_SECONDS
+            return retained, expires_at
+        return False, mtime + _MAX_AGE_SECONDS
+
+    def _cached_retention(self, fp: Path, mtime: float, size: int) -> tuple[bool, float]:
+        key = str(fp)
+        cached = self._retention_cache.get(key)
+        if cached is not None and cached[0] == mtime and cached[1] == size:
+            return cached[2], cached[3]
+        record = json.loads(fp.read_text(encoding="utf-8"))
+        retained, expires_at = self._retention_state(record, mtime)
+        if len(self._retention_cache) >= 512:
+            self._retention_cache.clear()
+        self._retention_cache[key] = (mtime, size, retained, expires_at)
+        return retained, expires_at
+
     def _prune(self, run_dir: Path) -> None:
-        cutoff = time.time() - _MAX_AGE_SECONDS
-        files: list[Path] = []
+        now = time.time()
+        cutoff = now - _MAX_AGE_SECONDS
+        files: list[tuple[Path, float, int]] = []
         try:
             for fp in run_dir.glob("ev_*.json"):
+                if fp.is_symlink():
+                    continue
                 try:
-                    if fp.stat().st_mtime < cutoff:
-                        fp.unlink(missing_ok=True)
-                        continue
+                    stat = fp.stat()
                 except OSError:
                     continue
-                files.append(fp)
+                files.append((fp, float(stat.st_mtime), int(stat.st_size)))
         except OSError:
             return
-        if len(files) <= _MAX_FILES_PER_RUN:
+        if not files:
             return
-        files.sort(key=lambda p: p.stat().st_mtime)
-        for fp in files[: len(files) - _MAX_FILES_PER_RUN]:
+        survivors: list[tuple[Path, float, int]] = []
+        for fp, mtime, size in files:
+            if mtime < cutoff:
+                try:
+                    retained, expires_at = self._cached_retention(fp, mtime, size)
+                except (OSError, ValueError):
+                    retained, expires_at = False, mtime + _MAX_AGE_SECONDS
+                if not retained and expires_at <= now:
+                    try:
+                        fp.unlink(missing_ok=True)
+                        self._retention_cache.pop(str(fp), None)
+                    except OSError:
+                        pass
+                    continue
+            survivors.append((fp, mtime, size))
+        if len(survivors) <= _MAX_FILES_PER_RUN:
+            return
+        nonretained: list[tuple[Path, float]] = []
+        for fp, mtime, size in survivors:
+            try:
+                retained, _expires_at = self._cached_retention(fp, mtime, size)
+            except (OSError, ValueError):
+                retained = False
+            if not retained:
+                nonretained.append((fp, mtime))
+        if len(nonretained) <= _MAX_FILES_PER_RUN:
+            return
+        nonretained.sort(key=lambda item: item[1])
+        for fp, _mtime in nonretained[: len(nonretained) - _MAX_FILES_PER_RUN]:
             try:
                 fp.unlink(missing_ok=True)
+                self._retention_cache.pop(str(fp), None)
             except OSError:
                 pass
 
+    @serialized_run
     def purge_run(self, run_id: str) -> None:
         """Drop everything retained for a run that was deleted."""
         run_dir = self._run_dir(run_id)
@@ -206,6 +1002,9 @@ class EvidenceStore:
             return
         for fp in run_dir.glob("ev_*.json"):
             try:
+                if fp.is_symlink():
+                    fp.unlink(missing_ok=True)
+                    continue
                 fp.unlink(missing_ok=True)
             except OSError:
                 pass
@@ -213,3 +1012,15 @@ class EvidenceStore:
             run_dir.rmdir()
         except OSError:
             pass
+
+
+def __getattr__(name: str) -> Any:
+    if name == "EvidenceCenter":
+        from .evidence_index import EvidenceCenter
+
+        return EvidenceCenter
+    if name == "EvidenceMemory":
+        from .evidence_memory import EvidenceMemory
+
+        return EvidenceMemory
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")

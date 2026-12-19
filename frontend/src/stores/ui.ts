@@ -4,6 +4,8 @@ import { useAttachments } from "./attachments";
 export type ViewName =
   | "home" | "chat" | "space" | "vault" | "docs" | "sources" | "review" | "mail" | "settings";
 
+export type InspectorTab = "exec" | "plan" | "usage" | "evidence" | "diagnostics";
+
 const THEME_KEY = "awb.theme";
 const MOTION_KEY = "jh.motion";
 const STAGE_RATIO_KEY = "jh.stage_ratio";
@@ -24,7 +26,9 @@ interface UiState {
   sidebarWidth: number;
   inspectorOpen: boolean;
   inspectorRunId: string;
-  inspectorTabRequest: { tab: "exec" | "plan" | "usage"; runId?: string; seq: number } | null;
+  inspectorTabRequest: { tab: InspectorTab; runId?: string; seq: number } | null;
+  focusedEvidence: { runId: string; evidenceId: string; seq: number } | null;
+  evidenceQuoteRequest: { runId: string; evidenceId: string; seq: number } | null;
   stageOpen: boolean;
   stageWidthRatio: number;
   stageRunId: string;
@@ -64,7 +68,11 @@ interface UiState {
   setMobileInspectorOpen: (open: boolean) => void;
   setSidebarWidth: (px: number) => void;
   toggleInspector: () => void;
-  openInspectorTab: (tab: "exec" | "plan" | "usage", runId?: string) => void;
+  openInspectorTab: (tab: InspectorTab, runId?: string) => void;
+  openEvidence: (runId: string, evidenceId: string) => void;
+  clearFocusedEvidence: () => void;
+  quoteEvidence: (runId: string, evidenceId: string) => void;
+  consumeEvidenceQuote: (seq: number) => void;
   setStageOpen: (open: boolean) => void;
   setStageWidthRatio: (ratio: number, persist?: boolean) => void;
   resetStageWidthRatio: () => void;
@@ -152,6 +160,8 @@ applyMotion(readMotion());
 
 export const MAX_PANES = 6;
 let nextPaneId = 0;
+let nextRequestSeq = 0;
+const requestSeq = () => ++nextRequestSeq;
 
 export const useUi = create<UiState>((set, get) => ({
   view: "chat",
@@ -166,6 +176,8 @@ export const useUi = create<UiState>((set, get) => ({
   inspectorOpen: false,
   inspectorRunId: "",
   inspectorTabRequest: null,
+  focusedEvidence: null,
+  evidenceQuoteRequest: null,
   stageOpen: false,
   stageWidthRatio: readStageRatio(),
   stageRunId: "",
@@ -195,12 +207,50 @@ export const useUi = create<UiState>((set, get) => ({
         stageBrowserId: "",
         inspectorOpen: isCompact ? state.inspectorOpen : true,
         mobileInspectorOpen: isCompact ? true : state.mobileInspectorOpen,
-        focusedTool: { runId: targetRunId, callId, seq: (state.focusedTool?.seq ?? 0) + 1 },
+        focusedTool: { runId: targetRunId, callId, seq: requestSeq() },
       };
     });
   },
   clearFocusedTool: () => set({ focusedTool: null }),
   clearInspectorTabRequest: () => set({ inspectorTabRequest: null }),
+  openEvidence: (runId, evidenceId) => {
+    const rid = (runId || "").trim();
+    const eid = (evidenceId || "").trim();
+    if (!rid || !eid) return;
+    const isCompact = typeof window !== "undefined" && window.matchMedia("(max-width: 1180px)").matches;
+    set((state) => ({
+      view: "chat",
+      activeRunId: rid,
+      inspectorRunId: rid,
+      inspectorTabRequest: { tab: "evidence", runId: rid, seq: requestSeq() },
+      focusedEvidence: { runId: rid, evidenceId: eid, seq: requestSeq() },
+      focusedTool: null,
+      mobileSidebarOpen: false,
+      mobileInspectorOpen: isCompact ? true : state.mobileInspectorOpen,
+      inspectorOpen: isCompact ? state.inspectorOpen : true,
+      stageOpen: false,
+      stageRunId: "",
+      stageBrowserId: "",
+      findPane: "",
+    }));
+  },
+  clearFocusedEvidence: () => set({ focusedEvidence: null }),
+  quoteEvidence: (runId, evidenceId) => {
+    const rid = (runId || "").trim();
+    const eid = (evidenceId || "").trim();
+    if (!eid) return;
+    set({
+      evidenceQuoteRequest: {
+        runId: rid,
+        evidenceId: eid,
+        seq: requestSeq(),
+      },
+    });
+  },
+  consumeEvidenceQuote: (seq) => {
+    if (get().evidenceQuoteRequest?.seq !== seq) return;
+    set({ evidenceQuoteRequest: null });
+  },
   focusedDocId: "",
   focusedSourceId: "",
   focusedProposalId: "",
@@ -309,7 +359,9 @@ export const useUi = create<UiState>((set, get) => ({
   toggleInspector: () =>
     set((s) => ({
       inspectorOpen: !s.inspectorOpen,
-      ...(s.inspectorOpen ? { inspectorRunId: "", inspectorTabRequest: null, focusedTool: null } : {}),
+      ...(s.inspectorOpen
+        ? { inspectorRunId: "", inspectorTabRequest: null, focusedTool: null, focusedEvidence: null }
+        : {}),
     })),
   openInspectorTab: (tab, runId) => {
     const isCompact = typeof window !== "undefined" && window.matchMedia("(max-width: 1180px)").matches;
@@ -317,7 +369,7 @@ export const useUi = create<UiState>((set, get) => ({
       const targetRunId = runId || state.activeRunId;
       return {
         inspectorRunId: targetRunId,
-        inspectorTabRequest: { tab, runId: targetRunId, seq: (state.inspectorTabRequest?.seq ?? 0) + 1 },
+        inspectorTabRequest: { tab, runId: targetRunId, seq: requestSeq() },
         focusedTool: null,
         view: "chat",
         stageOpen: false,
@@ -372,6 +424,8 @@ export const useUi = create<UiState>((set, get) => ({
       activeRunId,
       inspectorRunId: "",
       inspectorTabRequest: null,
+      focusedEvidence: null,
+      evidenceQuoteRequest: null,
       focusedTool: null,
       stageRunId: "",
       stageBrowserId: "",
@@ -390,6 +444,8 @@ export const useUi = create<UiState>((set, get) => ({
       activeRunId: "",
       inspectorRunId: "",
       inspectorTabRequest: null,
+      focusedEvidence: null,
+      evidenceQuoteRequest: null,
       focusedTool: null,
       stageOpen: false,
       stageRunId: "",
@@ -432,7 +488,13 @@ export const useUi = create<UiState>((set, get) => ({
         panes: nextPanes,
         findPane: state.findPane === id ? "" : state.findPane,
         ...(clearInspector
-          ? { inspectorRunId: "", inspectorTabRequest: null, focusedTool: null }
+          ? {
+              inspectorRunId: "",
+              inspectorTabRequest: null,
+              focusedTool: null,
+              focusedEvidence: null,
+              evidenceQuoteRequest: null,
+            }
           : {}),
         ...(clearStage
           ? {
@@ -465,7 +527,13 @@ export const useUi = create<UiState>((set, get) => ({
       return {
         panes: nextPanes,
         ...(clearInspector
-          ? { inspectorRunId: "", inspectorTabRequest: null, focusedTool: null }
+          ? {
+              inspectorRunId: "",
+              inspectorTabRequest: null,
+              focusedTool: null,
+              focusedEvidence: null,
+              evidenceQuoteRequest: null,
+            }
           : {}),
         ...(clearStage
           ? {
