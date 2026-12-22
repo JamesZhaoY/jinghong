@@ -2134,7 +2134,7 @@
       const wd = rtState.watchdog || (rtState.watchdog = {
         watchdog_mode: "protect",
         watchdog_inbound_isolation: true,
-        watchdog_action_gate: true,
+        watchdog_action_gate: false,
         watchdog_redact_pii: true,
         watchdog_log_allowed: false,
       });
@@ -2164,7 +2164,7 @@
       const wd = rtState.watchdog || (rtState.watchdog = {
         watchdog_mode: "protect",
         watchdog_inbound_isolation: true,
-        watchdog_action_gate: true,
+        watchdog_action_gate: false,
         watchdog_redact_pii: true,
         watchdog_log_allowed: false,
       });

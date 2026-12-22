@@ -19,6 +19,7 @@ tests/test_workbench_core.py
 
 # Generated demo site (built by tools/build_demo.py; deployed from CI, not committed)
 site/
+artifacts/
 
 # Frontend toolchain: sources live in frontend/, the built artifact is committed to web/
 frontend/node_modules/

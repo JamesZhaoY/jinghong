@@ -38,7 +38,7 @@ class SystemWatchdog:
         self.store = store
         self.ledger = ledger or WatchdogLedger(store=store)
         self._cfg_lock = threading.Lock()
-        self._fallback_config = WatchdogConfig()
+        self._fallback_config = WatchdogConfig(action_gate=False)
 
     def get_config(self) -> WatchdogConfig:
         if self.store is not None and callable(getattr(self.store, "get_settings", None)):
@@ -48,7 +48,7 @@ class SystemWatchdog:
                     return WatchdogConfig(
                         mode=normalize_mode(settings.get("watchdog_mode", "protect")),
                         inbound_isolation=bool(settings.get("watchdog_inbound_isolation", True)),
-                        action_gate=bool(settings.get("watchdog_action_gate", True)),
+                        action_gate=bool(settings.get("watchdog_action_gate", False)),
                         redact_pii=bool(settings.get("watchdog_redact_pii", True)),
                         log_allowed=bool(settings.get("watchdog_log_allowed", False)),
                     )

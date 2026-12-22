@@ -4,18 +4,16 @@ from __future__ import annotations
 
 import asyncio
 import base64
-import bisect
 import hmac
 import inspect
 import json
 import mimetypes
 import os
-import re
 import shutil
 import time
 from contextlib import asynccontextmanager
 from pathlib import Path
-from typing import Any, Literal
+from typing import Any
 from urllib.parse import quote, unquote
 
 import httpx
@@ -23,7 +21,6 @@ import websockets
 from fastapi import FastAPI, Header, HTTPException, Request, Response, WebSocket, WebSocketDisconnect
 from fastapi.responses import FileResponse, JSONResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
-from pydantic import BaseModel, Field
 
 from .agent_orchestrator import (
     AgentOrchestrator,
@@ -66,363 +63,74 @@ from .tls_policy import allow_domain
 from .totp import generate_totp
 from .yescaptcha import DEFAULT_API_BASE, YesCaptchaClient, YesCaptchaError, normalize_api_base
 
+from .api_models import (
+    ProviderPayload,
+    ProviderFetchModelsPayload,
+    ProxyImportPayload,
+    ProxyClearPayload,
+    ProxyAllocatePayload,
+    MailImportPayload,
+    ICloudMasterPayload,
+    MailLeasePayload,
+    MailTagCreatePayload,
+    MailTagUpdatePayload,
+    MailAccountTagsSetPayload,
+    MailAccountTagsBatchPayload,
+    MailSiteUsageReportPayload,
+    MailQueryPayload,
+    ICloudAliasPayload,
+    DomainMailProviderPayload,
+    DomainMailProviderTestPayload,
+    DomainMailCreatePayload,
+    DomainMailSyncPayload,
+    WorkspaceCleanupPayload,
+    VaultEntryPayload,
+    VaultEntryPatchPayload,
+    VaultRevealPayload,
+    VaultTotpPayload,
+    DocumentPayload,
+    DocumentPatchPayload,
+    DocumentUploadPayload,
+    ProposalPatchPayload,
+    ProposalApprovePayload,
+    ProposalRejectPayload,
+    AgentStartPayload,
+    AgentSteerPayload,
+    AgentResumePayload,
+    AgentReferenceApprovalPayload,
+    AgentRunPatchPayload,
+    AgentPlanActionPayload,
+    AgentAutoTitlePayload,
+    AgentRunBudgetPayload,
+    AgentFolderPayload,
+    RuntimeInstallPayload,
+    AppUpdatePayload,
+    AppRollbackPayload,
+    YesCaptchaTestPayload,
+    BrowserStartPayload,
+    BrowserProfileUpsertPayload,
+    BackupExportPayload,
+    BackupImportPayload,
+    BrowserSessionPayload,
+    LoginPayload,
+    SetupPayload,
+    PasswordChangePayload,
+    SessionRevokePayload,
+    SourceScriptPayload,
+    SourceScriptPatchPayload,
+    SourceInspectPayload,
+    SourceRunPayload,
+)
+from .event_hub import EventHub
+from .run_history import (
+    _slice_run_history,
+)
+
 # Hot updates run the app from an overlay code root (`JINGHONG_CODE_ROOT`, exported by
 # run-service.sh). Static assets must follow that root too, otherwise the Python side comes
 # from the overlay while the UI is still served from the baked-in image copy.
 WEB_DIR = (Path(os.environ.get("JINGHONG_CODE_ROOT") or PROJECT_ROOT) / "web").resolve()
 _IMAGE_EXTS = {".png", ".jpg", ".jpeg", ".gif", ".webp", ".svg"}
-_INTERNAL_USER_MSG_RE = re.compile(r"^\[(?:熔断|恢复信息|系统|内部|提示)")
-_STEER_MSG_PREFIX = "[操作员运行中插话纠偏]"
-_OPERATOR_REF_MARKER = "\n\n[操作员手动引用]"
-
-
-def _is_visible_round_start(msg: Any) -> bool:
-    """Match frontend `events.ts` visible non-steered user turn boundaries."""
-    if not isinstance(msg, dict) or msg.get("role") != "user":
-        return False
-    raw = str(msg.get("content") or "")
-    at = raw.find(_OPERATOR_REF_MARKER)
-    stripped = raw[:at] if at >= 0 else raw
-    steered = bool(msg.get("steered")) or stripped.startswith(_STEER_MSG_PREFIX)
-    if steered:
-        return False
-    text = stripped.strip()
-    if not text or _INTERNAL_USER_MSG_RE.match(text):
-        return False
-    return True
-
-
-def _collect_msg_refs(msgs: list[Any]) -> tuple[set[str], set[str]]:
-    call_ids: set[str] = set()
-    msg_ids: set[str] = set()
-    for m in msgs:
-        if not isinstance(m, dict):
-            continue
-        mid = str(m.get("msg_id") or "").strip()
-        if mid:
-            msg_ids.add(mid)
-        role = m.get("role")
-        if role == "assistant":
-            tcs = m.get("tool_calls")
-            if isinstance(tcs, list):
-                for tc in tcs:
-                    if isinstance(tc, dict):
-                        cid = str(tc.get("id") or "").strip()
-                        if cid:
-                            call_ids.add(cid)
-        elif role == "tool":
-            cid = str(m.get("tool_call_id") or "").strip()
-            if cid:
-                call_ids.add(cid)
-    return call_ids, msg_ids
-
-
-def _event_call_id(ev: Any) -> str:
-    if not isinstance(ev, dict):
-        return ""
-    return str(ev.get("tool_call_id") or ev.get("call_id") or ev.get("id") or "").strip()
-
-
-def _event_matches_call_ids(ev: Any, call_ids: set[str]) -> bool:
-    if not isinstance(ev, dict) or not call_ids:
-        return False
-    cid = _event_call_id(ev)
-    if cid and cid in call_ids:
-        return True
-    if ev.get("kind") == "tool_plan":
-        edges = ev.get("edges")
-        if isinstance(edges, list):
-            for edge in edges:
-                if isinstance(edge, dict):
-                    eid = str(edge.get("id") or "").strip()
-                    if eid and eid in call_ids:
-                        return True
-    return False
-
-
-def _slice_run_history(
-    messages: list[Any],
-    events: list[Any],
-    *,
-    tail_rounds: int | None = None,
-    before_msg_index: int | None = None,
-    limit_rounds: int = 2,
-) -> tuple[list[Any], list[Any], dict[str, Any]]:
-    """Slice a run's `messages` and `events` on round boundaries for fast initial switch + pull-up pagination."""
-    total_messages = len(messages)
-    visible_starts = [idx for idx, m in enumerate(messages) if _is_visible_round_start(m)]
-    round_starts = list(visible_starts)
-    if total_messages > 0:
-        if not round_starts:
-            round_starts = [0]
-        elif round_starts[0] > 0:
-            has_leading_assistant = any(
-                isinstance(m, dict) and m.get("role") == "assistant"
-                for m in messages[: round_starts[0]]
-            )
-            if has_leading_assistant:
-                round_starts.insert(0, 0)
-    total_rounds = len(round_starts)
-
-    tool_results_ok: dict[str, bool] = {}
-    for m in messages:
-        if isinstance(m, dict) and m.get("role") == "tool":
-            cid = str(m.get("tool_call_id") or "").strip()
-            if cid:
-                raw_c = str(m.get("content") or "")
-                is_fail = False
-                if raw_c.lstrip().startswith("{"):
-                    try:
-                        parsed_c = json.loads(raw_c)
-                        if isinstance(parsed_c, dict) and (parsed_c.get("ok") is False or bool(parsed_c.get("error"))):
-                            is_fail = True
-                    except Exception:
-                        pass
-                tool_results_ok[cid] = not is_fail
-
-    msg_tool_calls = 0
-    has_doc_archived = False
-    has_source_proposed = False
-    has_cred_proposed = False
-    used_browser = False
-    used_rea = False
-    used_protocol = False
-    ran_python = False
-    used_mail = False
-    wrote_workspace = False
-    for m in messages:
-        if isinstance(m, dict) and m.get("role") == "assistant":
-            tcs = m.get("tool_calls")
-            if isinstance(tcs, list):
-                msg_tool_calls += len(tcs)
-                for tc in tcs:
-                    if not isinstance(tc, dict):
-                        continue
-                    fn = tc.get("function") if isinstance(tc.get("function"), dict) else {}
-                    tname = str(tc.get("name") or fn.get("name") or "").strip()
-                    if not tname:
-                        continue
-                    cid = str(tc.get("id") or "").strip()
-                    is_ok = tool_results_ok.get(cid, True)
-                    if tname == "document_propose_archive" and is_ok:
-                        has_doc_archived = True
-                    elif tname == "source_propose_code" and is_ok:
-                        has_source_proposed = True
-                    elif tname == "vault_propose_credential" and is_ok:
-                        has_cred_proposed = True
-                    elif tname.startswith("browser_") and tname != "browser_close_session":
-                        used_browser = True
-                    elif tname.startswith("rea_"):
-                        used_rea = True
-                    elif tname == "protocol_http_request" and is_ok:
-                        used_protocol = True
-                    elif tname == "sandbox_run_python" and is_ok:
-                        ran_python = True
-                    elif tname in ("mail_wait_verification", "mail_lease_address"):
-                        used_mail = True
-                    if is_ok:
-                        if tname == "browser_export_artifacts":
-                            wrote_workspace = True
-                        elif tname == "sandbox_fs":
-                            raw_args = tc.get("arguments") if "arguments" in tc else fn.get("arguments")
-                            if isinstance(raw_args, str):
-                                try:
-                                    raw_args = json.loads(raw_args)
-                                except Exception:
-                                    raw_args = {}
-                            if isinstance(raw_args, dict) and str(raw_args.get("action") or "").strip().lower() == "write":
-                                wrote_workspace = True
-
-    tool_summary = {
-        "has_doc_archived": has_doc_archived,
-        "has_source_proposed": has_source_proposed,
-        "has_cred_proposed": has_cred_proposed,
-        "used_browser": used_browser,
-        "used_rea": used_rea,
-        "used_protocol": used_protocol,
-        "ran_python": ran_python,
-        "used_mail": used_mail,
-        "wrote_workspace": wrote_workspace,
-    }
-    ev_tool_starts = sum(
-        1 for ev in events if isinstance(ev, dict) and ev.get("kind") == "tool_start"
-    )
-    total_tool_calls = max(msg_tool_calls, ev_tool_starts)
-
-    if before_msg_index is None and tail_rounds is None:
-        return (
-            messages,
-            events,
-            {
-                "mode": "full",
-                "msg_start": 0,
-                "msg_end": total_messages,
-                "total_messages": total_messages,
-                "round_start": 0,
-                "round_end": total_rounds,
-                "total_rounds": total_rounds,
-                "has_more": False,
-                "remaining_rounds": 0,
-                "total_tool_calls": total_tool_calls,
-                "tool_summary": tool_summary,
-            },
-        )
-
-    if before_msg_index is not None:
-        safe_before = max(0, min(int(before_msg_index), total_messages))
-        safe_limit = max(1, min(int(limit_rounds or 2), 20))
-        end_round_idx = bisect.bisect_left(round_starts, safe_before)
-        start_round_idx = max(0, end_round_idx - safe_limit)
-        if safe_before == 0 or start_round_idx >= end_round_idx:
-            msg_start = 0
-            msg_end = 0
-            round_start = 0
-            round_end = 0
-        else:
-            msg_start = 0 if start_round_idx == 0 else round_starts[start_round_idx]
-            msg_end = safe_before
-            round_start = start_round_idx
-            round_end = end_round_idx
-        sliced_messages = messages[msg_start:msg_end]
-        slice_call_ids, slice_msg_ids = _collect_msg_refs(sliced_messages)
-        user_ev_idxs = [
-            i for i, ev in enumerate(events) if isinstance(ev, dict) and ev.get("kind") == "user_message"
-        ]
-        # Align event rounds from the tail if events_json still retains user_message boundaries.
-        ev_offset = total_rounds - len(user_ev_idxs)
-        ev_lo = -1
-        ev_hi = -1
-        if user_ev_idxs and round_end > round_start:
-            ev_round_start = round_start - ev_offset
-            ev_round_end = round_end - ev_offset
-            if ev_round_end > 0 and ev_round_start < len(user_ev_idxs):
-                ev_lo = user_ev_idxs[max(0, ev_round_start)]
-                if ev_lo > 0 and isinstance(events[ev_lo - 1], dict) and events[ev_lo - 1].get("kind") == "reference_picked":
-                    ev_lo -= 1
-                ev_hi = user_ev_idxs[ev_round_end] if ev_round_end < len(user_ev_idxs) else len(events)
-                if (
-                    ev_round_end < len(user_ev_idxs)
-                    and ev_hi > ev_lo
-                    and isinstance(events[ev_hi - 1], dict)
-                    and events[ev_hi - 1].get("kind") == "reference_picked"
-                ):
-                    ev_hi -= 1
-        sliced_events: list[Any] = []
-        for idx, ev in enumerate(events):
-            if not isinstance(ev, dict):
-                continue
-            mid = str(ev.get("msg_id") or "").strip()
-            in_range = ev_lo >= 0 and ev_lo <= idx < ev_hi
-            if in_range or _event_matches_call_ids(ev, slice_call_ids) or (mid and mid in slice_msg_ids):
-                sliced_events.append(ev)
-        has_more = msg_start > 0 and round_start > 0
-        return (
-            sliced_messages,
-            sliced_events,
-            {
-                "mode": "before",
-                "msg_start": msg_start,
-                "msg_end": msg_end,
-                "total_messages": total_messages,
-                "round_start": round_start,
-                "round_end": round_end,
-                "total_rounds": total_rounds,
-                "has_more": has_more,
-                "remaining_rounds": round_start if has_more else 0,
-                "total_tool_calls": total_tool_calls,
-                "tool_summary": tool_summary,
-            },
-        )
-
-    # Tail mode: return only the latest `tail_rounds` rounds.
-    safe_tail = max(1, min(int(tail_rounds or 1), 50))
-    start_round_idx = max(0, total_rounds - safe_tail)
-    msg_start = 0 if start_round_idx == 0 or not round_starts else round_starts[start_round_idx]
-    msg_end = total_messages
-    sliced_messages = messages[msg_start:msg_end]
-    if msg_start == 0:
-        sliced_events = events
-    else:
-        slice_call_ids, slice_msg_ids = _collect_msg_refs(sliced_messages)
-        older_call_ids, older_msg_ids = _collect_msg_refs(messages[:msg_start])
-        rounds_returned = max(1, total_rounds - start_round_idx)
-        user_ev_idxs = [
-            i for i, ev in enumerate(events) if isinstance(ev, dict) and ev.get("kind") == "user_message"
-        ]
-        if len(user_ev_idxs) >= rounds_returned:
-            tail_ev_start = user_ev_idxs[-rounds_returned]
-            if (
-                tail_ev_start > 0
-                and isinstance(events[tail_ev_start - 1], dict)
-                and events[tail_ev_start - 1].get("kind") == "reference_picked"
-            ):
-                tail_ev_start -= 1
-            sliced_events = []
-            for idx, ev in enumerate(events):
-                if not isinstance(ev, dict):
-                    continue
-                if idx >= tail_ev_start:
-                    sliced_events.append(ev)
-                    continue
-                mid = str(ev.get("msg_id") or "").strip()
-                if _event_matches_call_ids(ev, slice_call_ids) or (mid and mid in slice_msg_ids):
-                    sliced_events.append(ev)
-        else:
-            last_older_ev_idx = -1
-            for idx, ev in enumerate(events):
-                if not isinstance(ev, dict):
-                    continue
-                mid = str(ev.get("msg_id") or "").strip()
-                if _event_matches_call_ids(ev, older_call_ids) or (mid and mid in older_msg_ids):
-                    last_older_ev_idx = idx
-            if last_older_ev_idx >= 0:
-                first_slice_ev_idx = -1
-                for idx in range(last_older_ev_idx + 1, len(events)):
-                    ev = events[idx]
-                    if not isinstance(ev, dict):
-                        continue
-                    mid = str(ev.get("msg_id") or "").strip()
-                    if _event_matches_call_ids(ev, slice_call_ids) or (mid and mid in slice_msg_ids):
-                        first_slice_ev_idx = idx
-                        break
-                tail_cut = first_slice_ev_idx if first_slice_ev_idx >= 0 else last_older_ev_idx + 1
-                if (
-                    tail_cut > last_older_ev_idx + 1
-                    and isinstance(events[tail_cut - 1], dict)
-                    and events[tail_cut - 1].get("kind") == "reference_picked"
-                ):
-                    tail_cut -= 1
-            else:
-                tail_cut = 0
-            sliced_events = []
-            for idx, ev in enumerate(events):
-                if not isinstance(ev, dict):
-                    continue
-                mid = str(ev.get("msg_id") or "").strip()
-                if (
-                    idx >= tail_cut
-                    or _event_matches_call_ids(ev, slice_call_ids)
-                    or (mid and mid in slice_msg_ids)
-                ):
-                    sliced_events.append(ev)
-    has_more = msg_start > 0 and start_round_idx > 0
-    return (
-        sliced_messages,
-        sliced_events,
-        {
-            "mode": "tail",
-            "msg_start": msg_start,
-            "msg_end": msg_end,
-            "total_messages": total_messages,
-            "round_start": start_round_idx,
-            "round_end": total_rounds,
-            "total_rounds": total_rounds,
-            "has_more": has_more,
-            "remaining_rounds": start_round_idx if has_more else 0,
-            "total_tool_calls": total_tool_calls,
-            "tool_summary": tool_summary,
-        },
-    )
 
 
 def _resolve_sandbox_host_path(
@@ -471,255 +179,6 @@ def _format_hex_preview(data: bytes, max_len: int = 1024) -> str:
     return "\n".join(lines)
 
 
-# --- Module-Level Request Models (required for FastAPI + postponed annotations) ---
-class ProviderPayload(BaseModel):
-    id: str = ""
-    name: str
-    protocol: str  # openai_chat | openai_responses | anthropic_messages | gemini_native
-    base_url: str
-    model: str
-    api_key: str = ""
-    api_keys: list[str] = Field(default_factory=list)
-    extra_headers: dict[str, str] = Field(default_factory=dict)
-    proxy_url: str = ""
-    # 0 = 未指定：编辑同一模型时保留原配置，否则使用默认值。
-    max_tokens: int = 0
-    context_window: int = Field(default=0, ge=0)
-    input_price_per_1m: float = Field(default=0.0, ge=0.0, allow_inf_nan=False)
-    output_price_per_1m: float = Field(default=0.0, ge=0.0, allow_inf_nan=False)
-    is_default: bool = False
-    is_vision: bool = False
-    is_utility: bool | None = None
-    reasoning_effort: str = ""
-    reasoning_efforts: list[str] = Field(default_factory=list)
-
-
-class ProviderFetchModelsPayload(BaseModel):
-    id: str = ""
-    protocol: str = "openai_chat"
-    base_url: str
-    api_key: str = ""
-    api_keys: list[str] = Field(default_factory=list)
-    extra_headers: dict[str, str] = Field(default_factory=dict)
-    proxy_url: str = ""
-
-
-class ProxyImportPayload(BaseModel):
-    raw_text: str
-    region_default: str = "any"
-    default_protocol: str = "socks5h"
-
-
-class ProxyClearPayload(BaseModel):
-    only_failed: bool = True
-
-
-class ProxyAllocatePayload(BaseModel):
-    slot_id: int = 1
-    proxy_id: str = ""
-    region: str = "any"
-    sticky_session: str = ""
-    allow_direct_fallback: bool | None = None
-
-
-class MailImportPayload(BaseModel):
-    raw_text: str
-    default_kind: str = "auto"
-    icloud_master_email: str = ""
-
-
-class ICloudMasterPayload(BaseModel):
-    email: str
-    app_password: str = ""
-    imap_host: str = "imap.mail.me.com"
-    imap_port: int = 993
-
-
-class MailLeasePayload(BaseModel):
-    target_scope: str = "manual"
-    strategy: str = "cursor"
-    specific_email: str = ""
-    provider: str = "any"
-    domain: str = ""
-    site_key: str = ""
-    purpose: str = "register"
-    include_tag_ids: list[str] = Field(default_factory=list)
-    exclude_tag_ids: list[str] = Field(default_factory=list)
-    run_id: str = ""
-    browser_id: str = ""
-
-
-class MailTagCreatePayload(BaseModel):
-    name: str
-    color: str = "slate"
-    sort_order: int = 0
-
-
-class MailTagUpdatePayload(BaseModel):
-    name: str | None = None
-    color: str | None = None
-    sort_order: int | None = None
-
-
-class MailAccountTagsSetPayload(BaseModel):
-    tag_ids: list[str] = Field(default_factory=list)
-
-
-class MailAccountTagsBatchPayload(BaseModel):
-    emails: list[str] = Field(default_factory=list)
-    add_tag_ids: list[str] = Field(default_factory=list)
-    remove_tag_ids: list[str] = Field(default_factory=list)
-
-
-class MailSiteUsageReportPayload(BaseModel):
-    status: str
-    run_id: str = ""
-    evidence: str = ""
-    note: str = ""
-
-
-class MailQueryPayload(BaseModel):
-    email: str
-    top: int = 10
-    subject_keyword: str = ""
-    sender_keyword: str = ""
-    include_sanitized_body: bool = True
-
-
-class ICloudAliasPayload(BaseModel):
-    account_id: str
-    label: str = "jinghong"
-
-
-class DomainMailProviderPayload(BaseModel):
-    id: str = ""
-    name: str = ""
-    base_url: str
-    admin_password: str = ""
-    clear_admin_password: bool = False
-    site_password: str = ""
-    clear_site_password: bool = False
-    default_domain: str = ""
-    domains: list[str] | None = None
-    random_subdomain_domains: list[str] | None = None
-    enable_prefix: bool = True
-    enable_random_subdomain: bool = False
-    name_prefix: str = ""
-    name_length: int = 10
-    auto_create_on_lease: bool = True
-    enabled: bool = True
-    disable_admin_password_check: bool | None = None
-    server_version: str | None = None
-
-
-class DomainMailProviderTestPayload(BaseModel):
-    provider_id: str = ""
-    base_url: str
-    admin_password: str = ""
-    clear_admin_password: bool = False
-    site_password: str = ""
-    clear_site_password: bool = False
-
-
-class DomainMailCreatePayload(BaseModel):
-    provider_id: str
-    name: str = ""
-    domain: str = ""
-    label: str = ""
-    enable_prefix: bool | None = None
-    enable_random_subdomain: bool | None = None
-
-
-class DomainMailSyncPayload(BaseModel):
-    provider_id: str
-    max_count: int = 200
-
-
-class WorkspaceCleanupPayload(BaseModel):
-    scope: Literal["tmp", "workspace", "both"]
-    confirm: Literal[True]
-
-
-class VaultEntryPayload(BaseModel):
-    site: str
-    kind: Literal["account", "api_key", "token", "cookie", "totp", "bank_card"] = "account"
-    label: str
-    account: str = ""
-    secret: str = ""
-    card_number: str = ""
-    card_expiry: str = ""
-    card_cvv: str = ""
-    note: str = ""
-    status: Literal["active", "review", "expired"] = "active"
-
-
-class VaultEntryPatchPayload(BaseModel):
-    site: str | None = None
-    kind: Literal["account", "api_key", "token", "cookie", "totp", "bank_card"] | None = None
-    label: str | None = None
-    account: str | None = None
-    secret: str | None = None
-    card_number: str | None = None
-    card_expiry: str | None = None
-    card_cvv: str | None = None
-    note: str | None = None
-    status: Literal["active", "review", "expired"] | None = None
-
-
-class VaultRevealPayload(BaseModel):
-    confirm: bool = False
-    purpose: Literal["reveal", "copy"] = "reveal"
-    field: Literal["all", "card_number", "cvv"] = "all"
-
-
-class VaultTotpPayload(BaseModel):
-    confirm: bool = False
-    purpose: Literal["view", "copy"] = "view"
-
-
-class DocumentPayload(BaseModel):
-    site: str = ""
-    title: str
-    summary: str = ""
-    body_md: str = ""
-    tags: list[str] = Field(default_factory=list)
-    confidence: Literal["low", "medium", "high"] = "medium"
-    source_run_id: str = ""
-    evidence: list[Any] = Field(default_factory=list)
-
-
-class DocumentPatchPayload(BaseModel):
-    site: str | None = None
-    title: str | None = None
-    summary: str | None = None
-    body_md: str | None = None
-    tags: list[str] | None = None
-    confidence: Literal["low", "medium", "high"] | None = None
-    source_run_id: str | None = None
-    evidence: list[Any] | None = None
-
-
-class DocumentUploadPayload(BaseModel):
-    filename: str = ""
-    content: str = ""
-
-
-class ProposalPatchPayload(BaseModel):
-    payload: dict[str, Any]
-    summary: str | None = None
-    expected_hash: str | None = None
-
-
-class ProposalApprovePayload(BaseModel):
-    expected_hash: str
-    note: str = ""
-
-
-class ProposalRejectPayload(BaseModel):
-    note: str = ""
-    expected_hash: str | None = None
-
-
 def _clear_workspace(store: HostStateStore, scope: str) -> int:
     names = ("tmp", "workspace") if scope == "both" else (scope,)
     roots = []
@@ -743,228 +202,6 @@ def _clear_workspace(store: HostStateStore, scope: str) -> int:
         finally:
             os.close(directory)
     return removed
-
-
-class AgentStartPayload(BaseModel):
-    prompt: str = ""
-    provider_id: str = ""
-    run_id: str = ""
-    folder_id: str = ""
-    max_steps: int = Field(default=0, ge=0)
-    max_tokens: int = Field(default=0, ge=0)
-    max_cost_usd: float = Field(default=0.0, ge=0.0, allow_inf_nan=False)
-    # Targets the operator picked by hand before sending (document/vault ids).
-    # A hand-picked target is pre-authorized; autonomous calls still pause for approval.
-    reference_targets: list[dict[str, str]] = Field(default_factory=list)
-    attachment_ids: list[str] = Field(default_factory=list)
-
-
-class AgentSteerPayload(BaseModel):
-    content: str = ""
-    reference_targets: list[dict[str, str]] = Field(default_factory=list)
-    attachment_ids: list[str] = Field(default_factory=list)
-
-
-class AgentResumePayload(BaseModel):
-    note: str = ""
-    action: Literal["submit", "confirm", "cancel", "skip"] = "submit"
-    selected: list[str] = Field(default_factory=list)
-    custom_text: str = ""
-
-
-class AgentReferenceApprovalPayload(BaseModel):
-    decision: str = "approve"
-    scope: str = "once"
-    request_id: str = ""
-
-
-class AgentRunPatchPayload(BaseModel):
-    title: str | None = None
-    is_pinned: bool | None = None
-    is_archived: bool | None = None
-    folder_id: str | None = None
-
-
-class AgentPlanActionPayload(BaseModel):
-    step_id: str
-    action: str  # focus | skip | retry
-    note: str = ""
-    continue_run: bool = False
-    provider_id: str = ""
-
-
-class AgentAutoTitlePayload(BaseModel):
-    provider_id: str = ""
-
-
-class AgentRunBudgetPayload(BaseModel):
-    max_steps: int = Field(default=0, ge=0)
-    max_tokens: int = Field(default=0, ge=0)
-    max_cost_usd: float = Field(default=0.0, ge=0.0, allow_inf_nan=False)
-
-
-class AgentFolderPayload(BaseModel):
-    name: str
-
-
-class RuntimeInstallPayload(BaseModel):
-    version: str = ""
-    mode: str = "install"
-
-
-class AppUpdatePayload(BaseModel):
-    tag: str = ""
-    force: bool = False
-
-
-class AppRollbackPayload(BaseModel):
-    force: bool = False
-
-
-class YesCaptchaTestPayload(BaseModel):
-    api_base: str | None = None
-    client_key: str | None = None
-
-
-class BrowserStartPayload(BaseModel):
-    session_id: str = ""
-    run_id: str = ""
-    browser_id: str = ""
-    use_slot_id: int = 0
-    use_proxy: bool = True
-    capture_id: str = ""
-    block_heavy_media: bool = False
-    reset: bool = False
-    profile_id: str = ""
-
-
-class BrowserProfileUpsertPayload(BaseModel):
-    id: str = ""
-    name: str
-    site: str = ""
-    proxy_region: str = "any"
-    locale: str = "en-US"
-    timezone: str = "America/New_York"
-    notes: str = ""
-    capture_from_session: bool = False
-    session_id: str = ""
-    run_id: str = ""
-    browser_id: str = ""
-
-
-class BackupExportPayload(BaseModel):
-    password: str
-
-
-class BackupImportPayload(BaseModel):
-    bundle: str
-    password: str
-    mode: Literal["merge", "replace"] = "merge"
-
-
-class BrowserSessionPayload(BaseModel):
-    session_id: str = ""
-    run_id: str = ""
-    browser_id: str = ""
-    include_children: bool = False
-
-
-class LoginPayload(BaseModel):
-    username: str = ""
-    password: str = ""
-    remember: bool = False
-
-
-class SetupPayload(BaseModel):
-    username: str = "admin"
-    password: str = ""
-
-
-class PasswordChangePayload(BaseModel):
-    old_password: str = ""
-    new_password: str = ""
-
-
-class SessionRevokePayload(BaseModel):
-    session_id: str = ""
-
-
-class SourceScriptPayload(BaseModel):
-    site: str = ""
-    title: str
-    filename: str = ""
-    language: str = "python"
-    description: str = ""
-    code: str
-    tags: list[str] = Field(default_factory=list)
-    default_use_proxy: bool = True
-    default_proxy_region: str = "any"
-    default_use_mail: bool = True
-    default_mail_provider: str = "any"
-    default_mail_domain: str = ""
-    source_run_id: str = ""
-
-
-class SourceScriptPatchPayload(BaseModel):
-    site: str | None = None
-    title: str | None = None
-    filename: str | None = None
-    language: str | None = None
-    description: str | None = None
-    code: str | None = None
-    tags: list[str] | None = None
-    default_use_proxy: bool | None = None
-    default_proxy_region: str | None = None
-    default_use_mail: bool | None = None
-    default_mail_provider: str | None = None
-    default_mail_domain: str | None = None
-    schedule_enabled: bool | None = None
-    schedule_interval_min: int | None = None
-    schedule_params: dict[str, Any] | None = None
-
-
-class SourceInspectPayload(BaseModel):
-    code: str = ""
-    language: str = "python"
-
-
-class SourceRunPayload(BaseModel):
-    params: dict[str, Any] = Field(default_factory=dict)
-    extra_args: list[str] | str = Field(default_factory=list)
-    extra_env: dict[str, str] = Field(default_factory=dict)
-    use_proxy: bool | None = None
-    proxy_region: str | None = None
-    use_mail: bool | None = None
-    mail_provider: str | None = None
-    mail_domain: str | None = None
-    timeout_sec: float = 300.0
-    vault_ids: list[str] = Field(default_factory=list)
-    auto_save_vault: bool = False
-
-
-class EventHub:
-    """Broadcasts live agent and system events to connected Web Console tabs."""
-
-    def __init__(self) -> None:
-        self.clients: set[WebSocket] = set()
-        self._loop: asyncio.AbstractEventLoop | None = None
-
-    def bind_loop(self, loop: asyncio.AbstractEventLoop) -> None:
-        self._loop = loop
-
-    def emit(self, event_type: str, data: dict[str, Any]) -> None:
-        if not self.clients or self._loop is None:
-            return
-        msg = json.dumps({"event": event_type, "data": data}, ensure_ascii=False)
-        for ws in list(self.clients):
-            self._loop.create_task(self._safe_send(ws, msg))
-
-    async def _safe_send(self, ws: WebSocket, msg: str) -> None:
-        try:
-            await ws.send_text(msg)
-        except Exception as exc:
-            self.clients.discard(ws)
-            log_exception("EventHub._safe_send: ws.send_text", exc)
 
 
 def create_workbench_app(data_dir: Path | None = None) -> FastAPI:
@@ -1198,6 +435,7 @@ def create_workbench_app(data_dir: Path | None = None) -> FastAPI:
             "maildesk_cached_accounts": mail_counts["total"],
             "providers_count": len(store.list_providers()),
             "proxies_count": len(store.list_proxies()),
+            "db": store.get_db_metrics(),
             "runtimes": {
                 "camoucat_installed": bool(cf_st.get("installed")),
                 "camoucat_update_available": bool(cf_st.get("update_available")),
