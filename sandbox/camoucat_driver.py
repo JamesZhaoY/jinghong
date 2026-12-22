@@ -13,6 +13,7 @@ import shutil
 import signal
 import tempfile
 import time
+from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -2191,12 +2192,13 @@ class CamoucatSessionPool:
         self.max_sessions = max(1, min(int(max_sessions or os.environ.get("SANDBOX_MAX_BROWSERS", "8")), 16))
         self._pool_lock = asyncio.Lock()
         self.sessions: dict[str, CamoucatManager] = {}
+        self._default_display = _SessionDisplay(99, 5900, managed=False)
         self._display_pool = list(range(100, 116))  # :100..:115 -> VNC 5901..5916; :99/5900 reserved for 'default'
         self._used_displays: set[int] = set()
 
     def _allocate_display_for(self, sid: str) -> _SessionDisplay:
         if sid in ("default", "default::default"):
-            return _SessionDisplay(99, 5900, managed=False)
+            return self._default_display
         for d in self._display_pool:
             # Another process (e.g. a one-off driver script) may already own this display;
             # its lock file lives on disk even though our in-process bookkeeping is fresh.
@@ -2241,6 +2243,25 @@ class CamoucatSessionPool:
     def get_existing(self, session_id: str = "") -> CamoucatManager | None:
         sid = normalize_session_key(session_id)
         return self.sessions.get(sid)
+
+    @asynccontextmanager
+    async def clipboard_display(self, session_id: str, expires_at: float):
+        """Serialize with display startup/teardown, never hold the pool lock for X11 I/O."""
+        manager = self.get_existing(session_id)
+        if not manager:
+            yield None
+            return
+        display = manager.display
+        async with asyncio.timeout(expires_at - time.time()), display._lock:
+            # An uncontended lock may not yield even if the deadline has passed.
+            if time.time() >= expires_at:
+                raise TimeoutError
+            # Closing removes the session before its display can be recycled.
+            if self.get_existing(session_id) is not manager or not display.is_ready:
+                yield None
+                return
+            manager.touch()
+            yield display.display_str
 
     def get_vnc_port(self, session_id: str = "") -> int:
         sid = normalize_session_key(session_id)

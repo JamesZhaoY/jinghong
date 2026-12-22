@@ -27,6 +27,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     xvfb \
     fluxbox \
     x11vnc \
+    xclip \
     wabt \
     sqlite3 \
     ca-certificates \

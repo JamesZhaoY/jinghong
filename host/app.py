@@ -2713,6 +2713,8 @@ def create_workbench_app(data_dir: Path | None = None) -> FastAPI:
             log_exception("ws_events: receive loop", exc)
 
     # --- Embedded noVNC HTTP + WebSocket Reverse Proxy on Single Port (:10000) ---
+    pending_copies: dict[str, set[asyncio.Task[Any]]] = {}
+
     @app.websocket("/novnc/websockify")
     @app.websocket("/websockify")
     async def proxy_novnc_websocket(ws: WebSocket) -> None:
@@ -2744,6 +2746,10 @@ def create_workbench_app(data_dir: Path | None = None) -> FastAPI:
                             msg = await ws.receive()
                             if msg.get("type") == "websocket.disconnect":
                                 break
+                            # A click or key on the faster VNC connection can clear
+                            # the selection before the Ctrl+C RPC reaches this desktop.
+                            if pending := pending_copies.get(session_id):
+                                await asyncio.wait(pending)
                             if msg.get("bytes") is not None:
                                 await upstream.send(msg["bytes"])
                             elif msg.get("text") is not None:
@@ -2779,6 +2785,58 @@ def create_workbench_app(data_dir: Path | None = None) -> FastAPI:
                 await ws.close()
             except Exception as close_exc:
                 log_exception("proxy_novnc_websocket: ws.close", close_exc)
+
+    @app.post("/api/desktop/clipboard")
+    async def desktop_clipboard(request: Request) -> Response:
+        if request.headers.get("x-desktop-tool") != "clipboard":
+            raise HTTPException(403)
+        try:
+            body = await request.json()
+            if not isinstance(body, dict) or not isinstance(body.get("session_id"), str):
+                raise HTTPException(400)
+            session_id = body["session_id"].strip()
+            session_id.encode()  # JSON escapes may contain unpaired surrogates.
+            text = body.get("text")
+            copy_selection = body.get("copy_selection", False)
+            if not isinstance(copy_selection, bool):
+                raise HTTPException(400)
+            if text is not None:
+                if not isinstance(text, str) or not text or "\0" in text or copy_selection:
+                    raise HTTPException(400)
+                if len(text.encode()) > 1024 * 1024:
+                    raise HTTPException(413)
+        except ValueError:
+            raise HTTPException(400) from None
+        # Leave time for the RPC response before the host's 5 s timeout.
+        payload = {"session_id": session_id, "text": text, "copy_selection": copy_selection,
+                   "expires_at": time.time() + 4.5}
+        rpc = asyncio.create_task(
+            docker_mgr.sandbox_rpc("POST", "browser/clipboard", json_body=payload, timeout=5)
+        )
+        if copy_selection:
+            pending_copies.setdefault(session_id, set()).add(rpc)
+        try:
+            result = await rpc
+        except httpx.TimeoutException:
+            raise HTTPException(504, "Clipboard timeout") from None
+        except (RuntimeError, httpx.HTTPError):
+            raise HTTPException(502, "Clipboard unavailable") from None
+        finally:
+            if copy_selection:
+                pending_copies[session_id].remove(rpc)
+                if not pending_copies[session_id]:
+                    del pending_copies[session_id]
+        error = result.get("error")
+        status = {"desktop_unavailable": 409, "too_large": 413, "timeout": 504}.get(error, 502 if error else 200)
+        return JSONResponse(result, status_code=status, headers={"Cache-Control": "no-store"})
+
+    @app.get("/novnc/desktop-clipboard.mjs")
+    async def desktop_clipboard_module() -> Response:
+        return FileResponse(Path(__file__).with_name("desktop-clipboard.mjs"), media_type="text/javascript")
+
+    @app.get("/novnc/desktop-tools.js")
+    async def desktop_tools() -> Response:
+        return FileResponse(Path(__file__).with_name("desktop-tools.js"), media_type="text/javascript")
 
     @app.get("/novnc/viewer.html")
     async def serve_clean_novnc_viewer() -> Response:
@@ -2825,6 +2883,8 @@ def create_workbench_app(data_dir: Path | None = None) -> FastAPI:
   </style>
   <script type="module">
     import RFB from './core/rfb.js';
+    import { mountTools } from './desktop-tools.js';
+    const tools = mountTools(() => rfb);
     const QUALITY_PRESETS = Object.assign(Object.create(null), {
       smooth: { qualityLevel: 4, compressionLevel: 1 },
       balanced: { qualityLevel: 6, compressionLevel: 1 },
@@ -2887,6 +2947,7 @@ def create_workbench_app(data_dir: Path | None = None) -> FastAPI:
         rfb = null;
       }
       connState = 'connecting';
+      tools.setConnected(false);
       lastDisconnectClean = false;
       banner.classList.remove('hidden');
       retryBtn.style.display = 'none';
@@ -2912,6 +2973,7 @@ def create_workbench_app(data_dir: Path | None = None) -> FastAPI:
         if (rfb !== curRfb) return;
         retryAttempt = 0;
         connState = 'connected';
+        tools.setConnected(true);
         banner.classList.add('hidden');
         notifyParent({ type: 'novnc_state', state: 'connected', scaleMode, qualityMode });
       });
@@ -2919,6 +2981,7 @@ def create_workbench_app(data_dir: Path | None = None) -> FastAPI:
       curRfb.addEventListener('disconnect', (e) => {
         if (rfb !== curRfb) return;
         connState = 'disconnected';
+        tools.setConnected(false);
         lastDisconnectClean = Boolean(e.detail && e.detail.clean);
         banner.classList.remove('hidden');
         notifyParent({ type: 'novnc_state', state: 'disconnected', clean: lastDisconnectClean });

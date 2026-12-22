@@ -21,7 +21,7 @@ from pydantic import BaseModel, Field
 from starlette.background import BackgroundTask
 
 from .camoucat_driver import CamoucatSessionPool, get_camoucat_runtime_info, normalize_session_id, session_matches_scope
-from . import captcha_frame_driver
+from . import captcha_frame_driver, clipboard
 from .code_runner import abort_active_python_procs, run_python_script, source_exec_manager
 from .desktop import configure_browser_desktop
 from .log_utils import log_exception
@@ -408,6 +408,31 @@ async def internal_reload() -> dict[str, Any]:
 NOVNC_DIR = Path(os.environ.get("NOVNC_WEB_DIR", "/opt/novnc"))
 if NOVNC_DIR.exists():
     app.mount("/novnc", StaticFiles(directory=str(NOVNC_DIR)), name="novnc")
+
+
+class ClipboardRequest(BaseModel):
+    expires_at: float
+    copy_selection: bool = False
+    session_id: str
+    text: str | None = None
+
+
+@app.post("/browser/clipboard", dependencies=[Depends(verify_token)])
+async def browser_clipboard(body: ClipboardRequest) -> dict[str, Any]:
+    try:
+        async with camoucat_pool.clipboard_display(body.session_id, body.expires_at) as display:
+            if not display:
+                return {"error": "desktop_unavailable"}
+            text = await clipboard.exchange(
+                display, body.text, copy_deadline=body.expires_at if body.copy_selection else None
+            )
+    except clipboard.TooLarge:
+        return {"error": "too_large"}
+    except TimeoutError:
+        return {"error": "timeout"}
+    except (OSError, RuntimeError, ValueError):
+        return {"error": "unavailable"}
+    return {"text": text}
 
 
 @app.websocket("/websockify")
