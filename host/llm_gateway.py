@@ -13,27 +13,47 @@ import asyncio
 import contextlib
 import contextvars
 import copy
-import hashlib
 import html
 import inspect
 import json
 import logging
-import math
 import os
 import random
 import re
-import threading
 import time
 import urllib.parse
 import uuid
 from dataclasses import dataclass, field
-from typing import Any, Awaitable, Callable, NotRequired, TypedDict
+from typing import Any, Awaitable, Callable
 
 import httpx
 
 from .ai_diagnostics import Diagnostics, classify_error, current_trace
 from .context_compactor import estimate_wire_tokens
 from .watchdog import SystemWatchdog, WatchdogScope, current_watchdog_scope
+
+from .llm_catalog import (
+    DEFAULT_MAX_TOKENS,
+    ModelCatalogItem,
+    _REASONING_EFFORT_TOKEN_RE,
+    _model_context_window,
+    _model_output_limit,
+    _model_reasoning_efforts,
+    normalize_reasoning_effort_token,
+    normalize_reasoning_efforts,
+    resolve_max_tokens,
+)
+from .llm_key_pool import (
+    LLMHTTPError,
+    _KEY_ROTATABLE_STATUS,
+    _RETRYABLE_EXC,
+    _RETRYABLE_STATUS,
+    _KeyRotationPool,
+    _extract_rotatable_error,
+    _scrub_exception_keys,
+    _scrub_keys_from_text,
+    parse_provider_keys,
+)
 
 DeltaCallback = Callable[[str], Any | Awaitable[Any]] | None
 
@@ -133,8 +153,6 @@ class _DiagCall:
 # Transient status codes worth retrying (including Cloudflare 520-524 origin/timeout errors
 # and 408 Request Timeout). Everything else in the 4xx/5xx space is either a bug in the
 # request (400/422), a credential problem (401/403), or a condition a retry cannot fix.
-_RETRYABLE_STATUS = frozenset({408, 429, 500, 502, 503, 504, 520, 521, 522, 523, 524})
-_RETRYABLE_EXC = (httpx.TimeoutException, httpx.TransportError)
 _HTML_TITLE_RE = re.compile(r"(?is)<title[^>]*>(.*?)</title>")
 _CF_RAY_RE = re.compile(r"(?is)Ray ID\s*:\s*(?:<[^>]+>\s*)*([0-9a-f]{8,24})")
 
@@ -170,203 +188,6 @@ def _summarize_http_error_body(raw_body: str, content_type: str = "") -> str:
 DEFAULT_MAX_ATTEMPTS = 3
 DEFAULT_BASE_DELAY = 0.5
 MAX_DELAY = 8.0
-
-# Output budget used when a provider row predates the max_tokens column or holds 0/garbage.
-# 4096 was too small for "write the finished document in one turn" tasks: the model hits the
-# ceiling mid-sentence, and the half-written reply poisons the next turn. All four protocol
-# paths share this floor so behaviour does not silently differ by protocol.
-DEFAULT_MAX_TOKENS = 8192
-MIN_MAX_TOKENS = 1
-MAX_MAX_TOKENS = 65536
-MAX_CONTEXT_WINDOW_TOKENS = 10_000_000
-
-
-class ModelCatalogItem(TypedDict):
-    id: str
-    label: str
-    max_output_tokens: NotRequired[int]
-    context_window: NotRequired[int]
-    reasoning_efforts: NotRequired[list[str]]
-
-
-_REASONING_EFFORT_TOKEN_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,23}$")
-_MAX_REASONING_EFFORTS = 16
-
-
-def normalize_reasoning_effort_token(raw: Any) -> str:
-    val = str(raw or "").strip().lower()
-    if not val:
-        return ""
-    if not _REASONING_EFFORT_TOKEN_RE.fullmatch(val):
-        raise ValueError(f"无效的思考强度标识：{raw}")
-    return val
-
-
-def normalize_reasoning_efforts(raw_list: Any) -> list[str]:
-    if not isinstance(raw_list, (list, tuple)):
-        return []
-    out: list[str] = []
-    for item in raw_list:
-        if isinstance(item, dict):
-            item = item.get("value") or item.get("id") or item.get("effort") or item.get("level")
-        if not isinstance(item, str):
-            continue
-        tok = item.strip().lower()
-        if tok and _REASONING_EFFORT_TOKEN_RE.fullmatch(tok) and tok not in out:
-            out.append(tok)
-        if len(out) >= _MAX_REASONING_EFFORTS:
-            break
-    return out
-
-
-def _model_reasoning_efforts(item: dict[str, Any]) -> list[str] | None:
-    """Extract provider-advertised thinking/reasoning effort options without inventing hardcoded fallbacks."""
-    caps = item.get("capabilities") if isinstance(item.get("capabilities"), dict) else {}
-    reasoning = item.get("reasoning") if isinstance(item.get("reasoning"), dict) else {}
-    thinking = item.get("thinking") if isinstance(item.get("thinking"), dict) else {}
-    limits = item.get("limits") if isinstance(item.get("limits"), dict) else {}
-
-    cap_re = caps.get("reasoning_effort")
-    cap_re_vals = (
-        cap_re.get("values") or cap_re.get("options") or cap_re.get("enum") or cap_re.get("supported")
-        if isinstance(cap_re, dict)
-        else cap_re
-    )
-    re_eff = reasoning.get("effort")
-    re_eff_vals = (
-        re_eff.get("values") or re_eff.get("options") or re_eff.get("enum") or re_eff.get("supported")
-        if isinstance(re_eff, dict)
-        else re_eff
-    )
-    candidates = (
-        item.get("reasoning_efforts"),
-        item.get("supported_reasoning_efforts"),
-        item.get("reasoning_effort_options"),
-        item.get("reasoning_effort_levels"),
-        item.get("thinking_levels"),
-        item.get("thinkingLevels"),
-        item.get("supported_thinking_levels"),
-        item.get("thinking_efforts"),
-        item.get("effort_levels"),
-        item.get("supported_efforts"),
-        reasoning.get("efforts"),
-        reasoning.get("supported_efforts"),
-        reasoning.get("levels"),
-        re_eff_vals,
-        thinking.get("levels"),
-        thinking.get("supported_levels"),
-        thinking.get("efforts"),
-        caps.get("reasoning_efforts"),
-        caps.get("supported_reasoning_efforts"),
-        caps.get("thinking_levels"),
-        caps.get("effort_levels"),
-        cap_re_vals,
-        limits.get("reasoning_efforts"),
-    )
-    for raw in candidates:
-        norm = normalize_reasoning_efforts(raw)
-        if norm:
-            return norm
-    return None
-
-
-def _coerce_pos_int(value: Any) -> int | None:
-    if isinstance(value, bool) or value is None:
-        return None
-    if isinstance(value, str):
-        s = value.strip()
-        if not s:
-            return None
-        try:
-            value = int(float(s)) if "." in s else int(s)
-        except ValueError:
-            return None
-    elif isinstance(value, float):
-        if not math.isfinite(value):
-            return None
-        value = int(value)
-    if type(value) is int and value > 0:
-        return value
-    return None
-
-
-def _model_output_limit(item: dict[str, Any]) -> int | None:
-    top_provider = item.get("top_provider")
-    limits = item.get("limits")
-    upstream_limit = top_provider.get("max_completion_tokens") if isinstance(top_provider, dict) else None
-    limits_out = (
-        (limits.get("max_output_tokens") or limits.get("output_tokens"))
-        if isinstance(limits, dict)
-        else None
-    )
-    for raw in (
-        item.get("outputTokenLimit"),
-        item.get("output_token_limit"),
-        item.get("max_output_tokens"),
-        item.get("maxOutputTokens"),
-        item.get("max_completion_tokens"),
-        upstream_limit,
-        limits_out,
-        item.get("max_tokens"),
-    ):
-        val = _coerce_pos_int(raw)
-        if val is not None:
-            return min(MAX_MAX_TOKENS, val)
-    return None
-
-
-def _model_context_window(item: dict[str, Any]) -> int | None:
-    """Extract total/input context window tokens from OpenAI-compat, OpenRouter, LiteLLM, vLLM, Anthropic, or Gemini model metadata."""
-    top_provider = item.get("top_provider")
-    limits = item.get("limits")
-    arch = item.get("architecture")
-    tp_ctx = (
-        (top_provider.get("context_length") or top_provider.get("context_window"))
-        if isinstance(top_provider, dict)
-        else None
-    )
-    lim_ctx = (
-        (limits.get("context_window") or limits.get("context_length") or limits.get("max_input_tokens") or limits.get("input_tokens"))
-        if isinstance(limits, dict)
-        else None
-    )
-    arch_ctx = (
-        (arch.get("context_length") or arch.get("context_window"))
-        if isinstance(arch, dict)
-        else None
-    )
-    for raw in (
-        item.get("context_window"),
-        item.get("context_length"),
-        item.get("contextLength"),
-        item.get("contextWindow"),
-        item.get("max_context_length"),
-        item.get("max_input_tokens"),
-        item.get("maxInputTokens"),
-        item.get("inputTokenLimit"),
-        item.get("input_token_limit"),
-        item.get("max_model_len"),
-        item.get("num_ctx"),
-        item.get("n_ctx"),
-        tp_ctx,
-        lim_ctx,
-        arch_ctx,
-    ):
-        val = _coerce_pos_int(raw)
-        if val is not None and val >= 1024:
-            return min(MAX_CONTEXT_WINDOW_TOKENS, val)
-    return None
-
-
-def resolve_max_tokens(provider: dict[str, Any], *, fallback: int = DEFAULT_MAX_TOKENS) -> int:
-    """Read the provider's output cap, clamping junk and out-of-range values into a sane band."""
-    try:
-        value = int(provider.get("max_tokens") or 0)
-    except (TypeError, ValueError):
-        value = 0
-    if value <= 0:
-        value = fallback
-    return max(MIN_MAX_TOKENS, min(MAX_MAX_TOKENS, value))
 
 
 def _retry_delay(attempt: int, base_delay: float, resp: httpx.Response | None = None) -> float:
@@ -621,243 +442,6 @@ def _wants_stream_usage(provider: dict[str, Any]) -> bool:
     if isinstance(raw, bool):
         return raw
     return str(raw).strip().lower() not in ("0", "false", "no", "off")
-
-
-_KEY_ROTATABLE_STATUS = frozenset({401, 402, 403, 408, 429, 500, 502, 503, 504, 520, 521, 522, 523, 524})
-_HTTP_STATUS_RE = re.compile(r"\bHTTP\s+(\d{3})\b")
-_QUERY_KEY_REDACT_RE = re.compile(r"(?i)((?:api[_-]?key|token|\bkey)=)[^&\s\"']+")
-_MAX_ROTATE_KEYS_PER_CALL = 8
-
-
-class LLMHTTPError(RuntimeError):
-    """Structured HTTP error carrying upstream status code for deterministic key-rotation classification."""
-
-    def __init__(self, status_code: int, message: str, error_body: str = "") -> None:
-        super().__init__(message)
-        self.status_code = int(status_code)
-        self.error_body = error_body
-
-
-def _scrub_keys_from_text(text: str, keys: list[str] | tuple[str, ...]) -> str:
-    cleaned = _QUERY_KEY_REDACT_RE.sub(r"\1[redacted]", str(text or ""))
-    for k in sorted({str(x or "").strip() for x in keys if len(str(x or "").strip()) >= 6}, key=len, reverse=True):
-        if k in cleaned:
-            cleaned = cleaned.replace(k, "[redacted]")
-    return cleaned
-
-
-def _scrub_exception_keys(exc: Exception, keys: list[str]) -> Exception:
-    raw = str(exc)
-    cleaned = _scrub_keys_from_text(raw, keys)
-    if cleaned == raw:
-        return exc
-    if isinstance(exc, LLMHTTPError):
-        return LLMHTTPError(exc.status_code, cleaned, _scrub_keys_from_text(exc.error_body, keys))
-    return RuntimeError(cleaned)
-
-
-def parse_provider_keys(provider: dict[str, Any]) -> list[str]:
-    """Extract deduplicated ordered API keys from `provider['api_keys']` and/or `provider['api_key']`."""
-    raw_items: list[str] = []
-    api_keys = provider.get("api_keys")
-    if isinstance(api_keys, (list, tuple)):
-        for item in api_keys:
-            for tok in re.split(r"[\r\n,;]+", str(item or "").strip()):
-                if tok.strip():
-                    raw_items.append(tok.strip())
-    single = str(provider.get("api_key") or "").strip()
-    if single:
-        for tok in re.split(r"[\r\n,;]+", single):
-            if tok.strip():
-                raw_items.append(tok.strip())
-    deduped: list[str] = []
-    seen: set[str] = set()
-    for k in raw_items:
-        if k not in seen:
-            seen.add(k)
-            deduped.append(k)
-    return deduped
-
-
-def _extract_rotatable_error(exc: BaseException) -> tuple[bool, int | None]:
-    """Return `(should_rotate_key, http_status)` for provider/network failures."""
-    if isinstance(exc, LLMHTTPError):
-        return exc.status_code in _KEY_ROTATABLE_STATUS, exc.status_code
-    if isinstance(exc, _RETRYABLE_EXC):
-        return True, None
-    m = _HTTP_STATUS_RE.search(str(exc))
-    if m:
-        code = int(m.group(1))
-        return code in _KEY_ROTATABLE_STATUS, code
-    return False, None
-
-
-_QUOTA_EXHAUSTED_MARKERS = (
-    "insufficient_quota",
-    "credit balance",
-    "exceeded your current quota",
-    "billing_hard_limit",
-    "billing_not_active",
-    "余额不足",
-    "额度不足",
-    "欠费",
-)
-_RATE_LIMIT_WINDOW_MARKERS = (
-    "per minute",
-    "per second",
-    "requests per",
-    "tokens per",
-    "rpm",
-    "tpm",
-)
-
-
-def _is_quota_exhausted_429(error_text: str) -> bool:
-    low = (error_text or "").lower()
-    if any(m in low for m in _QUOTA_EXHAUSTED_MARKERS):
-        return True
-    if "quota exceeded" in low and not any(w in low for w in _RATE_LIMIT_WINDOW_MARKERS):
-        return True
-    return False
-
-
-class _KeyRotationPool:
-    """Thread-safe round-robin API key rotator with per-key hard/soft error cooldowns."""
-
-    def __init__(self) -> None:
-        self._lock = threading.Lock()
-        self._cursors: dict[str, int] = {}
-        # (provider_id, key_fp) -> (cooldown_until_monotonic, is_hard_failure)
-        self._cooldowns: dict[tuple[str, str], tuple[float, bool]] = {}
-
-    @staticmethod
-    def _pool_id(provider: dict[str, Any]) -> str:
-        pid = str(provider.get("id") or "").strip()
-        if pid:
-            return pid
-        return f"{provider.get('protocol', '')}|{provider.get('base_url', '')}|{provider.get('model', '')}"
-
-    @staticmethod
-    def _key_fp(key: str) -> str:
-        return hashlib.sha256(key.encode("utf-8")).hexdigest()[:16]
-
-    def pick_candidates(
-        self,
-        provider: dict[str, Any],
-        *,
-        max_keys: int = _MAX_ROTATE_KEYS_PER_CALL,
-        mutate_pool: bool = True,
-    ) -> list[str]:
-        keys = parse_provider_keys(provider)
-        if not keys:
-            return [""]
-        if len(keys) == 1:
-            return [keys[0]]
-        if not mutate_pool:
-            return keys[: max(1, min(len(keys), max_keys))]
-        pid = self._pool_id(provider)
-        now = time.monotonic()
-        with self._lock:
-            start = self._cursors.get(pid, 0) % len(keys)
-            self._cursors[pid] = (start + 1) % len(keys)
-            ordered = keys[start:] + keys[:start]
-            healthy: list[str] = []
-            soft_cooling: list[tuple[float, str]] = []
-            all_cooling: list[tuple[float, str]] = []
-            for k in ordered:
-                ck = (pid, self._key_fp(k))
-                entry = self._cooldowns.get(ck)
-                if entry is not None and entry[0] > now:
-                    until, is_hard = entry
-                    all_cooling.append((until, k))
-                    if not is_hard:
-                        soft_cooling.append((until, k))
-                else:
-                    if ck in self._cooldowns:
-                        self._cooldowns.pop(ck, None)
-                    healthy.append(k)
-            soft_cooling.sort(key=lambda item: item[0])
-            all_cooling.sort(key=lambda item: item[0])
-            if healthy:
-                # Never burn through known-dead hard-failed (401/402/403/quota) keys while healthy keys exist.
-                combined = healthy + [k for _, k in soft_cooling]
-            else:
-                # All keys are cooling: probe only the single earliest-expiring key instead of hammering every dead key.
-                combined = [all_cooling[0][1]] if all_cooling else [ordered[0]]
-        return combined[: max(1, min(len(combined), max_keys))]
-
-    def mark_failed(
-        self,
-        provider: dict[str, Any],
-        key: str,
-        status_code: int | None = None,
-        error_text: str = "",
-        *,
-        mutate_pool: bool = True,
-    ) -> float:
-        if not key or not mutate_pool:
-            return 0.0
-        is_quota_exhausted = status_code == 429 and _is_quota_exhausted_429(error_text)
-        is_hard = status_code in (401, 402, 403) or is_quota_exhausted
-        if is_hard:
-            ttl = 300.0
-        elif status_code == 429:
-            ttl = 60.0
-        elif status_code is None or status_code in _RETRYABLE_STATUS:
-            ttl = 20.0
-        else:
-            return 0.0
-        pid = self._pool_id(provider)
-        with self._lock:
-            self._cooldowns[(pid, self._key_fp(key))] = (time.monotonic() + ttl, is_hard)
-        return ttl
-
-    def mark_success(self, provider: dict[str, Any], key: str, *, mutate_pool: bool = True) -> None:
-        if not key or not mutate_pool:
-            return
-        pid = self._pool_id(provider)
-        with self._lock:
-            self._cooldowns.pop((pid, self._key_fp(key)), None)
-
-    def clear_provider(self, provider_id: str) -> None:
-        pid = (provider_id or "").strip()
-        if not pid:
-            return
-        with self._lock:
-            self._cursors.pop(pid, None)
-            for ck in [k for k in self._cooldowns if k[0] == pid]:
-                self._cooldowns.pop(ck, None)
-
-    def clear_all(self) -> None:
-        with self._lock:
-            self._cursors.clear()
-            self._cooldowns.clear()
-
-    def pool_health(self, provider_id: str, total_or_keys: int | list[str] | tuple[str, ...]) -> dict[str, int]:
-        active_fps: set[str] | None = None
-        if isinstance(total_or_keys, (list, tuple)):
-            active_fps = {self._key_fp(str(k)) for k in total_or_keys if str(k or "").strip()}
-            total = len(active_fps)
-        else:
-            total = max(0, int(total_or_keys or 0))
-        pid = (provider_id or "").strip()
-        if not pid or total <= 0:
-            return {"total": total, "healthy": total, "cooling": 0}
-        now = time.monotonic()
-        cooling = 0
-        with self._lock:
-            expired: list[tuple[str, str]] = []
-            for ck, entry in self._cooldowns.items():
-                if ck[0] != pid:
-                    continue
-                if entry[0] <= now:
-                    expired.append(ck)
-                elif active_fps is None or ck[1] in active_fps:
-                    cooling += 1
-            for ck in expired:
-                self._cooldowns.pop(ck, None)
-        cooling = min(total, cooling)
-        return {"total": total, "healthy": max(0, total - cooling), "cooling": cooling}
 
 
 class UnifiedLLMGateway:
@@ -2852,3 +2436,23 @@ class UnifiedLLMGateway:
             finish_reason=finish_reason,
             empty_turn=empty_turn,
         )
+
+
+__all__ = [
+    "DEFAULT_BASE_DELAY",
+    "DEFAULT_MAX_ATTEMPTS",
+    "DEFAULT_MAX_TOKENS",
+    "DeltaCallback",
+    "LLMHTTPError",
+    "MAX_DELAY",
+    "ModelCatalogItem",
+    "NormalizedLLMResponse",
+    "NormalizedToolCall",
+    "UnifiedLLMGateway",
+    "asyncio_sleep",
+    "logger",
+    "normalize_reasoning_effort_token",
+    "normalize_reasoning_efforts",
+    "parse_provider_keys",
+    "resolve_max_tokens",
+]

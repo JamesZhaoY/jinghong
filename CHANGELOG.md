@@ -3,6 +3,31 @@
 本文件记录 `jinghong` 的版本变更。每次发布同时在 GitHub Releases 打标签，
 应用内的「版本与环境 → 版本更新日志」会读取本文件。
 
+## v1.8.2 · 2026-12-22
+
+**后端核心模块化拆分、SQLite 连接观测指标、系统看门狗动作门禁默认按需开启、保险库移动端防溢出与 Playwright 全视图界面回归 CI。**
+
+### 新增
+
+- **SQLite 运行时连接与锁冲突观测（[host/state_db.py](host/state_db.py)、[host/app.py](host/app.py)）**：
+  - 在数据库建连层采集连接次数、平均/峰值耗时、慢连接数与含建连阶段锁异常在内的 `busy_errors`，并通过 `/api/system/status` 暴露运行时观测指标。
+- **Playwright 全视图无头界面回归与 CI 门禁（[tools/ui_screenshot.py](tools/ui_screenshot.py)、[.github/workflows/ci.yml](.github/workflows/ci.yml)、[README.md](README.md)）**：
+  - 自动构建静态演示站并遍历全部 9 个视图（桌面 `1440×900` / 移动 `390×844` × 深/浅主题，共 36 视图），自动拦截控制台报错、404、空白页与横向溢出，支持 `--baseline` 像素级对比并在 GitHub Actions 中归档截图产物。
+
+### 优化与修复
+
+- **后端四大核心模块结构化拆分与门面兼容（[host/state_db.py](host/state_db.py)、[host/agent_orchestrator.py](host/agent_orchestrator.py)、[host/llm_gateway.py](host/llm_gateway.py)、[host/app.py](host/app.py)）**：
+  - 按职责拆分为 18 个内聚子模块（`state_common` / `state_schema` / `state_providers` / `state_mail` / `state_runs` / `state_sources` / `state_vault`、`orchestrator_browser` / `orchestrator_captcha` / `orchestrator_models` / `orchestrator_prompt` / `orchestrator_tool_schema` / `orchestrator_watchdog`、`llm_catalog` / `llm_key_pool`、`api_models` / `event_hub` / `run_history`），保留原有门面类、函数与完整 `__all__` 导出以确保全量向后兼容。
+- **系统看门狗高风险动作门禁改为默认关闭、按需开启（[host/watchdog/service.py](host/watchdog/service.py)、[host/state_providers.py](host/state_providers.py)、[frontend/src/settings/WatchdogTab.tsx](frontend/src/settings/WatchdogTab.tsx)、[frontend/src/i18n/en.ts](frontend/src/i18n/en.ts)、[tools/demo/demo_mock.js](tools/demo/demo_mock.js)）**：
+  - 默认保持出站敏感信息占位脱敏与入站来源隔离开启，`watchdog_action_gate` 调整为默认关闭并同步更新中英文说明与静态 Demo 配置。
+  - 修复历史版本升级用户在首次修改其他看门狗开关时意外重开 `watchdog_action_gate` 的迁移边界问题。
+- **保险库移动端横向溢出修复（[frontend/src/vault/VaultView.tsx](frontend/src/vault/VaultView.tsx)）**：
+  - 为表格横向滚动容器添加 `[contain:paint]` 样式隔离，消除窄屏下宽表格撑破外层页面布局的问题。
+
+### 测试
+
+- 新增 `tests/test_runtime_optimizations.py` 回归套件；后端 CI 范围 **842 项 `pytest`**、前端 **44 项 Vitest**、TypeScript/Vite 生产构建、Playwright **36 视图 UI 回归** 及本地容器实机 E2E 全部通过。
+
 ## v1.8.1 · 2026-12-15
 
 **工作台新增证据与诊断面板，支持从文档回查任务证据。**

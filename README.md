@@ -197,6 +197,14 @@ python3 -m http.server 8000 --bind 127.0.0.1 --directory /tmp/jinghong-demo
 
 打开 [本地演示](http://127.0.0.1:8000/)。[演示构建脚本](tools/build_demo.py)会清空指定的输出目录，使用相对资源路径重新构建前端，并注入模拟 API 和 WebSocket 事件。
 
+界面回归用无头 Chromium 对演示站逐个视图截图，覆盖桌面/移动端与深/浅主题，并检查控制台错误、404、空白页和横向溢出。首次使用需要安装 `playwright` 与 Chromium：
+
+```bash
+python3 tools/ui_screenshot.py --out artifacts/ui-screenshots
+```
+
+需要像素级对比时，用 `--update-baseline <目录>` 生成基线，后续以 `--baseline <目录>` 运行；截图与 `report.json` 会输出到 `--out`，CI 也会作为构建产物上传。
+
 后端代码分别位于 [host/](host/)、[gateway/](gateway/) 和 [sandbox/](sandbox/)。在 Python 虚拟环境中运行与 [CI](.github/workflows/ci.yml) 一致的检查。
 
 ```bash

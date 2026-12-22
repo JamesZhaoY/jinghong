@@ -589,7 +589,7 @@ export function VaultView() {
 
         <p className="text-[10px] text-tx3 min-[720px]:hidden">{tr("左右滑动查看凭据详情和操作")}</p>
         <div className="min-w-0 overflow-hidden rounded-[9px] border border-line bg-panel">
-          <div className="overflow-x-auto">
+          <div className="overflow-x-auto [contain:paint]">
           <table ref={tableRef} className="w-full table-fixed border-collapse text-left" style={{ minWidth: 840 }}>
             <colgroup>
               <col style={{ width: "22%" }} />

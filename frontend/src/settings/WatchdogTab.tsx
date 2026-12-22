@@ -25,13 +25,13 @@ const MODE_OPTIONS: Array<{
   {
     value: "protect",
     title: () => tr("保护模式"),
-    desc: () => tr("默认推荐。自动对模型出口敏感信息做占位脱敏、隔离不可信外部内容并对高风险动作触发人工确认。"),
+    desc: () => tr("默认推荐。自动对模型出口敏感信息做占位脱敏并隔离不可信外部内容；高风险动作门禁默认关闭，可按需开启。"),
     tone: "teal",
   },
   {
     value: "strict",
     title: () => tr("严格模式"),
-    desc: () => tr("强制脱敏邮箱、手机号与卡号，并对删除、发送邮件、对外发布及凭据导出等操作统一升级为人工确认。"),
+    desc: () => tr("强制脱敏邮箱、手机号与卡号；开启高风险动作门禁后，删除、发送邮件、对外发布及凭据导出等操作需人工确认。"),
     tone: "accent",
   },
   {
@@ -361,7 +361,7 @@ export function WatchdogTab() {
                   <div className="min-w-0">
                     <div className="text-[11px] font-medium text-tx">{tr("高风险动作门禁")}</div>
                     <p className="mt-0.5 text-[10px] leading-relaxed text-tx3">
-                      {tr("阻止未知工具；支付、凭据导出、安全变更与越权路径需人工确认。")}
+                      {tr("可选。开启后，未知工具及支付、凭据导出、安全变更、越权路径等动作需人工确认。默认关闭。")}
                     </p>
                   </div>
                   <Switch
