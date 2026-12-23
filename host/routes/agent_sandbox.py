@@ -1,0 +1,952 @@
+"""Live browser power-on, sandbox filesystem/archive, and AI agent core routes."""
+
+from __future__ import annotations
+
+import asyncio
+import base64
+import io
+import mimetypes
+import os
+import re
+import shutil
+import time
+from pathlib import Path
+from typing import Any
+from urllib.parse import unquote
+
+from fastapi import APIRouter, HTTPException, Request, Response
+from fastapi.responses import FileResponse, StreamingResponse
+
+from ..agent_orchestrator import (
+    make_browser_session_key,
+    normalize_browser_id,
+    parse_browser_session_key,
+)
+from ..chat_uploads import (
+    MAX_CHAT_IMAGE_BYTES,
+    MAX_CHAT_UPLOAD_BYTES,
+    delete_unbound_chat_upload,
+    detect_raster_image,
+    load_chat_upload,
+    purge_stale_unbound_chat_uploads,
+    sanitize_upload_filename,
+    save_chat_upload,
+)
+from ..state_db import redact_secret_values
+
+from ..api_models import (
+    WorkspaceCleanupPayload,
+    AgentStartPayload,
+    AgentSteerPayload,
+    AgentResumePayload,
+    AgentReferenceApprovalPayload,
+    AgentRunPatchPayload,
+    AgentPlanActionPayload,
+    AgentAutoTitlePayload,
+    AgentRunBudgetPayload,
+    AgentFolderPayload,
+    BrowserStartPayload,
+    BrowserProfileUpsertPayload,
+    BrowserSessionPayload,
+)
+from ..run_history import (
+    _slice_run_history,
+)
+
+# Hot updates run the app from an overlay code root (`JINGHONG_CODE_ROOT`, exported by
+# run-service.sh). Static assets must follow that root too, otherwise the Python side comes
+# from the overlay while the UI is still served from the baked-in image copy.
+from ._ctx import AppContext
+
+
+def build_agent_sandbox_router(ctx: AppContext) -> APIRouter:
+    router = APIRouter()
+    store = ctx.store
+    cleanup_lock = ctx.cleanup_lock
+    docker_mgr = ctx.docker_mgr
+    orchestrator = ctx.orchestrator
+    _IMAGE_EXTS = ctx.image_exts
+    _spawn_bg_task = ctx.spawn_bg_task
+    _resolve_sandbox_host_path = ctx.resolve_sandbox_host_path
+    _format_hex_preview = ctx.format_hex_preview
+    _clear_workspace = ctx.clear_workspace
+    _build_zip_archive_bytes = ctx.build_zip_archive_bytes
+    _safe_archive_filename = ctx.safe_archive_filename
+
+    # --- Live Browser Power-On & Sandbox Workspace Explorer ---
+    @router.get("/api/browser-profiles")
+    async def browser_profiles_list(site: str = "") -> dict[str, Any]:
+        return {"profiles": store.list_browser_profiles(site=site)}
+
+    @router.post("/api/browser-profiles")
+    async def browser_profiles_upsert(payload: BrowserProfileUpsertPayload) -> dict[str, Any]:
+        storage_state: dict[str, Any] | None = None
+        locale = payload.locale
+        timezone = payload.timezone
+        site = payload.site
+        if payload.capture_from_session:
+            rid = (payload.run_id or "").strip()
+            bid = normalize_browser_id(payload.browser_id) if (payload.browser_id or "").strip() else "default"
+            sid = (payload.session_id or "").strip() or (make_browser_session_key(rid, bid) if rid else "default")
+            try:
+                exported = await docker_mgr.sandbox_rpc("POST", "browser/storage-state", json_body={"session_id": sid})
+            except Exception as exc:
+                raise HTTPException(status_code=400, detail=f"导出当前浏览器会话状态失败：{exc}") from exc
+            storage_state = exported.get("storage_state") if isinstance(exported.get("storage_state"), dict) else {"cookies": [], "origins": []}
+            if exported.get("locale"):
+                locale = str(exported["locale"])
+            if exported.get("timezone_id"):
+                timezone = str(exported["timezone_id"])
+            if not site.strip() and exported.get("current_url"):
+                try:
+                    from urllib.parse import urlsplit as _us
+                    site = (_us(str(exported["current_url"])).hostname or "").strip().lower()
+                except Exception:
+                    pass
+        try:
+            prof = store.upsert_browser_profile(
+                profile_id=payload.id,
+                name=payload.name,
+                site=site,
+                proxy_region=payload.proxy_region,
+                locale=locale,
+                timezone=timezone,
+                notes=payload.notes,
+                storage_state=storage_state,
+            )
+            return {"profile": prof}
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @router.delete("/api/browser-profiles/{profile_id}")
+    async def browser_profiles_delete(profile_id: str) -> dict[str, Any]:
+        if not store.delete_browser_profile(profile_id):
+            raise HTTPException(status_code=404, detail="环境档案不存在")
+        return {"deleted": True, "id": profile_id}
+
+    @router.post("/api/browser/start")
+    async def browser_start(payload: BrowserStartPayload) -> dict[str, Any]:
+        try:
+            rid = (payload.run_id or "").strip()
+            bid = (payload.browser_id or "").strip()
+            sid = (payload.session_id or "").strip() or (f"{rid}::{bid or 'default'}" if rid else "")
+            parsed_rid, parsed_bid = parse_browser_session_key(sid) if sid else ("", "default")
+            eff_rid = rid or (parsed_rid if parsed_rid and parsed_rid != "default" else "")
+            eff_bid = normalize_browser_id(bid) if bid else parsed_bid
+            loaded_prof: dict[str, Any] | None = None
+            if (payload.profile_id or "").strip():
+                loaded_prof = store.get_browser_profile(payload.profile_id.strip(), include_state=True)
+                if not loaded_prof:
+                    raise ValueError(f"未找到浏览器环境档案：{payload.profile_id}")
+            slot_id = payload.use_slot_id or orchestrator.get_slot_id_for_session(sid, run_id=eff_rid)
+            proxy_url = ""
+            geo_profile: dict[str, Any] = {}
+            if payload.use_proxy:
+                slots_res = await docker_mgr.gateway_request("GET", "slots", timeout=5.0)
+                slot = next(
+                    (s for s in slots_res.get("slots", []) if s["slot_id"] == slot_id),
+                    None,
+                )
+                if not slot or slot["mode"] == "disabled":
+                    alloc_kw: dict[str, Any] = {"slot_id": slot_id}
+                    if loaded_prof and loaded_prof.get("proxy_region") and loaded_prof["proxy_region"] != "any":
+                        alloc_kw["region"] = loaded_prof["proxy_region"]
+                    alloc = await docker_mgr.allocate_working_slot(**alloc_kw)
+                    slot = alloc["slot"]
+                proxy_url = slot.get("proxy_url", "")
+                geo_profile = dict(slot.get("geo_profile") or {})
+                if slot_id > 0:
+                    orchestrator.register_session_slot(
+                        sid or make_browser_session_key(eff_rid or "default", eff_bid),
+                        slot_id,
+                        run_id=eff_rid,
+                        slot_info=slot,
+                    )
+            else:
+                orchestrator.register_direct_browser(
+                    sid or make_browser_session_key(eff_rid or "default", eff_bid),
+                    run_id=eff_rid,
+                    browser_id=eff_bid,
+                )
+            if loaded_prof:
+                if loaded_prof.get("locale") and not geo_profile.get("locale"):
+                    geo_profile["locale"] = loaded_prof["locale"]
+                if loaded_prof.get("timezone") and not geo_profile.get("timezone"):
+                    geo_profile["timezone"] = loaded_prof["timezone"]
+            if eff_rid:
+                orchestrator.mark_browser_opened(eff_rid, eff_bid)
+            start_body: dict[str, Any] = {
+                "session_id": sid,
+                "run_id": rid,
+                "browser_id": bid,
+                "proxy_url": proxy_url,
+                "geo_profile": geo_profile,
+                "capture_id": payload.capture_id or (f"{rid}_{bid or 'default'}" if rid else sid),
+                "block_heavy_media": payload.block_heavy_media,
+                "reset": payload.reset,
+            }
+            if loaded_prof:
+                start_body["profile_id"] = loaded_prof["id"]
+                start_body["storage_state"] = loaded_prof.get("storage_state") or {"cookies": [], "origins": []}
+            res = await docker_mgr.sandbox_rpc(
+                "POST",
+                "browser/start",
+                json_body=start_body,
+            )
+            if eff_rid:
+                actual_sid = str(res.get("session_id") or sid) if isinstance(res, dict) else sid
+                orchestrator.mark_browser_opened(eff_rid, eff_bid, session_id=actual_sid)
+                has_known_run = eff_rid in orchestrator.active_runs or store.get_agent_run_meta(eff_rid) is not None
+                if has_known_run and isinstance(res, dict) and res.get("running"):
+                    async def _capture_initial_preview(rid_val: str = eff_rid, bid_val: str = eff_bid) -> None:
+                        try:
+                            await orchestrator.refresh_browser_preview(rid_val, browser_id=bid_val)
+                        except Exception:
+                            pass
+
+                    _spawn_bg_task(_capture_initial_preview())
+            return res
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @router.post("/api/browser/close")
+    async def browser_close(payload: BrowserSessionPayload) -> dict[str, Any]:
+        try:
+            rid = (payload.run_id or "").strip()
+            bid = normalize_browser_id(payload.browser_id) if (payload.browser_id or "").strip() else ""
+            sid = (payload.session_id or "").strip() or (
+                make_browser_session_key(rid, bid or "default") if rid else ""
+            )
+            res = await docker_mgr.sandbox_rpc(
+                "POST",
+                "browser/close",
+                json_body={"session_id": sid, "run_id": rid, "include_children": payload.include_children},
+            )
+            closed_sessions = res.get("closed_sessions") if isinstance(res, dict) and isinstance(res.get("closed_sessions"), list) else None
+            host_reclaimed = await orchestrator.release_browser_resources(
+                session_id=sid,
+                run_id=rid,
+                browser_id=bid,
+                include_children=payload.include_children,
+                closed_sessions=closed_sessions,
+            )
+            if isinstance(res, dict):
+                merged = dict(res.get("reclaimed") or {})
+                merged.update(host_reclaimed)
+                res = {**res, "reclaimed": merged}
+            return res
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @router.get("/api/sandbox/fs/list")
+    async def sandbox_fs_list(path: str = "") -> dict[str, Any]:
+        try:
+            target, rel_path = _resolve_sandbox_host_path(store, path, allow_root=True)
+        except ValueError as exc:
+            raise HTTPException(status_code=403, detail=str(exc)) from exc
+        if not target.exists():
+            raise HTTPException(status_code=404, detail=f"目录不存在: {path}")
+        if target.is_file():
+            st = target.stat()
+            sb_path = f"/sandbox/{rel_path}"
+            return {
+                "path": sb_path,
+                "rel_path": rel_path,
+                "parent_rel_path": "/".join(rel_path.split("/")[:-1]),
+                "is_dir": False,
+                "entries": [
+                    {
+                        "name": target.name,
+                        "path": sb_path,
+                        "rel_path": rel_path,
+                        "is_dir": False,
+                        "size": st.st_size,
+                        "mtime": st.st_mtime,
+                    }
+                ],
+            }
+
+        def directory_size(directory: Path) -> int:
+            total = 0
+            stack = [directory]
+            while stack:
+                current = stack.pop()
+                try:
+                    children = list(os.scandir(current))
+                except OSError:
+                    continue
+                for child in children:
+                    try:
+                        if child.is_symlink():
+                            continue
+                        if child.is_dir(follow_symlinks=False):
+                            stack.append(Path(child.path))
+                        elif child.is_file(follow_symlinks=False):
+                            total += child.stat(follow_symlinks=False).st_size
+                    except OSError:
+                        continue
+            return total
+
+        entries: list[dict[str, Any]] = []
+        for child in sorted(target.iterdir(), key=lambda p: (not p.is_dir(), p.name.lower())):
+            if child.name == ".DS_Store" or child.is_symlink():
+                continue
+            try:
+                st = child.stat()
+                c_rel = f"{rel_path}/{child.name}" if rel_path else child.name
+                entries.append(
+                    {
+                        "name": child.name,
+                        "path": f"/sandbox/{c_rel}",
+                        "rel_path": c_rel,
+                        "is_dir": child.is_dir(),
+                        "size": directory_size(child) if child.is_dir() else st.st_size,
+                        "mtime": st.st_mtime,
+                    }
+                )
+            except OSError:
+                continue
+
+        parent_rel = None if not rel_path else ("/".join(rel_path.split("/")[:-1]) if "/" in rel_path else "")
+        return {
+            "path": f"/sandbox/{rel_path}" if rel_path else "/sandbox",
+            "rel_path": rel_path,
+            "parent_rel_path": parent_rel,
+            "is_dir": True,
+            "entries": entries,
+        }
+
+    @router.get("/api/sandbox/fs/read")
+    async def sandbox_fs_read(path: str, max_bytes: int = 262144) -> dict[str, Any]:
+        try:
+            target, rel_path = _resolve_sandbox_host_path(store, path, allow_root=False)
+        except ValueError as exc:
+            raise HTTPException(status_code=403, detail=str(exc)) from exc
+        if not target.is_file():
+            raise HTTPException(status_code=404, detail=f"文件不存在: {path}")
+
+        size = target.stat().st_size
+        ext = target.suffix.lower()
+        sb_path = f"/sandbox/{rel_path}"
+
+        if ext in _IMAGE_EXTS and size <= 8 * 1024 * 1024:
+            mime = mimetypes.guess_type(target.name)[0] or "image/png"
+            b64 = base64.b64encode(target.read_bytes()).decode("ascii")
+            return {
+                "kind": "image",
+                "path": sb_path,
+                "rel_path": rel_path,
+                "name": target.name,
+                "ext": ext,
+                "size": size,
+                "truncated": False,
+                "mime_type": mime,
+                "data_url": f"data:{mime};base64,{b64}",
+                "content": "",
+            }
+
+        with target.open("rb") as f:
+            chunk = f.read(max(1024, min(max_bytes, 1048576)))
+
+        if b"\x00" in chunk[:4096]:
+            return {
+                "kind": "binary",
+                "path": sb_path,
+                "rel_path": rel_path,
+                "name": target.name,
+                "ext": ext,
+                "size": size,
+                "truncated": size > 1024,
+                "content": _format_hex_preview(chunk, max_len=1024),
+            }
+
+        return {
+            "kind": "text",
+            "path": sb_path,
+            "rel_path": rel_path,
+            "name": target.name,
+            "ext": ext,
+            "size": size,
+            "truncated": size > len(chunk),
+            "content": chunk.decode("utf-8", errors="replace"),
+        }
+
+    @router.get("/api/sandbox/fs/download")
+    async def sandbox_fs_download(path: str) -> FileResponse:
+        """Stream a file inside `/sandbox` as an attachment download (strictly sandboxed)."""
+        try:
+            target, _ = _resolve_sandbox_host_path(store, path, allow_root=False)
+        except ValueError as exc:
+            raise HTTPException(status_code=403, detail=str(exc)) from exc
+        if not target.is_file():
+            raise HTTPException(status_code=404, detail=f"文件不存在: {path}")
+        mime = mimetypes.guess_type(target.name)[0] or "application/octet-stream"
+        return FileResponse(path=str(target), filename=target.name, media_type=mime)
+
+    @router.get("/api/sandbox/fs/archive")
+    async def sandbox_fs_archive(path: str) -> StreamingResponse:
+        """Package a sandbox folder or file into a bounded ZIP download (symlink-safe)."""
+        try:
+            target, rel_path = _resolve_sandbox_host_path(store, path, allow_root=False)
+        except ValueError as exc:
+            raise HTTPException(status_code=403, detail=str(exc)) from exc
+        if not target.exists():
+            raise HTTPException(status_code=404, detail=f"路径不存在: {path}")
+        zip_bytes, archive_meta = await asyncio.to_thread(
+            _build_zip_archive_bytes,
+            store.sandbox_root,
+            [(target, target.name)],
+        )
+        fname = f"{_safe_archive_filename(target.name, 'sandbox')}.zip"
+        return StreamingResponse(
+            io.BytesIO(zip_bytes),
+            media_type="application/zip",
+            headers={
+                "Content-Disposition": f'attachment; filename="{fname}"',
+                "X-Archive-Truncated": "1" if archive_meta["truncated"] else "0",
+                "X-Archive-Included-Count": str(archive_meta["included_files"]),
+                "X-Archive-Skipped-Count": str(archive_meta["skipped_count"]),
+                "X-Archive-Max-Files": str(archive_meta["max_files"]),
+                "X-Archive-Max-Bytes": str(archive_meta["max_bytes"]),
+            },
+        )
+
+    @router.get("/api/agent/runs/{run_id}/bundle")
+    async def agent_run_bundle(run_id: str) -> StreamingResponse:
+        """Package a run's sandbox artifacts, workspace deliverables, evidence index, and diagnostics as ZIP."""
+        rid = (run_id or "").strip()
+        if not re.fullmatch(r"[A-Za-z0-9_-]{3,80}", rid):
+            raise HTTPException(status_code=400, detail="无效的任务 ID")
+        run_meta = store.get_agent_run_meta(rid)
+        if run_meta is None and rid not in orchestrator.active_runs:
+            raise HTTPException(status_code=404, detail="任务不存在")
+        entries: list[tuple[Path, str]] = []
+        run_dir_names = [rid]
+        if not rid.startswith("run_"):
+            run_dir_names.append(f"run_{rid}")
+        for sub in ("workspace", "artifacts"):
+            for dname in run_dir_names:
+                raw_candidate = store.sandbox_root / sub / dname
+                if raw_candidate.exists() and not raw_candidate.is_symlink():
+                    entries.append((raw_candidate, f"{sub}/{dname}"))
+                    break
+        extra: dict[str, Any] = {}
+        extra_warnings: list[dict[str, Any]] = []
+
+        for filename, read_items, id_field in (
+            ("diagnostics.json", orchestrator.diagnostics.list_traces, "id"),
+            ("evidence_index.json", orchestrator.evidence_center.list, "evidence_id"),
+        ):
+            try:
+                snapshot = await asyncio.to_thread(read_items, rid, limit=10000, for_archive=True)
+                items = snapshot["items"]
+                total = snapshot["total"]
+                if len({item[id_field] for item in items}) != len(items) or len(items) > total:
+                    raise ValueError("inconsistent snapshot")
+                truncated = len(items) < total
+                extra[filename] = {**snapshot, "exported": len(items), "truncated": truncated}
+                if truncated:
+                    extra_warnings.append({
+                        "path": filename, "reason": f"record_limit ({len(items)}/{total})", "size": 0,
+                    })
+            except Exception as exc:
+                extra_warnings.append({"path": filename, "reason": f"read_error: {type(exc).__name__}", "size": 0})
+        zip_bytes, archive_meta = await asyncio.to_thread(
+            _build_zip_archive_bytes,
+            store.sandbox_root,
+            entries,
+            extra,
+            extra_warnings=extra_warnings,
+        )
+        fname = f"{_safe_archive_filename(rid, 'run')}-bundle.zip"
+        return StreamingResponse(
+            io.BytesIO(zip_bytes),
+            media_type="application/zip",
+            headers={
+                "Content-Disposition": f'attachment; filename="{fname}"',
+                "X-Archive-Truncated": "1" if archive_meta["truncated"] else "0",
+                "X-Archive-Included-Count": str(archive_meta["included_files"]),
+                "X-Archive-Skipped-Count": str(archive_meta["skipped_count"]),
+                "X-Archive-Max-Files": str(archive_meta["max_files"]),
+                "X-Archive-Max-Bytes": str(archive_meta["max_bytes"]),
+            },
+        )
+
+    @router.post("/api/sandbox/fs/cleanup")
+    async def sandbox_fs_cleanup(payload: WorkspaceCleanupPayload) -> dict[str, Any]:
+        if cleanup_lock.locked():
+            raise HTTPException(status_code=409, detail="工作空间正在清理中")
+        async with cleanup_lock:
+            if any(
+                run.status in {"running", "waiting_for_human"} or (run.task and not run.task.done())
+                for run in orchestrator.active_runs.values()
+            ):
+                raise HTTPException(status_code=409, detail="仍有任务在执行或等待人工处理，请结束任务后再清理")
+            try:
+                removed = await asyncio.to_thread(_clear_workspace, store, payload.scope)
+            except ValueError as exc:
+                raise HTTPException(status_code=403, detail=str(exc)) from exc
+            except OSError as exc:
+                store.log_audit("sandbox_fs", "cleanup_failed", {"scope": payload.scope, "errno": exc.errno})
+                raise HTTPException(status_code=500, detail="清理未全部完成，请刷新检查文件及权限") from exc
+            result = {"scope": payload.scope, "removed": removed}
+            store.log_audit("sandbox_fs", "cleanup", result)
+            return result
+
+    @router.delete("/api/sandbox/fs/delete")
+    async def sandbox_fs_delete(path: str) -> dict[str, Any]:
+        """Delete a file or non-root subdirectory inside `/sandbox` (strictly sandboxed)."""
+        try:
+            target, rel_path = _resolve_sandbox_host_path(store, path, allow_root=False)
+        except ValueError as exc:
+            raise HTTPException(status_code=403, detail=str(exc)) from exc
+        if rel_path in ("", ".", "workspace", "tmp", "artifacts"):
+            raise HTTPException(status_code=400, detail="不允许删除沙盒核心根目录")
+        if not target.exists() and not target.is_symlink():
+            raise HTTPException(status_code=404, detail=f"路径不存在: {path}")
+
+        is_dir = target.is_dir() and not target.is_symlink()
+        if is_dir:
+            shutil.rmtree(target)
+        else:
+            target.unlink()
+
+        sb_path = f"/sandbox/{rel_path}"
+        store.log_audit("sandbox_fs", "delete", {"path": sb_path, "was_dir": is_dir})
+        return {"deleted": True, "path": sb_path, "rel_path": rel_path, "was_dir": is_dir}
+
+    # --- AI Agent Core Endpoints ---
+    @router.get("/api/agent/folders")
+    async def agent_list_folders() -> dict[str, Any]:
+        return {"folders": store.list_run_folders()}
+
+    @router.post("/api/agent/folders")
+    async def agent_create_folder(payload: AgentFolderPayload) -> dict[str, Any]:
+        try:
+            return {"folder": store.create_run_folder(payload.name)}
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @router.patch("/api/agent/folders/{folder_id}")
+    async def agent_rename_folder(folder_id: str, payload: AgentFolderPayload) -> dict[str, Any]:
+        try:
+            updated = store.rename_run_folder(folder_id, payload.name)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        if not updated:
+            raise HTTPException(status_code=404, detail="Folder not found")
+        return {"folder": updated}
+
+    @router.delete("/api/agent/folders/{folder_id}")
+    async def agent_delete_folder(folder_id: str) -> dict[str, Any]:
+        if not store.delete_run_folder(folder_id):
+            raise HTTPException(status_code=404, detail="Folder not found")
+        return {"deleted": True, "id": folder_id}
+
+    @router.get("/api/agent/runs")
+    async def agent_runs(archived: bool = False, search: str = "", limit: int = 60) -> dict[str, Any]:
+        safe_limit = max(1, min(limit, 200))
+        return {
+            "runs": store.list_agent_runs(archived=archived, search=search, limit=safe_limit),
+            "counts": store.count_agent_runs(),
+            "folders": store.list_run_folders(),
+        }
+
+    @router.get("/api/agent/runs/{run_id}")
+    async def agent_get_run(
+        run_id: str,
+        include_messages: bool = True,
+        tail_rounds: int | None = None,
+        before_msg_index: int | None = None,
+        limit_rounds: int = 2,
+    ) -> dict[str, Any]:
+        active = orchestrator.active_runs.get(run_id)
+        if active:
+            # Snapshot shallow copies on the event loop, then slice & redact off-loop.
+            active_snap = {
+                "id": active.run_id,
+                "title": active.title,
+                "provider_id": active.provider_id,
+                "status": active.status,
+                "folder_id": active.folder_id,
+                "events": [dict(e) if isinstance(e, dict) else e for e in active.events],
+                "messages": [dict(m) if isinstance(m, dict) else m for m in active.messages] if include_messages else [],
+                "usage": dict(active.usage_totals),
+                "checkpoint": dict(active.checkpoint) if isinstance(active.checkpoint, dict) else active.checkpoint,
+                "workflow_plan": dict(active.workflow_plan) if isinstance(active.workflow_plan, dict) else active.workflow_plan,
+                "compaction": dict(active.context_compaction) if isinstance(active.context_compaction, dict) else {},
+            }
+
+            def _build_active() -> dict[str, Any]:
+                saved_meta = store.get_agent_run_meta(run_id)
+                secret_pairs = store.require_redaction_pairs()
+                raw_msgs = active_snap["messages"]
+                raw_evs = active_snap["events"]
+                sliced_msgs, sliced_evs, history_window = _slice_run_history(
+                    raw_msgs,
+                    raw_evs,
+                    tail_rounds=tail_rounds if include_messages else None,
+                    before_msg_index=before_msg_index if include_messages else None,
+                    limit_rounds=limit_rounds,
+                )
+                bundle = redact_secret_values(
+                    {
+                        "events": sliced_evs,
+                        "checkpoint": active_snap["checkpoint"],
+                        "workflow_plan": active_snap["workflow_plan"],
+                        "compaction": active_snap["compaction"],
+                        "messages": sliced_msgs if include_messages else [],
+                    },
+                    secret_pairs,
+                )
+                result = {
+                    "id": active_snap["id"],
+                    "title": active_snap["title"],
+                    "provider_id": active_snap["provider_id"],
+                    "status": active_snap["status"],
+                    "is_pinned": bool(saved_meta.get("is_pinned", False)) if saved_meta else False,
+                    "is_archived": bool(saved_meta.get("is_archived", False)) if saved_meta else False,
+                    "folder_id": str(saved_meta.get("folder_id") or active_snap["folder_id"]) if saved_meta else active_snap["folder_id"],
+                    "events": bundle["events"],
+                    "usage": active_snap["usage"],
+                    "checkpoint": bundle["checkpoint"],
+                    "workflow_plan": bundle["workflow_plan"],
+                    "compaction": bundle["compaction"],
+                    "history_window": history_window,
+                }
+                if include_messages:
+                    result["messages"] = bundle["messages"]
+                return result
+
+            return await asyncio.to_thread(_build_active)
+
+        def _build_saved() -> dict[str, Any] | None:
+            saved = store.get_agent_run(run_id, include_messages=include_messages)
+            if not saved:
+                return None
+            secret_pairs = store.require_redaction_pairs()
+            raw_msgs = saved.get("messages") or [] if include_messages else []
+            raw_evs = saved.get("events") or []
+            sliced_msgs, sliced_evs, history_window = _slice_run_history(
+                raw_msgs,
+                raw_evs,
+                tail_rounds=tail_rounds if include_messages else None,
+                before_msg_index=before_msg_index if include_messages else None,
+                limit_rounds=limit_rounds,
+            )
+            bundle = redact_secret_values(
+                {
+                    "events": sliced_evs,
+                    "checkpoint": saved.get("checkpoint") or {},
+                    "workflow_plan": saved.get("workflow_plan") or {},
+                    "compaction": saved.get("compaction") or {},
+                    "messages": sliced_msgs if include_messages else [],
+                },
+                secret_pairs,
+            )
+            saved["events"] = bundle["events"]
+            saved["checkpoint"] = bundle["checkpoint"]
+            saved["workflow_plan"] = bundle["workflow_plan"]
+            saved["compaction"] = bundle["compaction"]
+            saved["history_window"] = history_window
+            if include_messages and "messages" in saved:
+                saved["messages"] = bundle["messages"]
+            return saved
+
+        saved_res = await asyncio.to_thread(_build_saved)
+        if not saved_res:
+            raise HTTPException(status_code=404, detail="Run not found")
+        return saved_res
+
+    @router.patch("/api/agent/runs/{run_id}")
+    async def agent_patch_run(run_id: str, payload: AgentRunPatchPayload) -> dict[str, Any]:
+        try:
+            updated = orchestrator.update_run_meta(
+                run_id,
+                title=payload.title,
+                is_pinned=payload.is_pinned,
+                is_archived=payload.is_archived,
+                folder_id=payload.folder_id,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        if not updated:
+            raise HTTPException(status_code=404, detail="Run not found")
+        return {"run": updated}
+
+    @router.post("/api/agent/runs/{run_id}/auto-title")
+    async def agent_auto_title_run(run_id: str, payload: AgentAutoTitlePayload | None = None) -> dict[str, Any]:
+        try:
+            return await orchestrator.auto_title_run(
+                run_id,
+                provider_id=(payload.provider_id if payload else ""),
+            )
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail="Run not found") from exc
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @router.patch("/api/agent/runs/{run_id}/budget")
+    async def agent_update_run_budget(run_id: str, payload: AgentRunBudgetPayload) -> dict[str, Any]:
+        try:
+            return orchestrator.update_run_budget(
+                run_id,
+                max_steps=payload.max_steps,
+                max_tokens=payload.max_tokens,
+                max_cost_usd=payload.max_cost_usd,
+            )
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail="Run not found") from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    _last_upload_gc: list[float] = [0.0]
+
+    @router.post("/api/agent/uploads")
+    async def agent_upload_attachment(request: Request, filename: str = "") -> dict[str, Any]:
+        if cleanup_lock.locked():
+            raise HTTPException(status_code=409, detail="工作空间正在清理中，请稍后重试")
+        now_ts = time.time()
+        if now_ts - _last_upload_gc[0] > 600.0:
+            _last_upload_gc[0] = now_ts
+            try:
+                purge_stale_unbound_chat_uploads(store.sandbox_root)
+            except Exception:
+                pass
+        cl_raw = (request.headers.get("content-length") or "").strip()
+        if cl_raw.isdigit() and int(cl_raw) > MAX_CHAT_UPLOAD_BYTES:
+            raise HTTPException(
+                status_code=413,
+                detail=f"单文件体积超过上限（最大 {MAX_CHAT_UPLOAD_BYTES // (1024 * 1024)} MB）",
+            )
+        buf = bytearray()
+        async for chunk in request.stream():
+            if not chunk:
+                continue
+            buf.extend(chunk)
+            if len(buf) > MAX_CHAT_UPLOAD_BYTES:
+                raise HTTPException(
+                    status_code=413,
+                    detail=f"单文件体积超过上限（最大 {MAX_CHAT_UPLOAD_BYTES // (1024 * 1024)} MB）",
+                )
+        raw_name = unquote(request.headers.get("x-upload-filename") or filename or "")
+        ctype_hint = request.headers.get("content-type") or ""
+        try:
+            meta = save_chat_upload(
+                store.sandbox_root,
+                bytes(buf),
+                filename=raw_name,
+                content_type_hint=ctype_hint,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        store.log_audit(
+            "chat_upload",
+            "upload",
+            {"id": meta["id"], "kind": meta["kind"], "name": meta["name"], "size": meta["size"]},
+        )
+        return {"attachment": meta}
+
+    @router.get("/api/agent/uploads/{upload_id}")
+    async def agent_get_upload(upload_id: str, download: bool = False) -> Response:
+        loaded = load_chat_upload(store.sandbox_root, upload_id)
+        if loaded is None:
+            raise HTTPException(status_code=404, detail="上传附件不存在或已被清理")
+        meta, fpath = loaded
+        sec_headers = {
+            "X-Content-Type-Options": "nosniff",
+            "Content-Security-Policy": "default-src 'none'; sandbox",
+        }
+        if meta.get("kind") == "image" and not download:
+            try:
+                if fpath.stat().st_size <= MAX_CHAT_IMAGE_BYTES:
+                    raw_img = fpath.read_bytes()
+                    detected = detect_raster_image(raw_img)
+                    if detected is not None:
+                        return Response(
+                            content=raw_img,
+                            media_type=detected[0],
+                            headers={**sec_headers, "Cache-Control": "private, max-age=3600"},
+                        )
+            except OSError:
+                raise HTTPException(status_code=404, detail="上传附件不存在或已被清理")
+        return FileResponse(
+            path=str(fpath),
+            filename=sanitize_upload_filename(str(meta.get("name") or fpath.name)),
+            media_type="application/octet-stream",
+            headers=sec_headers,
+        )
+
+    @router.delete("/api/agent/uploads/{upload_id}")
+    async def agent_delete_upload(upload_id: str) -> dict[str, Any]:
+        deleted = delete_unbound_chat_upload(store.sandbox_root, upload_id)
+        return {"deleted": deleted, "id": upload_id}
+
+    @router.post("/api/agent/start")
+    async def agent_start(payload: AgentStartPayload) -> dict[str, Any]:
+        if cleanup_lock.locked():
+            raise HTTPException(status_code=409, detail="工作空间正在清理中，请稍后重试")
+        try:
+            return await orchestrator.start_or_continue_run(
+                prompt=payload.prompt,
+                provider_id=payload.provider_id,
+                run_id=payload.run_id,
+                folder_id=payload.folder_id,
+                max_steps=payload.max_steps,
+                max_tokens=payload.max_tokens,
+                max_cost_usd=payload.max_cost_usd,
+                reference_targets=payload.reference_targets,
+                attachment_ids=payload.attachment_ids,
+            )
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @router.get("/api/agent/runs/{run_id}/browser-preview")
+    async def agent_browser_preview(
+        run_id: str, browser_id: str = "default", refresh: bool = False
+    ) -> dict[str, Any]:
+        try:
+            rid = orchestrator.validate_preview_run_id(run_id)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail="会话不存在") from exc
+        if refresh:
+            meta = await orchestrator.refresh_browser_preview(rid, browser_id=browser_id)
+        else:
+            meta = orchestrator.get_browser_preview_meta(rid, browser_id=browser_id)
+        return {"preview": meta}
+
+    @router.get("/api/agent/runs/{run_id}/browser-frame")
+    async def agent_browser_frame(run_id: str, browser_id: str = "default") -> Response:
+        try:
+            rid = orchestrator.validate_preview_run_id(run_id)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail="会话不存在") from exc
+        frame = orchestrator.get_browser_frame_bytes(rid, browser_id=browser_id)
+        if not frame:
+            raise HTTPException(status_code=404, detail="No browser preview frame available")
+        raw_bytes, meta = frame
+        return Response(
+            content=raw_bytes,
+            media_type="image/jpeg",
+            headers={
+                "Cache-Control": "no-store",
+                "X-Content-Type-Options": "nosniff",
+                "Content-Security-Policy": "default-src 'none'; sandbox",
+                "X-Browser-Id": str(meta.get("browser_id") or "default"),
+                "X-Frame-Seq": str(meta.get("seq") or 0),
+            },
+        )
+
+    @router.post("/api/agent/runs/{run_id}/plan/action")
+    async def agent_plan_action(run_id: str, payload: AgentPlanActionPayload) -> dict[str, Any]:
+        try:
+            return await orchestrator.apply_plan_step_action(
+                run_id,
+                step_id=payload.step_id,
+                action=payload.action,
+                note=payload.note,
+                continue_run=payload.continue_run,
+                provider_id=payload.provider_id,
+            )
+        except KeyError as exc:
+            detail = str(exc.args[0]) if exc.args else "Not found"
+            raise HTTPException(status_code=404, detail=detail) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except RuntimeError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+
+    @router.post("/api/agent/runs/{run_id}/steer")
+    async def agent_steer(run_id: str, payload: AgentSteerPayload) -> dict[str, Any]:
+        try:
+            return orchestrator.steer_run(
+                run_id,
+                content=payload.content,
+                reference_targets=payload.reference_targets,
+                attachment_ids=payload.attachment_ids,
+            )
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail="Run not found") from exc
+        except ValueError as exc:
+            msg = str(exc)
+            status_code = 409 if ("未在执行中" in msg or "正在结束" in msg or "队列已满" in msg) else 400
+            raise HTTPException(status_code=status_code, detail=msg) from exc
+
+    @router.delete("/api/agent/runs/{run_id}/steer/{steer_id}")
+    async def agent_cancel_steer(run_id: str, steer_id: str) -> dict[str, Any]:
+        try:
+            return orchestrator.cancel_steer(run_id, steer_id)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail="Run not found") from exc
+        except ValueError as exc:
+            msg = str(exc)
+            status_code = 409 if ("已生效" in msg or "已取消" in msg or "正在结束" in msg) else 400
+            raise HTTPException(status_code=status_code, detail=msg) from exc
+
+    @router.post("/api/agent/runs/{run_id}/compact")
+    async def agent_compact_context(
+        run_id: str, payload: AgentAutoTitlePayload | None = None
+    ) -> dict[str, Any]:
+        try:
+            res = await orchestrator.compact_run_context(
+                run_id, provider_id=payload.provider_id if payload else ""
+            )
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail="Run not found") from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        secret_pairs = store.require_redaction_pairs()
+        return redact_secret_values(res, secret_pairs)
+
+    @router.post("/api/agent/runs/{run_id}/resume")
+    async def agent_resume(run_id: str, payload: AgentResumePayload) -> dict[str, Any]:
+        try:
+            return orchestrator.resume_from_human(
+                run_id,
+                note=payload.note,
+                action=payload.action,
+                selected=payload.selected,
+                custom_text=payload.custom_text,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        except KeyError as exc:
+            detail = str(exc.args[0]) if exc.args else "Not found"
+            raise HTTPException(status_code=404, detail=detail) from exc
+
+    @router.post("/api/agent/runs/{run_id}/reference-approval")
+    async def agent_reference_approval(run_id: str, payload: AgentReferenceApprovalPayload) -> dict[str, Any]:
+        decision = payload.decision if payload.decision in ("approve", "deny") else "deny"
+        scope = payload.scope if payload.scope in ("once", "session") else "once"
+        try:
+            return orchestrator.resolve_reference_approval(
+                run_id,
+                decision=decision,
+                scope=scope,
+                request_id=payload.request_id,
+            )
+        except KeyError as exc:
+            detail = str(exc.args[0]) if exc.args else "Not found"
+            raise HTTPException(status_code=404, detail=detail) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+
+    @router.post("/api/agent/runs/{run_id}/stop")
+    async def agent_stop(run_id: str) -> dict[str, Any]:
+        try:
+            return await orchestrator.stop_run(run_id)
+        except KeyError as exc:
+            detail = str(exc.args[0]) if exc.args else "Not found"
+            raise HTTPException(status_code=404, detail=detail) from exc
+
+    @router.delete("/api/agent/runs/{run_id}")
+    async def agent_delete_run(run_id: str) -> dict[str, Any]:
+        if not await orchestrator.delete_run(run_id):
+            raise HTTPException(status_code=404, detail="Run not found")
+        return {"deleted": True, "run_id": run_id}
+
+    return router

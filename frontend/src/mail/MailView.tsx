@@ -37,6 +37,7 @@ import { Dialog, useConfirm } from "@/components/ui/Dialog";
 import { toast } from "@/stores/toast";
 import { fmtDay, fmtRelative, fmtTime } from "@/lib/format";
 import {
+  batchDeleteAccounts,
   createDomainAddress,
   createPrimeAlias,
   deleteAccount,
@@ -77,6 +78,7 @@ import {
 
 type MailTab = "accounts" | "domain" | "icloud";
 type SourceFilter = "all" | "microsoft" | "icloud" | "domain";
+type StatusFilter = "all" | "ready" | "invalid" | "missing_token";
 
 const PAGE = 60;
 const ICLOUD_PRIME_REPO_URL = "https://github.com/JamesZhaoY/icloud-prime";
@@ -286,6 +288,8 @@ function MessageCard({ msg }: { msg: MailMessage }) {
 export function MailView() {
   const [tab, setTab] = useState<MailTab>("accounts");
   const [source, setSource] = useState<SourceFilter>("all");
+  const [statusFilter, setStatusFilter] = useState<StatusFilter>("all");
+  const [batchDeleting, setBatchDeleting] = useState(false);
   const [search, setSearch] = useState("");
   const [payload, setPayload] = useState<AccountsPayload | null>(null);
   const [masters, setMasters] = useState<ICloudMaster[]>([]);
@@ -377,6 +381,7 @@ export function MailView() {
         loadAccounts({
           search,
           source: source === "all" ? "" : source,
+          status: statusFilter === "all" ? "" : statusFilter,
           tagIds: filterTagIds.length > 0 ? filterTagIds : undefined,
           limit: PAGE,
           offset,
@@ -402,7 +407,7 @@ export function MailView() {
         setLoading(false);
       }
     }
-  }, [search, source, filterTagIds, offset]);
+  }, [search, source, statusFilter, filterTagIds, offset]);
 
   useEffect(() => {
     const timer = window.setTimeout(() => void load(), 200);
@@ -724,6 +729,28 @@ export function MailView() {
     }
   }
 
+  async function doBatchDeleteAccounts() {
+    if (!selectedEmails.length || batchDeleting) return;
+    const ok = await confirm({
+      title: tr("批量删除 {0} 个邮箱？", selectedEmails.length),
+      text: tr("仅从本地邮箱池移除凭据，已存在的站点占用历史会保留以防重复注册。"),
+      okText: tr("批量删除"),
+      tone: "danger",
+    });
+    if (!ok) return;
+    setBatchDeleting(true);
+    try {
+      const res = await batchDeleteAccounts(selectedEmails);
+      toast(tr("已删除 {0} 个本地邮箱", res?.deleted ?? selectedEmails.length));
+      setSelectedEmails([]);
+      await load();
+    } catch (err) {
+      toast(err instanceof Error ? err.message : tr("批量删除失败"), true);
+    } finally {
+      setBatchDeleting(false);
+    }
+  }
+
   async function doConfirmDeleteRemote() {
     if (!deleteTarget) return;
     setDeletingAccount(true);
@@ -935,6 +962,22 @@ export function MailView() {
                         { value: "domain", label: tr("域名邮箱") },
                       ]}
                     />
+                    <Select
+                      value={statusFilter}
+                      onChange={(v) => {
+                        setStatusFilter(v as StatusFilter);
+                        setOffset(0);
+                      }}
+                      ariaLabel={tr("状态筛选")}
+                      size="sm"
+                      className="w-[116px]"
+                      options={[
+                        { value: "all", label: tr("全部状态") },
+                        { value: "ready", label: tr("就绪") },
+                        { value: "invalid", label: tr("失效") },
+                        { value: "missing_token", label: tr("缺少凭据") },
+                      ]}
+                    />
                     <Input
                       value={search}
                       onChange={(e) => {
@@ -972,6 +1015,10 @@ export function MailView() {
                       </Button>
                       <Button size="sm" onClick={() => setBatchTagsMode("remove")}>
                         {tr("批量移除标签")}
+                      </Button>
+                      <Button size="sm" variant="danger" disabled={batchDeleting} onClick={() => void doBatchDeleteAccounts()}>
+                        <Trash2 size={11} strokeWidth={1.7} />
+                        {batchDeleting ? tr("删除中…") : tr("批量删除")}
                       </Button>
                       <button
                         type="button"

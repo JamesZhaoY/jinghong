@@ -8,6 +8,7 @@ import ipaddress
 import socket
 import time
 import urllib.parse
+from collections import deque
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -112,10 +113,24 @@ class ProxySlot:
     bytes_down: int = 0
     total_requests: int = 0
     active_connections: int = 0
+    failed_connects: int = 0
+    total_connect_ms: float = 0.0
+    connect_samples: int = 0
     generation: int = 0
     last_error: str = ""
+    recent_errors: deque[dict[str, Any]] = field(default_factory=lambda: deque(maxlen=10))
     updated_at: float = field(default_factory=time.time)
     geo_profile: dict[str, Any] = field(default_factory=dict)
+
+    def record_connect_timing(self, elapsed_ms: float) -> None:
+        self.total_connect_ms += max(0.0, float(elapsed_ms))
+        self.connect_samples += 1
+
+    def record_error(self, message: str) -> None:
+        clean = str(message or "").strip()[:240]
+        self.last_error = clean
+        self.failed_connects += 1
+        self.recent_errors.append({"at": time.time(), "error": clean})
 
     @property
     def local_proxy_url(self) -> str:
@@ -149,7 +164,10 @@ class ProxySlot:
             "bytes_total": self.bytes_up + self.bytes_down,
             "total_requests": self.total_requests,
             "active_connections": self.active_connections,
+            "failed_connects": self.failed_connects,
+            "avg_connect_ms": round(self.total_connect_ms / self.connect_samples, 1) if self.connect_samples else 0.0,
             "last_error": self.last_error,
+            "recent_errors": list(self.recent_errors),
             "updated_at": self.updated_at,
             "geo_profile": self.geo_profile,
         }
@@ -252,6 +270,10 @@ class LocalProxyPoolServer:
             slot.bytes_up = 0
             slot.bytes_down = 0
             slot.total_requests = 0
+            slot.failed_connects = 0
+            slot.total_connect_ms = 0.0
+            slot.connect_samples = 0
+            slot.recent_errors.clear()
         return slot
 
     def release_slot(self, slot_id: int) -> ProxySlot:
@@ -270,6 +292,10 @@ class LocalProxyPoolServer:
         slot.key_id = ""
         slot.last_error = ""
         slot.geo_profile = {}
+        slot.failed_connects = 0
+        slot.total_connect_ms = 0.0
+        slot.connect_samples = 0
+        slot.recent_errors.clear()
         slot.updated_at = time.time()
         closed_conns = self._close_slot_connections(slot_id)
         return slot, closed_conns
@@ -496,7 +522,9 @@ class LocalProxyPoolServer:
                 else:
                     host, port = target, 443
                 host = host.strip("[]")
+                t_conn = time.perf_counter()
                 up_reader, upstream_writer = await self._open_upstream(slot, host, port)
+                slot.record_connect_timing((time.perf_counter() - t_conn) * 1000.0)
                 if slot.mode == "disabled" or slot.generation != slot_gen:
                     return
                 slot_writers.add(upstream_writer)
@@ -548,7 +576,9 @@ class LocalProxyPoolServer:
                     await self._relay_bidirectional(slot, slot_gen, client_reader, client_writer, up_reader, upstream_writer)
                 else:
                     rel_path = urllib.parse.urlunsplit(("", "", parsed_url.path or "/", parsed_url.query, ""))
+                    t_conn = time.perf_counter()
                     up_reader, upstream_writer = await self._open_upstream(slot, host, port)
+                    slot.record_connect_timing((time.perf_counter() - t_conn) * 1000.0)
                     if slot.mode == "disabled" or slot.generation != slot_gen:
                         return
                     slot_writers.add(upstream_writer)
@@ -565,7 +595,7 @@ class LocalProxyPoolServer:
                     await self._relay_bidirectional(slot, slot_gen, client_reader, client_writer, up_reader, upstream_writer)
 
         except PermissionError as exc:
-            slot.last_error = str(exc)
+            slot.record_error(str(exc))
             try:
                 msg = f"HTTP/1.1 403 Forbidden\r\nContent-Type: text/plain\r\n\r\n{exc}\r\n".encode()
                 client_writer.write(msg)
@@ -573,7 +603,7 @@ class LocalProxyPoolServer:
             except Exception:
                 pass
         except Exception as exc:
-            slot.last_error = str(exc)
+            slot.record_error(str(exc))
             try:
                 msg = f"HTTP/1.1 502 Bad Gateway\r\nContent-Type: text/plain\r\n\r\nProxy Error: {exc}\r\n".encode()
                 client_writer.write(msg)

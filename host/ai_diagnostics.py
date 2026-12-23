@@ -647,6 +647,12 @@ class Diagnostics:
         self._pending: dict[str, Trace] = {}
         self._pending_lock = threading.Lock()
         self._retry_scheduled = False
+        self._cal_cache_lock = threading.Lock()
+        self._cal_cache: dict[tuple[str, str, str], tuple[float, float]] = {}
+        self._on_change: Any = None
+
+    def set_on_change(self, callback: Any) -> None:
+        self._on_change = callback
 
     def ensure_schema(self) -> None:
         if self._schema_ready:
@@ -654,11 +660,7 @@ class Diagnostics:
         with self._schema_lock:
             if self._schema_ready:
                 return
-            with self._store._connect() as conn:
-                try:
-                    conn.execute(f"PRAGMA busy_timeout={_SCHEMA_BUSY_TIMEOUT_MS};")
-                except Exception:
-                    pass
+            with self._store._connect(busy_timeout_ms=_SCHEMA_BUSY_TIMEOUT_MS) as conn:
                 for statement in SCHEMA_SQL:
                     conn.execute(statement)
             self._schema_ready = True
@@ -720,11 +722,7 @@ class Diagnostics:
         )
         try:
             self.ensure_schema()
-            with self._store._connect() as conn:
-                try:
-                    conn.execute(f"PRAGMA busy_timeout={_WRITE_BUSY_TIMEOUT_MS};")
-                except Exception:
-                    pass
+            with self._store._connect(busy_timeout_ms=_WRITE_BUSY_TIMEOUT_MS) as conn:
                 conn.execute(
                     """
                     INSERT INTO ai_diagnostics_traces (
@@ -774,11 +772,7 @@ class Diagnostics:
             trace_id = str(trace_or_id)
         try:
             self.ensure_schema()
-            with self._store._connect() as conn:
-                try:
-                    conn.execute(f"PRAGMA busy_timeout={_WRITE_BUSY_TIMEOUT_MS};")
-                except Exception:
-                    pass
+            with self._store._connect(busy_timeout_ms=_WRITE_BUSY_TIMEOUT_MS) as conn:
                 conn.execute(
                     """
                     UPDATE ai_diagnostics_traces
@@ -921,8 +915,7 @@ class Diagnostics:
         for attempt in range(attempts):
             try:
                 self.ensure_schema()
-                with self._store._connect() as conn:
-                    conn.execute("PRAGMA busy_timeout=60")
+                with self._store._connect(busy_timeout_ms=60) as conn:
                     updated = conn.execute(
                         """
                         UPDATE ai_diagnostics_traces
@@ -957,6 +950,11 @@ class Diagnostics:
         if not updated:
             return
         trace.finished = True
+        if callable(self._on_change):
+            try:
+                self._on_change(trace.run_id)
+            except Exception:
+                pass
 
         if trace.status == "ok" and trace.prompt_tokens > 0 and trace.estimated_tokens > 0:
             try:
@@ -1061,6 +1059,8 @@ class Diagnostics:
         run_id: str | None = None,
         limit: int = 100,
         offset: int = 0,
+        *,
+        for_archive: bool = False,
     ) -> dict[str, Any]:
         self.ensure_schema()
         with self._pending_lock:
@@ -1073,7 +1073,7 @@ class Diagnostics:
             limit_n = int(limit)
         except (TypeError, ValueError):
             limit_n = 100
-        limit_n = max(0, min(limit_n, 500))
+        limit_n = max(0, min(limit_n, 10000 if for_archive else 500))
         try:
             offset_n = max(0, int(offset))
         except (TypeError, ValueError):
@@ -1085,6 +1085,8 @@ class Diagnostics:
             where = " WHERE run_id = ?"
             params.append(str(run_id))
         with self._store._connect() as conn:
+            if for_archive:
+                conn.execute("BEGIN")
             total_row = conn.execute(
                 f"SELECT COUNT(*) AS c FROM ai_diagnostics_traces{where}", params
             ).fetchone()
@@ -1169,12 +1171,7 @@ class Diagnostics:
             if ratio < _CALIBRATION_MIN_RATIO or ratio > _CALIBRATION_MAX_RATIO:
                 return False
             self.ensure_schema()
-            with self._store._connect() as conn:
-                try:
-                    conn.execute(f"PRAGMA busy_timeout={_WRITE_BUSY_TIMEOUT_MS};")
-                except Exception:
-                    pass
-                conn.execute("BEGIN IMMEDIATE")
+            with self._store._connect(immediate=True, busy_timeout_ms=_WRITE_BUSY_TIMEOUT_MS) as conn:
                 row = conn.execute(
                     """
                     SELECT actual_tokens, estimated_tokens, samples
@@ -1207,6 +1204,8 @@ class Diagnostics:
                     """,
                     (pid, mdl, proto, actual, est, time.time()),
                 )
+            with self._cal_cache_lock:
+                self._cal_cache.pop((pid, mdl, proto), None)
             return True
         except Exception:
             return False
@@ -1231,31 +1230,192 @@ class Diagnostics:
             if key is None:
                 return est
             pid, mdl, proto = key
+            now_mono = time.monotonic()
+            with self._cal_cache_lock:
+                cached = self._cal_cache.get(key)
+                if cached is not None and now_mono < cached[0]:
+                    ratio = cached[1]
+                    return max(0, int(math.ceil(est * ratio))) if ratio > 0 else est
             self.ensure_schema()
-            with self._store._connect() as conn:
-                try:
-                    conn.execute(f"PRAGMA busy_timeout={_READ_BUSY_TIMEOUT_MS};")
-                except Exception:
-                    pass
+            with self._store._connect(busy_timeout_ms=_READ_BUSY_TIMEOUT_MS) as conn:
                 row = conn.execute(
                     "SELECT SUM(actual_tokens) AS actual, SUM(estimated_tokens) AS estimated "
                     "FROM ai_token_calibrations "
                     "WHERE provider = ? AND model = ? AND protocol = ?",
                     (pid, mdl, proto),
                 ).fetchone()
-            if row is None:
+            ratio = 0.0
+            if row is not None:
+                actual_sum = _to_nonneg_int(row["actual"])
+                est_sum = _to_nonneg_int(row["estimated"])
+                if actual_sum > 0 and est_sum > 0:
+                    raw_ratio = actual_sum / est_sum
+                    if math.isfinite(raw_ratio) and raw_ratio > 0:
+                        ratio = max(_CALIBRATION_RATIO_FLOOR, min(_CALIBRATION_RATIO_CEIL, raw_ratio))
+            with self._cal_cache_lock:
+                if len(self._cal_cache) >= 256:
+                    self._cal_cache.clear()
+                self._cal_cache[key] = (now_mono + 30.0, ratio)
+            if ratio <= 0:
                 return est
-            actual_sum = _to_nonneg_int(row["actual"])
-            est_sum = _to_nonneg_int(row["estimated"])
-            if actual_sum <= 0 or est_sum <= 0:
-                return est
-            ratio = actual_sum / est_sum
-            if not math.isfinite(ratio) or ratio <= 0:
-                return est
-            ratio = max(_CALIBRATION_RATIO_FLOOR, min(_CALIBRATION_RATIO_CEIL, ratio))
             return max(0, int(math.ceil(est * ratio)))
         except Exception:
             return est
+
+    def global_summary(self, *, days: int = 7) -> dict[str, Any]:
+        """Aggregate cross-run LLM cost, latency, cache hit rate, and reliability over the last `days`."""
+        window_days = max(1, min(int(days or 7), 90))
+        since_ts = time.time() - window_days * 86400.0
+        self.ensure_schema()
+        with self._store._connect(busy_timeout_ms=_READ_BUSY_TIMEOUT_MS) as conn:
+            rows = conn.execute(
+                """
+                SELECT provider, model, protocol, status, started_at, duration_ms,
+                       first_token_ms, retries, error_kind,
+                       prompt_tokens, completion_tokens, cached_tokens, cost_usd
+                FROM ai_diagnostics_traces
+                WHERE started_at >= ?
+                ORDER BY started_at DESC
+                LIMIT 20000
+                """,
+                (since_ts,),
+            ).fetchall()
+
+        total_calls = 0
+        ok_calls = 0
+        error_calls = 0
+        cancelled_calls = 0
+        prompt_tokens = 0
+        completion_tokens = 0
+        cached_tokens = 0
+        total_cost = 0.0
+        dur_sum = 0
+        dur_cnt = 0
+        ttft_sum = 0
+        ttft_cnt = 0
+        by_day: dict[str, dict[str, Any]] = {}
+        by_model: dict[tuple[str, str, str], dict[str, Any]] = {}
+
+        for r in rows:
+            total_calls += 1
+            st = str(r["status"] or "")
+            if st == "ok":
+                ok_calls += 1
+            elif st == "error":
+                error_calls += 1
+            elif st == "cancelled":
+                cancelled_calls += 1
+            pt = _to_nonneg_int(r["prompt_tokens"])
+            ct = _to_nonneg_int(r["completion_tokens"])
+            cached = _to_nonneg_int(r["cached_tokens"])
+            cost = float(r["cost_usd"] or 0.0) if r["cost_usd"] is not None else 0.0
+            if not math.isfinite(cost) or cost < 0:
+                cost = 0.0
+            dur = _to_nonneg_int(r["duration_ms"])
+            ttft = r["first_token_ms"]
+
+            prompt_tokens += pt
+            completion_tokens += ct
+            cached_tokens += cached
+            total_cost += cost
+            if dur > 0:
+                dur_sum += dur
+                dur_cnt += 1
+            if ttft is not None and _to_nonneg_int(ttft) > 0:
+                ttft_sum += _to_nonneg_int(ttft)
+                ttft_cnt += 1
+
+            day_key = time.strftime("%Y-%m-%d", time.localtime(float(r["started_at"] or 0.0)))
+            dbucket = by_day.setdefault(
+                day_key,
+                {"date": day_key, "calls": 0, "errors": 0, "tokens": 0, "cached_tokens": 0, "cost_usd": 0.0},
+            )
+            dbucket["calls"] += 1
+            if st == "error":
+                dbucket["errors"] += 1
+            dbucket["tokens"] += pt + ct
+            dbucket["cached_tokens"] += cached
+            dbucket["cost_usd"] += cost
+
+            mkey = (str(r["provider"] or ""), str(r["model"] or ""), str(r["protocol"] or ""))
+            mbucket = by_model.setdefault(
+                mkey,
+                {
+                    "provider": mkey[0],
+                    "model": mkey[1],
+                    "protocol": mkey[2],
+                    "calls": 0,
+                    "ok_calls": 0,
+                    "error_calls": 0,
+                    "prompt_tokens": 0,
+                    "completion_tokens": 0,
+                    "cached_tokens": 0,
+                    "cost_usd": 0.0,
+                    "_dur_sum": 0,
+                    "_dur_cnt": 0,
+                    "_ttft_sum": 0,
+                    "_ttft_cnt": 0,
+                },
+            )
+            mbucket["calls"] += 1
+            if st == "ok":
+                mbucket["ok_calls"] += 1
+            elif st == "error":
+                mbucket["error_calls"] += 1
+            mbucket["prompt_tokens"] += pt
+            mbucket["completion_tokens"] += ct
+            mbucket["cached_tokens"] += cached
+            mbucket["cost_usd"] += cost
+            if dur > 0:
+                mbucket["_dur_sum"] += dur
+                mbucket["_dur_cnt"] += 1
+            if ttft is not None and _to_nonneg_int(ttft) > 0:
+                mbucket["_ttft_sum"] += _to_nonneg_int(ttft)
+                mbucket["_ttft_cnt"] += 1
+
+        daily_list = [
+            {**d, "cost_usd": round(d["cost_usd"], 6)}
+            for d in sorted(by_day.values(), key=lambda x: x["date"])
+        ]
+        model_list: list[dict[str, Any]] = []
+        for m in sorted(by_model.values(), key=lambda x: (x["cost_usd"], x["calls"]), reverse=True)[:20]:
+            m_pt = m["prompt_tokens"]
+            model_list.append(
+                {
+                    "provider": m["provider"],
+                    "model": m["model"],
+                    "protocol": m["protocol"],
+                    "calls": m["calls"],
+                    "ok_calls": m["ok_calls"],
+                    "error_calls": m["error_calls"],
+                    "error_rate": round(m["error_calls"] / m["calls"], 4) if m["calls"] else 0.0,
+                    "prompt_tokens": m_pt,
+                    "completion_tokens": m["completion_tokens"],
+                    "cached_tokens": m["cached_tokens"],
+                    "cache_hit_rate": round(m["cached_tokens"] / m_pt, 4) if m_pt > 0 else 0.0,
+                    "cost_usd": round(m["cost_usd"], 6),
+                    "avg_duration_ms": int(round(m["_dur_sum"] / m["_dur_cnt"])) if m["_dur_cnt"] else 0,
+                    "avg_first_token_ms": int(round(m["_ttft_sum"] / m["_ttft_cnt"])) if m["_ttft_cnt"] else 0,
+                }
+            )
+
+        return {
+            "days": window_days,
+            "total_calls": total_calls,
+            "ok_calls": ok_calls,
+            "error_calls": error_calls,
+            "cancelled_calls": cancelled_calls,
+            "error_rate": round(error_calls / total_calls, 4) if total_calls else 0.0,
+            "prompt_tokens": prompt_tokens,
+            "completion_tokens": completion_tokens,
+            "cached_tokens": cached_tokens,
+            "cache_hit_rate": round(cached_tokens / prompt_tokens, 4) if prompt_tokens > 0 else 0.0,
+            "total_cost_usd": round(total_cost, 6),
+            "avg_duration_ms": int(round(dur_sum / dur_cnt)) if dur_cnt else 0,
+            "avg_first_token_ms": int(round(ttft_sum / ttft_cnt)) if ttft_cnt else 0,
+            "daily": daily_list,
+            "by_model": model_list,
+        }
 
     def purge_run(self, run_id: str) -> int:
         with self._pending_lock:
@@ -1275,11 +1435,7 @@ class Diagnostics:
         try:
             self.ensure_schema()
             cutoff = time.time() - max(0.0, _to_nonneg_float(older_than_seconds))
-            with self._store._connect() as conn:
-                try:
-                    conn.execute(f"PRAGMA busy_timeout={_WRITE_BUSY_TIMEOUT_MS};")
-                except Exception:
-                    pass
+            with self._store._connect(busy_timeout_ms=_WRITE_BUSY_TIMEOUT_MS) as conn:
                 cur = conn.execute(
                     """
                     UPDATE ai_diagnostics_traces

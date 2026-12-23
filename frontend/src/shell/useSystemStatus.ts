@@ -1,81 +1,33 @@
 import { useEffect, useState } from "react";
 import { get } from "@/lib/api";
-import { readDockerHealth } from "@/lib/health";
+import { retainSystemStatusPolling, useSystemStatusStore, type SystemStatusSnapshot } from "@/stores/systemStatus";
 
-export interface SystemStatus {
-  appOk: boolean;
-  gatewayOk: boolean;
-  browserOk: boolean;
-  version: string;
-  updateAvailable: boolean;
-}
-
-const initial: SystemStatus = {
-  appOk: false,
-  gatewayOk: false,
-  browserOk: false,
-  version: "",
-  updateAvailable: false,
-};
+export type SystemStatus = Pick<
+  SystemStatusSnapshot,
+  "appOk" | "gatewayOk" | "browserOk" | "version" | "updateAvailable"
+>;
 
 export function useSystemStatus(pollMs = 20000) {
-  const [status, setStatus] = useState<SystemStatus>(initial);
+  const status = useSystemStatusStore((s) => s.status);
+  const fast = pollMs <= 6000;
 
-  useEffect(() => {
-    let alive = true;
-    const tick = async () => {
-      try {
-        const data = await get<Record<string, unknown>>("/api/system/status");
-        if (!alive) return;
-        const docker = (data.docker ?? {}) as Record<string, unknown>;
-        const runtimes = (data.runtimes ?? {}) as Record<string, unknown>;
-        const app = (data.app ?? {}) as Record<string, unknown>;
-        setStatus({
-          appOk: true,
-          gatewayOk: readDockerHealth(docker).gateway,
-          browserOk: Boolean(runtimes.camoucat_installed),
-          version: String(app.current_version ?? ""),
-          updateAvailable: Boolean(app.update_available),
-        });
-      } catch {
-        if (!alive) return;
-        setStatus((s) => ({ ...s, appOk: false }));
-      }
-    };
-    tick();
-    const id = window.setInterval(tick, pollMs);
-    return () => {
-      alive = false;
-      window.clearInterval(id);
-    };
-  }, [pollMs]);
+  useEffect(() => retainSystemStatusPolling({ fast }), [fast]);
 
   return status;
 }
 
-export function usePendingProposals(pollMs = 30000) {
-  const [count, setCount] = useState(0);
+export function usePendingProposals(pollMs = 60000) {
+  const count = useSystemStatusStore((s) => s.pendingProposals);
+
   useEffect(() => {
-    let alive = true;
-    const tick = async () => {
-      try {
-        const data = await get<{ pending?: number; count?: number }>("/api/proposals/count");
-        if (!alive) return;
-        setCount(Number(data.pending ?? data.count ?? 0));
-      } catch {
-        /* 静默：徽标不阻塞 */
-      }
-    };
-    tick();
-    const id = window.setInterval(tick, pollMs);
-    const refresh = () => { void tick(); };
-    window.addEventListener("jh:proposals-changed", refresh);
-    return () => {
-      alive = false;
-      window.clearInterval(id);
-      window.removeEventListener("jh:proposals-changed", refresh);
-    };
+    void useSystemStatusStore.getState().refreshProposals();
+    const id = window.setInterval(() => {
+      if (typeof document !== "undefined" && document.hidden) return;
+      void useSystemStatusStore.getState().refreshProposals();
+    }, Math.max(30000, pollMs));
+    return () => window.clearInterval(id);
   }, [pollMs]);
+
   return count;
 }
 

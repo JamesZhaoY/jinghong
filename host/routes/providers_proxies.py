@@ -1,0 +1,247 @@
+"""Custom AI providers and multi-protocol proxy pool routes."""
+
+from __future__ import annotations
+
+import asyncio
+from typing import Any
+
+from fastapi import APIRouter, HTTPException
+
+from ..llm_gateway import _scrub_keys_from_text
+from ..log_utils import log_exception
+from ..state_db import parse_api_keys
+
+from ..api_models import (
+    ProviderPayload,
+    ProviderFetchModelsPayload,
+    ProxyImportPayload,
+    ProxyClearPayload,
+    ProxyAllocatePayload,
+)
+
+# Hot updates run the app from an overlay code root (`JINGHONG_CODE_ROOT`, exported by
+# run-service.sh). Static assets must follow that root too, otherwise the Python side comes
+# from the overlay while the UI is still served from the baked-in image copy.
+from ._ctx import AppContext
+
+
+def build_providers_proxies_router(ctx: AppContext) -> APIRouter:
+    router = APIRouter()
+    store = ctx.store
+    docker_mgr = ctx.docker_mgr
+    llm_gw = ctx.llm_gw
+
+    # --- Custom AI Providers ---
+    @router.get("/api/providers")
+    async def list_providers() -> dict[str, Any]:
+        items = store.list_providers(include_key_list=True)
+        for item in items:
+            keys = item.pop("_keys_internal", [])
+            if len(keys) > 1:
+                item["key_pool_health"] = llm_gw.key_pool.pool_health(str(item.get("id") or ""), keys)
+        return {"providers": items}
+
+    @router.post("/api/providers")
+    async def save_provider(payload: ProviderPayload) -> dict[str, Any]:
+        try:
+            item = store.upsert_provider(
+                provider_id=payload.id,
+                name=payload.name,
+                protocol=payload.protocol,
+                base_url=payload.base_url,
+                model=payload.model,
+                api_key=payload.api_key,
+                api_keys=payload.api_keys,
+                extra_headers=payload.extra_headers,
+                proxy_url=payload.proxy_url,
+                max_tokens=payload.max_tokens,
+                context_window=payload.context_window,
+                input_price_per_1m=payload.input_price_per_1m,
+                output_price_per_1m=payload.output_price_per_1m,
+                is_default=payload.is_default,
+                is_vision=payload.is_vision,
+                is_utility=payload.is_utility,
+                reasoning_effort=payload.reasoning_effort,
+                reasoning_efforts=payload.reasoning_efforts,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        if parse_api_keys([*(payload.api_keys or []), payload.api_key]):
+            llm_gw.key_pool.clear_provider(str(item.get("id") or ""))
+        return {"provider": item}
+
+    @router.post("/api/providers/fetch-models")
+    async def fetch_provider_models(payload: ProviderFetchModelsPayload) -> dict[str, Any]:
+        draft_keys = parse_api_keys([*(payload.api_keys or []), payload.api_key])
+        using_draft = bool(draft_keys)
+        resolved_keys = list(draft_keys)
+        resolved_key = resolved_keys[0] if resolved_keys else ""
+        effective_proxy = (payload.proxy_url or "").strip()
+        effective_headers = dict(payload.extra_headers or {})
+        if not using_draft and payload.id:
+            saved = store.get_provider(payload.id, include_secret=True)
+            if saved:
+                req_base = (payload.base_url or "").strip().rstrip("/")
+                saved_base = str(saved.get("base_url") or "").strip().rstrip("/")
+                req_proto = (payload.protocol or "").strip().lower()
+                saved_proto = str(saved.get("protocol") or "").strip().lower()
+                saved_proxy = str(saved.get("proxy_url") or "").strip()
+                saved_headers = dict(saved.get("extra_headers") or {})
+                proxy_changed = bool(effective_proxy) and effective_proxy != saved_proxy
+                headers_changed = bool(effective_headers) and effective_headers != saved_headers
+                if req_base != saved_base or req_proto != saved_proto or proxy_changed or headers_changed:
+                    raise HTTPException(
+                        status_code=400,
+                        detail="已修改 Base URL、协议类型、代理地址或自定义请求头，请重新输入 API Key 后再拉取模型，以防密钥发送至新地址。",
+                    )
+                resolved_key = str(saved.get("api_key") or "")
+                resolved_keys = list(saved.get("api_keys") or [])
+                effective_proxy = saved_proxy
+                effective_headers = saved_headers
+        try:
+            models = await llm_gw.fetch_models(
+                {
+                    "id": "" if using_draft else payload.id,
+                    "protocol": payload.protocol,
+                    "base_url": payload.base_url,
+                    "api_key": resolved_key,
+                    "api_keys": resolved_keys,
+                    "extra_headers": effective_headers,
+                    "proxy_url": effective_proxy,
+                },
+                mutate_pool=not using_draft,
+            )
+            return {"count": len(models), "models": models}
+        except Exception as exc:
+            safe_detail = _scrub_keys_from_text(str(exc), resolved_keys)
+            raise HTTPException(status_code=502, detail=safe_detail) from exc
+
+    @router.post("/api/providers/{provider_id}/test")
+    async def test_provider(provider_id: str) -> dict[str, Any]:
+        prov = store.get_provider(provider_id, include_secret=True)
+        if not prov:
+            raise HTTPException(status_code=404, detail="Provider not found")
+        try:
+            res = await llm_gw.test_provider(prov)
+        except Exception as exc:
+            safe_detail = _scrub_keys_from_text(str(exc), list(prov.get("api_keys") or []))
+            raise HTTPException(status_code=502, detail=safe_detail) from exc
+        # Best-effort auto-backfill of `context_window` from upstream `/models` when currently 0 (auto)
+        if int(prov.get("context_window") or 0) <= 0:
+            try:
+                catalog = await llm_gw.fetch_models(prov, timeout=8.0, mutate_pool=False)
+                target_mid = str(prov.get("model") or "").strip()
+                matched_m = next((m for m in catalog if m.get("id") == target_mid), None)
+                if matched_m and int(matched_m.get("context_window") or 0) >= 1024:
+                    store.update_provider_context_window(
+                        provider_id, int(matched_m["context_window"]), only_if_unset=True
+                    )
+            except Exception:
+                pass
+        updated_prov = store.get_provider(provider_id, include_secret=False)
+        return {**res, "provider": updated_prov}
+
+    @router.post("/api/providers/{provider_id}/default")
+    async def set_default_provider(provider_id: str) -> dict[str, Any]:
+        if not store.set_default_provider(provider_id):
+            raise HTTPException(status_code=404, detail="Provider not found")
+        return {"ok": True}
+
+    @router.delete("/api/providers/{provider_id}")
+    async def remove_provider(provider_id: str) -> dict[str, Any]:
+        llm_gw.key_pool.clear_provider(provider_id)
+        return {"deleted": store.delete_provider(provider_id)}
+
+    # --- Multi-Protocol Custom Proxy Pool ---
+    @router.get("/api/proxies")
+    async def list_proxies() -> dict[str, Any]:
+        slots: list[dict[str, Any]] = []
+        try:
+            s_res = await docker_mgr.gateway_request("GET", "slots", timeout=4.0)
+            slots = s_res.get("slots", [])
+        except Exception as exc:
+            log_exception("list_proxies: gateway slots", exc)
+            slots = []
+        return {"proxies": store.list_proxies(), "slots": slots, "settings": store.get_settings()}
+
+    @router.post("/api/proxies/import")
+    async def import_proxies(payload: ProxyImportPayload) -> dict[str, Any]:
+        return store.add_proxy_entries_bulk(
+            payload.raw_text,
+            region_default=payload.region_default,
+            default_protocol=payload.default_protocol,
+        )
+
+    @router.post("/api/proxies/check-batch")
+    async def check_proxies_batch(
+        limit: int = 0,
+        concurrency: int = 6,
+        only_untested: bool = False,
+    ) -> dict[str, Any]:
+        """Kick off a background sweep over the pool (`limit=0` means every node)."""
+        try:
+            return await docker_mgr.start_proxy_batch(
+                limit=max(0, limit),
+                concurrency=max(1, min(concurrency, 16)),
+                only_untested=only_untested,
+            )
+        except Exception as exc:
+            raise HTTPException(status_code=502, detail=str(exc)) from exc
+
+    @router.get("/api/proxies/check-batch/status")
+    async def check_proxies_batch_status() -> dict[str, Any]:
+        return docker_mgr.proxy_batch_status()
+
+    @router.post("/api/proxies/clear")
+    async def clear_proxies(payload: ProxyClearPayload) -> dict[str, Any]:
+        removed = store.clear_proxies(only_failed=payload.only_failed)
+        return {"removed": removed}
+
+    @router.post("/api/proxies/dedupe-exit-ip")
+    async def dedupe_proxies_by_exit_ip(dry_run: bool = False) -> dict[str, Any]:
+        if not dry_run and docker_mgr.proxy_batch_status().get("running"):
+            raise HTTPException(status_code=409, detail="正在全量测活中，请待测活完成后再执行出口 IP 去重。")
+        protected_ids: set[str] = set()
+        try:
+            s_res = await docker_mgr.gateway_request("GET", "slots", timeout=4.0)
+            for slot in s_res.get("slots", []) if isinstance(s_res, dict) else []:
+                if isinstance(slot, dict):
+                    kid = str(slot.get("key_id") or "").strip()
+                    if kid:
+                        protected_ids.add(kid)
+        except Exception as exc:
+            log_exception("dedupe_proxies_by_exit_ip: gateway slots", exc)
+        return await asyncio.to_thread(
+            store.dedupe_proxies_by_exit_ip,
+            protected_ids=protected_ids,
+            dry_run=dry_run,
+        )
+
+    @router.post("/api/proxies/{proxy_id}/check")
+    async def check_proxy(proxy_id: str) -> dict[str, Any]:
+        try:
+            return await docker_mgr.check_proxy_entry(proxy_id)
+        except KeyError as exc:
+            detail = str(exc.args[0]) if exc.args else "Not found"
+            raise HTTPException(status_code=404, detail=detail) from exc
+        except Exception as exc:
+            raise HTTPException(status_code=502, detail=str(exc)) from exc
+
+    @router.post("/api/proxies/allocate")
+    async def allocate_proxy_slot(payload: ProxyAllocatePayload) -> dict[str, Any]:
+        try:
+            return await docker_mgr.allocate_working_slot(
+                slot_id=payload.slot_id,
+                proxy_id=payload.proxy_id,
+                region=payload.region,
+                sticky_session=payload.sticky_session,
+                allow_direct_fallback=payload.allow_direct_fallback,
+            )
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @router.delete("/api/proxies/{proxy_id}")
+    async def remove_proxy(proxy_id: str) -> dict[str, Any]:
+        return {"deleted": store.delete_proxy(proxy_id)}
+
+    return router

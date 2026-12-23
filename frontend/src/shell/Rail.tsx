@@ -58,7 +58,15 @@ export function Rail() {
         >
           {moreActive && <span className="absolute inset-x-3 top-0 h-[2px] rounded-b-sm bg-accent" />}
           <span className="flex flex-col items-center gap-0.5"><Ellipsis size={18} strokeWidth={1.7} /><span className="text-[10px] leading-none">{tr("更多")}</span></span>
-          {updateAvailable && (
+          {pending > 0 && (
+            <span
+              aria-label={tr("{0} 条待审核", pending)}
+              className="absolute right-1.5 top-1 grid min-w-[15px] h-[15px] place-items-center rounded-full bg-amber px-1 font-mono text-[9px] font-semibold leading-none text-[color:var(--amber-fg)] ring-2 ring-panel"
+            >
+              {pending > 99 ? "99+" : pending}
+            </span>
+          )}
+          {updateAvailable && pending <= 0 && (
             <span className="absolute right-2 top-2 h-[6px] w-[6px] rounded-full bg-danger ring-2 ring-panel" />
           )}
         </button>

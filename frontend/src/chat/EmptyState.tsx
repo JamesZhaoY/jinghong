@@ -1,26 +1,48 @@
 import { tr } from "@/i18n";
+import { useEffect, useState } from "react";
+import { KeyRound } from "lucide-react";
+import { get, listOf } from "@/lib/api";
+import { useUi } from "@/stores/ui";
+
 const CARDS = [
   {
     k: "research",
     get title() { return tr("逆向站点登录链路"); },
     get desc() { return tr("抓包、还原签名，产出可归档文档"); },
-    fill: "逆向这个站点的登录链路，抓包还原签名参数，产出 Markdown 成果并提交归档提案。",
+    get fill() { return tr("逆向这个站点的登录链路，抓包还原签名参数，产出 Markdown 成果并提交归档提案。"); },
   },
   {
     k: "automation",
     get title() { return tr("批量注册并提交凭据"); },
     get desc() { return tr("代理轮换、邮箱验证、凭据提案"); },
-    fill: "批量注册这批站点，遇到验证码调用视觉辅助，成功后提交凭据提案写入保险库。",
+    get fill() { return tr("批量注册这批站点，遇到验证码调用视觉辅助，成功后提交凭据提案写入保险库。"); },
   },
   {
     k: "ops",
     get title() { return tr("代理池测活与清理"); },
     get desc() { return tr("并发测活，失败率超阈值自动熔断"); },
-    fill: "对代理池全量并发测活，熔断异常出口并清理失效条目。",
+    get fill() { return tr("对代理池全量并发测活，熔断异常出口并清理失效条目。"); },
   },
 ];
 
 export function EmptyState({ fill }: { fill: (value: string) => void }) {
+  const setView = useUi((s) => s.setView);
+  const setSettingsTab = useUi((s) => s.setSettingsTab);
+  const [noProviders, setNoProviders] = useState(false);
+
+  useEffect(() => {
+    let alive = true;
+    get<unknown>("/api/providers")
+      .then((d) => {
+        if (!alive) return;
+        const list = listOf(d, ["providers", "items"]);
+        setNoProviders(list.length === 0);
+      })
+      .catch(() => {});
+    return () => {
+      alive = false;
+    };
+  }, []);
 
   return (
     <div className="relative flex min-h-0 flex-1 flex-col items-center justify-center-safe overflow-auto px-5 py-8">
@@ -36,6 +58,25 @@ export function EmptyState({ fill }: { fill: (value: string) => void }) {
         <p className="mt-1.5 max-w-[420px] text-center text-[11.5px] leading-relaxed text-tx3">
           {tr("受控浏览器、代理池、三引擎邮箱与视觉辅助已就绪。描述目标，jinghong 会拆解为可审计的执行步骤。")}
         </p>
+        {noProviders && (
+          <div className="mt-4 flex w-full max-w-[620px] flex-wrap items-center justify-between gap-2 rounded-[10px] border border-amber/35 bg-amber/10 px-3 py-2.5 text-left">
+            <div className="min-w-0 flex-1">
+              <div className="text-[11.5px] font-medium text-tx">{tr("尚未配置模型供应商")}</div>
+              <p className="mt-0.5 text-[10.5px] text-tx3">{tr("先添加一个 OpenAI / Anthropic / Gemini 兼容模型供应商，即可开始执行任务。")}</p>
+            </div>
+            <button
+              type="button"
+              onClick={() => {
+                setSettingsTab("providers");
+                setView("settings");
+              }}
+              className="inline-flex h-7 shrink-0 items-center gap-1.5 rounded-md bg-accent px-2.5 text-[11px] font-medium text-[color:var(--accent-fg)] hover:brightness-105"
+            >
+              <KeyRound size={12} />
+              {tr("前往配置模型")}
+            </button>
+          </div>
+        )}
         <div className="mt-5 grid w-full max-w-[620px] gap-2 sm:grid-cols-3">
           {CARDS.map((c) => (
             <button

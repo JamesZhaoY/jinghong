@@ -13,6 +13,7 @@ import shutil
 import signal
 import tempfile
 import time
+from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -1058,6 +1059,8 @@ class CamoucatManager:
         self.display = display or _SessionDisplay(99, 5900, managed=False)
         self._lock = asyncio.Lock()
         self._tab_lock = asyncio.Lock()
+        self._op_lock = asyncio.Lock()
+        self._last_screenshot_cache: dict[str, Any] | None = None
         self._camoucat_cm: Any = None
         self._browser: Browser | None = None
         self._context: BrowserContext | None = None
@@ -1622,6 +1625,7 @@ class CamoucatManager:
         self._element_refs.clear()
         self._last_title = ""
         self._current_config = {}
+        self._last_screenshot_cache = None
 
         # Sweep any orphaned Camoucat/Firefox child processes that survived Playwright close.
         tracked = set(self._tracked_pids)
@@ -1703,7 +1707,7 @@ class CamoucatManager:
         wait_until: str = "domcontentloaded",
         switch: bool = True,
     ) -> dict[str, Any]:
-        async with self._tab_lock:
+        async with self._op_lock, self._tab_lock:
             await self._require_page()
             assert self._context is not None
             page = await self._context.new_page()
@@ -1726,7 +1730,7 @@ class CamoucatManager:
                 http_status = resp.status if resp else None
                 await asyncio.sleep(0.6)
             if switch:
-                snap = await self.snapshot()
+                snap = await self._snapshot_unlocked()
                 snap["opened_tab_id"] = new_tid
                 if clean_url:
                     snap["http_status"] = http_status
@@ -1744,12 +1748,12 @@ class CamoucatManager:
             }
 
     async def switch_tab(self, tab_id: str) -> dict[str, Any]:
-        async with self._tab_lock:
+        async with self._op_lock, self._tab_lock:
             await self._activate_tab(tab_id)
-            return await self.snapshot()
+            return await self._snapshot_unlocked()
 
     async def close_tab(self, tab_id: str = "") -> dict[str, Any]:
-        async with self._tab_lock:
+        async with self._op_lock, self._tab_lock:
             self.touch()
             live = self._sync_tabs()
             if not live:
@@ -1821,7 +1825,7 @@ class CamoucatManager:
                     await self._page.bring_to_front()
                 except Exception:
                     pass
-            snap = await self.snapshot()
+            snap = await self._snapshot_unlocked()
             snap["closed"] = True
             snap["closed_tab_id"] = target_tid
             return snap
@@ -1836,42 +1840,65 @@ class CamoucatManager:
     ) -> dict[str, Any]:
         if new_tab:
             return await self.new_tab(url, wait_until=wait_until, switch=True)
-        if str(tab_id or "").strip():
-            page = await self._activate_tab(tab_id)
-        else:
-            page = await self._require_page()
-        resp = await page.goto(url, wait_until=wait_until, timeout=45000)
-        await asyncio.sleep(0.6)
-        snap = await self.snapshot()
-        snap["http_status"] = resp.status if resp else None
-        return snap
+        async with self._op_lock:
+            if str(tab_id or "").strip():
+                page = await self._activate_tab(tab_id)
+            else:
+                page = await self._require_page()
+            resp = await page.goto(url, wait_until=wait_until, timeout=45000)
+            await asyncio.sleep(0.6)
+            snap = await self._snapshot_unlocked()
+            snap["http_status"] = resp.status if resp else None
+            return snap
 
     async def screenshot(self, *, full_page: bool = False, quality: int = 72, max_side: int = 1600) -> dict[str, Any]:
-        """Capture the viewport as base64 JPEG, capped in size for a vision model's token budget."""
-        page = await self._require_page()
-        page_tid = self._find_tab_id_for_page(page) or self._active_tab_id
-        raw = await page.screenshot(
-            type="jpeg", quality=max(30, min(int(quality), 90)), full_page=full_page, animations="disabled"
-        )
-        image_b64, mime, width, height = _encode_jpeg_b64(raw, max_side)
+        """Capture the viewport as base64 JPEG, serialized against mutating browser actions."""
+        is_preview = not full_page and int(quality) <= 65 and int(max_side) <= 960
+        acquired = False
+        if is_preview and self._op_lock.locked():
+            try:
+                await asyncio.wait_for(self._op_lock.acquire(), timeout=0.35)
+                acquired = True
+            except asyncio.TimeoutError:
+                if self._last_screenshot_cache is not None:
+                    return {**self._last_screenshot_cache, "cached": True}
+        if not acquired:
+            await self._op_lock.acquire()
         try:
-            title = await page.title()
-        except Exception:
-            title = getattr(self, "_last_title", "")
-        return {
-            "session_id": self.session_id,
-            "url": page.url,
-            "title": title,
-            "active_tab_id": page_tid,
-            "image_b64": image_b64,
-            "image_mime": mime,
-            "width": width,
-            "height": height,
-            "bytes": len(raw),
-        }
+            page = await self._require_page()
+            page_tid = self._find_tab_id_for_page(page) or self._active_tab_id
+            raw = await page.screenshot(
+                type="jpeg", quality=max(30, min(int(quality), 90)), full_page=full_page, animations="disabled"
+            )
+            image_b64, mime, width, height = _encode_jpeg_b64(raw, max_side)
+            try:
+                title = await page.title()
+            except Exception:
+                title = getattr(self, "_last_title", "")
+            result = {
+                "session_id": self.session_id,
+                "url": page.url,
+                "title": title,
+                "active_tab_id": page_tid,
+                "image_b64": image_b64,
+                "image_mime": mime,
+                "width": width,
+                "height": height,
+                "bytes": len(raw),
+            }
+            if not full_page:
+                self._last_screenshot_cache = dict(result)
+            return result
+        finally:
+            self._op_lock.release()
 
     async def snapshot(self) -> dict[str, Any]:
         """Return compact accessibility tree, interactive element refs, and passive challenge detection."""
+        async with self._op_lock:
+            return await self._snapshot_unlocked()
+
+    async def _snapshot_unlocked(self) -> dict[str, Any]:
+        """Internal snapshot implementation; callers must hold `self._op_lock`."""
         page = await self._require_page()
         page_tid = self._find_tab_id_for_page(page) or self._active_tab_id
         title = await page.title()
@@ -2059,19 +2086,20 @@ class CamoucatManager:
             await loc.scroll_into_view_if_needed(timeout=10000)
 
     async def click(self, target: str) -> dict[str, Any]:
-        page = await self._require_page()
-        before_ids = {tid for tid, _ in self._sync_tabs()}
-        selector = self._resolve_selector(target)
-        loc = page.locator(selector).first
-        await self._scroll_to_center(loc)
-        await loc.click(timeout=15000)
-        await asyncio.sleep(0.5)
-        after_ids = [tid for tid, _ in self._sync_tabs()]
-        opened_ids = [tid for tid in after_ids if tid not in before_ids]
-        snap = await self.snapshot()
-        if opened_ids:
-            snap["new_tabs_opened"] = opened_ids
-        return snap
+        async with self._op_lock:
+            page = await self._require_page()
+            before_ids = {tid for tid, _ in self._sync_tabs()}
+            selector = self._resolve_selector(target)
+            loc = page.locator(selector).first
+            await self._scroll_to_center(loc)
+            await loc.click(timeout=15000)
+            await asyncio.sleep(0.5)
+            after_ids = [tid for tid, _ in self._sync_tabs()]
+            opened_ids = [tid for tid in after_ids if tid not in before_ids]
+            snap = await self._snapshot_unlocked()
+            if opened_ids:
+                snap["new_tabs_opened"] = opened_ids
+            return snap
 
     async def type_text(
         self,
@@ -2083,49 +2111,52 @@ class CamoucatManager:
         press_enter: bool = False,
     ) -> dict[str, Any]:
         """Type into standard or React/Vue controlled inputs with readback verification."""
-        page = await self._require_page()
-        selector = self._resolve_selector(target)
-        loc = page.locator(selector).first
-        await self._scroll_to_center(loc)
-        try:
-            await loc.click(timeout=6000)
-        except Exception:
-            # Sticky headers or decorative wrappers can intercept pointer click on an editable input
-            await loc.focus(timeout=4000)
-        if clear:
-            await loc.fill("")
-        if sequential:
-            await loc.press_sequentially(text, delay=30)
-        else:
-            await loc.fill(text)
-
-        # Readback verification for React controlled inputs
-        try:
-            current_val = await loc.input_value(timeout=2000)
-            if clear and current_val != text:
+        async with self._op_lock:
+            page = await self._require_page()
+            selector = self._resolve_selector(target)
+            loc = page.locator(selector).first
+            await self._scroll_to_center(loc)
+            try:
+                await loc.click(timeout=6000)
+            except Exception:
+                # Sticky headers or decorative wrappers can intercept pointer click on an editable input
+                await loc.focus(timeout=4000)
+            if clear:
                 await loc.fill("")
-                await loc.press_sequentially(text, delay=45)
-        except Exception:
-            # Best-effort readback for React controlled inputs; the fill above already
-            # happened, and a failed verify must not fail the type action.
-            pass
+            if sequential:
+                await loc.press_sequentially(text, delay=30)
+            else:
+                await loc.fill(text)
 
-        if press_enter:
-            await loc.press("Enter")
-            await asyncio.sleep(0.5)
-        return await self.snapshot()
+            # Readback verification for React controlled inputs
+            try:
+                current_val = await loc.input_value(timeout=2000)
+                if clear and current_val != text:
+                    await loc.fill("")
+                    await loc.press_sequentially(text, delay=45)
+            except Exception:
+                # Best-effort readback for React controlled inputs; the fill above already
+                # happened, and a failed verify must not fail the type action.
+                pass
+
+            if press_enter:
+                await loc.press("Enter")
+                await asyncio.sleep(0.5)
+            return await self._snapshot_unlocked()
 
     async def press_key(self, key: str) -> dict[str, Any]:
-        page = await self._require_page()
-        await page.keyboard.press(key)
-        await asyncio.sleep(0.35)
-        return await self.snapshot()
+        async with self._op_lock:
+            page = await self._require_page()
+            await page.keyboard.press(key)
+            await asyncio.sleep(0.35)
+            return await self._snapshot_unlocked()
 
     async def scroll(self, delta_y: int = 500) -> dict[str, Any]:
-        page = await self._require_page()
-        await page.mouse.wheel(0, delta_y)
-        await asyncio.sleep(0.3)
-        return await self.snapshot()
+        async with self._op_lock:
+            page = await self._require_page()
+            await page.mouse.wheel(0, delta_y)
+            await asyncio.sleep(0.3)
+            return await self._snapshot_unlocked()
 
     async def export_artifacts(self) -> dict[str, Any]:
         if self._collector is None:
@@ -2191,12 +2222,13 @@ class CamoucatSessionPool:
         self.max_sessions = max(1, min(int(max_sessions or os.environ.get("SANDBOX_MAX_BROWSERS", "8")), 16))
         self._pool_lock = asyncio.Lock()
         self.sessions: dict[str, CamoucatManager] = {}
+        self._default_display = _SessionDisplay(99, 5900, managed=False)
         self._display_pool = list(range(100, 116))  # :100..:115 -> VNC 5901..5916; :99/5900 reserved for 'default'
         self._used_displays: set[int] = set()
 
     def _allocate_display_for(self, sid: str) -> _SessionDisplay:
         if sid in ("default", "default::default"):
-            return _SessionDisplay(99, 5900, managed=False)
+            return self._default_display
         for d in self._display_pool:
             # Another process (e.g. a one-off driver script) may already own this display;
             # its lock file lives on disk even though our in-process bookkeeping is fresh.
@@ -2241,6 +2273,25 @@ class CamoucatSessionPool:
     def get_existing(self, session_id: str = "") -> CamoucatManager | None:
         sid = normalize_session_key(session_id)
         return self.sessions.get(sid)
+
+    @asynccontextmanager
+    async def clipboard_display(self, session_id: str, expires_at: float):
+        """Serialize with display startup/teardown, never hold the pool lock for X11 I/O."""
+        manager = self.get_existing(session_id)
+        if not manager:
+            yield None
+            return
+        display = manager.display
+        async with asyncio.timeout(expires_at - time.time()), display._lock:
+            # An uncontended lock may not yield even if the deadline has passed.
+            if time.time() >= expires_at:
+                raise TimeoutError
+            # Closing removes the session before its display can be recycled.
+            if self.get_existing(session_id) is not manager or not display.is_ready:
+                yield None
+                return
+            manager.touch()
+            yield display.display_str
 
     def get_vnc_port(self, session_id: str = "") -> int:
         sid = normalize_session_key(session_id)

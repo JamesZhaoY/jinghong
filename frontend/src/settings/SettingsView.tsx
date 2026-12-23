@@ -1,13 +1,16 @@
 import { tr } from "@/i18n";
+import { Suspense } from "react";
 import { Bell, KeyRound, Network, Package, ScrollText, Shield, ShieldCheck } from "lucide-react";
-import { ProvidersTab } from "./ProvidersTab";
-import { ProxiesTab } from "./ProxiesTab";
-import { RuntimesTab } from "./RuntimesTab";
-import { NotificationsTab } from "./NotificationsTab";
-import { WatchdogTab } from "./WatchdogTab";
-import { AuditTab } from "./AuditTab";
-import { AccountTab } from "./AccountTab";
+import { lazyRetry } from "@/lib/lazyRetry";
 import { useUi } from "@/stores/ui";
+
+const ProvidersTab = lazyRetry(() => import("./ProvidersTab").then((m) => ({ default: m.ProvidersTab })));
+const ProxiesTab = lazyRetry(() => import("./ProxiesTab").then((m) => ({ default: m.ProxiesTab })));
+const RuntimesTab = lazyRetry(() => import("./RuntimesTab").then((m) => ({ default: m.RuntimesTab })));
+const NotificationsTab = lazyRetry(() => import("./NotificationsTab").then((m) => ({ default: m.NotificationsTab })));
+const WatchdogTab = lazyRetry(() => import("./WatchdogTab").then((m) => ({ default: m.WatchdogTab })));
+const AuditTab = lazyRetry(() => import("./AuditTab").then((m) => ({ default: m.AuditTab })));
+const AccountTab = lazyRetry(() => import("./AccountTab").then((m) => ({ default: m.AccountTab })));
 
 type SettingsTab = "providers" | "proxies" | "runtimes" | "notifications" | "watchdog" | "audit" | "account";
 
@@ -54,13 +57,15 @@ export function SettingsView() {
           </nav>
 
           <div className="min-w-0">
-            {tab === "providers" && <ProvidersTab />}
-            {tab === "proxies" && <ProxiesTab />}
-            {tab === "runtimes" && <RuntimesTab />}
-            {tab === "notifications" && <NotificationsTab />}
-            {tab === "watchdog" && <WatchdogTab />}
-            {tab === "audit" && <AuditTab />}
-            {tab === "account" && <AccountTab />}
+            <Suspense fallback={<div className="py-8 text-center text-[11px] text-tx3">{tr("正在加载视图…")}</div>}>
+              {tab === "providers" && <ProvidersTab />}
+              {tab === "proxies" && <ProxiesTab />}
+              {tab === "runtimes" && <RuntimesTab />}
+              {tab === "notifications" && <NotificationsTab />}
+              {tab === "watchdog" && <WatchdogTab />}
+              {tab === "audit" && <AuditTab />}
+              {tab === "account" && <AccountTab />}
+            </Suspense>
           </div>
         </div>
       </div>

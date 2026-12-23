@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 import re
 import threading
 import time
@@ -25,6 +26,7 @@ from .policy import (
     validate_config_patch,
 )
 
+_logger = logging.getLogger("jinghong.watchdog")
 _PROXY_AUTH_RE = re.compile(r"//([^:/\s]+):([^@/\s]+)@")
 _SENSITIVE_COOKIE_NAME_RE = re.compile(
     r"(?i)(?:session|sess|sid|token|auth|jwt|csrf|xsrf|access|refresh|id_token)"
@@ -39,6 +41,11 @@ class SystemWatchdog:
         self.ledger = ledger or WatchdogLedger(store=store)
         self._cfg_lock = threading.Lock()
         self._fallback_config = WatchdogConfig(action_gate=False)
+        self._known_cache_lock = threading.Lock()
+        self._known_cache_ver: int = -1
+        self._known_cache_pairs: list[tuple[str, str]] = []
+        self._mail_link_cache_at: float = 0.0
+        self._mail_link_cache_pairs: list[tuple[str, str]] = []
 
     def get_config(self) -> WatchdogConfig:
         if self.store is not None and callable(getattr(self.store, "get_settings", None)):
@@ -130,64 +137,125 @@ class SystemWatchdog:
                 out.append(key)
 
         if self.store is not None:
-            # 1. Vault secrets
-            if callable(getattr(self.store, "get_vault_secret_pairs", None)):
+            store_ver = getattr(self.store, "secrets_version", None)
+            loaded_from_cache = False
+            if isinstance(store_ver, int):
+                with self._known_cache_lock:
+                    if self._known_cache_ver == store_ver:
+                        for lbl, val in self._known_cache_pairs:
+                            _add(lbl, val)
+                        loaded_from_cache = True
+            if not loaded_from_cache:
+                had_error = False
+                # 1. Vault secrets
+                if callable(getattr(self.store, "get_vault_secret_pairs_checked", None)):
+                    try:
+                        v_pairs, v_complete, v_failed = self.store.get_vault_secret_pairs_checked()
+                        for eid, sec in v_pairs:
+                            _add(f"vault:{eid}", sec)
+                        if not v_complete or v_failed:
+                            had_error = True
+                    except Exception:
+                        had_error = True
+                elif callable(getattr(self.store, "get_vault_secret_pairs", None)):
+                    try:
+                        for eid, sec in self.store.get_vault_secret_pairs():
+                            _add(f"vault:{eid}", sec)
+                    except Exception:
+                        had_error = True
+                # 2. AI provider API keys
+                if callable(getattr(self.store, "get_provider_secret_pairs_checked", None)):
+                    try:
+                        p_pairs, p_complete, p_failed = self.store.get_provider_secret_pairs_checked()
+                        for pid, key in p_pairs:
+                            _add(str(pid), key)
+                        if not p_complete or p_failed:
+                            had_error = True
+                    except Exception:
+                        had_error = True
+                elif callable(getattr(self.store, "get_provider_secret_pairs", None)):
+                    try:
+                        for pid, key in self.store.get_provider_secret_pairs():
+                            _add(str(pid), key)
+                    except Exception:
+                        had_error = True
+                # 3. Proxy credentials, notification secrets, YesCaptcha / iCloud Prime tokens
                 try:
-                    for eid, sec in self.store.get_vault_secret_pairs():
-                        _add(f"vault:{eid}", sec)
-                except Exception:
-                    pass
-            # 2. AI provider API keys
-            if callable(getattr(self.store, "get_provider_secret_pairs", None)):
-                try:
-                    for pid, key in self.store.get_provider_secret_pairs():
-                        _add(str(pid), key)
-                except Exception:
-                    pass
-            # 3. Proxy credentials, notification secrets, YesCaptcha / iCloud Prime tokens
-            try:
-                sec_data = self.store._read_secrets()
-                if isinstance(sec_data, dict):
-                    proxies = sec_data.get("proxies")
-                    if isinstance(proxies, dict):
-                        for pid, raw in proxies.items():
-                            sraw = str(raw or "").strip()
-                            if not sraw:
-                                continue
-                            m = _PROXY_AUTH_RE.search(sraw)
-                            if m:
-                                _add(f"proxy:{pid}", m.group(2))
-                            elif len(sraw) >= 12 and "://" not in sraw:
-                                _add(f"proxy:{pid}", sraw)
-                    notif = sec_data.get("notifications")
-                    if isinstance(notif, dict):
-                        for fld in (
-                            "webhook_url_enc",
-                            "signing_secret_enc",
-                            "bot_token_enc",
-                            "feishu_app_secret_enc",
-                            "feishu_verification_token_enc",
-                            "feishu_encrypt_key_enc",
+                    read_secrets = self.store._read_secrets
+                    try:
+                        sec_data = read_secrets(strict=True)
+                    except TypeError:
+                        sec_data = read_secrets()
+                    if isinstance(sec_data, dict):
+                        proxies = sec_data.get("proxies")
+                        if isinstance(proxies, dict):
+                            for pid, raw in proxies.items():
+                                sraw = str(raw or "").strip()
+                                if not sraw:
+                                    continue
+                                m = _PROXY_AUTH_RE.search(sraw)
+                                if m:
+                                    _add(f"proxy:{pid}", m.group(2))
+                                elif len(sraw) >= 12 and "://" not in sraw:
+                                    _add(f"proxy:{pid}", sraw)
+                        notif = sec_data.get("notifications")
+                        if isinstance(notif, dict):
+                            for fld in (
+                                "webhook_url_enc",
+                                "signing_secret_enc",
+                                "bot_token_enc",
+                                "feishu_app_secret_enc",
+                                "feishu_verification_token_enc",
+                                "feishu_encrypt_key_enc",
+                            ):
+                                plain, _, unreadable = self.store._inspect_encrypted_field(notif.get(fld))
+                                if unreadable:
+                                    had_error = True
+                                elif plain:
+                                    _add(f"notification:{fld}", plain)
+                        for fld, lbl in (
+                            ("yescaptcha_client_key", "yescaptcha:key"),
+                            ("icloud_prime_token", "icloud_prime:token"),
                         ):
-                            plain, _, _ = self.store._inspect_encrypted_field(notif.get(fld))
-                            if plain:
-                                _add(f"notification:{fld}", plain)
-                    for fld, lbl in (
-                        ("yescaptcha_client_key", "yescaptcha:key"),
-                        ("icloud_prime_token", "icloud_prime:token"),
-                    ):
-                        plain, _, _ = self.store._inspect_encrypted_field(sec_data.get(fld))
-                        if plain:
-                            _add(lbl, plain)
-            except Exception:
-                pass
-            # 4. Active (unreleased, recent) mail verification link tokens only.
+                            plain, _, unreadable = self.store._inspect_encrypted_field(sec_data.get(fld))
+                            if unreadable:
+                                had_error = True
+                            elif plain:
+                                _add(lbl, plain)
+                except Exception:
+                    had_error = True
+                if not had_error:
+                    if isinstance(store_ver, int):
+                        with self._known_cache_lock:
+                            if getattr(self.store, "secrets_version", None) == store_ver:
+                                self._known_cache_ver = store_ver
+                                self._known_cache_pairs = list(out)
+                else:
+                    _logger.warning(
+                        "watchdog known-secrets load incomplete; retaining prior cache without advancing version"
+                    )
+                    # Retain last known complete cache as fallback and leave _known_cache_ver
+                    # unchanged so the next call retries loading from the recovered store.
+                    with self._known_cache_lock:
+                        fallback_pairs = list(self._known_cache_pairs)
+                    for lbl, val in fallback_pairs:
+                        _add(lbl, val)
+            # 4. Active (unreleased, recent) mail verification link tokens only (2s micro-cache).
             # Do NOT load historical 4-8 digit OTPs globally across unrelated runs (prevents false-positive
             # redaction of years/ports like 2026/8080 and cross-run restorable OTP leakage; active runs
             # register their own mail_code/mail_token strictly inside their per-run WatchdogScope).
             try:
-                if hasattr(self.store, "_lock") and hasattr(self.store, "_connect"):
+                now_mono = time.monotonic()
+                cached_mail_links: list[tuple[str, str]] | None = None
+                with self._known_cache_lock:
+                    if now_mono - self._mail_link_cache_at < 2.0:
+                        cached_mail_links = list(self._mail_link_cache_pairs)
+                if cached_mail_links is not None:
+                    for lbl, val in cached_mail_links:
+                        _add(lbl, val)
+                elif hasattr(self.store, "_lock") and hasattr(self.store, "_connect"):
                     cutoff = time.time() - 1800.0
+                    fresh_links: list[tuple[str, str]] = []
                     with self.store._lock, self.store._connect() as conn:
                         rows = conn.execute(
                             "SELECT last_link FROM mail_leases WHERE status != 'released' AND leased_at >= ? AND last_link != ''",
@@ -201,7 +269,11 @@ class SystemWatchdog:
                                 if any(tok in k.lower() for tok in ("token", "code", "oob", "sig", "key")):
                                     for v in vals:
                                         if len(v) >= 10:
+                                            fresh_links.append(("mail_token", v))
                                             _add("mail_token", v)
+                    with self._known_cache_lock:
+                        self._mail_link_cache_at = now_mono
+                        self._mail_link_cache_pairs = fresh_links
             except Exception:
                 pass
 

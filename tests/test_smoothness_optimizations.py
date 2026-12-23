@@ -53,7 +53,7 @@ def test_vnc_bridge_and_ws_proxies_disable_double_compression() -> None:
     assert "trust_env=False" in gw_http_src
     assert "is_closed" in gw_http_src
 
-    host_src = (ROOT / "host" / "app.py").read_text(encoding="utf-8")
+    host_src = (ROOT / "host" / "routes" / "realtime.py").read_text(encoding="utf-8")
     assert '"compression": None, "max_queue": 64' in host_src
 
 

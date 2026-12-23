@@ -745,6 +745,11 @@ class SourcesMixin:
         parsed_outputs = self._json_load(row["outputs_json"], []) if "outputs_json" in keys else []
         if not isinstance(parsed_outputs, list):
             parsed_outputs = []
+        outputs_count = (
+            int(row["outputs_count"] or 0)
+            if "outputs_count" in keys and "outputs_json" not in keys
+            else len(parsed_outputs)
+        )
         item: dict[str, Any] = {
             "id": str(row["id"]),
             "source_id": str(row["source_id"]),
@@ -761,7 +766,7 @@ class SourcesMixin:
             "use_mail": bool(row["use_mail"]),
             "mail_provider": str(row["mail_provider"] or "any"),
             "mail_domain": str(row["mail_domain"] or ""),
-            "outputs_count": len(parsed_outputs),
+            "outputs_count": outputs_count,
             "saved_credentials_count": int(row["saved_credentials_count"] or 0) if "saved_credentials_count" in keys else 0,
             "exit_code": row["exit_code"],
             "error_message": str(row["error_message"] or ""),
@@ -782,12 +787,27 @@ class SourcesMixin:
             return None
         return self._row_to_source_execution(row, include_log=True, include_outputs=True)
 
+    def update_source_execution_log(self, exec_id: str, log_text: str) -> None:
+        """Incrementally checkpoint scrubbed execution logs for crash resilience."""
+        with self._lock, self._connect() as conn:
+            conn.execute(
+                "UPDATE source_executions SET log_text = ? WHERE id = ? AND status = 'running'",
+                ((log_text or "")[-524288:], exec_id),
+            )
+
     def list_source_executions(self, source_id: str, *, limit: int = 20) -> list[dict[str, Any]]:
         capped = max(1, min(int(limit or 20), 100))
         with self._lock, self._connect() as conn:
             rows = conn.execute(
                 """
-                SELECT * FROM source_executions
+                SELECT id, source_id, source_title, filename, status, trigger_kind,
+                       params_json, extra_args_json, use_proxy, proxy_region,
+                       proxy_exit_ip, proxy_country, use_mail, mail_provider, mail_domain,
+                       CASE WHEN json_valid(outputs_json) AND json_type(outputs_json) = 'array'
+                            THEN json_array_length(outputs_json) ELSE 0 END AS outputs_count,
+                       saved_credentials_count, exit_code, error_message,
+                       started_at, ended_at, duration_ms
+                FROM source_executions
                 WHERE source_id = ?
                 ORDER BY started_at DESC
                 LIMIT ?
@@ -840,7 +860,7 @@ class SourcesMixin:
         kw = (query or "").strip()[:120]
         capped = max(1, min(int(limit or 6), 20))
         if not kw:
-            return {"query": "", "runs": [], "documents": [], "sources": [], "vault": []}
+            return {"query": "", "runs": [], "documents": [], "sources": [], "vault": [], "mail": []}
 
         like_pat = f"%{self._escape_like(kw)}%"
         with self._lock, self._connect() as conn:
@@ -900,6 +920,20 @@ class SourcesMixin:
                 LIMIT ?
                 """,
                 (like_pat, like_pat, like_pat, like_pat, like_pat, like_pat, capped),
+            ).fetchall()
+
+            mail_rows = conn.execute(
+                """
+                SELECT email, source, kind, label, status, synced_at
+                FROM mail_accounts
+                WHERE email LIKE ? ESCAPE '\\'
+                   OR label LIKE ? ESCAPE '\\'
+                   OR source LIKE ? ESCAPE '\\'
+                   OR kind LIKE ? ESCAPE '\\'
+                ORDER BY synced_at DESC
+                LIMIT ?
+                """,
+                (like_pat, like_pat, like_pat, like_pat, capped),
             ).fetchall()
 
         vault_items: list[dict[str, Any]] = []
@@ -963,4 +997,15 @@ class SourcesMixin:
                 for r in src_rows
             ],
             "vault": vault_items,
+            "mail": [
+                {
+                    "email": str(r["email"] or ""),
+                    "source": str(r["source"] or ""),
+                    "kind": str(r["kind"] or ""),
+                    "label": str(r["label"] or ""),
+                    "status": str(r["status"] or "ready"),
+                    "updated_at": float(r["synced_at"] or 0.0),
+                }
+                for r in mail_rows
+            ],
         }

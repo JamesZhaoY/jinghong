@@ -1,5 +1,17 @@
 import { useEffect, useState } from "react";
+import { hasOpenDialog } from "@/components/ui/Dialog";
 import { useUi } from "@/stores/ui";
+
+function isEditableFocused(): boolean {
+  const el = document.activeElement;
+  if (!el) return false;
+  return (
+    el instanceof HTMLInputElement ||
+    el instanceof HTMLTextAreaElement ||
+    el instanceof HTMLSelectElement ||
+    (el as HTMLElement).isContentEditable
+  );
+}
 
 export function useGlobalHotkeys() {
   const toggleSidebar = useUi((s) => s.toggleSidebar);
@@ -9,14 +21,15 @@ export function useGlobalHotkeys() {
   useEffect(() => {
     const find = () => {
       const ui = useUi.getState();
-      if (ui.view !== "chat" || ui.paletteOpen) return;
+      if (ui.view !== "chat" || ui.paletteOpen || hasOpenDialog()) return;
       const pane = document.activeElement?.closest<HTMLElement>("[data-pane]");
       ui.setFindPane(pane?.dataset.pane || "main");
       pane?.querySelector<HTMLInputElement>("[type=search]")?.select();
     };
     const onKey = (e: KeyboardEvent) => {
+      if (e.defaultPrevented || e.isComposing || hasOpenDialog()) return;
       const ui = useUi.getState();
-      if (e.key === "Escape" && !e.defaultPrevented && !e.isComposing) {
+      if (e.key === "Escape") {
         if (ui.paletteOpen) ui.setPaletteOpen(false);
         else if (ui.findPane) ui.setFindPane("");
         else if (ui.stageOpen && document.fullscreenElement) void document.exitFullscreen();
@@ -28,16 +41,26 @@ export function useGlobalHotkeys() {
       const meta = e.metaKey || e.ctrlKey;
       if (!meta) return;
       const key = e.key.toLowerCase();
-      if (key === "k") {
+      if (key === "k" && !e.shiftKey && !e.altKey) {
         e.preventDefault();
-        setPaletteOpen(true);
-      } else if (key === "b") {
+        setPaletteOpen(!ui.paletteOpen);
+      } else if (key === "n" && !e.shiftKey && !e.altKey) {
+        if (ui.paletteOpen || isEditableFocused()) return;
+        e.preventDefault();
+        ui.openRun("");
+      } else if (key === "b" && !e.shiftKey && !e.altKey) {
+        if (isEditableFocused()) return;
         e.preventDefault();
         toggleSidebar();
-      } else if (key === "j") {
+      } else if (key === "." && !e.shiftKey && !e.altKey) {
+        if (ui.view !== "chat" || ui.paletteOpen) return;
+        e.preventDefault();
+        ui.toggleInspectorAdaptive();
+      } else if (key === "j" && !e.shiftKey && !e.altKey) {
+        if (isEditableFocused()) return;
         e.preventDefault();
         toggleTheme();
-      } else if (key === "f") {
+      } else if (key === "f" && !e.shiftKey && !e.altKey) {
         if (ui.view !== "chat" || ui.paletteOpen) return;
         e.preventDefault();
         window.dispatchEvent(new CustomEvent("jh:find"));

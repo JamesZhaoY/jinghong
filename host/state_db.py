@@ -6,6 +6,7 @@ import base64
 import hashlib
 import hmac
 import json
+import logging
 import math
 import os
 import re
@@ -14,6 +15,7 @@ import sqlite3
 import threading
 import time
 import uuid
+import weakref
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, Iterator
@@ -59,6 +61,45 @@ from .state_sources import SourcesMixin
 
 
 
+class RedactionUnavailable(RuntimeError):
+    pass
+
+
+_ORIG_SQLITE_CONNECT = sqlite3.connect
+_DEFAULT_BUSY_TIMEOUT_MS = 15000
+_logger = logging.getLogger("jinghong.state_db")
+
+
+class _PooledSqliteConn:
+    """Thread-local SQLite connection holder that auto-closes when its thread exits."""
+
+    __slots__ = ("conn", "gen", "db_id", "in_use", "closed", "__weakref__")
+
+    def __init__(
+        self,
+        conn: sqlite3.Connection,
+        gen: int,
+        db_id: tuple[int, int] | None = None,
+    ) -> None:
+        self.conn = conn
+        self.gen = gen
+        self.db_id = db_id
+        self.in_use = False
+        self.closed = False
+
+    def close(self) -> None:
+        if self.closed:
+            return
+        self.closed = True
+        try:
+            self.conn.close()
+        except Exception:
+            pass
+
+    def __del__(self) -> None:
+        self.close()
+
+
 class HostStateStore(ProvidersMixin, MailMixin, RunsMixin, VaultMixin, SourcesMixin):
     """Thread-safe SQLite database and 0600 file secret store (secrets never enter sandbox)."""
 
@@ -70,6 +111,17 @@ class HostStateStore(ProvidersMixin, MailMixin, RunsMixin, VaultMixin, SourcesMi
         self.secrets_path = self.data_dir / "secrets.json"
         self.vault_key_path = self.data_dir / VAULT_KEY_FILENAME
         self._lock = threading.RLock()
+        self._tls = threading.local()
+        self._conn_pool_lock = threading.RLock()
+        self._conn_pool_cond = threading.Condition(self._conn_pool_lock)
+        self._conn_generation = 0
+        self._pool_suspended = False
+        self._swap_owner_tid: int | None = None
+        self._active_conns = 0
+        self._open_conns: weakref.WeakSet[_PooledSqliteConn] = weakref.WeakSet()
+        self._secret_cache_lock = threading.Lock()
+        self._secrets_version = 1
+        self._secret_pairs_cache: dict[str, tuple[int, list[tuple[str, str]]]] = {}
         self._db_metrics_lock = threading.Lock()
         self._db_metrics: dict[str, float | int] = {
             "connections": 0,
@@ -175,6 +227,29 @@ class HostStateStore(ProvidersMixin, MailMixin, RunsMixin, VaultMixin, SourcesMi
             out.extend(b ^ k for b, k in zip(chunk, stream))
         return bytes(out).decode("utf-8")
 
+    def verify_encrypted_field(self, raw: Any) -> tuple[bool, bool]:
+        """Verify HMAC integrity of an encrypted field without running the XOR decryption loop.
+
+        Returns `(present, unreadable)`.
+        """
+        s = str(raw or "").strip()
+        if not s:
+            return False, False
+        if not s.startswith(VAULT_PREFIX):
+            return True, False
+        try:
+            blob = base64.b64decode(s[len(VAULT_PREFIX) :], validate=True)
+        except Exception:
+            return True, True
+        if len(blob) < VAULT_NONCE_LEN + VAULT_TAG_LEN:
+            return True, True
+        nonce = blob[:VAULT_NONCE_LEN]
+        tag = blob[-VAULT_TAG_LEN:]
+        ciphertext = blob[VAULT_NONCE_LEN:-VAULT_TAG_LEN]
+        _, mac_key = self._vault_subkeys()
+        expected = hmac.new(mac_key, nonce + ciphertext, hashlib.sha256).digest()[:VAULT_TAG_LEN]
+        return True, (not hmac.compare_digest(tag, expected))
+
     def _init_secrets_file(self) -> None:
         if not self.secrets_path.exists():
             self._write_secrets(
@@ -196,14 +271,31 @@ class HostStateStore(ProvidersMixin, MailMixin, RunsMixin, VaultMixin, SourcesMi
         else:
             os.chmod(self.secrets_path, 0o600)
 
-    def _read_secrets(self) -> dict[str, Any]:
+    def _read_secrets(self, *, strict: bool = False) -> dict[str, Any]:
         with self._lock:
             try:
-                data = json.loads(self.secrets_path.read_text(encoding="utf-8"))
-                if not isinstance(data, dict):
-                    data = {}
+                raw_text = self.secrets_path.read_text(encoding="utf-8")
+            except FileNotFoundError:
+                if strict:
+                    raise
+                data: dict[str, Any] = {}
             except Exception:
+                if strict:
+                    raise
                 data = {}
+            else:
+                try:
+                    parsed = json.loads(raw_text)
+                    if not isinstance(parsed, dict):
+                        if strict:
+                            raise ValueError("secrets.json root must be a JSON object")
+                        data = {}
+                    else:
+                        data = parsed
+                except Exception:
+                    if strict:
+                        raise
+                    data = {}
             data.setdefault("providers", {})
             data.setdefault("proxies", {})
             data.setdefault("settings", {})
@@ -218,6 +310,73 @@ class HostStateStore(ProvidersMixin, MailMixin, RunsMixin, VaultMixin, SourcesMi
             data.setdefault("session_secret", "")
             return data
 
+    @property
+    def secrets_version(self) -> int:
+        with self._secret_cache_lock:
+            return self._secrets_version
+
+    def bump_secrets_version(self) -> int:
+        with self._secret_cache_lock:
+            self._secrets_version += 1
+            return self._secrets_version
+
+    def require_redaction_pairs(self) -> list[tuple[str, str]]:
+        version = self.secrets_version
+        try:
+            vault, vault_ok, vault_failed = self.get_vault_secret_pairs_checked()
+            providers, providers_ok, providers_failed = self.get_provider_secret_pairs_checked()
+        except (ValueError, OSError, sqlite3.Error) as exc:
+            raise RedactionUnavailable from exc
+        if not vault_ok or not providers_ok or vault_failed or providers_failed or version != self.secrets_version:
+            raise RedactionUnavailable
+        return vault + providers
+
+    def _get_cached_secret_pairs_checked(
+        self, bucket: str, loader: Any
+    ) -> tuple[list[tuple[str, str]], bool, int]:
+        """Cache secret pairs ONLY when all stored ciphertexts decrypted cleanly.
+
+        Returns `(pairs, complete, failed_count)`. When `failed_count > 0`, the cache is NOT
+        advanced so subsequent calls retry once the underlying key/file recovers, while any
+        previously cached complete pairs are merged in as a safety fallback.
+        """
+        ver = self.secrets_version
+        prev_pairs: list[tuple[str, str]] = []
+        with self._secret_cache_lock:
+            cached = self._secret_pairs_cache.get(bucket)
+            if cached is not None:
+                if cached[0] == ver:
+                    return list(cached[1]), True, 0
+                prev_pairs = list(cached[1])
+        raw_pairs, failed_count = loader()
+        pairs = list(raw_pairs)
+        failed = max(0, int(failed_count))
+        if failed == 0:
+            with self._secret_cache_lock:
+                if self._secrets_version == ver:
+                    self._secret_pairs_cache[bucket] = (ver, list(pairs))
+            return pairs, True, 0
+        if prev_pairs:
+            seen = set(pairs)
+            for item in prev_pairs:
+                if item not in seen:
+                    seen.add(item)
+                    pairs.append(item)
+        _logger.warning(
+            "secret cache bucket=%s loaded incompletely (%d unreadable item(s)); skipping cache write",
+            bucket,
+            failed,
+        )
+        return pairs, False, failed
+
+    def _get_cached_secret_pairs(
+        self, bucket: str, loader: Any
+    ) -> list[tuple[str, str]]:
+        pairs, _complete, _failed = self._get_cached_secret_pairs_checked(
+            bucket, lambda: (list(loader()), 0)
+        )
+        return pairs
+
     def _write_secrets(self, payload: dict[str, Any]) -> None:
         with self._lock:
             tmp = self.secrets_path.with_suffix(".json.tmp")
@@ -226,6 +385,7 @@ class HostStateStore(ProvidersMixin, MailMixin, RunsMixin, VaultMixin, SourcesMi
                 json.dump(payload, f, ensure_ascii=False, indent=2)
             os.replace(str(tmp), str(self.secrets_path))
             os.chmod(self.secrets_path, 0o600)
+        self.bump_secrets_version()
 
     @staticmethod
     def _configure_sqlite_journal(db_path: Path) -> None:
@@ -238,45 +398,314 @@ class HostStateStore(ProvidersMixin, MailMixin, RunsMixin, VaultMixin, SourcesMi
         finally:
             conn.close()
 
+    def _db_file_id(self) -> tuple[int, int] | None:
+        try:
+            st = os.stat(self.db_path)
+            return (st.st_dev, st.st_ino)
+        except OSError:
+            return None
+
+    def reset_connections(self) -> None:
+        """Close all idle pooled SQLite connections and mark active ones stale (for atomic DB swap)."""
+        with self._conn_pool_lock:
+            self._conn_generation += 1
+            holders = list(self._open_conns)
+            for h in holders:
+                if not h.in_use:
+                    self._open_conns.discard(h)
+        for h in holders:
+            if not h.in_use:
+                h.close()
+        cur_holder = getattr(self._tls, "holder", None)
+        if cur_holder is not None and not cur_holder.in_use:
+            self._tls.holder = None
+            cur_holder.close()
+
     @contextmanager
-    def _connect(self, *, immediate: bool = False) -> Iterator[sqlite3.Connection]:
+    def suspend_connections_for_swap(self, *, drain_timeout: float = 5.0) -> Iterator[None]:
+        """Block new SQLite acquisitions and drain in-flight connections across atomic DB file swaps.
+
+        Raises `TimeoutError` (and restores pool availability cleanly) if active connections from
+        other threads do not drain within `drain_timeout`, preventing forced DB replacement underneath
+        an open write transaction.
+        """
+        tid = threading.get_ident()
+        nested = False
+        timed_out_active = 0
+        with self._conn_pool_cond:
+            while self._pool_suspended and self._swap_owner_tid != tid:
+                self._conn_pool_cond.wait()
+            if self._pool_suspended and self._swap_owner_tid == tid:
+                nested = True
+            else:
+                self._pool_suspended = True
+                self._swap_owner_tid = tid
+                self._conn_generation += 1
+                own_depth = int(getattr(self._tls, "active_depth", 0) or 0)
+                deadline = time.monotonic() + max(0.01, float(drain_timeout))
+                while self._active_conns > own_depth:
+                    rem = deadline - time.monotonic()
+                    if rem <= 0:
+                        timed_out_active = self._active_conns - own_depth
+                        break
+                    self._conn_pool_cond.wait(timeout=rem)
+                if timed_out_active > 0:
+                    self._pool_suspended = False
+                    self._swap_owner_tid = None
+                    self._conn_pool_cond.notify_all()
+        if timed_out_active > 0:
+            raise TimeoutError(
+                f"数据库仍有 {timed_out_active} 个活动连接未在 {float(drain_timeout):.2f}s 内释放，已中止切换以保护在途事务"
+            )
+        if nested:
+            yield
+            return
+        self.reset_connections()
+        try:
+            yield
+        finally:
+            with self._conn_pool_cond:
+                self._conn_generation += 1
+                holders = [h for h in list(self._open_conns) if not h.in_use]
+                for h in holders:
+                    self._open_conns.discard(h)
+                self._pool_suspended = False
+                self._swap_owner_tid = None
+                self._conn_pool_cond.notify_all()
+            for h in holders:
+                h.close()
+            cur_holder = getattr(self._tls, "holder", None)
+            if cur_holder is not None and not cur_holder.in_use:
+                self._tls.holder = None
+                cur_holder.close()
+
+    def _open_configured_conn(self, *, immediate: bool = False) -> sqlite3.Connection:
+        conn = sqlite3.connect(
+            str(self.db_path),
+            timeout=15.0,
+            isolation_level=None if immediate else "",
+            check_same_thread=False,
+        )
+        conn.row_factory = sqlite3.Row
+        conn.execute(f"PRAGMA busy_timeout={_DEFAULT_BUSY_TIMEOUT_MS};")
+        conn.execute("PRAGMA synchronous=NORMAL;")
+        conn.execute("PRAGMA foreign_keys=ON;")
+        conn.execute("PRAGMA temp_store=MEMORY;")
+        conn.execute("PRAGMA cache_size=-16000;")
+        return conn
+
+    def _evict_holder(self, holder: _PooledSqliteConn) -> None:
+        if getattr(self._tls, "holder", None) is holder:
+            self._tls.holder = None
+        with self._conn_pool_lock:
+            self._open_conns.discard(holder)
+        holder.close()
+
+    @contextmanager
+    def _connect(
+        self,
+        *,
+        immediate: bool = False,
+        busy_timeout_ms: int | None = None,
+    ) -> Iterator[sqlite3.Connection]:
         started = time.perf_counter()
         busy_error = False
+        pooled = False
+        holder: _PooledSqliteConn | None = None
         conn: sqlite3.Connection | None = None
+        tid = threading.get_ident()
+        with self._conn_pool_cond:
+            while self._pool_suspended and self._swap_owner_tid != tid:
+                self._conn_pool_cond.wait()
+            self._active_conns += 1
+            pool_suspended_for_self = self._pool_suspended
+        self._tls.active_depth = int(getattr(self._tls, "active_depth", 0) or 0) + 1
+        cur_holder: _PooledSqliteConn | None = getattr(self._tls, "holder", None)
+        can_pool = (
+            sqlite3.connect is _ORIG_SQLITE_CONNECT
+            and not pool_suspended_for_self
+            and not (cur_holder is not None and cur_holder.in_use)
+        )
         try:
             try:
-                conn = sqlite3.connect(
-                    str(self.db_path),
-                    timeout=15.0,
-                    isolation_level=None if immediate else "",
-                    check_same_thread=False,
-                )
-                conn.row_factory = sqlite3.Row
-                conn.execute("PRAGMA busy_timeout=15000;")
-                conn.execute("PRAGMA foreign_keys=ON;")
-                conn.execute("PRAGMA temp_store=MEMORY;")
-                if immediate:
-                    conn.execute("BEGIN IMMEDIATE")
-                    try:
-                        yield conn
-                    except BaseException:
-                        if conn.in_transaction:
-                            conn.execute("ROLLBACK")
-                        raise
+                if can_pool:
+                    cur_db_id = self._db_file_id()
+                    with self._conn_pool_lock:
+                        cur_gen = self._conn_generation
+                        if (
+                            cur_holder is not None
+                            and not cur_holder.closed
+                            and cur_holder.gen == cur_gen
+                            and (cur_db_id is None or cur_holder.db_id == cur_db_id)
+                        ):
+                            holder = cur_holder
+                            holder.in_use = True
+                    if holder is None:
+                        if cur_holder is not None:
+                            self._evict_holder(cur_holder)
+                        raw_conn = self._open_configured_conn(immediate=False)
+                        opened_db_id = self._db_file_id()
+                        with self._conn_pool_lock:
+                            cur_gen = self._conn_generation
+                            holder = _PooledSqliteConn(raw_conn, cur_gen, opened_db_id)
+                            holder.in_use = True
+                            self._open_conns.add(holder)
+                        self._tls.holder = holder
+                    conn = holder.conn
+                    pooled = True
+                    if busy_timeout_ms is not None:
+                        try:
+                            conn.execute(f"PRAGMA busy_timeout={max(1, int(busy_timeout_ms))};")
+                        except Exception:
+                            pass
+                    if immediate:
+                        prev_iso = conn.isolation_level
+                        conn.isolation_level = None
+                        try:
+                            conn.execute("BEGIN IMMEDIATE")
+                            try:
+                                yield conn
+                            except BaseException:
+                                if conn.in_transaction:
+                                    conn.execute("ROLLBACK")
+                                raise
+                            else:
+                                if conn.in_transaction:
+                                    conn.execute("COMMIT")
+                        finally:
+                            if conn.in_transaction:
+                                try:
+                                    conn.execute("ROLLBACK")
+                                except Exception:
+                                    pass
+                            if conn.in_transaction:
+                                self._evict_holder(holder)
+                            else:
+                                try:
+                                    conn.isolation_level = prev_iso
+                                except Exception:
+                                    self._evict_holder(holder)
                     else:
-                        if conn.in_transaction:
-                            conn.execute("COMMIT")
+                        with conn:
+                            yield conn
                 else:
-                    with conn:
-                        yield conn
+                    conn = self._open_configured_conn(immediate=immediate)
+                    if busy_timeout_ms is not None:
+                        try:
+                            conn.execute(f"PRAGMA busy_timeout={max(1, int(busy_timeout_ms))};")
+                        except Exception:
+                            pass
+                    if immediate:
+                        conn.execute("BEGIN IMMEDIATE")
+                        try:
+                            yield conn
+                        except BaseException:
+                            if conn.in_transaction:
+                                conn.execute("ROLLBACK")
+                            raise
+                        else:
+                            if conn.in_transaction:
+                                conn.execute("COMMIT")
+                    else:
+                        with conn:
+                            yield conn
             except sqlite3.OperationalError as exc:
                 msg = str(exc).lower()
                 busy_error = "locked" in msg or "busy" in msg
+                if pooled and holder is not None and ("closed" in msg or "malformed" in msg or "disk i/o" in msg):
+                    self._evict_holder(holder)
                 raise
         finally:
-            if conn is not None:
+            if pooled and holder is not None:
+                if not holder.closed and busy_timeout_ms is not None:
+                    try:
+                        holder.conn.execute(f"PRAGMA busy_timeout={_DEFAULT_BUSY_TIMEOUT_MS};")
+                    except Exception:
+                        self._evict_holder(holder)
+                stale = False
+                with self._conn_pool_cond:
+                    holder.in_use = False
+                    if holder.gen != self._conn_generation or self._pool_suspended:
+                        stale = True
+                        self._open_conns.discard(holder)
+                if stale:
+                    if getattr(self._tls, "holder", None) is holder:
+                        self._tls.holder = None
+                    holder.close()
+            elif conn is not None:
                 conn.close()
+            self._tls.active_depth = max(0, int(getattr(self._tls, "active_depth", 1) or 1) - 1)
+            with self._conn_pool_cond:
+                self._active_conns = max(0, self._active_conns - 1)
+                if self._pool_suspended:
+                    self._conn_pool_cond.notify_all()
             self._record_db_metric((time.perf_counter() - started) * 1000.0, busy_error)
+
+    def run_maintenance(
+        self,
+        *,
+        max_audit_rows: int = 50000,
+        max_diag_rows: int = 50000,
+        diag_ttl_days: int = 30,
+        max_source_exec_rows: int = 5000,
+    ) -> dict[str, int]:
+        """Periodic retention pruning on append-only telemetry tables plus `PRAGMA optimize`."""
+        pruned_audit = 0
+        pruned_diag = 0
+        pruned_exec = 0
+        now = time.time()
+        with self._lock, self._connect() as conn:
+            try:
+                cur = conn.execute(
+                    """
+                    DELETE FROM audit_logs
+                    WHERE rowid NOT IN (
+                        SELECT rowid FROM audit_logs ORDER BY ts DESC LIMIT ?
+                    )
+                    """,
+                    (max(1000, int(max_audit_rows)),),
+                )
+                pruned_audit = max(0, cur.rowcount)
+            except sqlite3.OperationalError:
+                pass
+            try:
+                cutoff = now - max(1, int(diag_ttl_days)) * 86400.0
+                cur = conn.execute(
+                    """
+                    DELETE FROM ai_diagnostics_traces
+                    WHERE status != 'running' AND (
+                        started_at < ? OR id NOT IN (
+                            SELECT id FROM ai_diagnostics_traces ORDER BY started_at DESC LIMIT ?
+                        )
+                    )
+                    """,
+                    (cutoff, max(1000, int(max_diag_rows))),
+                )
+                pruned_diag = max(0, cur.rowcount)
+            except sqlite3.OperationalError:
+                pass
+            try:
+                cur = conn.execute(
+                    """
+                    DELETE FROM source_executions
+                    WHERE status != 'running' AND id NOT IN (
+                        SELECT id FROM source_executions ORDER BY started_at DESC LIMIT ?
+                    )
+                    """,
+                    (max(200, int(max_source_exec_rows)),),
+                )
+                pruned_exec = max(0, cur.rowcount)
+            except sqlite3.OperationalError:
+                pass
+            try:
+                conn.execute("PRAGMA optimize;")
+            except sqlite3.OperationalError:
+                pass
+        return {
+            "pruned_audit": pruned_audit,
+            "pruned_diag": pruned_diag,
+            "pruned_source_executions": pruned_exec,
+        }
 
     def _record_db_metric(self, duration_ms: float, busy_error: bool = False) -> None:
         with self._db_metrics_lock:
@@ -386,7 +815,7 @@ class HostStateStore(ProvidersMixin, MailMixin, RunsMixin, VaultMixin, SourcesMi
         """Gather vault, proposal, and system secrets for defense-in-depth audit log redaction."""
         pairs: list[tuple[str, str]] = [
             (eid, sec)
-            for eid, sec in self.get_vault_secret_pairs()
+            for eid, sec in self.require_redaction_pairs()
             if len(sec) >= AUDIT_MIN_REDACT_SECRET_LEN
         ]
         seen_vals: set[str] = {sec for _, sec in pairs}
@@ -407,10 +836,16 @@ class HostStateStore(ProvidersMixin, MailMixin, RunsMixin, VaultMixin, SourcesMi
                 continue
             try:
                 _add(self.decrypt_secret(enc))
-            except ValueError:
-                continue
+            except ValueError as exc:
+                raise RedactionUnavailable from exc
 
-        sec_data = self._read_secrets()
+        def _read_field(value: Any) -> str:
+            plain, _, unreadable = self._inspect_encrypted_field(value)
+            if unreadable:
+                raise RedactionUnavailable
+            return plain
+
+        sec_data = self._read_secrets(strict=True)
         if isinstance(sec_data, dict):
             notif = sec_data.get("notifications")
             if isinstance(notif, dict):
@@ -422,31 +857,26 @@ class HostStateStore(ProvidersMixin, MailMixin, RunsMixin, VaultMixin, SourcesMi
                     "feishu_verification_token_enc",
                     "feishu_encrypt_key_enc",
                 ):
-                    plain, _, _ = self._inspect_encrypted_field(notif.get(field))
-                    _add(plain)
+                    _add(_read_field(notif.get(field)))
             providers = sec_data.get("providers")
             if isinstance(providers, dict):
                 for pkey in providers.values():
-                    plain_blob, _, _ = self._inspect_encrypted_field(pkey)
+                    plain_blob = _read_field(pkey)
                     for single_key in parse_api_keys(plain_blob):
                         _add(single_key)
-            yc_plain, _, _ = self._inspect_encrypted_field(sec_data.get("yescaptcha_client_key"))
-            _add(yc_plain)
-            prime_plain, _, _ = self._inspect_encrypted_field(sec_data.get("icloud_prime_token"))
-            _add(prime_plain)
+            _add(_read_field(sec_data.get("yescaptcha_client_key")))
+            _add(_read_field(sec_data.get("icloud_prime_token")))
             masters = sec_data.get("icloud_masters")
             if isinstance(masters, dict):
                 for item in masters.values():
                     if isinstance(item, dict):
-                        pw_plain, _, _ = self._inspect_encrypted_field(item.get("app_password"))
-                        _add(pw_plain)
+                        _add(_read_field(item.get("app_password")))
             cf_providers = sec_data.get("cf_temp_email_providers")
             if isinstance(cf_providers, dict):
                 for item in cf_providers.values():
                     if isinstance(item, dict):
                         for field in ("admin_password_enc", "site_password_enc"):
-                            cf_plain, _, _ = self._inspect_encrypted_field(item.get(field))
-                            _add(cf_plain)
+                            _add(_read_field(item.get(field)))
             proxies = sec_data.get("proxies")
             if isinstance(proxies, dict):
                 for pval in proxies.values():
@@ -516,9 +946,16 @@ class HostStateStore(ProvidersMixin, MailMixin, RunsMixin, VaultMixin, SourcesMi
         if not rows:
             return {"logs": [], "total": 0 if q_val else total, "categories": cats}
 
-        secret_pairs = self._collect_audit_redaction_pairs()
+        try:
+            secret_pairs = self._collect_audit_redaction_pairs()
+        except (RedactionUnavailable, OSError, ValueError, sqlite3.Error):
+            _logger.warning("Audit details hidden because redaction data is unavailable")
+            secret_pairs = None
         raw_details: list[dict[str, Any]] = []
         for r in rows:
+            if secret_pairs is None:
+                raw_details.append({"redacted": True})
+                continue
             detail = self._json_load(r["detail_json"], {})
             if not isinstance(detail, dict):
                 detail = {"value": detail}
@@ -527,7 +964,7 @@ class HostStateStore(ProvidersMixin, MailMixin, RunsMixin, VaultMixin, SourcesMi
         # parsing are built once per query rather than once per audit row.
         redacted_details: list[dict[str, Any]] = redact_secret_values(
             raw_details,
-            secret_pairs,
+            secret_pairs or [],
             min_len=AUDIT_MIN_REDACT_SECRET_LEN,
             apply_patterns=True,
         )

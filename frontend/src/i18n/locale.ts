@@ -14,9 +14,25 @@ function readPreference(): Locale {
   }
 }
 
-let locale = readPreference();
+let locale: Locale = readPreference();
+let revision = 0;
+let onEnglishNeeded: (() => void) | null = null;
 if (typeof document !== "undefined") {
   document.documentElement.lang = locale;
+}
+
+export function registerEnglishLoader(loader: () => void) {
+  onEnglishNeeded = loader;
+  if (locale === "en") loader();
+}
+
+function emitChange() {
+  revision += 1;
+  subscribers.forEach((notify) => notify());
+}
+
+export function notifyLocaleBundleLoaded() {
+  if (locale === "en") emitChange();
 }
 
 function applyLocale(next: Locale) {
@@ -25,7 +41,10 @@ function applyLocale(next: Locale) {
   if (typeof document !== "undefined") {
     document.documentElement.lang = next;
   }
-  subscribers.forEach((notify) => notify());
+  if (next === "en" && onEnglishNeeded) {
+    onEnglishNeeded();
+  }
+  emitChange();
 }
 
 function onStorage(event: StorageEvent) {
@@ -54,5 +73,10 @@ export function toggleLocale() {
 }
 
 export const getLocale = () => locale;
-export const useLocale = () => useSyncExternalStore(subscribe, getLocale);
-export const bilingual = (chinese: string, english: string) => locale === "en" ? english : chinese;
+const getSnapshot = () => `${locale}:${revision}`;
+export const useLocaleKey = (): string => useSyncExternalStore(subscribe, getSnapshot);
+export const useLocale = (): Locale => {
+  useSyncExternalStore(subscribe, getSnapshot);
+  return locale;
+};
+export const bilingual = (chinese: string, english: string) => (locale === "en" ? english : chinese);

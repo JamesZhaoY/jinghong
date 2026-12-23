@@ -50,6 +50,9 @@ interface UiState {
   focusedDocId: string;
   focusedSourceId: string;
   focusedProposalId: string;
+  focusedSiteFilter: { view: "docs" | "vault" | "sources"; site: string; seq: number } | null;
+  openSiteIn: (view: "docs" | "vault" | "sources", site: string) => void;
+  clearFocusedSiteFilter: () => void;
   openReview: (proposalId: string) => void;
   clearFocusedProposal: () => void;
   focusedVault: { id: string; site?: string; query?: string } | null;
@@ -68,6 +71,7 @@ interface UiState {
   setMobileInspectorOpen: (open: boolean) => void;
   setSidebarWidth: (px: number) => void;
   toggleInspector: () => void;
+  toggleInspectorAdaptive: () => void;
   openInspectorTab: (tab: InspectorTab, runId?: string) => void;
   openEvidence: (runId: string, evidenceId: string) => void;
   clearFocusedEvidence: () => void;
@@ -254,6 +258,24 @@ export const useUi = create<UiState>((set, get) => ({
   focusedDocId: "",
   focusedSourceId: "",
   focusedProposalId: "",
+  focusedSiteFilter: null,
+  openSiteIn: (view, site) => {
+    const clean = (site || "").trim();
+    set((state) => ({
+      view,
+      focusedSiteFilter: clean ? { view, site: clean, seq: requestSeq() } : null,
+      mobileSidebarOpen: false,
+      mobileInspectorOpen: false,
+      ...(state.mobileInspectorOpen && !state.inspectorOpen
+        ? { inspectorRunId: "", inspectorTabRequest: null, focusedTool: null }
+        : {}),
+      stageOpen: false,
+      stageRunId: "",
+      stageBrowserId: "",
+      findPane: "",
+    }));
+  },
+  clearFocusedSiteFilter: () => set({ focusedSiteFilter: null }),
   openReview: (proposalId) =>
     set((state) => ({
       view: "review",
@@ -363,6 +385,27 @@ export const useUi = create<UiState>((set, get) => ({
         ? { inspectorRunId: "", inspectorTabRequest: null, focusedTool: null, focusedEvidence: null }
         : {}),
     })),
+  toggleInspectorAdaptive: () => {
+    const isCompact = typeof window !== "undefined" && window.matchMedia("(max-width: 1180px)").matches;
+    set((s) => {
+      if (isCompact) {
+        const nextOpen = !s.mobileInspectorOpen;
+        return {
+          mobileInspectorOpen: nextOpen,
+          ...(nextOpen
+            ? { stageOpen: false }
+            : { inspectorRunId: "", inspectorTabRequest: null, focusedTool: null, focusedEvidence: null }),
+        };
+      }
+      const nextOpen = !s.inspectorOpen || s.stageOpen;
+      return {
+        inspectorOpen: nextOpen,
+        ...(nextOpen
+          ? { stageOpen: false }
+          : { inspectorRunId: "", inspectorTabRequest: null, focusedTool: null, focusedEvidence: null }),
+      };
+    });
+  },
   openInspectorTab: (tab, runId) => {
     const isCompact = typeof window !== "undefined" && window.matchMedia("(max-width: 1180px)").matches;
     set((state) => {

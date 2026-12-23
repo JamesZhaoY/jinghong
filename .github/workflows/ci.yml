@@ -41,6 +41,9 @@ jobs:
       - name: node --check legacy entry
         run: node --check web/app.js
 
+      - name: Desktop clipboard shortcuts
+        run: node --test tests/desktop-shortcuts.test.mjs
+
   frontend:
     name: Frontend build
     runs-on: ubuntu-latest

@@ -6,7 +6,13 @@ const fs = require("fs");
 const PORT = 9333;
 const URL = process.argv[2] || "http://127.0.0.1:4180/";
 const OUT = process.argv[3] || ".shot2.png";
-const CHROME = "C:/Program Files/Google/Chrome/Application/chrome.exe";
+const CHROME =
+  process.env.CHROME_PATH ||
+  (process.platform === "darwin"
+    ? "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"
+    : process.platform === "win32"
+      ? "C:/Program Files/Google/Chrome/Application/chrome.exe"
+      : "/usr/bin/google-chrome");
 
 function get(path) {
   return new Promise((resolve, reject) => {
@@ -79,13 +85,18 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
     return r.result ? r.result.value : undefined;
   };
 
-  // Send a prompt through the real composer, exactly as a user would.
+  // Send a prompt through the real React composer, exactly as a user would.
   await evalJs(`
-    (() => {
-      const inp = document.getElementById("agentPromptInput");
-      inp.value = "演示：反查登录签名参数";
+    (async () => {
+      const inp = document.querySelector("textarea[data-composer]") || document.querySelector("textarea");
+      if (!inp) return false;
+      const setter = Object.getOwnPropertyDescriptor(window.HTMLTextAreaElement.prototype, "value").set;
+      setter.call(inp, "演示：反查登录签名参数");
       inp.dispatchEvent(new Event("input", { bubbles: true }));
-      document.getElementById("btnSendPrompt").click();
+      await new Promise((r) => setTimeout(r, 120));
+      const btn = document.querySelector('button[aria-label="发送"], button[aria-label="Send"], button[type="submit"]');
+      if (btn && !btn.disabled) btn.click();
+      else inp.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true }));
       return true;
     })()
   `);
@@ -93,10 +104,9 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
   await sleep(Number(process.env.WAIT || 6500));
 
   const state = await evalJs(`JSON.stringify({
-    tools: document.querySelectorAll('#chatStream .tool').length,
-    turns: document.querySelectorAll('#chatStream .turn').length,
-    subbar: (document.getElementById('threadMetaCounter')||{}).textContent,
-    state: (document.getElementById('runStateLabel')||{}).textContent,
+    view: document.documentElement.dataset.view || "",
+    textLen: (document.body.innerText || "").length,
+    buttons: document.querySelectorAll("button").length,
     errs: window.__demoErrors || []
   })`);
   console.log("STATE:", state);

@@ -132,6 +132,7 @@ export interface RunSlice {
   lastBudgetMessage?: string;
   stopReason?: StopReasonInfo | null;
   toolCallsCount: number;
+  toolsRevision?: number;
   usage: RunUsageState;
   status: RunStatus;
   startedAt: number;
@@ -234,6 +235,7 @@ export const emptySlice = (): RunSlice => ({
   lastBudgetMessage: "",
   stopReason: null,
   toolCallsCount: 0,
+  toolsRevision: 0,
   usage: emptyUsage(),
   status: "idle",
   startedAt: 0,

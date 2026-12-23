@@ -192,6 +192,7 @@ export interface AccountsPayload {
 export function loadAccounts(params: {
   search?: string;
   source?: string;
+  status?: string;
   tagIds?: string[];
   excludeTagIds?: string[];
   limit?: number;
@@ -200,11 +201,16 @@ export function loadAccounts(params: {
   const qs = new URLSearchParams();
   if (params.search) qs.set("search", params.search);
   if (params.source) qs.set("source", params.source);
+  if (params.status) qs.set("status", params.status);
   if (params.tagIds && params.tagIds.length > 0) qs.set("tag_ids", params.tagIds.join(","));
   if (params.excludeTagIds && params.excludeTagIds.length > 0) qs.set("exclude_tag_ids", params.excludeTagIds.join(","));
   qs.set("limit", String(params.limit ?? 200));
   qs.set("offset", String(params.offset ?? 0));
   return get<AccountsPayload>(`/api/mail/accounts?${qs.toString()}`);
+}
+
+export function batchDeleteAccounts(emails: string[]) {
+  return post<{ deleted: number; requested: number }>("/api/mail/accounts/batch-delete", { emails });
 }
 
 export async function loadMailTags(): Promise<MailTag[]> {

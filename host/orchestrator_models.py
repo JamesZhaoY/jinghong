@@ -623,6 +623,8 @@ class ActiveRunState:
     # Set once per run after a finish_reason=length turn has been retried with a chunked-write
     # instruction. Without it the retry could itself truncate and loop forever.
     truncation_retried: bool = False
+    site_memory_digest_cache: str = ""
+    site_memory_prompt_fingerprint: str = ""
     # Token accounting across every LLM turn of this run. `usage` normalizes the four
     # protocols' differing field names; `calls` counts completed turns.
     usage_totals: dict[str, Any] = field(

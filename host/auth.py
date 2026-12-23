@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import hashlib
 import hmac
+import ipaddress
 import os
 import re
 import secrets
@@ -20,6 +21,7 @@ import threading
 import time
 from collections import deque
 from typing import Any, Iterable
+from urllib.parse import urlparse
 
 COOKIE_NAME = "jh_sid"
 SESSION_TTL = 7 * 24 * 3600
@@ -97,10 +99,29 @@ def verify_password(password: str, record: dict[str, Any]) -> bool:
 class LoginThrottle:
     """In-memory sliding-window failure counter keyed by client identity."""
 
+    _MAX_KEYS = 4096
+
     def __init__(self) -> None:
         self._lock = threading.Lock()
         self._failures: dict[str, deque[float]] = {}
         self._locked_until: dict[str, float] = {}
+
+    def _prune_unlocked(self, now: float) -> None:
+        if len(self._failures) <= self._MAX_KEYS and len(self._locked_until) <= self._MAX_KEYS:
+            return
+        for k in [key for key, until in self._locked_until.items() if until <= now]:
+            self._locked_until.pop(k, None)
+        for k in list(self._failures.keys()):
+            bucket = self._failures[k]
+            while bucket and now - bucket[0] > LOGIN_WINDOW:
+                bucket.popleft()
+            if not bucket:
+                self._failures.pop(k, None)
+        # Hard cap: drop oldest keys if still above ceiling (e.g., distributed spray).
+        while len(self._failures) > self._MAX_KEYS:
+            self._failures.pop(next(iter(self._failures)), None)
+        while len(self._locked_until) > self._MAX_KEYS:
+            self._locked_until.pop(next(iter(self._locked_until)), None)
 
     def locked_for(self, key: str) -> float:
         with self._lock:
@@ -114,6 +135,7 @@ class LoginThrottle:
     def record_failure(self, key: str) -> None:
         now = _now()
         with self._lock:
+            self._prune_unlocked(now)
             bucket = self._failures.setdefault(key, deque())
             bucket.append(now)
             while bucket and now - bucket[0] > LOGIN_WINDOW:
@@ -131,10 +153,24 @@ class LoginThrottle:
 class AuthManager:
     """Owns credentials, sessions and the request-level gate."""
 
+    _SESSION_CACHE_TTL = 30.0
+    _SESSION_CACHE_MAX = 512
+
     def __init__(self, store: Any) -> None:
         self.store = store
         self.throttle = LoginThrottle()
+        self._session_cache_lock = threading.Lock()
+        self._session_cache: dict[str, tuple[float, float]] = {}
+        self._session_cache_gen = 0
         self._ensure_secret()
+
+    def invalidate_session_cache(self, sid: str | None = None) -> None:
+        with self._session_cache_lock:
+            self._session_cache_gen += 1
+            if sid is None:
+                self._session_cache.clear()
+            else:
+                self._session_cache.pop(_sha256_hex(sid), None)
 
     # --- Secrets file (0600) -------------------------------------------------
 
@@ -230,6 +266,14 @@ class AuthManager:
             return False
         now = _now()
         sid_hash = _sha256_hex(sid)
+        with self._session_cache_lock:
+            gen_before = self._session_cache_gen
+            cached = self._session_cache.get(sid_hash)
+            if cached is not None:
+                cached_until, expires_at = cached
+                if now < cached_until and now < expires_at:
+                    return True
+                self._session_cache.pop(sid_hash, None)
         with self.store._lock, self.store._connect() as conn:
             row = conn.execute(
                 "SELECT expires_at, last_seen_at FROM auth_sessions WHERE sid_hash = ? AND revoked = 0",
@@ -237,13 +281,20 @@ class AuthManager:
             ).fetchone()
             if not row:
                 return False
-            if float(row["expires_at"]) <= now:
+            expires_at = float(row["expires_at"])
+            if expires_at <= now:
                 conn.execute("DELETE FROM auth_sessions WHERE sid_hash = ?", (sid_hash,))
                 return False
             if now - float(row["last_seen_at"]) > TOUCH_INTERVAL:
                 conn.execute(
                     "UPDATE auth_sessions SET last_seen_at = ? WHERE sid_hash = ?", (now, sid_hash)
                 )
+        with self._session_cache_lock:
+            # Skip populating cache if any revocation/invalidation raced with our DB read.
+            if self._session_cache_gen == gen_before:
+                if len(self._session_cache) >= self._SESSION_CACHE_MAX:
+                    self._session_cache.clear()
+                self._session_cache[sid_hash] = (min(now + self._SESSION_CACHE_TTL, expires_at), expires_at)
         return True
 
     def session_expiry(self, sid: str) -> float:
@@ -256,17 +307,22 @@ class AuthManager:
     def revoke_session(self, sid: str) -> None:
         with self.store._lock, self.store._connect() as conn:
             conn.execute("DELETE FROM auth_sessions WHERE sid_hash = ?", (_sha256_hex(sid),))
+        self.invalidate_session_cache(sid)
 
     def revoke_others(self, keep_sid: str) -> int:
         keep = _sha256_hex(keep_sid)
         with self.store._lock, self.store._connect() as conn:
             cur = conn.execute("DELETE FROM auth_sessions WHERE sid_hash != ?", (keep,))
-            return cur.rowcount
+            deleted = cur.rowcount
+        self.invalidate_session_cache()
+        return deleted
 
     def revoke_all(self) -> int:
         with self.store._lock, self.store._connect() as conn:
             cur = conn.execute("DELETE FROM auth_sessions")
-            return cur.rowcount
+            deleted = cur.rowcount
+        self.invalidate_session_cache()
+        return deleted
 
     def list_sessions(self) -> list[dict[str, Any]]:
         now = _now()
@@ -302,7 +358,9 @@ class AuthManager:
             cur = conn.execute(
                 "DELETE FROM auth_sessions WHERE substr(sid_hash, 1, ?) = ?", (len(prefix), prefix)
             )
-            return cur.rowcount
+            deleted = cur.rowcount
+        self.invalidate_session_cache()
+        return deleted
 
     # --- Request gate --------------------------------------------------------
 
@@ -359,19 +417,121 @@ class AuthManager:
         return target
 
 
+_DEFAULT_TRUSTED_PROXY_NETS = (
+    ipaddress.ip_network("127.0.0.0/8"),
+    ipaddress.ip_network("::1/128"),
+)
+
+
+def _trusted_proxy_networks() -> tuple[ipaddress.IPv4Network | ipaddress.IPv6Network, ...]:
+    raw = os.environ.get("JINGHONG_TRUSTED_PROXIES", "").strip()
+    if not raw:
+        return _DEFAULT_TRUSTED_PROXY_NETS
+    nets: list[ipaddress.IPv4Network | ipaddress.IPv6Network] = []
+    for part in raw.split(","):
+        item = part.strip()
+        if not item:
+            continue
+        try:
+            nets.append(ipaddress.ip_network(item, strict=False))
+        except ValueError:
+            continue
+    return tuple(nets) if nets else _DEFAULT_TRUSTED_PROXY_NETS
+
+
+def _is_trusted_proxy_host(host: str) -> bool:
+    clean = (host or "").strip()
+    if not clean:
+        return False
+    if clean in {"localhost", "testclient"}:
+        return True
+    try:
+        addr = ipaddress.ip_address(clean)
+    except ValueError:
+        return False
+    if isinstance(addr, ipaddress.IPv6Address) and addr.ipv4_mapped is not None:
+        addr = addr.ipv4_mapped
+    return any(addr in net for net in _trusted_proxy_networks())
+
+
+def _normalize_host_header(raw: str, *, default_port: int | None = None) -> tuple[str, int | None]:
+    text = (raw or "").strip().split(",", 1)[0].strip()
+    if not text:
+        return "", None
+    has_scheme = "://" in text
+    try:
+        parsed = urlparse(text if has_scheme else f"http://{text}")
+        host = (parsed.hostname or "").lower()
+        port = parsed.port
+    except ValueError:
+        return "", None
+    if port is None:
+        if has_scheme:
+            if parsed.scheme == "https":
+                port = 443
+            elif parsed.scheme == "http":
+                port = 80
+            else:
+                port = default_port
+        else:
+            port = default_port if default_port is not None else 80
+    return host, port
+
+
+def is_allowed_ws_origin(origin: str, host: str, forwarded_host: str = "", forwarded_proto: str = "") -> bool:
+    """Validate browser WebSocket `Origin` against request `Host` / `X-Forwarded-Host` to block CSWSH."""
+    clean_origin = (origin or "").strip()
+    if not clean_origin:
+        return True
+    try:
+        parsed = urlparse(clean_origin)
+        if parsed.scheme not in {"http", "https"} or not parsed.hostname:
+            return False
+        orig_host = parsed.hostname.lower()
+        orig_port = parsed.port or (443 if parsed.scheme == "https" else 80)
+    except ValueError:
+        return False
+    default_port = 443 if (forwarded_proto or "").strip().lower() == "https" else 80
+    candidates = []
+    for hdr in (forwarded_host, host):
+        h, p = _normalize_host_header(hdr, default_port=default_port)
+        if h:
+            candidates.append((h, p))
+    if not candidates:
+        return False
+    for cand_host, cand_port in candidates:
+        if orig_host == cand_host and (cand_port is None or orig_port == cand_port):
+            return True
+        # Behind TLS-terminating proxy where Host omits external port or differs on scheme default port
+        if orig_host == cand_host and orig_port in {80, 443} and cand_port in {80, 443}:
+            return True
+    return False
+
+
 def client_key(request: Any) -> str:
-    """Throttle key: real client IP when behind the reverse proxy, else the socket peer."""
-    fwd = ""
+    """Throttle key: walk X-Forwarded-For right-to-left only when peer is a trusted reverse proxy."""
+    peer = ""
     try:
-        fwd = request.headers.get("x-forwarded-for", "") or ""
+        peer = (request.client.host if request.client else "") or ""
     except Exception:
+        peer = ""
+    peer = peer.strip()
+    if peer and _is_trusted_proxy_host(peer):
         fwd = ""
-    if fwd:
-        return fwd.split(",")[0].strip()[:64]
-    try:
-        return (request.client.host if request.client else "") or "unknown"
-    except Exception:
-        return "unknown"
+        try:
+            fwd = request.headers.get("x-forwarded-for", "") or ""
+        except Exception:
+            fwd = ""
+        if fwd:
+            hops = [h.strip() for h in fwd.split(",") if h.strip()]
+            # Walk right-to-left: pick the first hop that is NOT a trusted proxy so a
+            # client cannot spoof an arbitrary leftmost X-Forwarded-For value.
+            for hop in reversed(hops):
+                if not _is_trusted_proxy_host(hop):
+                    return hop[:64]
+            if hops:
+                return hops[0][:64]
+    return (peer or "unknown")[:64]
 
 
 def request_ip(request: Any) -> str:

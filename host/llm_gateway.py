@@ -13,7 +13,9 @@ import asyncio
 import contextlib
 import contextvars
 import copy
+import hashlib
 import html
+import http.cookiejar
 import inspect
 import json
 import logging
@@ -23,6 +25,7 @@ import re
 import time
 import urllib.parse
 import uuid
+import weakref
 from dataclasses import dataclass, field
 from typing import Any, Awaitable, Callable
 
@@ -431,6 +434,66 @@ def _strip_endpoint_suffix(base_url: str) -> str:
     return b
 
 
+_ORIG_HTTPX_ASYNC_CLIENT = httpx.AsyncClient
+
+
+class _NoOpCookieJar(http.cookiejar.CookieJar):
+    """Cookie jar that never stores or replays Set-Cookie headers across pooled API calls."""
+
+    def extract_cookies(self, response: Any, request: Any) -> None:  # type: ignore[override]
+        return None
+
+    def add_cookie_header(self, request: Any) -> None:  # type: ignore[override]
+        return None
+
+
+class _PooledHttpEntry:
+    __slots__ = ("client", "in_use", "last_used", "pending_close")
+
+    def __init__(self, client: httpx.AsyncClient) -> None:
+        self.client = client
+        self.in_use = 0
+        self.last_used = time.monotonic()
+        self.pending_close = False
+
+
+class _TimeoutBoundClient:
+    """Thin per-request timeout facade over a shared pooled `httpx.AsyncClient`."""
+
+    __slots__ = ("_client", "_timeout")
+
+    def __init__(self, client: httpx.AsyncClient, timeout: float) -> None:
+        self._client = client
+        self._timeout = timeout
+
+    @property
+    def is_closed(self) -> bool:
+        return self._client.is_closed
+
+    @property
+    def cookies(self) -> httpx.Cookies:
+        return self._client.cookies
+
+    def get(self, url: str, **kwargs: Any):
+        kwargs.setdefault("timeout", self._timeout)
+        return self._client.get(url, **kwargs)
+
+    def post(self, url: str, **kwargs: Any):
+        kwargs.setdefault("timeout", self._timeout)
+        return self._client.post(url, **kwargs)
+
+    def request(self, method: str, url: str, **kwargs: Any):
+        kwargs.setdefault("timeout", self._timeout)
+        return self._client.request(method, url, **kwargs)
+
+    def stream(self, method: str, url: str, **kwargs: Any):
+        kwargs.setdefault("timeout", self._timeout)
+        return self._client.stream(method, url, **kwargs)
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._client, name)
+
+
 def _wants_stream_usage(provider: dict[str, Any]) -> bool:
     """Whether the provider should be asked to report token usage on streamed responses.
 
@@ -442,6 +505,43 @@ def _wants_stream_usage(provider: dict[str, Any]) -> bool:
     if isinstance(raw, bool):
         return raw
     return str(raw).strip().lower() not in ("0", "false", "no", "off")
+
+
+def _wants_prompt_cache(provider: dict[str, Any]) -> bool:
+    """Whether prompt caching hints (`cache_control` / `prompt_cache_key`) should be enabled."""
+    env_flag = os.environ.get("JINGHONG_PROMPT_CACHE", "").strip().lower()
+    if env_flag in ("0", "false", "no", "off"):
+        return False
+    raw = provider.get("prompt_cache")
+    if raw is None or raw == "":
+        return True
+    if isinstance(raw, bool):
+        return raw
+    return str(raw).strip().lower() not in ("0", "false", "no", "off")
+
+
+def _is_openai_cache_key_eligible(provider: dict[str, Any]) -> bool:
+    """Only emit `prompt_cache_key` for OpenAI endpoints/models or when explicitly opted in."""
+    if not _wants_prompt_cache(provider):
+        return False
+    raw = provider.get("prompt_cache")
+    if raw is True or str(raw or "").strip().lower() in ("1", "true", "yes", "on"):
+        return True
+    base = str(provider.get("base_url") or "").lower()
+    model = str(provider.get("model") or "").lower()
+    if "api.openai.com" in base:
+        return True
+    return bool(re.match(r"^(?:gpt-|o[134](?:[-.]|$)|codex)", model))
+
+
+def _is_cache_param_rejected(exc: Exception) -> bool:
+    if not isinstance(exc, LLMHTTPError) or exc.status_code not in (400, 422):
+        return False
+    msg = str(exc).lower()
+    return any(
+        tok in msg
+        for tok in ("prompt_cache_key", "cache_control", "unknown field", "extra_forbidden", "unrecognized request argument")
+    )
 
 
 class UnifiedLLMGateway:
@@ -456,6 +556,155 @@ class UnifiedLLMGateway:
         self.key_pool = _KeyRotationPool()
         self.watchdog: SystemWatchdog = watchdog if watchdog is not None else SystemWatchdog()
         self.diagnostics = diagnostics
+        self._http_clients: weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, dict[tuple[str, str], _PooledHttpEntry]] = weakref.WeakKeyDictionary()
+        self._http_pool_locks: weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, asyncio.Lock] = weakref.WeakKeyDictionary()
+        self._closing_clients: set[asyncio.Task[None]] = set()
+        self._cache_unsupported_endpoints: set[tuple[str, str]] = set()
+        self._static_outbound_clean: dict[tuple[Any, ...], Any] = {}
+
+    async def _close_client(self, client: httpx.AsyncClient) -> None:
+        try:
+            await client.aclose()
+        except Exception:
+            pass
+
+    async def _retire_client(self, client: httpx.AsyncClient) -> None:
+        task = asyncio.create_task(self._close_client(client))
+        self._closing_clients.add(task)
+        task.add_done_callback(self._closing_clients.discard)
+        await asyncio.shield(task)
+
+    async def aclose(self) -> None:
+        entries: list[_PooledHttpEntry] = []
+        for loop, pool in list(self._http_clients.items()):
+            lock = self._http_pool_locks.get(loop)
+            if lock is not None:
+                try:
+                    running = asyncio.get_running_loop()
+                except RuntimeError:
+                    running = None
+                if running is loop:
+                    async with lock:
+                        entries.extend(pool.values())
+                        pool.clear()
+                    continue
+            entries.extend(pool.values())
+            pool.clear()
+        self._http_clients.clear()
+        self._http_pool_locks.clear()
+        for entry in entries:
+            if entry.in_use > 0:
+                entry.pending_close = True
+                continue
+            try:
+                if not entry.client.is_closed:
+                    await entry.client.aclose()
+            except Exception:
+                pass
+
+    @staticmethod
+    def _provider_pool_scope(provider: dict[str, Any]) -> str:
+        pid = str(provider.get("id") or "").strip()
+        if pid:
+            return f"id:{pid}"
+        base = _strip_endpoint_suffix(str(provider.get("base_url") or ""))
+        name = str(provider.get("name") or "").strip()
+        proto = str(provider.get("protocol") or "").strip().lower()
+        return f"ep:{proto}|{base}|{name}"
+
+    @contextlib.asynccontextmanager
+    async def _acquire_client(self, provider: dict[str, Any], timeout: float):
+        """Reuse a loop-scoped pooled `httpx.AsyncClient` safely with coroutine locking, refcounting & cookie isolation."""
+        if httpx.AsyncClient is not _ORIG_HTTPX_ASYNC_CLIENT:
+            async with httpx.AsyncClient(**self._client_kwargs(provider, timeout)) as ephemeral:
+                yield ephemeral
+            return
+        proxy_url = _resolve_docker_host_url(str(provider.get("proxy_url") or ""))
+        scope_key = self._provider_pool_scope(provider)
+        loop = asyncio.get_running_loop()
+        pool_lock = self._http_pool_locks.get(loop)
+        if pool_lock is None:
+            pool_lock = asyncio.Lock()
+            self._http_pool_locks[loop] = pool_lock
+
+        key = (scope_key, proxy_url)
+        entry: _PooledHttpEntry | None = None
+        evicted_to_close: _PooledHttpEntry | None = None
+        use_ephemeral = False
+
+        async with pool_lock:
+            loop_pool = self._http_clients.get(loop)
+            if loop_pool is None:
+                loop_pool = {}
+                self._http_clients[loop] = loop_pool
+            entry = loop_pool.get(key)
+            if entry is not None and (entry.client.is_closed or entry.pending_close):
+                loop_pool.pop(key, None)
+                entry = None
+            if entry is None:
+                if len(loop_pool) >= 12:
+                    idle_candidates = [(k, e) for k, e in loop_pool.items() if e.in_use <= 0]
+                    if idle_candidates:
+                        evicted_key, evicted_entry = min(idle_candidates, key=lambda pair: pair[1].last_used)
+                        evicted_to_close = evicted_entry
+                    else:
+                        use_ephemeral = True
+                if not use_ephemeral:
+                    kw = self._client_kwargs(provider, 150.0)
+                    kw["cookies"] = _NoOpCookieJar()
+                    kw["limits"] = httpx.Limits(max_connections=64, max_keepalive_connections=20, keepalive_expiry=60.0)
+                    entry = _PooledHttpEntry(httpx.AsyncClient(**kw))
+                    if evicted_to_close is not None:
+                        loop_pool.pop(evicted_key, None)
+                    loop_pool[key] = entry
+            if not use_ephemeral and entry is not None:
+                entry.in_use += 1
+                entry.last_used = time.monotonic()
+
+        if use_ephemeral or entry is None:
+            # All pooled clients are actively in use: never tear down an in-flight client.
+            kw = self._client_kwargs(provider, timeout)
+            kw["cookies"] = _NoOpCookieJar()
+            async with httpx.AsyncClient(**kw) as ephemeral:
+                yield _TimeoutBoundClient(ephemeral, timeout)
+            return
+
+        try:
+            if evicted_to_close is not None and not evicted_to_close.client.is_closed:
+                await self._retire_client(evicted_to_close.client)
+            yield _TimeoutBoundClient(entry.client, timeout)
+        finally:
+            should_close = False
+            async with pool_lock:
+                entry.in_use = max(0, entry.in_use - 1)
+                entry.last_used = time.monotonic()
+                if entry.pending_close and entry.in_use == 0 and not entry.client.is_closed:
+                    should_close = True
+            if should_close:
+                await self._retire_client(entry.client)
+
+    def _current_prompt_cache_key(self, provider: dict[str, Any], *, protocol: str) -> str:
+        base = _strip_endpoint_suffix(str(provider.get("base_url") or ""))
+        if (base, protocol) in self._cache_unsupported_endpoints:
+            return ""
+        if not _is_openai_cache_key_eligible(provider):
+            return ""
+        explicit = str(provider.get("prompt_cache_key") or "").strip()
+        if explicit:
+            return explicit[:64]
+        scope = current_trace()
+        rid = str(getattr(scope, "run_id", "") or "").strip() if scope is not None else ""
+        if not rid:
+            return ""
+        return f"jh:{rid}"[:64]
+
+    def _can_use_anthropic_cache(self, provider: dict[str, Any], system_prompt: str, tools: list[dict[str, Any]]) -> bool:
+        if not _wants_prompt_cache(provider):
+            return False
+        base = _strip_endpoint_suffix(str(provider.get("base_url") or ""))
+        if (base, "anthropic_messages") in self._cache_unsupported_endpoints:
+            return False
+        return len(system_prompt) >= 2048 or len(tools) >= 4
 
     @contextlib.asynccontextmanager
     async def _diagnostics_call(
@@ -596,7 +845,7 @@ class UnifiedLLMGateway:
 
         sys_copy = str(system_prompt or "")
         msgs_copy = copy.deepcopy(messages)
-        tools_copy = copy.deepcopy(tools or [])
+        raw_tools = tools or []
         # Non-Anthropic protocols never send `thinking_blocks` on the wire; strip them
         # before outbound inspection so switching providers never bricks a session on
         # historical Anthropic signed thinking blocks.
@@ -605,16 +854,63 @@ class UnifiedLLMGateway:
                 if isinstance(m, dict) and "thinking_blocks" in m:
                     m.pop("thinking_blocks", None)
 
-        safe_bundle, _ = self.watchdog.inspect_outbound(
-            {"system_prompt": sys_copy, "messages": msgs_copy, "tools": tools_copy},
+        # Fast path: static system_prompt and immutable tool schemas do not change across turns.
+        # Once verified clean (zero findings) under the current scope secret fingerprint + watchdog config,
+        # skip re-deepcopying and regex-scanning ~73KB of static schema on every single LLM step.
+        wd_cfg = self.watchdog.get_config() if self.watchdog else None
+        store_ver = getattr(getattr(self.watchdog, "store", None), "secrets_version", None)
+        cache_eligible = bool(wd_cfg is not None and wd_cfg.mode != "audit")
+        sys_cached: str | None = None
+        tools_cached: list[dict[str, Any]] | None = None
+        sys_key: tuple[Any, ...] | None = None
+        tools_key: tuple[Any, ...] | None = None
+        if cache_eligible and wd_cfg is not None:
+            scope_fp = scope.secrets_fingerprint()
+            base_tag = (store_ver, wd_cfg.mode, bool(wd_cfg.redact_pii), scope_fp)
+            if sys_copy:
+                sys_digest = hashlib.sha256(sys_copy.encode("utf-8", errors="ignore")).hexdigest()
+                sys_key = ("sys", base_tag, sys_digest)
+                cached_val = self._static_outbound_clean.get(sys_key)
+                if isinstance(cached_val, str):
+                    sys_cached = cached_val
+            if raw_tools:
+                tools_digest = hashlib.sha256(
+                    json.dumps(raw_tools, sort_keys=True, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+                ).hexdigest()
+                tools_key = ("tools", base_tag, tools_digest)
+                cached_tools = self._static_outbound_clean.get(tools_key)
+                if isinstance(cached_tools, list):
+                    tools_cached = cached_tools
+
+        inspect_payload: dict[str, Any] = {"messages": msgs_copy}
+        if sys_cached is None:
+            inspect_payload["system_prompt"] = sys_copy
+        if tools_cached is None:
+            inspect_payload["tools"] = copy.deepcopy(raw_tools)
+
+        safe_bundle, findings = self.watchdog.inspect_outbound(
+            inspect_payload,
             scope=scope,
             target=f"{target}:{protocol}",
             field_path="request",
         )
+        safe_sys = sys_cached if sys_cached is not None else str(safe_bundle.get("system_prompt") or "")
+        safe_tools = tools_cached if tools_cached is not None else list(safe_bundle.get("tools") or [])
+
+        if cache_eligible:
+            sys_findings = [f for f in findings if str(getattr(f, "field_path", "") or "").startswith("request.system_prompt")]
+            tool_findings = [f for f in findings if str(getattr(f, "field_path", "") or "").startswith("request.tools")]
+            if len(self._static_outbound_clean) > 32:
+                self._static_outbound_clean.clear()
+            if sys_key is not None and sys_cached is None and not sys_findings and safe_sys == sys_copy:
+                self._static_outbound_clean[sys_key] = safe_sys
+            if tools_key is not None and tools_cached is None and not tool_findings:
+                self._static_outbound_clean[tools_key] = safe_tools
+
         return (
-            str(safe_bundle.get("system_prompt") or ""),
+            safe_sys,
             list(safe_bundle.get("messages") or []),
-            list(safe_bundle.get("tools") or []),
+            safe_tools,
             scope,
             owns_scope,
         )
@@ -662,7 +958,7 @@ class UnifiedLLMGateway:
         can_rotate = len(candidates) > 1
         last_exc: Exception | None = None
 
-        async with httpx.AsyncClient(**self._client_kwargs(prov, timeout)) as client:
+        async with self._acquire_client(prov, timeout) as client:
             for idx, api_key in enumerate(candidates):
                 try:
                     if protocol == "gemini_native":
@@ -896,7 +1192,7 @@ class UnifiedLLMGateway:
             target="complete",
         )
         try:
-            async with httpx.AsyncClient(**self._client_kwargs(prov, timeout)) as client:
+            async with self._acquire_client(prov, timeout) as client:
                 for idx, key in enumerate(candidates):
                     is_last = idx + 1 >= len(candidates)
                     retry_kw = {
@@ -926,6 +1222,29 @@ class UnifiedLLMGateway:
                         self.key_pool.mark_success(prov, key)
                         return res
                     except Exception as exc:
+                        if _is_cache_param_rejected(exc) and _wants_prompt_cache(attempt_prov):
+                            ep = (_strip_endpoint_suffix(str(prov.get("base_url") or "")), protocol)
+                            self._cache_unsupported_endpoints.add(ep)
+                            no_cache_prov = {**attempt_prov, "prompt_cache": False}
+                            try:
+                                if protocol == "openai_chat":
+                                    res = await self._call_openai_chat(
+                                        client, no_cache_prov, safe_sys, safe_msgs, safe_tools, **retry_kw
+                                    )
+                                elif protocol == "openai_responses":
+                                    res = await self._call_openai_responses(
+                                        client, no_cache_prov, safe_sys, safe_msgs, safe_tools, **retry_kw
+                                    )
+                                elif protocol == "anthropic_messages":
+                                    res = await self._call_anthropic(
+                                        client, no_cache_prov, safe_sys, safe_msgs, safe_tools, **retry_kw
+                                    )
+                                else:
+                                    raise exc
+                                self.key_pool.mark_success(prov, key)
+                                return res
+                            except Exception as fallback_exc:
+                                exc = fallback_exc
                         safe_exc = self._scrub_exc_with_scope(exc, candidates, active_scope)
                         last_exc = safe_exc
                         rotatable, code = _extract_rotatable_error(exc)
@@ -1013,7 +1332,7 @@ class UnifiedLLMGateway:
             target="stream_complete",
         )
         try:
-            async with httpx.AsyncClient(**self._client_kwargs(prov, timeout)) as client:
+            async with self._acquire_client(prov, timeout) as client:
                 for idx, key in enumerate(candidates):
                     is_last = idx + 1 >= len(candidates)
                     retry_kw = {
@@ -1059,6 +1378,29 @@ class UnifiedLLMGateway:
                         self.key_pool.mark_success(prov, key)
                         return res
                     except Exception as exc:
+                        if not emitted and _is_cache_param_rejected(exc) and _wants_prompt_cache(attempt_prov):
+                            ep = (_strip_endpoint_suffix(str(prov.get("base_url") or "")), protocol)
+                            self._cache_unsupported_endpoints.add(ep)
+                            no_cache_prov = {**attempt_prov, "prompt_cache": False}
+                            try:
+                                if protocol == "openai_chat":
+                                    res = await self._stream_openai_chat(
+                                        client, no_cache_prov, safe_sys, safe_msgs, safe_tools, text_cb, reason_cb, **retry_kw
+                                    )
+                                elif protocol == "openai_responses":
+                                    res = await self._stream_openai_responses(
+                                        client, no_cache_prov, safe_sys, safe_msgs, safe_tools, text_cb, reason_cb, **retry_kw
+                                    )
+                                elif protocol == "anthropic_messages":
+                                    res = await self._stream_anthropic(
+                                        client, no_cache_prov, safe_sys, safe_msgs, safe_tools, text_cb, reason_cb, **retry_kw
+                                    )
+                                else:
+                                    raise exc
+                                self.key_pool.mark_success(prov, key)
+                                return res
+                            except Exception as fallback_exc:
+                                exc = fallback_exc
                         safe_exc = self._scrub_exc_with_scope(exc, candidates, active_scope)
                         last_exc = safe_exc
                         if emitted:
@@ -1190,7 +1532,7 @@ class UnifiedLLMGateway:
         )
         safe_user_prompt = str((safe_msgs[0] or {}).get("content") if safe_msgs else user_prompt)
         try:
-            async with httpx.AsyncClient(**self._client_kwargs(prov, timeout)) as client:
+            async with self._acquire_client(prov, timeout) as client:
                 for idx, key in enumerate(candidates):
                     is_last = idx + 1 >= len(candidates)
                     retry_kw = {
@@ -1198,7 +1540,7 @@ class UnifiedLLMGateway:
                         "max_attempts": (min(max_attempts, 2) if is_last else 1) if has_key_pool else max_attempts,
                         "base_delay": base_delay,
                     }
-                    attempt_prov = {**prov, "api_key": key}
+                    attempt_prov = {**prov, "api_key": key, "prompt_cache": False}
                     try:
                         if protocol == "openai_chat":
                             url, headers, body = self._build_openai_chat_request(
@@ -1417,6 +1759,10 @@ class UnifiedLLMGateway:
         effort = self._normalize_reasoning_effort(provider)
         if effort:
             body["reasoning_effort"] = "none" if effort == "off" else effort
+        if len(system_prompt) >= 2048 or len(tools) >= 4:
+            cache_key = self._current_prompt_cache_key(provider, protocol="openai_chat")
+            if cache_key:
+                body["prompt_cache_key"] = cache_key
         return url, headers, body
 
     @staticmethod
@@ -1644,6 +1990,10 @@ class UnifiedLLMGateway:
         effort = self._normalize_reasoning_effort(provider)
         if effort:
             body["reasoning"] = {"effort": "none" if effort == "off" else effort}
+        if len(system_prompt) >= 2048 or len(tools) >= 4:
+            cache_key = self._current_prompt_cache_key(provider, protocol="openai_responses")
+            if cache_key:
+                body["prompt_cache_key"] = cache_key
         return url, headers, body
 
     @staticmethod
@@ -1842,7 +2192,9 @@ class UnifiedLLMGateway:
                     {"type": "image", "source": {"type": "base64", "media_type": mime, "data": b64}}
                     for mime, b64 in user_imgs
                 ]
-                user_blocks.append({"type": "text", "text": str(m.get("content") or "")})
+                user_text = str(m.get("content") or "")
+                if user_text or not user_blocks:
+                    user_blocks.append({"type": "text", "text": user_text})
                 if anth_msgs and anth_msgs[-1]["role"] == "user" and isinstance(anth_msgs[-1]["content"], list):
                     anth_msgs[-1]["content"].extend(user_blocks)
                 else:
@@ -1892,6 +2244,7 @@ class UnifiedLLMGateway:
                 else:
                     anth_msgs.append({"role": "user", "content": [tr_block]})
 
+        use_cache = self._can_use_anthropic_cache(provider, system_prompt, tools)
         body: dict[str, Any] = {
             "model": provider["model"],
             "max_tokens": resolve_max_tokens(provider),
@@ -1900,9 +2253,18 @@ class UnifiedLLMGateway:
         if stream:
             body["stream"] = True
         if system_prompt:
-            body["system"] = system_prompt
+            if use_cache:
+                body["system"] = [
+                    {
+                        "type": "text",
+                        "text": system_prompt,
+                        "cache_control": {"type": "ephemeral"},
+                    }
+                ]
+            else:
+                body["system"] = system_prompt
         if tools:
-            body["tools"] = [
+            anth_tools: list[dict[str, Any]] = [
                 {
                     "name": t["name"],
                     "description": t.get("description", ""),
@@ -1910,6 +2272,35 @@ class UnifiedLLMGateway:
                 }
                 for t in tools
             ]
+            if use_cache and anth_tools:
+                anth_tools[-1]["cache_control"] = {"type": "ephemeral"}
+            body["tools"] = anth_tools
+        if use_cache and len(anth_msgs) >= 2:
+            for msg in reversed(anth_msgs[:-1] if len(anth_msgs) >= 3 else anth_msgs):
+                if msg.get("role") != "user":
+                    continue
+                content = msg.get("content")
+                if isinstance(content, str) and content.strip():
+                    msg["content"] = [
+                        {"type": "text", "text": content, "cache_control": {"type": "ephemeral"}}
+                    ]
+                    break
+                if isinstance(content, list) and content:
+                    tagged = False
+                    for idx in range(len(content) - 1, -1, -1):
+                        blk = content[idx]
+                        if not isinstance(blk, dict):
+                            continue
+                        btype = blk.get("type")
+                        if btype == "text" and not str(blk.get("text") or "").strip():
+                            continue
+                        if btype == "tool_result" and not blk.get("content"):
+                            continue
+                        content[idx] = {**blk, "cache_control": {"type": "ephemeral"}}
+                        tagged = True
+                        break
+                    if tagged:
+                        break
         effort = self._normalize_reasoning_effort(provider)
         model_id = str(provider.get("model") or "").strip().lower()
         is_adaptive_claude = bool(

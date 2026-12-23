@@ -17,6 +17,7 @@ Format ``jhbak1:<base64(salt_16 ‖ nonce_16 ‖ ciphertext ‖ hmac_sha256_32)>
 from __future__ import annotations
 
 import base64
+import contextlib
 import copy
 import errno
 import hashlib
@@ -1191,13 +1192,18 @@ def import_encrypted_backup(
     restored_ids: dict[str, list[str]] = {k: [] for k in restored}
     conflicts: list[dict[str, Any]] = []
 
-    with store._lock:
+    with store._lock, contextlib.ExitStack() as restore:
         if not os.access(str(store.data_dir), os.W_OK | os.X_OK):
             raise BackupRestoreError("数据目录无写入权限，恢复已中止")
         if store.db_path.exists() and not os.access(str(store.db_path), os.W_OK):
             raise BackupRestoreError("数据库文件只读，恢复已中止")
         if store.secrets_path.exists() and not os.access(str(store.secrets_path), os.W_OK):
             raise BackupRestoreError("密钥存储文件只读，恢复已中止")
+
+        try:
+            restore.enter_context(store.suspend_connections_for_swap())
+        except TimeoutError as exc:
+            raise BackupRestoreError(str(exc)) from exc
 
         now = time.time()
         snap_dir = store.data_dir / "backup_snapshots"
@@ -2533,6 +2539,7 @@ def import_encrypted_backup(
 
             # --- 10. Atomic Switch with Automatic Snapshot Rollback ---
             secrets_tmp_path = store.data_dir / f".secrets.restore_{uuid.uuid4().hex[:10]}.tmp"
+            restore.callback(secrets_tmp_path.unlink, missing_ok=True)
             fd = os.open(str(secrets_tmp_path), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
             with os.fdopen(fd, "w", encoding="utf-8") as sf:
                 json.dump(staged_secrets, sf, ensure_ascii=False, indent=2)
@@ -2541,14 +2548,22 @@ def import_encrypted_backup(
 
             db_switched = False
             secrets_switched = False
+            if hasattr(store, "reset_connections"):
+                store.reset_connections()
             try:
                 _atomic_replace_sqlite(stage_db_path, store.db_path)
                 db_switched = True
                 os.replace(str(secrets_tmp_path), str(store.secrets_path))
                 secrets_switched = True
                 os.chmod(store.secrets_path, 0o600)
+                if hasattr(store, "reset_connections"):
+                    store.reset_connections()
+                if hasattr(store, "bump_secrets_version"):
+                    store.bump_secrets_version()
             except BaseException as switch_exc:
                 rollback_errors: list[str] = []
+                if hasattr(store, "reset_connections"):
+                    store.reset_connections()
                 if db_switched:
                     try:
                         _atomic_replace_sqlite(snap_db_path, store.db_path, keep_src=True)
@@ -2559,6 +2574,10 @@ def import_encrypted_backup(
                         _atomic_copy_file_0600(snap_secrets_path, store.secrets_path)
                     except Exception as rb_sec_exc:
                         rollback_errors.append(f"secrets: {rb_sec_exc}")
+                if hasattr(store, "reset_connections"):
+                    store.reset_connections()
+                if hasattr(store, "bump_secrets_version"):
+                    store.bump_secrets_version()
                 if rollback_errors:
                     raise BackupRestoreError(
                         f"原子切换恢复数据失败，且自动回滚出现异常（快照 {snap_id}）：{switch_exc}；回滚错误：{'; '.join(rollback_errors)}"
@@ -2566,8 +2585,6 @@ def import_encrypted_backup(
                 raise BackupRestoreError(
                     f"原子切换恢复数据失败，已自动回滚至恢复前快照（{snap_id}）：{switch_exc}"
                 ) from switch_exc
-            finally:
-                secrets_tmp_path.unlink(missing_ok=True)
         except (ValueError, BackupRestoreError):
             raise
         except Exception as exc:

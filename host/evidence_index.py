@@ -428,6 +428,9 @@ class EvidenceCenter:
         return raw
 
     def _known_secret_pairs(self) -> list[tuple[str, str]]:
+        strict_getter = getattr(self.store, "require_redaction_pairs", None)
+        if callable(strict_getter):
+            return strict_getter()
         pairs: list[tuple[str, str]] = []
         for method_name in ("get_vault_secret_pairs", "get_provider_secret_pairs"):
             getter = getattr(self.store, method_name, None)
@@ -843,6 +846,8 @@ class EvidenceCenter:
         limit: int = 100,
         offset: int = 0,
         include_expired: bool = False,
+        *,
+        for_archive: bool = False,
     ) -> dict[str, Any]:
         rid = self._validate_run_id(run_id)
         self._sync_run(rid)
@@ -862,7 +867,8 @@ class EvidenceCenter:
         except (TypeError, ValueError):
             start = 0
         try:
-            span = 100 if limit is None else max(0, min(int(limit), _MAX_LIST_LIMIT))
+            cap = 10000 if for_archive else _MAX_LIST_LIMIT
+            span = 100 if limit is None else max(0, min(int(limit), cap))
         except (TypeError, ValueError):
             span = 100
         page_rows = matched[start : start + span]

@@ -395,3 +395,16 @@ class SourceRunPayload(BaseModel):
     timeout_sec: float = 300.0
     vault_ids: list[str] = Field(default_factory=list)
     auto_save_vault: bool = False
+
+
+class VaultBatchIdsPayload(BaseModel):
+    ids: list[str] = Field(default_factory=list)
+
+
+class VaultBatchStatusPayload(BaseModel):
+    ids: list[str] = Field(default_factory=list)
+    status: Literal["active", "review", "expired"]
+
+
+class MailAccountsBatchDeletePayload(BaseModel):
+    emails: list[str] = Field(default_factory=list)

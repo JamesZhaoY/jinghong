@@ -1,6 +1,7 @@
 import { tr } from "@/i18n";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
+  Archive,
   ChevronLeft,
   Copy,
   Download,
@@ -17,6 +18,7 @@ import { copyText, fmtBytes, fmtDay, fmtTime } from "@/lib/format";
 import { Markdown } from "@/chat/markdown";
 import {
   cleanup,
+  downloadArchive,
   downloadFile,
   listDir,
   readFile,
@@ -88,6 +90,7 @@ export function SpaceView() {
   const [error, setError] = useState("");
   const [filter, setFilter] = useState("");
   const [cleanScope, setCleanScope] = useState<CleanScope>("tmp");
+  const [archivingPath, setArchivingPath] = useState("");
   const requestId = useRef(0);
   const { confirm, confirmNode } = useConfirm();
 
@@ -151,6 +154,32 @@ export function SpaceView() {
       saveBlob(await downloadFile(entry.path), entry.name);
     } catch (err) {
       toast(err instanceof Error ? err.message : tr("下载失败"), true);
+    }
+  }
+
+  async function downloadZip(targetPath: string, nameHint: string) {
+    if (archivingPath) return;
+    setArchivingPath(targetPath);
+    try {
+      const cleanName = (nameHint || "archive").replace(/[^\w.\-]+/g, "_") || "archive";
+      const result = await downloadArchive(targetPath);
+      saveBlob(result.blob, `${cleanName}.zip`);
+      if (result.truncated) {
+        toast(
+          tr(
+            "已下载 {0}.zip（因体积或数量限制跳过 {1} 个文件，详情见压缩包内 ARCHIVE_MANIFEST_WARNINGS.txt）",
+            cleanName,
+            result.skippedCount,
+          ),
+          true,
+        );
+      } else {
+        toast(tr("已打包下载 {0}.zip", cleanName));
+      }
+    } catch (err) {
+      toast(err instanceof Error ? err.message : tr("打包下载失败"), true);
+    } finally {
+      setArchivingPath("");
     }
   }
 
@@ -283,6 +312,17 @@ export function SpaceView() {
             aria-label={tr("过滤当前目录")}
           />
           <span className="text-[10px] text-tx3">{tr("{0} 项", entries.length)}</span>
+          {listing?.is_dir && listing.path !== "/sandbox" && (
+            <Button
+              size="sm"
+              className="ml-auto"
+              disabled={Boolean(archivingPath)}
+              onClick={() => void downloadZip(listing.path, crumbs[crumbs.length - 1] || "sandbox")}
+            >
+              <Archive size={13} strokeWidth={1.7} />
+              {archivingPath === listing.path ? tr("打包中…") : tr("打包下载当前目录 (.zip)")}
+            </Button>
+          )}
         </div>
 
         <div className="min-w-0 overflow-auto rounded-[9px] border border-line bg-panel lg:max-h-[66dvh]">
@@ -332,7 +372,15 @@ export function SpaceView() {
                   </td>
                   <td className="px-3 py-2">
                     <div className="flex justify-end gap-0.5" onClick={(e) => e.stopPropagation()}>
-                      {!entry.is_dir && (
+                      {entry.is_dir ? (
+                        <IconButton
+                          label={tr("打包下载 {0}.zip", entry.name)}
+                          disabled={Boolean(archivingPath)}
+                          onClick={() => void downloadZip(entry.path, entry.name)}
+                        >
+                          <Archive size={13} strokeWidth={1.7} />
+                        </IconButton>
+                      ) : (
                         <IconButton label={tr("下载 {0}", entry.name)} onClick={() => void download(entry)}>
                           <Download size={13} strokeWidth={1.7} />
                         </IconButton>

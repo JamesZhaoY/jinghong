@@ -226,7 +226,10 @@ export function RuntimesTab() {
   }, [load, loadChangelog, syncShared]);
 
   useEffect(() => {
-    const timer = window.setInterval(() => void load(), anyRunning ? 2_000 : 15_000);
+    const timer = window.setInterval(() => {
+      if (typeof document !== "undefined" && document.hidden) return;
+      void load();
+    }, anyRunning ? 2_000 : 15_000);
     return () => window.clearInterval(timer);
   }, [load, anyRunning]);
 

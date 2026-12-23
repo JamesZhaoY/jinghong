@@ -958,7 +958,22 @@ export function Composer({ runId, draftKey, folderId, text, setText, onStart }: 
                     </button>
                   );
                 })}
-                {!providers.length && <p className="px-2 py-3 text-[10.5px] text-tx3">{tr("请先在系统设置中配置模型供应商。")}</p>}
+                {!providers.length && (
+                  <div className="flex flex-col items-start gap-1.5 px-2 py-2.5">
+                    <p className="text-[10.5px] text-tx3">{tr("请先在系统设置中配置模型供应商。")}</p>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setProviderOpen(false);
+                        useUi.getState().setSettingsTab("providers");
+                        useUi.getState().setView("settings");
+                      }}
+                      className="rounded-md bg-accent px-2.5 py-1 text-[10.5px] font-medium text-[color:var(--accent-fg)] hover:brightness-105"
+                    >
+                      {tr("前往配置模型")}
+                    </button>
+                  </div>
+                )}
               </div>,
               document.body
             )}

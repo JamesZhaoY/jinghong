@@ -826,6 +826,7 @@ class MaildeskScopedGateway:
         self,
         search: str = "",
         source: str = "",
+        status: str = "",
         limit: int = 100,
         offset: int = 0,
         tag_ids: list[str] | None = None,
@@ -833,6 +834,7 @@ class MaildeskScopedGateway:
     ) -> dict[str, Any]:
         q = search.strip().lower()
         src_filter = source.strip().lower()
+        st_filter = status.strip().lower()
         clauses: list[str] = []
         params: list[Any] = []
         if q:
@@ -844,6 +846,15 @@ class MaildeskScopedGateway:
             clauses.append("a.source = 'icloud'")
         elif src_filter in ("domain", "cf_temp_email", "cloudflare"):
             clauses.append("a.source = 'domain'")
+        if st_filter == "ready":
+            clauses.append("LOWER(a.status) = 'ready' AND COALESCE(a.has_token, 1) = 1")
+        elif st_filter == "missing_token":
+            clauses.append("COALESCE(a.has_token, 1) = 0")
+        elif st_filter == "invalid":
+            clauses.append("(LOWER(a.status) != 'ready' OR COALESCE(a.last_error, '') != '')")
+        elif st_filter:
+            clauses.append("LOWER(a.status) = ?")
+            params.append(st_filter)
 
         with self.store._lock, self.store._connect() as conn:
             resolved_inc = self.store.resolve_mail_tag_ids(tag_ids, conn=conn) if tag_ids else []

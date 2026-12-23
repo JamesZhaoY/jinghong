@@ -1,12 +1,12 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useState } from "react";
 import { useUi } from "@/stores/ui";
 
 interface HighlighterLike {
-  codeToHtml: (code: string, opts: { lang: string; theme: string }) => string;
+  renderAsync: (code: string, opts: { lang: string; theme: string }) => Promise<string>;
 }
 
 const MAX_CACHE = 200;
-const cache = new Map<string, string>();
+const cache = new Map<string, { code: string; html: string }>();
 
 let loader: Promise<HighlighterLike> | null = null;
 
@@ -25,6 +25,7 @@ type GrammarModule = { default: unknown };
 
 const GRAMMARS: Record<string, () => Promise<GrammarModule>> = {
   javascript: () => import("shiki/langs/javascript.mjs"),
+  typescript: () => import("shiki/langs/typescript.mjs"),
   json: () => import("shiki/langs/json.mjs"),
   python: () => import("shiki/langs/python.mjs"),
   bash: () => import("shiki/langs/bash.mjs"),
@@ -32,6 +33,15 @@ const GRAMMARS: Record<string, () => Promise<GrammarModule>> = {
   markdown: () => import("shiki/langs/markdown.mjs"),
   html: () => import("shiki/langs/html.mjs"),
 };
+
+function fnv1aHash(str: string): string {
+  let h = 0x811c9dc5;
+  for (let i = 0; i < str.length; i += 1) {
+    h ^= str.charCodeAt(i);
+    h = Math.imul(h, 0x01000193);
+  }
+  return (h >>> 0).toString(36);
+}
 
 async function loadHighlighter(): Promise<HighlighterLike> {
   if (!loader) {
@@ -70,23 +80,25 @@ async function loadHighlighter(): Promise<HighlighterLike> {
       };
 
       return {
-        codeToHtml: (code, opts) => {
+        renderAsync: async (code: string, opts: { lang: string; theme: string }): Promise<string> => {
           const lang = witness(normLang(opts.lang));
           const theme = opts.theme;
-          const key = `${theme}|${lang}|${code.length}|${code.slice(0, 48)}`;
+          const key = `${theme}|${lang}|${code.length}|${fnv1aHash(code)}`;
           const hit = cache.get(key);
-          if (hit) return hit;
+          if (hit && hit.code === code) return hit.html;
           if (!loaded.has(lang)) {
-            void warm(lang).catch(() => {});
-            return "";
+            await warm(lang);
           }
           const html = hl.codeToHtml(code, { lang, theme });
           if (cache.size > MAX_CACHE) cache.clear();
-          cache.set(key, html);
+          cache.set(key, { code, html });
           return html;
         },
       };
-    })();
+    })().catch((err) => {
+      loader = null;
+      throw err;
+    });
   }
   return loader;
 }
@@ -99,30 +111,21 @@ export default function CodeBlock({ code, lang }: { code: string; lang: string }
   const uiTheme = useUi((s) => s.theme);
   const [html, setHtml] = useState("");
   const [failed, setFailed] = useState(false);
-  const timer = useRef<number | undefined>(undefined);
 
   useEffect(() => {
     let alive = true;
     const theme = uiTheme === "light" ? "github-light" : "github-dark";
-    const render = () => {
-      loadHighlighter()
-        .then((hl) => {
-          if (!alive) return;
-          const out = hl.codeToHtml(code, { lang, theme });
-          if (!out) {
-            timer.current = window.setTimeout(render, 120);
-            return;
-          }
-          setHtml(out);
-        })
-        .catch(() => {
-          if (alive) setFailed(true);
-        });
-    };
-    render();
+    setFailed(false);
+    loadHighlighter()
+      .then((hl) => hl.renderAsync(code, { lang, theme }))
+      .then((out) => {
+        if (alive && out) setHtml(out);
+      })
+      .catch(() => {
+        if (alive) setFailed(true);
+      });
     return () => {
       alive = false;
-      if (timer.current) window.clearTimeout(timer.current);
     };
   }, [code, lang, uiTheme]);
 

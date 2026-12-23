@@ -3,17 +3,66 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import hashlib
 import hmac
+import http.cookiejar
 import os
 import secrets
 import time
 import uuid
+import weakref
 from typing import Any
 
 import httpx
 
 from .state_db import PROJECT_ROOT, HostStateStore
+
+_ORIG_HTTPX_ASYNC_CLIENT = httpx.AsyncClient
+
+
+class _NoOpCookieJar(http.cookiejar.CookieJar):
+    def extract_cookies(self, response: Any, request: Any) -> None:  # type: ignore[override]
+        return None
+
+    def add_cookie_header(self, request: Any) -> None:  # type: ignore[override]
+        return None
+
+
+class _PooledGatewayClient:
+    __slots__ = ("client", "in_use", "pending_close")
+
+    def __init__(self, client: httpx.AsyncClient) -> None:
+        self.client = client
+        self.in_use = 0
+        self.pending_close = False
+
+
+class _TimeoutBoundGatewayClient:
+    __slots__ = ("_client", "_timeout")
+
+    def __init__(self, client: httpx.AsyncClient, timeout: float) -> None:
+        self._client = client
+        self._timeout = timeout
+
+    @property
+    def is_closed(self) -> bool:
+        return self._client.is_closed
+
+    def get(self, url: str, **kwargs: Any):
+        kwargs.setdefault("timeout", self._timeout)
+        return self._client.get(url, **kwargs)
+
+    def post(self, url: str, **kwargs: Any):
+        kwargs.setdefault("timeout", self._timeout)
+        return self._client.post(url, **kwargs)
+
+    def request(self, method: str, url: str, **kwargs: Any):
+        kwargs.setdefault("timeout", self._timeout)
+        return self._client.request(method, url, **kwargs)
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._client, name)
 
 GHOSTPROXIES_GATEWAY_HOST = "gate.ghostproxies.net"
 GHOSTPROXIES_SOCKS_PORT = 1080
@@ -45,6 +94,59 @@ class DockerSandboxManager:
         self._probe_total = 0
         self._reserved_slots: set[int] = set()
         self._slot_lock = asyncio.Lock()
+        self._http_clients: weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, _PooledGatewayClient] = weakref.WeakKeyDictionary()
+        self._http_pool_locks: weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, asyncio.Lock] = weakref.WeakKeyDictionary()
+
+    async def aclose(self) -> None:
+        entries = list(self._http_clients.values())
+        self._http_clients.clear()
+        self._http_pool_locks.clear()
+        for entry in entries:
+            if entry.in_use > 0:
+                entry.pending_close = True
+                continue
+            try:
+                if not entry.client.is_closed:
+                    await entry.client.aclose()
+            except Exception:
+                pass
+
+    @contextlib.asynccontextmanager
+    async def _acquire_http_client(self, timeout: float):
+        if httpx.AsyncClient is not _ORIG_HTTPX_ASYNC_CLIENT:
+            async with httpx.AsyncClient(timeout=timeout, trust_env=False) as ephemeral:
+                yield ephemeral
+            return
+        loop = asyncio.get_running_loop()
+        pool_lock = self._http_pool_locks.get(loop)
+        if pool_lock is None:
+            pool_lock = asyncio.Lock()
+            self._http_pool_locks[loop] = pool_lock
+        async with pool_lock:
+            entry = self._http_clients.get(loop)
+            if entry is None or entry.client.is_closed or entry.pending_close:
+                client = httpx.AsyncClient(
+                    timeout=30.0,
+                    trust_env=False,
+                    cookies=_NoOpCookieJar(),
+                    limits=httpx.Limits(max_connections=64, max_keepalive_connections=32, keepalive_expiry=60.0),
+                )
+                entry = _PooledGatewayClient(client)
+                self._http_clients[loop] = entry
+            entry.in_use += 1
+        try:
+            yield _TimeoutBoundGatewayClient(entry.client, timeout)
+        finally:
+            should_close = False
+            async with pool_lock:
+                entry.in_use = max(0, entry.in_use - 1)
+                if entry.pending_close and entry.in_use == 0 and not entry.client.is_closed:
+                    should_close = True
+            if should_close:
+                try:
+                    await entry.client.aclose()
+                except Exception:
+                    pass
 
     def _load_or_create_token(self) -> str:
         env_tok = os.environ.get("WORKBENCH_INTERNAL_TOKEN", "").strip()
@@ -103,7 +205,7 @@ class DockerSandboxManager:
 
     async def health(self) -> dict[str, Any]:
         try:
-            async with httpx.AsyncClient(timeout=5.0, trust_env=False) as client:
+            async with self._acquire_http_client(5.0) as client:
                 r = await client.get(f"{self.gateway_url}/health", headers=self.auth_headers)
                 if r.status_code == 200:
                     return {"online": True, **r.json()}
@@ -121,7 +223,7 @@ class DockerSandboxManager:
         timeout: float = 120.0,
     ) -> dict[str, Any]:
         url = f"{self.gateway_url}/{path.lstrip('/')}"
-        async with httpx.AsyncClient(timeout=timeout, trust_env=False) as client:
+        async with self._acquire_http_client(timeout) as client:
             resp = await client.request(
                 method,
                 url,

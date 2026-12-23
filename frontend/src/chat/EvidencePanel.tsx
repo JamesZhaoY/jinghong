@@ -1,5 +1,5 @@
 import { tr } from "@/i18n";
-import { useLocale } from "@/i18n/locale";
+import { useLocaleKey } from "@/i18n/locale";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   AlertTriangle,
@@ -36,6 +36,7 @@ import { Dialog } from "@/components/ui/Dialog";
 import { TextDiffView } from "@/components/TextDiffView";
 import { toast } from "@/stores/toast";
 import { useUi } from "@/stores/ui";
+import { getEmptyEvidenceDraft, useDrafts } from "@/stores/drafts";
 import { useEvents } from "@/stores/events";
 import { fmtDay, fmtTime } from "@/lib/format";
 import { toolMeta } from "./toolMeta";
@@ -212,7 +213,7 @@ function EvidenceDetailBox({
 }
 
 export function EvidencePanel({ runId }: { runId: string }) {
-  const locale = useLocale();
+  const locale = useLocaleKey();
   const runStatus = useEvents((state) => state.byRun[runId]?.status);
   const focusedEvidence = useUi((state) => state.focusedEvidence);
   const clearFocusedEvidence = useUi((state) => state.clearFocusedEvidence);
@@ -229,9 +230,10 @@ export function EvidencePanel({ runId }: { runId: string }) {
   const [selectedIds, setSelectedIds] = useState<string[]>([]);
   const [dirty, setDirty] = useState(false);
   const dirtyRef = useRef(false);
-  const [queryInput, setQueryInput] = useState("");
-  const [query, setQuery] = useState("");
-  const [kind, setKind] = useState("");
+  const initialDraft = useDrafts.getState().evidenceByRun[runId] ?? getEmptyEvidenceDraft();
+  const [queryInput, setQueryInput] = useState(() => initialDraft.query);
+  const [query, setQuery] = useState(() => initialDraft.query.trim());
+  const [kind, setKind] = useState(() => initialDraft.kind);
   const [knownKinds, setKnownKinds] = useState<string[]>([]);
   const [offset, setOffset] = useState(0);
   const [loading, setLoading] = useState(false);
@@ -244,8 +246,8 @@ export function EvidencePanel({ runId }: { runId: string }) {
   const [detail, setDetail] = useState<DetailState | null>(null);
 
   const [retainBusy, setRetainBusy] = useState("");
-  const [compareLeft, setCompareLeft] = useState("");
-  const [compareRight, setCompareRight] = useState("");
+  const [compareLeft, setCompareLeft] = useState(() => initialDraft.compareA);
+  const [compareRight, setCompareRight] = useState(() => initialDraft.compareB);
   const [compareOpen, setCompareOpen] = useState(false);
   const [compareLoading, setCompareLoading] = useState(false);
   const [compareError, setCompareError] = useState("");
@@ -287,9 +289,10 @@ export function EvidencePanel({ runId }: { runId: string }) {
     setSelectedIds([]);
     dirtyRef.current = false;
     setDirty(false);
-    setQueryInput("");
-    setQuery("");
-    setKind("");
+    const restored = useDrafts.getState().evidenceByRun[runId] ?? getEmptyEvidenceDraft();
+    setQueryInput(restored.query);
+    setQuery(restored.query.trim());
+    setKind(restored.kind);
     setKnownKinds([]);
     setOffset(0);
     setLoading(false);
@@ -298,8 +301,8 @@ export function EvidencePanel({ runId }: { runId: string }) {
     setFocusId("");
     setDetail(null);
     setRetainBusy("");
-    setCompareLeft("");
-    setCompareRight("");
+    setCompareLeft(restored.compareA);
+    setCompareRight(restored.compareB);
     setCompareOpen(false);
     setCompareLoading(false);
     setCompareError("");
@@ -324,10 +327,52 @@ export function EvidencePanel({ runId }: { runId: string }) {
   }, [running, runId]);
 
   useEffect(() => {
+    let pendingTimer: number | undefined;
+    let lastFire = 0;
+    const trigger = () => {
+      if (typeof document !== "undefined" && document.hidden) return;
+      lastFire = Date.now();
+      setRefreshTick((tick) => tick + 1);
+    };
+    const onEvidence = (e: Event) => {
+      const detail = (e as CustomEvent<{ run_id?: string }>).detail;
+      if (detail?.run_id && detail.run_id !== runId) return;
+      if (typeof document !== "undefined" && document.hidden) return;
+      const elapsed = Date.now() - lastFire;
+      if (elapsed >= 800 && pendingTimer === undefined) {
+        trigger();
+      } else if (pendingTimer === undefined) {
+        pendingTimer = window.setTimeout(() => {
+          pendingTimer = undefined;
+          trigger();
+        }, Math.max(150, 800 - elapsed));
+      }
+    };
+    window.addEventListener("jh:evidence-updated", onEvidence);
+    return () => {
+      window.removeEventListener("jh:evidence-updated", onEvidence);
+      if (pendingTimer !== undefined) window.clearTimeout(pendingTimer);
+    };
+  }, [runId]);
+
+  useEffect(() => {
     if (!running) return;
-    const timer = window.setInterval(() => setRefreshTick((tick) => tick + 1), 4000);
+    const timer = window.setInterval(() => {
+      if (typeof document !== "undefined" && document.hidden) return;
+      setRefreshTick((tick) => tick + 1);
+    }, 6000);
     return () => window.clearInterval(timer);
   }, [running, runId]);
+
+  useEffect(() => {
+    if (!runId) return;
+    useDrafts.getState().patchEvidenceDraft(runId, {
+      query: queryInput,
+      kind,
+      compareA: compareLeft,
+      compareB: compareRight,
+    });
+  }, [runId, queryInput, kind, compareLeft, compareRight]);
 
   useEffect(() => {
     const timer = window.setTimeout(() => setQuery(queryInput.trim()), queryInput.trim() ? 220 : 0);

@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import ctypes
 import hmac
+import json
 import os
 import signal
 import socket
@@ -21,7 +22,7 @@ from pydantic import BaseModel, Field
 from starlette.background import BackgroundTask
 
 from .camoucat_driver import CamoucatSessionPool, get_camoucat_runtime_info, normalize_session_id, session_matches_scope
-from . import captcha_frame_driver
+from . import captcha_frame_driver, clipboard
 from .code_runner import abort_active_python_procs, run_python_script, source_exec_manager
 from .desktop import configure_browser_desktop
 from .log_utils import log_exception
@@ -100,8 +101,18 @@ def _collect_self_ips() -> frozenset[str]:
     return frozenset(ips)
 
 
-def _allowed_gateway_ips() -> frozenset[str]:
+_GATEWAY_IPS_CACHE: tuple[float, frozenset[str]] = (0.0, frozenset())
+_GATEWAY_DNS_TTL = 30.0
+
+
+def _allowed_gateway_ips(*, force_refresh: bool = False) -> frozenset[str]:
+    global _GATEWAY_IPS_CACHE
+    now = time.monotonic()
+    cached_at, cached_ips = _GATEWAY_IPS_CACHE
+    if not force_refresh and cached_at > 0 and (now - cached_at) < _GATEWAY_DNS_TTL:
+        return cached_ips
     if not _PROXY_BROKER_HOST:
+        _GATEWAY_IPS_CACHE = (now, frozenset())
         return frozenset()
     ips: set[str] = set()
     try:
@@ -113,7 +124,12 @@ def _allowed_gateway_ips() -> frozenset[str]:
                     ips.add(norm)
     except Exception:
         pass
-    return frozenset(ips)
+    frozen = frozenset(ips)
+    if frozen:
+        _GATEWAY_IPS_CACHE = (now, frozen)
+    else:
+        _GATEWAY_IPS_CACHE = (0.0, frozenset())
+    return frozen
 
 
 _SELF_IPS = _collect_self_ips()
@@ -151,6 +167,14 @@ def verify_token(request: Request, x_workbench_token: str = Header(default="")) 
             self_ips=_SELF_IPS,
             allowed_gateway_ips=_allowed_gateway_ips(),
         )
+        if not ok:
+            # Refresh DNS once on miss so gateway container restarts recover immediately.
+            ok, detail = check_sandbox_rpc_peer(
+                raw_peer,
+                in_docker=_SANDBOX_IN_DOCKER,
+                self_ips=_SELF_IPS,
+                allowed_gateway_ips=_allowed_gateway_ips(force_refresh=True),
+            )
         if not ok:
             raise HTTPException(status_code=403, detail=detail)
     if not x_workbench_token or not hmac.compare_digest(x_workbench_token, SANDBOX_RPC_TOKEN):
@@ -357,8 +381,18 @@ def _sandbox_runtime_info() -> dict[str, Any]:
     code_root = Path(os.environ.get("JINGHONG_CODE_ROOT") or Path(__file__).resolve().parent.parent)
     ver_file = code_root / "VERSION"
     version = ver_file.read_text(encoding="utf-8").strip().lstrip("v") if ver_file.is_file() else ""
+    release_id = ""
+    meta_file = code_root / ".update-meta.json"
+    if meta_file.is_file():
+        try:
+            meta_obj = json.loads(meta_file.read_text(encoding="utf-8"))
+            if isinstance(meta_obj, dict):
+                release_id = str(meta_obj.get("release_id") or "").strip()
+        except Exception:
+            pass
     return {
         "version": version,
+        "release_id": release_id,
         "code_root": str(code_root),
         "reload_supported": bool(os.environ.get("JINGHONG_RELOAD_FLAG", "").strip()),
     }
@@ -371,6 +405,7 @@ async def health() -> dict[str, Any]:
     return {
         "status": "ok",
         "version": rt["version"],
+        "release_id": rt["release_id"],
         "code_root": rt["code_root"],
         "reload_supported": rt["reload_supported"],
         "sandbox_root": str(SANDBOX_ROOT),
@@ -410,8 +445,55 @@ if NOVNC_DIR.exists():
     app.mount("/novnc", StaticFiles(directory=str(NOVNC_DIR)), name="novnc")
 
 
+class ClipboardRequest(BaseModel):
+    expires_at: float
+    copy_selection: bool = False
+    session_id: str
+    text: str | None = None
+
+
+@app.post("/browser/clipboard", dependencies=[Depends(verify_token)])
+async def browser_clipboard(body: ClipboardRequest) -> dict[str, Any]:
+    try:
+        async with camoucat_pool.clipboard_display(body.session_id, body.expires_at) as display:
+            if not display:
+                return {"error": "desktop_unavailable"}
+            text = await clipboard.exchange(
+                display, body.text, copy_deadline=body.expires_at if body.copy_selection else None
+            )
+    except clipboard.TooLarge:
+        return {"error": "too_large"}
+    except TimeoutError:
+        return {"error": "timeout"}
+    except (OSError, RuntimeError, ValueError):
+        return {"error": "unavailable"}
+    return {"text": text}
+
+
 @app.websocket("/websockify")
 async def vnc_websockify_bridge(ws: WebSocket) -> None:
+    if _SANDBOX_IN_DOCKER:
+        raw_peer = (ws.client.host if ws.client else "").strip()
+        ok, _detail = check_sandbox_rpc_peer(
+            raw_peer,
+            in_docker=_SANDBOX_IN_DOCKER,
+            self_ips=_SELF_IPS,
+            allowed_gateway_ips=_allowed_gateway_ips(),
+        )
+        if not ok:
+            ok, _detail = check_sandbox_rpc_peer(
+                raw_peer,
+                in_docker=_SANDBOX_IN_DOCKER,
+                self_ips=_SELF_IPS,
+                allowed_gateway_ips=_allowed_gateway_ips(force_refresh=True),
+            )
+        if not ok:
+            await ws.close(code=1008)
+            return
+    tok = (ws.headers.get("x-workbench-token") or ws.query_params.get("token") or "").strip()
+    if not tok or not hmac.compare_digest(tok, SANDBOX_RPC_TOKEN):
+        await ws.close(code=1008)
+        return
     subprotocols = ws.headers.get("sec-websocket-protocol", "")
     offered = [p.strip() for p in subprotocols.split(",") if p.strip()]
     chosen = "binary" if "binary" in offered else (offered[0] if offered else None)
@@ -501,9 +583,10 @@ async def abort_inflight_actions(req: AbortRequest | None = None) -> dict[str, A
         if not t.done():
             t.cancel()
     killed_python = await abort_active_python_procs(session_id=raw_sid, run_id=target_run)
-    # Only reset global REA subprocesses if abort is global or this session had a cancelled task
+    # Scope REA cancellation to this run so concurrent sibling runs keep their REA session intact.
+    rea_scope_run = target_run or scope_run or (parse_session_key(target_sid)[0] if target_sid else "")
     rea_aborted = (
-        await rea_client.abort_active()
+        await rea_client.abort_active(run_id=rea_scope_run)
         if (not target_run and not target_sid) or len(tasks) > 0
         else {"killed_env_procs": 0, "reset_mcp": False}
     )
@@ -925,7 +1008,7 @@ async def rea_call(req: ReaCallRequest) -> dict[str, Any]:
     run_id = parse_session_key(sid)[0] if sid else ""
     try:
         return await _run_cancellable(
-            rea_client.call_tool(req.tool_name, req.arguments),
+            rea_client.call_tool(req.tool_name, req.arguments, run_id=run_id),
             session_id=sid,
             run_id=run_id,
         )
@@ -945,7 +1028,7 @@ async def rea_env_build(req: ReaEnvBuildRequest) -> dict[str, Any]:
     run_id = parse_session_key(sid)[0] if sid else ""
     try:
         return await _run_cancellable(
-            rea_client.build_environment_from_har(req.har_path, req.output_dir),
+            rea_client.build_environment_from_har(req.har_path, req.output_dir, run_id=run_id),
             session_id=sid,
             run_id=run_id,
         )

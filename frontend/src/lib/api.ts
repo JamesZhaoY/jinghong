@@ -55,6 +55,32 @@ export async function api<T = unknown>(path: string, options: ApiOptions = {}): 
   return data as T;
 }
 
+export interface BlobResponse {
+  blob: Blob;
+  headers: Headers;
+}
+
+export async function apiBlob(path: string, options: ApiOptions = {}): Promise<BlobResponse> {
+  const opts: RequestInit = {
+    method: options.method ?? "GET",
+    credentials: "same-origin",
+    headers: {
+      "X-Requested-With": "jinghong",
+      ...(options.headers ?? {}),
+    },
+  };
+  if (options.signal) opts.signal = options.signal;
+  const demo = demoFetch();
+  const resp = demo ? await demo(path, opts) : await fetch(path, opts);
+  if (resp.status === 401) {
+    const next = location.pathname + location.search;
+    location.replace("/login" + (next && next !== "/" ? "?next=" + encodeURIComponent(next) : ""));
+    throw new ApiError(401, bilingual("会话已过期，正在跳转登录…", "Session expired. Redirecting to sign-in…"));
+  }
+  if (!resp.ok) throw new ApiError(resp.status, `HTTP ${resp.status}`);
+  return { blob: await resp.blob(), headers: resp.headers };
+}
+
 export const get = <T,>(p: string, signal?: AbortSignal) => api<T>(p, { signal });
 export const post = <T,>(p: string, body?: unknown) => api<T>(p, { method: "POST", body });
 export const patch = <T,>(p: string, body?: unknown) => api<T>(p, { method: "PATCH", body });
