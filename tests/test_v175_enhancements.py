@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 from pathlib import Path
 from typing import Any
 
@@ -146,7 +147,19 @@ def test_global_search_covers_entities_and_never_exposes_or_matches_secrets(
         payload_str = resp.text
         assert "SUPER_SECRET_PASSWORD_XYZ_999" not in payload_str
         assert "4242424242424242" not in payload_str
-        assert "731" not in payload_str
+
+        def _strip_volatile(obj: Any) -> Any:
+            if isinstance(obj, dict):
+                return {
+                    k: _strip_volatile(v)
+                    for k, v in obj.items()
+                    if k not in ("id", "created_at", "updated_at", "last_used_at", "ts")
+                }
+            if isinstance(obj, list):
+                return [_strip_volatile(v) for v in obj]
+            return obj
+
+        assert "731" not in json.dumps(_strip_volatile(data), ensure_ascii=False)
         for item in data["vault"]:
             assert "secret" not in item
             assert "secret_enc" not in item

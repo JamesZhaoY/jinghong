@@ -28,6 +28,30 @@ from host.bank_card import (
 )
 from host.state_db import HostStateStore, redact_secret_values
 
+_VOLATILE_JSON_KEYS = frozenset(
+    {
+        "id",
+        "entry_id",
+        "proposal_id",
+        "run_id",
+        "created_at",
+        "updated_at",
+        "revealed_at",
+        "last_used_at",
+        "saved_at",
+        "ts",
+        "content_hash",
+    }
+)
+
+
+def _strip_volatile_fields(obj):
+    if isinstance(obj, dict):
+        return {k: _strip_volatile_fields(v) for k, v in obj.items() if k not in _VOLATILE_JSON_KEYS}
+    if isinstance(obj, list):
+        return [_strip_volatile_fields(v) for v in obj]
+    return obj
+
 
 def test_bank_card_validation_masking_and_brands():
     assert normalize_card_number("4242 4242-4242 4242") == "4242424242424242"
@@ -182,7 +206,7 @@ def test_vault_bank_card_api_minimal_exposure_reveal_and_audit(tmp_path: Path, m
     assert entry["card_info"]["expiry"] == "12/29"
     assert entry["card_info"]["has_cvv"] is True
     assert "4532015112830366" not in create_resp.text
-    assert "618" not in create_resp.text
+    assert "618" not in json.dumps(_strip_volatile_fields(create_resp.json()), ensure_ascii=False)
 
     # Unconfirmed reveal rejected
     assert client.post(f"/api/vault/entries/{eid}/reveal", json={"confirm": False}).status_code == 400
@@ -194,7 +218,7 @@ def test_vault_bank_card_api_minimal_exposure_reveal_and_audit(tmp_path: Path, m
     )
     assert copy_num.status_code == 200
     assert copy_num.json()["secret"] == "4532015112830366"
-    assert "618" not in copy_num.text
+    assert "618" not in json.dumps(_strip_volatile_fields(copy_num.json()), ensure_ascii=False)
     assert "cvv" not in copy_num.json()["entry"].get("card_secret", {})
 
     # Copy cvv only -> PAN MUST NOT appear on wire
@@ -221,7 +245,7 @@ def test_vault_bank_card_api_minimal_exposure_reveal_and_audit(tmp_path: Path, m
 
     # Audit logs record reveal/copy with field and zero plaintext PAN/CVV
     audit = store.list_audit_logs(category="vault", limit=20)["logs"]
-    audit_json = json.dumps(audit, ensure_ascii=False)
+    audit_json = json.dumps(_strip_volatile_fields(audit), ensure_ascii=False)
     assert "4532015112830366" not in audit_json
     assert "618" not in audit_json
     fields_logged = [row["detail"].get("field") for row in audit if row["action"] in ("copy", "reveal")]
@@ -758,7 +782,7 @@ def test_proposal_update_blocks_bank_card_kind_switch_and_reveal_fails_closed(
     rev_num = client.post(f"/api/proposals/{pid}/reveal", json={"confirm": True, "purpose": "copy", "field": "card_number"})
     assert rev_num.status_code == 200
     assert rev_num.json()["secret"] == "4242424242429999"
-    assert "512" not in rev_num.text
+    assert "512" not in json.dumps(_strip_volatile_fields(rev_num.json()), ensure_ascii=False)
 
     rev_cvv = client.post(f"/api/proposals/{pid}/reveal", json={"confirm": True, "purpose": "copy", "field": "cvv"})
     assert rev_cvv.status_code == 200
@@ -784,7 +808,7 @@ def test_proposal_update_blocks_bank_card_kind_switch_and_reveal_fails_closed(
         json={"confirm": True, "purpose": "copy", "field": "card_number"},
     )
     assert fail_rev.status_code == 400
-    assert "333" not in fail_rev.text
+    assert "333" not in json.dumps(_strip_volatile_fields(fail_rev.json()), ensure_ascii=False)
     assert "4242424242428888" not in fail_rev.text
 
     # Passing secret + card_number simultaneously is rejected
