@@ -75,11 +75,16 @@ export interface ProxyBatchStatus {
   finished_at: number;
 }
 
+export type SlotErrorEntry = string | { at?: number; error?: string };
+
 export interface SlotRow {
-  slot_id?: string;
+  slot_id?: string | number;
   proxy_id?: string;
   region?: string;
   exit_ip?: string;
+  failed_connects?: number;
+  avg_connect_ms?: number | null;
+  recent_errors?: SlotErrorEntry[];
 }
 
 export interface ProxiesPayload {

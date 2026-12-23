@@ -20,7 +20,8 @@ interface RunsState {
   loading: boolean;
   loadedAt: number;
   error: string;
-  load: () => Promise<void>;
+  load: (opts?: { force?: boolean }) => Promise<void>;
+  searchRemote: (q: string, opts?: { archived?: boolean; signal?: AbortSignal }) => Promise<RunMeta[]>;
   setArchived: (v: boolean) => void;
   setQuery: (q: string) => void;
   patchRun: (runId: string, body: Record<string, unknown>) => Promise<void>;
@@ -33,6 +34,9 @@ interface RunsState {
   upsertFromEvent: (data: any) => void;
 }
 
+let loadInflight: Promise<void> | null = null;
+let loadSeq = 0;
+
 export const useRuns = create<RunsState>((set, get_) => ({
   runs: [],
   folders: [],
@@ -41,22 +45,45 @@ export const useRuns = create<RunsState>((set, get_) => ({
   loading: false,
   loadedAt: 0,
   error: "",
-  load: async () => {
+  load: async (opts) => {
+    if (loadInflight && !opts?.force) return loadInflight;
+    const seq = ++loadSeq;
     set({ loading: true, error: "" });
-    try {
-      const [runsData, foldersData] = await Promise.all([
-        get<unknown>("/api/agent/runs"),
-        get<unknown>("/api/agent/folders").catch(() => ({ folders: [] })),
-      ]);
-      set({
-        runs: listOf<RunMeta>(runsData, ["runs", "items"]),
-        folders: listOf<Folder>(foldersData, ["folders", "items"]),
-        loading: false,
-        loadedAt: Date.now(),
-      });
-    } catch (err: any) {
-      set({ loading: false, error: err?.message ?? tr("会话列表加载失败") });
-    }
+    const job = (async () => {
+      try {
+        const runsData = await get<Record<string, unknown>>("/api/agent/runs");
+        if (seq !== loadSeq) return;
+        let folders = listOf<Folder>(runsData, ["folders"]);
+        if (!Array.isArray(runsData?.folders)) {
+          const foldersData = await get<unknown>("/api/agent/folders").catch(() => ({ folders: [] }));
+          if (seq !== loadSeq) return;
+          folders = listOf<Folder>(foldersData, ["folders", "items"]);
+        }
+        set({
+          runs: listOf<RunMeta>(runsData, ["runs", "items"]),
+          folders,
+          loading: false,
+          loadedAt: Date.now(),
+        });
+      } catch (err: any) {
+        if (seq === loadSeq) {
+          set({ loading: false, error: err?.message ?? tr("会话列表加载失败") });
+        }
+      } finally {
+        if (seq === loadSeq) loadInflight = null;
+      }
+    })();
+    loadInflight = job;
+    return job;
+  },
+  searchRemote: async (q, opts) => {
+    const clean = q.trim();
+    const qs = new URLSearchParams();
+    if (clean) qs.set("search", clean);
+    if (opts?.archived) qs.set("archived", "true");
+    qs.set("limit", "60");
+    const data = await get<Record<string, unknown>>(`/api/agent/runs?${qs.toString()}`, opts?.signal);
+    return listOf<RunMeta>(data, ["runs", "items"]);
   },
   setArchived: (archived) => set({ archived }),
   setQuery: (query) => set({ query }),

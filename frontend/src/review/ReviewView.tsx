@@ -717,10 +717,20 @@ export function ReviewView() {
                 </h3>
                 <Pill tone="idle">{selected.status}</Pill>
               </div>
-              <p className="mb-2.5 text-[10.5px] leading-relaxed text-tx3">
-                {selected.summary || tr("jinghong 未填写摘要。")}
-                {selected.run_id ? tr(" · 来源 {0}", selected.run_id) : ""}
-              </p>
+              <div className="mb-2.5 flex flex-wrap items-center gap-1.5 text-[10.5px] leading-relaxed text-tx3">
+                <span>{selected.summary || tr("jinghong 未填写摘要。")}</span>
+                {selected.run_id ? (
+                  <button
+                    type="button"
+                    onClick={() => useUi.getState().openRun(selected.run_id)}
+                    title={tr("跳转到来源会话")}
+                    className="inline-flex items-center gap-1 rounded border border-line bg-panel2/80 px-1.5 py-0.5 font-mono text-[10px] text-accent transition-colors hover:border-accent/40 hover:bg-accent/10"
+                  >
+                    <span>{tr("来源")} {selected.run_id}</span>
+                    <ExternalLink size={10} strokeWidth={1.8} />
+                  </button>
+                ) : null}
+              </div>
 
               <div className="mb-2 flex flex-col gap-1">
                 <span className="text-[10px] text-tx3">{tr("内容哈希（expected_hash）")}</span>

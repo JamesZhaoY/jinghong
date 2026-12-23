@@ -5,10 +5,11 @@ import { del, get, post } from "@/lib/api";
 import { LiveDesktop, type VncConnState } from "./LiveDesktop";
 import type { VncQuality } from "@/lib/novnc";
 import { useEvents } from "@/stores/events";
+import { retainSystemStatusPolling, useSystemStatusStore } from "@/stores/systemStatus";
 import { MAX_STAGE_RATIO, MIN_STAGE_RATIO, useUi } from "@/stores/ui";
 import { toast } from "@/stores/toast";
 import { cn } from "@/components/ui/cn";
-import { Dialog } from "@/components/ui/Dialog";
+import { Dialog, useConfirm } from "@/components/ui/Dialog";
 import { Button, Input, Select } from "@/components/ui/primitives";
 
 interface BrowserProfileRow {
@@ -214,33 +215,32 @@ export function StageDrawer({ mobile }: { mobile: boolean }) {
       .catch(() => {});
   }, [open]);
 
+  const sharedStatusRaw = useSystemStatusStore((s) => s.status.raw);
+  const sharedAppOk = useSystemStatusStore((s) => s.status.appOk);
+  const sharedFetchedAt = useSystemStatusStore((s) => s.status.fetchedAt);
+  const [deletingProfileId, setDeletingProfileId] = useState("");
+  const { confirm: confirmStage, confirmNode: stageConfirmNode } = useConfirm();
+
   useEffect(() => {
     if (!open) return;
-    let alive = true;
-    const tick = () => {
-      if (document.hidden) return;
-      get<StatusResp>("/api/system/status")
-        .then((d) => {
-          if (alive) {
-            setStatus(d);
-            setStatusFetchedAt(Date.now() / 1000);
-          }
-        })
-        .catch(() => {
-          if (alive) setStatus(null);
-        });
-    };
-    const onVisibility = () => {
-      if (!document.hidden) tick();
-    };
-    tick();
-    const t = window.setInterval(tick, 4000);
-    document.addEventListener("visibilitychange", onVisibility);
-    return () => {
-      alive = false;
-      window.clearInterval(t);
-      document.removeEventListener("visibilitychange", onVisibility);
-    };
+    return retainSystemStatusPolling({ fast: true });
+  }, [open]);
+
+  useEffect(() => {
+    if (!open) return;
+    if (!sharedAppOk && sharedFetchedAt > 0) {
+      setStatus(null);
+      return;
+    }
+    if (sharedStatusRaw) {
+      setStatus(sharedStatusRaw as StatusResp);
+      setStatusFetchedAt(sharedFetchedAt / 1000);
+    }
+  }, [open, sharedStatusRaw, sharedAppOk, sharedFetchedAt]);
+
+  useEffect(() => {
+    if (!open) return;
+    void useSystemStatusStore.getState().refreshStatus();
   }, [open, stageRequestSeq, previewLifecycleSig, statusProbeSeq]);
 
   const sessions = useMemo(() => collectSessions(status), [status]);
@@ -727,8 +727,60 @@ export function StageDrawer({ mobile }: { mobile: boolean }) {
               className="font-mono"
             />
           </label>
+          {profiles.length > 0 && (
+            <div className="mt-2 border-t border-line pt-2">
+              <div className="mb-1 text-[10px] font-medium text-tx3">
+                {tr("已有环境档案")} ({profiles.length})
+              </div>
+              <div className="flex max-h-36 flex-col gap-1 overflow-auto">
+                {profiles.map((p) => (
+                  <div
+                    key={p.id}
+                    className="flex items-center justify-between gap-2 rounded-md border border-line/70 bg-panel2/60 px-2 py-1 text-[10.5px]"
+                  >
+                    <div className="min-w-0 flex-1 truncate">
+                      <span className="font-medium text-tx">{p.name}</span>
+                      {p.site && <span className="ml-1.5 font-mono text-[9.5px] text-tx3">{p.site}</span>}
+                      <span className="ml-1.5 font-mono text-[9.5px] text-tx3">({p.cookie_count})</span>
+                    </div>
+                    <button
+                      type="button"
+                      disabled={deletingProfileId === p.id}
+                      title={tr("删除环境档案")}
+                      aria-label={tr("删除环境档案")}
+                      onClick={async () => {
+                        if (deletingProfileId) return;
+                        const ok = await confirmStage({
+                          title: tr("删除环境档案「{0}」？", p.name),
+                          text: tr("删除后无法恢复已保存的 Cookie 与站点登录态。"),
+                          okText: tr("删除"),
+                          tone: "danger",
+                        });
+                        if (!ok) return;
+                        setDeletingProfileId(p.id);
+                        try {
+                          await del(`/api/browser-profiles/${encodeURIComponent(p.id)}`);
+                          setProfiles((prev) => prev.filter((item) => item.id !== p.id));
+                          if (selectedProfileId === p.id) setSelectedProfileId("");
+                          toast(tr("已删除环境档案"));
+                        } catch (err: any) {
+                          toast(err?.message ?? tr("删除失败"), true);
+                        } finally {
+                          setDeletingProfileId("");
+                        }
+                      }}
+                      className="grid h-6 w-6 shrink-0 place-items-center rounded text-tx3 hover:bg-danger/10 hover:text-danger disabled:opacity-45"
+                    >
+                      <Trash2 size={12} />
+                    </button>
+                  </div>
+                ))}
+              </div>
+            </div>
+          )}
         </div>
       </Dialog>
+      {stageConfirmNode}
     </div>
   );
 }

@@ -309,10 +309,12 @@ class AppReleaseChecker:
         data_dir: Path | None = None,
         docker_mgr: Any = None,
         orchestrator: Any = None,
+        source_runner: Any = None,
         self_reload_hook: Callable[[], Awaitable[None]] | None = None,
     ) -> None:
         self.project_root = (project_root or Path(__file__).resolve().parent.parent).resolve()
         self.image_root = Path(os.environ.get("JINGHONG_IMAGE_ROOT") or self.project_root).resolve()
+        self.source_runner = source_runner
         self.data_dir = (
             data_dir
             or Path(os.environ.get("WORKBENCH_DATA_DIR") or (self.project_root / "data"))
@@ -370,6 +372,48 @@ class AppReleaseChecker:
         if cur_real is not None and self.project_root == cur_real:
             return "overlay"
         return "image"
+
+    @property
+    def current_release_id(self) -> str:
+        if self.runtime_mode != "overlay":
+            return ""
+        meta = self._read_active_meta()
+        rid = str(meta.get("release_id") or "").strip()
+        return rid or self.project_root.name
+
+    @staticmethod
+    def _extract_service_release_id(health: dict[str, Any]) -> str:
+        """Extract normalized release_id ('' for image mode) without comparing container-local paths."""
+        if "release_id" in health:
+            return str(health.get("release_id") or "").strip()
+        code_root = str(health.get("code_root") or "").strip()
+        if code_root:
+            p = Path(code_root)
+            if p.parent.name == "releases" and p.name:
+                return p.name
+        return ""
+
+    @classmethod
+    def _health_matches_target(
+        cls,
+        health: dict[str, Any],
+        *,
+        expected_version: str = "",
+        expected_release_id: str | None = None,
+    ) -> tuple[bool, str]:
+        exp_ver = str(expected_version or "").strip().lstrip("v")
+        got_ver = str(health.get("version") or "").strip().lstrip("v")
+        if exp_ver:
+            if not got_ver:
+                return False, f"missing version (expected {exp_ver})"
+            if got_ver != exp_ver:
+                return False, f"version mismatch (got {got_ver}, expected {exp_ver})"
+        if expected_release_id is not None:
+            exp_rid = str(expected_release_id or "").strip()
+            got_rid = cls._extract_service_release_id(health)
+            if got_rid != exp_rid:
+                return False, f"release_id mismatch (got {got_rid or 'image'}, expected {exp_rid or 'image'})"
+        return True, ""
 
     def _resolve_current_release_dir(self) -> Path | None:
         if not self.current_link.exists():
@@ -438,14 +482,27 @@ class AppReleaseChecker:
         return headers
 
     def _has_active_runs(self) -> list[str]:
-        if self.orchestrator is None:
-            return []
         active_titles: list[str] = []
-        active_map = getattr(self.orchestrator, "active_runs", None) or {}
-        for rid, run in active_map.items():
-            st = getattr(run, "status", "")
-            if st in ("running", "waiting_for_human"):
-                active_titles.append(getattr(run, "title", "") or rid)
+        if self.orchestrator is not None:
+            active_map = getattr(self.orchestrator, "active_runs", None) or {}
+            for rid, run in active_map.items():
+                st = getattr(run, "status", "")
+                if st in ("running", "waiting_for_human"):
+                    active_titles.append(getattr(run, "title", "") or rid)
+        if self.source_runner is not None and callable(getattr(self.source_runner, "list_active_executions", None)):
+            try:
+                for ex in self.source_runner.list_active_executions():
+                    if isinstance(ex, dict) and str(ex.get("status") or "") == "running":
+                        label = str(
+                            ex.get("source_title")
+                            or ex.get("filename")
+                            or ex.get("id")
+                            or ex.get("source_id")
+                            or "script"
+                        )
+                        active_titles.append(f"[源码] {label}")
+            except Exception:
+                pass
         return active_titles
 
     def _flip_current_symlink(self, target_release_id: str | None) -> None:
@@ -454,13 +511,248 @@ class AppReleaseChecker:
                 self.current_link.unlink(missing_ok=True)
             return
         rel_target = f"releases/{target_release_id}"
-        # `os.replace` cannot atomically overwrite an existing directory junction on Windows, so
-        # remove a stale `current` first (on POSIX this is still an atomic symlink flip).
-        if self.current_link.exists() or self.current_link.is_symlink():
+        # On POSIX, `os.replace(tmp_link, current_link)` atomically replaces an existing symlink
+        # with zero window where `current` is missing. Only unlink first on Windows junctions.
+        if os.name == "nt" and (self.current_link.exists() or self.current_link.is_symlink()):
             self.current_link.unlink(missing_ok=True)
         tmp_link = self.runtime_dir / f".current.{uuid.uuid4().hex[:8]}"
         _make_runtime_link(rel_target, tmp_link, base_dir=self.runtime_dir)
         os.replace(tmp_link, self.current_link)
+
+    @property
+    def pending_boot_path(self) -> Path:
+        return self.runtime_dir / ".pending_boot.json"
+
+    def _write_pending_boot(
+        self,
+        *,
+        target_release_id: str | None,
+        rollback_release_id: str | None,
+        version: str,
+        attempts: int = 0,
+        max_attempts: int = 3,
+        last_error: str = "",
+        peer_rollback: bool = False,
+    ) -> None:
+        self.runtime_dir.mkdir(parents=True, exist_ok=True)
+        payload = {
+            "target_release_id": target_release_id or "",
+            "rollback_release_id": rollback_release_id or "",
+            "version": version,
+            "attempts": max(0, int(attempts)),
+            "max_attempts": max(1, int(max_attempts)),
+            "last_error": last_error,
+            "peer_rollback": peer_rollback,
+            "rollback_version": self.current_version,
+            "at": time.time(),
+        }
+        tmp = self.pending_boot_path.with_suffix(".json.tmp")
+        tmp.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
+        os.replace(tmp, self.pending_boot_path)
+
+    def has_pending_recovery(self) -> bool:
+        """Return True when a failed-boot rollback sentinel still has remaining retry budget."""
+        if not self.pending_boot_path.is_file():
+            return False
+        try:
+            raw = json.loads(self.pending_boot_path.read_text(encoding="utf-8"))
+            if not isinstance(raw, dict):
+                return False
+            attempts = int(raw.get("attempts") or 0)
+            max_attempts = max(1, int(raw.get("max_attempts") or 3))
+            return (attempts > 0 or bool(raw.get("peer_rollback"))) and attempts < max_attempts
+        except Exception:
+            return False
+
+    def confirm_boot_healthy(self, *, keep_pending: bool = False) -> dict[str, Any] | None:
+        """Clear pending-boot sentinel; if supervisor fell back to image after a failed overlay boot, align `current`."""
+        rollback_info: dict[str, Any] | None = None
+        try:
+            if not self.pending_boot_path.is_file():
+                return None
+            raw = json.loads(self.pending_boot_path.read_text(encoding="utf-8"))
+            target_id = str(raw.get("target_release_id") or "").strip() if isinstance(raw, dict) else ""
+            target_ver = str(raw.get("version") or "").strip() if isinstance(raw, dict) else ""
+            attempts = int(raw.get("attempts") or 0) if isinstance(raw, dict) else 0
+            max_attempts = max(1, int(raw.get("max_attempts") or 3)) if isinstance(raw, dict) else 3
+            if target_id and self.runtime_mode == "image":
+                # Workbench is running the image baseline; point `current` to image (None) rather
+                # than a separate older overlay so workbench/sandbox/gateway converge on one version.
+                self._flip_current_symlink(None)
+                msg = f"检测到新版本 {target_ver or target_id} 启动异常并回退到镜像，已自动回滚覆盖层链接至镜像基线。"
+                rollback_info = {
+                    "action": "auto_rollback",
+                    "version": self.image_version,
+                    "release_id": "",
+                    "failed_target_id": target_id,
+                    "failed_version": target_ver,
+                    "attempts": attempts,
+                    "max_attempts": max_attempts,
+                    "at": time.time(),
+                    "message": msg,
+                }
+                self._save_last_update_result(rollback_info)
+                if not keep_pending:
+                    self.pending_boot_path.unlink(missing_ok=True)
+                return rollback_info
+            self.pending_boot_path.unlink(missing_ok=True)
+            return None
+        except Exception:
+            if not keep_pending:
+                try:
+                    self.pending_boot_path.unlink(missing_ok=True)
+                except Exception:
+                    pass
+            return rollback_info
+
+    async def _reload_and_verify_peer_services(
+        self,
+        *,
+        expected_version: str,
+        expected_release_id: str | None = None,
+        timeout_sec: float = 18.0,
+    ) -> dict[str, Any]:
+        """Reload sandbox & proxy-gateway after symlink flip and verify (version, release_id) alignment."""
+        exp_ver = str(expected_version or "").strip().lstrip("v")
+        exp_rid = "" if expected_release_id is None else str(expected_release_id).strip()
+        report: dict[str, Any] = {
+            "workbench": {"version": exp_ver, "release_id": exp_rid},
+            "sandbox": {},
+            "gateway": {},
+            "consistent": True,
+            "warnings": [],
+        }
+        if self.docker_mgr is None:
+            return report
+
+        sb_health: dict[str, Any] = {}
+        try:
+            await self.docker_mgr.sandbox_rpc("POST", "internal/reload", timeout=8.0)
+            sb_health = await self._wait_sandbox_healthy(
+                timeout_sec=timeout_sec,
+                expected_version=exp_ver,
+                expected_release_id=exp_rid if expected_release_id is not None else None,
+            )
+        except Exception as exc:
+            report["consistent"] = False
+            report["warnings"].append(f"sandbox reload failed: {exc}")
+        else:
+            sb_ver = str(sb_health.get("version") or "").strip().lstrip("v")
+            sb_rid = self._extract_service_release_id(sb_health)
+            report["sandbox"] = {"version": sb_ver, "release_id": sb_rid}
+            ok, reason = self._health_matches_target(
+                sb_health,
+                expected_version=exp_ver,
+                expected_release_id=exp_rid if expected_release_id is not None else None,
+            )
+            if not ok:
+                report["consistent"] = False
+                report["warnings"].append(f"sandbox {reason}")
+
+        gw_health: dict[str, Any] = {}
+        try:
+            await self.docker_mgr.gateway_request("POST", "internal/reload", timeout=8.0)
+            gw_health = await self._wait_gateway_healthy(
+                timeout_sec=timeout_sec,
+                expected_version=exp_ver,
+                expected_release_id=exp_rid if expected_release_id is not None else None,
+            )
+        except Exception as exc:
+            report["consistent"] = False
+            report["warnings"].append(f"gateway reload failed: {exc}")
+        else:
+            gw_ver = str(gw_health.get("version") or "").strip().lstrip("v")
+            gw_rid = self._extract_service_release_id(gw_health)
+            report["gateway"] = {"version": gw_ver, "release_id": gw_rid}
+            ok, reason = self._health_matches_target(
+                gw_health,
+                expected_version=exp_ver,
+                expected_release_id=exp_rid if expected_release_id is not None else None,
+            )
+            if not ok:
+                report["consistent"] = False
+                report["warnings"].append(f"gateway {reason}")
+
+        return report
+
+    async def reconcile_boot_health(self, *, peer_timeout_sec: float = 18.0) -> dict[str, Any] | None:
+        """Async startup & retry companion to `confirm_boot_healthy`: converge all 3 services cleanly."""
+        if self._lock.locked():
+            return None
+        async with self._lock:
+            return await self._reconcile_pending(peer_timeout_sec)
+
+    async def _reconcile_pending(self, peer_timeout_sec: float) -> dict[str, Any] | None:
+        if not self.pending_boot_path.is_file():
+            return None
+        try:
+            raw = json.loads(self.pending_boot_path.read_text(encoding="utf-8"))
+        except Exception:
+            self.pending_boot_path.unlink(missing_ok=True)
+            return None
+        if not isinstance(raw, dict):
+            self.pending_boot_path.unlink(missing_ok=True)
+            return None
+
+        attempts = int(raw.get("attempts") or 0)
+        max_attempts = max(1, int(raw.get("max_attempts") or 3))
+        if attempts >= max_attempts:
+            return None
+
+        if raw.get("peer_rollback"):
+            rollback_id = str(raw.get("rollback_release_id") or "")
+            if rollback_id != self.current_release_id or self.current_version != str(raw.get("rollback_version") or self.current_version):
+                return None
+            rb = self._rollback_report(raw["target_release_id"], raw["version"])
+        else:
+            rb = self.confirm_boot_healthy(keep_pending=True)
+            if not rb:
+                return None
+        return await self._recover_rollback(rb, attempts, max_attempts, peer_timeout_sec)
+
+    def _rollback_report(self, failed_id: str, failed_version: str) -> dict[str, Any]:
+        return {
+            "action": "auto_rollback",
+            "version": self.current_version,
+            "release_id": self.current_release_id,
+            "failed_target_id": failed_id,
+            "failed_version": failed_version,
+            "at": time.time(),
+        }
+
+    async def _recover_rollback(
+        self, rb: dict[str, Any], attempts: int, max_attempts: int, timeout_sec: float
+    ) -> dict[str, Any]:
+        rb["attempts"] = attempts + 1
+        rb["max_attempts"] = max_attempts
+        report = await self._reload_and_verify_peer_services(
+            expected_version=self.current_version,
+            expected_release_id=self.current_release_id,
+            timeout_sec=timeout_sec,
+        )
+        rb["services"] = report
+        rb["consistent"] = bool(report["consistent"])
+        rb["pending_recovery"] = not rb["consistent"] and rb["attempts"] < max_attempts
+        rb["retry_exhausted"] = not rb["consistent"] and not rb["pending_recovery"]
+        if rb["consistent"]:
+            rb["message"] = f"已自动回滚至 v{self.current_version}，工作台、沙盒和代理网关版本已核验。"
+            self._save_last_update_result(rb)
+            self.pending_boot_path.unlink(missing_ok=True)
+        else:
+            warnings = "; ".join(report["warnings"])
+            state = "等待重试" if rb["pending_recovery"] else "重试次数已用尽，请手动检查"
+            rb["message"] = f"自动回滚未完成（{rb['attempts']}/{max_attempts}），{state}：{warnings}"
+            self._write_pending_boot(
+                target_release_id=rb["failed_target_id"],
+                rollback_release_id=self.current_release_id,
+                version=rb["failed_version"],
+                attempts=rb["attempts"],
+                max_attempts=max_attempts,
+                last_error=warnings,
+                peer_rollback=True,
+            )
+            self._save_last_update_result(rb)
+        return rb
 
     def _prune_old_releases(self, keep_ids: set[str], *, max_keep: int = 3) -> None:
         if not self.releases_dir.is_dir():
@@ -692,27 +984,66 @@ class AppReleaseChecker:
                         self.progress = max(self.progress, pct)
         return bytes(buf)
 
-    async def _wait_sandbox_healthy(self, timeout_sec: float = 22.0) -> dict[str, Any]:
-        deadline = time.monotonic() + timeout_sec
+    async def _wait_sandbox_healthy(
+        self,
+        timeout_sec: float = 22.0,
+        *,
+        expected_version: str = "",
+        expected_release_id: str | None = None,
+    ) -> dict[str, Any]:
+        deadline = time.monotonic() + max(0.05, float(timeout_sec))
+        poll_interval = min(0.6, max(0.02, float(timeout_sec) / 10.0))
         last_err = ""
         while time.monotonic() < deadline:
-            await asyncio.sleep(0.6)
+            await asyncio.sleep(poll_interval)
             try:
                 res = await self.docker_mgr.sandbox_rpc("GET", "health", timeout=3.0)
                 if isinstance(res, dict) and res.get("status") == "ok":
-                    return res
+                    ok, reason = self._health_matches_target(
+                        res,
+                        expected_version=expected_version,
+                        expected_release_id=expected_release_id,
+                    )
+                    if ok:
+                        return res
+                    last_err = reason
             except Exception as exc:
                 last_err = str(exc)
         raise RuntimeError(f"等待沙盒重载恢复超时：{last_err or 'timeout'}")
 
-    async def _wait_gateway_healthy(self, timeout_sec: float = 22.0) -> dict[str, Any]:
-        deadline = time.monotonic() + timeout_sec
+    async def _wait_gateway_healthy(
+        self,
+        timeout_sec: float = 22.0,
+        *,
+        expected_version: str = "",
+        expected_release_id: str | None = None,
+    ) -> dict[str, Any]:
+        deadline = time.monotonic() + max(0.05, float(timeout_sec))
+        poll_interval = min(0.6, max(0.02, float(timeout_sec) / 10.0))
         last_err = ""
         while time.monotonic() < deadline:
-            await asyncio.sleep(0.6)
+            await asyncio.sleep(poll_interval)
             try:
                 res = await self.docker_mgr.gateway_request("GET", "health", timeout=3.0)
                 if isinstance(res, dict) and res.get("gateway") == "ok" and res.get("sandbox_reachable"):
+                    ok, reason = self._health_matches_target(
+                        res,
+                        expected_version=expected_version,
+                        expected_release_id=expected_release_id,
+                    )
+                    if not ok:
+                        last_err = reason
+                        continue
+                    sb_sub = res.get("sandbox")
+                    if isinstance(sb_sub, dict) and ("version" in sb_sub or "release_id" in sb_sub):
+                        sb_ok, sb_reason = self._health_matches_target(
+                            sb_sub,
+                            expected_version=expected_version,
+                            expected_release_id=expected_release_id,
+                        )
+                        if not sb_ok:
+                            last_err = f"gateway->sandbox {sb_reason}"
+                            continue
                     return res
             except Exception as exc:
                 last_err = str(exc)
@@ -736,51 +1067,55 @@ class AppReleaseChecker:
         target_version: str,
         target_release_id: str | None,
         rollback_release_id: str | None,
+        peer_timeout_sec: float = 22.0,
     ) -> None:
+        try:
+            await self._reload_target(action, target_version, target_release_id, rollback_release_id, peer_timeout_sec)
+        except Exception as exc:
+            self._flip_current_symlink(rollback_release_id)
+            failed_id = str(target_release_id or "")
+            self._write_pending_boot(
+                target_release_id=failed_id,
+                rollback_release_id=self.current_release_id,
+                version=target_version,
+                peer_rollback=True,
+            )
+            result = await self._recover_rollback(
+                self._rollback_report(failed_id, target_version), 0, 3, min(12.0, peer_timeout_sec)
+            )
+            raise RuntimeError(f"热重载失败：{exc}。{result['message']}") from exc
+
+    async def _reload_target(
+        self, action: str, target_version: str, target_release_id: str | None,
+        rollback_release_id: str | None, peer_timeout_sec: float,
+    ) -> None:
+        expected_rid = str(target_release_id or "").strip()
         if self.docker_mgr is not None:
-            # 1. Reload Sandbox first (keeps Xvfb/Fluxbox/VNC alive, reloads uvicorn)
             self.progress = 78
             self.message = "正在热重载沙盒服务（jinghong-sandbox）…"
             self._say("触发沙盒服务热重载…")
-            try:
-                await self.docker_mgr.sandbox_rpc("POST", "internal/reload", timeout=10.0)
-                sb_health = await self._wait_sandbox_healthy()
-                self._say(f"沙盒已就绪（v{sb_health.get('version') or target_version}）")
-            except Exception as exc:
-                self._say(f"沙盒热重载失败，自动回退：{exc}")
-                self._flip_current_symlink(rollback_release_id)
-                try:
-                    await self.docker_mgr.sandbox_rpc("POST", "internal/reload", timeout=6.0)
-                except Exception:
-                    pass
-                raise RuntimeError(f"沙盒热重载失败并已自动回滚：{exc}") from exc
-
-            # 2. Reload Proxy Gateway second
+            await self.docker_mgr.sandbox_rpc("POST", "internal/reload", timeout=10.0)
+            await self._wait_sandbox_healthy(
+                timeout_sec=peer_timeout_sec, expected_version=target_version, expected_release_id=expected_rid,
+            )
+            self._say(f"沙盒已就绪（v{target_version}）")
             self.progress = 88
             self.message = "正在热重载代理网关（jinghong-gateway）…"
             self._say("触发代理网关热重载…")
-            try:
-                await self.docker_mgr.gateway_request("POST", "internal/reload", timeout=10.0)
-                gw_health = await self._wait_gateway_healthy()
-                self._say(f"代理网关已就绪（v{gw_health.get('version') or target_version}）")
-            except Exception as exc:
-                self._say(f"代理网关热重载失败，自动回退：{exc}")
-                self._flip_current_symlink(rollback_release_id)
-                try:
-                    await self.docker_mgr.sandbox_rpc("POST", "internal/reload", timeout=6.0)
-                    await self.docker_mgr.gateway_request("POST", "internal/reload", timeout=6.0)
-                except Exception:
-                    pass
-                raise RuntimeError(f"代理网关热重载失败并已自动回滚：{exc}") from exc
+            await self.docker_mgr.gateway_request("POST", "internal/reload", timeout=10.0)
+            await self._wait_gateway_healthy(
+                timeout_sec=peer_timeout_sec, expected_version=target_version, expected_release_id=expected_rid,
+            )
+            self._say(f"代理网关已就绪（v{target_version}）")
 
-        # 3. Record outcome & reload Web Console last
+        # 3. Record pending workbench reload & reload Web Console last
         verb = "回滚" if action == "rollback" else "热更新"
-        done_msg = f"已完成在线{verb}至 v{target_version}（沙盒 / 网关 / 控制台已同步重载）"
+        done_msg = f"已完成在线{verb}至 v{target_version}（沙盒与网关已核验，正在同步重载控制台）"
         self._save_last_update_result(
             {
                 "action": action,
                 "version": target_version,
-                "release_id": target_release_id or "",
+                "release_id": expected_rid,
                 "at": time.time(),
                 "message": done_msg,
             }
@@ -791,6 +1126,11 @@ class AppReleaseChecker:
         self._say(self.message)
 
         # Give active UI pollers a brief window to observe `phase == "reloading"` before SIGTERM
+        self._write_pending_boot(
+            target_release_id=target_release_id,
+            rollback_release_id=rollback_release_id,
+            version=target_version,
+        )
         if self._self_reload_hook is None:
             await asyncio.sleep(0.9)
         await self._trigger_self_reload()

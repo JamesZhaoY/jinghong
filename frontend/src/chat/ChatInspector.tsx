@@ -1,6 +1,9 @@
 import { tr } from "@/i18n";
 import { useLocale } from "@/i18n/locale";
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
+import { Suspense, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
+import { useVirtualizer } from "@tanstack/react-virtual";
+import { apiBlob } from "@/lib/api";
+import { lazyRetry } from "@/lib/lazyRetry";
 import {
   Activity,
   AlertTriangle,
@@ -11,6 +14,7 @@ import {
   ChevronDown,
   ChevronRight,
   Copy,
+  Download,
   Gauge,
   GitBranch,
   Layers,
@@ -28,20 +32,24 @@ import {
   XCircle,
 } from "lucide-react";
 import { cn } from "@/components/ui/cn";
+import { useDrafts } from "@/stores/drafts";
 import { useUi } from "@/stores/ui";
 import { fmtMs, describeTool, toolMeta, summarizeResult } from "./toolMeta";
 import { getJournal, subscribeJournal } from "./toolJournal";
-import { flattenTools } from "./eventsView";
+import { flattenTools, type TurnView } from "./eventsView";
 import { toast } from "@/stores/toast";
-import { useEvents, useRunSlice, type PlanRound, type TaskCheckpoint } from "@/stores/events";
-import { useTurnViews } from "./eventsView";
+import { useEvents, type PlanRound, type TaskCheckpoint } from "@/stores/events";
+import { emptyUsage } from "@/stores/events/types";
 import { loadOlderHistory } from "./runHistory";
 import { copyText, fmtTime } from "@/lib/format";
 import { RunElapsed } from "./RunElapsed";
 import { StepStatusIcon, stepStatusLabel, summarizeWorkflowPlan } from "./WorkflowPlanCard";
-import { EvidencePanel } from "./EvidencePanel";
-import { DiagnosticsPanel } from "./DiagnosticsPanel";
 import type { TaskValidationReport, ToolPlanBatch, WorkflowPlan, WorkflowStallInfo } from "@/lib/types";
+
+const EMPTY_USAGE = emptyUsage();
+
+const EvidencePanel = lazyRetry(() => import("./EvidencePanel").then((m) => ({ default: m.EvidencePanel })));
+const DiagnosticsPanel = lazyRetry(() => import("./DiagnosticsPanel").then((m) => ({ default: m.DiagnosticsPanel })));
 
 type Tab = "exec" | "plan" | "usage" | "evidence" | "diagnostics";
 
@@ -68,11 +76,8 @@ export function ChatInspector({ sheet = false }: { sheet?: boolean }) {
   const clearFocusedTool = useUi((s) => s.clearFocusedTool);
   const inspectorTabRequest = useUi((s) => s.inspectorTabRequest);
   const clearInspectorTabRequest = useUi((s) => s.clearInspectorTabRequest);
-  const [tab, setTab] = useState<Tab>(() =>
-    inspectorTabRequest && (!inspectorTabRequest.runId || inspectorTabRequest.runId === runId)
-      ? inspectorTabRequest.tab
-      : "exec"
-  );
+  const tab = useDrafts((s) => s.inspectorTab);
+  const setTab = useDrafts((s) => s.setInspectorTab);
   const subscribe = useCallback((notify: () => void) => subscribeJournal((id) => {
     if (id === runId) notify();
   }), [runId]);
@@ -83,11 +88,17 @@ export function ChatInspector({ sheet = false }: { sheet?: boolean }) {
   const listRef = useRef<HTMLDivElement>(null);
   const focusLoadAttemptedRef = useRef("");
   const focusMissingToastRef = useRef("");
-  const slice = useRunSlice(runId);
-  const { turns, usage } = useTurnViews(runId);
-  const hasMoreHistory = Boolean(slice?.historyWindow?.hasMore);
-  const remainingRounds = slice?.historyWindow?.remainingRounds ?? 0;
-  const loadingOlder = Boolean(slice?.loadingOlder);
+  // Subscribe only to non-text-delta slices so 60fps token streaming never re-renders the Inspector.
+  const toolsRevision = useEvents((s) => s.byRun[runId]?.toolsRevision ?? 0);
+  const turnsLen = useEvents((s) => s.byRun[runId]?.turns.length ?? 0);
+  const usage = useEvents((s) => s.byRun[runId]?.usage ?? EMPTY_USAGE);
+  const toolPlans = useEvents((s) => s.byRun[runId]?.toolPlans);
+  const compaction = useEvents((s) => s.byRun[runId]?.compaction ?? null);
+  const compacting = useEvents((s) => Boolean(s.byRun[runId]?.compacting));
+  const runStatus = useEvents((s) => s.byRun[runId]?.status ?? "idle");
+  const hasMoreHistory = useEvents((s) => Boolean(s.byRun[runId]?.historyWindow?.hasMore));
+  const remainingRounds = useEvents((s) => s.byRun[runId]?.historyWindow?.remainingRounds ?? 0);
+  const loadingOlder = useEvents((s) => Boolean(s.byRun[runId]?.loadingOlder));
 
   useLayoutEffect(() => {
     setOpenId("");
@@ -133,6 +144,7 @@ export function ChatInspector({ sheet = false }: { sheet?: boolean }) {
   }, [focusedTool, runId, clearFocusedTool]);
 
   const timeline = useMemo(() => {
+    const turns = (useEvents.getState().byRun[runId]?.turns ?? []) as TurnView[];
     const fromTurns = flattenTools(turns);
     if (!fromTurns.length) return events;
     if (!events.length) return fromTurns;
@@ -154,7 +166,7 @@ export function ChatInspector({ sheet = false }: { sheet?: boolean }) {
       if (!seenIds.has(item.callId)) merged.push(item);
     }
     return merged;
-  }, [events, turns]);
+  }, [events, runId, toolsRevision, turnsLen]);
   const counts = useMemo(() => {
     const totals = { running: 0, ok: 0, fail: 0, skipped: 0 };
     for (const entry of timeline) totals[entry.status] += 1;
@@ -166,7 +178,7 @@ export function ChatInspector({ sheet = false }: { sheet?: boolean }) {
       string,
       { wave: number; parallelCount: number; depCount: number; orderedCount: number; resources: string[] }
     >();
-    const batches = slice?.toolPlans ?? [];
+    const batches = toolPlans ?? [];
     for (const batch of batches) {
       const waveCounts = new Map<number, number>();
       for (const edge of batch.edges) {
@@ -183,22 +195,74 @@ export function ChatInspector({ sheet = false }: { sheet?: boolean }) {
       }
     }
     return map;
-  }, [slice?.toolPlans]);
+  }, [toolPlans]);
+
+  const virtualizeTimeline = tab === "exec" && timeline.length > 35;
+  const rowVirtualizer = useVirtualizer({
+    count: virtualizeTimeline ? timeline.length : 0,
+    getScrollElement: () => listRef.current,
+    estimateSize: (index) => (timeline[index]?.callId === openId ? 240 : 42),
+    overscan: 10,
+  });
 
   const focusedInTimeline = useMemo(
     () => Boolean(focusId && timeline.some((entry) => entry.callId === focusId)),
     [focusId, timeline],
   );
 
+  const [downloadingBundle, setDownloadingBundle] = useState(false);
+
+  const downloadBundle = useCallback(async () => {
+    if (!runId || downloadingBundle) return;
+    setDownloadingBundle(true);
+    try {
+      const { blob, headers } = await apiBlob(`/api/agent/runs/${encodeURIComponent(runId)}/bundle`);
+      const skippedCount = Number.parseInt(headers.get("X-Archive-Skipped-Count") || "0", 10) || 0;
+      const truncated = headers.get("X-Archive-Truncated") === "1" || skippedCount > 0;
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      a.href = url;
+      a.download = `${runId}-bundle.zip`;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      window.setTimeout(() => URL.revokeObjectURL(url), 2000);
+      if (truncated) {
+        toast(
+          tr(
+            "已下载 {0}.zip（因体积或数量限制跳过 {1} 个文件，详情见压缩包内 ARCHIVE_MANIFEST_WARNINGS.txt）",
+            `${runId}-bundle`,
+            skippedCount,
+          ),
+          true,
+        );
+      }
+    } catch (err) {
+      toast(err instanceof Error ? err.message : tr("打包下载失败"), true);
+    } finally {
+      setDownloadingBundle(false);
+    }
+  }, [runId, downloadingBundle]);
+
   useLayoutEffect(() => {
+    if (tab !== "exec" || !following || !timeline.length) return;
+    if (virtualizeTimeline) {
+      rowVirtualizer.scrollToIndex(timeline.length - 1, { align: "end" });
+      return;
+    }
     const list = listRef.current;
-    if (tab === "exec" && following && list) list.scrollTop = list.scrollHeight;
-  }, [tab, following, timeline, runId]);
+    if (list) list.scrollTop = list.scrollHeight;
+  }, [tab, following, timeline, runId, virtualizeTimeline, rowVirtualizer]);
 
   useLayoutEffect(() => {
     if (tab !== "exec" || !focusId || !focusedInTimeline) return;
+    if (virtualizeTimeline) {
+      const idx = timeline.findIndex((entry) => entry.callId === focusId);
+      if (idx >= 0) rowVirtualizer.scrollToIndex(idx, { align: "center" });
+      return;
+    }
     document.getElementById(`ev-${focusId}`)?.scrollIntoView({ block: "nearest" });
-  }, [tab, focusId, focusedInTimeline]);
+  }, [tab, focusId, focusedInTimeline, virtualizeTimeline, timeline, rowVirtualizer]);
 
   useEffect(() => {
     if (tab !== "exec" || !focusId || focusedInTimeline || !runId) return;
@@ -244,6 +308,18 @@ export function ChatInspector({ sheet = false }: { sheet?: boolean }) {
             );
           })}
         </div>
+        {runId && (
+          <button
+            type="button"
+            disabled={downloadingBundle}
+            onClick={() => void downloadBundle()}
+            aria-label={tr("打包下载任务产物")}
+            title={tr("打包下载任务产物 (.zip)")}
+            className="grid h-[26px] w-[26px] shrink-0 place-items-center rounded-md text-tx3 hover:bg-accent/10 hover:text-tx disabled:opacity-45"
+          >
+            <Download size={13} strokeWidth={1.8} />
+          </button>
+        )}
         <button
           type="button"
           aria-label={tr("收起检查器")}
@@ -312,7 +388,86 @@ export function ChatInspector({ sheet = false }: { sheet?: boolean }) {
                 {tr("还没有工具调用记录。发起任务后，这里会按时间列出每次调用的参数与结果。")}
               </p>
             )}
-            {timeline.map((ev, i) => {
+            {virtualizeTimeline ? (
+              <div style={{ height: `${rowVirtualizer.getTotalSize()}px`, position: "relative", width: "100%" }}>
+                {rowVirtualizer.getVirtualItems().map((vRow) => {
+                  const i = vRow.index;
+                  const ev = timeline[i];
+                  const meta = toolMeta(ev.name);
+                  const target = describeTool(ev.name, ev.args);
+                  const sum = summarizeResult(ev.name, ev.resultPreview);
+                  const open = openId === ev.callId;
+                  const dagInfo = ev.callId ? dagInfoByCallId.get(ev.callId) : undefined;
+                  const statusText = ev.status === "skipped"
+                    ? tr("已跳过")
+                    : ev.status === "running"
+                      ? tr("执行中")
+                      : ev.status === "fail" && sum.ok
+                        ? tr("执行失败")
+                        : ev.resultPreview
+                          ? sum.text
+                          : "";
+                  const subline = [target, statusText].filter(Boolean).join(" · ");
+                  return (
+                    <div
+                      key={ev.callId || `${ev.name}-${i}`}
+                      data-index={i}
+                      ref={rowVirtualizer.measureElement}
+                      id={ev.callId ? `ev-${ev.callId}` : undefined}
+                      style={{ position: "absolute", top: 0, left: 0, width: "100%", transform: `translateY(${vRow.start}px)` }}
+                    >
+                      <button
+                        type="button"
+                        aria-expanded={open}
+                        title={ev.name ? `${meta.label} (${ev.name})` : meta.label}
+                        onClick={() => setOpenId(open ? "" : ev.callId)}
+                        className={cn(
+                          "flex w-full items-start gap-2 rounded-md px-1 py-1.5 text-left transition-colors hover:bg-accent/6",
+                          focusId === ev.callId && "bg-accent/10"
+                        )}
+                      >
+                        <span className="mt-1.5 flex w-3 flex-none flex-col items-center">
+                          <span
+                            className={cn(
+                              "h-1.5 w-1.5 rounded-full",
+                              ev.status === "running" && "bg-accent",
+                              ev.status === "ok" && "bg-teal",
+                              ev.status === "fail" && "bg-danger",
+                              ev.status === "skipped" && "bg-amber"
+                            )}
+                          />
+                          <span className="mt-0.5 w-px flex-1 bg-line" style={{ minHeight: 10 }} />
+                        </span>
+                        <span className="min-w-0 flex-1">
+                          <span className="flex items-center gap-1.5">
+                            <span className="truncate text-[11px] font-medium text-tx/90">{meta.label || ev.name}</span>
+                            {dagInfo && dagInfo.parallelCount > 1 && (
+                              <span className="shrink-0 rounded bg-accent/10 px-1 py-px font-mono text-[8.5px] text-accent">
+                                W{dagInfo.wave + 1} · {tr("并行")}
+                              </span>
+                            )}
+                            <span className="ml-auto flex-none font-mono text-[9px] text-tx3">{fmtMs(ev.durationMs)}</span>
+                          </span>
+                          {subline && (
+                            <span className="mt-0.5 block truncate text-[9.5px] text-tx3">{subline}</span>
+                          )}
+                        </span>
+                      </button>
+                      {open && (
+                        <div className="mx-1 mb-2 rounded-md border border-line bg-bg">
+                          {ev.name && ev.name !== meta.label && (
+                            <p className="px-2 py-1 font-mono text-[9.5px] text-tx3">{ev.name}</p>
+                          )}
+                          {ev.repeatFailure && <p className="px-2 py-1 text-[10px] text-danger">{tr("重复失败熔断")}</p>}
+                          <ToolDetail label={tr("参数")} value={ev.args} />
+                          {ev.resultPreview && <ToolDetail label={tr("结果")} value={ev.resultPreview} />}
+                        </div>
+                      )}
+                    </div>
+                  );
+                })}
+              </div>
+            ) : timeline.map((ev, i) => {
               const meta = toolMeta(ev.name);
               const target = describeTool(ev.name, ev.args);
               const sum = summarizeResult(ev.name, ev.resultPreview);
@@ -406,8 +561,16 @@ export function ChatInspector({ sheet = false }: { sheet?: boolean }) {
         </>
       )}
 
-      {tab === "evidence" && <EvidencePanel key={`evidence-${runId}`} runId={runId} />}
-      {tab === "diagnostics" && <DiagnosticsPanel key={`diagnostics-${runId}`} runId={runId} />}
+      {tab === "evidence" && (
+        <Suspense fallback={<div className="grid flex-1 place-items-center text-[11px] text-tx3">{tr("正在加载视图…")}</div>}>
+          <EvidencePanel key={`evidence-${runId}`} runId={runId} />
+        </Suspense>
+      )}
+      {tab === "diagnostics" && (
+        <Suspense fallback={<div className="grid flex-1 place-items-center text-[11px] text-tx3">{tr("正在加载视图…")}</div>}>
+          <DiagnosticsPanel key={`diagnostics-${runId}`} runId={runId} />
+        </Suspense>
+      )}
 
       {(tab === "plan" || tab === "usage") && <div className="min-h-0 flex-1 overflow-auto p-2 pb-3.5">
         {tab === "plan" && <TaskProgress runId={runId} />}
@@ -423,9 +586,7 @@ export function ChatInspector({ sheet = false }: { sheet?: boolean }) {
           const hasBudget = Boolean(
             limits && ((limits.max_steps ?? 0) > 0 || (limits.max_tokens ?? 0) > 0 || (limits.max_cost_usd ?? 0) > 0)
           );
-          const compaction = slice?.compaction ?? null;
-          const compacting = Boolean(slice?.compacting);
-          const runBusy = slice?.status === "running" || slice?.status === "waiting_for_human";
+          const runBusy = runStatus === "running" || runStatus === "waiting_for_human";
           return (
             <>
               <div className="flex items-center justify-between px-1 py-1.5 text-[9.5px] uppercase tracking-wide text-tx3">
@@ -989,15 +1150,23 @@ function ToolDagScheduleCard({ runId, batches }: { runId: string; batches: ToolP
 }
 
 function TaskProgress({ runId }: { runId: string }) {
-  const slice = useRunSlice(runId);
-  const status = slice?.status ?? "idle";
-  const workflowPlan = slice?.workflowPlan ?? null;
-  const workflowStall = slice?.workflowStall ?? null;
-  const validationReport = slice?.validationReport ?? null;
-  const toolPlans = slice?.toolPlans ?? [];
+  const status = useEvents((s) => s.byRun[runId]?.status ?? "idle");
+  const workflowPlan = useEvents((s) => s.byRun[runId]?.workflowPlan ?? null);
+  const workflowStall = useEvents((s) => s.byRun[runId]?.workflowStall ?? null);
+  const validationReport = useEvents((s) => s.byRun[runId]?.validationReport ?? null);
+  const toolPlans = useEvents((s) => s.byRun[runId]?.toolPlans);
+  const planRounds = useEvents((s) => s.byRun[runId]?.planRounds);
+  const checkpoint = useEvents((s) => s.byRun[runId]?.checkpoint ?? null);
+  const turnsLen = useEvents((s) => s.byRun[runId]?.turns.length ?? 0);
+  const historyTotalRounds = useEvents((s) => s.byRun[runId]?.historyWindow?.totalRounds ?? 0);
+  const hasMoreHistory = useEvents((s) => Boolean(s.byRun[runId]?.historyWindow?.hasMore));
+  const remainingRounds = useEvents((s) => s.byRun[runId]?.historyWindow?.remainingRounds ?? 0);
+  const loadingOlder = useEvents((s) => Boolean(s.byRun[runId]?.loadingOlder));
+  const safeToolPlans = toolPlans ?? [];
   const rounds = useMemo<PlanRound[]>(() => {
-    if (slice?.planRounds?.length) return slice.planRounds;
-    const users = (slice?.turns ?? []).filter((turn) => turn.role === "user");
+    if (planRounds?.length) return planRounds;
+    const turns = useEvents.getState().byRun[runId]?.turns ?? [];
+    const users = turns.filter((turn) => turn.role === "user");
     return users.map((turn, idx) => ({
       index: idx + 1,
       goal: turn.text,
@@ -1005,9 +1174,9 @@ function TaskProgress({ runId }: { runId: string }) {
       endedAt: 0,
       status: idx === users.length - 1 ? status : "completed",
       toolCount: 0,
-      checkpoints: idx === users.length - 1 && slice?.checkpoint ? [slice.checkpoint] : [],
+      checkpoints: idx === users.length - 1 && checkpoint ? [checkpoint] : [],
     }));
-  }, [slice?.planRounds, slice?.turns, slice?.checkpoint, status]);
+  }, [runId, planRounds, turnsLen, checkpoint, status]);
 
   const [expanded, setExpanded] = useState<Record<number, boolean>>({});
   const latestIndex = rounds[rounds.length - 1]?.index ?? 0;
@@ -1026,11 +1195,8 @@ function TaskProgress({ runId }: { runId: string }) {
     setExpanded((prev) => ({ ...prev, [index]: !(prev[index] ?? index === latestIndex) }));
   };
 
-  const totalRounds = Math.max(rounds.length, slice?.historyWindow?.totalRounds ?? 0);
-  const hasMoreHistory = Boolean(slice?.historyWindow?.hasMore);
-  const remainingRounds = slice?.historyWindow?.remainingRounds ?? 0;
-  const loadingOlder = Boolean(slice?.loadingOlder);
-  const hasAnyStructuredPlan = Boolean(workflowPlan?.steps?.length || workflowStall || validationReport || toolPlans.length);
+  const totalRounds = Math.max(rounds.length, historyTotalRounds);
+  const hasAnyStructuredPlan = Boolean(workflowPlan?.steps?.length || workflowStall || validationReport || safeToolPlans.length);
 
   return (
     <div className="flex flex-col gap-2.5 [overflow-wrap:anywhere]">

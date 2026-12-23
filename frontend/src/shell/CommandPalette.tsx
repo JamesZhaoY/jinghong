@@ -1,5 +1,5 @@
 import { tr } from "@/i18n";
-import { useLocale, bilingual, toggleLocale } from "@/i18n/locale";
+import { useLocaleKey, bilingual, toggleLocale } from "@/i18n/locale";
 import { useEffect, useMemo, useState } from "react";
 import { createPortal } from "react-dom";
 import { Command } from "cmdk";
@@ -8,9 +8,12 @@ import {
   Code2,
   FileText,
   KeyRound,
+  Mail,
   MessagesSquare,
   Minimize2,
   Languages,
+  PanelRight,
+  Settings,
   SunMoon,
   Search,
   MonitorPlay,
@@ -59,12 +62,21 @@ interface GlobalSearchVault {
   };
 }
 
+interface GlobalSearchMail {
+  email: string;
+  source: string;
+  kind: string;
+  label: string;
+  status: string;
+}
+
 interface GlobalSearchResponse {
   query?: string;
   runs?: GlobalSearchRun[];
   documents?: GlobalSearchDoc[];
   sources?: GlobalSearchSource[];
   vault?: GlobalSearchVault[];
+  mail?: GlobalSearchMail[];
 }
 
 const EMPTY_SEARCH: Required<Omit<GlobalSearchResponse, "query">> = {
@@ -72,13 +84,14 @@ const EMPTY_SEARCH: Required<Omit<GlobalSearchResponse, "query">> = {
   documents: [],
   sources: [],
   vault: [],
+  mail: [],
 };
 
 const GROUP_CLS =
   "[&_[cmdk-group-heading]]:px-2 [&_[cmdk-group-heading]]:py-1 [&_[cmdk-group-heading]]:text-[9.5px] [&_[cmdk-group-heading]]:uppercase [&_[cmdk-group-heading]]:tracking-[.05em] [&_[cmdk-group-heading]]:text-tx3";
 
 export function CommandPalette() {
-  const locale = useLocale();
+  const locale = useLocaleKey();
   const open = useUi((s) => s.paletteOpen);
   const setOpen = useUi((s) => s.setPaletteOpen);
   const setView = useUi((s) => s.setView);
@@ -132,6 +145,7 @@ export function CommandPalette() {
             documents: Array.isArray(d.documents) ? d.documents : [],
             sources: Array.isArray(d.sources) ? d.sources : [],
             vault: Array.isArray(d.vault) ? d.vault : [],
+            mail: Array.isArray(d.mail) ? d.mail : [],
           });
         })
         .catch(() => {
@@ -176,7 +190,60 @@ export function CommandPalette() {
           useUi.getState().setFindPane("main");
         },
       },
+      {
+        id: "toggle-inspector",
+        icon: PanelRight,
+        label: tr("展开/收起执行检查器"),
+        hint: "⌘.",
+        keywords: "inspector panel evidence diagnostics 检查器 执行记录",
+        onSelect: () => {
+          setView("chat");
+          useUi.getState().toggleInspectorAdaptive();
+        },
+      },
       { id: "stage", icon: MonitorPlay, label: tr("打开实时画面"), keywords: "browser live stage", onSelect: () => setStageOpen(true) },
+      {
+        id: "settings-providers",
+        icon: Settings,
+        label: `${tr("系统设置")} · ${tr("模型配置")}`,
+        keywords: "settings providers llm model api key 模型 供应商",
+        onSelect: () => { useUi.getState().setSettingsTab("providers"); setView("settings"); },
+      },
+      {
+        id: "settings-proxies",
+        icon: Settings,
+        label: `${tr("系统设置")} · ${tr("代理配置")}`,
+        keywords: "settings proxies socks http 代理",
+        onSelect: () => { useUi.getState().setSettingsTab("proxies"); setView("settings"); },
+      },
+      {
+        id: "settings-watchdog",
+        icon: Settings,
+        label: `${tr("系统设置")} · ${tr("系统看门狗")}`,
+        keywords: "settings watchdog security redact 看门狗 安全",
+        onSelect: () => { useUi.getState().setSettingsTab("watchdog"); setView("settings"); },
+      },
+      {
+        id: "settings-notifications",
+        icon: Settings,
+        label: `${tr("系统设置")} · ${tr("推送通知")}`,
+        keywords: "settings notifications feishu lark webhook 通知 飞书",
+        onSelect: () => { useUi.getState().setSettingsTab("notifications"); setView("settings"); },
+      },
+      {
+        id: "settings-runtimes",
+        icon: Settings,
+        label: `${tr("系统设置")} · ${tr("版本与环境")}`,
+        keywords: "settings runtimes camoucat rea update 版本 更新",
+        onSelect: () => { useUi.getState().setSettingsTab("runtimes"); setView("settings"); },
+      },
+      {
+        id: "settings-account",
+        icon: Settings,
+        label: `${tr("系统设置")} · ${tr("账户安全")}`,
+        keywords: "settings account password backup 备份 账户 密码",
+        onSelect: () => { useUi.getState().setSettingsTab("account"); setView("settings"); },
+      },
       ...(activeRunId
         ? [
             {
@@ -263,7 +330,8 @@ export function CommandPalette() {
     visibleResults.runs.length > 0 ||
     visibleResults.documents.length > 0 ||
     visibleResults.sources.length > 0 ||
-    visibleResults.vault.length > 0;
+    visibleResults.vault.length > 0 ||
+    visibleResults.mail.length > 0;
 
   return createPortal(
     <div
@@ -359,6 +427,21 @@ export function CommandPalette() {
                   label={v.label || v.site || v.id}
                   hint={[v.card_info?.masked_number || v.account, v.site].filter(Boolean).join(" · ")}
                   onSelect={() => run(() => openVaultEntry({ id: v.id, site: v.site, label: v.label }))}
+                />
+              ))}
+            </Command.Group>
+          )}
+
+          {freshRemote && visibleResults.mail.length > 0 && (
+            <Command.Group heading={tr("邮箱管理")} className={GROUP_CLS} data-palette-group="mail">
+              {visibleResults.mail.map((m) => (
+                <Item
+                  key={`mail-${m.email}`}
+                  value={`mail-${m.email}`}
+                  icon={Mail}
+                  label={m.email}
+                  hint={[m.source || m.kind, m.label].filter(Boolean).join(" · ")}
+                  onSelect={() => run(() => setView("mail"))}
                 />
               ))}
             </Command.Group>

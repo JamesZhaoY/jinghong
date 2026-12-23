@@ -3,6 +3,48 @@
 本文件记录 `jinghong` 的版本变更。每次发布同时在 GitHub Releases 打标签，
 应用内的「版本与环境 → 版本更新日志」会读取本文件。
 
+## v1.8.3 · 2026-12-23
+
+**全栈性能优化、路由模块化、沙盒远程剪贴板同步、连接池与热更新一致性加固，以及全视图交互与工作空间打包体验升级。**
+
+> 本版本未变更 `docker/` 与 `compose.yaml`，已有部署可直接在应用内「版本与环境」一键热更新至 `v1.8.3`，无需重建 Docker 镜像。
+
+### 新增
+
+- **沙盒桌面远程剪贴板同步与快捷键工具栏（[sandbox/clipboard.py](sandbox/clipboard.py)、[host/desktop-clipboard.mjs](host/desktop-clipboard.mjs)、[host/desktop-tools.js](host/desktop-tools.js)）**：
+  - 基于纯 Python 标准库 `ctypes` 直连 `libX11` / `libXfixes` / `libXtst`，在沙盒 Xvfb `:99` 内实现 UTF-8 与大文本 `INCR` 剪贴板读写，无需额外安装系统包或重建镜像。
+  - 在 noVNC 嵌入式远程桌面新增剪贴板同步工具栏与跨平台粘贴/复制快捷键协调逻辑，配套 32 项 Node 快捷键自动化测试。
+- **工作空间与任务产物 `.zip` 打包下载及完整性告警（[host/app.py](host/app.py)、[host/routes/agent_sandbox.py](host/routes/agent_sandbox.py)、[frontend/src/space/SpaceView.tsx](frontend/src/space/SpaceView.tsx)、[frontend/src/chat/ChatInspector.tsx](frontend/src/chat/ChatInspector.tsx)）**：
+  - 新增 `/api/sandbox/fs/archive` 与 `/api/agent/runs/{run_id}/bundle` 接口，支持沙盒目录与任务产物（含分页拉取的诊断记录与证据索引）一键打包下载。
+  - 遇到数量/体积限制或元数据读取异常时，自动写入 `ARCHIVE_MANIFEST_WARNINGS.txt` 并通过 `X-Archive-Truncated` / `X-Archive-Skipped-Count` 响应头向前端弹出告警。
+- **首页近 7 天模型成本与健康概览、全局筛选与批量管理（[frontend/src/home/HomeView.tsx](frontend/src/home/HomeView.tsx)、[frontend/src/vault/VaultView.tsx](frontend/src/vault/VaultView.tsx)、[frontend/src/mail/MailView.tsx](frontend/src/mail/MailView.tsx)、[frontend/src/sources/SourcesView.tsx](frontend/src/sources/SourcesView.tsx)、[frontend/src/settings/ProxiesTab.tsx](frontend/src/settings/ProxiesTab.tsx)）**：
+  - 首页新增近 7 天调用量、估算费用、缓存命中率、平均首字延迟/错误率及近期任务概览；支持同站凭据/文档跨页直达与一键引用到新对话。
+  - 保险库与邮箱管理新增状态筛选、多选批量更新状态与批量删除；源码管理新增定时脚本筛选、长日志虚拟列表/关键词过滤与语法高亮；代理页新增地区/状态筛选与槽位状态观测；弹窗统一焦点陷阱与键盘快捷键支持。
+- **LLM Prompt Caching（[host/llm_gateway.py](host/llm_gateway.py)）**：
+  - 为 OpenAI（`prompt_cache_key`）与 Anthropic（`cache_control`）接入自动提示词缓存，并在上游接口不支持缓存参数时自动降级缓存端点记录、无感重试。
+
+### 优化与修复
+
+- **后端路由拆分与前端按需懒加载（[host/routes/](host/routes/)、[frontend/src/App.tsx](frontend/src/App.tsx)）**：
+  - 将 `host/app.py` 拆分为 6 个领域路由模块（`auth_system` / `providers_proxies` / `mail` / `assets` / `agent_sandbox` / `realtime`），并清理全部静态检查冗余导入。
+  - 前端各页面、设置子页、检查器与代码高亮按需懒加载，主入口产物压缩至约 305 KB（gzip ~92 KB）。
+- **SQLite 线程连接池与备份恢复切换门禁（[host/state_db.py](host/state_db.py)、[host/backup_manager.py](host/backup_manager.py)）**：
+  - 引入线程级 SQLite 连接复用与定期维护（`run_maintenance`），并通过 `suspend_connections_for_swap()` 条件变量门禁与 inode 校验保护备份恢复原子切换；在途事务排空超时时中止切换而非强制替换，防止未提交写事务损坏。
+- **WebSocket 实时事件可靠性与跨线程顺序保障（[host/event_hub.py](host/event_hub.py)、[frontend/src/lib/ws.ts](frontend/src/lib/ws.ts)）**：
+  - 为每个客户端建立背压隔离队列：高并发下优先淘汰可丢弃增量帧，绝不静默丢弃人工授权等关键事件；重连待回放事件超出队列容量时直接下发 `resync_required` 并推进游标，消除断线重连死循环。
+  - 通过统一有序待分发队列确保后台线程与主事件循环并发派发时的严格单调顺序。
+- **模型/网关连接池并发安全与密钥脱敏完整性（[host/llm_gateway.py](host/llm_gateway.py)、[host/docker_manager.py](host/docker_manager.py)、[host/watchdog/service.py](host/watchdog/service.py)、[host/state_vault.py](host/state_vault.py)、[host/analysis_api.py](host/analysis_api.py)、[host/evidence_index.py](host/evidence_index.py)）**：
+  - 连接池引入按事件循环隔离的协程锁、`in_use` 引用计数、单次请求超时绑定与 `_NoOpCookieJar` 跨供应商 Cookie 隔离。
+  - 区分「无密钥」与「密钥解密/读取不完整」，异常时不污染脱敏缓存、不推进历史清理水位 `.vault_scrub_watermark`，恢复后自动重试脱敏。
+- **在线热更新三容器版本核验与自动回滚闭环（[host/app_updater.py](host/app_updater.py)、[gateway/app.py](gateway/app.py)、[sandbox/server.py](sandbox/server.py)）**：
+  - 沙盒与代理网关 `/health` 统一上报 `release_id`，热更新健康检查强制校验目标 `version` 与 `release_id`；工作台启动回退镜像时自动将覆盖层链接对齐至镜像基线并同步重载沙盒与网关，对端失败时保留恢复标记并由维护循环执行有限次自动重试。
+- **保险库列表滚动修复（[frontend/src/vault/VaultView.tsx](frontend/src/vault/VaultView.tsx)）**：
+  - 修复保险库右侧面板 `flex-col overflow-auto` 与表格卡片 `overflow-hidden` 组合导致列表被裁剪、无法纵向滚动的问题，并支持左侧站点栏独立滚动。
+
+### 测试
+
+- Ruff（`F,E9`）0 错误；后端 CI 范围 **873 项 `pytest`**（含并发备份切换、WebSocket 顺序与重连、热更新回滚、密钥缓存恢复、连接池并发与任务归档完整性回归）、前端 **48 项 Vitest**、桌面剪贴板快捷键 **32 项 Node 测试**、TypeScript/Vite 生产构建、Playwright **36 视图 UI 回归** 及本地容器实机全视图 E2E 全部通过。
+
 ## v1.8.2 · 2026-12-22
 
 **后端核心模块化拆分、SQLite 连接观测指标、系统看门狗动作门禁默认按需开启、保险库移动端防溢出与 Playwright 全视图界面回归 CI。**

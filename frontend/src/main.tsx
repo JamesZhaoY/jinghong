@@ -6,6 +6,7 @@ import { events } from "@/lib/ws";
 import { useUi } from "@/stores/ui";
 import { enqueueStreamDelta, flushPendingDeltas, useEvents } from "@/stores/events";
 import { useRuns } from "@/stores/runs";
+import { useSystemStatusStore } from "@/stores/systemStatus";
 
 const PRELOAD_RELOAD_KEY = "jh.vite.preloadReloadAt";
 window.addEventListener("vite:preloadError", (event) => {
@@ -22,6 +23,17 @@ window.addEventListener("vite:preloadError", (event) => {
 
 events.onBanner((text) => useUi.getState().setBanner(text));
 events.subscribe((msg) => {
+  if (msg.event === "ws:reconnected") {
+    void useRuns.getState().load();
+    void useSystemStatusStore.getState().refreshStatus();
+    void useSystemStatusStore.getState().refreshProposals();
+    window.dispatchEvent(new CustomEvent("jh:ws-reconnected", { detail: msg.data }));
+    return;
+  }
+  if (msg.event === "diagnostics_updated") {
+    window.dispatchEvent(new CustomEvent("jh:diagnostics-updated", { detail: msg.data }));
+    return;
+  }
   if (msg.event === "agent_event") {
     const runId = String(msg.data?.run_id ?? "");
     const kind = String(msg.data?.kind ?? "");
@@ -30,8 +42,19 @@ events.subscribe((msg) => {
       return;
     }
     if (runId) useEvents.getState().apply(runId, msg.data);
-    if (kind === "proposal_resolved") {
-      window.dispatchEvent(new Event("jh:proposals-changed"));
+    const hasPendingCount = typeof msg.data?.pending_proposals === "number";
+    if (hasPendingCount) {
+      useSystemStatusStore.getState().setPendingProposals(msg.data.pending_proposals);
+    }
+    if (kind === "proposal_resolved" || kind === "proposal") {
+      window.dispatchEvent(
+        new CustomEvent("jh:proposals-changed", {
+          detail: hasPendingCount ? { count: msg.data.pending_proposals } : undefined,
+        })
+      );
+    }
+    if (runId && (kind === "tool_end" || kind === "status_change")) {
+      window.dispatchEvent(new CustomEvent("jh:evidence-updated", { detail: { run_id: runId } }));
     }
     return;
   }

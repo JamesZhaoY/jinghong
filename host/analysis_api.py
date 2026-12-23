@@ -57,10 +57,11 @@ def analysis_router(engine: AgentOrchestrator) -> APIRouter:
         return item
 
     def secrets(run_id: str) -> list[tuple[str, str]]:
+        pairs = store.require_redaction_pairs()
         run = engine.active_runs.get(run_id)
         if run:
-            return engine._collect_redaction_pairs(run, include_mail_otp=True)
-        return store.get_vault_secret_pairs() + store.get_provider_secret_pairs()
+            pairs.extend(engine._collect_redaction_pairs(run, include_mail_otp=True))
+        return pairs
 
     @router.get("/agent/runs/{run_id}/diagnostics")
     def diagnostics(run_id: str, limit: int = Query(100, ge=1, le=500), offset: int = Query(0, ge=0)):

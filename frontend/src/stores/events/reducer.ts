@@ -953,6 +953,19 @@ export function applyLiveEvent(
     else latestRound.endedAt = 0;
   }
 
+  const toolsChanged =
+    kind === "tool_start" ||
+    kind === "tool_end" ||
+    kind === "tool_plan" ||
+    kind === "user_message" ||
+    kind === "assistant_message" ||
+    kind === "status_change" ||
+    kind === "failure_breaker" ||
+    kind === "error" ||
+    kind === "task_completion" ||
+    kind === "recovery_interrupted";
+  const toolsRevision = (cur.toolsRevision ?? 0) + (toolsChanged ? 1 : 0);
+
   return {
     next: {
       ...cur,
@@ -968,6 +981,7 @@ export function applyLiveEvent(
       usage,
       pendingProposals: pending,
       toolCallsCount,
+      toolsRevision,
       checkpoint,
       workflowPlan: control.workflowPlan,
       compaction: control.compaction,

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import contextlib
+import hashlib
 import json
 import re
 import threading
@@ -248,6 +249,17 @@ class WatchdogScope:
     def snapshot_known_secrets(self) -> list[tuple[str, str]]:
         with self._lock:
             return list(self.known_secrets)
+
+    def secrets_fingerprint(self) -> str:
+        """Return a deterministic digest of all secret values tracked in this scope."""
+        h = hashlib.sha256()
+        with self._lock:
+            vals = sorted({v for _, v in self.known_secrets if v} | {v for v in self._placeholder_to_value.values() if v})
+        for v in vals:
+            encoded = v.encode("utf-8", errors="ignore")
+            h.update(len(encoded).to_bytes(4, "big", signed=False))
+            h.update(encoded)
+        return h.hexdigest()[:32]
 
     def snapshot_redacted_values(self) -> list[str]:
         """Return raw sensitive strings redacted in this scope solely for exception scrubbing."""

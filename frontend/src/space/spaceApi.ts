@@ -1,4 +1,4 @@
-import { api, del, get, post } from "@/lib/api";
+import { api, apiBlob, del, get, post } from "@/lib/api";
 
 export interface FsEntry {
   name: string;
@@ -30,6 +30,13 @@ export interface FsContent {
   mime_type?: string;
 }
 
+export interface ArchiveDownloadResult {
+  blob: Blob;
+  truncated: boolean;
+  includedCount: number;
+  skippedCount: number;
+}
+
 export const listDir = (path: string) =>
   get<FsListing>(`/api/sandbox/fs/list?path=${encodeURIComponent(path)}`);
 
@@ -38,6 +45,14 @@ export const readFile = (path: string) =>
 
 export const downloadFile = (path: string) =>
   api<Blob>(`/api/sandbox/fs/download?path=${encodeURIComponent(path)}`, { raw: true });
+
+export const downloadArchive = async (path: string): Promise<ArchiveDownloadResult> => {
+  const { blob, headers } = await apiBlob(`/api/sandbox/fs/archive?path=${encodeURIComponent(path)}`);
+  const skippedCount = Number.parseInt(headers.get("X-Archive-Skipped-Count") || "0", 10) || 0;
+  const includedCount = Number.parseInt(headers.get("X-Archive-Included-Count") || "0", 10) || 0;
+  const truncated = headers.get("X-Archive-Truncated") === "1" || skippedCount > 0;
+  return { blob, truncated, includedCount, skippedCount };
+};
 
 export const cleanup = (scope: "tmp" | "workspace" | "both") =>
   post<{ scope: string; removed: number }>("/api/sandbox/fs/cleanup", { scope, confirm: true });

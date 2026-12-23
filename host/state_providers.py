@@ -96,18 +96,31 @@ class ProvidersMixin:
                 self._write_secrets(sec)
         return migrated
 
+    def get_provider_secret_pairs_checked(self) -> tuple[list[tuple[str, str]], bool, int]:
+        """Return `(pairs, complete, failed_count)` for in-memory output/trace redaction."""
+        def _load() -> tuple[list[tuple[str, str]], int]:
+            provs = self._read_secrets(strict=True).get("providers", {})
+            if not isinstance(provs, dict):
+                return [], 1
+            pairs: list[tuple[str, str]] = []
+            seen: set[str] = set()
+            failed = 0
+            for pid, raw in provs.items():
+                plain_blob, _has_val, unreadable = self._inspect_encrypted_field(raw)
+                if unreadable:
+                    failed += 1
+                    continue
+                for single_key in parse_api_keys(plain_blob):
+                    if len(single_key) >= MIN_REDACT_SECRET_LEN and single_key not in seen:
+                        seen.add(single_key)
+                        pairs.append((f"provider:{pid}", single_key))
+            return pairs, failed
+
+        return self._get_cached_secret_pairs_checked("providers", _load)
+
     def get_provider_secret_pairs(self) -> list[tuple[str, str]]:
         """Return `(provider_id, api_key)` pairs solely for in-memory output/trace redaction."""
-        provs = self._read_secrets().get("providers", {})
-        if not isinstance(provs, dict):
-            return []
-        pairs: list[tuple[str, str]] = []
-        seen: set[str] = set()
-        for pid, raw in provs.items():
-            for single_key in self._decrypt_provider_keys(raw):
-                if len(single_key) >= MIN_REDACT_SECRET_LEN and single_key not in seen:
-                    seen.add(single_key)
-                    pairs.append((f"provider:{pid}", single_key))
+        pairs, _complete, _failed = self.get_provider_secret_pairs_checked()
         return pairs
 
     def update_provider_context_window(

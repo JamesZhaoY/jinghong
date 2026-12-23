@@ -1,8 +1,9 @@
 import { tr } from "@/i18n";
-import { useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { get, listOf } from "@/lib/api";
 import type { Prompt, RunStatus, Usage } from "@/lib/types";
 import { events } from "@/lib/ws";
+import { useDrafts } from "@/stores/drafts";
 import { useEvents, type RawHistoryWindow } from "@/stores/events";
 import { readEventSeq } from "@/stores/events/parsers";
 import { useRuns } from "@/stores/runs";
@@ -30,11 +31,43 @@ const TERMINAL_STATUSES = new Set<string>(["completed", "validation_failed", "st
 
 function RunHistory({ runId }: { runId: string }) {
   const runsLoadedAt = useRuns((state) => state.loadedAt);
-  const lastLoadedAtRef = useRef(runsLoadedAt);
+  const [fetchTick, setFetchTick] = useState(0);
+  const inFlightRef = useRef(false);
+  const forceReasonRef = useRef<"init" | "reconnect" | "meta">("init");
 
   useEffect(() => {
-    const isMetaRefreshOnly = lastLoadedAtRef.current !== runsLoadedAt;
-    lastLoadedAtRef.current = runsLoadedAt;
+    const onReconnect = () => {
+      const cached = useEvents.getState().byRun[runId];
+      const runMeta = useRuns.getState().runs.find((item) => item.id === runId);
+      const metaStatus = String(runMeta?.status ?? "");
+      if (cached?.hydrated && TERMINAL_STATUSES.has(cached.status) && (!metaStatus || TERMINAL_STATUSES.has(metaStatus))) {
+        return;
+      }
+      forceReasonRef.current = "reconnect";
+      setFetchTick((n) => n + 1);
+    };
+    window.addEventListener("jh:ws-reconnected", onReconnect);
+    return () => window.removeEventListener("jh:ws-reconnected", onReconnect);
+  }, [runId]);
+
+  useEffect(() => {
+    if (!runsLoadedAt || inFlightRef.current) return;
+    const cached = useEvents.getState().byRun[runId];
+    if (!cached?.hydrated || !TERMINAL_STATUSES.has(cached.status)) return;
+    const runMeta = useRuns.getState().runs.find((item) => item.id === runId);
+    const metaUpdatedAt = Number(runMeta?.updated_at ?? 0) || 0;
+    const metaStatus = String(runMeta?.status ?? "");
+    const metaBecameActive = Boolean(metaStatus && !TERMINAL_STATUSES.has(metaStatus));
+    const metaChanged = metaUpdatedAt > 0 && cached.hydratedUpdatedAt !== metaUpdatedAt;
+    if (metaBecameActive || metaChanged) {
+      forceReasonRef.current = "meta";
+      setFetchTick((n) => n + 1);
+    }
+  }, [runId, runsLoadedAt]);
+
+  useEffect(() => {
+    const reason = forceReasonRef.current;
+    forceReasonRef.current = "init";
 
     const store = useEvents.getState();
     const cached = store.byRun[runId];
@@ -42,18 +75,8 @@ function RunHistory({ runId }: { runId: string }) {
     const metaUpdatedAt = Number(runMeta?.updated_at ?? 0) || 0;
     const metaStatus = String(runMeta?.status ?? "");
 
-    // When `loadRuns()` completes while this run is already mounted, never interrupt an
-    // actively streaming run, and only re-fetch a cached terminal run if metadata actually changed.
-    if (isMetaRefreshOnly) {
-      if (!cached?.hydrated || !TERMINAL_STATUSES.has(cached.status)) {
-        return;
-      }
-      const metaBecameActive = Boolean(metaStatus && !TERMINAL_STATUSES.has(metaStatus));
-      const metaChanged = metaUpdatedAt > 0 && cached.hydratedUpdatedAt !== metaUpdatedAt;
-      if (!metaBecameActive && !metaChanged) {
-        return;
-      }
-    } else if (
+    if (
+      reason === "init" &&
       cached?.hydrated &&
       TERMINAL_STATUSES.has(cached.status) &&
       metaUpdatedAt > 0 &&
@@ -65,6 +88,7 @@ function RunHistory({ runId }: { runId: string }) {
     }
 
     const controller = new AbortController();
+    inFlightRef.current = true;
     const buffered: Record<string, unknown>[] = [];
     const unsubscribe = events.subscribe(({ event, data }) => {
       if (event === "agent_event" && data?.run_id === runId) buffered.push(data);
@@ -112,25 +136,34 @@ function RunHistory({ runId }: { runId: string }) {
         useEvents.getState().setLoadingInitial(runId, false);
         toast(error instanceof Error ? error.message : tr("会话历史读取失败"), true);
       }
-    }).finally(unsubscribe);
+    }).finally(() => {
+      inFlightRef.current = false;
+      unsubscribe();
+    });
     return () => {
+      inFlightRef.current = false;
       controller.abort();
       unsubscribe();
       useEvents.getState().setLoadingInitial(runId, false);
     };
-  }, [runId, runsLoadedAt]);
+  }, [runId, fetchTick]);
   return null;
 }
 
 function ChatPane({ runId, paneId, draftKey }: { runId: string; paneId: string; draftKey: string }) {
-  const [text, setText] = useState(() =>
-    paneId === "main" && !runId ? useUi.getState().pendingDraftText : ""
+  const composerKey = runId || draftKey;
+  const text = useDrafts((s) => s.composerText[composerKey] ?? "");
+  const setDraftText = useDrafts((s) => s.setComposerText);
+  const setText = useCallback(
+    (value: string) => setDraftText(composerKey, value),
+    [composerKey, setDraftText]
   );
   useEffect(() => {
     if (paneId === "main" && !runId && useUi.getState().pendingDraftText) {
-      useUi.getState().consumePendingDraftText();
+      const pending = useUi.getState().consumePendingDraftText();
+      if (pending) setDraftText(composerKey, pending);
     }
-  }, [paneId, runId]);
+  }, [paneId, runId, composerKey, setDraftText]);
   const findOpen = useUi((state) => state.findPane === paneId);
   const folderId = useUi((state) => paneId === "main" && !runId ? state.draftFolderId : "");
   const draftRevision = useUi((state) => paneId === "main" && !runId ? state.draftRevision : 0);

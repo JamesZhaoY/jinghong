@@ -1,8 +1,8 @@
 import { tr } from "@/i18n";
 import { useLocale } from "@/i18n/locale";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { Eraser, Filter, Gauge, Plus, RefreshCw, ShieldAlert, Trash2 } from "lucide-react";
-import { Button, EmptyState, IconButton, Input, Panel, Pill, Segment, Textarea } from "@/components/ui/primitives";
+import { Eraser, Filter, Gauge, Plus, RefreshCw, Search, ShieldAlert, Trash2 } from "lucide-react";
+import { Button, EmptyState, IconButton, Input, Panel, Pill, Segment, Select, Textarea } from "@/components/ui/primitives";
 import { Dialog, useConfirm } from "@/components/ui/Dialog";
 import { toast } from "@/stores/toast";
 import { get, listOf } from "@/lib/api";
@@ -19,7 +19,19 @@ import {
   removeProxy,
   type ProxiesPayload,
   type ProxyBatchStatus,
+  type SlotErrorEntry,
 } from "./settingsApi";
+
+function formatSlotError(entry: SlotErrorEntry): string {
+  if (typeof entry === "string") return entry;
+  if (!entry || typeof entry !== "object") return "";
+  const msg = String(entry.error || "").trim();
+  if (!msg) return "";
+  if (typeof entry.at === "number" && Number.isFinite(entry.at) && entry.at > 0) {
+    return `[${fmtRelative(entry.at)}] ${msg}`;
+  }
+  return msg;
+}
 
 const PROTOCOLS = [
   { value: "socks5h", label: "socks5h" },
@@ -60,6 +72,10 @@ export function ProxiesTab() {
   const [startingBatch, setStartingBatch] = useState(false);
   const [batch, setBatch] = useState<ProxyBatchStatus | null>(null);
   const [checkingId, setCheckingId] = useState("");
+  const [proxyQuery, setProxyQuery] = useState("");
+  const [statusFilter, setStatusFilter] = useState<"all" | "ok" | "failed" | "untested">("all");
+  const [countryFilter, setCountryFilter] = useState("all");
+  const [expandedSlotId, setExpandedSlotId] = useState("");
   const pollRef = useRef<number | undefined>(undefined);
   const mountedRef = useRef(true);
   const { confirm, confirmNode } = useConfirm();
@@ -143,6 +159,41 @@ export function ProxiesTab() {
     }
     return { total, ok, failed, pending: total - ok - failed, active, duplicateIps };
   }, [data.proxies]);
+
+  const availableCountries = useMemo(() => {
+    const set = new Set<string>();
+    for (const p of data.proxies) {
+      const c = (p.last_country || p.region_default || "").trim().toUpperCase();
+      if (c && c !== "ANY") set.add(c);
+    }
+    return Array.from(set).sort();
+  }, [data.proxies]);
+
+  useEffect(() => {
+    if (countryFilter !== "all" && !availableCountries.includes(countryFilter)) {
+      setCountryFilter("all");
+    }
+  }, [availableCountries, countryFilter]);
+
+  const filteredProxies = useMemo(() => {
+    const q = proxyQuery.trim().toLowerCase();
+    return data.proxies.filter((p) => {
+      const isOk = p.status === "ok" || p.status === "ready" || p.status === "active";
+      const isFailed = p.status === "error" || p.status === "failed";
+      if (statusFilter === "ok" && !isOk) return false;
+      if (statusFilter === "failed" && !isFailed) return false;
+      if (statusFilter === "untested" && (isOk || isFailed)) return false;
+      if (countryFilter !== "all") {
+        const c = (p.last_country || p.region_default || "").trim().toUpperCase();
+        if (c !== countryFilter) return false;
+      }
+      if (q) {
+        const hay = `${p.label || ""} ${p.masked_value || ""} ${p.last_exit_ip || ""} ${p.last_country || ""} ${p.region_default || ""} ${p.protocol || ""}`.toLowerCase();
+        if (!hay.includes(q)) return false;
+      }
+      return true;
+    });
+  }, [data.proxies, proxyQuery, statusFilter, countryFilter]);
 
   async function doImport() {
     if (!rawText.trim()) {
@@ -329,14 +380,58 @@ export function ProxiesTab() {
         )}
 
         {!!data.slots.length && (
-          <div className="mt-2.5 flex flex-wrap items-center gap-1.5 text-[9.5px] text-tx3">
-            <span>{tr("已分配槽位")}</span>
-            {data.slots.map((s, i) => (
-              <span key={`${s.slot_id ?? i}`} className="rounded border border-line px-1.5 py-0.5 font-mono">
-                {s.slot_id ?? `slot${i}`}
-                {s.exit_ip ? ` · ${s.exit_ip}` : ""}
-              </span>
-            ))}
+          <div className="mt-2.5 rounded-md border border-line bg-panel2/60 px-2.5 py-2 text-[9.5px] text-tx3">
+            <div className="flex flex-wrap items-center gap-1.5">
+              <span>{tr("已分配槽位")}</span>
+              {data.slots.map((s, i) => {
+                const sid = String(s.slot_id ?? `slot${i}`);
+                const fails = Number(s.failed_connects ?? 0);
+                const avgMs = typeof s.avg_connect_ms === "number" && s.avg_connect_ms > 0 ? Math.round(s.avg_connect_ms) : null;
+                const formattedErrs = Array.isArray(s.recent_errors)
+                  ? s.recent_errors.map(formatSlotError).filter(Boolean)
+                  : [];
+                const hasErrs = formattedErrs.length > 0;
+                const isExpanded = expandedSlotId === sid;
+                return (
+                  <button
+                    key={sid}
+                    type="button"
+                    onClick={() => hasErrs && setExpandedSlotId(isExpanded ? "" : sid)}
+                    title={hasErrs ? formattedErrs.join("\n") : undefined}
+                    className={`inline-flex items-center gap-1 rounded border px-1.5 py-0.5 font-mono transition-colors ${
+                      fails > 0 ? "border-amber/40 bg-amber/8 text-tx2 hover:border-amber/70" : "border-line text-tx2"
+                    } ${hasErrs ? "cursor-pointer" : "cursor-default"}`}
+                  >
+                    <span>{sid}</span>
+                    {s.exit_ip ? <span className="text-tx3">· {s.exit_ip}</span> : null}
+                    {avgMs !== null ? <span className="text-teal">· {avgMs}ms</span> : null}
+                    {fails > 0 ? <span className="text-danger">· ✕{fails}</span> : null}
+                  </button>
+                );
+              })}
+            </div>
+            {expandedSlotId && (() => {
+              const target = data.slots.find((s, i) => String(s.slot_id ?? `slot${i}`) === expandedSlotId);
+              const errLines = Array.isArray(target?.recent_errors)
+                ? target.recent_errors.map(formatSlotError).filter(Boolean)
+                : [];
+              if (!errLines.length) return null;
+              return (
+                <div className="mt-1.5 rounded border border-danger/25 bg-danger/8 px-2 py-1.5 font-mono text-[9.5px] text-danger">
+                  <div className="mb-0.5 flex items-center justify-between text-[9px] font-semibold">
+                    <span>{tr("槽位 {0} 最近连接错误", expandedSlotId)}</span>
+                    <button type="button" className="underline" onClick={() => setExpandedSlotId("")}>
+                      {tr("收起")}
+                    </button>
+                  </div>
+                  {errLines.slice(-5).map((e, idx) => (
+                    <div key={idx} className="truncate" title={e}>
+                      {e}
+                    </div>
+                  ))}
+                </div>
+              );
+            })()}
           </div>
         )}
 
@@ -364,6 +459,45 @@ export function ProxiesTab() {
           </div>
         )}
 
+        <div className="mt-2.5 flex flex-wrap items-center gap-2">
+          <Segment
+            value={statusFilter}
+            onChange={(v) => setStatusFilter(v)}
+            options={[
+              { value: "all", label: tr("全部") },
+              { value: "ok", label: tr("可用") },
+              { value: "failed", label: tr("失败") },
+              { value: "untested", label: tr("未测") },
+            ]}
+          />
+          {availableCountries.length > 0 && (
+            <Select
+              value={countryFilter}
+              onChange={(v) => setCountryFilter(v)}
+              ariaLabel={tr("国家地区筛选")}
+              size="sm"
+              className="w-[108px]"
+              options={[
+                { value: "all", label: tr("全部地区") },
+                ...availableCountries.map((c) => ({ value: c, label: c })),
+              ]}
+            />
+          )}
+          <label className="ml-auto flex min-h-[28px] max-sm:h-9 w-full sm:w-[210px] items-center gap-1.5 rounded-md border border-line bg-panel2 px-2 text-tx3 transition-[border-color,box-shadow] focus-within:border-accent/65 focus-within:shadow-[0_0_0_3px_var(--accent-soft)]">
+            <Search size={12} strokeWidth={1.7} className="shrink-0" />
+            <input
+              className="min-w-0 flex-1 bg-transparent text-[11px] text-tx outline-none placeholder:text-tx3"
+              placeholder={tr("搜索出口 / IP / 协议…")}
+              value={proxyQuery}
+              onChange={(e) => setProxyQuery(e.target.value)}
+              aria-label={tr("搜索代理节点")}
+            />
+          </label>
+          <span className="font-mono text-[9.5px] text-tx3">
+            {filteredProxies.length}/{data.proxies.length}
+          </span>
+        </div>
+
         <p className="mt-2 text-[10px] text-tx3 min-[720px]:hidden">{tr("左右滑动查看代理详情和操作")}</p>
         <div className="mt-2.5 overflow-x-auto rounded-md border border-line">
           <table className="w-full min-w-[700px] table-fixed border-collapse text-left">
@@ -389,7 +523,7 @@ export function ProxiesTab() {
               </tr>
             </thead>
             <tbody>
-              {data.proxies.map((row) => {
+              {filteredProxies.map((row) => {
                 const st = statusTone(row.status);
                 return (
                   <tr key={row.id} className="border-b border-line last:border-0 hover:bg-accent/6">
@@ -441,11 +575,13 @@ export function ProxiesTab() {
                   </tr>
                 );
               })}
-              {!data.proxies.length && (
+              {!filteredProxies.length && (
                 <tr>
                   <td colSpan={7}>
                     {loading ? (
                       <div className="py-7 text-center text-[11px] text-tx3">{tr("正在读取代理池…")}</div>
+                    ) : data.proxies.length > 0 ? (
+                      <EmptyState title={tr("没有匹配的代理节点")} desc={tr("可调整搜索词、状态或地区筛选后重试。")} />
                     ) : (
                       <EmptyState title={tr("代理池为空")} desc={tr("导入 socks5h / http(s) 代理后可以全量测活并分配槽位。")}>
                         <Button size="sm" onClick={() => setImportOpen(true)}>

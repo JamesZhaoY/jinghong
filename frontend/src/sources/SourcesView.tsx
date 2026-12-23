@@ -1,5 +1,6 @@
 import { tr } from "@/i18n";
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useVirtualizer } from "@tanstack/react-virtual";
 import {
   AlertTriangle,
   ArrowDown,
@@ -13,6 +14,7 @@ import {
   Eye,
   EyeOff,
   FilePlus2,
+  FileText,
   Globe,
   History,
   KeyRound,
@@ -47,6 +49,143 @@ import { Button, EmptyState, IconButton, Input, Pill, Select, Switch, Textarea }
 import { Dialog, useConfirm } from "@/components/ui/Dialog";
 import { cn } from "@/components/ui/cn";
 import { siteInitial } from "@/vault/vaultMeta";
+
+const CodeBlock = lazy(() => import("@/chat/CodeBlock"));
+
+function SourceElapsedBadge({ status, startedAt, exitCode }: { status: string; startedAt?: number; exitCode?: number | null }) {
+  const [elapsed, setElapsed] = useState(0);
+  useEffect(() => {
+    if (status !== "running" || !startedAt) {
+      setElapsed(0);
+      return;
+    }
+    const tick = () => setElapsed(Math.max(0, Date.now() / 1000 - startedAt));
+    tick();
+    const id = window.setInterval(tick, 250);
+    return () => window.clearInterval(id);
+  }, [status, startedAt]);
+  if (status === "running") return <> · {elapsed.toFixed(1)}s</>;
+  if (exitCode !== null && exitCode !== undefined) return <> ({exitCode})</>;
+  return null;
+}
+
+function SourceLogTerminal({
+  chunks,
+  hasTotalLogs,
+  isRunning,
+  pinnedBottom,
+  terminalRef,
+  onScroll,
+}: {
+  chunks: LogChunk[];
+  hasTotalLogs: boolean;
+  isRunning: boolean;
+  pinnedBottom: boolean;
+  terminalRef: React.RefObject<HTMLDivElement | null>;
+  onScroll: () => void;
+}) {
+  // Normalize chunks into logical lines so virtualization never splits partial chunks mid-line.
+  const lines = useMemo(() => {
+    const out: Array<{ id: number; stream: LogChunk["stream"]; text: string }> = [];
+    for (const chunk of chunks) {
+      const parts = chunk.text.split("\n");
+      for (let i = 0; i < parts.length; i++) {
+        const seg = parts[i];
+        if (i === 0 && out.length > 0 && !out[out.length - 1].text.endsWith("\n") && out[out.length - 1].stream === chunk.stream) {
+          out[out.length - 1].text += seg + (i < parts.length - 1 ? "\n" : "");
+        } else if (seg !== "" || i < parts.length - 1) {
+          out.push({
+            id: chunk.id * 1000 + i,
+            stream: chunk.stream,
+            text: seg + (i < parts.length - 1 ? "\n" : ""),
+          });
+        }
+      }
+    }
+    return out;
+  }, [chunks]);
+
+  const useVirt = lines.length > 160;
+  const virtualizer = useVirtualizer({
+    count: useVirt ? lines.length : 0,
+    getScrollElement: () => terminalRef.current,
+    estimateSize: () => 20,
+    overscan: 20,
+  });
+
+  useEffect(() => {
+    if (!pinnedBottom || lines.length === 0) return;
+    if (useVirt) {
+      virtualizer.scrollToIndex(lines.length - 1, { align: "end" });
+      return;
+    }
+    const el = terminalRef.current;
+    if (el) el.scrollTop = el.scrollHeight;
+  }, [lines.length, pinnedBottom, useVirt, virtualizer, terminalRef]);
+
+  return (
+    <div
+      ref={terminalRef}
+      onScroll={onScroll}
+      data-testid="source-live-terminal"
+      className="min-h-[200px] flex-1 overflow-auto p-3 font-mono text-[11.5px] leading-[1.6] whitespace-pre-wrap break-words"
+    >
+      {lines.length === 0 ? (
+        <span className="text-white/35">
+          {hasTotalLogs
+            ? tr("没有匹配的日志输出")
+            : isRunning
+              ? tr("进程已启动，正在等待实时日志输出…")
+              : tr("点击上方「一键执行」在隔离沙盒中运行脚本，日志将在此实时流式输出。")}
+        </span>
+      ) : useVirt ? (
+        <div style={{ height: virtualizer.getTotalSize(), position: "relative", width: "100%" }}>
+          {virtualizer.getVirtualItems().map((vRow) => {
+            const line = lines[vRow.index];
+            return (
+              <div
+                key={line.id}
+                data-index={vRow.index}
+                ref={virtualizer.measureElement}
+                style={{
+                  position: "absolute",
+                  top: 0,
+                  left: 0,
+                  width: "100%",
+                  transform: `translateY(${vRow.start}px)`,
+                }}
+                className={
+                  line.stream === "stderr"
+                    ? "text-[#fca5a5]"
+                    : line.stream === "system"
+                    ? "text-[#5eead4]"
+                    : "text-[#e5e7eb]"
+                }
+              >
+                {line.text.endsWith("\n") ? line.text.slice(0, -1) || "\u00a0" : line.text}
+              </div>
+            );
+          })}
+        </div>
+      ) : (
+        lines.map((line) => (
+          <div
+            key={line.id}
+            className={
+              line.stream === "stderr"
+                ? "text-[#fca5a5]"
+                : line.stream === "system"
+                ? "text-[#5eead4]"
+                : "text-[#e5e7eb]"
+            }
+          >
+            {line.text.endsWith("\n") ? line.text.slice(0, -1) || "\u00a0" : line.text}
+          </div>
+        ))
+      )}
+    </div>
+  );
+}
 
 interface SourceSite {
   site: string;
@@ -293,6 +432,7 @@ export function SourcesView() {
   const [error, setError] = useState("");
   const [query, setQuery] = useState("");
   const [siteFilter, setSiteFilter] = useState("");
+  const [scheduledOnly, setScheduledOnly] = useState(false);
   const [siteQuery, setSiteQuery] = useState("");
   const [activeTab, setActiveTab] = useState<"runner" | "code">("runner");
 
@@ -309,10 +449,14 @@ export function SourcesView() {
   const [extraArgs, setExtraArgs] = useState("");
   const [extraEnvText, setExtraEnvText] = useState("");
   const [vaultEntries, setVaultEntries] = useState<VaultEntry[]>([]);
+  const [vaultQuery, setVaultQuery] = useState("");
   const [selectedVaultIds, setSelectedVaultIds] = useState<string[]>([]);
   const [showVaultPicker, setShowVaultPicker] = useState(false);
   const [autoSaveVault, setAutoSaveVault] = useState(false);
   const [exportingOutputs, setExportingOutputs] = useState(false);
+  const [logStreamFilter, setLogStreamFilter] = useState<"all" | "stdout" | "stderr" | "system">("all");
+  const [logKeyword, setLogKeyword] = useState("");
+  const [showAllExecs, setShowAllExecs] = useState(false);
 
   // Schedule & Revision History modals
   const [scheduleModalOpen, setScheduleModalOpen] = useState(false);
@@ -334,7 +478,6 @@ export function SourcesView() {
   const [stoppingExecId, setStoppingExecId] = useState("");
   const [deletingSourceId, setDeletingSourceId] = useState("");
   const [pinnedBottom, setPinnedBottom] = useState(true);
-  const [elapsedSec, setElapsedSec] = useState(0);
   const [copiedCode, setCopiedCode] = useState(false);
 
   // Create / Edit modal state
@@ -345,6 +488,8 @@ export function SourcesView() {
   const terminalRef = useRef<HTMLDivElement | null>(null);
   const currentExecIdRef = useRef("");
   const lastLogSeqRef = useRef(0);
+  const pendingLogChunksRef = useRef<LogChunk[]>([]);
+  const logFlushRafRef = useRef<number | null>(null);
   const wsBufferRef = useRef<Map<string, BufferedWsExec>>(new Map());
   const selectedIdRef = useRef("");
   const siteFilterRef = useRef("");
@@ -360,6 +505,16 @@ export function SourcesView() {
   const skipDetailLoadIdRef = useRef("");
   const { confirm, confirmNode } = useConfirm();
   const focusedSourceId = useUi((s) => s.focusedSourceId);
+  const focusedSiteFilter = useUi((s) => s.focusedSiteFilter);
+
+  useEffect(() => {
+    if (!focusedSiteFilter || focusedSiteFilter.view !== "sources") return;
+    const targetSite = focusedSiteFilter.site;
+    useUi.getState().clearFocusedSiteFilter();
+    setScheduledOnly(false);
+    setQuery("");
+    setSiteFilter(targetSite);
+  }, [focusedSiteFilter]);
 
   useEffect(() => {
     currentExecIdRef.current = currentExec?.id ?? "";
@@ -378,6 +533,11 @@ export function SourcesView() {
     currentExecIdRef.current = exec.id;
     const baseSeq = Number(exec.log_seq ?? 0);
     lastLogSeqRef.current = baseSeq;
+    pendingLogChunksRef.current = [];
+    if (logFlushRafRef.current !== null) {
+      window.cancelAnimationFrame(logFlushRafRef.current);
+      logFlushRafRef.current = null;
+    }
     const baseChunks = textToLogChunks(exec.log_text || "");
     let mergedExec: SourceExecution = exec;
     let nextChunks = baseChunks;
@@ -474,6 +634,7 @@ export function SourcesView() {
     useUi.getState().clearFocusedSource();
     const seq = ++focusSeqRef.current;
     pendingSelectRef.current = targetId;
+    setScheduledOnly(false);
     if (siteFilterRef.current || queryRef.current) {
       listReqSeq.current += 1;
       setSiteFilter("");
@@ -588,6 +749,11 @@ export function SourcesView() {
       setExecutions([]);
       setCurrentExec(null);
       setLogChunks([]);
+      pendingLogChunksRef.current = [];
+      if (logFlushRafRef.current !== null) {
+        window.cancelAnimationFrame(logFlushRafRef.current);
+        logFlushRafRef.current = null;
+      }
       setParamValues({});
       setRevealedSecrets({});
       setSelectedVaultIds([]);
@@ -679,10 +845,22 @@ export function SourcesView() {
           if (seqNum <= lastLogSeqRef.current) return;
           lastLogSeqRef.current = seqNum;
         }
-        setLogChunks((prev) => {
-          const next = [...prev, { id: nextChunkId++, stream, text, ts }];
-          return next.length > 4000 ? next.slice(next.length - 3000) : next;
-        });
+        pendingLogChunksRef.current.push({ id: nextChunkId++, stream, text, ts });
+        if (pendingLogChunksRef.current.length > 4000) {
+          pendingLogChunksRef.current = pendingLogChunksRef.current.slice(-3000);
+        }
+        if (logFlushRafRef.current === null) {
+          logFlushRafRef.current = window.requestAnimationFrame(() => {
+            logFlushRafRef.current = null;
+            const batch = pendingLogChunksRef.current;
+            if (!batch.length) return;
+            pendingLogChunksRef.current = [];
+            setLogChunks((prev) => {
+              const next = [...prev, ...batch];
+              return next.length > 4000 ? next.slice(next.length - 3000) : next;
+            });
+          });
+        }
       } else if (msg.event === "source_exec_status" && msg.data) {
         const eid = String(msg.data.exec_id || "");
         const sid = String(msg.data.source_id || "");
@@ -702,6 +880,19 @@ export function SourcesView() {
           ...(msg.data.duration_ms ? { duration_ms: Number(msg.data.duration_ms) } : {}),
         };
         if (eid && eid === currentExecIdRef.current) {
+          // Flush any pending rAF-batched tail logs immediately before marking completion/failure.
+          if (logFlushRafRef.current !== null) {
+            window.cancelAnimationFrame(logFlushRafRef.current);
+            logFlushRafRef.current = null;
+          }
+          if (pendingLogChunksRef.current.length > 0) {
+            const tailBatch = pendingLogChunksRef.current;
+            pendingLogChunksRef.current = [];
+            setLogChunks((prev) => {
+              const next = [...prev, ...tailBatch];
+              return next.length > 4000 ? next.slice(next.length - 3000) : next;
+            });
+          }
           setCurrentExec((prev) => (prev && prev.id === eid ? { ...prev, ...patchStatus } : prev));
         } else if (eid) {
           pruneBuffer();
@@ -729,24 +920,32 @@ export function SourcesView() {
     });
   }, []);
 
-  // Live elapsed timer while script is running
+  // Flush queued logs on tab resume & clean up any queued rAF flush on unmount
   useEffect(() => {
-    if (currentExec?.status !== "running" || !currentExec.started_at) {
-      setElapsedSec(0);
-      return;
-    }
-    const tick = () => setElapsedSec(Math.max(0, Date.now() / 1000 - currentExec.started_at));
-    tick();
-    const id = window.setInterval(tick, 250);
-    return () => window.clearInterval(id);
-  }, [currentExec?.status, currentExec?.started_at]);
-
-  // Auto-scroll live log terminal when pinned at bottom
-  useEffect(() => {
-    if (!pinnedBottom) return;
-    const el = terminalRef.current;
-    if (el) el.scrollTop = el.scrollHeight;
-  }, [logChunks, pinnedBottom]);
+    const onVisible = () => {
+      if (document.hidden) return;
+      if (logFlushRafRef.current !== null) {
+        window.cancelAnimationFrame(logFlushRafRef.current);
+        logFlushRafRef.current = null;
+      }
+      if (pendingLogChunksRef.current.length > 0) {
+        const batch = pendingLogChunksRef.current;
+        pendingLogChunksRef.current = [];
+        setLogChunks((prev) => {
+          const next = [...prev, ...batch];
+          return next.length > 4000 ? next.slice(next.length - 3000) : next;
+        });
+      }
+    };
+    document.addEventListener("visibilitychange", onVisible);
+    return () => {
+      document.removeEventListener("visibilitychange", onVisible);
+      if (logFlushRafRef.current !== null) {
+        window.cancelAnimationFrame(logFlushRafRef.current);
+        logFlushRafRef.current = null;
+      }
+    };
+  }, []);
 
   // Debounced live AST parameter inspection inside Create/Edit modal
   useEffect(() => {
@@ -785,6 +984,49 @@ export function SourcesView() {
       ? PROXY_REGIONS
       : [...PROXY_REGIONS, { value: norm, label: () => norm.toUpperCase() }];
   }, [proxyRegion]);
+
+  const scheduledCount = useMemo(
+    () => sources.filter((s) => Boolean(s.schedule_enabled)).length,
+    [sources]
+  );
+
+  const visibleSources = useMemo(
+    () => (scheduledOnly ? sources.filter((s) => Boolean(s.schedule_enabled)) : sources),
+    [sources, scheduledOnly]
+  );
+
+  useEffect(() => {
+    if (!scheduledOnly) return;
+    if (selectedId && visibleSources.some((s) => s.id === selectedId)) return;
+    setSelectedId(visibleSources[0]?.id ?? "");
+  }, [scheduledOnly, visibleSources, selectedId]);
+
+  const sortedFilteredVaultEntries = useMemo(() => {
+    const targetSite = (detail?.site || "").trim().toLowerCase();
+    const q = vaultQuery.trim().toLowerCase();
+    const filtered = q
+      ? vaultEntries.filter((e) => {
+          const hay = `${e.site || ""} ${e.label || ""} ${e.account || ""} ${e.note || ""} ${e.id}`.toLowerCase();
+          return hay.includes(q);
+        })
+      : vaultEntries;
+    if (!targetSite) return filtered;
+    return [...filtered].sort((a, b) => {
+      const aMatch = (a.site || "").trim().toLowerCase().includes(targetSite) ? 0 : 1;
+      const bMatch = (b.site || "").trim().toLowerCase().includes(targetSite) ? 0 : 1;
+      return aMatch - bMatch;
+    });
+  }, [vaultEntries, vaultQuery, detail?.site]);
+
+  const filteredLogChunks = useMemo(() => {
+    const kw = logKeyword.trim().toLowerCase();
+    if (logStreamFilter === "all" && !kw) return logChunks;
+    return logChunks.filter((c) => {
+      if (logStreamFilter !== "all" && c.stream !== logStreamFilter) return false;
+      if (kw && !c.text.toLowerCase().includes(kw)) return false;
+      return true;
+    });
+  }, [logChunks, logStreamFilter, logKeyword]);
 
   const totalCount = useMemo(() => sites.reduce((sum, s) => sum + (s.count ?? 0), 0), [sites]);
   const isStartingThis = Boolean(detail && startingSourceId === detail.id);
@@ -1208,24 +1450,42 @@ export function SourcesView() {
     }
   };
 
+  const downloadLogs = () => {
+    const text = filteredLogChunks.map((c) => c.text).join("");
+    if (!text) return;
+    const blob = new Blob([text], { type: "text/plain;charset=utf-8" });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = `${(detail?.filename || "source").replace(/\.[^.]+$/, "")}-${currentExec?.id || "run"}.log`;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+  };
+
   const askAiToDiagnose = () => {
     if (!detail || !currentExec) return;
     const rawLog = logChunks.map((c) => c.text).join("") || currentExec.log_text || "";
     const tailLines = rawLog.trim().split(/\r?\n/).slice(-40).join("\n").slice(-3000);
+    const exitPart =
+      currentExec.exit_code !== null && currentExec.exit_code !== undefined
+        ? ` (exit=${currentExec.exit_code})`
+        : "";
     const prompt = [
-      `请帮我诊断并修复源码管理中的脚本执行故障：`,
-      `- 源码 ID: \`${detail.id}\``,
-      `- 标题 / 文件: ${detail.title} (\`${detail.filename}\`)`,
-      `- 关联站点: ${detail.site || "通用"}`,
-      `- 执行状态: ${currentExec.status}${currentExec.exit_code !== null && currentExec.exit_code !== undefined ? ` (exit=${currentExec.exit_code})` : ""}`,
-      ...(currentExec.error_message ? [`- 错误摘要: ${currentExec.error_message}`] : []),
-      ``,
-      `最近执行日志尾部：`,
+      tr("请帮我诊断并修复源码管理中的脚本执行故障："),
+      tr("- 源码 ID: `{0}`", detail.id),
+      tr("- 标题 / 文件: {0} (`{1}`)", detail.title, detail.filename),
+      tr("- 关联站点: {0}", detail.site || tr("通用")),
+      tr("- 执行状态: {0}{1}", currentExec.status, exitPart),
+      ...(currentExec.error_message ? [tr("- 错误摘要: {0}", currentExec.error_message)] : []),
+      "",
+      tr("最近执行日志尾部："),
       "```text",
-      tailLines || "(无日志输出)",
+      tailLines || tr("(无日志输出)"),
       "```",
-      ``,
-      `请先读取原脚本代码定位根因，在沙盒内验证修复后，通过 \`source_propose_code\` 传入 \`source_id="${detail.id}"\` 原地提交升级提案。`,
+      "",
+      tr('请先读取原脚本代码定位根因，在沙盒内验证修复后，通过 `source_propose_code` 传入 `source_id="{0}"` 原地提交升级提案。', detail.id),
     ].join("\n");
     useUi.getState().startNewRunWithDraft(prompt);
     toast(tr("已携带报错日志生成诊断草稿，可直接发送给 AI 修复"));
@@ -1354,7 +1614,7 @@ export function SourcesView() {
 
         {/* Middle: Script List */}
         <section className="flex min-h-0 flex-col overflow-hidden rounded-[9px] border border-line bg-panel max-[820px]:max-h-[220px]">
-          <div className="border-b border-line p-2">
+          <div className="flex flex-col gap-1.5 border-b border-line p-2">
             <div className="relative">
               <Search size={12} className="pointer-events-none absolute top-1/2 left-2 -translate-y-1/2 text-tx3" />
               <Input
@@ -1365,21 +1625,46 @@ export function SourcesView() {
                 className="h-7 pl-7 text-[11px]"
               />
             </div>
+            <div className="flex items-center gap-1">
+              <button
+                type="button"
+                onClick={() => setScheduledOnly(false)}
+                className={cn(
+                  "rounded border px-2 py-0.5 text-[10px] transition-colors",
+                  !scheduledOnly ? "border-accent/40 bg-accent/12 font-medium text-accent" : "border-line text-tx3 hover:text-tx"
+                )}
+              >
+                {tr("全部 ({0})", sources.length)}
+              </button>
+              <button
+                type="button"
+                onClick={() => setScheduledOnly(true)}
+                className={cn(
+                  "inline-flex items-center gap-1 rounded border px-2 py-0.5 text-[10px] transition-colors",
+                  scheduledOnly ? "border-teal/45 bg-teal/12 font-medium text-teal" : "border-line text-tx3 hover:text-tx"
+                )}
+              >
+                <Clock size={10} />
+                {tr("定时运行 ({0})", scheduledCount)}
+              </button>
+            </div>
           </div>
           <div className="min-h-0 flex-1 overflow-auto p-1.5">
             {loading && <p className="p-2 text-[11px] text-tx3">{tr("正在读取源码列表…")}</p>}
-            {!loading && !sources.length && (
+            {!loading && !visibleSources.length && (
               <EmptyState
-                title={tr("暂无源码")}
-                desc={tr("可点击右上角「新建源码」，或在对话中明确要求 AI 将完整脚本交付到源码管理。")}
+                title={scheduledOnly ? tr("暂无定时运行脚本") : tr("暂无源码")}
+                desc={scheduledOnly ? tr("点击任意脚本右上角的「定时」即可配置自动周期执行。") : tr("可点击右上角「新建源码」，或在对话中明确要求 AI 将完整脚本交付到源码管理。")}
               >
-                <Button size="sm" variant="primary" onClick={() => setEditor(emptyEditor())}>
-                  <FilePlus2 size={12} />
-                  {tr("新建源码")}
-                </Button>
+                {!scheduledOnly && (
+                  <Button size="sm" variant="primary" onClick={() => setEditor(emptyEditor())}>
+                    <FilePlus2 size={12} />
+                    {tr("新建源码")}
+                  </Button>
+                )}
               </EmptyState>
             )}
-            {sources.map((item) => {
+            {visibleSources.map((item) => {
               const active = item.id === selectedId;
               const dotCls =
                 item.last_run_status === "running"
@@ -1423,8 +1708,12 @@ export function SourcesView() {
                   <div className="mt-1 flex items-center gap-1.5 text-[9.5px] text-tx3">
                     <span className="truncate">{formatSiteLabel(item.site)}</span>
                     {item.schedule_enabled && (
-                      <span className="shrink-0 rounded bg-teal/12 px-1 py-px font-mono text-[8.5px] text-teal">
+                      <span
+                        className="shrink-0 rounded bg-teal/12 px-1 py-px font-mono text-[8.5px] text-teal"
+                        title={item.next_run_at ? tr("下次运行：{0}", fmtRelative(item.next_run_at)) : undefined}
+                      >
                         {tr("定时 {0}m", item.schedule_interval_min || 60)}
+                        {item.next_run_at ? ` · ${fmtRelative(item.next_run_at)}` : ""}
                       </span>
                     )}
                     <span className="ml-auto font-mono">{fmtDay(item.updated_at)}</span>
@@ -1460,6 +1749,26 @@ export function SourcesView() {
                     <Pill tone="idle">{detail.filename}</Pill>
                     <Pill tone="accent">{LANG_LABELS[detail.language] ?? detail.language}</Pill>
                     {detail.site && <Pill tone="idle">{formatSiteLabel(detail.site)}</Pill>}
+                    {detail.site && detail.site !== "通用" && (
+                      <>
+                        <button
+                          type="button"
+                          onClick={() => useUi.getState().openSiteIn("docs", detail.site)}
+                          className="inline-flex items-center gap-1 rounded border border-line bg-panel2/70 px-1.5 py-0.5 text-[9.5px] text-tx2 hover:border-accent/40 hover:text-tx"
+                        >
+                          <FileText size={10} strokeWidth={1.7} />
+                          {tr("同站文档")}
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => useUi.getState().openSiteIn("vault", detail.site)}
+                          className="inline-flex items-center gap-1 rounded border border-line bg-panel2/70 px-1.5 py-0.5 text-[9.5px] text-tx2 hover:border-accent/40 hover:text-tx"
+                        >
+                          <KeyRound size={10} strokeWidth={1.7} />
+                          {tr("同站凭据")}
+                        </button>
+                      </>
+                    )}
                     {detail.schedule_enabled && (
                       <Pill tone="ok">
                         <Clock size={10} />
@@ -1568,11 +1877,11 @@ export function SourcesView() {
                     <Pill tone={statusTone(currentExec.status)}>
                       {currentExec.status === "running" && <Loader2 size={10} className="animate-spin" />}
                       {statusLabel(currentExec.status)}
-                      {currentExec.status === "running"
-                        ? ` · ${elapsedSec.toFixed(1)}s`
-                        : currentExec.exit_code !== null && currentExec.exit_code !== undefined
-                        ? ` (${currentExec.exit_code})`
-                        : ""}
+                      <SourceElapsedBadge
+                        status={currentExec.status}
+                        startedAt={currentExec.started_at}
+                        exitCode={currentExec.exit_code}
+                      />
                     </Pill>
                     {currentExec.proxy_exit_ip && (
                       <Pill tone="idle">
@@ -1750,35 +2059,58 @@ export function SourcesView() {
                           vaultEntries.length === 0 ? (
                             <span className="text-[10px] text-tx3">{tr("当前保险库暂无可授权条目")}</span>
                           ) : (
-                            <div className="flex max-h-24 flex-wrap gap-1 overflow-auto pt-0.5">
-                              {vaultEntries.slice(0, 40).map((entry) => {
-                                const checked = selectedVaultIds.includes(entry.id);
-                                return (
-                                  <button
-                                    key={entry.id}
-                                    type="button"
-                                    onClick={() =>
-                                      setSelectedVaultIds((prev) =>
-                                        prev.includes(entry.id)
-                                          ? prev.filter((id) => id !== entry.id)
-                                          : [...prev, entry.id]
-                                      )
-                                    }
-                                    className={cn(
-                                      "inline-flex max-w-[200px] items-center gap-1 truncate rounded border px-1.5 py-0.5 text-[10px] transition-colors",
-                                      checked
-                                        ? "border-accent/50 bg-accent/14 font-medium text-accent"
-                                        : "border-line bg-bg/70 text-tx2 hover:border-line-strong"
-                                    )}
-                                    title={`${entry.site ? `[${entry.site}] ` : ""}${entry.label || entry.account || entry.id}`}
-                                  >
-                                    <span className="truncate">
-                                      {entry.site ? `${entry.site}: ` : ""}
-                                      {entry.label || entry.account || entry.id}
-                                    </span>
-                                  </button>
-                                );
-                              })}
+                            <div className="flex flex-col gap-1.5 pt-0.5">
+                              <div className="flex items-center gap-1.5">
+                                <Input
+                                  value={vaultQuery}
+                                  onChange={(e) => setVaultQuery(e.target.value)}
+                                  placeholder={tr("搜索站点、标签或账号…")}
+                                  aria-label={tr("搜索保险库条目")}
+                                  className="h-6 flex-1 text-[10.5px]"
+                                />
+                                <span className="shrink-0 font-mono text-[9.5px] text-tx3">
+                                  {sortedFilteredVaultEntries.length}/{vaultEntries.length}
+                                </span>
+                              </div>
+                              <div className="flex max-h-28 flex-wrap gap-1 overflow-auto">
+                                {sortedFilteredVaultEntries.length === 0 ? (
+                                  <span className="text-[10px] text-tx3">{tr("没有匹配的保险库条目")}</span>
+                                ) : (
+                                  sortedFilteredVaultEntries.map((entry) => {
+                                    const checked = selectedVaultIds.includes(entry.id);
+                                    const siteMatched =
+                                      Boolean(detail?.site) &&
+                                      (entry.site || "").trim().toLowerCase().includes((detail?.site || "").trim().toLowerCase());
+                                    return (
+                                      <button
+                                        key={entry.id}
+                                        type="button"
+                                        onClick={() =>
+                                          setSelectedVaultIds((prev) =>
+                                            prev.includes(entry.id)
+                                              ? prev.filter((id) => id !== entry.id)
+                                              : [...prev, entry.id]
+                                          )
+                                        }
+                                        className={cn(
+                                          "inline-flex max-w-[220px] items-center gap-1 truncate rounded border px-1.5 py-0.5 text-[10px] transition-colors",
+                                          checked
+                                            ? "border-accent/50 bg-accent/14 font-medium text-accent"
+                                            : siteMatched
+                                            ? "border-teal/40 bg-teal/8 text-tx hover:border-teal/65"
+                                            : "border-line bg-bg/70 text-tx2 hover:border-line-strong"
+                                        )}
+                                        title={`${entry.site ? `[${entry.site}] ` : ""}${entry.label || entry.account || entry.id}`}
+                                      >
+                                        <span className="truncate">
+                                          {entry.site ? `${entry.site}: ` : ""}
+                                          {entry.label || entry.account || entry.id}
+                                        </span>
+                                      </button>
+                                    );
+                                  })
+                                )}
+                              </div>
                             </div>
                           )
                         ) : (
@@ -1969,12 +2301,40 @@ export function SourcesView() {
 
                   {/* Live Real-Time Log Terminal */}
                   <div className="flex min-h-[240px] flex-1 flex-col overflow-hidden rounded-[9px] border border-line-strong bg-[#0c0f16] text-[#e5e7eb]">
-                    <div className="flex flex-wrap items-center gap-2 border-b border-white/10 bg-white/[0.03] px-3 py-1.5 text-[11px]">
+                    <div className="flex flex-wrap items-center gap-1.5 border-b border-white/10 bg-white/[0.03] px-3 py-1.5 text-[11px]">
                       <Terminal size={12} className="shrink-0 text-teal" />
                       <span className="shrink-0 font-medium text-white/90">{tr("实时执行日志")}</span>
                       {currentExec && (
                         <span className="min-w-0 truncate font-mono text-[10px] text-white/45">{currentExec.id}</span>
                       )}
+                      <div className="ml-1 inline-flex items-center gap-0.5 rounded border border-white/10 bg-black/25 p-0.5 text-[9.5px]">
+                        {(["all", "stdout", "stderr", "system"] as const).map((st) => (
+                          <button
+                            key={st}
+                            type="button"
+                            onClick={() => setLogStreamFilter(st)}
+                            className={cn(
+                              "rounded px-1.5 py-0.5 transition-colors",
+                              logStreamFilter === st
+                                ? st === "stderr"
+                                  ? "bg-[#fca5a5]/25 text-[#fca5a5]"
+                                  : st === "system"
+                                  ? "bg-[#5eead4]/25 text-[#5eead4]"
+                                  : "bg-white/20 text-white"
+                                : "text-white/50 hover:text-white/85"
+                            )}
+                          >
+                            {st === "all" ? tr("全部") : st}
+                          </button>
+                        ))}
+                      </div>
+                      <input
+                        value={logKeyword}
+                        onChange={(e) => setLogKeyword(e.target.value)}
+                        placeholder={tr("筛选日志…")}
+                        aria-label={tr("筛选日志关键字")}
+                        className="h-5 w-[112px] rounded border border-white/10 bg-black/25 px-1.5 font-mono text-[10px] text-white placeholder:text-white/35 outline-none focus:border-accent/60"
+                      />
                       <span className="flex-1" />
                       {!pinnedBottom && (
                         <button
@@ -1991,6 +2351,15 @@ export function SourcesView() {
                       )}
                       <button
                         type="button"
+                        onClick={downloadLogs}
+                        disabled={!filteredLogChunks.length}
+                        className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[10px] text-white/65 hover:bg-white/10 hover:text-white disabled:opacity-40"
+                      >
+                        <Download size={11} />
+                        .log
+                      </button>
+                      <button
+                        type="button"
                         onClick={() => void copyLogs()}
                         disabled={!logChunks.length}
                         className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[10px] text-white/65 hover:bg-white/10 hover:text-white disabled:opacity-40"
@@ -2000,42 +2369,30 @@ export function SourcesView() {
                       </button>
                       <button
                         type="button"
-                        onClick={() => setLogChunks([])}
+                        onClick={() => {
+                          if (logFlushRafRef.current !== null) {
+                            window.cancelAnimationFrame(logFlushRafRef.current);
+                            logFlushRafRef.current = null;
+                          }
+                          pendingLogChunksRef.current = [];
+                          setLogChunks([]);
+                          setLogKeyword("");
+                          setLogStreamFilter("all");
+                        }}
                         disabled={!logChunks.length || isRunning}
                         className="rounded px-1.5 py-0.5 text-[10px] text-white/65 hover:bg-white/10 hover:text-white disabled:opacity-40"
                       >
                         {tr("清空")}
                       </button>
                     </div>
-                    <div
-                      ref={terminalRef}
+                    <SourceLogTerminal
+                      chunks={filteredLogChunks}
+                      hasTotalLogs={logChunks.length > 0}
+                      isRunning={isRunning}
+                      pinnedBottom={pinnedBottom}
+                      terminalRef={terminalRef}
                       onScroll={handleTerminalScroll}
-                      data-testid="source-live-terminal"
-                      className="min-h-[200px] flex-1 overflow-auto p-3 font-mono text-[11.5px] leading-[1.6] whitespace-pre-wrap break-words"
-                    >
-                      {logChunks.length === 0 ? (
-                        <span className="text-white/35">
-                          {isRunning
-                            ? tr("进程已启动，正在等待实时日志输出…")
-                            : tr("点击上方「一键执行」在隔离沙盒中运行脚本，日志将在此实时流式输出。")}
-                        </span>
-                      ) : (
-                        logChunks.map((chunk) => (
-                          <span
-                            key={chunk.id}
-                            className={
-                              chunk.stream === "stderr"
-                                ? "text-[#fca5a5]"
-                                : chunk.stream === "system"
-                                ? "text-[#5eead4]"
-                                : "text-[#e5e7eb]"
-                            }
-                          >
-                            {chunk.text}
-                          </span>
-                        ))
-                      )}
-                    </div>
+                    />
                   </div>
 
                   {/* Execution History */}
@@ -2044,9 +2401,19 @@ export function SourcesView() {
                       <div className="mb-1.5 flex items-center gap-1.5 text-[10.5px] font-medium text-tx2">
                         <History size={12} className="text-tx3" />
                         <span>{tr("最近执行记录")}</span>
+                        <span className="font-mono text-[9.5px] text-tx3">({executions.length})</span>
+                        {executions.length > 8 && (
+                          <button
+                            type="button"
+                            onClick={() => setShowAllExecs((v) => !v)}
+                            className="ml-auto text-[10px] text-accent hover:underline"
+                          >
+                            {showAllExecs ? tr("收起") : tr("展开全部 ({0})", executions.length)}
+                          </button>
+                        )}
                       </div>
                       <div className="flex flex-col gap-1">
-                        {executions.slice(0, 8).map((ex) => (
+                        {(showAllExecs ? executions : executions.slice(0, 8)).map((ex) => (
                           <button
                             key={ex.id}
                             type="button"
@@ -2098,9 +2465,17 @@ export function SourcesView() {
                       {copiedCode ? tr("已复制") : tr("复制源码")}
                     </Button>
                   </div>
-                  <pre className="min-h-0 flex-1 overflow-auto rounded-[9px] border border-line bg-bg/80 p-3.5 font-mono text-[11.5px] leading-[1.65] text-tx">
-                    {detail.code || ""}
-                  </pre>
+                  <div className="min-h-0 flex-1 overflow-auto rounded-[9px] border border-line bg-bg/80 p-1 [&_pre]:m-0 [&_pre]:border-0 [&_pre]:bg-transparent">
+                    <Suspense
+                      fallback={
+                        <pre className="p-2.5 font-mono text-[11.5px] leading-[1.65] text-tx">
+                          {detail.code || ""}
+                        </pre>
+                      }
+                    >
+                      <CodeBlock code={detail.code || ""} lang={detail.language || "text"} />
+                    </Suspense>
+                  </div>
                 </div>
               )}
             </>

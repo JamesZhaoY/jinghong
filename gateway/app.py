@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import hmac
 import inspect
+import json
 import os
 import signal
 import socket
@@ -52,9 +53,19 @@ proxy_pool = LocalProxyPoolServer(
 )
 
 
-def _sandbox_peer_ips() -> frozenset[str]:
+_SANDBOX_PEER_CACHE: tuple[float, frozenset[str]] = (0.0, frozenset())
+_PEER_DNS_TTL = 30.0
+
+
+def _sandbox_peer_ips(*, force_refresh: bool = False) -> frozenset[str]:
+    global _SANDBOX_PEER_CACHE
+    now = time.monotonic()
+    cached_at, cached_ips = _SANDBOX_PEER_CACHE
+    if not force_refresh and cached_at > 0 and (now - cached_at) < _PEER_DNS_TTL:
+        return cached_ips
     host = (urlsplit(SANDBOX_RPC_URL).hostname or "").strip().lower()
     if not host or host in ("127.0.0.1", "localhost", "::1"):
+        _SANDBOX_PEER_CACHE = (now, frozenset())
         return frozenset()
     ips: set[str] = set()
     try:
@@ -66,7 +77,12 @@ def _sandbox_peer_ips() -> frozenset[str]:
                     ips.add(f"::ffff:{addr}")
     except Exception:
         pass
-    return frozenset(ips)
+    frozen = frozenset(ips)
+    if frozen:
+        _SANDBOX_PEER_CACHE = (now, frozen)
+    else:
+        _SANDBOX_PEER_CACHE = (0.0, frozenset())
+    return frozen
 
 
 def verify_internal_token(request: Request, x_workbench_token: str = Header(default="")) -> None:
@@ -77,21 +93,41 @@ def verify_internal_token(request: Request, x_workbench_token: str = Header(defa
         raise HTTPException(status_code=401, detail="Unauthorized gateway request")
 
 
+_ORIG_HTTPX_ASYNC_CLIENT = httpx.AsyncClient
 _novnc_http_client: httpx.AsyncClient | None = None
+_rpc_http_client: httpx.AsyncClient | None = None
+_bridge_http_client: httpx.AsyncClient | None = None
+
+
+def _pool_ready(client: Any) -> bool:
+    return (
+        httpx.AsyncClient is _ORIG_HTTPX_ASYNC_CLIENT
+        and client is not None
+        and not bool(getattr(client, "is_closed", False))
+    )
 
 
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
-    global _novnc_http_client
-    _novnc_http_client = httpx.AsyncClient(timeout=15.0, trust_env=False)
-    await proxy_pool.start()
+    global _novnc_http_client, _rpc_http_client, _bridge_http_client
+    pool_limits = httpx.Limits(max_connections=64, max_keepalive_connections=32, keepalive_expiry=60.0)
+    _novnc_http_client = httpx.AsyncClient(timeout=15.0, trust_env=False, limits=pool_limits)
+    _rpc_http_client = httpx.AsyncClient(timeout=180.0, trust_env=False, limits=pool_limits)
+    _bridge_http_client = httpx.AsyncClient(timeout=210.0, trust_env=False, limits=pool_limits)
     try:
+        await proxy_pool.start()
         yield
     finally:
-        await proxy_pool.stop()
-        if _novnc_http_client is not None:
-            await _novnc_http_client.aclose()
-            _novnc_http_client = None
+        try:
+            await proxy_pool.stop()
+        except Exception:
+            pass
+        for c in (_novnc_http_client, _rpc_http_client, _bridge_http_client):
+            if c is not None:
+                await c.aclose()
+        _novnc_http_client = None
+        _rpc_http_client = None
+        _bridge_http_client = None
 
 
 app = FastAPI(title="jinghong Proxy Gateway", lifespan=lifespan)
@@ -113,8 +149,18 @@ def _gateway_runtime_info() -> dict[str, Any]:
     code_root = Path(os.environ.get("JINGHONG_CODE_ROOT") or Path(__file__).resolve().parent.parent)
     ver_file = code_root / "VERSION"
     version = ver_file.read_text(encoding="utf-8").strip().lstrip("v") if ver_file.is_file() else ""
+    release_id = ""
+    meta_file = code_root / ".update-meta.json"
+    if meta_file.is_file():
+        try:
+            meta_obj = json.loads(meta_file.read_text(encoding="utf-8"))
+            if isinstance(meta_obj, dict):
+                release_id = str(meta_obj.get("release_id") or "").strip()
+        except Exception:
+            pass
     return {
         "version": version,
+        "release_id": release_id,
         "code_root": str(code_root),
         "reload_supported": bool(os.environ.get("JINGHONG_RELOAD_FLAG", "").strip()),
     }
@@ -125,13 +171,21 @@ async def health() -> dict[str, Any]:
     sandbox_ok = False
     sandbox_detail: Any = None
     try:
-        async with httpx.AsyncClient(timeout=4.0, trust_env=False) as client:
-            r = await client.get(
+        if _pool_ready(_rpc_http_client):
+            assert _rpc_http_client is not None
+            r = await _rpc_http_client.get(
                 f"{SANDBOX_RPC_URL}/health",
                 headers={"X-Workbench-Token": SANDBOX_RPC_TOKEN},
+                timeout=4.0,
             )
-            sandbox_ok = r.status_code == 200
-            sandbox_detail = r.json() if sandbox_ok else {"status_code": r.status_code}
+        else:
+            async with httpx.AsyncClient(timeout=4.0, trust_env=False) as client:
+                r = await client.get(
+                    f"{SANDBOX_RPC_URL}/health",
+                    headers={"X-Workbench-Token": SANDBOX_RPC_TOKEN},
+                )
+        sandbox_ok = r.status_code == 200
+        sandbox_detail = r.json() if sandbox_ok else {"status_code": r.status_code}
     except Exception as exc:
         sandbox_detail = {"error": str(exc)}
 
@@ -139,6 +193,7 @@ async def health() -> dict[str, Any]:
     return {
         "gateway": "ok",
         "version": rt["version"],
+        "release_id": rt["release_id"],
         "code_root": rt["code_root"],
         "reload_supported": rt["reload_supported"],
         "slot_count": proxy_pool.slot_count,
@@ -236,8 +291,12 @@ async def forward_sandbox_rpc(subpath: str, request: Request) -> Response:
         "X-Workbench-Token": SANDBOX_RPC_TOKEN,
     }
     try:
-        async with httpx.AsyncClient(timeout=180.0, trust_env=False) as client:
-            resp = await client.request(request.method, url, content=body, headers=headers)
+        if _pool_ready(_rpc_http_client):
+            assert _rpc_http_client is not None
+            resp = await _rpc_http_client.request(request.method, url, content=body, headers=headers)
+        else:
+            async with httpx.AsyncClient(timeout=180.0, trust_env=False) as client:
+                resp = await client.request(request.method, url, content=body, headers=headers)
         return Response(
             content=resp.content,
             status_code=resp.status_code,
@@ -335,8 +394,12 @@ async def forward_exec_bridge(
         "X-Exec-Token": token,
     }
     try:
-        async with httpx.AsyncClient(timeout=210.0, trust_env=False) as client:
-            resp = await client.post(url, content=body, headers=headers)
+        if _pool_ready(_bridge_http_client):
+            assert _bridge_http_client is not None
+            resp = await _bridge_http_client.post(url, content=body, headers=headers)
+        else:
+            async with httpx.AsyncClient(timeout=210.0, trust_env=False) as client:
+                resp = await client.post(url, content=body, headers=headers)
         return Response(
             content=resp.content,
             status_code=resp.status_code,
@@ -352,7 +415,7 @@ async def forward_novnc_http(subpath: str, request: Request) -> Response:
     url = f"{SANDBOX_NOVNC_HTTP}/{target_path}"
     if request.url.query:
         url = f"{url}?{request.url.query}"
-    if _novnc_http_client is not None and not _novnc_http_client.is_closed:
+    if _pool_ready(_novnc_http_client) and _novnc_http_client is not None and not _novnc_http_client.is_closed:
         resp = await _novnc_http_client.get(url)
     else:
         async with httpx.AsyncClient(timeout=15.0, trust_env=False) as client:
@@ -370,6 +433,10 @@ async def forward_novnc_http(subpath: str, request: Request) -> Response:
 
 @app.websocket("/novnc-ws")
 async def forward_novnc_ws(ws: WebSocket) -> None:
+    peer = (ws.client.host if ws.client else "").strip()
+    if peer and peer in _sandbox_peer_ips():
+        await ws.close(code=1008)
+        return
     token = ws.query_params.get("token", "") or ws.headers.get("x-workbench-token", "")
     if not token or not hmac.compare_digest(token, INTERNAL_TOKEN):
         await ws.close(code=1008)
@@ -385,8 +452,13 @@ async def forward_novnc_ws(ws: WebSocket) -> None:
     upstream_url = f"{SANDBOX_NOVNC_WS}/websockify{qs}"
     # VNC Tight/JPEG frames are already compressed; disabling permessage-deflate avoids double zlib overhead.
     ws_kwargs: dict[str, Any] = {"max_size": None, "compression": None, "max_queue": 64}
-    if "proxy" in inspect.signature(websockets.connect).parameters:
+    connect_params = inspect.signature(websockets.connect).parameters
+    if "proxy" in connect_params:
         ws_kwargs["proxy"] = None
+    if "additional_headers" in connect_params:
+        ws_kwargs["additional_headers"] = {"X-Workbench-Token": SANDBOX_RPC_TOKEN}
+    elif "extra_headers" in connect_params:
+        ws_kwargs["extra_headers"] = {"X-Workbench-Token": SANDBOX_RPC_TOKEN}
     if chosen:
         ws_kwargs["subprotocols"] = [chosen]
 

@@ -5,6 +5,8 @@ from __future__ import annotations
 import hashlib
 import hmac
 import json
+import logging
+import os
 import re
 import sqlite3
 import time
@@ -84,11 +86,14 @@ class VaultMixin:
                     pass
         return item
 
-    def list_vault_entries(self, site: str = "", kind: str = "", query: str = "") -> list[dict[str, Any]]:
+    def list_vault_entries(
+        self, site: str = "", kind: str = "", query: str = "", status: str = ""
+    ) -> list[dict[str, Any]]:
         clauses: list[str] = []
         params: list[Any] = []
         site_val = (site or "").strip()
         kind_val = (kind or "").strip()
+        status_val = (status or "").strip().lower()
         kw = (query or "").strip()
         if site_val:
             clauses.append("site = ?")
@@ -96,6 +101,9 @@ class VaultMixin:
         if kind_val:
             clauses.append("kind = ?")
             params.append(kind_val)
+        if status_val:
+            clauses.append("LOWER(status) = ?")
+            params.append(status_val)
         if kw:
             clauses.append(
                 "("
@@ -120,26 +128,60 @@ class VaultMixin:
             ).fetchall()
         return [self._format_vault_row(r) for r in rows]
 
+    def get_vault_secret_pairs_checked(self) -> tuple[list[tuple[str, str]], bool, int]:
+        """Return `(pairs, complete, failed_count)` for in-memory output redaction & scrubbing."""
+        def _load() -> tuple[list[tuple[str, str]], int]:
+            with self._lock, self._connect() as conn:
+                rows = conn.execute("SELECT id, secret_enc FROM vault_entries WHERE secret_enc != ''").fetchall()
+            pairs: list[tuple[str, str]] = []
+            failed = 0
+            for r in rows:
+                enc = str(r["secret_enc"] or "")
+                if not enc:
+                    continue
+                try:
+                    sec = self.decrypt_secret(enc)
+                except ValueError:
+                    failed += 1
+                    continue
+                if len(sec) >= MIN_REDACT_SECRET_LEN:
+                    pairs.append((str(r["id"]), sec))
+            return pairs, failed
+
+        return self._get_cached_secret_pairs_checked("vault", _load)
+
     def get_vault_secret_pairs(self) -> list[tuple[str, str]]:
         """Return `(entry_id, plaintext_secret)` pairs solely for in-memory output redaction."""
-        with self._lock, self._connect() as conn:
-            rows = conn.execute("SELECT id, secret_enc FROM vault_entries WHERE secret_enc != ''").fetchall()
-        pairs: list[tuple[str, str]] = []
-        for r in rows:
-            enc = str(r["secret_enc"] or "")
-            if not enc:
-                continue
-            try:
-                sec = self.decrypt_secret(enc)
-            except ValueError:
-                continue
-            if len(sec) >= MIN_REDACT_SECRET_LEN:
-                pairs.append((str(r["id"]), sec))
+        pairs, _complete, _failed = self.get_vault_secret_pairs_checked()
         return pairs
 
-    def scrub_vault_secrets_from_runs(self, run_ids: list[str] | None = None) -> dict[str, int]:
+    def _vault_scrub_fingerprint(self) -> str:
+        with self._lock, self._connect() as conn:
+            rows = conn.execute(
+                "SELECT id, updated_at FROM vault_entries WHERE secret_enc != '' ORDER BY id ASC"
+            ).fetchall()
+        raw = "|".join(f"{r['id']}:{r['updated_at']}" for r in rows)
+        return hashlib.sha256(raw.encode("utf-8")).hexdigest()
+
+    def scrub_vault_secrets_from_runs(
+        self, run_ids: list[str] | None = None, *, if_changed_only: bool = False
+    ) -> dict[str, int]:
         """Scrub persisted run transcripts, events, checkpoints, and retained tool evidence."""
-        pairs = self.get_vault_secret_pairs()
+        watermark_path = self.data_dir / ".vault_scrub_watermark"
+        fp = ""
+        if if_changed_only and not run_ids:
+            try:
+                fp = self._vault_scrub_fingerprint()
+                if watermark_path.is_file() and watermark_path.read_text(encoding="utf-8").strip() == fp:
+                    return {"runs": 0, "evidence": 0, "skipped": 1}
+            except Exception:
+                fp = ""
+        pairs, secrets_complete, failed_secret_reads = self.get_vault_secret_pairs_checked()
+        if not secrets_complete:
+            logging.getLogger("jinghong.vault").warning(
+                "vault secret load incomplete during history scrub (%d unreadable secret(s)); watermark will not advance",
+                failed_secret_reads,
+            )
         scrubbed_runs = 0
         scrubbed_evidence = 0
 
@@ -191,33 +233,68 @@ class VaultMixin:
                     )
                     scrubbed_runs += 1
 
+        failed_files = 0
         evidence_root = self.data_dir / "tool_evidence"
         if pairs and evidence_root.is_dir():
+            from .evidence_store import EvidenceStore, run_lock
+
             target_dirs = (
                 [evidence_root / rid for rid in run_ids if (evidence_root / rid).is_dir()]
                 if run_ids
                 else [p for p in evidence_root.iterdir() if p.is_dir()]
             )
             for run_dir in target_dirs:
-                for ev_file in run_dir.glob("*.json"):
-                    try:
-                        raw = ev_file.read_text(encoding="utf-8")
-                        parsed = json.loads(raw)
-                        cleaned_obj = redact_secret_values(parsed, pairs)
-                        cleaned_str = json.dumps(cleaned_obj, ensure_ascii=False)
-                        if cleaned_str != raw:
-                            ev_file.write_text(cleaned_str, encoding="utf-8")
-                            scrubbed_evidence += 1
-                    except Exception:
-                        continue
+                with run_lock(run_dir.name):
+                    for ev_file in run_dir.glob("*.json"):
+                        if ev_file.is_symlink():
+                            continue
+                        try:
+                            raw = ev_file.read_text(encoding="utf-8")
+                            parsed = json.loads(raw)
+                            cleaned_obj = redact_secret_values(parsed, pairs)
+                            cleaned_str = json.dumps(cleaned_obj, ensure_ascii=False)
+                            if cleaned_str != raw:
+                                if isinstance(cleaned_obj, dict):
+                                    EvidenceStore._write_json_atomic(ev_file, cleaned_obj)
+                                else:
+                                    tmp_path = ev_file.with_suffix(f".json.tmp.{uuid.uuid4().hex[:8]}")
+                                    try:
+                                        tmp_path.write_text(cleaned_str, encoding="utf-8")
+                                        os.chmod(tmp_path, 0o600)
+                                        os.replace(tmp_path, ev_file)
+                                    except Exception:
+                                        tmp_path.unlink(missing_ok=True)
+                                        raise
+                                scrubbed_evidence += 1
+                        except Exception:
+                            failed_files += 1
+                            continue
 
-        if scrubbed_runs or scrubbed_evidence:
+        if scrubbed_runs or scrubbed_evidence or failed_files or failed_secret_reads:
             self.log_audit(
                 "vault",
                 "scrub_run_secrets",
-                {"scrubbed_runs": scrubbed_runs, "scrubbed_evidence": scrubbed_evidence},
+                {
+                    "scrubbed_runs": scrubbed_runs,
+                    "scrubbed_evidence": scrubbed_evidence,
+                    "failed_files": failed_files,
+                    "failed_secret_reads": failed_secret_reads,
+                    "incomplete_secrets": not secrets_complete,
+                },
             )
-        return {"scrubbed_runs": scrubbed_runs, "scrubbed_evidence": scrubbed_evidence}
+        if not run_ids and failed_files == 0 and secrets_complete:
+            try:
+                watermark_val = fp or self._vault_scrub_fingerprint()
+                watermark_path.write_text(watermark_val + "\n", encoding="utf-8")
+            except Exception:
+                pass
+        return {
+            "scrubbed_runs": scrubbed_runs,
+            "scrubbed_evidence": scrubbed_evidence,
+            "failed_files": failed_files,
+            "failed_secret_reads": failed_secret_reads,
+            "incomplete_secrets": not secrets_complete,
+        }
 
     def get_vault_entry(self, entry_id: str, *, reveal: bool = False) -> dict[str, Any] | None:
         with self._lock, self._connect() as conn:
@@ -355,6 +432,7 @@ class VaultMixin:
                 source=source,
             )
             self._insert_audit_in_conn(conn, "vault", "create", {"entry_id": entry_id, "site": site_val, "source": source_val})
+        self.bump_secrets_version()
         created = self.get_vault_entry(entry_id)
         assert created is not None
         return created
@@ -471,6 +549,7 @@ class VaultMixin:
                     entry_id,
                 ),
             )
+        self.bump_secrets_version()
         self.log_audit("vault", "update", {"entry_id": entry_id, "fields": sorted(patch.keys())})
         return self.get_vault_entry(entry_id)
 
@@ -479,6 +558,7 @@ class VaultMixin:
             cur = conn.execute("DELETE FROM vault_entries WHERE id = ?", (entry_id,))
             deleted = cur.rowcount > 0
         if deleted:
+            self.bump_secrets_version()
             self.log_audit("vault", "delete", {"entry_id": entry_id})
         return deleted
 
@@ -1690,8 +1770,10 @@ class VaultMixin:
                 ts=now,
             )
 
-        if kind_val == "credential" and run_id_to_scrub:
-            self.scrub_vault_secrets_from_runs([run_id_to_scrub])
+        if kind_val == "credential":
+            self.bump_secrets_version()
+            if run_id_to_scrub:
+                self.scrub_vault_secrets_from_runs([run_id_to_scrub])
         approved = self.get_proposal(proposal_id)
         assert approved is not None
         return approved

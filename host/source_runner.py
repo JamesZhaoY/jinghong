@@ -651,6 +651,7 @@ class SourceExecutionRunner:
                         raise RuntimeError(
                             f"日志流连接失败 ({resp.status_code}): {body.decode('utf-8', errors='replace')[:300]}"
                         )
+                    last_log_flush = time.monotonic()
                     async for raw_line in resp.aiter_lines():
                         line = (raw_line or "").strip()
                         if not line:
@@ -666,6 +667,16 @@ class SourceExecutionRunner:
                                 str(ev.get("stream") or "stdout"),
                                 str(ev.get("text") or ""),
                             )
+                            now_mono = time.monotonic()
+                            if now_mono - last_log_flush >= 5.0:
+                                last_log_flush = now_mono
+                                flush_fn = getattr(self.store, "update_source_execution_log", None)
+                                if callable(flush_fn):
+                                    try:
+                                        snapshot_log = self._scrub_text(sess, "".join(sess.log_parts))
+                                        await asyncio.to_thread(flush_fn, sess.exec_id, snapshot_log)
+                                    except Exception:
+                                        pass
                         elif ev_type == "exit":
                             received_exit = True
                             final_status = str(ev.get("status") or "")

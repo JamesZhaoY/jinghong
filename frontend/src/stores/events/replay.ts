@@ -679,6 +679,7 @@ export function buildReplaySlice(input: ReplayInput): RunSlice {
     lastBudgetMessage: control.lastBudgetMessage,
     stopReason,
     toolCallsCount,
+    toolsRevision: (base.toolsRevision ?? 0) + 1,
     status: runStatus,
     startedAt: latestRequestAt,
     endedAt: terminalStatuses.has(runStatus) ? endedAt : 0,
@@ -1101,6 +1102,7 @@ export function buildPrependedHistory(input: PrependHistoryInput): RunSlice {
     toolPlans: mergedToolPlans,
     siteMemories: mergeSiteMemories(olderSiteMemories, latest.siteMemories ?? []),
     toolCallsCount: Math.max(latest.toolCallsCount, mergedWin.totalToolCalls),
+    toolsRevision: (latest.toolsRevision ?? 0) + 1,
     loadingOlder: keepLoading ? latest.loadingOlder : false,
     historyWindow: mergedWin,
   };

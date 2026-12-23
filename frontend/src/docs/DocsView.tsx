@@ -1,7 +1,7 @@
 import { tr } from "@/i18n";
 import { getLocale } from "@/i18n/locale";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { AlertTriangle, Download, FilePlus2, Pencil, RefreshCw, Search, Trash2, Upload } from "lucide-react";
+import { AlertTriangle, Code2, Download, ExternalLink, FilePlus2, KeyRound, MessageSquarePlus, Pencil, RefreshCw, Search, Trash2, Upload } from "lucide-react";
 import { ApiError, del, get, listOf, patch, post } from "@/lib/api";
 import { DocMarkdown } from "./DocMarkdown";
 import { DocEvidencePanel } from "./DocEvidencePanel";
@@ -64,6 +64,15 @@ export function DocsView() {
   const focusSeqRef = useRef(0);
   const { confirm, confirmNode } = useConfirm();
   const focusedDocId = useUi((s) => s.focusedDocId);
+  const focusedSiteFilter = useUi((s) => s.focusedSiteFilter);
+
+  useEffect(() => {
+    if (!focusedSiteFilter || focusedSiteFilter.view !== "docs") return;
+    const targetSite = focusedSiteFilter.site;
+    useUi.getState().clearFocusedSiteFilter();
+    setSiteFilter(targetSite);
+    setQuery("");
+  }, [focusedSiteFilter]);
 
   useEffect(() => {
     if (!focusedDocId) return;
@@ -501,15 +510,55 @@ export function DocsView() {
                     <DocEvidencePanel key={detail.id} docId={detail.id} />
                   </div>
                   <article className="mx-auto w-full max-w-[780px] px-3 py-4 text-[12.5px] leading-[1.75] text-tx sm:px-5">
-                    <p className="mb-3 text-[10.5px] text-tx3">
-                      {tr("站点")} <b className="text-tx2">{detail.site || tr("未标站点")}</b>
+                    <div className="mb-3 flex flex-wrap items-center gap-x-2 gap-y-1.5 text-[10.5px] text-tx3">
+                      <span>
+                        {tr("站点")} <b className="text-tx2">{detail.site || tr("未标站点")}</b>
+                      </span>
                       {detail.source_run_id ? (
+                        <button
+                          type="button"
+                          onClick={() => useUi.getState().openRun(detail.source_run_id!)}
+                          title={tr("跳转到来源会话")}
+                          className="inline-flex items-center gap-1 rounded border border-line bg-panel2/80 px-1.5 py-0.5 font-mono text-[10px] text-accent transition-colors hover:border-accent/40 hover:bg-accent/10"
+                        >
+                          <span>{tr("来源")} {detail.source_run_id}</span>
+                          <ExternalLink size={10} strokeWidth={1.8} />
+                        </button>
+                      ) : null}
+                      <span className="flex-1" />
+                      {detail.site ? (
                         <>
-                          {tr(" · 来源 ")}
-                          <span className="font-mono">{detail.source_run_id}</span>
+                          <button
+                            type="button"
+                            onClick={() => useUi.getState().openSiteIn("vault", detail.site)}
+                            className="inline-flex items-center gap-1 rounded border border-line bg-panel2/70 px-1.5 py-0.5 text-[10px] text-tx2 transition-colors hover:border-accent/35 hover:text-tx"
+                          >
+                            <KeyRound size={10} strokeWidth={1.7} />
+                            {tr("同站凭据")}
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => useUi.getState().openSiteIn("sources", detail.site)}
+                            className="inline-flex items-center gap-1 rounded border border-line bg-panel2/70 px-1.5 py-0.5 text-[10px] text-tx2 transition-colors hover:border-accent/35 hover:text-tx"
+                          >
+                            <Code2 size={10} strokeWidth={1.7} />
+                            {tr("同站源码")}
+                          </button>
                         </>
                       ) : null}
-                    </p>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          useUi.getState().startNewRunWithDraft(
+                            tr("请参考文档「{0}」（站点：{1}，文档 ID：{2}）继续处理：", detail.title, detail.site || tr("未标站点"), detail.id)
+                          );
+                        }}
+                        className="inline-flex items-center gap-1 rounded border border-line bg-panel2/70 px-1.5 py-0.5 text-[10px] text-tx2 transition-colors hover:border-accent/35 hover:text-tx"
+                      >
+                        <MessageSquarePlus size={10} strokeWidth={1.7} />
+                        {tr("引用到新对话")}
+                      </button>
+                    </div>
                     <DocMarkdown text={detail.body_md || tr("_（正文为空）_")} />
                   </article>
                 </div>

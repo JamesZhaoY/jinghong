@@ -269,30 +269,36 @@ export function Thread({ runId, findOpen, children }: { runId: string; findOpen:
     void loadOlderHistory(runId, { loadAll: true });
   }, [findOpen, runId, hasMoreHistory]);
 
-  useLayoutEffect(() => {
+  useEffect(() => {
     const root = scroller.current;
     const needle = query.trim().toLowerCase();
     if (!root || !findOpen || !needle) {
       setMatches([]);
       return;
     }
-    const ranges: Range[] = [];
-    for (const message of root.querySelectorAll("[data-message]")) {
-      const walker = document.createTreeWalker(message, NodeFilter.SHOW_TEXT);
-      for (let node = walker.nextNode(); node; node = walker.nextNode()) {
-        const text = node.textContent?.toLowerCase() ?? "";
-        for (let start = text.indexOf(needle); start !== -1; start = text.indexOf(needle, start + needle.length)) {
-          const range = new Range();
-          range.setStart(node, start);
-          range.setEnd(node, start + needle.length);
-          ranges.push(range);
+    const timer = window.setTimeout(() => {
+      const ranges: Range[] = [];
+      for (const message of root.querySelectorAll("[data-message]")) {
+        const walker = document.createTreeWalker(message, NodeFilter.SHOW_TEXT);
+        for (let node = walker.nextNode(); node; node = walker.nextNode()) {
+          const text = node.textContent?.toLowerCase() ?? "";
+          for (let start = text.indexOf(needle); start !== -1; start = text.indexOf(needle, start + needle.length)) {
+            const range = new Range();
+            range.setStart(node, start);
+            range.setEnd(node, start + needle.length);
+            ranges.push(range);
+          }
         }
       }
-    }
-    setMatches(ranges);
-    if (!CSS.highlights) return;
-    CSS.highlights.set("conversation", new Highlight(...ranges));
-    return () => { CSS.highlights.delete("conversation"); };
+      setMatches(ranges);
+      if (CSS.highlights) {
+        CSS.highlights.set("conversation", new Highlight(...ranges));
+      }
+    }, 140);
+    return () => {
+      window.clearTimeout(timer);
+      if (CSS.highlights) CSS.highlights.delete("conversation");
+    };
   }, [turns, query, findOpen]);
 
   useLayoutEffect(() => {
@@ -405,17 +411,23 @@ export function Thread({ runId, findOpen, children }: { runId: string; findOpen:
   const showAllLoaded = expanded || findOpen || Boolean(slice?.historyWindow);
   const visible = showAllLoaded ? turns : turns.slice(-CHUNK);
   const hidden = turns.length - visible.length;
+  const toolsRevision = slice?.toolsRevision ?? 0;
+  const turnsRef = useRef(turns);
+  turnsRef.current = turns;
+  // Recompute `allRunTools` only when tool calls or turn count change — never on every text delta —
+  // so `memo(TurnCard)` and `MiniBrowserCard` avoid 60fps re-renders while streaming.
   const { lastAssistantId, allRunTools } = useMemo(() => {
+    const list = turnsRef.current;
     let lastId = "";
-    const tools: (typeof turns)[number]["tools"] = [];
-    for (let i = 0; i < turns.length; i += 1) {
-      if (turns[i].role === "assistant") {
-        lastId = turns[i].id;
-        if (turns[i].tools.length) tools.push(...turns[i].tools);
+    const tools: (typeof list)[number]["tools"] = [];
+    for (let i = 0; i < list.length; i += 1) {
+      if (list[i].role === "assistant") {
+        lastId = list[i].id;
+        if (list[i].tools.length) tools.push(...list[i].tools);
       }
     }
     return { lastAssistantId: lastId, allRunTools: tools };
-  }, [turns]);
+  }, [runId, turns.length, toolsRevision]);
 
   return (
     <div className="relative flex min-h-0 flex-1 flex-col">

@@ -497,7 +497,11 @@ class RunsMixin:
 
     def _row_to_browser_profile(self, row: sqlite3.Row, *, include_state: bool = False) -> dict[str, Any]:
         enc = str(row["storage_state_enc"] or "")
-        plain, _, unreadable = self._inspect_encrypted_field(enc)
+        if include_state:
+            plain, _, unreadable = self._inspect_encrypted_field(enc)
+        else:
+            plain = ""
+            _, unreadable = self.verify_encrypted_field(enc)
         item: dict[str, Any] = {
             "id": str(row["id"]),
             "name": str(row["name"] or ""),

@@ -15,6 +15,10 @@ interface DialogProps {
 
 const openDialogStack: string[] = [];
 
+export function hasOpenDialog(): boolean {
+  return openDialogStack.length > 0;
+}
+
 export function Dialog({ open, onClose, title, description, children, footer, width = 420 }: DialogProps) {
   const dialogId = React.useId();
   const ref = React.useRef<HTMLDivElement>(null);
@@ -26,14 +30,41 @@ export function Dialog({ open, onClose, title, description, children, footer, wi
 
   React.useEffect(() => {
     if (!open) return;
+    const previousFocus = document.activeElement instanceof HTMLElement ? document.activeElement : null;
     openDialogStack.push(dialogId);
+    const focusableSelector =
+      'a[href],button:not([disabled]),textarea:not([disabled]),input:not([disabled]),select:not([disabled]),[tabindex]:not([tabindex="-1"])';
     const onKey = (e: KeyboardEvent) => {
       if (e.isComposing || e.keyCode === 229) return;
-      if (e.key !== "Escape") return;
       if (openDialogStack[openDialogStack.length - 1] !== dialogId) return;
-      e.preventDefault();
-      e.stopPropagation();
-      onCloseRef.current?.();
+      if (e.key === "Escape") {
+        e.preventDefault();
+        e.stopPropagation();
+        onCloseRef.current?.();
+        return;
+      }
+      if (e.key === "Tab" && ref.current) {
+        const nodes = Array.from(ref.current.querySelectorAll<HTMLElement>(focusableSelector)).filter(
+          (el) => el.getClientRects().length > 0
+        );
+        if (!nodes.length) {
+          e.preventDefault();
+          ref.current.focus();
+          return;
+        }
+        const firstNode = nodes[0];
+        const lastNode = nodes[nodes.length - 1];
+        const cur = document.activeElement as HTMLElement | null;
+        if (e.shiftKey) {
+          if (!cur || cur === firstNode || !ref.current.contains(cur)) {
+            e.preventDefault();
+            lastNode.focus();
+          }
+        } else if (!cur || cur === lastNode || !ref.current.contains(cur)) {
+          e.preventDefault();
+          firstNode.focus();
+        }
+      }
     };
     document.addEventListener("keydown", onKey, true);
     const isCoarsePointer = typeof window !== "undefined" && window.matchMedia?.("(pointer: coarse)").matches;
@@ -42,11 +73,19 @@ export function Dialog({ open, onClose, title, description, children, footer, wi
         ? "button:not([disabled])"
         : "input:not([disabled]),textarea:not([disabled]),select:not([disabled]),button:not([disabled])"
     );
-    first?.focus();
+    if (first) first.focus();
+    else ref.current?.focus();
     return () => {
       document.removeEventListener("keydown", onKey, true);
       const idx = openDialogStack.lastIndexOf(dialogId);
       if (idx >= 0) openDialogStack.splice(idx, 1);
+      if (previousFocus && previousFocus.isConnected) {
+        try {
+          previousFocus.focus();
+        } catch {
+          /* ignore */
+        }
+      }
     };
   }, [open, dialogId]);
 
@@ -60,11 +99,12 @@ export function Dialog({ open, onClose, title, description, children, footer, wi
     >
       <div
         ref={ref}
+        tabIndex={-1}
         role="dialog"
         aria-modal="true"
         aria-label={title}
         style={{ width: `min(${width}px,100%)` }}
-        className="flex max-h-[calc(100dvh-1.5rem)] flex-col overflow-hidden rounded-xl border border-line-strong bg-elev shadow-[var(--shadow-overlay)] sm:max-h-[calc(100dvh-2.5rem)]"
+        className="flex max-h-[calc(100dvh-1.5rem)] flex-col overflow-hidden rounded-xl border border-line-strong bg-elev shadow-[var(--shadow-overlay)] outline-none sm:max-h-[calc(100dvh-2.5rem)]"
       >
         <header className="shrink-0 px-4 pb-3 pt-4">
           <h3 className="text-[14px] font-semibold tracking-[-0.01em] [overflow-wrap:anywhere]">{title}</h3>

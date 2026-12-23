@@ -35,7 +35,8 @@ class ReaMcpClient:
         self._io_lock = asyncio.Lock()
         self._req_id = 0
         self._busy_rpc = False
-        self._active_env_procs: set[asyncio.subprocess.Process] = set()
+        self._busy_rpc_run_id = ""
+        self._active_env_procs: dict[asyncio.subprocess.Process, str] = {}
         self._tools_cache: dict[str, dict[str, Any]] = {}
         self.evidence_ledger: list[dict[str, Any]] = []
 
@@ -86,12 +87,18 @@ class ReaMcpClient:
                     log_exception("ReaMcpClient.stop: reap after kill", exc)
         self._proc = None
         self._busy_rpc = False
+        self._busy_rpc_run_id = ""
 
-    async def abort_active(self) -> dict[str, Any]:
-        """Kill any running `rea environment-build` subprocesses and reset `rea --mcp` if an RPC was interrupted."""
+    async def abort_active(self, *, run_id: str = "") -> dict[str, Any]:
+        """Kill matching `rea environment-build` subprocesses and reset `rea --mcp` only if this run owns the RPC."""
+        scope = (run_id or "").strip()
         killed_env = 0
-        procs = list(self._active_env_procs)
-        for proc in procs:
+        matched: list[asyncio.subprocess.Process] = [
+            proc
+            for proc, owner in list(self._active_env_procs.items())
+            if not scope or owner == scope
+        ]
+        for proc in matched:
             if proc.returncode is None:
                 try:
                     os.killpg(proc.pid, signal.SIGKILL)
@@ -102,15 +109,15 @@ class ReaMcpClient:
                     except Exception as exc2:
                         log_exception("ReaMcpClient.abort_active: kill fallback", exc2)
                 killed_env += 1
-        for proc in procs:
+        for proc in matched:
             try:
                 await asyncio.wait_for(proc.wait(), timeout=2.0)
             except Exception as exc:
                 log_exception("ReaMcpClient.abort_active: reap env proc", exc)
-            self._active_env_procs.discard(proc)
+            self._active_env_procs.pop(proc, None)
 
         reset_mcp = False
-        if self._busy_rpc:
+        if self._busy_rpc and (not scope or self._busy_rpc_run_id == scope):
             await self.stop()
             reset_mcp = True
         return {"killed_env_procs": killed_env, "reset_mcp": reset_mcp}
@@ -121,7 +128,9 @@ class ReaMcpClient:
         self._proc.stdin.write(payload.encode("utf-8"))
         await self._proc.stdin.drain()
 
-    async def _rpc_raw(self, method: str, params: dict[str, Any], timeout: float = 150.0) -> dict[str, Any]:
+    async def _rpc_raw(
+        self, method: str, params: dict[str, Any], timeout: float = 150.0, *, run_id: str = ""
+    ) -> dict[str, Any]:
         assert self._proc and self._proc.stdin and self._proc.stdout
         self._req_id += 1
         rid = self._req_id
@@ -130,6 +139,7 @@ class ReaMcpClient:
         await self._proc.stdin.drain()
 
         self._busy_rpc = True
+        self._busy_rpc_run_id = (run_id or "").strip()
         try:
             while True:
                 line = await asyncio.wait_for(self._proc.stdout.readline(), timeout=timeout)
@@ -156,6 +166,7 @@ class ReaMcpClient:
             raise
         finally:
             self._busy_rpc = False
+            self._busy_rpc_run_id = ""
 
     def _sanitize_arguments(self, tool_name: str, arguments: dict[str, Any]) -> dict[str, Any]:
         args = dict(arguments or {})
@@ -205,13 +216,15 @@ class ReaMcpClient:
             raise KeyError(f"Unknown REA tool: {tool_name}")
         return self._tools_cache[tool_name]
 
-    async def call_tool(self, tool_name: str, arguments: dict[str, Any]) -> dict[str, Any]:
+    async def call_tool(self, tool_name: str, arguments: dict[str, Any], *, run_id: str = "") -> dict[str, Any]:
         async with self._io_lock:
             await self.ensure_started()
             if tool_name not in self._tools_cache:
                 raise KeyError(f"Tool '{tool_name}' is not advertised by rea@7.1.0")
             safe_args = self._sanitize_arguments(tool_name, arguments)
-            raw_res = await self._rpc_raw("tools/call", {"name": tool_name, "arguments": safe_args})
+            raw_res = await self._rpc_raw(
+                "tools/call", {"name": tool_name, "arguments": safe_args}, run_id=run_id
+            )
 
         parsed_payload: Any = None
         text_blocks: list[str] = []
@@ -264,7 +277,7 @@ class ReaMcpClient:
             "data": parsed_payload if parsed_payload is not None else "\n".join(text_blocks),
         }
 
-    async def build_environment_from_har(self, har_path: str, output_dir: str) -> dict[str, Any]:
+    async def build_environment_from_har(self, har_path: str, output_dir: str, *, run_id: str = "") -> dict[str, Any]:
         """Run `rea environment-build <capture.har> <output_dir>` inside /sandbox."""
         safe_har = resolve_sandbox_path(har_path, allow_root=False)
         safe_out = resolve_sandbox_path(output_dir, allow_root=False)
@@ -286,7 +299,7 @@ class ReaMcpClient:
             cwd=str(SANDBOX_ROOT),
             start_new_session=True,
         )
-        self._active_env_procs.add(proc)
+        self._active_env_procs[proc] = (run_id or "").strip()
         try:
             stdout, stderr = await asyncio.wait_for(proc.communicate(), timeout=120.0)
         except (asyncio.CancelledError, asyncio.TimeoutError):
@@ -305,7 +318,7 @@ class ReaMcpClient:
                 log_exception("ReaMcpClient.run_environment_build: reap", exc)
             raise
         finally:
-            self._active_env_procs.discard(proc)
+            self._active_env_procs.pop(proc, None)
         out_txt = stdout.decode("utf-8", errors="replace").strip()
         err_txt = stderr.decode("utf-8", errors="replace").strip()
         parsed: Any = out_txt

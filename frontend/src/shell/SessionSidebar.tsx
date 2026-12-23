@@ -66,6 +66,10 @@ export function SessionSidebar() {
     }
   }, [sidebarWidth]);
 
+  const [remoteHits, setRemoteHits] = useState<RunMeta[] | null>(null);
+  const [sidebarRefreshTick, setSidebarRefreshTick] = useState(0);
+  const bumpSidebarLists = () => setSidebarRefreshTick((n) => n + 1);
+
   useEffect(() => {
     if (tab !== "archived") return;
     let alive = true;
@@ -79,15 +83,55 @@ export function SessionSidebar() {
     return () => {
       alive = false;
     };
-  }, [tab, runs]);
+  }, [tab, sidebarRefreshTick]);
+
+  useEffect(() => {
+    const clean = query.trim();
+    setRemoteHits(null);
+    if (!clean) return;
+    const controller = new AbortController();
+    const timer = window.setTimeout(() => {
+      useRuns
+        .getState()
+        .searchRemote(clean, { archived: tab === "archived", signal: controller.signal })
+        .then((list) => {
+          if (!controller.signal.aborted) setRemoteHits(list);
+        })
+        .catch(() => {
+          if (!controller.signal.aborted) setRemoteHits(null);
+        });
+    }, 220);
+    return () => {
+      controller.abort();
+      window.clearTimeout(timer);
+    };
+  }, [query, tab, sidebarRefreshTick]);
+
+  useEffect(() => {
+    const onF2 = (e: KeyboardEvent) => {
+      if (e.key !== "F2" || e.isComposing || e.defaultPrevented) return;
+      const el = document.activeElement;
+      if (el instanceof HTMLInputElement || el instanceof HTMLTextAreaElement || (el as HTMLElement | null)?.isContentEditable) {
+        return;
+      }
+      if (!activeRunId) return;
+      const cur = (tab === "archived" ? archivedRuns : runs).find((r) => r.id === activeRunId);
+      if (!cur) return;
+      e.preventDefault();
+      setRenaming({ kind: "run", id: cur.id, value: cur.title ?? "" });
+    };
+    window.addEventListener("keydown", onF2);
+    return () => window.removeEventListener("keydown", onF2);
+  }, [activeRunId, tab, archivedRuns, runs]);
 
   const source = tab === "archived" ? archivedRuns : runs;
 
   const filtered = useMemo(() => {
     const q = query.trim().toLowerCase();
     if (!q) return source;
-    return source.filter((r) => String(r.title ?? "").toLowerCase().includes(q));
-  }, [source, query]);
+    if (remoteHits !== null) return remoteHits;
+    return source.filter((r) => String(r.title ?? "").toLowerCase().includes(q) || r.id.toLowerCase().includes(q));
+  }, [source, query, remoteHits]);
 
   const groups = useMemo(() => {
     const byFolder = new Map<string, RunMeta[]>();
@@ -140,8 +184,12 @@ export function SessionSidebar() {
     setRenaming(null);
     if (!name) return;
     try {
-      if (renaming.kind === "run") await patchRun(renaming.id, { title: name });
-      else await renameFolder(renaming.id, name);
+      if (renaming.kind === "run") {
+        await patchRun(renaming.id, { title: name });
+        bumpSidebarLists();
+      } else {
+        await renameFolder(renaming.id, name);
+      }
     } catch (err) {
       toast(err instanceof Error ? err.message : tr("重命名失败"), true);
     }
@@ -162,6 +210,7 @@ export function SessionSidebar() {
       onRun: async () => {
         try {
           await autoTitle(run.id);
+          bumpSidebarLists();
           toast(tr("已生成标题"));
         } catch (err) {
           toast(err instanceof Error ? err.message : tr("智能命名失败"), true);
@@ -172,7 +221,10 @@ export function SessionSidebar() {
       key: "pin",
       label: run.is_pinned ? tr("取消置顶") : tr("置顶"),
       icon: icons.Pin,
-      onRun: () => patchRun(run.id, { is_pinned: !run.is_pinned }).catch(() => toast(tr("操作失败"), true)),
+      onRun: () =>
+        patchRun(run.id, { is_pinned: !run.is_pinned })
+          .then(bumpSidebarLists)
+          .catch(() => toast(tr("操作失败"), true)),
     },
     {
       key: "archive",
@@ -181,7 +233,8 @@ export function SessionSidebar() {
       onRun: async () => {
         try {
           await patchRun(run.id, { is_archived: !run.is_archived });
-          await load();
+          await load({ force: true });
+          bumpSidebarLists();
           toast(run.is_archived ? tr("已取消归档") : tr("已归档"));
         } catch {
           toast(tr("归档失败"), true);
@@ -223,6 +276,7 @@ export function SessionSidebar() {
         if (!ok) return;
         try {
           await removeRun(run.id);
+          bumpSidebarLists();
           toast(tr("已删除"));
         } catch (err) {
           toast(err instanceof Error ? err.message : tr("删除失败"), true);

@@ -1067,6 +1067,7 @@
       const params = new URLSearchParams(String(path).split("?")[1] || "");
       const site = (params.get("site") || "").trim();
       const kind = (params.get("kind") || "").trim();
+      const status = (params.get("status") || "").trim().toLowerCase();
       const q = (params.get("q") || "").trim().toLowerCase();
       return jsonResponse({
         entries: demo.vaultEntries
@@ -1074,6 +1075,7 @@
             (v) =>
               (!site || v.site === site) &&
               (!kind || v.kind === kind) &&
+              (!status || String(v.status || "active").toLowerCase() === status) &&
               (!q ||
                 `${v.site} ${v.label} ${v.account} ${v.note} ${v.card_info?.last4 || ""} ${v.card_info?.brand || ""} ${v.card_info?.expiry || ""}`
                   .toLowerCase()
@@ -1081,6 +1083,25 @@
           )
           .map(stripDemoVault),
       });
+    }
+    if (route === "/api/vault/entries/batch-delete" && method === "POST") {
+      const ids = Array.isArray(body.ids) ? body.ids.map(String) : [];
+      const before = demo.vaultEntries.length;
+      demo.vaultEntries = demo.vaultEntries.filter((v) => !ids.includes(v.id));
+      return jsonResponse({ deleted: before - demo.vaultEntries.length, requested: ids.length });
+    }
+    if (route === "/api/vault/entries/batch-status" && method === "POST") {
+      const ids = Array.isArray(body.ids) ? body.ids.map(String) : [];
+      const nextStatus = String(body.status || "active");
+      let updated = 0;
+      for (const v of demo.vaultEntries) {
+        if (ids.includes(v.id)) {
+          v.status = nextStatus;
+          v.updated_at = Date.now() / 1000;
+          updated += 1;
+        }
+      }
+      return jsonResponse({ updated, requested: ids.length, status: nextStatus });
     }
     if (route === "/api/vault/sites") {
       const map = new Map();
@@ -1646,7 +1667,7 @@
       const q = (params.get("q") || "").trim().toLowerCase();
       const limit = Math.max(1, Math.min(Number(params.get("limit") || 6) || 6, 20));
       if (!q) {
-        return jsonResponse({ query: "", runs: [], documents: [], sources: [], vault: [] });
+        return jsonResponse({ query: "", runs: [], documents: [], sources: [], vault: [], mail: [] });
       }
       const match = (...vals) => vals.some((v) => String(v || "").toLowerCase().includes(q));
       return jsonResponse({
@@ -1675,6 +1696,17 @@
             ...(v.card_info ? { card_info: clone(v.card_info) } : {}),
             status: v.status,
             updated_at: v.updated_at,
+          })),
+        mail: demo.mailAccounts
+          .filter((m) => match(m.email, m.label, m.source, m.kind, m.master_email))
+          .slice(0, limit)
+          .map((m) => ({
+            email: m.email,
+            source: m.source,
+            kind: m.kind,
+            label: m.label || "",
+            status: m.status || "ready",
+            synced_at: m.synced_at || 0,
           })),
       });
     }
@@ -1840,6 +1872,45 @@
 
     // --- system
     if (route === "/api/system/status") return jsonResponse(statusPayload());
+    if (route === "/api/system/diagnostics/summary") {
+      const qs = new URLSearchParams(String(path).split("?")[1] || "");
+      const days = Math.max(1, Math.min(Number(qs.get("days") || 7) || 7, 90));
+      const today = new Date().toISOString().slice(0, 10);
+      return jsonResponse({
+        days,
+        total_calls: 28,
+        ok_calls: 27,
+        error_calls: 1,
+        cancelled_calls: 0,
+        error_rate: 0.0357,
+        prompt_tokens: 184200,
+        completion_tokens: 24600,
+        cached_tokens: 112400,
+        cache_hit_rate: 0.6102,
+        total_cost_usd: 0.4285,
+        avg_duration_ms: 2340,
+        avg_first_token_ms: 680,
+        daily: [{ date: today, calls: 28, ok_calls: 27, error_calls: 1, prompt_tokens: 184200, completion_tokens: 24600, cached_tokens: 112400, cost_usd: 0.4285 }],
+        by_model: [
+          {
+            provider: demo.providers[0]?.name || "Demo Provider",
+            model: demo.providers[0]?.model || "claude-sonnet-4-5",
+            protocol: demo.providers[0]?.protocol || "anthropic_messages",
+            calls: 28,
+            ok_calls: 27,
+            error_calls: 1,
+            error_rate: 0.0357,
+            prompt_tokens: 184200,
+            completion_tokens: 24600,
+            cached_tokens: 112400,
+            cache_hit_rate: 0.6102,
+            cost_usd: 0.4285,
+            avg_duration_ms: 2340,
+            avg_first_token_ms: 680,
+          },
+        ],
+      });
+    }
     if (route === "/api/system/app/version") return jsonResponse(clone(rtState.app));
     if (route === "/api/system/app/check-update") {
       // 演示环境固定比当前版本高一位，用来展示导航红点与「新版本」标识。
@@ -2604,7 +2675,8 @@
     // --- agent runs
     if (route === "/api/agent/runs" && method === "GET") {
       const qs = new URLSearchParams(String(path).split("?")[1] || "");
-      const archived = qs.get("archived") === "true";
+      const archivedRaw = (qs.get("archived") || "").toLowerCase();
+      const archived = archivedRaw === "true" || archivedRaw === "1";
       const payload = runsPayload(archived);
       const search = (qs.get("search") || "").trim().toLowerCase();
       if (search) {
@@ -2752,6 +2824,18 @@
             used_mail: false,
             wrote_workspace: false,
           },
+        },
+      });
+    }
+    if (seg[0] === "api" && seg[1] === "agent" && seg[2] === "runs" && seg[3] && seg[4] === "bundle" && method === "GET") {
+      const emptyZip = new Uint8Array([0x50, 0x4b, 0x05, 0x06, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+      return new Response(emptyZip, {
+        status: 200,
+        headers: {
+          "Content-Type": "application/zip",
+          "Content-Disposition": `attachment; filename="run-${seg[3]}-bundle.zip"`,
+          "X-Archive-Truncated": "0",
+          "X-Archive-Skipped-Count": "0",
         },
       });
     }
@@ -3023,10 +3107,17 @@
         ];
       }
     };
+    if (route === "/api/mail/accounts/batch-delete" && method === "POST") {
+      const emails = Array.isArray(body.emails) ? body.emails.map((e) => String(e).toLowerCase()) : [];
+      const before = demo.mailAccounts.length;
+      demo.mailAccounts = demo.mailAccounts.filter((a) => !emails.includes(a.email.toLowerCase()));
+      return jsonResponse({ deleted: before - demo.mailAccounts.length, requested: emails.length });
+    }
     if (route === "/api/mail/accounts") {
       ensureDemoMailMeta();
       const qs = new URLSearchParams(String(path).split("?")[1] || "");
       const src = (qs.get("source") || "").toLowerCase();
+      const stFilter = (qs.get("status") || "").toLowerCase();
       const q = (qs.get("search") || "").toLowerCase();
       const singleTag = (qs.get("tag_id") || "").trim();
       const reqTags = [
@@ -3040,6 +3131,10 @@
         if (src === "microsoft" && a.source !== "hotmail") return false;
         if (src === "icloud" && a.source !== "icloud") return false;
         if (src === "domain" && a.source !== "domain") return false;
+        const rowSt = String(a.status || "ready").toLowerCase();
+        if (stFilter === "ready" && (rowSt !== "ready" || a.has_token === 0 || a.has_token === false)) return false;
+        if (stFilter === "missing_token" && a.has_token !== 0 && a.has_token !== false) return false;
+        if (stFilter === "invalid" && rowSt === "ready" && !a.last_error) return false;
         if (q && !`${a.email} ${a.label || ""} ${a.master_email || ""}`.toLowerCase().includes(q)) return false;
         const linked = demo.mailTagLinks[a.email.toLowerCase()] || [];
         if (reqTags.length && !reqTags.every((tid) => linked.includes(tid))) return false;
@@ -3370,6 +3465,18 @@
       }
       return jsonResponse({ removed });
     }
+    if (route === "/api/sandbox/fs/archive") {
+      const emptyZip = new Uint8Array([0x50, 0x4b, 0x05, 0x06, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+      return new Response(emptyZip, {
+        status: 200,
+        headers: {
+          "Content-Type": "application/zip",
+          "Content-Disposition": 'attachment; filename="sandbox-demo.zip"',
+          "X-Archive-Truncated": "0",
+          "X-Archive-Skipped-Count": "0",
+        },
+      });
+    }
     if (route === "/api/sandbox/fs/delete") return jsonResponse({ ok: true });
     if (route === "/api/browser/start") {
       const rid = String(body.run_id || "default").trim() || "default";
@@ -3402,6 +3509,18 @@
       onclose: null,
       onopen: null,
       readyState: 1,
+      send(raw) {
+        try {
+          const parsed = typeof raw === "string" ? JSON.parse(raw) : raw;
+          if (parsed && parsed.type === "ping") {
+            queueMicrotask(() => {
+              if (typeof sink.onmessage === "function") {
+                sink.onmessage({ data: JSON.stringify({ event: "pong", ts: Date.now() / 1000 }) });
+              }
+            });
+          }
+        } catch (_) {}
+      },
       close() {
         demo.eventSubscribers = demo.eventSubscribers.filter((fn) => fn !== deliver);
       },

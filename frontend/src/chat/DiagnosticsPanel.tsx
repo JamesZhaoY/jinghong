@@ -18,7 +18,7 @@ import {
 import { ApiError, get } from "@/lib/api";
 import type { DiagnosticItem, DiagnosticsOutcome, DiagnosticsResponse } from "@/lib/types";
 import { cn } from "@/components/ui/cn";
-import { useRunSlice } from "@/stores/events";
+import { useEvents } from "@/stores/events";
 import { fmtDay, fmtTime } from "@/lib/format";
 import { fmtMs } from "./toolMeta";
 import {
@@ -271,7 +271,11 @@ function DiagnosticDetailGrid({ item }: { item: DiagnosticItem }) {
 
 export function DiagnosticsPanel({ runId }: { runId: string }) {
   useLocale();
-  const slice = useRunSlice(runId);
+  const status = useEvents((s) => s.byRun[runId]?.status ?? "idle");
+  const stopReasonCode = useEvents((s) => s.byRun[runId]?.stopReason?.code);
+  const validationReport = useEvents((s) => s.byRun[runId]?.validationReport ?? null);
+  const toolsRevision = useEvents((s) => s.byRun[runId]?.toolsRevision ?? 0);
+  const turnsLen = useEvents((s) => s.byRun[runId]?.turns.length ?? 0);
   const [items, setItems] = useState<DiagnosticItem[]>([]);
   const [latest, setLatest] = useState<DiagnosticItem[]>([]);
   const [pending, setPending] = useState(false);
@@ -284,7 +288,7 @@ export function DiagnosticsPanel({ runId }: { runId: string }) {
   const [expandedId, setExpandedId] = useState("");
   const seqRef = useRef(0);
 
-  const running = slice?.status === "running" || slice?.status === "waiting_for_human";
+  const running = status === "running" || status === "waiting_for_human";
   const wasRunningRef = useRef(running);
   const previousRunIdRef = useRef(runId);
 
@@ -337,8 +341,40 @@ export function DiagnosticsPanel({ runId }: { runId: string }) {
   }, [runId, offset, refreshTick]);
 
   useEffect(() => {
+    let pendingTimer: number | undefined;
+    let lastFire = 0;
+    const trigger = () => {
+      if (typeof document !== "undefined" && document.hidden) return;
+      lastFire = Date.now();
+      setRefreshTick((tick) => tick + 1);
+    };
+    const onDiag = (e: Event) => {
+      const detail = (e as CustomEvent<{ run_id?: string }>).detail;
+      if (detail?.run_id && detail.run_id !== runId) return;
+      if (typeof document !== "undefined" && document.hidden) return;
+      const elapsed = Date.now() - lastFire;
+      if (elapsed >= 800 && pendingTimer === undefined) {
+        trigger();
+      } else if (pendingTimer === undefined) {
+        pendingTimer = window.setTimeout(() => {
+          pendingTimer = undefined;
+          trigger();
+        }, Math.max(150, 800 - elapsed));
+      }
+    };
+    window.addEventListener("jh:diagnostics-updated", onDiag);
+    return () => {
+      window.removeEventListener("jh:diagnostics-updated", onDiag);
+      if (pendingTimer !== undefined) window.clearTimeout(pendingTimer);
+    };
+  }, [runId]);
+
+  useEffect(() => {
     if (!running && !pending && outcome?.persisted !== null) return;
-    const timer = window.setInterval(() => setRefreshTick((tick) => tick + 1), 4000);
+    const timer = window.setInterval(() => {
+      if (typeof document !== "undefined" && document.hidden) return;
+      setRefreshTick((tick) => tick + 1);
+    }, 6000);
     return () => window.clearInterval(timer);
   }, [running, runId, pending, outcome?.persisted]);
 
@@ -359,7 +395,8 @@ export function DiagnosticsPanel({ runId }: { runId: string }) {
     let fail = 0;
     let active = 0;
     let skipped = 0;
-    for (const turn of slice?.turns ?? []) {
+    const turns = useEvents.getState().byRun[runId]?.turns ?? [];
+    for (const turn of turns) {
       for (const tool of turn.tools ?? []) {
         if (tool.status === "ok") ok += 1;
         else if (tool.status === "fail") fail += 1;
@@ -368,22 +405,20 @@ export function DiagnosticsPanel({ runId }: { runId: string }) {
       }
     }
     return { ok, fail, running: active, skipped };
-  }, [slice?.turns]);
-
-  const validationReport = slice?.validationReport ?? null;
+  }, [runId, toolsRevision, turnsLen]);
 
   const matrix = useMemo(
     () =>
       buildRunStatusMatrix(latest, {
-        status: slice?.status,
-        stopReasonCode: slice?.stopReason?.code,
+        status,
+        stopReasonCode,
         validationOk: validationReport ? validationReport.ok : null,
         validationPassed: validationReport?.passed,
         validationTotal: validationReport?.total,
         toolCounts,
         outcome,
       }),
-    [latest, slice?.status, slice?.stopReason?.code, validationReport, toolCounts, outcome],
+    [latest, status, stopReasonCode, validationReport, toolCounts, outcome],
   );
 
   const page = Math.floor(offset / DIAG_LIMIT) + 1;
@@ -428,10 +463,10 @@ export function DiagnosticsPanel({ runId }: { runId: string }) {
   })();
 
   const humanDetail = (() => {
-    if (slice?.status === "waiting_for_human" || outcome?.status === "waiting_for_human") {
+    if (status === "waiting_for_human" || outcome?.status === "waiting_for_human") {
       return tr("等待人工输入或确认");
     }
-    const stopCode = slice?.stopReason?.code || String(outcome?.stop_code ?? "").trim();
+    const stopCode = stopReasonCode || String(outcome?.stop_code ?? "").trim();
     if (stopCode === "user_stopped") return tr("用户手动停止");
     if (stopCode) return tr("非人为中断：{0}", stopCode);
     if (matrix.human.cancelled > 0) return tr("已取消 {0} 次", matrix.human.cancelled);

@@ -1,6 +1,7 @@
 import { tr } from "@/i18n";
 import { useLocale } from "@/i18n/locale";
-import { Component, type ComponentProps, type ComponentType, type ReactNode, Suspense, lazy, useEffect } from "react";
+import { Component, type ReactNode, Suspense, useEffect } from "react";
+import { lazyRetry } from "@/lib/lazyRetry";
 import { useMediaQuery } from "@/shell/useHotkeys";
 import { Rail } from "@/shell/Rail";
 import { SessionSidebar } from "@/shell/SessionSidebar";
@@ -9,23 +10,7 @@ import { Toast } from "@/components/Toast";
 import { Button } from "@/components/ui/primitives";
 import { toast } from "@/stores/toast";
 import { useUi } from "@/stores/ui";
-import { ChatInspector } from "@/chat/ChatInspector";
 import { ChatView } from "@/chat/ChatView";
-
-function lazyRetry<T extends ComponentType<any>>(
-  loader: () => Promise<{ default: T }>
-): ComponentType<ComponentProps<T>> {
-  let Inner = lazy(load);
-  function load() {
-    return loader().catch((err) => {
-      Inner = lazy(load);
-      throw err;
-    });
-  }
-  return function LazyWithRetry(props: ComponentProps<T>) {
-    return <Inner {...props} />;
-  };
-}
 
 const HomeView = lazyRetry(() => import("@/home/HomeView").then((m) => ({ default: m.HomeView })));
 const SpaceView = lazyRetry(() => import("@/space/SpaceView").then((m) => ({ default: m.SpaceView })));
@@ -36,6 +21,7 @@ const ReviewView = lazyRetry(() => import("@/review/ReviewView").then((m) => ({ 
 const MailView = lazyRetry(() => import("@/mail/MailView").then((m) => ({ default: m.MailView })));
 const SettingsView = lazyRetry(() => import("@/settings/SettingsView").then((m) => ({ default: m.SettingsView })));
 const StageDrawer = lazyRetry(() => import("@/stage/StageDrawer").then((m) => ({ default: m.StageDrawer })));
+const ChatInspector = lazyRetry(() => import("@/chat/ChatInspector").then((m) => ({ default: m.ChatInspector })));
 const CommandPalette = lazyRetry(() => import("@/shell/CommandPalette").then((m) => ({ default: m.CommandPalette })));
 
 class LazyErrorBoundary extends Component<
@@ -151,7 +137,13 @@ export function App() {
           </Suspense>
         </LazyErrorBoundary>
       </main>
-      {showInspector && <ChatInspector />}
+      {showInspector && (
+        <LazyErrorBoundary resetKey="inspector" silent>
+          <Suspense fallback={<div className="grid w-[316px] place-items-center border-l border-line bg-panel text-[11px] text-tx3">{tr("正在加载视图…")}</div>}>
+            <ChatInspector />
+          </Suspense>
+        </LazyErrorBoundary>
+      )}
       {compact && view === "chat" && mobileInspectorOpen && (
         <>
           <button
@@ -161,7 +153,11 @@ export function App() {
             onClick={() => setMobileInspectorOpen(false)}
           />
           <div className={`fixed z-50 overflow-hidden border border-line-strong bg-panel shadow-[var(--shadow-overlay)] ${narrow ? "inset-x-0 bottom-[calc(58px+env(safe-area-inset-bottom))] h-[min(62dvh,520px)] rounded-t-xl" : "inset-y-0 right-0 w-[340px]"}`}>
-            <ChatInspector sheet />
+            <LazyErrorBoundary resetKey="inspector-sheet" silent>
+              <Suspense fallback={<div className="grid h-full place-items-center text-[11px] text-tx3">{tr("正在加载视图…")}</div>}>
+                <ChatInspector sheet />
+              </Suspense>
+            </LazyErrorBoundary>
           </div>
         </>
       )}
