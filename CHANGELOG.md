@@ -3,6 +3,42 @@
 本文件记录 `jinghong` 的版本变更。每次发布同时在 GitHub Releases 打标签，
 应用内的「版本与环境 → 版本更新日志」会读取本文件。
 
+## v1.8.4 · 2026-12-23
+
+**站点资产档案、任务模板与权限/预算/验收规则、交付与复盘工作流、Markdown 技能库导入与工作台引用、文档生命周期管理及老库平滑升级。**
+
+> 本版本未变更 `docker/` 与 `compose.yaml`，已有部署可直接在应用内「版本与环境」一键热更新至 `v1.8.4`，无需重建 Docker 镜像。
+
+### 新增
+
+- **首页站点资产档案与待办提醒（[host/site_archive.py](host/site_archive.py)、[host/regression.py](host/regression.py)、[frontend/src/home/SiteArchive.tsx](frontend/src/home/SiteArchive.tsx)、[frontend/src/home/Attention.tsx](frontend/src/home/Attention.tsx)、[frontend/src/home/HomeView.tsx](frontend/src/home/HomeView.tsx)）**：
+  - 首页新增「站点资产」聚合视图，按站点汇总关联文档、保险库凭据、源码脚本与近期任务，支持站内搜索、弹窗钻取及带站点筛选的一键跳转。
+  - 新增控制中心聚合提醒（`/api/control-center`），集中展示待授权、异常任务、回归退化与到期文档复核提醒，并将系统状态卡片收纳为可折叠状态条。
+- **工作台任务模板、权限策略、执行预算与 8 种独立验收规则（[host/project_service.py](host/project_service.py)、[host/task_policy.py](host/task_policy.py)、[frontend/src/projects/](frontend/src/projects/)、[frontend/src/chat/TaskControls.tsx](frontend/src/chat/TaskControls.tsx)）**：
+  - 支持创建参数化任务模板（`{{参数名}}`）、查看版本历史、复制模板与从已有任务快速沉淀为模板。
+  - 支持为任务配置只读分析、标准执行或自定义工具权限，叠加步数/Token/费用执行预算，以及 8 种独立验收规则（包含文本、JSON 字段相等、HTTP 状态码、文件存在、人工确认、回复最少字数、工具执行成功、工具调用上限）。
+- **交付与复盘全链路工作流（[host/executions.py](host/executions.py)、[host/regression.py](host/regression.py)、[frontend/src/executions/](frontend/src/executions/)、[frontend/src/chat/RegressionSettings.tsx](frontend/src/chat/RegressionSettings.tsx)）**：
+  - 任务详情新增交付摘要、失败原因、验收结果与不可变人工签收；支持执行时间轴回放、工具定位与手动确认关键帧管理。
+  - 支持对指定执行节点发起只读局部验收、跨任务基线对比（指标差异与关键帧对比），以及周期性离线定时复核与退化告警；交付压缩包新增 Markdown 报告与结构化执行清单。
+- **Markdown 技能库与工作台 `$` 快速引用（[host/skill_library.py](host/skill_library.py)、[frontend/src/knowledge/](frontend/src/knowledge/)、[frontend/src/chat/SkillPicker.tsx](frontend/src/chat/SkillPicker.tsx)）**：
+  - 系统设置新增「技能库」页签，支持通过本地 ZIP（浏览器端解析，上限 20 MiB）或 GitHub 仓库导入 `SKILL.md`，支持启停切换、版本更新与脱敏/注入安全校验。
+  - 工作台输入框支持输入 `$` 快速选择并引用已启用技能，作为任务参考资料注入而不越权授予工具权限。
+- **文档知识生命周期管理（[host/knowledge.py](host/knowledge.py)、[frontend/src/docs/DocsView.tsx](frontend/src/docs/DocsView.tsx)）**：
+  - 支持为研究文档配置草稿、待审核、已验证、待复核、已过期与已归档状态，设置适用版本/环境、复核日期与过期日期；已过期或编辑后未复核的文档自动退出站点记忆推荐。
+
+### 优化与修复
+
+- **老库升级兼容修复（[host/knowledge.py](host/knowledge.py)、[host/state_db.py](host/state_db.py)、[host/regression.py](host/regression.py)、[host/state_runs.py](host/state_runs.py)）**：
+  - 将文档生命周期表命名为独立的 `knowledge_document_lifecycle` 并提供启动自动迁移逻辑，避免与早期版本持久化数据库遗留的 `knowledge_documents` 表冲突，彻底消除老库升级后 `/api/control-center` 与 `/api/knowledge/documents` 返回 500 的问题。
+- **执行与权限边界加固（[host/agent_orchestrator.py](host/agent_orchestrator.py)、[host/executions.py](host/executions.py)、[host/task_policy.py](host/task_policy.py)）**：
+  - 修复快速执行结束时的终态写入竞态、历史上下文压缩丢失权限策略、受限工具早于权限拦截触发审批、工具输出截断导致误判验收及未验收记录误报回归正常等边界问题。
+- **文档与演示同步（[README.md](README.md)、[README.en.md](README.en.md)、[tools/demo/demo_mock.js](tools/demo/demo_mock.js)、[tools/ui_screenshot.py](tools/ui_screenshot.py)）**：
+  - 同步更新中英文 README、静态演示数据及移动端主导航截图校验配置。
+
+### 测试
+
+- Ruff（`F,E9`）0 错误；后端 CI 范围 **894 项 `pytest`**（含执行/验收、技能库、站点档案、项目模板集成与老库升级回归测试）、前端 **55 项 Vitest**、桌面剪贴板快捷键 **32 项 Node 测试**（合计 **981 项**）、TypeScript/Vite 生产构建一致性、Playwright **36 视图 UI 回归**、沙盒容器剪贴板及本地容器实机全视图 E2E 全部通过。
+
 ## v1.8.3 · 2026-12-23
 
 **全栈性能优化、路由模块化、沙盒远程剪贴板同步、连接池与热更新一致性加固，以及全视图交互与工作空间打包体验升级。**

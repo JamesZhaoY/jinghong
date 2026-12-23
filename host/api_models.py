@@ -5,6 +5,7 @@ from __future__ import annotations
 from typing import Any, Literal
 
 from pydantic import BaseModel, Field
+from .task_policy import TaskOptions
 
 
 class ProviderPayload(BaseModel):
@@ -226,6 +227,7 @@ class ProposalRejectPayload(BaseModel):
     expected_hash: str | None = None
 
 class AgentStartPayload(BaseModel):
+    task_options: TaskOptions | None = None
     prompt: str = ""
     provider_id: str = ""
     run_id: str = ""

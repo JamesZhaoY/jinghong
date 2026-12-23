@@ -84,6 +84,7 @@ from .orchestrator_prompt import (
     TRUNCATION_RETRY_NOTE,
 )
 from .orchestrator_tool_schema import get_workbench_tools_schema
+from .task_policy import TaskOptions, check_references, permits, policy_context, resolve_options
 from .orchestrator_models import (
     _INTERNAL_PROMPT_RE,
     _SPLIT_PART_RE,
@@ -552,6 +553,9 @@ class AgentOrchestrator(BrowserPreviewMixin, CaptchaMixin, WatchdogContextMixin)
 
     def _prepare_analysis(self, run: ActiveRunState) -> None:
         run.evidence_context = ""
+        if not permits(run, "result_read"):
+            run.analysis_mode, run.selected_evidence = "manual", []
+            return
         try:
             mode, selected = self.store.get_run_analysis(run.run_id)
             if mode not in ("auto", "index_first", "deep", "manual") or not isinstance(selected, list):
@@ -1224,6 +1228,8 @@ class AgentOrchestrator(BrowserPreviewMixin, CaptchaMixin, WatchdogContextMixin)
                     event_seq=self._next_event_seq_seed(saved_events),
                 )
                 if saved_usage:
+                    if isinstance(saved_usage.get("task_policy"), dict):
+                        temp_run.usage_totals["task_policy"] = dict(saved_usage["task_policy"])
                     for uk in ("prompt_tokens", "completion_tokens", "cached_tokens", "calls", "last_turn_prompt_tokens"):
                         if isinstance(saved_usage.get(uk), (int, float)) and not isinstance(saved_usage.get(uk), bool):
                             temp_run.usage_totals[uk] = int(saved_usage[uk])
@@ -1318,13 +1324,12 @@ class AgentOrchestrator(BrowserPreviewMixin, CaptchaMixin, WatchdogContextMixin)
         except RuntimeError:
             origin_loop = None
 
-        snap_box = [_capture_snapshot()]
+        run.persist_dirty = False
+        snap = _capture_snapshot()
 
         def _write() -> None:
             try:
                 while not run.deleted:
-                    run.persist_dirty = False
-                    snap = snap_box[0]
                     last_exc: Exception | None = None
                     # Bounded inline retries for transient SQLite lock/IO errors.
                     for delay in (0.0, 0.05, 0.15):
@@ -1434,6 +1439,10 @@ class AgentOrchestrator(BrowserPreviewMixin, CaptchaMixin, WatchdogContextMixin)
             run.event_seq = self._next_event_seq_seed(run.events)
         run.event_seq += 1
         entry = {"ts": time.time(), "run_id": run.run_id, "kind": kind, **payload, "event_seq": run.event_seq}
+        if run.execution_id:
+            entry["execution_id"] = run.execution_id
+            if run.validation_rules and kind in {"user_message", "tool_end", "assistant_message"}:
+                run.execution_events.append(entry)
         run.events.append(entry)
         if len(run.events) > 600:
             # Trim in place: a worker thread may be iterating this list to persist a
@@ -1504,6 +1513,7 @@ class AgentOrchestrator(BrowserPreviewMixin, CaptchaMixin, WatchdogContextMixin)
     async def start_or_continue_run(
         self,
         *,
+        task_options: TaskOptions | None = None,
         prompt: str = "",
         provider_id: str = "",
         run_id: str = "",
@@ -1524,6 +1534,11 @@ class AgentOrchestrator(BrowserPreviewMixin, CaptchaMixin, WatchdogContextMixin)
         effective_prompt = raw_prompt or "请查看并分析我上传的附件。"
 
         raw_run_id = (run_id or "").strip()
+        prior = self.active_runs.get(raw_run_id)
+        stored = self.store.get_agent_run(raw_run_id) if raw_run_id and not prior else None
+        prior_usage = prior.usage_totals if prior else (stored or {}).get("usage") or {}
+        previous = prior_usage.get("task_policy") if isinstance(prior_usage, dict) else None
+        options, skill = resolve_options(self.store, task_options or TaskOptions(), previous or {}, reference_targets)
         try:
             max_concurrent = int(os.environ.get("JINGHONG_MAX_CONCURRENT_RUNS", "8") or "8")
         except ValueError:
@@ -1560,7 +1575,7 @@ class AgentOrchestrator(BrowserPreviewMixin, CaptchaMixin, WatchdogContextMixin)
             run.stop_emitted = False
             run.status = "running"
         else:
-            saved = self.store.get_agent_run(raw_run_id) if raw_run_id else None
+            saved = stored
             if saved is not None:
                 rid = raw_run_id
             elif raw_run_id:
@@ -1625,6 +1640,15 @@ class AgentOrchestrator(BrowserPreviewMixin, CaptchaMixin, WatchdogContextMixin)
                         run.active_slot = info_copy
             self.active_runs[rid] = run
 
+        run.execution_id = "exec_" + uuid.uuid4().hex
+        run.policy = options["policy"]
+        run.permissions = options["permissions"]
+        run.validation_rules = options["rules"]
+        run.execution_events.clear()
+        run.skill_context = skill
+        run.site_memory_digest_cache = ""
+        run.site_memory_prompt_fingerprint = ""
+        run.usage_totals["task_policy"] = {"policy": run.policy, "permissions": run.permissions}
         has_unfinished_plan = bool(
             isinstance(run.workflow_plan, dict)
             and any(
@@ -1770,7 +1794,7 @@ class AgentOrchestrator(BrowserPreviewMixin, CaptchaMixin, WatchdogContextMixin)
             "max_tokens": run.budget_limits.max_tokens,
             "max_cost_usd": run.budget_limits.max_cost_usd,
         }
-        user_event: dict[str, Any] = {"content": effective_prompt}
+        user_event: dict[str, Any] = {"content": effective_prompt, **options}
         if picked_refs:
             user_event["references"] = picked_refs
         if bound_attachments:
@@ -1781,7 +1805,8 @@ class AgentOrchestrator(BrowserPreviewMixin, CaptchaMixin, WatchdogContextMixin)
             run.title_task = asyncio.create_task(
                 self._auto_title_new_run(run, provider, effective_prompt, initial_title)
             )
-        return {"run_id": run.run_id, "status": run.status, "title": run.title, "folder_id": run.folder_id}
+        return {"run_id": run.run_id, "execution_id": run.execution_id, "status": run.status,
+                "title": run.title, "folder_id": run.folder_id, "task_policy": run.usage_totals["task_policy"]}
 
     async def _generate_ai_title(self, provider: dict[str, Any], prompt_text: str) -> str:
         snippet = (prompt_text or "").strip()[:900]
@@ -1868,13 +1893,16 @@ class AgentOrchestrator(BrowserPreviewMixin, CaptchaMixin, WatchdogContextMixin)
         """Non-destructively attach archived non-sensitive site experience digests to wire messages."""
         if not wire_messages:
             return wire_messages
-        if run.evidence_context:
+        extra_context = "\n\n".join(filter(None, [policy_context(run), run.evidence_context]))
+        if extra_context:
             for index in range(len(wire_messages) - 1, -1, -1):
                 message = wire_messages[index]
                 if message.get("role") == "user" and isinstance(message.get("content"), str):
                     wire_messages = list(wire_messages)
-                    wire_messages[index] = {**message, "content": run.evidence_context + "\n\n" + message["content"]}
+                    wire_messages[index] = {**message, "content": extra_context + "\n\n" + message["content"]}
                     break
+        if not permits(run, "document_search"):
+            return wire_messages
         user_texts = [
             str(m.get("content") or "")
             for m in run.messages
@@ -2265,6 +2293,7 @@ class AgentOrchestrator(BrowserPreviewMixin, CaptchaMixin, WatchdogContextMixin)
             raise ValueError(f"插话内容过长（最多 {MAX_STEER_CONTENT_LEN} 字符）")
         if len(run.steer_queue) >= MAX_STEER_QUEUE_SIZE:
             raise ValueError(f"插话队列已满（最多排队 {MAX_STEER_QUEUE_SIZE} 条），请等待当前步骤消化后再发送。")
+        check_references(run.policy, run.permissions, reference_targets)
         picked_refs, ref_grants, ref_grant_kinds = self._resolve_reference_picks(reference_targets)
         bound_attachments, attachment_block = bind_and_prepare_chat_attachments(
             self.store.sandbox_root,
@@ -3046,8 +3075,21 @@ class AgentOrchestrator(BrowserPreviewMixin, CaptchaMixin, WatchdogContextMixin)
                 return
             log_exception("AgentOrchestrator._cleanup_intermediate_files", exc)
 
+    async def _validate_execution(self, run: ActiveRunState) -> None:
+        if not run.validation_rules:
+            return
+        from .executions import evaluate_rules
+        report = await asyncio.to_thread(
+            evaluate_rules, self.store, run.run_id, list(run.execution_events), run.validation_rules
+        )
+        if run.stop_requested or run.deleted:
+            raise asyncio.CancelledError()
+        run.validation_attempted = True
+        run.validation_passed = bool(report.get("ok"))
+        self._record_event(run, "task_validation", {"report": report, "source": "operator"})
+
     async def _agent_loop(self, run: ActiveRunState, *, max_steps: int = 0) -> None:
-        tools_schema = get_workbench_tools_schema()
+        tools_schema = [tool for tool in get_workbench_tools_schema() if permits(run, tool["name"])]
         try:
             await asyncio.to_thread(self._prepare_analysis, run)
             step_idx = 0
@@ -3132,7 +3174,7 @@ class AgentOrchestrator(BrowserPreviewMixin, CaptchaMixin, WatchdogContextMixin)
                         reasoning_ended_at = time.monotonic()
                     self._broadcast(
                         "agent_event",
-                        {"ts": time.time(), "run_id": run.run_id, "kind": "assistant_delta", "step": s_idx, "msg_id": mid, "delta": delta},
+                        {"ts": time.time(), "run_id": run.run_id, "execution_id": run.execution_id, "kind": "assistant_delta", "step": s_idx, "msg_id": mid, "delta": delta},
                     )
 
                 def _on_reasoning_chunk(delta: str, mid: str = msg_id, s_idx: int = step_idx) -> None:
@@ -3145,7 +3187,7 @@ class AgentOrchestrator(BrowserPreviewMixin, CaptchaMixin, WatchdogContextMixin)
                     reasoning_ended_at = now_mono
                     self._broadcast(
                         "agent_event",
-                        {"ts": time.time(), "run_id": run.run_id, "kind": "reasoning_delta", "step": s_idx, "msg_id": mid, "delta": delta},
+                        {"ts": time.time(), "run_id": run.run_id, "execution_id": run.execution_id, "kind": "reasoning_delta", "step": s_idx, "msg_id": mid, "delta": delta},
                     )
 
                 self._fit_context(
@@ -3513,6 +3555,7 @@ class AgentOrchestrator(BrowserPreviewMixin, CaptchaMixin, WatchdogContextMixin)
                     # Clean intermediate tmp/artifacts BEFORE setting final status and broadcasting
                     # `status_change` so `_agent_loop` exits synchronously on the same tick without
                     # holding `run.task` busy after the UI re-enables the composer.
+                    await self._validate_execution(run)
                     if not run.stop_requested and not run.deleted:
                         await self._cleanup_intermediate_files(run)
                     if run.stop_requested:
@@ -3573,6 +3616,14 @@ class AgentOrchestrator(BrowserPreviewMixin, CaptchaMixin, WatchdogContextMixin)
                 async def _run_one_tool_call(tc_obj: Any) -> tuple[Any, Any, str]:
                     if run.stop_requested:
                         raise asyncio.CancelledError()
+                    if not permits(run, tc_obj.name):
+                        denied = {"ok": False, "error": "当前任务策略禁止此工具", "error_kind": "policy_denied", "retryable": False}
+                        message = json.dumps(denied, ensure_ascii=False)
+                        self._record_event(run, "tool_end", {
+                            "step": step_idx, "tool_call_id": tc_obj.id, "tool": tc_obj.name, "duration_ms": 0,
+                            "ok": False, "error_kind": "policy_denied", "skipped": True, "result_preview": message,
+                        })
+                        return tc_obj, denied, message
                     # Already-proven dead end: skip the call instead of spending another
                     # turn on it, and tell the model exactly which route is blocked.
                     if run.failure_guard.is_suppressed(tc_obj.name, tc_obj.arguments):
@@ -3825,6 +3876,7 @@ class AgentOrchestrator(BrowserPreviewMixin, CaptchaMixin, WatchdogContextMixin)
                             "ok": tool_ok,
                             "error_kind": "" if tool_ok else ("validation" if tc_obj.name == "task_validate" else "tool"),
                             "result_preview": preview[:1200],
+                            "result_truncated": len(preview) > 1200,
                         },
                     )
                     return tc_obj, raw_for_guard, ser
@@ -3940,6 +3992,7 @@ class AgentOrchestrator(BrowserPreviewMixin, CaptchaMixin, WatchdogContextMixin)
                     )
 
             if run.status == "running" and max_steps > 0:
+                await self._validate_execution(run)
                 run.status = "validation_failed" if run.validation_attempted and not run.validation_passed else "completed"
                 max_steps_msg = f"已达到本轮最大执行步数上限（{max_steps} 步），任务暂停。"
                 max_steps_hint = "可输入「继续」从当前进度续跑，或在会话右上角调大步数上限。"
@@ -4044,6 +4097,8 @@ class AgentOrchestrator(BrowserPreviewMixin, CaptchaMixin, WatchdogContextMixin)
             run.human_response.clear()
             run.pending_hitl_secret = False
             if run.status in ("completed", "stopped", "error", "validation_failed"):
+                run.execution_events.clear()
+                run.skill_context = ""
                 # Keep `run.watchdog_scope` placeholder bindings alive across turns so follow-up
                 # turns in the same session don't break `[EMAIL_A]` restoration or collide counters;
                 # only purge ephemeral runtime secrets & HITL secrets here (`delete_run` clears scope).
@@ -4396,6 +4451,8 @@ class AgentOrchestrator(BrowserPreviewMixin, CaptchaMixin, WatchdogContextMixin)
         return out
 
     async def _execute_tool(self, run: ActiveRunState, name: str, args: dict[str, Any]) -> Any:
+        if not permits(run, name):
+            return {"ok": False, "error": "当前任务策略禁止此工具", "error_kind": "policy_denied", "retryable": False}
         had_vault_handle = bool(_find_vault_handles(args))
         args, vault_err, cvv_used_pairs = self._resolve_vault_handles_for_tool(run, name, args)
         if vault_err is not None:

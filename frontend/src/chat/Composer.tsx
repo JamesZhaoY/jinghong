@@ -31,6 +31,11 @@ import { FollowUpChips } from "@/chat/FollowUpChips";
 import { ReferencePicker } from "@/chat/ReferencePicker";
 import { appendEvidenceMarker } from "@/chat/evidenceModel";
 import { TokenUsagePill } from "@/chat/TokenUsagePill";
+import { TaskControls } from "./TaskControls";
+import { useSkillPicker } from "./SkillPicker";
+import { bilingual } from "@/i18n/locale";
+import { SiteHint } from "@/home/SiteArchive";
+import { useTaskOptions, type TaskOptions } from "@/stores/taskOptions";
 import type { ChatAttachment, ChatReference, ReferenceRef, Turn } from "@/lib/types";
 
 // Stable empty arrays: zustand v5 compares selector output by reference, and a fresh
@@ -113,6 +118,8 @@ export function Composer({ runId, draftKey, folderId, text, setText, onStart }: 
   const [providerHighlightIdx, setProviderHighlightIdx] = useState(-1);
   const [providerPos, setProviderPos] = useState<{ left: number; bottom: number; width: number; maxHeight: number } | null>(null);
   const [pickerOpen, setPickerOpen] = useState(false);
+  const [referenceSite, setReferenceSite] = useState<{site: string; vault: boolean}>();
+  useEffect(() => { if (!pickerOpen) setReferenceSite(undefined); }, [pickerOpen]);
   const [pickerPos, setPickerPos] = useState<{ left: number; bottom: number; width: number } | null>(null);
   const [mention, setMention] = useState<{ start: number; query: string } | null>(null);
   const composerKey = runId || draftKey;
@@ -135,6 +142,10 @@ export function Composer({ runId, draftKey, folderId, text, setText, onStart }: 
   const pendingReference = useEvents((state) => Boolean(lastReference(state.byRun[runId]?.turns)));
   const loadRuns = useRuns((s) => s.load);
   const running = status === "running";
+  const skillPicker = useSkillPicker(composerKey, text, !running && status !== "waiting_for_human" && !pendingReference && !sending && !pickerOpen, () => {
+    setText("");
+    ref.current?.focus();
+  });
   const activeRun = useRuns((s) => s.runs.find((run) => run.id === runId));
 
   const selectedProvider = useSelectedProvider(providerId || activeRun?.provider_id);
@@ -179,6 +190,7 @@ export function Composer({ runId, draftKey, folderId, text, setText, onStart }: 
   const send = async (overridePrompt?: string, modeOverride?: "queue" | "steer") => {
     const prompt = (overridePrompt !== undefined ? overridePrompt : text).trim();
     const clearDraft = overridePrompt === undefined;
+    if (clearDraft && skillPicker.open) return;
     const readyAttachmentItems = clearDraft
       ? readyUploads.map((item) => item.attachment).filter((att): att is ChatAttachment => Boolean(att))
       : [];
@@ -274,7 +286,15 @@ export function Composer({ runId, draftKey, folderId, text, setText, onStart }: 
         if (await useEvents.getState().resume(target, prompt) && clearDraft) setText("");
         return;
       }
-      const res = await post<{ run_id: string; title?: string; folder_id?: string }>("/api/agent/start", {
+      const options = useTaskOptions.getState().byKey[composerKey];
+      const { max_steps, max_tokens, max_cost_usd, inherited, ...task_options } = options ?? {};
+      delete task_options.skill_name;
+      if (inherited) {
+        delete task_options.policy;
+        delete task_options.permissions;
+      }
+      const res = await post<{ run_id: string; task_policy?: Pick<TaskOptions, "policy" | "permissions"> }>("/api/agent/start", {
+        max_steps, max_tokens, max_cost_usd, task_options,
         prompt,
         run_id: target,
         folder_id: folderId,
@@ -286,6 +306,10 @@ export function Composer({ runId, draftKey, folderId, text, setText, onStart }: 
         setText("");
         clearPicks(composerKey);
         clearUploads(composerKey);
+      }
+      if (res?.run_id && (res.task_policy || options)) {
+        useTaskOptions.getState().put(res.run_id, { policy: options?.policy, permissions: options?.permissions, ...res.task_policy, inherited: true });
+        if (res.run_id !== composerKey) useTaskOptions.getState().put(composerKey);
       }
       if (res?.run_id && res.run_id !== runId) onStart(res.run_id);
       void loadRuns();
@@ -757,6 +781,8 @@ export function Composer({ runId, draftKey, folderId, text, setText, onStart }: 
           >
             <ReferencePicker
               onPick={addPick}
+              site={referenceSite?.site}
+              initialTab={referenceSite?.vault ? "vault" : "document"}
               initialQuery={mention?.query ?? ""}
               onClose={() => {
                 setPickerOpen(false);
@@ -837,6 +863,12 @@ export function Composer({ runId, draftKey, folderId, text, setText, onStart }: 
             })}
           </div>
         )}
+        {!running && status !== "waiting_for_human" && !picks.length && <SiteHint text={text} reference={(site, vault) => {
+          setMention(null);
+          setReferenceSite({ site, vault });
+          setPickerOpen(true);
+        }} />}
+        {skillPicker.panel}
         <textarea
           ref={ref}
           data-composer
@@ -851,16 +883,18 @@ export function Composer({ runId, draftKey, folderId, text, setText, onStart }: 
                   : tr("运行中：⏎ 下一步立即插话，点「排队」等本轮完成（Ctrl+⏎ 改为排队）…")
                 : status === "waiting_for_human"
                   ? tr("也可在此补充说明以继续任务…")
-                  : tr("输入指令，或按 ⌘K 打开命令面板…")
+                  : bilingual("输入指令，$ 选择技能，@ 引用，⌘K 打开命令面板…", "Type a request, $ for skills, @ for references, ⌘K for commands…")
           }
           rows={1}
           onChange={(e) => {
             setText(e.target.value);
             if (!composing.current && !(e.nativeEvent as InputEvent).isComposing) {
+              skillPicker.change(e.target.value);
               detectMention(e.target.value, e.target.selectionStart ?? e.target.value.length);
             }
           }}
           onCompositionStart={() => {
+            skillPicker.close();
             composing.current = true;
           }}
           onCompositionEnd={() => {
@@ -885,6 +919,7 @@ export function Composer({ runId, draftKey, folderId, text, setText, onStart }: 
           }}
           onKeyDown={(e) => {
             if (composing.current || e.nativeEvent.isComposing || e.keyCode === 229) return;
+            if (skillPicker.onKeyDown(e)) return;
             if (mention) {
               // The picker owns ↑/↓/Enter/Esc while an @ mention is open; never insert
               // a newline or send the prompt from here.
@@ -979,6 +1014,7 @@ export function Composer({ runId, draftKey, folderId, text, setText, onStart }: 
             )}
           </div>
           <div className="flex shrink-0 items-center gap-1">
+            {!running && status !== "waiting_for_human" && <TaskControls composerKey={composerKey} runId={runId} disabled={sending} />}
             <button
               type="button"
               aria-label={tr("上传图片或文件")}
@@ -1072,7 +1108,7 @@ export function Composer({ runId, draftKey, folderId, text, setText, onStart }: 
               type="button"
               aria-label={tr("发送")}
               title={tr("发送")}
-              disabled={sending || uploadingCount > 0 || resuming || pendingReference || queueDispatching || (!text.trim() && readyUploads.length === 0)}
+              disabled={skillPicker.open || sending || uploadingCount > 0 || resuming || pendingReference || queueDispatching || (!text.trim() && readyUploads.length === 0)}
               onClick={() => void send()}
               className="ml-auto grid h-[27px] w-[27px] shrink-0 place-items-center rounded-[7px] bg-[image:var(--btn-primary-bg)] text-[color:var(--btn-primary-fg)] disabled:opacity-40 @[480px]:ml-0"
             >

@@ -91,14 +91,37 @@ Open **Review** (待审核) and check the title and body. Once you approve the p
 
 | View | What you can do |
 | --- | --- |
-| Home · 首页 | Check active tasks, pending reviews, document and credential counts, and service health. |
-| Workbench · 工作台 | Switch models, attach documents or vault entries via `@` / Reference, follow live chain-of-thought and inline tool steps, organize folders, split views, search messages, and open the live browser. |
+| Home · 首页 | Review action items, recent tasks and saved assets grouped by domain. Expand service and usage details when needed. |
+| Workbench · 工作台 | Describe a goal, optionally use a template or references, inspect tool events, and archive results or replay recorded steps. |
 | Workspace · 工作空间 | Browse task folders, preview Markdown, code, JSON, and images, copy paths, or download files. |
 | Vault · 保险库 | Organize credentials by site and type. Revealing a value requires confirmation and hides it again after eight seconds. |
 | Documents · 文档管理 | Create Markdown documents from templates, filter by site, edit, and export. |
+| Sources · 源码管理 | Browse archived source files and their run histories. |
 | Review · 待审核 | Inspect, edit, approve, or reject document and credential proposals. Approval checks the content hash. |
 | Mail · 邮箱管理 | Connect your own Microsoft Graph and iCloud test mailboxes and read verification notifications from inbox and junk folders. |
 | Settings · 系统设置 | Configure models and proxies, manage runtimes and updates, change your password, and review sign-in sessions. |
+
+### From a goal to a reusable record
+
+1. Start in **Workbench**. Entering a known domain offers **View history → Choose reference**. The browser matches domains locally, without sending the draft as a search query. Save recurring requests as templates with placeholders such as {{version}}.
+2. **Task settings** controls permissions. Read-only analysis disables browser and network tools, scripts and vault access. The model still receives conversation context and selected content. Budget and validation settings are collapsed by default.
+3. After a turn, use **Archive & replay → Save as document**. Review the site, answer and steps and remove sensitive details before saving. Home groups documents, sources and credential counts by site, linking source tasks and titles mentioning the domain. Subdomains and ports remain distinct.
+4. **Step replay** plays retained events. **Reuse as draft** copies the original goal, step outline and recorded checks into a read-only draft. It does not copy tool arguments, permissions or browser state, or send anything automatically. **Advanced** contains local rechecks, comparisons and scheduled checks. File checks use current files. Review workspace files, artifacts and archive warnings before sharing a bundle.
+5. Managed documents are automatically suggested only while verified, current and not due for review.
+
+### Import and use skills
+
+In **Settings → Skills → Import skills**, drop a ZIP or paste a public repository URL (e.g. `https://github.com/owner/repo`, default branch). The archive limit is 20 MiB. The browser finds UTF-8 `SKILL.md` files at the root and in subdirectories. Review the instructions and select one or more skills. Replacing an existing skill requires explicitly selecting it.
+
+```markdown
+---
+name: review-report
+description: Check report conclusions against their sources
+---
+List the evidence for each conclusion and flag unsupported claims separately.
+```
+
+Use lowercase letters and digits separated by single hyphens (64 characters maximum). Only the selected names, descriptions, instructions and metadata such as source are saved. Scripts and assets are not installed. Type `$` in Workbench or choose a skill in **Task settings**. The selected model receives the instructions for that turn only, without additional permissions.
 
 ### Reference documents and zero-plaintext vault secrets
 

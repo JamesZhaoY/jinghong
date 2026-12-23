@@ -40,6 +40,10 @@ from .source_runner import SourceExecutionRunner
 from .state_db import PROJECT_ROOT, HostStateStore, RedactionUnavailable
 
 from .event_hub import EventHub
+from .project_service import build_project_router
+from .knowledge import build_knowledge_router
+from .executions import build_execution_router
+from .regression import build_regression_router, check_due
 from .routes import (
     AppContext,
     build_agent_sandbox_router,
@@ -252,7 +256,10 @@ def create_workbench_app(data_dir: Path | None = None) -> FastAPI:
                         total_files += 1
                         total_bytes += sz
             for fname, payload_obj in (extra_json or {}).items():
-                encoded = json.dumps(payload_obj, ensure_ascii=False, indent=2).encode("utf-8")
+                if fname in ("README.md", "report.md") and isinstance(payload_obj, str):
+                    encoded = payload_obj.encode("utf-8")
+                else:
+                    encoded = json.dumps(payload_obj, ensure_ascii=False, indent=2).encode("utf-8")
                 if total_bytes + len(encoded) <= max_bytes:
                     zf.writestr(fname, encoded)
                     total_bytes += len(encoded)
@@ -324,6 +331,13 @@ def create_workbench_app(data_dir: Path | None = None) -> FastAPI:
                     pass
                 try:
                     orchestrator.evict_idle_runs()
+                except Exception as exc:
+                    log_exception("evict idle runs", exc)
+                try:
+                    await asyncio.to_thread(check_due, store)
+                except Exception as exc:
+                    log_exception("scheduled regression checks", exc)
+                try:
                     await asyncio.to_thread(orchestrator.evidence_center.purge_expired)
                     if hasattr(store, "run_maintenance"):
                         await asyncio.to_thread(store.run_maintenance)
@@ -413,6 +427,10 @@ def create_workbench_app(data_dir: Path | None = None) -> FastAPI:
     for builder in (
         build_auth_system_router,
         build_assets_router,
+        build_project_router,
+        build_knowledge_router,
+        build_execution_router,
+        build_regression_router,
         build_providers_proxies_router,
         build_mail_router,
         build_agent_sandbox_router,

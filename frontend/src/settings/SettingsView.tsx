@@ -1,6 +1,7 @@
 import { tr } from "@/i18n";
+import { bilingual } from "@/i18n/locale";
 import { Suspense } from "react";
-import { Bell, KeyRound, Network, Package, ScrollText, Shield, ShieldCheck } from "lucide-react";
+import { Bell, BookOpenCheck, KeyRound, Network, Package, ScrollText, Shield, ShieldCheck } from "lucide-react";
 import { lazyRetry } from "@/lib/lazyRetry";
 import { useUi } from "@/stores/ui";
 
@@ -11,11 +12,13 @@ const NotificationsTab = lazyRetry(() => import("./NotificationsTab").then((m) =
 const WatchdogTab = lazyRetry(() => import("./WatchdogTab").then((m) => ({ default: m.WatchdogTab })));
 const AuditTab = lazyRetry(() => import("./AuditTab").then((m) => ({ default: m.AuditTab })));
 const AccountTab = lazyRetry(() => import("./AccountTab").then((m) => ({ default: m.AccountTab })));
+const SkillsTab = lazyRetry(() => import("@/knowledge/SkillsTab").then((m) => ({ default: m.SkillsTab })));
 
-type SettingsTab = "providers" | "proxies" | "runtimes" | "notifications" | "watchdog" | "audit" | "account";
+type SettingsTab = ReturnType<typeof useUi.getState>["settingsTab"];
 
 const TABS: Array<{ value: SettingsTab; label: string; icon: typeof KeyRound }> = [
   { value: "providers", get label() { return tr("模型配置"); }, icon: KeyRound },
+  { value: "skills", get label() { return bilingual("技能库", "Skills"); }, icon: BookOpenCheck },
   { value: "proxies", get label() { return tr("代理配置"); }, icon: Network },
   { value: "runtimes", get label() { return tr("版本与环境"); }, icon: Package },
   { value: "notifications", get label() { return tr("推送通知"); }, icon: Bell },
@@ -33,7 +36,7 @@ export function SettingsView() {
       <div className="mx-auto flex w-full max-w-[1180px] flex-col gap-3 px-3 py-4 sm:px-5">
         <header>
           <h2 className="text-[17px] font-semibold tracking-tight">{tr("系统设置")}</h2>
-          <p className="mt-0.5 text-[11px] text-tx3">{tr("模型、代理、运行时、通知推送、系统看门狗、审计日志与账户安全。")}</p>
+          <p className="mt-0.5 text-[11px] text-tx3">{bilingual("管理模型、技能、运行环境、通知和安全。", "Manage models, skills, runtime, notifications and security.")}</p>
         </header>
 
         <div className="grid min-w-0 grid-cols-1 items-start gap-3.5 lg:grid-cols-[168px_minmax(0,1fr)]">
@@ -59,6 +62,7 @@ export function SettingsView() {
           <div className="min-w-0">
             <Suspense fallback={<div className="py-8 text-center text-[11px] text-tx3">{tr("正在加载视图…")}</div>}>
               {tab === "providers" && <ProvidersTab />}
+              {tab === "skills" && <SkillsTab />}
               {tab === "proxies" && <ProxiesTab />}
               {tab === "runtimes" && <RuntimesTab />}
               {tab === "notifications" && <NotificationsTab />}

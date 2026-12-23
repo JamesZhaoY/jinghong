@@ -1,16 +1,15 @@
 import { tr } from "@/i18n";
+import { Attention } from "./Attention";
+import { SiteArchive } from "./SiteArchive";
+import { bilingual as t } from "@/i18n/locale";
 import { useCallback, useEffect, useMemo, useState } from "react";
 import {
-  Activity,
+  Plus,
   CheckCircle2,
   Clock,
-  Code2,
-  FileText,
   Gauge,
   KeyRound,
   RefreshCw,
-  ArrowUpCircle,
-  ShieldCheck,
 } from "lucide-react";
 import { Button, EmptyState, Panel, Pill } from "@/components/ui/primitives";
 import { get, listOf } from "@/lib/api";
@@ -247,10 +246,8 @@ export function HomeView() {
     <div className="min-h-0 flex-1 overflow-auto [scrollbar-gutter:stable]">
       <div className="mx-auto flex w-full max-w-[1180px] flex-col gap-3 px-3 py-4 sm:px-5">
         <header className="flex flex-wrap items-end gap-3">
-          <div>
-            <h2 className="text-[21px] font-semibold tracking-[-0.02em]">{tr("首页")}</h2>
-            <p className="mt-1 text-[11.5px] text-tx3">{tr("本地工作台、自动化环境与知识库状态一览。")}</p>
-          </div>
+          <h2 className="mr-auto text-lg font-medium">{tr("首页")}</h2>
+          <Button variant="primary" size="sm" onClick={() => openRun("")}><Plus size={14} />{tr("新建任务")}</Button>
           <span className="flex-1" />
           {data.fetchedAt > 0 && (
             <span className="font-mono text-[9.5px] text-tx3">{tr("更新于")} {fmtRelative(data.fetchedAt / 1000)}</span>
@@ -266,24 +263,6 @@ export function HomeView() {
             {error}
           </p>
         )}
-
-        <div className="flex items-center gap-3 rounded-[11px] border border-line bg-panel px-4 py-3.5">
-          <span className={`grid h-[36px] w-[36px] flex-none place-items-center rounded-[9px] border ${allHealthy ? "border-teal/25 bg-teal/10 text-teal" : "border-accent/30 bg-accent/12 text-accent"}`}>
-            <ShieldCheck size={18} strokeWidth={1.7} />
-          </span>
-          <div className="min-w-0 flex-1">
-            <b className="text-[12.5px]">
-              {lights ? (allHealthy ? tr("核心服务正常") : tr("部分服务需要留意")) : loading ? tr("正在读取运行状态…") : tr("状态未知")}
-            </b>
-            <p className="mt-0.5 truncate text-[10.5px] text-tx3">
-              {lights
-                ? tr("沙盒{0} · 网关{1} · Camoucat {2}", lights.sandbox.ok ? tr("在线") : tr("离线"), lights.gateway.ok ? tr("在线") : tr("离线"), lights.camoucat.label)
-                : tr("正在检测工作台、沙盒与网关")}
-            </p>
-          </div>
-          <Pill tone={allHealthy ? "ok" : "warn"}>{allHealthy ? tr("运行正常") : tr("待检查")}</Pill>
-        </div>
-
         {!loading && data.lights && data.providers === 0 && (
           <div className="flex flex-wrap items-center justify-between gap-2 rounded-[10px] border border-amber/35 bg-amber/10 px-3.5 py-2.5">
             <div className="min-w-0 flex-1">
@@ -297,6 +276,106 @@ export function HomeView() {
           </div>
         )}
 
+        <Attention refreshed={data.fetchedAt} />
+        <div className="grid items-start gap-3 lg:grid-cols-2">
+          <SiteArchive refreshed={data.fetchedAt} />
+          <div className="flex min-w-0 flex-col gap-3">
+            {(pendingError || data.pending.length > 0 || !!counts?.pending_approvals) && (
+            <Panel title={tr("待处理")} extra={tr("{0} 条待审核", Math.max(counts?.pending_approvals ?? 0, data.pendingTotal))}>
+              {pendingError ? (
+                <div role="alert" className="flex flex-wrap items-center gap-2 py-2 text-[11px] text-danger">
+                  <span>{tr("待审核列表读取失败")}</span>
+                  <Button size="sm" onClick={() => void retryPending()}>{tr("重试")}</Button>
+                </div>
+              ) : data.pending.length ? (
+                data.pending.map((item) => (
+                  <PendingRow key={item.id} item={item} onOpen={() => openReview(item.id)} />
+                ))
+              ) : loading && !counts ? (
+                <div className="py-2 text-[11px] text-tx3">{tr("正在读取待审核提案…")}</div>
+              ) : (
+                <div className="flex items-center gap-2 py-2 text-[10.5px] text-tx3">
+                  <CheckCircle2 size={14} strokeWidth={1.7} className="text-teal" />
+                  {tr("暂无待审核提案")}
+                </div>
+              )}
+              {data.pending.length > 0 && (
+                <div className="flex justify-end border-t border-line pt-2">
+                  <Button size="sm" variant="ghost" onClick={() => openReview("")}>
+                    {tr("查看全部待审核")}
+                  </Button>
+                </div>
+              )}
+            </Panel>
+            )}
+            <Panel title={tr("近期与活跃任务")} extra={tr("{0} 条", data.recentRuns.length)}>
+              {data.recentRuns.length ? (
+                data.recentRuns.map((r) => {
+                  const active = r.status === "running" || r.status === "waiting_for_human";
+                  return (
+                    <button
+                      key={r.id}
+                      type="button"
+                      onClick={() => openRun(r.id)}
+                      className="group flex w-full items-center gap-2 rounded-md border-b border-line px-1.5 py-2 text-left last:border-0 hover:bg-accent/8"
+                    >
+                      <Pill tone={active ? "accent" : r.status === "error" ? "err" : r.status === "validation_failed" ? "warn" : "idle"}>
+                        {r.status === "running"
+                          ? tr("执行中")
+                          : r.status === "waiting_for_human"
+                            ? tr("等待人工")
+                            : r.status === "completed"
+                              ? tr("已完成")
+                              : r.status === "stopped"
+                                ? tr("已停止")
+                                : r.status === "error"
+                                  ? tr("执行中断")
+                                  : r.status === "validation_failed" ? tr("待核验") : tr("待命")}
+                      </Pill>
+                      <span className="min-w-0 flex-1 truncate text-[10.5px] text-tx2">{r.title || r.id}</span>
+                      <span className="flex-none font-mono text-[9.5px] text-tx3">{fmtRelative(r.updated_at ?? 0)}</span>
+                      <span aria-hidden="true" className="flex-none text-[11px] text-tx3 group-hover:text-accent">→</span>
+                    </button>
+                  );
+                })
+              ) : (
+                <div className="py-2 text-[10.5px] text-tx3">{tr("暂无近期任务记录")}</div>
+              )}
+            </Panel>
+            {data.scheduledSources.length > 0 && (
+              <Panel title={tr("定时运行脚本")} extra={tr("{0} 个启用", data.scheduledTotal || data.scheduledSources.length)}>
+                {data.scheduledSources.map((src) => (
+                  <button
+                    key={src.id}
+                    type="button"
+                    onClick={() => openSource(src.id)}
+                    className="group flex w-full items-center gap-2 rounded-md border-b border-line px-1.5 py-1.5 text-left last:border-0 hover:bg-accent/8"
+                  >
+                    <Clock size={12} className="shrink-0 text-accent" />
+                    <span className="min-w-0 flex-1 truncate text-[10.5px] text-tx2">{src.title || src.filename}</span>
+                    <span className="shrink-0 font-mono text-[9.5px] text-tx3">
+                      {src.last_run_status === "running"
+                        ? tr("执行中")
+                        : src.last_run_status === "succeeded"
+                          ? tr("完成")
+                          : src.last_run_status === "failed"
+                            ? tr("失败")
+                            : src.last_run_status === "stopped"
+                              ? tr("已停止")
+                              : tr("待命")}
+                    </span>
+                  </button>
+                ))}
+              </Panel>
+            )}
+          </div>
+        </div>
+        <details className="group rounded-lg border border-line bg-panel/40 p-3">
+          <summary className="cursor-pointer text-xs text-tx2">
+            {t("系统状态与统计", "System and usage")}
+            <span className={allHealthy ? "ml-3 text-teal" : "ml-3 text-amber"}>{lights ? (allHealthy ? tr("核心服务正常") : tr("部分服务需要留意")) : tr("状态未知")}</span>
+          </summary>
+          <div className="mt-3 space-y-3">
         <div className="grid grid-cols-2 gap-2 lg:grid-cols-4">
           <MetricCard
             label={tr("运行中任务")}
@@ -334,9 +413,7 @@ export function HomeView() {
             onClick={() => setView("chat")}
           />
         </div>
-
-        <div className="grid items-start gap-2.5 lg:grid-cols-[1.25fr_1fr]">
-          <div className="flex flex-col gap-2.5">
+          <div className="grid items-start gap-3 lg:grid-cols-2">
             <Panel title={tr("系统与运行环境")} extra={data.version ? `v${data.version.replace(/^v/, "")}` : "—"}>
               {lights ? (
                 <>
@@ -349,70 +426,23 @@ export function HomeView() {
                 <div className="py-3 text-[10.5px] text-tx3">{tr("正在检测…")}</div>
               )}
             </Panel>
-
-            <Panel title={tr("待处理")} extra={tr("{0} 条待审核", Math.max(counts?.pending_approvals ?? 0, data.pendingTotal))}>
-              {pendingError ? (
-                <div role="alert" className="flex flex-wrap items-center gap-2 py-2 text-[11px] text-danger">
-                  <span>{tr("待审核列表读取失败")}</span>
-                  <Button size="sm" onClick={() => void retryPending()}>{tr("重试")}</Button>
-                </div>
-              ) : data.pending.length ? (
-                data.pending.map((item) => (
-                  <PendingRow key={item.id} item={item} onOpen={() => openReview(item.id)} />
-                ))
-              ) : loading && !counts ? (
-                <div className="py-2 text-[11px] text-tx3">{tr("正在读取待审核提案…")}</div>
-              ) : (
-                <div className="flex items-center gap-2 py-2 text-[10.5px] text-tx3">
-                  <CheckCircle2 size={14} strokeWidth={1.7} className="text-teal" />
-                  {tr("暂无待审核提案")}
-                </div>
-              )}
-              {data.pending.length > 0 && (
-                <div className="flex justify-end border-t border-line pt-2">
-                  <Button size="sm" variant="ghost" onClick={() => openReview("")}>
-                    {tr("查看全部待审核")}
-                  </Button>
-                </div>
-              )}
-            </Panel>
-            <Panel title={tr("近期与活跃任务")} extra={tr("{0} 条", data.recentRuns.length)}>
-              {data.recentRuns.length ? (
-                data.recentRuns.map((r) => {
-                  const active = r.status === "running" || r.status === "waiting_for_human";
-                  return (
-                    <button
-                      key={r.id}
-                      type="button"
-                      onClick={() => openRun(r.id)}
-                      className="group flex w-full items-center gap-2 rounded-md border-b border-line px-1.5 py-2 text-left last:border-0 hover:bg-accent/8"
-                    >
-                      <Pill tone={active ? "accent" : r.status === "error" ? "err" : "idle"}>
-                        {r.status === "running"
-                          ? tr("执行中")
-                          : r.status === "waiting_for_human"
-                            ? tr("等待人工")
-                            : r.status === "completed"
-                              ? tr("已完成")
-                              : r.status === "stopped"
-                                ? tr("已停止")
-                                : r.status === "error"
-                                  ? tr("执行中断")
-                                  : tr("待命")}
-                      </Pill>
-                      <span className="min-w-0 flex-1 truncate text-[10.5px] text-tx2">{r.title || r.id}</span>
-                      <span className="flex-none font-mono text-[9.5px] text-tx3">{fmtRelative(r.updated_at ?? 0)}</span>
-                      <span aria-hidden="true" className="flex-none text-[11px] text-tx3 group-hover:text-accent">→</span>
-                    </button>
-                  );
-                })
-              ) : (
-                <div className="py-2 text-[10.5px] text-tx3">{tr("暂无近期任务记录")}</div>
-              )}
+            <Panel title={tr("本地运行信息")} extra={tr("部署环境")}>
+              <dl className="text-[10.5px]">
+                {[
+                  [tr("版本"), data.version ? `v${data.version.replace(/^v/, "")}` : "—"],
+                  [tr("运行模式"), data.mode || "overlay"],
+                  [tr("模型提供方"), String(data.providers)],
+                  [tr("代理池"), String(data.proxies)],
+                  [tr("邮箱账号"), String(data.mailboxes)],
+                ].map(([k, v]) => (
+                  <div key={k} className="flex items-center justify-between gap-3 py-1">
+                    <dt className="text-tx3">{k}</dt>
+                    <dd className="truncate text-right font-mono text-[10px] text-tx2">{v}</dd>
+                  </div>
+                ))}
+              </dl>
             </Panel>
           </div>
-
-          <div className="flex flex-col gap-2.5">
             {data.diagSummary && (
               <Panel
                 title={tr("近 7 天模型成本与健康")}
@@ -454,76 +484,9 @@ export function HomeView() {
               </Panel>
             )}
 
-            {data.scheduledSources.length > 0 && (
-              <Panel title={tr("定时运行脚本")} extra={tr("{0} 个启用", data.scheduledTotal || data.scheduledSources.length)}>
-                {data.scheduledSources.map((src) => (
-                  <button
-                    key={src.id}
-                    type="button"
-                    onClick={() => openSource(src.id)}
-                    className="group flex w-full items-center gap-2 rounded-md border-b border-line px-1.5 py-1.5 text-left last:border-0 hover:bg-accent/8"
-                  >
-                    <Clock size={12} className="shrink-0 text-accent" />
-                    <span className="min-w-0 flex-1 truncate text-[10.5px] text-tx2">{src.title || src.filename}</span>
-                    <span className="shrink-0 font-mono text-[9.5px] text-tx3">
-                      {src.last_run_status === "running"
-                        ? tr("执行中")
-                        : src.last_run_status === "succeeded"
-                          ? tr("完成")
-                          : src.last_run_status === "failed"
-                            ? tr("失败")
-                            : src.last_run_status === "stopped"
-                              ? tr("已停止")
-                              : tr("待命")}
-                    </span>
-                  </button>
-                ))}
-              </Panel>
-            )}
-
-            <Panel title={tr("快捷入口")} extra={tr("常用")}>
-              <div className="grid grid-cols-[repeat(auto-fit,minmax(min(100%,132px),1fr))] gap-1.5 sm:grid-cols-2">
-                <Button size="sm" onClick={() => openRun("")}>
-                  <Activity size={13} strokeWidth={1.7} />
-                  {tr("新建任务")}
-                </Button>
-                <Button size="sm" onClick={() => setView("vault")}>
-                  <KeyRound size={13} strokeWidth={1.7} />
-                  {tr("保险库")}
-                </Button>
-                <Button size="sm" onClick={() => setView("docs")}>
-                  <FileText size={13} strokeWidth={1.7} />
-                  {tr("文档管理")}
-                </Button>
-                <Button size="sm" onClick={() => setView("sources")}>
-                  <Code2 size={13} strokeWidth={1.7} />
-                  {tr("源码管理")}
-                </Button>
-                <Button size="sm" onClick={() => { setSettingsTab("runtimes"); setView("settings"); }}>
-                  <ArrowUpCircle size={13} strokeWidth={1.7} />
-                  {tr("检查更新")}
-                </Button>
-              </div>
-            </Panel>
-
-            <Panel title={tr("本地运行信息")} extra={tr("部署环境")}>
-              <dl className="text-[10.5px]">
-                {[
-                  [tr("版本"), data.version ? `v${data.version.replace(/^v/, "")}` : "—"],
-                  [tr("运行模式"), data.mode || "overlay"],
-                  [tr("模型提供方"), String(data.providers)],
-                  [tr("代理池"), String(data.proxies)],
-                  [tr("邮箱账号"), String(data.mailboxes)],
-                ].map(([k, v]) => (
-                  <div key={k} className="flex items-center justify-between gap-3 py-1">
-                    <dt className="text-tx3">{k}</dt>
-                    <dd className="truncate text-right font-mono text-[10px] text-tx2">{v}</dd>
-                  </div>
-                ))}
-              </dl>
-            </Panel>
+            <Button size="sm" onClick={() => { setSettingsTab("runtimes"); setView("settings"); }}>{tr("检查更新")}</Button>
           </div>
-        </div>
+        </details>
 
         {!loading && !counts && !error && (
           <EmptyState title={tr("暂无统计数据")} desc={tr("后端未返回 overview 数据，请检查工作台服务是否正常。")}>

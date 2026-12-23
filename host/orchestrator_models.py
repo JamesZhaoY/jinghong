@@ -675,6 +675,12 @@ class ActiveRunState:
     watchdog_runtime_secrets: dict[str, str] = field(default_factory=dict, repr=False)
     leased_email_sites: dict[str, str] = field(default_factory=dict, repr=False)
     validation_passed: bool = False
+    execution_id: str = ""
+    policy: str = "standard"
+    permissions: list[str] = field(default_factory=list)
+    validation_rules: list[dict[str, Any]] = field(default_factory=list)
+    skill_context: str = ""
+    execution_events: list[dict[str, Any]] = field(default_factory=list, repr=False)
     validation_attempted: bool = False
     # `document_reference` / `vault_reference` are read-only but expose archived material
     # (and, for the vault, a real secret) to the model. Autonomous calls need an explicit

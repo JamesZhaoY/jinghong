@@ -7,12 +7,14 @@ import type { DocEntry, VaultEntry } from "@/lib/types";
 
 type Tab = "document" | "vault";
 
-export function ReferencePicker({ onPick, onClose, initialQuery = "" }: {
+export function ReferencePicker({ onPick, onClose, initialQuery = "", site = "", initialTab = "document" }: {
   onPick: (ref: AttachmentRef) => void;
   onClose: () => void;
   initialQuery?: string;
+  site?: string;
+  initialTab?: Tab;
 }) {
-  const [tab, setTab] = useState<Tab>("document");
+  const [tab, setTab] = useState<Tab>(initialTab);
   const [query, setQuery] = useState(initialQuery);
   const [docs, setDocs] = useState<DocEntry[]>([]);
   const [vault, setVault] = useState<VaultEntry[]>([]);
@@ -32,7 +34,8 @@ export function ReferencePicker({ onPick, onClose, initialQuery = "" }: {
       const path = tab === "document"
         ? `/api/documents?q=${encodeURIComponent(query.trim())}`
         : `/api/vault/entries?q=${encodeURIComponent(query.trim())}`;
-      get<any>(path)
+      const siteParam = tab === "vault" ? "&domain=" : "&site=";
+      get<any>(site ? path + siteParam + encodeURIComponent(site) : path)
         .then((data) => {
           if (current !== seq.current) return;
           if (tab === "document") setDocs(data?.documents ?? []);
@@ -48,8 +51,11 @@ export function ReferencePicker({ onPick, onClose, initialQuery = "" }: {
           if (current === seq.current) setLoading(false);
         });
     }, 180);
-    return () => window.clearTimeout(handle);
-  }, [tab, query]);
+    return () => {
+      seq.current++;
+      window.clearTimeout(handle);
+    };
+  }, [tab, query, site]);
 
   const rows = useMemo<AttachmentRef[]>(
     () =>
@@ -100,6 +106,7 @@ export function ReferencePicker({ onPick, onClose, initialQuery = "" }: {
   return (
     <div data-picker className="w-full overflow-hidden rounded-lg border border-line-strong bg-elev shadow-[var(--shadow-overlay)]">
       <div className="flex items-center gap-1 border-b border-line px-1.5 py-1.5">
+        {site && <span className="min-w-0 flex-1 truncate px-2 text-xs text-accent">{site}</span>}
         {(["document", "vault"] as const).map((key) => (
           <button
             key={key}

@@ -43,8 +43,7 @@ export async function api<T = unknown>(path: string, options: ApiOptions = {}): 
     location.replace("/login" + (next && next !== "/" ? "?next=" + encodeURIComponent(next) : ""));
     throw new ApiError(401, bilingual("会话已过期，正在跳转登录…", "Session expired. Redirecting to sign-in…"));
   }
-  if (options.raw) {
-    if (!resp.ok) throw new ApiError(resp.status, `HTTP ${resp.status}`);
+  if (options.raw && resp.ok) {
     return (await resp.blob()) as unknown as T;
   }
   const data = await resp.json().catch(() => ({}));
