@@ -78,6 +78,18 @@ class RunsMixin:
                     json.dumps(compaction or {}, ensure_ascii=False),
                 ),
             )
+            from .executions import capture_executions
+            for event in reversed(events):
+                if isinstance(event, dict) and event.get("kind") == "user_message" and event.get("execution_id"):
+                    if event.get("project_id") and not conn.execute(
+                        "SELECT 1 FROM task_executions WHERE execution_id=?", (event["execution_id"],)
+                    ).fetchone():
+                        conn.execute(
+                            "INSERT OR IGNORE INTO project_runs(project_id,run_id) SELECT id,? FROM projects WHERE id=?",
+                            (run_id, event["project_id"]),
+                        )
+                    break
+            capture_executions(conn, run_id, status, events)
 
     def update_agent_run_compaction(self, run_id: str, compaction: dict[str, Any]) -> bool:
         with self._lock, self._connect() as conn:
@@ -707,15 +719,17 @@ class RunsMixin:
             capped = max(1, min(int(limit or 3), 6))
             rows = conn.execute(
                 f"""
-                SELECT id, site, title, summary, body_md, confidence, updated_at
-                FROM research_documents
+                SELECT doc.id, site, title, summary, body_md, confidence, updated_at
+                FROM research_documents doc LEFT JOIN knowledge_document_lifecycle life ON life.id=doc.id
                 WHERE LOWER(TRIM(site)) IN ({placeholders})
+                  AND (life.id IS NULL OR (life.status='verified' AND life.doc_updated_at=doc.updated_at
+                       AND (life.expires_at=0 OR life.expires_at>?) AND (life.review_at=0 OR life.review_at>?)))
                 ORDER BY
                     CASE confidence WHEN 'high' THEN 0 WHEN 'medium' THEN 1 ELSE 2 END,
                     updated_at DESC
                 LIMIT ?
                 """,
-                (*tuple(matched_sites), capped),
+                (*tuple(matched_sites), time.time(), time.time(), capped),
             ).fetchall()
 
         secret_pairs = [*self.get_vault_secret_pairs(), *self.get_provider_secret_pairs()]

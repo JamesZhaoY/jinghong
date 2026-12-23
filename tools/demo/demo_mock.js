@@ -868,6 +868,7 @@
   /* --------------------------------------------------------------- event sink */
 
   function emit(eventName, data) {
+    if (eventName === "agent_event" && data?.run_id) captureDemoStep(data);
     demo.eventSubscribers.slice().forEach((fn) => {
       try {
         fn({ event: eventName, data });
@@ -936,6 +937,239 @@
     return demo.analysis.get(runId);
   }
 
+  const projectFixtures = [{
+    id: "project_docs", name: "文档站 · 发布验收", description: "整理文档站的版本说明与发布检查清单。",
+    version: 1, environments: [{ name: "预发布", url: "https://docs.example.org" }],
+    links: { runs: [], sources: [], documents: [] },
+  }];
+  const templateFixtures = [{
+    id: "template_test", project_id: "project_docs", name: "文档站发布清单", version: 1,
+    prompt: "请整理 {{版本}} 的发布验收清单，逐项写明预期结果。", policy: "readonly",
+    parameters: [{ name: "版本", kind: "text" }], rules: [{ name: "包含版本号", kind: "contains", expected: "{{版本}}" }],
+    max_steps: 0, max_tokens: 0, max_cost_usd: 0, updated_at: NOW,
+  }];
+  const templateHistory = new Map([["template_test", [clone(templateFixtures[0])]]]);
+
+  function projectResponse(seg, params, method, body) {
+    const [, , id, action, kind, target] = seg;
+    const inventory = { runs: demo.runs, documents: demo.documents, sources: demo.sourceScripts };
+    if (!id && method === "GET") {
+      const projects = projectFixtures.map(({ links, ...item }) => ({
+        ...item, run_count: links.runs.length, document_count: links.documents.length, source_count: links.sources.length,
+        template_count: templateFixtures.filter((row) => row.project_id === item.id).length,
+      }));
+      return jsonResponse({ projects });
+    }
+    if (!id && method === "POST") {
+      const item = { ...body, id: "project_" + Date.now(), version: 1, links: { runs: [], documents: [], sources: [] } };
+      projectFixtures.unshift(item);
+      return jsonResponse({ id: item.id });
+    }
+    const project = projectFixtures.find((row) => row.id === id);
+    if (!project) return notFound(id);
+    if (!action && method === "DELETE") {
+      projectFixtures.splice(projectFixtures.indexOf(project), 1);
+      templateFixtures.forEach((row) => { if (row.project_id === id) row.project_id = ""; });
+      return jsonResponse({ deleted: true });
+    }
+    if (!action && method === "PUT") {
+      Object.assign(project, body, { version: project.version + 1 });
+      return jsonResponse({ id });
+    }
+    const resource = action === "runs" ? "runs" : kind;
+    const ids = project.links[resource];
+    if (!Array.isArray(ids)) return notFound(action);
+    if (method === "GET") {
+      const query = (params.get("q") || "").toLowerCase();
+      const offset = Number(params.get("offset")) || 0;
+      const rows = inventory[resource].filter((row) => ids.includes(row.id) === (params.get("linked") !== "false")
+        && (row.title + " " + row.id).toLowerCase().includes(query));
+      return jsonResponse({ items: rows.slice(offset, offset + 50).map(({ id, title, status, site, version, updated_at }) =>
+        ({ id, title, status, site, version, updated_at })), more: rows.length > offset + 50 });
+    }
+    const key = target || body.run_id;
+    if (method === "DELETE") project.links[resource] = ids.filter((value) => value !== key);
+    else if (!ids.includes(key)) ids.push(key);
+    return jsonResponse({ linked: method !== "DELETE" });
+  }
+
+  function templateResponse(seg, params, method, body) {
+    const [, , id, action, version] = seg;
+    if (!id && method === "GET") {
+      const project = params.get("project_id");
+      return jsonResponse({ templates: templateFixtures.filter((item) => project === null || item.project_id === project) });
+    }
+    if (id === "from-run") {
+      const run = demo.runs.find((row) => row.id === action);
+      return jsonResponse({ name: run?.title || "测试报告", prompt: "根据本次记录编写 {{版本}} 测试报告。" });
+    }
+    if (!id && method === "POST") {
+      const item = { ...body, id: "template_" + Date.now(), updated_at: Date.now() / 1000, version: 1 };
+      templateFixtures.unshift(item);
+      templateHistory.set(item.id, [clone(item)]);
+      return jsonResponse({ id: item.id, version: item.version });
+    }
+    const template = templateFixtures.find((item) => item.id === id);
+    if (!template) return notFound(id);
+    const history = templateHistory.get(id);
+    if (method === "DELETE") {
+      templateHistory.delete(id);
+      templateFixtures.splice(templateFixtures.indexOf(template), 1);
+      return jsonResponse({ deleted: true });
+    }
+    if (method === "PUT") {
+      Object.assign(template, body, { version: template.version + 1, updated_at: Date.now() / 1000 });
+      history.unshift(clone(template));
+      return jsonResponse({ id, version: template.version });
+    }
+    if (action === "revisions") {
+      const previous = clone(history.find((row) => row.version === Number(version)));
+      for (const key of ["id", "project_id", "version", "updated_at"]) delete previous[key];
+      return jsonResponse(previous);
+    }
+    if (action === "preview") {
+      const fill = (text) => text.replace(/\{\{([^{}]+)\}\}/g, (_, name) => body.values[name] || "");
+      const { project_id, policy, prompt, max_steps, max_tokens, max_cost_usd, rules } = template;
+      return jsonResponse({ template_id: id, project_id, policy, prompt: fill(prompt), max_steps, max_tokens, max_cost_usd,
+        rules: rules.map((rule) => ({ ...rule, expected: fill(rule.expected || "") })) });
+    }
+    return jsonResponse({ template, revisions: history.map((row) => ({ version: row.version, created_at: row.updated_at })) });
+  }
+
+  const knowledgeLife = new Map();
+  const knowledgeSkills = [{
+    id: "skill_demo", name: "review-report", version: 1, source: "zip", enabled: true,
+    description: "复核报告中的变更清单和证据。", body: "对照发布说明逐项检查，列出未核对的项目。",
+  }];
+  function knowledgeResponse(seg, params, method, body) {
+    const [, , kind, id] = seg;
+    const now = Date.now() / 1000;
+    if (kind === "documents") {
+      const documents = demo.documents.map((doc) => {
+        const state = knowledgeLife.get(doc.id);
+        const entry = { revision: 0, status: "draft", applicability: "", review_at: 0, expires_at: 0,
+          verified_at: 0, ...state, tracked: !!state, id: doc.id, version: doc.version, updated_at: doc.updated_at };
+        if (state && state.status !== "archived") {
+          if (state.expires_at && state.expires_at <= now) entry.status = "expired";
+          else if (["verified", "pending"].includes(state.status) &&
+            (doc.updated_at !== state.updated_at || (state.review_at && state.review_at <= now))) entry.status = "review_due";
+        }
+        return entry;
+      });
+      if (!id) return jsonResponse({ documents, due_count: documents.filter((doc) => ["expired", "review_due"].includes(doc.status)).length });
+      const doc = documents.find((item) => item.id === id);
+      if (!doc || doc.revision !== body.revision || doc.updated_at !== body.updated_at) return jsonResponse({ detail: "请刷新文档" }, 409);
+      const next = { ...body, id, revision: doc.revision + 1, tracked: true, verified_at: body.status === "verified" ? now : doc.verified_at };
+      knowledgeLife.set(id, next);
+      return jsonResponse(next);
+    }
+    if (kind === "skills") {
+      if (!id && method === "GET") return jsonResponse({ skills: knowledgeSkills
+        .filter(item => params.get("enabled") !== "true" || item.enabled)
+        .map(({ body, ...meta }) => meta) });
+      if (id === "github") return jsonResponse({detail: "静态演示仅支持 ZIP。Upload a ZIP in this demo."}, 400);
+      if (id === "import" && method === "POST") {
+        const items = body.skills.map(item => ({ item, existing: knowledgeSkills.find(skill => skill.name === item.name) }));
+        if (items.some(({ item, existing }) => item.id !== existing?.id || item.version !== existing?.version)) return jsonResponse({ detail: "请刷新技能" }, 409);
+        const imported = items.map(({item, existing}, index) => {
+          const skill = { ...item, id: existing?.id || "skill_" + Date.now() + "_" + index, enabled: existing?.enabled ?? true,
+            version: (existing?.version || 0) + 1, source: body.source };
+          if (existing) Object.assign(existing, skill);
+          else knowledgeSkills.push(skill);
+          return { id: skill.id, version: skill.version };
+        });
+        return jsonResponse({ imported });
+      }
+      const skill = knowledgeSkills.find(item => item.id === id);
+      if (method === "GET" && skill) return jsonResponse({ body: skill.body, version: skill.version });
+      if (!skill || skill.version !== Number(body.version ?? params.get("version"))) return jsonResponse({ detail: "请刷新技能" }, 409);
+      if (method === "DELETE") {
+        knowledgeSkills.splice(knowledgeSkills.indexOf(skill), 1);
+        return jsonResponse({ deleted: true });
+      }
+      if (method === "PUT") {
+        skill.enabled = body.enabled;
+        skill.version++;
+        return jsonResponse({ enabled: skill.enabled });
+      }
+    }
+    return jsonResponse({ detail: "Unknown knowledge action" }, 404);
+  }
+
+  const demoTurns = new Map();
+  let demoTurnNumber = 0;
+
+  function captureDemoStep(event) {
+    const run = demo.runs.find(row => row.id === event.run_id);
+    if (!run) return;
+    const stamp = Date.now() / 1000;
+    if (event.kind === "user_message") {
+      demoTurns.set(run.id, [{
+        execution_id: "demo_turn_" + ++demoTurnNumber, run_id: run.id, parent_execution_id: "",
+        started_at: stamp, ended_at: null, status: "running", baseline: 0,
+        summary: { tools: 0, failures: 0, checks: 0, passed: 0, duration_ms: 0, proposals: 0, validation: "not_run", cause: "" },
+        timeline: [], prompt: event.content, reply: "", rules: [], frames: [], checks: [], history_available: true,
+      }, ...(demoTurns.get(run.id) || [])]);
+    }
+    const turn = demoTurns.get(run.id)?.[0];
+    if (!turn || !["user_message", "assistant_message", "tool_end", "status_change", "waiting_for_human", "reference_requested", "human_resumed"].includes(event.kind)) return;
+    const step = { seq: turn.timeline.length + 1, ts: stamp, kind: event.kind };
+    if (event.kind === "tool_end") {
+      step.tool = event.tool;
+      step.ok = event.ok;
+      turn.summary.tools++;
+      if (event.ok === false) turn.summary.failures++;
+    }
+    if (event.kind === "assistant_message" && !event.has_tool_calls) turn.reply = event.content || "";
+    if (event.kind === "status_change") {
+      step.status = turn.status = run.status = event.status;
+      run.updated_at = stamp;
+      if (["completed", "error", "stopped", "validation_failed"].includes(event.status)) turn.ended_at = stamp;
+    }
+    turn.timeline.push(step);
+    turn.summary.duration_ms = Math.round((stamp - turn.started_at) * 1000);
+  }
+
+  function demoExecutionResponse(seg, method, body) {
+    const turns = demo.runs.flatMap(run => demoTurns.get(run.id) || []);
+    if (seg[2] === "baselines") return jsonResponse({ items: turns.filter(item => item.baseline)
+      .map(item => ({ ...item, title: demo.runs.find(run => run.id === item.run_id).title })) });
+    const item = turns.find(row => row.execution_id === seg[2]);
+    if (!item) return jsonResponse({ detail: "执行记录不存在" }, 404);
+    if (!seg[3] && method === "GET") return jsonResponse(item);
+    if (seg[3] === "baseline" && method === "PUT") {
+      if (!item.ended_at) return jsonResponse({ detail: "请先等待执行结束" }, 409);
+      item.baseline = Number(body.enabled);
+      return jsonResponse({ baseline: !!item.baseline });
+    }
+    if (seg[3] === "compare") {
+      const base = turns.find(row => row.execution_id === seg[4]);
+      if (!base) return jsonResponse({ detail: "基线不存在" }, 404);
+      const metrics = ["duration_ms", "tools", "failures", "checks", "passed", "proposals"].map(key => ({
+        key, current: item.summary[key], baseline: base.summary[key], delta: item.summary[key] - base.summary[key],
+      }));
+      return jsonResponse({ metrics, regressions: item.summary.failures > base.summary.failures ? ["failures"] : [],
+        validation: item.summary.validation, baseline_validation: base.summary.validation });
+    }
+    if (seg[3] === "recheck" && method === "POST") {
+      const steps = item.timeline.filter(step => !body.through_seq || step.seq <= body.through_seq);
+      const checks = body.rules.map(rule => {
+        const tools = steps.filter(step => step.kind === "tool_end" && (!rule.tool || rule.tool === step.tool));
+        let result;
+        if (rule.kind === "tool_limit" && rule.expected) result = tools.length <= Number(rule.expected);
+        if (rule.kind === "tool_succeeded" && tools.length && rule.tool) result = tools.some(step => step.ok);
+        if (item.reply && steps.includes(item.timeline.filter(step => step.kind === "assistant_message").at(-1))) {
+          if (rule.kind === "contains" && rule.expected) result = item.reply.includes(rule.expected);
+          if (rule.kind === "answer_min_chars" && rule.expected) result = item.reply.length >= Number(rule.expected);
+        }
+        return { name: rule.name, passed: result === true, status: result == null ? "unverified" : result ? "passed" : "failed",
+          evidence: result == null ? "演示记录中没有可验证的证据" : "Demo · 本轮回放记录" };
+      });
+      return jsonResponse({ checks });
+    }
+    return jsonResponse({ detail: "演示环境不支持该操作" }, 409);
+  }
+
   window.__demoFetch = async function (path, opts) {
     const method = String((opts && opts.method) || "GET").toUpperCase();
     const seg = splitPath(path);
@@ -947,6 +1181,42 @@
       body = {};
     }
 
+    if (seg[1] === "knowledge") {
+      return knowledgeResponse(seg, new URLSearchParams(String(path).split("?")[1] || ""), method, body);
+    }
+    if (route === "/api/site-archive") {
+      const selected = new URLSearchParams(String(path).split("?")[1] || "").get("site");
+      const sites = new Map();
+      const links = new Map();
+      for (const [kind, list] of Object.entries({docs: demo.documents, sources: demo.sourceScripts, vault: demo.vaultEntries})) {
+        for (const asset of list) {
+          const site = asset.site;
+          if (!site || (selected && selected !== site)) continue;
+          const row = sites.get(site) || {site, docs:0, sources:0, vault:0, vault_exact:true, updated_at:0};
+          row[kind]++;
+          row.updated_at = Math.max(row.updated_at, asset.updated_at || 0);
+          sites.set(site, row);
+          if (!links.has(site)) links.set(site, new Set());
+          if (asset.source_run_id) links.get(site).add(asset.source_run_id);
+        }
+      }
+      for (const row of sites.values()) row.runs = demo.runs.filter(run => links.get(row.site).has(run.id)).length;
+      const runs = selected ? demo.runs.filter(run => links.get(selected)?.has(run.id)).map(({id,title,updated_at}) => ({id,title,updated_at})) : [];
+      return jsonResponse({sites: [...sites.values()].sort((left,right) => right.updated_at - left.updated_at), runs});
+    }
+    if (route === "/api/control-center") {
+      const alerts = demo.runs.filter((run) => ["error", "running", "waiting_for_human", "validation_failed"].includes(run.status))
+        .map(({id, title, status}) => ({id, title, status}));
+      return jsonResponse({alerts, changes: [], due_count: 0});
+    }
+    if (seg[1] === "agent" && seg[2] === "runs" && seg[4] === "regression") {
+      if (method === "PUT") return jsonResponse({detail: "Demo: scheduling is unavailable"}, 409);
+      return jsonResponse({minutes: 0, baseline_id: ""});
+    }
+    if (seg[1] === "projects" || seg[1] === "task-templates") {
+      const params = new URLSearchParams(String(path).split("?")[1] || "");
+      return (seg[1] === "projects" ? projectResponse : templateResponse)(seg, params, method, body);
+    }
     // --- overview / vault / documents / proposals（新模块，字段与 host/app.py 对齐）
     if (route === "/api/overview") {
       return jsonResponse({
@@ -1073,6 +1343,7 @@
         entries: demo.vaultEntries
           .filter(
             (v) =>
+              (!params.get("domain") || v.site === params.get("domain")) &&
               (!site || v.site === site) &&
               (!kind || v.kind === kind) &&
               (!status || String(v.status || "active").toLowerCase() === status) &&
@@ -1203,13 +1474,14 @@
           tags: body.tags || [],
           version: 1,
           confidence: body.confidence || "medium",
-          source_run_id: "",
+          source_run_id: body.source_run_id || "",
           created_at: Date.now() / 1000,
           updated_at: Date.now() / 1000,
         };
         demo.documents.unshift(doc);
         return jsonResponse({ document: doc }, 201);
       }
+      const siteFilter = new URLSearchParams(String(path).split("?")[1] || "").get("site");
       const siteCounts = {};
       demo.documents.forEach((d) => {
         const s = d.site || "";
@@ -1217,7 +1489,7 @@
         siteCounts[s] = (siteCounts[s] || 0) + 1;
       });
       return jsonResponse({
-        documents: demo.documents,
+        documents: demo.documents.filter(doc => !siteFilter || doc.site === siteFilter),
         sites: Object.keys(siteCounts).map((site) => ({ site, count: siteCounts[site] })),
       });
     }
@@ -2320,6 +2592,10 @@
         categories: ["approval", "auth", "notification", "vault"],
       });
     }
+    if (seg[1] === "executions") return demoExecutionResponse(seg, method, body);
+    if (seg[1] === "agent" && seg[2] === "runs" && seg[4] === "executions") {
+      return jsonResponse({ items: demoTurns.get(seg[3]) || [] });
+    }
     if (seg[1] === "agent" && seg[2] === "runs" && ["diagnostics", "evidence"].includes(seg[4])) {
       const run = demo.runs.find((entry) => entry.id === seg[3]);
       if (!run) return notFound(route);
@@ -2787,6 +3063,7 @@
       if (method === "DELETE") {
         demo.runs = demo.runs.filter((r) => r.id !== seg[3]);
         demo.analysis.delete(seg[3]);
+        demoTurns.delete(seg[3]);
         return jsonResponse({ ok: true });
       }
       if (method === "PATCH") {

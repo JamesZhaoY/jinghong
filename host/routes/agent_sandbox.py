@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import io
+import json
 import mimetypes
 import os
 import re
@@ -34,6 +35,7 @@ from ..chat_uploads import (
 )
 from ..state_db import redact_secret_values
 
+
 from ..api_models import (
     WorkspaceCleanupPayload,
     AgentStartPayload,
@@ -57,6 +59,37 @@ from ..run_history import (
 # run-service.sh). Static assets must follow that root too, otherwise the Python side comes
 # from the overlay while the UI is still served from the baked-in image copy.
 from ._ctx import AppContext
+
+
+def _delivery_summary(store: Any, run_id: str) -> dict:
+    with store._connect() as conn:
+        rows = conn.execute("""SELECT turn.status, turn.summary_json, review.approved FROM task_executions turn
+            LEFT JOIN task_execution_signoffs review ON review.execution_id=turn.execution_id
+            WHERE turn.run_id=? ORDER BY turn.rowid""", (run_id,)).fetchall()
+    turns = []
+    report = ["# jinghong · 执行摘要 / Execution summary", "",
+              "| # | Status | Checks passed / total | Tools | Failures | Review |",
+              "|---|---|---|---|---|---|"]
+    for index, row in enumerate(rows, 1):
+        summary = json.loads(row["summary_json"])
+        status = row["status"] if row["status"] in {
+            "completed", "validation_failed", "stopped", "error", "running", "waiting_for_human"
+        } else "unknown"
+        metrics = {key: int(summary.get(key, 0)) for key in ("checks", "passed", "tools", "failures", "duration_ms")}
+        review = {1: "accepted", 0: "rejected"}.get(row["approved"], "—")
+        turns.append({"turn": index, "status": status, "review": review, **metrics})
+        report.append(f"| {index} | {status} | {metrics['passed']}/{metrics['checks']} | "
+                      f"{metrics['tools']} | {metrics['failures']} | {review} |")
+    if not rows:
+        report.extend(["", "暂无已索引的轮次。No indexed turns available."])
+    return {
+        "manifest.json": {"schema": 1, "scope": "indexed_turns", "turns": turns},
+        "report.md": "\n".join(report) + "\n",
+        "README.md": ("# jinghong\n\nreport.md 与 manifest.json 为已落盘的轮次摘要，0/0 表示未验收。"
+                      "导出不包含关键帧或原始证据库。分享前请检查工作区、产物和归档告警。\n\n"
+                      "Summaries cover indexed turns only. 0/0 means unchecked. Frames and raw evidence storage "
+                      "are excluded. Inspect workspace files, artifacts and archive warnings before sharing.\n"),
+    }
 
 
 def build_agent_sandbox_router(ctx: AppContext) -> APIRouter:
@@ -451,6 +484,10 @@ def build_agent_sandbox_router(ctx: AppContext) -> APIRouter:
                     })
             except Exception as exc:
                 extra_warnings.append({"path": filename, "reason": f"read_error: {type(exc).__name__}", "size": 0})
+        try:
+            extra.update(await asyncio.to_thread(_delivery_summary, store, rid))
+        except Exception as exc:
+            extra_warnings.append({"path": "report.md", "reason": f"read_error: {type(exc).__name__}", "size": 0})
         zip_bytes, archive_meta = await asyncio.to_thread(
             _build_zip_archive_bytes,
             store.sandbox_root,
@@ -790,6 +827,7 @@ def build_agent_sandbox_router(ctx: AppContext) -> APIRouter:
             return await orchestrator.start_or_continue_run(
                 prompt=payload.prompt,
                 provider_id=payload.provider_id,
+                task_options=payload.task_options,
                 run_id=payload.run_id,
                 folder_id=payload.folder_id,
                 max_steps=payload.max_steps,

@@ -8,10 +8,11 @@ import json
 import time
 from typing import Any
 
-from fastapi import APIRouter, Header, HTTPException, Request
+from fastapi import APIRouter, Header, HTTPException, Request, Response
 
 from ..document_parser import parse_builtin_document
 from ..source_params import inspect_source_parameters
+from ..site_archive import archive_domain, site_archive
 from ..totp import generate_totp
 
 from ..api_models import (
@@ -47,10 +48,18 @@ def build_assets_router(ctx: AppContext) -> APIRouter:
     orchestrator = ctx.orchestrator
     source_runner = ctx.source_runner
 
+    @router.get("/api/site-archive")
+    def archived_sites(response: Response, site: str = "") -> dict:
+        response.headers["Cache-Control"] = "private, no-store"
+        return site_archive(store, site.strip().lower())
+
     # --- Vault (凭据保险库：列表永不返回密文/明文) ---
     @router.get("/api/vault/entries")
-    async def vault_list_entries(site: str = "", kind: str = "", q: str = "", status: str = "") -> dict[str, Any]:
-        return {"entries": store.list_vault_entries(site=site, kind=kind, query=q, status=status)}
+    def vault_list_entries(site: str = "", kind: str = "", q: str = "", status: str = "", domain: str = "") -> dict[str, Any]:
+        entries = store.list_vault_entries(site=site, kind=kind, query=q, status=status)
+        if domain:
+            entries = [entry for entry in entries if archive_domain(entry["site"]) == domain.lower()]
+        return {"entries": entries}
 
     @router.post("/api/vault/entries/batch-delete")
     async def vault_batch_delete(payload: VaultBatchIdsPayload) -> dict[str, Any]:

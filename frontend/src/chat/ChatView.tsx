@@ -1,9 +1,11 @@
 import { tr } from "@/i18n";
-import { useCallback, useEffect, useRef, useState } from "react";
+import { Suspense, useCallback, useEffect, useRef, useState } from "react";
 import { get, listOf } from "@/lib/api";
 import type { Prompt, RunStatus, Usage } from "@/lib/types";
 import { events } from "@/lib/ws";
 import { useDrafts } from "@/stores/drafts";
+import { useTaskOptions, type TaskOptions } from "@/stores/taskOptions";
+import { lazyRetry } from "@/lib/lazyRetry";
 import { useEvents, type RawHistoryWindow } from "@/stores/events";
 import { readEventSeq } from "@/stores/events/parsers";
 import { useRuns } from "@/stores/runs";
@@ -14,6 +16,8 @@ import { Thread } from "./Thread";
 import { Composer } from "./Composer";
 import { EmptyState } from "./EmptyState";
 import { hydrateJournal } from "./toolJournal";
+
+const ExecutionPanel = lazyRetry(() => import("@/executions/ExecutionPanel").then((mod) => ({ default: mod.ExecutionPanel })));
 
 interface History {
   events?: Record<string, unknown>[];
@@ -105,6 +109,9 @@ function RunHistory({ runId }: { runId: string }) {
     ]).then(([data, proposals]) => {
       if (controller.signal.aborted) return;
       const run = data.run ?? data;
+      const policy = (run.usage as { task_policy?: TaskOptions } | undefined)?.task_policy;
+      const { byKey, put } = useTaskOptions.getState();
+      if (policy && (!byKey[runId] || byKey[runId].inherited)) put(runId, { ...byKey[runId], ...policy, inherited: true });
       const history = run.events ?? [];
       const currentStore = useEvents.getState();
       const latestUpdatedAt = Number(run.updated_at ?? metaUpdatedAt) || 0;
@@ -180,6 +187,7 @@ function ChatPane({ runId, paneId, draftKey }: { runId: string; paneId: string; 
       <Thread runId={runId} findOpen={findOpen}>
         {!runId && <EmptyState fill={setText} />}
       </Thread>
+      {runId && <Suspense fallback={null}><ExecutionPanel key={runId} runId={runId} /></Suspense>}
       <Composer runId={runId} draftKey={draftKey} folderId={folderId} text={text} setText={setText} onStart={onStart} />
     </div>
   );

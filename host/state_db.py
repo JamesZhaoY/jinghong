@@ -793,10 +793,17 @@ class HostStateStore(ProvidersMixin, MailMixin, RunsMixin, VaultMixin, SourcesMi
                 self._write_secrets(secrets)
 
     def _init_db(self) -> None:
+        from .executions import init_execution_schema
+        from .knowledge import init_knowledge_schema
+        from .project_service import init_project_schema
+
         with self._lock:
             self._configure_sqlite_journal(self.db_path)
         with self._lock, self._connect() as conn:
             init_host_state_db(conn)
+            init_execution_schema(conn)
+            init_project_schema(conn)
+            init_knowledge_schema(conn)
 
     @staticmethod
     def _insert_audit_in_conn(

@@ -1,5 +1,6 @@
 import { tr } from "@/i18n";
-import { getLocale } from "@/i18n/locale";
+import { bilingual, getLocale } from "@/i18n/locale";
+import { DocumentLifecycle, lifecycleOptions, StatusPill, type Lifecycle } from "@/knowledge/Lifecycle";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { AlertTriangle, Code2, Download, ExternalLink, FilePlus2, KeyRound, MessageSquarePlus, Pencil, RefreshCw, Search, Trash2, Upload } from "lucide-react";
 import { ApiError, del, get, listOf, patch, post } from "@/lib/api";
@@ -19,6 +20,7 @@ interface DocSite {
 }
 
 interface EditorState {
+  source_run_id?: string;
   id: string;
   site: string;
   title: string;
@@ -48,11 +50,20 @@ export function DocsView() {
   const [detail, setDetail] = useState<DocEntry | null>(null);
   const [loading, setLoading] = useState(true);
   const [detailLoading, setDetailLoading] = useState(false);
+  const [detailRevision, setDetailRevision] = useState(0);
   const [error, setError] = useState("");
   const [query, setQuery] = useState("");
+  const [lifecycles, setLifecycles] = useState<Record<string, Lifecycle>>({});
+  const [statusFilter, setStatusFilter] = useState("");
+  const [lifecycleError, setLifecycleError] = useState(false);
+  const loadSeq = useRef(0);
   const [siteFilter, setSiteFilter] = useState("");
   const [siteQuery, setSiteQuery] = useState("");
-  const [editor, setEditor] = useState<EditorState | null>(null);
+  const [editor, setEditor] = useState<EditorState | null>(() => {
+    const draft = useUi.getState().archiveDraft;
+    return draft ? { ...emptyEditor(), ...draft } : null;
+  });
+  useEffect(() => { useUi.setState({ archiveDraft: null }); }, []);
   const [saving, setSaving] = useState(false);
   const [uploadOpen, setUploadOpen] = useState(false);
   const [uploading, setUploading] = useState(false);
@@ -70,6 +81,7 @@ export function DocsView() {
     if (!focusedSiteFilter || focusedSiteFilter.view !== "docs") return;
     const targetSite = focusedSiteFilter.site;
     useUi.getState().clearFocusedSiteFilter();
+    setStatusFilter("");
     setSiteFilter(targetSite);
     setQuery("");
   }, [focusedSiteFilter]);
@@ -78,6 +90,7 @@ export function DocsView() {
     if (!focusedDocId) return;
     const targetId = focusedDocId;
     useUi.getState().clearFocusedDoc();
+    setStatusFilter("");
     const seq = ++focusSeqRef.current;
     pendingSelectRef.current = targetId;
     setSiteFilter("");
@@ -107,6 +120,7 @@ export function DocsView() {
   }, [focusedDocId]);
 
   const load = useCallback(async () => {
+    const sequence = ++loadSeq.current;
     setLoading(true);
     setError("");
     try {
@@ -114,9 +128,13 @@ export function DocsView() {
       if (siteFilter) params.set("site", siteFilter);
       if (query.trim()) params.set("q", query.trim());
       const qs = params.toString();
-      const data = await get<{ documents?: DocEntry[]; sites?: DocSite[] }>(
-        `/api/documents${qs ? `?${qs}` : ""}`
-      );
+      const [data, lifecycleData] = await Promise.all([
+        get<{ documents?: DocEntry[]; sites?: DocSite[] }>(`/api/documents${qs ? `?${qs}` : ""}`),
+        get<{ documents?: Lifecycle[] }>("/api/knowledge/documents").catch(() => null),
+      ]);
+      if (sequence !== loadSeq.current) return;
+      setLifecycleError(!lifecycleData);
+      setLifecycles(Object.fromEntries((lifecycleData?.documents ?? []).map((item) => [item.id, item])));
       const list = listOf<DocEntry>(data, ["documents", "items"]);
       setDocs(list);
       setSites(listOf<DocSite>(data, ["sites"]) || []);
@@ -128,9 +146,9 @@ export function DocsView() {
         setSelectedId((cur) => (cur && list.some((d) => d.id === cur) ? cur : list[0]?.id ?? ""));
       }
     } catch (err) {
-      setError(err instanceof ApiError ? err.detail : tr("文档列表读取失败"));
+      if (sequence === loadSeq.current) setError(err instanceof ApiError ? err.detail : tr("文档列表读取失败"));
     } finally {
-      setLoading(false);
+      if (sequence === loadSeq.current) setLoading(false);
     }
   }, [query, siteFilter]);
 
@@ -140,11 +158,12 @@ export function DocsView() {
   }, [load, query]);
 
   useEffect(() => {
+    const seq = ++reqSeq.current;
     if (!selectedId) {
       setDetail(null);
+      setDetailLoading(false);
       return;
     }
-    const seq = ++reqSeq.current;
     setDetailLoading(true);
     get<{ document?: DocEntry }>(`/api/documents/${encodeURIComponent(selectedId)}`)
       .then((data) => {
@@ -152,6 +171,7 @@ export function DocsView() {
       })
       .catch((err) => {
         if (seq !== reqSeq.current) return;
+        setDetail(null);
         if (err instanceof ApiError && err.status === 404) {
           toast(tr("该文档不存在或已被删除"), true);
         } else {
@@ -161,7 +181,18 @@ export function DocsView() {
       .finally(() => {
         if (seq === reqSeq.current) setDetailLoading(false);
       });
-  }, [selectedId]);
+  }, [selectedId, detailRevision]);
+
+  const visibleDocs = useMemo(() => docs.filter((doc) => {
+    const item = lifecycles[doc.id];
+    return !statusFilter || (item?.tracked ? item.status : "unmanaged") === statusFilter;
+  }), [docs, lifecycles, statusFilter]);
+
+  useEffect(() => {
+    if (!loading && statusFilter) {
+      setSelectedId((current) => visibleDocs.some((doc) => doc.id === current) ? current : visibleDocs[0]?.id ?? "");
+    }
+  }, [visibleDocs, loading, statusFilter]);
 
   const filteredSites = useMemo(() => {
     const q = siteQuery.trim().toLowerCase();
@@ -219,11 +250,13 @@ export function DocsView() {
         title: cleanTitle,
         summary: cleanSummary,
         body_md: editor.body_md,
+        source_run_id: editor.source_run_id,
         tags,
         confidence: editor.confidence,
       };
       if (editor.id) {
-        await patch(`/api/documents/${encodeURIComponent(editor.id)}`, body);
+        const result = await patch<{ document?: DocEntry }>(`/api/documents/${encodeURIComponent(editor.id)}`, body);
+        if (result.document) setDetail(result.document);
         toast(tr("文档已更新"));
         setEditor(null);
         await load();
@@ -231,6 +264,7 @@ export function DocsView() {
       } else {
         const data = await post<{ document?: DocEntry }>("/api/documents", body);
         toast(tr("文档已创建"));
+        setStatusFilter("");
         setEditor(null);
         await load();
         if (data?.document?.id) setSelectedId(data.document.id);
@@ -299,6 +333,7 @@ export function DocsView() {
       });
       const targetSite = String(res?.site || res?.document?.site || "");
       const docId = String(res?.document?.id || "");
+      setStatusFilter("");
       setUploadOpen(false);
       setUploadError("");
       if (docId) pendingSelectRef.current = docId;
@@ -426,7 +461,7 @@ export function DocsView() {
             <FilePlus2 size={13} strokeWidth={1.7} />
             {tr("从模板新建")}
           </Button>
-          <IconButton label={tr("刷新文档列表")} onClick={load}>
+          <IconButton label={tr("刷新文档列表")} onClick={() => { void load(); setDetailRevision((value) => value + 1); }}>
             <RefreshCw size={14} strokeWidth={1.7} />
           </IconButton>
         </div>
@@ -453,13 +488,18 @@ export function DocsView() {
                   aria-label={tr("搜索文档")}
                 />
               </label>
+              <Select className="mt-1.5 w-full" size="xs" value={statusFilter} onChange={setStatusFilter}
+                options={[{ value: "", label: bilingual("全部状态", "All statuses") }, ...lifecycleOptions()]}
+                ariaLabel={bilingual("筛选文档状态", "Filter document status")} />
+              {lifecycleError && <p className="mt-1 text-[10px] text-amber">{bilingual("生命周期暂不可用", "Lifecycle unavailable")}</p>}
             </div>
             <div className="min-h-0 flex-1 overflow-auto">
               {loading && <p className="p-3 text-[11px] text-tx3">{tr("正在读取文档…")}</p>}
+              {!loading && !visibleDocs.length && !!docs.length && <p className="p-3 text-[11px] text-tx3">{bilingual("无匹配文档", "No matching documents")}</p>}
               {!loading && !docs.length && (
                 <EmptyState title={tr("还没有文档")} desc={tr("点击「从模板新建」开始记录站点研究结论。")} />
               )}
-              {docs.map((doc) => (
+              {visibleDocs.map((doc) => (
                 <button
                   key={doc.id}
                   type="button"
@@ -473,6 +513,7 @@ export function DocsView() {
                     <span className="truncate">{doc.site || tr("未标站点")}</span>
                     <span>·</span>
                     <span>v{doc.version}</span>
+                    {lifecycles[doc.id]?.tracked && <StatusPill item={lifecycles[doc.id]} />}
                     <span className="ml-auto font-mono">{fmtDay(doc.updated_at)}</span>
                   </span>
                 </button>
@@ -507,6 +548,8 @@ export function DocsView() {
                 </div>
                 <div className="min-h-0 flex-1 overflow-auto">
                   <div className="mx-auto w-full max-w-[780px] px-3 pt-3 sm:px-5">
+                    {lifecycles[detail.id] && <DocumentLifecycle item={lifecycles[detail.id]} document={detail}
+                      onSaved={(item) => setLifecycles((current) => ({ ...current, [item.id]: item }))} />}
                     <DocEvidencePanel key={detail.id} docId={detail.id} />
                   </div>
                   <article className="mx-auto w-full max-w-[780px] px-3 py-4 text-[12.5px] leading-[1.75] text-tx sm:px-5">

@@ -10,7 +10,7 @@ import { useUpdate } from "@/stores/update";
 import { useGlobalHotkeys } from "./useHotkeys";
 import { viewNames, views } from "./navigation";
 
-const MOBILE_PRIMARY: ViewName[] = ["home", "chat", "vault", "docs"];
+const MOBILE_PRIMARY: ViewName[] = ["home", "chat", "space", "docs"];
 
 export function Rail() {
   const view = useUi((s) => s.view);

@@ -48,6 +48,7 @@ interface UiState {
   clearFocusedTool: () => void;
   clearInspectorTabRequest: () => void;
   focusedDocId: string;
+  archiveDraft: { site: string; title: string; body_md: string; source_run_id: string } | null;
   focusedSourceId: string;
   focusedProposalId: string;
   focusedSiteFilter: { view: "docs" | "vault" | "sources"; site: string; seq: number } | null;
@@ -62,7 +63,7 @@ interface UiState {
   clearFocusedDoc: () => void;
   clearFocusedSource: () => void;
   clearFocusedVault: () => void;
-  settingsTab: "providers" | "proxies" | "runtimes" | "notifications" | "watchdog" | "audit" | "account";
+  settingsTab: "providers" | "proxies" | "runtimes" | "notifications" | "watchdog" | "audit" | "account" | "skills";
   setView: (v: ViewName) => void;
   toggleTheme: () => void;
   setMotion: (m: MotionMode) => void;
@@ -256,6 +257,7 @@ export const useUi = create<UiState>((set, get) => ({
     set({ evidenceQuoteRequest: null });
   },
   focusedDocId: "",
+  archiveDraft: null,
   focusedSourceId: "",
   focusedProposalId: "",
   focusedSiteFilter: null,

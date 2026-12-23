@@ -52,7 +52,7 @@ VIEW_LABELS: dict[str, str] = {
     "mail": "邮箱管理",
     "settings": "系统设置",
 }
-MOBILE_PRIMARY = {"home", "chat", "vault", "docs"}
+MOBILE_PRIMARY = {"home", "chat", "space", "docs"}
 VIEWPORTS: dict[str, dict[str, int]] = {
     "desktop": {"width": 1440, "height": 900},
     "mobile": {"width": 390, "height": 844},
