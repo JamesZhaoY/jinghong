@@ -17,6 +17,8 @@ from .state_common import (
     _EMAIL_BASIC_RE,
     mask_secret,
     normalize_icloud_prime_url,
+    normalize_proxy_chain_mode,
+    normalize_proxy_chain_url,
     parse_api_keys,
     parse_proxy_pool_line,
     validate_icloud_prime_token,
@@ -305,7 +307,7 @@ class ProvidersMixin:
                             parsed["kind"],
                             parsed["protocol"],
                             parsed["label"],
-                            parsed["masked"],
+                            re.sub(r"^([a-z0-9]+://).*@", r"\1***@", parsed["masked"]),
                             region_default or "any",
                             now,
                         ),
@@ -321,6 +323,7 @@ class ProvidersMixin:
         out = []
         for r in rows:
             d = dict(r)
+            d["masked_value"] = re.sub(r"^([a-z0-9]+://).*@", r"\1***@", d.get("masked_value") or "")
             if not d.get("protocol"):
                 d["protocol"] = "socks5h" if d.get("kind") == "ghostproxies_key" else "http"
             out.append(d)
@@ -424,8 +427,8 @@ class ProvidersMixin:
                     status = ?,
                     quota_remaining_gb = COALESCE(?, quota_remaining_gb),
                     plan_name = CASE WHEN ? != '' THEN ? ELSE plan_name END,
-                    last_exit_ip = CASE WHEN ? != '' THEN ? ELSE last_exit_ip END,
-                    last_country = CASE WHEN ? != '' THEN ? ELSE last_country END,
+                    last_exit_ip = CASE WHEN ? != '' OR ? = 'geo_unavailable' THEN ? ELSE last_exit_ip END,
+                    last_country = CASE WHEN ? != '' OR ? = 'geo_unavailable' THEN ? ELSE last_country END,
                     last_latency_ms = COALESCE(?, last_latency_ms),
                     last_error = ?,
                     checked_at = ?
@@ -437,8 +440,10 @@ class ProvidersMixin:
                     plan_name,
                     plan_name,
                     last_exit_ip,
+                    last_error,
                     last_exit_ip,
                     last_country,
+                    last_error,
                     last_country,
                     last_latency_ms,
                     last_error[:300],
@@ -670,6 +675,8 @@ class ProvidersMixin:
             "default_proxy_region": "any",
             "default_proxy_protocol": "socks5h",
             "proxy_rotation_strategy": "round_robin",
+            "proxy_chain_mode": "auto",
+            "proxy_chain_url": "",
             "block_heavy_media_default": False,
             "yescaptcha_api_base": YESCAPTCHA_DEFAULT_API_BASE,
             "default_max_steps_per_run": 0,
@@ -802,6 +809,10 @@ class ProvidersMixin:
             ):
                 if k in patch:
                     cur[k] = patch[k]
+            if "proxy_chain_mode" in patch:
+                cur["proxy_chain_mode"] = normalize_proxy_chain_mode(patch["proxy_chain_mode"])
+            if "proxy_chain_url" in patch:
+                cur["proxy_chain_url"] = normalize_proxy_chain_url(patch["proxy_chain_url"])
             if "icloud_prime_url" in patch:
                 cur["icloud_prime_url"] = new_prime_url
             if "yescaptcha_api_base" in patch:

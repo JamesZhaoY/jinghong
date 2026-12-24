@@ -767,14 +767,35 @@ def test_reasoning_effort_mapping_and_persistence(tmp_path: Path) -> None:
                 {"id": "m-top", "reasoning_efforts": ["minimal", "medium", "xhigh"]},
                 {"id": "m-cap", "capabilities": {"reasoning_effort": {"values": ["none", "low", "max"]}}},
                 {"id": "m-bool-only", "capabilities": {"reasoning": True}},
+                {
+                    "id": "m-param-only",
+                    "supported_parameters": ["max_tokens", "tools", "reasoning_effort"],
+                    "reasoning": {"efforts": None, "supported_efforts": None},
+                },
+                {
+                    "id": "m-disabled",
+                    "capabilities": {"reasoning": False},
+                    "reasoning": {"supported": False},
+                },
+                {"id": "m-gemini-think", "thinkingSupported": True},
             ]
         }
     )
     by_id = {m["id"]: m for m in extracted}
     assert "reasoning_efforts" not in by_id["m-plain"]
+    assert "reasoning_effort_supported" not in by_id["m-plain"]
     assert "reasoning_efforts" not in by_id["m-bool-only"]
+    assert by_id["m-bool-only"]["reasoning_effort_supported"] is True
+    assert "reasoning_efforts" not in by_id["m-param-only"]
+    assert by_id["m-param-only"]["reasoning_effort_supported"] is True
+    assert "reasoning_efforts" not in by_id["m-disabled"]
+    assert "reasoning_effort_supported" not in by_id["m-disabled"]
+    assert "reasoning_efforts" not in by_id["m-gemini-think"]
+    assert by_id["m-gemini-think"]["reasoning_effort_supported"] is True
     assert by_id["m-top"]["reasoning_efforts"] == ["minimal", "medium", "xhigh"]
+    assert by_id["m-top"]["reasoning_effort_supported"] is True
     assert by_id["m-cap"]["reasoning_efforts"] == ["none", "low", "max"]
+    assert by_id["m-cap"]["reasoning_effort_supported"] is True
 
     # High / custom provider-returned effort maps cleanly per protocol (and clamps Anthropic budget < max_tokens).
     _, _, b_chat_hi = gw._build_openai_chat_request({**base_prov, "protocol": "openai_chat", "reasoning_effort": "xhigh"}, "s", [{"role": "user", "content": "hi"}], [], stream=False)
@@ -807,6 +828,21 @@ def test_reasoning_effort_mapping_and_persistence(tmp_path: Path) -> None:
     reloaded = store.get_provider(saved["id"])
     assert reloaded["reasoning_effort"] == "xhigh"
     assert reloaded["reasoning_efforts"] == ["minimal", "medium", "xhigh"]
+    # Manual effort token is permitted when provider did not advertise an explicit enum list.
+    manual_saved = store.upsert_provider(
+        name="ManualReasoner",
+        protocol="openai_chat",
+        base_url="https://mock.llm.local/v1",
+        model="grok-4.6",
+        api_key="sk-test-1234567890",
+        reasoning_effort="HIGH",
+        reasoning_efforts=[],
+    )
+    assert manual_saved["reasoning_effort"] == "high"
+    assert manual_saved["reasoning_efforts"] == []
+    manual_reloaded = store.get_provider(manual_saved["id"])
+    assert manual_reloaded["reasoning_effort"] == "high"
+    assert manual_reloaded["reasoning_efforts"] == []
     # Reject option not advertised by provider.
     with pytest.raises(ValueError):
         store.upsert_provider(
@@ -826,3 +862,85 @@ def test_reasoning_effort_mapping_and_persistence(tmp_path: Path) -> None:
             model="m",
             reasoning_effort="bad value!",
         )
+
+
+@pytest.mark.asyncio
+async def test_orchestrator_per_run_reasoning_effort_override(tmp_path: Path) -> None:
+    from host.agent_orchestrator import AgentOrchestrator
+    from host.docker_manager import DockerSandboxManager
+    from host.llm_gateway import NormalizedLLMResponse
+
+    store = HostStateStore(data_dir=tmp_path)
+    prov_enum = store.upsert_provider(
+        name="EnumModel",
+        protocol="openai_chat",
+        base_url="https://mock.llm.local/v1",
+        model="deepseek-r",
+        api_key="sk-test-1234567890",
+        reasoning_effort="low",
+        reasoning_efforts=["low", "medium", "high"],
+    )
+    prov_free = store.upsert_provider(
+        name="FreeModel",
+        protocol="openai_chat",
+        base_url="https://mock.llm.local/v1",
+        model="grok-x",
+        api_key="sk-test-1234567890",
+        reasoning_effort="",
+        reasoning_efforts=[],
+    )
+
+    gw = UnifiedLLMGateway()
+    seen_efforts: list[str] = []
+
+    async def fake_stream_complete(provider, **kwargs):
+        seen_efforts.append(str(provider.get("reasoning_effort") or ""))
+        return NormalizedLLMResponse(content="done", reasoning="", tool_calls=[], usage={})
+
+    gw.stream_complete = fake_stream_complete  # type: ignore[method-assign]
+    orch = AgentOrchestrator(
+        store=store,
+        docker_mgr=DockerSandboxManager(store),
+        mail_gw=MagicMock(),
+        llm_gw=gw,
+        event_broadcaster=lambda *a, **kw: None,
+    )
+
+    # 1. Explicit chat selection overrides provider's stored value ("low" -> "high").
+    r1 = await orch.start_or_continue_run(
+        prompt="step 1",
+        provider_id=prov_enum["id"],
+        reasoning_effort="high",
+    )
+    assert r1["reasoning_effort"] == "high"
+    await orch.active_runs[r1["run_id"]].task
+    assert seen_efforts[-1] == "high"
+
+    # 2. Explicit "" ("默认") overrides provider's stored value ("low" -> "").
+    r2 = await orch.start_or_continue_run(
+        prompt="step 2",
+        run_id=r1["run_id"],
+        provider_id=prov_enum["id"],
+        reasoning_effort="",
+    )
+    assert r2["reasoning_effort"] == ""
+    await orch.active_runs[r2["run_id"]].task
+    assert seen_efforts[-1] == ""
+
+    # 3. Unadvertised effort is rejected when provider declared an explicit list.
+    with pytest.raises(ValueError):
+        await orch.start_or_continue_run(
+            prompt="bad effort",
+            provider_id=prov_enum["id"],
+            reasoning_effort="ultra",
+        )
+
+    # 4. Custom effort token works when provider declared no preset list.
+    r3 = await orch.start_or_continue_run(
+        prompt="custom effort",
+        provider_id=prov_free["id"],
+        reasoning_effort="xhigh",
+    )
+    assert r3["reasoning_effort"] == "xhigh"
+    await orch.active_runs[r3["run_id"]].task
+    assert seen_efforts[-1] == "xhigh"

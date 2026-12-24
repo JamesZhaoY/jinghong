@@ -16,6 +16,7 @@ from typing import Any
 
 import httpx
 
+from .state_common import to_container_proxy_url
 from .state_db import PROJECT_ROOT, HostStateStore
 
 _ORIG_HTTPX_ASYNC_CLIENT = httpx.AsyncClient
@@ -257,7 +258,18 @@ class DockerSandboxManager:
         )
 
     # --- GhostProxies Verification & Slot Allocation ---
-    async def check_proxy_entry(self, proxy_id: str, slot_id: int = 16) -> dict[str, Any]:
+    async def check_proxy_entry(self, proxy_id: str, slot_id: int | None = None) -> dict[str, Any]:
+        if slot_id is not None:
+            return await self._check_on_slot(proxy_id, slot_id)
+        slots = await self._health_check_slots(1)
+        if not slots:
+            return {"ok": False, "error": "no_free_slot"}
+        try:
+            return await self._check_on_slot(proxy_id, slots[0])
+        finally:
+            self._reserved_slots.discard(slots[0])
+
+    async def _check_on_slot(self, proxy_id: str, slot_id: int) -> dict[str, Any]:
         """Validate a GhostProxies `gp_*` key (`/api/stats` + `:1080` SOCKS5h exit IP) or custom proxy URL."""
         entry, secret = self.store.get_proxy_secret(proxy_id)
         if not entry or not secret:
@@ -294,12 +306,10 @@ class DockerSandboxManager:
             else secret
         )
         # Convert host localhost proxy references (e.g. 127.0.0.1:7897 Clash) so container gateway can reach host
-        upstream_for_container = (
-            upstream_url.replace("://127.0.0.1:", "://host.docker.internal:")
-            .replace("://localhost:", "://host.docker.internal:")
-            .replace("@127.0.0.1:", "@host.docker.internal:")
-            .replace("@localhost:", "@host.docker.internal:")
-        )
+        upstream_for_container = to_container_proxy_url(upstream_url)
+        settings = self.store.get_settings()
+        via_mode = str(settings.get("proxy_chain_mode") or "auto")
+        via_url = to_container_proxy_url(str(settings.get("proxy_chain_url") or ""))
 
         try:
             await self.gateway_request(
@@ -308,6 +318,8 @@ class DockerSandboxManager:
                 json_body={
                     "mode": "ghostproxies" if entry["kind"] == "ghostproxies_key" else "custom_proxy",
                     "upstream_url": upstream_for_container,
+                    "via_proxy_mode": via_mode,
+                    "via_proxy_url": via_url,
                     "label": f"healthcheck:{entry['label']}",
                     "region": entry["region_default"],
                     "key_id": proxy_id,
@@ -318,6 +330,8 @@ class DockerSandboxManager:
             )
             probe_res = await self.gateway_request("POST", f"slots/{slot_id}/probe", timeout=20.0)
             geo = probe_res.get("geo_profile", {})
+            slot_meta = probe_res.get("slot") or {}
+            warning = "geo_unavailable" if geo.get("geo_available") is False else ""
             self.store.update_proxy_health(
                 proxy_id,
                 status="active",
@@ -326,26 +340,36 @@ class DockerSandboxManager:
                 last_exit_ip=geo.get("ip", ""),
                 last_country=geo.get("country_code", ""),
                 last_latency_ms=geo.get("latency_ms"),
-                last_error="",
+                last_error=warning,
             )
-            await self.gateway_request("POST", f"slots/{slot_id}/release", timeout=10.0)
-            return {"ok": True, "geo_profile": geo, "quota_remaining_gb": quota_gb, "plan": plan_name}
-        except Exception as exc:
-            err = str(exc)
-            # Keep status active-warning if /api/stats succeeded (gateway sync lag tolerance)
-            st_flag = "active" if (quota_gb is not None and quota_gb > 0) else "error"
-            self.store.update_proxy_health(
-                proxy_id,
-                status=st_flag,
-                quota_remaining_gb=quota_gb,
-                plan_name=plan_name,
-                last_error=err,
-            )
-            try:
+            return {
+                "ok": True,
+                "geo_profile": geo,
+                "quota_remaining_gb": quota_gb,
+                "plan": plan_name,
+                "warning": warning,
+                "latency_ms": geo.get("latency_ms"),
+                "chained": bool(slot_meta.get("chained")),
+                "masked_via_proxy": str(slot_meta.get("masked_via_proxy") or ""),
+            }
+        except (RuntimeError, httpx.HTTPError, TimeoutError) as exc:
+            code = str(exc).rsplit(": ", 1)[-1]
+            allowed = {
+                "dns_failed", "timeout", "auth_required", "handshake_closed", "connection_refused",
+                "handshake_rejected", "handshake_failed", "virtual_dns", "policy_blocked", "tls_failed",
+                "slot_changed", "connection_failed",
+                "via_unreachable", "via_timeout", "via_auth_required", "via_handshake_failed",
+            }
+            if isinstance(exc, (httpx.TimeoutException, TimeoutError)):
+                code = "timeout"
+            if code not in allowed:
+                code = "probe_failed"
+            self.store.update_proxy_health(proxy_id, status="error", quota_remaining_gb=quota_gb,
+                                           plan_name=plan_name, last_error=code)
+            return {"ok": False, "error": code, "quota_remaining_gb": quota_gb}
+        finally:
+            with contextlib.suppress(Exception):
                 await self.gateway_request("POST", f"slots/{slot_id}/release", timeout=5.0)
-            except Exception:
-                pass
-            return {"ok": False, "error": err, "quota_remaining_gb": quota_gb}
 
     async def allocate_working_slot(
         self,
@@ -379,18 +403,17 @@ class DockerSandboxManager:
                 if mode == "ghostproxies"
                 else secret
             )
-            upstream_url = (
-                raw_upstream.replace("://127.0.0.1:", "://host.docker.internal:")
-                .replace("://localhost:", "://host.docker.internal:")
-                .replace("@127.0.0.1:", "@host.docker.internal:")
-                .replace("@localhost:", "@host.docker.internal:")
-            )
+            upstream_url = to_container_proxy_url(raw_upstream)
+            via_mode = str(settings.get("proxy_chain_mode") or "auto")
+            via_url = to_container_proxy_url(str(settings.get("proxy_chain_url") or ""))
             res = await self.gateway_request(
                 "POST",
                 f"slots/{slot_id}/configure",
                 json_body={
                     "mode": mode,
                     "upstream_url": upstream_url,
+                    "via_proxy_mode": via_mode,
+                    "via_proxy_url": via_url,
                     "label": entry["label"],
                     "region": reg,
                     "session_id": sid,
@@ -409,7 +432,7 @@ class DockerSandboxManager:
                     last_exit_ip=geo.get("ip", ""),
                     last_country=geo.get("country_code", ""),
                     last_latency_ms=geo.get("latency_ms"),
-                    last_error="",
+                    last_error="geo_unavailable" if geo.get("geo_available") is False else "",
                 )
             return res
 
@@ -439,20 +462,15 @@ class DockerSandboxManager:
 
     async def _slots_in_use(self, total_slots: int = 16) -> set[int]:
         """Proxy slots currently bound to a live session, active browser, or reserved execution."""
-        used: set[int] = set(self._reserved_slots)
+        busy = set(range(1, total_slots + 1))
         try:
             res = await self.gateway_request("GET", "slots", timeout=4.0)
         except Exception:
-            return used
+            return busy
         for slot in res.get("slots", []):
-            try:
-                sid = int(slot.get("slot_id"))
-            except (TypeError, ValueError):
-                continue
-            mode = str(slot.get("mode") or "disabled")
-            if slot.get("session_id") or mode not in ("", "disabled", "off"):
-                used.add(sid)
-        return used
+            if not slot.get("session_id") and slot.get("mode") == "disabled":
+                busy.discard(slot.get("slot_id"))
+        return busy | self._reserved_slots
 
     async def reserve_free_slot(self, *, max_slot: int = 15) -> int:
         """Reserve an idle, disabled proxy slot without ever hijacking an active slot."""
@@ -501,10 +519,7 @@ class DockerSandboxManager:
         async with self._slot_lock:
             busy = await self._slots_in_use(total_slots)
             spare = [sid for sid in range(total_slots, 0, -1) if sid not in busy]
-            if not spare:
-                chosen = [total_slots] if total_slots not in self._reserved_slots else []
-            else:
-                chosen = spare[: max(1, min(concurrency, total_slots))]
+            chosen = spare[: max(1, min(concurrency, total_slots))]
             for sid in chosen:
                 self._reserved_slots.add(sid)
             return chosen

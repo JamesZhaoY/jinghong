@@ -29,6 +29,77 @@ VAULT_NONCE_LEN = 16
 
 
 SUPPORTED_PROXY_PROTOCOLS = ("http", "https", "socks5", "socks5h", "socks4", "socks4a")
+PROXY_CHAIN_MODES = ("auto", "always", "off")
+_PROXY_CHAIN_BLOCKED_HOSTS = frozenset(
+    {
+        "sandbox",
+        "proxy-gateway",
+        "jinghong-sandbox",
+        "jinghong-gateway",
+        "jinghong-web",
+        "autoworkbench-sandbox",
+        "autoworkbench-gateway",
+        "metadata.google.internal",
+    }
+)
+
+
+def normalize_proxy_chain_mode(raw: Any) -> str:
+    mode = str(raw or "auto").strip().lower()
+    if mode not in PROXY_CHAIN_MODES:
+        raise ValueError(f"无效的链式代理模式：{raw}（仅支持 auto / always / off）")
+    return mode
+
+
+def normalize_proxy_chain_url(raw: Any) -> str:
+    """Validate an optional Hop-1 local relay URL (empty string uses auto-detected host port)."""
+    text = str(raw or "").strip()
+    if not text:
+        return ""
+    if "://" not in text:
+        text = f"http://{text}"
+    if len(text) > 512 or any(ord(ch) < 32 or ch.isspace() for ch in text):
+        raise ValueError("前置代理地址包含非法空白或控制字符")
+    try:
+        parsed = urllib.parse.urlsplit(text)
+    except ValueError as exc:
+        raise ValueError("前置代理地址格式无效") from exc
+    scheme = (parsed.scheme or "").lower()
+    if scheme not in SUPPORTED_PROXY_PROTOCOLS:
+        raise ValueError("前置代理协议仅支持 http / https / socks5 / socks5h / socks4 / socks4a")
+    host = (parsed.hostname or "").strip().strip("[]").lower().rstrip(".")
+    if not host:
+        raise ValueError("前置代理缺少主机名")
+    if host in _PROXY_CHAIN_BLOCKED_HOSTS:
+        raise ValueError(f"禁止将容器内部服务 {host} 设为前置代理")
+    try:
+        port = parsed.port
+    except ValueError as exc:
+        raise ValueError("前置代理端口无效") from exc
+    if port is None or not (1 <= port <= 65535):
+        raise ValueError("前置代理必须指定有效端口（1-65535）")
+    return text
+
+
+def to_container_proxy_url(raw: str) -> str:
+    """Rewrite localhost/127.0.0.1/::1 hostnames to host.docker.internal for container dialing."""
+    text = str(raw or "").strip()
+    if not text:
+        return ""
+    parsed = urllib.parse.urlsplit(text)
+    host = (parsed.hostname or "").strip().strip("[]").lower()
+    if host not in ("127.0.0.1", "localhost", "::1", "localhost.localdomain"):
+        return text
+    userinfo = ""
+    if parsed.username is not None:
+        userinfo = parsed.username
+        if parsed.password is not None:
+            userinfo = f"{userinfo}:{parsed.password}"
+        userinfo = f"{userinfo}@"
+    netloc = f"{userinfo}host.docker.internal"
+    if parsed.port is not None:
+        netloc = f"{netloc}:{parsed.port}"
+    return urllib.parse.urlunsplit((parsed.scheme, netloc, parsed.path, parsed.query, parsed.fragment))
 _UUID_CLIENT_RE = re.compile(r"^[a-f\d]{8}-(?:[a-f\d]{4}-){3}[a-f\d]{12}$", re.IGNORECASE)
 _EMAIL_BASIC_RE = re.compile(r"^[^\s@]+@[^\s@]+\.[^\s@]+$")
 

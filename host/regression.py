@@ -56,12 +56,6 @@ def check_due(store: Any, *, now: float | None = None) -> int:
 def build_regression_router(ctx: AppContext) -> APIRouter:
     router = APIRouter(prefix="/api")
     store = ctx.store
-    with store._connect() as conn:
-        conn.execute("""CREATE TABLE IF NOT EXISTS regression_monitors (
-            run_id TEXT PRIMARY KEY REFERENCES agent_runs(id) ON DELETE CASCADE,
-            baseline_id TEXT NOT NULL, minutes INTEGER NOT NULL, next_at REAL NOT NULL,
-            checked_at REAL, state TEXT NOT NULL DEFAULT 'waiting', issues TEXT NOT NULL DEFAULT '[]',
-            execution_id TEXT NOT NULL DEFAULT '')""")
 
     @router.get("/agent/runs/{run_id}/regression")
     def get_monitor(run_id: str) -> dict:

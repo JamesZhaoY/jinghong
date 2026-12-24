@@ -1,5 +1,6 @@
 import { tr } from "@/i18n";
 import { useLocale } from "@/i18n/locale";
+import { NetworkPanel, networkMessage } from "./NetworkPanel";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Eraser, Filter, Gauge, Plus, RefreshCw, Search, ShieldAlert, Trash2 } from "lucide-react";
 import { Button, EmptyState, IconButton, Input, Panel, Pill, Segment, Select, Textarea } from "@/components/ui/primitives";
@@ -235,7 +236,9 @@ export function ProxiesTab() {
     setCheckingId(id);
     try {
       const res = await checkOne(id);
-      toast(res.ok ? tr("可用{0}", res.latency_ms ? ` · ${Math.round(res.latency_ms)}ms` : "") : res.error || tr("不可用"), !res.ok);
+      const message = res.ok ? (res.warning ? networkMessage(res.warning) : tr("可用{0}", "")) : networkMessage(res.error || "");
+      const chainTag = res.ok && res.chained ? ` · ${tr("链式")}` : "";
+      toast(message + (res.latency_ms != null ? ` · ${Math.round(res.latency_ms)} ms` : "") + chainTag, !res.ok);
       await load();
     } catch (err) {
       toast(err instanceof Error ? err.message : tr("测活失败"), true);
@@ -303,6 +306,12 @@ export function ProxiesTab() {
 
   return (
     <div className="flex flex-col gap-2.5">
+      <NetworkPanel prepare={url => {
+        setRawText(url);
+        setProtocol("http");
+        setRegion("any");
+        setImportOpen(true);
+      }} />
       <Panel
         title={tr("代理池")}
         extra={
@@ -403,6 +412,11 @@ export function ProxiesTab() {
                     } ${hasErrs ? "cursor-pointer" : "cursor-default"}`}
                   >
                     <span>{sid}</span>
+                    {s.chained ? (
+                      <span className="text-accent" title={s.masked_via_proxy || undefined}>
+                        · {tr("链式")}
+                      </span>
+                    ) : null}
                     {s.exit_ip ? <span className="text-tx3">· {s.exit_ip}</span> : null}
                     {avgMs !== null ? <span className="text-teal">· {avgMs}ms</span> : null}
                     {fails > 0 ? <span className="text-danger">· ✕{fails}</span> : null}
@@ -534,6 +548,7 @@ export function ProxiesTab() {
                       <div className="truncate font-mono text-[9px] text-tx3" title={row.masked_value}>
                         {row.masked_value}
                       </div>
+                      {row.last_error && <div className="mt-0.5 break-words text-[10px] text-amber">{networkMessage(row.last_error)}</div>}
                     </td>
                     <td className="px-2 py-1.5">
                       <Pill tone="idle">{row.protocol || row.kind || "—"}</Pill>
@@ -555,7 +570,7 @@ export function ProxiesTab() {
                         <IconButton
                           label={tr("测活 {0}", row.label || row.id)}
                           onClick={() => void doCheckOne(row.id)}
-                          disabled={checkingId === row.id}
+                          disabled={!!checkingId || Boolean(batch?.running)}
                         >
                           <Gauge
                             size={13}

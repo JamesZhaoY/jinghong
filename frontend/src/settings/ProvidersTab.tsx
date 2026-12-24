@@ -342,6 +342,7 @@ export function ProvidersTab() {
     try {
       const saved = await saveProvider({
         ...form,
+        reasoning_effort: "",
         api_key: parsedKeys[0] ?? "",
         api_keys: parsedKeys,
         context_window: Math.max(0, Math.floor(ctxVal)),
@@ -479,7 +480,8 @@ export function ProvidersTab() {
     } else {
       setCtxWindowDraft("");
     }
-    const nextEffort = efforts.includes(String(form.reasoning_effort ?? "")) ? String(form.reasoning_effort ?? "") : "";
+    const currentEffort = String(form.reasoning_effort ?? "").trim().toLowerCase();
+    const nextEffort = efforts.includes(currentEffort) ? currentEffort : "";
     setForm({
       ...form,
       model,
@@ -516,16 +518,19 @@ export function ProvidersTab() {
           setForm((current) => ({ ...current, context_window: matched.context_window! }));
         }
         const efforts = matched.reasoning_efforts ?? [];
-        setForm((current) => ({
-          ...current,
-          reasoning_efforts: efforts,
-          reasoning_effort:
-            efforts.length === 0
-              ? String(current.reasoning_effort ?? "")
-              : efforts.includes(String(current.reasoning_effort ?? ""))
-                ? String(current.reasoning_effort ?? "")
-                : "",
-        }));
+        setForm((current) => {
+          const currentEffort = String(current.reasoning_effort ?? "").trim().toLowerCase();
+          return {
+            ...current,
+            reasoning_efforts: efforts,
+            reasoning_effort:
+              efforts.length === 0
+                ? currentEffort
+                : efforts.includes(currentEffort)
+                  ? currentEffort
+                  : "",
+          };
+        });
       }
       toast(tr("拉到 {0} 个模型", catalog.length));
     } catch (err) {
@@ -662,15 +667,19 @@ export function ProvidersTab() {
                   <div className="truncate">{row.model}</div>
                   {(() => {
                     const effWin = row.context_window && row.context_window > 0 ? row.context_window : row.resolved_context_window;
-                    if (!effWin) return null;
+                    const efforts = row.reasoning_efforts ?? [];
+                    if (!effWin && !efforts.length) return null;
                     const isExplicit = Boolean(row.context_window && row.context_window > 0);
                     const suffix = isExplicit ? "" : row.context_window_estimated ? ` (${tr("估算")})` : ` (${tr("自动")})`;
                     return (
                       <div className="mt-0.5 flex flex-wrap items-center gap-1.5 text-[9.5px] text-tx3">
-                        <span>{tr("窗口")} {fmtWindowShort(effWin)}{suffix}</span>
-                        {row.reasoning_effort ? (
-                          <span className="rounded border border-line bg-elev px-1 py-px text-[9px] text-tx2">
-                            {tr("思考")}: {row.reasoning_effort}
+                        {effWin ? <span>{tr("窗口")} {fmtWindowShort(effWin)}{suffix}</span> : null}
+                        {efforts.length > 0 ? (
+                          <span
+                            className="rounded border border-line bg-elev px-1 py-px text-[9px] text-tx2"
+                            title={efforts.join(" / ")}
+                          >
+                            {tr("{0} 档思考", efforts.length)}
                           </span>
                         ) : null}
                       </div>
@@ -1198,40 +1207,50 @@ export function ProvidersTab() {
               />
             </label>
           </div>
-          <div className="flex flex-col gap-1 text-[10px] text-tx3">
-            <div className="flex flex-wrap items-center justify-between gap-2">
-              <span>{tr("思考强度")}</span>
-              <span className="text-[9.5px] text-tx3">
-                {(form.reasoning_efforts ?? []).length > 0
-                  ? tr("选项由供应商模型列表返回；默认不携带参数")
-                  : tr("选项来自供应商返回结果")}
-              </span>
-            </div>
-            {(form.reasoning_efforts ?? []).length > 0 ? (
-              <Segment
-                value={String(form.reasoning_effort ?? "")}
-                onChange={(reasoning_effort) => setForm({ ...form, reasoning_effort })}
-                options={[
-                  { value: "", label: tr("默认") },
-                  ...(form.reasoning_efforts ?? []).map((opt) => ({ value: opt, label: opt })),
-                ]}
-                className="flex-wrap"
-              />
-            ) : (
-              <div className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-line bg-bg/40 px-2.5 py-1.5 text-[10px] text-tx3">
-                <span>{tr("请先点击「拉取模型」获取该模型支持的思考强度；若供应商未声明则不携带参数。")}</span>
-                {form.reasoning_effort ? (
-                  <button
-                    type="button"
-                    onClick={() => setForm({ ...form, reasoning_effort: "" })}
-                    className="text-accent hover:underline"
-                  >
-                    {tr("清除已存值 ({0})", form.reasoning_effort)}
-                  </button>
-                ) : null}
+          {(() => {
+            const effortOptions = form.reasoning_efforts ?? [];
+            const hasEffortOptions = effortOptions.length > 0;
+            const hasFetchedCatalog = models.length > 0;
+            const trimmedModel = form.model.trim();
+            const matchedCatalogModel = hasFetchedCatalog
+              ? models.find((item) => item.id === trimmedModel)
+              : undefined;
+            const providerDeclaredSupport = Boolean(matchedCatalogModel?.reasoning_effort_supported);
+            const effortHint = !hasFetchedCatalog
+              ? tr("思考强度在工作台聊天框按需选择；点击「拉取模型」可同步供应商声明的档位列表。")
+              : !matchedCatalogModel
+                ? tr("当前模型不在拉取列表中；如需指定思考强度可在工作台聊天框内手动输入。")
+                : providerDeclaredSupport
+                  ? tr("已拉取模型：供应商声明支持思考强度但未返回档位列表，可在工作台聊天框内手动输入。")
+                  : tr("已拉取模型：供应商未返回该模型的思考强度档位；需要时可在工作台聊天框内手动输入。");
+
+            return (
+              <div className="flex flex-col gap-1 text-[10px] text-tx3">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <span>{tr("思考强度档位")}</span>
+                  <span className="text-[9.5px] text-tx3">
+                    {tr("在工作台聊天框内按需切换")}
+                  </span>
+                </div>
+                {hasEffortOptions ? (
+                  <div className="flex flex-wrap items-center gap-1 rounded-md border border-line bg-bg/40 px-2 py-1.5">
+                    {effortOptions.map((opt) => (
+                      <span
+                        key={opt}
+                        className="rounded border border-line bg-elev px-1.5 py-0.5 font-mono text-[10px] text-tx2"
+                      >
+                        {opt}
+                      </span>
+                    ))}
+                  </div>
+                ) : (
+                  <div className="rounded-md border border-line bg-bg/40 px-2.5 py-1.5 text-[10px] leading-relaxed text-tx3">
+                    {effortHint}
+                  </div>
+                )}
               </div>
-            )}
-          </div>
+            );
+          })()}
           <div className="grid gap-2 pt-0.5 sm:grid-cols-2">
             <div className="flex items-center justify-between gap-2 rounded-md border border-line bg-bg/50 px-2.5 py-2">
               <div className="min-w-0">

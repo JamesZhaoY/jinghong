@@ -6,10 +6,10 @@
   <img src="assets/banner.jpg" width="640" alt="jinghong · 翩若惊鸿，落地无声" />
 </p>
 
-<h1 align="center">jinghong · Self-hosted AI workbench</h1>
+<h1 align="center">jinghong · Self-Hosted Reverse-Engineering &amp; Automation Workbench</h1>
 
 <p align="center">
-  Run tasks in your browser, inspect each step, and review the results before saving them as reusable documents.
+  <strong>An air-gapped AI workbench uniting protocol reverse engineering, end-to-end automation, and anti-detect fingerprint browsers</strong>
 </p>
 
 <p align="center">
@@ -21,6 +21,7 @@
 
 <p align="center">
   <a href="https://jameszhaoy.github.io/jinghong/"><strong>Try the demo</strong></a> ·
+  <a href="#core-capabilities">Core capabilities</a> ·
   <a href="#quick-start">Quick start</a> ·
   <a href="#workbench-guide">Workbench guide</a> ·
   <a href="#deployment-and-maintenance">Deployment and maintenance</a> ·
@@ -30,12 +31,25 @@
   <a href="CHANGELOG.md">Changelog</a>
 </p>
 
-jinghong helps you inspect how an AI assistant completes a task—whether you are testing a website, automating an internal workflow, or organizing research notes. The conversation streams per-step reasoning, brief progress notes, and clickable inline tool rows live, then folds them cleanly above the final reply. The inspector lists each call’s action, inputs, results, and duration in order, alongside multi-turn plans and token usage. When a task needs your judgment or credential approval, open the live browser view or answer the inline approval card to continue.
+`jinghong` is a self-hosted, three-container Docker AI workbench engineered for **protocol reverse engineering**, **end-to-end web/API automation**, and **isolated fingerprint browser execution**. It brings together the **Camoucat anti-detect fingerprint browser**, the **REA reverse-engineering runtime**, a **multi-protocol proxy pool & three-engine test mailbox suite**, **multi-protocol streaming LLM orchestration**, and a **System Watchdog + zero-plaintext credential vault** behind an air-gapped execution boundary:
 
-On desktop, you can open **up to six conversations** side by side. Your deployment stores proposals, task files, and execution history. The model provider and tools you choose determine which parts of a task are sent to external services.
+> State a goal → Agent plans and decomposes steps → Run protocol-first traffic/JS reverse engineering or drive fingerprint browsers → Escalate CAPTCHAs to vision assist, live desktop takeover, or remote approval → Archive verified Markdown specs, parameterized runnable scripts, and vault credentials by site.
+
+On desktop, you can run **up to six conversations side by side**. The execution sandbox sits on an internal-only Docker network (`internal: true`) with no direct public route; all outbound proxy traffic, live noVNC frames, and file operations pass through token-authenticated gateway and path-containment boundaries. Ideal for testing systems you own, authorized reverse-engineering research, and auditable long-horizon automation.
 
 > [!TIP]
 > [Explore the static demo](https://jameszhaoy.github.io/jinghong/) with sample data and simulated events. It uses the same React source as the deployed console. You can try it without Docker or a model API key.
+
+## Core capabilities
+
+| Pillar | Capabilities |
+| :--- | :--- |
+| **Reverse Engineering (REA)** | On-demand REA runtime for JS bundle inspection, HAR traffic capture with redacted evidence paging, protocol-level HTTP replay, and sandboxed Python verification—turning findings into lifecycle-managed Markdown docs and runnable parameterized scripts. |
+| **Fingerprint Browser (Camoucat)** | Session-isolated Camoucat fingerprint browser instances with encrypted persistent browser profiles (cookies/StorageState), automatic exit-IP GeoIP/timezone fingerprint alignment, 1440×900 live noVNC preview, and bidirectional remote clipboard sync. |
+| **End-to-End Automation** | Unified streaming orchestration across OpenAI Chat, OpenAI Responses, Anthropic Messages, and Gemini Native (with reasoning-effort control), multi-turn plans, parameterized templates, permission/budget controls, 8 independent validation rules, delivery/replay/baseline comparison, and Markdown skill libraries. |
+| **CAPTCHA & Human-in-the-Loop** | Multi-tier fallback combining controlled iframe drivers, multimodal vision assistance, optional external solvers, live desktop takeover, and inline/mobile/Feishu interactive approval cards. |
+| **Proxy Pool & Test Mailboxes** | Multi-protocol proxy pool (`HTTP`/`HTTPS`/`SOCKS4`/`SOCKS4a`/`SOCKS5`/`SOCKS5h`) with health checks and 16 gateway slots; built-in Microsoft Graph, iCloud (IMAP / Hide My Email / iCloud Prime), and Cloudflare domain mailboxes with tag filters, per-site deduplication, and OTP/link extraction. |
+| **Isolation & Operations** | Air-gapped sandbox + System Watchdog (outbound secret redaction, inbound source isolation, opt-in action gate) + `0600` zero-plaintext vault (passwords, API keys, TOTP, bank cards) + encrypted backup/restore and zero-rebuild in-app hot updates. |
 
 ## Quick start
 

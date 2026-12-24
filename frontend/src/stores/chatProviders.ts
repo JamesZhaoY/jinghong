@@ -2,6 +2,8 @@ import { create } from "zustand";
 import { loadProviders, type ProviderRow } from "@/settings/settingsApi";
 
 const PROVIDER_KEY = "jh.chat.provider";
+const EFFORT_KEY = "jh.chat.reasoning_effort";
+const EFFORT_TOKEN_RE = /^[a-z0-9][a-z0-9_-]{0,23}$/;
 
 function savedProvider() {
   try {
@@ -11,16 +13,59 @@ function savedProvider() {
   }
 }
 
+function savedEfforts(): Record<string, string> {
+  try {
+    const raw = localStorage.getItem(EFFORT_KEY);
+    if (!raw) return {};
+    const parsed = JSON.parse(raw);
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return {};
+    const out: Record<string, string> = {};
+    for (const [k, v] of Object.entries(parsed as Record<string, unknown>)) {
+      if (typeof k === "string" && k && typeof v === "string") {
+        const clean = v.trim().toLowerCase();
+        if (!clean || EFFORT_TOKEN_RE.test(clean)) out[k] = clean;
+      }
+    }
+    return out;
+  } catch {
+    return {};
+  }
+}
+
+function persistEfforts(map: Record<string, string>) {
+  try {
+    localStorage.setItem(EFFORT_KEY, JSON.stringify(map));
+  } catch {
+    return;
+  }
+}
+
+export function resolveEffectiveEffort(
+  provider: ProviderRow | undefined,
+  effortByProvider: Record<string, string>,
+): string {
+  if (!provider?.id) return "";
+  const raw = String(effortByProvider[provider.id] ?? "").trim().toLowerCase();
+  const options = Array.isArray(provider.reasoning_efforts) ? provider.reasoning_efforts : [];
+  if (options.length > 0) {
+    return options.includes(raw) ? raw : "";
+  }
+  return EFFORT_TOKEN_RE.test(raw) ? raw : "";
+}
+
 interface ChatProviders {
   providers: ProviderRow[];
   preferred: string;
+  effortByProvider: Record<string, string>;
   load: () => Promise<void>;
   select: (id: string) => void;
+  setEffort: (providerId: string, effort: string) => void;
 }
 
-export const useChatProviders = create<ChatProviders>((set) => ({
+export const useChatProviders = create<ChatProviders>((set, get) => ({
   providers: [],
   preferred: savedProvider(),
+  effortByProvider: savedEfforts(),
   load: async () => {
     const providers = await loadProviders().catch(() => []);
     set({ providers });
@@ -32,6 +77,17 @@ export const useChatProviders = create<ChatProviders>((set) => ({
     } catch {
       return;
     }
+  },
+  setEffort: (providerId, effort) => {
+    const pid = providerId.trim();
+    if (!pid) return;
+    const clean = effort.trim().toLowerCase();
+    if (clean && !EFFORT_TOKEN_RE.test(clean)) return;
+    const next = { ...get().effortByProvider };
+    if (clean) next[pid] = clean;
+    else delete next[pid];
+    persistEfforts(next);
+    set({ effortByProvider: next });
   },
 }));
 

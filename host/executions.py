@@ -199,6 +199,11 @@ def init_execution_schema(conn: sqlite3.Connection) -> None:
     conn.execute("""CREATE TABLE IF NOT EXISTS task_execution_signoffs (
         execution_id TEXT PRIMARY KEY REFERENCES task_executions(execution_id) ON DELETE CASCADE,
         approved INTEGER NOT NULL, reviewed_at REAL NOT NULL)""")
+    conn.execute("""CREATE TABLE IF NOT EXISTS regression_monitors (
+        run_id TEXT PRIMARY KEY REFERENCES agent_runs(id) ON DELETE CASCADE,
+        baseline_id TEXT NOT NULL, minutes INTEGER NOT NULL, next_at REAL NOT NULL,
+        checked_at REAL, state TEXT NOT NULL DEFAULT 'waiting', issues TEXT NOT NULL DEFAULT '[]',
+        execution_id TEXT NOT NULL DEFAULT '')""")
 
 
 def _tag(value: Any) -> str:

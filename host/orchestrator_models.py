@@ -602,6 +602,8 @@ class ActiveRunState:
     run_id: str
     title: str
     provider_id: str
+    reasoning_effort: str = ""
+    reasoning_effort_override: bool = False
     status: str = "running"  # running | waiting_for_human | completed | stopped | error
     folder_id: str = ""
     messages: list[dict[str, Any]] = field(default_factory=list)

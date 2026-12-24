@@ -230,6 +230,7 @@ class AgentStartPayload(BaseModel):
     task_options: TaskOptions | None = None
     prompt: str = ""
     provider_id: str = ""
+    reasoning_effort: str | None = None
     run_id: str = ""
     folder_id: str = ""
     max_steps: int = Field(default=0, ge=0)

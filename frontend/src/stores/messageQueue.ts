@@ -13,6 +13,7 @@ export interface QueuedMessage {
   id: string;
   prompt: string;
   providerId: string;
+  reasoningEffort?: string;
   folderId: string;
   referenceTargets: Array<{ id: string; kind: "vault" | "document" }>;
   attachmentIds: string[];
@@ -109,6 +110,7 @@ export function sanitizeQueuedMessage(raw: unknown): QueuedMessage | null {
     id,
     prompt,
     providerId: typeof r.providerId === "string" ? r.providerId : "",
+    ...(typeof r.reasoningEffort === "string" ? { reasoningEffort: r.reasoningEffort } : {}),
     folderId: typeof r.folderId === "string" ? r.folderId : "",
     referenceTargets,
     attachmentIds,
@@ -344,6 +346,7 @@ export const useMessageQueue = create<MessageQueueState>((set, get) => ({
         run_id: runId,
         folder_id: head.folderId,
         provider_id: head.providerId,
+        ...(head.reasoningEffort !== undefined ? { reasoning_effort: head.reasoningEffort } : {}),
         reference_targets: head.referenceTargets,
         attachment_ids: head.attachmentIds,
       });

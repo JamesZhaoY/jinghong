@@ -42,6 +42,7 @@ from .llm_catalog import (
     _model_context_window,
     _model_output_limit,
     _model_reasoning_efforts,
+    _model_supports_reasoning_effort,
     normalize_reasoning_effort_token,
     normalize_reasoning_efforts,
     resolve_max_tokens,
@@ -1092,6 +1093,9 @@ class UnifiedLLMGateway:
                 efforts = _model_reasoning_efforts(item)
                 if efforts:
                     model["reasoning_efforts"] = efforts
+                    model["reasoning_effort_supported"] = True
+                elif _model_supports_reasoning_effort(item):
+                    model["reasoning_effort_supported"] = True
                 out.append(model)
         if not out:
             raise RuntimeError("Gemini 接口未返回可用对话模型")
@@ -1130,6 +1134,9 @@ class UnifiedLLMGateway:
                     efforts = _model_reasoning_efforts(item)
                     if efforts:
                         model["reasoning_efforts"] = efforts
+                        model["reasoning_effort_supported"] = True
+                    elif _model_supports_reasoning_effort(item):
+                        model["reasoning_effort_supported"] = True
                 out.append(model)
         return out
 

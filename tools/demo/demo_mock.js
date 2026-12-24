@@ -28,6 +28,7 @@
       masked_api_key: "sk-ant-••••••••••••4f2a",
       is_default: true,
       proxy_url: "",
+      reasoning_efforts: ["low", "medium", "high"],
     },
     {
       id: "prov_demo_openai",
@@ -677,6 +678,8 @@
       icloud_prime_token_mismatch: false,
       masked_icloud_prime_token: "",
       proxy_rotation_strategy: "round_robin",
+      proxy_chain_mode: "auto",
+      proxy_chain_url: "",
       allow_direct_egress_fallback: false,
       block_heavy_media_default: true,
       yescaptcha_api_base: "https://api.yescaptcha.com",
@@ -2853,9 +2856,10 @@
     }
     if (route === "/api/providers/fetch-models") {
       return jsonResponse({
-        count: 2,
+        count: 3,
         models: [
-          { id: "demo-large", label: "demo-large", max_output_tokens: 16384, reasoning_efforts: ["low", "medium", "high"] },
+          { id: "demo-large", label: "demo-large", max_output_tokens: 16384, reasoning_efforts: ["low", "medium", "high"], reasoning_effort_supported: true },
+          { id: "demo-reasoner", label: "demo-reasoner", max_output_tokens: 16384, reasoning_effort_supported: true },
           { id: "demo-small", label: "demo-small" },
         ],
       });
@@ -2875,6 +2879,24 @@
           },
         ],
         settings: clone(demo.settings),
+      });
+    }
+    if (route === "/api/proxies/network") {
+      const mode = String(demo.settings.proxy_chain_mode || "auto");
+      const url = String(demo.settings.proxy_chain_url || "");
+      const chainActive = mode === "always" || mode === "auto";
+      return jsonResponse({
+        dns: "fake_ip",
+        host_port: 7897,
+        host_target: "host.docker.internal:7897",
+        host_tcp: "reachable",
+        tcp_ms: 2,
+        budget_s: 16,
+        default_chain_url: "http://host.docker.internal:7897",
+        chain_recommended: true,
+        proxy_chain_mode: mode,
+        proxy_chain_url: url,
+        chain_active: chainActive,
       });
     }
     if (route === "/api/proxies/import") {
