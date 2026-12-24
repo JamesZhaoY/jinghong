@@ -3,6 +3,35 @@
 本文件记录 `jinghong` 的版本变更。每次发布同时在 GitHub Releases 打标签，
 应用内的「版本与环境 → 版本更新日志」会读取本文件。
 
+## v1.8.5 · 2026-12-24
+
+**工作台聊天框按次切换思考强度、Fake-IP 网络环境诊断与自动两跳链式代理、代理测活故障分类与槽位隔离加固，以及中英文 README 定位完善。**
+
+> 本版本在 `compose.yaml` 中新增了可选环境变量 `HOST_PROXY_PORT`（默认 `7897`），建议更新后执行 `docker compose up -d --build` 重建并同步最新配置。
+
+### 新增
+
+- **工作台聊天框思考强度按次选择（[frontend/src/chat/Composer.tsx](frontend/src/chat/Composer.tsx)、[frontend/src/stores/chatProviders.ts](frontend/src/stores/chatProviders.ts)、[frontend/src/stores/messageQueue.ts](frontend/src/stores/messageQueue.ts)、[host/agent_orchestrator.py](host/agent_orchestrator.py)、[host/llm_catalog.py](host/llm_catalog.py)）**：
+  - 将「思考强度」从模型配置的固定项迁移至工作台聊天输入框工具栏（模型选择器旁），支持按单次对话动态切换「默认（不携带参数）」或供应商模型清单返回的档位（如 `low / medium / high / xhigh`）；对于未返回档位列表的供应商支持按需手填 token，选中偏好按供应商记忆且支持排队消息透传。
+  - 后端 `/api/agent/start` 支持显式 `reasoning_effort` 按轮覆盖，仅作用于主推理轮次，不拖慢上下文压缩与自动标题生成；模型配置页精简为拉取并展示供应商声明的思考强度档位元数据（并识别 `supported_parameters` / `capabilities` 等声明字段）。
+- **Fake-IP 网络诊断与自动两跳链式代理（[gateway/network_health.py](gateway/network_health.py)、[gateway/proxy_pool_server.py](gateway/proxy_pool_server.py)、[gateway/app.py](gateway/app.py)、[host/docker_manager.py](host/docker_manager.py)、[frontend/src/settings/NetworkPanel.tsx](frontend/src/settings/NetworkPanel.tsx)）**：
+  - 「系统设置 → 代理配置」新增「网络环境」诊断面板，实时检测网关 DNS 状态（公网 / Fake-IP）、宿主机代理端口连通性与测活预算，并支持一键导入宿主机代理。
+  - 新增两跳链式转发（`浏览器/沙盒 → 本地前置出口 → 代理池节点 → 目标站点`），最终出口 IP 仍保持为代理池节点；支持 `自动（Fake-IP）`（默认）、`始终链式` 与 `关闭` 三档模式及自定义前置代理地址（`http` / `https` / `socks5` / `socks5h` / `socks4` / `socks4a`），并纳入加密备份恢复。
+  - 内置防自环保护（宿主机/回环代理节点自动跳过链式）、链式 SOCKS5 远端 DNS 强制解析（防止容器 Fake-IP 泄露给海外代理）以及独立的前置跳故障码（`via_unreachable` / `via_timeout` / `via_auth_required` / `via_handshake_failed`）。
+
+### 优化与修复
+
+- **代理测活与槽位安全隔离（[gateway/proxy_pool_server.py](gateway/proxy_pool_server.py)、[host/docker_manager.py](host/docker_manager.py)、[frontend/src/settings/ProxiesTab.tsx](frontend/src/settings/ProxiesTab.tsx)）**：
+  - 单条测活严格仅申请空闲槽位，不再抢占活跃会话槽位；拆分网络可达与定位元数据不可用（`geo_unavailable`）状态，并为整个测活流程设置 16 秒总预算与脱敏后的细粒度错误码展示。
+- **SQLite 启动完整性校验与回归表初始化（[host/state_db.py](host/state_db.py)、[host/executions.py](host/executions.py)、[host/regression.py](host/regression.py)）**：
+  - 提升 SQLite `synchronous=FULL`，启动前执行 `PRAGMA quick_check(1)` 并在 `sqlite3.DatabaseError` 时触发连接池失效重置；将 `regression_monitors` 建表统一纳入核心初始化流程，确保未挂载回归路由时删除任务仍保持外键完整。
+- **中英文 README 定位完善与演示同步（[README.md](README.md)、[README.en.md](README.en.md)、[tools/demo/demo_mock.js](tools/demo/demo_mock.js)）**：
+  - 清晰突出「逆向分析（REA）× Camoucat 反检测指纹浏览器 × 端到端任务自动化」三大核心定位，并同步静态演示的链式代理诊断与思考强度选项。
+
+### 测试
+
+- Ruff（`F,E9`）0 错误；后端 CI 范围 **903 项 `pytest`**（含真实本地两跳 TCP 隧道、防自环、备份恢复及聊天按次思考强度覆盖测试）、前端 **56 项 Vitest**（含 `i18n` 完整度与队列透传测试）、桌面剪贴板快捷键 **32 项 Node 测试**（合计 **991 项**）、TypeScript/Vite 生产构建、静态 Demo 构建及本地 `jinghong-gateway` + `jinghong-web` 实机全链路验证全部通过。
+
 ## v1.8.4 · 2026-12-23
 
 **站点资产档案、任务模板与权限/预算/验收规则、交付与复盘工作流、Markdown 技能库导入与工作台引用、文档生命周期管理及老库平滑升级。**
