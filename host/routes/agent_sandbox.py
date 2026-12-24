@@ -10,6 +10,7 @@ import mimetypes
 import os
 import re
 import shutil
+import sqlite3
 import time
 from pathlib import Path
 from typing import Any
@@ -827,6 +828,7 @@ def build_agent_sandbox_router(ctx: AppContext) -> APIRouter:
             return await orchestrator.start_or_continue_run(
                 prompt=payload.prompt,
                 provider_id=payload.provider_id,
+                reasoning_effort=payload.reasoning_effort,
                 task_options=payload.task_options,
                 run_id=payload.run_id,
                 folder_id=payload.folder_id,
@@ -983,7 +985,13 @@ def build_agent_sandbox_router(ctx: AppContext) -> APIRouter:
 
     @router.delete("/api/agent/runs/{run_id}")
     async def agent_delete_run(run_id: str) -> dict[str, Any]:
-        if not await orchestrator.delete_run(run_id):
+        try:
+            deleted = await orchestrator.delete_run(run_id)
+        except sqlite3.DatabaseError as exc:
+            if getattr(exc, "sqlite_errorcode", 0) & 255 not in (sqlite3.SQLITE_CORRUPT, sqlite3.SQLITE_NOTADB):
+                raise
+            raise HTTPException(503, "数据库完整性异常，请暂停写入并检查备份。Database integrity error.") from exc
+        if not deleted:
             raise HTTPException(status_code=404, detail="Run not found")
         return {"deleted": True, "run_id": run_id}
 

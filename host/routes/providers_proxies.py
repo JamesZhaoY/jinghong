@@ -9,6 +9,7 @@ from fastapi import APIRouter, HTTPException
 
 from ..llm_gateway import _scrub_keys_from_text
 from ..log_utils import log_exception
+from ..state_common import to_container_proxy_url
 from ..state_db import parse_api_keys
 
 from ..api_models import (
@@ -163,6 +164,30 @@ def build_providers_proxies_router(ctx: AppContext) -> APIRouter:
             log_exception("list_proxies: gateway slots", exc)
             slots = []
         return {"proxies": store.list_proxies(), "slots": slots, "settings": store.get_settings()}
+
+    @router.get("/api/proxies/network")
+    async def proxy_network() -> dict[str, Any]:
+        settings = store.get_settings()
+        chain_mode = str(settings.get("proxy_chain_mode") or "auto").strip().lower()
+        chain_url = str(settings.get("proxy_chain_url") or "").strip()
+        params = {"via_proxy_url": to_container_proxy_url(chain_url)} if chain_url else None
+        try:
+            health = await docker_mgr.gateway_request("GET", "network/health", params=params, timeout=5.0)
+        except Exception as exc:
+            raise HTTPException(502, "Network diagnostics unavailable") from exc
+        if not isinstance(health, dict):
+            health = {}
+        host_port = int(health.get("host_port") or 0)
+        chain_active = (
+            (chain_mode == "always" and (bool(chain_url) or host_port > 0))
+            or (chain_mode == "auto" and health.get("dns") == "fake_ip" and health.get("host_tcp") == "reachable")
+        )
+        return {
+            **health,
+            "proxy_chain_mode": chain_mode,
+            "proxy_chain_url": chain_url,
+            "chain_active": chain_active,
+        }
 
     @router.post("/api/proxies/import")
     async def import_proxies(payload: ProxyImportPayload) -> dict[str, Any]:

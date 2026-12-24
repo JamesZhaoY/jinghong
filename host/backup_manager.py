@@ -46,6 +46,7 @@ from .llm_gateway import (
 )
 from .mail_site_usage import normalize_purpose, normalize_site_key, normalize_tag_name
 from .source_params import infer_language_from_filename, normalize_source_filename
+from .state_common import normalize_proxy_chain_mode, normalize_proxy_chain_url
 from .state_db import (
     SUPPORTED_PROXY_PROTOCOLS,
     HostStateStore,
@@ -72,6 +73,8 @@ SAFE_SETTING_KEYS = (
     "default_proxy_region",
     "default_proxy_protocol",
     "proxy_rotation_strategy",
+    "proxy_chain_mode",
+    "proxy_chain_url",
     "block_heavy_media_default",
     "default_max_steps_per_run",
     "default_max_tokens_per_run",
@@ -1108,6 +1111,10 @@ def _apply_safe_settings(staged_secrets: dict[str, Any], raw_settings: dict[str,
         if strat not in ("round_robin", "random", "sticky"):
             strat = "round_robin"
         cur["proxy_rotation_strategy"] = strat
+    if "proxy_chain_mode" in raw_settings:
+        cur["proxy_chain_mode"] = normalize_proxy_chain_mode(raw_settings["proxy_chain_mode"])
+    if "proxy_chain_url" in raw_settings:
+        cur["proxy_chain_url"] = normalize_proxy_chain_url(raw_settings["proxy_chain_url"])
     if "block_heavy_media_default" in raw_settings:
         cur["block_heavy_media_default"] = bool(raw_settings["block_heavy_media_default"])
     if any(

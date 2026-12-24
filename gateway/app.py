@@ -23,6 +23,7 @@ from pydantic import BaseModel
 from starlette.background import BackgroundTask
 
 from .proxy_pool_server import LocalProxyPoolServer
+from .network_health import NetworkFailure, error_code, network_health, resolve_chain_via_url
 
 INTERNAL_TOKEN = os.environ.get("WORKBENCH_INTERNAL_TOKEN", "autowb-local-dev-token")
 SANDBOX_RPC_TOKEN = os.environ.get("SANDBOX_RPC_TOKEN") or INTERNAL_TOKEN
@@ -136,6 +137,8 @@ app = FastAPI(title="jinghong Proxy Gateway", lifespan=lifespan)
 class SlotConfigRequest(BaseModel):
     mode: str  # disabled | ghostproxies | custom_proxy | direct_egress
     upstream_url: str = ""
+    via_proxy_mode: str = "auto"  # auto | always | off
+    via_proxy_url: str = ""
     label: str = ""
     region: str = "any"
     session_id: str = ""
@@ -224,6 +227,11 @@ async def internal_reload() -> dict[str, Any]:
     }
 
 
+@app.get("/network/health", dependencies=[Depends(verify_internal_token)])
+async def diagnose_network(via_proxy_url: str = "") -> dict[str, Any]:
+    return await network_health(use_cache=False, probe_url=via_proxy_url)
+
+
 @app.get("/slots", dependencies=[Depends(verify_internal_token)])
 async def list_slots() -> dict[str, Any]:
     return {"slots": [s.to_public_dict() for s in proxy_pool.slots.values()]}
@@ -231,11 +239,19 @@ async def list_slots() -> dict[str, Any]:
 
 @app.post("/slots/{slot_id}/configure", dependencies=[Depends(verify_internal_token)])
 async def configure_slot(slot_id: int, req: SlotConfigRequest) -> dict[str, Any]:
+    effective_via = ""
+    if req.mode in ("custom_proxy", "ghostproxies"):
+        effective_via = await resolve_chain_via_url(
+            mode=req.via_proxy_mode,
+            custom_url=req.via_proxy_url,
+            upstream_url=req.upstream_url,
+        )
     try:
         slot = proxy_pool.configure_slot(
             slot_id,
             mode=req.mode,
             upstream_url=req.upstream_url,
+            via_proxy_url=effective_via,
             label=req.label,
             region=req.region,
             session_id=req.session_id,
@@ -251,7 +267,7 @@ async def configure_slot(slot_id: int, req: SlotConfigRequest) -> dict[str, Any]
         try:
             await proxy_pool.probe_slot_geoip(slot_id)
         except Exception as exc:
-            geo_error = str(exc)
+            geo_error = error_code(exc)
 
     return {"slot": slot.to_public_dict(), "geo_error": geo_error}
 
@@ -260,11 +276,13 @@ async def configure_slot(slot_id: int, req: SlotConfigRequest) -> dict[str, Any]
 async def probe_slot(slot_id: int) -> dict[str, Any]:
     try:
         geo = await proxy_pool.probe_slot_geoip(slot_id)
-        return {"slot": proxy_pool.slots[slot_id].to_public_dict(), "geo_profile": geo}
+        return {"slot": proxy_pool.slots[slot_id].to_public_dict(), "geo_profile": geo, "ok": True}
     except KeyError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except NetworkFailure as exc:
+        raise HTTPException(status_code=502, detail=error_code(exc)) from exc
     except Exception as exc:
-        raise HTTPException(status_code=502, detail=str(exc)) from exc
+        raise HTTPException(status_code=502, detail="probe_failed") from exc
 
 
 @app.post("/slots/{slot_id}/release", dependencies=[Depends(verify_internal_token)])

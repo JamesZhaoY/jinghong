@@ -4,8 +4,10 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import contextlib
 import ipaddress
 import socket
+import ssl
 import time
 import urllib.parse
 from collections import deque
@@ -14,7 +16,63 @@ from typing import Any
 
 import httpx
 from python_socks import ProxyType
+from python_socks._connectors.factory_async import create_connector
+from python_socks._errors import (
+    IncompleteReadError as SocksIncompleteReadError,
+    ProxyConnectionError as SocksProxyConnectionError,
+    ProxyError as SocksProxyError,
+    ProxyTimeoutError as SocksProxyTimeoutError,
+)
+from python_socks._protocols.errors import ReplyError as SocksReplyError
 from python_socks.async_.asyncio import Proxy
+from python_socks.async_.asyncio._resolver import Resolver as SocksResolver
+
+from .network_health import (
+    FAKE_RANGE,
+    PROBE_BUDGET,
+    NetworkFailure,
+    error_code,
+    mask_proxy_url,
+    should_skip_via_proxy,
+)
+
+
+class _StreamReaderWriterAdapter:
+    """Expose asyncio (StreamReader, StreamWriter) as a python_socks AsyncSocketStream."""
+
+    def __init__(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        self._reader = reader
+        self._writer = writer
+
+    async def write(self, data: bytes) -> None:
+        self._writer.write(data)
+        await self._writer.drain()
+
+    async def read(self, max_bytes: int = 65536) -> bytes:
+        return await self._reader.read(max_bytes)
+
+    async def read_exactly(self, n: int) -> bytes:
+        try:
+            return await self._reader.readexactly(n)
+        except asyncio.IncompleteReadError as exc:
+            raise SocksIncompleteReadError("Connection closed unexpectedly") from exc
+
+    async def close(self) -> None:
+        if not self._writer.is_closing():
+            self._writer.close()
+        with contextlib.suppress(Exception):
+            await asyncio.wait_for(self._writer.wait_closed(), timeout=0.5)
+
+
+def _format_authority(host: str, port: int) -> str:
+    clean = host.strip("[]")
+    return f"[{clean}]:{port}" if ":" in clean else f"{clean}:{port}"
+
+
+def _is_auth_socks_error(exc: Exception) -> bool:
+    code = getattr(exc, "error_code", None)
+    msg_low = str(exc).lower()
+    return code == 407 or "407" in msg_low or "auth" in msg_low
 
 # Country code -> primary BCP-47 locale mapping for Camoucat alignment
 _COUNTRY_LOCALE_MAP: dict[str, str] = {
@@ -104,6 +162,7 @@ class ProxySlot:
     advertise_host: str = "proxy-gateway"
     mode: str = "disabled"  # disabled | ghostproxies | custom_proxy | direct_egress
     upstream_url: str = ""
+    via_proxy_url: str = ""
     label: str = ""
     region: str = "any"
     session_id: str = ""
@@ -138,22 +197,16 @@ class ProxySlot:
 
     def to_public_dict(self) -> dict[str, Any]:
         """Serialize slot status without exposing raw upstream credentials."""
-        masked_upstream = ""
-        if self.upstream_url:
-            try:
-                p = urllib.parse.urlsplit(self.upstream_url)
-                host_part = f"{p.hostname}:{p.port}" if p.port else (p.hostname or "")
-                user_part = f"{p.username}:***" if p.username else ("***" if p.password else "")
-                netloc = f"{user_part}@{host_part}" if user_part else host_part
-                masked_upstream = urllib.parse.urlunsplit((p.scheme, netloc, p.path, "", ""))
-            except Exception:
-                masked_upstream = "<configured>"
+        masked_upstream = mask_proxy_url(self.upstream_url) if self.upstream_url else ""
+        masked_via = mask_proxy_url(self.via_proxy_url) if self.via_proxy_url else ""
         return {
             "slot_id": self.slot_id,
             "port": self.port,
             "proxy_url": self.local_proxy_url,
             "mode": self.mode,
             "masked_upstream": masked_upstream,
+            "masked_via_proxy": masked_via,
+            "chained": bool(self.via_proxy_url),
             "label": self.label,
             "region": self.region,
             "session_id": self.session_id,
@@ -242,6 +295,7 @@ class LocalProxyPoolServer:
         *,
         mode: str,
         upstream_url: str = "",
+        via_proxy_url: str = "",
         label: str = "",
         region: str = "any",
         session_id: str = "",
@@ -253,11 +307,20 @@ class LocalProxyPoolServer:
             raise KeyError(f"Invalid slot_id {slot_id}")
         slot = self.slots[slot_id]
         next_upstream = upstream_url.strip()
-        if slot.mode != mode or slot.upstream_url != next_upstream or mode == "disabled":
+        next_via = "" if mode in ("disabled", "direct_egress") else via_proxy_url.strip()
+        if next_via and should_skip_via_proxy(next_upstream, next_via):
+            next_via = ""
+        if (
+            slot.mode != mode
+            or slot.upstream_url != next_upstream
+            or slot.via_proxy_url != next_via
+            or mode == "disabled"
+        ):
             slot.generation += 1
             self._close_slot_connections(slot_id)
         slot.mode = mode
         slot.upstream_url = next_upstream
+        slot.via_proxy_url = next_via
         slot.label = label
         slot.region = region
         slot.session_id = session_id
@@ -287,6 +350,7 @@ class LocalProxyPoolServer:
         slot.generation += 1
         slot.mode = "disabled"
         slot.upstream_url = ""
+        slot.via_proxy_url = ""
         slot.label = ""
         slot.session_id = ""
         slot.key_id = ""
@@ -310,37 +374,66 @@ class LocalProxyPoolServer:
 
         local_proxy = f"http://127.0.0.1:{slot.port}"
         t0 = time.perf_counter()
-        last_exc: Exception | None = None
-
+        generation = slot.generation
+        failure = "probe_failed"
+        connected_ms = None
         probes = [
             ("ipwhois", "https://ipwho.is/"),
             ("ipinfo", "https://ipinfo.io/json"),
-            (
-                "ipapi",
-                "http://ip-api.com/json/?fields=status,message,country,countryCode,regionName,city,lat,lon,timezone,isp,org,hosting,query",
-            ),
             ("ipify", "https://api.ipify.org?format=json"),
         ]
-
-        async with httpx.AsyncClient(proxy=local_proxy, timeout=12.0, verify=True) as client:
-            for kind, url in probes:
-                try:
-                    resp = await client.get(url, headers={"User-Agent": "curl/8.5.0"})
+        try:
+            async with asyncio.timeout(PROBE_BUDGET), httpx.AsyncClient(
+                proxy=local_proxy, timeout=10, trust_env=False, verify=True
+            ) as client:
+                for kind, url in probes:
+                    if slot.generation != generation:
+                        raise NetworkFailure("slot_changed")
+                    previous = slot.failed_connects
+                    try:
+                        resp = await client.get(url, headers={"User-Agent": "curl/8.5.0"})
+                    except httpx.HTTPError as exc:
+                        failure = slot.last_error if slot.failed_connects > previous else error_code(exc)
+                        if failure in (
+                            "auth_required",
+                            "policy_blocked",
+                            "virtual_dns",
+                            "via_unreachable",
+                            "via_timeout",
+                            "via_auth_required",
+                            "via_handshake_failed",
+                        ):
+                            break
+                        continue
+                    if slot.generation != generation:
+                        raise NetworkFailure("slot_changed")
+                    if resp.status_code == 407:
+                        failure = "auth_required"
+                        break
+                    latency_ms = round((time.perf_counter() - t0) * 1000, 1)
+                    if connected_ms is None:
+                        connected_ms = latency_ms
                     if resp.status_code != 200:
                         continue
-                    data = resp.json()
-                    latency_ms = round((time.perf_counter() - t0) * 1000, 1)
-                    profile = self._normalize_geo_payload(kind, data, latency_ms)
-                    if profile.get("ip"):
-                        slot.geo_profile = profile
-                        slot.last_error = ""
-                        return profile
-                except Exception as exc:
-                    last_exc = exc
-
-        err_msg = f"GeoIP probe failed: {last_exc}" if last_exc else "All GeoIP endpoints failed"
-        slot.last_error = err_msg
-        raise RuntimeError(err_msg)
+                    try:
+                        profile = self._normalize_geo_payload(kind, resp.json(), latency_ms)
+                        if not ipaddress.ip_address(profile.get("ip", "")).is_global:
+                            continue
+                    except (ValueError, AttributeError, TypeError, OverflowError):
+                        continue
+                    slot.geo_profile = profile
+                    slot.last_error = ""
+                    return profile
+        except TimeoutError:
+            failure = "timeout"
+        if slot.generation != generation:
+            raise NetworkFailure("slot_changed")
+        if connected_ms is not None:
+            slot.last_error = "geo_unavailable"
+            slot.geo_profile = {"latency_ms": connected_ms, "geo_available": False}
+            return slot.geo_profile
+        slot.last_error = failure
+        raise NetworkFailure(failure)
 
     @staticmethod
     def _normalize_geo_payload(kind: str, data: dict[str, Any], latency_ms: float) -> dict[str, Any]:
@@ -360,22 +453,6 @@ class LocalProxyPoolServer:
                 "isp": conn.get("isp") or conn.get("org") or "",
                 "latency_ms": latency_ms,
                 "source": "ipwho.is",
-            }
-        if kind == "ipapi" and data.get("status") == "success" and data.get("query"):
-            cc = str(data.get("countryCode") or "US").upper()
-            return {
-                "ip": data.get("query", ""),
-                "country": data.get("country", ""),
-                "country_code": cc,
-                "city": data.get("city", ""),
-                "timezone": data.get("timezone") or "America/New_York",
-                "latitude": float(data.get("lat") or 37.7749),
-                "longitude": float(data.get("lon") or -122.4194),
-                "locale": _infer_locale(cc),
-                "isp": data.get("isp") or data.get("org") or "",
-                "residential": not bool(data.get("hosting", False)),
-                "latency_ms": latency_ms,
-                "source": "ip-api.com",
             }
         if kind == "ipinfo" and data.get("ip"):
             cc = str(data.get("country") or "US").upper()
@@ -398,18 +475,123 @@ class LocalProxyPoolServer:
         if kind == "ipify" and data.get("ip"):
             return {
                 "ip": data["ip"],
-                "country": "Unknown",
-                "country_code": "US",
-                "city": "",
-                "timezone": "America/New_York",
-                "latitude": 37.7749,
-                "longitude": -122.4194,
-                "locale": "en-US",
-                "isp": "",
+                "geo_available": False,
                 "latency_ms": latency_ms,
                 "source": "ipify.org",
             }
         return {}
+
+    async def _open_via_tunnel(
+        self,
+        via_url: str,
+        target_host: str,
+        target_port: int,
+    ) -> tuple[asyncio.StreamReader, asyncio.StreamWriter]:
+        """Establish a transparent TCP tunnel to Hop-2 `(target_host, target_port)` via Hop-1 `via_url`."""
+        parsed = urllib.parse.urlsplit(via_url)
+        scheme = (parsed.scheme or "").lower()
+        v_host = parsed.hostname or ""
+        if not v_host:
+            raise NetworkFailure("via_unreachable")
+
+        if scheme in ("http", "https"):
+            v_port = parsed.port or (443 if scheme == "https" else 80)
+            ssl_ctx = True if scheme == "https" else None
+            try:
+                reader, writer = await asyncio.wait_for(
+                    asyncio.open_connection(v_host, v_port, ssl=ssl_ctx),
+                    timeout=10.0,
+                )
+            except TimeoutError as exc:
+                raise NetworkFailure("via_timeout") from exc
+            except OSError as exc:
+                raise NetworkFailure("via_unreachable") from exc
+
+            authority = _format_authority(target_host, target_port)
+            connect_lines = [
+                f"CONNECT {authority} HTTP/1.1",
+                f"Host: {authority}",
+            ]
+            if parsed.username is not None or parsed.password is not None:
+                user = urllib.parse.unquote(parsed.username or "")
+                pwd = urllib.parse.unquote(parsed.password or "")
+                token = base64.b64encode(f"{user}:{pwd}".encode()).decode()
+                connect_lines.append(f"Proxy-Authorization: Basic {token}")
+            connect_req = "\r\n".join(connect_lines) + "\r\n\r\n"
+            try:
+                writer.write(connect_req.encode("latin-1"))
+                await writer.drain()
+                resp_head = await asyncio.wait_for(reader.readuntil(b"\r\n\r\n"), timeout=9.0)
+                status = resp_head.split(b"\r\n", 1)[0].split()
+                if len(status) < 2 or not status[0].startswith(b"HTTP/") or status[1] != b"200":
+                    if len(status) >= 2 and status[1] == b"407":
+                        raise NetworkFailure("via_auth_required")
+                    raise NetworkFailure("via_handshake_failed")
+                return reader, writer
+            except NetworkFailure:
+                writer.close()
+                raise
+            except TimeoutError as exc:
+                writer.close()
+                raise NetworkFailure("via_timeout") from exc
+            except BaseException as exc:
+                writer.close()
+                if isinstance(exc, Exception):
+                    raise NetworkFailure("via_handshake_failed") from exc
+                raise
+
+        if scheme in ("socks5", "socks5h", "socks4", "socks4a"):
+            ptype = ProxyType.SOCKS5 if scheme.startswith("socks5") else ProxyType.SOCKS4
+            v_port = parsed.port or 1080
+            user = urllib.parse.unquote(parsed.username) if parsed.username is not None else None
+            pwd = urllib.parse.unquote(parsed.password or "") if parsed.username is not None else None
+            rdns = scheme != "socks4"
+            via_proxy = Proxy(
+                proxy_type=ptype,
+                host=v_host,
+                port=v_port,
+                username=user,
+                password=pwd,
+                rdns=rdns,
+            )
+            try:
+                sock = await via_proxy.connect(dest_host=target_host, dest_port=target_port, timeout=12.0)
+                return await asyncio.open_connection(sock=sock)
+            except (SocksProxyTimeoutError, TimeoutError) as exc:
+                raise NetworkFailure("via_timeout") from exc
+            except (SocksProxyError, SocksReplyError) as exc:
+                if _is_auth_socks_error(exc):
+                    raise NetworkFailure("via_auth_required") from exc
+                raise NetworkFailure("via_handshake_failed") from exc
+            except (SocksProxyConnectionError, ConnectionRefusedError, OSError) as exc:
+                raise NetworkFailure("via_unreachable") from exc
+
+        raise NetworkFailure("via_handshake_failed")
+
+    async def _dial_http_proxy_endpoint(
+        self,
+        p_host: str,
+        p_port: int,
+        *,
+        use_tls: bool,
+        effective_via: str,
+    ) -> tuple[asyncio.StreamReader, asyncio.StreamWriter]:
+        if effective_via:
+            reader, writer = await self._open_via_tunnel(effective_via, p_host, p_port)
+            if use_tls:
+                try:
+                    await asyncio.wait_for(
+                        writer.start_tls(ssl.create_default_context(), server_hostname=p_host),
+                        timeout=10.0,
+                    )
+                except BaseException:
+                    writer.close()
+                    raise
+            return reader, writer
+        return await asyncio.wait_for(
+            asyncio.open_connection(p_host, p_port, ssl=(True if use_tls else None)),
+            timeout=15.0,
+        )
 
     async def _open_upstream(self, slot: ProxySlot, dest_host: str, dest_port: int) -> tuple[asyncio.StreamReader, asyncio.StreamWriter]:
         if slot.mode == "disabled":
@@ -426,6 +608,8 @@ class LocalProxyPoolServer:
                 raise OSError(f"Unable to resolve {dest_host}")
             for info in infos:
                 resolved_ip = info[4][0]
+                if ipaddress.ip_address(resolved_ip) in FAKE_RANGE:
+                    raise NetworkFailure("virtual_dns")
                 if is_ssrf_blocked_ip(resolved_ip):
                     raise PermissionError(f"SSRF Guard blocked resolved private IP {resolved_ip} for {dest_host}")
             target_ip = infos[0][4][0]
@@ -435,6 +619,7 @@ class LocalProxyPoolServer:
         if not upstream:
             raise ValueError("Missing upstream_url on proxy slot")
 
+        effective_via = "" if should_skip_via_proxy(upstream, slot.via_proxy_url) else slot.via_proxy_url
         parsed = urllib.parse.urlsplit(upstream)
         scheme = parsed.scheme.lower()
 
@@ -444,7 +629,41 @@ class LocalProxyPoolServer:
             p_host = parsed.hostname or ""
             p_port = parsed.port or 1080
             user = urllib.parse.unquote(parsed.username) if parsed.username is not None else None
-            pwd = urllib.parse.unquote(parsed.password) if parsed.password is not None else None
+            pwd = urllib.parse.unquote(parsed.password or "") if parsed.username is not None else None
+
+            if effective_via:
+                reader, writer = await self._open_via_tunnel(effective_via, p_host, p_port)
+                # Force remote DNS on Hop-2 when chaining so container Fake-IP DNS never leaks into Hop-2.
+                chained_rdns = True if scheme != "socks4" else rdns
+                connector = create_connector(
+                    proxy_type=ptype,
+                    username=user,
+                    password=pwd,
+                    rdns=chained_rdns,
+                    resolver=SocksResolver(loop=asyncio.get_running_loop()),
+                )
+                stream = _StreamReaderWriterAdapter(reader, writer)
+                try:
+                    await asyncio.wait_for(
+                        connector.connect(stream=stream, host=dest_host, port=dest_port),
+                        timeout=15.0,
+                    )
+                    return reader, writer
+                except SocksReplyError as exc:
+                    writer.close()
+                    if _is_auth_socks_error(exc):
+                        raise NetworkFailure("auth_required") from exc
+                    raise NetworkFailure("handshake_rejected") from exc
+                except SocksIncompleteReadError as exc:
+                    writer.close()
+                    raise NetworkFailure("handshake_closed") from exc
+                except TimeoutError as exc:
+                    writer.close()
+                    raise NetworkFailure("timeout") from exc
+                except BaseException:
+                    writer.close()
+                    raise
+
             proxy = Proxy(
                 proxy_type=ptype,
                 host=p_host,
@@ -459,14 +678,16 @@ class LocalProxyPoolServer:
         if scheme in ("http", "https"):
             p_host = parsed.hostname or ""
             p_port = parsed.port or (443 if scheme == "https" else 80)
-            ssl_ctx = True if scheme == "https" else None
-            reader, writer = await asyncio.wait_for(
-                asyncio.open_connection(p_host, p_port, ssl=ssl_ctx),
-                timeout=15.0,
+            reader, writer = await self._dial_http_proxy_endpoint(
+                p_host,
+                p_port,
+                use_tls=(scheme == "https"),
+                effective_via=effective_via,
             )
+            authority = _format_authority(dest_host, dest_port)
             connect_lines = [
-                f"CONNECT {dest_host}:{dest_port} HTTP/1.1",
-                f"Host: {dest_host}:{dest_port}",
+                f"CONNECT {authority} HTTP/1.1",
+                f"Host: {authority}",
             ]
             if parsed.username is not None or parsed.password is not None:
                 user = urllib.parse.unquote(parsed.username or "")
@@ -474,14 +695,19 @@ class LocalProxyPoolServer:
                 token = base64.b64encode(f"{user}:{pwd}".encode()).decode()
                 connect_lines.append(f"Proxy-Authorization: Basic {token}")
             connect_req = "\r\n".join(connect_lines) + "\r\n\r\n"
-            writer.write(connect_req.encode("latin-1"))
-            await writer.drain()
-            resp_head = await asyncio.wait_for(reader.readuntil(b"\r\n\r\n"), timeout=15.0)
-            status_line = resp_head.split(b"\r\n", 1)[0].decode("latin-1", errors="replace")
-            if " 200 " not in status_line:
+            try:
+                writer.write(connect_req.encode("latin-1"))
+                await writer.drain()
+                resp_head = await asyncio.wait_for(reader.readuntil(b"\r\n\r\n"), timeout=9.0)
+                status = resp_head.split(b"\r\n", 1)[0].split()
+                if len(status) < 2 or not status[0].startswith(b"HTTP/") or status[1] != b"200":
+                    if len(status) >= 2 and status[1] == b"407":
+                        raise NetworkFailure("auth_required")
+                    raise NetworkFailure("handshake_rejected")
+                return reader, writer
+            except BaseException:
                 writer.close()
-                raise RuntimeError(f"Upstream HTTP proxy rejected CONNECT: {status_line}")
-            return reader, writer
+                raise
 
         raise ValueError(f"Unsupported upstream proxy scheme: {scheme}")
 
@@ -549,11 +775,17 @@ class LocalProxyPoolServer:
                 if slot.mode not in ("disabled", "direct_egress") and up_parsed and up_scheme in ("http", "https"):
                     p_host = up_parsed.hostname or ""
                     p_port = up_parsed.port or (443 if up_scheme == "https" else 80)
-                    ssl_ctx = True if up_scheme == "https" else None
-                    up_reader, upstream_writer = await asyncio.wait_for(
-                        asyncio.open_connection(p_host, p_port, ssl=ssl_ctx),
-                        timeout=15.0,
+                    effective_via = (
+                        "" if should_skip_via_proxy(slot.upstream_url, slot.via_proxy_url) else slot.via_proxy_url
                     )
+                    t_conn = time.perf_counter()
+                    up_reader, upstream_writer = await self._dial_http_proxy_endpoint(
+                        p_host,
+                        p_port,
+                        use_tls=(up_scheme == "https"),
+                        effective_via=effective_via,
+                    )
+                    slot.record_connect_timing((time.perf_counter() - t_conn) * 1000.0)
                     if slot.mode == "disabled" or slot.generation != slot_gen:
                         return
                     slot_writers.add(upstream_writer)
@@ -595,17 +827,19 @@ class LocalProxyPoolServer:
                     await self._relay_bidirectional(slot, slot_gen, client_reader, client_writer, up_reader, upstream_writer)
 
         except PermissionError as exc:
-            slot.record_error(str(exc))
+            if slot.generation == slot_gen:
+                slot.record_error(error_code(exc))
             try:
-                msg = f"HTTP/1.1 403 Forbidden\r\nContent-Type: text/plain\r\n\r\n{exc}\r\n".encode()
+                msg = f"HTTP/1.1 403 Forbidden\r\nContent-Type: text/plain\r\n\r\n{error_code(exc)}\r\n".encode()
                 client_writer.write(msg)
                 await client_writer.drain()
             except Exception:
                 pass
         except Exception as exc:
-            slot.record_error(str(exc))
+            if slot.generation == slot_gen:
+                slot.record_error(error_code(exc))
             try:
-                msg = f"HTTP/1.1 502 Bad Gateway\r\nContent-Type: text/plain\r\n\r\nProxy Error: {exc}\r\n".encode()
+                msg = f"HTTP/1.1 502 Bad Gateway\r\nContent-Type: text/plain\r\n\r\nProxy Error: {error_code(exc)}\r\n".encode()
                 client_writer.write(msg)
                 await client_writer.drain()
             except Exception:

@@ -82,6 +82,8 @@ export interface SlotRow {
   proxy_id?: string;
   region?: string;
   exit_ip?: string;
+  chained?: boolean;
+  masked_via_proxy?: string;
   failed_connects?: number;
   avg_connect_ms?: number | null;
   recent_errors?: SlotErrorEntry[];
@@ -182,6 +184,8 @@ export interface SystemSettings {
   default_max_steps_per_run?: number;
   default_max_tokens_per_run?: number;
   default_max_cost_usd_per_run?: number;
+  proxy_chain_mode?: "auto" | "always" | "off";
+  proxy_chain_url?: string;
   [key: string]: unknown;
 }
 
@@ -227,6 +231,7 @@ export interface ProviderModel {
   max_output_tokens?: number;
   context_window?: number;
   reasoning_efforts?: string[];
+  reasoning_effort_supported?: boolean;
 }
 
 export function fetchModels(payload: { id?: string; protocol: string; base_url: string; api_key?: string; api_keys?: string[] }) {
@@ -259,9 +264,16 @@ export function batchStatus() {
 }
 
 export function checkOne(id: string) {
-  return post<{ ok?: boolean; latency_ms?: number; exit_ip?: string; country?: string; error?: string }>(
-    `/api/proxies/${encodeURIComponent(id)}/check`
-  );
+  return post<{
+    ok?: boolean;
+    latency_ms?: number;
+    exit_ip?: string;
+    country?: string;
+    error?: string;
+    warning?: string;
+    chained?: boolean;
+    masked_via_proxy?: string;
+  }>(`/api/proxies/${encodeURIComponent(id)}/check`);
 }
 
 export function clearProxies(onlyFailed: boolean) {

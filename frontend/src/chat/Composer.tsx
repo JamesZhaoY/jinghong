@@ -4,6 +4,7 @@ import { createPortal } from "react-dom";
 import {
   ArrowUp,
   Bot,
+  Brain,
   Check,
   ChevronUp,
   CornerDownRight,
@@ -22,7 +23,7 @@ import { del, post } from "@/lib/api";
 import { useRuns } from "@/stores/runs";
 import { toast } from "@/stores/toast";
 import { useEvents, useRunSlice } from "@/stores/events";
-import { useChatProviders, useSelectedProvider } from "@/stores/chatProviders";
+import { resolveEffectiveEffort, useChatProviders, useSelectedProvider } from "@/stores/chatProviders";
 import { useAttachments, type AttachmentRef } from "@/stores/attachments";
 import { useUi } from "@/stores/ui";
 import { normalizeServerAttachment, useChatUploads, type PendingChatUpload } from "@/stores/uploads";
@@ -108,15 +109,22 @@ export function Composer({ runId, draftKey, folderId, text, setText, onStart }: 
   const providerWrapperRef = useRef<HTMLDivElement>(null);
   const providerTriggerRef = useRef<HTMLButtonElement>(null);
   const providerMenuRef = useRef<HTMLDivElement>(null);
+  const effortWrapperRef = useRef<HTMLDivElement>(null);
+  const effortTriggerRef = useRef<HTMLButtonElement>(null);
+  const effortMenuRef = useRef<HTMLDivElement>(null);
   const composing = useRef(false);
   const [sending, setSending] = useState(false);
   const [cancellingSteerId, setCancellingSteerId] = useState("");
   const [dragActive, setDragActive] = useState(false);
   const providers = useChatProviders((state) => state.providers);
+  const effortByProvider = useChatProviders((state) => state.effortByProvider);
   const [providerId, setProviderId] = useState("");
   const [providerOpen, setProviderOpen] = useState(false);
   const [providerHighlightIdx, setProviderHighlightIdx] = useState(-1);
   const [providerPos, setProviderPos] = useState<{ left: number; bottom: number; width: number; maxHeight: number } | null>(null);
+  const [effortOpen, setEffortOpen] = useState(false);
+  const [effortDraft, setEffortDraft] = useState("");
+  const [effortPos, setEffortPos] = useState<{ left: number; bottom: number; width: number; maxHeight: number } | null>(null);
   const [pickerOpen, setPickerOpen] = useState(false);
   const [referenceSite, setReferenceSite] = useState<{site: string; vault: boolean}>();
   useEffect(() => { if (!pickerOpen) setReferenceSite(undefined); }, [pickerOpen]);
@@ -150,11 +158,26 @@ export function Composer({ runId, draftKey, folderId, text, setText, onStart }: 
 
   const selectedProvider = useSelectedProvider(providerId || activeRun?.provider_id);
   const effectiveProviderId = selectedProvider?.id ?? activeRun?.provider_id ?? "";
+  const effortOptions = selectedProvider?.reasoning_efforts ?? [];
+  const effectiveEffort = resolveEffectiveEffort(selectedProvider, effortByProvider);
 
   function selectProvider(id: string) {
     setProviderId(id);
     setProviderOpen(false);
+    setEffortOpen(false);
     useChatProviders.getState().select(id);
+  }
+
+  function applyEffort(raw: string) {
+    if (!effectiveProviderId) return;
+    const cleaned = raw.trim().toLowerCase();
+    if (cleaned && !/^[a-z0-9][a-z0-9_-]{0,23}$/.test(cleaned)) {
+      toast(tr("思考强度仅支持小写字母、数字、下划线或连字符，且需以字母或数字开头"), true);
+      return;
+    }
+    useChatProviders.getState().setEffort(effectiveProviderId, cleaned);
+    setEffortOpen(false);
+    effortTriggerRef.current?.focus();
   }
 
   useEffect(() => {
@@ -209,6 +232,7 @@ export function Composer({ runId, draftKey, folderId, text, setText, onStart }: 
         const added = useMessageQueue.getState().enqueue(runId, {
           prompt,
           providerId: effectiveProviderId,
+          reasoningEffort: effectiveEffort,
           folderId,
           referenceTargets: refTargets,
           attachmentIds,
@@ -299,6 +323,7 @@ export function Composer({ runId, draftKey, folderId, text, setText, onStart }: 
         run_id: target,
         folder_id: folderId,
         provider_id: effectiveProviderId,
+        reasoning_effort: effectiveEffort,
         reference_targets: clearDraft ? picks.map((pick) => ({ id: pick.id, kind: pick.kind })) : [],
         attachment_ids: attachmentIds,
       });
@@ -474,26 +499,39 @@ export function Composer({ runId, draftKey, folderId, text, setText, onStart }: 
       const maxHeight = Math.max(120, Math.min(256, rect.top - 16));
       setProviderPos({ left, bottom: Math.max(margin, vh - rect.top + 8), width, maxHeight });
     }
-  }, [pickerOpen, providerOpen]);
+    if (effortOpen && effortWrapperRef.current) {
+      const rect = effortWrapperRef.current.getBoundingClientRect();
+      const width = Math.min(256, vw - margin * 2);
+      const left = Math.max(margin, Math.min(rect.left, vw - width - margin));
+      const maxHeight = Math.max(140, Math.min(280, rect.top - 16));
+      setEffortPos({ left, bottom: Math.max(margin, vh - rect.top + 8), width, maxHeight });
+    }
+  }, [pickerOpen, providerOpen, effortOpen]);
 
   useLayoutEffect(() => {
     if (!pickerOpen) setPickerPos(null);
     if (!providerOpen) setProviderPos(null);
-    if (!pickerOpen && !providerOpen) return;
+    if (!effortOpen) setEffortPos(null);
+    if (!pickerOpen && !providerOpen && !effortOpen) return;
     updatePopoverPositions();
     if (providerOpen) {
       const idx = providers.findIndex((p) => p.id === effectiveProviderId);
       setProviderHighlightIdx(idx >= 0 ? idx : providers.length > 0 ? 0 : -1);
     }
-  }, [pickerOpen, providerOpen, updatePopoverPositions, providers, effectiveProviderId]);
+    if (effortOpen) {
+      setEffortDraft(effectiveEffort);
+    }
+  }, [pickerOpen, providerOpen, effortOpen, updatePopoverPositions, providers, effectiveProviderId, effectiveEffort]);
 
   // Close popovers on outside click or Escape, and keep portaled positions synced.
   useEffect(() => {
-    if (!pickerOpen && !providerOpen) return;
+    if (!pickerOpen && !providerOpen && !effortOpen) return;
     const onResizeOrScroll = (event?: Event) => {
       if (
         event?.target instanceof Node &&
-        (providerMenuRef.current?.contains(event.target) || pickerPanelRef.current?.contains(event.target))
+        (providerMenuRef.current?.contains(event.target) ||
+          pickerPanelRef.current?.contains(event.target) ||
+          effortMenuRef.current?.contains(event.target))
       ) {
         return;
       }
@@ -517,12 +555,23 @@ export function Composer({ runId, draftKey, folderId, text, setText, onStart }: 
       ) {
         setProviderOpen(false);
       }
+      if (
+        effortOpen &&
+        !effortWrapperRef.current?.contains(target) &&
+        !effortMenuRef.current?.contains(target)
+      ) {
+        setEffortOpen(false);
+      }
     };
     const onKeyDown = (event: KeyboardEvent) => {
       if (event.isComposing || event.keyCode === 229) return;
       if (event.key === "Escape") {
         event.preventDefault();
         event.stopPropagation();
+        if (effortOpen) {
+          setEffortOpen(false);
+          effortTriggerRef.current?.focus();
+        }
         if (providerOpen) {
           setProviderOpen(false);
           providerTriggerRef.current?.focus();
@@ -562,7 +611,7 @@ export function Composer({ runId, draftKey, folderId, text, setText, onStart }: 
       window.visualViewport?.removeEventListener("resize", onResizeOrScroll);
       window.visualViewport?.removeEventListener("scroll", onResizeOrScroll);
     };
-  }, [pickerOpen, providerOpen, providers, providerHighlightIdx, updatePopoverPositions]);
+  }, [pickerOpen, providerOpen, effortOpen, providers, providerHighlightIdx, updatePopoverPositions]);
 
   return (
     <div className="@container relative z-20 flex-none px-2.5 pb-2.5 pt-1.5 @[520px]:px-5 @[520px]:pb-3.5">
@@ -949,7 +998,10 @@ export function Composer({ runId, draftKey, folderId, text, setText, onStart }: 
               aria-expanded={providerOpen}
               className="inline-flex h-[24px] max-sm:h-7 w-full max-w-[280px] items-center gap-1 rounded-md border border-line bg-panel2 px-2 text-[10.5px] text-tx2 hover:border-accent/35 hover:text-tx"
               title={tr("切换模型供应商")}
-              onClick={() => setProviderOpen((open) => !open)}
+              onClick={() => {
+                setEffortOpen(false);
+                setProviderOpen((open) => !open);
+              }}
             >
               <Bot size={12} className="flex-none" strokeWidth={1.7} />
               <span className="truncate">{selectedProvider ? `${selectedProvider.name} · ${selectedProvider.model}` : tr("配置模型")}</span>
@@ -1013,6 +1065,122 @@ export function Composer({ runId, draftKey, folderId, text, setText, onStart }: 
               document.body
             )}
           </div>
+          {selectedProvider && (
+            <div ref={effortWrapperRef} className="relative shrink-0">
+              <button
+                ref={effortTriggerRef}
+                type="button"
+                role="combobox"
+                aria-haspopup="listbox"
+                aria-expanded={effortOpen}
+                aria-label={tr("切换思考强度")}
+                title={effectiveEffort ? tr("思考强度：{0}", effectiveEffort) : tr("思考强度：默认（不携带参数）")}
+                onClick={() => {
+                  setProviderOpen(false);
+                  setEffortOpen((open) => !open);
+                }}
+                className={`inline-flex h-[24px] max-sm:h-7 items-center gap-1 rounded-md border px-2 text-[10.5px] transition-colors ${
+                  effectiveEffort
+                    ? "border-accent/45 bg-accent/10 font-medium text-accent hover:bg-accent/16"
+                    : "border-line bg-panel2 text-tx2 hover:border-accent/35 hover:text-tx"
+                }`}
+              >
+                <Brain size={12} className="flex-none" strokeWidth={1.7} />
+                <span className="hidden @[440px]:inline text-tx3">{tr("思考")}</span>
+                <span className="max-w-[72px] truncate font-mono">{effectiveEffort || tr("默认")}</span>
+                <ChevronUp size={11} className={`flex-none transition-transform ${effortOpen ? "" : "rotate-180"}`} />
+              </button>
+              {effortOpen && effortPos && typeof document !== "undefined" && createPortal(
+                <div
+                  ref={effortMenuRef}
+                  role="listbox"
+                  aria-label={tr("切换思考强度")}
+                  style={{ left: effortPos.left, bottom: effortPos.bottom, width: effortPos.width, maxHeight: effortPos.maxHeight }}
+                  className="fixed z-[85] overflow-auto overscroll-contain rounded-lg border border-line-strong bg-elev p-1.5 shadow-[var(--shadow-overlay)]"
+                >
+                  <div className="mb-1 px-2 pt-0.5">
+                    <div className="text-[10.5px] font-medium text-tx">{tr("思考强度")}</div>
+                    <div className="text-[9.5px] text-tx3">
+                      {effortOptions.length > 0
+                        ? tr("由当前模型供应商返回，按次生效")
+                        : tr("当前模型未返回预设档位，可留空或手填")}
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    role="option"
+                    aria-selected={!effectiveEffort}
+                    onClick={() => applyEffort("")}
+                    className={`flex w-full items-center gap-2 rounded-md px-2 py-1.5 text-left text-[11px] transition-colors ${
+                      !effectiveEffort ? "bg-accent/14 font-medium text-tx" : "text-tx2 hover:bg-accent/8 hover:text-tx"
+                    }`}
+                  >
+                    <span className="min-w-0 flex-1">
+                      <span className="block">{tr("默认")}</span>
+                      <span className="block text-[9.5px] text-tx3">{tr("不携带思考强度参数")}</span>
+                    </span>
+                    {!effectiveEffort && <Check size={13} className="flex-none text-accent" />}
+                  </button>
+                  {effortOptions.length > 0 ? (
+                    effortOptions.map((opt) => {
+                      const isSelected = effectiveEffort === opt;
+                      return (
+                        <button
+                          key={opt}
+                          type="button"
+                          role="option"
+                          aria-selected={isSelected}
+                          onClick={() => applyEffort(opt)}
+                          className={`mt-0.5 flex w-full items-center gap-2 rounded-md px-2 py-1.5 text-left font-mono text-[11px] transition-colors ${
+                            isSelected ? "bg-accent/14 font-medium text-accent" : "text-tx hover:bg-accent/8"
+                          }`}
+                        >
+                          <span className="min-w-0 flex-1 truncate">{opt}</span>
+                          {isSelected && <Check size={13} className="flex-none text-accent" />}
+                        </button>
+                      );
+                    })
+                  ) : (
+                    <div className="mt-1.5 border-t border-line px-1 pt-1.5">
+                      <div className="flex items-center gap-1">
+                        <input
+                          type="text"
+                          value={effortDraft}
+                          maxLength={24}
+                          aria-label={tr("自定义思考强度")}
+                          placeholder={tr("如 low / medium / high")}
+                          autoComplete="off"
+                          spellCheck={false}
+                          onChange={(event) => {
+                            const cleaned = event.target.value.toLowerCase().replace(/[^a-z0-9_-]/g, "").slice(0, 24);
+                            setEffortDraft(cleaned);
+                          }}
+                          onKeyDown={(event) => {
+                            if (event.key === "Enter") {
+                              event.preventDefault();
+                              applyEffort(effortDraft);
+                            }
+                          }}
+                          className="h-7 min-w-0 flex-1 rounded-md border border-line bg-panel2 px-2 font-mono text-[10.5px] text-tx outline-none placeholder:font-sans placeholder:text-tx3 focus:border-accent/55"
+                        />
+                        <button
+                          type="button"
+                          onClick={() => applyEffort(effortDraft)}
+                          className="h-7 shrink-0 rounded-md bg-accent px-2 text-[10.5px] font-medium text-[color:var(--accent-fg)] hover:brightness-105"
+                        >
+                          {tr("应用")}
+                        </button>
+                      </div>
+                      <p className="mt-1 text-[9.5px] leading-relaxed text-tx3">
+                        {tr("在系统设置「模型配置」点击拉取模型可同步预设档位。")}
+                      </p>
+                    </div>
+                  )}
+                </div>,
+                document.body
+              )}
+            </div>
+          )}
           <div className="flex shrink-0 items-center gap-1">
             {!running && status !== "waiting_for_human" && <TaskControls composerKey={composerKey} runId={runId} disabled={sending} />}
             <button

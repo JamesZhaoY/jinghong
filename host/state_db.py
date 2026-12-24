@@ -488,7 +488,7 @@ class HostStateStore(ProvidersMixin, MailMixin, RunsMixin, VaultMixin, SourcesMi
         )
         conn.row_factory = sqlite3.Row
         conn.execute(f"PRAGMA busy_timeout={_DEFAULT_BUSY_TIMEOUT_MS};")
-        conn.execute("PRAGMA synchronous=NORMAL;")
+        conn.execute("PRAGMA synchronous=FULL;")
         conn.execute("PRAGMA foreign_keys=ON;")
         conn.execute("PRAGMA temp_store=MEMORY;")
         conn.execute("PRAGMA cache_size=-16000;")
@@ -609,7 +609,7 @@ class HostStateStore(ProvidersMixin, MailMixin, RunsMixin, VaultMixin, SourcesMi
                     else:
                         with conn:
                             yield conn
-            except sqlite3.OperationalError as exc:
+            except sqlite3.DatabaseError as exc:
                 msg = str(exc).lower()
                 busy_error = "locked" in msg or "busy" in msg
                 if pooled and holder is not None and ("closed" in msg or "malformed" in msg or "disk i/o" in msg):
@@ -800,6 +800,8 @@ class HostStateStore(ProvidersMixin, MailMixin, RunsMixin, VaultMixin, SourcesMi
         with self._lock:
             self._configure_sqlite_journal(self.db_path)
         with self._lock, self._connect() as conn:
+            if conn.execute("PRAGMA quick_check(1)").fetchone()[0] != "ok":
+                raise sqlite3.DatabaseError("SQLite integrity check failed before startup; restore a verified backup")
             init_host_state_db(conn)
             init_execution_schema(conn)
             init_project_schema(conn)

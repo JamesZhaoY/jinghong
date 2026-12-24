@@ -52,7 +52,7 @@ from .context_compactor import (
     partition_atomic_groups,
 )
 from .usage import normalize_usage, usage_reported
-from .llm_gateway import UnifiedLLMGateway
+from .llm_gateway import UnifiedLLMGateway, normalize_reasoning_effort_token
 from .log_utils import log_exception
 from .maildesk_bridge import MaildeskScopedGateway
 from .notifications import NotificationDispatcher
@@ -1516,6 +1516,7 @@ class AgentOrchestrator(BrowserPreviewMixin, CaptchaMixin, WatchdogContextMixin)
         task_options: TaskOptions | None = None,
         prompt: str = "",
         provider_id: str = "",
+        reasoning_effort: str | None = None,
         run_id: str = "",
         folder_id: str = "",
         max_steps: int = 0,
@@ -1527,6 +1528,16 @@ class AgentOrchestrator(BrowserPreviewMixin, CaptchaMixin, WatchdogContextMixin)
         provider = self.store.get_provider(provider_id, include_secret=True)
         if not provider:
             raise ValueError("尚未配置 AI 供应商，请先在「AI 引擎设置」中添加自定义供应商。")
+
+        allowed_efforts = [str(e).strip().lower() for e in (provider.get("reasoning_efforts") or []) if str(e).strip()]
+        explicit_effort: str | None = None
+        if reasoning_effort is not None:
+            clean_effort = normalize_reasoning_effort_token(reasoning_effort)
+            if allowed_efforts and clean_effort and clean_effort not in allowed_efforts:
+                raise ValueError(
+                    f"所选思考强度 `{clean_effort}` 不在该模型声明的选项中（{', '.join(allowed_efforts)}）"
+                )
+            explicit_effort = clean_effort
 
         raw_prompt = (prompt or "").strip()
         if not raw_prompt and not attachment_ids:
@@ -1628,6 +1639,11 @@ class AgentOrchestrator(BrowserPreviewMixin, CaptchaMixin, WatchdogContextMixin)
                     }
                 if saved_usage.get("budget_limits_custom"):
                     run.usage_totals["budget_limits_custom"] = True
+                if saved_usage.get("reasoning_effort_override"):
+                    run.reasoning_effort_override = True
+                    run.reasoning_effort = str(saved_usage.get("reasoning_effort") or "").strip().lower()
+                    run.usage_totals["reasoning_effort_override"] = True
+                    run.usage_totals["reasoning_effort"] = run.reasoning_effort
             # Hydrate any proxy slots already owned by a manually booted browser for this run
             # so turn completion does not release the live browser's active proxy slot.
             for slot_key, slot_info in list(self._session_slot_info.items()):
@@ -1641,6 +1657,14 @@ class AgentOrchestrator(BrowserPreviewMixin, CaptchaMixin, WatchdogContextMixin)
             self.active_runs[rid] = run
 
         run.execution_id = "exec_" + uuid.uuid4().hex
+        if explicit_effort is not None:
+            run.reasoning_effort = explicit_effort
+            run.reasoning_effort_override = True
+            run.usage_totals["reasoning_effort"] = explicit_effort
+            run.usage_totals["reasoning_effort_override"] = True
+        elif run.reasoning_effort_override and allowed_efforts and run.reasoning_effort and run.reasoning_effort not in allowed_efforts:
+            run.reasoning_effort = ""
+            run.usage_totals["reasoning_effort"] = ""
         run.policy = options["policy"]
         run.permissions = options["permissions"]
         run.validation_rules = options["rules"]
@@ -1805,8 +1829,15 @@ class AgentOrchestrator(BrowserPreviewMixin, CaptchaMixin, WatchdogContextMixin)
             run.title_task = asyncio.create_task(
                 self._auto_title_new_run(run, provider, effective_prompt, initial_title)
             )
-        return {"run_id": run.run_id, "execution_id": run.execution_id, "status": run.status,
-                "title": run.title, "folder_id": run.folder_id, "task_policy": run.usage_totals["task_policy"]}
+        return {
+            "run_id": run.run_id,
+            "execution_id": run.execution_id,
+            "status": run.status,
+            "title": run.title,
+            "folder_id": run.folder_id,
+            "task_policy": run.usage_totals["task_policy"],
+            "reasoning_effort": run.reasoning_effort if run.reasoning_effort_override else str(provider.get("reasoning_effort") or ""),
+        }
 
     async def _generate_ai_title(self, provider: dict[str, Any], prompt_text: str) -> str:
         snippet = (prompt_text or "").strip()[:900]
@@ -3160,8 +3191,18 @@ class AgentOrchestrator(BrowserPreviewMixin, CaptchaMixin, WatchdogContextMixin)
                 if not provider:
                     raise RuntimeError("AI Provider removed during run")
 
+                call_provider = (
+                    {**provider, "reasoning_effort": run.reasoning_effort}
+                    if run.reasoning_effort_override
+                    else provider
+                )
+                eff_reasoning_effort = str(call_provider.get("reasoning_effort") or "").strip().lower()
+
                 msg_id = f"msg_{uuid.uuid4().hex[:8]}"
-                self._record_event(run, "thinking", {"step": step_idx, "model": provider["model"], "msg_id": msg_id})
+                think_ev: dict[str, Any] = {"step": step_idx, "model": provider["model"], "msg_id": msg_id}
+                if eff_reasoning_effort:
+                    think_ev["reasoning_effort"] = eff_reasoning_effort
+                self._record_event(run, "thinking", think_ev)
 
                 reasoning_started_at: float | None = None
                 reasoning_ended_at: float | None = None
@@ -3217,7 +3258,7 @@ class AgentOrchestrator(BrowserPreviewMixin, CaptchaMixin, WatchdogContextMixin)
                 with watchdog_scope(wd_scope), self.diagnostics.scope(run.run_id, "model", step_idx):
                     try:
                         llm_resp = await self.llm_gw.stream_complete(
-                            provider,
+                            call_provider,
                             system_prompt=SYSTEM_PROMPT,
                             messages=wire_messages,
                             tools=tools_schema,

@@ -17,10 +17,14 @@ class ModelCatalogItem(TypedDict):
     max_output_tokens: NotRequired[int]
     context_window: NotRequired[int]
     reasoning_efforts: NotRequired[list[str]]
+    reasoning_effort_supported: NotRequired[bool]
 
 
 _REASONING_EFFORT_TOKEN_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,23}$")
 _MAX_REASONING_EFFORTS = 16
+_REASONING_PARAM_NAMES = frozenset(
+    {"reasoning_effort", "reasoning", "thinking", "thinking_level", "thinking_budget", "effort"}
+)
 
 
 def normalize_reasoning_effort_token(raw: Any) -> str:
@@ -98,6 +102,54 @@ def _model_reasoning_efforts(item: dict[str, Any]) -> list[str] | None:
         if norm:
             return norm
     return None
+
+
+def _model_supports_reasoning_effort(item: dict[str, Any]) -> bool:
+    """Detect whether a provider advertises reasoning/thinking support without necessarily enumerating levels."""
+    if _model_reasoning_efforts(item):
+        return True
+    supported_params = item.get("supported_parameters")
+    if isinstance(supported_params, (list, tuple)):
+        for param in supported_params:
+            if isinstance(param, str) and param.strip().lower() in _REASONING_PARAM_NAMES:
+                return True
+    for flag_key in (
+        "supports_reasoning",
+        "supports_reasoning_effort",
+        "reasoning_supported",
+        "thinking_supported",
+        "thinkingSupported",
+        "supportsThinking",
+    ):
+        if item.get(flag_key) is True:
+            return True
+    caps = item.get("capabilities")
+    if isinstance(caps, dict):
+        if caps.get("reasoning") is True or caps.get("thinking") is True:
+            return True
+        cap_re = caps.get("reasoning_effort")
+        if cap_re is True:
+            return True
+        if isinstance(cap_re, dict) and cap_re.get("supported") is not False and cap_re.get("enabled") is not False:
+            if cap_re.get("supported") is True or cap_re.get("enabled") is True or bool(cap_re):
+                return True
+    reasoning = item.get("reasoning")
+    if reasoning is True:
+        return True
+    if isinstance(reasoning, dict):
+        if reasoning.get("supported") is False or reasoning.get("enabled") is False:
+            return False
+        if reasoning.get("supported") is True or reasoning.get("enabled") is True or bool(reasoning.get("effort")):
+            return True
+    thinking = item.get("thinking")
+    if thinking is True:
+        return True
+    if isinstance(thinking, dict):
+        if thinking.get("supported") is False or thinking.get("enabled") is False:
+            return False
+        if thinking.get("supported") is True or thinking.get("enabled") is True or bool(thinking.get("budget_tokens")):
+            return True
+    return False
 
 
 def _coerce_pos_int(value: Any) -> int | None:

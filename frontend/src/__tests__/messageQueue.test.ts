@@ -190,4 +190,27 @@ describe("messageQueue & optimistic steer hardening", () => {
       expect.objectContaining({ run_id: runId, prompt: "resume archived run" }),
     );
   });
+
+  it("forwards per-message reasoningEffort on queued dispatch", async () => {
+    const postSpy = vi.spyOn(api, "post").mockResolvedValue({ ok: true });
+    vi.spyOn(useRuns.getState(), "load").mockResolvedValue();
+
+    const runId = "run_effort_queue";
+    useEvents.getState().apply(runId, { kind: "status_change", status: "completed", ts: 1 });
+    useMessageQueue.getState().enqueue(runId, {
+      prompt: "deep reasoning task",
+      providerId: "p1",
+      reasoningEffort: "xhigh",
+      folderId: "",
+      referenceTargets: [],
+      attachmentIds: [],
+    });
+
+    const sent = await useMessageQueue.getState().dispatchNext(runId);
+    expect(sent).toBe(true);
+    expect(postSpy).toHaveBeenCalledWith(
+      "/api/agent/start",
+      expect.objectContaining({ run_id: runId, prompt: "deep reasoning task", reasoning_effort: "xhigh" }),
+    );
+  });
 });
