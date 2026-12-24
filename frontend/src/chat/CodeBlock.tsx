@@ -1,4 +1,8 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
+import { Check, Copy } from "lucide-react";
+import { tr } from "@/i18n";
+import { copyText } from "@/lib/format";
+import { toast } from "@/stores/toast";
 import { useUi } from "@/stores/ui";
 
 interface HighlighterLike {
@@ -111,6 +115,14 @@ export default function CodeBlock({ code, lang }: { code: string; lang: string }
   const uiTheme = useUi((s) => s.theme);
   const [html, setHtml] = useState("");
   const [failed, setFailed] = useState(false);
+  const [copied, setCopied] = useState(false);
+  const timerRef = useRef<number | undefined>(undefined);
+
+  useEffect(() => {
+    return () => {
+      if (timerRef.current !== undefined) window.clearTimeout(timerRef.current);
+    };
+  }, []);
 
   useEffect(() => {
     let alive = true;
@@ -129,18 +141,47 @@ export default function CodeBlock({ code, lang }: { code: string; lang: string }
     };
   }, [code, lang, uiTheme]);
 
-  if (failed || !html) {
-    return (
-      <pre className="my-2 overflow-auto rounded-md border border-line bg-bg px-2.5 py-2 font-mono text-[10.5px] leading-relaxed">
-        {code}
-      </pre>
-    );
+  async function onCopy() {
+    const ok = await copyText(code);
+    if (!ok) {
+      toast(tr("复制失败"), true);
+      return;
+    }
+    setCopied(true);
+    if (timerRef.current !== undefined) window.clearTimeout(timerRef.current);
+    timerRef.current = window.setTimeout(() => setCopied(false), 1800);
   }
 
+  const displayLang = (lang || "").trim().toLowerCase() || "text";
+
   return (
-    <div
-      className="my-2 overflow-auto rounded-md border border-line text-[10.5px] [&_pre]:px-2.5 [&_pre]:py-2 [&_pre]:font-mono [&_pre]:leading-relaxed"
-      dangerouslySetInnerHTML={{ __html: html }}
-    />
+    <div className="my-2 overflow-hidden rounded-md border border-line bg-bg">
+      <div className="flex items-center justify-between gap-2 border-b border-line/80 bg-panel2/70 px-2.5 py-1 text-[10px] text-tx3">
+        <span className="font-mono">{displayLang}</span>
+        <button
+          type="button"
+          data-copy-code
+          aria-label={copied ? tr("已复制") : tr("复制代码")}
+          title={copied ? tr("已复制") : tr("复制代码")}
+          onClick={() => void onCopy()}
+          className={`inline-flex h-5 items-center gap-1 rounded px-1.5 text-[10px] transition-colors ${
+            copied ? "text-teal" : "text-tx3 hover:bg-accent/10 hover:text-tx"
+          }`}
+        >
+          {copied ? <Check size={11} strokeWidth={2} /> : <Copy size={11} strokeWidth={1.7} />}
+          <span>{copied ? tr("已复制") : tr("复制")}</span>
+        </button>
+      </div>
+      {failed || !html ? (
+        <pre className="overflow-auto px-2.5 py-2 font-mono text-[10.5px] leading-relaxed">
+          {code}
+        </pre>
+      ) : (
+        <div
+          className="overflow-auto text-[10.5px] [&_pre]:px-2.5 [&_pre]:py-2 [&_pre]:font-mono [&_pre]:leading-relaxed"
+          dangerouslySetInnerHTML={{ __html: html }}
+        />
+      )}
+    </div>
   );
 }

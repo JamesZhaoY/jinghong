@@ -193,20 +193,34 @@ _PLACEHOLDER_SECRET_EXACT = frozenset(
         "已脱敏",
     }
 )
+from .watchdog.detectors import _WATCHDOG_PLACEHOLDER_RE, is_placeholder_token
+
 _ANGLE_PLACEHOLDER_RE = re.compile(r"^<[^<>\s]{1,40}>$")
 _MASKED_SECRET_RE = re.compile(r"^(?:[\*•·]{3,}|[^\s]{1,6}(?:\*{3,}|•{3,})|[^\s]{6}\.{3}[^\s]{4})$")
 
 
 def _validate_proposed_secret(secret: str) -> str | None:
-    """Reject empty, redacted, vault-handle, masked, or obvious placeholder values before creating a proposal."""
+    """Reject empty, redacted, vault-handle, watchdog placeholder, masked, or obvious placeholder values before creating a proposal."""
     raw = (secret or "").strip()
     if not raw:
         return "secret 不能为空；请提供需要保存的真实凭据值。"
     if "{{vault:" in raw.lower():
         return "secret 不能是脱敏占位符或保险库句柄（{{vault:...}}），请传入本次实际生成或获取的明文凭据值。"
+    if _WATCHDOG_PLACEHOLDER_RE.search(raw) or is_placeholder_token(raw):
+        return "secret 包含未还原的看门狗脱敏占位符，已拒绝创建待审核提案；请确认当前会话内存作用域中存在该凭据的真实值或重新获取后再提交。"
     low = raw.lower()
     if low in _PLACEHOLDER_SECRET_EXACT or _ANGLE_PLACEHOLDER_RE.fullmatch(raw) or _MASKED_SECRET_RE.fullmatch(raw):
         return "secret 疑似占位符或脱敏掩码，已拒绝创建待审核提案；请先核实真实凭据值后再提交。"
+    return None
+
+
+def _validate_proposed_account(account: str) -> str | None:
+    """Reject unresolved vault handles or watchdog placeholders in proposal account field."""
+    raw = (account or "").strip()
+    if not raw:
+        return None
+    if "{{vault:" in raw.lower() or _WATCHDOG_PLACEHOLDER_RE.search(raw) or is_placeholder_token(raw):
+        return "account 包含未还原的脱敏占位符，已拒绝创建待审核提案；请确认真实账号/邮箱后再提交。"
     return None
 
 

@@ -63,6 +63,10 @@ _PURE_IMAGE_WIRE_PATHS = (".image_url.url", ".data_b64", ".inlineData.data", ".s
 _PROPOSAL_SENSITIVE_KEYS = frozenset(
     {"secret", "_raw", "card_number", "card_cvv", "cvv", "cvc", "security_code", "pan"}
 )
+_INFRA_SECRET_LABEL_PREFIXES = ("provider:", "proxy:", "notification:", "yescaptcha:", "icloud_prime:")
+_VAULT_SECRET_RESTORE_PREFIXES = frozenset(
+    {"SECRET", "KEY", "TOKEN", "AUTH", "COOKIE", "CARD", "OTP", "EMAIL", "PHONE"}
+)
 _STRUCTURAL_KEYS_SKIP = frozenset(
     {
         "role",
@@ -378,7 +382,7 @@ class WatchdogScope:
             else ""
         )
 
-        def _restore_str_value(key: str, val: str) -> str:
+        def _restore_str_value(key: str, val: str, infra_secret_vals: set[str]) -> str:
             if "[" not in val:
                 return val
             matches = _PLACEHOLDER_RE.findall(val)
@@ -401,17 +405,6 @@ class WatchdogScope:
                 real_val = self._placeholder_to_value.get(ph)
                 if not meta or real_val is None:
                     continue
-                if not meta.get("restorable"):
-                    events.append(
-                        {
-                            "action": "denied_restore_policy",
-                            "tool": clean_tool,
-                            "field": key,
-                            "data_type": meta.get("kind", ""),
-                            "count": 1,
-                        }
-                    )
-                    continue
                 rem = meta.get("remaining_uses")
                 if rem is not None and rem <= 0:
                     events.append(
@@ -424,42 +417,18 @@ class WatchdogScope:
                         }
                     )
                     continue
-                if clean_tool == "mail_wait_verification":
-                    if meta.get("prefix") != "EMAIL" or meta.get("source") not in ("mail_lease", "trusted_operator"):
-                        events.append(
-                            {
-                                "action": "denied_restore_target",
-                                "tool": clean_tool,
-                                "field": key,
-                                "data_type": meta.get("kind", ""),
-                                "count": 1,
-                            }
-                        )
-                        continue
-                elif clean_tool == "vault_propose_credential":
-                    if meta.get("prefix") != "EMAIL" or meta.get("source") != "mail_lease":
-                        events.append(
-                            {
-                                "action": "denied_restore",
-                                "tool": clean_tool,
-                                "field": key,
-                                "data_type": meta.get("kind", ""),
-                                "count": 1,
-                            }
-                        )
-                        continue
-                elif clean_tool == "protocol_http_request":
-                    # Strictly allow ONLY leased-mailbox EMAIL / mail OTP / mail token bound to the matching target site.
-                    src = str(meta.get("source") or "")
-                    bound_origin = str(meta.get("bound_origin") or "")
+                if clean_tool == "vault_propose_credential":
+                    # Host-local encrypted proposal sink: allow restoring real run-scoped values
+                    # into credential fields while blocking nested/historical proposal placeholders
+                    # and host infrastructure secrets (LLM/proxy/notification keys).
                     if (
-                        src not in ("mail_lease", "mail_code", "mail_token")
-                        or not bound_origin
-                        or not _url_matches_bound_origin(req_url, bound_origin)
+                        meta.get("rule_id") == "WD-PROPOSAL-FIELD"
+                        or is_placeholder_token(real_val)
+                        or real_val in infra_secret_vals
                     ):
                         events.append(
                             {
-                                "action": "denied_restore",
+                                "action": "denied_restore_policy",
                                 "tool": clean_tool,
                                 "field": key,
                                 "data_type": meta.get("kind", ""),
@@ -467,18 +436,23 @@ class WatchdogScope:
                             }
                         )
                         continue
-                elif clean_tool == "browser_type":
-                    req_kind = str(meta.get("allowed_field_kind") or "")
-                    bound_target = str(meta.get("bound_target") or "")
-                    bound_origin = str(meta.get("bound_origin") or "")
-                    target_ok = bool(bound_target and bound_target == raw_target) or (
-                        bool(req_kind) and target_field_kind == req_kind
-                    )
-                    origin_ok = _url_matches_bound_origin(cur_url, bound_origin)
-                    if not target_ok or not origin_ok:
+                    prefix = str(meta.get("prefix") or "").upper()
+                    if key == "account":
+                        if prefix not in ("EMAIL", "PHONE"):
+                            events.append(
+                                {
+                                    "action": "denied_restore",
+                                    "tool": clean_tool,
+                                    "field": key,
+                                    "data_type": meta.get("kind", ""),
+                                    "count": 1,
+                                }
+                            )
+                            continue
+                    elif prefix not in _VAULT_SECRET_RESTORE_PREFIXES:
                         events.append(
                             {
-                                "action": "denied_restore_target",
+                                "action": "denied_restore_policy",
                                 "tool": clean_tool,
                                 "field": key,
                                 "data_type": meta.get("kind", ""),
@@ -486,6 +460,68 @@ class WatchdogScope:
                             }
                         )
                         continue
+                else:
+                    if not meta.get("restorable"):
+                        events.append(
+                            {
+                                "action": "denied_restore_policy",
+                                "tool": clean_tool,
+                                "field": key,
+                                "data_type": meta.get("kind", ""),
+                                "count": 1,
+                            }
+                        )
+                        continue
+                    if clean_tool == "mail_wait_verification":
+                        if meta.get("prefix") != "EMAIL" or meta.get("source") not in ("mail_lease", "trusted_operator"):
+                            events.append(
+                                {
+                                    "action": "denied_restore_target",
+                                    "tool": clean_tool,
+                                    "field": key,
+                                    "data_type": meta.get("kind", ""),
+                                    "count": 1,
+                                }
+                            )
+                            continue
+                    elif clean_tool == "protocol_http_request":
+                        # Strictly allow ONLY leased-mailbox EMAIL / mail OTP / mail token bound to the matching target site.
+                        src = str(meta.get("source") or "")
+                        bound_origin = str(meta.get("bound_origin") or "")
+                        if (
+                            src not in ("mail_lease", "mail_code", "mail_token")
+                            or not bound_origin
+                            or not _url_matches_bound_origin(req_url, bound_origin)
+                        ):
+                            events.append(
+                                {
+                                    "action": "denied_restore",
+                                    "tool": clean_tool,
+                                    "field": key,
+                                    "data_type": meta.get("kind", ""),
+                                    "count": 1,
+                                }
+                            )
+                            continue
+                    elif clean_tool == "browser_type":
+                        req_kind = str(meta.get("allowed_field_kind") or "")
+                        bound_target = str(meta.get("bound_target") or "")
+                        bound_origin = str(meta.get("bound_origin") or "")
+                        target_ok = bool(bound_target and bound_target == raw_target) or (
+                            bool(req_kind) and target_field_kind == req_kind
+                        )
+                        origin_ok = _url_matches_bound_origin(cur_url, bound_origin)
+                        if not target_ok or not origin_ok:
+                            events.append(
+                                {
+                                    "action": "denied_restore_target",
+                                    "tool": clean_tool,
+                                    "field": key,
+                                    "data_type": meta.get("kind", ""),
+                                    "count": 1,
+                                }
+                            )
+                            continue
                 restored_text = restored_text.replace(ph, real_val, 1)
                 restored_count += 1
                 if rem is not None:
@@ -501,21 +537,26 @@ class WatchdogScope:
                 )
             return restored_text
 
-        def _restore_nested(key: str, node: Any) -> Any:
+        def _restore_nested(key: str, node: Any, infra_secret_vals: set[str]) -> Any:
             if isinstance(node, str):
-                return _restore_str_value(key, node)
+                return _restore_str_value(key, node, infra_secret_vals)
             if isinstance(node, dict):
-                return {nk: _restore_nested(key, nv) for nk, nv in node.items()}
+                return {nk: _restore_nested(key, nv, infra_secret_vals) for nk, nv in node.items()}
             if isinstance(node, list):
-                return [_restore_nested(key, item) for item in node]
+                return [_restore_nested(key, item, infra_secret_vals) for item in node]
             return node
 
         with self._lock:
+            infra_secret_vals = {
+                val
+                for lbl, val in self.known_secrets
+                if val and str(lbl or "").startswith(_INFRA_SECRET_LABEL_PREFIXES)
+            }
             for key, val in args.items():
                 if isinstance(val, str):
-                    patched[key] = _restore_str_value(key, val)
+                    patched[key] = _restore_str_value(key, val, infra_secret_vals)
                 elif clean_tool == "protocol_http_request" and key in ("json_body", "params") and isinstance(val, (dict, list)):
-                    patched[key] = _restore_nested(key, val)
+                    patched[key] = _restore_nested(key, val, infra_secret_vals)
         return patched, events
 
     def clear(self) -> None:
@@ -885,13 +926,24 @@ def sanitize_for_outbound(
             res: dict[str, Any] = {}
             for ak, av in val.items():
                 if should_redact and ak in _PROPOSAL_SENSITIVE_KEYS and av:
-                    ph = scope.allocate_placeholder("SECRET", str(av), kind="proposal_secret", rule_id="WD-PROPOSAL-FIELD", restorable=False, source_trust="known_secret")
+                    raw_av = str(av)
+                    if is_placeholder_token(raw_av):
+                        res[ak] = av
+                        continue
+                    ph = scope.allocate_placeholder(
+                        "SECRET",
+                        raw_av,
+                        kind="proposal_secret",
+                        rule_id="WD-PROPOSAL-FIELD",
+                        restorable=False,
+                        source_trust="known_secret",
+                    )
                     findings.append(
                         OutboundFindingRecord(
                             rule_id="WD-PROPOSAL-FIELD",
                             data_type="proposal_secret",
                             placeholder=ph,
-                            digest_sha256=secret_digest(str(av)),
+                            digest_sha256=secret_digest(raw_av),
                             field_path=f"{path}.{ak}",
                             action="redacted",
                         )

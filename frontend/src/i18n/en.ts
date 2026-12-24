@@ -662,6 +662,8 @@ export const english = {
   "新版本说明": "Release notes",
   "目标版本调整了 Docker/依赖配置，需重建镜像更新": "This release changed Docker or dependency files and requires an image rebuild",
   "复制": "Copy",
+  "复制消息": "Copy message",
+  "复制代码": "Copy code",
   "已复制命令": "Command copied",
   "{0}读取": "Loaded {0}",
   "REA 还原环境": "REA environment",
