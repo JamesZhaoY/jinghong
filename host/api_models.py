@@ -306,6 +306,9 @@ class BrowserStartPayload(BaseModel):
     block_heavy_media: bool = False
     reset: bool = False
     profile_id: str = ""
+    firefox_user_prefs: dict[str, Any] = Field(default_factory=dict)
+    camou_config: dict[str, Any] = Field(default_factory=dict)
+    fingerprint: dict[str, Any] = Field(default_factory=dict)
 
 class BrowserProfileUpsertPayload(BaseModel):
     id: str = ""

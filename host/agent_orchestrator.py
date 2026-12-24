@@ -4681,6 +4681,26 @@ class AgentOrchestrator(BrowserPreviewMixin, CaptchaMixin, WatchdogContextMixin)
             if loaded_profile:
                 start_body["profile_id"] = loaded_profile["id"]
                 start_body["storage_state"] = loaded_profile.get("storage_state") or {"cookies": [], "origins": []}
+            raw_ff_prefs = args.get("firefox_user_prefs")
+            if raw_ff_prefs is not None:
+                if not isinstance(raw_ff_prefs, dict):
+                    return {"error": "firefox_user_prefs 必须是 JSON 对象"}
+                if raw_ff_prefs:
+                    start_body["firefox_user_prefs"] = dict(raw_ff_prefs)
+            raw_camou_cfg = args.get("camou_config")
+            if raw_camou_cfg is None and "config" in args:
+                raw_camou_cfg = args.get("config")
+            if raw_camou_cfg is not None:
+                if not isinstance(raw_camou_cfg, dict):
+                    return {"error": "camou_config 必须是 JSON 对象"}
+                if raw_camou_cfg:
+                    start_body["camou_config"] = dict(raw_camou_cfg)
+            raw_fp = args.get("fingerprint")
+            if raw_fp is not None:
+                if not isinstance(raw_fp, dict):
+                    return {"error": "fingerprint 必须是 JSON 对象"}
+                if raw_fp:
+                    start_body["fingerprint"] = dict(raw_fp)
             res = await self.docker_mgr.sandbox_rpc(
                 "POST",
                 "browser/start",

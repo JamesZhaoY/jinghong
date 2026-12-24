@@ -222,6 +222,12 @@ def build_agent_sandbox_router(ctx: AppContext) -> APIRouter:
             if loaded_prof:
                 start_body["profile_id"] = loaded_prof["id"]
                 start_body["storage_state"] = loaded_prof.get("storage_state") or {"cookies": [], "origins": []}
+            if payload.firefox_user_prefs:
+                start_body["firefox_user_prefs"] = dict(payload.firefox_user_prefs)
+            if payload.camou_config:
+                start_body["camou_config"] = dict(payload.camou_config)
+            if payload.fingerprint:
+                start_body["fingerprint"] = dict(payload.fingerprint)
             res = await docker_mgr.sandbox_rpc(
                 "POST",
                 "browser/start",

@@ -4,15 +4,18 @@ from __future__ import annotations
 
 import asyncio
 import codecs
+import hashlib
 import json
 import math
 import os
 import re
 import shutil
 import signal
+import stat
 import sys
 import tempfile
 import time
+import uuid
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, AsyncIterator
@@ -25,6 +28,7 @@ from .path_guard import (
     normalize_session_id,
     normalize_session_key,
     parse_session_key,
+    python_exec_dir,
     resolve_output_path,
     resolve_sandbox_path,
     session_matches_scope,
@@ -33,6 +37,12 @@ from .path_guard import (
 )
 
 ACTIVE_PYTHON_PROCS: dict[asyncio.subprocess.Process, tuple[str, str]] = {}
+_LANDLOCK_WRITE_CACHE: dict[int, bool] = {}
+_STAGE_MAX_FILE_BYTES = 64 * 1024 * 1024
+_STAGE_MAX_TOTAL_BYTES = 256 * 1024 * 1024
+_STAGE_MAX_FILES = 500
+_STAGE_HASH_MAX_BYTES = 2 * 1024 * 1024
+_STAGE_SKIP_DIRS = frozenset({".cache", "__pycache__"})
 
 
 def _kill_process_group(proc: asyncio.subprocess.Process) -> None:
@@ -84,6 +94,244 @@ async def abort_active_python_procs(session_id: str = "", *, run_id: str = "") -
     return killed
 
 
+def _file_signature(path: Path, st: os.stat_result) -> tuple[int, int, str]:
+    digest = ""
+    if st.st_size <= _STAGE_HASH_MAX_BYTES:
+        h = hashlib.blake2b(digest_size=16)
+        with open(path, "rb") as fh:
+            while True:
+                chunk = fh.read(65536)
+                if not chunk:
+                    break
+                h.update(chunk)
+        digest = h.hexdigest()
+    return (st.st_size, st.st_mtime_ns, digest)
+
+
+def _has_symlink_component(root: Path, rel: Path) -> bool:
+    cur = root
+    for part in rel.parts:
+        cur = cur / part
+        if cur.is_symlink():
+            return True
+    return False
+
+
+def _stage_in_workdir(
+    work_dir: Path,
+    exec_dir: Path,
+    *,
+    required_rel: Path | None = None,
+) -> tuple[dict[str, tuple[int, int, str]], dict[str, tuple[int, int, str]]]:
+    """Copy non-symlink regular files from `work_dir` into container-local `exec_dir`."""
+    work_manifest: dict[str, tuple[int, int, str]] = {}
+    exec_manifest: dict[str, tuple[int, int, str]] = {}
+    total_bytes = 0
+    file_count = 0
+
+    for dirpath, dirnames, filenames in os.walk(work_dir, topdown=True, followlinks=False):
+        cur_dir = Path(dirpath)
+        rel_dir = cur_dir.relative_to(work_dir)
+        kept_dirs: list[str] = []
+        for dname in dirnames:
+            if dname in _STAGE_SKIP_DIRS or dname.startswith("._ll_probe_"):
+                continue
+            cand = cur_dir / dname
+            if cand.is_symlink():
+                continue
+            kept_dirs.append(dname)
+            (exec_dir / rel_dir / dname).mkdir(parents=True, exist_ok=True)
+        dirnames[:] = kept_dirs
+
+        for fname in filenames:
+            src = cur_dir / fname
+            rel = rel_dir / fname
+            rel_key = rel.as_posix()
+            try:
+                st = os.lstat(src)
+            except OSError:
+                continue
+            if not stat.S_ISREG(st.st_mode):
+                continue
+            is_required = required_rel is not None and rel == required_rel
+            if not is_required:
+                if file_count >= _STAGE_MAX_FILES or st.st_size > _STAGE_MAX_FILE_BYTES:
+                    continue
+                if total_bytes + st.st_size > _STAGE_MAX_TOTAL_BYTES:
+                    continue
+            dst = exec_dir / rel
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(src, dst)
+            total_bytes += st.st_size
+            file_count += 1
+            work_manifest[rel_key] = _file_signature(src, st)
+            try:
+                est = os.lstat(dst)
+                exec_manifest[rel_key] = _file_signature(dst, est)
+            except OSError:
+                pass
+
+    return work_manifest, exec_manifest
+
+
+def _sync_back_workdir(
+    exec_dir: Path,
+    work_dir: Path,
+    work_manifest: dict[str, tuple[int, int, str]],
+    exec_manifest: dict[str, tuple[int, int, str]],
+) -> dict[str, int]:
+    """Sync files created/modified/deleted inside `exec_dir` safely back into `work_dir`."""
+    written = 0
+    deleted = 0
+    total_bytes = 0
+    seen_files: set[str] = set()
+
+    for dirpath, dirnames, filenames in os.walk(exec_dir, topdown=True, followlinks=False):
+        cur_dir = Path(dirpath)
+        rel_dir = cur_dir.relative_to(exec_dir)
+        kept_dirs: list[str] = []
+        for dname in dirnames:
+            if dname in _STAGE_SKIP_DIRS or dname.startswith("._ll_probe_"):
+                continue
+            cand = cur_dir / dname
+            if cand.is_symlink():
+                continue
+            kept_dirs.append(dname)
+            rel_sub = rel_dir / dname
+            dest_dir = work_dir / rel_sub
+            if not _has_symlink_component(work_dir, rel_sub):
+                try:
+                    if resolve_sandbox_path(dest_dir, allow_root=False) == dest_dir:
+                        dest_dir.mkdir(parents=True, exist_ok=True)
+                except SandboxBoundaryError:
+                    pass
+        dirnames[:] = kept_dirs
+
+        for fname in filenames:
+            src = cur_dir / fname
+            rel = rel_dir / fname
+            rel_key = rel.as_posix()
+            try:
+                st = os.lstat(src)
+            except OSError:
+                continue
+            if not stat.S_ISREG(st.st_mode):
+                continue
+            seen_files.add(rel_key)
+            prev_sig = exec_manifest.get(rel_key)
+            if prev_sig is not None and _file_signature(src, st) == prev_sig:
+                continue
+            if written >= _STAGE_MAX_FILES or st.st_size > _STAGE_MAX_FILE_BYTES:
+                continue
+            if total_bytes + st.st_size > _STAGE_MAX_TOTAL_BYTES:
+                continue
+            if _has_symlink_component(work_dir, rel):
+                continue
+            dest = work_dir / rel
+            try:
+                if resolve_sandbox_path(dest, allow_root=False) != dest:
+                    continue
+            except SandboxBoundaryError:
+                continue
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            if dest.is_symlink() or dest.is_dir():
+                continue
+            tmp_fd, tmp_name = tempfile.mkstemp(prefix=".jh_sync_", dir=str(dest.parent))
+            os.close(tmp_fd)
+            try:
+                shutil.copy2(src, tmp_name)
+                os.replace(tmp_name, dest)
+                written += 1
+                total_bytes += st.st_size
+            except Exception as exc:
+                log_exception("_sync_back_workdir: copy", exc)
+                try:
+                    os.unlink(tmp_name)
+                except OSError:
+                    pass
+
+    for rel_key, orig_sig in work_manifest.items():
+        if rel_key in seen_files:
+            continue
+        rel = Path(rel_key)
+        if _has_symlink_component(work_dir, rel):
+            continue
+        dest = work_dir / rel
+        try:
+            if resolve_sandbox_path(dest, allow_root=False) != dest:
+                continue
+            st = os.lstat(dest)
+            if stat.S_ISREG(st.st_mode) and _file_signature(dest, st) == orig_sig:
+                dest.unlink(missing_ok=True)
+                deleted += 1
+        except (OSError, SandboxBoundaryError):
+            pass
+
+    return {"written": written, "deleted": deleted}
+
+
+async def _supports_landlock_write_in_dir(work_dir: Path, launcher: Path) -> bool:
+    """Detect whether `work_dir`'s filesystem allows `open(..., 'w')` under Landlock.
+
+    On macOS Docker Desktop bind mounts (`fakeowner` stacked over VirtioFS), Landlock
+    `LANDLOCK_RULE_PATH_BENEATH` on `/sandbox/tmp/...` rejects `O_WRONLY` file opens
+    with `EACCES`. Detecting this once per mount device lets `run_python_script` stage
+    execution into a container-local overlayfs directory while keeping full Landlock
+    isolation intact.
+    """
+    try:
+        dev_id = os.stat(work_dir).st_dev
+    except OSError:
+        return True
+    cached = _LANDLOCK_WRITE_CACHE.get(dev_id)
+    if cached is not None:
+        return cached
+
+    probe_dir = Path(tempfile.mkdtemp(prefix="._ll_probe_", dir=work_dir))
+    try:
+        probe_script = probe_dir / "_probe.py"
+        probe_script.write_text('with open("_ok.tmp", "w", encoding="utf-8") as fh:\n    fh.write("ok")\n', encoding="utf-8")
+        probe_env = {
+            "PATH": os.environ.get("PATH", "/usr/local/bin:/usr/bin:/bin"),
+            "HOME": str(probe_dir),
+            "TMPDIR": str(probe_dir),
+            "PYTHONDONTWRITEBYTECODE": "1",
+            "LANG": "C.UTF-8",
+        }
+        proc = await asyncio.create_subprocess_exec(
+            sys.executable,
+            "-I",
+            "-S",
+            str(launcher),
+            str(probe_script),
+            cwd=str(probe_dir),
+            env=probe_env,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+            start_new_session=True,
+        )
+        try:
+            _, stderr = await asyncio.wait_for(proc.communicate(), timeout=5.0)
+        except asyncio.TimeoutError:
+            _kill_process_group(proc)
+            await proc.communicate()
+            return True
+        if proc.returncode == 0 and (probe_dir / "_ok.tmp").is_file():
+            _LANDLOCK_WRITE_CACHE[dev_id] = True
+            return True
+        err_text = stderr.decode("utf-8", errors="replace")
+        # If Landlock itself is unavailable (e.g. non-Linux host), do not mask that error.
+        if "无法启用沙箱临时目录写入限制" in err_text or "无法禁用沙盒进程内存转储保护" in err_text:
+            return True
+        _LANDLOCK_WRITE_CACHE[dev_id] = False
+        return False
+    except Exception as exc:
+        log_exception("_supports_landlock_write_in_dir", exc)
+        return True
+    finally:
+        shutil.rmtree(probe_dir, ignore_errors=True)
+
+
 async def run_python_script(
     *,
     code: str = "",
@@ -112,14 +360,42 @@ async def run_python_script(
             script.write(code)
             target_file = resolve_sandbox_path(script.name, allow_root=False)
 
+    launcher = Path(__file__).resolve().with_name("scratch_exec.py")
+    use_staging = not await _supports_landlock_write_in_dir(work_dir, launcher)
+    exec_dir: Path | None = None
+    work_manifest: dict[str, tuple[int, int, str]] = {}
+    exec_manifest: dict[str, tuple[int, int, str]] = {}
+    run_cwd = work_dir
+    exec_script = target_file
+    if use_staging:
+        exec_dir = python_exec_dir(f"{fs_task or 'run'}_{uuid.uuid4().hex[:8]}")
+        try:
+            try:
+                rel_target = target_file.relative_to(work_dir)
+            except ValueError:
+                rel_target = None
+            work_manifest, exec_manifest = await asyncio.to_thread(
+                _stage_in_workdir, work_dir, exec_dir, required_rel=rel_target
+            )
+            run_cwd = exec_dir
+            if rel_target is not None:
+                exec_script = exec_dir / rel_target
+            else:
+                staged_copy = exec_dir / target_file.name
+                shutil.copy2(target_file, staged_copy)
+                exec_script = staged_copy
+        except BaseException:
+            shutil.rmtree(exec_dir, ignore_errors=True)
+            raise
+
     # Scrub internal token from child process environment!
     clean_env = {
         "PATH": os.environ.get("PATH", "/usr/local/bin:/usr/bin:/bin"),
-        "HOME": str(work_dir),
-        "XDG_CACHE_HOME": str(work_dir / ".cache"),
-        "TMPDIR": str(work_dir),
-        "TMP": str(work_dir),
-        "TEMP": str(work_dir),
+        "HOME": str(run_cwd),
+        "XDG_CACHE_HOME": str(run_cwd / ".cache"),
+        "TMPDIR": str(run_cwd),
+        "TMP": str(run_cwd),
+        "TEMP": str(run_cwd),
         "PYTHONDONTWRITEBYTECODE": "1",
         "DISPLAY": os.environ.get("DISPLAY", ":99"),
         "SANDBOX_ROOT": str(SANDBOX_ROOT),
@@ -131,34 +407,49 @@ async def run_python_script(
         clean_env["HTTPS_PROXY"] = proxy_url
         clean_env["ALL_PROXY"] = proxy_url
 
-    launcher = Path(__file__).resolve().with_name("scratch_exec.py")
-    cmd = [sys.executable, "-I", "-S", str(launcher), str(target_file), *(args or [])]
+    cmd = [sys.executable, "-I", "-S", str(launcher), str(exec_script), *(args or [])]
     t0 = time.perf_counter()
-    proc = await asyncio.create_subprocess_exec(
-        *cmd,
-        cwd=str(work_dir),
-        env=clean_env,
-        stdout=asyncio.subprocess.PIPE,
-        stderr=asyncio.subprocess.PIPE,
-        start_new_session=True,
-    )
-    ACTIVE_PYTHON_PROCS[proc] = (norm_sid, fs_task)
+    proc: asyncio.subprocess.Process | None = None
     timed_out = False
     try:
-        stdout, stderr = await asyncio.wait_for(proc.communicate(), timeout=min(max(timeout_sec, 1.0), 300.0))
-    except asyncio.TimeoutError:
-        timed_out = True
-        _kill_process_group(proc)
-        stdout, stderr = await proc.communicate()
-    except asyncio.CancelledError:
-        _kill_process_group(proc)
+        proc = await asyncio.create_subprocess_exec(
+            *cmd,
+            cwd=str(run_cwd),
+            env=clean_env,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+            start_new_session=True,
+        )
+        ACTIVE_PYTHON_PROCS[proc] = (norm_sid, fs_task)
         try:
-            await asyncio.wait_for(proc.wait(), timeout=2.0)
-        except Exception as exc:
-            log_exception("run_python_script: reap after cancel", exc)
-        raise
+            stdout, stderr = await asyncio.wait_for(proc.communicate(), timeout=min(max(timeout_sec, 1.0), 300.0))
+        except asyncio.TimeoutError:
+            timed_out = True
+            _kill_process_group(proc)
+            stdout, stderr = await proc.communicate()
+        except asyncio.CancelledError:
+            _kill_process_group(proc)
+            try:
+                await asyncio.wait_for(proc.wait(), timeout=2.0)
+            except Exception as exc:
+                log_exception("run_python_script: reap after cancel", exc)
+            raise
     finally:
-        ACTIVE_PYTHON_PROCS.pop(proc, None)
+        if proc is not None:
+            ACTIVE_PYTHON_PROCS.pop(proc, None)
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            except Exception:
+                pass
+        if exec_dir is not None:
+            try:
+                await asyncio.to_thread(_sync_back_workdir, exec_dir, work_dir, work_manifest, exec_manifest)
+            except Exception as exc:
+                log_exception("run_python_script: sync_back", exc)
+            finally:
+                shutil.rmtree(exec_dir, ignore_errors=True)
 
     return {
         "script_path": str(target_file),
