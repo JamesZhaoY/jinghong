@@ -12,6 +12,9 @@ SANDBOX_ROOT = Path(os.environ.get("SANDBOX_ROOT", "/sandbox")).resolve()
 # VirtioFS/fakeowner where Linux Landlock PATH_BENEATH cannot match stacked dentries, and completely
 # outside SANDBOX_ROOT so agent `sandbox_fs` tools can never access execution scratch directories).
 SOURCE_EXEC_ROOT = Path(os.environ.get("SANDBOX_EXEC_TMP_ROOT", "/tmp/jh_source_exec"))
+# Same container-local fallback root for `sandbox_run_python` when `/sandbox/tmp` is backed by a
+# stacked mount (e.g. Docker Desktop macOS `fakeowner`) where Landlock denies `open(..., O_WRONLY)`.
+PYTHON_EXEC_ROOT = Path(os.environ.get("SANDBOX_PY_EXEC_TMP_ROOT", "/tmp/jh_py_exec"))
 
 _PURGEABLE_BUCKETS: tuple[str, ...] = ("tmp", "workspace", "artifacts")
 _INTERMEDIATE_BUCKETS: tuple[str, ...] = ("tmp", "artifacts")
@@ -227,6 +230,22 @@ def source_exec_dir(exec_id: str) -> Path:
     resolved = Path(os.path.realpath(directory))
     if resolved != directory or resolved.parent != base:
         raise SandboxBoundaryError("源码执行目录不能使用软链接")
+    directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+    os.chmod(directory, 0o700)
+    return directory
+
+
+def python_exec_dir(tag: str) -> Path:
+    """Isolated ephemeral container-local staging directory for `sandbox_run_python`."""
+    clean = normalize_session_id(tag)
+    if not clean or clean == "default":
+        raise SandboxBoundaryError("无效的 Python 执行目录标识")
+    PYTHON_EXEC_ROOT.mkdir(mode=0o700, parents=True, exist_ok=True)
+    base = Path(os.path.realpath(PYTHON_EXEC_ROOT))
+    directory = base / f"py_exec_{clean}"
+    resolved = Path(os.path.realpath(directory))
+    if resolved != directory or resolved.parent != base:
+        raise SandboxBoundaryError("Python 执行目录不能使用软链接")
     directory.mkdir(mode=0o700, parents=True, exist_ok=True)
     os.chmod(directory, 0o700)
     return directory

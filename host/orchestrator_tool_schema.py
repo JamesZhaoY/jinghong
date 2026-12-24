@@ -54,7 +54,7 @@ def get_workbench_tools_schema() -> list[dict[str, Any]]:
         },
         {
             "name": "browser_open_session",
-            "description": "Launch a Camoucat browser instance (or reuse the already-running instance for this browser_id when `reset` is false and proxy/geo config is compatible, preserving all open tabs and cookies). Pass `reset=true` only when you intentionally want to destroy and recreate a fresh browser. Prefer reusing the same browser_id with tabs (`browser_new_tab` / `browser_goto(new_tab=true)`) over spawning a second browser_id.",
+            "description": "Launch a Camoucat browser instance (or reuse the already-running instance for this browser_id when `reset` is false and proxy/geo/fingerprint config is compatible, preserving all open tabs and cookies). Supports controlled Camoucat fingerprint overrides (`fingerprint`, `firefox_user_prefs`, `camou_config`); passing different overrides automatically restarts with the requested config. Pass `reset=true` when you intentionally want a clean fresh browser. Prefer reusing the same browser_id with tabs (`browser_new_tab` / `browser_goto(new_tab=true)`) over spawning a second browser_id.",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -67,6 +67,54 @@ def get_workbench_tools_schema() -> list[dict[str, Any]]:
                     "block_heavy_media": {"type": "boolean", "description": "Block heavy media/fonts/analytics to save residential proxy bandwidth."},
                     "capture_id": {"type": "string", "description": "Optional sub-folder name; artifacts are written under this task's /sandbox/artifacts/run_<id>/<capture_id>/."},
                     "reset": {"type": "boolean", "description": "Destroy and recreate a fresh browser process even if already running (default false: reuse existing running browser and its tabs)."},
+                    "fingerprint": {
+                        "type": "object",
+                        "description": "Optional controlled Camoucat fingerprint & launch overrides (automatically restarts browser when changed).",
+                        "properties": {
+                            "os": {"type": "string", "enum": ["windows", "macos", "linux"], "description": "Target OS fingerprint (default 'windows'; note non-Windows bundled fonts are pruned by default)."},
+                            "window": {
+                                "type": "array",
+                                "items": {"type": "integer"},
+                                "minItems": 2,
+                                "maxItems": 2,
+                                "description": "Fixed [width, height] window size (320..3840 x 320..2160, default [1440, 900]).",
+                            },
+                            "locale": {"type": "string", "description": "Override browser locale (e.g. 'en-US', 'ja-JP', 'zh-CN')."},
+                            "timezone": {"type": "string", "description": "Override IANA timezone (e.g. 'America/Los_Angeles', 'Asia/Tokyo')."},
+                            "webgl_config": {
+                                "type": "array",
+                                "items": {"type": "string"},
+                                "minItems": 2,
+                                "maxItems": 2,
+                                "description": "Explicit [vendor, renderer] WebGL pair supported by Camoucat for the target OS.",
+                            },
+                            "cpu": {
+                                "type": "object",
+                                "properties": {
+                                    "arch": {"type": "string", "enum": ["x86", "arm"]},
+                                    "manufacturer": {"type": "string", "description": "Lowercase CPU vendor (e.g. 'intel', 'amd', 'qualcomm', 'apple')."},
+                                },
+                            },
+                            "fonts": {"type": "array", "items": {"type": "string"}, "description": "Extra font family names to expose."},
+                            "block_webrtc": {"type": "boolean", "description": "Block WebRTC completely."},
+                            "block_webgl": {"type": "boolean", "description": "Disable WebGL."},
+                            "block_images": {"type": "boolean", "description": "Block image loading at engine level."},
+                            "disable_coop": {"type": "boolean", "description": "Disable Cross-Origin-Opener-Policy (helps cross-origin Turnstile/challenge iframes)."},
+                            "canvas_noise": {"type": "boolean", "description": "Enable/disable Camoucat canvas noise injection."},
+                            "enable_cache": {"type": "boolean", "description": "Enable browser disk cache."},
+                            "humanize": {"type": "boolean", "description": "Toggle driver-side humanization (default true)."},
+                            "fingerprint_preset": {"type": "boolean", "description": "When true, use a real bundled Camoucat device preset instead of fpgen."},
+                            "proxy_dns": {"type": "string", "enum": ["exit", "doh"], "description": "DNS resolution behind SOCKS5 proxy ('exit' default)."},
+                        },
+                    },
+                    "firefox_user_prefs": {
+                        "type": "object",
+                        "description": "Optional Firefox `about:config` preferences merged onto Camoucat defaults (scalar values only; security-critical prefs like `network.proxy.*`, `network.trr.*`, `security.sandbox.*`, `marionette.*` are blocked).",
+                    },
+                    "camou_config": {
+                        "type": "object",
+                        "description": "Optional Camoucat native C++ fingerprint config overrides (e.g. `navigator.userAgent`, `navigator.hardwareConcurrency`, `screen.width`, `screen.height`, `window.devicePixelRatio`, `canvas:aaOffset`, `fonts:spacing_seed`, `headers.Accept-Language`).",
+                    },
                 },
             },
         },

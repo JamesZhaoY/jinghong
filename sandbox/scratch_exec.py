@@ -15,6 +15,7 @@ LANDLOCK_RULE_PATH_BENEATH = 1
 PR_SET_DUMPABLE = 4
 PR_SET_NO_NEW_PRIVS = 38
 WRITE_FILE = 1 << 1
+TRUNCATE = 1 << 14
 REMOVE_DIR_THROUGH_TRUNCATE = sum(1 << bit for bit in range(4, 15))
 
 
@@ -44,6 +45,17 @@ def restrict_writes() -> None:
             checked(syscall(LANDLOCK_ADD_RULE, ruleset_fd, LANDLOCK_RULE_PATH_BENEATH, rule, 0))
         finally:
             os.close(directory)
+        # Allow redirecting output/errors to /dev/null without relaxing any real filesystem path.
+        try:
+            dev_null = os.open("/dev/null", os.O_PATH)
+        except OSError:
+            dev_null = -1
+        if dev_null >= 0:
+            try:
+                null_rule = struct.pack("=Qi", WRITE_FILE | TRUNCATE, dev_null)
+                checked(syscall(LANDLOCK_ADD_RULE, ruleset_fd, LANDLOCK_RULE_PATH_BENEATH, null_rule, 0))
+            finally:
+                os.close(dev_null)
         checked(libc.prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0))
         checked(syscall(LANDLOCK_RESTRICT_SELF, ruleset_fd, 0))
     finally:

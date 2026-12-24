@@ -7,6 +7,7 @@ import base64
 import gc
 import hashlib
 import json
+import math
 import os
 import re
 import shutil
@@ -860,6 +861,243 @@ class LiveArtifactCollector:
 
 _XVFB_BOOT_LOCK = asyncio.Lock()
 
+_BLOCKED_FIREFOX_PREF_PREFIXES: tuple[str, ...] = (
+    "network.proxy.",
+    "network.trr.",
+    "security.sandbox.",
+    "security.enterprise_roots.",
+    "security.certerrors.",
+    "browser.shell.",
+    "network.protocol-handler.",
+    "xpinstall.",
+    "extensions.install.",
+    "general.config.",
+    "marionette.",
+    "devtools.debugger.",
+    "remote.",
+)
+_BLOCKED_FIREFOX_PREF_EXACT: frozenset[str] = frozenset({"network.proxy"})
+_SAFE_PREF_KEY_RE = re.compile(r"^[A-Za-z0-9_.-]{1,128}$")
+_SAFE_CAMOU_KEY_RE = re.compile(r"^[A-Za-z0-9_.:-]{1,128}$")
+_SAFE_LOCALE_RE = re.compile(r"^[A-Za-z]{2,3}(?:-[A-Za-z0-9]{2,8}){0,2}$")
+_SAFE_TIMEZONE_RE = re.compile(r"^[A-Za-z0-9_./+-]{1,64}$")
+_ALLOWED_FINGERPRINT_KEYS: frozenset[str] = frozenset(
+    {
+        "os",
+        "window",
+        "locale",
+        "timezone",
+        "webgl_config",
+        "cpu",
+        "fonts",
+        "block_webrtc",
+        "block_webgl",
+        "block_images",
+        "disable_coop",
+        "canvas_noise",
+        "enable_cache",
+        "humanize",
+        "fingerprint_preset",
+        "proxy_dns",
+    }
+)
+_MAX_OVERRIDE_ENTRIES = 64
+_MAX_OVERRIDE_STR_LEN = 512
+
+
+def _is_finite_scalar(val: Any) -> bool:
+    if isinstance(val, bool):
+        return True
+    if isinstance(val, int):
+        return True
+    if isinstance(val, float):
+        return math.isfinite(val)
+    if isinstance(val, str):
+        return len(val) <= _MAX_OVERRIDE_STR_LEN
+    return False
+
+
+def _validate_firefox_user_prefs(raw: Any) -> dict[str, Any]:
+    if not raw:
+        return {}
+    if not isinstance(raw, dict):
+        raise ValueError("firefox_user_prefs 必须是 JSON 对象")
+    if len(raw) > _MAX_OVERRIDE_ENTRIES:
+        raise ValueError(f"firefox_user_prefs 最多支持 {_MAX_OVERRIDE_ENTRIES} 项")
+    cleaned: dict[str, Any] = {}
+    for k, v in raw.items():
+        key = str(k).strip()
+        if not key or not _SAFE_PREF_KEY_RE.match(key):
+            raise ValueError(f"非法的 Firefox preference 键名：{k!r}")
+        low = key.lower()
+        if low in _BLOCKED_FIREFOX_PREF_EXACT or any(low.startswith(p) for p in _BLOCKED_FIREFOX_PREF_PREFIXES):
+            raise ValueError(f"安全策略禁止通过 firefox_user_prefs 修改 {key!r}")
+        if not _is_finite_scalar(v):
+            raise ValueError(f"firefox_user_prefs[{key!r}] 仅支持布尔/有限数字/不超过 {_MAX_OVERRIDE_STR_LEN} 字的字符串")
+        cleaned[key] = v
+    return cleaned
+
+
+def _validate_camou_config(raw: Any) -> dict[str, Any]:
+    if not raw:
+        return {}
+    if not isinstance(raw, dict):
+        raise ValueError("camou_config 必须是 JSON 对象")
+    if len(raw) > _MAX_OVERRIDE_ENTRIES:
+        raise ValueError(f"camou_config 最多支持 {_MAX_OVERRIDE_ENTRIES} 项")
+    cleaned: dict[str, Any] = {}
+    for k, v in raw.items():
+        key = str(k).strip()
+        if not key or not _SAFE_CAMOU_KEY_RE.match(key):
+            raise ValueError(f"非法的 camou_config 键名：{k!r}")
+        if _is_finite_scalar(v):
+            cleaned[key] = v
+        elif isinstance(v, list) and len(v) <= _MAX_OVERRIDE_ENTRIES and all(_is_finite_scalar(item) for item in v):
+            cleaned[key] = list(v)
+        else:
+            raise ValueError(
+                f"camou_config[{key!r}] 仅支持布尔/有限数字/字符串或长度不超过 {_MAX_OVERRIDE_ENTRIES} 的标量数组"
+            )
+    return cleaned
+
+
+def _validate_fingerprint_options(raw: Any) -> dict[str, Any]:
+    if not raw:
+        return {}
+    if not isinstance(raw, dict):
+        raise ValueError("fingerprint 必须是 JSON 对象")
+    unknown = sorted(str(k) for k in raw if str(k) not in _ALLOWED_FINGERPRINT_KEYS)
+    if unknown:
+        raise ValueError(
+            f"不支持的 fingerprint 参数：{', '.join(unknown)}（支持：{', '.join(sorted(_ALLOWED_FINGERPRINT_KEYS))}）"
+        )
+    cleaned: dict[str, Any] = {}
+    if "os" in raw and raw["os"] is not None:
+        os_val = str(raw["os"]).strip().lower()
+        if os_val not in {"windows", "macos", "linux"}:
+            raise ValueError("fingerprint.os 仅支持 windows / macos / linux")
+        cleaned["os"] = os_val
+    if "window" in raw and raw["window"] is not None:
+        win = raw["window"]
+        if (
+            not isinstance(win, (list, tuple))
+            or len(win) != 2
+            or isinstance(win[0], bool)
+            or isinstance(win[1], bool)
+            or not isinstance(win[0], int)
+            or not isinstance(win[1], int)
+        ):
+            raise ValueError("fingerprint.window 必须是 [width, height] 两个整数")
+        w, h = int(win[0]), int(win[1])
+        if not (320 <= w <= 3840 and 320 <= h <= 2160):
+            raise ValueError("fingerprint.window 范围限制为 320..3840 × 320..2160")
+        cleaned["window"] = [w, h]
+    if "locale" in raw and raw["locale"] is not None:
+        loc = str(raw["locale"]).strip()
+        if loc:
+            if not _SAFE_LOCALE_RE.match(loc):
+                raise ValueError(f"非法的 fingerprint.locale：{loc!r}")
+            cleaned["locale"] = loc
+    if "timezone" in raw and raw["timezone"] is not None:
+        tz = str(raw["timezone"]).strip()
+        if tz:
+            if not _SAFE_TIMEZONE_RE.match(tz):
+                raise ValueError(f"非法的 fingerprint.timezone：{tz!r}")
+            cleaned["timezone"] = tz
+    if "webgl_config" in raw and raw["webgl_config"] is not None:
+        wg = raw["webgl_config"]
+        if (
+            not isinstance(wg, (list, tuple))
+            or len(wg) != 2
+            or not all(isinstance(x, str) and 0 < len(x.strip()) <= 256 for x in wg)
+        ):
+            raise ValueError("fingerprint.webgl_config 必须是 [vendor, renderer] 两个非空字符串")
+        cleaned["webgl_config"] = [wg[0].strip(), wg[1].strip()]
+    if "cpu" in raw and raw["cpu"] is not None:
+        cpu = raw["cpu"]
+        if not isinstance(cpu, dict) or not cpu:
+            raise ValueError("fingerprint.cpu 必须是非空对象（支持 arch / manufacturer）")
+        bad_cpu = [k for k in cpu if k not in {"arch", "manufacturer"}]
+        if bad_cpu:
+            raise ValueError(f"fingerprint.cpu 仅支持 arch / manufacturer（收到：{', '.join(map(str, bad_cpu))}）")
+        norm_cpu: dict[str, str] = {}
+        if "arch" in cpu and cpu["arch"] is not None:
+            arch = str(cpu["arch"]).strip().lower()
+            if arch not in {"x86", "arm"}:
+                raise ValueError("fingerprint.cpu.arch 仅支持 x86 / arm")
+            norm_cpu["arch"] = arch
+        if "manufacturer" in cpu and cpu["manufacturer"] is not None:
+            mfr = str(cpu["manufacturer"]).strip().lower()
+            if not mfr or len(mfr) > 32 or not re.match(r"^[a-z0-9_-]+$", mfr):
+                raise ValueError(f"非法的 fingerprint.cpu.manufacturer：{cpu['manufacturer']!r}")
+            norm_cpu["manufacturer"] = mfr
+        if norm_cpu:
+            cleaned["cpu"] = norm_cpu
+    if "fonts" in raw and raw["fonts"] is not None:
+        fonts = raw["fonts"]
+        if (
+            not isinstance(fonts, list)
+            or len(fonts) > _MAX_OVERRIDE_ENTRIES
+            or not all(isinstance(f, str) and 0 < len(f.strip()) <= 128 for f in fonts)
+        ):
+            raise ValueError(f"fingerprint.fonts 必须是最多 {_MAX_OVERRIDE_ENTRIES} 个字体名称的字符串数组")
+        cleaned["fonts"] = [f.strip() for f in fonts]
+    for bkey in (
+        "block_webrtc",
+        "block_webgl",
+        "block_images",
+        "disable_coop",
+        "canvas_noise",
+        "enable_cache",
+        "humanize",
+        "fingerprint_preset",
+    ):
+        if bkey in raw and raw[bkey] is not None:
+            if not isinstance(raw[bkey], bool):
+                raise ValueError(f"fingerprint.{bkey} 必须是布尔值")
+            cleaned[bkey] = raw[bkey]
+    if "proxy_dns" in raw and raw["proxy_dns"] is not None:
+        pd = str(raw["proxy_dns"]).strip().lower()
+        if pd not in {"exit", "doh"}:
+            raise ValueError("fingerprint.proxy_dns 仅支持 exit / doh")
+        cleaned["proxy_dns"] = pd
+    return cleaned
+
+
+def normalize_browser_launch_overrides(
+    *,
+    firefox_user_prefs: dict[str, Any] | None = None,
+    camou_config: dict[str, Any] | None = None,
+    fingerprint: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Validate and canonicalize controlled Camoucat launch overrides."""
+    norm_prefs = _validate_firefox_user_prefs(firefox_user_prefs)
+    norm_camou = _validate_camou_config(camou_config)
+    norm_fp = _validate_fingerprint_options(fingerprint)
+    has_overrides = bool(norm_prefs or norm_camou or norm_fp)
+    sig_payload = {
+        "firefox_user_prefs": norm_prefs,
+        "camou_config": norm_camou,
+        "fingerprint": norm_fp,
+    }
+    signature = hashlib.sha256(
+        json.dumps(sig_payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+    ).hexdigest()[:24]
+    return {
+        "firefox_user_prefs": norm_prefs,
+        "camou_config": norm_camou,
+        "fingerprint": norm_fp,
+        "has_overrides": has_overrides,
+        "signature": signature if has_overrides else "",
+    }
+
+
+def _parse_screen_res(raw: str) -> tuple[int, int, int]:
+    m = re.match(r"^\s*(\d+)x(\d+)(?:x(\d+))?\s*$", str(raw or ""))
+    if not m:
+        return 1440, 900, 24
+    return int(m.group(1)), int(m.group(2)), int(m.group(3) or 24)
+
 
 class _SessionDisplay:
     """Isolated Xvfb + Fluxbox + x11vnc display stack dedicated to a single browser session."""
@@ -872,10 +1110,17 @@ class _SessionDisplay:
         self._xvfb_proc: asyncio.subprocess.Process | None = None
         self._wm_proc: asyncio.subprocess.Process | None = None
         self._vnc_proc: asyncio.subprocess.Process | None = None
+        base_w, base_h, _ = _parse_screen_res(os.environ.get("SCREEN_RES", "1440x900x24"))
+        self._screen_width: int = base_w
+        self._screen_height: int = base_h
 
     @property
     def display_str(self) -> str:
         return f":{self.display_num}"
+
+    @property
+    def screen_resolution(self) -> str:
+        return f"{self._screen_width}x{self._screen_height}"
 
     @property
     def is_ready(self) -> bool:
@@ -888,17 +1133,22 @@ class _SessionDisplay:
             and self._vnc_proc.returncode is None
         )
 
-    async def ensure_started(self) -> None:
+    async def ensure_started(self, *, width: int = 0, height: int = 0) -> None:
         if not self.managed:
             return
         async with self._lock:
-            if self.is_ready:
+            base_w, base_h, depth = _parse_screen_res(os.environ.get("SCREEN_RES", "1440x900x24"))
+            want_w = int(width) if int(width or 0) > 0 else base_w
+            want_h = int(height) if int(height or 0) > 0 else base_h
+            if self.is_ready and self._screen_width == want_w and self._screen_height == want_h:
                 return
             await self._stop_unlocked()
 
             d_num = self.display_num
             d_str = self.display_str
-            screen_res = os.environ.get("SCREEN_RES", "1440x900x24")
+            screen_res = f"{want_w}x{want_h}x{depth}"
+            self._screen_width = want_w
+            self._screen_height = want_h
             async with _XVFB_BOOT_LOCK:
                 Path("/tmp/.X11-unix").mkdir(parents=True, exist_ok=True)
                 for p in (Path(f"/tmp/.X{d_num}-lock"), Path(f"/tmp/.X11-unix/X{d_num}")):
@@ -1247,7 +1497,7 @@ class CamoucatManager:
             "active_tab_id": self._active_tab_id if running else "",
             "tab_count": len(tabs) if running else 0,
             "tabs": tabs if running else [],
-            "screen_resolution": "1440x900",
+            "screen_resolution": str(self._current_config.get("screen_resolution") or self.display.screen_resolution),
             "capture_id": self._collector.capture_id if self._collector else "",
             "har_entries": len(self._collector.entries) if self._collector else 0,
             "bundle_assets": len(self._collector.saved_assets) if self._collector else 0,
@@ -1267,8 +1517,17 @@ class CamoucatManager:
         reset: bool = False,
         profile_id: str = "",
         storage_state: dict[str, Any] | None = None,
+        firefox_user_prefs: dict[str, Any] | None = None,
+        camou_config: dict[str, Any] | None = None,
+        fingerprint: dict[str, Any] | None = None,
         _reuse_any_running: bool = False,
     ) -> dict[str, Any]:
+        overrides = normalize_browser_launch_overrides(
+            firefox_user_prefs=firefox_user_prefs,
+            camou_config=camou_config,
+            fingerprint=fingerprint,
+        )
+        fp = overrides["fingerprint"]
         async with self._lock:
             self.touch()
             self._sync_tabs()
@@ -1278,19 +1537,22 @@ class CamoucatManager:
             if is_running and not reset:
                 want_proxy = str(proxy_url or "")
                 want_exit_ip = str(geo.get("ip") or "").strip()
-                want_locale = str(geo.get("locale") or "").strip()
-                want_tz = str(geo.get("timezone") or "").strip()
+                want_locale = str(fp.get("locale") or geo.get("locale") or "").strip()
+                want_tz = str(fp.get("timezone") or geo.get("timezone") or "").strip()
                 cur_cfg = self._current_config or {}
                 cur_proxy = str(cur_cfg.get("proxy_url") or "")
                 cur_exit_ip = str(cur_cfg.get("exit_ip") or "").strip()
                 cur_locale = str(cur_cfg.get("locale") or "").strip()
                 cur_tz = str(cur_cfg.get("timezone_id") or "").strip()
                 cur_prof = str(cur_cfg.get("profile_id") or "").strip()
+                cur_sig = str(cur_cfg.get("overrides_signature") or "")
                 prof_compatible = (not clean_prof_id and not storage_state) or (
                     bool(clean_prof_id) and clean_prof_id == cur_prof
                 )
+                overrides_compatible = (not overrides["has_overrides"]) or (overrides["signature"] == cur_sig)
                 config_compatible = _reuse_any_running or (
                     prof_compatible
+                    and overrides_compatible
                     and want_proxy == cur_proxy
                     and (not want_exit_ip or not cur_exit_ip or want_exit_ip == cur_exit_ip)
                     and (not want_locale or not cur_locale or want_locale == cur_locale)
@@ -1312,9 +1574,12 @@ class CamoucatManager:
             if not rt["installed"]:
                 raise RuntimeError("Camoucat 浏览器尚未初始化，请先在「系统设置 → 版本与环境」点击安装或修复。")
             await self._close_unlocked()
-            await self.display.ensure_started()
-            locale = str(geo.get("locale") or "en-US")
-            timezone_id = str(geo.get("timezone") or "America/New_York")
+            target_os = str(fp.get("os") or "windows")
+            win_list = fp.get("window") or [1440, 900]
+            win_w, win_h = int(win_list[0]), int(win_list[1])
+            await self.display.ensure_started(width=win_w, height=win_h)
+            locale = str(fp.get("locale") or geo.get("locale") or "en-US")
+            timezone_id = str(fp.get("timezone") or geo.get("timezone") or "America/New_York")
             exit_ip = str(geo.get("ip") or "").strip()
 
             ff_prefs: dict[str, Any] = {
@@ -1337,26 +1602,58 @@ class CamoucatManager:
                 "browser.safebrowsing.malware.enabled": False,
                 "browser.safebrowsing.phishing.enabled": False,
             }
+            if fp.get("enable_cache") is True:
+                ff_prefs.pop("browser.cache.disk.enable", None)
+            if overrides["firefox_user_prefs"]:
+                ff_prefs.update(overrides["firefox_user_prefs"])
 
             camou_cfg: dict[str, Any] = {"timezone": timezone_id}
             if geo.get("latitude") is not None and geo.get("longitude") is not None:
                 camou_cfg["geolocation:latitude"] = float(geo["latitude"])
                 camou_cfg["geolocation:longitude"] = float(geo["longitude"])
                 camou_cfg["geolocation:accuracy"] = 50.0
+            if overrides["camou_config"]:
+                camou_cfg.update(overrides["camou_config"])
 
             launch_kwargs: dict[str, Any] = {
-                "os": "windows",
+                "os": target_os,
                 "headless": False,
-                "humanize": True,
-                "window": (1440, 900),
+                "humanize": fp.get("humanize", True),
+                "window": (win_w, win_h),
                 "firefox_user_prefs": ff_prefs,
                 "locale": locale,
                 "config": camou_cfg,
                 "virtual_display": self.display.display_str,
                 "i_know_what_im_doing": True,
             }
+            if "webgl_config" in fp:
+                launch_kwargs["webgl_config"] = (fp["webgl_config"][0], fp["webgl_config"][1])
+            if "cpu" in fp:
+                launch_kwargs["cpu"] = dict(fp["cpu"])
+            if "fonts" in fp:
+                launch_kwargs["fonts"] = list(fp["fonts"])
+            for opt_key in (
+                "block_webrtc",
+                "block_webgl",
+                "block_images",
+                "disable_coop",
+                "canvas_noise",
+                "enable_cache",
+                "fingerprint_preset",
+                "proxy_dns",
+            ):
+                if opt_key in fp:
+                    launch_kwargs[opt_key] = fp[opt_key]
             if proxy_url:
                 launch_kwargs["proxy"] = {"server": proxy_url}
+
+            warnings: list[str] = []
+            if target_os != "windows":
+                install_path = str(rt.get("path") or "").strip()
+                if install_path and not (Path(install_path) / "fontconfig" / "fonts" / target_os).is_dir():
+                    warnings.append(
+                        f"本地 Camoucat 安装时已裁剪非 Windows 字体组，当前 os={target_os!r} 可能缺少对应系统字体。"
+                    )
 
             pids_before = _snapshot_browser_pids(display_str=self.display.display_str)
             cm = AsyncCamoucat(**launch_kwargs)
@@ -1424,6 +1721,9 @@ class CamoucatManager:
                 "display": self.display.display_str,
                 "vnc_port": self.display.vnc_port,
                 "proxy_url": proxy_url,
+                "os": target_os,
+                "window": [win_w, win_h],
+                "screen_resolution": f"{win_w}x{win_h}",
                 "locale": locale,
                 "timezone_id": timezone_id,
                 "exit_ip": exit_ip,
@@ -1433,8 +1733,20 @@ class CamoucatManager:
                 "hydrated_origins": hydrated_origins,
                 "capture_id": self._collector.capture_id,
                 "artifacts_dir": str(self._collector.base_dir),
+                "overrides_signature": overrides["signature"],
             }
-            return {**self.status(), "reused": False}
+            if fp:
+                self._current_config["fingerprint"] = dict(fp)
+            if overrides["firefox_user_prefs"]:
+                self._current_config["firefox_user_prefs"] = dict(overrides["firefox_user_prefs"])
+            if overrides["camou_config"]:
+                self._current_config["camou_config"] = dict(overrides["camou_config"])
+            if warnings:
+                self._current_config["warnings"] = warnings
+            out = {**self.status(), "reused": False}
+            if warnings:
+                out["warnings"] = warnings
+            return out
 
     @staticmethod
     async def _apply_storage_state(context: BrowserContext, state: dict[str, Any]) -> tuple[int, int]:

@@ -231,6 +231,9 @@ class BrowserStartRequest(BaseModel):
     reset: bool = False
     profile_id: str = ""
     storage_state: dict[str, Any] | None = None
+    firefox_user_prefs: dict[str, Any] = Field(default_factory=dict)
+    camou_config: dict[str, Any] = Field(default_factory=dict)
+    fingerprint: dict[str, Any] = Field(default_factory=dict)
 
 
 class BrowserNetworkSearchRequest(BaseModel):
@@ -636,12 +639,17 @@ async def browser_start(req: BrowserStartRequest) -> dict[str, Any]:
                 reset=req.reset,
                 profile_id=req.profile_id,
                 storage_state=req.storage_state,
+                firefox_user_prefs=req.firefox_user_prefs or None,
+                camou_config=req.camou_config or None,
+                fingerprint=req.fingerprint or None,
             ),
             session_id=sid,
             run_id=task_id,
         )
     except HTTPException:
         raise
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
     except Exception as exc:
         raise HTTPException(status_code=500, detail=str(exc)) from exc
 

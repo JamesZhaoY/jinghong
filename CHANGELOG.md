@@ -3,6 +3,29 @@
 本文件记录 `jinghong` 的版本变更。每次发布同时在 GitHub Releases 打标签，
 应用内的「版本与环境 → 版本更新日志」会读取本文件。
 
+## v1.8.7 · 2026-12-24
+
+**工作台受控 Camoucat 浏览器全面支持指纹与 `firefox_user_prefs` / `camou_config` 受控覆盖，以及修复 macOS Docker Desktop 下沙盒 Python 进程 Landlock 写入受阻与 `/dev/null` 权限问题。**
+
+> 本版本未变更 `docker/` 与 `compose.yaml`，已有部署可直接在应用内「版本与环境」一键热更新至 `v1.8.7`，无需重建 Docker 镜像。
+
+### 新增
+
+- **工作台浏览器指纹与 prefs 受控配置（[sandbox/camoucat_driver.py](sandbox/camoucat_driver.py)、[sandbox/server.py](sandbox/server.py)、[host/orchestrator_tool_schema.py](host/orchestrator_tool_schema.py)、[host/agent_orchestrator.py](host/agent_orchestrator.py)、[host/api_models.py](host/api_models.py)、[host/routes/agent_sandbox.py](host/routes/agent_sandbox.py)）**：
+  - `browser_open_session` 与 `POST /api/browser/start` 新增可选参数 `fingerprint`（`os`、`window`、`locale`、`timezone`、`webgl_config`、`cpu`、`fonts`、`block_webrtc`、`block_webgl`、`block_images`、`disable_coop`、`canvas_noise`、`enable_cache`、`humanize`、`fingerprint_preset`、`proxy_dns`）、`firefox_user_prefs` 与 `camou_config`（工具层同时兼容 `config` 别名）。
+  - 内置严格安全黑名单，禁止通过 `firefox_user_prefs` 修改 `network.proxy.*`、`network.trr.*`、`security.sandbox.*`、`marionette.*`、`remote.*`、`xpinstall.*`、`general.config.*` 等关键项；违规请求返回 `400` 且不关闭已运行的浏览器。
+  - Xvfb 虚拟屏分辨率自动对齐自定义 `window` 尺寸；无参数或相同覆盖重复调用继续复用实例，传入不同指纹/prefs 时无需手动 `reset=true` 即自动重启生效。
+
+### 优化与修复
+
+- **修复沙盒 Python 在 macOS Docker Desktop 下的 Landlock 写入失效与 `/dev/null` 拦截（[sandbox/scratch_exec.py](sandbox/scratch_exec.py)、[sandbox/code_runner.py](sandbox/code_runner.py)、[sandbox/path_guard.py](sandbox/path_guard.py)）**：
+  - Landlock 规则在保持对工作目录外路径严格只读的前提下，为 `/dev/null` 单独放行 `WRITE_FILE | TRUNCATE`，修复 `open(os.devnull, "w")` 与 `subprocess(..., stdout=DEVNULL)` 失败问题。
+  - `run_python_script()` 按挂载设备自动探测 `/sandbox/tmp` 是否兼容 Landlock 写入；在 macOS Docker Desktop（`fakeowner` 叠层挂载）下自动切换至容器本地 `/tmp/jh_py_exec/py_exec_*` 执行并维持完整内核 Landlock 隔离，结束后安全同步变更回 `/sandbox/tmp/run_<id>/`（跳过软链接、限制单文件/总容量、按摘要防并发误删）并清理暂存目录。
+
+### 测试
+
+- Ruff（`F,E9`）0 错误；后端 CI 范围 **909 项 `pytest`**（Linux 内核含 Landlock 实机用例共 **910 项**）、前端 **56 项 Vitest**、桌面剪贴板快捷键 **32 项 Node 测试**、TypeScript/Vite 生产构建一致性、静态 Demo 构建，以及本地容器内真实 Landlock + Camoucat 多配置实机验收全部通过。
+
 ## v1.8.6 · 2026-12-24
 
 **工作台聊天消息与代码块一键复制，以及看门狗对保险库提案占位符的受控本机还原与校验加固。**
