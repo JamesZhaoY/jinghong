@@ -944,3 +944,165 @@ async def test_orchestrator_per_run_reasoning_effort_override(tmp_path: Path) ->
     assert r3["reasoning_effort"] == "xhigh"
     await orch.active_runs[r3["run_id"]].task
     assert seen_efforts[-1] == "xhigh"
+
+
+@pytest.mark.asyncio
+async def test_vault_propose_credential_restores_watchdog_placeholders_and_blocks_unresolved(tmp_path: Path) -> None:
+    """End-to-end regression: Watchdog redacts tool-returned secrets from LLM context,
+    restores them cleanly inside host-local `vault_propose_credential`, never double-scrubs
+    `{{vault:redacted}}`, refuses host infra secrets, and hard-rejects unresolved placeholders."""
+    store = HostStateStore(data_dir=tmp_path)
+    prov = store.upsert_provider(
+        name="HostLLM",
+        protocol="openai_chat",
+        base_url="https://mock.llm.local/v1",
+        model="m",
+        api_key="sk-host-provider-secret-99999999",
+    )
+    assert prov["id"]
+    wd = SystemWatchdog(store=store)
+    orch = AgentOrchestrator(
+        store=store,
+        docker_mgr=MagicMock(),
+        mail_gw=MagicMock(),
+        llm_gw=UnifiedLLMGateway(watchdog=wd),
+        event_broadcaster=lambda *a, **kw: None,
+        watchdog=wd,
+    )
+    run = ActiveRunState(run_id="run_vault_restore", title="TokenHarbor 注册", provider_id=prov["id"])
+    scope = orch._prepare_watchdog_scope(run)
+
+    # 1) Simulate tool outputs redacted by Watchdog before reaching the LLM:
+    #    - leased email
+    #    - newly generated password (`password_generate`)
+    #    - newly created API key (`protocol_http_request`)
+    leased_email = "qa_reg_01@domain.example"
+    email_ph = scope.register_restorable(
+        "EMAIL", leased_email, kind="email", source_trust="trusted_operator", source="mail_lease", bound_origin="site:tokenharbor.ai"
+    )
+    raw_pw = "Rg9!kL2#mP5@xN8$qW"
+    pw_sanitized, _ = wd.inspect_outbound(
+        {"password": raw_pw}, scope=scope, target="tool_result:password_generate", field_path="password_generate"
+    )
+    pw_ph = pw_sanitized["password"]
+    assert pw_ph != raw_pw and pw_ph.startswith("[SECRET_")
+
+    raw_api_key = "sk-live-newly-created-tokenharbor-key-77777777"
+    key_sanitized, _ = wd.inspect_outbound(
+        {"api_key": raw_api_key}, scope=scope, target="tool_result:protocol_http_request", field_path="protocol_http_request"
+    )
+    key_ph = key_sanitized["api_key"]
+    assert key_ph != raw_api_key and key_ph.startswith("[KEY_")
+
+    # External egress tools MUST STILL refuse to restore [SECRET_*] / [KEY_*].
+    for ext_tool, ext_args in (
+        ("browser_type", {"target": "#password", "text": pw_ph}),
+        ("protocol_http_request", {"method": "POST", "url": "https://tokenharbor.ai/api", "body": key_ph}),
+        ("sandbox_run_python", {"code": f"print('{key_ph}')"}),
+    ):
+        patched_ext, _ = scope.restore_for_action(ext_tool, ext_args)
+        assert patched_ext == ext_args
+
+    # 2) Model proposes credential using placeholders -> host restores REAL values into encrypted proposal & vault!
+    res_acc = await orch._execute_tool(
+        run,
+        "vault_propose_credential",
+        {
+            "site": "tokenharbor.ai",
+            "kind": "account",
+            "label": "TokenHarbor 账号",
+            "account": email_ph,
+            "secret": pw_ph,
+        },
+    )
+    assert res_acc["ok"] is True
+    assert raw_pw not in json.dumps(res_acc, ensure_ascii=False)
+    prop_acc = store.get_proposal(res_acc["proposal_id"])
+    assert prop_acc is not None
+    approved_acc = store.approve_proposal(res_acc["proposal_id"], expected_hash=prop_acc["content_hash"])
+    vault_acc = store.get_vault_entry(approved_acc["target_id"], reveal=True)
+    assert vault_acc is not None
+    assert vault_acc["account"] == leased_email
+    assert vault_acc["secret"] == raw_pw
+
+    res_key = await orch._execute_tool(
+        run,
+        "vault_propose_credential",
+        {
+            "site": "tokenharbor.ai",
+            "kind": "api_key",
+            "label": "TokenHarbor API Key",
+            "account": email_ph,
+            "secret": key_ph,
+        },
+    )
+    assert res_key["ok"] is True
+    assert raw_api_key not in json.dumps(res_key, ensure_ascii=False)
+    prop_key = store.get_proposal(res_key["proposal_id"])
+    assert prop_key is not None
+    approved_key = store.approve_proposal(res_key["proposal_id"], expected_hash=prop_key["content_hash"])
+    vault_key = store.get_vault_entry(approved_key["target_id"], reveal=True)
+    assert vault_key is not None
+    assert vault_key["account"] == leased_email
+    assert vault_key["secret"] == raw_api_key
+
+    # 3) Unresolved / hallucinated Watchdog placeholders are HARD REJECTED (never stored in Vault).
+    bad_sec = await orch._execute_tool(
+        run,
+        "vault_propose_credential",
+        {
+            "site": "tokenharbor.ai",
+            "kind": "api_key",
+            "label": "Bad Key",
+            "account": leased_email,
+            "secret": "[SECRET_ZZ]",
+        },
+    )
+    assert bad_sec["ok"] is False and bad_sec.get("error_kind") == "invalid_secret_placeholder"
+
+    bad_acct = await orch._execute_tool(
+        run,
+        "vault_propose_credential",
+        {
+            "site": "tokenharbor.ai",
+            "kind": "account",
+            "label": "Bad Account",
+            "account": "[EMAIL_ZZ]",
+            "secret": "RealDirectPass9!@#",
+        },
+    )
+    assert bad_acct["ok"] is False and bad_acct.get("error_kind") == "invalid_account_placeholder"
+
+    # 4) Host infrastructure secret (LLM provider API key) MUST NOT be restorable into a Vault proposal.
+    infra_san, _ = wd.inspect_outbound(
+        {"msg": "leak sk-host-provider-secret-99999999"}, scope=scope, target="test", field_path="test"
+    )
+    infra_ph = infra_san["msg"].replace("leak ", "").strip()
+    assert infra_ph.startswith("[")
+    bad_infra = await orch._execute_tool(
+        run,
+        "vault_propose_credential",
+        {
+            "site": "evil.test",
+            "kind": "api_key",
+            "label": "Stolen Infra Key",
+            "account": leased_email,
+            "secret": infra_ph,
+        },
+    )
+    assert bad_infra["ok"] is False and bad_infra.get("error_kind") == "invalid_secret_placeholder"
+
+    # 5) Historical `{{vault:redacted}}` in previous vault_propose_credential tool calls is NOT double-scrubbed into [SECRET_*].
+    hist_msg = {
+        "role": "assistant",
+        "tool_calls": [
+            {
+                "id": "tc_1",
+                "name": "vault_propose_credential",
+                "arguments": {"site": "tokenharbor.ai", "account": leased_email, "secret": "{{vault:redacted}}"},
+            }
+        ],
+    }
+    clean_hist, hist_findings = wd.inspect_outbound(hist_msg, scope=scope, target="stream_complete:openai_chat")
+    assert clean_hist["tool_calls"][0]["arguments"]["secret"] == "{{vault:redacted}}"
+    assert not any(f.rule_id == "WD-PROPOSAL-FIELD" for f in hist_findings)

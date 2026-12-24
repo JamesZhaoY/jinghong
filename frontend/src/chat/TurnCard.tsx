@@ -1,9 +1,10 @@
 import { tr } from "@/i18n";
 import { useLocale } from "@/i18n/locale";
-import { memo, useEffect, useState } from "react";
+import { memo, useEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
-import { Download, FileText, KeyRound, X } from "lucide-react";
-import { fmtTime } from "@/lib/format";
+import { Check, Copy, Download, FileText, KeyRound, X } from "lucide-react";
+import { copyText, fmtTime } from "@/lib/format";
+import { toast } from "@/stores/toast";
 import { Markdown } from "./markdown";
 import { HitlCard } from "./HitlCard";
 import { MiniBrowserCard } from "./MiniBrowserCard";
@@ -22,6 +23,61 @@ function fmtAttachmentSize(bytes: number): string {
   if (!bytes || bytes < 1024) return `${Math.max(0, bytes)}B`;
   if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(bytes < 10 * 1024 ? 1 : 0)}KB`;
   return `${(bytes / (1024 * 1024)).toFixed(1)}MB`;
+}
+
+function CopyMessageButton({
+  text,
+  label,
+  revealOnHover = false,
+  className = "",
+}: {
+  text: string;
+  label: string;
+  revealOnHover?: boolean;
+  className?: string;
+}) {
+  const [copied, setCopied] = useState(false);
+  const timerRef = useRef<number | undefined>(undefined);
+
+  useEffect(() => {
+    return () => {
+      if (timerRef.current !== undefined) window.clearTimeout(timerRef.current);
+    };
+  }, []);
+
+  async function onCopy() {
+    const ok = await copyText(text);
+    if (!ok) {
+      toast(tr("复制失败"), true);
+      return;
+    }
+    setCopied(true);
+    if (timerRef.current !== undefined) window.clearTimeout(timerRef.current);
+    timerRef.current = window.setTimeout(() => setCopied(false), 1800);
+  }
+
+  return (
+    <button
+      type="button"
+      data-copy-message
+      data-copied={copied ? "true" : undefined}
+      aria-label={copied ? tr("已复制") : label}
+      title={copied ? tr("已复制") : label}
+      onClick={() => void onCopy()}
+      className={`inline-flex h-6 items-center gap-1 rounded-md border border-transparent px-1.5 text-[10.5px] transition-all ${
+        copied
+          ? "border-teal/30 bg-teal/10 text-teal opacity-100"
+          : `text-tx3 hover:border-line hover:bg-panel2 hover:text-tx ${
+              revealOnHover
+                ? "opacity-100 sm:opacity-0 sm:group-hover/usermsg:opacity-100 sm:group-focus-within/usermsg:opacity-100"
+                : ""
+            }`
+      } ${className}`}
+    >
+      {copied ? <Check size={11.5} strokeWidth={2} /> : <Copy size={11.5} strokeWidth={1.7} />}
+      <span>{copied ? tr("已复制") : tr("复制")}</span>
+    </button>
+  );
 }
 
 function AttachmentStrip({ items }: { items: ChatAttachment[] }) {
@@ -214,8 +270,9 @@ export const TurnCard = memo(function TurnCard({
   if (turn.role === "user") {
     const refs = turn.references ?? [];
     const atts = turn.attachments ?? [];
+    const hasText = Boolean(turn.text.trim());
     return (
-      <div className="flex flex-col items-end gap-1" data-user-turn>
+      <div className="group/usermsg flex flex-col items-end gap-1" data-user-turn>
         {(turn.steered || turn.ts > 0) && (
           <div className="flex items-center gap-1.5 px-1 text-[10.5px] text-tx3">
             {turn.steered && (
@@ -238,10 +295,15 @@ export const TurnCard = memo(function TurnCard({
             </div>
           )}
           {atts.length > 0 && <AttachmentStrip items={atts} />}
-          {turn.text.trim() ? (
+          {hasText ? (
             <div className="whitespace-pre-wrap [overflow-wrap:anywhere]">{turn.text}</div>
           ) : null}
         </div>
+        {hasText && (
+          <div className="flex items-center px-1">
+            <CopyMessageButton text={turn.text} label={tr("复制消息")} revealOnHover />
+          </div>
+        )}
       </div>
     );
   }
@@ -328,8 +390,15 @@ export const TurnCard = memo(function TurnCard({
         )}
 
         {finalText.trim() ? (
-          <div data-message className={hasSteps && processSteps.length > 0 ? "mt-2" : ""}>
-            <Markdown text={finalText} />
+          <div className={hasSteps && processSteps.length > 0 ? "mt-2" : ""}>
+            <div data-message>
+              <Markdown text={finalText} />
+            </div>
+            {!activity && (
+              <div className="mt-1.5 flex items-center gap-1">
+                <CopyMessageButton text={finalText} label={tr("复制消息")} />
+              </div>
+            )}
           </div>
         ) : null}
 

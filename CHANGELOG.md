@@ -3,6 +3,28 @@
 本文件记录 `jinghong` 的版本变更。每次发布同时在 GitHub Releases 打标签，
 应用内的「版本与环境 → 版本更新日志」会读取本文件。
 
+## v1.8.6 · 2026-12-24
+
+**工作台聊天消息与代码块一键复制，以及看门狗对保险库提案占位符的受控本机还原与校验加固。**
+
+> 本版本未变更 `docker/` 与 `compose.yaml`，已有部署可直接在应用内「版本与环境」一键热更新至 `v1.8.6`，无需重建 Docker 镜像。
+
+### 新增
+
+- **工作台聊天消息与 Markdown 代码块一键复制（[frontend/src/chat/TurnCard.tsx](frontend/src/chat/TurnCard.tsx)、[frontend/src/chat/CodeBlock.tsx](frontend/src/chat/CodeBlock.tsx)、[frontend/src/i18n/en.ts](frontend/src/i18n/en.ts)）**：
+  - 助手回复正文下方新增「复制」按钮，点击后切换为「已复制」状态反馈，并置于 `[data-message]` 外部避免干扰会话内全文搜索；用户消息气泡下方同步支持一键复制（桌面端悬停/聚焦显隐，移动端常驻可点）。
+  - 所有 Markdown 代码块新增顶部语言栏与一键复制按钮（覆盖语法高亮与纯文本回退态），复用兼容非 HTTPS 环境的剪贴板回退逻辑。
+
+### 优化与修复
+
+- **修复保险库提交提案落库为看门狗占位符的问题（[host/watchdog/outbound.py](host/watchdog/outbound.py)、[host/watchdog/policy.py](host/watchdog/policy.py)、[host/agent_orchestrator.py](host/agent_orchestrator.py)、[host/orchestrator_models.py](host/orchestrator_models.py)）**：
+  - 为本机内部动作 `vault_propose_credential` 开放受控的敏感值还原通道（仅限 `account` / `secret` / `card_number` / `card_cvv`），避免模型回传 `[SECRET_*]` / `[EMAIL_*]` / `{{vault:...}}` 占位符直接落库；同时继续拦截宿主机基础设施密钥（`provider:*`、`proxy:*`、`notification:*`、`yescaptcha:*`、`icloud_prime:*`）并保留 `WD-PROPOSAL-FIELD` 防护。
+  - 修复 `_scrub_proposal_arguments` 对已有脱敏占位符二次改写的问题，并在 `_validate_proposed_secret()` / `_validate_proposed_account()` 硬拒绝残留占位符入库，同时保留原始密文在加密存储内的安全流转。
+
+### 测试
+
+- Ruff（`F,E9`）0 错误；后端 CI 范围 **904 项 `pytest`**（含看门狗保险库提案受控还原、基础设施密钥拦截与残留占位符拒绝测试）、前端 **56 项 Vitest**、桌面剪贴板快捷键 **32 项 Node 测试**（合计 **992 项**）、TypeScript/Vite 生产构建、静态 Demo 构建与本地实机浏览器交互验证全部通过。
+
 ## v1.8.5 · 2026-12-24
 
 **工作台聊天框按次切换思考强度、Fake-IP 网络环境诊断与自动两跳链式代理、代理测活故障分类与槽位隔离加固，以及中英文 README 定位完善。**

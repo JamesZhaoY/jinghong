@@ -91,6 +91,7 @@ from .orchestrator_models import (
     _operator_requested_write,
     _VAULT_ENTRY_KINDS,
     _DOC_CONFIDENCE_LEVELS,
+    _validate_proposed_account,
     _validate_proposed_secret,
     build_default_run_title,
     sanitize_generated_title,
@@ -5410,6 +5411,10 @@ class AgentOrchestrator(BrowserPreviewMixin, CaptchaMixin, WatchdogContextMixin)
             replace_proposal_id = str(args.get("replace_proposal_id") or "").strip()
             if kind not in _VAULT_ENTRY_KINDS:
                 return {"ok": False, "error": f"kind 必须是 {'/'.join(_VAULT_ENTRY_KINDS)} 之一。"}
+            if account:
+                acct_err = _validate_proposed_account(account)
+                if acct_err:
+                    return {"ok": False, "error": acct_err, "error_kind": "invalid_account_placeholder"}
             if kind == "bank_card":
                 if not site or not label:
                     return {"ok": False, "error": "site、label 均不能为空。"}
@@ -5494,6 +5499,10 @@ class AgentOrchestrator(BrowserPreviewMixin, CaptchaMixin, WatchdogContextMixin)
                 return {"ok": False, "error": str(exc)}
             pid = str(proposal.get("id") or "")
             was_replaced = bool(proposal.get("replaced"))
+            if pid and secret:
+                run.seen_vault_secrets[f"proposal_{pid}"] = secret
+                if kind == "bank_card":
+                    run.seen_vault_secrets[f"proposal_card_{pid}"] = card.card_number
             self._record_event(
                 run,
                 "vault_proposal_created",

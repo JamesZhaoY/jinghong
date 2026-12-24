@@ -560,7 +560,18 @@ async def test_vault_propose_credential_rejects_placeholders_and_serializes_in_d
     )
     run = ActiveRunState(run_id="run_guard", title="AWS 注册测试", provider_id="p1")
 
-    for bad_secret in ("", "{{vault:redacted}}", "{{vault:vault_abc123}}", "<密码>", "******", "C4;h9R...C#12", "TODO"):
+    for bad_secret in (
+        "",
+        "{{vault:redacted}}",
+        "{{vault:vault_abc123}}",
+        "[SECRET_E]",
+        "[KEY_A]",
+        "Bearer [TOKEN_A]",
+        "<密码>",
+        "******",
+        "C4;h9R...C#12",
+        "TODO",
+    ):
         res = await orc._execute_tool(
             run,
             "vault_propose_credential",

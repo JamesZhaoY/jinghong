@@ -16,12 +16,13 @@ VALID_MODES: tuple[WatchdogMode, ...] = ("protect", "audit", "strict")
 # `sandbox_run_python` and `sandbox_fs` are excluded so scripts and files never receive
 # plaintext sensitive values. `protocol_http_request` ONLY restores placeholders bound
 # to a leased mailbox's matching site domain (never arbitrary user PII or foreign URLs).
-# `vault_propose_credential` ONLY restores leased mailbox EMAIL into `account` on host.
+# `vault_propose_credential` is a host-local encrypted proposal sink (never leaves the host or
+# echoes secrets back to the model), so it may restore run-scoped placeholders into credential fields.
 RESTORATION_ALLOWED_ACTIONS: dict[str, frozenset[str]] = {
     "browser_type": frozenset({"text"}),
     "mail_wait_verification": frozenset({"email"}),
     "protocol_http_request": frozenset({"url", "json_body", "body", "params"}),
-    "vault_propose_credential": frozenset({"account"}),
+    "vault_propose_credential": frozenset({"account", "secret", "card_number", "card_cvv"}),
 }
 
 # Placeholder prefixes eligible for controlled restoration when originated from a
