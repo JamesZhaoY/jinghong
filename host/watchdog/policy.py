@@ -93,6 +93,7 @@ TOOL_RISK_CLASS: dict[str, str] = {
     "protocol_http_request": "state_change",
     "sandbox_fs": "state_change",
     "sandbox_run_python": "state_change",
+    "workflow_run_batch": "state_change",
     "vault_propose_credential": "state_change",
     "document_propose_archive": "state_change",
     "source_propose_code": "state_change",
@@ -262,7 +263,22 @@ def _safe_target_digest(tool_name: str, target: str, category: str) -> str:
 
 
 def _extract_target_summary(tool_name: str, args: dict[str, Any]) -> str:
-    for key in ("url", "path", "file_path", "target", "entry_id", "doc_id", "tool_name", "output_dir"):
+    if tool_name == "browser_drag":
+        start_t = str(args.get("target") or "").strip()
+        if not start_t and args.get("start_x") is not None and args.get("start_y") is not None:
+            start_t = f"({args.get('start_x')},{args.get('start_y')})"
+        end_t = str(args.get("end_target") or "").strip()
+        if not end_t:
+            if args.get("end_x") is not None and args.get("end_y") is not None:
+                end_t = f"({args.get('end_x')},{args.get('end_y')})"
+            elif args.get("delta_x") is not None or args.get("delta_y") is not None:
+                end_t = f"+({args.get('delta_x', 0)},{args.get('delta_y', 0)})"
+        if start_t or end_t:
+            return f"{start_t or '?'}->{end_t or '?'}"[:180]
+    if tool_name == "workflow_run_batch":
+        sp = str(args.get("script_path") or "").strip()
+        return f"batch:{sp[:140]}" if sp else "workflow_run_batch"
+    for key in ("url", "path", "file_path", "script_path", "target", "entry_id", "doc_id", "tool_name", "output_dir"):
         val = args.get(key)
         if val:
             text = str(val).strip()
@@ -896,7 +912,7 @@ def evaluate_action_gate(
             risk_note=f"文件操作：{action} {target}",
         )
 
-    if name == "sandbox_run_python":
+    if name in ("sandbox_run_python", "workflow_run_batch"):
         script_path = str(safe_args.get("script_path") or "").strip()
         if script_path and (_TRAVERSAL_RE.search(script_path) or _ABS_SENSITIVE_PATH_RE.match(script_path)):
             return _enforce_or_flag(

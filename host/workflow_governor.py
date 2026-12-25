@@ -76,6 +76,42 @@ _HEAVY_ANALYSIS_TOOLS = frozenset(
     }
 )
 
+_NON_STAGNATION_PRESS_KEYS = frozenset(
+    {
+        "pagedown",
+        "pageup",
+        "arrowdown",
+        "arrowup",
+        "arrowleft",
+        "arrowright",
+        "home",
+        "end",
+        "tab",
+        "shift+tab",
+        "backspace",
+        "delete",
+        "space",
+        " ",
+        "escape",
+        "esc",
+    }
+)
+
+_MAX_GOVERNOR_MAP_ENTRIES = 256
+
+
+def _is_stagnation_exempt_interaction(tool: str, args: dict[str, Any]) -> bool:
+    if tool == "browser_press_key":
+        key = str(args.get("key") or "").strip().lower()
+        return key in _NON_STAGNATION_PRESS_KEYS
+    return False
+
+
+def _trim_map(mapping: dict[Any, Any], limit: int = _MAX_GOVERNOR_MAP_ENTRIES) -> None:
+    while len(mapping) > limit:
+        oldest = next(iter(mapping))
+        mapping.pop(oldest, None)
+
 
 def _normalize_url_scope(raw_url: str) -> tuple[str, str]:
     """Return `(host, normalized_path_prefix)` for protocol-blocker tracking."""
@@ -131,17 +167,30 @@ def compute_sandbox_artifact_fingerprint(
     candidates: list[Path] = [root / norm]
     if run_id:
         clean_run = re.sub(r"[^A-Za-z0-9_-]", "_", str(run_id).strip())
-        bid_suffix = f"_{browser_id}" if (browser_id and browser_id != "default") else ""
-        run_dir = f"run_{clean_run}{bid_suffix}"
-        if norm.startswith("artifacts/") and not norm.startswith(f"artifacts/{run_dir}/"):
-            candidates.insert(0, root / "artifacts" / run_dir / norm[len("artifacts/") :])
-        elif norm.startswith("tmp/") and not norm.startswith(f"tmp/{run_dir}/"):
-            candidates.insert(0, root / "tmp" / run_dir / norm[len("tmp/") :])
-        elif norm.startswith("workspace/") and not norm.startswith(f"workspace/{run_dir}/"):
-            candidates.insert(0, root / "workspace" / run_dir / norm[len("workspace/") :])
-        else:
-            candidates.append(root / "artifacts" / run_dir / norm)
-            candidates.append(root / "tmp" / run_dir / norm)
+        if clean_run.startswith("run_"):
+            clean_run = clean_run[len("run_") :]
+        run_dir = f"run_{clean_run}" if clean_run else ""
+        clean_bid = normalize_browser_id(browser_id)
+        has_bid_sub = bool(clean_bid and clean_bid != "default")
+
+        if run_dir:
+            for bucket in ("artifacts", "tmp", "workspace"):
+                prefix = f"{bucket}/"
+                if norm.startswith(prefix) and not norm.startswith(f"{bucket}/{run_dir}/"):
+                    rel_sub = norm[len(prefix) :]
+                    if has_bid_sub and bucket in ("artifacts", "tmp"):
+                        candidates.insert(0, root / bucket / run_dir / "browsers" / clean_bid / rel_sub)
+                        candidates.append(root / bucket / run_dir / rel_sub)
+                    else:
+                        candidates.insert(0, root / bucket / run_dir / rel_sub)
+                    break
+            else:
+                if has_bid_sub:
+                    candidates.append(root / "artifacts" / run_dir / "browsers" / clean_bid / norm)
+                    candidates.append(root / "tmp" / run_dir / "browsers" / clean_bid / norm)
+                candidates.append(root / "artifacts" / run_dir / norm)
+                candidates.append(root / "tmp" / run_dir / norm)
+                candidates.append(root / "workspace" / run_dir / norm)
 
     target: Path | None = None
     for cand in candidates:
@@ -159,25 +208,29 @@ def compute_sandbox_artifact_fingerprint(
     try:
         st = target.stat()
         if target.is_file():
-            # Include short content hash for small files (<= 256 KB) so same-mtime edits are caught.
-            digest = ""
-            if st.st_size <= 262_144:
-                h = hashlib.blake2b(digest_size=8)
-                with open(target, "rb") as fh:
+            # Hash full content for <= 1 MiB files; sample head + tail 64 KiB for larger captures.
+            h = hashlib.blake2b(digest_size=8)
+            with open(target, "rb") as fh:
+                if st.st_size <= 1_048_576:
                     h.update(fh.read())
-                digest = ":" + h.hexdigest()
-            return f"f:{st.st_size}:{st.st_mtime_ns}{digest}"
+                else:
+                    h.update(fh.read(65_536))
+                    fh.seek(max(0, st.st_size - 65_536))
+                    h.update(fh.read(65_536))
+            return f"f:{st.st_size}:{st.st_mtime_ns}:{h.hexdigest()}"
         if target.is_dir():
             count = 0
             total_size = 0
             max_mtime_ns = st.st_mtime_ns
             h = hashlib.blake2b(digest_size=8)
+            capped = False
             for dirpath, dirnames, filenames in os.walk(target):
                 dirnames.sort()
                 filenames.sort()
                 for fname in filenames:
                     count += 1
-                    if count > 2000:
+                    if count > 2500:
+                        capped = True
                         break
                     fpath = os.path.join(dirpath, fname)
                     try:
@@ -189,9 +242,16 @@ def compute_sandbox_artifact_fingerprint(
                         max_mtime_ns = fst.st_mtime_ns
                     rel = os.path.relpath(fpath, target)
                     h.update(f"{rel}|{fst.st_size}|{fst.st_mtime_ns}\n".encode("utf-8", errors="ignore"))
-                if count > 2000:
+                    if fst.st_size <= 65_536:
+                        try:
+                            with open(fpath, "rb") as sfh:
+                                h.update(sfh.read(4096))
+                        except OSError:
+                            pass
+                if capped:
                     break
-            return f"d:{count}:{total_size}:{max_mtime_ns}:{h.hexdigest()}"
+            cap_tag = ":capped" if capped else ""
+            return f"d:{count}:{total_size}:{max_mtime_ns}:{h.hexdigest()}{cap_tag}"
     except OSError:
         return ""
     return ""
@@ -217,21 +277,35 @@ def compute_page_signature(result: Any) -> str:
     elems = result.get("interactive_elements")
     elem_sigs: list[str] = []
     if isinstance(elems, list):
-        for item in elems[:40]:
+        for item in elems[:80]:
             if not isinstance(item, dict):
                 continue
+            state_bits: list[str] = []
+            for sk in ("checked", "selected", "disabled", "expanded", "aria_checked", "aria-checked"):
+                if sk in item and item.get(sk) is not None:
+                    state_bits.append(f"{sk}={item.get(sk)}")
+            val_preview = str(item.get("value") or "")[:60]
             elem_sigs.append(
                 "|".join(
                     (
                         str(item.get("ref") or ""),
                         str(item.get("tag") or item.get("role") or ""),
                         str(item.get("type") or ""),
-                        str(item.get("text") or item.get("label") or item.get("placeholder") or "")[:40],
+                        str(item.get("text") or item.get("label") or item.get("placeholder") or "")[:50],
                         str(item.get("href") or "")[:60],
+                        val_preview,
+                        ",".join(state_bits),
                     )
                 )
             )
-    text_head = str(result.get("text_preview") or "")[:400]
+    full_text = str(result.get("text_preview") or "")
+    text_digest = hashlib.sha1(full_text.encode("utf-8", errors="ignore")).hexdigest()[:12] if full_text else ""
+    aria_text = str(result.get("aria_snapshot") or "")
+    aria_digest = hashlib.sha1(aria_text.encode("utf-8", errors="ignore")).hexdigest()[:12] if aria_text else ""
+    scroll_pos = [
+        result.get("scroll_x", result.get("scrollX")),
+        result.get("scroll_y", result.get("scrollY")),
+    ]
     raw_sig = json.dumps(
         {
             "u": url,
@@ -241,7 +315,10 @@ def compute_page_signature(result: Any) -> str:
             "hvr": hv_reason,
             "ec": len(elems) if isinstance(elems, list) else 0,
             "es": elem_sigs,
-            "tx": text_head,
+            "tx": full_text[:400],
+            "txh": text_digest,
+            "arh": aria_digest,
+            "sc": scroll_pos,
         },
         ensure_ascii=False,
         sort_keys=True,
@@ -278,7 +355,10 @@ def find_blind_post_nav_refs(tool_calls: Sequence[Any]) -> dict[str, str]:
 
         if (
             tname in _NAV_TOOLS
-            or (tname == "browser_open_session" and bool(args_dict.get("reset")))
+            or (
+                tname == "browser_open_session"
+                and (bool(args_dict.get("reset")) or bool(str(args_dict.get("initial_url") or "").strip()))
+            )
             or (tname == "browser_new_tab" and args_dict.get("switch", True) is not False)
         ):
             navigated_bids.add(bid)
@@ -326,18 +406,30 @@ class WorkflowGovernor:
         # `browser_id` -> last emitted `(url, verification_reason)` to avoid spamming [提示]
         self._last_hv_hint: dict[str, tuple[str, str]] = {}
 
-    def set_artifact_fingerprint_fn(self, fn: Callable[[str], str] | None) -> None:
+    def set_artifact_fingerprint_fn(self, fn: Callable[..., str] | None) -> None:
         """Attach a host-side filesystem fingerprinter for per-artifact REA cache invalidation."""
         self._artifact_fingerprint_fn = fn
 
-    def _artifact_fs_fingerprint(self, norm_path: str) -> str:
+    def _artifact_fs_fingerprint(self, norm_path: str, browser_id: str = "default") -> str:
         fn = self._artifact_fingerprint_fn
         if fn is None or not norm_path:
             return ""
         try:
-            return str(fn(norm_path) or "")
+            try:
+                return str(fn(norm_path, browser_id) or "")
+            except TypeError:
+                return str(fn(norm_path) or "")
         except Exception:
             return ""
+
+    def reset_for_new_turn(self) -> None:
+        """Clear transient stagnation, snapshot, and mail-miss counters at the start of a new user turn."""
+        self._no_progress_counts.clear()
+        self._snapshot_streaks.clear()
+        self._mail_misses.clear()
+        self._mail_email_misses.clear()
+        self._last_hv_hint.clear()
+        self._protocol_blocks.clear()
 
     def _artifact_path_version(self, norm_path: str) -> int:
         if not norm_path:
@@ -417,11 +509,15 @@ class WorkflowGovernor:
             akey = self._analysis_key(tool, args)
             if akey and akey in self._analysis_cache:
                 cached = self._analysis_cache[akey]
-                cur_fs_fp = self._artifact_fs_fingerprint(akey[1])
                 cur_path_ver = self._artifact_path_version(akey[1])
-                cached_fs_fp = str(cached.get("fs_fp") or "")
                 cached_path_ver = int(cached.get("path_ver") or 0)
-                if cur_fs_fp == cached_fs_fp and cur_path_ver == cached_path_ver:
+                if self._artifact_fingerprint_fn is not None:
+                    cur_fs_fp = self._artifact_fs_fingerprint(akey[1], bid)
+                    cached_fs_fp = str(cached.get("fs_fp") or "")
+                    cache_valid = bool(cur_fs_fp) and bool(cached_fs_fp) and cur_fs_fp == cached_fs_fp and cur_path_ver == cached_path_ver
+                else:
+                    cache_valid = cur_path_ver == cached_path_ver
+                if cache_valid:
                     return {
                         "ok": True,
                         "cached_by_workflow": True,
@@ -436,7 +532,7 @@ class WorkflowGovernor:
                             "或 result_read 按需分页读取所需字段。"
                         ),
                     }
-                # Underlying file changed on disk -> drop stale cache entry and re-analyze.
+                # Underlying file changed (or could not be verified on disk) -> drop stale cache entry and re-analyze.
                 self._analysis_cache.pop(akey, None)
 
         # 3. Redundant consecutive `browser_snapshot` on an unchanged page
@@ -459,7 +555,7 @@ class WorkflowGovernor:
                 }
 
         # 4. Identical no-progress browser interaction on the exact same unchanged DOM
-        if tool in _REPEATABLE_INTERACTION_TOOLS:
+        if tool in _REPEATABLE_INTERACTION_TOOLS and not _is_stagnation_exempt_interaction(tool, args):
             sig = self._page_sigs.get(bid, "")
             if sig:
                 act_fp = tool_fingerprint(tool, args)
@@ -537,12 +633,25 @@ class WorkflowGovernor:
                     if val:
                         mutated.append(val)
                 self._bump_mutated_paths(mutated)
-            elif tool == "sandbox_fs" and str(args.get("action") or "").strip().lower() == "write":
+            elif tool == "sandbox_fs" and str(args.get("action") or args.get("op") or "").strip().lower() in {
+                "write",
+                "append",
+                "delete",
+                "remove",
+                "move",
+                "rename",
+            }:
                 mutated = [str(args.get("path") or ""), str(res_dict.get("path") or "")]
                 self._bump_mutated_paths(mutated)
+            elif tool == "sandbox_run_python" and self._artifact_fingerprint_fn is None:
+                # Without a live filesystem fingerprinter, defensively bump workspace/tmp/artifacts
+                # when a script runs cleanly and may have rewritten local files.
+                if res_dict.get("exit_code") in (0, None):
+                    self._bump_mutated_paths(["tmp", "workspace"])
             elif tool == "protocol_http_request" and bool(str(args.get("save_to_path") or "").strip()):
                 mutated = [str(args.get("save_to_path") or ""), str(res_dict.get("saved_path") or "")]
                 self._bump_mutated_paths(mutated)
+            _trim_map(self._path_versions)
 
         # Human takeover or fresh browser lifecycle clears stagnation & mail loop counters
         if tool == "browser_wait_for_human" and res_dict.get("resumed_by_human"):
@@ -565,6 +674,7 @@ class WorkflowGovernor:
                     new_cnt = prev_cnt + 1
                     reason = str(res_dict.get("protocol_blocked_reason") or "JS/TLS/人机拦截")[:160]
                     self._protocol_blocks[pkey] = (new_cnt, reason)
+                    _trim_map(self._protocol_blocks)
                     directive = {
                         "code": "protocol_fallback_required",
                         "blocked_count": new_cnt,
@@ -583,15 +693,18 @@ class WorkflowGovernor:
                 ev_id = str(res_dict.get("evidence_id") or "")
                 parent_ev_id = str(res_dict.get("parent_evidence_id") or "")
                 if ev_id or parent_ev_id:
-                    self._analysis_cache[akey] = {
-                        "evidence_id": ev_id,
-                        "parent_evidence_id": parent_ev_id,
-                        "fs_fp": self._artifact_fs_fingerprint(akey[1]),
-                        "path_ver": self._artifact_path_version(akey[1]),
-                    }
+                    fs_fp = self._artifact_fs_fingerprint(akey[1], bid)
+                    if self._artifact_fingerprint_fn is None or fs_fp:
+                        self._analysis_cache[akey] = {
+                            "evidence_id": ev_id,
+                            "parent_evidence_id": parent_ev_id,
+                            "fs_fp": fs_fp,
+                            "path_ver": self._artifact_path_version(akey[1]),
+                        }
+                        _trim_map(self._analysis_cache)
 
         # Track browser page signatures & stagnation
-        if tool in _BROWSER_SNAPSHOT_TOOLS:
+        if tool in _BROWSER_SNAPSHOT_TOOLS or (tool == "browser_open_session" and "url" in res_dict):
             prev_sig = self._page_sigs.get(bid, "")
             new_sig = compute_page_signature(res_dict)
             if new_sig:
@@ -605,6 +718,11 @@ class WorkflowGovernor:
                     self._snapshot_streaks[bid] = 0
                     for k in [k for k in self._no_progress_counts if k[0] == bid and k[1] != new_sig]:
                         self._no_progress_counts.pop(k, None)
+                    # If an interaction changed the page DOM/URL (e.g. fixed form or triggered a real resend state),
+                    # clear previous mail-poll lockouts so the agent can verify the newly sent email.
+                    if prev_sig and tool in ("browser_click", "browser_type", "browser_press_key", "browser_goto"):
+                        self._mail_misses.clear()
+                        self._mail_email_misses.clear()
                 else:
                     # Page DOM/URL did not change at all.
                     if tool == "browser_snapshot":
@@ -616,12 +734,13 @@ class WorkflowGovernor:
                                 "unchanged_count": streak,
                                 "action": "页面内容与上次快照完全一致；禁止继续重复 browser_snapshot，请直接执行下一步操作或切换策略。",
                             }
-                    elif tool in _REPEATABLE_INTERACTION_TOOLS:
+                    elif tool in _REPEATABLE_INTERACTION_TOOLS and not _is_stagnation_exempt_interaction(tool, args):
                         self._snapshot_streaks[bid] = 0
                         act_fp = tool_fingerprint(tool, args)
                         np_key = (bid, new_sig, act_fp)
                         cnt = self._no_progress_counts.get(np_key, 0) + 1
                         self._no_progress_counts[np_key] = cnt
+                        _trim_map(self._no_progress_counts)
                         if cnt >= self.no_progress_limit:
                             directive = {
                                 "code": "no_progress_action",
@@ -652,6 +771,8 @@ class WorkflowGovernor:
                     total = self._mail_email_misses.get(email, 0) + 1
                     self._mail_misses[mkey] = exact
                     self._mail_email_misses[email] = total
+                    _trim_map(self._mail_misses)
+                    _trim_map(self._mail_email_misses)
                     if exact >= self.mail_miss_limit or total >= self.mail_miss_limit:
                         directive = {
                             "code": "mail_verification_stalled",

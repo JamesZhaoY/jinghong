@@ -46,6 +46,7 @@ const META: Record<string, ToolMeta> = {
   rea_build_agent_env: { glyph: "⟨⟩", get label() { return tr("构建还原环境"); } },
   sandbox_fs: { glyph: "▤", get label() { return tr("沙盒文件"); } },
   sandbox_run_python: { glyph: "λ", get label() { return tr("运行 Python"); } },
+  workflow_run_batch: { glyph: "⇉", get label() { return tr("批量执行样本"); } },
   result_read: { glyph: "▷", get label() { return tr("读取结果"); } },
   task_plan: { glyph: "☰", get label() { return tr("工作流计划"); } },
   task_checkpoint: { glyph: "⚑", get label() { return tr("任务检查点"); } },
@@ -87,7 +88,9 @@ export function describeTool(name: string, rawArgs: unknown): string {
       target = `${str(a.method || "GET").toUpperCase()} ${str(a.url)}`.trim();
       break;
     case "browser_open_session":
-      target = a.reset ? tr("重置浏览器") : str(a.capture_id) || "1440×900";
+      target = a.initial_url
+        ? `${a.reset ? `${tr("重置浏览器")} · ` : ""}${str(a.initial_url)}`
+        : (a.reset ? tr("重置浏览器") : str(a.capture_id) || "1440×900");
       break;
     case "browser_close_session":
       target = str(a.browser_id) || tr("默认会话");
@@ -171,6 +174,11 @@ export function describeTool(name: string, rawArgs: unknown): string {
     case "sandbox_run_python":
       target = str(a.script_path) || tr("内联脚本");
       break;
+    case "workflow_run_batch": {
+      const cnt = a.count != null ? `×${str(a.count)}` : "";
+      target = [str(a.script_path), cnt, str(a.site_key)].filter(Boolean).join(" · ");
+      break;
+    }
     case "password_generate": {
       const len = a.length ? tr("{0} 位", str(a.length)) : "";
       target = [len, a.exclude_ambiguous ? tr("排除歧义") : ""].filter(Boolean).join(" · ");

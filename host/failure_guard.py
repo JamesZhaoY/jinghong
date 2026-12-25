@@ -83,6 +83,36 @@ def error_class(result: Any) -> str:
     return "error"
 
 
+def _normalize_script_key(raw: Any) -> str:
+    text = str(raw or "").strip().replace("\\", "/")
+    while text.startswith("./"):
+        text = text[2:]
+    if text.startswith("/sandbox/"):
+        text = text[len("/sandbox/") :]
+    elif text.startswith("sandbox/"):
+        text = text[len("sandbox/") :]
+    parts = [p for p in text.lstrip("/").split("/") if p and p != "."]
+    if len(parts) >= 2 and parts[0] in ("tmp", "workspace", "artifacts") and parts[1].startswith("run_"):
+        parts = parts[2:]
+        if len(parts) >= 2 and parts[0] == "browsers":
+            parts = parts[2:]
+    elif parts and parts[0] in ("tmp", "workspace", "artifacts"):
+        parts = parts[1:]
+    return "/".join(parts)
+
+
+def _normalize_guard_bid(raw: Any) -> str:
+    cleaned = "".join(ch if ch.isalnum() or ch in "-_" else "_" for ch in str(raw or "").strip())
+    cleaned = cleaned.strip("_-")[:20]
+    return cleaned if cleaned and cleaned.lower() != "default" else "default"
+
+
+def _script_paths_match(a: str, b: str) -> bool:
+    if not a or not b:
+        return False
+    return a == b or a.endswith(f"/{b}") or b.endswith(f"/{a}")
+
+
 @dataclass
 class FailureRecord:
     count: int = 0
@@ -91,6 +121,8 @@ class FailureRecord:
     tool: str = ""
     kind: str = ""
     sample: str = ""
+    browser_id: str = "default"
+    script_path: str = ""
 
 
 @dataclass
@@ -161,11 +193,27 @@ class RepeatFailureGuard:
         Records older than `window_sec` are treated as a fresh start, so a long run is not
         punished for failures that happened hours ago.
         """
+        args_dict = arguments if isinstance(arguments, dict) else {}
         fp = fingerprint(tool, arguments)
         kind = error_class(result)
         if not kind:
             self._records.pop(fp, None)
             self._suppressed.pop(fp, None)
+            # Propagate environment/code mutations so legitimate retries after fixing a script,
+            # rotating a proxy slot, or completing human takeover are never blocked for 30 min.
+            if tool == "sandbox_fs":
+                act = str(args_dict.get("action") or args_dict.get("op") or "").strip().lower()
+                if act in {"write", "append", "delete", "remove", "move", "rename"}:
+                    self.invalidate_script_path(str(args_dict.get("path") or ""))
+                    if isinstance(result, dict) and result.get("path"):
+                        self.invalidate_script_path(str(result.get("path") or ""))
+            elif tool == "protocol_http_request" and str(args_dict.get("save_to_path") or "").strip():
+                self.invalidate_script_path(str(args_dict.get("save_to_path") or ""))
+            elif tool == "proxy_allocate_slot":
+                self.invalidate_for_proxy_rotation(str(args_dict.get("browser_id") or ""))
+            elif tool == "browser_wait_for_human" and isinstance(result, dict) and result.get("resumed_by_human"):
+                self.reset_transient_blocks(browser_id=str(args_dict.get("browser_id") or ""))
+
             if tool in _STALL_BOOKKEEPING_TOOLS:
                 self._tool_streaks.pop(tool, None)
                 self._tool_fail_ts.pop(tool, None)
@@ -210,6 +258,9 @@ class RepeatFailureGuard:
         record.count += 1
         record.last_at = now
         record.kind = kind
+        record.browser_id = _normalize_guard_bid(args_dict.get("browser_id"))
+        if tool == "sandbox_run_python":
+            record.script_path = _normalize_script_key(args_dict.get("script_path"))
         try:
             record.sample = json.dumps(result, ensure_ascii=False)[:400]
         except (TypeError, ValueError):
@@ -232,6 +283,68 @@ class RepeatFailureGuard:
                 "或者先把阻塞点写成结论并调用 browser_wait_for_human。"
             ),
         )
+
+    # -- targeted invalidation & turn lifecycle ----------------------------
+
+    def invalidate_script_path(self, raw_path: str) -> int:
+        """Clear `sandbox_run_python` failure records matching a modified script path."""
+        target = _normalize_script_key(raw_path)
+        if not target:
+            return 0
+        removed = 0
+        for fp, rec in list(self._records.items()):
+            if rec.tool == "sandbox_run_python" and _script_paths_match(rec.script_path, target):
+                self._records.pop(fp, None)
+                self._suppressed.pop(fp, None)
+                removed += 1
+        if removed:
+            self._tool_streaks.pop("sandbox_run_python", None)
+            self._last_stall_at.pop("sandbox_run_python", None)
+        return removed
+
+    def invalidate_for_proxy_rotation(self, browser_id: str = "") -> int:
+        """Clear `protocol_http_request` failure records on `browser_id` after rotating proxy egress."""
+        bid = _normalize_guard_bid(browser_id)
+        removed = 0
+        for fp, rec in list(self._records.items()):
+            if rec.tool == "protocol_http_request" and rec.browser_id == bid:
+                self._records.pop(fp, None)
+                self._suppressed.pop(fp, None)
+                removed += 1
+        if removed:
+            self._tool_streaks.pop("protocol_http_request", None)
+            self._last_stall_at.pop("protocol_http_request", None)
+        return removed
+
+    def reset_transient_blocks(self, *, browser_id: str = "") -> None:
+        """Clear suppressed browser/mail/captcha failures after human takeover."""
+        bid = _normalize_guard_bid(browser_id) if browser_id else ""
+        for fp, rec in list(self._records.items()):
+            if rec.tool in ("mail_wait_verification", "captcha_driver", "vision_solve_captcha", "captcha_solve_external"):
+                self._records.pop(fp, None)
+                self._suppressed.pop(fp, None)
+            elif rec.tool.startswith("browser_") and (not bid or rec.browser_id == bid):
+                self._records.pop(fp, None)
+                self._suppressed.pop(fp, None)
+        self._tool_streaks.clear()
+        self._tool_fail_ts.clear()
+        self._tool_recent_kinds.clear()
+        self._last_stall_at.clear()
+        self._global_fail_streak = 0
+        self._global_fail_ts = 0.0
+        self._global_recent_kinds.clear()
+
+    def reset_for_new_turn(self) -> None:
+        """Clear transient suppression and failure streaks when an operator starts a follow-up turn."""
+        self._records.clear()
+        self._suppressed.clear()
+        self._tool_streaks.clear()
+        self._tool_fail_ts.clear()
+        self._tool_recent_kinds.clear()
+        self._last_stall_at.clear()
+        self._global_fail_streak = 0
+        self._global_fail_ts = 0.0
+        self._global_recent_kinds.clear()
 
     # -- introspection -----------------------------------------------------
 

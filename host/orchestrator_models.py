@@ -676,7 +676,12 @@ class ActiveRunState:
     last_fit_sig: tuple[Any, ...] = field(default_factory=tuple, repr=False)
     last_compact_check_sig: tuple[Any, ...] = field(default_factory=tuple, repr=False)
     last_compact_est_tokens: int = 0
-    msg_token_cache: dict[int, tuple[tuple[int, int, int, int], int]] = field(default_factory=dict, repr=False)
+    msg_token_cache: dict[int, tuple[tuple[Any, ...], int]] = field(default_factory=dict, repr=False)
+    unlocked_tool_groups: set[str] = field(default_factory=set, repr=False)
+    pre_completion_gate_retried: bool = False
+    persisted_messages_sig: tuple[int, int] = field(default_factory=lambda: (-1, -1), repr=False)
+    msg_persist_json_cache: dict[int, tuple[int, str]] = field(default_factory=dict, repr=False)
+    ev_persist_json_cache: dict[int, str] = field(default_factory=dict, repr=False)
     perf_metrics: dict[str, Any] = field(
         default_factory=lambda: {
             "dag": {

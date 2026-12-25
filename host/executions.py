@@ -103,6 +103,58 @@ def _file_present(store: Any, run_id: str, path: str) -> bool:
         return stat.S_ISREG(os.stat(parts[-1], dir_fd=folder, follow_symlinks=False).st_mode)
 
 
+def _resolve_retained_tool_payload(store: Any, run_id: str, match: dict[str, Any]) -> dict[str, Any] | None:
+    """Look up the full retained JSON payload in EvidenceStore when `tool_end.result_preview` was truncated."""
+    data_dir = getattr(store, "data_dir", None)
+    if not data_dir or not run_id:
+        return None
+    try:
+        from pathlib import Path
+        from .evidence_store import EvidenceStore, _extract_payload, redact_evidence_value
+
+        base_dir = Path(data_dir)
+        ev_stores = [EvidenceStore(base_dir / "tool_evidence"), EvidenceStore(base_dir)]
+    except Exception:
+        return None
+
+    ev_id = str(match.get("evidence_id") or "").strip()
+    if not ev_id:
+        raw_prev = str(match.get("result_preview") or "").strip()
+        if raw_prev.startswith("{"):
+            try:
+                parsed_prev = json.loads(raw_prev)
+                if isinstance(parsed_prev, dict) and parsed_prev.get("evidence_id"):
+                    ev_id = str(parsed_prev["evidence_id"]).strip()
+            except Exception:
+                pass
+
+    now = time.time()
+    if ev_id:
+        for ev_store in ev_stores:
+            loaded = ev_store.load_record(run_id, ev_id)
+            if loaded is not None:
+                _, record, mtime = loaded
+                retained, expires_at = ev_store._retention_state(record, mtime)
+                if retained or expires_at > now:
+                    payload = redact_evidence_value(_extract_payload(record))
+                    if isinstance(payload, dict):
+                        return payload
+
+    call_id = str(match.get("tool_call_id") or "").strip()
+    if call_id:
+        for ev_store in ev_stores:
+            for _, record, mtime in reversed(ev_store.iter_records(run_id)):
+                if not isinstance(record, dict) or str(record.get("source_call_id") or "").strip() != call_id:
+                    continue
+                retained, expires_at = ev_store._retention_state(record, mtime)
+                if not retained and expires_at <= now:
+                    continue
+                payload = redact_evidence_value(_extract_payload(record))
+                if isinstance(payload, dict):
+                    return payload
+    return None
+
+
 def _check(store: Any, run_id: str, events: list[dict], rule: dict[str, str]) -> tuple[str, str, dict]:
     kind = rule["kind"]
     expected = rule.get("expected", "")
@@ -145,10 +197,21 @@ def _check(store: Any, run_id: str, events: list[dict], rule: dict[str, str]) ->
             match = calls[-1]
             if match.get("ok") is not True or match.get("skipped") or match.get("repeat_failure"):
                 return "unverified", "工具未成功完成", match
+            result: Any = None
             if match.get("result_truncated") or match.get("truncated"):
-                return "unverified", "结果已精简", match
+                result = _resolve_retained_tool_payload(store, run_id, match)
+                if result is None:
+                    return "unverified", "结果已精简", match
+            else:
+                try:
+                    result = json.loads(match["result_preview"])
+                except (KeyError, TypeError, ValueError, RecursionError):
+                    return "unverified", "结果不完整或字段不可用", match
+                if isinstance(result, dict) and result.get("truncated") is True:
+                    resolved = _resolve_retained_tool_payload(store, run_id, match)
+                    if resolved is not None:
+                        result = resolved
             try:
-                result = json.loads(match["result_preview"])
                 if not isinstance(result, dict) or result.get("error") or result.get("ok") is False or result.get("truncated"):
                     return "unverified", "非完整成功结果", match
                 path = "status_code" if kind == "http_status" else rule["path"]

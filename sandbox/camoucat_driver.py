@@ -642,6 +642,101 @@ class LiveArtifactCollector:
                     "sha256": sha256,
                 }
 
+    @staticmethod
+    def _summarize_har_api_endpoints(entries_snap: list[dict[str, Any]]) -> dict[str, Any]:
+        """Build a compact, secret-free API endpoint index so callers can inspect key XHRs without full HAR scans."""
+        static_exts = (
+            ".png", ".jpg", ".jpeg", ".gif", ".webp", ".svg", ".ico",
+            ".woff", ".woff2", ".ttf", ".otf", ".eot", ".css",
+            ".mp4", ".webm", ".mp3", ".wav", ".map",
+        )
+        noise_mimes = ("image/", "font/", "audio/", "video/", "text/css")
+        interesting_hdrs = {
+            "authorization", "x-csrf-token", "x-xsrf-token", "csrf-token",
+            "x-api-key", "x-auth-token", "x-token", "x-request-token",
+        }
+        domain_counts: dict[str, int] = {}
+        auth_signals: set[str] = set()
+        endpoint_map: dict[tuple[str, str], dict[str, Any]] = {}
+        api_count = 0
+
+        for idx, ent in enumerate(entries_snap):
+            req = ent.get("request") or {}
+            resp = ent.get("response") or {}
+            raw_url = str(req.get("url") or "").strip()
+            if not raw_url:
+                continue
+            sp = urlsplit(raw_url)
+            if sp.scheme not in ("http", "https") or not sp.hostname:
+                continue
+            path_low = (sp.path or "/").lower()
+            mime = str(((resp.get("content") or {}).get("mimeType")) or "").lower()
+            if path_low.endswith(static_exts) or mime.startswith(noise_mimes):
+                continue
+            # Skip static JS bundles from API endpoint summary (already listed in `assets`)
+            if ("javascript" in mime or path_low.endswith((".js", ".mjs", ".cjs"))) and str(req.get("method") or "GET").upper() == "GET":
+                continue
+
+            api_count += 1
+            host = sp.hostname.lower()
+            domain_counts[host] = domain_counts.get(host, 0) + 1
+
+            for h in req.get("headers") or []:
+                hname = str(h.get("name") or "").strip()
+                hlow = hname.lower()
+                if hlow in interesting_hdrs or (hlow.startswith("x-") and ("token" in hlow or "sign" in hlow or "auth" in hlow)):
+                    auth_signals.add(f"header:{hname}")
+                elif hlow == "cookie":
+                    hval = str(h.get("value") or "")
+                    for part in hval.split(";")[:12]:
+                        if "=" in part:
+                            ck_name = part.split("=", 1)[0].strip()
+                            if ck_name and any(t in ck_name.lower() for t in ("sess", "token", "csrf", "xsrf", "auth", "jwt", "sid", "cf_")):
+                                auth_signals.add(f"cookie:{ck_name[:40]}")
+
+            method = str(req.get("method") or "GET").upper()
+            clean_url = f"{sp.scheme}://{host}{sp.path or '/'}"[:180]
+            q_keys = sorted({k[:32] for k, _ in parse_qsl(sp.query, keep_blank_values=True)})[:8] if sp.query else []
+            key = (method, clean_url)
+            existing = endpoint_map.get(key)
+            status_code = int(resp.get("status") or 0)
+            has_post = bool((req.get("postData") or {}).get("text"))
+            if existing is None:
+                endpoint_map[key] = {
+                    "method": method,
+                    "url": clean_url,
+                    "calls": 1,
+                    "last_status": status_code,
+                    "mime_type": mime.split(";", 1)[0][:64],
+                    "has_post_body": has_post,
+                    "query_keys": q_keys,
+                    "last_entry_index": idx,
+                }
+            else:
+                existing["calls"] = int(existing["calls"]) + 1
+                existing["last_status"] = status_code
+                existing["has_post_body"] = bool(existing["has_post_body"] or has_post)
+                existing["last_entry_index"] = idx
+
+        # Rank mutating / JSON / auth endpoints ahead of plain HTML document loads.
+        ranked = sorted(
+            endpoint_map.values(),
+            key=lambda item: (
+                0 if item["method"] != "GET" else (1 if "json" in item["mime_type"] else 2),
+                -int(item["last_entry_index"]),
+            ),
+        )[:15]
+        top_domains = [
+            {"domain": d, "requests": c}
+            for d, c in sorted(domain_counts.items(), key=lambda kv: (-kv[1], kv[0]))[:10]
+        ]
+        return {
+            "api_entry_count": api_count,
+            "domains": top_domains,
+            "auth_signals": sorted(auth_signals)[:16],
+            "top_endpoints": ranked,
+        }
+
     async def flush_to_disk(self) -> dict[str, Any]:
         """Atomically write network.har and manifest.json so REA can inspect immediately."""
         if self._tasks:
@@ -649,6 +744,7 @@ class LiveArtifactCollector:
 
         entries_snap = list(self.entries)
         assets_snap = list(self.saved_assets.values())
+        api_summary = self._summarize_har_api_endpoints(entries_snap)
         har_doc = {
             "log": {
                 "version": "1.2",
@@ -672,6 +768,7 @@ class LiveArtifactCollector:
             "entry_count": len(entries_snap),
             "asset_count": len(assets_snap),
             "assets": assets_snap,
+            "api_summary": api_summary,
         }
 
         def _write_files() -> None:

@@ -186,6 +186,7 @@ export const english = {
   "构建还原环境": "Set up REA",
   "沙盒文件": "Sandbox files",
   "运行 Python": "Run Python",
+  "批量执行样本": "Batch run cases",
   "读取结果": "Read result",
   "任务检查点": "Task checkpoint",
   "任务校验": "Validate task",
