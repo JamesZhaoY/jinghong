@@ -1,6 +1,7 @@
 import { tr } from "@/i18n";
 import { get, listOf } from "@/lib/api";
 import { readDockerHealth } from "@/lib/health";
+import { useSystemStatusStore } from "@/stores/systemStatus";
 import type { OverviewCounts, Prompt } from "@/lib/types";
 
 export interface RuntimeLights {
@@ -41,11 +42,25 @@ export async function loadPending(limit = 5): Promise<Prompt[]> {
   return listOf<Prompt>(data, ["proposals", "items"]).slice(0, limit);
 }
 
-export async function loadSystemStatus(): Promise<{
+export async function loadSystemStatus(force = false): Promise<{
   status: SystemStatus;
   lights: RuntimeLights;
 }> {
-  const status = await get<SystemStatus>("/api/system/status");
+  const store = useSystemStatusStore.getState();
+  const cached = store.status;
+  let status: SystemStatus | null = null;
+  if (!force && cached.appOk && cached.raw && Date.now() - cached.fetchedAt < 5000) {
+    status = cached.raw as SystemStatus;
+  } else {
+    await store.refreshStatus();
+    const latest = useSystemStatusStore.getState().status;
+    if (latest.appOk && latest.raw) {
+      status = latest.raw as SystemStatus;
+    }
+  }
+  if (!status) {
+    status = await get<SystemStatus>("/api/system/status");
+  }
   const health = readDockerHealth(status.docker);
   const gatewayOk = health.gateway;
   const sandboxOk = health.sandbox;

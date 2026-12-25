@@ -1,27 +1,57 @@
 import { tr } from "@/i18n";
-import { useCallback, useEffect, useRef, useState } from "react";
+import { memo, useCallback, useEffect, useRef, useState } from "react";
 import { Check, Copy, Eye, EyeOff } from "lucide-react";
 import { IconButton } from "@/components/ui/primitives";
 
 const HOLD_MS = 8000;
 
+export const RevealCountdown = memo(function RevealCountdown({
+  expiresAt,
+  className = "font-mono text-[9.5px] text-amber tabular-nums",
+}: {
+  expiresAt?: number;
+  className?: string;
+}) {
+  const [secondsLeft, setSecondsLeft] = useState(() =>
+    expiresAt ? Math.max(0, Math.ceil((expiresAt - Date.now()) / 1000)) : 0
+  );
+
+  useEffect(() => {
+    if (!expiresAt) return;
+    const sync = () => {
+      if (!document.hidden) {
+        setSecondsLeft(Math.max(0, Math.ceil((expiresAt - Date.now()) / 1000)));
+      }
+    };
+    setSecondsLeft(Math.max(0, Math.ceil((expiresAt - Date.now()) / 1000)));
+    const id = window.setInterval(sync, 1000);
+    document.addEventListener("visibilitychange", sync);
+    return () => {
+      window.clearInterval(id);
+      document.removeEventListener("visibilitychange", sync);
+    };
+  }, [expiresAt]);
+
+  if (!expiresAt) return null;
+  return <span className={className}>{secondsLeft}s</span>;
+});
+
 export function useSecretReveal() {
   const [shown, setShown] = useState<Record<string, string>>({});
-  const [remaining, setRemaining] = useState<Record<string, number>>({});
+  const [expiresAt, setExpiresAt] = useState<Record<string, number>>({});
   const timers = useRef<Record<string, number>>({});
-  const tickers = useRef<Record<string, number>>({});
 
   const hide = useCallback((id: string) => {
     window.clearTimeout(timers.current[id]);
-    window.clearInterval(tickers.current[id]);
     delete timers.current[id];
-    delete tickers.current[id];
     setShown((s) => {
+      if (!(id in s)) return s;
       const next = { ...s };
       delete next[id];
       return next;
     });
-    setRemaining((s) => {
+    setExpiresAt((s) => {
+      if (!(id in s)) return s;
       const next = { ...s };
       delete next[id];
       return next;
@@ -31,15 +61,9 @@ export function useSecretReveal() {
   const show = useCallback(
     (id: string, secret: string) => {
       window.clearTimeout(timers.current[id]);
-      window.clearInterval(tickers.current[id]);
+      const deadline = Date.now() + HOLD_MS;
       setShown((s) => ({ ...s, [id]: secret }));
-      setRemaining((s) => ({ ...s, [id]: HOLD_MS / 1000 }));
-      tickers.current[id] = window.setInterval(() => {
-        setRemaining((s) => {
-          const left = (s[id] ?? 1) - 1;
-          return left <= 0 ? { ...s, [id]: 0 } : { ...s, [id]: left };
-        });
-      }, 1000);
+      setExpiresAt((s) => ({ ...s, [id]: deadline }));
       timers.current[id] = window.setTimeout(() => hide(id), HOLD_MS);
     },
     [hide]
@@ -56,12 +80,11 @@ export function useSecretReveal() {
       window.removeEventListener("jh:hide-secrets", onHide);
       Object.keys(timers.current).forEach((id) => {
         window.clearTimeout(timers.current[id]);
-        window.clearInterval(tickers.current[id]);
       });
     };
   }, [hide]);
 
-  return { shown, remaining, show, hide, hideAll };
+  return { shown, expiresAt, show, hide, hideAll };
 }
 
 export function SecretCell({
@@ -73,6 +96,7 @@ export function SecretCell({
   copied = false,
   copying = false,
   secondsLeft,
+  expiresAt,
   label,
 }: {
   value?: string;
@@ -83,6 +107,7 @@ export function SecretCell({
   copied?: boolean;
   copying?: boolean;
   secondsLeft?: number;
+  expiresAt?: number;
   label: string;
 }) {
   const visible = typeof value === "string";
@@ -111,9 +136,11 @@ export function SecretCell({
           {copied ? <Check size={13} strokeWidth={1.9} /> : <Copy size={13} strokeWidth={1.7} />}
         </IconButton>
       )}
-      {visible && typeof secondsLeft === "number" && (
+      {visible && (expiresAt ? (
+        <RevealCountdown expiresAt={expiresAt} />
+      ) : typeof secondsLeft === "number" ? (
         <span className="font-mono text-[9.5px] text-amber">{secondsLeft}s</span>
-      )}
+      ) : null)}
     </span>
   );
 }

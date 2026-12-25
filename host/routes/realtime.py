@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import inspect
 import json
+import socket
 import time
 from pathlib import Path
 from typing import Any
@@ -116,6 +117,17 @@ def build_realtime_router(ctx: AppContext) -> APIRouter:
 
         try:
             async with websockets.connect(target_ws, **ws_kwargs) as upstream:
+                try:
+                    transport = getattr(upstream, "transport", None)
+                    sock = (
+                        transport.get_extra_info("socket")
+                        if transport is not None
+                        else getattr(upstream, "socket", None)
+                    )
+                    if sock is not None:
+                        sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+                except Exception:
+                    pass
                 async def c2u() -> None:
                     try:
                         while True:
@@ -241,9 +253,20 @@ def build_realtime_router(ctx: AppContext) -> APIRouter:
       display: flex; align-items: center; justify-content: center;
       overflow: hidden; background: #0f0f12;
     }
+    #screen:not(.native-mode) > div {
+      overflow: hidden !important;
+    }
     #screen.native-mode {
       display: block;
       overflow: auto;
+    }
+    #screen.native-mode > div {
+      overflow: auto !important;
+      align-items: flex-start !important;
+      justify-content: flex-start !important;
+    }
+    #screen.native-mode canvas {
+      margin: 0 !important;
     }
     #screen canvas {
       outline: none;
@@ -281,7 +304,7 @@ def build_realtime_router(ctx: AppContext) -> APIRouter:
     }
     const initParams = new URLSearchParams(location.search);
     let rfb = null;
-    let scaleMode = 'fit';
+    let scaleMode = initParams.get('scale') === 'native' ? 'native' : 'fit';
     let qualityMode = resolveQuality(initParams.get('quality'));
     let autoRetryTimer = null;
     let retryAttempt = 0;
@@ -290,9 +313,20 @@ def build_realtime_router(ctx: AppContext) -> APIRouter:
     const MAX_AUTO_RETRIES = 8;
     const RETRY_DELAYS_MS = [500, 1000, 1500, 2200, 3500, 5000];
     const screenEl = document.getElementById('screen');
+    screenEl.classList.toggle('native-mode', scaleMode === 'native');
     const banner = document.getElementById('banner');
     const msgEl = document.getElementById('msg');
     const retryBtn = document.getElementById('retryBtn');
+    let resizeRaf = 0;
+    if (typeof ResizeObserver !== 'undefined') {
+      new ResizeObserver(() => {
+        if (!rfb || scaleMode !== 'fit') return;
+        cancelAnimationFrame(resizeRaf);
+        resizeRaf = requestAnimationFrame(() => {
+          try { window.dispatchEvent(new Event('resize')); } catch (_) {}
+        });
+      }).observe(screenEl);
+    }
 
     function applyScaleMode(mode) {
       scaleMode = mode === 'native' ? 'native' : 'fit';
@@ -300,6 +334,9 @@ def build_realtime_router(ctx: AppContext) -> APIRouter:
       if (rfb) {
         rfb.scaleViewport = scaleMode === 'fit';
         rfb.clipViewport = false;
+        if (scaleMode === 'fit') {
+          try { window.dispatchEvent(new Event('resize')); } catch (_) {}
+        }
       }
     }
 
@@ -400,6 +437,7 @@ def build_realtime_router(ctx: AppContext) -> APIRouter:
       const d = ev.data || {};
       if (d.type === 'setScaleMode') {
         applyScaleMode(d.mode);
+        notifyParent({ type: 'novnc_scale', scaleMode });
       } else if (d.type === 'setQuality') {
         applyQuality(d.quality);
         notifyParent({ type: 'novnc_quality', qualityMode });

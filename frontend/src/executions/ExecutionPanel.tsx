@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { memo, useEffect, useRef, useState } from "react";
 import { AlertCircle, Bookmark, ChevronRight, Download, FileText, GitBranch, History, Image, Pause, Play, RotateCw, X } from "lucide-react";
 import { mentionedSites } from "@/home/siteMatch";
 import { Dialog, useConfirm } from "@/components/ui/Dialog";
@@ -361,7 +361,7 @@ function Review({ id, close, onPin }: { id: string; close: () => void; onPin: (v
   </div>;
 }
 
-export function ExecutionPanel({ runId }: { runId: string }) {
+export const ExecutionPanel = memo(function ExecutionPanel({ runId }: { runId: string }) {
   useLocale();
   const status = useEvents(state => state.byRun[runId]?.status);
   const [items, setItems] = useState<Execution[]>([]);
@@ -412,4 +412,4 @@ export function ExecutionPanel({ runId }: { runId: string }) {
         onPin={enabled => setItems(previous => previous.map(row => row.execution_id === selected ? { ...row, baseline: Number(enabled) } : row))} />}
     </Dialog>
   </div>;
-}
+});

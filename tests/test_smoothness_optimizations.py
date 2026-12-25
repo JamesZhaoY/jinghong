@@ -22,13 +22,15 @@ def test_uvicorn_and_x11vnc_low_latency_flags() -> None:
     assert '"--ws-per-message-deflate", "false"' in sandbox_pid1
 
     entrypoint = (ROOT / "docker" / "entrypoint-sandbox.sh").read_text(encoding="utf-8")
-    for flag in ("-wait 5", "-defer 5", "-nonap", "-nobell", "-nodpms", "-noscr", "-nowf", "-nowcr"):
+    for flag in ("-wait 16", "-defer 16", "-nobell", "-nodpms", "-noscr", "-nowf", "-nowcr"):
         assert flag in entrypoint, f"missing x11vnc flag {flag} in entrypoint-sandbox.sh"
+    assert "-nonap" not in entrypoint
 
     driver_src = (ROOT / "sandbox" / "camoucat_driver.py").read_text(encoding="utf-8")
     compact = " ".join(driver_src.split())
-    for flag in ('"-wait", "5"', '"-defer", "5"', '"-nonap"', '"-nobell"', '"-nodpms"', '"-noscr"', '"-nowf"', '"-nowcr"'):
+    for flag in ('"-wait", "16"', '"-defer", "16"', '"-nobell"', '"-nodpms"', '"-noscr"', '"-nowf"', '"-nowcr"'):
         assert flag in compact, f"missing x11vnc flag {flag} in sandbox/camoucat_driver.py"
+    assert '"-nonap"' not in compact
 
 
 def test_camoucat_chrome_animation_prefs_preserve_web_fingerprint() -> None:

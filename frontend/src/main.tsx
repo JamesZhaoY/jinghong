@@ -24,7 +24,7 @@ window.addEventListener("vite:preloadError", (event) => {
 events.onBanner((text) => useUi.getState().setBanner(text));
 events.subscribe((msg) => {
   if (msg.event === "ws:reconnected") {
-    void useRuns.getState().load();
+    void useRuns.getState().load({ force: true });
     void useSystemStatusStore.getState().refreshStatus();
     void useSystemStatusStore.getState().refreshProposals();
     window.dispatchEvent(new CustomEvent("jh:ws-reconnected", { detail: msg.data }));

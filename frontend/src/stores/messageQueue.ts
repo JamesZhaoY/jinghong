@@ -350,7 +350,7 @@ export const useMessageQueue = create<MessageQueueState>((set, get) => ({
         reference_targets: head.referenceTargets,
         attachment_ids: head.attachmentIds,
       });
-      void useRuns.getState().load();
+      void useRuns.getState().load({ force: true });
       return true;
     } catch (err: any) {
       // Restore head item on error so user prompts are never lost (unless run was purged).

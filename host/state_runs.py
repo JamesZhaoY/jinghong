@@ -15,6 +15,66 @@ from .state_common import (
 from .budget import normalize_budget_limits
 from .document_parser import normalize_document_site
 
+_PROFILE_FP_KEYS = {
+    "os", "window", "webgl_config", "cpu", "fonts",
+    "fingerprint_preset", "canvas_noise", "block_webrtc",
+    "block_webgl", "disable_coop", "humanize", "enable_cache",
+}
+
+
+def _normalize_profile_fingerprint(raw: dict[str, Any]) -> dict[str, Any]:
+    if not isinstance(raw, dict):
+        raise ValueError("fingerprint 必须为 JSON 对象")
+    unknown = sorted(set(raw) - _PROFILE_FP_KEYS)
+    if unknown:
+        raise ValueError(f"fingerprint 包含不支持的字段：{', '.join(map(str, unknown))}")
+    out: dict[str, Any] = {}
+    if raw.get("os") is not None:
+        os_name = str(raw["os"]).strip().lower()
+        if os_name not in {"windows", "macos", "linux"}:
+            raise ValueError("fingerprint.os 仅支持 windows / macos / linux")
+        out["os"] = os_name
+    if raw.get("window") is not None:
+        win = raw["window"]
+        if not isinstance(win, (list, tuple)) or len(win) != 2 or not all(isinstance(v, int) and not isinstance(v, bool) for v in win):
+            raise ValueError("fingerprint.window 必须是 [width, height] 整数数组")
+        if not (320 <= win[0] <= 3840 and 320 <= win[1] <= 2160):
+            raise ValueError("fingerprint.window 超出 320..3840 × 320..2160 范围")
+        out["window"] = [int(win[0]), int(win[1])]
+    if raw.get("webgl_config") is not None:
+        wg = raw["webgl_config"]
+        if not isinstance(wg, (list, tuple)) or len(wg) != 2 or not all(isinstance(v, str) and v.strip() for v in wg):
+            raise ValueError("fingerprint.webgl_config 必须是两个非空字符串")
+        out["webgl_config"] = [str(v).strip() for v in wg]
+    if raw.get("cpu") is not None:
+        cpu = raw["cpu"]
+        if not isinstance(cpu, dict) or set(cpu) - {"arch", "manufacturer"}:
+            raise ValueError("fingerprint.cpu 仅支持 arch / manufacturer")
+        clean_cpu: dict[str, str] = {}
+        if cpu.get("arch") is not None:
+            arch = str(cpu["arch"]).strip().lower()
+            if arch not in {"x86", "arm"}:
+                raise ValueError("fingerprint.cpu.arch 仅支持 x86 / arm")
+            clean_cpu["arch"] = arch
+        if cpu.get("manufacturer") is not None:
+            manufacturer = str(cpu["manufacturer"]).strip().lower()
+            if not manufacturer or len(manufacturer) > 32 or not re.fullmatch(r"[a-z0-9_-]+", manufacturer):
+                raise ValueError("fingerprint.cpu.manufacturer 格式无效")
+            clean_cpu["manufacturer"] = manufacturer
+        if clean_cpu:
+            out["cpu"] = clean_cpu
+    if raw.get("fonts") is not None:
+        fonts = raw["fonts"]
+        if not isinstance(fonts, list) or len(fonts) > 64 or not all(isinstance(v, str) and v.strip() for v in fonts):
+            raise ValueError("fingerprint.fonts 必须是最多 64 个字体名称")
+        out["fonts"] = [v.strip()[:128] for v in fonts]
+    for key in _PROFILE_FP_KEYS - {"os", "window", "webgl_config", "cpu", "fonts"}:
+        if key in raw:
+            if not isinstance(raw[key], bool):
+                raise ValueError(f"fingerprint.{key} 必须是布尔值")
+            out[key] = raw[key]
+    return out
+
 
 class RunsMixin:
     def delete_run_folder(self, folder_id: str) -> bool:
@@ -400,9 +460,10 @@ class RunsMixin:
         site: str = "",
         proxy_region: str = "any",
         locale: str = "en-US",
-        timezone: str = "America/New_York",
+        timezone: str = "UTC",
         notes: str = "",
         storage_state: dict[str, Any] | None = None,
+        fingerprint: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         clean_name = (name or "").strip()[:120]
         if not clean_name:
@@ -411,13 +472,24 @@ class RunsMixin:
         clean_site = (normalize_document_site(raw_site) or raw_site[:120]) if raw_site else ""
         clean_region = (proxy_region or "any").strip().lower()[:32] or "any"
         clean_locale = (locale or "en-US").strip()[:32] or "en-US"
-        clean_tz = (timezone or "America/New_York").strip()[:64] or "America/New_York"
+        clean_tz = (timezone or "UTC").strip()[:64] or "UTC"
         clean_notes = (notes or "").strip()[:1000]
         pid = (profile_id or "").strip() or f"bprof_{uuid.uuid4().hex[:12]}"
         now = time.time()
 
         with self._lock, self._connect(immediate=True) as conn:
             existing = conn.execute("SELECT * FROM browser_profiles WHERE id = ?", (pid,)).fetchone()
+            if fingerprint is not None:
+                if not isinstance(fingerprint, dict):
+                    raise ValueError("fingerprint 必须为 JSON 对象")
+                clean_fp = _normalize_profile_fingerprint(fingerprint)
+                fp_json = json.dumps(clean_fp, ensure_ascii=False, sort_keys=True)
+                if len(fp_json.encode("utf-8")) > 16_384:
+                    raise ValueError("浏览器环境档案 fingerprint 超出 16KB 上限")
+            elif existing is not None:
+                fp_json = str(existing["fingerprint_json"] or "{}") if "fingerprint_json" in existing.keys() else "{}"
+            else:
+                fp_json = "{}"
             if storage_state is not None:
                 if not isinstance(storage_state, dict):
                     raise ValueError("storage_state 必须为 JSON 对象")
@@ -446,8 +518,8 @@ class RunsMixin:
                 """
                 INSERT INTO browser_profiles (
                     id, name, site, proxy_region, locale, timezone, notes,
-                    cookie_count, origin_count, storage_state_enc, created_at, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    cookie_count, origin_count, storage_state_enc, fingerprint_json, created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(id) DO UPDATE SET
                     name=excluded.name,
                     site=excluded.site,
@@ -458,6 +530,7 @@ class RunsMixin:
                     cookie_count=excluded.cookie_count,
                     origin_count=excluded.origin_count,
                     storage_state_enc=excluded.storage_state_enc,
+                    fingerprint_json=excluded.fingerprint_json,
                     updated_at=excluded.updated_at
                 """,
                 (
@@ -471,6 +544,7 @@ class RunsMixin:
                     cookie_count,
                     origin_count,
                     state_enc,
+                    fp_json,
                     created_at,
                     now,
                 ),
@@ -514,14 +588,17 @@ class RunsMixin:
         else:
             plain = ""
             _, unreadable = self.verify_encrypted_field(enc)
+        raw_fp_json = str(row["fingerprint_json"] or "{}") if "fingerprint_json" in row.keys() else "{}"
+        parsed_fp = self._json_load(raw_fp_json, {})
         item: dict[str, Any] = {
             "id": str(row["id"]),
             "name": str(row["name"] or ""),
             "site": str(row["site"] or ""),
             "proxy_region": str(row["proxy_region"] or "any"),
             "locale": str(row["locale"] or "en-US"),
-            "timezone": str(row["timezone"] or "America/New_York"),
+            "timezone": str(row["timezone"] or "UTC"),
             "notes": str(row["notes"] or ""),
+            "fingerprint": parsed_fp if isinstance(parsed_fp, dict) else {},
             "cookie_count": int(row["cookie_count"] or 0),
             "origin_count": int(row["origin_count"] or 0),
             "state_unreadable": bool(unreadable),

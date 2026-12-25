@@ -24,7 +24,7 @@ import { useEvents } from "@/stores/events";
 import { useUi } from "@/stores/ui";
 import { Button, EmptyState, IconButton, Input, Pill, Switch, Textarea } from "@/components/ui/primitives";
 import { Dialog } from "@/components/ui/Dialog";
-import { SecretCell, useSecretReveal } from "@/components/SecretReveal";
+import { RevealCountdown, SecretCell, useSecretReveal } from "@/components/SecretReveal";
 import { TextDiffView } from "@/components/TextDiffView";
 import { DocMarkdown } from "@/docs/DocMarkdown";
 import { cn } from "@/components/ui/cn";
@@ -744,7 +744,7 @@ export function ReviewView() {
                 const isCardProp = String(selected.payload?.kind || "") === "bank_card";
                 const revealedCard = isCardProp ? parseRevealedProposalCard(secret.shown[selected.id]) : undefined;
                 const cardVisible = Boolean(revealedCard);
-                const secsLeft = secret.remaining[selected.id];
+                const cardExpiresAt = secret.expiresAt[selected.id];
                 if (isCardProp) {
                   return (
                     <div className="mb-2 flex flex-col gap-1">
@@ -779,8 +779,8 @@ export function ReviewView() {
                         >
                           {cardVisible ? <EyeOff size={14} strokeWidth={1.7} /> : <Eye size={14} strokeWidth={1.7} />}
                         </IconButton>
-                        {cardVisible && typeof secsLeft === "number" && (
-                          <span className="font-mono text-[10px] text-amber tabular-nums">{secsLeft}s</span>
+                        {cardVisible && cardExpiresAt && (
+                          <RevealCountdown expiresAt={cardExpiresAt} className="font-mono text-[10px] text-amber tabular-nums" />
                         )}
                       </div>
                       <span className="text-[9.5px] text-tx3">{tr("显示即写审计日志，8 秒后自动隐藏；需先二次确认。")}</span>
@@ -793,7 +793,7 @@ export function ReviewView() {
                     <div className="flex items-center gap-2">
                       <SecretCell
                         value={secret.shown[selected.id]}
-                        secondsLeft={secret.remaining[selected.id]}
+                        expiresAt={secret.expiresAt[selected.id]}
                         mask={selected.secret_masked || "••••••••••••"}
                         onReveal={() => setAskingSecret(true)}
                         onHide={() => secret.hide(selected.id)}

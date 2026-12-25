@@ -16,10 +16,19 @@ export function RunElapsed({ runId }: { runId: string }) {
 
   useEffect(() => {
     if (!running || !startedAt) return;
-    const tick = () => setNow(Date.now() / 1000);
-    tick();
+    const tick = () => {
+      if (!document.hidden) setNow(Date.now() / 1000);
+    };
+    const sync = () => {
+      if (!document.hidden) setNow(Date.now() / 1000);
+    };
+    setNow(Date.now() / 1000);
     const timer = window.setInterval(tick, 1000);
-    return () => window.clearInterval(timer);
+    document.addEventListener("visibilitychange", sync);
+    return () => {
+      window.clearInterval(timer);
+      document.removeEventListener("visibilitychange", sync);
+    };
   }, [runId, running, startedAt]);
 
   const endedAt = running ? now : sliceEndedAt || run?.updated_at;

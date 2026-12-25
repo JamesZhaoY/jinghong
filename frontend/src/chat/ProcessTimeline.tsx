@@ -122,7 +122,7 @@ const StepItem = memo(function StepItem({
   );
 });
 
-export function ProcessTimeline({
+export const ProcessTimeline = memo(function ProcessTimeline({
   runId,
   processSteps,
   isActive,
@@ -369,4 +369,4 @@ export function ProcessTimeline({
       )}
     </div>
   );
-}
+});

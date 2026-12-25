@@ -734,7 +734,8 @@ class UnifiedLLMGateway:
                     tools=tools,
                     image_count=image_count,
                 )
-                trace = diag.mark_started(
+                trace = await asyncio.to_thread(
+                    diag.mark_started,
                     run_id=getattr(scope, "run_id", "") if scope is not None else "",
                     phase=(
                         phase

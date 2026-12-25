@@ -1,5 +1,5 @@
 import { tr } from "@/i18n";
-import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
+import { memo, useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import {
   ArrowUp,
@@ -22,6 +22,7 @@ import {
 import { del, post } from "@/lib/api";
 import { useRuns } from "@/stores/runs";
 import { toast } from "@/stores/toast";
+import { useDrafts } from "@/stores/drafts";
 import { useEvents, useRunSlice } from "@/stores/events";
 import { resolveEffectiveEffort, useChatProviders, useSelectedProvider } from "@/stores/chatProviders";
 import { useAttachments, type AttachmentRef } from "@/stores/attachments";
@@ -66,7 +67,7 @@ function generateRunId() {
   return "run_" + Array.from(bytes, (b) => b.toString(16).padStart(2, "0")).join("");
 }
 
-function ComposerFollowUps({
+const ComposerFollowUps = memo(function ComposerFollowUps({
   runId,
   disabled,
   onSendPrompt,
@@ -91,13 +92,12 @@ function ComposerFollowUps({
       onSendPrompt={onSendPrompt}
     />
   );
-}
+});
 
-export function Composer({ runId, draftKey, folderId, text, setText, onStart }: {
+export function Composer({ runId, draftKey, folderId, setText, onStart }: {
   runId: string;
   draftKey: string;
   folderId: string;
-  text: string;
   setText: (value: string) => void;
   onStart: (id: string) => void;
 }) {
@@ -131,6 +131,7 @@ export function Composer({ runId, draftKey, folderId, text, setText, onStart }: 
   const [pickerPos, setPickerPos] = useState<{ left: number; bottom: number; width: number } | null>(null);
   const [mention, setMention] = useState<{ start: number; query: string } | null>(null);
   const composerKey = runId || draftKey;
+  const text = useDrafts((s) => s.composerText[composerKey] ?? "");
   const picks = useAttachments((state) => state.byComposer[composerKey] ?? EMPTY_PICKS);
   const clearPicks = useAttachments((state) => state.clear);
   const uploads = useChatUploads((state) => state.byComposer[composerKey] ?? EMPTY_UPLOADS);
@@ -337,7 +338,7 @@ export function Composer({ runId, draftKey, folderId, text, setText, onStart }: 
         if (res.run_id !== composerKey) useTaskOptions.getState().put(composerKey);
       }
       if (res?.run_id && res.run_id !== runId) onStart(res.run_id);
-      void loadRuns();
+      void loadRuns({ force: true });
     } catch (err: any) {
       toast(err?.message ?? tr("发送失败"), true);
     } finally {

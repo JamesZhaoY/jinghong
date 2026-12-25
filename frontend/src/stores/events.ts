@@ -9,6 +9,7 @@ import {
   flushPendingDeltas,
   isFlushingDeltas,
   registerDeltaApplyHandler,
+  registerDeltaBatchHandler,
 } from "./events/deltaBatcher";
 import {
   eventKeyOf,
@@ -119,6 +120,20 @@ export const useEvents = create<EventsState>((set, get) => ({
     const bid = (preview.browserId || "default").trim() || "default";
     set((s) => {
       const cur = s.byRun[runId] ?? emptySlice();
+      const prev = cur.browserPreviews?.[bid];
+      if (
+        prev &&
+        prev.browserId === bid &&
+        prev.active === preview.active &&
+        prev.seq === preview.seq &&
+        prev.url === preview.url &&
+        prev.title === preview.title &&
+        prev.action === preview.action &&
+        prev.hasImage === preview.hasImage &&
+        prev.ts === preview.ts
+      ) {
+        return s;
+      }
       return {
         byRun: {
           ...s.byRun,
@@ -225,7 +240,7 @@ export const useEvents = create<EventsState>((set, get) => ({
         });
       }
       if (res?.continued) {
-        void useRuns.getState().load();
+        void useRuns.getState().load({ force: true });
         toast(tr("已按选定步骤继续执行"));
       } else if (res?.steered) {
         toast(action === "skip" ? tr("已标记跳过并通知当前任务") : tr("已向当前任务发送步骤调整指令"));
@@ -602,6 +617,28 @@ export const useEvents = create<EventsState>((set, get) => ({
 
 registerDeltaApplyHandler((runId, ev) => {
   useEvents.getState().apply(runId, ev);
+});
+
+registerDeltaBatchHandler((batch) => {
+  if (!batch.length) return;
+  useEvents.setState((s) => {
+    let changed = false;
+    let nextByRun = s.byRun;
+    for (const item of batch) {
+      const kind = normalizeEventKind(item.ev);
+      if (kind !== "assistant_delta" && kind !== "reasoning_delta") continue;
+      const cur = nextByRun[item.runId] ?? emptySlice();
+      const { next } = applyLiveEvent(cur, item.ev);
+      if (next !== cur) {
+        if (!changed) {
+          nextByRun = { ...s.byRun };
+          changed = true;
+        }
+        nextByRun[item.runId] = next;
+      }
+    }
+    return changed ? { byRun: nextByRun } : s;
+  });
 });
 
 export const useRunSlice = (runId: string) => useEvents((s) => s.byRun[runId]);

@@ -179,21 +179,37 @@ def build_auth_system_router(ctx: AppContext) -> APIRouter:
     # --- System & Docker Lifecycle ---
     @router.get("/api/system/status")
     async def system_status() -> dict[str, Any]:
-        docker_st = await docker_mgr.health()
-        mail_counts = mail_gw.count_by_kind()
-        cf_st, rea_st = await asyncio.gather(
-            camoucat_provisioner.status_async(),
+        try:
+            docker_st = await docker_mgr.health(max_age=2.0)
+        except TypeError:
+            docker_st = await docker_mgr.health()
+
+        def _collect_local_status() -> dict[str, Any]:
+            mail_counts = mail_gw.count_by_kind()
+            return {
+                "app": app_updater.status(),
+                "mail_counts": mail_counts,
+                "providers_count": store.count_providers(),
+                "proxies_count": store.count_proxies(),
+                "db": store.get_db_metrics(),
+                "settings": store.get_settings(),
+            }
+
+        cf_st, rea_st, local_st = await asyncio.gather(
+            camoucat_provisioner.status_async(docker_health=docker_st),
             rea_provisioner.status_async(),
+            asyncio.to_thread(_collect_local_status),
         )
+        mail_counts = local_st["mail_counts"]
         return {
             "workbench": "jinghong",
-            "app": app_updater.status(),
+            "app": local_st["app"],
             "docker": docker_st,
             "mail_counts": mail_counts,
             "maildesk_cached_accounts": mail_counts["total"],
-            "providers_count": len(store.list_providers()),
-            "proxies_count": len(store.list_proxies()),
-            "db": store.get_db_metrics(),
+            "providers_count": local_st["providers_count"],
+            "proxies_count": local_st["proxies_count"],
+            "db": local_st["db"],
             "runtimes": {
                 "camoucat_installed": bool(cf_st.get("installed")),
                 "camoucat_update_available": bool(cf_st.get("update_available")),
@@ -203,7 +219,7 @@ def build_auth_system_router(ctx: AppContext) -> APIRouter:
                 "total_count": 2,
                 "updates_count": int(bool(cf_st.get("update_available"))) + int(bool(rea_st.get("update_available"))),
             },
-            "settings": store.get_settings(),
+            "settings": local_st["settings"],
         }
 
     @router.get("/api/system/diagnostics/summary")
@@ -556,8 +572,9 @@ def build_auth_system_router(ctx: AppContext) -> APIRouter:
     # --- Overview (首页统计) ---
     @router.get("/api/overview")
     async def overview() -> dict[str, Any]:
+        counts = await asyncio.to_thread(store.overview_counts)
         return {
-            **store.overview_counts(),
+            **counts,
             "app_version": read_app_version(),
             "generated_at": time.time(),
         }

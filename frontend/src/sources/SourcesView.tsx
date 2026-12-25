@@ -59,14 +59,49 @@ function SourceElapsedBadge({ status, startedAt, exitCode }: { status: string; s
       setElapsed(0);
       return;
     }
-    const tick = () => setElapsed(Math.max(0, Date.now() / 1000 - startedAt));
-    tick();
+    const tick = () => {
+      if (!document.hidden) setElapsed(Math.max(0, Date.now() / 1000 - startedAt));
+    };
+    setElapsed(Math.max(0, Date.now() / 1000 - startedAt));
     const id = window.setInterval(tick, 250);
-    return () => window.clearInterval(id);
+    document.addEventListener("visibilitychange", tick);
+    return () => {
+      window.clearInterval(id);
+      document.removeEventListener("visibilitychange", tick);
+    };
   }, [status, startedAt]);
   if (status === "running") return <> · {elapsed.toFixed(1)}s</>;
   if (exitCode !== null && exitCode !== undefined) return <> ({exitCode})</>;
   return null;
+}
+
+type LogicalLogLine = { id: number; stream: LogChunk["stream"]; text: string };
+
+function appendChunksToLines(out: LogicalLogLine[], chunks: LogChunk[], startIdx: number): void {
+  for (let c = startIdx; c < chunks.length; c += 1) {
+    const chunk = chunks[c];
+    const parts = chunk.text.split("\n");
+    for (let i = 0; i < parts.length; i += 1) {
+      const seg = parts[i];
+      if (
+        i === 0 &&
+        out.length > 0 &&
+        !out[out.length - 1].text.endsWith("\n") &&
+        out[out.length - 1].stream === chunk.stream
+      ) {
+        out[out.length - 1] = {
+          ...out[out.length - 1],
+          text: out[out.length - 1].text + seg + (i < parts.length - 1 ? "\n" : ""),
+        };
+      } else if (seg !== "" || i < parts.length - 1) {
+        out.push({
+          id: chunk.id * 1000 + i,
+          stream: chunk.stream,
+          text: seg + (i < parts.length - 1 ? "\n" : ""),
+        });
+      }
+    }
+  }
 }
 
 function SourceLogTerminal({
@@ -84,25 +119,44 @@ function SourceLogTerminal({
   terminalRef: React.RefObject<HTMLDivElement | null>;
   onScroll: () => void;
 }) {
-  // Normalize chunks into logical lines so virtualization never splits partial chunks mid-line.
+  // Incrementally append new chunks into logical lines so streaming logs stay O(delta) instead of
+  // re-splitting thousands of chunks on every frame.
+  const lineCacheRef = useRef<{ firstId: number; lastId: number; count: number; lines: LogicalLogLine[] }>({
+    firstId: -1,
+    lastId: -1,
+    count: 0,
+    lines: [],
+  });
   const lines = useMemo(() => {
-    const out: Array<{ id: number; stream: LogChunk["stream"]; text: string }> = [];
-    for (const chunk of chunks) {
-      const parts = chunk.text.split("\n");
-      for (let i = 0; i < parts.length; i++) {
-        const seg = parts[i];
-        if (i === 0 && out.length > 0 && !out[out.length - 1].text.endsWith("\n") && out[out.length - 1].stream === chunk.stream) {
-          out[out.length - 1].text += seg + (i < parts.length - 1 ? "\n" : "");
-        } else if (seg !== "" || i < parts.length - 1) {
-          out.push({
-            id: chunk.id * 1000 + i,
-            stream: chunk.stream,
-            text: seg + (i < parts.length - 1 ? "\n" : ""),
-          });
-        }
-      }
+    const cache = lineCacheRef.current;
+    if (chunks.length === 0) {
+      cache.firstId = -1;
+      cache.lastId = -1;
+      cache.count = 0;
+      cache.lines = [];
+      return cache.lines;
     }
-    return out;
+    const isPureAppend =
+      cache.count > 0 &&
+      chunks.length >= cache.count &&
+      chunks[0].id === cache.firstId &&
+      chunks[cache.count - 1].id === cache.lastId;
+    if (isPureAppend) {
+      if (chunks.length === cache.count) return cache.lines;
+      const next = cache.lines.slice();
+      appendChunksToLines(next, chunks, cache.count);
+      cache.lastId = chunks[chunks.length - 1].id;
+      cache.count = chunks.length;
+      cache.lines = next;
+      return next;
+    }
+    const rebuilt: LogicalLogLine[] = [];
+    appendChunksToLines(rebuilt, chunks, 0);
+    cache.firstId = chunks[0].id;
+    cache.lastId = chunks[chunks.length - 1].id;
+    cache.count = chunks.length;
+    cache.lines = rebuilt;
+    return rebuilt;
   }, [chunks]);
 
   const useVirt = lines.length > 160;
@@ -490,6 +544,8 @@ export function SourcesView() {
   const lastLogSeqRef = useRef(0);
   const pendingLogChunksRef = useRef<LogChunk[]>([]);
   const logFlushRafRef = useRef<number | null>(null);
+  const logFlushTimerRef = useRef<number | null>(null);
+  const vaultEntriesLoadedRef = useRef(false);
   const wsBufferRef = useRef<Map<string, BufferedWsExec>>(new Map());
   const selectedIdRef = useRef("");
   const siteFilterRef = useRef("");
@@ -534,6 +590,10 @@ export function SourcesView() {
     const baseSeq = Number(exec.log_seq ?? 0);
     lastLogSeqRef.current = baseSeq;
     pendingLogChunksRef.current = [];
+    if (logFlushTimerRef.current !== null) {
+      window.clearTimeout(logFlushTimerRef.current);
+      logFlushTimerRef.current = null;
+    }
     if (logFlushRafRef.current !== null) {
       window.cancelAnimationFrame(logFlushRafRef.current);
       logFlushRafRef.current = null;
@@ -604,10 +664,14 @@ export function SourcesView() {
   }, []);
 
   useEffect(() => {
+    if (!showVaultPicker || vaultEntriesLoadedRef.current) return;
+    vaultEntriesLoadedRef.current = true;
     get<{ entries?: VaultEntry[] }>("/api/vault/entries")
       .then((d) => setVaultEntries(listOf<VaultEntry>(d, ["entries"])))
-      .catch(() => {});
-  }, []);
+      .catch(() => {
+        vaultEntriesLoadedRef.current = false;
+      });
+  }, [showVaultPicker]);
 
   const loadExecutionDetail = useCallback(
     async (execId: string, expectedSourceId?: string) => {
@@ -750,6 +814,10 @@ export function SourcesView() {
       setCurrentExec(null);
       setLogChunks([]);
       pendingLogChunksRef.current = [];
+      if (logFlushTimerRef.current !== null) {
+        window.clearTimeout(logFlushTimerRef.current);
+        logFlushTimerRef.current = null;
+      }
       if (logFlushRafRef.current !== null) {
         window.cancelAnimationFrame(logFlushRafRef.current);
         logFlushRafRef.current = null;
@@ -849,17 +917,20 @@ export function SourcesView() {
         if (pendingLogChunksRef.current.length > 4000) {
           pendingLogChunksRef.current = pendingLogChunksRef.current.slice(-3000);
         }
-        if (logFlushRafRef.current === null) {
-          logFlushRafRef.current = window.requestAnimationFrame(() => {
-            logFlushRafRef.current = null;
-            const batch = pendingLogChunksRef.current;
-            if (!batch.length) return;
-            pendingLogChunksRef.current = [];
-            setLogChunks((prev) => {
-              const next = [...prev, ...batch];
-              return next.length > 4000 ? next.slice(next.length - 3000) : next;
+        if (logFlushTimerRef.current === null && logFlushRafRef.current === null) {
+          logFlushTimerRef.current = window.setTimeout(() => {
+            logFlushTimerRef.current = null;
+            logFlushRafRef.current = window.requestAnimationFrame(() => {
+              logFlushRafRef.current = null;
+              const batch = pendingLogChunksRef.current;
+              if (!batch.length) return;
+              pendingLogChunksRef.current = [];
+              setLogChunks((prev) => {
+                const next = [...prev, ...batch];
+                return next.length > 4000 ? next.slice(next.length - 3000) : next;
+              });
             });
-          });
+          }, 50);
         }
       } else if (msg.event === "source_exec_status" && msg.data) {
         const eid = String(msg.data.exec_id || "");
@@ -880,7 +951,11 @@ export function SourcesView() {
           ...(msg.data.duration_ms ? { duration_ms: Number(msg.data.duration_ms) } : {}),
         };
         if (eid && eid === currentExecIdRef.current) {
-          // Flush any pending rAF-batched tail logs immediately before marking completion/failure.
+          // Flush any pending throttled tail logs immediately before marking completion/failure.
+          if (logFlushTimerRef.current !== null) {
+            window.clearTimeout(logFlushTimerRef.current);
+            logFlushTimerRef.current = null;
+          }
           if (logFlushRafRef.current !== null) {
             window.cancelAnimationFrame(logFlushRafRef.current);
             logFlushRafRef.current = null;
@@ -924,6 +999,10 @@ export function SourcesView() {
   useEffect(() => {
     const onVisible = () => {
       if (document.hidden) return;
+      if (logFlushTimerRef.current !== null) {
+        window.clearTimeout(logFlushTimerRef.current);
+        logFlushTimerRef.current = null;
+      }
       if (logFlushRafRef.current !== null) {
         window.cancelAnimationFrame(logFlushRafRef.current);
         logFlushRafRef.current = null;
@@ -940,6 +1019,10 @@ export function SourcesView() {
     document.addEventListener("visibilitychange", onVisible);
     return () => {
       document.removeEventListener("visibilitychange", onVisible);
+      if (logFlushTimerRef.current !== null) {
+        window.clearTimeout(logFlushTimerRef.current);
+        logFlushTimerRef.current = null;
+      }
       if (logFlushRafRef.current !== null) {
         window.cancelAnimationFrame(logFlushRafRef.current);
         logFlushRafRef.current = null;
@@ -2370,6 +2453,10 @@ export function SourcesView() {
                       <button
                         type="button"
                         onClick={() => {
+                          if (logFlushTimerRef.current !== null) {
+                            window.clearTimeout(logFlushTimerRef.current);
+                            logFlushTimerRef.current = null;
+                          }
                           if (logFlushRafRef.current !== null) {
                             window.cancelAnimationFrame(logFlushRafRef.current);
                             logFlushRafRef.current = null;

@@ -1,9 +1,9 @@
 import { tr } from "@/i18n";
 import { useEffect, useMemo, useRef, useState } from "react";
-import { BookmarkPlus, ChevronsDown, ChevronsUp, Expand, Maximize, Minimize, Monitor, Power, PowerOff, Ratio, RefreshCw, Trash2, X } from "lucide-react";
+import { BookmarkPlus, ChevronsDown, ChevronsUp, Maximize, Minimize, Monitor, Power, PowerOff, RefreshCw, Trash2, X } from "lucide-react";
 import { del, get, post } from "@/lib/api";
 import { LiveDesktop, type VncConnState } from "./LiveDesktop";
-import type { VncQuality } from "@/lib/novnc";
+import type { VncQuality, VncScaleMode } from "@/lib/novnc";
 import { useEvents } from "@/stores/events";
 import { retainSystemStatusPolling, useSystemStatusStore } from "@/stores/systemStatus";
 import { MAX_STAGE_RATIO, MIN_STAGE_RATIO, useUi } from "@/stores/ui";
@@ -43,6 +43,8 @@ interface StatusResp {
 
 const QUALITY_STORAGE_KEY = "jh_vnc_quality";
 const QUALITY_CYCLE: VncQuality[] = ["smooth", "balanced", "hd"];
+const SCALE_STORAGE_KEY = "jh_vnc_scale_mode";
+const SCALE_CYCLE: VncScaleMode[] = ["fit", "native", "fill"];
 
 function loadSavedQuality(): VncQuality {
   try {
@@ -52,6 +54,16 @@ function loadSavedQuality(): VncQuality {
     /* ignore storage errors */
   }
   return "balanced";
+}
+
+function loadSavedScaleMode(): VncScaleMode {
+  try {
+    const raw = window.localStorage.getItem(SCALE_STORAGE_KEY);
+    if (raw === "fit" || raw === "native" || raw === "fill") return raw;
+  } catch {
+    /* ignore storage errors */
+  }
+  return "fit";
 }
 
 function collectSessions(st: StatusResp | null): Record<string, BrowserInfo> {
@@ -86,7 +98,7 @@ export function StageDrawer({ mobile }: { mobile: boolean }) {
   const [profSiteDraft, setProfSiteDraft] = useState("");
   const [savingProfile, setSavingProfile] = useState(false);
   const stageRef = useRef<HTMLDivElement>(null);
-  const [fill, setFill] = useState(true);
+  const [scaleMode, setScaleMode] = useState<VncScaleMode>(loadSavedScaleMode);
   const [quality, setQuality] = useState<VncQuality>(loadSavedQuality);
   const [fullscreen, setFullscreen] = useState(false);
   const [controlsOpen, setControlsOpen] = useState(true);
@@ -130,8 +142,19 @@ export function StageDrawer({ mobile }: { mobile: boolean }) {
     const prevCursor = document.body.style.cursor;
     document.body.style.cursor = "col-resize";
     setResizing(true);
+    const shellEl = document.querySelector<HTMLElement>("[data-app-shell]");
     let latestRatio = useUi.getState().stageWidthRatio;
     let moved = false;
+    let rafId: number | null = null;
+
+    const applyCssWidth = () => {
+      rafId = null;
+      if (!shellEl) return;
+      shellEl.style.setProperty(
+        "--stage-w",
+        `clamp(340px, ${(latestRatio * 100).toFixed(1)}vw, max(340px, calc(100vw - 56px - 440px)))`
+      );
+    };
 
     const onMove = (ev: PointerEvent) => {
       if (ev.pointerId !== activePointerId) return;
@@ -141,12 +164,20 @@ export function StageDrawer({ mobile }: { mobile: boolean }) {
       const desiredWidth = Math.min(maxWidth, Math.max(340, vw - ev.clientX));
       latestRatio = Math.min(MAX_STAGE_RATIO, Math.max(MIN_STAGE_RATIO, desiredWidth / vw));
       moved = true;
-      setStageWidthRatio(latestRatio, false);
+      if (shellEl) {
+        if (rafId === null) rafId = window.requestAnimationFrame(applyCssWidth);
+      } else {
+        setStageWidthRatio(latestRatio, false);
+      }
     };
 
     const cleanup = () => {
       if (cleanupDragRef.current !== cleanup) return;
       cleanupDragRef.current = null;
+      if (rafId !== null) {
+        window.cancelAnimationFrame(rafId);
+        rafId = null;
+      }
       document.removeEventListener("pointermove", onMove);
       document.removeEventListener("pointerup", onEnd);
       document.removeEventListener("pointercancel", onEnd);
@@ -162,6 +193,7 @@ export function StageDrawer({ mobile }: { mobile: boolean }) {
       document.body.style.cursor = prevCursor;
       setResizing(false);
       if (moved) {
+        applyCssWidth();
         setStageWidthRatio(latestRatio, true);
       }
     };
@@ -199,6 +231,18 @@ export function StageDrawer({ mobile }: { mobile: boolean }) {
       const next = QUALITY_CYCLE[(QUALITY_CYCLE.indexOf(prev) + 1) % QUALITY_CYCLE.length];
       try {
         window.localStorage.setItem(QUALITY_STORAGE_KEY, next);
+      } catch {
+        /* ignore storage errors */
+      }
+      return next;
+    });
+  };
+
+  const cycleScaleMode = () => {
+    setScaleMode((prev) => {
+      const next = SCALE_CYCLE[(SCALE_CYCLE.indexOf(prev) + 1) % SCALE_CYCLE.length];
+      try {
+        window.localStorage.setItem(SCALE_STORAGE_KEY, next);
       } catch {
         /* ignore storage errors */
       }
@@ -306,10 +350,12 @@ export function StageDrawer({ mobile }: { mobile: boolean }) {
   }, []);
 
   useEffect(() => {
-    if (!ready || !controlsOpen || usingControls) return;
+    // Only auto-collapse the toolbar in fullscreen mode; in normal docked/mobile view it sits
+    // cleanly above the canvas without covering the browser tab bar or address bar.
+    if (!fullscreen || !ready || !controlsOpen || usingControls) return;
     const timer = window.setTimeout(() => setControlsOpen(false), 2600);
     return () => window.clearTimeout(timer);
-  }, [ready, controlsOpen, usingControls, activeKey, fullscreen, fill, quality]);
+  }, [fullscreen, ready, controlsOpen, usingControls, activeKey, scaleMode, quality]);
 
   const toggleFullscreen = async () => {
     try {
@@ -416,13 +462,15 @@ export function StageDrawer({ mobile }: { mobile: boolean }) {
     }
   };
 
-  const scaleLabel = fill ? tr("保持比例") : tr("铺满分区");
+  const scaleText =
+    scaleMode === "fit" ? tr("适应") : scaleMode === "native" ? "1:1" : tr("铺满");
+  const scaleTitle = tr("画面缩放：{0}（点击切换适应 / 1:1 滚动 / 铺满）", scaleText);
   const qualityText =
     quality === "smooth" ? tr("流畅") : quality === "hd" ? tr("高清") : tr("均衡");
   const qualityTitle = tr("画面清晰度：{0}（点击切换流畅 / 均衡 / 高清）", qualityText);
   const screenLabel = fullscreen ? tr("退出全屏") : tr("进入全屏");
   const controlsLabel = controlsOpen ? tr("收起画面工具栏") : tr("展开画面工具栏");
-  const buttonClass = "grid size-8 shrink-0 place-items-center rounded-md text-tx2 hover:bg-accent/10 hover:text-tx";
+  const buttonClass = "grid size-7 shrink-0 place-items-center rounded-md text-tx2 hover:bg-accent/10 hover:text-tx";
   const vncStateTitle =
     vncState === "connected"
       ? tr("实时画面已连接")
@@ -430,6 +478,7 @@ export function StageDrawer({ mobile }: { mobile: boolean }) {
         ? tr("实时连接中")
         : tr("实时画面已断开");
   const online = status?.docker?.sandbox_reachable;
+  const showDockedHeader = !ready || controlsOpen;
 
   return (
     <div
@@ -438,159 +487,173 @@ export function StageDrawer({ mobile }: { mobile: boolean }) {
       aria-modal={mobile || fullscreen}
       aria-label={tr("Camoucat 实时画面")}
       className={cn(
-        "isolate min-h-0 min-w-0 overflow-hidden bg-[#0a0b10]",
+        "isolate flex min-h-0 min-w-0 flex-col overflow-hidden bg-[#0a0b10]",
         mobile ? "fixed inset-0 z-50" : "relative h-full",
         !mobile && !fullscreen && "border-l border-line-strong"
       )}
     >
-      <div
-        className="absolute inset-x-0 top-[env(safe-area-inset-top)] z-10 mx-auto flex w-fit max-w-full flex-col items-center px-1"
-        onPointerEnter={(event) => { if (event.pointerType === "mouse") setUsingControls(true); }}
-        onPointerLeave={() => setUsingControls(false)}
-        onFocus={(event) => { if (event.target.matches(":focus-visible")) setUsingControls(true); }}
-        onBlur={(event) => { if (!event.currentTarget.contains(event.relatedTarget)) setUsingControls(false); }}
-      >
+      {showDockedHeader ? (
         <div
           className={cn(
-            "flex w-fit max-w-full items-center gap-1 rounded-b-xl border border-t-0 border-line-strong bg-panel/95 px-1.5 py-1 shadow-lg backdrop-blur-md",
-            ready && !controlsOpen && "hidden"
+            "relative z-10 flex shrink-0 items-center justify-between gap-1 border-b border-line bg-panel px-2 py-1",
+            mobile && "pt-[calc(0.25rem+env(safe-area-inset-top))] pl-[calc(0.5rem+env(safe-area-inset-left))] pr-[calc(0.5rem+env(safe-area-inset-right))]"
           )}
+          onPointerEnter={(event) => { if (event.pointerType === "mouse") setUsingControls(true); }}
+          onPointerLeave={() => setUsingControls(false)}
+          onFocus={(event) => { if (event.target.matches(":focus-visible")) setUsingControls(true); }}
+          onBlur={(event) => { if (!event.currentTarget.contains(event.relatedTarget)) setUsingControls(false); }}
         >
-          <span
-            className="flex shrink-0 items-center gap-1.5 px-1 text-tx2"
-            title={`${online ? tr("沙盒在线") : tr("沙盒未就绪")} · ${ready ? vncStateTitle : tr("会话尚未启动")} · ${runId || tr("无活动会话")} · browser_id: ${activeKey || "default"}`}
-          >
-            <Monitor size={15} strokeWidth={1.7} className={online ? "text-teal" : "text-tx3"} />
-            {ready && (
-              <span
-                className={cn(
-                  "h-1.5 w-1.5 rounded-full",
-                  vncState === "connected"
-                    ? "bg-teal"
-                    : vncState === "connecting"
-                      ? "animate-[breath_1.4s_ease-in-out_infinite] bg-amber"
-                      : "bg-danger"
-                )}
-              />
-            )}
-            <b className="text-[11.5px] whitespace-nowrap max-[480px]:hidden">{tr("实时画面")}</b>
-          </span>
-          <div className="flex min-w-0 gap-0.5 overflow-x-auto">
-            {runningList.map((session) => (
-              <button
-                key={session.key}
-                type="button"
-                onClick={() => setSelected(session.key)}
-                title={String(session.info.current_url || previewsMap?.[session.label]?.url || tr("空闲"))}
-                aria-pressed={session.key === activeKey}
-                className={cn(
-                  "h-7 max-w-40 shrink-0 truncate rounded-md px-2 font-mono text-[10px]",
-                  session.key === activeKey ? "bg-accent/13 text-tx" : "text-tx3 hover:text-tx2"
-                )}
-              >
-                {session.label}
-              </button>
-            ))}
-          </div>
-          {ready && liveUrl && (
+          <div className="flex min-w-0 flex-1 items-center gap-1 overflow-x-auto">
             <span
-              className="hidden max-w-[180px] truncate rounded-md border border-line/70 bg-panel2/80 px-2 py-0.5 font-mono text-[10px] text-tx2 md:inline-block"
-              title={liveUrl}
+              className="flex shrink-0 items-center gap-1.5 px-1 text-tx2"
+              title={`${online ? tr("沙盒在线") : tr("沙盒未就绪")} · ${ready ? vncStateTitle : tr("会话尚未启动")} · ${runId || tr("无活动会话")} · browser_id: ${activeKey || "default"}`}
             >
-              {liveUrl.replace(/^https?:\/\//i, "")}
+              <Monitor size={15} strokeWidth={1.7} className={online ? "text-teal" : "text-tx3"} />
+              {ready && (
+                <span
+                  className={cn(
+                    "h-1.5 w-1.5 rounded-full",
+                    vncState === "connected"
+                      ? "bg-teal"
+                      : vncState === "connecting"
+                        ? "animate-[breath_1.4s_ease-in-out_infinite] bg-amber"
+                        : "bg-danger"
+                  )}
+                />
+              )}
+              <b className="text-[11.5px] whitespace-nowrap max-[480px]:hidden">{tr("实时画面")}</b>
             </span>
-          )}
-          {ready && (
+            <div className="flex min-w-0 gap-0.5 overflow-x-auto">
+              {runningList.map((session) => (
+                <button
+                  key={session.key}
+                  type="button"
+                  onClick={() => setSelected(session.key)}
+                  title={String(session.info.current_url || previewsMap?.[session.label]?.url || tr("空闲"))}
+                  aria-pressed={session.key === activeKey}
+                  className={cn(
+                    "h-7 max-w-36 shrink-0 truncate rounded-md px-2 font-mono text-[10px]",
+                    session.key === activeKey ? "bg-accent/13 text-tx" : "text-tx3 hover:text-tx2"
+                  )}
+                >
+                  {session.label}
+                </button>
+              ))}
+            </div>
+            {ready && liveUrl && (
+              <span
+                className="hidden max-w-[180px] truncate rounded-md border border-line/70 bg-panel2/80 px-2 py-0.5 font-mono text-[10px] text-tx2 md:inline-block"
+                title={liveUrl}
+              >
+                {liveUrl.replace(/^https?:\/\//i, "")}
+              </span>
+            )}
+          </div>
+          <div className="flex shrink-0 items-center gap-0.5">
+            {ready && (
+              <button
+                type="button"
+                className={buttonClass}
+                aria-label={tr("重新连接实时画面")}
+                title={tr("重新连接实时画面")}
+                onClick={() => setReconnectSeq((n) => n + 1)}
+              >
+                <RefreshCw size={14} strokeWidth={1.7} className={vncState === "connecting" ? "animate-spin" : undefined} />
+              </button>
+            )}
+            {ready && (
+              <button
+                type="button"
+                className={buttonClass}
+                aria-label={tr("保存当前登录态为环境档案")}
+                title={tr("将当前浏览器 Cookie 与本地存储加密保存为可复用环境档案")}
+                onClick={() => setSaveProfileOpen(true)}
+              >
+                <BookmarkPlus size={14} strokeWidth={1.7} />
+              </button>
+            )}
+            {ready && (
+              <button
+                type="button"
+                className="grid size-7 shrink-0 place-items-center rounded-md text-tx2 hover:bg-danger/15 hover:text-danger disabled:opacity-45"
+                aria-label={tr("关闭浏览器并回收资源")}
+                title={tr("关闭浏览器进程并回收内存、代理槽位与临时文件")}
+                disabled={closingBrowser}
+                onClick={() => void closeBrowserSession()}
+              >
+                <PowerOff size={14} strokeWidth={1.7} />
+              </button>
+            )}
+            {ready && (
+              <button
+                type="button"
+                className="h-7 shrink-0 rounded-md border border-line/70 px-1.5 text-[10.5px] font-medium text-tx2 hover:border-accent/40 hover:bg-accent/10 hover:text-tx"
+                aria-label={qualityTitle}
+                title={qualityTitle}
+                data-vnc-quality={quality}
+                onClick={cycleQuality}
+              >
+                {qualityText}
+              </button>
+            )}
+            {ready && (
+              <button
+                type="button"
+                className="h-7 shrink-0 rounded-md border border-line/70 px-1.5 text-[10.5px] font-medium text-tx2 hover:border-accent/40 hover:bg-accent/10 hover:text-tx"
+                aria-label={scaleTitle}
+                title={scaleTitle}
+                data-vnc-scale={scaleMode}
+                onClick={cycleScaleMode}
+              >
+                {scaleText}
+              </button>
+            )}
+            {document.fullscreenEnabled && (
+              <button
+                type="button"
+                className={buttonClass}
+                aria-label={screenLabel}
+                title={screenLabel}
+                onClick={toggleFullscreen}
+              >
+                {fullscreen ? <Minimize size={14} strokeWidth={1.7} /> : <Maximize size={14} strokeWidth={1.7} />}
+              </button>
+            )}
+            {ready && (
+              <button
+                type="button"
+                aria-label={controlsLabel}
+                title={controlsLabel}
+                aria-expanded={true}
+                onClick={() => setControlsOpen(false)}
+                className={buttonClass}
+              >
+                <ChevronsUp size={14} strokeWidth={1.8} />
+              </button>
+            )}
             <button
               type="button"
+              aria-label={tr("关闭实时画面")}
+              title={tr("关闭（Esc）")}
+              onClick={() => setOpen(false)}
               className={buttonClass}
-              aria-label={tr("重新连接实时画面")}
-              title={tr("重新连接实时画面")}
-              onClick={() => setReconnectSeq((n) => n + 1)}
             >
-              <RefreshCw size={14} strokeWidth={1.7} className={vncState === "connecting" ? "animate-spin" : undefined} />
+              <X size={14} strokeWidth={1.8} />
             </button>
-          )}
-          {ready && (
-            <button
-              type="button"
-              className={buttonClass}
-              aria-label={tr("保存当前登录态为环境档案")}
-              title={tr("将当前浏览器 Cookie 与本地存储加密保存为可复用环境档案")}
-              onClick={() => setSaveProfileOpen(true)}
-            >
-              <BookmarkPlus size={15} strokeWidth={1.7} />
-            </button>
-          )}
-          {ready && (
-            <button
-              type="button"
-              className="grid size-8 shrink-0 place-items-center rounded-md text-tx2 hover:bg-danger/15 hover:text-danger disabled:opacity-45"
-              aria-label={tr("关闭浏览器并回收资源")}
-              title={tr("关闭浏览器进程并回收内存、代理槽位与临时文件")}
-              disabled={closingBrowser}
-              onClick={() => void closeBrowserSession()}
-            >
-              <PowerOff size={15} strokeWidth={1.7} />
-            </button>
-          )}
-          {ready && (
-            <button
-              type="button"
-              className="h-7 shrink-0 rounded-md border border-line/70 px-2 text-[10.5px] font-medium text-tx2 hover:border-accent/40 hover:bg-accent/10 hover:text-tx"
-              aria-label={qualityTitle}
-              title={qualityTitle}
-              data-vnc-quality={quality}
-              onClick={cycleQuality}
-            >
-              {qualityText}
-            </button>
-          )}
-          {ready && (
-            <button
-              type="button"
-              className={buttonClass}
-              aria-label={scaleLabel}
-              title={scaleLabel}
-              onClick={() => setFill((value) => !value)}
-            >
-              {fill ? <Ratio size={15} strokeWidth={1.7} /> : <Expand size={15} strokeWidth={1.7} />}
-            </button>
-          )}
-          {document.fullscreenEnabled && (
-            <button
-              type="button"
-              className={buttonClass}
-              aria-label={screenLabel}
-              title={screenLabel}
-              onClick={toggleFullscreen}
-            >
-              {fullscreen ? <Minimize size={15} strokeWidth={1.7} /> : <Maximize size={15} strokeWidth={1.7} />}
-            </button>
-          )}
-          <button
-            type="button"
-            aria-label={tr("关闭实时画面")}
-            title={tr("关闭（Esc）")}
-            onClick={() => setOpen(false)}
-            className={buttonClass}
-          >
-            <X size={14} strokeWidth={1.8} />
-          </button>
+          </div>
         </div>
-        {ready && (
-          <button
-            type="button"
-            aria-label={controlsLabel}
-            title={controlsLabel}
-            aria-expanded={controlsOpen}
-            className="grid h-5 w-12 place-items-center rounded-b-lg border border-t-0 border-line-strong bg-panel/90 text-tx2 shadow-sm hover:text-tx pointer-coarse:h-7"
-            onClick={() => setControlsOpen((value) => !value)}
-          >
-            {controlsOpen ? <ChevronsUp size={14} /> : <ChevronsDown size={14} />}
-          </button>
-        )}
-      </div>
+      ) : (
+        <button
+          type="button"
+          aria-label={controlsLabel}
+          title={controlsLabel}
+          aria-expanded={false}
+          className="absolute left-1/2 top-[env(safe-area-inset-top)] z-20 grid h-5 w-11 -translate-x-1/2 place-items-center rounded-b-lg border border-t-0 border-line-strong bg-panel/90 text-tx2 shadow-sm hover:text-tx pointer-coarse:h-7"
+          onClick={() => setControlsOpen(true)}
+        >
+          <ChevronsDown size={14} />
+        </button>
+      )}
 
       {!mobile && !fullscreen && (
         <div
@@ -619,17 +682,24 @@ export function StageDrawer({ mobile }: { mobile: boolean }) {
         </div>
       )}
 
-      <div className={cn("absolute inset-0 overflow-clip", resizing && "pointer-events-none select-none")}>
-        {ready ? (
-          <LiveDesktop
-            key={activeKey}
-            sessionId={activeKey}
-            fill={fill}
-            quality={quality}
-            reconnectSeq={reconnectSeq}
-            onStateChange={handleVncStateChange}
-          />
-        ) : (
+      <div
+        className={cn(
+          "relative min-h-0 flex-1 overflow-hidden bg-[#0f0f12]",
+          mobile && "pb-[env(safe-area-inset-bottom)] pl-[env(safe-area-inset-left)] pr-[env(safe-area-inset-right)]",
+          mobile && !showDockedHeader && "pt-[env(safe-area-inset-top)]"
+        )}
+      >
+        <div className={cn("relative h-full w-full overflow-clip", resizing && "pointer-events-none select-none")}>
+          {ready ? (
+            <LiveDesktop
+              key={activeKey}
+              sessionId={activeKey}
+              scaleMode={scaleMode}
+              quality={quality}
+              reconnectSeq={reconnectSeq}
+              onStateChange={handleVncStateChange}
+            />
+          ) : (
           <div className="absolute inset-0 flex overflow-auto bg-[repeating-linear-gradient(45deg,#0c0d13_0_10px,#0e1017_10px_20px)] px-3 py-12">
             <div className="m-auto flex w-full max-w-[300px] flex-col items-center gap-2 rounded-xl border border-line-strong bg-elev p-4 text-center">
               <b className="text-[13px]">{tr("会话尚未启动")}</b>
@@ -685,7 +755,8 @@ export function StageDrawer({ mobile }: { mobile: boolean }) {
               </button>
             </div>
           </div>
-        )}
+          )}
+        </div>
       </div>
       <Dialog
         open={saveProfileOpen}

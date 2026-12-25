@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { memo, useEffect, useRef, useState } from "react";
 import { Check, Copy } from "lucide-react";
 import { tr } from "@/i18n";
 import { copyText } from "@/lib/format";
@@ -47,6 +47,36 @@ function fnv1aHash(str: string): string {
   return (h >>> 0).toString(36);
 }
 
+function witness(lang: string): string {
+  return GRAMMARS[lang] ? lang : "text";
+}
+
+function cacheKeyOf(code: string, lang: string, theme: string): string {
+  return `${theme}|${witness(normLang(lang))}|${code.length}|${fnv1aHash(code)}`;
+}
+
+function getCachedHtml(code: string, lang: string, theme: string): string {
+  const key = cacheKeyOf(code, lang, theme);
+  const hit = cache.get(key);
+  if (hit && hit.code === code) {
+    // Refresh LRU order
+    cache.delete(key);
+    cache.set(key, hit);
+    return hit.html;
+  }
+  return "";
+}
+
+function putCachedHtml(key: string, code: string, html: string) {
+  if (cache.has(key)) {
+    cache.delete(key);
+  } else if (cache.size >= MAX_CACHE) {
+    const oldest = cache.keys().next().value;
+    if (oldest !== undefined) cache.delete(oldest);
+  }
+  cache.set(key, { code, html });
+}
+
 async function loadHighlighter(): Promise<HighlighterLike> {
   if (!loader) {
     loader = (async () => {
@@ -89,13 +119,16 @@ async function loadHighlighter(): Promise<HighlighterLike> {
           const theme = opts.theme;
           const key = `${theme}|${lang}|${code.length}|${fnv1aHash(code)}`;
           const hit = cache.get(key);
-          if (hit && hit.code === code) return hit.html;
+          if (hit && hit.code === code) {
+            cache.delete(key);
+            cache.set(key, hit);
+            return hit.html;
+          }
           if (!loaded.has(lang)) {
             await warm(lang);
           }
           const html = hl.codeToHtml(code, { lang, theme });
-          if (cache.size > MAX_CACHE) cache.clear();
-          cache.set(key, { code, html });
+          putCachedHtml(key, code, html);
           return html;
         },
       };
@@ -107,16 +140,25 @@ async function loadHighlighter(): Promise<HighlighterLike> {
   return loader;
 }
 
-function witness(lang: string): string {
-  return GRAMMARS[lang] ? lang : "text";
-}
-
-export default function CodeBlock({ code, lang }: { code: string; lang: string }) {
+const CodeBlock = memo(function CodeBlock({
+  code,
+  lang,
+  streaming = false,
+}: {
+  code: string;
+  lang: string;
+  streaming?: boolean;
+}) {
   const uiTheme = useUi((s) => s.theme);
-  const [html, setHtml] = useState("");
+  const theme = uiTheme === "light" ? "github-light" : "github-dark";
+  const syncHit = getCachedHtml(code, lang, theme);
+  const [rendered, setRendered] = useState<{ key: string; html: string }>(() =>
+    syncHit ? { key: cacheKeyOf(code, lang, theme), html: syncHit } : { key: "", html: "" }
+  );
   const [failed, setFailed] = useState(false);
   const [copied, setCopied] = useState(false);
   const timerRef = useRef<number | undefined>(undefined);
+  const currentKey = cacheKeyOf(code, lang, theme);
 
   useEffect(() => {
     return () => {
@@ -125,21 +167,36 @@ export default function CodeBlock({ code, lang }: { code: string; lang: string }
   }, []);
 
   useEffect(() => {
+    if (syncHit) {
+      setFailed(false);
+      setRendered((prev) => (prev.key === currentKey && prev.html === syncHit ? prev : { key: currentKey, html: syncHit }));
+      return;
+    }
     let alive = true;
-    const theme = uiTheme === "light" ? "github-light" : "github-dark";
     setFailed(false);
-    loadHighlighter()
-      .then((hl) => hl.renderAsync(code, { lang, theme }))
-      .then((out) => {
-        if (alive && out) setHtml(out);
-      })
-      .catch(() => {
-        if (alive) setFailed(true);
-      });
+    const run = () => {
+      loadHighlighter()
+        .then((hl) => hl.renderAsync(code, { lang, theme }))
+        .then((out) => {
+          if (alive && out) setRendered({ key: currentKey, html: out });
+        })
+        .catch(() => {
+          if (alive) setFailed(true);
+        });
+    };
+    // Defer Shiki tokenization while tokens are actively streaming into this code block.
+    if (streaming) {
+      const debounceId = window.setTimeout(run, 220);
+      return () => {
+        alive = false;
+        window.clearTimeout(debounceId);
+      };
+    }
+    run();
     return () => {
       alive = false;
     };
-  }, [code, lang, uiTheme]);
+  }, [code, lang, theme, streaming, syncHit, currentKey]);
 
   async function onCopy() {
     const ok = await copyText(code);
@@ -153,6 +210,7 @@ export default function CodeBlock({ code, lang }: { code: string; lang: string }
   }
 
   const displayLang = (lang || "").trim().toLowerCase() || "text";
+  const activeHtml = syncHit || (rendered.key === currentKey ? rendered.html : "");
 
   return (
     <div className="my-2 overflow-hidden rounded-md border border-line bg-bg">
@@ -172,16 +230,18 @@ export default function CodeBlock({ code, lang }: { code: string; lang: string }
           <span>{copied ? tr("已复制") : tr("复制")}</span>
         </button>
       </div>
-      {failed || !html ? (
+      {failed || !activeHtml ? (
         <pre className="overflow-auto px-2.5 py-2 font-mono text-[10.5px] leading-relaxed">
           {code}
         </pre>
       ) : (
         <div
           className="overflow-auto text-[10.5px] [&_pre]:px-2.5 [&_pre]:py-2 [&_pre]:font-mono [&_pre]:leading-relaxed"
-          dangerouslySetInnerHTML={{ __html: html }}
+          dangerouslySetInnerHTML={{ __html: activeHtml }}
         />
       )}
     </div>
   );
-}
+});
+
+export default CodeBlock;

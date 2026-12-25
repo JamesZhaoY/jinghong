@@ -64,7 +64,7 @@ function CopyMessageButton({
       aria-label={copied ? tr("已复制") : label}
       title={copied ? tr("已复制") : label}
       onClick={() => void onCopy()}
-      className={`inline-flex h-6 items-center gap-1 rounded-md border border-transparent px-1.5 text-[10.5px] transition-all ${
+      className={`inline-flex h-6 items-center gap-1 rounded-md border border-transparent px-1.5 text-[10.5px] transition-[color,background-color,border-color,opacity] ${
         copied
           ? "border-teal/30 bg-teal/10 text-teal opacity-100"
           : `text-tx3 hover:border-line hover:bg-panel2 hover:text-tx ${
@@ -392,7 +392,7 @@ export const TurnCard = memo(function TurnCard({
         {finalText.trim() ? (
           <div className={hasSteps && processSteps.length > 0 ? "mt-2" : ""}>
             <div data-message>
-              <Markdown text={finalText} />
+              <Markdown text={finalText} streaming={Boolean(activity)} />
             </div>
             {!activity && (
               <div className="mt-1.5 flex items-center gap-1">

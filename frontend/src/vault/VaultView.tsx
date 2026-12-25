@@ -140,6 +140,7 @@ export function VaultView() {
   const highlightTimerRef = useRef<number | null>(null);
   const focusSeqRef = useRef(0);
   const revealSeqRef = useRef(0);
+  const hasLoadedSitesRef = useRef(false);
   const mountedRef = useRef(true);
   const tableRef = useRef<HTMLTableElement | null>(null);
   const focusedVault = useUi((s) => s.focusedVault);
@@ -214,7 +215,7 @@ export function VaultView() {
     };
   }, []);
 
-  const load = useCallback(async () => {
+  const load = useCallback(async (includeSites = true) => {
     setLoading(true);
     setError("");
     try {
@@ -224,14 +225,19 @@ export function VaultView() {
       if (statusFilter !== "all") params.set("status", statusFilter);
       if (query.trim()) params.set("q", query.trim());
       const qs = params.toString();
+      const shouldFetchSites = includeSites || !hasLoadedSitesRef.current;
       const [entriesData, sitesData] = await Promise.all([
         get<unknown>(`/api/vault/entries${qs ? `?${qs}` : ""}`),
-        get<unknown>("/api/vault/sites").catch(() => ({ sites: [] })),
+        shouldFetchSites ? get<unknown>("/api/vault/sites").catch(() => ({ sites: [] })) : Promise.resolve(null),
       ]);
       const nextEntries = listOf<VaultEntry>(entriesData, ["entries", "items"]);
+      const nextEntryIdSet = new Set(nextEntries.map((e) => e.id));
       setEntries(nextEntries);
-      setSelectedIds((prev) => prev.filter((id) => nextEntries.some((e) => e.id === id)));
-      setSites(listOf<SiteRow>(sitesData, ["sites", "items"]));
+      setSelectedIds((prev) => prev.filter((id) => nextEntryIdSet.has(id)));
+      if (sitesData !== null) {
+        hasLoadedSitesRef.current = true;
+        setSites(listOf<SiteRow>(sitesData, ["sites", "items"]));
+      }
     } catch (err) {
       const message = err instanceof ApiError ? err.detail : tr("保险库读取失败");
       setError(message);
@@ -241,9 +247,11 @@ export function VaultView() {
   }, [site, kind, statusFilter, query]);
 
   useEffect(() => {
-    const t = window.setTimeout(load, query ? 220 : 0);
+    const t = window.setTimeout(() => void load(!hasLoadedSitesRef.current), query ? 220 : 0);
     return () => window.clearTimeout(t);
   }, [load, query]);
+
+  const selectedIdSet = useMemo(() => new Set(selectedIds), [selectedIds]);
 
   const filteredSites = useMemo(() => {
     const q = siteQuery.trim().toLowerCase();
@@ -664,7 +672,7 @@ export function VaultView() {
               aria-label={tr("搜索凭据")}
             />
           </label>
-          <IconButton label={tr("刷新")} onClick={load}>
+          <IconButton label={tr("刷新")} onClick={() => void load(true)}>
             <RefreshCw size={14} strokeWidth={1.7} />
           </IconButton>
         </div>
@@ -698,7 +706,7 @@ export function VaultView() {
         {error && (
           <div className="rounded-md border border-danger/30 bg-danger/10 px-3 py-2 text-[11px] text-danger">
             {error}
-            <button type="button" className="ml-2 underline" onClick={load}>
+            <button type="button" className="ml-2 underline" onClick={() => void load(true)}>
               {tr("重试")}
             </button>
           </div>
@@ -722,7 +730,7 @@ export function VaultView() {
               <tr className="h-8 bg-accent/5 text-[9.5px] font-semibold tracking-[.04em] text-tx3">
                 <th className="px-2">
                   <Checkbox
-                    checked={entries.length > 0 && entries.every((e) => selectedIds.includes(e.id))}
+                    checked={entries.length > 0 && entries.every((e) => selectedIdSet.has(e.id))}
                     onChange={(checked) => setSelectedIds(checked ? entries.map((e) => e.id) : [])}
                     label={tr("全选当前列表")}
                   />
@@ -769,7 +777,7 @@ export function VaultView() {
                   >
                     <td className="px-2">
                       <Checkbox
-                        checked={selectedIds.includes(entry.id)}
+                        checked={selectedIdSet.has(entry.id)}
                         onChange={(checked) =>
                           setSelectedIds((prev) =>
                             checked ? (prev.includes(entry.id) ? prev : [...prev, entry.id]) : prev.filter((id) => id !== entry.id)
@@ -806,7 +814,7 @@ export function VaultView() {
                           entryId={entry.id}
                           label={entry.label || tr("2FA 令牌")}
                           seedValue={secret.shown[entry.id]}
-                          seedSecondsLeft={secret.remaining[entry.id]}
+                          seedExpiresAt={secret.expiresAt[entry.id]}
                           onRevealSeed={() => reveal(entry)}
                           onHideSeed={() => secret.hide(entry.id)}
                         />
@@ -814,7 +822,7 @@ export function VaultView() {
                         <BankCardCell
                           cardInfo={entry.card_info}
                           revealed={parseRevealedCard(secret.shown[entry.id])}
-                          secondsLeft={secret.remaining[entry.id]}
+                          expiresAt={secret.expiresAt[entry.id]}
                           label={entry.label || tr("银行卡")}
                           onReveal={() => reveal(entry)}
                           onHide={() => secret.hide(entry.id)}
@@ -825,7 +833,7 @@ export function VaultView() {
                       ) : (
                         <SecretCell
                           value={secret.shown[entry.id]}
-                          secondsLeft={secret.remaining[entry.id]}
+                          expiresAt={secret.expiresAt[entry.id]}
                           onReveal={() => reveal(entry)}
                           onHide={() => secret.hide(entry.id)}
                           onCopy={() => void copySecret(entry)}

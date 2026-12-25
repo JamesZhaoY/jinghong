@@ -16,6 +16,7 @@ from .bank_card import passes_luhn
 from .budget import BudgetLimits, resolve_context_window
 from .failure_guard import RepeatFailureGuard
 from .watchdog import WatchdogScope
+from .workflow_governor import WorkflowGovernor
 
 
 _INTERNAL_PROMPT_RE = re.compile(r"^\[(?:熔断|恢复信息|系统|内部|提示)")
@@ -669,6 +670,32 @@ class ActiveRunState:
     # another full turn. Scoped per run, not per orchestrator: two conversations that
     # fail the same way are separate problems.
     failure_guard: RepeatFailureGuard = field(default_factory=RepeatFailureGuard)
+    workflow_governor: WorkflowGovernor = field(default_factory=WorkflowGovernor)
+    # Incremental context-estimation & orchestration performance bookkeeping (transient, in-memory).
+    messages_revision: int = 0
+    last_fit_sig: tuple[Any, ...] = field(default_factory=tuple, repr=False)
+    last_compact_check_sig: tuple[Any, ...] = field(default_factory=tuple, repr=False)
+    last_compact_est_tokens: int = 0
+    msg_token_cache: dict[int, tuple[tuple[int, int, int, int], int]] = field(default_factory=dict, repr=False)
+    perf_metrics: dict[str, Any] = field(
+        default_factory=lambda: {
+            "dag": {
+                "batches": 0,
+                "nodes": 0,
+                "max_concurrency": 0,
+                "peak_concurrency": 0,
+                "total_queue_wait_ms": 0.0,
+                "max_queue_wait_ms": 0.0,
+                "total_run_ms": 0.0,
+                "last_batch": None,
+            },
+            "context_estimate": {"count": 0, "cache_hits": 0, "total_ms": 0.0, "max_ms": 0.0},
+            "context_compact": {"count": 0, "total_ms": 0.0, "max_ms": 0.0},
+            "evidence_persist": {"count": 0, "total_ms": 0.0, "max_ms": 0.0},
+            "persist_wait": {"count": 0, "total_ms": 0.0, "max_ms": 0.0},
+            "llm_ttft": {"count": 0, "total_ms": 0.0, "min_ms": None, "max_ms": 0.0, "last_ms": None},
+        }
+    )
     # Background persistence bookkeeping (see AgentOrchestrator._persist_run).
     persist_inflight: bool = False
     persist_dirty: bool = False

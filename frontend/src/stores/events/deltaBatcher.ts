@@ -1,14 +1,23 @@
-type QueuedDelta = { runId: string; ev: any };
+export type QueuedDelta = { runId: string; ev: any };
 type ApplyFn = (runId: string, ev: any) => void;
+type ApplyBatchFn = (batch: QueuedDelta[]) => void;
 
 let applyHandler: ApplyFn | null = null;
+let applyBatchHandler: ApplyBatchFn | null = null;
 let pendingDeltas: QueuedDelta[] = [];
 let flushRafId: number | null = null;
 let flushTimerId: number | null = null;
 let flushingDeltas = false;
+let lastFlushAt = 0;
+
+const MIN_STREAM_FRAME_MS = 32;
 
 export function registerDeltaApplyHandler(fn: ApplyFn) {
   applyHandler = fn;
+}
+
+export function registerDeltaBatchHandler(fn: ApplyBatchFn) {
+  applyBatchHandler = fn;
 }
 
 export function isFlushingDeltas() {
@@ -38,7 +47,7 @@ export function dropPendingDeltas(runId?: string) {
 }
 
 export function flushPendingDeltas(runId?: string) {
-  if (flushingDeltas || !pendingDeltas.length || !applyHandler) return;
+  if (flushingDeltas || !pendingDeltas.length || (!applyBatchHandler && !applyHandler)) return;
   let batch: QueuedDelta[];
   if (runId) {
     batch = [];
@@ -56,9 +65,14 @@ export function flushPendingDeltas(runId?: string) {
     pendingDeltas = [];
   }
   flushingDeltas = true;
+  lastFlushAt = typeof performance !== "undefined" ? performance.now() : Date.now();
   try {
-    for (const item of batch) {
-      applyHandler(item.runId, item.ev);
+    if (applyBatchHandler) {
+      applyBatchHandler(batch);
+    } else if (applyHandler) {
+      for (const item of batch) {
+        applyHandler(item.runId, item.ev);
+      }
     }
   } finally {
     flushingDeltas = false;
@@ -71,11 +85,21 @@ function scheduleDeltaFlush() {
     flushPendingDeltas();
     return;
   }
+  const now = typeof performance !== "undefined" ? performance.now() : Date.now();
+  const elapsed = now - lastFlushAt;
   if (typeof document !== "undefined" && (document.hidden || typeof window.requestAnimationFrame !== "function")) {
     flushTimerId = window.setTimeout(() => {
       flushTimerId = null;
       flushPendingDeltas();
     }, 50);
+  } else if (elapsed < MIN_STREAM_FRAME_MS) {
+    flushTimerId = window.setTimeout(() => {
+      flushTimerId = null;
+      flushRafId = window.requestAnimationFrame(() => {
+        flushRafId = null;
+        flushPendingDeltas();
+      });
+    }, Math.max(8, Math.round(MIN_STREAM_FRAME_MS - elapsed)));
   } else {
     flushRafId = window.requestAnimationFrame(() => {
       flushRafId = null;
@@ -88,22 +112,27 @@ export function enqueueStreamDelta(runId: string, ev: any) {
   const kind = String(ev?.kind ?? "");
   const delta = String(ev?.delta ?? "");
   if (!runId || !delta || (kind !== "assistant_delta" && kind !== "reasoning_delta")) return;
-  const last = pendingDeltas[pendingDeltas.length - 1];
-  if (
-    last &&
-    last.runId === runId &&
-    last.ev.kind === kind &&
-    (last.ev.msg_id ?? "") === (ev?.msg_id ?? "") &&
-    (last.ev.step ?? "") === (ev?.step ?? "")
-  ) {
-    last.ev = {
-      ...last.ev,
-      delta: `${String(last.ev.delta ?? "")}${delta}`,
-      ts: ev?.ts ?? last.ev.ts,
-    };
-  } else {
-    pendingDeltas.push({ runId, ev: { ...ev, delta } });
+  // Merge into the latest entry for this run if it has the same kind/msg_id/step
+  // (preserves strict reasoning <-> assistant ordering within each run while coalescing multi-run streams).
+  for (let i = pendingDeltas.length - 1; i >= 0; i -= 1) {
+    const item = pendingDeltas[i];
+    if (item.runId !== runId) continue;
+    if (
+      item.ev.kind === kind &&
+      (item.ev.msg_id ?? "") === (ev?.msg_id ?? "") &&
+      (item.ev.step ?? "") === (ev?.step ?? "")
+    ) {
+      item.ev = {
+        ...item.ev,
+        delta: `${String(item.ev.delta ?? "")}${delta}`,
+        ts: ev?.ts ?? item.ev.ts,
+      };
+      scheduleDeltaFlush();
+      return;
+    }
+    break;
   }
+  pendingDeltas.push({ runId, ev: { ...ev, delta } });
   scheduleDeltaFlush();
 }
 

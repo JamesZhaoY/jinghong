@@ -17,6 +17,7 @@ const META: Record<string, ToolMeta> = {
   browser_close_tab: { glyph: "×", get label() { return tr("关闭标签页"); } },
   browser_snapshot: { glyph: "◎", get label() { return tr("页面快照"); } },
   browser_click: { glyph: "⊹", get label() { return tr("点击元素"); } },
+  browser_drag: { glyph: "⇢", get label() { return tr("拖拽滑块"); } },
   browser_type: { glyph: "⌨", get label() { return tr("输入文本"); } },
   browser_press_key: { glyph: "↵", get label() { return tr("按键"); } },
   browser_scroll: { glyph: "↕", get label() { return tr("滚动页面"); } },
@@ -120,6 +121,15 @@ export function describeTool(name: string, rawArgs: unknown): string {
     case "browser_press_key":
       target = str(a.key);
       break;
+    case "browser_drag": {
+      const src = str(a.target) || `${str(a.start_x)}, ${str(a.start_y)}`;
+      const dst = str(a.end_target)
+        || (a.delta_x !== undefined || a.delta_y !== undefined
+          ? `Δ${str(a.delta_x || 0)}, ${str(a.delta_y || 0)}`
+          : `${str(a.end_x)}, ${str(a.end_y)}`);
+      target = `${src} → ${dst}`;
+      break;
+    }
     case "browser_scroll": {
       const dy = Number(a.delta_y ?? 500);
       target = `${dy >= 0 ? tr("向下") : tr("向上")} ${Math.abs(dy)}px`;

@@ -1256,3 +1256,223 @@ def test_archive_uses_single_snapshot_during_inserts(tmp_path: Path, monkeypatch
             assert snapshot["total"] == snapshot["exported"] == 1000
             assert {item["step"] for item in snapshot["items"]} == set(range(1, 1001))
             assert json.loads(archive.read("evidence_index.json"))["exported"] == 1
+
+
+def test_secrets_file_cache_invalidates_on_write_replace_and_reset(tmp_path: Path) -> None:
+    import json
+    import os
+
+    store = HostStateStore(data_dir=tmp_path)
+    first = store._read_secrets()
+    assert store._secrets_file_cache is not None
+    # Mutating the returned dict must NEVER pollute the cached file content.
+    first["settings"]["mutated_in_caller"] = True
+    second = store._read_secrets()
+    assert "mutated_in_caller" not in second["settings"]
+
+    # Updating via _write_secrets refreshes cache immediately.
+    second["settings"]["custom_flag"] = "v1"
+    store._write_secrets(second)
+    assert store._read_secrets()["settings"]["custom_flag"] == "v1"
+
+    # External atomic replace (e.g., backup restore) changes inode/mtime and invalidates cache.
+    alt = dict(second)
+    alt["settings"] = {**second["settings"], "custom_flag": "v2_replaced"}
+    tmp_file = store.secrets_path.with_suffix(".ext.tmp")
+    tmp_file.write_text(json.dumps(alt, ensure_ascii=False), encoding="utf-8")
+    os.replace(str(tmp_file), str(store.secrets_path))
+    assert store._read_secrets()["settings"]["custom_flag"] == "v2_replaced"
+
+    # reset_connections clears the secrets file cache cleanly.
+    store.reset_connections()
+    assert store._secrets_file_cache is None
+    assert store._read_secrets()["settings"]["custom_flag"] == "v2_replaced"
+
+
+def test_system_status_uses_sql_counts_and_single_docker_health(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from fastapi.testclient import TestClient
+    from host.app import create_workbench_app
+
+    monkeypatch.setenv("JINGHONG_AUTH_DISABLED", "1")
+    app = create_workbench_app(data_dir=tmp_path)
+    store = app.state.store
+    store.upsert_provider(
+        name="p1",
+        protocol="openai_chat",
+        base_url="https://api.example.com/v1",
+        model="gpt-4o-mini",
+        api_key="sk-test-1234567890",
+    )
+    store.add_proxy_entries_bulk("http://127.0.0.1:8080")
+    assert store.count_providers() == 1
+    assert store.count_proxies() == 1
+
+    health_calls = 0
+
+    async def _fake_health(*, max_age: float = 0.0):
+        nonlocal health_calls
+        health_calls += 1
+        return {
+            "online": True,
+            "gateway": "ok",
+            "sandbox_reachable": True,
+            "sandbox": {"status": "ok"},
+        }
+
+    def _forbid_list(*_a, **_kw):
+        raise AssertionError("system_status should use SQL count_* instead of full list_*")
+
+    monkeypatch.setattr(app.state.docker_mgr, "health", _fake_health)
+    monkeypatch.setattr(store, "list_providers", _forbid_list)
+    monkeypatch.setattr(store, "list_proxies", _forbid_list)
+
+    with TestClient(app) as client:
+        resp = client.get("/api/system/status")
+        assert resp.status_code == 200
+        body = resp.json()
+        assert body["providers_count"] == 1
+        assert body["proxies_count"] == 1
+        assert health_calls == 1
+
+
+@pytest.mark.asyncio
+async def test_docker_manager_health_cache_and_singleflight(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import asyncio
+    from host.docker_manager import DockerSandboxManager
+
+    store = HostStateStore(data_dir=tmp_path)
+    mgr = DockerSandboxManager(store=store, gateway_url="http://127.0.0.1:19999")
+    fetch_calls = 0
+    gate = asyncio.Event()
+
+    async def _slow_fetch():
+        nonlocal fetch_calls
+        fetch_calls += 1
+        await gate.wait()
+        res = {"online": True, "seq": fetch_calls}
+        mgr._health_cache = (asyncio.get_running_loop().time(), res)
+        return res
+
+    monkeypatch.setattr(mgr, "_fetch_health_uncached", _slow_fetch)
+    t1 = asyncio.create_task(mgr.health(max_age=2.0))
+    t2 = asyncio.create_task(mgr.health(max_age=2.0))
+    await asyncio.sleep(0.01)
+    gate.set()
+    r1, r2 = await asyncio.gather(t1, t2)
+    assert fetch_calls == 1
+    assert r1["seq"] == 1 and r2["seq"] == 1
+    # Cached hit within max_age avoids another RPC.
+    import time as _time
+    mgr._health_cache = (_time.monotonic(), r1)
+    r3 = await mgr.health(max_age=2.0)
+    assert fetch_calls == 1 and r3["seq"] == 1
+    # Explicit fresh call (max_age=0) bypasses cache.
+    r4 = await mgr.health()
+    assert fetch_calls == 2 and r4["seq"] == 2
+
+
+def test_schema_creates_fluency_performance_indexes(tmp_path: Path) -> None:
+    store = HostStateStore(data_dir=tmp_path)
+    with store._connect() as conn:
+        indexes = {
+            str(r[0])
+            for r in conn.execute("SELECT name FROM sqlite_master WHERE type = 'index'").fetchall()
+        }
+    expected = {
+        "idx_agent_runs_folder",
+        "idx_agent_runs_status",
+        "idx_agent_runs_updated",
+        "idx_agent_runs_created",
+        "idx_mail_accounts_source_synced",
+        "idx_mail_accounts_synced",
+        "idx_approval_proposals_status_upd",
+        "idx_approval_proposals_target",
+        "idx_approval_proposals_run_kind_status",
+        "idx_vault_entries_updated",
+        "idx_research_documents_updated",
+        "idx_source_scripts_updated",
+        "idx_proxy_entries_status_used",
+        "idx_proxy_entries_created",
+    }
+    assert expected.issubset(indexes)
+
+
+def test_fit_context_does_not_mutate_shallow_snapshot_message(tmp_path: Path) -> None:
+    from unittest.mock import AsyncMock
+    from host.agent_orchestrator import ActiveRunState, AgentOrchestrator
+    from host.docker_manager import DockerSandboxManager
+    from host.llm_gateway import UnifiedLLMGateway
+
+    store = HostStateStore(data_dir=tmp_path)
+    orch = AgentOrchestrator(
+        store=store,
+        docker_mgr=DockerSandboxManager(store=store),
+        mail_gw=AsyncMock(),
+        llm_gw=UnifiedLLMGateway(),
+        event_broadcaster=lambda *a, **kw: None,
+    )
+    big_tool_msg = {"role": "tool", "tool_call_id": "tc_1", "name": "browser_snapshot", "content": "X" * 200_000}
+    run = ActiveRunState(
+        run_id="run_shallow_safe",
+        title="t",
+        provider_id="p",
+        messages=[
+            {"role": "user", "content": "go"},
+            {"role": "assistant", "content": "", "tool_calls": [{"id": "tc_1", "name": "browser_snapshot", "arguments": "{}"}]},
+            big_tool_msg,
+            {"role": "user", "content": "next"},
+            {"role": "assistant", "content": "done"},
+        ],
+    )
+    snap_before = list(run.messages)
+    orch._fit_context(run, model="gpt-4o", explicit_window=4096, emit_notice=False)
+    # `_fit_context` replaces the compacted dict instead of mutating it in-place.
+    assert snap_before[2]["content"] == "X" * 200_000
+    assert run.messages[2] is not snap_before[2]
+    assert len(run.messages[2]["content"]) < 200_000
+
+
+@pytest.mark.asyncio
+async def test_preview_capture_passes_max_side_and_sandbox_route_forwards_it(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import base64
+    from unittest.mock import AsyncMock
+    from host.agent_orchestrator import ActiveRunState, AgentOrchestrator
+    from host.docker_manager import DockerSandboxManager
+    from host.llm_gateway import UnifiedLLMGateway
+
+    server_src = (Path(__file__).resolve().parents[1] / "sandbox" / "server.py").read_text(encoding="utf-8")
+    assert "max_side: int = 1600" in server_src
+    assert "max_side=safe_max_side" in server_src
+
+    store = HostStateStore(data_dir=tmp_path)
+    docker_mgr = DockerSandboxManager(store=store)
+    seen_params: list[dict] = []
+
+    async def _fake_rpc(method: str, subpath: str, *, params=None, **_kw):
+        if subpath == "browser/screenshot":
+            seen_params.append(dict(params or {}))
+            return {
+                "image_b64": base64.b64encode(b"\xff\xd8\xff\xd9").decode("ascii"),
+                "url": "https://example.com",
+                "title": "Example",
+            }
+        return {"ok": True}
+
+    monkeypatch.setattr(docker_mgr, "sandbox_rpc", _fake_rpc)
+    orch = AgentOrchestrator(
+        store=store,
+        docker_mgr=docker_mgr,
+        mail_gw=AsyncMock(),
+        llm_gw=UnifiedLLMGateway(),
+        event_broadcaster=lambda *a, **kw: None,
+    )
+    run = ActiveRunState(run_id="run_preview_ms", title="t", provider_id="p")
+    await orch._capture_browser_preview(run, "run_preview_ms::default", "default", action="open")
+    assert seen_params and seen_params[0].get("max_side") == 960
+    assert seen_params[0].get("quality") == 62

@@ -122,6 +122,7 @@ class HostStateStore(ProvidersMixin, MailMixin, RunsMixin, VaultMixin, SourcesMi
         self._secret_cache_lock = threading.Lock()
         self._secrets_version = 1
         self._secret_pairs_cache: dict[str, tuple[int, list[tuple[str, str]]]] = {}
+        self._secrets_file_cache: tuple[tuple[int, int, int, int], str] | None = None
         self._db_metrics_lock = threading.Lock()
         self._db_metrics: dict[str, float | int] = {
             "connections": 0,
@@ -273,26 +274,68 @@ class HostStateStore(ProvidersMixin, MailMixin, RunsMixin, VaultMixin, SourcesMi
 
     def _read_secrets(self, *, strict: bool = False) -> dict[str, Any]:
         with self._lock:
+            raw_text: str | None = None
+            stat_key: tuple[int, int, int, int] | None = None
             try:
-                raw_text = self.secrets_path.read_text(encoding="utf-8")
+                st = os.stat(self.secrets_path)
+                stat_key = (st.st_dev, st.st_ino, st.st_mtime_ns, st.st_size)
+                cached = self._secrets_file_cache
+                if cached is not None and cached[0] == stat_key:
+                    raw_text = cached[1]
             except FileNotFoundError:
+                self._secrets_file_cache = None
                 if strict:
                     raise
-                data: dict[str, Any] = {}
             except Exception:
+                self._secrets_file_cache = None
                 if strict:
                     raise
-                data = {}
+
+            if raw_text is None:
+                try:
+                    raw_text = self.secrets_path.read_text(encoding="utf-8")
+                    if stat_key is None:
+                        st = os.stat(self.secrets_path)
+                        stat_key = (st.st_dev, st.st_ino, st.st_mtime_ns, st.st_size)
+                except FileNotFoundError:
+                    self._secrets_file_cache = None
+                    if strict:
+                        raise
+                    data: dict[str, Any] = {}
+                except Exception:
+                    self._secrets_file_cache = None
+                    if strict:
+                        raise
+                    data = {}
+                else:
+                    try:
+                        parsed = json.loads(raw_text)
+                        if not isinstance(parsed, dict):
+                            self._secrets_file_cache = None
+                            if strict:
+                                raise ValueError("secrets.json root must be a JSON object")
+                            data = {}
+                        else:
+                            if stat_key is not None:
+                                self._secrets_file_cache = (stat_key, raw_text)
+                            data = parsed
+                    except Exception:
+                        self._secrets_file_cache = None
+                        if strict:
+                            raise
+                        data = {}
             else:
                 try:
                     parsed = json.loads(raw_text)
                     if not isinstance(parsed, dict):
+                        self._secrets_file_cache = None
                         if strict:
                             raise ValueError("secrets.json root must be a JSON object")
                         data = {}
                     else:
                         data = parsed
                 except Exception:
+                    self._secrets_file_cache = None
                     if strict:
                         raise
                     data = {}
@@ -381,10 +424,16 @@ class HostStateStore(ProvidersMixin, MailMixin, RunsMixin, VaultMixin, SourcesMi
         with self._lock:
             tmp = self.secrets_path.with_suffix(".json.tmp")
             fd = os.open(str(tmp), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+            serialized = json.dumps(payload, ensure_ascii=False, indent=2)
             with os.fdopen(fd, "w", encoding="utf-8") as f:
-                json.dump(payload, f, ensure_ascii=False, indent=2)
+                f.write(serialized)
             os.replace(str(tmp), str(self.secrets_path))
             os.chmod(self.secrets_path, 0o600)
+            try:
+                st = os.stat(self.secrets_path)
+                self._secrets_file_cache = ((st.st_dev, st.st_ino, st.st_mtime_ns, st.st_size), serialized)
+            except OSError:
+                self._secrets_file_cache = None
         self.bump_secrets_version()
 
     @staticmethod
@@ -407,6 +456,8 @@ class HostStateStore(ProvidersMixin, MailMixin, RunsMixin, VaultMixin, SourcesMi
 
     def reset_connections(self) -> None:
         """Close all idle pooled SQLite connections and mark active ones stale (for atomic DB swap)."""
+        with self._lock:
+            self._secrets_file_cache = None
         with self._conn_pool_lock:
             self._conn_generation += 1
             holders = list(self._open_conns)

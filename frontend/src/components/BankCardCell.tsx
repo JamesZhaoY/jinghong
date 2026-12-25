@@ -2,6 +2,7 @@ import { tr } from "@/i18n";
 import { Check, Copy, Eye, EyeOff } from "lucide-react";
 import type { BankCardInfo, BankCardSecret } from "@/lib/types";
 import { IconButton } from "@/components/ui/primitives";
+import { RevealCountdown } from "@/components/SecretReveal";
 
 export type BankCardCopyField = "card_number" | "cvv" | "expiry";
 
@@ -9,6 +10,7 @@ export interface BankCardCellProps {
   cardInfo?: BankCardInfo;
   revealed?: BankCardSecret;
   secondsLeft?: number;
+  expiresAt?: number;
   label: string;
   onReveal: () => void;
   onHide: () => void;
@@ -21,6 +23,7 @@ export function BankCardCell({
   cardInfo,
   revealed,
   secondsLeft,
+  expiresAt,
   label,
   onReveal,
   onHide,
@@ -63,9 +66,11 @@ export function BankCardCell({
         >
           {visible ? <EyeOff size={13} strokeWidth={1.7} /> : <Eye size={13} strokeWidth={1.7} />}
         </IconButton>
-        {visible && typeof secondsLeft === "number" && (
+        {visible && (expiresAt ? (
+          <RevealCountdown expiresAt={expiresAt} className="shrink-0 font-mono text-[9.5px] text-amber tabular-nums" />
+        ) : typeof secondsLeft === "number" ? (
           <span className="shrink-0 font-mono text-[9.5px] text-amber tabular-nums">{secondsLeft}s</span>
-        )}
+        ) : null)}
       </div>
       <div className="flex min-w-0 items-center gap-1.5 text-[10px]">
         <button

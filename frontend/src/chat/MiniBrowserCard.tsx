@@ -1,5 +1,5 @@
 import { tr } from "@/i18n";
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { ExternalLink, Globe, MonitorPlay, Pause, Play, RefreshCw } from "lucide-react";
 import { get } from "@/lib/api";
 import { fmtRelative } from "@/lib/format";
@@ -18,6 +18,7 @@ const BROWSER_OPEN_TOOLS = new Set([
   "browser_close_tab",
   "browser_snapshot",
   "browser_click",
+  "browser_drag",
   "browser_type",
   "browser_press_key",
   "browser_scroll",
@@ -69,7 +70,7 @@ function inferBrowsersFromTools(tools: ToolCall[]): Map<string, InferredBrowser>
   return byId;
 }
 
-export function MiniBrowserCard({
+export const MiniBrowserCard = memo(function MiniBrowserCard({
   runId,
   tools,
   isLive,
@@ -289,9 +290,16 @@ export function MiniBrowserCard({
     let cancelled = false;
     const preloader = new Image();
     preloader.onload = () => {
-      if (cancelled || !mountedRef.current) return;
-      setImgFailedKey("");
-      setLoadedFrame({ runId, browserId, src: imgUrl });
+      const commit = () => {
+        if (cancelled || !mountedRef.current) return;
+        setImgFailedKey("");
+        setLoadedFrame({ runId, browserId, src: imgUrl });
+      };
+      if (typeof preloader.decode === "function") {
+        void preloader.decode().then(commit, commit);
+      } else {
+        commit();
+      }
     };
     preloader.onerror = () => {
       if (cancelled || !mountedRef.current) return;
@@ -399,7 +407,7 @@ export function MiniBrowserCard({
     if (!hasActiveBrowsers || !autoRefresh || !inView || stageOpen) return;
     let cancelled = false;
     let timer: number | undefined;
-    const intervalMs = isLive ? 1800 : 3500;
+    const intervalMs = isLive ? 1800 : 12000;
 
     const nextDelay = () => {
       const errs = consecutiveErrsRef.current;
@@ -435,7 +443,9 @@ export function MiniBrowserCard({
   // Keep relative update timestamp fresh without polling the server.
   useEffect(() => {
     if (!hasActiveBrowsers || !inView) return;
-    const t = window.setInterval(() => setClockTick((n) => (n + 1) & 0xffff), 10000);
+    const t = window.setInterval(() => {
+      if (!document.hidden) setClockTick((n) => (n + 1) & 0xffff);
+    }, 10000);
     return () => window.clearInterval(t);
   }, [hasActiveBrowsers, inView]);
 
@@ -477,7 +487,7 @@ export function MiniBrowserCard({
                   setImgFailedKey(frameKey);
                 }
               }}
-              className="h-full w-full object-cover object-top transition-transform duration-200 group-hover:scale-[1.02]"
+              className="h-full w-full bg-[#0b0e16] object-contain object-center transition-transform duration-200 group-hover:scale-[1.02]"
             />
           ) : (
             <div className="flex flex-col items-center gap-1.5 px-3 text-center text-tx3">
@@ -487,7 +497,7 @@ export function MiniBrowserCard({
               </span>
             </div>
           )}
-          <span className="absolute left-2 top-2 inline-flex items-center gap-1 rounded-full border border-teal/40 bg-[#08090d]/82 px-1.5 py-0.5 text-[9.5px] font-semibold text-teal backdrop-blur-xs">
+          <span className="absolute left-2 top-2 inline-flex items-center gap-1 rounded-full border border-teal/40 bg-[#08090d]/92 px-1.5 py-0.5 text-[9.5px] font-semibold text-teal">
             <span
               className={cn(
                 "h-1.5 w-1.5 rounded-full bg-teal",
@@ -496,8 +506,8 @@ export function MiniBrowserCard({
             />
             LIVE
           </span>
-          <span className="pointer-events-none absolute inset-x-0 bottom-0 flex items-center justify-end bg-gradient-to-t from-black/75 via-black/30 to-transparent px-2 py-1.5 opacity-0 transition-opacity duration-150 group-hover:opacity-100">
-            <span className="inline-flex items-center gap-1 rounded-md bg-black/70 px-1.5 py-0.5 text-[10px] font-medium text-white backdrop-blur-xs">
+          <span className="pointer-events-none absolute inset-x-0 bottom-0 flex items-center justify-end bg-gradient-to-t from-black/80 via-black/35 to-transparent px-2 py-1.5 opacity-0 transition-opacity duration-150 group-hover:opacity-100">
+            <span className="inline-flex items-center gap-1 rounded-md bg-black/85 px-1.5 py-0.5 text-[10px] font-medium text-white">
               {tr("点击实时接管")}
               <ExternalLink size={10} strokeWidth={2} />
             </span>
@@ -584,7 +594,7 @@ export function MiniBrowserCard({
               <button
                 type="button"
                 onClick={() => openStage(browserId, runId)}
-                className="inline-flex h-[26px] items-center gap-1 rounded-md bg-[image:var(--btn-primary-bg)] px-2.5 text-[10.5px] font-semibold text-[color:var(--btn-primary-fg)] transition-all hover:brightness-105"
+                className="inline-flex h-[26px] items-center gap-1 rounded-md bg-[image:var(--btn-primary-bg)] px-2.5 text-[10.5px] font-semibold text-[color:var(--btn-primary-fg)] transition-[filter] hover:brightness-105"
               >
                 {tr("打开实时接管 noVNC")}
                 <ExternalLink size={11} strokeWidth={1.9} />
@@ -595,4 +605,4 @@ export function MiniBrowserCard({
       </div>
     </div>
   );
-}
+});

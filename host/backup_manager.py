@@ -351,18 +351,20 @@ def _profile_content_hash(
     timezone: str,
     notes: str,
     storage_state: dict[str, Any],
+    fingerprint: dict[str, Any] | None = None,
 ) -> str:
-    return _stable_hash(
-        {
-            "name": name.strip(),
-            "site": site.strip().lower(),
-            "proxy_region": proxy_region.strip().lower() or "any",
-            "locale": locale.strip() or "en-US",
-            "timezone": timezone.strip() or "America/New_York",
-            "notes": notes.strip(),
-            "storage_state": storage_state,
-        }
-    )
+    payload: dict[str, Any] = {
+        "name": name.strip(),
+        "site": site.strip().lower(),
+        "proxy_region": proxy_region.strip().lower() or "any",
+        "locale": locale.strip() or "en-US",
+        "timezone": timezone.strip() or "UTC",
+        "notes": notes.strip(),
+        "storage_state": storage_state,
+    }
+    if isinstance(fingerprint, dict) and fingerprint:
+        payload["fingerprint"] = fingerprint
+    return _stable_hash(payload)
 
 
 def seal_backup_payload(payload: dict[str, Any], password: str) -> str:
@@ -2070,14 +2072,17 @@ def import_encrypted_backup(
                     else:
                         parsed_st = store._json_load(plain_st, {"cookies": [], "origins": []}) if plain_st else {"cookies": [], "origins": []}
                         norm_st = _normalize_storage_state(parsed_st if isinstance(parsed_st, dict) else {})
+                        raw_efp = str(r["fingerprint_json"] or "{}") if "fingerprint_json" in r.keys() else "{}"
+                        parsed_efp = store._json_load(raw_efp, {})
                         bp_hash = _profile_content_hash(
                             name=str(r["name"] or ""),
                             site=str(r["site"] or ""),
                             proxy_region=str(r["proxy_region"] or "any"),
                             locale=str(r["locale"] or "en-US"),
-                            timezone=str(r["timezone"] or "America/New_York"),
+                            timezone=str(r["timezone"] or "UTC"),
                             notes=str(r["notes"] or ""),
                             storage_state=norm_st,
+                            fingerprint=parsed_efp if isinstance(parsed_efp, dict) else {},
                         )
                     existing_bp_by_id[ebp_id] = bp_hash
                     bp_meta = (str(r["site"] or "").strip().lower(), str(r["name"] or "").strip().lower())
@@ -2093,8 +2098,9 @@ def import_encrypted_backup(
                     bp_site = (normalize_document_site(raw_bp_site) or raw_bp_site[:120]) if raw_bp_site else ""
                     bp_region = str(bp.get("proxy_region") or "any").strip().lower()[:32] or "any"
                     bp_locale = str(bp.get("locale") or "en-US").strip()[:32] or "en-US"
-                    bp_tz = str(bp.get("timezone") or "America/New_York").strip()[:64] or "America/New_York"
+                    bp_tz = str(bp.get("timezone") or "UTC").strip()[:64] or "UTC"
                     bp_notes = str(bp.get("notes") or "").strip()[:1000]
+                    bp_fp = bp.get("fingerprint") if isinstance(bp.get("fingerprint"), dict) else {}
                     norm_state = _normalize_storage_state(bp.get("storage_state"))
                     bp_hash = _profile_content_hash(
                         name=bp_name,
@@ -2104,6 +2110,7 @@ def import_encrypted_backup(
                         timezone=bp_tz,
                         notes=bp_notes,
                         storage_state=norm_state,
+                        fingerprint=bp_fp,
                     )
                     orig_bpid, cand_bpid = _sanitize_record_id(bp.get("id"), "bprof")
                     bp_meta = (bp_site.lower(), bp_name.lower())
@@ -2160,14 +2167,15 @@ def import_encrypted_backup(
                         )
 
                     state_enc = store.encrypt_secret(json.dumps(norm_state, ensure_ascii=False))
+                    bp_fp_json = json.dumps(bp_fp, ensure_ascii=False, sort_keys=True) if bp_fp else "{}"
                     bp_created = _safe_float(bp.get("created_at"), "browser_profile.created_at", now) or now
                     bp_updated = _safe_float(bp.get("updated_at"), "browser_profile.updated_at", bp_created) or bp_created
                     stage_conn.execute(
                         """
                         INSERT INTO browser_profiles (
                             id, name, site, proxy_region, locale, timezone, notes,
-                            cookie_count, origin_count, storage_state_enc, created_at, updated_at
-                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                            cookie_count, origin_count, storage_state_enc, fingerprint_json, created_at, updated_at
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                         """,
                         (
                             target_bpid,
@@ -2180,6 +2188,7 @@ def import_encrypted_backup(
                             len(norm_state["cookies"]),
                             len(norm_state["origins"]),
                             state_enc,
+                            bp_fp_json,
                             bp_created,
                             bp_updated,
                         ),

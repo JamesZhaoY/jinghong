@@ -1,5 +1,5 @@
 import { tr } from "@/i18n";
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import {
   AlertOctagon,
   AlertTriangle,
@@ -194,7 +194,7 @@ function SiteMemoryBanner({ docs }: { docs: SiteMemoryDoc[] }) {
   );
 }
 
-export function Thread({ runId, findOpen, children }: { runId: string; findOpen: boolean; children?: ReactNode }) {
+export const Thread = memo(function Thread({ runId, findOpen, children }: { runId: string; findOpen: boolean; children?: ReactNode }) {
   const { turns } = useTurnViews(runId);
   const slice = useRunSlice(runId);
   const scroller = useRef<HTMLDivElement>(null);
@@ -211,6 +211,7 @@ export function Thread({ runId, findOpen, children }: { runId: string; findOpen:
   const prevLoadingOlderRef = useRef(false);
   const findLoadedRef = useRef(false);
   const touchStartYRef = useRef<number | null>(null);
+  const stickScrollRafRef = useRef<number | null>(null);
 
   const hasMoreHistory = Boolean(slice?.historyWindow?.hasMore);
   const remainingRounds = slice?.historyWindow?.remainingRounds ?? 0;
@@ -403,10 +404,28 @@ export function Thread({ runId, findOpen, children }: { runId: string; findOpen:
       return;
     }
     if (!stick || findOpen) return;
-    el.scrollTop = el.scrollHeight;
-    lastScrollTopRef.current = el.scrollTop;
-    if (turns.length > 0) initialSettledRef.current = true;
+    if (!initialSettledRef.current) {
+      el.scrollTop = el.scrollHeight;
+      lastScrollTopRef.current = el.scrollTop;
+      if (turns.length > 0) initialSettledRef.current = true;
+      return;
+    }
+    if (stickScrollRafRef.current !== null) return;
+    stickScrollRafRef.current = window.requestAnimationFrame(() => {
+      stickScrollRafRef.current = null;
+      const cur = scroller.current;
+      if (!cur) return;
+      cur.scrollTop = cur.scrollHeight;
+      lastScrollTopRef.current = cur.scrollTop;
+    });
   }, [turns, slice?.stopReason, stick, findOpen, loadingOlder]);
+
+  useEffect(() => () => {
+    if (stickScrollRafRef.current !== null) {
+      window.cancelAnimationFrame(stickScrollRafRef.current);
+      stickScrollRafRef.current = null;
+    }
+  }, []);
 
   const showAllLoaded = expanded || findOpen || Boolean(slice?.historyWindow);
   const visible = showAllLoaded ? turns : turns.slice(-CHUNK);
@@ -499,18 +518,26 @@ export function Thread({ runId, findOpen, children }: { runId: string; findOpen:
             {slice?.siteMemories && slice.siteMemories.length > 0 && (
               <SiteMemoryBanner docs={slice.siteMemories} />
             )}
-            {visible.map((turn) => (
-              <div key={turn.id} className="min-w-0">
-                <TurnCard
-                  turn={turn}
-                  runId={runId}
-                  activity={turn === turns.at(-1) && slice?.status === "running" ? slice.activity : undefined}
-                  waiting={turn === turns.at(-1) && slice?.status === "waiting_for_human"}
-                  isLatestAssistant={turn.role === "assistant" && turn.id === lastAssistantId}
-                  allRunTools={turn.role === "assistant" && turn.id === lastAssistantId ? allRunTools : undefined}
-                />
-              </div>
-            ))}
+            {visible.map((turn, idx) => {
+              const isLastTurn = idx === visible.length - 1;
+              const isLatestAsst = turn.role === "assistant" && turn.id === lastAssistantId;
+              const deferPaint = !findOpen && !isLastTurn && !isLatestAsst;
+              return (
+                <div
+                  key={turn.id}
+                  className={deferPaint ? "min-w-0 [content-visibility:auto] [contain-intrinsic-size:auto_180px]" : "min-w-0"}
+                >
+                  <TurnCard
+                    turn={turn}
+                    runId={runId}
+                    activity={turn === turns.at(-1) && slice?.status === "running" ? slice.activity : undefined}
+                    waiting={turn === turns.at(-1) && slice?.status === "waiting_for_human"}
+                    isLatestAssistant={isLatestAsst}
+                    allRunTools={isLatestAsst ? allRunTools : undefined}
+                  />
+                </div>
+              );
+            })}
             {slice?.stopReason &&
               (slice.status === "stopped" ||
                 slice.status === "error" ||
@@ -546,4 +573,4 @@ export function Thread({ runId, findOpen, children }: { runId: string; findOpen:
       )}
     </div>
   );
-}
+});

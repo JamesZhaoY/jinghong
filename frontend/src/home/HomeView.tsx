@@ -152,66 +152,66 @@ export function HomeView() {
 
   const openSource = useUi((s) => s.openSource);
 
-  const refresh = useCallback(async () => {
+  const refresh = useCallback(async (force = false) => {
     setLoading(true);
     setError("");
     setPendingError("");
     const [overviewResult, pendingResult, systemResult, runsResult, sourcesResult, diagResult] = await Promise.allSettled([
       loadOverview(),
       loadPending(5),
-      loadSystemStatus(),
+      loadSystemStatus(force),
       get<unknown>("/api/agent/runs?limit=6"),
       get<unknown>("/api/sources"),
       get<DiagSummary>("/api/system/diagnostics/summary?days=7"),
     ]);
-    if (pendingResult.status === "fulfilled") {
-      const pending = pendingResult.value;
-      setData((current) => ({ ...current, pending, pendingTotal: pending.length }));
-    } else {
+    if (pendingResult.status === "rejected") {
       setPendingError(pendingResult.reason instanceof Error ? pendingResult.reason.message : tr("待审核列表读取失败"));
     }
-    if (runsResult.status === "fulfilled") {
-      setData((current) => ({ ...current, recentRuns: listOf<RunMeta>(runsResult.value, ["runs", "items"]).slice(0, 6) }));
-    }
-    if (sourcesResult.status === "fulfilled") {
-      const allSrc = listOf<SourceScript>(sourcesResult.value, ["sources", "items"]);
-      const enabledSrc = allSrc.filter((s) => Boolean(s.schedule_enabled));
-      setData((current) => ({
-        ...current,
-        scheduledSources: enabledSrc.slice(0, 5),
-        scheduledTotal: enabledSrc.length,
-      }));
-    }
-    if (diagResult.status === "fulfilled" && diagResult.value) {
-      setData((current) => ({ ...current, diagSummary: diagResult.value }));
-    }
-    if (systemResult.status === "fulfilled") {
-      const system = systemResult.value;
-      setData((current) => ({
-        ...current,
-        lights: system.lights,
-        version: String(system.status.app?.current_version ?? current.overview?.app_version ?? ""),
-        mode: String(system.status.app?.runtime_mode ?? ""),
-        providers: Number(system.status.providers_count ?? 0),
-        proxies: Number(system.status.proxies_count ?? 0),
-        mailboxes: Number(system.status.maildesk_cached_accounts ?? 0),
-      }));
-    }
-    if (overviewResult.status === "fulfilled") {
-      const overview = overviewResult.value;
-      setData((current) => ({
-        ...current,
-        overview,
-        version: current.version || String(overview.app_version ?? ""),
-        fetchedAt: Date.now(),
-      }));
-    }
-    const primaryFailure = overviewResult.status === "rejected" ? overviewResult.reason : systemResult.status === "rejected" ? systemResult.reason : null;
+    const primaryFailure =
+      overviewResult.status === "rejected"
+        ? overviewResult.reason
+        : systemResult.status === "rejected"
+          ? systemResult.reason
+          : null;
     if (primaryFailure) {
       setError(primaryFailure instanceof Error ? primaryFailure.message : tr("状态读取失败"));
-    } else {
-      setData((current) => ({ ...current, fetchedAt: Date.now() }));
     }
+    setData((current) => {
+      const next: LoadedState = { ...current };
+      if (pendingResult.status === "fulfilled") {
+        next.pending = pendingResult.value;
+        next.pendingTotal = pendingResult.value.length;
+      }
+      if (runsResult.status === "fulfilled") {
+        next.recentRuns = listOf<RunMeta>(runsResult.value, ["runs", "items"]).slice(0, 6);
+      }
+      if (sourcesResult.status === "fulfilled") {
+        const allSrc = listOf<SourceScript>(sourcesResult.value, ["sources", "items"]);
+        const enabledSrc = allSrc.filter((s) => Boolean(s.schedule_enabled));
+        next.scheduledSources = enabledSrc.slice(0, 5);
+        next.scheduledTotal = enabledSrc.length;
+      }
+      if (diagResult.status === "fulfilled" && diagResult.value) {
+        next.diagSummary = diagResult.value;
+      }
+      if (systemResult.status === "fulfilled") {
+        const system = systemResult.value;
+        next.lights = system.lights;
+        next.version = String(system.status.app?.current_version ?? next.overview?.app_version ?? "");
+        next.mode = String(system.status.app?.runtime_mode ?? "");
+        next.providers = Number(system.status.providers_count ?? 0);
+        next.proxies = Number(system.status.proxies_count ?? 0);
+        next.mailboxes = Number(system.status.maildesk_cached_accounts ?? 0);
+      }
+      if (overviewResult.status === "fulfilled") {
+        next.overview = overviewResult.value;
+        next.version = next.version || String(overviewResult.value.app_version ?? "");
+        next.fetchedAt = Date.now();
+      } else if (!primaryFailure) {
+        next.fetchedAt = Date.now();
+      }
+      return next;
+    });
     setLoading(false);
   }, []);
 
@@ -252,7 +252,7 @@ export function HomeView() {
           {data.fetchedAt > 0 && (
             <span className="font-mono text-[9.5px] text-tx3">{tr("更新于")} {fmtRelative(data.fetchedAt / 1000)}</span>
           )}
-          <Button size="sm" onClick={() => void refresh()} disabled={loading}>
+          <Button size="sm" onClick={() => void refresh(true)} disabled={loading}>
             <RefreshCw size={14} strokeWidth={1.7} className={loading ? "animate-spin" : undefined} />
             {loading ? tr("刷新中") : tr("刷新状态")}
           </Button>

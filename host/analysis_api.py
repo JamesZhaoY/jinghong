@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import copy
 from typing import Any, Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Response
@@ -94,7 +95,8 @@ def analysis_router(engine: AgentOrchestrator) -> APIRouter:
             outcome["error_kind"] = "validation"
         elif status == "stopped":
             outcome["error_kind"] = outcome["stop_code"] or "stopped"
-        return {**result, "outcome": outcome}
+        perf_metrics = copy.deepcopy(active.perf_metrics) if (active and isinstance(getattr(active, "perf_metrics", None), dict)) else None
+        return {**result, "outcome": outcome, **({"perf_metrics": perf_metrics} if perf_metrics is not None else {})}
 
     @router.get(base)
     def evidence_list(run_id: str, query: str = Query("", max_length=256), kind: str = Query("", max_length=64),

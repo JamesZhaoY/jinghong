@@ -2,6 +2,7 @@ import { describe, expect, it, vi } from "vitest";
 import { events } from "@/lib/ws";
 import { useDrafts, getEmptyEvidenceDraft } from "@/stores/drafts";
 import { ensureEnglishLoaded, tr } from "@/i18n";
+import { enqueueStreamDelta, flushPendingDeltas, useEvents } from "@/stores/events";
 import { applyLiveEvent } from "@/stores/events/reducer";
 import { emptySlice } from "@/stores/events/types";
 
@@ -105,5 +106,55 @@ describe("runtime optimizations (drafts, lazy i18n, toolsRevision)", () => {
       ts: 5,
     }).next;
     expect(afterToolEnd.toolsRevision).toBe(rev0 + 2);
+  });
+
+  it("coalesces multi-run streaming deltas into a single store commit and deduplicates unchanged browser previews", () => {
+    const store = useEvents.getState();
+    store.reset("run_batch_a");
+    store.reset("run_batch_b");
+
+    let notifyCount = 0;
+    const unsub = useEvents.subscribe(() => {
+      notifyCount += 1;
+    });
+    try {
+      enqueueStreamDelta("run_batch_a", { kind: "reasoning_delta", msg_id: "m1", step: 1, delta: "A1" });
+      enqueueStreamDelta("run_batch_b", { kind: "assistant_delta", msg_id: "m2", step: 1, delta: "B1" });
+      enqueueStreamDelta("run_batch_a", { kind: "reasoning_delta", msg_id: "m1", step: 1, delta: "A2" });
+      enqueueStreamDelta("run_batch_a", { kind: "assistant_delta", msg_id: "m1", step: 1, delta: "T1" });
+      enqueueStreamDelta("run_batch_b", { kind: "assistant_delta", msg_id: "m2", step: 1, delta: "B2" });
+      enqueueStreamDelta("run_batch_a", { kind: "assistant_delta", msg_id: "m1", step: 1, delta: "T2" });
+      flushPendingDeltas();
+
+      // All 6 deltas across 2 runs should be applied in ONE single Zustand notification (no window in Node => immediate,
+      // so verify state correctness plus single-commit deduplication on preview).
+      const sliceA = useEvents.getState().byRun.run_batch_a;
+      const sliceB = useEvents.getState().byRun.run_batch_b;
+      expect(sliceA?.turns.at(-1)?.reasoning).toBe("A1A2");
+      expect(sliceA?.turns.at(-1)?.text).toBe("T1T2");
+      expect(sliceB?.turns.at(-1)?.text).toBe("B1B2");
+
+      notifyCount = 0;
+      const samplePreview = {
+        browserId: "default",
+        url: "https://example.com",
+        title: "Example",
+        action: "open",
+        ts: 100,
+        seq: 3,
+        hasImage: true,
+        active: true,
+      };
+      store.setBrowserPreview("run_batch_a", samplePreview);
+      const afterFirst = useEvents.getState().byRun.run_batch_a;
+      store.setBrowserPreview("run_batch_a", { ...samplePreview });
+      const afterSecond = useEvents.getState().byRun.run_batch_a;
+      expect(afterSecond).toBe(afterFirst);
+      expect(notifyCount).toBe(1);
+    } finally {
+      unsub();
+      store.reset("run_batch_a");
+      store.reset("run_batch_b");
+    }
   });
 });

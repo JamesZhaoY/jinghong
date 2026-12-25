@@ -36,6 +36,7 @@ interface RunsState {
 
 let loadInflight: Promise<void> | null = null;
 let loadSeq = 0;
+const RUNS_FRESH_MS = 15_000;
 
 export const useRuns = create<RunsState>((set, get_) => ({
   runs: [],
@@ -46,7 +47,11 @@ export const useRuns = create<RunsState>((set, get_) => ({
   loadedAt: 0,
   error: "",
   load: async (opts) => {
-    if (loadInflight && !opts?.force) return loadInflight;
+    if (!opts?.force) {
+      if (loadInflight) return loadInflight;
+      const cur = get_();
+      if (cur.loadedAt > 0 && Date.now() - cur.loadedAt < RUNS_FRESH_MS) return;
+    }
     const seq = ++loadSeq;
     set({ loading: true, error: "" });
     const job = (async () => {

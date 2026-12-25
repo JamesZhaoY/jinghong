@@ -316,8 +316,9 @@ class BrowserProfileUpsertPayload(BaseModel):
     site: str = ""
     proxy_region: str = "any"
     locale: str = "en-US"
-    timezone: str = "America/New_York"
+    timezone: str = "UTC"
     notes: str = ""
+    fingerprint: dict[str, Any] | None = None
     capture_from_session: bool = False
     session_id: str = ""
     run_id: str = ""

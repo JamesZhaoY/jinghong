@@ -152,7 +152,7 @@ export function ProvidersTab() {
     try {
       const providers = await loadProviders();
       setRows(providers);
-      useChatProviders.setState({ providers });
+      useChatProviders.setState({ providers, loadedAt: Date.now() });
     } catch (err) {
       setError(err instanceof Error ? err.message : tr("供应商读取失败"));
     } finally {

@@ -1,3 +1,4 @@
+import { memo } from "react";
 import { tr } from "@/i18n";
 import { useDraggable } from "@dnd-kit/core";
 import type { RunMeta } from "@/lib/types";
@@ -25,7 +26,7 @@ const LABEL: Record<string, string> = {
   get idle() { return tr("待命"); },
 };
 
-export function RunItem({
+export const RunItem = memo(function RunItem({
   run,
   active,
   onSelect,
@@ -84,4 +85,4 @@ export function RunItem({
       </span>
     </div>
   );
-}
+});
