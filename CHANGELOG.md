@@ -3,17 +3,36 @@
 本文件记录 `jinghong` 的版本变更。每次发布同时在 GitHub Releases 打标签，
 应用内的「版本与环境 → 版本更新日志」会读取本文件。
 
-## v1.8.8 · 2026-12-24
+## v1.8.8 · 2026-12-25
 
-**浏览器指纹一致性与代理区域诊断修复。**
+**人机验证自动通过率与稳定性增强、浏览器指纹一致性诊断加固，以及运行引擎与工作流执行链路优化。**
+
+> 注：本版本已重写 `v1.8.8` 标签，修复了 CI `ruff` 未使用变量报错并补全版本说明，原有安装可直接通过「版本与环境」热更新至重写后的版本。
+
+### 新增与增强
+
+- **人机验证能力增强（[sandbox/captcha_frame_driver.py](sandbox/captcha_frame_driver.py)、[host/orchestrator_captcha.py](host/orchestrator_captcha.py)）**：
+  - 支持识别挂载在闭合 Shadow Root 下的新版 Cloudflare Turnstile iframe（通过 `page.frames` 兜底定位与点击），未探测到控件时不再误报已通过。
+  - 宫格挑战读取图块 `selected` 选中态与加载中状态，已勾选图块不再重复点击取消；动态换图与提交拆分为独立批次并等待图块刷新，支持 `TILES: none` 表示无剩余目标后自动提交。
+  - 新增 `auto_external` 开关与本地宫格时间预算：本地失败或遇到 hCaptcha 交互弹层时自动降级 YesCaptcha 外部打码，纯本地模式下返回干净的结构化原因而非 500 异常。
+  - 视觉字符验证码新增 `code` 字段与兜底解析 `extract_captcha_answer`，模型未按标准格式输出时也能提取验证码字符串。
+  - 新增白名单拖拽工具 `browser_drag`（缓动轨迹、单轴偏移兼容、视口真实尺寸读取）与回调触发的 token 注入白名单校验。
+- **工作流执行治理与看门狗策略优化（[host/workflow_governor.py](host/workflow_governor.py)、[host/tool_dag.py](host/tool_dag.py)、[host/watchdog/policy.py](host/watchdog/policy.py)）**：补充重复失败熔断与工作流执行预算控制；看门狗默认改为自动出站脱敏、非阻断审批门禁，减少常规 LLM 流量误拦截。
+- **前端交互与流式渲染优化（`frontend/src/`）**：优化流式分片批处理、代码块渲染与工具调用展示，补充对应回归测试。
 
 ### 修复
 
+- 修复 CI `ruff` 未使用局部变量 `fp`（`F841`）导致静态检查失败的问题。
 - 代理缺少实时 GeoIP 时不再错误显示为区域已对齐。
 - WebRTC 诊断不再把预期代理出口公网地址误报为泄漏，仅对私有/链路本地地址报警。
 - 浏览器状态中的代理地址统一脱敏，避免回显代理凭据。
 - 首次进入真实目标页面及新标签页导航后自动复核指纹一致性。
 - 浏览器环境档案新增严格 fingerprint 字段校验并持久化固定启动配置。
+
+### 测试
+
+- 本地浏览器实测：纯本地滑块 10/10、Turnstile 10/10、reCAPTCHA 视觉宫格 6/6 通过站点校验；YesCaptcha 外部通道 reCAPTCHA / Turnstile / hCaptcha 均 5/5 通过。
+- 后端 `pytest`（CI 范围）959 项通过，CI `ruff`（`F,E9`）0 错误。
 
 ## v1.8.7 · 2026-12-24
 
