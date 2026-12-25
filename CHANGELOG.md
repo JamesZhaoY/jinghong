@@ -3,6 +3,42 @@
 本文件记录 `jinghong` 的版本变更。每次发布同时在 GitHub Releases 打标签，
 应用内的「版本与环境 → 版本更新日志」会读取本文件。
 
+## v1.8.9 · 2026-12-25
+
+**工作流执行效率与 Token 成本深度优化：按阶段动态挂载工具、Prompt KV Cache 前缀保护、复合动作与 `Explore-1 -> Run-N` 宿主批跑器、护栏精准度修复及验收自愈闭环。**
+
+> 本版本未变更 `docker/` 与 `compose.yaml`，已有部署可直接在应用内「版本与环境」一键热更新至 `v1.8.9`，无需重建 Docker 镜像。
+
+### 新增与优化
+
+- **按阶段动态挂载工具与 KV Cache 前缀保护（[host/orchestrator_tool_schema.py](host/orchestrator_tool_schema.py)、[host/agent_orchestrator.py](host/agent_orchestrator.py)）**：
+  - 默认常驻 22 个核心工具（Schema 体积下降 43.6%，纯协议/脚本步骤每步节省约 6,137 固定输入 tokens），在命中浏览器/验证码、逆向分析（REA）或明确写入文档/源码意图时单调解锁对应工具组。
+  - `_inject_site_memory_wire` 将 `policy_context` / `evidence_context` 固定锚定到最新真实操作员消息，跳过中途 `[提示]` / `[熔断]` 等合成消息，避免中段改写历史前缀导致供应商 Prompt KV Cache 失效。
+- **高频套路复合化（[host/agent_orchestrator.py](host/agent_orchestrator.py)、[sandbox/camoucat_driver.py](sandbox/camoucat_driver.py)、[host/orchestrator_captcha.py](host/orchestrator_captcha.py)）**：
+  - `browser_open_session` 支持 `initial_url` 与 `auto_solve_captcha`（`browser_goto` 同步支持 `auto_solve_captcha`），单次调用完成启动/复用、导航、有界自动人机验证消解与首屏快照。
+  - `browser_export_artifacts` 导出 HAR / `web_bundle` 时同步生成不含明文密钥的 `api_summary`（域名分布、鉴权 Header/Cookie 名、按优先级排序的 `top_endpoints` 与 `last_entry_index`）。
+  - 移除 `orchestrator_captcha` 在 `tiles=[]` 分支对视觉模型的无效调用，并在单轮复选框勾选成功待提交表单时直接返回 `widget_checked_awaiting_submit`，避免误触发外部 YesCaptcha 扣费。
+- **宿主侧参数化批跑器 `workflow_run_batch`（[host/workflow_batch.py](host/workflow_batch.py)、[frontend/src/chat/toolMeta.ts](frontend/src/chat/toolMeta.ts)）**：
+  - 支持 `Explore-1 -> Run-N` 模式：单样本验证通过并固化脚本后，在 `O(1)` 主上下文内自动隔离执行 1..20 个样本（独立代理槽位、防重邮箱租用与状态上报、出口对齐身份生成、独立强密码生成与看门狗脚本门禁）。
+- **验收自愈闭环、阶段折叠与差量持久化（[host/executions.py](host/executions.py)、[host/state_runs.py](host/state_runs.py)、[host/agent_orchestrator.py](host/agent_orchestrator.py)）**：
+  - 配置 `validation_rules` 时在纯文本结束前自动执行一次预检，未达标自动规则将结构化打回当场补齐；`tool_end` 预览超 1,200 字符被截断时自动回查 `EvidenceStore` 完整脱敏 JSON 校验 `http_status` / `json_equals`。
+  - `task_checkpoint`（默认 `fold_exploration=true`）落盘后自动将前置已完成阶段的大块 REA / `result_read` 切片折叠为 `evidence_id` 引用。
+  - `_persist_run` 在 `messages` 未变化时启用 `skip_messages_update=True` 跳过整列多 MB `messages_json` 重写，并按单条不可变片段缓存增量编码。
+
+### 修复
+
+- **护栏与缓存精准度（[host/failure_guard.py](host/failure_guard.py)、[host/workflow_governor.py](host/workflow_governor.py)）**：
+  - `sandbox_fs` 改写脚本、`proxy_allocate_slot` 轮换出口、人工接管恢复及新一轮对话续跑时自动清理对应瞬态熔断，不再误拦正常调试与换 IP 重试。
+  - 页面签名扩展至前 80 个元素并纳入 `value`、`checked/selected/disabled/expanded`、全量文本/ARIA 摘要及滚动坐标；`PageDown`/`Arrow*`/`Tab` 等导航键豁免 `workflow_no_progress`；页面产生真实 DOM 进展时自动解除旧邮箱轮询锁定。
+  - 修复 `compute_sandbox_artifact_fingerprint` 在生产 `run_<hex>` ID 下双写 `run_run_` 前缀及 `browsers/<bid>` 目录错位，并禁止磁盘不可核验时发生 `"" == ""` 假缓存命中。
+- **并发与安全加固（[host/agent_orchestrator.py](host/agent_orchestrator.py)、[host/tool_dag.py](host/tool_dag.py)、[host/watchdog/policy.py](host/watchdog/policy.py)）**：
+  - `_estimate_message_tokens_cached` 签名纳入 UTF-8 字节长与 `tool_calls` 序列化长度，替换/弹出消息时主动驱逐旧键，防止字典地址复用碰撞；`_retain_result_async` 在事件循环预先快照脱敏密钥对，消除并发修改竞态。
+  - 修复 `ToolDagScheduler._kick()` 孤儿节点清理可达性及 `browser_drag` / `workflow_run_batch` 看门狗审批目标摘要。
+
+### 测试
+
+- 自动化验证合计 **1,061 项通过**：后端 CI `pytest` 968 passed、前端 Vitest 61 passed + TypeScript / Vite 生产构建 54 文件一致、桌面快捷键 32 passed、静态 Demo 57 文件构建、Ruff（`F,E9`）0 错误，以及容器真实 Camoucat 联调与本地桌面/移动端 E2E 回归全部通过。
+
 ## v1.8.8 · 2026-12-25
 
 **人机验证自动通过率与稳定性增强、浏览器指纹一致性诊断加固，以及运行引擎与工作流执行链路优化。**
