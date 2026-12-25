@@ -3,11 +3,99 @@
 from __future__ import annotations
 
 import re
+import time
 from typing import Any
 
 from .log_utils import log_exception
 from .orchestrator_models import ActiveRunState
 from .yescaptcha import YesCaptchaError
+
+
+_SAFE_CALLBACK_NAME_RE = re.compile(r"^[A-Za-z_$][A-Za-z0-9_$]*(?:\.[A-Za-z_$][A-Za-z0-9_$]*){0,3}$")
+_BLOCKED_CALLBACK_NAMES = frozenset(
+    {
+        "eval",
+        "function",
+        "asyncfunction",
+        "generatorfunction",
+        "settimeout",
+        "setinterval",
+        "setimmediate",
+        "requestanimationframe",
+        "queuemicrotask",
+        "open",
+        "openwindow",
+        "close",
+        "print",
+        "alert",
+        "confirm",
+        "prompt",
+        "postmessage",
+        "import",
+        "execscript",
+        "navigate",
+        "location",
+        "reload",
+        "assign",
+        "replace",
+        "document",
+        "write",
+        "writeln",
+        "execcommand",
+        "fetch",
+        "xmlhttprequest",
+        "sendbeacon",
+        "navigator",
+        "history",
+        "pushstate",
+        "replacestate",
+        "localstorage",
+        "sessionstorage",
+        "indexeddb",
+        "caches",
+        "crypto",
+        "console",
+        "call",
+        "apply",
+        "bind",
+        "constructor",
+        "__proto__",
+        "prototype",
+    }
+)
+
+
+def _callback_name_allowed(name: str) -> bool:
+    clean = (name or "").strip()
+    if not _SAFE_CALLBACK_NAME_RE.match(clean):
+        return False
+    parts = clean.lower().split(".")
+    return not any(part in _BLOCKED_CALLBACK_NAMES for part in parts)
+
+
+_CODE_STOPWORDS = {
+    "answer", "steps", "code", "enter", "input", "type", "click", "button", "text",
+    "field", "captcha", "image", "characters", "character", "into", "submit", "verify",
+    "verification", "shown", "below", "then", "with", "from", "that", "this", "your",
+}
+
+
+def extract_captcha_answer(raw: str) -> str:
+    """Extract a compact captcha code even when the model ignores the ANSWER: format."""
+    text = (raw or "").strip()
+    m = re.search(r"ANSWER:\s*[`'\"]*([A-Za-z0-9][A-Za-z0-9\s\-]{1,30}?)[`'\"]*(?:\n|$)", text, re.I)
+    if m:
+        cand = re.sub(r"[\s\-]", "", m.group(1))
+        if 3 <= len(cand) <= 10 and cand.lower() not in _CODE_STOPWORDS:
+            return cand
+    quoted = re.findall(r"[`'\"]([A-Za-z0-9]{3,10})[`'\"]", text)
+    mixed = re.findall(r"(?=[A-Za-z0-9]*[A-Za-z])(?=[A-Za-z0-9]*\d)[A-Za-z0-9]{3,10}", text)
+    all_tokens = [t for t in re.findall(r"\b[A-Za-z0-9]{3,10}\b", text) if t.lower() not in _CODE_STOPWORDS]
+    for pool in (quoted, mixed, all_tokens):
+        for cand in pool:
+            if cand.lower() not in _CODE_STOPWORDS:
+                return cand
+    return ""
 
 
 class CaptchaMixin:
@@ -74,6 +162,7 @@ class CaptchaMixin:
             "model": resp.raw_model or provider.get("model"),
             "provider": provider.get("name"),
             "answer": answer,
+            "code": extract_captcha_answer(answer),
             "image_size": f"{shot.get('width')}x{shot.get('height')}",
         }
 
@@ -92,7 +181,24 @@ class CaptchaMixin:
         if action in {"probe", "apply"}:
             payload: dict[str, Any] = {"session_id": sid, "action": action, "level": 1}
             if action == "apply" and isinstance(args.get("commands"), list):
-                payload["commands"] = args["commands"]
+                # Never forward model-supplied `allow_token_injection`; token injection is
+                # restricted to `_captcha_solve_external` below.
+                sanitized_cmds: list[dict[str, Any]] = []
+                for cmd in args["commands"]:
+                    if not isinstance(cmd, dict):
+                        return {
+                            "ok": False,
+                            "reason": "bad_commands",
+                            "message": "captcha_driver commands 中的每条命令必须是 JSON 对象。",
+                        }
+                    if str(cmd.get("action") or "").strip().lower() == "inject_token":
+                        return {
+                            "ok": False,
+                            "reason": "token_injection_forbidden",
+                            "message": "captcha_driver 不允许直接注入 token；请改用 captcha_solve_external 或点击交互动作。",
+                        }
+                    sanitized_cmds.append({k: v for k, v in cmd.items() if k != "allow_token_injection"})
+                payload["commands"] = sanitized_cmds
             try:
                 res = await self.docker_mgr.sandbox_rpc(
                     "POST", "browser/captcha-driver", json_body=payload, timeout=90.0
@@ -108,11 +214,47 @@ class CaptchaMixin:
         # non-interactive widget) needs only a click, so it must not be blocked by a missing
         # vision model. Only the grid/text paths below require one.
         provider = self.store.get_vision_provider(include_secret=True)
-        max_rounds = max(1, min(int(args.get("max_rounds") or 4), 8))
+        requested_rounds = int(args.get("max_rounds") or 8)
+        max_rounds = max(1, min(requested_rounds, 12))
+        auto_external = args.get("auto_external", True) is not False
+        grid_budget_sec = max(15.0, min(float(args.get("grid_time_budget_sec") or 60.0), 180.0))
+        started_at = time.monotonic()
+        external_attempted = False
         rounds: list[dict[str, Any]] = []
         routing: dict[str, Any] = {}
         page_url = ""
         last_kind = ""
+        applied_any = False
+        grid_rounds = 0
+
+        async def _try_external_fallback(reason: str) -> dict[str, Any] | None:
+            nonlocal external_attempted
+            if external_attempted or not auto_external:
+                return None
+            ext_kind = {
+                "recaptcha_anchor": "recaptcha_v2",
+                "recaptcha_grid": "recaptcha_v2",
+                "recaptcha_challenge": "recaptcha_v2",
+                "hcaptcha": "hcaptcha",
+                "hcaptcha_challenge": "hcaptcha",
+                "turnstile": "turnstile",
+            }.get(last_kind, "recaptcha_v2")
+            try:
+                client = self.yescaptcha_client()
+            except Exception:
+                return None
+            if not client.configured:
+                return None
+            external_attempted = True
+            ext = await self._captcha_solve_external(run, sid, {"kind": ext_kind, "inject": True})
+            if ext.get("injected"):
+                ext["ok"] = True
+                ext["solved"] = False
+                ext["widget_cleared"] = False
+            ext["fallback_from"] = reason
+            ext["local_rounds"] = len(rounds)
+            return ext
+
         for round_no in range(1, max_rounds + 1):
             try:
                 state = await self.docker_mgr.sandbox_rpc(
@@ -127,6 +269,21 @@ class CaptchaMixin:
             page_url = page_url or str(state.get("url") or "")
             kind = str(state.get("kind") or "none")
             if kind == "none":
+                if not applied_any and not state.get("response_filled"):
+                    rounds.append({"round": round_no, "kind": kind, "result": "widget not detected"})
+                    return {
+                        "ok": False,
+                        "solved": False,
+                        "reason": "widget_not_detected",
+                        "rounds": rounds,
+                        "routing": routing,
+                        "sitekey": str(state.get("sitekey") or ""),
+                        "message": (
+                            "驱动在当前页面未探测到可见的验证 iframe/控件（可能为隐藏/托管挑战、已勾选后跳转，"
+                            "或 iframe 嵌套在特殊结构中）。请勿直接判定已通过：可尝试 captcha_solve_external"
+                            "（传入 website_url 和 website_key），或用 vision_solve_captcha 查看整页截图确认。"
+                        ),
+                    }
                 rounds.append({"round": round_no, "kind": kind, "result": "challenge gone"})
                 # Remember the kind that actually cleared, not the now-empty probe, so the
                 # next visit on this host can take the shortcut.
@@ -136,26 +293,102 @@ class CaptchaMixin:
             last_kind = kind
             tiles = state.get("tiles") or []
             shot = state.get("shot") or {}
+            if kind == "hcaptcha_challenge":
+                fallback = await _try_external_fallback("hcaptcha_interactive_overlay")
+                if fallback is not None:
+                    return fallback
+                self._record_captcha_outcome(page_url, kind, ok=False)
+                return {
+                    "ok": False,
+                    "solved": False,
+                    "reason": "hcaptcha_overlay_needs_external",
+                    "rounds": rounds,
+                    "routing": routing,
+                    "sitekey": str(state.get("sitekey") or ""),
+                    "message": (
+                        "hCaptcha 已弹出交互挑战层。本地驱动无法直接点选该弹层，请调用 "
+                        "captcha_solve_external(kind='hcaptcha', inject=True)，完成后点击页面 Submit 按钮验证。"
+                    ),
+                }
+            if applied_any and kind == "hcaptcha":
+                # Checkbox click opened a popup that intercepts pointer events on the checkbox
+                # itself; do not click the checkbox again in pure-local mode.
+                fallback = await _try_external_fallback("hcaptcha_popup_blocking_checkbox")
+                if fallback is not None:
+                    return fallback
+                self._record_captcha_outcome(page_url, kind, ok=False)
+                return {
+                    "ok": False,
+                    "solved": False,
+                    "reason": "hcaptcha_popup_blocking_checkbox",
+                    "rounds": rounds,
+                    "routing": routing,
+                    "sitekey": str(state.get("sitekey") or ""),
+                    "message": (
+                        "已点击 hCaptcha 复选框，但弹出的交互挑战层阻挡了原复选框，纯本地模式无法继续点选。"
+                        "建议启用 YesCaptcha（captcha_solve_external(kind='hcaptcha')）或人工接管。"
+                    ),
+                }
+            # If an external token was injected or a widget already reported checked,
+            # but its iframe is still present on screen, do NOT blindly press Enter (that
+            # could submit the wrong form or re-trigger the widget). Report cleanly so the
+            # model can submit the actual form and re-snapshot.
+            if kind in ("recaptcha_anchor", "hcaptcha", "turnstile") and (
+                state.get("response_filled") or state.get("checked")
+            ):
+                return {
+                    "ok": False,
+                    "solved": False,
+                    "widget_cleared": False,
+                    "reason": "widget_checked_awaiting_submit",
+                    "rounds": rounds,
+                    "routing": routing,
+                    "message": f"{kind} 已完成勾选/token 已写入（response_filled={bool(state.get('response_filled'))}, checked={bool(state.get('checked'))}），但验证框仍在页面。请点击页面的注册/登录/提交按钮，然后重新 browser_snapshot 确认已放行，不要重复点击复选框。",
+                }
             # Ask the site memory which path this host usually serves, then let the live probe
             # override it: a driver that just reported `turnstile` is authoritative even if
             # history said `grid`.
             decision = self._decide_captcha_route(page_url, kind)
             routing = decision
             if decision.get("path") == "direct":
-                commands = [
-                    {
-                        "action": "click_anchor" if kind == "recaptcha_anchor" else "click_point",
-                        "x": 28,
-                        "y": 28,
-                    }
-                ]
+                click_action = {
+                    "recaptcha_anchor": "click_anchor",
+                    "turnstile": "click_turnstile",
+                    "hcaptcha": "click_hcaptcha",
+                }.get(kind, "click_anchor")
+                commands = [{"action": click_action}, {"action": "wait", "ms": 1800}]
                 kind_note = f"fast path: clicked {kind} without vision"
             elif kind == "recaptcha_anchor" or kind in {"hcaptcha", "turnstile"}:
                 # Direct kinds reached here only when history disagreed; still avoid vision.
-                commands = [{"action": "click_anchor" if kind == "recaptcha_anchor" else "click_point", "x": 28, "y": 28}]
+                click_action = {
+                    "recaptcha_anchor": "click_anchor",
+                    "turnstile": "click_turnstile",
+                    "hcaptcha": "click_hcaptcha",
+                }[kind]
+                commands = [{"action": click_action}, {"action": "wait", "ms": 1800}]
                 kind_note = "clicked the checkbox anchor"
+            elif tiles and any(t.get("loading") for t in tiles):
+                commands = [{"action": "wait", "ms": 1800}]
+                kind_note = "tiles still refreshing; waiting before vision pick"
             elif tiles:
+                grid_rounds += 1
+                if grid_rounds > 8 or (time.monotonic() - started_at) > grid_budget_sec:
+                    fallback = await _try_external_fallback("grid_round_limit")
+                    if fallback is not None:
+                        return fallback
+                    self._record_captcha_outcome(page_url, kind, ok=False)
+                    return {
+                        "ok": False,
+                        "solved": False,
+                        "reason": "grid_round_limit",
+                        "rounds": rounds,
+                        "routing": routing,
+                        "message": "宫格动态替换轮次过多仍未收敛，建议改用 captcha_solve_external(kind='recaptcha_v2') 或人工接管。",
+                    }
                 if not provider:
+                    fallback = await _try_external_fallback("no_vision_provider")
+                    if fallback is not None:
+                        return fallback
                     return {
                         "ok": False,
                         "reason": "no_vision_provider",
@@ -167,23 +400,70 @@ class CaptchaMixin:
                     provider, instruction=str(state.get("instruction") or ""), state=state
                 )
                 if not picked.get("ok"):
+                    fallback = await _try_external_fallback(str(picked.get("reason") or "vision_failed"))
+                    if fallback is not None:
+                        return fallback
                     rounds.append({"round": round_no, "kind": kind, "result": picked})
                     self._record_captcha_outcome(page_url, kind, ok=False)
                     return {"ok": False, "reason": picked.get("reason"), "rounds": rounds, "routing": routing}
-                indices = picked["tiles"]
-                commands = [{"action": "click_tile", "index": i} for i in indices] + [{"action": "click_submit"}]
-                kind_note = f"clicked tiles {indices} and submitted"
+                selected_set = {int(t["index"]) for t in tiles if t.get("selected")}
+                indices = [i for i in picked["tiles"] if i not in selected_set]
+                if indices:
+                    # Never submit in the same batch as tile clicks: dynamic tiles replace
+                    # themselves asynchronously and must be re-probed/re-picked first.
+                    commands = [{"action": "click_tile", "index": i} for i in indices] + [
+                        {"action": "wait", "ms": 2800}
+                    ]
+                    kind_note = f"clicked tiles {indices}; waiting for dynamic tile refresh"
+                else:
+                    commands = [{"action": "click_submit"}, {"action": "wait", "ms": 2800}]
+                    kind_note = f"no unselected matching tiles (already selected={sorted(selected_set)}); clicked submit"
             else:
-                rounds.append({"round": round_no, "kind": kind, "result": "challenge without tiles; needs manual read"})
-                self._record_captcha_outcome(page_url, kind, ok=False)
-                return {
-                    "ok": False,
-                    "reason": "unstructured_challenge",
-                    "rounds": rounds,
-                    "routing": routing,
-                    "grid": f"{shot.get('width')}x{shot.get('height')} px" if shot else "",
-                    "message": "该挑战没有可点选的图块（可能是滑块或文字题），请改用 vision_solve_captcha 或 browser_wait_for_human。",
-                }
+                if kind in {"recaptcha_challenge", "recaptcha_grid"} and provider and shot.get("image_b64"):
+                    grid_rounds += 1
+                    if grid_rounds > 8:
+                        self._record_captcha_outcome(page_url, kind, ok=False)
+                        return {
+                            "ok": False,
+                            "solved": False,
+                            "reason": "grid_round_limit",
+                            "rounds": rounds,
+                            "routing": routing,
+                            "message": "宫格动态替换轮次过多仍未收敛，建议改用 captcha_solve_external(kind='recaptcha_v2') 或人工接管。",
+                        }
+                    picked = await self._vision_pick_tiles(
+                        provider, instruction=str(state.get("instruction") or ""), state=state
+                    )
+                    if not picked.get("ok"):
+                        fallback = await _try_external_fallback(str(picked.get("reason") or "vision_failed"))
+                        if fallback is not None:
+                            return fallback
+                        rounds.append({"round": round_no, "kind": kind, "result": picked})
+                        self._record_captcha_outcome(page_url, kind, ok=False)
+                        return {"ok": False, "reason": picked.get("reason"), "rounds": rounds, "routing": routing}
+                    indices = picked["tiles"]
+                    if indices:
+                        commands = [{"action": "click_tile", "index": i} for i in indices] + [
+                            {"action": "wait", "ms": 2800}
+                        ]
+                        kind_note = f"clicked tiles {indices} (frame box fallback)"
+                    else:
+                        commands = [{"action": "click_submit"}, {"action": "wait", "ms": 2800}]
+                        kind_note = "vision found no remaining matching tiles; clicked submit"
+                else:
+                    fallback = await _try_external_fallback("unstructured_challenge")
+                    if fallback is not None:
+                        return fallback
+                    rounds.append({"round": round_no, "kind": kind, "result": "challenge without tiles; needs manual read"})
+                    self._record_captcha_outcome(page_url, kind, ok=False)
+                    return {
+                        "ok": False,
+                        "reason": "unstructured_challenge",
+                        "rounds": rounds,
+                        "routing": routing,
+                        "grid": f"{shot.get('width')}x{shot.get('height')} px" if shot else "",
+                        "message": "该挑战没有可点选的图块（可能是滑块或文字题），请改用 vision_solve_captcha 或 browser_wait_for_human。",
+                    }
 
             try:
                 applied = await self.docker_mgr.sandbox_rpc(
@@ -194,6 +474,7 @@ class CaptchaMixin:
             except Exception as exc:
                 self._record_captcha_outcome(page_url, kind, ok=False)
                 return {"ok": False, "reason": "driver_error", "message": str(exc)[:400], "rounds": rounds, "routing": routing}
+            applied_any = True
             rounds.append(
                 {
                     "round": round_no,
@@ -204,10 +485,21 @@ class CaptchaMixin:
                     "state_after": (applied.get("state") or {}).get("kind"),
                 }
             )
-            if not applied.get("ok"):
+            after_state = applied.get("state") or {}
+            if after_state.get("kind") == "none":
+                self._record_captcha_outcome(page_url, kind, ok=True)
+                return {"ok": True, "solved": True, "rounds": rounds, "routing": routing}
+            if not applied.get("ok") or after_state.get("kind") == "hcaptcha_challenge":
+                fallback = await _try_external_fallback("local_command_failed")
+                if fallback is not None:
+                    return fallback
                 self._record_captcha_outcome(page_url, kind, ok=False)
-                return {"ok": False, "reason": "command_failed", "rounds": rounds, "routing": routing}
+                if not applied.get("ok"):
+                    return {"ok": False, "reason": "command_failed", "rounds": rounds, "routing": routing}
 
+        fallback = await _try_external_fallback("max_rounds")
+        if fallback is not None:
+            return fallback
         return {
             "ok": False,
             "reason": "max_rounds",
@@ -223,6 +515,15 @@ class CaptchaMixin:
         re-snapshot and let the site itself accept or reject it.
         """
         kind = str(args.get("kind") or "").strip().lower()
+        callback_name = str(args.get("callback_name") or "").strip()
+        if callback_name and not _callback_name_allowed(callback_name):
+            return {
+                "ok": False,
+                "reason": "invalid_callback_name",
+                "injected": False,
+                "message": "callback_name 必须是合法的普通 JS 函数名（如 onCaptchaSuccess），不能包含表达式或原生危险函数。",
+            }
+
         try:
             client = self.yescaptcha_client()
         except YesCaptchaError as exc:
@@ -276,6 +577,13 @@ class CaptchaMixin:
         inject = bool(args.get("inject", True))
         if not inject:
             return {**solved, "provider": "yescaptcha", "injected": False}
+        inject_cmd: dict[str, Any] = {
+            "action": "inject_token",
+            "token": solved.get("token", ""),
+            "kind": kind,
+        }
+        if callback_name:
+            inject_cmd["callback_name"] = callback_name
         try:
             applied = await self.docker_mgr.sandbox_rpc(
                 "POST",
@@ -283,8 +591,9 @@ class CaptchaMixin:
                 json_body={
                     "session_id": sid,
                     "action": "apply",
-                    "commands": [{"action": "inject_token", "token": solved.get("token", ""), "kind": kind}],
+                    "commands": [inject_cmd],
                     "level": 1,
+                    "allow_token_injection": True,
                 },
                 timeout=90.0,
             )
@@ -349,13 +658,16 @@ class CaptchaMixin:
             return {"ok": False, "reason": "no_grid_image", "message": "驱动未返回裁切图块截图"}
         tiles = state.get("tiles") or []
         listing = "\n".join(
-            f"- tile {t['index']}: row {t['row']}, col {t['col']}" for t in tiles
+            f"- tile {t['index']}: row {t['row']}, col {t['col']}"
+            + (" [ALREADY SELECTED — do NOT select again]" if t.get("selected") else "")
+            for t in tiles
         )
         system_prompt = (
             "You are the vision assistant of an authorized browser-automation workbench. "
             "You are shown a cropped screenshot of a verification challenge grid. Decide which "
-            "tiles satisfy the instruction, reading the image left-to-right, top-to-bottom. "
-            "Answer with tile indices only, in the exact format requested."
+            "UNSELECTED tiles still satisfy the instruction, reading left-to-right, top-to-bottom. "
+            "Tiles marked [ALREADY SELECTED] are already ticked — never include them in your list; "
+            "if all matching tiles are already selected, reply TILES: none."
         )
         user_prompt = (
             f"Challenge instruction: {instruction or '(not readable; infer from the image)'}\n"
@@ -377,7 +689,7 @@ class CaptchaMixin:
         match = re.search(r"TILES:\s*([0-9][0-9,\s]*)", text, re.I)
         if not match:
             if re.search(r"TILES:\s*none", text, re.I):
-                return {"ok": False, "reason": "vision_says_none", "raw": text[:300]}
+                return {"ok": True, "tiles": [], "none": True, "raw": text[:300]}
             return {"ok": False, "reason": "unparsable_answer", "raw": text[:300]}
         indices = sorted({int(x) for x in re.findall(r"\d+", match.group(1))})
         valid = {int(t["index"]) for t in tiles}

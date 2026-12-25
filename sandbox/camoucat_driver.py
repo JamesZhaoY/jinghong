@@ -4,14 +4,17 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import ctypes
 import gc
 import hashlib
 import json
 import math
 import os
+import random
 import re
 import shutil
 import signal
+import sys
 import tempfile
 import time
 from contextlib import asynccontextmanager
@@ -24,13 +27,43 @@ from camoucat.async_api import AsyncCamoucat
 from camoucat.browser_pin import load_pin
 from camoucat.pkgman import camoucat_path
 try:
+    from camoucat.fingerprints import Screen as _CamouScreen
+except Exception:
+    _CamouScreen = None
+try:
     from camoucat.__version__ import CONSTRAINTS as _CAMOU_CONSTRAINTS
 except Exception:
     _CAMOU_CONSTRAINTS = None
 _BROWSER_ENGINE = "camoucat"
 from playwright.async_api import Browser, BrowserContext, Page, Request, Response
 
+from .browser_fingerprint import (
+    FINGERPRINT_SELF_CHECK_JS,
+    check_fonts_for_os,
+    derive_profile_noise_seed,
+    evaluate_fingerprint_diagnostics,
+    extract_pinnable_fingerprint,
+    normalize_geolocation_origins,
+    resolve_locale_and_timezone,
+)
 from .log_utils import log_exception
+
+
+def _mask_proxy_url(raw: str) -> str:
+    text = str(raw or "").strip()
+    if not text:
+        return ""
+    try:
+        parsed = urlsplit(text)
+        if not parsed.scheme or not parsed.hostname:
+            return "<configured>"
+        host = parsed.hostname
+        if ":" in host and not host.startswith("["):
+            host = f"[{host}]"
+        port = f":{parsed.port}" if parsed.port else ""
+        return f"{parsed.scheme.lower()}://{host}{port}"
+    except Exception:
+        return "<configured>"
 
 
 def _jpeg_size(raw: bytes) -> tuple[int, int]:
@@ -527,18 +560,26 @@ class LiveArtifactCollector:
             post_data_obj = None
 
         body_bytes = b""
-        if resp.status not in (204, 301, 302, 303, 304, 307, 308):
+        ct_low = content_type.lower().strip()
+        skip_heavy_body = ct_low.startswith(("image/", "font/", "audio/", "video/"))
+        if not skip_heavy_body and resp.status not in (204, 301, 302, 303, 304, 307, 308):
             try:
                 body_bytes = await asyncio.wait_for(resp.body(), timeout=8.0)
             except Exception:
                 body_bytes = b""
 
+        declared_size = len(body_bytes)
+        if skip_heavy_body:
+            try:
+                declared_size = max(0, int(resp_headers_dict.get("content-length") or 0))
+            except (TypeError, ValueError):
+                declared_size = 0
+
         content_obj: dict[str, Any] = {
-            "size": len(body_bytes),
+            "size": declared_size,
             "mimeType": content_type or "application/octet-stream",
         }
         if body_bytes and len(body_bytes) <= 2 * 1024 * 1024:
-            ct_low = content_type.lower()
             if any(t in ct_low for t in ("json", "text", "javascript", "xml", "html", "urlencoded", "graphql")):
                 content_obj["text"] = body_bytes.decode("utf-8", errors="replace")
             else:
@@ -579,14 +620,18 @@ class LiveArtifactCollector:
         if len(self.entries) < 5000:
             self.entries.append(entry)
 
-        # Save static JS / SourceMap / WASM artifacts for REA static analysis
+        # Save static JS / SourceMap / WASM artifacts for REA static analysis off the event loop
         if body_bytes and len(body_bytes) <= 15 * 1024 * 1024 and 200 <= resp.status < 300:
             rel_asset = _safe_rel_asset_path(req.url, content_type)
             if rel_asset is not None:
                 dest = resolve_sandbox_path(self.bundle_dir / rel_asset)
-                dest.parent.mkdir(parents=True, exist_ok=True)
-                dest.write_bytes(body_bytes)
-                sha256 = hashlib.sha256(body_bytes).hexdigest()
+
+                def _write_asset() -> str:
+                    dest.parent.mkdir(parents=True, exist_ok=True)
+                    dest.write_bytes(body_bytes)
+                    return hashlib.sha256(body_bytes).hexdigest()
+
+                sha256 = await asyncio.to_thread(_write_asset)
                 rel_str = str(dest.relative_to(self.bundle_dir))
                 self.saved_assets[rel_str] = {
                     "relative_path": rel_str,
@@ -602,10 +647,8 @@ class LiveArtifactCollector:
         if self._tasks:
             await asyncio.wait(list(self._tasks), timeout=3.0)
 
-        # Ensure artifact dirs still exist if an earlier completed turn auto-cleaned intermediates.
-        self.base_dir.mkdir(parents=True, exist_ok=True)
-        self.bundle_dir.mkdir(parents=True, exist_ok=True)
-
+        entries_snap = list(self.entries)
+        assets_snap = list(self.saved_assets.values())
         har_doc = {
             "log": {
                 "version": "1.2",
@@ -618,26 +661,31 @@ class LiveArtifactCollector:
                         "pageTimings": {"onContentLoad": -1, "onLoad": -1},
                     }
                 ],
-                "entries": list(self.entries),
+                "entries": entries_snap,
             }
         }
-        har_tmp = self.har_path.with_suffix(".har.tmp")
-        har_tmp.write_text(json.dumps(har_doc, ensure_ascii=False), encoding="utf-8")
-        har_tmp.replace(self.har_path)
-
-        # Ensure package.json exists in web_bundle if empty/flat so REA JS directory analyzer has clean root metadata
         manifest_doc = {
             "capture_id": self.capture_id,
             "updated_at": _iso_now(),
             "har_path": str(self.har_path),
             "bundle_dir": str(self.bundle_dir),
-            "entry_count": len(self.entries),
-            "asset_count": len(self.saved_assets),
-            "assets": list(self.saved_assets.values()),
+            "entry_count": len(entries_snap),
+            "asset_count": len(assets_snap),
+            "assets": assets_snap,
         }
-        m_tmp = self.manifest_path.with_suffix(".json.tmp")
-        m_tmp.write_text(json.dumps(manifest_doc, ensure_ascii=False, indent=2), encoding="utf-8")
-        m_tmp.replace(self.manifest_path)
+
+        def _write_files() -> None:
+            # Ensure artifact dirs still exist if an earlier completed turn auto-cleaned intermediates.
+            self.base_dir.mkdir(parents=True, exist_ok=True)
+            self.bundle_dir.mkdir(parents=True, exist_ok=True)
+            har_tmp = self.har_path.with_suffix(".har.tmp")
+            har_tmp.write_text(json.dumps(har_doc, ensure_ascii=False), encoding="utf-8")
+            har_tmp.replace(self.har_path)
+            m_tmp = self.manifest_path.with_suffix(".json.tmp")
+            m_tmp.write_text(json.dumps(manifest_doc, ensure_ascii=False, indent=2), encoding="utf-8")
+            m_tmp.replace(self.manifest_path)
+
+        await asyncio.to_thread(_write_files)
         return manifest_doc
 
     def search_network(
@@ -890,6 +938,7 @@ _ALLOWED_FINGERPRINT_KEYS: frozenset[str] = frozenset(
         "webgl_config",
         "cpu",
         "fonts",
+        "geolocation_origins",
         "block_webrtc",
         "block_webgl",
         "block_images",
@@ -1042,6 +1091,8 @@ def _validate_fingerprint_options(raw: Any) -> dict[str, Any]:
         ):
             raise ValueError(f"fingerprint.fonts 必须是最多 {_MAX_OVERRIDE_ENTRIES} 个字体名称的字符串数组")
         cleaned["fonts"] = [f.strip() for f in fonts]
+    if "geolocation_origins" in raw and raw["geolocation_origins"] is not None:
+        cleaned["geolocation_origins"] = normalize_geolocation_origins(raw["geolocation_origins"])
     for bkey in (
         "block_webrtc",
         "block_webgl",
@@ -1097,6 +1148,209 @@ def _parse_screen_res(raw: str) -> tuple[int, int, int]:
     if not m:
         return 1440, 900, 24
     return int(m.group(1)), int(m.group(2)), int(m.group(3) or 24)
+
+
+class _XWindowAttributes(ctypes.Structure):
+    _fields_ = [
+        ("x", ctypes.c_int),
+        ("y", ctypes.c_int),
+        ("width", ctypes.c_int),
+        ("height", ctypes.c_int),
+        ("border_width", ctypes.c_int),
+        ("depth", ctypes.c_int),
+        ("visual", ctypes.c_void_p),
+        ("root", ctypes.c_ulong),
+        ("c_class", ctypes.c_int),
+        ("bit_gravity", ctypes.c_int),
+        ("win_gravity", ctypes.c_int),
+        ("backing_store", ctypes.c_int),
+        ("backing_planes", ctypes.c_ulong),
+        ("backing_pixel", ctypes.c_ulong),
+        ("save_under", ctypes.c_int),
+        ("colormap", ctypes.c_ulong),
+        ("map_installed", ctypes.c_int),
+        ("map_state", ctypes.c_int),
+        ("all_event_masks", ctypes.c_long),
+        ("your_event_mask", ctypes.c_long),
+        ("do_not_propagate_mask", ctypes.c_long),
+        ("override_redirect", ctypes.c_int),
+        ("screen", ctypes.c_void_p),
+    ]
+
+
+class _XClientMessageEvent(ctypes.Structure):
+    _fields_ = [
+        ("type", ctypes.c_int),
+        ("serial", ctypes.c_ulong),
+        ("send_event", ctypes.c_int),
+        ("display", ctypes.c_void_p),
+        ("window", ctypes.c_ulong),
+        ("message_type", ctypes.c_ulong),
+        ("format", ctypes.c_int),
+        ("data", ctypes.c_long * 5),
+    ]
+
+
+_EXACT_CAMOU_SCREENS: frozenset[tuple[int, int]] = frozenset(
+    {
+        (1280, 720),
+        (1366, 768),
+        (1440, 900),
+        (1600, 900),
+        (1680, 1050),
+        (1920, 1080),
+        (2560, 1440),
+    }
+)
+
+
+def _snap_browser_window_to_display(display_str: str) -> int:
+    """Ensure mapped top-level browser windows on `display_str` sit flush at `(0, 0, root_w, root_h)`.
+
+    Sends EWMH `_NET_MOVERESIZE_WINDOW` to the window manager (Fluxbox) for managed client windows
+    and aligns their frame to `(0, 0, root_w, root_h)` so Camoucat's initial `screenX`/`screenY`
+    or post-map resize can never push borders off the virtual display. Best-effort and silent on
+    non-Linux hosts.
+    """
+    if sys.platform != "linux" or not display_str:
+        return 0
+    try:
+        libx11 = ctypes.CDLL("libX11.so.6")
+        libx11.XOpenDisplay.argtypes = [ctypes.c_char_p]
+        libx11.XOpenDisplay.restype = ctypes.c_void_p
+        libx11.XCloseDisplay.argtypes = [ctypes.c_void_p]
+        libx11.XDefaultRootWindow.argtypes = [ctypes.c_void_p]
+        libx11.XDefaultRootWindow.restype = ctypes.c_ulong
+        libx11.XInternAtom.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_int]
+        libx11.XInternAtom.restype = ctypes.c_ulong
+        libx11.XSendEvent.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_ulong,
+            ctypes.c_int,
+            ctypes.c_long,
+            ctypes.c_void_p,
+        ]
+        libx11.XGetWindowAttributes.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_ulong,
+            ctypes.POINTER(_XWindowAttributes),
+        ]
+        libx11.XQueryTree.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_ulong,
+            ctypes.POINTER(ctypes.c_ulong),
+            ctypes.POINTER(ctypes.c_ulong),
+            ctypes.POINTER(ctypes.POINTER(ctypes.c_ulong)),
+            ctypes.POINTER(ctypes.c_uint),
+        ]
+        libx11.XMoveResizeWindow.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_ulong,
+            ctypes.c_int,
+            ctypes.c_int,
+            ctypes.c_uint,
+            ctypes.c_uint,
+        ]
+        libx11.XSync.argtypes = [ctypes.c_void_p, ctypes.c_int]
+        libx11.XFree.argtypes = [ctypes.c_void_p]
+
+        dpy = libx11.XOpenDisplay(display_str.encode("utf-8"))
+        if not dpy:
+            return 0
+        snapped = 0
+        try:
+            root = libx11.XDefaultRootWindow(dpy)
+            rattr = _XWindowAttributes()
+            if not libx11.XGetWindowAttributes(dpy, root, ctypes.byref(rattr)):
+                return 0
+            root_w, root_h = int(rattr.width), int(rattr.height)
+            if root_w < 320 or root_h < 240:
+                return 0
+            atom_mr = libx11.XInternAtom(dpy, b"_NET_MOVERESIZE_WINDOW", 0)
+
+            def _send_ewmh_moveresize(client_win: int) -> None:
+                if not atom_mr:
+                    return
+                ev = _XClientMessageEvent()
+                ev.type = 33  # ClientMessage
+                ev.window = client_win
+                ev.message_type = atom_mr
+                ev.format = 32
+                # StaticGravity(10) | X | Y | W | H | Source=2(pager)
+                ev.data[0] = 10 | (1 << 8) | (1 << 9) | (1 << 10) | (1 << 11) | (2 << 12)
+                ev.data[1] = 0
+                ev.data[2] = 0
+                ev.data[3] = root_w
+                ev.data[4] = root_h
+                # SubstructureRedirectMask | SubstructureNotifyMask
+                libx11.XSendEvent(dpy, root, 0, (1 << 20) | (1 << 19), ctypes.byref(ev))
+
+            r_out = ctypes.c_ulong()
+            p_out = ctypes.c_ulong()
+            children = ctypes.POINTER(ctypes.c_ulong)()
+            n_children = ctypes.c_uint(0)
+            if not libx11.XQueryTree(
+                dpy, root, ctypes.byref(r_out), ctypes.byref(p_out), ctypes.byref(children), ctypes.byref(n_children)
+            ):
+                return 0
+            try:
+                for i in range(n_children.value):
+                    win = children[i]
+                    attr = _XWindowAttributes()
+                    if not libx11.XGetWindowAttributes(dpy, win, ctypes.byref(attr)):
+                        continue
+                    # IsViewable == 2; skip tiny helper/tooltip/popup windows.
+                    if attr.map_state != 2 or attr.width < 300 or attr.height < 200:
+                        continue
+                    needs_snap = attr.x != 0 or attr.y != 0 or attr.width != root_w or attr.height != root_h
+                    if attr.override_redirect == 0:
+                        if needs_snap:
+                            _send_ewmh_moveresize(win)
+                            libx11.XMoveResizeWindow(dpy, win, 0, 0, root_w, root_h)
+                            snapped += 1
+                    else:
+                        # Fluxbox reparenting frame carries override_redirect=1; send EWMH
+                        # _NET_MOVERESIZE_WINDOW for managed client children and align the frame.
+                        r2 = ctypes.c_ulong()
+                        p2 = ctypes.c_ulong()
+                        ch2 = ctypes.POINTER(ctypes.c_ulong)()
+                        n2 = ctypes.c_uint(0)
+                        if libx11.XQueryTree(
+                            dpy, win, ctypes.byref(r2), ctypes.byref(p2), ctypes.byref(ch2), ctypes.byref(n2)
+                        ):
+                            try:
+                                child_snapped = False
+                                for j in range(n2.value):
+                                    cwin = ch2[j]
+                                    cattr = _XWindowAttributes()
+                                    if not libx11.XGetWindowAttributes(dpy, cwin, ctypes.byref(cattr)):
+                                        continue
+                                    if (
+                                        cattr.map_state == 2
+                                        and cattr.override_redirect == 0
+                                        and cattr.width >= 300
+                                        and cattr.height >= 200
+                                        and (needs_snap or cattr.width != root_w or cattr.height != root_h)
+                                    ):
+                                        _send_ewmh_moveresize(cwin)
+                                        libx11.XMoveResizeWindow(dpy, cwin, 0, 0, root_w, root_h)
+                                        child_snapped = True
+                                if child_snapped or needs_snap:
+                                    libx11.XMoveResizeWindow(dpy, win, 0, 0, root_w, root_h)
+                                    snapped += 1
+                            finally:
+                                if ch2:
+                                    libx11.XFree(ch2)
+            finally:
+                if children:
+                    libx11.XFree(children)
+            if snapped:
+                libx11.XSync(dpy, 0)
+        finally:
+            libx11.XCloseDisplay(dpy)
+        return snapped
+    except Exception:
+        return 0
 
 
 class _SessionDisplay:
@@ -1211,10 +1465,9 @@ class _SessionDisplay:
                 "-xkb",
                 "-noxdamage",
                 "-wait",
-                "5",
+                "16",
                 "-defer",
-                "5",
-                "-nonap",
+                "16",
                 "-nobell",
                 "-nodpms",
                 "-noscr",
@@ -1453,24 +1706,32 @@ class CamoucatManager:
             )
         return out
 
-    async def _collect_tab_summaries(self) -> list[dict[str, Any]]:
+    async def _collect_tab_summaries(self, *, skip_title_tids: set[str] | None = None) -> list[dict[str, Any]]:
         live = self._sync_tabs()
+        skip = skip_title_tids or set()
+
+        async def _fetch_title(tid: str, p: Page) -> str:
+            cached = self._tab_titles.get(tid, "")
+            if tid in skip and cached:
+                return cached
+            try:
+                t_val = await asyncio.wait_for(p.title(), timeout=0.45)
+                if isinstance(t_val, str):
+                    self._tab_titles[tid] = t_val
+                    if tid == self._active_tab_id:
+                        self._last_title = t_val
+                    return t_val
+            except Exception:
+                pass
+            return cached
+
+        titles = await asyncio.gather(*(_fetch_title(tid, p) for tid, p in live)) if live else []
         out: list[dict[str, Any]] = []
-        for idx, (tid, p) in enumerate(live, start=1):
+        for idx, ((tid, p), title) in enumerate(zip(live, titles), start=1):
             try:
                 u = str(p.url or "")
             except Exception:
                 u = ""
-            title = self._tab_titles.get(tid, "")
-            try:
-                t_val = await asyncio.wait_for(p.title(), timeout=1.5)
-                if isinstance(t_val, str):
-                    title = t_val
-                    self._tab_titles[tid] = title
-                    if tid == self._active_tab_id:
-                        self._last_title = title
-            except Exception:
-                pass
             out.append(
                 {
                     "tab_id": tid,
@@ -1485,6 +1746,11 @@ class CamoucatManager:
     def status(self) -> dict[str, Any]:
         tabs = self._tab_summaries_sync()
         running = self._page is not None and not self._page.is_closed()
+        cfg = self._current_config or {}
+        diag = cfg.get("fingerprint_diagnostics") if isinstance(cfg.get("fingerprint_diagnostics"), dict) else {}
+        public_cfg = dict(cfg)
+        if "proxy_url" in public_cfg:
+            public_cfg["proxy_url"] = _mask_proxy_url(str(public_cfg.get("proxy_url") or ""))
         return {
             "session_id": self.session_id,
             "run_id": self.run_id,
@@ -1497,12 +1763,19 @@ class CamoucatManager:
             "active_tab_id": self._active_tab_id if running else "",
             "tab_count": len(tabs) if running else 0,
             "tabs": tabs if running else [],
-            "screen_resolution": str(self._current_config.get("screen_resolution") or self.display.screen_resolution),
+            "screen_resolution": str(cfg.get("screen_resolution") or self.display.screen_resolution),
+            "window_size": list(cfg["window"]) if isinstance(cfg.get("window"), list) else None,
+            "screen_size": list(cfg["screen_size"]) if isinstance(cfg.get("screen_size"), list) else None,
+            "fingerprint_status": str(diag.get("fingerprint_status") or ("unknown" if running else "")),
+            "mismatch_fields": list(diag.get("mismatch_fields") or []),
+            "geo_source": str(cfg.get("geo_source") or diag.get("geo_source") or ""),
+            "profile_id": str(cfg.get("profile_id") or ""),
+            "fingerprint_diagnostics": diag if running and diag else None,
             "capture_id": self._collector.capture_id if self._collector else "",
             "har_entries": len(self._collector.entries) if self._collector else 0,
             "bundle_assets": len(self._collector.saved_assets) if self._collector else 0,
             "last_active_at": self.last_active_at,
-            "config": self._current_config,
+            "config": public_cfg,
         }
 
     async def start_or_reset_session(
@@ -1563,6 +1836,7 @@ class CamoucatManager:
                         self.run_id = normalize_session_id(task_id)
                     if browser_id:
                         self.browser_id = normalize_browser_subdir(browser_id) or "default"
+                    await asyncio.to_thread(_snap_browser_window_to_display, self.display.display_str)
                     tabs = await self._collect_tab_summaries()
                     st = self.status()
                     st["tabs"] = tabs
@@ -1575,18 +1849,27 @@ class CamoucatManager:
                 raise RuntimeError("Camoucat 浏览器尚未初始化，请先在「系统设置 → 版本与环境」点击安装或修复。")
             await self._close_unlocked()
             target_os = str(fp.get("os") or "windows")
-            win_list = fp.get("window") or [1440, 900]
+            base_w, base_h, _ = _parse_screen_res(os.environ.get("SCREEN_RES", "1440x900x24"))
+            win_list = fp.get("window") or [base_w, base_h]
             win_w, win_h = int(win_list[0]), int(win_list[1])
             await self.display.ensure_started(width=win_w, height=win_h)
-            locale = str(fp.get("locale") or geo.get("locale") or "en-US")
-            timezone_id = str(fp.get("timezone") or geo.get("timezone") or "America/New_York")
+
+            geo_res = resolve_locale_and_timezone(fp, geo, has_proxy=bool(proxy_url))
+            locale = str(geo_res["locale"])
+            timezone_id = str(geo_res["timezone_id"])
+            geo_source = str(geo_res["geo_source"])
             exit_ip = str(geo.get("ip") or "").strip()
 
+            accept_lang = (
+                f"{locale},en"
+                if locale.lower().startswith("en")
+                else f"{locale},{locale.split('-', 1)[0]},en"
+            )
             ff_prefs: dict[str, Any] = {
                 "media.peerconnection.ice.proxy_only_if_behind_proxy": True,
                 "media.peerconnection.ice.default_address_only": True,
                 "network.dns.disablePrefetch": True,
-                "intl.accept_languages": f"{locale},en",
+                "intl.accept_languages": accept_lang,
                 "browser.tabs.inTitlebar": 1,
                 # Avoid choppy multi-frame software scroll/tab animations over VNC (internal chrome only).
                 "general.smoothScroll": False,
@@ -1602,30 +1885,84 @@ class CamoucatManager:
                 "browser.safebrowsing.malware.enabled": False,
                 "browser.safebrowsing.phishing.enabled": False,
             }
+            # Pin default CSS scale to 1:1 with the Xvfb framebuffer unless the caller explicitly
+            # requests HiDPI via `window.devicePixelRatio` or `layout.css.devPixelsPerPx`. Without
+            # this, Camoucat's random fingerprint occasionally picks 1.5x/1.75x scaling inside
+            # 1440x900, collapsing desktop sites into 816-960px mobile layouts and causing X11 overflow.
+            has_explicit_dpr = (
+                "window.devicePixelRatio" in overrides["camou_config"]
+                or "layout.css.devPixelsPerPx" in overrides["firefox_user_prefs"]
+            )
+            expected_dpr = 1.0
+            if not has_explicit_dpr:
+                ff_prefs["layout.css.devPixelsPerPx"] = "1"
+            else:
+                try:
+                    raw_dpr = overrides["camou_config"].get(
+                        "window.devicePixelRatio",
+                        overrides["firefox_user_prefs"].get("layout.css.devPixelsPerPx", 1.0),
+                    )
+                    parsed_dpr = float(raw_dpr)
+                    if math.isfinite(parsed_dpr) and parsed_dpr > 0:
+                        expected_dpr = parsed_dpr
+                except (TypeError, ValueError):
+                    expected_dpr = 1.0
             if fp.get("enable_cache") is True:
                 ff_prefs.pop("browser.cache.disk.enable", None)
             if overrides["firefox_user_prefs"]:
                 ff_prefs.update(overrides["firefox_user_prefs"])
 
             camou_cfg: dict[str, Any] = {"timezone": timezone_id}
-            if geo.get("latitude") is not None and geo.get("longitude") is not None:
+            has_geo_coords = geo.get("latitude") is not None and geo.get("longitude") is not None
+            if has_geo_coords:
                 camou_cfg["geolocation:latitude"] = float(geo["latitude"])
                 camou_cfg["geolocation:longitude"] = float(geo["longitude"])
                 camou_cfg["geolocation:accuracy"] = 50.0
+
+            # Keep screen dimensions strictly aligned with the actual Xvfb window unless the caller
+            # explicitly overrides `screen.width` / `screen.height` in `camou_config`.
+            explicit_screen_override = (
+                "screen.width" in overrides["camou_config"] or "screen.height" in overrides["camou_config"]
+            )
+            eff_screen_w = int(overrides["camou_config"].get("screen.width", win_w)) if explicit_screen_override else win_w
+            eff_screen_h = int(overrides["camou_config"].get("screen.height", win_h)) if explicit_screen_override else win_h
+            if not explicit_screen_override:
+                camou_cfg["screen.width"] = win_w
+                camou_cfg["screen.height"] = win_h
+                camou_cfg["screen.availWidth"] = win_w
+                camou_cfg["screen.availHeight"] = win_h
+
+            # Deterministic profile-scoped seed for consistent session behavior;
+            # default `canvas_noise=False` prefers real runtime rendering over high-intensity randomization.
+            seed_vals = derive_profile_noise_seed(clean_prof_id, self.session_id)
+            profile_seed = int(seed_vals["seed"])
+            canvas_noise_enabled = bool(fp.get("canvas_noise", False))
+
             if overrides["camou_config"]:
                 camou_cfg.update(overrides["camou_config"])
 
+            humanize_opt = fp.get("humanize", True)
             launch_kwargs: dict[str, Any] = {
                 "os": target_os,
                 "headless": False,
-                "humanize": fp.get("humanize", True),
+                "humanize": {"seed": profile_seed} if humanize_opt is True else False,
                 "window": (win_w, win_h),
                 "firefox_user_prefs": ff_prefs,
                 "locale": locale,
                 "config": camou_cfg,
+                "canvas_noise": canvas_noise_enabled,
                 "virtual_display": self.display.display_str,
                 "i_know_what_im_doing": True,
             }
+            if (
+                _CamouScreen is not None
+                and not explicit_screen_override
+                and (win_w, win_h) in _EXACT_CAMOU_SCREENS
+                and target_os != "macos"
+            ):
+                launch_kwargs["screen"] = _CamouScreen(
+                    min_width=win_w, max_width=win_w, min_height=win_h, max_height=win_h
+                )
             if "webgl_config" in fp:
                 launch_kwargs["webgl_config"] = (fp["webgl_config"][0], fp["webgl_config"][1])
             if "cpu" in fp:
@@ -1637,23 +1974,27 @@ class CamoucatManager:
                 "block_webgl",
                 "block_images",
                 "disable_coop",
-                "canvas_noise",
                 "enable_cache",
                 "fingerprint_preset",
                 "proxy_dns",
             ):
                 if opt_key in fp:
                     launch_kwargs[opt_key] = fp[opt_key]
+            # Single authoritative proxy source: Camoucat launch layer owns proxy; context inherits it.
+            proxy_authority = "direct"
             if proxy_url:
                 launch_kwargs["proxy"] = {"server": proxy_url}
+                proxy_authority = "camoucat_launch"
 
-            warnings: list[str] = []
-            if target_os != "windows":
-                install_path = str(rt.get("path") or "").strip()
-                if install_path and not (Path(install_path) / "fontconfig" / "fonts" / target_os).is_dir():
-                    warnings.append(
-                        f"本地 Camoucat 安装时已裁剪非 Windows 字体组，当前 os={target_os!r} 可能缺少对应系统字体。"
-                    )
+            prior_warnings: list[str] = list(geo_res["warnings"])
+            prior_mismatches: list[str] = list(geo_res["mismatch_fields"])
+            font_warnings, font_mismatches = check_fonts_for_os(
+                target_os,
+                fp.get("fonts"),
+                install_path=str(rt.get("path") or "").strip(),
+            )
+            prior_warnings.extend(font_warnings)
+            prior_mismatches.extend(font_mismatches)
 
             pids_before = _snapshot_browser_pids(display_str=self.display.display_str)
             cm = AsyncCamoucat(**launch_kwargs)
@@ -1667,9 +2008,7 @@ class CamoucatManager:
                 "ignore_https_errors": True,
                 "no_viewport": True,
             }
-            if proxy_url:
-                ctx_kwargs["proxy"] = {"server": proxy_url}
-            if geo.get("latitude") is not None and geo.get("longitude") is not None:
+            if has_geo_coords:
                 ctx_kwargs["geolocation"] = {
                     "latitude": float(geo["latitude"]),
                     "longitude": float(geo["longitude"]),
@@ -1681,6 +2020,19 @@ class CamoucatManager:
             else:
                 self._browser = None
                 self._context = launched_obj
+
+            # Only grant geolocation permissions to explicitly requested origins when coordinates exist.
+            granted_geo_origins: list[str] = []
+            req_geo_origins = list(fp.get("geolocation_origins") or [])
+            if has_geo_coords and req_geo_origins and hasattr(self._context, "grant_permissions"):
+                for orig in req_geo_origins:
+                    try:
+                        await self._context.grant_permissions(["geolocation"], origin=orig)
+                        granted_geo_origins.append(orig)
+                    except Exception as exc:
+                        log_exception("CamoucatManager.start_or_reset_session: grant_permissions", exc)
+            elif req_geo_origins and not has_geo_coords:
+                prior_warnings.append("请求了 geolocation_origins 权限，但当前未提供有效经纬度坐标，已跳过授权。")
 
             if task_id:
                 self.run_id = normalize_session_id(task_id)
@@ -1714,6 +2066,52 @@ class CamoucatManager:
 
             initial_page = await self._context.new_page()
             self._register_tab(initial_page, activate=True)
+            await asyncio.to_thread(_snap_browser_window_to_display, self.display.display_str)
+            await asyncio.sleep(0.15)
+            await asyncio.to_thread(_snap_browser_window_to_display, self.display.display_str)
+
+            # Read-only post-launch fingerprint consistency self-check (never silently mutates browser state).
+            observed_fp: dict[str, Any] | None = None
+            if hasattr(initial_page, "evaluate"):
+                try:
+                    raw_obs = await asyncio.wait_for(
+                        initial_page.evaluate(
+                            FINGERPRINT_SELF_CHECK_JS,
+                            {"checkWebrtc": bool(proxy_url) and not bool(fp.get("block_webrtc"))},
+                        ),
+                        timeout=2.0,
+                    )
+                    if isinstance(raw_obs, dict):
+                        observed_fp = raw_obs
+                except Exception as exc:
+                    log_exception("CamoucatManager.start_or_reset_session: fingerprint self-check", exc)
+
+            exp_hc = overrides["camou_config"].get("navigator.hardwareConcurrency")
+            exp_hc_int = int(exp_hc) if isinstance(exp_hc, int) and not isinstance(exp_hc, bool) and exp_hc > 0 else None
+            exp_webgl = (fp["webgl_config"][0], fp["webgl_config"][1]) if "webgl_config" in fp else None
+            fp_diag = evaluate_fingerprint_diagnostics(
+                observed_fp,
+                expected_os=target_os,
+                expected_window=(win_w, win_h),
+                expected_screen=(eff_screen_w, eff_screen_h),
+                expected_dpr=expected_dpr,
+                expected_locale=locale,
+                expected_timezone=timezone_id,
+                expected_hardware_concurrency=exp_hc_int,
+                expected_webgl=exp_webgl,
+                has_proxy=bool(proxy_url),
+                geo_source=geo_source,
+                profile_id=clean_prof_id,
+                proxy_authority=proxy_authority,
+                expected_exit_ip=exit_ip,
+                noise_seed=profile_seed,
+                canvas_noise=canvas_noise_enabled,
+                prior_warnings=prior_warnings,
+                prior_mismatches=prior_mismatches,
+                manual_ua_override=str(overrides["camou_config"].get("navigator.userAgent") or ""),
+            )
+            warnings = list(fp_diag.get("warnings") or [])
+
             self._element_refs.clear()
             self._last_title = ""
             self._current_config = {
@@ -1721,11 +2119,15 @@ class CamoucatManager:
                 "display": self.display.display_str,
                 "vnc_port": self.display.vnc_port,
                 "proxy_url": proxy_url,
+                "proxy_authority": proxy_authority,
                 "os": target_os,
                 "window": [win_w, win_h],
+                "screen_size": [eff_screen_w, eff_screen_h],
+                "expected_dpr": expected_dpr,
                 "screen_resolution": f"{win_w}x{win_h}",
                 "locale": locale,
                 "timezone_id": timezone_id,
+                "geo_source": geo_source,
                 "exit_ip": exit_ip,
                 "block_heavy_media": block_heavy_media,
                 "profile_id": clean_prof_id,
@@ -1734,7 +2136,12 @@ class CamoucatManager:
                 "capture_id": self._collector.capture_id,
                 "artifacts_dir": str(self._collector.base_dir),
                 "overrides_signature": overrides["signature"],
+                "fingerprint_status": fp_diag["fingerprint_status"],
+                "mismatch_fields": fp_diag["mismatch_fields"],
+                "fingerprint_diagnostics": fp_diag,
             }
+            if granted_geo_origins:
+                self._current_config["geolocation_origins"] = granted_geo_origins
             if fp:
                 self._current_config["fingerprint"] = dict(fp)
             if overrides["firefox_user_prefs"]:
@@ -1909,6 +2316,11 @@ class CamoucatManager:
                 log_exception("CamoucatManager._close_unlocked: page.close", exc)
 
         if ctx_to_close is not None:
+            if hasattr(ctx_to_close, "clear_permissions"):
+                try:
+                    await asyncio.wait_for(ctx_to_close.clear_permissions(), timeout=2.0)
+                except Exception as exc:
+                    log_exception("CamoucatManager._close_unlocked: clear_permissions", exc)
             try:
                 await asyncio.wait_for(ctx_to_close.close(), timeout=5.0)
             except Exception as exc:
@@ -2040,7 +2452,8 @@ class CamoucatManager:
             if clean_url:
                 resp = await page.goto(clean_url, wait_until=wait_until, timeout=45000)
                 http_status = resp.status if resp else None
-                await asyncio.sleep(0.6)
+                await asyncio.sleep(0.25)
+                await self._refresh_fingerprint_diagnostics(page)
             if switch:
                 snap = await self._snapshot_unlocked()
                 snap["opened_tab_id"] = new_tid
@@ -2158,10 +2571,51 @@ class CamoucatManager:
             else:
                 page = await self._require_page()
             resp = await page.goto(url, wait_until=wait_until, timeout=45000)
-            await asyncio.sleep(0.6)
+            await asyncio.sleep(0.25)
+            await self._refresh_fingerprint_diagnostics(page)
             snap = await self._snapshot_unlocked()
             snap["http_status"] = resp.status if resp else None
             return snap
+
+    async def _refresh_fingerprint_diagnostics(self, page: Page) -> None:
+        """Re-check the exposed environment after the first real navigation."""
+        cfg = self._current_config or {}
+        if not cfg or not hasattr(page, "evaluate"):
+            return
+        try:
+            observed = await asyncio.wait_for(
+                page.evaluate(
+                    FINGERPRINT_SELF_CHECK_JS,
+                    {"checkWebrtc": bool(cfg.get("proxy_url")) and not bool(
+                        (cfg.get("fingerprint") or {}).get("block_webrtc")
+                    )},
+                ),
+                timeout=2.0,
+            )
+            if not isinstance(observed, dict):
+                return
+            fp = cfg.get("fingerprint") if isinstance(cfg.get("fingerprint"), dict) else {}
+            diag = evaluate_fingerprint_diagnostics(
+                observed,
+                expected_os=str(cfg.get("os") or "windows"),
+                expected_window=tuple(cfg.get("window") or (1440, 900)),
+                expected_screen=tuple(cfg.get("screen_size") or cfg.get("window") or (1440, 900)),
+                expected_dpr=float(cfg.get("expected_dpr") or 1.0),
+                expected_locale=str(cfg.get("locale") or "en-US"),
+                expected_timezone=str(cfg.get("timezone_id") or "UTC"),
+                has_proxy=bool(cfg.get("proxy_url")),
+                expected_exit_ip=str(cfg.get("exit_ip") or ""),
+                geo_source=str(cfg.get("geo_source") or ""),
+                profile_id=str(cfg.get("profile_id") or ""),
+                proxy_authority=str(cfg.get("proxy_authority") or "direct"),
+                prior_warnings=list((cfg.get("fingerprint_diagnostics") or {}).get("warnings") or []),
+                prior_mismatches=list((cfg.get("fingerprint_diagnostics") or {}).get("mismatch_fields") or []),
+            )
+            cfg["fingerprint_diagnostics"] = diag
+            cfg["fingerprint_status"] = diag["fingerprint_status"]
+            cfg["mismatch_fields"] = diag["mismatch_fields"]
+        except Exception as exc:
+            log_exception("CamoucatManager._refresh_fingerprint_diagnostics", exc)
 
     async def screenshot(self, *, full_page: bool = False, quality: int = 72, max_side: int = 1600) -> dict[str, Any]:
         """Capture the viewport as base64 JPEG, serialized against mutating browser actions."""
@@ -2182,11 +2636,21 @@ class CamoucatManager:
             raw = await page.screenshot(
                 type="jpeg", quality=max(30, min(int(quality), 90)), full_page=full_page, animations="disabled"
             )
-            image_b64, mime, width, height = _encode_jpeg_b64(raw, max_side)
-            try:
-                title = await page.title()
-            except Exception:
-                title = getattr(self, "_last_title", "")
+            cached_title = self._tab_titles.get(page_tid, "") or getattr(self, "_last_title", "")
+            if is_preview and cached_title:
+                image_b64, mime, width, height = await asyncio.to_thread(_encode_jpeg_b64, raw, max_side)
+                title = cached_title
+            else:
+                async def _safe_title() -> str:
+                    try:
+                        return await page.title()
+                    except Exception:
+                        return cached_title
+
+                (image_b64, mime, width, height), title = await asyncio.gather(
+                    asyncio.to_thread(_encode_jpeg_b64, raw, max_side),
+                    _safe_title(),
+                )
             result = {
                 "session_id": self.session_id,
                 "url": page.url,
@@ -2213,36 +2677,9 @@ class CamoucatManager:
         """Internal snapshot implementation; callers must hold `self._op_lock`."""
         page = await self._require_page()
         page_tid = self._find_tab_id_for_page(page) or self._active_tab_id
-        title = await page.title()
-        if page_tid == self._active_tab_id:
-            self._last_title = title or ""
-        if page_tid:
-            self._tab_titles[page_tid] = title or ""
         url = page.url
 
-        try:
-            aria_tree = await page.locator("body").aria_snapshot(timeout=5000)
-        except Exception:
-            aria_tree = ""
-        if aria_tree:
-            # Redact typed values on sensitive textbox/spinbutton nodes in the aria snapshot
-            _aria_sens_re = re.compile(
-                r"(?i)(?:pass|secret|token|2fa|totp|security[-_\s]?code|card[-_\s]?num|cc[-_\s]?num|"
-                r"(?<![a-z])(?:pwd|otp|pin|cvv|cvc|csc|pan)(?![a-z])|密码|验证码|安全码|卡号|银行卡)"
-            )
-            _aria_val_re = re.compile(
-                r'^(\s*-\s*(?:textbox|spinbutton|combobox|searchbox)\b(?:\s+"(?:[^"\\]|\\.)*")?[^:]*:\s*)(.+)$'
-            )
-            redacted_lines: list[str] = []
-            for line in aria_tree.splitlines():
-                m_val = _aria_val_re.match(line)
-                if m_val and _aria_sens_re.search(m_val.group(1)):
-                    redacted_lines.append(f"{m_val.group(1)}[masked]")
-                else:
-                    redacted_lines.append(line)
-            aria_tree = "\n".join(redacted_lines)
-
-        # Collect visible interactive controls in Playwright's isolated evaluation context
+        # Collect visible interactive controls and document.title in one JS evaluation
         js_probe = """() => {
             const interactive = [];
             const candidates = document.querySelectorAll(
@@ -2339,13 +2776,53 @@ class CamoucatManager:
                 visible: f.getBoundingClientRect().width > 10 && f.getBoundingClientRect().height > 10
             }));
             const bodyPreview = (document.body ? document.body.innerText : '').replace(/\\s+/g, ' ').trim().slice(0, 1800);
-            return { interactive, iframes, bodyPreview };
+            return { title: document.title || '', interactive, iframes, bodyPreview };
         }"""
 
-        try:
-            probed = await page.evaluate(js_probe)
-        except Exception:
-            probed = {"interactive": [], "iframes": [], "bodyPreview": ""}
+        async def _get_aria() -> str:
+            try:
+                return await page.locator("body").aria_snapshot(timeout=5000)
+            except Exception:
+                return ""
+
+        async def _get_probe() -> dict[str, Any]:
+            try:
+                val = await page.evaluate(js_probe)
+                return val if isinstance(val, dict) else {"interactive": [], "iframes": [], "bodyPreview": ""}
+            except Exception:
+                return {"interactive": [], "iframes": [], "bodyPreview": ""}
+
+        aria_tree, probed = await asyncio.gather(_get_aria(), _get_probe())
+
+        if isinstance(probed.get("title"), str):
+            title = probed["title"]
+        else:
+            try:
+                title = await page.title()
+            except Exception:
+                title = getattr(self, "_last_title", "")
+        if page_tid == self._active_tab_id:
+            self._last_title = title or ""
+        if page_tid:
+            self._tab_titles[page_tid] = title or ""
+
+        if aria_tree:
+            # Redact typed values on sensitive textbox/spinbutton nodes in the aria snapshot
+            _aria_sens_re = re.compile(
+                r"(?i)(?:pass|secret|token|2fa|totp|security[-_\s]?code|card[-_\s]?num|cc[-_\s]?num|"
+                r"(?<![a-z])(?:pwd|otp|pin|cvv|cvc|csc|pan)(?![a-z])|密码|验证码|安全码|卡号|银行卡)"
+            )
+            _aria_val_re = re.compile(
+                r'^(\s*-\s*(?:textbox|spinbutton|combobox|searchbox)\b(?:\s+"(?:[^"\\]|\\.)*")?[^:]*:\s*)(.+)$'
+            )
+            redacted_lines: list[str] = []
+            for line in aria_tree.splitlines():
+                m_val = _aria_val_re.match(line)
+                if m_val and _aria_sens_re.search(m_val.group(1)):
+                    redacted_lines.append(f"{m_val.group(1)}[masked]")
+                else:
+                    redacted_lines.append(line)
+            aria_tree = "\n".join(redacted_lines)
 
         self._element_refs = {item["ref"]: item["selector"] for item in probed.get("interactive", [])}
 
@@ -2364,7 +2841,7 @@ class CamoucatManager:
                     challenge_reason = f"Detected visible verification widget ({frame.get('title') or frame.get('src')[:60]})"
                     break
 
-        tabs = await self._collect_tab_summaries()
+        tabs = await self._collect_tab_summaries(skip_title_tids={page_tid} if page_tid else None)
         return {
             "session_id": self.session_id,
             "display": self.display.display_str,
@@ -2393,7 +2870,6 @@ class CamoucatManager:
         """Scroll target to viewport center so sticky top headers / bottom bars do not intercept pointer events."""
         try:
             await loc.evaluate("el => el.scrollIntoView({block: 'center', inline: 'center', behavior: 'instant'})")
-            await asyncio.sleep(0.15)
         except Exception:
             await loc.scroll_into_view_if_needed(timeout=10000)
 
@@ -2405,7 +2881,7 @@ class CamoucatManager:
             loc = page.locator(selector).first
             await self._scroll_to_center(loc)
             await loc.click(timeout=15000)
-            await asyncio.sleep(0.5)
+            await asyncio.sleep(0.25)
             after_ids = [tid for tid, _ in self._sync_tabs()]
             opened_ids = [tid for tid in after_ids if tid not in before_ids]
             snap = await self._snapshot_unlocked()
@@ -2453,22 +2929,174 @@ class CamoucatManager:
 
             if press_enter:
                 await loc.press("Enter")
-                await asyncio.sleep(0.5)
+                await asyncio.sleep(0.25)
             return await self._snapshot_unlocked()
 
     async def press_key(self, key: str) -> dict[str, Any]:
         async with self._op_lock:
             page = await self._require_page()
             await page.keyboard.press(key)
-            await asyncio.sleep(0.35)
+            await asyncio.sleep(0.15)
             return await self._snapshot_unlocked()
 
     async def scroll(self, delta_y: int = 500) -> dict[str, Any]:
         async with self._op_lock:
             page = await self._require_page()
             await page.mouse.wheel(0, delta_y)
-            await asyncio.sleep(0.3)
+            await asyncio.sleep(0.12)
             return await self._snapshot_unlocked()
+
+    async def drag(
+        self,
+        *,
+        target: str = "",
+        end_target: str = "",
+        start_x: float | None = None,
+        start_y: float | None = None,
+        end_x: float | None = None,
+        end_y: float | None = None,
+        delta_x: float | None = None,
+        delta_y: float | None = None,
+        duration_ms: int = 600,
+        steps: int = 24,
+    ) -> dict[str, Any]:
+        """Controlled pointer drag with human-like trajectory and bounded coordinates.
+
+        Start point comes from `target` (snapshot ref / CSS selector center) or explicit
+        viewport coordinates `(start_x, start_y)`. End point comes from `end_target`,
+        explicit `(end_x, end_y)`, or `delta_x`/`delta_y` offsets relative to the start.
+        Every point is clamped inside the viewport so a hallucinated coordinate cannot
+        drag outside the window.
+        """
+        def _num(value: Any, label: str) -> float:
+            if isinstance(value, bool) or value is None:
+                raise ValueError(f"{label} 必须是数字")
+            try:
+                result = float(value)
+            except (TypeError, ValueError) as exc:
+                raise ValueError(f"{label} 必须是数字") from exc
+            if not math.isfinite(result):
+                raise ValueError(f"{label} 不能是 NaN 或 Infinity")
+            return result
+
+        def _opt_num(value: Any, label: str) -> float | None:
+            return None if value is None else _num(value, label)
+
+        s_x = _opt_num(start_x, "start_x")
+        s_y = _opt_num(start_y, "start_y")
+        e_x = _opt_num(end_x, "end_x")
+        e_y = _opt_num(end_y, "end_y")
+        d_x = _opt_num(delta_x, "delta_x")
+        d_y = _opt_num(delta_y, "delta_y")
+        if isinstance(duration_ms, bool) or isinstance(steps, bool):
+            raise ValueError("duration_ms / steps 不能是布尔值")
+        duration_ms_f = _num(duration_ms, "duration_ms") if duration_ms is not None else 600.0
+        steps_f = _num(steps, "steps") if steps is not None else 24.0
+
+        async with self._op_lock:
+            page = await self._require_page()
+            vw, vh = 1440.0, 900.0
+            try:
+                inner = await page.evaluate("() => [window.innerWidth, window.innerHeight]")
+                if isinstance(inner, (list, tuple)) and len(inner) >= 2 and inner[0] and inner[1]:
+                    vw, vh = float(inner[0]), float(inner[1])
+            except Exception:
+                inner = None
+            if not vw or not vh or inner is None:
+                viewport = page.viewport_size
+                if viewport and viewport.get("width") and viewport.get("height"):
+                    vw, vh = float(viewport["width"]), float(viewport["height"])
+                else:
+                    cfg = self._current_config or {}
+                    display = getattr(self, "display", None)
+                    disp_w = getattr(display, "_screen_width", 0) or 0
+                    disp_h = getattr(display, "_screen_height", 0) or 0
+                    vw = float(disp_w or cfg.get("width") or cfg.get("screen_width") or vw or 1440)
+                    vh = float(disp_h or cfg.get("height") or cfg.get("screen_height") or vh or 900)
+            vw = max(1.0, vw)
+            vh = max(1.0, vh)
+
+            async def _center_of(selector_target: str) -> tuple[float, float]:
+                selector = self._resolve_selector(selector_target)
+                loc = page.locator(selector).first
+                await self._scroll_to_center(loc)
+                box = await loc.bounding_box(timeout=5000)
+                if not box:
+                    raise ValueError(f"元素不可见或没有尺寸: {selector_target}")
+                return float(box["x"]) + float(box["width"]) / 2, float(box["y"]) + float(box["height"]) / 2
+
+            if target.strip():
+                sx, sy = await _center_of(target.strip())
+            elif s_x is not None and s_y is not None:
+                sx, sy = s_x, s_y
+            else:
+                raise ValueError("必须提供 target 或 (start_x, start_y) 作为拖拽起点")
+
+            if end_target.strip():
+                ex, ey = await _center_of(end_target.strip())
+            else:
+                # Relative offset mode: supplying only delta_x or only delta_y defaults the other to 0.
+                if d_x is not None or d_y is not None:
+                    ex = sx + (d_x if d_x is not None else 0.0)
+                    ey = sy + (d_y if d_y is not None else 0.0)
+                elif e_x is not None and e_y is not None:
+                    ex, ey = e_x, e_y
+                elif e_x is not None and e_y is None:
+                    ex, ey = e_x, sy
+                elif e_y is not None and e_x is None:
+                    ex, ey = sx, e_y
+                else:
+                    raise ValueError("必须提供 end_target、end_x/end_y 或 delta_x/delta_y 作为拖拽终点")
+
+            def _clamp(x: float, y: float) -> tuple[float, float]:
+                return max(0.0, min(vw - 1, x)), max(0.0, min(vh - 1, y))
+
+            sx, sy = _clamp(sx, sy)
+            ex, ey = _clamp(ex, ey)
+            steps = max(6, min(int(steps_f or 24), 80))
+            duration_ms = max(150, min(int(duration_ms_f or 600), 4000))
+            per_step_ms = duration_ms / steps
+
+            rng = random.Random()
+            await page.mouse.move(sx, sy)
+            await page.wait_for_timeout(90)
+            button_down = False
+            await page.mouse.down()
+            button_down = True
+            try:
+                await page.wait_for_timeout(60)
+
+                amplitude = min(6.0, math.hypot(ex - sx, ey - sy) * 0.02)
+                phase = rng.uniform(0, math.pi)
+                for i in range(1, steps + 1):
+                    t = i / steps
+                    # Ease-in-out cubic curve, plus tiny decaying lateral jitter (zero at both ends).
+                    eased = 4 * t * t * t if t < 0.5 else 1 - ((-2 * t + 2) ** 3) / 2
+                    jitter = math.sin(math.pi * t) * amplitude * math.sin(2 * math.pi * t + phase) * 0.35
+                    x = sx + (ex - sx) * eased
+                    y = sy + (ey - sy) * eased + jitter
+                    cx, cy = _clamp(x, y)
+                    await page.mouse.move(round(cx, 1), round(cy, 1))
+                    await page.wait_for_timeout(max(4, int(per_step_ms)))
+                await page.mouse.move(round(ex, 1), round(ey, 1))
+                await page.wait_for_timeout(70)
+            finally:
+                if button_down:
+                    try:
+                        await page.mouse.up()
+                    except Exception:
+                        pass
+                    button_down = False
+            await page.wait_for_timeout(250)
+            snap = await self._snapshot_unlocked()
+            snap["drag"] = {
+                "from": [round(sx, 1), round(sy, 1)],
+                "to": [round(ex, 1), round(ey, 1)],
+                "distance": round(math.hypot(ex - sx, ey - sy), 1),
+                "steps": steps,
+                "duration_ms": duration_ms,
+            }
+            return snap
 
     async def export_artifacts(self) -> dict[str, Any]:
         if self._collector is None:
@@ -2489,7 +3117,8 @@ class CamoucatManager:
             "storage_state": state if isinstance(state, dict) else {"cookies": [], "origins": []},
             "current_url": cur_url,
             "locale": str(cfg.get("locale") or "en-US"),
-            "timezone_id": str(cfg.get("timezone_id") or "America/New_York"),
+            "timezone_id": str(cfg.get("timezone_id") or "UTC"),
+            "fingerprint": extract_pinnable_fingerprint(cfg),
         }
 
     def search_network(

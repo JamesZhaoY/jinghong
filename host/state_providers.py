@@ -144,6 +144,11 @@ class ProvidersMixin:
                 )
             return cur.rowcount > 0
 
+    def count_providers(self) -> int:
+        with self._lock, self._connect() as conn:
+            row = conn.execute("SELECT COUNT(*) FROM ai_providers").fetchone()
+            return int(row[0]) if row else 0
+
     def list_providers(self, *, include_key_list: bool = False) -> list[dict[str, Any]]:
         secrets = self._read_secrets().get("providers", {})
         with self._lock, self._connect() as conn:
@@ -316,6 +321,11 @@ class ProvidersMixin:
             self._write_secrets(secrets)
         self.log_audit("proxy_pool", "import", {"added": added, "skipped": skipped, "default_protocol": default_protocol})
         return {"added": added, "skipped": skipped, "invalid_lines": invalid_lines[:20]}
+
+    def count_proxies(self) -> int:
+        with self._lock, self._connect() as conn:
+            row = conn.execute("SELECT COUNT(*) FROM proxy_entries").fetchone()
+            return int(row[0]) if row else 0
 
     def list_proxies(self) -> list[dict[str, Any]]:
         with self._lock, self._connect() as conn:

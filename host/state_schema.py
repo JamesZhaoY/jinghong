@@ -305,11 +305,12 @@ def init_host_state_db(conn: sqlite3.Connection) -> None:
             site TEXT NOT NULL DEFAULT '',
             proxy_region TEXT NOT NULL DEFAULT 'any',
             locale TEXT NOT NULL DEFAULT 'en-US',
-            timezone TEXT NOT NULL DEFAULT 'America/New_York',
+            timezone TEXT NOT NULL DEFAULT 'UTC',
             notes TEXT NOT NULL DEFAULT '',
             cookie_count INTEGER NOT NULL DEFAULT 0,
             origin_count INTEGER NOT NULL DEFAULT 0,
             storage_state_enc TEXT NOT NULL DEFAULT '',
+            fingerprint_json TEXT NOT NULL DEFAULT '{}',
             created_at REAL NOT NULL,
             updated_at REAL NOT NULL
         );
@@ -373,6 +374,9 @@ def init_host_state_db(conn: sqlite3.Connection) -> None:
     src_cols = {r["name"] for r in conn.execute("PRAGMA table_info(source_scripts)").fetchall()}
     if "code_lines" not in src_cols:
         conn.execute("ALTER TABLE source_scripts ADD COLUMN code_lines INTEGER NOT NULL DEFAULT 0")
+    bp_cols = {r["name"] for r in conn.execute("PRAGMA table_info(browser_profiles)").fetchall()}
+    if "fingerprint_json" not in bp_cols:
+        conn.execute("ALTER TABLE browser_profiles ADD COLUMN fingerprint_json TEXT NOT NULL DEFAULT '{}'")
     if "code_bytes" not in src_cols:
         conn.execute("ALTER TABLE source_scripts ADD COLUMN code_bytes INTEGER NOT NULL DEFAULT 0")
     if "params_count" not in src_cols:
@@ -527,3 +531,17 @@ def init_host_state_db(conn: sqlite3.Connection) -> None:
         conn.execute("DROP TABLE vault_entries")
         conn.execute("ALTER TABLE vault_entries_new RENAME TO vault_entries")
     conn.execute("CREATE INDEX IF NOT EXISTS idx_vault_entries_site ON vault_entries(site, updated_at DESC)")
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_vault_entries_updated ON vault_entries(updated_at DESC)")
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_agent_runs_folder ON agent_runs(folder_id, is_archived)")
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_agent_runs_status ON agent_runs(is_archived, status, updated_at DESC)")
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_agent_runs_updated ON agent_runs(updated_at DESC)")
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_agent_runs_created ON agent_runs(created_at DESC)")
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_mail_accounts_source_synced ON mail_accounts(source, synced_at DESC, email ASC)")
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_mail_accounts_synced ON mail_accounts(synced_at DESC, email ASC)")
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_approval_proposals_status_upd ON approval_proposals(status, updated_at DESC, created_at DESC)")
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_approval_proposals_target ON approval_proposals(target_id)")
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_approval_proposals_run_kind_status ON approval_proposals(run_id, kind, status)")
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_research_documents_updated ON research_documents(updated_at DESC)")
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_source_scripts_updated ON source_scripts(updated_at DESC)")
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_proxy_entries_status_used ON proxy_entries(status, last_used_at ASC)")
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_proxy_entries_created ON proxy_entries(created_at DESC)")

@@ -115,6 +115,7 @@ def build_agent_sandbox_router(ctx: AppContext) -> APIRouter:
     @router.post("/api/browser-profiles")
     async def browser_profiles_upsert(payload: BrowserProfileUpsertPayload) -> dict[str, Any]:
         storage_state: dict[str, Any] | None = None
+        fingerprint: dict[str, Any] | None = dict(payload.fingerprint) if isinstance(payload.fingerprint, dict) else None
         locale = payload.locale
         timezone = payload.timezone
         site = payload.site
@@ -127,6 +128,8 @@ def build_agent_sandbox_router(ctx: AppContext) -> APIRouter:
             except Exception as exc:
                 raise HTTPException(status_code=400, detail=f"导出当前浏览器会话状态失败：{exc}") from exc
             storage_state = exported.get("storage_state") if isinstance(exported.get("storage_state"), dict) else {"cookies": [], "origins": []}
+            if isinstance(exported.get("fingerprint"), dict) and exported.get("fingerprint"):
+                fingerprint = dict(exported["fingerprint"])
             if exported.get("locale"):
                 locale = str(exported["locale"])
             if exported.get("timezone_id"):
@@ -147,6 +150,7 @@ def build_agent_sandbox_router(ctx: AppContext) -> APIRouter:
                 timezone=timezone,
                 notes=payload.notes,
                 storage_state=storage_state,
+                fingerprint=fingerprint,
             )
             return {"profile": prof}
         except ValueError as exc:
@@ -203,10 +207,15 @@ def build_agent_sandbox_router(ctx: AppContext) -> APIRouter:
                     browser_id=eff_bid,
                 )
             if loaded_prof:
+                profile_filled_geo = False
                 if loaded_prof.get("locale") and not geo_profile.get("locale"):
                     geo_profile["locale"] = loaded_prof["locale"]
+                    profile_filled_geo = True
                 if loaded_prof.get("timezone") and not geo_profile.get("timezone"):
                     geo_profile["timezone"] = loaded_prof["timezone"]
+                    profile_filled_geo = True
+                if profile_filled_geo and not str(geo_profile.get("ip") or "").strip():
+                    geo_profile.setdefault("source", "profile")
             if eff_rid:
                 orchestrator.mark_browser_opened(eff_rid, eff_bid)
             start_body: dict[str, Any] = {
@@ -226,8 +235,16 @@ def build_agent_sandbox_router(ctx: AppContext) -> APIRouter:
                 start_body["firefox_user_prefs"] = dict(payload.firefox_user_prefs)
             if payload.camou_config:
                 start_body["camou_config"] = dict(payload.camou_config)
+            pinned_fp = (
+                loaded_prof.get("fingerprint")
+                if (loaded_prof and isinstance(loaded_prof.get("fingerprint"), dict))
+                else {}
+            )
+            merged_fp: dict[str, Any] = dict(pinned_fp)
             if payload.fingerprint:
-                start_body["fingerprint"] = dict(payload.fingerprint)
+                merged_fp.update(payload.fingerprint)
+            if merged_fp:
+                start_body["fingerprint"] = merged_fp
             res = await docker_mgr.sandbox_rpc(
                 "POST",
                 "browser/start",
@@ -327,25 +344,29 @@ def build_agent_sandbox_router(ctx: AppContext) -> APIRouter:
                         continue
             return total
 
-        entries: list[dict[str, Any]] = []
-        for child in sorted(target.iterdir(), key=lambda p: (not p.is_dir(), p.name.lower())):
-            if child.name == ".DS_Store" or child.is_symlink():
-                continue
-            try:
-                st = child.stat()
-                c_rel = f"{rel_path}/{child.name}" if rel_path else child.name
-                entries.append(
-                    {
-                        "name": child.name,
-                        "path": f"/sandbox/{c_rel}",
-                        "rel_path": c_rel,
-                        "is_dir": child.is_dir(),
-                        "size": directory_size(child) if child.is_dir() else st.st_size,
-                        "mtime": st.st_mtime,
-                    }
-                )
-            except OSError:
-                continue
+        def _scan_dir() -> list[dict[str, Any]]:
+            result: list[dict[str, Any]] = []
+            for child in sorted(target.iterdir(), key=lambda p: (not p.is_dir(), p.name.lower())):
+                if child.name == ".DS_Store" or child.is_symlink():
+                    continue
+                try:
+                    st = child.stat()
+                    c_rel = f"{rel_path}/{child.name}" if rel_path else child.name
+                    result.append(
+                        {
+                            "name": child.name,
+                            "path": f"/sandbox/{c_rel}",
+                            "rel_path": c_rel,
+                            "is_dir": child.is_dir(),
+                            "size": directory_size(child) if child.is_dir() else st.st_size,
+                            "mtime": st.st_mtime,
+                        }
+                    )
+                except OSError:
+                    continue
+            return result
+
+        entries = await asyncio.to_thread(_scan_dir)
 
         parent_rel = None if not rel_path else ("/".join(rel_path.split("/")[:-1]) if "/" in rel_path else "")
         return {
@@ -365,51 +386,54 @@ def build_agent_sandbox_router(ctx: AppContext) -> APIRouter:
         if not target.is_file():
             raise HTTPException(status_code=404, detail=f"文件不存在: {path}")
 
-        size = target.stat().st_size
-        ext = target.suffix.lower()
-        sb_path = f"/sandbox/{rel_path}"
+        def _read_target() -> dict[str, Any]:
+            size = target.stat().st_size
+            ext = target.suffix.lower()
+            sb_path = f"/sandbox/{rel_path}"
 
-        if ext in _IMAGE_EXTS and size <= 8 * 1024 * 1024:
-            mime = mimetypes.guess_type(target.name)[0] or "image/png"
-            b64 = base64.b64encode(target.read_bytes()).decode("ascii")
+            if ext in _IMAGE_EXTS and size <= 8 * 1024 * 1024:
+                mime = mimetypes.guess_type(target.name)[0] or "image/png"
+                b64 = base64.b64encode(target.read_bytes()).decode("ascii")
+                return {
+                    "kind": "image",
+                    "path": sb_path,
+                    "rel_path": rel_path,
+                    "name": target.name,
+                    "ext": ext,
+                    "size": size,
+                    "truncated": False,
+                    "mime_type": mime,
+                    "data_url": f"data:{mime};base64,{b64}",
+                    "content": "",
+                }
+
+            with target.open("rb") as f:
+                chunk = f.read(max(1024, min(max_bytes, 1048576)))
+
+            if b"\x00" in chunk[:4096]:
+                return {
+                    "kind": "binary",
+                    "path": sb_path,
+                    "rel_path": rel_path,
+                    "name": target.name,
+                    "ext": ext,
+                    "size": size,
+                    "truncated": size > 1024,
+                    "content": _format_hex_preview(chunk, max_len=1024),
+                }
+
             return {
-                "kind": "image",
+                "kind": "text",
                 "path": sb_path,
                 "rel_path": rel_path,
                 "name": target.name,
                 "ext": ext,
                 "size": size,
-                "truncated": False,
-                "mime_type": mime,
-                "data_url": f"data:{mime};base64,{b64}",
-                "content": "",
+                "truncated": size > len(chunk),
+                "content": chunk.decode("utf-8", errors="replace"),
             }
 
-        with target.open("rb") as f:
-            chunk = f.read(max(1024, min(max_bytes, 1048576)))
-
-        if b"\x00" in chunk[:4096]:
-            return {
-                "kind": "binary",
-                "path": sb_path,
-                "rel_path": rel_path,
-                "name": target.name,
-                "ext": ext,
-                "size": size,
-                "truncated": size > 1024,
-                "content": _format_hex_preview(chunk, max_len=1024),
-            }
-
-        return {
-            "kind": "text",
-            "path": sb_path,
-            "rel_path": rel_path,
-            "name": target.name,
-            "ext": ext,
-            "size": size,
-            "truncated": size > len(chunk),
-            "content": chunk.decode("utf-8", errors="replace"),
-        }
+        return await asyncio.to_thread(_read_target)
 
     @router.get("/api/sandbox/fs/download")
     async def sandbox_fs_download(path: str) -> FileResponse:
@@ -590,11 +614,15 @@ def build_agent_sandbox_router(ctx: AppContext) -> APIRouter:
     @router.get("/api/agent/runs")
     async def agent_runs(archived: bool = False, search: str = "", limit: int = 60) -> dict[str, Any]:
         safe_limit = max(1, min(limit, 200))
-        return {
-            "runs": store.list_agent_runs(archived=archived, search=search, limit=safe_limit),
-            "counts": store.count_agent_runs(),
-            "folders": store.list_run_folders(),
-        }
+
+        def _load_runs() -> dict[str, Any]:
+            return {
+                "runs": store.list_agent_runs(archived=archived, search=search, limit=safe_limit),
+                "counts": store.count_agent_runs(),
+                "folders": store.list_run_folders(),
+            }
+
+        return await asyncio.to_thread(_load_runs)
 
     @router.get("/api/agent/runs/{run_id}")
     async def agent_get_run(

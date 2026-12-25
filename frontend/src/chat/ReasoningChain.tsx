@@ -1,4 +1,4 @@
-import { useEffect, useLayoutEffect, useRef, useState } from "react";
+import { memo, useEffect, useRef, useState } from "react";
 import { ChevronRight, Sparkles } from "lucide-react";
 import { tr } from "@/i18n";
 import { cn } from "@/components/ui/cn";
@@ -15,7 +15,30 @@ function firstLineSnippet(text: string): string {
   return line.length > 96 ? `${line.slice(0, 96)}…` : line;
 }
 
-export function ReasoningChain({
+const ReasoningElapsed = memo(function ReasoningElapsed({ startedAt }: { startedAt?: number }) {
+  const [nowSec, setNowSec] = useState(() => Date.now() / 1000);
+
+  useEffect(() => {
+    if (!startedAt) return;
+    setNowSec(Date.now() / 1000);
+    const id = window.setInterval(() => {
+      if (!document.hidden) setNowSec(Date.now() / 1000);
+    }, 500);
+    const onVis = () => {
+      if (!document.hidden) setNowSec(Date.now() / 1000);
+    };
+    document.addEventListener("visibilitychange", onVis);
+    return () => {
+      window.clearInterval(id);
+      document.removeEventListener("visibilitychange", onVis);
+    };
+  }, [startedAt]);
+
+  const elapsedMs = startedAt ? Math.max(0, (nowSec - startedAt) * 1000) : 0;
+  return <>{elapsedMs >= 300 ? tr("思考中… {0}", fmtMs(elapsedMs)) : tr("思考中…")}</>;
+});
+
+export const ReasoningChain = memo(function ReasoningChain({
   text,
   streaming = false,
   startedAt,
@@ -33,47 +56,47 @@ export function ReasoningChain({
   const [userToggled, setUserToggled] = useState(false);
   const [manualOpen, setManualOpen] = useState(defaultOpen);
   const [showFull, setShowFull] = useState(false);
-  const [nowSec, setNowSec] = useState(() => Date.now() / 1000);
   const bodyRef = useRef<HTMLDivElement>(null);
+  const scrollRafRef = useRef<number | null>(null);
 
   const open = userToggled ? manualOpen : streaming || defaultOpen;
 
   useEffect(() => {
-    if (!streaming || !startedAt) return;
-    setNowSec(Date.now() / 1000);
-    const id = window.setInterval(() => setNowSec(Date.now() / 1000), 200);
-    return () => window.clearInterval(id);
-  }, [streaming, startedAt]);
-
-  useLayoutEffect(() => {
     if (!streaming || !open) return;
-    const el = bodyRef.current;
-    if (!el) return;
-    const nearBottom = el.scrollHeight - el.scrollTop - el.clientHeight < 48;
-    if (nearBottom) el.scrollTop = el.scrollHeight;
+    if (scrollRafRef.current !== null) return;
+    scrollRafRef.current = window.requestAnimationFrame(() => {
+      scrollRafRef.current = null;
+      const el = bodyRef.current;
+      if (!el) return;
+      const nearBottom = el.scrollHeight - el.scrollTop - el.clientHeight < 48;
+      if (nearBottom) el.scrollTop = el.scrollHeight;
+    });
   }, [text, streaming, open]);
+
+  useEffect(() => () => {
+    if (scrollRafRef.current !== null) {
+      window.cancelAnimationFrame(scrollRafRef.current);
+      scrollRafRef.current = null;
+    }
+  }, []);
 
   const trimmed = text.trim();
   if (!trimmed && !streaming) return null;
 
-  const liveElapsedMs = streaming && startedAt ? Math.max(0, (nowSec - startedAt) * 1000) : 0;
-  const shownMs = streaming ? liveElapsedMs : durationMs ?? 0;
-  const paragraphs = trimmed ? trimmed.split(/\n{2,}/).filter(Boolean) : [];
+  const shownMs = durationMs ?? 0;
+  const needParagraphCount = !streaming && shownMs <= 0 && !compact && Boolean(trimmed);
+  const paragraphCount = needParagraphCount ? trimmed.split(/\n{2,}/).filter(Boolean).length : 0;
   const snippet = compact && !open && trimmed ? firstLineSnippet(trimmed) : "";
   const isLong = !streaming && trimmed.length > LONG_TEXT_LIMIT && !showFull;
   const displayText = isLong ? `${trimmed.slice(0, LONG_TEXT_PREVIEW).trimEnd()}…` : trimmed;
 
-  const label = streaming
-    ? shownMs >= 300
-      ? tr("思考中… {0}", fmtMs(shownMs))
-      : tr("思考中…")
-    : shownMs > 0
-      ? tr("已思考 {0}", fmtMs(shownMs))
-      : compact
-        ? tr("思考过程")
-        : paragraphs.length > 1
-          ? tr("思考过程 · {0} 段", paragraphs.length)
-          : tr("思考过程");
+  const staticLabel = shownMs > 0
+    ? tr("已思考 {0}", fmtMs(shownMs))
+    : compact
+      ? tr("思考过程")
+      : paragraphCount > 1
+        ? tr("思考过程 · {0} 段", paragraphCount)
+        : tr("思考过程");
 
   const toggle = () => {
     setUserToggled(true);
@@ -110,7 +133,7 @@ export function ReasoningChain({
             streaming && "animate-[breath_2.2s_ease-in-out_infinite] text-accent"
           )}
         >
-          {label}
+          {streaming ? <ReasoningElapsed startedAt={startedAt} /> : staticLabel}
         </span>
         {snippet && (
           <span className="min-w-0 flex-1 truncate text-[10.5px] font-normal text-tx3">
@@ -156,4 +179,4 @@ export function ReasoningChain({
       )}
     </div>
   );
-}
+});

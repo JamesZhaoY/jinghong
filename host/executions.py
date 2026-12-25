@@ -193,6 +193,7 @@ def init_execution_schema(conn: sqlite3.Connection) -> None:
         ended_at REAL, baseline INTEGER NOT NULL DEFAULT 0, summary_json TEXT NOT NULL,
         timeline_json TEXT NOT NULL DEFAULT '[]')""")
     conn.execute("CREATE INDEX IF NOT EXISTS task_exec_by_run ON task_executions(run_id,started_at DESC)")
+    conn.execute("CREATE INDEX IF NOT EXISTS task_exec_baselines ON task_executions(started_at DESC) WHERE baseline = 1")
     conn.execute("""CREATE TABLE IF NOT EXISTS task_execution_frames (
         execution_id TEXT NOT NULL REFERENCES task_executions(execution_id) ON DELETE CASCADE,
         event_seq INTEGER NOT NULL, image BLOB NOT NULL, PRIMARY KEY(execution_id,event_seq))""")
@@ -398,7 +399,7 @@ def build_execution_router(ctx: AppContext) -> APIRouter:
         with store._lock, store._connect() as conn:
             _backfill(conn, run_id)
             rows = conn.execute("""SELECT execution_id,run_id,parent_execution_id,status,started_at,ended_at,baseline,summary_json
-                                   FROM task_executions WHERE run_id=? ORDER BY rowid DESC""", (run_id,)).fetchall()
+                                   FROM task_executions WHERE run_id=? ORDER BY started_at DESC, rowid DESC""", (run_id,)).fetchall()
         return {"items": redact_secret_values([_item(row) for row in rows], store.require_redaction_pairs(), apply_patterns=True)}
 
     @router.get("/executions/baselines")

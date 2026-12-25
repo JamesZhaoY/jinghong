@@ -1,6 +1,6 @@
 import { tr } from "@/i18n";
 import { bilingual } from "@/i18n/locale";
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   AppWindow,
   Check,
@@ -363,6 +363,7 @@ export function MailView() {
   const [pickError, setPickError] = useState("");
   const pickupRequest = useRef(0);
   const loadSeqRef = useRef(0);
+  const hasLoadedStaticRef = useRef(false);
   const domainTestSeqRef = useRef(0);
   const primeSeqRef = useRef(0);
   const closePickup = useCallback(() => {
@@ -372,10 +373,11 @@ export function MailView() {
   }, []);
   const { confirm, confirmNode } = useConfirm();
 
-  const load = useCallback(async () => {
+  const load = useCallback(async (includeStatic = true) => {
     const seq = ++loadSeqRef.current;
     setLoading(true);
     setError("");
+    const shouldFetchStatic = includeStatic || !hasLoadedStaticRef.current;
     try {
       const [accounts, masterList, providerList] = await Promise.all([
         loadAccounts({
@@ -386,8 +388,8 @@ export function MailView() {
           limit: PAGE,
           offset,
         }),
-        loadMasters().catch(() => [] as ICloudMaster[]),
-        loadDomainProviders().catch(() => [] as DomainMailProvider[]),
+        shouldFetchStatic ? loadMasters().catch(() => [] as ICloudMaster[]) : Promise.resolve(null),
+        shouldFetchStatic ? loadDomainProviders().catch(() => [] as DomainMailProvider[]) : Promise.resolve(null),
       ]);
       if (seq !== loadSeqRef.current) return;
       if (offset > 0 && offset >= accounts.total) {
@@ -395,9 +397,11 @@ export function MailView() {
         return;
       }
       setPayload(accounts);
-      setMasters(masterList);
-      setDomainProviders(providerList);
-      setSelectedEmails((prev) => prev.filter((em) => accounts.accounts.some((r) => r.email === em)));
+      if (masterList !== null) setMasters(masterList);
+      if (providerList !== null) setDomainProviders(providerList);
+      if (shouldFetchStatic) hasLoadedStaticRef.current = true;
+      const visibleEmailSet = new Set(accounts.accounts.map((r) => r.email));
+      setSelectedEmails((prev) => prev.filter((em) => visibleEmailSet.has(em)));
     } catch (err) {
       if (seq === loadSeqRef.current) {
         setError(err instanceof Error ? err.message : tr("邮箱账号读取失败"));
@@ -410,9 +414,11 @@ export function MailView() {
   }, [search, source, statusFilter, filterTagIds, offset]);
 
   useEffect(() => {
-    const timer = window.setTimeout(() => void load(), 200);
+    const timer = window.setTimeout(() => void load(!hasLoadedStaticRef.current), 200);
     return () => window.clearTimeout(timer);
   }, [load]);
+
+  const selectedEmailSet = useMemo(() => new Set(selectedEmails), [selectedEmails]);
 
   const refreshPrime = useCallback(async (showErrorToast = false) => {
     const seq = ++primeSeqRef.current;
@@ -945,7 +951,7 @@ export function MailView() {
           <>
             {(() => {
               const allTags: MailTag[] = payload?.mail_tags ?? [];
-              const allVisibleSelected = rows.length > 0 && rows.every((r) => selectedEmails.includes(r.email));
+              const allVisibleSelected = rows.length > 0 && rows.every((r) => selectedEmailSet.has(r.email));
               return (
                 <>
                   <div className="flex flex-wrap items-center gap-2">
@@ -1071,7 +1077,7 @@ export function MailView() {
                       <tbody>
                         {rows.map((row) => {
                           const st = statusTone(row);
-                          const isChecked = selectedEmails.includes(row.email);
+                          const isChecked = selectedEmailSet.has(row.email);
                           const rowTags = row.tags ?? [];
                           return (
                             <tr key={row.email} className="border-b border-line last:border-0 hover:bg-accent/6">

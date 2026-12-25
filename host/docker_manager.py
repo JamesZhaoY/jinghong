@@ -97,6 +97,11 @@ class DockerSandboxManager:
         self._slot_lock = asyncio.Lock()
         self._http_clients: weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, _PooledGatewayClient] = weakref.WeakKeyDictionary()
         self._http_pool_locks: weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, asyncio.Lock] = weakref.WeakKeyDictionary()
+        self._health_cache: tuple[float, dict[str, Any]] | None = None
+        self._health_cache_gen: int = 0
+        self._health_inflight: weakref.WeakKeyDictionary[
+            asyncio.AbstractEventLoop, asyncio.Task[dict[str, Any]]
+        ] = weakref.WeakKeyDictionary()
 
     async def aclose(self) -> None:
         entries = list(self._http_clients.values())
@@ -198,21 +203,57 @@ class DockerSandboxManager:
             stderr=asyncio.subprocess.PIPE,
         )
         stdout, stderr = await proc.communicate()
+        self.invalidate_health_cache()
         return {
             "exit_code": proc.returncode,
             "stdout": stdout.decode("utf-8", errors="replace")[-4000:],
             "stderr": stderr.decode("utf-8", errors="replace")[-4000:],
         }
 
-    async def health(self) -> dict[str, Any]:
+    async def _fetch_health_uncached(self) -> dict[str, Any]:
+        start_gen = getattr(self, "_health_cache_gen", 0)
         try:
             async with self._acquire_http_client(5.0) as client:
                 r = await client.get(f"{self.gateway_url}/health", headers=self.auth_headers)
                 if r.status_code == 200:
-                    return {"online": True, **r.json()}
-                return {"online": False, "status_code": r.status_code, "detail": r.text[:300]}
+                    res: dict[str, Any] = {"online": True, **r.json()}
+                else:
+                    res = {"online": False, "status_code": r.status_code, "detail": r.text[:300]}
         except Exception as exc:
-            return {"online": False, "error": str(exc)}
+            res = {"online": False, "error": str(exc)}
+        # Only cache if no mutating operation invalidated health while this request was in flight.
+        if getattr(self, "_health_cache_gen", 0) == start_gen:
+            self._health_cache = (time.monotonic(), res)
+        return res
+
+    async def health(self, *, max_age: float = 0.0) -> dict[str, Any]:
+        use_cache = max_age > 0 and httpx.AsyncClient is _ORIG_HTTPX_ASYNC_CLIENT
+        if use_cache:
+            cached = self._health_cache
+            if cached is not None and (time.monotonic() - cached[0]) <= max_age:
+                return dict(cached[1])
+            loop = asyncio.get_running_loop()
+            inflight = self._health_inflight.get(loop)
+            if inflight is not None and not inflight.done():
+                res = await asyncio.shield(inflight)
+                return dict(res)
+            task = asyncio.create_task(self._fetch_health_uncached())
+            self._health_inflight[loop] = task
+            try:
+                res = await asyncio.shield(task)
+                return dict(res)
+            finally:
+                if self._health_inflight.get(loop) is task:
+                    self._health_inflight.pop(loop, None)
+        return dict(await self._fetch_health_uncached())
+
+    def invalidate_health_cache(self) -> None:
+        """Drop cached /health result (call after browser, tab, container or slot changes)."""
+        self._health_cache_gen = getattr(self, "_health_cache_gen", 0) + 1
+        self._health_cache = None
+        inflight = getattr(self, "_health_inflight", None)
+        if inflight is not None:
+            inflight.clear()
 
     async def gateway_request(
         self,
@@ -223,7 +264,8 @@ class DockerSandboxManager:
         params: dict[str, Any] | None = None,
         timeout: float = 120.0,
     ) -> dict[str, Any]:
-        url = f"{self.gateway_url}/{path.lstrip('/')}"
+        clean_path = path.lstrip("/")
+        url = f"{self.gateway_url}/{clean_path}"
         async with self._acquire_http_client(timeout) as client:
             resp = await client.request(
                 method,
@@ -238,6 +280,19 @@ class DockerSandboxManager:
                 except Exception:
                     detail = resp.text
                 raise RuntimeError(f"Gateway/Sandbox error ({resp.status_code}): {detail}")
+            upper_method = method.upper()
+            # Browser/tab lifecycle, slot allocation/release, and container ops mutate
+            # `/health`'s `browser_sessions` / proxy slot state; drop cached health right away.
+            if upper_method in ("POST", "PUT", "PATCH", "DELETE"):
+                is_state_change = (
+                    clean_path.startswith("sandbox-rpc/browser/")
+                    and clean_path not in ("sandbox-rpc/browser/health",)
+                    or clean_path.startswith("slots/")
+                    or clean_path.startswith("proxy/slots")
+                    or clean_path in ("container/restart", "container/start", "container/stop", "compose/up")
+                )
+                if is_state_change:
+                    self.invalidate_health_cache()
             return resp.json()
 
     async def sandbox_rpc(
@@ -635,7 +690,7 @@ class DockerSandboxManager:
         """
         if self._probe_job.get("running"):
             return self.proxy_batch_status()
-        total_pool = len(self.store.list_proxies())
+        total_pool = self.store.count_proxies()
         self._probe_job = {
             "running": True,
             "total": 0,

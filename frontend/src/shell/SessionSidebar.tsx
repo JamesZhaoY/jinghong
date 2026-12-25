@@ -1,5 +1,5 @@
 import { tr } from "@/i18n";
-import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { DndContext, PointerSensor, useSensor, useSensors, type DragEndEvent, type DragStartEvent } from "@dnd-kit/core";
 import { Plus, Search, PanelLeftClose, FolderPlus } from "lucide-react";
 import { useUi } from "@/stores/ui";
@@ -49,22 +49,20 @@ export function SessionSidebar() {
   const [draggingFromFolder, setDraggingFromFolder] = useState(false);
   const { confirm, confirmNode } = useConfirm();
   const rootRef = useRef<HTMLElement>(null);
+  const cleanupDragRef = useRef<(() => void) | null>(null);
   const sensors = useSensors(useSensor(PointerSensor, { activationConstraint: { distance: 4 } }));
+
+  useEffect(() => {
+    cleanupDragRef.current?.();
+  }, [mobileSidebarOpen]);
+
+  useEffect(() => () => {
+    cleanupDragRef.current?.();
+  }, []);
 
   useEffect(() => {
     load();
   }, [load]);
-
-  // App 的网格列宽写死 264px；拖拽时只替换第二列，保留是否含右栏的原始结构。
-  useLayoutEffect(() => {
-    const parent = rootRef.current?.parentElement;
-    if (!parent) return;
-    const cols = parent.style.gridTemplateColumns.split(/\s+(?![^(]*\))/).filter(Boolean);
-    if (cols.length >= 3) {
-      cols[1] = `${sidebarWidth}px`;
-      parent.style.gridTemplateColumns = cols.join(" ");
-    }
-  }, [sidebarWidth]);
 
   const [remoteHits, setRemoteHits] = useState<RunMeta[] | null>(null);
   const [sidebarRefreshTick, setSidebarRefreshTick] = useState(0);
@@ -333,17 +331,81 @@ export function SessionSidebar() {
     }
   };
 
-  const startResize = (e: React.PointerEvent) => {
+  const startResize = (e: React.PointerEvent<HTMLDivElement>) => {
+    if (e.pointerType === "mouse" && e.button !== 0) return;
     e.preventDefault();
+    cleanupDragRef.current?.();
+    const target = e.currentTarget;
+    const activePointerId = e.pointerId;
+    try {
+      target.setPointerCapture(activePointerId);
+    } catch {
+      /* ignore capture failure */
+    }
     const startX = e.clientX;
     const startW = sidebarWidth;
-    const onMove = (ev: PointerEvent) => setSidebarWidth(startW + (ev.clientX - startX));
-    const onUp = () => {
-      document.removeEventListener("pointermove", onMove);
-      document.removeEventListener("pointerup", onUp);
+    const shellEl = rootRef.current?.closest<HTMLElement>("[data-app-shell]") ?? null;
+    const prevCursor = document.body.style.cursor;
+    document.body.style.cursor = "col-resize";
+    let latestW = startW;
+    let moved = false;
+    let rafId: number | null = null;
+
+    const applyCssWidth = () => {
+      rafId = null;
+      if (shellEl) shellEl.style.setProperty("--sidebar-w", `${latestW}px`);
     };
+
+    const onMove = (ev: PointerEvent) => {
+      if (ev.pointerId !== activePointerId) return;
+      latestW = Math.min(420, Math.max(208, Math.round(startW + (ev.clientX - startX))));
+      moved = true;
+      if (shellEl) {
+        if (rafId === null) rafId = window.requestAnimationFrame(applyCssWidth);
+      } else {
+        setSidebarWidth(latestW);
+      }
+    };
+
+    const cleanup = () => {
+      if (cleanupDragRef.current !== cleanup) return;
+      cleanupDragRef.current = null;
+      if (rafId !== null) {
+        window.cancelAnimationFrame(rafId);
+        rafId = null;
+      }
+      document.removeEventListener("pointermove", onMove);
+      document.removeEventListener("pointerup", onEnd);
+      document.removeEventListener("pointercancel", onEnd);
+      target.removeEventListener("lostpointercapture", onLostCapture);
+      window.removeEventListener("blur", cleanup);
+      try {
+        if (target.hasPointerCapture(activePointerId)) {
+          target.releasePointerCapture(activePointerId);
+        }
+      } catch {
+        /* ignore release failure */
+      }
+      document.body.style.cursor = prevCursor;
+      if (moved) {
+        applyCssWidth();
+        setSidebarWidth(latestW);
+      }
+    };
+
+    const onLostCapture = () => cleanup();
+
+    const onEnd = (ev: PointerEvent) => {
+      if (ev.pointerId !== activePointerId) return;
+      cleanup();
+    };
+
+    cleanupDragRef.current = cleanup;
     document.addEventListener("pointermove", onMove);
-    document.addEventListener("pointerup", onUp);
+    document.addEventListener("pointerup", onEnd);
+    document.addEventListener("pointercancel", onEnd);
+    target.addEventListener("lostpointercapture", onLostCapture);
+    window.addEventListener("blur", cleanup);
   };
 
   return (
@@ -351,7 +413,7 @@ export function SessionSidebar() {
       ref={rootRef}
       aria-label={tr("会话列表")}
       className="relative flex h-full min-h-0 flex-col border-r border-line bg-panel"
-      style={{ width: mobileSidebarOpen ? "100%" : sidebarWidth }}
+      style={{ width: mobileSidebarOpen ? "100%" : "var(--sidebar-w)" }}
     >
       <div className="flex flex-col gap-2 px-3 pb-2 pt-3">
         <div className="flex items-center justify-between px-0.5">

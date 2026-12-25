@@ -57,18 +57,42 @@ interface ChatProviders {
   providers: ProviderRow[];
   preferred: string;
   effortByProvider: Record<string, string>;
-  load: () => Promise<void>;
+  loadedAt: number;
+  load: (opts?: { force?: boolean }) => Promise<void>;
   select: (id: string) => void;
   setEffort: (providerId: string, effort: string) => void;
 }
+
+const PROVIDERS_FRESH_MS = 30_000;
+let providersInflight: Promise<void> | null = null;
+let providersSeq = 0;
 
 export const useChatProviders = create<ChatProviders>((set, get) => ({
   providers: [],
   preferred: savedProvider(),
   effortByProvider: savedEfforts(),
-  load: async () => {
-    const providers = await loadProviders().catch(() => []);
-    set({ providers });
+  loadedAt: 0,
+  load: async (opts) => {
+    if (!opts?.force) {
+      if (providersInflight) return providersInflight;
+      const cur = get();
+      if (cur.loadedAt > 0 && Date.now() - cur.loadedAt < PROVIDERS_FRESH_MS) return;
+    }
+    const seq = ++providersSeq;
+    const job = (async () => {
+      try {
+        const providers = await loadProviders();
+        if (seq === providersSeq) {
+          set({ providers, loadedAt: Date.now() });
+        }
+      } catch {
+        /* keep previous providers on transient error */
+      } finally {
+        if (seq === providersSeq) providersInflight = null;
+      }
+    })();
+    providersInflight = job;
+    return job;
   },
   select: (preferred) => {
     set({ preferred });

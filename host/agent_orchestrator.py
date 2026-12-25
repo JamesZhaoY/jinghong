@@ -60,13 +60,18 @@ from .watchdog import SystemWatchdog, watchdog_scope
 from . import identity_gen, password_gen
 from .bank_card import parse_bank_card_secret, serialize_bank_card_secret
 from .state_db import HostStateStore, build_secret_redactor, mask_secret, redact_secret_values
-from .tool_dag import ToolDagScheduler, ToolNode, build_dag, preview_edges
+from .tool_dag import DEFAULT_MAX_CONCURRENCY, ToolDagScheduler, ToolNode, build_dag, preview_edges
 from .task_validation import build_validation_report
 from .workflow_plan import (
     apply_operator_step_action,
     apply_plan_update,
     compute_plan_summary,
     synthesize_plan_from_checkpoint,
+)
+from .workflow_governor import (
+    _BROWSER_SNAPSHOT_TOOLS,
+    compute_sandbox_artifact_fingerprint,
+    find_blind_post_nav_refs,
 )
 from .totp import generate_totp, parse_totp_input
 from .document_parser import find_archive_secret_hit, find_local_evidence_paths, is_local_doc_filename
@@ -175,6 +180,7 @@ class AgentOrchestrator(BrowserPreviewMixin, CaptchaMixin, WatchdogContextMixin)
         self._browser_page_contexts: dict[tuple[str, str], dict[str, Any]] = {}
         self._browser_frame_seq: int = 0
         self._manual_compact_locks: dict[str, asyncio.Lock] = {}
+        self._fixed_prompt_overhead_cache: dict[tuple[str, ...], int] = {}
         self.evidence = EvidenceStore(Path(store.data_dir) / "tool_evidence")
         self.evidence_center = EvidenceCenter(self.evidence, store)
         self.evidence_memory = EvidenceMemory(store)
@@ -607,7 +613,122 @@ class AgentOrchestrator(BrowserPreviewMixin, CaptchaMixin, WatchdogContextMixin)
         except Exception as exc:
             log_exception("prepare_analysis", exc)
 
+    @staticmethod
+    def _record_perf_duration(run: ActiveRunState, bucket: str, elapsed_ms: float) -> None:
+        metrics = getattr(run, "perf_metrics", None)
+        if not isinstance(metrics, dict):
+            return
+        entry = metrics.get(bucket)
+        if not isinstance(entry, dict):
+            return
+        ms = round(max(0.0, float(elapsed_ms)), 2)
+        entry["count"] = int(entry.get("count") or 0) + 1
+        entry["total_ms"] = round(float(entry.get("total_ms") or 0.0) + ms, 2)
+        if ms > float(entry.get("max_ms") or 0.0):
+            entry["max_ms"] = ms
+
+    @staticmethod
+    def _record_llm_ttft(run: ActiveRunState, ttft_ms: float) -> None:
+        metrics = getattr(run, "perf_metrics", None)
+        if not isinstance(metrics, dict):
+            return
+        entry = metrics.get("llm_ttft")
+        if not isinstance(entry, dict):
+            return
+        ms = round(max(0.0, float(ttft_ms)), 1)
+        entry["count"] = int(entry.get("count") or 0) + 1
+        entry["total_ms"] = round(float(entry.get("total_ms") or 0.0) + ms, 1)
+        prev_min = entry.get("min_ms")
+        entry["min_ms"] = ms if prev_min is None else min(float(prev_min), ms)
+        if ms > float(entry.get("max_ms") or 0.0):
+            entry["max_ms"] = ms
+        entry["last_ms"] = ms
+
+    @staticmethod
+    def _record_dag_perf(run: ActiveRunState, step_idx: int, stats: dict[str, Any]) -> None:
+        metrics = getattr(run, "perf_metrics", None)
+        if not isinstance(metrics, dict):
+            return
+        dag = metrics.get("dag")
+        if not isinstance(dag, dict):
+            return
+        dag["batches"] = int(dag.get("batches") or 0) + 1
+        dag["nodes"] = int(dag.get("nodes") or 0) + int(stats.get("node_count") or 0)
+        dag["max_concurrency"] = max(int(dag.get("max_concurrency") or 0), int(stats.get("max_concurrency") or 0))
+        dag["peak_concurrency"] = max(int(dag.get("peak_concurrency") or 0), int(stats.get("peak_concurrency") or 0))
+        dag["total_queue_wait_ms"] = round(
+            float(dag.get("total_queue_wait_ms") or 0.0) + float(stats.get("total_queue_wait_ms") or 0.0), 1
+        )
+        dag["max_queue_wait_ms"] = max(
+            float(dag.get("max_queue_wait_ms") or 0.0), float(stats.get("max_queue_wait_ms") or 0.0)
+        )
+        dag["total_run_ms"] = round(
+            float(dag.get("total_run_ms") or 0.0) + float(stats.get("total_run_ms") or 0.0), 1
+        )
+        dag["last_batch"] = {"step": step_idx, **stats}
+
+    def _fixed_prompt_overhead(self, tools_schema: list[dict[str, Any]] | None) -> int:
+        """Cache token overhead of static SYSTEM_PROMPT + active tool schema set."""
+        cache = getattr(self, "_fixed_prompt_overhead_cache", None)
+        if cache is None:
+            cache = {}
+            self._fixed_prompt_overhead_cache = cache
+        key = tuple(str(t.get("name") or "") for t in (tools_schema or []) if isinstance(t, dict))
+        hit = cache.get(key)
+        if hit is not None:
+            return hit
+        overhead = estimate_wire_tokens([], system_prompt=SYSTEM_PROMPT, tools=tools_schema)
+        if len(cache) > 64:
+            cache.clear()
+        cache[key] = overhead
+        return overhead
+
+    @staticmethod
+    def _estimate_message_tokens_cached(run: ActiveRunState, msg: dict[str, Any]) -> int:
+        """Memoize per-message token estimates so long runs only tokenize new/updated messages."""
+        if not isinstance(msg, dict):
+            return 0
+        content = msg.get("content")
+        if not isinstance(content, (str, type(None))):
+            return estimate_message_tokens(msg)
+        cache = getattr(run, "msg_token_cache", None)
+        if cache is None:
+            return estimate_message_tokens(msg)
+        reasoning = msg.get("reasoning")
+        tcs = msg.get("tool_calls")
+        atts = msg.get("attachments")
+        sig = (
+            len(content) if isinstance(content, str) else -1,
+            len(reasoning) if isinstance(reasoning, str) else 0,
+            len(tcs) if isinstance(tcs, list) else 0,
+            len(atts) if isinstance(atts, list) else 0,
+        )
+        mid = id(msg)
+        cached = cache.get(mid)
+        if cached is not None and cached[0] == sig:
+            return cached[1]
+        tok = estimate_message_tokens(msg)
+        if len(cache) > 2000:
+            cache.clear()
+        cache[mid] = (sig, tok)
+        return tok
+
+    @staticmethod
+    def _context_tail_sig(
+        run: ActiveRunState,
+        start_idx: int,
+        model: str,
+        explicit_window: int,
+        extra: tuple[Any, ...] = (),
+    ) -> tuple[Any, ...]:
+        msgs = run.messages
+        n = len(msgs)
+        last_id = id(msgs[-1]) if n else 0
+        last_len = len(str(msgs[-1].get("content") or "")) if (n and isinstance(msgs[-1], dict)) else 0
+        return (n, start_idx, model, explicit_window, last_id, last_len, int(getattr(run, "messages_revision", 0)), *extra)
+
     def _retain_result(self, run: ActiveRunState, tool: str, payload: Any, call_id: str) -> dict[str, Any]:
+        t0 = time.perf_counter()
         pairs = self._collect_redaction_pairs(run, include_mail_otp=True)
         kind = {"sandbox": "workspace", "browser": "browser", "protocol": "protocol",
                 "document": "document", "task": "task"}.get(tool.partition("_")[0], "tool")
@@ -619,7 +740,12 @@ class AgentOrchestrator(BrowserPreviewMixin, CaptchaMixin, WatchdogContextMixin)
                 self.evidence_center.register(run.run_id, ref["evidence_id"], source_call_id=call_id, kind=kind)
             except Exception as exc:
                 log_exception("register_evidence", exc)
+        self._record_perf_duration(run, "evidence_persist", (time.perf_counter() - t0) * 1000.0)
         return ref
+
+    async def _retain_result_async(self, run: ActiveRunState, tool: str, payload: Any, call_id: str) -> dict[str, Any]:
+        """Offload evidence JSON serialization, fsync, and SQLite registration off the event loop."""
+        return await asyncio.to_thread(self._retain_result, run, tool, payload, call_id)
 
     @staticmethod
     def _bounded_evidence_ref(ref: dict[str, Any], limit: int) -> str:
@@ -638,23 +764,47 @@ class AgentOrchestrator(BrowserPreviewMixin, CaptchaMixin, WatchdogContextMixin)
             encoded = json.dumps(compact, ensure_ascii=False)
         return encoded
 
-    def _shape_tool_result(self, run: ActiveRunState, tool: str, result: Any, call_id: str = "") -> str:
+    @staticmethod
+    def _is_error_like_result(result: Any) -> bool:
+        if not isinstance(result, dict):
+            return False
+        if result.get("error") or result.get("ok") is False or result.get("aborted") or result.get("is_error") is True:
+            return True
+        if result.get("timed_out") is True:
+            return True
+        ec = result.get("exit_code")
+        return isinstance(ec, int) and not isinstance(ec, bool) and ec != 0
+
+    def _inline_limit_for_result(
+        self, run: ActiveRunState, tool: str, result: Any, *, batch_size: int = 1
+    ) -> int:
+        limit = TOOL_RESULT_INLINE_LIMIT
+        if tool in {"result_read", "task_validate", "task_checkpoint", "task_plan"} or self._is_error_like_result(result):
+            return limit
+        window = int(run.usage_totals.get("context_window") or DEFAULT_FALLBACK_CONTEXT_WINDOW)
+        remaining = window - int(run.usage_totals.get("last_turn_prompt_tokens") or 0)
+        if run.analysis_mode == "index_first":
+            limit = 1200
+        elif run.analysis_mode == "auto" and remaining < window * 0.3:
+            limit = 4000
+        # Multi-tool DAG batch layering: default large successful payloads to compact evidence
+        # summaries so parallel batches do not flood the next LLM turn; errors stay full.
+        if batch_size >= 5:
+            limit = min(limit, 2400)
+        elif batch_size >= 3:
+            limit = min(limit, 4000)
+        return limit
+
+    def _shape_tool_result(
+        self, run: ActiveRunState, tool: str, result: Any, call_id: str = "", *, batch_size: int = 1
+    ) -> str:
         """Serialize a tool result for the model, retaining oversized payloads on disk.
 
         Small results pass through unchanged. Large ones become a summary plus an
         `evidence_id` the model can page with `result_read`, so nothing is silently lost.
         """
         serialized = json.dumps(result, ensure_ascii=False)
-        limit = TOOL_RESULT_INLINE_LIMIT
-        if tool not in {"result_read", "task_validate", "task_checkpoint", "task_plan"} and not (
-            isinstance(result, dict) and (result.get("error") or result.get("ok") is False)
-        ):
-            window = int(run.usage_totals.get("context_window") or DEFAULT_FALLBACK_CONTEXT_WINDOW)
-            remaining = window - int(run.usage_totals.get("last_turn_prompt_tokens") or 0)
-            if run.analysis_mode == "index_first":
-                limit = 1200
-            elif run.analysis_mode == "auto" and remaining < window * 0.3:
-                limit = 4000
+        limit = self._inline_limit_for_result(run, tool, result, batch_size=batch_size)
         if len(serialized) <= limit:
             return serialized
         try:
@@ -662,6 +812,26 @@ class AgentOrchestrator(BrowserPreviewMixin, CaptchaMixin, WatchdogContextMixin)
         except Exception as exc:
             # Retaining must never break a working turn; fall back to a marked truncation.
             log_exception("AgentOrchestrator._shape_tool_result: evidence.put", exc)
+            if len(serialized) <= TOOL_RESULT_INLINE_LIMIT:
+                return serialized
+            return (
+                serialized[:TOOL_RESULT_INLINE_LIMIT]
+                + f"...[结果超出 {TOOL_RESULT_INLINE_LIMIT} 字符，且暂存失败；请缩小请求范围后重试]"
+            )
+        return self._bounded_evidence_ref(ref, limit)
+
+    async def _shape_tool_result_async(
+        self, run: ActiveRunState, tool: str, result: Any, call_id: str = "", *, batch_size: int = 1
+    ) -> str:
+        """Async variant of `_shape_tool_result` that keeps evidence disk I/O off the event loop."""
+        serialized = json.dumps(result, ensure_ascii=False)
+        limit = self._inline_limit_for_result(run, tool, result, batch_size=batch_size)
+        if len(serialized) <= limit:
+            return serialized
+        try:
+            ref = await self._retain_result_async(run, tool, result, call_id)
+        except Exception as exc:
+            log_exception("AgentOrchestrator._shape_tool_result_async: evidence.put", exc)
             if len(serialized) <= TOOL_RESULT_INLINE_LIMIT:
                 return serialized
             return (
@@ -740,30 +910,175 @@ class AgentOrchestrator(BrowserPreviewMixin, CaptchaMixin, WatchdogContextMixin)
             "hint": hints[kind],
         }
 
-    def _fit_context(
-        self,
-        run: ActiveRunState,
-        model: str = "",
-        *,
-        explicit_window: int = 0,
-        emit_notice: bool = True,
-    ) -> None:
-        """Keep the uncompacted tail's tool results inside a character & CJK-aware token budget.
+    def _find_superseded_tool_candidates(
+        self, run: ActiveRunState, start_idx: int
+    ) -> tuple[list[tuple[int, dict[str, Any]]], list[tuple[int, dict[str, Any]]]]:
+        browser_groups: dict[str, list[tuple[int, dict[str, Any]]]] = {}
+        http_entries: list[tuple[int, dict[str, Any]]] = []
 
-        Old tool results dominate the growth: each can be up to TOOL_RESULT_INLINE_LIMIT
-        and nothing trims them, so a long run eventually overflows the model's window.
-        Compress them oldest-first into retained-evidence references.
+        for idx in range(start_idx, len(run.messages)):
+            msg = run.messages[idx]
+            if not isinstance(msg, dict) or msg.get("role") != "tool":
+                continue
+            tname = str(msg.get("name") or "")
+            if tname not in _BROWSER_SNAPSHOT_TOOLS and tname != "protocol_http_request":
+                continue
+            content = str(msg.get("content") or "")
+            min_len = 1600 if tname in _BROWSER_SNAPSHOT_TOOLS else 2500
+            if len(content) <= min_len:
+                continue
+            head = content.lstrip()[:220]
+            if head.startswith('{"truncated": true') or '"_superseded_snapshot": true' in head or '"_superseded_http": true' in head:
+                continue
+            try:
+                payload = json.loads(content)
+            except Exception:
+                continue
+            if not isinstance(payload, dict):
+                continue
+            if tname in _BROWSER_SNAPSHOT_TOOLS:
+                if "aria_snapshot" not in payload and "interactive_elements" not in payload:
+                    continue
+                sid_key = str(payload.get("session_id") or "default")
+                browser_groups.setdefault(sid_key, []).append((idx, payload))
+            elif tname == "protocol_http_request":
+                if "body_preview" not in payload and "json" not in payload:
+                    continue
+                http_entries.append((idx, payload))
 
-        The message list is rewritten in place. Structure is never changed — every
-        assistant `tool_calls` entry keeps its matching `tool` message, because all four
-        protocols reject a tool call without a response.
-        """
-        comp = run.context_compaction if isinstance(run.context_compaction, dict) else {}
-        try:
-            start_idx = max(0, min(int(comp.get("covered_message_count") or 0), len(run.messages)))
-        except (TypeError, ValueError):
-            start_idx = 0
+        fold_browser: list[tuple[int, dict[str, Any]]] = []
+        for items in browser_groups.values():
+            # Batch-fold only when >= 3 obsolete snapshots accumulate (5+ total, keeping 2 newest),
+            # keeping the prompt prefix byte-identical for KV caching across intervening turns.
+            if len(items) >= 5:
+                fold_browser.extend(items[:-2])
+        fold_http = http_entries[:-2] if len(http_entries) >= 5 else []
+        return fold_browser, fold_http
 
+    @staticmethod
+    def _build_superseded_snapshot_json(payload: dict[str, Any], ev_id: str) -> str:
+        elems = payload.get("interactive_elements")
+        compact: dict[str, Any] = {
+            "_superseded_snapshot": True,
+            "session_id": str(payload.get("session_id") or ""),
+            "url": str(payload.get("url") or "")[:240],
+            "title": str(payload.get("title") or "")[:120],
+            "active_tab_id": str(payload.get("active_tab_id") or ""),
+            "tab_count": int(payload.get("tab_count") or 0),
+            "elements_count": len(elems) if isinstance(elems, list) else 0,
+            "human_verification_required": bool(payload.get("human_verification_required")),
+        }
+        if payload.get("verification_reason"):
+            compact["verification_reason"] = str(payload["verification_reason"])[:160]
+        if isinstance(payload.get("drag"), dict):
+            compact["drag"] = payload["drag"]
+        if payload.get("har_entries"):
+            compact["har_entries"] = int(payload["har_entries"])
+        if payload.get("bundle_assets"):
+            compact["bundle_assets"] = int(payload["bundle_assets"])
+        if isinstance(payload.get("_workflow_directive"), dict):
+            compact["_workflow_directive"] = payload["_workflow_directive"]
+        if isinstance(payload.get("_watchdog"), dict):
+            compact["_watchdog"] = payload["_watchdog"]
+        if ev_id:
+            compact["evidence_id"] = ev_id
+            compact["note"] = "较早页面快照已折叠（旧元素 ref 已失效）；如需回溯请用 result_read(evidence_id)。"
+        else:
+            compact["note"] = "较早页面快照已折叠（旧元素 ref 已失效）。"
+        return json.dumps(compact, ensure_ascii=False)
+
+    @staticmethod
+    def _build_superseded_http_json(payload: dict[str, Any], ev_id: str) -> str:
+        compact_http: dict[str, Any] = {
+            "_superseded_http": True,
+            "method": str(payload.get("method") or "GET"),
+            "url": str(payload.get("url") or "")[:240],
+            "final_url": str(payload.get("final_url") or "")[:240],
+            "status_code": payload.get("status_code"),
+            "content_type": str(payload.get("content_type") or "")[:100],
+            "body_size": int(payload.get("body_size") or 0),
+            "protocol_supported": payload.get("protocol_supported"),
+        }
+        if payload.get("fallback_recommended"):
+            compact_http["fallback_recommended"] = str(payload["fallback_recommended"])
+        if payload.get("protocol_blocked_reason"):
+            compact_http["protocol_blocked_reason"] = str(payload["protocol_blocked_reason"])[:180]
+        if payload.get("saved_path"):
+            compact_http["saved_path"] = str(payload["saved_path"])
+        if isinstance(payload.get("discovered_assets"), list) and payload["discovered_assets"]:
+            compact_http["discovered_assets"] = payload["discovered_assets"][:10]
+        if isinstance(payload.get("_workflow_directive"), dict):
+            compact_http["_workflow_directive"] = payload["_workflow_directive"]
+        if isinstance(payload.get("_watchdog"), dict):
+            compact_http["_watchdog"] = payload["_watchdog"]
+        if ev_id:
+            compact_http["evidence_id"] = ev_id
+            compact_http["note"] = "较早 HTTP 响应正文已折叠；如需原文请用 result_read(evidence_id)。"
+        else:
+            compact_http["note"] = "较早 HTTP 响应正文已折叠。"
+        return json.dumps(compact_http, ensure_ascii=False)
+
+    def _prune_superseded_tool_results(self, run: ActiveRunState, start_idx: int) -> bool:
+        """Fold obsolete browser snapshots & large HTTP bodies in KV-cache-friendly batches."""
+        fold_browser, fold_http = self._find_superseded_tool_candidates(run, start_idx)
+        if not fold_browser and not fold_http:
+            return False
+
+        def _try_retain(tool_name: str, payload: dict[str, Any], call_id: str) -> str:
+            if getattr(self, "evidence", None) is None:
+                return ""
+            try:
+                ref = self._retain_result(run, tool_name, payload, call_id)
+                return str(ref.get("evidence_id") or "")
+            except Exception as exc:
+                log_exception("AgentOrchestrator._prune_superseded_tool_results: retain", exc)
+                return ""
+
+        for idx, payload in fold_browser:
+            msg = run.messages[idx]
+            ev_id = _try_retain(str(msg.get("name") or "browser_snapshot"), payload, str(msg.get("tool_call_id") or ""))
+            run.messages[idx] = {**msg, "content": self._build_superseded_snapshot_json(payload, ev_id)}
+        for idx, payload in fold_http:
+            msg = run.messages[idx]
+            ev_id = _try_retain("protocol_http_request", payload, str(msg.get("tool_call_id") or ""))
+            run.messages[idx] = {**msg, "content": self._build_superseded_http_json(payload, ev_id)}
+        run.messages_revision += 1
+        return True
+
+    async def _prune_superseded_tool_results_async(self, run: ActiveRunState, start_idx: int) -> bool:
+        """Async variant that offloads evidence disk writes off the event loop."""
+        fold_browser, fold_http = self._find_superseded_tool_candidates(run, start_idx)
+        if not fold_browser and not fold_http:
+            return False
+
+        async def _try_retain_async(tool_name: str, payload: dict[str, Any], call_id: str) -> str:
+            if getattr(self, "evidence", None) is None:
+                return ""
+            try:
+                ref = await self._retain_result_async(run, tool_name, payload, call_id)
+                return str(ref.get("evidence_id") or "")
+            except Exception as exc:
+                log_exception("AgentOrchestrator._prune_superseded_tool_results_async: retain", exc)
+                return ""
+
+        for idx, payload in fold_browser:
+            if idx >= len(run.messages):
+                continue
+            msg = run.messages[idx]
+            ev_id = await _try_retain_async(str(msg.get("name") or "browser_snapshot"), payload, str(msg.get("tool_call_id") or ""))
+            run.messages[idx] = {**msg, "content": self._build_superseded_snapshot_json(payload, ev_id)}
+        for idx, payload in fold_http:
+            if idx >= len(run.messages):
+                continue
+            msg = run.messages[idx]
+            ev_id = await _try_retain_async("protocol_http_request", payload, str(msg.get("tool_call_id") or ""))
+            run.messages[idx] = {**msg, "content": self._build_superseded_http_json(payload, ev_id)}
+        run.messages_revision += 1
+        return True
+
+    def _fit_context_plan(
+        self, run: ActiveRunState, start_idx: int, model: str, explicit_window: int
+    ) -> tuple[int, int, int, int, set[int], set[int]]:
         budget = context_char_budget_for_model(model, explicit_window=explicit_window)
         ctx_win, ctx_est = resolve_context_window(model, explicit_window=explicit_window)
         eff_win = ctx_win if ctx_win > 0 else DEFAULT_FALLBACK_CONTEXT_WINDOW
@@ -778,9 +1093,9 @@ class AgentOrchestrator(BrowserPreviewMixin, CaptchaMixin, WatchdogContextMixin)
 
         tail_msgs = run.messages[start_idx:]
         total = sum(len(str(m.get("content") or "")) for m in tail_msgs)
-        total_tokens = sum(estimate_message_tokens(m) for m in tail_msgs)
+        total_tokens = sum(self._estimate_message_tokens_cached(run, m) for m in tail_msgs)
         if total <= budget and total_tokens <= token_budget:
-            return
+            return budget, token_budget, total, total_tokens, set(), set()
 
         # Always keep the latest valid planning / checkpoint / validation tool result intact so long runs
         # never lose their active plan or acceptance status during context compaction.
@@ -812,8 +1127,6 @@ class AgentOrchestrator(BrowserPreviewMixin, CaptchaMixin, WatchdogContextMixin)
                 protected_indices.add(r_idx)
                 break
 
-        # Also keep the most recent atomic tool group intact on Pass 1 so the model retains the
-        # result of the tool it just called; Pass 2 only compacts it if it alone still exceeds budget.
         latest_tool_group_indices: set[int] = set()
         tail_groups = partition_atomic_groups(run.messages, start_idx)
         for g_start, g_end in reversed(tail_groups):
@@ -821,6 +1134,39 @@ class AgentOrchestrator(BrowserPreviewMixin, CaptchaMixin, WatchdogContextMixin)
                 for i in range(g_start, g_end):
                     latest_tool_group_indices.add(i)
                 break
+        return budget, token_budget, total, total_tokens, protected_indices, latest_tool_group_indices
+
+    def _fit_context(
+        self,
+        run: ActiveRunState,
+        model: str = "",
+        *,
+        explicit_window: int = 0,
+        emit_notice: bool = True,
+    ) -> None:
+        """Keep the uncompacted tail's tool results inside a character & CJK-aware token budget."""
+        comp = run.context_compaction if isinstance(run.context_compaction, dict) else {}
+        try:
+            start_idx = max(0, min(int(comp.get("covered_message_count") or 0), len(run.messages)))
+        except (TypeError, ValueError):
+            start_idx = 0
+
+        fit_sig = self._context_tail_sig(run, start_idx, model, explicit_window)
+        if fit_sig == getattr(run, "last_fit_sig", ()):
+            est_m = (getattr(run, "perf_metrics", None) or {}).get("context_estimate")
+            if isinstance(est_m, dict):
+                est_m["cache_hits"] = int(est_m.get("cache_hits") or 0) + 1
+            return
+
+        t0 = time.perf_counter()
+        self._prune_superseded_tool_results(run, start_idx)
+        budget, token_budget, total, total_tokens, protected_indices, latest_tool_group_indices = self._fit_context_plan(
+            run, start_idx, model, explicit_window
+        )
+        if total <= budget and total_tokens <= token_budget:
+            run.last_fit_sig = self._context_tail_sig(run, start_idx, model, explicit_window)
+            self._record_perf_duration(run, "context_estimate", (time.perf_counter() - t0) * 1000.0)
+            return
 
         def _compact_tool_at(idx: int) -> None:
             nonlocal total, total_tokens
@@ -830,7 +1176,6 @@ class AgentOrchestrator(BrowserPreviewMixin, CaptchaMixin, WatchdogContextMixin)
             content = str(msg.get("content") or "")
             if len(content) <= CONTEXT_COMPRESS_KEEP_CHARS:
                 return
-            # Already replaced by a reference on an earlier pass.
             if content.lstrip().startswith('{"truncated": true'):
                 return
 
@@ -856,10 +1201,10 @@ class AgentOrchestrator(BrowserPreviewMixin, CaptchaMixin, WatchdogContextMixin)
                 },
                 CONTEXT_COMPRESS_KEEP_CHARS,
             )
-            old_tok = estimate_message_tokens(msg)
-            # Preserve the tool_call_id/name fields; only the content shrinks.
-            msg["content"] = replacement
-            new_tok = estimate_message_tokens(msg)
+            old_tok = self._estimate_message_tokens_cached(run, msg)
+            run.messages[idx] = {**msg, "content": replacement}
+            run.messages_revision += 1
+            new_tok = self._estimate_message_tokens_cached(run, run.messages[idx])
             total += len(replacement) - len(content)
             total_tokens += new_tok - old_tok
 
@@ -878,6 +1223,111 @@ class AgentOrchestrator(BrowserPreviewMixin, CaptchaMixin, WatchdogContextMixin)
                     continue
                 _compact_tool_at(idx)
 
+        run.last_fit_sig = self._context_tail_sig(run, start_idx, model, explicit_window)
+        self._record_perf_duration(run, "context_estimate", (time.perf_counter() - t0) * 1000.0)
+        if emit_notice and (total > budget or total_tokens > token_budget):
+            self._record_event(
+                run,
+                "context_notice",
+                {
+                    "chars": total,
+                    "budget": budget,
+                    "model": model or "",
+                    "note": "历史中非工具类内容仍然超出预算，模型可能收到过长上下文。",
+                },
+            )
+
+    async def _fit_context_async(
+        self,
+        run: ActiveRunState,
+        model: str = "",
+        *,
+        explicit_window: int = 0,
+        emit_notice: bool = True,
+    ) -> None:
+        """Async variant of `_fit_context` that keeps evidence disk writes off the event loop."""
+        comp = run.context_compaction if isinstance(run.context_compaction, dict) else {}
+        try:
+            start_idx = max(0, min(int(comp.get("covered_message_count") or 0), len(run.messages)))
+        except (TypeError, ValueError):
+            start_idx = 0
+
+        fit_sig = self._context_tail_sig(run, start_idx, model, explicit_window)
+        if fit_sig == getattr(run, "last_fit_sig", ()):
+            est_m = (getattr(run, "perf_metrics", None) or {}).get("context_estimate")
+            if isinstance(est_m, dict):
+                est_m["cache_hits"] = int(est_m.get("cache_hits") or 0) + 1
+            return
+
+        t0 = time.perf_counter()
+        await self._prune_superseded_tool_results_async(run, start_idx)
+        budget, token_budget, total, total_tokens, protected_indices, latest_tool_group_indices = self._fit_context_plan(
+            run, start_idx, model, explicit_window
+        )
+        if total <= budget and total_tokens <= token_budget:
+            run.last_fit_sig = self._context_tail_sig(run, start_idx, model, explicit_window)
+            self._record_perf_duration(run, "context_estimate", (time.perf_counter() - t0) * 1000.0)
+            return
+
+        async def _compact_tool_at_async(idx: int) -> None:
+            nonlocal total, total_tokens
+            if idx >= len(run.messages):
+                return
+            msg = run.messages[idx]
+            if msg.get("role") != "tool":
+                return
+            content = str(msg.get("content") or "")
+            if len(content) <= CONTEXT_COMPRESS_KEEP_CHARS:
+                return
+            if content.lstrip().startswith('{"truncated": true'):
+                return
+
+            try:
+                payload = json.loads(content)
+            except Exception:
+                payload = content
+            tool_name = str(msg.get("name") or "")
+            try:
+                ref = await self._retain_result_async(run, tool_name, payload, str(msg.get("tool_call_id") or ""))
+            except Exception as exc:
+                log_exception("AgentOrchestrator._fit_context_async: evidence.put", exc)
+                return
+
+            replacement = self._bounded_evidence_ref(
+                {
+                    **ref,
+                    "compacted": True,
+                    "hint": (
+                        "为节省上下文，这条较早的工具结果已被压缩为摘要。"
+                        "需要原文时用 result_read(evidence_id, path) 按需读取。"
+                    ),
+                },
+                CONTEXT_COMPRESS_KEEP_CHARS,
+            )
+            old_tok = self._estimate_message_tokens_cached(run, msg)
+            run.messages[idx] = {**msg, "content": replacement}
+            run.messages_revision += 1
+            new_tok = self._estimate_message_tokens_cached(run, run.messages[idx])
+            total += len(replacement) - len(content)
+            total_tokens += new_tok - old_tok
+
+        for idx in range(start_idx, len(run.messages)):
+            if total <= budget and total_tokens <= token_budget:
+                break
+            if idx in protected_indices or idx in latest_tool_group_indices:
+                continue
+            await _compact_tool_at_async(idx)
+
+        if total > budget or total_tokens > token_budget:
+            for idx in sorted(latest_tool_group_indices):
+                if total <= budget and total_tokens <= token_budget:
+                    break
+                if idx in protected_indices:
+                    continue
+                await _compact_tool_at_async(idx)
+
+        run.last_fit_sig = self._context_tail_sig(run, start_idx, model, explicit_window)
+        self._record_perf_duration(run, "context_estimate", (time.perf_counter() - t0) * 1000.0)
         if emit_notice and (total > budget or total_tokens > token_budget):
             self._record_event(
                 run,
@@ -962,18 +1412,35 @@ class AgentOrchestrator(BrowserPreviewMixin, CaptchaMixin, WatchdogContextMixin)
             except (TypeError, ValueError):
                 prev_cutoff = 0
 
+            real_last_prompt = int(run.usage_totals.get("last_turn_prompt_tokens") or 0)
+            check_sig = self._context_tail_sig(
+                run, prev_cutoff, model_id, explicit_window, extra=(real_last_prompt, eff_win)
+            )
+            if trigger == "auto" and not force and not aggressive and check_sig == getattr(run, "last_compact_check_sig", ()):
+                est_m = (getattr(run, "perf_metrics", None) or {}).get("context_estimate")
+                if isinstance(est_m, dict):
+                    est_m["cache_hits"] = int(est_m.get("cache_hits") or 0) + 1
+                return {
+                    "ok": True,
+                    "compacted": False,
+                    "reason": "below_threshold",
+                    "pre_tokens": int(getattr(run, "last_compact_est_tokens", 0) or real_last_prompt),
+                    "context_window": eff_win,
+                }
+
+            t_est = time.perf_counter()
             pre_wire = build_compacted_wire_messages(
                 run.messages,
                 prev_comp,
                 workflow_plan=run.workflow_plan,
                 checkpoint=run.checkpoint,
             )
-            pre_est_tokens = estimate_wire_tokens(pre_wire, system_prompt=SYSTEM_PROMPT, tools=tools_schema)
-            pre_msg_tokens = sum(estimate_message_tokens(m) for m in pre_wire)
-            fixed_overhead = max(0, pre_est_tokens - pre_msg_tokens)
+            fixed_overhead = self._fixed_prompt_overhead(tools_schema)
+            pre_msg_tokens = sum(self._estimate_message_tokens_cached(run, m) for m in pre_wire)
+            pre_est_tokens = fixed_overhead + pre_msg_tokens
             pre_est_tokens = self.diagnostics.calibrate(provider, pre_est_tokens)
-            real_last_prompt = int(run.usage_totals.get("last_turn_prompt_tokens") or 0)
             pre_tokens = max(pre_est_tokens, real_last_prompt)
+            self._record_perf_duration(run, "context_estimate", (time.perf_counter() - t_est) * 1000.0)
 
             if trigger == "auto" and not force and not aggressive:
                 small_window = fixed_overhead >= int(eff_win * 0.65)
@@ -987,6 +1454,8 @@ class AgentOrchestrator(BrowserPreviewMixin, CaptchaMixin, WatchdogContextMixin)
                     and (len(run.messages) - prev_cutoff) >= (6 if small_window else 3)
                 )
                 if not est_exceeded and not real_exceeded:
+                    run.last_compact_check_sig = check_sig
+                    run.last_compact_est_tokens = pre_tokens
                     return {
                         "ok": True,
                         "compacted": False,
@@ -994,6 +1463,8 @@ class AgentOrchestrator(BrowserPreviewMixin, CaptchaMixin, WatchdogContextMixin)
                         "pre_tokens": pre_tokens,
                         "context_window": eff_win,
                     }
+
+            t_compact = time.perf_counter()
 
             cutoff = find_compaction_cutoff(
                 run.messages,
@@ -1107,11 +1578,15 @@ class AgentOrchestrator(BrowserPreviewMixin, CaptchaMixin, WatchdogContextMixin)
                 workflow_plan=run.workflow_plan,
                 checkpoint=run.checkpoint,
             )
-            post_est_tokens = estimate_wire_tokens(post_wire, system_prompt=SYSTEM_PROMPT, tools=tools_schema)
+            post_est_tokens = fixed_overhead + sum(self._estimate_message_tokens_cached(run, m) for m in post_wire)
             post_est_tokens = self.diagnostics.calibrate(provider, post_est_tokens)
             record["post_tokens"] = post_est_tokens
 
             run.context_compaction = record
+            run.messages_revision += 1
+            run.last_fit_sig = ()
+            run.last_compact_check_sig = ()
+            self._record_perf_duration(run, "context_compact", (time.perf_counter() - t_compact) * 1000.0)
             run.usage_totals["context_window"] = eff_win
             run.usage_totals["context_window_estimated"] = ctx_est
             run.usage_totals["last_turn_prompt_tokens"] = post_est_tokens
@@ -1307,12 +1782,15 @@ class AgentOrchestrator(BrowserPreviewMixin, CaptchaMixin, WatchdogContextMixin)
         run.persist_inflight = True
 
         def _capture_snapshot() -> dict[str, Any]:
+            # `run.messages` and `run.events` items are treated as immutable once appended
+            # (compaction replaces dicts instead of mutating them), so shallow list copies
+            # avoid multi-millisecond `copy.deepcopy` stalls on the event loop.
             return {
                 "title": run.title,
                 "provider_id": run.provider_id,
                 "status": run.status,
-                "messages": copy.deepcopy(run.messages),
-                "events": copy.deepcopy(run.events),
+                "messages": list(run.messages),
+                "events": list(run.events),
                 "folder_id": run.folder_id,
                 "usage": dict(run.usage_totals),
                 "checkpoint": copy.deepcopy(run.checkpoint) if run.checkpoint else {},
@@ -1401,27 +1879,35 @@ class AgentOrchestrator(BrowserPreviewMixin, CaptchaMixin, WatchdogContextMixin)
 
     async def _flush_persist(self, run: ActiveRunState, *, timeout: float = 5.0) -> tuple[bool, str]:
         """Await any in-flight persistence future; returns `(persisted_ok, error_message)`."""
+        t0 = time.perf_counter()
+        waited = False
         deadline = time.monotonic() + timeout
-        while not run.deleted:
-            fut = run.persist_future
-            if fut is not None and not fut.done():
-                rem = max(0.05, deadline - time.monotonic())
-                try:
-                    await asyncio.wait_for(asyncio.shield(fut), timeout=rem)
-                except Exception as exc:
-                    run.last_persist_ok = False
-                    run.last_persist_error = str(exc).strip() or type(exc).__name__
-                    log_exception("AgentOrchestrator._flush_persist", exc)
-                    return False, run.last_persist_error
-            if run.persist_dirty and not run.persist_inflight:
-                self._persist_run(run)
-                continue
-            if not run.persist_inflight and not run.persist_dirty:
-                return run.last_persist_ok, run.last_persist_error
-            if time.monotonic() >= deadline:
-                return False, run.last_persist_error or "持久化刷盘超时"
-            await asyncio.sleep(0.01)
-        return True, ""
+        try:
+            while not run.deleted:
+                fut = run.persist_future
+                if fut is not None and not fut.done():
+                    waited = True
+                    rem = max(0.05, deadline - time.monotonic())
+                    try:
+                        await asyncio.wait_for(asyncio.shield(fut), timeout=rem)
+                    except Exception as exc:
+                        run.last_persist_ok = False
+                        run.last_persist_error = str(exc).strip() or type(exc).__name__
+                        log_exception("AgentOrchestrator._flush_persist", exc)
+                        return False, run.last_persist_error
+                if run.persist_dirty and not run.persist_inflight:
+                    self._persist_run(run)
+                    continue
+                if not run.persist_inflight and not run.persist_dirty:
+                    return run.last_persist_ok, run.last_persist_error
+                if time.monotonic() >= deadline:
+                    return False, run.last_persist_error or "持久化刷盘超时"
+                waited = True
+                await asyncio.sleep(0.01)
+            return True, ""
+        finally:
+            if waited:
+                self._record_perf_duration(run, "persist_wait", (time.perf_counter() - t0) * 1000.0)
 
     @staticmethod
     def _next_event_seq_seed(events: list[dict[str, Any]]) -> int:
@@ -1433,9 +1919,17 @@ class AgentOrchestrator(BrowserPreviewMixin, CaptchaMixin, WatchdogContextMixin)
                     max_seq = raw_seq
         return max(max_seq, len(events))
 
-    def _record_event(self, run: ActiveRunState, kind: str, payload: dict[str, Any]) -> None:
+    def _record_event(
+        self,
+        run: ActiveRunState,
+        kind: str,
+        payload: dict[str, Any],
+        *,
+        persist: bool = True,
+        broadcast: bool = True,
+    ) -> dict[str, Any] | None:
         if run.deleted:
-            return
+            return None
         if run.event_seq < len(run.events):
             run.event_seq = self._next_event_seq_seed(run.events)
         run.event_seq += 1
@@ -1455,7 +1949,10 @@ class AgentOrchestrator(BrowserPreviewMixin, CaptchaMixin, WatchdogContextMixin)
                 entry["pending_proposals"] = self.store.count_pending_proposals()
             except Exception:
                 pass
-        self._broadcast("agent_event", entry)
+        if broadcast:
+            self._broadcast("agent_event", entry)
+        if not persist:
+            return entry
         # Full message history is expensive to JSON-encode and write. Persist the first
         # event promptly, then bound synchronous writes during a busy stream. Terminal
         # and human-handoff events always flush so a reload sees the final state.
@@ -1481,6 +1978,7 @@ class AgentOrchestrator(BrowserPreviewMixin, CaptchaMixin, WatchdogContextMixin)
         }
         if force_flush or time.monotonic() - run.last_persisted_at >= PERSIST_DEBOUNCE_SECONDS:
             self._persist_run(run)
+        return entry
 
     def evict_idle_runs(self, *, idle_sec: float = 900.0) -> int:
         """Evict terminal runs from RAM after idle timeout, clearing in-memory secret handles."""
@@ -2188,20 +2686,31 @@ class AgentOrchestrator(BrowserPreviewMixin, CaptchaMixin, WatchdogContextMixin)
                 dir_text = f"请{action_label}计划步骤 {step_desc}" + (f"（说明：{safe_note}）" if safe_note else "。")
 
                 prev_plan = active.workflow_plan
+                prev_event_seq = active.event_seq
                 active.workflow_plan = u_plan
+                plan_ev = self._record_event(
+                    active,
+                    "workflow_plan",
+                    {"plan": u_plan, "summary": sum_info, "operator_action": act, "step_id": t_step["id"]},
+                    persist=False,
+                    broadcast=False,
+                )
                 self._persist_run(active)
                 persisted_ok, persist_err = await self._flush_persist(active)
                 if active.deleted:
                     active.workflow_plan = prev_plan
+                    if plan_ev is not None and plan_ev in active.events:
+                        active.events.remove(plan_ev)
+                    active.event_seq = prev_event_seq
                     raise KeyError(f"Run not found: {rid}")
                 if not persisted_ok:
                     active.workflow_plan = prev_plan
+                    if plan_ev is not None and plan_ev in active.events:
+                        active.events.remove(plan_ev)
+                    active.event_seq = prev_event_seq
                     raise RuntimeError(persist_err or "无法将工作流计划写入持久化存储。")
-                self._record_event(
-                    active,
-                    "workflow_plan",
-                    {"plan": u_plan, "summary": sum_info, "operator_action": act, "step_id": t_step["id"]},
-                )
+                if plan_ev is not None:
+                    self._broadcast("agent_event", plan_ev)
                 is_live_steerable = (
                     not active.finishing
                     and not active.stop_requested
@@ -3122,6 +3631,13 @@ class AgentOrchestrator(BrowserPreviewMixin, CaptchaMixin, WatchdogContextMixin)
 
     async def _agent_loop(self, run: ActiveRunState, *, max_steps: int = 0) -> None:
         tools_schema = [tool for tool in get_workbench_tools_schema() if permits(run, tool["name"])]
+        sandbox_root = getattr(self.store, "sandbox_root", None)
+        if sandbox_root:
+            run.workflow_governor.set_artifact_fingerprint_fn(
+                lambda norm_path, _root=sandbox_root, _rid=run.run_id: compute_sandbox_artifact_fingerprint(
+                    _root, norm_path, run_id=_rid
+                )
+            )
         try:
             await asyncio.to_thread(self._prepare_analysis, run)
             step_idx = 0
@@ -3207,32 +3723,87 @@ class AgentOrchestrator(BrowserPreviewMixin, CaptchaMixin, WatchdogContextMixin)
 
                 reasoning_started_at: float | None = None
                 reasoning_ended_at: float | None = None
+                llm_call_started_at: float = 0.0
+                ttft_recorded = False
 
-                def _on_text_chunk(delta: str, mid: str = msg_id, s_idx: int = step_idx) -> None:
-                    nonlocal reasoning_ended_at
-                    if run.stop_requested or run.deleted:
+                # Coalesce high-frequency per-token deltas (~35 ms window) to cut WS frames & JSON work ~8x.
+                _delta_kind: str = ""
+                _delta_parts: list[str] = []
+                _delta_chars: int = 0
+                _delta_timer: asyncio.TimerHandle | None = None
+                try:
+                    _delta_loop: asyncio.AbstractEventLoop | None = asyncio.get_running_loop()
+                except RuntimeError:
+                    _delta_loop = None
+
+                def _flush_deltas(mid: str = msg_id, s_idx: int = step_idx) -> None:
+                    nonlocal _delta_kind, _delta_chars, _delta_timer
+                    if _delta_timer is not None:
+                        _delta_timer.cancel()
+                        _delta_timer = None
+                    if not _delta_parts:
+                        _delta_kind = ""
+                        _delta_chars = 0
                         return
-                    if reasoning_started_at is not None and reasoning_ended_at is None:
-                        reasoning_ended_at = time.monotonic()
+                    kind = _delta_kind
+                    merged = "".join(_delta_parts)
+                    _delta_parts.clear()
+                    _delta_kind = ""
+                    _delta_chars = 0
+                    if run.stop_requested or run.deleted or not merged or not kind:
+                        return
                     self._broadcast(
                         "agent_event",
-                        {"ts": time.time(), "run_id": run.run_id, "execution_id": run.execution_id, "kind": "assistant_delta", "step": s_idx, "msg_id": mid, "delta": delta},
+                        {
+                            "ts": time.time(),
+                            "run_id": run.run_id,
+                            "execution_id": run.execution_id,
+                            "kind": kind,
+                            "step": s_idx,
+                            "msg_id": mid,
+                            "delta": merged,
+                        },
                     )
 
-                def _on_reasoning_chunk(delta: str, mid: str = msg_id, s_idx: int = step_idx) -> None:
-                    nonlocal reasoning_started_at, reasoning_ended_at
+                def _queue_delta(kind: str, delta: str) -> None:
+                    nonlocal _delta_kind, _delta_chars, _delta_timer
+                    if not delta or run.stop_requested or run.deleted:
+                        return
+                    if _delta_kind and _delta_kind != kind:
+                        _flush_deltas()
+                    _delta_kind = kind
+                    _delta_parts.append(delta)
+                    _delta_chars += len(delta)
+                    if _delta_loop is None or _delta_loop.is_closed() or _delta_chars >= 256:
+                        _flush_deltas()
+                    elif _delta_timer is None:
+                        _delta_timer = _delta_loop.call_later(0.035, _flush_deltas)
+
+                def _on_text_chunk(delta: str, mid: str = msg_id, s_idx: int = step_idx) -> None:
+                    nonlocal reasoning_ended_at, ttft_recorded
                     if run.stop_requested or run.deleted:
                         return
+                    if not ttft_recorded and llm_call_started_at > 0:
+                        ttft_recorded = True
+                        self._record_llm_ttft(run, (time.perf_counter() - llm_call_started_at) * 1000.0)
+                    if reasoning_started_at is not None and reasoning_ended_at is None:
+                        reasoning_ended_at = time.monotonic()
+                    _queue_delta("assistant_delta", delta)
+
+                def _on_reasoning_chunk(delta: str, mid: str = msg_id, s_idx: int = step_idx) -> None:
+                    nonlocal reasoning_started_at, reasoning_ended_at, ttft_recorded
+                    if run.stop_requested or run.deleted:
+                        return
+                    if not ttft_recorded and llm_call_started_at > 0:
+                        ttft_recorded = True
+                        self._record_llm_ttft(run, (time.perf_counter() - llm_call_started_at) * 1000.0)
                     now_mono = time.monotonic()
                     if reasoning_started_at is None:
                         reasoning_started_at = now_mono
                     reasoning_ended_at = now_mono
-                    self._broadcast(
-                        "agent_event",
-                        {"ts": time.time(), "run_id": run.run_id, "execution_id": run.execution_id, "kind": "reasoning_delta", "step": s_idx, "msg_id": mid, "delta": delta},
-                    )
+                    _queue_delta("reasoning_delta", delta)
 
-                self._fit_context(
+                await self._fit_context_async(
                     run,
                     model=str(provider.get("model") or ""),
                     explicit_window=int(provider.get("context_window") or 0),
@@ -3256,80 +3827,85 @@ class AgentOrchestrator(BrowserPreviewMixin, CaptchaMixin, WatchdogContextMixin)
                 )
                 wire_messages, hydrated_images = self._hydrate_multimodal_messages(llm_base_messages)
                 wd_scope = self._prepare_watchdog_scope(run)
+                llm_call_started_at = time.perf_counter()
                 with watchdog_scope(wd_scope), self.diagnostics.scope(run.run_id, "model", step_idx):
                     try:
-                        llm_resp = await self.llm_gw.stream_complete(
-                            call_provider,
-                            system_prompt=SYSTEM_PROMPT,
-                            messages=wire_messages,
-                            tools=tools_schema,
-                            on_text_delta=_on_text_chunk,
-                            on_reasoning_delta=_on_reasoning_chunk,
-                        )
-                    except Exception as exc:
-                        if hydrated_images and self._looks_like_multimodal_unsupported(exc):
-                            fallback_msgs = await self._fallback_multimodal_messages_to_text(llm_base_messages, hydrated_images)
+                        try:
                             llm_resp = await self.llm_gw.stream_complete(
-                                provider,
+                                call_provider,
                                 system_prompt=SYSTEM_PROMPT,
-                                messages=fallback_msgs,
+                                messages=wire_messages,
                                 tools=tools_schema,
                                 on_text_delta=_on_text_chunk,
                                 on_reasoning_delta=_on_reasoning_chunk,
                             )
-                        elif is_context_overflow_error(exc):
-                            self._fit_context(
-                                run,
-                                model=str(provider.get("model") or ""),
-                                explicit_window=int(provider.get("context_window") or 0),
-                                emit_notice=False,
-                            )
-                            ov_res = await self._compact_run_context_locked(
-                                run,
-                                provider,
-                                trigger="overflow_recovery",
-                                tools_schema=tools_schema,
-                                aggressive=True,
-                                force=True,
-                            )
-                            if not ov_res.get("compacted"):
-                                raise
-                            llm_base_messages = self._inject_site_memory_wire(
-                                run,
-                                build_compacted_wire_messages(
-                                    run.messages,
-                                    run.context_compaction,
-                                    workflow_plan=run.workflow_plan,
-                                    checkpoint=run.checkpoint,
-                                ),
-                            )
-                            wire_messages, hydrated_images = self._hydrate_multimodal_messages(llm_base_messages)
-                            try:
+                        except Exception as exc:
+                            if hydrated_images and self._looks_like_multimodal_unsupported(exc):
+                                fallback_msgs = await self._fallback_multimodal_messages_to_text(llm_base_messages, hydrated_images)
                                 llm_resp = await self.llm_gw.stream_complete(
                                     provider,
                                     system_prompt=SYSTEM_PROMPT,
-                                    messages=wire_messages,
+                                    messages=fallback_msgs,
                                     tools=tools_schema,
                                     on_text_delta=_on_text_chunk,
                                     on_reasoning_delta=_on_reasoning_chunk,
                                 )
-                            except Exception as retry_exc:
-                                if hydrated_images and self._looks_like_multimodal_unsupported(retry_exc):
-                                    fallback_msgs = await self._fallback_multimodal_messages_to_text(
-                                        llm_base_messages, hydrated_images
-                                    )
+                            elif is_context_overflow_error(exc):
+                                run.last_fit_sig = ()
+                                await self._fit_context_async(
+                                    run,
+                                    model=str(provider.get("model") or ""),
+                                    explicit_window=int(provider.get("context_window") or 0),
+                                    emit_notice=False,
+                                )
+                                ov_res = await self._compact_run_context_locked(
+                                    run,
+                                    provider,
+                                    trigger="overflow_recovery",
+                                    tools_schema=tools_schema,
+                                    aggressive=True,
+                                    force=True,
+                                )
+                                if not ov_res.get("compacted"):
+                                    raise
+                                llm_base_messages = self._inject_site_memory_wire(
+                                    run,
+                                    build_compacted_wire_messages(
+                                        run.messages,
+                                        run.context_compaction,
+                                        workflow_plan=run.workflow_plan,
+                                        checkpoint=run.checkpoint,
+                                    ),
+                                )
+                                wire_messages, hydrated_images = self._hydrate_multimodal_messages(llm_base_messages)
+                                try:
                                     llm_resp = await self.llm_gw.stream_complete(
                                         provider,
                                         system_prompt=SYSTEM_PROMPT,
-                                        messages=fallback_msgs,
+                                        messages=wire_messages,
                                         tools=tools_schema,
                                         on_text_delta=_on_text_chunk,
                                         on_reasoning_delta=_on_reasoning_chunk,
                                     )
-                                else:
-                                    raise
-                        else:
-                            raise
+                                except Exception as retry_exc:
+                                    if hydrated_images and self._looks_like_multimodal_unsupported(retry_exc):
+                                        fallback_msgs = await self._fallback_multimodal_messages_to_text(
+                                            llm_base_messages, hydrated_images
+                                        )
+                                        llm_resp = await self.llm_gw.stream_complete(
+                                            provider,
+                                            system_prompt=SYSTEM_PROMPT,
+                                            messages=fallback_msgs,
+                                            tools=tools_schema,
+                                            on_text_delta=_on_text_chunk,
+                                            on_reasoning_delta=_on_reasoning_chunk,
+                                        )
+                                    else:
+                                        raise
+                            else:
+                                raise
+                    finally:
+                        _flush_deltas()
                 if run.stop_requested:
                     raise asyncio.CancelledError()
 
@@ -3654,8 +4230,10 @@ class AgentOrchestrator(BrowserPreviewMixin, CaptchaMixin, WatchdogContextMixin)
                     return
 
                 tripped_this_turn: list[bool] = []
+                blind_post_nav_refs = find_blind_post_nav_refs(llm_resp.tool_calls)
+                turn_batch_size = len(llm_resp.tool_calls)
 
-                async def _run_one_tool_call(tc_obj: Any) -> tuple[Any, Any, str]:
+                async def _run_one_tool_call(tc_obj: Any, *, queue_wait_ms: float = 0.0) -> tuple[Any, Any, str]:
                     if run.stop_requested:
                         raise asyncio.CancelledError()
                     if not permits(run, tc_obj.name):
@@ -3666,6 +4244,30 @@ class AgentOrchestrator(BrowserPreviewMixin, CaptchaMixin, WatchdogContextMixin)
                             "ok": False, "error_kind": "policy_denied", "skipped": True, "result_preview": message,
                         })
                         return tc_obj, denied, message
+                    blind_ref_err = blind_post_nav_refs.get(str(tc_obj.id))
+                    if blind_ref_err:
+                        stale_res = {
+                            "ok": False,
+                            "error": blind_ref_err,
+                            "error_kind": "stale_ref_after_navigation",
+                            "retryable": False,
+                        }
+                        stale_ser = json.dumps(stale_res, ensure_ascii=False)
+                        self._record_event(
+                            run,
+                            "tool_end",
+                            {
+                                "step": step_idx,
+                                "tool_call_id": tc_obj.id,
+                                "tool": tc_obj.name,
+                                "duration_ms": 0,
+                                "ok": False,
+                                "error_kind": "stale_ref_after_navigation",
+                                "skipped": True,
+                                "result_preview": stale_ser[:1200],
+                            },
+                        )
+                        return tc_obj, stale_res, stale_ser
                     # Already-proven dead end: skip the call instead of spending another
                     # turn on it, and tell the model exactly which route is blocked.
                     if run.failure_guard.is_suppressed(tc_obj.name, tc_obj.arguments):
@@ -3697,6 +4299,37 @@ class AgentOrchestrator(BrowserPreviewMixin, CaptchaMixin, WatchdogContextMixin)
                             },
                         )
                         return tc_obj, verdict, json.dumps(verdict, ensure_ascii=False)
+                    wf_preflight = run.workflow_governor.preflight(tc_obj.name, tc_obj.arguments)
+                    if wf_preflight is not None:
+                        wf_ser = json.dumps(wf_preflight, ensure_ascii=False)
+                        is_cached_hit = bool(wf_preflight.get("cached_by_workflow"))
+                        if not is_cached_hit:
+                            self._record_event(
+                                run,
+                                "workflow_guard",
+                                {
+                                    "step": step_idx,
+                                    "tool": tc_obj.name,
+                                    "error_kind": str(wf_preflight.get("error_kind") or "workflow_blocked"),
+                                    "message": str(wf_preflight.get("error") or "")[:240],
+                                },
+                            )
+                        self._record_event(
+                            run,
+                            "tool_end",
+                            {
+                                "step": step_idx,
+                                "tool_call_id": tc_obj.id,
+                                "tool": tc_obj.name,
+                                "duration_ms": 0,
+                                "result_preview": wf_ser[:1200],
+                                "ok": is_cached_hit,
+                                "skipped": not is_cached_hit,
+                                "cached": is_cached_hit,
+                                "error_kind": "" if is_cached_hit else str(wf_preflight.get("error_kind") or "workflow_blocked"),
+                            },
+                        )
+                        return tc_obj, wf_preflight, wf_ser
                     bid_for_gate = normalize_browser_id(str(tc_obj.arguments.get("browser_id") or ""))
                     gate_page_ctx = self._get_watchdog_page_context(
                         run.run_id,
@@ -3870,7 +4503,7 @@ class AgentOrchestrator(BrowserPreviewMixin, CaptchaMixin, WatchdogContextMixin)
                                 "tripped": True,
                             },
                         )
-                    elif not tool_ok:
+                    elif not tool_ok or bool(breaker.kind):
                         stall = run.failure_guard.check_strategy_stall(tc_obj.name)
                         if stall is not None:
                             self._record_event(
@@ -3880,6 +4513,15 @@ class AgentOrchestrator(BrowserPreviewMixin, CaptchaMixin, WatchdogContextMixin)
                             )
                             if isinstance(model_res, dict) and "_strategy_stall" not in model_res:
                                 model_res = {**model_res, "_strategy_stall": stall}
+                    wf_directive = run.workflow_governor.observe(tc_obj.name, tc_obj.arguments, raw_for_guard)
+                    if wf_directive is not None:
+                        self._record_event(
+                            run,
+                            "workflow_directive",
+                            {"step": step_idx, "tool": tc_obj.name, **wf_directive},
+                        )
+                        if isinstance(model_res, dict) and "_workflow_directive" not in model_res:
+                            model_res = {**model_res, "_workflow_directive": wf_directive}
                     # Keep raw result separate from model-visible copy: apply inbound isolation
                     # and outbound placeholder substitution only to the model-visible copy.
                     model_res, _ = self.watchdog.isolate_inbound(
@@ -3897,7 +4539,9 @@ class AgentOrchestrator(BrowserPreviewMixin, CaptchaMixin, WatchdogContextMixin)
                             else "untrusted_external"
                         ),
                     )
-                    ser = self._shape_tool_result(run, tc_obj.name, model_res, tc_obj.id)
+                    ser = await self._shape_tool_result_async(
+                        run, tc_obj.name, model_res, tc_obj.id, batch_size=turn_batch_size
+                    )
                     if redaction_pairs:
                         ser = redact_secret_values(ser, redaction_pairs)
                     preview = ser
@@ -3907,32 +4551,32 @@ class AgentOrchestrator(BrowserPreviewMixin, CaptchaMixin, WatchdogContextMixin)
                         and bool(tc_obj.arguments.get("secret"))
                     ):
                         preview = json.dumps({"resumed_by_human": bool(t_res.get("resumed_by_human")), "operator_note": "***"})
-                    self._record_event(
-                        run,
-                        "tool_end",
-                        {
-                            "step": step_idx,
-                            "tool_call_id": tc_obj.id,
-                            "tool": tc_obj.name,
-                            "duration_ms": dur_ms,
-                            "ok": tool_ok,
-                            "error_kind": "" if tool_ok else ("validation" if tc_obj.name == "task_validate" else "tool"),
-                            "result_preview": preview[:1200],
-                            "result_truncated": len(preview) > 1200,
-                        },
-                    )
+                    end_ev_payload: dict[str, Any] = {
+                        "step": step_idx,
+                        "tool_call_id": tc_obj.id,
+                        "tool": tc_obj.name,
+                        "duration_ms": dur_ms,
+                        "ok": tool_ok,
+                        "error_kind": "" if tool_ok else ("validation" if tc_obj.name == "task_validate" else "tool"),
+                        "result_preview": preview[:1200],
+                        "result_truncated": len(preview) > 1200,
+                    }
+                    if queue_wait_ms > 0:
+                        end_ev_payload["queue_wait_ms"] = queue_wait_ms
+                    self._record_event(run, "tool_end", end_ev_payload)
                     return tc_obj, raw_for_guard, ser
 
                 # Order the turn's calls by resource conflict instead of all-or-nothing:
-                # independent calls run concurrently, calls touching the same browser /
-                # file / slot serialize, and a failed branch only cancels its descendants.
+                # independent calls run concurrently under bounded global/category caps,
+                # calls touching the same browser/file/slot serialize, and a failed branch
+                # only cancels its descendants.
                 dag_nodes = build_dag(llm_resp.tool_calls)
                 calls_by_id = {str(tc.id): tc for tc in llm_resp.tool_calls}
                 if len(dag_nodes) > 1:
                     self._record_event(
                         run,
                         "tool_plan",
-                        {"step": step_idx, "edges": preview_edges(dag_nodes)},
+                        {"step": step_idx, "edges": preview_edges(dag_nodes), "max_concurrency": DEFAULT_MAX_CONCURRENCY},
                     )
 
                 async def _run_dag_node(node: ToolNode) -> tuple[Any, Any, str]:
@@ -3942,9 +4586,9 @@ class AgentOrchestrator(BrowserPreviewMixin, CaptchaMixin, WatchdogContextMixin)
                     # The DAG carries the stripped arguments; the tool must not see
                     # `_depends_on` / `_join`, so run the copy the scheduler holds.
                     call.arguments = node.arguments
-                    return await _run_one_tool_call(call)
+                    return await _run_one_tool_call(call, queue_wait_ms=node.queue_wait_ms)
 
-                settled = await ToolDagScheduler(
+                dag_scheduler = ToolDagScheduler(
                     dag_nodes,
                     _run_dag_node,
                     is_cancelled=lambda: run.stop_requested,
@@ -3957,11 +4601,14 @@ class AgentOrchestrator(BrowserPreviewMixin, CaptchaMixin, WatchdogContextMixin)
                             or outcome[1].get("ok") is False
                         )
                     ),
-                ).run()
+                    max_concurrency=DEFAULT_MAX_CONCURRENCY,
+                )
+                settled = await dag_scheduler.run()
+                self._record_dag_perf(run, step_idx, dag_scheduler.stats())
                 if run.stop_requested:
                     raise asyncio.CancelledError()
 
-                pending_hv_hints: list[str] = []
+                pending_hv_hints: list[tuple[str, str, str]] = []
                 for node in settled:
                     call = calls_by_id[node.id]
                     if node.result is not None:
@@ -4004,13 +4651,22 @@ class AgentOrchestrator(BrowserPreviewMixin, CaptchaMixin, WatchdogContextMixin)
                     # the batch so parallel tool calls never get interleaved with user messages.
                     if isinstance(tool_result, dict) and tool_result.get("human_verification_required"):
                         reason = str(tool_result.get("verification_reason") or "检测到人机验证关卡")
-                        pending_hv_hints.append(reason)
+                        hv_bid = normalize_browser_id(str((call.arguments or {}).get("browser_id") or ""))
+                        hv_url = str(tool_result.get("url") or "")
+                        if run.workflow_governor.should_emit_hv_hint(hv_bid, hv_url, reason):
+                            pending_hv_hints.append((hv_bid, hv_url, reason))
 
-                for hv_reason in pending_hv_hints:
+                for _hv_bid, _hv_url, hv_reason in pending_hv_hints:
                     run.messages.append(
                         {
                             "role": "user",
-                            "content": f"[提示] 页面出现人机验证（{hv_reason}）。请先自行尝试解决（勾选验证控件/可读的内联验证，或拦截页重载后重新快照）；确属无法自行完成（不可解的 Turnstile/hCaptcha/reCAPTCHA 交互网格、外部短信/2FA、QR/Passkey、支付）再调用 browser_wait_for_human 请求人工。",
+                            "content": (
+                                f"[提示] 页面出现人机验证（{hv_reason}）。请严格按固定顺序处理："
+                                "1) iframe 验证码先用 captcha_driver(action='solve')；"
+                                "2) 滑块/图形题用 vision_solve_captcha + browser_drag/browser_click；"
+                                "3) 已配置 YesCaptcha 时可用 captcha_solve_external；"
+                                "4) 每层最多尝试 2 次，均失败或属外部 2FA/扫码/支付时直接调用 browser_wait_for_human。"
+                            ),
                         }
                     )
 
@@ -4661,10 +5317,15 @@ class AgentOrchestrator(BrowserPreviewMixin, CaptchaMixin, WatchdogContextMixin)
             proxy_url = cur_slot.get("proxy_url", "") if use_proxy else ""
             geo_profile = dict(cur_slot.get("geo_profile") or {}) if use_proxy else {}
             if loaded_profile:
+                profile_filled_geo = False
                 if loaded_profile.get("locale") and not geo_profile.get("locale"):
                     geo_profile["locale"] = loaded_profile["locale"]
+                    profile_filled_geo = True
                 if loaded_profile.get("timezone") and not geo_profile.get("timezone"):
                     geo_profile["timezone"] = loaded_profile["timezone"]
+                    profile_filled_geo = True
+                if profile_filled_geo and not str(geo_profile.get("ip") or "").strip():
+                    geo_profile.setdefault("source", "profile")
             self.mark_browser_opened(run.run_id, bid)
             start_body: dict[str, Any] = {
                 "session_id": sid,
@@ -4699,8 +5360,16 @@ class AgentOrchestrator(BrowserPreviewMixin, CaptchaMixin, WatchdogContextMixin)
             if raw_fp is not None:
                 if not isinstance(raw_fp, dict):
                     return {"error": "fingerprint 必须是 JSON 对象"}
-                if raw_fp:
-                    start_body["fingerprint"] = dict(raw_fp)
+            pinned_fp = (
+                loaded_profile.get("fingerprint")
+                if (loaded_profile and isinstance(loaded_profile.get("fingerprint"), dict))
+                else {}
+            )
+            merged_fp: dict[str, Any] = dict(pinned_fp)
+            if isinstance(raw_fp, dict) and raw_fp:
+                merged_fp.update(raw_fp)
+            if merged_fp:
+                start_body["fingerprint"] = merged_fp
             res = await self.docker_mgr.sandbox_rpc(
                 "POST",
                 "browser/start",
@@ -4898,6 +5567,49 @@ class AgentOrchestrator(BrowserPreviewMixin, CaptchaMixin, WatchdogContextMixin)
             )
             return _scrub_cvv_values(res, page_cvvs) if page_cvvs else res
 
+        if name == "browser_drag":
+            page_cvvs = self._get_all_cvv_scrubbers((run.run_id, bid))
+            raw_dur = args.get("duration_ms")
+            raw_steps = args.get("steps")
+            if isinstance(raw_dur, bool) or isinstance(raw_steps, bool):
+                return {"ok": False, "error": "duration_ms / steps 不能是布尔值", "error_kind": "fatal", "retryable": False}
+            try:
+                dur_val = 600 if raw_dur is None else int(float(raw_dur))
+                steps_val = 24 if raw_steps is None else int(float(raw_steps))
+                if not math.isfinite(float(dur_val)) or not math.isfinite(float(steps_val)):
+                    raise ValueError("non-finite")
+            except (TypeError, ValueError, OverflowError):
+                return {"ok": False, "error": "duration_ms / steps 必须是有效数字", "error_kind": "fatal", "retryable": False}
+            body: dict[str, Any] = {
+                "session_id": sid,
+                "target": str(args.get("target") or ""),
+                "end_target": str(args.get("end_target") or ""),
+                "duration_ms": dur_val or 600,
+                "steps": steps_val or 24,
+            }
+            for key in ("start_x", "start_y", "end_x", "end_y", "delta_x", "delta_y"):
+                raw_v = args.get(key)
+                if raw_v is None:
+                    continue
+                if isinstance(raw_v, bool) or not isinstance(raw_v, (int, float)):
+                    return {"ok": False, "error": f"{key} 必须是数字，不能是布尔值或非数值", "error_kind": "fatal", "retryable": False}
+                fval = float(raw_v)
+                if not math.isfinite(fval):
+                    return {"ok": False, "error": f"{key} 不能是 NaN 或 Infinity", "error_kind": "fatal", "retryable": False}
+                body[key] = fval
+            res = await self.docker_mgr.sandbox_rpc("POST", "browser/drag", json_body=body)
+            res_tid, res_open_tids = self._extract_tab_context(res)
+            await self._capture_browser_preview(
+                run,
+                sid,
+                bid,
+                action="拖拽页面元素",
+                url_hint=str(res.get("url") or "") if isinstance(res, dict) else "",
+                active_tab_id=res_tid,
+                open_tab_ids=res_open_tids,
+            )
+            return _scrub_cvv_values(res, page_cvvs) if page_cvvs else res
+
         if name == "browser_type":
             type_key = (run.run_id, bid)
             target_str = str(args.get("target") or "")
@@ -5059,9 +5771,10 @@ class AgentOrchestrator(BrowserPreviewMixin, CaptchaMixin, WatchdogContextMixin)
                 site=str(args.get("site") or auto_site),
                 proxy_region=str(cur_slot.get("region") or "any"),
                 locale=str(exported.get("locale") or "en-US"),
-                timezone=str(exported.get("timezone_id") or "America/New_York"),
+                timezone=str(exported.get("timezone_id") or "UTC"),
                 notes=str(args.get("notes") or ""),
                 storage_state=exported.get("storage_state") if isinstance(exported.get("storage_state"), dict) else {"cookies": [], "origins": []},
+                fingerprint=exported.get("fingerprint") if isinstance(exported.get("fingerprint"), dict) else None,
             )
             return {"ok": True, "profile": saved_prof}
 
@@ -6454,13 +7167,25 @@ class AgentOrchestrator(BrowserPreviewMixin, CaptchaMixin, WatchdogContextMixin)
                     return {"ok": False, "error": "工作流计划超过 16KB，请精简步骤描述与备注。"}
                 summary = compute_plan_summary(plan)
                 prev_plan = run.workflow_plan
+                prev_event_seq = run.event_seq
                 run.workflow_plan = plan
+                plan_ev = self._record_event(
+                    run,
+                    "workflow_plan",
+                    {"plan": plan, "summary": summary},
+                    persist=False,
+                    broadcast=False,
+                )
                 self._persist_run(run)
                 persisted_ok, persist_err = await self._flush_persist(run)
                 if not persisted_ok or run.deleted:
                     run.workflow_plan = prev_plan
+                    if plan_ev is not None and plan_ev in run.events:
+                        run.events.remove(plan_ev)
+                    run.event_seq = prev_event_seq
                     return {"ok": False, "error": persist_err or "无法将工作流计划写入持久化存储。"}
-                self._record_event(run, "workflow_plan", {"plan": plan, "summary": summary})
+                if plan_ev is not None:
+                    self._broadcast("agent_event", plan_ev)
                 out_plan: dict[str, Any] = {"ok": True, "plan": plan, "summary": summary, "saved": True}
                 if warnings:
                     out_plan["warnings"] = warnings
@@ -6502,22 +7227,42 @@ class AgentOrchestrator(BrowserPreviewMixin, CaptchaMixin, WatchdogContextMixin)
                     auto_plan = None
                 prev_cp = run.checkpoint
                 prev_plan = run.workflow_plan
+                prev_event_seq = run.event_seq
                 run.checkpoint = checkpoint
                 if auto_plan is not None:
                     run.workflow_plan = auto_plan
+                appended_evs: list[dict[str, Any]] = []
+                cp_ev = self._record_event(
+                    run,
+                    "task_checkpoint",
+                    {"checkpoint": checkpoint},
+                    persist=False,
+                    broadcast=False,
+                )
+                if cp_ev is not None:
+                    appended_evs.append(cp_ev)
+                if auto_plan is not None:
+                    plan_ev = self._record_event(
+                        run,
+                        "workflow_plan",
+                        {"plan": auto_plan, "summary": compute_plan_summary(auto_plan)},
+                        persist=False,
+                        broadcast=False,
+                    )
+                    if plan_ev is not None:
+                        appended_evs.append(plan_ev)
                 self._persist_run(run)
                 persisted_ok, persist_err = await self._flush_persist(run)
                 if not persisted_ok or run.deleted:
                     run.checkpoint = prev_cp
                     run.workflow_plan = prev_plan
+                    for ev in appended_evs:
+                        if ev in run.events:
+                            run.events.remove(ev)
+                    run.event_seq = prev_event_seq
                     return {"ok": False, "error": persist_err or "无法将检查点写入持久化存储。"}
-                self._record_event(run, "task_checkpoint", {"checkpoint": checkpoint})
-                if auto_plan is not None:
-                    self._record_event(
-                        run,
-                        "workflow_plan",
-                        {"plan": auto_plan, "summary": compute_plan_summary(auto_plan)},
-                    )
+                for ev in appended_evs:
+                    self._broadcast("agent_event", ev)
                 return {"ok": True, "checkpoint": checkpoint, "saved": True}
 
         if name == "task_validate":

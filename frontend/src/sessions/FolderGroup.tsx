@@ -1,3 +1,4 @@
+import { memo } from "react";
 import { tr } from "@/i18n";
 import { useDroppable } from "@dnd-kit/core";
 import { ChevronRight, Folder, FolderOpen, FolderPlus, Plus } from "lucide-react";
@@ -5,7 +6,7 @@ import type { Folder as FolderType, RunMeta } from "@/lib/types";
 import { cn } from "@/components/ui/cn";
 import { RunItem } from "./RunItem";
 
-export function FolderGroup({
+export const FolderGroup = memo(function FolderGroup({
   folder,
   runs,
   collapsed,
@@ -108,7 +109,7 @@ export function FolderGroup({
       )}
     </div>
   );
-}
+});
 
 export function NewFolderButton({ onCreate }: { onCreate: () => void }) {
   return (

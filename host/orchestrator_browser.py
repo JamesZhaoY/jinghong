@@ -663,7 +663,7 @@ class BrowserPreviewMixin:
                 shot = await self.docker_mgr.sandbox_rpc(
                     "GET",
                     "browser/screenshot",
-                    params={"session_id": sid, "full_page": "false", "quality": 62},
+                    params={"session_id": sid, "full_page": "false", "quality": 62, "max_side": 960},
                     timeout=2.5,
                 )
             except Exception:
@@ -888,7 +888,7 @@ class BrowserPreviewMixin:
                 shot = await self.docker_mgr.sandbox_rpc(
                     "GET",
                     "browser/screenshot",
-                    params={"session_id": live_sid, "full_page": "false", "quality": 62},
+                    params={"session_id": live_sid, "full_page": "false", "quality": 62, "max_side": 960},
                     timeout=3.0,
                 )
             except Exception:

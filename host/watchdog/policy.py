@@ -86,6 +86,7 @@ TOOL_RISK_CLASS: dict[str, str] = {
     "browser_search_network": "read_only",
     # Side-effect / state-change tools
     "browser_click": "state_change",
+    "browser_drag": "state_change",
     "browser_type": "state_change",
     "browser_export_artifacts": "state_change",
     "browser_save_profile": "state_change",
@@ -343,18 +344,30 @@ def _enforce_or_flag(
     )
 
 
-def _resolve_element_meta(raw_target: str, page_context: dict[str, Any] | None) -> dict[str, Any] | None:
+def _resolve_element_meta(
+    raw_target: str,
+    page_context: dict[str, Any] | None,
+    *,
+    allow_primary_fallback: bool = True,
+) -> dict[str, Any] | None:
     if not isinstance(page_context, dict):
         return None
-    elem = page_context.get("element")
-    if isinstance(elem, dict):
-        return elem
+    key = str(raw_target or "").strip()
     elements = page_context.get("elements")
-    if isinstance(elements, dict):
-        key = str(raw_target or "").strip()
-        hit = elements.get(key) or elements.get(key.lower())
+    if key and isinstance(elements, dict):
+        bare = key.lstrip("@")
+        hit = (
+            elements.get(key)
+            or elements.get(key.lower())
+            or elements.get(bare)
+            or elements.get(bare.lower())
+        )
         if isinstance(hit, dict):
             return hit
+    if allow_primary_fallback:
+        elem = page_context.get("element")
+        if isinstance(elem, dict):
+            return elem
     return None
 
 
@@ -517,20 +530,57 @@ def evaluate_action_gate(
             reason="只读 HTTP 请求",
         )
 
-    if name == "browser_click":
+    if name in ("browser_click", "browser_drag"):
+        is_drag = name == "browser_drag"
         raw_target = str(safe_args.get("target") or "").strip()
-        elem_meta = _resolve_element_meta(raw_target, page_context)
-        label = _element_label_text(raw_target, elem_meta)
+        end_target = str(safe_args.get("end_target") or "").strip()
+        elem_meta = _resolve_element_meta(raw_target, page_context, allow_primary_fallback=True)
+        end_meta = (
+            _resolve_element_meta(end_target, page_context, allow_primary_fallback=False)
+            if end_target
+            else None
+        )
+        label = " ".join(
+            part
+            for part in (
+                _element_label_text(raw_target, elem_meta) if raw_target else "",
+                _element_label_text(end_target, end_meta) if end_target else "",
+            )
+            if part
+        ).strip()
+        metas = [m for m in (elem_meta, end_meta) if isinstance(m, dict)]
         elem_role = str((elem_meta or {}).get("role") or (elem_meta or {}).get("tag") or "").strip().lower()
         elem_type = str((elem_meta or {}).get("type") or "").strip().lower()
         elem_href = _decode_url_for_gate(str((elem_meta or {}).get("href") or "").strip())
-        is_opaque_ref = bool(re.fullmatch(r"@?[eE]\d+", raw_target))
+        meta_types = {str(m.get("type") or "").strip().lower() for m in metas}
+        meta_roles = {str(m.get("role") or m.get("tag") or "").strip().lower() for m in metas}
+        meta_hrefs = [_decode_url_for_gate(str(m.get("href") or "").strip()) for m in metas]
+        is_opaque_ref = bool(re.fullmatch(r"@?[eE]\d+", raw_target)) or bool(re.fullmatch(r"@?[eE]\d+", end_target))
         is_harmless_nav = bool(
             elem_role in ("tab", "menuitemcheckbox")
             or (label and _HARMLESS_NAV_LABEL_RE.search(label))
         ) and elem_type != "submit"
 
-        if _PAYMENT_LABEL_RE.search(label) or (elem_href and _PAYMENT_PATH_RE.search(elem_href)):
+        if is_drag and (in_payment_ctx or in_security_ctx):
+            return _enforce_or_flag(
+                cfg.mode,
+                "require_approval",
+                rule_id="WD-GATE-DRAG-SENSITIVE-CTX",
+                risk_level="high",
+                category="payment" if in_payment_ctx else "security_settings",
+                target=f"{target} @ {ctx_url}" if ctx_url else target,
+                reason=(
+                    f"当前位于支付/结账页面（{ctx_url}），拖拽操作（等效按住并释放鼠标）必须先由操作员人工确认。"
+                    if in_payment_ctx
+                    else f"当前位于安全/权限设置页面（{ctx_url}），拖拽操作必须先由操作员人工确认。"
+                ),
+                risk_note=f"敏感页面拖拽：{ctx_url}",
+                tool_name=name,
+            )
+
+        if _PAYMENT_LABEL_RE.search(label) or (elem_href and _PAYMENT_PATH_RE.search(elem_href)) or any(
+            href and _PAYMENT_PATH_RE.search(href) for href in meta_hrefs
+        ):
             return _enforce_or_flag(
                 cfg.mode,
                 "require_approval",
@@ -543,7 +593,11 @@ def evaluate_action_gate(
                 tool_name=name,
             )
         if in_payment_ctx and not is_harmless_nav and (
-            elem_type == "submit" or elem_role in ("button", "input", "a", "link", "") or is_opaque_ref
+            elem_type == "submit"
+            or elem_role in ("button", "input", "a", "link", "")
+            or is_opaque_ref
+            or "submit" in meta_types
+            or bool(meta_roles & {"button", "input", "a", "link", ""})
         ):
             return _enforce_or_flag(
                 cfg.mode,

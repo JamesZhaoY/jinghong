@@ -96,11 +96,14 @@ export function App() {
 
   return (
     <div
+      data-app-shell
       className="grid h-dvh overflow-hidden"
       style={{
+        ["--sidebar-w" as string]: `${sidebarWidth}px`,
+        ["--stage-w" as string]: stageColumnWidth,
         gridTemplateColumns: narrow
           ? "minmax(0,1fr)"
-          : ["56px", showSidebar ? `${sidebarWidth}px` : null, "minmax(0,1fr)", showInspector ? "316px" : null, stageOpen ? stageColumnWidth : null]
+          : ["56px", showSidebar ? "var(--sidebar-w)" : null, "minmax(0,1fr)", showInspector ? "316px" : null, stageOpen ? "var(--stage-w)" : null]
               .filter(Boolean)
               .join(" "),
         gridTemplateRows: narrow ? "minmax(0,1fr) calc(58px + env(safe-area-inset-bottom))" : "minmax(0,1fr)",

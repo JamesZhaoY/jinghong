@@ -23,9 +23,18 @@ from __future__ import annotations
 
 import asyncio
 import time
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 from enum import Enum
 from typing import Any, Awaitable, Callable, Iterable, Sequence
+
+DEFAULT_MAX_CONCURRENCY = 6
+DEFAULT_CATEGORY_LIMITS: dict[str, int] = {
+    "http_read": 6,
+    "rea": 2,
+    "vision_captcha": 2,
+    "fs_write": 4,
+}
 
 
 class DependencyPolicy(str, Enum):
@@ -54,6 +63,7 @@ _BROWSER_TOOLS = {
     "browser_close_tab",
     "browser_snapshot",
     "browser_click",
+    "browser_drag",
     "browser_type",
     "browser_press_key",
     "browser_scroll",
@@ -221,6 +231,48 @@ def serialization_keys(tool: str, arguments: dict[str, Any]) -> tuple[str, ...]:
     return tuple(dict.fromkeys(keys))
 
 
+_VISION_CAPTCHA_TOOLS = frozenset(
+    {
+        "vision_solve_captcha",
+        "captcha_driver",
+        "captcha_solve_external",
+    }
+)
+
+_HTTP_READ_TOOLS = frozenset(
+    {
+        "protocol_http_request",
+        "document_search",
+        "document_reference",
+        "vault_search",
+        "source_search",
+        "result_read",
+        "browser_search_network",
+        "browser_list_tabs",
+        "password_generate",
+        "identity_generate",
+    }
+)
+
+
+def tool_concurrency_category(tool: str, arguments: dict[str, Any] | None = None) -> str:
+    """Classify a tool call into a bounded concurrency pool category."""
+    name = str(tool or "").strip()
+    args = arguments if isinstance(arguments, dict) else {}
+    if name in _REA_ANALYSIS_TOOLS or name == "rea_inspect_evidence_view":
+        return "rea"
+    if name in _VISION_CAPTCHA_TOOLS:
+        return "vision_captcha"
+    if name == "sandbox_run_python":
+        return "fs_write"
+    if name == "sandbox_fs":
+        action = str(args.get("action") or args.get("op") or "read").strip().lower()
+        return "fs_write" if action in {"write", "append", "delete", "remove", "mkdir"} else "http_read"
+    if name in _HTTP_READ_TOOLS:
+        return "http_read"
+    return "general"
+
+
 @dataclass
 class ToolNode:
     id: str
@@ -232,15 +284,29 @@ class ToolNode:
     policy: DependencyPolicy = DependencyPolicy.ALL_SUCCEEDED
     keys: tuple[str, ...] = ()
     order_keys: tuple[str, ...] = ()
+    category: str = "general"
     state: NodeState = NodeState.QUEUED
     result: Any = None
     error: BaseException | None = None
+    ready_at: float = 0.0
     started_at: float = 0.0
     ended_at: float = 0.0
 
     @property
     def terminal(self) -> bool:
         return self.state in (NodeState.SUCCEEDED, NodeState.FAILED, NodeState.CANCELLED)
+
+    @property
+    def queue_wait_ms(self) -> float:
+        if self.ready_at > 0 and self.started_at >= self.ready_at:
+            return round((self.started_at - self.ready_at) * 1000.0, 1)
+        return 0.0
+
+    @property
+    def run_ms(self) -> float:
+        if self.started_at > 0 and self.ended_at >= self.started_at:
+            return round((self.ended_at - self.started_at) * 1000.0, 1)
+        return 0.0
 
 
 def _explicit_deps(arguments: dict[str, Any]) -> tuple[list[str], DependencyPolicy]:
@@ -286,6 +352,7 @@ def build_dag(tool_calls: Sequence[Any]) -> list[ToolNode]:
             arguments=raw_args,
             index=idx,
             policy=policy,
+            category=tool_concurrency_category(tool_name, raw_args),
         )
         node.keys = resource_keys(node.tool, raw_args)
         node.order_keys = serialization_keys(node.tool, raw_args)
@@ -402,7 +469,7 @@ def _children(nodes: Iterable[ToolNode]) -> dict[str, list[ToolNode]]:
 
 
 class ToolDagScheduler:
-    """Runs a node list respecting dependencies, with branch-local cancellation."""
+    """Runs a node list respecting dependencies, bounded concurrency, and branch-local cancellation."""
 
     def __init__(
         self,
@@ -411,16 +478,37 @@ class ToolDagScheduler:
         *,
         is_cancelled: Callable[[], bool] | None = None,
         is_success: Callable[[Any], bool] | None = None,
+        max_concurrency: int = DEFAULT_MAX_CONCURRENCY,
+        category_limits: Mapping[str, int] | None = None,
     ) -> None:
         self.nodes = list(nodes)
         self.by_id = {n.id: n for n in self.nodes}
         self.runner = runner
         self._is_cancelled = is_cancelled or (lambda: False)
         self._is_success = is_success or (lambda _result: True)
+        self.max_concurrency = max(1, int(max_concurrency or DEFAULT_MAX_CONCURRENCY))
+        merged_limits = dict(DEFAULT_CATEGORY_LIMITS)
+        if category_limits:
+            for k, v in category_limits.items():
+                merged_limits[str(k)] = max(1, int(v))
+        self.category_limits = merged_limits
+        self._global_sem: asyncio.Semaphore | None = None
+        self._category_sems: dict[str, asyncio.Semaphore] = {}
         self._kids = _children(self.nodes)
         self._tasks: dict[str, asyncio.Task[None]] = {}
         self._done: asyncio.Event = asyncio.Event()
         self._settled = False
+        self._active_count = 0
+        self.peak_concurrency = 0
+        self.peak_by_category: dict[str, int] = {}
+        self._active_by_category: dict[str, int] = {}
+
+    def _ensure_semaphores(self) -> None:
+        if self._global_sem is None:
+            self._global_sem = asyncio.Semaphore(self.max_concurrency)
+        for cat, limit in self.category_limits.items():
+            if cat not in self._category_sems:
+                self._category_sems[cat] = asyncio.Semaphore(min(max(1, limit), self.max_concurrency))
 
     # -- state transitions -------------------------------------------------
 
@@ -461,28 +549,85 @@ class ToolDagScheduler:
     # -- execution ---------------------------------------------------------
 
     async def _run_node(self, node: ToolNode) -> None:
-        node.started_at = time.perf_counter()
+        node.ready_at = time.perf_counter()
+        self._ensure_semaphores()
+        cat = node.category or tool_concurrency_category(node.tool, node.arguments)
+        cat_sem = self._category_sems.get(cat)
+        global_sem = self._global_sem
+        assert global_sem is not None
+
+        # Strict 2-level acquisition order: category semaphore first, then global semaphore.
+        # Prevents a saturated category (e.g. REA limit=2) from holding global permits needed by other pools.
+        cat_acquired = False
+        global_acquired = False
+        counted_active = False
         try:
+            if self._is_cancelled():
+                node.started_at = time.perf_counter()
+                node.state = NodeState.CANCELLED
+                self._cancel_branch(node, include_joins=False)
+                return
+            if cat_sem is not None:
+                await cat_sem.acquire()
+                cat_acquired = True
+            await global_sem.acquire()
+            global_acquired = True
+
+            node.started_at = time.perf_counter()
             if self._is_cancelled():
                 node.state = NodeState.CANCELLED
                 self._cancel_branch(node, include_joins=False)
                 return
+
+            self._active_count += 1
+            self._active_by_category[cat] = self._active_by_category.get(cat, 0) + 1
+            counted_active = True
+            if self._active_count > self.peak_concurrency:
+                self.peak_concurrency = self._active_count
+            if self._active_by_category[cat] > self.peak_by_category.get(cat, 0):
+                self.peak_by_category[cat] = self._active_by_category[cat]
+
             node.result = await self.runner(node)
             node.state = NodeState.SUCCEEDED if self._is_success(node.result) else NodeState.FAILED
             if node.state is NodeState.FAILED:
                 self._cancel_branch(node, include_joins=False)
         except asyncio.CancelledError:
+            if node.started_at <= 0:
+                node.started_at = time.perf_counter()
             node.state = NodeState.CANCELLED
             self._cancel_branch(node, include_joins=False)
         except BaseException as exc:  # noqa: BLE001 - surfaced through node.error
+            if node.started_at <= 0:
+                node.started_at = time.perf_counter()
             node.error = exc
             node.state = NodeState.FAILED
             # An `allSettled` join is explicitly allowed to observe the failure.
             self._cancel_branch(node, include_joins=False)
         finally:
+            if counted_active:
+                self._active_count = max(0, self._active_count - 1)
+                self._active_by_category[cat] = max(0, self._active_by_category.get(cat, 1) - 1)
+            if global_acquired:
+                global_sem.release()
+            if cat_acquired and cat_sem is not None:
+                cat_sem.release()
             node.ended_at = time.perf_counter()
             self._tasks.pop(node.id, None)
             self._kick()
+
+    def stats(self) -> dict[str, Any]:
+        """Return concurrency and timing summary for the completed DAG batch."""
+        queue_waits = [n.queue_wait_ms for n in self.nodes if n.ready_at > 0 and n.started_at > 0]
+        run_times = [n.run_ms for n in self.nodes if n.started_at > 0 and n.ended_at > 0]
+        return {
+            "node_count": len(self.nodes),
+            "max_concurrency": self.max_concurrency,
+            "peak_concurrency": self.peak_concurrency,
+            "peak_by_category": dict(self.peak_by_category),
+            "total_queue_wait_ms": round(sum(queue_waits), 1),
+            "max_queue_wait_ms": round(max(queue_waits, default=0.0), 1),
+            "total_run_ms": round(sum(run_times), 1),
+        }
 
     def _should_settle(self, progressed: bool) -> bool:
         if progressed or self._tasks:
@@ -518,6 +663,7 @@ class ToolDagScheduler:
     async def run(self) -> list[ToolNode]:
         if not self.nodes:
             return []
+        self._ensure_semaphores()
         self._done.clear()
         self._kick()
         try:

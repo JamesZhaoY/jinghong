@@ -126,7 +126,7 @@ export function AccountTab() {
       setImportPw("");
       setImportBundle("");
       setImportFileName("");
-      void useChatProviders.getState().load();
+      void useChatProviders.getState().load({ force: true });
       if ((res.updated_references ?? 0) > 0 || importMode === "replace") {
         useEvents.setState((prev) => {
           const nextByRun = { ...prev.byRun };
@@ -137,7 +137,7 @@ export function AccountTab() {
           }
           return { byRun: nextByRun };
         });
-        void useRuns.getState().load();
+        void useRuns.getState().load({ force: true });
       }
       if (conflicts.length > 0) {
         const hasNonDualConflict = conflicts.some(

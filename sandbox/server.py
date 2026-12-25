@@ -158,14 +158,21 @@ async def _run_cancellable(coro: Any, *, session_id: str = "", run_id: str = "")
         _active_action_tasks.pop(task, None)
 
 
-def verify_token(request: Request, x_workbench_token: str = Header(default="")) -> None:
+async def _allowed_gateway_ips_async(*, force_refresh: bool = False) -> frozenset[str]:
+    cached_at, cached_ips = _GATEWAY_IPS_CACHE
+    if not force_refresh and cached_at > 0 and (time.monotonic() - cached_at) < _GATEWAY_DNS_TTL:
+        return cached_ips
+    return await asyncio.to_thread(_allowed_gateway_ips, force_refresh=force_refresh)
+
+
+async def verify_token(request: Request, x_workbench_token: str = Header(default="")) -> None:
     if _SANDBOX_IN_DOCKER:
         raw_peer = (request.client.host if request.client else "").strip()
         ok, detail = check_sandbox_rpc_peer(
             raw_peer,
             in_docker=_SANDBOX_IN_DOCKER,
             self_ips=_SELF_IPS,
-            allowed_gateway_ips=_allowed_gateway_ips(),
+            allowed_gateway_ips=await _allowed_gateway_ips_async(),
         )
         if not ok:
             # Refresh DNS once on miss so gateway container restarts recover immediately.
@@ -173,7 +180,7 @@ def verify_token(request: Request, x_workbench_token: str = Header(default="")) 
                 raw_peer,
                 in_docker=_SANDBOX_IN_DOCKER,
                 self_ips=_SELF_IPS,
-                allowed_gateway_ips=_allowed_gateway_ips(force_refresh=True),
+                allowed_gateway_ips=await _allowed_gateway_ips_async(force_refresh=True),
             )
         if not ok:
             raise HTTPException(status_code=403, detail=detail)
@@ -283,11 +290,26 @@ class BrowserClickRequest(BaseModel):
     target: str
 
 
+class BrowserDragRequest(BaseModel):
+    session_id: str = ""
+    target: str = ""
+    end_target: str = ""
+    start_x: float | None = None
+    start_y: float | None = None
+    end_x: float | None = None
+    end_y: float | None = None
+    delta_x: float | None = None
+    delta_y: float | None = None
+    duration_ms: int = 600
+    steps: int = 24
+
+
 class BrowserCaptchaDriverRequest(BaseModel):
     session_id: str = ""
     action: str = "probe"  # probe | apply | read_commands
     commands: list[dict[str, Any]] = Field(default_factory=list)
     level: int = 1
+    allow_token_injection: bool = False
 
 
 class BrowserTypeRequest(BaseModel):
@@ -380,8 +402,19 @@ class ProtocolHttpRequest(BaseModel):
     timeout_sec: float = 25.0
 
 
+_SANDBOX_RUNTIME_CACHE: tuple[tuple[str, str], dict[str, Any]] | None = None
+
+
 def _sandbox_runtime_info() -> dict[str, Any]:
-    code_root = Path(os.environ.get("JINGHONG_CODE_ROOT") or Path(__file__).resolve().parent.parent)
+    global _SANDBOX_RUNTIME_CACHE
+    env_key = (
+        os.environ.get("JINGHONG_CODE_ROOT", ""),
+        os.environ.get("JINGHONG_RELOAD_FLAG", ""),
+    )
+    cached = _SANDBOX_RUNTIME_CACHE
+    if cached is not None and cached[0] == env_key:
+        return dict(cached[1])
+    code_root = Path(env_key[0] or Path(__file__).resolve().parent.parent)
     ver_file = code_root / "VERSION"
     version = ver_file.read_text(encoding="utf-8").strip().lstrip("v") if ver_file.is_file() else ""
     release_id = ""
@@ -393,12 +426,14 @@ def _sandbox_runtime_info() -> dict[str, Any]:
                 release_id = str(meta_obj.get("release_id") or "").strip()
         except Exception:
             pass
-    return {
+    info = {
         "version": version,
         "release_id": release_id,
         "code_root": str(code_root),
-        "reload_supported": bool(os.environ.get("JINGHONG_RELOAD_FLAG", "").strip()),
+        "reload_supported": bool(env_key[1].strip()),
     }
+    _SANDBOX_RUNTIME_CACHE = (env_key, info)
+    return dict(info)
 
 
 @app.get("/health", dependencies=[Depends(verify_token)])
@@ -481,14 +516,14 @@ async def vnc_websockify_bridge(ws: WebSocket) -> None:
             raw_peer,
             in_docker=_SANDBOX_IN_DOCKER,
             self_ips=_SELF_IPS,
-            allowed_gateway_ips=_allowed_gateway_ips(),
+            allowed_gateway_ips=await _allowed_gateway_ips_async(),
         )
         if not ok:
             ok, _detail = check_sandbox_rpc_peer(
                 raw_peer,
                 in_docker=_SANDBOX_IN_DOCKER,
                 self_ips=_SELF_IPS,
-                allowed_gateway_ips=_allowed_gateway_ips(force_refresh=True),
+                allowed_gateway_ips=await _allowed_gateway_ips_async(force_refresh=True),
             )
         if not ok:
             await ws.close(code=1008)
@@ -528,7 +563,9 @@ async def vnc_websockify_bridge(ws: WebSocket) -> None:
                     data = msg["text"].encode("latin1")
                 if data:
                     writer.write(data)
-                    await writer.drain()
+                    transport = writer.transport
+                    if transport is None or transport.get_write_buffer_size() > 65536:
+                        await writer.drain()
         except Exception as exc:
             # Normal when the browser-side socket closes first during teardown.
             log_exception("vnc_websockify_bridge: ws_to_tcp", exc)
@@ -841,14 +878,17 @@ async def browser_snapshot(session_id: str = "") -> dict[str, Any]:
 
 @app.get("/browser/screenshot", dependencies=[Depends(verify_token)])
 async def browser_screenshot(
-    session_id: str = "", full_page: bool = False, quality: int = 72
+    session_id: str = "", full_page: bool = False, quality: int = 72, max_side: int = 1600
 ) -> dict[str, Any]:
     sid = normalize_session_key(session_id)
     run_id, _ = parse_session_key(sid)
+    safe_max_side = max(120, min(int(max_side), 4096))
     try:
         mgr = await camoucat_pool.get_or_create(sid)
         return await _run_cancellable(
-            mgr.screenshot(full_page=full_page, quality=quality), session_id=sid, run_id=run_id
+            mgr.screenshot(full_page=full_page, quality=quality, max_side=safe_max_side),
+            session_id=sid,
+            run_id=run_id,
         )
     except HTTPException:
         raise
@@ -882,7 +922,13 @@ async def browser_captcha_driver(req: BrowserCaptchaDriverRequest) -> dict[str, 
         if action == "apply":
             commands = req.commands or await captcha_frame_driver.read_commands(sid)
             return await _run_cancellable(
-                captcha_frame_driver.apply(page, sid, commands, level=max(1, req.level)),
+                captcha_frame_driver.apply(
+                    page,
+                    sid,
+                    commands,
+                    level=max(1, req.level),
+                    internal_token_injection=bool(req.allow_token_injection),
+                ),
                 session_id=sid,
                 run_id=run_id,
             )
@@ -904,6 +950,36 @@ async def browser_click(req: BrowserClickRequest) -> dict[str, Any]:
         return await _run_cancellable(mgr.click(req.target), session_id=sid, run_id=run_id)
     except HTTPException:
         raise
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=str(exc)) from exc
+
+
+@app.post("/browser/drag", dependencies=[Depends(verify_token)])
+async def browser_drag(req: BrowserDragRequest) -> dict[str, Any]:
+    sid = normalize_session_key(req.session_id)
+    run_id, _ = parse_session_key(sid)
+    try:
+        mgr = await camoucat_pool.get_or_create(sid)
+        return await _run_cancellable(
+            mgr.drag(
+                target=req.target,
+                end_target=req.end_target,
+                start_x=req.start_x,
+                start_y=req.start_y,
+                end_x=req.end_x,
+                end_y=req.end_y,
+                delta_x=req.delta_x,
+                delta_y=req.delta_y,
+                duration_ms=req.duration_ms,
+                steps=req.steps,
+            ),
+            session_id=sid,
+            run_id=run_id,
+        )
+    except HTTPException:
+        raise
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
     except Exception as exc:
         raise HTTPException(status_code=500, detail=str(exc)) from exc
 

@@ -159,36 +159,34 @@ function RunHistory({ runId }: { runId: string }) {
 
 function ChatPane({ runId, paneId, draftKey }: { runId: string; paneId: string; draftKey: string }) {
   const composerKey = runId || draftKey;
-  const text = useDrafts((s) => s.composerText[composerKey] ?? "");
-  const setDraftText = useDrafts((s) => s.setComposerText);
   const setText = useCallback(
-    (value: string) => setDraftText(composerKey, value),
-    [composerKey, setDraftText]
+    (value: string) => useDrafts.getState().setComposerText(composerKey, value),
+    [composerKey]
   );
   useEffect(() => {
     if (paneId === "main" && !runId && useUi.getState().pendingDraftText) {
       const pending = useUi.getState().consumePendingDraftText();
-      if (pending) setDraftText(composerKey, pending);
+      if (pending) useDrafts.getState().setComposerText(composerKey, pending);
     }
-  }, [paneId, runId, composerKey, setDraftText]);
+  }, [paneId, runId, composerKey]);
   const findOpen = useUi((state) => state.findPane === paneId);
   const folderId = useUi((state) => paneId === "main" && !runId ? state.draftFolderId : "");
   const draftRevision = useUi((state) => paneId === "main" && !runId ? state.draftRevision : 0);
-  const onStart = (id: string) => {
+  const onStart = useCallback((id: string) => {
     const ui = useUi.getState();
     if (paneId === "main") {
       if (!ui.activeRunId && ui.draftRevision === draftRevision) ui.openRun(id);
     } else {
       ui.setPaneRun(paneId, id);
     }
-  };
+  }, [paneId, draftRevision]);
   return (
     <div data-pane={paneId} className="flex min-h-0 flex-1 flex-col">
       <Thread runId={runId} findOpen={findOpen}>
         {!runId && <EmptyState fill={setText} />}
       </Thread>
       {runId && <Suspense fallback={null}><ExecutionPanel key={runId} runId={runId} /></Suspense>}
-      <Composer runId={runId} draftKey={draftKey} folderId={folderId} text={text} setText={setText} onStart={onStart} />
+      <Composer runId={runId} draftKey={draftKey} folderId={folderId} setText={setText} onStart={onStart} />
     </div>
   );
 }

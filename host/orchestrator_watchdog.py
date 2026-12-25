@@ -125,6 +125,7 @@ class WatchdogContextMixin:
             "browser_goto",
             "browser_snapshot",
             "browser_click",
+            "browser_drag",
             "browser_type",
             "browser_press_key",
             "browser_new_tab",

@@ -581,13 +581,17 @@ def test_captcha_frame_driver_validation_and_probe_sitekey_branches(
 
     from sandbox import captcha_frame_driver, path_guard
 
-    assert captcha_frame_driver._validate([{"action": "inject_token", "token": "tok", "kind": "turnstile"}]) == [
+    with pytest.raises(captcha_frame_driver.CaptchaDriverError, match="内部验证码服务通道"):
+        captcha_frame_driver._validate([{"action": "inject_token", "token": "tok", "kind": "turnstile"}])
+    assert captcha_frame_driver._validate(
+        [{"action": "inject_token", "token": "tok", "kind": "turnstile"}], allow_token_injection=True
+    ) == [
         {"action": "inject_token", "token": "tok", "kind": "turnstile"}
     ]
     with pytest.raises(captcha_frame_driver.CaptchaDriverError, match="非空"):
-        captcha_frame_driver._validate([{"action": "inject_token", "token": ""}])
+        captcha_frame_driver._validate([{"action": "inject_token", "token": ""}], allow_token_injection=True)
     with pytest.raises(captcha_frame_driver.CaptchaDriverError, match="上限"):
-        captcha_frame_driver._validate([{"action": "inject_token", "token": "x" * 12001}])
+        captcha_frame_driver._validate([{"action": "inject_token", "token": "x" * 12001}], allow_token_injection=True)
 
     assert captcha_frame_driver.sitekey_from_src("https://www.google.com/recaptcha/api2/bframe?k=KEY_Q") == "KEY_Q"
     assert captcha_frame_driver.sitekey_from_src("https://newassets.hcaptcha.com/captcha/v1/#sitekey=KEY_F") == "KEY_F"

@@ -86,12 +86,29 @@ def _sandbox_peer_ips(*, force_refresh: bool = False) -> frozenset[str]:
     return frozen
 
 
-def verify_internal_token(request: Request, x_workbench_token: str = Header(default="")) -> None:
+async def _sandbox_peer_ips_async(*, force_refresh: bool = False) -> frozenset[str]:
+    cached_at, cached_ips = _SANDBOX_PEER_CACHE
+    if not force_refresh and cached_at > 0 and (time.monotonic() - cached_at) < _PEER_DNS_TTL:
+        return cached_ips
+    return await asyncio.to_thread(_sandbox_peer_ips, force_refresh=force_refresh)
+
+
+async def verify_internal_token(request: Request, x_workbench_token: str = Header(default="")) -> None:
     peer = (request.client.host if request.client else "").strip()
-    if peer and peer in _sandbox_peer_ips():
+    if peer and peer in await _sandbox_peer_ips_async():
         raise HTTPException(status_code=403, detail="Sandbox cannot access gateway admin endpoints")
     if not x_workbench_token or not hmac.compare_digest(x_workbench_token, INTERNAL_TOKEN):
         raise HTTPException(status_code=401, detail="Unauthorized gateway request")
+
+
+def _set_ws_tcp_nodelay(ws_conn: Any) -> None:
+    try:
+        transport = getattr(ws_conn, "transport", None)
+        sock = transport.get_extra_info("socket") if transport is not None else getattr(ws_conn, "socket", None)
+        if sock is not None:
+            sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+    except Exception:
+        pass
 
 
 _ORIG_HTTPX_ASYNC_CLIENT = httpx.AsyncClient
@@ -148,8 +165,19 @@ class SlotConfigRequest(BaseModel):
     probe_geoip: bool = False
 
 
+_GATEWAY_RUNTIME_CACHE: tuple[tuple[str, str], dict[str, Any]] | None = None
+
+
 def _gateway_runtime_info() -> dict[str, Any]:
-    code_root = Path(os.environ.get("JINGHONG_CODE_ROOT") or Path(__file__).resolve().parent.parent)
+    global _GATEWAY_RUNTIME_CACHE
+    env_key = (
+        os.environ.get("JINGHONG_CODE_ROOT", ""),
+        os.environ.get("JINGHONG_RELOAD_FLAG", ""),
+    )
+    cached = _GATEWAY_RUNTIME_CACHE
+    if cached is not None and cached[0] == env_key:
+        return dict(cached[1])
+    code_root = Path(env_key[0] or Path(__file__).resolve().parent.parent)
     ver_file = code_root / "VERSION"
     version = ver_file.read_text(encoding="utf-8").strip().lstrip("v") if ver_file.is_file() else ""
     release_id = ""
@@ -161,12 +189,14 @@ def _gateway_runtime_info() -> dict[str, Any]:
                 release_id = str(meta_obj.get("release_id") or "").strip()
         except Exception:
             pass
-    return {
+    info = {
         "version": version,
         "release_id": release_id,
         "code_root": str(code_root),
-        "reload_supported": bool(os.environ.get("JINGHONG_RELOAD_FLAG", "").strip()),
+        "reload_supported": bool(env_key[1].strip()),
     }
+    _GATEWAY_RUNTIME_CACHE = (env_key, info)
+    return dict(info)
 
 
 @app.get("/health", dependencies=[Depends(verify_internal_token)])
@@ -334,7 +364,13 @@ async def forward_sandbox_rpc_stream(subpath: str, request: Request) -> Streamin
     if request.url.query:
         url = f"{url}?{request.url.query}"
     headers = {"X-Workbench-Token": SANDBOX_RPC_TOKEN}
-    client = httpx.AsyncClient(timeout=httpx.Timeout(connect=10.0, read=None, write=15.0, pool=10.0), trust_env=False)
+    stream_timeout = httpx.Timeout(connect=10.0, read=None, write=15.0, pool=10.0)
+    pooled = _pool_ready(_rpc_http_client)
+    if pooled:
+        assert _rpc_http_client is not None
+        client = _rpc_http_client
+    else:
+        client = httpx.AsyncClient(timeout=stream_timeout, trust_env=False)
     upstream_cm = None
     closed = False
 
@@ -347,10 +383,11 @@ async def forward_sandbox_rpc_stream(subpath: str, request: Request) -> Streamin
             if upstream_cm is not None:
                 await upstream_cm.__aexit__(None, None, None)
         finally:
-            await client.aclose()
+            if not pooled:
+                await client.aclose()
 
     try:
-        upstream_cm = client.stream("GET", url, headers=headers)
+        upstream_cm = client.stream("GET", url, headers=headers, timeout=stream_timeout)
         upstream_resp = await upstream_cm.__aenter__()
     except BaseException as exc:
         await _close_upstream()
@@ -452,7 +489,7 @@ async def forward_novnc_http(subpath: str, request: Request) -> Response:
 @app.websocket("/novnc-ws")
 async def forward_novnc_ws(ws: WebSocket) -> None:
     peer = (ws.client.host if ws.client else "").strip()
-    if peer and peer in _sandbox_peer_ips():
+    if peer and peer in await _sandbox_peer_ips_async():
         await ws.close(code=1008)
         return
     token = ws.query_params.get("token", "") or ws.headers.get("x-workbench-token", "")
@@ -482,6 +519,7 @@ async def forward_novnc_ws(ws: WebSocket) -> None:
 
     try:
         async with websockets.connect(upstream_url, **ws_kwargs) as upstream:
+            _set_ws_tcp_nodelay(upstream)
             async def client_to_upstream() -> None:
                 try:
                     while True:

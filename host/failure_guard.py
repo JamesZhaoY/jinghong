@@ -48,13 +48,28 @@ def fingerprint(tool: str, arguments: dict[str, Any] | None) -> str:
 def error_class(result: Any) -> str:
     """Classify a tool result into a coarse failure family.
 
-    Uses the structured `error_kind` when present; falls back to the leading words of
-    the message so two different upstream messages do not look like the same failure.
+    Uses structured error markers first (`error`, `ok=False`, `aborted`), plus semantic
+    failure fields returned by sandbox/protocol/mail/REA tools (`is_error`, `timed_out`,
+    non-zero `exit_code`, `protocol_supported=False`, `mail_wait_verification` miss,
+    unsolved captcha) so silent failures cannot reset circuit-breaker streaks.
     """
     if not isinstance(result, dict):
         return "unknown"
     failed = bool(result.get("error")) or result.get("ok") is False or bool(result.get("aborted"))
     if not failed:
+        if result.get("is_error") is True:
+            return "rea_error"
+        if result.get("timed_out") is True:
+            return "timeout"
+        exit_code = result.get("exit_code")
+        if isinstance(exit_code, int) and not isinstance(exit_code, bool) and exit_code != 0:
+            return "nonzero_exit"
+        if result.get("protocol_supported") is False:
+            return "protocol_blocked"
+        if result.get("found") is False and "email" in result:
+            return "mail_not_found"
+        if result.get("solved") is False:
+            return str(result.get("reason") or "captcha_unsolved").strip() or "captcha_unsolved"
         return ""  # not a failure
     kind = str(result.get("error_kind") or result.get("reason") or "").strip()
     if kind:
@@ -320,10 +335,14 @@ class RepeatFailureGuard:
 def _pivot_hint_for_tool(tool: str) -> str:
     if tool == "protocol_http_request":
         return "协议层请求已连续多次失败；建议检查响应头/Cookie 或切换代理槽位，若存在 JS/TLS 强校验可转入 Camoucat 浏览器执行。"
-    if tool in ("browser_click", "browser_type", "browser_press_key"):
+    if tool in ("browser_click", "browser_type", "browser_press_key", "browser_drag"):
         return "页面交互已连续失败；建议先重新 browser_snapshot 检查元素 ref、弹窗遮罩、iframe 或标签页切换，再更新计划步骤。"
     if tool in ("captcha_driver", "vision_solve_captcha", "captcha_solve_external"):
         return "验证码自动识别已连续失败；建议切换识别通道或刷新验证控件，确属不可解时调用 browser_wait_for_human 请求人工协助。"
     if tool == "mail_wait_verification":
         return "等待验证邮件连续超时；建议核对发件人/主题关键词、确认网页是否实际触发重发，或切换其他邮箱通道。"
+    if tool == "sandbox_run_python":
+        return "沙盒 Python 脚本连续失败；请先读取报错堆栈并修复脚本根因，或改用内置 REA/协议工具，切勿反复空跑同一脚本。"
+    if tool.startswith("rea_"):
+        return "REA 分析连续失败；请确认目标文件路径存在且有效，已有 evidence_id 时改用 rea_inspect_evidence_view 分页读取。"
     return _GLOBAL_PIVOT_HINT

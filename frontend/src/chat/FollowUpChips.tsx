@@ -1,3 +1,4 @@
+import { memo } from "react";
 import { tr } from "@/i18n";
 import {
   AlertTriangle,
@@ -31,7 +32,7 @@ function collectTurnTools(turn: Turn | undefined): ToolCall[] {
   return turn.tools ?? [];
 }
 
-export function FollowUpChips({
+export const FollowUpChips = memo(function FollowUpChips({
   runId,
   status,
   hasBudgetPause,
@@ -320,7 +321,7 @@ export function FollowUpChips({
             else if (chip.prompt) onSendPrompt(chip.prompt);
           }}
           className={cn(
-            "inline-flex h-[26px] items-center gap-1.5 rounded-full border px-2.5 text-[11px] transition-all hover:-translate-y-px",
+            "inline-flex h-[26px] items-center gap-1.5 rounded-full border px-2.5 text-[11px] transition-[color,background-color,border-color,transform] hover:-translate-y-px",
             chip.tone === "warn"
               ? "border-amber/35 bg-amber/8 text-amber hover:border-amber/55 hover:bg-amber/14"
               : "border-line-strong bg-panel text-tx2 hover:border-accent/45 hover:bg-accent/10 hover:text-tx"
@@ -333,4 +334,4 @@ export function FollowUpChips({
       ))}
     </div>
   );
-}
+});

@@ -77,10 +77,15 @@ def get_workbench_tools_schema() -> list[dict[str, Any]]:
                                 "items": {"type": "integer"},
                                 "minItems": 2,
                                 "maxItems": 2,
-                                "description": "Fixed [width, height] window size (320..3840 x 320..2160, default [1440, 900]).",
+                                "description": "Fixed [width, height] window size (320..3840 x 320..2160; defaults to sandbox SCREEN_RES to align screen/window/VNC dimensions).",
                             },
                             "locale": {"type": "string", "description": "Override browser locale (e.g. 'en-US', 'ja-JP', 'zh-CN')."},
                             "timezone": {"type": "string", "description": "Override IANA timezone (e.g. 'America/Los_Angeles', 'Asia/Tokyo')."},
+                            "geolocation_origins": {
+                                "type": "array",
+                                "items": {"type": "string"},
+                                "description": "Explicit http(s)://origin list granted browser geolocation permission when coordinates are present (cleared on session close).",
+                            },
                             "webgl_config": {
                                 "type": "array",
                                 "items": {"type": "string"},
@@ -95,12 +100,12 @@ def get_workbench_tools_schema() -> list[dict[str, Any]]:
                                     "manufacturer": {"type": "string", "description": "Lowercase CPU vendor (e.g. 'intel', 'amd', 'qualcomm', 'apple')."},
                                 },
                             },
-                            "fonts": {"type": "array", "items": {"type": "string"}, "description": "Extra font family names to expose."},
+                            "fonts": {"type": "array", "items": {"type": "string"}, "description": "Extra font family names to expose (validated against OS whitelist and installed fonts)."},
                             "block_webrtc": {"type": "boolean", "description": "Block WebRTC completely."},
                             "block_webgl": {"type": "boolean", "description": "Disable WebGL."},
                             "block_images": {"type": "boolean", "description": "Block image loading at engine level."},
                             "disable_coop": {"type": "boolean", "description": "Disable Cross-Origin-Opener-Policy (helps cross-origin Turnstile/challenge iframes)."},
-                            "canvas_noise": {"type": "boolean", "description": "Enable/disable Camoucat canvas noise injection."},
+                            "canvas_noise": {"type": "boolean", "description": "Enable/disable deterministic profile-seeded Camoucat canvas noise (default off)."},
                             "enable_cache": {"type": "boolean", "description": "Enable browser disk cache."},
                             "humanize": {"type": "boolean", "description": "Toggle driver-side humanization (default true)."},
                             "fingerprint_preset": {"type": "boolean", "description": "When true, use a real bundled Camoucat device preset instead of fpgen."},
@@ -192,6 +197,26 @@ def get_workbench_tools_schema() -> list[dict[str, Any]]:
                 "type": "object",
                 "properties": {"target": {"type": "string"}, "browser_id": _bid_prop},
                 "required": ["target"],
+            },
+        },
+        {
+            "name": "browser_drag",
+            "description": "Perform a controlled pointer drag with a smooth multi-step human-like trajectory (slider captcha, drag-and-drop, reorder). Start from a snapshot ref / CSS selector (`target`) or viewport pixel coordinates (`start_x`, `start_y`). End at `end_target` (ref/selector), explicit `end_x`/`end_y`, or relative offsets `delta_x`/`delta_y` (offsets are usually best for a slider: get offset from vision_solve_captcha). Always re-snapshot afterwards to verify whether the slider/drag cleared.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "target": {"type": "string", "description": "Start element snapshot ref (e.g. 'e5') or CSS selector."},
+                    "end_target": {"type": "string", "description": "End element ref or CSS selector (optional if using end_x/end_y or delta_x/delta_y)."},
+                    "start_x": {"type": "number", "description": "Start viewport X coordinate (used when target is omitted)."},
+                    "start_y": {"type": "number", "description": "Start viewport Y coordinate (used when target is omitted)."},
+                    "end_x": {"type": "number", "description": "End viewport X coordinate."},
+                    "end_y": {"type": "number", "description": "End viewport Y coordinate."},
+                    "delta_x": {"type": "number", "description": "Horizontal offset from start in pixels (positive = right)."},
+                    "delta_y": {"type": "number", "description": "Vertical offset from start in pixels (positive = down)."},
+                    "duration_ms": {"type": "integer", "description": "Total drag duration in ms (default 600, range 150–4000)."},
+                    "steps": {"type": "integer", "description": "Number of pointer move steps (default 24, range 6–80)."},
+                    "browser_id": _bid_prop,
+                },
             },
         },
         {
@@ -311,7 +336,7 @@ def get_workbench_tools_schema() -> list[dict[str, Any]]:
         },
         {
             "name": "vision_solve_captcha",
-            "description": "Ask the configured auxiliary VISION model to read the current browser screenshot and solve an on-screen challenge (image/arithmetic captcha, 'select all X' grid, slider, or a widget whose answer is only visible visually). Returns the model's reading and a suggested action; you then perform the click/type yourself. Use this BEFORE browser_wait_for_human whenever a challenge appears — it is cheaper and usually sufficient for simple puzzles.",
+            "description": "Ask the configured auxiliary VISION model to read the current browser screenshot and solve an on-screen challenge (image/arithmetic captcha, 'select all X' grid, slider, or a widget whose answer is only visible visually). Returns the model's reading and a suggested action; you then perform the click/type/drag yourself (`browser_click` / `browser_type` / `browser_drag`). Use this BEFORE browser_wait_for_human whenever a challenge appears — it is cheaper and usually sufficient for simple puzzles.",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -327,7 +352,7 @@ def get_workbench_tools_schema() -> list[dict[str, Any]]:
         },
         {
             "name": "captcha_driver",
-            "description": "Controlled Camoucat driver for verification widgets rendered inside iframes (reCAPTCHA anchor/bframe 3x3-4x4 grids, hCaptcha, Turnstile). It reads the challenge from the frame DOM instead of a slow full-page screenshot, writes/reads a per-session command file, and only performs whitelisted actions inside those frames. PREFER this over vision_solve_captcha for any grid/tile challenge: action='solve' runs the full read → vision-pick → click → re-verify loop by itself; action='probe' just reports the instruction text, tile boxes and a cropped grid image; action='apply' executes your own commands.json batch.",
+            "description": "Controlled Camoucat driver for verification widgets rendered inside iframes (reCAPTCHA anchor/bframe 3x3-4x4 grids, hCaptcha, Turnstile including closed-shadow iframes). It reads the challenge from the frame DOM instead of a slow full-page screenshot, and only performs whitelisted actions inside those frames. PREFER this over vision_solve_captcha: action='solve' runs read → click/vision-pick → dynamic-refresh re-probe → submit automatically, and by default (auto_external=true) falls back to YesCaptcha token injection when local solving fails or YesCaptcha is configured for an hCaptcha overlay; action='probe' just reports state + cropped image; action='apply' runs your whitelisted commands batch.",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -343,7 +368,11 @@ def get_workbench_tools_schema() -> list[dict[str, Any]]:
                     },
                     "max_rounds": {
                         "type": "integer",
-                        "description": "solve mode only: maximum challenge rounds before giving up (default 4, capped at 8).",
+                        "description": "solve mode only: maximum local rounds before external fallback (default 8, capped at 12).",
+                    },
+                    "auto_external": {
+                        "type": "boolean",
+                        "description": "solve mode only (default true): if local solving fails or hits an hCaptcha overlay and YesCaptcha is configured, automatically fall back to captcha_solve_external token injection. Re-snapshot/click form submit afterwards to verify the site accepted it.",
                     },
                     "browser_id": _bid_prop,
                 },
@@ -351,7 +380,7 @@ def get_workbench_tools_schema() -> list[dict[str, Any]]:
         },
         {
             "name": "captcha_solve_external",
-            "description": "Fallback captcha solver via the operator-configured YesCaptcha service. For token widgets (recaptcha, recaptcha_v3, hcaptcha, turnstile) it requests a response token and injects it into the page's own response field; for image captchas pass kind='image' plus image_b64. Only use after the local captcha_driver / vision_solve_captcha paths fail or return no_vision_provider. Always re-snapshot afterwards to confirm the site accepted the token.",
+            "description": "Fallback captcha solver via the operator-configured YesCaptcha service. For token widgets (recaptcha, recaptcha_v3, hcaptcha, turnstile) it requests a response token, writes it into the page's own response field and fires registered widget callbacks; for image captchas pass kind='image' plus image_b64. Only use after the local captcha_driver / vision_solve_captcha paths fail or return no_vision_provider. Always re-snapshot afterwards to confirm the site accepted the token (and click the form submit button if the page still shows the form).",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -365,6 +394,7 @@ def get_workbench_tools_schema() -> list[dict[str, Any]]:
                     "action": {"type": "string", "description": "reCAPTCHA v3 action, default 'verify'."},
                     "min_score": {"type": "number", "description": "reCAPTCHA v3 minimum score (optional)."},
                     "image_b64": {"type": "string", "description": "Base64 captcha image for kind='image'."},
+                    "callback_name": {"type": "string", "description": "Optional global JS callback function name registered by the page for this widget (invoked with the token after injection)."},
                     "inject": {"type": "boolean", "description": "Inject the returned token into the live page (default true for token kinds)."},
                     "browser_id": _bid_prop,
                 },

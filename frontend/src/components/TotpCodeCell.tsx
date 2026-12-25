@@ -5,6 +5,7 @@ import { ApiError, post } from "@/lib/api";
 import { copyAsyncText, copyText } from "@/lib/format";
 import { toast } from "@/stores/toast";
 import { IconButton } from "@/components/ui/primitives";
+import { RevealCountdown } from "@/components/SecretReveal";
 
 interface TotpResponse {
   code: string;
@@ -18,6 +19,7 @@ export interface TotpCodeCellProps {
   label: string;
   seedValue?: string;
   seedSecondsLeft?: number;
+  seedExpiresAt?: number;
   onRevealSeed: () => void;
   onHideSeed: () => void;
 }
@@ -38,6 +40,7 @@ export function TotpCodeCell({
   label,
   seedValue,
   seedSecondsLeft,
+  seedExpiresAt,
   onRevealSeed,
   onHideSeed,
 }: TotpCodeCellProps) {
@@ -256,9 +259,11 @@ export function TotpCodeCell({
           {remaining}s
         </span>
       )}
-      {seedVisible && typeof seedSecondsLeft === "number" && (
+      {seedVisible && (seedExpiresAt ? (
+        <RevealCountdown expiresAt={seedExpiresAt} className="shrink-0 font-mono text-[9.5px] tabular-nums text-amber" />
+      ) : typeof seedSecondsLeft === "number" ? (
         <span className="shrink-0 font-mono text-[9.5px] tabular-nums text-amber">{seedSecondsLeft}s</span>
-      )}
+      ) : null)}
       <IconButton
         label={codeVisible ? tr("隐藏动态验证码（{0}）", label) : tr("查看动态验证码（{0}）", label)}
         onClick={() => void toggleCode()}

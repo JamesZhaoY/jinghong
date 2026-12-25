@@ -355,10 +355,18 @@ class CamoucatProvisioner:
             self._migrate_legacy_cache_sync()
         return self._inspect_dir_sync(self.camoucat_dir)
 
-    async def _resolve_target_pin(self) -> dict[str, Any]:
-        if self.docker_mgr is not None:
+    async def _resolve_target_pin(self, *, docker_health: dict[str, Any] | None = None) -> dict[str, Any]:
+        st: dict[str, Any] | None = docker_health
+        if st is None and self.docker_mgr is not None:
             try:
-                st = await self.docker_mgr.health()
+                try:
+                    st = await self.docker_mgr.health(max_age=2.0)
+                except TypeError:
+                    st = await self.docker_mgr.health()
+            except Exception:
+                st = None
+        if isinstance(st, dict):
+            try:
                 pin = (st.get("sandbox") or {}).get("camoucat_pin")
                 if isinstance(pin, dict) and pin.get("tag") and pin.get("repo"):
                     resolved: dict[str, Any] = {
@@ -378,7 +386,7 @@ class CamoucatProvisioner:
                 pass
         return dict(DEFAULT_PIN)
 
-    async def status_async(self) -> dict[str, Any]:
+    async def status_async(self, *, docker_health: dict[str, Any] | None = None) -> dict[str, Any]:
         running = bool(self._task and not self._task.done())
         if running:
             info = {"installed": bool(self._last_known_version), "version": self._last_known_version, "active_rel": ""}
@@ -394,7 +402,7 @@ class CamoucatProvisioner:
         elif not installed and self.phase == "ready":
             self.phase = "idle"
             self.message = ""
-        pin = await self._resolve_target_pin()
+        pin = await self._resolve_target_pin(docker_health=docker_health)
         target_spec = (
             f"{pin['version']}-{pin['build']}"
             if pin.get("version") and pin.get("build")

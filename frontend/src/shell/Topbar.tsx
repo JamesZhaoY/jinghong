@@ -20,6 +20,7 @@ const BROWSER_TOOLS = new Set([
   "browser_close_tab",
   "browser_snapshot",
   "browser_click",
+  "browser_drag",
   "browser_type",
   "browser_press_key",
   "browser_scroll",
@@ -106,7 +107,7 @@ export function Topbar() {
 
   return (
     <>
-      <header className="@container flex h-12 flex-none items-center gap-1.5 border-b border-line bg-panel/80 px-2.5 backdrop-blur-md @[520px]:gap-2 @[520px]:px-3.5">
+      <header className="@container flex h-12 flex-none items-center gap-1.5 border-b border-line bg-panel px-2.5 @[520px]:gap-2 @[520px]:px-3.5">
         {isChat && narrow && (
           <button
             type="button"

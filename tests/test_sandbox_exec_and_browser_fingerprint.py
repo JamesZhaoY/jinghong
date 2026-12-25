@@ -506,3 +506,65 @@ def test_host_browser_open_session_schema_and_forwarding(tmp_path: Path) -> None
         assert "error" in err
 
     asyncio.run(_run())
+
+
+def test_desktop_fluxbox_rule_replaces_legacy_fullscreen_and_default_dpr_pins_1(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    from sandbox.desktop import _BROWSER_RULE, _LEGACY_BROWSER_RULE, configure_browser_desktop
+
+    apps = tmp_path / "apps"
+    apps.write_text(_LEGACY_BROWSER_RULE + "[app] (name=.*)\n  [Maximized] {yes}\n[end]\n", encoding="utf-8")
+    configure_browser_desktop(apps)
+    updated = apps.read_text(encoding="utf-8")
+    assert "[Fullscreen]" not in updated
+    assert _BROWSER_RULE in updated
+    assert "Camou" in updated or "[Cc]amou(cat|fox)" in updated
+
+    # Verify default launch sets layout.css.devPixelsPerPx="1", while explicit DPR override disables the pin
+    cd = _import_camoucat_driver(monkeypatch, tmp_path)
+    captured_launches: list[dict[str, Any]] = []
+
+    class _P:
+        url = "about:blank"
+        def set_default_timeout(self, ms: int) -> None: pass
+        def is_closed(self) -> bool: return False
+        def on(self, e: str, cb: Any) -> None: pass
+        async def title(self) -> str: return ""
+        async def close(self) -> None: pass
+
+    class _C:
+        def __init__(self) -> None: self.pages: list[_P] = []
+        def on(self, e: str, cb: Any) -> None: pass
+        async def new_page(self) -> _P:
+            p = _P(); self.pages.append(p); return p
+        async def close(self) -> None: pass
+
+    class _B:
+        async def new_context(self, **kw: Any) -> _C: return _C()
+        async def close(self) -> None: pass
+
+    class _CM:
+        def __init__(self, **kw: Any) -> None:
+            captured_launches.append(kw)
+        async def __aenter__(self) -> _B: return _B()
+        async def __aexit__(self, *a: Any) -> None: pass
+
+    monkeypatch.setattr(cd, "AsyncCamoucat", _CM)
+    monkeypatch.setattr(cd, "get_camoucat_runtime_info", lambda: {"installed": True, "path": str(tmp_path), "version": "159"})
+    monkeypatch.setattr(cd, "_snapshot_browser_pids", lambda display_str="": set())
+    monkeypatch.setattr(cd, "_snap_browser_window_to_display", lambda display_str: 0)
+    mgr = cd.CamoucatManager("run_dpr_pin::default")
+
+    async def _run() -> None:
+        await mgr.start_or_reset_session(task_id="run_dpr_pin", reset=True)
+        assert captured_launches[-1]["firefox_user_prefs"].get("layout.css.devPixelsPerPx") == "1"
+
+        await mgr.start_or_reset_session(
+            task_id="run_dpr_pin",
+            reset=True,
+            camou_config={"window.devicePixelRatio": 1.5},
+        )
+        assert "layout.css.devPixelsPerPx" not in captured_launches[-1]["firefox_user_prefs"]
+
+    asyncio.run(_run())
