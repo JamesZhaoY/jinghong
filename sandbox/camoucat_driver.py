@@ -2594,7 +2594,6 @@ class CamoucatManager:
             )
             if not isinstance(observed, dict):
                 return
-            fp = cfg.get("fingerprint") if isinstance(cfg.get("fingerprint"), dict) else {}
             diag = evaluate_fingerprint_diagnostics(
                 observed,
                 expected_os=str(cfg.get("os") or "windows"),
