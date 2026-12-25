@@ -191,14 +191,16 @@ def resource_keys(tool: str, arguments: dict[str, Any]) -> tuple[str, ...]:
         save_path = _normalize_fs_key(args.get("save_to_path"))
         if save_path:
             keys.append(f"fs:{save_path}")
-    if tool == "sandbox_run_python":
+    if tool in ("sandbox_run_python", "workflow_run_batch"):
         path = _normalize_fs_key(args.get("script_path"))
         # `code_runner` writes each ad-hoc snippet to its own unique temp file, so calls
         # without a script path do not collide. Two calls that name the same script still
         # serialize, since they would rewrite the same file.
         if path:
             keys.append(f"py:{path}")
-        if bool(args.get("use_active_proxy")):
+        if tool == "workflow_run_batch":
+            keys.append("exclusive")
+        elif bool(args.get("use_active_proxy")):
             keys.append(f"browser:{normalize_browser_id(args.get('browser_id'))}")
     if tool == "source_propose_code":
         sp = _normalize_fs_key(args.get("sandbox_path"))
@@ -263,7 +265,7 @@ def tool_concurrency_category(tool: str, arguments: dict[str, Any] | None = None
         return "rea"
     if name in _VISION_CAPTCHA_TOOLS:
         return "vision_captcha"
-    if name == "sandbox_run_python":
+    if name in ("sandbox_run_python", "workflow_run_batch"):
         return "fs_write"
     if name == "sandbox_fs":
         action = str(args.get("action") or args.get("op") or "read").strip().lower()
@@ -366,8 +368,8 @@ def build_dag(tool_calls: Sequence[Any]) -> list[ToolNode]:
                 dependencies.append(holder)
 
         # Cross-tool file hazard edges: writing a script via `sandbox_fs` / `protocol_http_request`
-        # must complete before `sandbox_run_python` runs that exact path (and vice versa).
-        if node.tool == "sandbox_run_python":
+        # must complete before `sandbox_run_python` / `workflow_run_batch` runs that exact path (and vice versa).
+        if node.tool in ("sandbox_run_python", "workflow_run_batch"):
             sp = _normalize_fs_key(raw_args.get("script_path"))
             if sp:
                 fs_holder = last_holder.get(f"fs:{sp}")
@@ -642,9 +644,14 @@ class ToolDagScheduler:
             node.state = NodeState.RUNNING  # claim synchronously; avoids double scheduling
             progressed = True
             self._tasks[node.id] = asyncio.create_task(self._run_node(node))
+        if not progressed and not self._tasks and not all(n.terminal for n in self.nodes):
+            self._cancel_orphans()
+            for node in self._ready():
+                node.state = NodeState.RUNNING
+                progressed = True
+                self._tasks[node.id] = asyncio.create_task(self._run_node(node))
         if not self._should_settle(progressed):
             return
-        self._cancel_orphans()
         self._settled = True
         self._done.set()
 

@@ -100,44 +100,91 @@ class RunsMixin:
         checkpoint: dict[str, Any] | None = None,
         workflow_plan: dict[str, Any] | None = None,
         compaction: dict[str, Any] | None = None,
+        messages_json_override: str | None = None,
+        events_json_override: str | None = None,
+        skip_messages_update: bool = False,
     ) -> None:
         now = time.time()
         clean_folder = (folder_id or "").strip()
+        ev_json = (
+            events_json_override
+            if events_json_override is not None
+            else json.dumps(events[-300:], ensure_ascii=False)
+        )
+        usage_json = json.dumps(usage or {}, ensure_ascii=False)
+        cp_json = json.dumps(checkpoint or {}, ensure_ascii=False)
+        plan_json = json.dumps(workflow_plan or {}, ensure_ascii=False)
+        comp_json = json.dumps(compaction or {}, ensure_ascii=False)
         with self._lock, self._connect() as conn:
             if clean_folder:
                 exists = conn.execute("SELECT 1 FROM run_folders WHERE id = ?", (clean_folder,)).fetchone()
                 if not exists:
                     clean_folder = ""
-            conn.execute(
-                """
-                INSERT INTO agent_runs (id, title, provider_id, status, created_at, updated_at, folder_id, messages_json, events_json, usage_json, checkpoint_json, plan_json, compaction_json)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                ON CONFLICT(id) DO UPDATE SET
-                    status=excluded.status,
-                    updated_at=excluded.updated_at,
-                    messages_json=excluded.messages_json,
-                    events_json=excluded.events_json,
-                    usage_json=excluded.usage_json,
-                    checkpoint_json=CASE WHEN excluded.checkpoint_json = '{}' THEN agent_runs.checkpoint_json ELSE excluded.checkpoint_json END,
-                    plan_json=CASE WHEN excluded.plan_json = '{}' THEN agent_runs.plan_json ELSE excluded.plan_json END,
-                    compaction_json=CASE WHEN excluded.compaction_json = '{}' THEN agent_runs.compaction_json ELSE excluded.compaction_json END
-                """,
-                (
-                    run_id,
-                    title[:120],
-                    provider_id,
-                    status,
-                    now,
-                    now,
-                    clean_folder,
-                    json.dumps(_protect_hitl_history(messages), ensure_ascii=False),
-                    json.dumps(events[-300:], ensure_ascii=False),
-                    json.dumps(usage or {}, ensure_ascii=False),
-                    json.dumps(checkpoint or {}, ensure_ascii=False),
-                    json.dumps(workflow_plan or {}, ensure_ascii=False),
-                    json.dumps(compaction or {}, ensure_ascii=False),
-                ),
-            )
+            did_fast_update = False
+            if skip_messages_update:
+                cur = conn.execute(
+                    """
+                    UPDATE agent_runs
+                    SET status = ?,
+                        updated_at = ?,
+                        events_json = ?,
+                        usage_json = ?,
+                        checkpoint_json = CASE WHEN ? = '{}' THEN agent_runs.checkpoint_json ELSE ? END,
+                        plan_json = CASE WHEN ? = '{}' THEN agent_runs.plan_json ELSE ? END,
+                        compaction_json = CASE WHEN ? = '{}' THEN agent_runs.compaction_json ELSE ? END
+                    WHERE id = ?
+                    """,
+                    (
+                        status,
+                        now,
+                        ev_json,
+                        usage_json,
+                        cp_json,
+                        cp_json,
+                        plan_json,
+                        plan_json,
+                        comp_json,
+                        comp_json,
+                        run_id,
+                    ),
+                )
+                did_fast_update = cur.rowcount > 0
+            if not did_fast_update:
+                msg_json = (
+                    messages_json_override
+                    if messages_json_override is not None
+                    else json.dumps(_protect_hitl_history(messages), ensure_ascii=False)
+                )
+                conn.execute(
+                    """
+                    INSERT INTO agent_runs (id, title, provider_id, status, created_at, updated_at, folder_id, messages_json, events_json, usage_json, checkpoint_json, plan_json, compaction_json)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    ON CONFLICT(id) DO UPDATE SET
+                        status=excluded.status,
+                        updated_at=excluded.updated_at,
+                        messages_json=excluded.messages_json,
+                        events_json=excluded.events_json,
+                        usage_json=excluded.usage_json,
+                        checkpoint_json=CASE WHEN excluded.checkpoint_json = '{}' THEN agent_runs.checkpoint_json ELSE excluded.checkpoint_json END,
+                        plan_json=CASE WHEN excluded.plan_json = '{}' THEN agent_runs.plan_json ELSE excluded.plan_json END,
+                        compaction_json=CASE WHEN excluded.compaction_json = '{}' THEN agent_runs.compaction_json ELSE excluded.compaction_json END
+                    """,
+                    (
+                        run_id,
+                        title[:120],
+                        provider_id,
+                        status,
+                        now,
+                        now,
+                        clean_folder,
+                        msg_json,
+                        ev_json,
+                        usage_json,
+                        cp_json,
+                        plan_json,
+                        comp_json,
+                    ),
+                )
             from .executions import capture_executions
             for event in reversed(events):
                 if isinstance(event, dict) and event.get("kind") == "user_message" and event.get("execution_id"):

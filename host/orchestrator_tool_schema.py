@@ -6,6 +6,75 @@ from typing import Any
 
 from . import identity_gen, password_gen
 
+# Progressive stage-based tool groups (keeps `browser_open_session` and `browser_wait_for_human`
+# always mounted in CORE so protocol-first tasks save ~40-55% fixed schema tokens per step while
+# retaining 1-step entry into browser mode whenever fallback is needed).
+BROWSER_DETAIL_TOOL_NAMES: frozenset[str] = frozenset(
+    {
+        "browser_close_session",
+        "browser_goto",
+        "browser_new_tab",
+        "browser_list_tabs",
+        "browser_switch_tab",
+        "browser_close_tab",
+        "browser_snapshot",
+        "browser_click",
+        "browser_drag",
+        "browser_type",
+        "browser_press_key",
+        "browser_scroll",
+        "browser_export_artifacts",
+        "browser_save_profile",
+        "browser_search_network",
+        "vision_solve_captcha",
+        "captcha_driver",
+        "captcha_solve_external",
+    }
+)
+
+REA_DETAIL_TOOL_NAMES: frozenset[str] = frozenset(
+    {
+        "rea_analyze_js_bundle",
+        "rea_inspect_har_capture",
+        "rea_inspect_evidence_view",
+        "rea_call_any_tool",
+        "rea_build_agent_env",
+    }
+)
+
+DOC_PROPOSAL_TOOL_NAMES: frozenset[str] = frozenset({"document_propose_archive"})
+SOURCE_PROPOSAL_TOOL_NAMES: frozenset[str] = frozenset({"source_propose_code"})
+VAULT_EXT_TOOL_NAMES: frozenset[str] = frozenset({"vault_totp_code", "vault_card_cvv"})
+
+
+def select_stage_tools_schema(
+    tools: list[dict[str, Any]],
+    *,
+    unlocked_groups: set[str] | frozenset[str],
+) -> list[dict[str, Any]]:
+    """Filter `tools` deterministically using monotonically unlocked capability groups."""
+    selected: list[dict[str, Any]] = []
+    has_browser = "browser" in unlocked_groups
+    has_rea = "rea" in unlocked_groups
+    has_doc_prop = "doc_proposal" in unlocked_groups
+    has_src_prop = "source_proposal" in unlocked_groups
+    has_vault_ext = "vault_ext" in unlocked_groups
+
+    for tool in tools:
+        name = str(tool.get("name") or "")
+        if name in BROWSER_DETAIL_TOOL_NAMES and not has_browser:
+            continue
+        if name in REA_DETAIL_TOOL_NAMES and not has_rea:
+            continue
+        if name in DOC_PROPOSAL_TOOL_NAMES and not has_doc_prop:
+            continue
+        if name in SOURCE_PROPOSAL_TOOL_NAMES and not has_src_prop:
+            continue
+        if name in VAULT_EXT_TOOL_NAMES and not has_vault_ext:
+            continue
+        selected.append(tool)
+    return selected
+
 
 def get_workbench_tools_schema() -> list[dict[str, Any]]:
     _bid_prop = {
@@ -67,6 +136,14 @@ def get_workbench_tools_schema() -> list[dict[str, Any]]:
                     "block_heavy_media": {"type": "boolean", "description": "Block heavy media/fonts/analytics to save residential proxy bandwidth."},
                     "capture_id": {"type": "string", "description": "Optional sub-folder name; artifacts are written under this task's /sandbox/artifacts/run_<id>/<capture_id>/."},
                     "reset": {"type": "boolean", "description": "Destroy and recreate a fresh browser process even if already running (default false: reuse existing running browser and its tabs)."},
+                    "initial_url": {
+                        "type": "string",
+                        "description": "Optional http/https URL to navigate to immediately in the SAME call (returns the live page snapshot directly, saving an extra browser_goto round-trip).",
+                    },
+                    "auto_solve_captcha": {
+                        "type": "boolean",
+                        "description": "When `initial_url` lands on a human-verification challenge, automatically run bounded iframe/external challenge resolution and return the post-attempt snapshot.",
+                    },
                     "fingerprint": {
                         "type": "object",
                         "description": "Optional controlled Camoucat fingerprint & launch overrides (automatically restarts browser when changed).",
@@ -140,6 +217,10 @@ def get_workbench_tools_schema() -> list[dict[str, Any]]:
                     "url": {"type": "string"},
                     "new_tab": {"type": "boolean", "description": "Open in a new tab inside the same browser instance instead of overwriting the current tab (default false)."},
                     "tab_id": {"type": "string", "description": "Optional target tab ID (e.g. 't1', 't2') to switch to before navigating."},
+                    "auto_solve_captcha": {
+                        "type": "boolean",
+                        "description": "When true and the page triggers human_verification_required, automatically run bounded captcha_driver/external resolution in the same call and return the updated snapshot.",
+                    },
                     "browser_id": _bid_prop,
                 },
                 "required": ["url"],
@@ -254,7 +335,7 @@ def get_workbench_tools_schema() -> list[dict[str, Any]]:
         },
         {
             "name": "browser_export_artifacts",
-            "description": "Flush captured HTTP traffic (`network.har`) and archived frontend JS/SourceMap/WASM files (`web_bundle/`) to this task's `/sandbox/artifacts/run_<id>/<capture_id>/` for REA analysis.",
+            "description": "Flush captured HTTP traffic (`network.har`), archived frontend JS/SourceMap/WASM files (`web_bundle/`), and an instant non-static `api_summary` endpoint index to `/sandbox/artifacts/run_<id>/<capture_id>/`.",
             "parameters": {"type": "object", "properties": {"browser_id": _bid_prop}},
         },
         {
@@ -792,9 +873,50 @@ def get_workbench_tools_schema() -> list[dict[str, Any]]:
                 "properties": {
                     "code": {"type": "string"},
                     "script_path": {"type": "string"},
+                    "args": {"type": "array", "items": {"type": "string"}, "description": "Optional CLI arguments passed to `script_path`."},
+                    "timeout_sec": {"type": "number", "description": "Optional execution timeout in seconds (default 60)."},
                     "use_active_proxy": {"type": "boolean"},
                     "browser_id": _bid_prop,
                 },
+            },
+        },
+        {
+            "name": "workflow_run_batch",
+            "description": (
+                "Host-isolated parameterized batch runner (`Explore-1 -> Run-N`). After verifying 1 case and "
+                "writing a reusable Python script in `/sandbox/tmp/run_<id>/`, call this tool to run `count` (1..20) "
+                "isolated iterations in O(1) context: each case automatically gets its own rotated proxy slot, "
+                "optional deduplicated leased mailbox (`site_key`), region-matched identity, and generated password, "
+                "returning one compact per-case summary table."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "script_path": {"type": "string", "description": "Verified Python script path inside `/sandbox/tmp/run_<id>/`."},
+                    "count": {"type": "integer", "description": "Number of isolated cases to execute (1..20, default 2)."},
+                    "concurrency": {"type": "integer", "description": "Max parallel cases (1..4, default 1 for sequential anti-rate-limit pacing)."},
+                    "delay_ms": {"type": "integer", "description": "Pacing delay between cases in ms (0..15000, default 500)."},
+                    "script_args": {
+                        "type": "array",
+                        "items": {"type": "string"},
+                        "description": "CLI argument templates supporting `{case}`, `{email}`, `{usage_id}`, `{password}`, `{username}`, `{first_name}`, `{last_name}`, `{full_name}`, `{birth_date}`, `{country_code}`, `{city}`, `{postal_code}`, `{proxy_ip}`, `{case_file}`.",
+                    },
+                    "write_case_file": {"type": "boolean", "description": "Write per-case resource JSON file (`{case_file}`) into workdir during execution."},
+                    "use_proxy": {"type": "boolean", "description": "Allocate an isolated proxy slot per case (default true)."},
+                    "proxy_region": {"type": "string", "description": "Optional proxy region filter (default 'any')."},
+                    "lease_mail": {"type": "boolean", "description": "Lease a separate deduplicated mailbox per case (default false)."},
+                    "mail_provider": {"type": "string", "enum": ["any", "microsoft", "icloud", "domain"]},
+                    "mail_domain": {"type": "string", "description": "Optional domain suffix filter for leased mailboxes."},
+                    "site_key": {"type": "string", "description": "Target site domain for cross-run mailbox deduplication & usage reporting."},
+                    "mail_purpose": {"type": "string", "description": "Mailbox usage purpose (default 'register')."},
+                    "auto_report_mail": {"type": "boolean", "description": "Auto-report mailbox usage from script trailing JSON `{\"ok\": bool, \"mail_status\": ...}` (default true)."},
+                    "generate_identity": {"type": "boolean", "description": "Generate a proxy-region-aligned identity per case (default false)."},
+                    "generate_password": {"type": "boolean", "description": "Generate a distinct strong password per case (default false)."},
+                    "password_complexity": {"type": "string", "enum": ["low", "medium", "high", "paranoid", "custom"]},
+                    "password_length": {"type": "integer"},
+                    "timeout_sec": {"type": "number", "description": "Per-case timeout in seconds (5..180, default 90)."},
+                },
+                "required": ["script_path", "count"],
             },
         },
         {
@@ -890,6 +1012,10 @@ def get_workbench_tools_schema() -> list[dict[str, Any]]:
                     "state": {"type": "object"},
                     "next_action": {"type": "string"},
                     "acceptance_criteria": {"type": "array", "items": {"type": "string"}},
+                    "fold_exploration": {
+                        "type": "boolean",
+                        "description": "Fold earlier bulky REA/evidence exploration slices into compact evidence_id pointers upon phase completion (default true).",
+                    },
                 },
                 "required": ["label", "completed", "next_action", "acceptance_criteria"],
             },

@@ -419,51 +419,21 @@ class CaptchaMixin:
                     commands = [{"action": "click_submit"}, {"action": "wait", "ms": 2800}]
                     kind_note = f"no unselected matching tiles (already selected={sorted(selected_set)}); clicked submit"
             else:
-                if kind in {"recaptcha_challenge", "recaptcha_grid"} and provider and shot.get("image_b64"):
-                    grid_rounds += 1
-                    if grid_rounds > 8:
-                        self._record_captcha_outcome(page_url, kind, ok=False)
-                        return {
-                            "ok": False,
-                            "solved": False,
-                            "reason": "grid_round_limit",
-                            "rounds": rounds,
-                            "routing": routing,
-                            "message": "宫格动态替换轮次过多仍未收敛，建议改用 captcha_solve_external(kind='recaptcha_v2') 或人工接管。",
-                        }
-                    picked = await self._vision_pick_tiles(
-                        provider, instruction=str(state.get("instruction") or ""), state=state
-                    )
-                    if not picked.get("ok"):
-                        fallback = await _try_external_fallback(str(picked.get("reason") or "vision_failed"))
-                        if fallback is not None:
-                            return fallback
-                        rounds.append({"round": round_no, "kind": kind, "result": picked})
-                        self._record_captcha_outcome(page_url, kind, ok=False)
-                        return {"ok": False, "reason": picked.get("reason"), "rounds": rounds, "routing": routing}
-                    indices = picked["tiles"]
-                    if indices:
-                        commands = [{"action": "click_tile", "index": i} for i in indices] + [
-                            {"action": "wait", "ms": 2800}
-                        ]
-                        kind_note = f"clicked tiles {indices} (frame box fallback)"
-                    else:
-                        commands = [{"action": "click_submit"}, {"action": "wait", "ms": 2800}]
-                        kind_note = "vision found no remaining matching tiles; clicked submit"
-                else:
-                    fallback = await _try_external_fallback("unstructured_challenge")
-                    if fallback is not None:
-                        return fallback
-                    rounds.append({"round": round_no, "kind": kind, "result": "challenge without tiles; needs manual read"})
-                    self._record_captcha_outcome(page_url, kind, ok=False)
-                    return {
-                        "ok": False,
-                        "reason": "unstructured_challenge",
-                        "rounds": rounds,
-                        "routing": routing,
-                        "grid": f"{shot.get('width')}x{shot.get('height')} px" if shot else "",
-                        "message": "该挑战没有可点选的图块（可能是滑块或文字题），请改用 vision_solve_captcha 或 browser_wait_for_human。",
-                    }
+                # `tiles` is empty (`[]`): never invoke `_vision_pick_tiles` on a 0-tile grid
+                # (which wastes a full vision LLM call and always fails with `no_valid_tiles`).
+                fallback = await _try_external_fallback("unstructured_challenge")
+                if fallback is not None:
+                    return fallback
+                rounds.append({"round": round_no, "kind": kind, "result": "challenge without tiles; needs manual read"})
+                self._record_captcha_outcome(page_url, kind, ok=False)
+                return {
+                    "ok": False,
+                    "reason": "unstructured_challenge",
+                    "rounds": rounds,
+                    "routing": routing,
+                    "grid": f"{shot.get('width')}x{shot.get('height')} px" if shot else "",
+                    "message": "该挑战没有可点选的图块（可能是滑块或文字题），请改用 vision_solve_captcha 或 browser_wait_for_human。",
+                }
 
             try:
                 applied = await self.docker_mgr.sandbox_rpc(
@@ -489,6 +459,23 @@ class CaptchaMixin:
             if after_state.get("kind") == "none":
                 self._record_captcha_outcome(page_url, kind, ok=True)
                 return {"ok": True, "solved": True, "rounds": rounds, "routing": routing}
+            if after_state.get("kind") in ("recaptcha_anchor", "hcaptcha", "turnstile") and (
+                after_state.get("response_filled") or after_state.get("checked")
+            ):
+                self._record_captcha_outcome(page_url, kind, ok=True)
+                return {
+                    "ok": False,
+                    "solved": False,
+                    "widget_cleared": False,
+                    "reason": "widget_checked_awaiting_submit",
+                    "rounds": rounds,
+                    "routing": routing,
+                    "message": (
+                        f"{after_state.get('kind')} 已完成勾选/token 已写入"
+                        f"（response_filled={bool(after_state.get('response_filled'))}, checked={bool(after_state.get('checked'))}），"
+                        "但验证框仍在页面。请点击页面的注册/登录/提交按钮并重新 browser_snapshot 确认放行。"
+                    ),
+                }
             if not applied.get("ok") or after_state.get("kind") == "hcaptcha_challenge":
                 fallback = await _try_external_fallback("local_command_failed")
                 if fallback is not None:

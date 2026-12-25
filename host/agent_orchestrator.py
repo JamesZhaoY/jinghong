@@ -88,7 +88,41 @@ from .orchestrator_prompt import (
     TITLE_GEN_SYSTEM_PROMPT,
     TRUNCATION_RETRY_NOTE,
 )
-from .orchestrator_tool_schema import get_workbench_tools_schema
+from .orchestrator_tool_schema import (
+    BROWSER_DETAIL_TOOL_NAMES,
+    REA_DETAIL_TOOL_NAMES,
+    VAULT_EXT_TOOL_NAMES,
+    get_workbench_tools_schema,
+    select_stage_tools_schema,
+)
+from .state_common import _protect_hitl_history
+from .workflow_batch import run_parameterized_batch
+
+_BROWSER_STAGE_INTENT_RE = re.compile(
+    r"(?:浏览器|网页|页面|点击|截图|登录页|注册页|滑块|验证码|抓包|元素|标签页|弹窗|视口"
+    r"|camoucat|novnc|browser|webpage|screenshot|captcha|turnstile|recaptcha|hcaptcha|iframe|gui|dom)",
+    re.IGNORECASE,
+)
+_REA_STAGE_INTENT_RE = re.compile(
+    r"(?:逆向|签名|加密|混淆|解混淆|抓包|协议分析|反编译|前端包|源码分析"
+    r"|\.har\b|\.wasm\b|web_bundle|bundle|webpack|sourcemap|ast\b|reverse|deobfuscat|rea\b)",
+    re.IGNORECASE,
+)
+_VAULT_EXT_INTENT_RE = re.compile(
+    r"(?:保险库|密钥|凭据|动态码|二步验证|两步验证|银行卡|信用卡|安全码|支付"
+    r"|2fa|totp|otpauth|cvv|cvc|vault|credit\s*card|bank\s*card)",
+    re.IGNORECASE,
+)
+_PHASE_EXPLORATION_TOOLS = frozenset(
+    {
+        "rea_inspect_evidence_view",
+        "rea_analyze_js_bundle",
+        "rea_inspect_har_capture",
+        "rea_call_any_tool",
+        "result_read",
+        "browser_search_network",
+    }
+)
 from .task_policy import TaskOptions, check_references, permits, policy_context, resolve_options
 from .orchestrator_models import (
     _INTERNAL_PROMPT_RE,
@@ -684,7 +718,9 @@ class AgentOrchestrator(BrowserPreviewMixin, CaptchaMixin, WatchdogContextMixin)
         return overhead
 
     @staticmethod
-    def _estimate_message_tokens_cached(run: ActiveRunState, msg: dict[str, Any]) -> int:
+    def _estimate_message_tokens_cached(
+        run: ActiveRunState, msg: dict[str, Any], *, cacheable: bool = True
+    ) -> int:
         """Memoize per-message token estimates so long runs only tokenize new/updated messages."""
         if not isinstance(msg, dict):
             return 0
@@ -692,16 +728,30 @@ class AgentOrchestrator(BrowserPreviewMixin, CaptchaMixin, WatchdogContextMixin)
         if not isinstance(content, (str, type(None))):
             return estimate_message_tokens(msg)
         cache = getattr(run, "msg_token_cache", None)
-        if cache is None:
+        if cache is None or not cacheable:
             return estimate_message_tokens(msg)
         reasoning = msg.get("reasoning")
         tcs = msg.get("tool_calls")
         atts = msg.get("attachments")
+        content_bytes = len(content.encode("utf-8", errors="ignore")) if isinstance(content, str) else -1
+        reas_bytes = len(reasoning.encode("utf-8", errors="ignore")) if isinstance(reasoning, str) else 0
+        tc_chars = 0
+        if isinstance(tcs, list) and tcs:
+            for tc in tcs:
+                if isinstance(tc, dict):
+                    tc_chars += len(str(tc.get("name") or "")) + len(str(tc.get("arguments") or ""))
+        img_cnt = (
+            sum(1 for a in atts if isinstance(a, dict) and a.get("kind") == "image")
+            if isinstance(atts, list)
+            else 0
+        )
         sig = (
             len(content) if isinstance(content, str) else -1,
-            len(reasoning) if isinstance(reasoning, str) else 0,
+            content_bytes,
+            reas_bytes,
             len(tcs) if isinstance(tcs, list) else 0,
-            len(atts) if isinstance(atts, list) else 0,
+            tc_chars,
+            img_cnt,
         )
         mid = id(msg)
         cached = cache.get(mid)
@@ -712,6 +762,18 @@ class AgentOrchestrator(BrowserPreviewMixin, CaptchaMixin, WatchdogContextMixin)
             cache.clear()
         cache[mid] = (sig, tok)
         return tok
+
+    @staticmethod
+    def _replace_run_message(run: ActiveRunState, idx: int, new_msg: dict[str, Any]) -> None:
+        old = run.messages[idx]
+        cache = getattr(run, "msg_token_cache", None)
+        if isinstance(cache, dict):
+            cache.pop(id(old), None)
+        p_cache = getattr(run, "msg_persist_json_cache", None)
+        if isinstance(p_cache, dict):
+            p_cache.pop(id(old), None)
+        run.messages[idx] = new_msg
+        run.messages_revision += 1
 
     @staticmethod
     def _context_tail_sig(
@@ -727,25 +789,55 @@ class AgentOrchestrator(BrowserPreviewMixin, CaptchaMixin, WatchdogContextMixin)
         last_len = len(str(msgs[-1].get("content") or "")) if (n and isinstance(msgs[-1], dict)) else 0
         return (n, start_idx, model, explicit_window, last_id, last_len, int(getattr(run, "messages_revision", 0)), *extra)
 
+    def _retain_result_worker(
+        self,
+        run_id: str,
+        is_deleted_fn: Any,
+        tool: str,
+        payload: Any,
+        call_id: str,
+        pairs: list[tuple[str, str]],
+    ) -> dict[str, Any]:
+        kind = {"sandbox": "workspace", "browser": "browser", "protocol": "protocol",
+                "document": "document", "task": "task"}.get(tool.partition("_")[0], "tool")
+        with run_lock(run_id):
+            if is_deleted_fn():
+                raise KeyError("任务已删除")
+            ref = self.evidence.put(run_id, payload, tool=tool, kind=kind, source_call_id=call_id, secret_pairs=pairs)
+            try:
+                self.evidence_center.register(run_id, ref["evidence_id"], source_call_id=call_id, kind=kind)
+            except Exception as exc:
+                log_exception("register_evidence", exc)
+        return ref
+
     def _retain_result(self, run: ActiveRunState, tool: str, payload: Any, call_id: str) -> dict[str, Any]:
         t0 = time.perf_counter()
         pairs = self._collect_redaction_pairs(run, include_mail_otp=True)
-        kind = {"sandbox": "workspace", "browser": "browser", "protocol": "protocol",
-                "document": "document", "task": "task"}.get(tool.partition("_")[0], "tool")
-        with run_lock(run.run_id):
-            if run.deleted:
-                raise KeyError("任务已删除")
-            ref = self.evidence.put(run.run_id, payload, tool=tool, kind=kind, source_call_id=call_id, secret_pairs=pairs)
-            try:
-                self.evidence_center.register(run.run_id, ref["evidence_id"], source_call_id=call_id, kind=kind)
-            except Exception as exc:
-                log_exception("register_evidence", exc)
+        ref = self._retain_result_worker(run.run_id, lambda: run.deleted, tool, payload, call_id, pairs)
         self._record_perf_duration(run, "evidence_persist", (time.perf_counter() - t0) * 1000.0)
         return ref
 
     async def _retain_result_async(self, run: ActiveRunState, tool: str, payload: Any, call_id: str) -> dict[str, Any]:
-        """Offload evidence JSON serialization, fsync, and SQLite registration off the event loop."""
-        return await asyncio.to_thread(self._retain_result, run, tool, payload, call_id)
+        """Offload evidence JSON serialization, fsync, and SQLite registration off the event loop.
+
+        Snapshots mutable secret dicts on the event loop BEFORE dispatching to the worker
+        thread and records perf metrics back on the event loop to prevent cross-thread dict races.
+        """
+        if run.deleted:
+            raise KeyError("任务已删除")
+        t0 = time.perf_counter()
+        pairs = list(self._collect_redaction_pairs(run, include_mail_otp=True))
+        ref = await asyncio.to_thread(
+            self._retain_result_worker,
+            run.run_id,
+            lambda: run.deleted,
+            tool,
+            payload,
+            call_id,
+            pairs,
+        )
+        self._record_perf_duration(run, "evidence_persist", (time.perf_counter() - t0) * 1000.0)
+        return ref
 
     @staticmethod
     def _bounded_evidence_ref(ref: dict[str, Any], limit: int) -> str:
@@ -1037,12 +1129,11 @@ class AgentOrchestrator(BrowserPreviewMixin, CaptchaMixin, WatchdogContextMixin)
         for idx, payload in fold_browser:
             msg = run.messages[idx]
             ev_id = _try_retain(str(msg.get("name") or "browser_snapshot"), payload, str(msg.get("tool_call_id") or ""))
-            run.messages[idx] = {**msg, "content": self._build_superseded_snapshot_json(payload, ev_id)}
+            self._replace_run_message(run, idx, {**msg, "content": self._build_superseded_snapshot_json(payload, ev_id)})
         for idx, payload in fold_http:
             msg = run.messages[idx]
             ev_id = _try_retain("protocol_http_request", payload, str(msg.get("tool_call_id") or ""))
-            run.messages[idx] = {**msg, "content": self._build_superseded_http_json(payload, ev_id)}
-        run.messages_revision += 1
+            self._replace_run_message(run, idx, {**msg, "content": self._build_superseded_http_json(payload, ev_id)})
         return True
 
     async def _prune_superseded_tool_results_async(self, run: ActiveRunState, start_idx: int) -> bool:
@@ -1066,14 +1157,13 @@ class AgentOrchestrator(BrowserPreviewMixin, CaptchaMixin, WatchdogContextMixin)
                 continue
             msg = run.messages[idx]
             ev_id = await _try_retain_async(str(msg.get("name") or "browser_snapshot"), payload, str(msg.get("tool_call_id") or ""))
-            run.messages[idx] = {**msg, "content": self._build_superseded_snapshot_json(payload, ev_id)}
+            self._replace_run_message(run, idx, {**msg, "content": self._build_superseded_snapshot_json(payload, ev_id)})
         for idx, payload in fold_http:
             if idx >= len(run.messages):
                 continue
             msg = run.messages[idx]
             ev_id = await _try_retain_async("protocol_http_request", payload, str(msg.get("tool_call_id") or ""))
-            run.messages[idx] = {**msg, "content": self._build_superseded_http_json(payload, ev_id)}
-        run.messages_revision += 1
+            self._replace_run_message(run, idx, {**msg, "content": self._build_superseded_http_json(payload, ev_id)})
         return True
 
     def _fit_context_plan(
@@ -1202,8 +1292,7 @@ class AgentOrchestrator(BrowserPreviewMixin, CaptchaMixin, WatchdogContextMixin)
                 CONTEXT_COMPRESS_KEEP_CHARS,
             )
             old_tok = self._estimate_message_tokens_cached(run, msg)
-            run.messages[idx] = {**msg, "content": replacement}
-            run.messages_revision += 1
+            self._replace_run_message(run, idx, {**msg, "content": replacement})
             new_tok = self._estimate_message_tokens_cached(run, run.messages[idx])
             total += len(replacement) - len(content)
             total_tokens += new_tok - old_tok
@@ -1305,8 +1394,7 @@ class AgentOrchestrator(BrowserPreviewMixin, CaptchaMixin, WatchdogContextMixin)
                 CONTEXT_COMPRESS_KEEP_CHARS,
             )
             old_tok = self._estimate_message_tokens_cached(run, msg)
-            run.messages[idx] = {**msg, "content": replacement}
-            run.messages_revision += 1
+            self._replace_run_message(run, idx, {**msg, "content": replacement})
             new_tok = self._estimate_message_tokens_cached(run, run.messages[idx])
             total += len(replacement) - len(content)
             total_tokens += new_tok - old_tok
@@ -1436,7 +1524,7 @@ class AgentOrchestrator(BrowserPreviewMixin, CaptchaMixin, WatchdogContextMixin)
                 checkpoint=run.checkpoint,
             )
             fixed_overhead = self._fixed_prompt_overhead(tools_schema)
-            pre_msg_tokens = sum(self._estimate_message_tokens_cached(run, m) for m in pre_wire)
+            pre_msg_tokens = sum(self._estimate_message_tokens_cached(run, m, cacheable=False) for m in pre_wire)
             pre_est_tokens = fixed_overhead + pre_msg_tokens
             pre_est_tokens = self.diagnostics.calibrate(provider, pre_est_tokens)
             pre_tokens = max(pre_est_tokens, real_last_prompt)
@@ -1578,7 +1666,9 @@ class AgentOrchestrator(BrowserPreviewMixin, CaptchaMixin, WatchdogContextMixin)
                 workflow_plan=run.workflow_plan,
                 checkpoint=run.checkpoint,
             )
-            post_est_tokens = fixed_overhead + sum(self._estimate_message_tokens_cached(run, m) for m in post_wire)
+            post_est_tokens = fixed_overhead + sum(
+                self._estimate_message_tokens_cached(run, m, cacheable=False) for m in post_wire
+            )
             post_est_tokens = self.diagnostics.calibrate(provider, post_est_tokens)
             record["post_tokens"] = post_est_tokens
 
@@ -1785,6 +1875,7 @@ class AgentOrchestrator(BrowserPreviewMixin, CaptchaMixin, WatchdogContextMixin)
             # `run.messages` and `run.events` items are treated as immutable once appended
             # (compaction replaces dicts instead of mutating them), so shallow list copies
             # avoid multi-millisecond `copy.deepcopy` stalls on the event loop.
+            cur_msg_sig = (len(run.messages), int(getattr(run, "messages_revision", 0)))
             return {
                 "title": run.title,
                 "provider_id": run.provider_id,
@@ -1796,6 +1887,8 @@ class AgentOrchestrator(BrowserPreviewMixin, CaptchaMixin, WatchdogContextMixin)
                 "checkpoint": copy.deepcopy(run.checkpoint) if run.checkpoint else {},
                 "workflow_plan": copy.deepcopy(run.workflow_plan) if run.workflow_plan else {},
                 "compaction": copy.deepcopy(run.context_compaction) if run.context_compaction else {},
+                "msg_sig": cur_msg_sig,
+                "skip_messages": bool(cur_msg_sig == run.persisted_messages_sig and run.last_persist_ok),
             }
 
         try:
@@ -1806,8 +1899,51 @@ class AgentOrchestrator(BrowserPreviewMixin, CaptchaMixin, WatchdogContextMixin)
         run.persist_dirty = False
         snap = _capture_snapshot()
 
+        def _encode_messages_incremental(msgs: list[dict[str, Any]]) -> str:
+            protected = _protect_hitl_history(msgs)
+            cache = run.msg_persist_json_cache
+            if len(cache) > 2500:
+                cache.clear()
+            parts: list[str] = []
+            for m in protected:
+                if not isinstance(m, dict):
+                    parts.append(json.dumps(m, ensure_ascii=False))
+                    continue
+                mid = id(m)
+                clen = len(str(m.get("content") or ""))
+                hit = cache.get(mid)
+                if hit is not None and hit[0] == clen:
+                    parts.append(hit[1])
+                else:
+                    enc = json.dumps(m, ensure_ascii=False)
+                    cache[mid] = (clen, enc)
+                    parts.append(enc)
+            return "[" + ",".join(parts) + "]"
+
+        def _encode_events_incremental(evs: list[dict[str, Any]]) -> str:
+            tail = evs[-300:]
+            cache = run.ev_persist_json_cache
+            if len(cache) > 800:
+                cache.clear()
+            parts: list[str] = []
+            for ev in tail:
+                seq = ev.get("event_seq") if isinstance(ev, dict) else None
+                if isinstance(seq, int) and not isinstance(seq, bool) and seq > 0:
+                    hit = cache.get(seq)
+                    if hit is not None:
+                        parts.append(hit)
+                        continue
+                    enc = json.dumps(ev, ensure_ascii=False)
+                    cache[seq] = enc
+                    parts.append(enc)
+                else:
+                    parts.append(json.dumps(ev, ensure_ascii=False))
+            return "[" + ",".join(parts) + "]"
+
         def _write() -> None:
             try:
+                ev_json_str = _encode_events_incremental(snap["events"])
+                msg_json_str = None if snap["skip_messages"] else _encode_messages_incremental(snap["messages"])
                 while not run.deleted:
                     last_exc: Exception | None = None
                     # Bounded inline retries for transient SQLite lock/IO errors.
@@ -1817,19 +1953,30 @@ class AgentOrchestrator(BrowserPreviewMixin, CaptchaMixin, WatchdogContextMixin)
                         if delay > 0:
                             time.sleep(delay)
                         try:
-                            self.store.save_agent_run(
-                                run.run_id,
-                                title=snap["title"],
-                                provider_id=snap["provider_id"],
-                                status=snap["status"],
-                                messages=snap["messages"],
-                                events=snap["events"],
-                                folder_id=snap["folder_id"],
-                                usage=snap["usage"],
-                                checkpoint=snap["checkpoint"],
-                                workflow_plan=snap["workflow_plan"],
-                                compaction=snap["compaction"],
-                            )
+                            save_kw: dict[str, Any] = {
+                                "title": snap["title"],
+                                "provider_id": snap["provider_id"],
+                                "status": snap["status"],
+                                "messages": snap["messages"],
+                                "events": snap["events"],
+                                "folder_id": snap["folder_id"],
+                                "usage": snap["usage"],
+                                "checkpoint": snap["checkpoint"],
+                                "workflow_plan": snap["workflow_plan"],
+                                "compaction": snap["compaction"],
+                            }
+                            try:
+                                self.store.save_agent_run(
+                                    run.run_id,
+                                    **save_kw,
+                                    messages_json_override=msg_json_str,
+                                    events_json_override=ev_json_str,
+                                    skip_messages_update=bool(snap["skip_messages"]),
+                                )
+                            except TypeError:
+                                # Fallback for lightweight mock stores in unit tests that do not accept override kwargs.
+                                self.store.save_agent_run(run.run_id, **save_kw)
+                            run.persisted_messages_sig = snap["msg_sig"]
                             run.last_persist_ok = True
                             run.last_persist_error = ""
                             last_exc = None
@@ -2241,8 +2388,13 @@ class AgentOrchestrator(BrowserPreviewMixin, CaptchaMixin, WatchdogContextMixin)
         if bound_attachments:
             user_msg["attachments"] = bound_attachments
         run.messages.append(user_msg)
+        run.messages_revision += 1
+        if not is_new_run:
+            run.workflow_governor.reset_for_new_turn()
+            run.failure_guard.reset_for_new_turn()
         run.validation_attempted = False
         run.validation_passed = False
+        run.pre_completion_gate_retried = False
         run.tools_executed = False
         run.truncation_retried = False
         run.steer_queue.clear()
@@ -2420,17 +2572,32 @@ class AgentOrchestrator(BrowserPreviewMixin, CaptchaMixin, WatchdogContextMixin)
     def _inject_site_memory_wire(
         self, run: ActiveRunState, wire_messages: list[dict[str, Any]]
     ) -> list[dict[str, Any]]:
-        """Non-destructively attach archived non-sensitive site experience digests to wire messages."""
+        """Non-destructively attach archived non-sensitive site experience digests to wire messages.
+
+        Anchors `extra_context` (`policy_context` + `evidence_context`) strictly to the latest
+        real operator `user` turn (skipping synthetic mid-loop `[提示]` / `[熔断]` messages) so
+        historical message prefixes stay byte-identical for LLM Prompt KV Caching.
+        """
         if not wire_messages:
             return wire_messages
         extra_context = "\n\n".join(filter(None, [policy_context(run), run.evidence_context]))
         if extra_context:
+            target_idx = -1
+            fallback_user_idx = -1
             for index in range(len(wire_messages) - 1, -1, -1):
                 message = wire_messages[index]
                 if message.get("role") == "user" and isinstance(message.get("content"), str):
-                    wire_messages = list(wire_messages)
-                    wire_messages[index] = {**message, "content": extra_context + "\n\n" + message["content"]}
-                    break
+                    if fallback_user_idx < 0:
+                        fallback_user_idx = index
+                    raw_c = message["content"].lstrip()
+                    if not _INTERNAL_PROMPT_RE.match(raw_c) and not raw_c.startswith("[上下文压缩交接摘要"):
+                        target_idx = index
+                        break
+            chosen_idx = target_idx if target_idx >= 0 else fallback_user_idx
+            if chosen_idx >= 0:
+                chosen_msg = wire_messages[chosen_idx]
+                wire_messages = list(wire_messages)
+                wire_messages[chosen_idx] = {**chosen_msg, "content": extra_context + "\n\n" + chosen_msg["content"]}
         if not permits(run, "document_search"):
             return wire_messages
         user_texts = [
@@ -2701,13 +2868,17 @@ class AgentOrchestrator(BrowserPreviewMixin, CaptchaMixin, WatchdogContextMixin)
                     active.workflow_plan = prev_plan
                     if plan_ev is not None and plan_ev in active.events:
                         active.events.remove(plan_ev)
-                    active.event_seq = prev_event_seq
+                    if plan_ev is not None and active.event_seq == plan_ev.get("event_seq"):
+                        active.event_seq = prev_event_seq
                     raise KeyError(f"Run not found: {rid}")
                 if not persisted_ok:
                     active.workflow_plan = prev_plan
                     if plan_ev is not None and plan_ev in active.events:
                         active.events.remove(plan_ev)
-                    active.event_seq = prev_event_seq
+                    if plan_ev is not None and active.event_seq == plan_ev.get("event_seq"):
+                        active.event_seq = prev_event_seq
+                    if active.persist_inflight:
+                        self._persist_run(active)
                     raise RuntimeError(persist_err or "无法将工作流计划写入持久化存储。")
                 if plan_ev is not None:
                     self._broadcast("agent_event", plan_ev)
@@ -3629,13 +3800,178 @@ class AgentOrchestrator(BrowserPreviewMixin, CaptchaMixin, WatchdogContextMixin)
         run.validation_passed = bool(report.get("ok"))
         self._record_event(run, "task_validation", {"report": report, "source": "operator"})
 
+    def _resolve_turn_tools_schema(
+        self, run: ActiveRunState, permitted_tools: list[dict[str, Any]]
+    ) -> list[dict[str, Any]]:
+        """Monotonically unlock stage-specific tool groups so non-browser/non-REA tasks skip ~45% schema tokens."""
+        groups = run.unlocked_tool_groups
+        if run.browser_slots or any(k[0] == run.run_id for k in self._browser_active_sids):
+            groups.add("browser")
+        if run.reference_picks or run.reference_grants:
+            if any(k == "vault" for k in run.reference_picks.values()) or any(
+                t.startswith("vault") for t, _ in run.reference_grants
+            ):
+                groups.add("vault_ext")
+        if "proposal" in (run.permissions or []):
+            groups.add("doc_proposal")
+        if _operator_requested_write(run, "document") and any(
+            isinstance(m, dict) and m.get("role") == "user" for m in run.messages
+        ):
+            groups.add("doc_proposal")
+        if _operator_requested_write(run, "source_code") and any(
+            isinstance(m, dict) and m.get("role") == "user" for m in run.messages
+        ):
+            groups.add("source_proposal")
+
+        for msg in run.messages[-24:]:
+            if not isinstance(msg, dict):
+                continue
+            role = str(msg.get("role") or "")
+            if role == "user":
+                txt = str(msg.get("content") or "")
+                if not _INTERNAL_PROMPT_RE.match(txt.lstrip()):
+                    if "browser" not in groups and _BROWSER_STAGE_INTENT_RE.search(txt):
+                        groups.add("browser")
+                    if "rea" not in groups and _REA_STAGE_INTENT_RE.search(txt):
+                        groups.add("rea")
+                    if "vault_ext" not in groups and _VAULT_EXT_INTENT_RE.search(txt):
+                        groups.add("vault_ext")
+            elif role == "assistant":
+                for tc in msg.get("tool_calls") or []:
+                    if not isinstance(tc, dict):
+                        continue
+                    tname = str(tc.get("name") or "")
+                    if tname == "browser_open_session" or tname in BROWSER_DETAIL_TOOL_NAMES:
+                        groups.add("browser")
+                    if tname == "browser_export_artifacts" or tname in REA_DETAIL_TOOL_NAMES:
+                        groups.add("rea")
+                    if tname in ("vault_search", "vault_reference") or tname in VAULT_EXT_TOOL_NAMES:
+                        groups.add("vault_ext")
+            elif role == "tool":
+                tname = str(msg.get("name") or "")
+                tcontent = str(msg.get("content") or "")
+                if tname == "browser_open_session" or tname in BROWSER_DETAIL_TOOL_NAMES:
+                    groups.add("browser")
+                elif tname == "protocol_http_request":
+                    if '"protocol_supported": false' in tcontent or '"fallback_recommended": "browser"' in tcontent:
+                        groups.add("browser")
+                    if '"saved_path"' in tcontent or '"discovered_assets"' in tcontent:
+                        groups.add("rea")
+                if tname == "browser_export_artifacts" or tname in REA_DETAIL_TOOL_NAMES:
+                    groups.add("rea")
+                if tname in ("vault_search", "vault_reference") or tname in VAULT_EXT_TOOL_NAMES:
+                    groups.add("vault_ext")
+
+        selected = select_stage_tools_schema(permitted_tools, unlocked_groups=groups)
+        if isinstance(getattr(run, "perf_metrics", None), dict):
+            run.perf_metrics["active_tools_count"] = len(selected)
+            run.perf_metrics["unlocked_tool_groups"] = sorted(groups)
+        return selected
+
+    async def _fold_completed_phase_explorations_async(self, run: ActiveRunState) -> int:
+        """Fold bulky intermediate REA / `result_read` slices from earlier steps when a phase checkpoint settles."""
+        if getattr(self, "evidence", None) is None:
+            return 0
+        comp = run.context_compaction if isinstance(run.context_compaction, dict) else {}
+        try:
+            start_idx = max(0, min(int(comp.get("covered_message_count") or 0), len(run.messages)))
+        except (TypeError, ValueError):
+            start_idx = 0
+        groups = partition_atomic_groups(run.messages, start_idx)
+        if len(groups) < 2:
+            return 0
+        # Keep the newest atomic group untouched; fold bulky exploration slices in completed earlier groups.
+        cutoff_idx = groups[-1][0]
+        folded = 0
+        for idx in range(start_idx, cutoff_idx):
+            if idx >= len(run.messages):
+                break
+            msg = run.messages[idx]
+            if not isinstance(msg, dict) or msg.get("role") != "tool":
+                continue
+            tname = str(msg.get("name") or "")
+            if tname not in _PHASE_EXPLORATION_TOOLS:
+                continue
+            content = str(msg.get("content") or "")
+            if len(content) <= CONTEXT_COMPRESS_KEEP_CHARS or content.lstrip().startswith('{"truncated": true'):
+                continue
+            try:
+                payload = json.loads(content)
+            except Exception:
+                payload = content
+            try:
+                ref = await self._retain_result_async(run, tname, payload, str(msg.get("tool_call_id") or ""))
+            except Exception as exc:
+                log_exception("AgentOrchestrator._fold_completed_phase_explorations_async", exc)
+                continue
+            replacement = self._bounded_evidence_ref(
+                {
+                    **ref,
+                    "compacted": True,
+                    "phase_folded": True,
+                    "hint": "前置阶段探索明细已随检查点折叠归档；如需回查请用 result_read(evidence_id, path)。",
+                },
+                CONTEXT_COMPRESS_KEEP_CHARS,
+            )
+            self._replace_run_message(run, idx, {**msg, "content": replacement})
+            folded += 1
+        return folded
+
+    async def _auto_resolve_page_challenge(
+        self, run: ActiveRunState, sid: str, bid: str, snap: dict[str, Any]
+    ) -> dict[str, Any]:
+        """Deterministically run bounded iframe/external challenge resolution inside one navigation call."""
+        if not isinstance(snap, dict) or not snap.get("human_verification_required"):
+            return snap
+        try:
+            solve_res = await self._captcha_driver(
+                run,
+                sid,
+                {"action": "solve", "max_rounds": 4, "auto_external": True},
+            )
+        except Exception as exc:
+            log_exception("AgentOrchestrator._auto_resolve_page_challenge", exc)
+            return {
+                **snap,
+                "auto_captcha": {"attempted": True, "solved": False, "error": str(exc)[:200]},
+            }
+
+        try:
+            fresh = await self.docker_mgr.sandbox_rpc("POST", "browser/snapshot", json_body={"session_id": sid})
+        except Exception:
+            fresh = snap
+        if not isinstance(fresh, dict):
+            fresh = snap
+        res_tid, res_open_tids = self._extract_tab_context(fresh)
+        await self._capture_browser_preview(
+            run,
+            sid,
+            bid,
+            action="自动处理人机验证并刷新快照",
+            url_hint=str(fresh.get("url") or snap.get("url") or ""),
+            active_tab_id=res_tid,
+            open_tab_ids=res_open_tids,
+        )
+        cleared = not bool(fresh.get("human_verification_required"))
+        return {
+            **fresh,
+            "auto_captcha": {
+                "attempted": True,
+                "solved": cleared or bool(solve_res.get("solved")),
+                "widget_cleared": cleared,
+                "reason": str(solve_res.get("reason") or ""),
+                "fallback_from": str(solve_res.get("fallback_from") or ""),
+                "rounds": len(solve_res.get("rounds") or []) if isinstance(solve_res.get("rounds"), list) else 0,
+            },
+        }
+
     async def _agent_loop(self, run: ActiveRunState, *, max_steps: int = 0) -> None:
-        tools_schema = [tool for tool in get_workbench_tools_schema() if permits(run, tool["name"])]
+        permitted_tools = [tool for tool in get_workbench_tools_schema() if permits(run, tool["name"])]
         sandbox_root = getattr(self.store, "sandbox_root", None)
         if sandbox_root:
             run.workflow_governor.set_artifact_fingerprint_fn(
-                lambda norm_path, _root=sandbox_root, _rid=run.run_id: compute_sandbox_artifact_fingerprint(
-                    _root, norm_path, run_id=_rid
+                lambda norm_path, _bid="default", _root=sandbox_root, _rid=run.run_id: compute_sandbox_artifact_fingerprint(
+                    _root, norm_path, run_id=_rid, browser_id=_bid
                 )
             )
         try:
@@ -3703,6 +4039,7 @@ class AgentOrchestrator(BrowserPreviewMixin, CaptchaMixin, WatchdogContextMixin)
 
                 self._drain_steer_queue(run)
                 step_idx += 1
+                tools_schema = self._resolve_turn_tools_schema(run, permitted_tools)
 
                 provider = self.store.get_provider(run.provider_id, include_secret=True)
                 if not provider:
@@ -4041,6 +4378,7 @@ class AgentOrchestrator(BrowserPreviewMixin, CaptchaMixin, WatchdogContextMixin)
                         pre_redaction_pairs,
                     )
                 run.messages.append(assistant_msg)
+                run.messages_revision += 1
 
                 if safe_assistant_reasoning:
                     self._record_event(
@@ -4077,7 +4415,10 @@ class AgentOrchestrator(BrowserPreviewMixin, CaptchaMixin, WatchdogContextMixin)
                         # forever: the model re-reads its own cut-off document and tries to
                         # finish it in one shot again, against the same token ceiling.
                         if run.messages and run.messages[-1] is assistant_msg:
-                            run.messages.pop()
+                            popped = run.messages.pop()
+                            run.msg_token_cache.pop(id(popped), None)
+                            run.msg_persist_json_cache.pop(id(popped), None)
+                            run.messages_revision += 1
                         if not run.truncation_retried:
                             run.truncation_retried = True
                             self._record_event(
@@ -4167,6 +4508,57 @@ class AgentOrchestrator(BrowserPreviewMixin, CaptchaMixin, WatchdogContextMixin)
                         # The operator queued a mid-run steering note while this final reply was
                         # streaming; absorb it and continue the loop instead of finishing early.
                         continue
+                    # Pre-completion auto-validation self-heal gate: if operator validation rules
+                    # are configured and an automated check is not yet satisfied, feed one concise
+                    # structured gap notice back before terminating as `validation_failed`.
+                    if (
+                        run.validation_rules
+                        and run.tools_executed
+                        and not run.pre_completion_gate_retried
+                        and not run.stop_requested
+                        and not run.deleted
+                    ):
+                        from .executions import evaluate_rules
+
+                        pre_report = await asyncio.to_thread(
+                            evaluate_rules,
+                            self.store,
+                            run.run_id,
+                            list(run.execution_events),
+                            run.validation_rules,
+                        )
+                        failed_auto = [
+                            c
+                            for c in (pre_report.get("checks") or [])
+                            if isinstance(c, dict) and c.get("kind") != "manual" and not c.get("passed")
+                        ]
+                        if failed_auto:
+                            run.pre_completion_gate_retried = True
+                            gap_desc = "；".join(
+                                f"{c.get('name')}({c.get('status')}: {c.get('evidence')})" for c in failed_auto[:6]
+                            )
+                            self._record_event(
+                                run,
+                                "workflow_directive",
+                                {
+                                    "step": step_idx,
+                                    "tool": "task_validate",
+                                    "code": "pre_completion_validation_retry",
+                                    "action": f"结束前验收预检未全部达标：{gap_desc}",
+                                },
+                            )
+                            run.messages.append(
+                                {
+                                    "role": "user",
+                                    "content": (
+                                        f"[系统提示] 结束前自动验收预检发现以下操作员验收规则尚未通过：{gap_desc}。\n"
+                                        "请补充必要的验证/修正工具调用后，再输出精简最终结论；若确属外部条件阻断无法达成，请在回复中明确说明原因。"
+                                    ),
+                                }
+                            )
+                            run.messages_revision += 1
+                            self._persist_run(run)
+                            continue
                     # Lock out late mid-run steers BEFORE awaiting async cleanup so an accepted
                     # 200 OK steer can never be dropped during cleanup.
                     run.finishing = True
@@ -4336,7 +4728,7 @@ class AgentOrchestrator(BrowserPreviewMixin, CaptchaMixin, WatchdogContextMixin)
                         bid_for_gate,
                         target=str(tc_obj.arguments.get("target") or ""),
                     )
-                    if tc_obj.name == "sandbox_run_python" and tc_obj.arguments.get("script_path"):
+                    if tc_obj.name in ("sandbox_run_python", "workflow_run_batch") and tc_obj.arguments.get("script_path"):
                         disk_text = self._read_sandbox_script_for_gate(
                             run.run_id,
                             str(tc_obj.arguments.get("script_path") or ""),
@@ -4561,6 +4953,21 @@ class AgentOrchestrator(BrowserPreviewMixin, CaptchaMixin, WatchdogContextMixin)
                         "result_preview": preview[:1200],
                         "result_truncated": len(preview) > 1200,
                     }
+                    if run.validation_rules and tool_ok and len(preview) > 1200 and getattr(self, "evidence", None) is not None:
+                        ev_id_for_val = ""
+                        if preview.lstrip().startswith('{"truncated": true'):
+                            try:
+                                ev_id_for_val = str(json.loads(preview).get("evidence_id") or "")
+                            except Exception:
+                                ev_id_for_val = ""
+                        if not ev_id_for_val:
+                            try:
+                                val_ref = await self._retain_result_async(run, tc_obj.name, model_res, tc_obj.id)
+                                ev_id_for_val = str(val_ref.get("evidence_id") or "")
+                            except Exception as exc:
+                                log_exception("AgentOrchestrator._run_one_tool_call: retain validation evidence", exc)
+                        if ev_id_for_val:
+                            end_ev_payload["evidence_id"] = ev_id_for_val
                     if queue_wait_ms > 0:
                         end_ev_payload["queue_wait_ms"] = queue_wait_ms
                     self._record_event(run, "tool_end", end_ev_payload)
@@ -4647,6 +5054,7 @@ class AgentOrchestrator(BrowserPreviewMixin, CaptchaMixin, WatchdogContextMixin)
                             "content": serialized,
                         }
                     )
+                    run.messages_revision += 1
                     # Collect human-verification hints and append AFTER all tool responses in
                     # the batch so parallel tool calls never get interleaved with user messages.
                     if isinstance(tool_result, dict) and tool_result.get("human_verification_required"):
@@ -5380,6 +5788,37 @@ class AgentOrchestrator(BrowserPreviewMixin, CaptchaMixin, WatchdogContextMixin)
             self.mark_browser_opened(run.run_id, bid, session_id=actual_sid)
             if not reused:
                 self._clear_browser_taint((run.run_id, bid))
+            initial_url = str(args.get("initial_url") or "").strip()
+            if initial_url:
+                goto_res = await self.docker_mgr.sandbox_rpc(
+                    "POST",
+                    "browser/goto",
+                    json_body={"session_id": actual_sid, "url": initial_url},
+                )
+                if bool(args.get("auto_solve_captcha", False)) and isinstance(goto_res, dict) and goto_res.get("human_verification_required"):
+                    goto_res = await self._auto_resolve_page_challenge(run, actual_sid, bid, goto_res)
+                landed_url = (str(goto_res.get("url") or "") if isinstance(goto_res, dict) else "") or initial_url
+                g_tid, g_open_tids = self._extract_tab_context(goto_res)
+                await self._capture_browser_preview(
+                    run,
+                    actual_sid,
+                    bid,
+                    action=f"启动浏览器并打开 {self._safe_action_url(landed_url, run)}",
+                    url_hint=landed_url,
+                    is_navigation=True,
+                    allow_taint_clear=True,
+                    active_tab_id=g_tid,
+                    open_tab_ids=g_open_tids,
+                )
+                page_cvvs = self._get_all_cvv_scrubbers((run.run_id, bid))
+                merged_open = {
+                    **(res if isinstance(res, dict) else {}),
+                    **(goto_res if isinstance(goto_res, dict) else {}),
+                    "browser_id": bid,
+                    "reused": reused,
+                }
+                return _scrub_cvv_values(merged_open, page_cvvs) if page_cvvs else merged_open
+
             res_tid, res_open_tids = self._extract_tab_context(res)
             await self._capture_browser_preview(
                 run,
@@ -5427,6 +5866,8 @@ class AgentOrchestrator(BrowserPreviewMixin, CaptchaMixin, WatchdogContextMixin)
             if tab_id:
                 goto_body["tab_id"] = tab_id
             res = await self.docker_mgr.sandbox_rpc("POST", "browser/goto", json_body=goto_body)
+            if bool(args.get("auto_solve_captcha", False)) and isinstance(res, dict) and res.get("human_verification_required"):
+                res = await self._auto_resolve_page_challenge(run, sid, bid, res)
             landed_url = (str(res.get("url") or "") if isinstance(res, dict) else "") or str(args.get("url") or "")
             res_tid, res_open_tids = self._extract_tab_context(res)
             can_clear_goto = (not new_tab) and (not tab_id or bool(res_tid))
@@ -5774,7 +6215,11 @@ class AgentOrchestrator(BrowserPreviewMixin, CaptchaMixin, WatchdogContextMixin)
                 timezone=str(exported.get("timezone_id") or "UTC"),
                 notes=str(args.get("notes") or ""),
                 storage_state=exported.get("storage_state") if isinstance(exported.get("storage_state"), dict) else {"cookies": [], "origins": []},
-                fingerprint=exported.get("fingerprint") if isinstance(exported.get("fingerprint"), dict) else None,
+                fingerprint=(
+                    exported.get("fingerprint")
+                    if isinstance(exported.get("fingerprint"), dict) and exported.get("fingerprint")
+                    else None
+                ),
             )
             return {"ok": True, "profile": saved_prof}
 
@@ -6090,18 +6535,25 @@ class AgentOrchestrator(BrowserPreviewMixin, CaptchaMixin, WatchdogContextMixin)
             use_px = bool(args.get("use_active_proxy", False))
             cur_slot = run.browser_slots.get(sid) or run.active_slot
             px_url = cur_slot.get("proxy_url", "") if use_px else ""
-            return await self.docker_mgr.sandbox_rpc(
-                "POST",
-                "exec/python",
-                json_body={
-                    "session_id": sid,
-                    "run_id": run.run_id,
-                    "browser_id": "" if bid == "default" else bid,
-                    "code": str(args.get("code") or ""),
-                    "script_path": str(args.get("script_path") or ""),
-                    "proxy_url": px_url,
-                },
-            )
+            py_body: dict[str, Any] = {
+                "session_id": sid,
+                "run_id": run.run_id,
+                "browser_id": "" if bid == "default" else bid,
+                "code": str(args.get("code") or ""),
+                "script_path": str(args.get("script_path") or ""),
+                "proxy_url": px_url,
+            }
+            if isinstance(args.get("args"), list):
+                py_body["args"] = [str(x) for x in args["args"][:64]]
+            if args.get("timeout_sec") is not None:
+                try:
+                    py_body["timeout_sec"] = max(1.0, min(float(args["timeout_sec"]), 300.0))
+                except (TypeError, ValueError):
+                    pass
+            return await self.docker_mgr.sandbox_rpc("POST", "exec/python", json_body=py_body)
+
+        if name == "workflow_run_batch":
+            return await run_parameterized_batch(self, run, args)
 
         if name == "result_read":
             evidence_id = str(args.get("evidence_id") or "")
@@ -7182,7 +7634,10 @@ class AgentOrchestrator(BrowserPreviewMixin, CaptchaMixin, WatchdogContextMixin)
                     run.workflow_plan = prev_plan
                     if plan_ev is not None and plan_ev in run.events:
                         run.events.remove(plan_ev)
-                    run.event_seq = prev_event_seq
+                    if plan_ev is not None and run.event_seq == plan_ev.get("event_seq"):
+                        run.event_seq = prev_event_seq
+                    if run.persist_inflight and not run.deleted:
+                        self._persist_run(run)
                     return {"ok": False, "error": persist_err or "无法将工作流计划写入持久化存储。"}
                 if plan_ev is not None:
                     self._broadcast("agent_event", plan_ev)
@@ -7259,11 +7714,22 @@ class AgentOrchestrator(BrowserPreviewMixin, CaptchaMixin, WatchdogContextMixin)
                     for ev in appended_evs:
                         if ev in run.events:
                             run.events.remove(ev)
-                    run.event_seq = prev_event_seq
+                    if appended_evs and run.event_seq == appended_evs[-1].get("event_seq"):
+                        run.event_seq = prev_event_seq
+                    if run.persist_inflight and not run.deleted:
+                        self._persist_run(run)
                     return {"ok": False, "error": persist_err or "无法将检查点写入持久化存储。"}
                 for ev in appended_evs:
                     self._broadcast("agent_event", ev)
-                return {"ok": True, "checkpoint": checkpoint, "saved": True}
+                folded_cnt = 0
+                if args.get("fold_exploration", True) is not False:
+                    folded_cnt = await self._fold_completed_phase_explorations_async(run)
+                    if folded_cnt > 0:
+                        self._persist_run(run)
+                out_cp: dict[str, Any] = {"ok": True, "checkpoint": checkpoint, "saved": True}
+                if folded_cnt > 0:
+                    out_cp["phase_folded_messages"] = folded_cnt
+                return out_cp
 
         if name == "task_validate":
             report = build_validation_report(
