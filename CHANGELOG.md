@@ -3,6 +3,33 @@
 本文件记录 `jinghong` 的版本变更。每次发布同时在 GitHub Releases 打标签，
 应用内的「版本与环境 → 版本更新日志」会读取本文件。
 
+## v1.8.12 · 2026-12-26
+
+**修复无边框内置浏览器多标签页切换始终显示首页的问题，并全链路优化多标签切换速度与实时画面流畅度。**
+
+> 本版本未变更 `docker/` 与 `compose.yaml`，已有部署可直接在应用内「版本与环境」一键热更新至 `v1.8.12`，无需重建 Docker 镜像。
+
+### 修复
+
+- **无边框多标签页 X11 窗口切换与人工新开页同步（[sandbox/camoucat_driver.py](sandbox/camoucat_driver.py)、[frontend/src/stage/StageDrawer.tsx](frontend/src/stage/StageDrawer.tsx)）**：
+  - 修复 `--kiosk` 全屏模式下 Fluxbox 将首个浏览器窗口锁定在 `_NET_WM_STATE_ABOVE` 置顶层、拦截 Playwright 跨窗口 `bring_to_front()` 导致画面一直停留在第一个标签页的问题：基于 `libX11.so.6` 按 `_NET_WM_PID` 追踪每个标签所属顶层 X11 窗口，并在新建、切换、关闭及自关闭回退时通过 EWMH pager 源 `_NET_ACTIVE_WINDOW` + `XRaiseWindow` 正确移交置顶层与焦点，同时兼容同窗 `target="_blank"` 标签与跨窗口标签混用。
+  - 修复人工在 noVNC 画布内直接点击 `target="_blank"` 链接后前端激活态与实际画面不同步的问题：无锁状态下自动同步 `active_tab_id` 与 X11 焦点（保留 Agent `click()` / `act_batch()` 原有 `new_tabs_opened` 契约），并在前端监听 `active_tab_id` / `tab_count` / `tabs` 变化及支持多标签点击重新置顶。
+
+### 性能与流畅度优化
+
+- **多标签切换 30×+ 提速（[sandbox/camoucat_driver.py](sandbox/camoucat_driver.py)、[sandbox/server.py](sandbox/server.py)、[host/routes/agent_sandbox.py](host/routes/agent_sandbox.py)、[host/orchestrator_watchdog.py](host/orchestrator_watchdog.py)）**：
+  - 命中缓存窗口 ID 时调整为先发 EWMH 置顶再调 `page.bring_to_front()`，彻底消除 Fluxbox 下的 1000ms 焦点超时空等；同时为人工 UI 的标签新建/切换/关闭与前进/后退/刷新/地址栏跳转新增 `lightweight` 轻量模式，跳过重型 ARIA 树与 DOM 回流扫描并复用后台标签缓存标题（保持 Watchdog 与 `_element_refs` 失效语义完整）。实测 150 卡片页面稳态切换由 ~1,138ms 降至 **~27–32ms**，新建空白标签由 1,242ms 降至 **311ms**，Agent 完整快照切换同步降至 ~80ms。
+  - 对人工导航后的 `refresh_browser_preview()` 增加按会话 450ms 尾部防抖合并，避免快速切标签或翻页时并发触发 `page.screenshot()` 抢占 Firefox 渲染线程。
+- **noVNC 帧率与编码调优（[sandbox/camoucat_driver.py](sandbox/camoucat_driver.py)、[host/routes/realtime.py](host/routes/realtime.py)）**：
+  - 托管会话（`:100+`）的 `x11vnc` 调优为 `-wait 6 -defer 6 -sb 0 -threads`（保留闲时休眠省电，闲时 CPU ~3.3%），实测帧更新由 ~28.5 FPS（p95 63.8ms）提升至 **~47.1 FPS（p95 27.7ms）**。
+  - `/novnc/viewer.html` 将 `smooth`（Q5 / C0）、`balanced`（Q6 / C0）、`hd`（Q8 / C1）降低本地冗余 zlib 压缩开销，并添加画布 `will-change: transform` / `translateZ(0)` GPU 合成提示与 `touch-action: none`。
+- **前端 0ms 乐观切换与焦点自动交还（[frontend/src/stage/StageDrawer.tsx](frontend/src/stage/StageDrawer.tsx)、[frontend/src/stage/LiveDesktop.tsx](frontend/src/stage/LiveDesktop.tsx)）**：
+  - 点击标签立即乐观更新激活态与地址栏（失败自动回滚），消除冗余 `/api/system/status` 与 180ms 回声 `/api/browser/tabs` 重复请求；切标签/导航后自动通过 `postMessage({ type: "focus" })` 将键盘焦点交还画布。
+
+### 测试
+
+- 全量自动化验证合计 **1,180 项通过**：后端 CI `pytest` 1,068 passed（1 skipped，含多标签 X11 窗口切换、EWMH 先置顶顺序、轻量模式、Watchdog 轻量失效回归测试）、前端 Vitest 79 passed + TypeScript / Vite 生产构建与 `web/` 零差异、桌面快捷键 33 passed、Ruff（`F,E9`）0 错误、静态 Demo 62 文件构建，以及沙盒容器 15 项真实 X11 像素校验与实机多标签 E2E 全部通过。
+
 ## v1.8.11 · 2026-12-26
 
 **全面重构 Antigravity 风格内置浏览器体验：无边框 Kiosk Camoucat、一体化原生多标签栏与可编辑地址栏、Agent 控制光晕 HUD 与一键接管/交回闭环、操作高亮浮层与复合工具 `browser_act_batch`，并完成三路代码审查全量加固。**
