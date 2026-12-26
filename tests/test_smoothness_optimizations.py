@@ -28,7 +28,17 @@ def test_uvicorn_and_x11vnc_low_latency_flags() -> None:
 
     driver_src = (ROOT / "sandbox" / "camoucat_driver.py").read_text(encoding="utf-8")
     compact = " ".join(driver_src.split())
-    for flag in ('"-wait", "16"', '"-defer", "16"', '"-nobell"', '"-nodpms"', '"-noscr"', '"-nowf"', '"-nowcr"'):
+    for flag in (
+        '"-wait", "6"',
+        '"-defer", "6"',
+        '"-sb", "0"',
+        '"-threads"',
+        '"-nobell"',
+        '"-nodpms"',
+        '"-noscr"',
+        '"-nowf"',
+        '"-nowcr"',
+    ):
         assert flag in compact, f"missing x11vnc flag {flag} in sandbox/camoucat_driver.py"
     assert '"-nonap"' not in compact
 
@@ -81,9 +91,10 @@ def test_novnc_viewer_quality_presets_and_asset_caching(tmp_path: Path, monkeypa
         assert viewer.status_code == 200
         assert "Object.create(null)" in viewer.text
         assert "hasOwnProperty.call(QUALITY_PRESETS" in viewer.text
-        assert "smooth: { qualityLevel: 4, compressionLevel: 1 }" in viewer.text
-        assert "balanced: { qualityLevel: 6, compressionLevel: 1 }" in viewer.text
-        assert "hd: { qualityLevel: 8, compressionLevel: 2 }" in viewer.text
+        assert "smooth: { qualityLevel: 5, compressionLevel: 0 }" in viewer.text
+        assert "balanced: { qualityLevel: 6, compressionLevel: 0 }" in viewer.text
+        assert "hd: { qualityLevel: 8, compressionLevel: 1 }" in viewer.text
+        assert "will-change: transform;" in viewer.text
         assert "d.type === 'setQuality'" in viewer.text
         assert "ev.source !== window.parent" in viewer.text
         assert "location.origin || '*'" not in viewer.text

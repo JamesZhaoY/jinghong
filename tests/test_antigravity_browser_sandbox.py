@@ -218,6 +218,8 @@ class _RichFakePage:
         self.reload_error: Exception | None = None
         self.reload_calls: list[dict[str, Any]] = []
         self._listeners: dict[str, list[Any]] = {}
+        self._opener: _RichFakePage | None = None
+        self.brought_to_front: int = 0
 
     def set_default_timeout(self, ms: int) -> None:
         pass
@@ -228,8 +230,12 @@ class _RichFakePage:
     def on(self, event: str, cb: Any) -> None:
         self._listeners.setdefault(event, []).append(cb)
 
+    async def opener(self) -> _RichFakePage | None:
+        return self._opener
+
     async def bring_to_front(self) -> None:
-        pass
+        self.brought_to_front += 1
+        self.events.append(("bring_to_front",))
 
     async def title(self) -> str:
         return self._title
@@ -901,16 +907,16 @@ async def test_sandbox_server_routes_chromeless_nav_skip_overlay_and_act_batch(
             recorded["goto"] = {"url": url, **kwargs}
             return {"ok": True, "url": url}
 
-        async def go_back(self, *, wait_until: str = "domcontentloaded") -> dict[str, Any]:
-            recorded["back"] = {"wait_until": wait_until}
+        async def go_back(self, *, wait_until: str = "domcontentloaded", lightweight: bool = False) -> dict[str, Any]:
+            recorded["back"] = {"wait_until": wait_until, "lightweight": lightweight}
             return {"ok": True, "navigated": True, "http_status": 200, "url": "https://example.com/1"}
 
-        async def go_forward(self, *, wait_until: str = "domcontentloaded") -> dict[str, Any]:
-            recorded["forward"] = {"wait_until": wait_until}
+        async def go_forward(self, *, wait_until: str = "domcontentloaded", lightweight: bool = False) -> dict[str, Any]:
+            recorded["forward"] = {"wait_until": wait_until, "lightweight": lightweight}
             return {"ok": True, "navigated": True, "http_status": 200, "url": "https://example.com/2"}
 
-        async def reload(self, *, wait_until: str = "domcontentloaded") -> dict[str, Any]:
-            recorded["reload"] = {"wait_until": wait_until}
+        async def reload(self, *, wait_until: str = "domcontentloaded", lightweight: bool = False) -> dict[str, Any]:
+            recorded["reload"] = {"wait_until": wait_until, "lightweight": lightweight}
             return {"ok": True, "http_status": 200, "url": "https://example.com/2"}
 
         async def type_text(self, target: str, text: str, **kwargs: Any) -> dict[str, Any]:
@@ -1397,3 +1403,328 @@ def test_evaluate_fingerprint_diagnostics_flags_inner_exceeds_outer() -> None:
     )
     assert "window_inner_exceeds_outer" not in diag_ok["mismatch_fields"]
     assert diag_ok["fingerprint_status"] == "aligned"
+
+
+@pytest.mark.anyio
+async def test_kiosk_multi_tab_x11_window_activation_and_popup_sync(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Multi-tab switching in --kiosk mode must EWMH-activate each tab's owning X11 window,
+    and human-triggered popups must sync active_tab_id + X11 window ownership."""
+    cd = _import_driver(monkeypatch, tmp_path)
+    monkeypatch.setattr(cd.sys, "platform", "linux")
+    monkeypatch.setattr(cd, "get_camoucat_runtime_info", lambda: {"installed": True, "path": str(tmp_path)})
+    monkeypatch.setattr(cd, "_snapshot_browser_pids", lambda display_str="": {4242} if state["launched"] else set())
+    monkeypatch.setattr(cd, "_sweep_session_browser_processes", AsyncMock(return_value=0))
+    monkeypatch.setattr(cd, "_cleanup_orphan_temp_profiles", lambda: (0, 0))
+    monkeypatch.setattr(cd.asyncio, "sleep", AsyncMock(return_value=None))
+
+    state: dict[str, Any] = {
+        "launched": False,
+        "next_wid": 0x1001,
+        "client_wids": [],
+        "active_wid": None,
+        "activate_calls": [],
+        "snap_calls": 0,
+        "miss_once_for": {0x1002},
+    }
+
+    class _WindowSpawningContext:
+        def __init__(self) -> None:
+            self.pages: list[_RichFakePage] = []
+            self._listeners: dict[str, list[Any]] = {}
+
+        def on(self, ev: str, cb: Any) -> None:
+            self._listeners.setdefault(ev, []).append(cb)
+
+        def remove_listener(self, ev: str, cb: Any) -> None:
+            if ev in self._listeners and cb in self._listeners[ev]:
+                self._listeners[ev].remove(cb)
+
+        def _emit(self, ev: str, arg: Any) -> None:
+            for cb in list(self._listeners.get(ev, [])):
+                cb(arg)
+
+        async def new_page(self) -> _RichFakePage:
+            p = _RichFakePage(self, url="about:blank")
+            self.pages.append(p)
+            wid = state["next_wid"]
+            state["next_wid"] += 1
+            state["client_wids"].append(wid)
+            # Simulate Fluxbox --kiosk bug: window 1 keeps focus even when window 2 spawns!
+            if state["active_wid"] is None:
+                state["active_wid"] = wid
+            self._emit("page", p)
+            return p
+
+        async def clear_permissions(self) -> None:
+            pass
+
+        async def close(self) -> None:
+            for p in list(self.pages):
+                if not p.is_closed():
+                    await p.close()
+            state["client_wids"].clear()
+
+    class _FakeBrowser:
+        def __init__(self) -> None:
+            self.ctx = _WindowSpawningContext()
+
+        async def new_context(self, **kwargs: Any) -> _WindowSpawningContext:
+            return self.ctx
+
+        async def close(self) -> None:
+            pass
+
+    class _FakeCamou:
+        def __init__(self, **kwargs: Any) -> None:
+            self.kwargs = kwargs
+
+        async def __aenter__(self) -> _FakeBrowser:
+            state["launched"] = True
+            return _FakeBrowser()
+
+        async def __aexit__(self, *args: Any) -> None:
+            state["launched"] = False
+
+    monkeypatch.setattr(cd, "AsyncCamoucat", _FakeCamou)
+
+    def _fake_list_clients(display_str: str, *, pids: set[int] | None = None) -> list[int]:
+        assert pids and 4242 in pids
+        return list(state["client_wids"])
+
+    def _fake_activate(display_str: str, wid: int) -> bool:
+        state["activate_calls"].append(wid)
+        if wid in state["miss_once_for"]:
+            # Simulate slow Fluxbox map transition on first call -> triggers retry
+            state["miss_once_for"].discard(wid)
+            return True
+        state["active_wid"] = wid
+        return True
+
+    def _fake_get_active(display_str: str) -> int | None:
+        return state["active_wid"]
+
+    def _fake_snap(display_str: str) -> int:
+        state["snap_calls"] += 1
+        return len(state["client_wids"])
+
+    monkeypatch.setattr(cd, "_list_x11_client_windows", _fake_list_clients)
+    monkeypatch.setattr(cd, "_activate_x11_window", _fake_activate)
+    monkeypatch.setattr(cd, "_get_x11_active_window", _fake_get_active)
+    monkeypatch.setattr(cd, "_snap_browser_window_to_display", _fake_snap)
+
+    disp = cd._SessionDisplay(105, 5905, managed=False)
+    monkeypatch.setattr(disp, "ensure_started", AsyncMock(return_value=None))
+    mgr = cd.CamoucatManager(session_id="run_x11tabs::default", display=disp)
+
+    await mgr.start_or_reset_session(task_id="run_x11tabs", chromeless=True)
+    assert mgr._tab_x11_windows["t1"] == 0x1001
+    assert state["active_wid"] == 0x1001
+
+    # 1. new_tab(switch=True) spawns window 0x1002, retries EWMH activate, and brings 0x1002 to top
+    await mgr.new_tab("https://tab2.example", switch=True)
+    assert mgr._active_tab_id == "t2"
+    assert mgr._tab_x11_windows["t2"] == 0x1002
+    assert state["active_wid"] == 0x1002
+    assert state["activate_calls"].count(0x1002) >= 2
+
+    # 2. switch_tab("t1") and switch_tab("t2") flip X11 active window back and forth
+    await mgr.switch_tab("t1")
+    assert state["active_wid"] == 0x1001
+    assert mgr._tabs["t1"].brought_to_front >= 1  # type: ignore[attr-defined]
+
+    await mgr.switch_tab("t2")
+    assert state["active_wid"] == 0x1002
+    assert mgr._tabs["t2"].brought_to_front >= 1  # type: ignore[attr-defined]
+
+    # 3. Background new_tab(switch=False) spawns 0x1003 but keeps t2 (0x1002) visually active
+    await mgr.new_tab("https://tab3-bg.example", switch=False)
+    assert mgr._active_tab_id == "t2"
+    assert mgr._tab_x11_windows["t3"] == 0x1003
+    assert state["active_wid"] == 0x1002
+
+    # 4. Direct human target="_blank" popup inside t1's window (no new X11 window, locks unlocked)
+    await mgr.switch_tab("t1")
+    assert state["active_wid"] == 0x1001
+    p1 = mgr._tabs["t1"]
+    ctx = mgr._context
+    assert ctx is not None
+    human_popup = _RichFakePage(ctx, url="https://popup.example/human")  # type: ignore[arg-type]
+    human_popup._opener = p1  # type: ignore[assignment]
+    ctx.pages.append(human_popup)
+    ctx._emit("page", human_popup)
+    # Allow background _bind_popup_tab_window task to finish
+    if mgr._bg_tab_tasks:
+        await asyncio.gather(*list(mgr._bg_tab_tasks))
+    assert mgr._active_tab_id == "t4"
+    assert mgr._tab_x11_windows["t4"] == 0x1001
+    assert state["active_wid"] == 0x1001
+
+    # Switch away to t2 (0x1002), then back to t4 (same window 0x1001)
+    await mgr.switch_tab("t2")
+    assert state["active_wid"] == 0x1002
+    await mgr.switch_tab("t4")
+    assert state["active_wid"] == 0x1001
+    assert human_popup.brought_to_front >= 1
+
+    # 5. Closing t4 cleans its mapping and activates remaining active tab's X11 window
+    state["client_wids"].remove(0x1003)
+    await mgr.close_tab("t3")
+    assert "t3" not in mgr._tab_x11_windows
+
+    await mgr.switch_tab("t2")
+    assert state["active_wid"] == 0x1002
+    state["client_wids"].remove(0x1002)
+    await mgr.close_tab("t2")
+    assert "t2" not in mgr._tab_x11_windows
+    assert mgr._active_tab_id == "t4"
+    assert state["active_wid"] == 0x1001
+
+    # 6. Self-closing active tab (e.g. window.close() or Ctrl+W in noVNC) raises surviving tab
+    await human_popup.close()
+    if mgr._bg_tab_tasks:
+        await asyncio.gather(*list(mgr._bg_tab_tasks))
+    assert mgr._active_tab_id == "t1"
+    assert "t4" not in mgr._tab_x11_windows
+    assert state["active_wid"] == 0x1001
+
+    await mgr.close()
+    assert mgr._tab_x11_windows == {}
+
+
+@pytest.mark.anyio
+async def test_x11_window_fallback_hint_resolution_on_unmapped_tab(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """If a tab has no cached X11 window ID, _raise_tab_window resolves via hint & caches it."""
+    cd = _import_driver(monkeypatch, tmp_path)
+    monkeypatch.setattr(cd.sys, "platform", "linux")
+    monkeypatch.setattr(cd.asyncio, "sleep", AsyncMock(return_value=None))
+
+    activated: list[int] = []
+    hint_calls: list[dict[str, Any]] = []
+
+    monkeypatch.setattr(cd, "_list_x11_client_windows", lambda d, *, pids=None: [0x2001, 0x2002])
+    monkeypatch.setattr(cd, "_get_x11_active_window", lambda d: activated[-1] if activated else 0x2001)
+    monkeypatch.setattr(cd, "_activate_x11_window", lambda d, w: (activated.append(w), True)[1])
+
+    def _fake_hint(
+        display_str: str,
+        *,
+        title: str = "",
+        pids: set[int] | None = None,
+        prefer_demands_attention: bool = False,
+        exclude_wids: set[int] | None = None,
+    ) -> int | None:
+        hint_calls.append(
+            {
+                "title": title,
+                "prefer_demands_attention": prefer_demands_attention,
+                "exclude_wids": set(exclude_wids or ()),
+            }
+        )
+        return 0x2002
+
+    monkeypatch.setattr(cd, "_find_x11_window_for_hint", _fake_hint)
+
+    disp = cd._SessionDisplay(106, 5906, managed=False)
+    mgr = cd.CamoucatManager(session_id="run_hint::default", display=disp)
+    mgr._tracked_pids = {9001}
+    p1 = _RichFakePage(url="https://one.example")
+    p2 = _RichFakePage(url="https://two.example")
+    p2._title = "Second Tab"
+    mgr._tabs = {"t1": p1, "t2": p2}  # type: ignore[dict-item]
+    mgr._tab_titles = {"t1": "First Tab", "t2": "Second Tab"}
+    mgr._tab_x11_windows = {"t1": 0x2001}
+    mgr._active_tab_id = "t1"
+    mgr._page = p1  # type: ignore[assignment]
+
+    await mgr._activate_tab("t2")
+    assert mgr._tab_x11_windows["t2"] == 0x2002
+    assert activated == [0x2002]
+    assert len(hint_calls) == 1
+    assert hint_calls[0]["prefer_demands_attention"] is True
+    assert hint_calls[0]["exclude_wids"] == {0x2001}
+
+
+@pytest.mark.anyio
+async def test_x11_first_activation_order_and_lightweight_ui_mode(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Cached-window tab switch must EWMH-activate BEFORE bring_to_front() (avoiding Juggler 1s stall),
+    and lightweight=True must bypass heavy ARIA/DOM snapshot probing while invalidating stale refs."""
+    cd = _import_driver(monkeypatch, tmp_path)
+    monkeypatch.setattr(cd.sys, "platform", "linux")
+    monkeypatch.setattr(cd.asyncio, "sleep", AsyncMock(return_value=None))
+
+    order_log: list[str] = []
+
+    class _OrderedPage(_RichFakePage):
+        async def bring_to_front(self) -> None:
+            order_log.append(f"btf:{self.url}")
+            await super().bring_to_front()
+
+    monkeypatch.setattr(
+        cd,
+        "_activate_x11_window",
+        lambda d, w: (order_log.append(f"x11:{hex(w)}"), True)[1],
+    )
+    monkeypatch.setattr(cd, "_get_x11_active_window", lambda d: int(order_log[-1].split(":", 1)[1], 16) if order_log and order_log[-1].startswith("x11:") else None)
+    monkeypatch.setattr(cd, "_list_x11_client_windows", lambda d, *, pids=None: [0x3001, 0x3002])
+
+    disp = cd._SessionDisplay(107, 5907, managed=False)
+    mgr = cd.CamoucatManager(session_id="run_fast::default", display=disp)
+    mgr._tracked_pids = {7777}
+    p1 = _OrderedPage(url="https://one.example")
+    p1._title = "One"
+    p2 = _OrderedPage(url="https://two.example")
+    p2._title = "Two"
+    mgr._tabs = {"t1": p1, "t2": p2}  # type: ignore[dict-item]
+    mgr._tab_titles = {"t1": "One", "t2": "Two"}
+    mgr._tab_x11_windows = {"t1": 0x3001, "t2": 0x3002}
+    mgr._active_tab_id = "t1"
+    mgr._page = p1  # type: ignore[assignment]
+    mgr._element_refs = {"e1": "#stale"}
+
+    snap_spy = AsyncMock(side_effect=AssertionError("lightweight mode must NOT invoke _snapshot_unlocked"))
+    monkeypatch.setattr(mgr, "_snapshot_unlocked", snap_spy)
+
+    # 1. Lightweight switch_tab activates X11 window FIRST, then bring_to_front(), and skips snapshot
+    res_sw = await mgr.switch_tab("t2", lightweight=True)
+    assert order_log == ["x11:0x3002", "btf:https://two.example"]
+    assert res_sw["ok"] is True
+    assert res_sw["lightweight"] is True
+    assert res_sw["active_tab_id"] == "t2"
+    assert res_sw["url"] == "https://two.example"
+    assert res_sw["title"] == "Two"
+    assert len(res_sw["tabs"]) == 2
+    assert mgr._element_refs == {}
+    assert snap_spy.call_count == 0
+
+    # 2. Lightweight goto/reload/back/forward skip snapshot and clear stale element refs
+    mgr._element_refs = {"e1": "#stale2"}
+    res_go = await mgr.goto("https://two.example/next", lightweight=True)
+    assert res_go["lightweight"] is True
+    assert res_go["url"] == "https://two.example/next"
+    assert mgr._element_refs == {}
+
+    mgr._element_refs = {"e1": "#stale3"}
+    res_back = await mgr.go_back(lightweight=True)
+    assert res_back["lightweight"] is True
+    assert res_back["navigated"] is True
+    assert res_back["url"] == "https://two.example"
+    assert mgr._element_refs == {}
+
+    mgr._element_refs = {"e1": "#stale4"}
+    res_fwd = await mgr.go_forward(lightweight=True)
+    assert res_fwd["lightweight"] is True
+    assert res_fwd["navigated"] is True
+    assert res_fwd["url"] == "https://two.example/next"
+    assert mgr._element_refs == {}
+
+    mgr._element_refs = {"e1": "#stale5"}
+    res_rel = await mgr.reload(lightweight=True)
+    assert res_rel["lightweight"] is True
+    assert mgr._element_refs == {}
+    assert snap_spy.call_count == 0

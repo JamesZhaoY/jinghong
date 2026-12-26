@@ -476,6 +476,32 @@ def build_agent_sandbox_router(ctx: AppContext) -> APIRouter:
                 detail="Agent 正在控制浏览器，请先点击「接管」暂停后再操作",
             )
 
+    _operator_preview_tasks: dict[tuple[str, str], asyncio.Task[Any]] = {}
+
+    def _schedule_operator_preview_refresh(rid_val: str, bid_val: str) -> None:
+        key = (rid_val, bid_val)
+        prev = _operator_preview_tasks.get(key)
+        if prev is not None and not prev.done():
+            prev.cancel()
+
+        async def _debounced_refresh() -> None:
+            try:
+                await asyncio.sleep(0.45)
+                await orchestrator.refresh_browser_preview(rid_val, browser_id=bid_val)
+            except asyncio.CancelledError:
+                pass
+            except Exception:
+                pass
+
+        task = asyncio.create_task(_debounced_refresh())
+        _operator_preview_tasks[key] = task
+
+        def _cleanup(t: asyncio.Task[Any]) -> None:
+            if _operator_preview_tasks.get(key) is t:
+                _operator_preview_tasks.pop(key, None)
+
+        task.add_done_callback(_cleanup)
+
     def _sync_operator_browser_state(
         eff_rid: str,
         eff_bid: str,
@@ -502,13 +528,7 @@ def build_agent_sandbox_router(ctx: AppContext) -> APIRouter:
             )
             has_known_run = eff_rid in orchestrator.active_runs or store.get_agent_run_meta(eff_rid) is not None
             if has_known_run:
-                async def _refresh_preview(rid_val: str = eff_rid, bid_val: str = eff_bid) -> None:
-                    try:
-                        await orchestrator.refresh_browser_preview(rid_val, browser_id=bid_val)
-                    except Exception:
-                        pass
-
-                _spawn_bg_task(_refresh_preview())
+                _schedule_operator_preview_refresh(eff_rid, eff_bid)
             page_cvvs = orchestrator._get_all_cvv_scrubbers((eff_rid, eff_bid))
             if page_cvvs:
                 res = _scrub_cvv_values(res, page_cvvs)
@@ -544,7 +564,12 @@ def build_agent_sandbox_router(ctx: AppContext) -> APIRouter:
             res = await docker_mgr.sandbox_rpc(
                 "POST",
                 "browser/goto",
-                json_body={"session_id": sid, "url": clean_url, "require_running": True},
+                json_body={
+                    "session_id": sid,
+                    "url": clean_url,
+                    "require_running": True,
+                    "lightweight": True,
+                },
             )
             return _sync_operator_browser_state(
                 eff_rid,
@@ -570,7 +595,7 @@ def build_agent_sandbox_router(ctx: AppContext) -> APIRouter:
             res = await docker_mgr.sandbox_rpc(
                 "POST",
                 "browser/back",
-                json_body={"session_id": sid},
+                json_body={"session_id": sid, "lightweight": True},
             )
             return _sync_operator_browser_state(
                 eff_rid,
@@ -595,7 +620,7 @@ def build_agent_sandbox_router(ctx: AppContext) -> APIRouter:
             res = await docker_mgr.sandbox_rpc(
                 "POST",
                 "browser/forward",
-                json_body={"session_id": sid},
+                json_body={"session_id": sid, "lightweight": True},
             )
             return _sync_operator_browser_state(
                 eff_rid,
@@ -616,7 +641,7 @@ def build_agent_sandbox_router(ctx: AppContext) -> APIRouter:
         sid, eff_rid, eff_bid = _resolve_browser_sid(payload.session_id, payload.run_id, payload.browser_id)
         _ensure_operator_can_mutate_browser(eff_rid)
         pre_taint_gen = orchestrator._browser_taint_gen.get((eff_rid, eff_bid), 0)
-        body: dict[str, Any] = {"session_id": sid}
+        body: dict[str, Any] = {"session_id": sid, "lightweight": True}
         if (payload.wait_until or "").strip():
             body["wait_until"] = payload.wait_until.strip()
         try:
@@ -649,7 +674,7 @@ def build_agent_sandbox_router(ctx: AppContext) -> APIRouter:
             res = await docker_mgr.sandbox_rpc(
                 "POST",
                 "browser/tabs/new",
-                json_body={"session_id": sid, "url": clean_url, "switch": switch_flag},
+                json_body={"session_id": sid, "url": clean_url, "switch": switch_flag, "lightweight": True},
             )
             return _sync_operator_browser_state(
                 eff_rid,
@@ -679,7 +704,7 @@ def build_agent_sandbox_router(ctx: AppContext) -> APIRouter:
             res = await docker_mgr.sandbox_rpc(
                 "POST",
                 "browser/tabs/switch",
-                json_body={"session_id": sid, "tab_id": tab_id},
+                json_body={"session_id": sid, "tab_id": tab_id, "lightweight": True},
             )
             return _sync_operator_browser_state(
                 eff_rid,
@@ -705,7 +730,7 @@ def build_agent_sandbox_router(ctx: AppContext) -> APIRouter:
             res = await docker_mgr.sandbox_rpc(
                 "POST",
                 "browser/tabs/close",
-                json_body={"session_id": sid, "tab_id": tab_id},
+                json_body={"session_id": sid, "tab_id": tab_id, "lightweight": True},
             )
             return _sync_operator_browser_state(
                 eff_rid,

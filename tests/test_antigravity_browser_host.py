@@ -451,6 +451,7 @@ def test_operator_browser_routes_url_validation_taint_and_takeover_api(tmp_path:
                     "session_id": "run_nav::default",
                     "url": expected_url,
                     "require_running": True,
+                    "lightweight": True,
                 }
 
             # Strictly reject unsafe URL schemes BEFORE hitting sandbox_rpc
@@ -495,16 +496,26 @@ def test_operator_browser_routes_url_validation_taint_and_takeover_api(tmp_path:
             assert rpc_calls[-1][1] == "browser/forward"
             assert client.post("/api/browser/reload", json={"session_id": "run_nav::default"}).status_code == 200
             assert rpc_calls[-1][1] == "browser/reload"
-            assert rpc_calls[-1][3] == {"session_id": "run_nav::default"}
+            assert rpc_calls[-1][3] == {"session_id": "run_nav::default", "lightweight": True}
 
             # Tabs new / switch / close
             r_new_empty = client.post("/api/browser/tabs/new", json={"session_id": "run_nav::default"})
             assert r_new_empty.status_code == 200
-            assert rpc_calls[-1][3] == {"session_id": "run_nav::default", "url": "", "switch": True}
+            assert rpc_calls[-1][3] == {
+                "session_id": "run_nav::default",
+                "url": "",
+                "switch": True,
+                "lightweight": True,
+            }
 
             r_new_domain = client.post("/api/browser/tabs/new", json={"session_id": "run_nav::default", "url": "github.com"})
             assert r_new_domain.status_code == 200
-            assert rpc_calls[-1][3] == {"session_id": "run_nav::default", "url": "https://github.com", "switch": True}
+            assert rpc_calls[-1][3] == {
+                "session_id": "run_nav::default",
+                "url": "https://github.com",
+                "switch": True,
+                "lightweight": True,
+            }
 
             assert client.post(
                 "/api/browser/tabs/new", json={"session_id": "run_nav::default", "url": "javascript:alert(1)"}
@@ -513,14 +524,14 @@ def test_operator_browser_routes_url_validation_taint_and_takeover_api(tmp_path:
             assert client.post("/api/browser/tabs/switch", json={"session_id": "run_nav::default", "tab_id": ""}).status_code == 400
             r_sw = client.post("/api/browser/tabs/switch", json={"session_id": "run_nav::default", "tab_id": "t2"})
             assert r_sw.status_code == 200
-            assert rpc_calls[-1][3] == {"session_id": "run_nav::default", "tab_id": "t2"}
+            assert rpc_calls[-1][3] == {"session_id": "run_nav::default", "tab_id": "t2", "lightweight": True}
             # Switching onto tainted t2 must NEVER clear t2's taint
             assert "t2" in orch._browser_tab_taint.get(key, {})
 
             # Closing t2 prunes t2's taint cleanly
             r_cl = client.post("/api/browser/tabs/close", json={"session_id": "run_nav::default", "tab_id": "t2"})
             assert r_cl.status_code == 200
-            assert rpc_calls[-1][3] == {"session_id": "run_nav::default", "tab_id": "t2"}
+            assert rpc_calls[-1][3] == {"session_id": "run_nav::default", "tab_id": "t2", "lightweight": True}
             assert "t2" not in orch._browser_tab_taint.get(key, {})
 
             # Takeover endpoint
@@ -806,7 +817,10 @@ async def test_browser_act_batch_vault_cvv_taint_skip_overlay_and_live_hud_event
     assert hud_evs[0]["active"] is True
     assert hud_evs[0]["label"] == "正在批量操作页面"
     assert hud_evs[1]["active"] is False
-    hud_dump = json.dumps(hud_evs, ensure_ascii=False)
+    hud_dump = json.dumps(
+        [{k: v for k, v in e.items() if k != "ts"} for e in hud_evs],
+        ensure_ascii=False,
+    )
     assert "VaultSuperPw!88" not in hud_dump
     assert "842" not in hud_dump
 
@@ -1602,8 +1616,29 @@ def test_p1_1_p1_2_p2_4_operator_routes_active_guard_ssrf_port_mismatch_navigate
                 json={"session_id": "run_bg::default", "url": "https://docs.test", "switch": False},
             )
             assert r_bg.status_code == 200
-            assert rpc_calls[-1][2] == {"session_id": "run_bg::default", "url": "https://docs.test", "switch": False}
+            assert rpc_calls[-1][2] == {
+                "session_id": "run_bg::default",
+                "url": "https://docs.test",
+                "switch": False,
+                "lightweight": True,
+            }
             assert orch._browser_page_contexts[("run_bg", "default")]["url"] == "https://shop.test/checkout"
+
+            # 5b. Lightweight same-URL reload invalidates stale watchdog elements
+            orch._browser_page_contexts[("run_reload_lw", "default")] = {
+                "url": "https://shop.test/pay",
+                "title": "Pay",
+                "elements": {"e1": {"tag": "input", "type": "password"}},
+                "has_payment_fields": True,
+            }
+            orch._update_watchdog_page_context(
+                "run_reload_lw",
+                "default",
+                "browser_snapshot",
+                {"url": "https://shop.test/pay", "title": "Pay", "lightweight": True},
+            )
+            assert orch._browser_page_contexts[("run_reload_lw", "default")]["elements"] == {}
+            assert orch._browser_page_contexts[("run_reload_lw", "default")]["has_payment_fields"] is False
 
             # 6. Taint race guard: concurrent taint_gen bump during navigate RPC prevents clearing taint
             key_race = ("run_race", "default")

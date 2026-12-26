@@ -1771,6 +1771,22 @@ def _get_libx11() -> Any:
             ctypes.c_long,
             ctypes.c_void_p,
         ]
+        libx11.XGetWindowProperty.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_ulong,
+            ctypes.c_ulong,
+            ctypes.c_long,
+            ctypes.c_long,
+            ctypes.c_int,
+            ctypes.c_ulong,
+            ctypes.POINTER(ctypes.c_ulong),
+            ctypes.POINTER(ctypes.c_int),
+            ctypes.POINTER(ctypes.c_ulong),
+            ctypes.POINTER(ctypes.c_ulong),
+            ctypes.POINTER(ctypes.c_void_p),
+        ]
+        libx11.XGetWindowProperty.restype = ctypes.c_int
+        libx11.XRaiseWindow.argtypes = [ctypes.c_void_p, ctypes.c_ulong]
         libx11.XGetWindowAttributes.argtypes = [
             ctypes.c_void_p,
             ctypes.c_ulong,
@@ -1945,6 +1961,246 @@ def _snap_browser_window_to_display(display_str: str) -> int:
         return 0
 
 
+def _x11_get_ulongs_prop(libx11: Any, dpy: Any, wid: int, atom_name: bytes) -> list[int]:
+    atom = libx11.XInternAtom(dpy, atom_name, 0)
+    if not atom:
+        return []
+    atype = ctypes.c_ulong()
+    afmt = ctypes.c_int()
+    nitems = ctypes.c_ulong()
+    bafter = ctypes.c_ulong()
+    data = ctypes.c_void_p()
+    rc = libx11.XGetWindowProperty(
+        dpy,
+        wid,
+        atom,
+        0,
+        1024,
+        0,
+        0,
+        ctypes.byref(atype),
+        ctypes.byref(afmt),
+        ctypes.byref(nitems),
+        ctypes.byref(bafter),
+        ctypes.byref(data),
+    )
+    out: list[int] = []
+    try:
+        if rc == 0 and data.value and afmt.value == 32 and nitems.value > 0:
+            arr = ctypes.cast(data, ctypes.POINTER(ctypes.c_ulong))
+            out = [int(arr[i]) for i in range(nitems.value)]
+    finally:
+        if data.value:
+            libx11.XFree(data)
+    return out
+
+
+def _x11_get_string_prop(libx11: Any, dpy: Any, wid: int, atom_name: bytes) -> str:
+    atom = libx11.XInternAtom(dpy, atom_name, 0)
+    if not atom:
+        return ""
+    atype = ctypes.c_ulong()
+    afmt = ctypes.c_int()
+    nitems = ctypes.c_ulong()
+    bafter = ctypes.c_ulong()
+    data = ctypes.c_void_p()
+    rc = libx11.XGetWindowProperty(
+        dpy,
+        wid,
+        atom,
+        0,
+        1024,
+        0,
+        0,
+        ctypes.byref(atype),
+        ctypes.byref(afmt),
+        ctypes.byref(nitems),
+        ctypes.byref(bafter),
+        ctypes.byref(data),
+    )
+    val = ""
+    try:
+        if rc == 0 and data.value and afmt.value == 8 and nitems.value > 0:
+            val = ctypes.string_at(data, nitems.value).decode("utf-8", "replace")
+    finally:
+        if data.value:
+            libx11.XFree(data)
+    return val
+
+
+def _list_x11_client_windows(display_str: str, *, pids: set[int] | None = None) -> list[int]:
+    """List EWMH-managed top-level client X11 windows on `display_str`, optionally filtered by `_NET_WM_PID`."""
+    if sys.platform != "linux" or not display_str:
+        return []
+    try:
+        libx11 = _get_libx11()
+        if libx11 is None:
+            return []
+        dpy = libx11.XOpenDisplay(display_str.encode("utf-8"))
+        if not dpy:
+            return []
+        try:
+            root = libx11.XDefaultRootWindow(dpy)
+            clients = _x11_get_ulongs_prop(libx11, dpy, root, b"_NET_CLIENT_LIST")
+            if not clients:
+                clients = _x11_get_ulongs_prop(libx11, dpy, root, b"_NET_CLIENT_LIST_STACKING")
+            if not clients:
+                return []
+            if pids:
+                pid_set = {int(p) for p in pids if isinstance(p, int) and p > 0}
+                if pid_set:
+                    filtered: list[int] = []
+                    for wid in clients:
+                        win_pids = _x11_get_ulongs_prop(libx11, dpy, wid, b"_NET_WM_PID")
+                        if any(p in pid_set for p in win_pids):
+                            filtered.append(wid)
+                    return filtered
+            return clients
+        finally:
+            libx11.XCloseDisplay(dpy)
+    except Exception:
+        return []
+
+
+def _get_x11_active_window(display_str: str) -> int | None:
+    """Return the EWMH `_NET_ACTIVE_WINDOW` X11 window ID on `display_str`, or None."""
+    if sys.platform != "linux" or not display_str:
+        return None
+    try:
+        libx11 = _get_libx11()
+        if libx11 is None:
+            return None
+        dpy = libx11.XOpenDisplay(display_str.encode("utf-8"))
+        if not dpy:
+            return None
+        try:
+            root = libx11.XDefaultRootWindow(dpy)
+            vals = _x11_get_ulongs_prop(libx11, dpy, root, b"_NET_ACTIVE_WINDOW")
+            if vals and vals[0] > 0:
+                return int(vals[0])
+            return None
+        finally:
+            libx11.XCloseDisplay(dpy)
+    except Exception:
+        return None
+
+
+def _find_x11_window_for_hint(
+    display_str: str,
+    *,
+    title: str = "",
+    pids: set[int] | None = None,
+    prefer_demands_attention: bool = False,
+    exclude_wids: set[int] | None = None,
+) -> int | None:
+    """Resolve the owning X11 window ID using PID ownership, `_NET_WM_STATE_DEMANDS_ATTENTION`, or title."""
+    if sys.platform != "linux" or not display_str:
+        return None
+    try:
+        libx11 = _get_libx11()
+        if libx11 is None:
+            return None
+        dpy = libx11.XOpenDisplay(display_str.encode("utf-8"))
+        if not dpy:
+            return None
+        try:
+            root = libx11.XDefaultRootWindow(dpy)
+            clients = _x11_get_ulongs_prop(libx11, dpy, root, b"_NET_CLIENT_LIST")
+            if not clients:
+                clients = _x11_get_ulongs_prop(libx11, dpy, root, b"_NET_CLIENT_LIST_STACKING")
+            if pids:
+                pid_set = {int(p) for p in pids if isinstance(p, int) and p > 0}
+                if pid_set:
+                    clients = [
+                        w for w in clients if any(p in pid_set for p in _x11_get_ulongs_prop(libx11, dpy, w, b"_NET_WM_PID"))
+                    ]
+            if not clients:
+                return None
+            if len(clients) == 1:
+                return clients[0]
+
+            excluded = exclude_wids or set()
+            unmapped = [w for w in clients if w not in excluded]
+
+            if prefer_demands_attention:
+                demands_atom = libx11.XInternAtom(dpy, b"_NET_WM_STATE_DEMANDS_ATTENTION", 0)
+                if demands_atom:
+                    demanding = [
+                        w for w in clients if demands_atom in _x11_get_ulongs_prop(libx11, dpy, w, b"_NET_WM_STATE")
+                    ]
+                    demanding_unmapped = [w for w in demanding if w in unmapped]
+                    if len(demanding_unmapped) == 1:
+                        return demanding_unmapped[0]
+                    if len(demanding) == 1:
+                        return demanding[0]
+
+            clean_title = (title or "").strip()
+            if clean_title:
+                title_matches: list[int] = []
+                for wid in clients:
+                    wm_name = (
+                        _x11_get_string_prop(libx11, dpy, wid, b"_NET_WM_NAME")
+                        or _x11_get_string_prop(libx11, dpy, wid, b"WM_NAME")
+                    ).strip()
+                    if wm_name == clean_title or wm_name.startswith(f"{clean_title} — ") or wm_name.startswith(f"{clean_title} - "):
+                        title_matches.append(wid)
+                unmapped_title = [w for w in title_matches if w in unmapped]
+                if len(unmapped_title) == 1:
+                    return unmapped_title[0]
+                if len(title_matches) == 1:
+                    return title_matches[0]
+
+            if len(unmapped) == 1:
+                return unmapped[0]
+            return None
+        finally:
+            libx11.XCloseDisplay(dpy)
+    except Exception:
+        return None
+
+
+def _activate_x11_window(display_str: str, window_id: int) -> bool:
+    """Bring `window_id` to front via EWMH `_NET_ACTIVE_WINDOW` (source=2 pager) + `XRaiseWindow`.
+
+    In Firefox/Camoucat `--kiosk` mode, each Playwright `context.new_page()` opens a separate
+    fullscreen X11 top-level window. Fluxbox elevates the focused fullscreen window into the
+    `_NET_WM_STATE_ABOVE` layer and ignores application-level focus requests (`source=1`, merely
+    marking the other window `_NET_WM_STATE_DEMANDS_ATTENTION`), which kept Tab 1 visually pinned
+    on noVNC. Sending a pager-sourced `_NET_ACTIVE_WINDOW` transfers `_NET_WM_STATE_ABOVE` and
+    focus cleanly to the selected tab's X11 window.
+    """
+    if sys.platform != "linux" or not display_str or not window_id or window_id <= 0:
+        return False
+    try:
+        libx11 = _get_libx11()
+        if libx11 is None:
+            return False
+        dpy = libx11.XOpenDisplay(display_str.encode("utf-8"))
+        if not dpy:
+            return False
+        try:
+            root = libx11.XDefaultRootWindow(dpy)
+            atom_active = libx11.XInternAtom(dpy, b"_NET_ACTIVE_WINDOW", 0)
+            if atom_active:
+                ev = _XClientMessageEvent()
+                ev.type = 33  # ClientMessage
+                ev.window = int(window_id)
+                ev.message_type = atom_active
+                ev.format = 32
+                ev.data[0] = 2  # Source indication: pager / direct user action
+                ev.data[1] = 0
+                ev.data[2] = 0
+                # SubstructureRedirectMask | SubstructureNotifyMask
+                libx11.XSendEvent(dpy, root, 0, (1 << 20) | (1 << 19), ctypes.byref(ev))
+            libx11.XRaiseWindow(dpy, int(window_id))
+            libx11.XSync(dpy, 0)
+            return True
+        finally:
+            libx11.XCloseDisplay(dpy)
+    except Exception:
+        return False
+
+
 class _SessionDisplay:
     """Isolated Xvfb + Fluxbox + lazy x11vnc display stack dedicated to a single browser session."""
 
@@ -2071,11 +2327,13 @@ class _SessionDisplay:
                 str(self.vnc_port),
                 "-localhost",
                 "-xkb",
-                "-noxdamage",
                 "-wait",
-                "16",
+                "6",
                 "-defer",
-                "16",
+                "6",
+                "-sb",
+                "0",
+                "-threads",
                 "-nobell",
                 "-nodpms",
                 "-noscr",
@@ -2183,6 +2441,9 @@ class CamoucatManager:
         self._page: Page | None = None
         self._tabs: dict[str, Page] = {}
         self._tab_titles: dict[str, str] = {}
+        self._tab_x11_windows: dict[str, int] = {}
+        self._bg_tab_tasks: set[asyncio.Task[Any]] = set()
+        self._in_managed_new_page: bool = False
         self._tab_seq: int = 0
         self._active_tab_id: str = ""
         self._on_context_page_cb: Any = None
@@ -2229,13 +2490,18 @@ class CamoucatManager:
             def _on_page_close(_closed_page: Any = None, closed_tid: str = tid) -> None:
                 self._tabs.pop(closed_tid, None)
                 self._tab_titles.pop(closed_tid, None)
+                self._tab_x11_windows.pop(closed_tid, None)
                 if self._active_tab_id == closed_tid:
                     self._element_refs.clear()
                     self._sensitive_refs.clear()
                     remaining = [(k, p) for k, p in self._tabs.items() if not p.is_closed()]
                     if remaining:
-                        self._active_tab_id, self._page = remaining[-1]
+                        next_tid, next_page = remaining[-1]
+                        self._active_tab_id = next_tid
+                        self._page = next_page
                         self._last_title = self._tab_titles.get(self._active_tab_id, "")
+                        if not self._op_lock.locked() and not self._lock.locked():
+                            self._schedule_bg_tab_task(self._raise_active_tab_if_unchanged(next_tid, next_page))
                     else:
                         self._active_tab_id = ""
                         self._page = None
@@ -2260,6 +2526,7 @@ class CamoucatManager:
             if p is None or p.is_closed():
                 self._tabs.pop(tid, None)
                 self._tab_titles.pop(tid, None)
+                self._tab_x11_windows.pop(tid, None)
 
         if self._context is not None:
             ctx_pages = getattr(self._context, "pages", None)
@@ -2708,7 +2975,23 @@ class CamoucatManager:
                 def _on_ctx_page(new_page: Page) -> None:
                     try:
                         if new_page is not None and not new_page.is_closed():
-                            self._register_tab(new_page, activate=False)
+                            # Direct human interaction inside noVNC (e.g. clicking a target="_blank"
+                            # link) happens while neither lock is held; Firefox visually switches to
+                            # the new tab immediately, so mirror active_tab_id and X11 focus.
+                            human_triggered = not self._op_lock.locked() and not self._lock.locked()
+                            prev_active_tid = self._active_tab_id
+                            known_wids = set(self._tab_x11_windows.values())
+                            new_tid = self._register_tab(new_page, activate=human_triggered)
+                            if not self._in_managed_new_page:
+                                self._schedule_bg_tab_task(
+                                    self._bind_popup_tab_window(
+                                        new_tid,
+                                        new_page,
+                                        known_wids=known_wids,
+                                        fallback_tid=prev_active_tid,
+                                        raise_window=human_triggered,
+                                    )
+                                )
                     except Exception:
                         pass
 
@@ -2718,12 +3001,26 @@ class CamoucatManager:
                 except Exception:
                     self._on_context_page_cb = None
 
-            initial_page = await self._context.new_page()
-            self._register_tab(initial_page, activate=True)
+            before_init_wids = await self._snapshot_x11_windows()
+            self._in_managed_new_page = True
+            try:
+                initial_page = await self._context.new_page()
+            finally:
+                self._in_managed_new_page = False
+            initial_tid = self._register_tab(initial_page, activate=True)
+            init_wid = await self._wait_for_new_x11_window(before_init_wids, timeout=1.0)
+            if init_wid is not None:
+                self._tab_x11_windows[initial_tid] = init_wid
             first_snap = await asyncio.to_thread(_snap_browser_window_to_display, self.display.display_str)
             if not first_snap:
                 await asyncio.sleep(0.15)
                 await asyncio.to_thread(_snap_browser_window_to_display, self.display.display_str)
+            if init_wid is None:
+                init_wid = await self._wait_for_new_x11_window(before_init_wids, timeout=0.35)
+                if init_wid is not None:
+                    self._tab_x11_windows[initial_tid] = init_wid
+            if init_wid is not None:
+                await self._ensure_x11_window_active(init_wid)
 
             # Read-only post-launch fingerprint consistency self-check (never silently mutates browser state).
             observed_fp: dict[str, Any] | None = None
@@ -2961,11 +3258,17 @@ class CamoucatManager:
                 pass
             self._on_context_page_cb = None
 
+        for bg_task in list(self._bg_tab_tasks):
+            if not bg_task.done():
+                bg_task.cancel()
+        self._bg_tab_tasks.clear()
+
         pages_to_close: list[Page] = list(self._tabs.values())
         if self._page is not None and all(p is not self._page for p in pages_to_close):
             pages_to_close.append(self._page)
         self._tabs.clear()
         self._tab_titles.clear()
+        self._tab_x11_windows.clear()
         self._active_tab_id = ""
         self._tab_seq = 0
         self._page = None
@@ -2990,6 +3293,7 @@ class CamoucatManager:
 
         self._tabs.clear()
         self._tab_titles.clear()
+        self._tab_x11_windows.clear()
         self._active_tab_id = ""
         self._tab_seq = 0
         self._page = None
@@ -3054,6 +3358,209 @@ class CamoucatManager:
         assert self._page is not None
         return self._page
 
+    def _schedule_bg_tab_task(self, coro: Any) -> None:
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            try:
+                coro.close()
+            except Exception:
+                pass
+            return
+        task = loop.create_task(coro)
+        self._bg_tab_tasks.add(task)
+
+        def _cleanup(t: asyncio.Task[Any]) -> None:
+            self._bg_tab_tasks.discard(t)
+            try:
+                t.exception()
+            except BaseException:
+                pass
+
+        task.add_done_callback(_cleanup)
+
+    async def _snapshot_x11_windows(self) -> set[int]:
+        if sys.platform != "linux" or not self._tracked_pids:
+            return set()
+        wids = await asyncio.to_thread(
+            _list_x11_client_windows, self.display.display_str, pids=self._tracked_pids
+        )
+        return set(wids)
+
+    async def _wait_for_new_x11_window(
+        self, before_wids: set[int], *, timeout: float = 0.8
+    ) -> int | None:
+        if sys.platform != "linux" or not self._tracked_pids:
+            return None
+        deadline = time.monotonic() + max(0.05, float(timeout))
+        while True:
+            cur_wids = await asyncio.to_thread(
+                _list_x11_client_windows, self.display.display_str, pids=self._tracked_pids
+            )
+            fresh = [w for w in cur_wids if w not in before_wids]
+            if fresh:
+                return fresh[-1]
+            if time.monotonic() >= deadline:
+                return None
+            await asyncio.sleep(0.025)
+
+    async def _ensure_x11_window_active(self, wid: int) -> bool:
+        if sys.platform != "linux" or not wid or wid <= 0:
+            return False
+        ok = await asyncio.to_thread(_activate_x11_window, self.display.display_str, wid)
+        if not ok:
+            return False
+        cur = await asyncio.to_thread(_get_x11_active_window, self.display.display_str)
+        if cur is not None and cur != wid:
+            await asyncio.sleep(0.02)
+            await asyncio.to_thread(_activate_x11_window, self.display.display_str, wid)
+            cur = await asyncio.to_thread(_get_x11_active_window, self.display.display_str)
+        return cur is None or cur == wid
+
+    async def _bind_popup_tab_window(
+        self,
+        tid: str,
+        page: Page,
+        *,
+        known_wids: set[int],
+        fallback_tid: str = "",
+        raise_window: bool = False,
+    ) -> None:
+        if page.is_closed() or self._tabs.get(tid) is not page:
+            return
+        new_wid = await self._wait_for_new_x11_window(known_wids, timeout=0.35)
+        if page.is_closed() or self._tabs.get(tid) is not page:
+            return
+        if new_wid is not None:
+            self._tab_x11_windows[tid] = new_wid
+            await asyncio.to_thread(_snap_browser_window_to_display, self.display.display_str)
+            if raise_window and self._active_tab_id == tid:
+                await self._raise_tab_window(tid, page)
+            return
+        # Popup opened as a tab inside an existing Firefox window (e.g. target="_blank" with
+        # browser.link.open_newwindow=3): inherit opener's or previously active tab's X11 window.
+        inherited_wid: int | None = None
+        if hasattr(page, "opener"):
+            try:
+                opener = await page.opener()
+                opener_tid = self._find_tab_id_for_page(opener)
+                if opener_tid and opener_tid in self._tab_x11_windows:
+                    inherited_wid = self._tab_x11_windows[opener_tid]
+            except Exception:
+                pass
+        if inherited_wid is None and fallback_tid and fallback_tid in self._tab_x11_windows:
+            inherited_wid = self._tab_x11_windows[fallback_tid]
+        if inherited_wid is not None:
+            self._tab_x11_windows[tid] = inherited_wid
+            if raise_window and self._active_tab_id == tid:
+                await self._ensure_x11_window_active(inherited_wid)
+
+    async def _raise_active_tab_if_unchanged(self, tid: str, page: Page) -> None:
+        if self._active_tab_id != tid or self._page is not page or page.is_closed():
+            return
+        await self._raise_tab_window(tid, page)
+
+    async def _raise_tab_window(self, tid: str, page: Page) -> None:
+        # Fast path: activate cached X11 window FIRST before page.bring_to_front().
+        # Under Fluxbox + Firefox --kiosk, calling bring_to_front() first stalls ~1000ms
+        # waiting for WM focus that Fluxbox blocks; EWMH-activating first drops it to ~8ms.
+        cached_wid = self._tab_x11_windows.get(tid) if (sys.platform == "linux" and self._tracked_pids) else None
+        if cached_wid is not None:
+            if await self._ensure_x11_window_active(cached_wid):
+                try:
+                    await page.bring_to_front()
+                except Exception:
+                    pass
+                return
+            self._tab_x11_windows.pop(tid, None)
+
+        try:
+            await page.bring_to_front()
+        except Exception:
+            pass
+        if sys.platform != "linux" or not self._tracked_pids:
+            return
+        live_wids = await asyncio.to_thread(
+            _list_x11_client_windows, self.display.display_str, pids=self._tracked_pids
+        )
+        wid = self._tab_x11_windows.get(tid)
+        if wid is None or (live_wids and wid not in live_wids):
+            mapped_other = {
+                w for k, w in self._tab_x11_windows.items() if k != tid and k in self._tabs and (not live_wids or w in live_wids)
+            }
+            unmapped = [w for w in live_wids if w not in mapped_other]
+            resolved: int | None = None
+            if not unmapped and hasattr(page, "opener"):
+                try:
+                    opener = await page.opener()
+                    opener_tid = self._find_tab_id_for_page(opener)
+                    if opener_tid and opener_tid in self._tab_x11_windows:
+                        cand = self._tab_x11_windows[opener_tid]
+                        if not live_wids or cand in live_wids:
+                            resolved = cand
+                except Exception:
+                    pass
+            if resolved is None:
+                hint_title = self._tab_titles.get(tid, "")
+                if not hint_title and hasattr(page, "title"):
+                    try:
+                        t_val = await asyncio.wait_for(page.title(), timeout=0.3)
+                        if isinstance(t_val, str):
+                            hint_title = t_val
+                    except Exception:
+                        pass
+                resolved = await asyncio.to_thread(
+                    _find_x11_window_for_hint,
+                    self.display.display_str,
+                    title=hint_title,
+                    pids=self._tracked_pids,
+                    prefer_demands_attention=True,
+                    exclude_wids=mapped_other,
+                )
+            if resolved is None and len(live_wids) == 1:
+                resolved = live_wids[0]
+            if resolved is not None:
+                self._tab_x11_windows[tid] = resolved
+                wid = resolved
+            elif live_wids:
+                self._tab_x11_windows.pop(tid, None)
+                wid = None
+        if wid is not None:
+            await self._ensure_x11_window_active(wid)
+
+    async def _lightweight_tab_state_unlocked(self) -> dict[str, Any]:
+        """Return compact tab/URL/title state for interactive human UI controls without ARIA/DOM probing."""
+        page = await self._require_page()
+        page_tid = self._find_tab_id_for_page(page) or self._active_tab_id
+        url = str(getattr(page, "url", "") or "")
+        title = self._tab_titles.get(page_tid, "")
+        if hasattr(page, "title"):
+            try:
+                t_val = await asyncio.wait_for(page.title(), timeout=0.35)
+                if isinstance(t_val, str):
+                    title = t_val
+            except Exception:
+                pass
+        if page_tid == self._active_tab_id:
+            self._last_title = title or ""
+        if page_tid:
+            self._tab_titles[page_tid] = title or ""
+        skip_tids = {tid for tid, cached in self._tab_titles.items() if cached and tid != page_tid}
+        if page_tid:
+            skip_tids.add(page_tid)
+        tabs = await self._collect_tab_summaries(skip_title_tids=skip_tids)
+        return {
+            "ok": True,
+            "lightweight": True,
+            "session_id": self.session_id,
+            "display": self.display.display_str,
+            "url": url,
+            "title": title,
+            "active_tab_id": page_tid,
+            "tab_count": len(tabs),
+            "tabs": tabs,
+        }
+
     async def _activate_tab(self, tab_id: str) -> Page:
         self.touch()
         resolved_tid = self._resolve_tab_id(tab_id)
@@ -3064,10 +3571,7 @@ class CamoucatManager:
         self._active_tab_id = resolved_tid
         self._page = page
         self._last_title = self._tab_titles.get(resolved_tid, "")
-        try:
-            await page.bring_to_front()
-        except Exception:
-            pass
+        await self._raise_tab_window(resolved_tid, page)
         return page
 
     async def list_tabs(self) -> dict[str, Any]:
@@ -3098,32 +3602,48 @@ class CamoucatManager:
         *,
         wait_until: str = "domcontentloaded",
         switch: bool = True,
+        lightweight: bool = False,
     ) -> dict[str, Any]:
         async with self._op_lock, self._tab_lock:
             await self._require_page()
             assert self._context is not None
-            page = await self._context.new_page()
+            prev_active_tid = self._active_tab_id
+            before_wids = await self._snapshot_x11_windows()
+            self._in_managed_new_page = True
+            try:
+                page = await self._context.new_page()
+            finally:
+                self._in_managed_new_page = False
             new_tid = self._register_tab(page, activate=switch)
+            new_wid = await self._wait_for_new_x11_window(before_wids, timeout=0.8)
+            if new_wid is not None:
+                self._tab_x11_windows[new_tid] = new_wid
+                await asyncio.to_thread(_snap_browser_window_to_display, self.display.display_str)
+            elif prev_active_tid and prev_active_tid in self._tab_x11_windows:
+                self._tab_x11_windows[new_tid] = self._tab_x11_windows[prev_active_tid]
             if switch:
-                try:
-                    await page.bring_to_front()
-                except Exception:
-                    pass
+                await self._raise_tab_window(new_tid, page)
             elif self._page is not None and not self._page.is_closed():
                 # Keep noVNC visually focused on the active tab when opening a background tab.
-                try:
-                    await self._page.bring_to_front()
-                except Exception:
-                    pass
+                await self._raise_tab_window(self._active_tab_id, self._page)
             http_status: int | None = None
             clean_url = str(url or "").strip()
             if clean_url:
                 resp = await page.goto(clean_url, wait_until=wait_until, timeout=45000)
                 http_status = resp.status if resp else None
-                await asyncio.sleep(0.25)
+                if not lightweight:
+                    await asyncio.sleep(0.25)
                 await self._refresh_fingerprint_diagnostics(page)
+                target_tid = new_tid if switch else self._active_tab_id
+                target_wid = self._tab_x11_windows.get(target_tid)
+                if target_wid:
+                    await self._ensure_x11_window_active(target_wid)
             if switch:
-                snap = await self._snapshot_unlocked()
+                snap = (
+                    await self._lightweight_tab_state_unlocked()
+                    if lightweight
+                    else await self._snapshot_unlocked()
+                )
                 snap["opened_tab_id"] = new_tid
                 if clean_url:
                     snap["http_status"] = http_status
@@ -3140,12 +3660,14 @@ class CamoucatManager:
                 "http_status": http_status,
             }
 
-    async def switch_tab(self, tab_id: str) -> dict[str, Any]:
+    async def switch_tab(self, tab_id: str, *, lightweight: bool = False) -> dict[str, Any]:
         async with self._op_lock, self._tab_lock:
             await self._activate_tab(tab_id)
+            if lightweight:
+                return await self._lightweight_tab_state_unlocked()
             return await self._snapshot_unlocked()
 
-    async def close_tab(self, tab_id: str = "") -> dict[str, Any]:
+    async def close_tab(self, tab_id: str = "", *, lightweight: bool = False) -> dict[str, Any]:
         async with self._op_lock, self._tab_lock:
             self.touch()
             live = self._sync_tabs()
@@ -3195,6 +3717,7 @@ class CamoucatManager:
                 }
             self._tabs.pop(target_tid, None)
             self._tab_titles.pop(target_tid, None)
+            self._tab_x11_windows.pop(target_tid, None)
             if was_active:
                 self._element_refs.clear()
                 self._sensitive_refs.clear()
@@ -3216,11 +3739,12 @@ class CamoucatManager:
                 self._element_refs.clear()
                 self._sensitive_refs.clear()
             if self._page is not None:
-                try:
-                    await self._page.bring_to_front()
-                except Exception:
-                    pass
-            snap = await self._snapshot_unlocked()
+                await self._raise_tab_window(self._active_tab_id, self._page)
+            snap = (
+                await self._lightweight_tab_state_unlocked()
+                if lightweight
+                else await self._snapshot_unlocked()
+            )
             snap["closed"] = True
             snap["closed_tab_id"] = target_tid
             return snap
@@ -3232,22 +3756,31 @@ class CamoucatManager:
         *,
         new_tab: bool = False,
         tab_id: str = "",
+        lightweight: bool = False,
     ) -> dict[str, Any]:
         if new_tab:
-            return await self.new_tab(url, wait_until=wait_until, switch=True)
+            return await self.new_tab(url, wait_until=wait_until, switch=True, lightweight=lightweight)
         async with self._op_lock:
             if str(tab_id or "").strip():
                 page = await self._activate_tab(tab_id)
             else:
                 page = await self._require_page()
             resp = await page.goto(url, wait_until=wait_until, timeout=45000)
-            await asyncio.sleep(0.25)
+            if lightweight:
+                self._element_refs.clear()
+                self._sensitive_refs.clear()
+            else:
+                await asyncio.sleep(0.25)
             await self._refresh_fingerprint_diagnostics(page)
-            snap = await self._snapshot_unlocked()
+            snap = (
+                await self._lightweight_tab_state_unlocked()
+                if lightweight
+                else await self._snapshot_unlocked()
+            )
             snap["http_status"] = resp.status if resp else None
             return snap
 
-    async def go_back(self, *, wait_until: str = "domcontentloaded") -> dict[str, Any]:
+    async def go_back(self, *, wait_until: str = "domcontentloaded", lightweight: bool = False) -> dict[str, Any]:
         wu = _validate_wait_until(wait_until)
         async with self._op_lock:
             page = await self._require_page()
@@ -3262,14 +3795,22 @@ class CamoucatManager:
                     log_exception("CamoucatManager.go_back", exc)
                 else:
                     raise
-            await asyncio.sleep(0.15)
+            if not lightweight:
+                await asyncio.sleep(0.15)
             if page.is_closed():
                 raise RuntimeError("当前标签页已关闭，无法执行导航")
             after_url = str(getattr(page, "url", "") or "")
             navigated = resp is not None or (bool(after_url) and after_url != before_url)
             if navigated:
+                if lightweight:
+                    self._element_refs.clear()
+                    self._sensitive_refs.clear()
                 await self._refresh_fingerprint_diagnostics(page)
-            snap = await self._snapshot_unlocked()
+            snap = (
+                await self._lightweight_tab_state_unlocked()
+                if lightweight
+                else await self._snapshot_unlocked()
+            )
             snap["ok"] = True
             snap["navigated"] = navigated
             snap["http_status"] = getattr(resp, "status", None) if resp is not None else None
@@ -3277,7 +3818,7 @@ class CamoucatManager:
                 snap["warning"] = nav_warning
             return snap
 
-    async def go_forward(self, *, wait_until: str = "domcontentloaded") -> dict[str, Any]:
+    async def go_forward(self, *, wait_until: str = "domcontentloaded", lightweight: bool = False) -> dict[str, Any]:
         wu = _validate_wait_until(wait_until)
         async with self._op_lock:
             page = await self._require_page()
@@ -3292,14 +3833,22 @@ class CamoucatManager:
                     log_exception("CamoucatManager.go_forward", exc)
                 else:
                     raise
-            await asyncio.sleep(0.15)
+            if not lightweight:
+                await asyncio.sleep(0.15)
             if page.is_closed():
                 raise RuntimeError("当前标签页已关闭，无法执行导航")
             after_url = str(getattr(page, "url", "") or "")
             navigated = resp is not None or (bool(after_url) and after_url != before_url)
             if navigated:
+                if lightweight:
+                    self._element_refs.clear()
+                    self._sensitive_refs.clear()
                 await self._refresh_fingerprint_diagnostics(page)
-            snap = await self._snapshot_unlocked()
+            snap = (
+                await self._lightweight_tab_state_unlocked()
+                if lightweight
+                else await self._snapshot_unlocked()
+            )
             snap["ok"] = True
             snap["navigated"] = navigated
             snap["http_status"] = getattr(resp, "status", None) if resp is not None else None
@@ -3307,7 +3856,7 @@ class CamoucatManager:
                 snap["warning"] = nav_warning
             return snap
 
-    async def reload(self, *, wait_until: str = "domcontentloaded") -> dict[str, Any]:
+    async def reload(self, *, wait_until: str = "domcontentloaded", lightweight: bool = False) -> dict[str, Any]:
         wu = _validate_wait_until(wait_until)
         async with self._op_lock:
             page = await self._require_page()
@@ -3321,11 +3870,19 @@ class CamoucatManager:
                     log_exception("CamoucatManager.reload", exc)
                 else:
                     raise
-            await asyncio.sleep(0.15)
+            if lightweight:
+                self._element_refs.clear()
+                self._sensitive_refs.clear()
+            else:
+                await asyncio.sleep(0.15)
             if page.is_closed():
                 raise RuntimeError("当前标签页已关闭，无法执行导航")
             await self._refresh_fingerprint_diagnostics(page)
-            snap = await self._snapshot_unlocked()
+            snap = (
+                await self._lightweight_tab_state_unlocked()
+                if lightweight
+                else await self._snapshot_unlocked()
+            )
             snap["ok"] = True
             snap["http_status"] = getattr(resp, "status", None) if resp is not None else None
             if nav_warning:
