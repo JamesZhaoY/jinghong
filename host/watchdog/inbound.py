@@ -18,6 +18,7 @@ TOOL_INBOUND_POLICY: dict[str, tuple[str, str, TrustLevel]] = {
     "browser_goto": ("web_page", "browser_navigation", "untrusted_external"),
     "browser_click": ("web_page", "browser_interaction", "untrusted_external"),
     "browser_drag": ("web_page", "browser_interaction", "untrusted_external"),
+    "browser_act_batch": ("web_page", "browser_interaction", "untrusted_external"),
     "protocol_http_request": ("http_response", "protocol_http", "untrusted_external"),
     "mail_wait_verification": ("email", "mail_poll", "untrusted_external"),
     "vision_solve_captcha": ("screenshot_ocr", "vision_model", "untrusted_external"),

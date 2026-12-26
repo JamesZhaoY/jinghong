@@ -3,6 +3,38 @@
 本文件记录 `jinghong` 的版本变更。每次发布同时在 GitHub Releases 打标签，
 应用内的「版本与环境 → 版本更新日志」会读取本文件。
 
+## v1.8.11 · 2026-12-26
+
+**全面重构 Antigravity 风格内置浏览器体验：无边框 Kiosk Camoucat、一体化原生多标签栏与可编辑地址栏、Agent 控制光晕 HUD 与一键接管/交回闭环、操作高亮浮层与复合工具 `browser_act_batch`，并完成三路代码审查全量加固。**
+
+> 本版本未变更 `docker/` 与 `compose.yaml`，已有部署可直接在应用内「版本与环境」一键热更新至 `v1.8.11`，无需重建 Docker 镜像。
+
+### 新增与优化
+
+- **无边框 Kiosk Camoucat 与嵌入式 noVNC 集成（[sandbox/camoucat_driver.py](sandbox/camoucat_driver.py)、[sandbox/server.py](sandbox/server.py)、[host/routes/realtime.py](host/routes/realtime.py)、[host/desktop-tools.js](host/desktop-tools.js)、[host/desktop-clipboard.mjs](host/desktop-clipboard.mjs)）**：
+  - 默认以 `chromeless=True`（`--kiosk`）启动 Camoucat，彻底消除 Firefox 白色地址栏/菜单栏造成的双重工具栏割裂感，并设置 `browser.link.open_newwindow.restriction=0` 确保 OAuth/3DS 弹窗在单窗口多标签内受控打开；复用已有 `chromeless=False` 会话时保持兼容不重建；指纹自检新增 `window_inner_exceeds_outer` 几何一致性告警。
+  - `/novnc/viewer.html` 新增 `embedded=1` 与 `view_only=1` 嵌入模式：移除底部悬浮 `::: 剪贴板` 条并整合至顶栏按钮（带右上角弹窗与左下角拖拽缩放），所有桌面工具模块启用 `Cache-Control: no-cache` + 版本参数避免热更新后缓存混用；支持 `postMessage` 实时切换 `viewOnly`（并在只读观察态严格阻断 `Ctrl/⌘+C/V` 快捷键与 XTest 写入）。
+- **Antigravity 风格内置浏览器面板与对话卡片瘦身（[frontend/src/stage/StageDrawer.tsx](frontend/src/stage/StageDrawer.tsx)、[frontend/src/stage/LiveDesktop.tsx](frontend/src/stage/LiveDesktop.tsx)、[frontend/src/chat/MiniBrowserCard.tsx](frontend/src/chat/MiniBrowserCard.tsx)、[host/routes/agent_sandbox.py](host/routes/agent_sandbox.py)）**：
+  - 顶栏升级为双行原生浏览器结构：第一行为真实多标签页（切换 / `+` 新建并自动聚焦空地址栏 / `×` 关闭）、多实例切换与控制态徽章；第二行为后退/前进/刷新、可编辑网址地址栏（后端校验协议/端口/内网控制面主机）、内嵌剪贴板按钮及收纳清晰度/缩放/档案/重连/回收资源的 `⋯` 菜单；新增受鉴权代理路由 `GET /api/browser/tabs` 与 `POST /api/browser/navigate|back|forward|reload|tabs/new|tabs/switch|tabs/close`。
+  - Agent 执行期间视口亮起靛蓝光晕边框、自动锁定 `viewOnly`、底部展示磨砂实时动作 HUD 与一键「接管」按钮；接管后切为琥珀色手动控制边框与「交回给 Agent」续跑按钮；`fill` 缩放模式下打开剪贴板弹窗时自动暂停非等比变换保持排版清晰；对话内 `MiniBrowserCard` 在右侧浏览器已展开时自动折叠为单行同步状态条，桌面宽屏支持任务首次拉起浏览器自动展开（尊重手动关闭记忆）。
+- **一键手动接管闭环与瞬态动作事件（[host/agent_orchestrator.py](host/agent_orchestrator.py)、[host/orchestrator_models.py](host/orchestrator_models.py)、[host/orchestrator_browser.py](host/orchestrator_browser.py)、[host/event_hub.py](host/event_hub.py)、[host/remote_approval.py](host/remote_approval.py)）**：
+  - 新增 `POST /api/agent/runs/{run_id}/takeover`，在安全边界（LLM 调用前、多工具波次首步、波次结束后与规则验收前）平稳暂停并跳过未启动的排队工具（保持四家模型协议 `tool_calls ↔ tool` 配对合法），交回控制权时注入最新快照指引且清理过期停滞状态；本地接管默认 `notify=False` 静默处理，不外发外部通知或公开远程审批链接。
+  - 新增瞬态 `browser_action` 广播事件（经 CVV 脱敏、不占用 SQLite 300 条持久化事件环、纳入 `EventHub` 背压可丢弃策略），实时驱动 HUD 与卡片状态；历史分页与重放统一识别 `[人工接管完成]` 内部消息。
+- **操作可视化高亮与复合批量动作工具 `browser_act_batch`（[sandbox/camoucat_driver.py](sandbox/camoucat_driver.py)、[host/orchestrator_tool_schema.py](host/orchestrator_tool_schema.py)、[host/watchdog/policy.py](host/watchdog/policy.py)、[host/tool_dag.py](host/tool_dag.py)、[host/workflow_governor.py](host/workflow_governor.py)）**：
+  - Agent 点击、输入、拖拽、滚动时在目标位置短暂绘制 650ms 靛蓝高亮框与白名单通用标签（绝不暴露明文或选择器，采用 `!important` 穿透与 `Symbol.for` 计时器避免 `window` 属性残留）；密码/CVV/OTP 等敏感字段（含 camelCase 字段名）自动跳过高亮并清理前序浮层，所有快照、截图与验证码网格图捕获前及异常/取消时均自动清除浮层。
+  - 新增 `browser_act_batch`（1–10 步表单输入/点击/按键/滚动/等待合并单次快照，自动在导航、SPA `#/` 跳转、新标签弹出、弹窗关闭或报错处停步），完整接入 `ToolDagScheduler` 同浏览器串行保护、`WorkflowGovernor` 导航后盲点 ref 校验与停滞检测，以及 Watchdog 逐步骤门禁、多高风险步骤联合审批与保险库/CVV 污点防护。
+
+### 修复与安全加固
+
+- 修复 `StageDrawer` 在 `waiting_for_human` 门禁态下 Zustand v5 `Object.is` 引发无限重渲染崩溃，并复用 `inferHitlKind` 防止将 `confirm`/结构化提问误判为浏览器接管。
+- 加固 Watchdog 动作门禁：拦截通过 `browser_type` 点击非可编辑支付/安全按钮、`text` 内含 `\n`/`\r` 隐式提交表单以及 `Shift+Enter` 等组合键绕过；聚合展示 `browser_act_batch` 内全部高风险步骤消除审批卡片遮蔽；沙盒端在 `_type_text_unlocked` 点击前拒绝非可编辑按钮并在异常信息中彻底脱敏输入明文。
+- 修复空闲调用 `/browser/back|forward|reload|act-batch` 及 `/api/browser/navigate` 可能静默拉起无代理直连浏览器的问题；操作员导航接口在任务运行中返回 `409` 互斥保护，并在 `navigated=False` 或 `browser_type` 并发窗口严格保护 fail-closed 敏感页污点。
+- 修复 `StageDrawer` 切会话/导航异步竞态、时钟偏差导致新标签页地址栏被旧页覆盖、`Escape` 键与 `onFocus` 选区竞态，以及静态 Demo `demo_mock.js` 的接管定时回放与浏览器路由契约。
+
+### 测试
+
+- 全量自动化验证合计 **1,177 项通过**：后端 CI `pytest` 1,065 passed（1 skipped）、前端 Vitest 79 passed + TypeScript / Vite 生产构建与 `web/` 零差异、桌面快捷键 33 passed、静态 Demo 62 文件构建、Ruff（`F,E9`）0 错误，以及容器内安全冒烟测试与桌面 1440×900 / 手机 390×844 / 深浅色 / 中英文真实浏览器 E2E 全部通过。
+
 ## v1.8.10 · 2026-12-26
 
 **全链路性能、看门狗增量扫描、沙盒浏览器与前端体验深度优化：看门狗出站预编译加速、Prompt 固定开销再降 ~5.7k tokens、静态资源 GZip + immutable 长缓存、人机验证探测提速、iCloud IMAP 头部过滤、批跑进度卡片与待审核批量审批。**

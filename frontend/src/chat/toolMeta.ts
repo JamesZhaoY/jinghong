@@ -22,6 +22,7 @@ const META: Record<string, ToolMeta> = {
   browser_type: { glyph: "⌨", get label() { return tr("输入文本"); } },
   browser_press_key: { glyph: "↵", get label() { return tr("按键"); } },
   browser_scroll: { glyph: "↕", get label() { return tr("滚动页面"); } },
+  browser_act_batch: { glyph: "⚡", get label() { return tr("批量页面操作"); } },
   browser_export_artifacts: { glyph: "⤓", get label() { return tr("导出产物"); } },
   browser_wait_for_human: { glyph: "✋", get label() { return tr("等待人工"); } },
   vision_solve_captcha: { glyph: "◎", get label() { return tr("视觉识别验证码"); } },
@@ -142,6 +143,11 @@ export function describeTool(name: string, rawArgs: unknown): string {
     case "browser_scroll": {
       const dy = Number(a.delta_y ?? 500);
       target = `${dy >= 0 ? tr("向下") : tr("向上")} ${Math.abs(dy)}px`;
+      break;
+    }
+    case "browser_act_batch": {
+      const steps = Array.isArray(a.steps) ? a.steps : [];
+      target = steps.length > 0 ? tr("{0} 步页面操作", steps.length) : tr("批量页面操作");
       break;
     }
     case "browser_wait_for_human":
@@ -327,6 +333,16 @@ function computeSummary(toolName: string, preview: string): ToolResultSummary {
     return { ok: false, text: msg.slice(0, 80) };
   }
   if (toolName === "browser_snapshot" && obj.nodes) return { ok: true, text: tr("{0} 节点", str(obj.nodes)) };
+  if (toolName === "browser_act_batch" && obj.executed_steps != null && obj.total_steps != null) {
+    const execCount = str(obj.executed_steps);
+    const totalCount = Number(obj.total_steps);
+    return {
+      ok: true,
+      text: totalCount === 1
+        ? tr("已执行 {0}/1 步", execCount)
+        : tr("已执行 {0}/{1} 步", execCount, str(obj.total_steps)),
+    };
+  }
   if (toolName === "protocol_http_request" && obj.status) return { ok: true, text: `HTTP ${str(obj.status)}` };
   return { ok: true, text: tr("完成") };
 }

@@ -313,6 +313,33 @@ class AgentOrchestrator(BrowserPreviewMixin, CaptchaMixin, WatchdogContextMixin)
                         break
         return False
 
+    @staticmethod
+    def _is_sensitive_target_ctx(target_ctx: dict[str, Any] | None) -> bool:
+        if not isinstance(target_ctx, dict):
+            return False
+        el = target_ctx.get("element")
+        if not isinstance(el, dict):
+            return False
+        if str(el.get("type") or "").strip().lower() == "password":
+            return True
+        meta_blob = " ".join(
+            str(el.get(k) or "")
+            for k in ("label", "name", "id", "placeholder", "aria_label", "autocomplete", "text")
+        )
+        return bool(_SENSITIVE_TYPE_TARGET_RE.search(meta_blob))
+
+    def _is_sensitive_typed_value(self, run: ActiveRunState, text: str) -> bool:
+        raw = str(text or "")
+        if len(raw) < 3:
+            return False
+        for _eid, sec in self._collect_redaction_pairs(run, include_mail_otp=True):
+            if sec and len(sec) >= 4 and sec in raw:
+                return True
+        for grant in run.vault_handles.values():
+            if grant.secret and len(grant.secret) >= 3 and grant.secret in raw:
+                return True
+        return False
+
     def _safe_action_url(self, raw_url: str, run: ActiveRunState | None = None) -> str:
         """Strip userinfo/query/fragment and redact secrets BEFORE truncating for action display."""
         origin_path = self._url_origin_path(raw_url)
@@ -1044,10 +1071,11 @@ class AgentOrchestrator(BrowserPreviewMixin, CaptchaMixin, WatchdogContextMixin)
             if not isinstance(msg, dict) or msg.get("role") != "tool":
                 continue
             tname = str(msg.get("name") or "")
-            if tname not in _BROWSER_SNAPSHOT_TOOLS and tname != "protocol_http_request":
+            is_browser_snap = tname in _BROWSER_SNAPSHOT_TOOLS or tname == "browser_act_batch"
+            if not is_browser_snap and tname != "protocol_http_request":
                 continue
             content = str(msg.get("content") or "")
-            min_len = 1600 if tname in _BROWSER_SNAPSHOT_TOOLS else 2500
+            min_len = 1600 if is_browser_snap else 2500
             if len(content) <= min_len:
                 continue
             head = content.lstrip()[:220]
@@ -1059,7 +1087,7 @@ class AgentOrchestrator(BrowserPreviewMixin, CaptchaMixin, WatchdogContextMixin)
                 continue
             if not isinstance(payload, dict):
                 continue
-            if tname in _BROWSER_SNAPSHOT_TOOLS:
+            if is_browser_snap:
                 if "aria_snapshot" not in payload and "interactive_elements" not in payload:
                     continue
                 sid_key = str(payload.get("session_id") or "default")
@@ -2513,6 +2541,9 @@ class AgentOrchestrator(BrowserPreviewMixin, CaptchaMixin, WatchdogContextMixin)
         run.tools_executed = False
         run.truncation_retried = False
         run.steer_queue.clear()
+        run.manual_takeover_requested = False
+        run.manual_takeover_browser_id = "default"
+        run.manual_takeover_reason = ""
         run.finishing = False
         settings_getter = getattr(self.store, "get_settings", None)
         sys_settings = settings_getter() if callable(settings_getter) else {}
@@ -2917,6 +2948,177 @@ class AgentOrchestrator(BrowserPreviewMixin, CaptchaMixin, WatchdogContextMixin)
             ev_payload["custom_text"] = "***" if is_secret else clean_custom
         self._record_event(run, "human_resumed", ev_payload)
         return {"run_id": run_id, "status": run.status}
+
+    def request_manual_takeover(
+        self,
+        run_id: str,
+        *,
+        browser_id: str = "default",
+        reason: str = "",
+    ) -> dict[str, Any]:
+        """Request an immediate manual browser takeover for a live agent run."""
+        rid = (run_id or "").strip()
+        run = self.active_runs.get(rid)
+        if not run or run.deleted:
+            raise KeyError(f"Active run not found: {run_id}")
+        if run.stop_requested or run.finishing or not (run.task and not run.task.done()):
+            return {
+                "ok": True,
+                "run_id": run.run_id,
+                "status": run.status,
+                "taken_over": False,
+                "pending": False,
+            }
+        if run.status == "waiting_for_human":
+            if run.pending_reference:
+                return {
+                    "ok": True,
+                    "run_id": run.run_id,
+                    "status": run.status,
+                    "taken_over": False,
+                    "already_waiting": False,
+                    "pending": False,
+                    "gate_kind": str(run.pending_reference.get("kind") or "reference"),
+                }
+            latest_wait: dict[str, Any] = {}
+            for ev in reversed(run.events):
+                if isinstance(ev, dict) and ev.get("kind") in ("waiting_for_human", "human_wait"):
+                    latest_wait = ev
+                    break
+            hitl_kind = str(latest_wait.get("hitl_kind") or "").strip().lower()
+            if bool(latest_wait.get("manual_takeover")) or hitl_kind == "browser":
+                return {
+                    "ok": True,
+                    "run_id": run.run_id,
+                    "status": run.status,
+                    "taken_over": True,
+                    "already_waiting": True,
+                }
+            return {
+                "ok": True,
+                "run_id": run.run_id,
+                "status": run.status,
+                "taken_over": False,
+                "already_waiting": False,
+                "pending": False,
+                "gate_kind": hitl_kind or "human_wait",
+            }
+        if run.status != "running":
+            return {
+                "ok": True,
+                "run_id": run.run_id,
+                "status": run.status,
+                "taken_over": False,
+                "pending": False,
+            }
+        norm_bid = normalize_browser_id(browser_id) or "default"
+        clean_reason = (
+            reason or "你已接管实时浏览器，操作完成后点击「交回给 Agent」继续任务"
+        ).strip()[:300]
+        run.manual_takeover_requested = True
+        run.manual_takeover_browser_id = norm_bid
+        run.manual_takeover_reason = clean_reason
+        self._emit_browser_action(
+            run,
+            norm_bid,
+            "takeover_requested",
+            "正在移交浏览器控制权…",
+            active=True,
+        )
+        return {
+            "ok": True,
+            "run_id": run.run_id,
+            "status": run.status,
+            "taken_over": True,
+            "pending": True,
+        }
+
+    async def _pause_for_manual_takeover_if_requested(
+        self,
+        run: ActiveRunState,
+        *,
+        pending_tool_calls: list[Any] | None = None,
+        step_idx: int = 0,
+    ) -> bool:
+        """Pause `_agent_loop` into `waiting_for_human(kind='browser')` when operator requested takeover."""
+        if not run.manual_takeover_requested:
+            return False
+        run.manual_takeover_requested = False
+        if run.stop_requested or run.deleted:
+            return False
+        bid = normalize_browser_id(run.manual_takeover_browser_id) or "default"
+        reason = (
+            run.manual_takeover_reason
+            or "你已接管实时浏览器，操作完成后点击「交回给 Agent」继续任务"
+        ).strip()[:300]
+        run.manual_takeover_reason = ""
+        self._emit_browser_action(run, bid, "takeover_requested", "已交由人工接管", active=False)
+        resumed = await self._pause_for_human(
+            run,
+            reason,
+            browser_id=bid,
+            notify=False,
+            hitl_spec={
+                "reason": reason,
+                "hitl_kind": "browser",
+                "show_browser": True,
+                "browser_id": bid,
+                "title": "人工接管浏览器",
+                "manual_takeover": True,
+                "allow_skip": False,
+                "submit_label": "交回给 Agent",
+            },
+        )
+        # Operator interacted directly with the browser: clear stale page refs & stagnation counters.
+        self._update_watchdog_page_context(run.run_id, bid, "browser_wait_for_human", {})
+        run.workflow_governor.observe("browser_wait_for_human", {"browser_id": bid}, {"resumed_by_human": True})
+        if pending_tool_calls:
+            skipped_payload = json.dumps(
+                {
+                    "ok": False,
+                    "skipped": True,
+                    "manual_takeover": True,
+                    "message": "操作员接管了实时浏览器，本次工具调用已跳过。请先调用 browser_snapshot 获取最新页面状态。",
+                },
+                ensure_ascii=False,
+            )
+            for tc in pending_tool_calls:
+                self._record_event(
+                    run,
+                    "tool_end",
+                    {
+                        "step": step_idx,
+                        "tool_call_id": tc.id,
+                        "tool": tc.name,
+                        "duration_ms": 0,
+                        "ok": False,
+                        "skipped": True,
+                        "result_preview": skipped_payload[:1200],
+                    },
+                )
+                run.messages.append(
+                    {
+                        "role": "tool",
+                        "tool_call_id": tc.id,
+                        "name": tc.name,
+                        "content": skipped_payload,
+                    }
+                )
+        op_note = str(resumed.get("operator_note") or "").strip()
+        note_part = f"（备注：{op_note}）" if op_note else ""
+        run.messages.append(
+            {
+                "role": "user",
+                "content": (
+                    f"[人工接管完成] 操作员已完成实时浏览器操作{note_part}，"
+                    "请先调用 browser_snapshot 获取当前页面最新状态再继续。"
+                ),
+                "ts": time.time(),
+            }
+        )
+        run.messages_revision += 1
+        self._persist_run(run)
+        return True
 
     def resolve_reference_approval(
         self, run_id: str, decision: str, scope: str = "once", *, request_id: str = ""
@@ -4079,6 +4281,8 @@ class AgentOrchestrator(BrowserPreviewMixin, CaptchaMixin, WatchdogContextMixin)
         }
 
     async def _agent_loop(self, run: ActiveRunState, *, max_steps: int = 0) -> None:
+        if run.task is None:
+            run.task = asyncio.current_task()
         permitted_tools = [tool for tool in get_workbench_tools_schema() if permits(run, tool["name"])]
         sandbox_root = getattr(self.store, "sandbox_root", None)
         if sandbox_root:
@@ -4150,6 +4354,12 @@ class AgentOrchestrator(BrowserPreviewMixin, CaptchaMixin, WatchdogContextMixin)
                     )
                     return
 
+                await self._pause_for_manual_takeover_if_requested(run)
+                if run.stop_requested:
+                    run.finishing = True
+                    self._drop_pending_steers(run, "stopped")
+                    self._finalize_aborted_turn(run)
+                    return
                 self._drain_steer_queue(run)
                 step_idx += 1
                 tools_schema = self._resolve_turn_tools_schema(run, permitted_tools)
@@ -4617,6 +4827,9 @@ class AgentOrchestrator(BrowserPreviewMixin, CaptchaMixin, WatchdogContextMixin)
                             },
                         )
                         return
+                    if run.manual_takeover_requested:
+                        await self._pause_for_manual_takeover_if_requested(run)
+                        continue
                     if run.steer_queue:
                         # The operator queued a mid-run steering note while this final reply was
                         # streaming; absorb it and continue the loop instead of finishing early.
@@ -4672,6 +4885,9 @@ class AgentOrchestrator(BrowserPreviewMixin, CaptchaMixin, WatchdogContextMixin)
                             run.messages_revision += 1
                             self._persist_run(run)
                             continue
+                    if run.manual_takeover_requested:
+                        await self._pause_for_manual_takeover_if_requested(run)
+                        continue
                     # Lock out late mid-run steers BEFORE awaiting async cleanup so an accepted
                     # 200 OK steer can never be dropped during cleanup.
                     run.finishing = True
@@ -4734,6 +4950,11 @@ class AgentOrchestrator(BrowserPreviewMixin, CaptchaMixin, WatchdogContextMixin)
                     )
                     return
 
+                if await self._pause_for_manual_takeover_if_requested(
+                    run, pending_tool_calls=list(llm_resp.tool_calls), step_idx=step_idx
+                ):
+                    continue
+
                 tripped_this_turn: list[bool] = []
                 blind_post_nav_refs = find_blind_post_nav_refs(llm_resp.tool_calls)
                 turn_batch_size = len(llm_resp.tool_calls)
@@ -4741,6 +4962,29 @@ class AgentOrchestrator(BrowserPreviewMixin, CaptchaMixin, WatchdogContextMixin)
                 async def _run_one_tool_call(tc_obj: Any, *, queue_wait_ms: float = 0.0) -> tuple[Any, Any, str]:
                     if run.stop_requested:
                         raise asyncio.CancelledError()
+                    if run.manual_takeover_requested:
+                        skipped_tk = {
+                            "ok": False,
+                            "skipped": True,
+                            "manual_takeover": True,
+                            "reason": "操作员请求接管浏览器，当前未执行",
+                        }
+                        skipped_ser = json.dumps(skipped_tk, ensure_ascii=False)
+                        self._record_event(
+                            run,
+                            "tool_end",
+                            {
+                                "step": step_idx,
+                                "tool_call_id": tc_obj.id,
+                                "tool": tc_obj.name,
+                                "duration_ms": 0,
+                                "ok": False,
+                                "skipped": True,
+                                "manual_takeover": True,
+                                "result_preview": skipped_ser[:1200],
+                            },
+                        )
+                        return tc_obj, skipped_tk, skipped_ser
                     if not permits(run, tc_obj.name):
                         denied = {"ok": False, "error": "当前任务策略禁止此工具", "error_kind": "policy_denied", "retryable": False}
                         message = json.dumps(denied, ensure_ascii=False)
@@ -5138,12 +5382,20 @@ class AgentOrchestrator(BrowserPreviewMixin, CaptchaMixin, WatchdogContextMixin)
                     else:
                         # Keep the assistant/tool pairing intact: every tool_call needs a
                         # tool message, including the ones the DAG had to cancel.
-                        tool_result = {
-                            "error": str(node.error) if node.error else "依赖的步骤失败或被取消，本次调用未执行。",
-                            "error_kind": "upstream_cancelled",
-                            "retryable": False,
-                            "hint": "同一批次里有前置步骤失败/被取消；请根据那个错误的提示调整后重试。",
-                        }
+                        if node.error is None and run.manual_takeover_requested:
+                            tool_result = {
+                                "ok": False,
+                                "skipped": True,
+                                "manual_takeover": True,
+                                "reason": "操作员请求接管浏览器，当前未执行",
+                            }
+                        else:
+                            tool_result = {
+                                "error": str(node.error) if node.error else "依赖的步骤失败或被取消，本次调用未执行。",
+                                "error_kind": "upstream_cancelled",
+                                "retryable": False,
+                                "hint": "同一批次里有前置步骤失败/被取消；请根据那个错误的提示调整后重试。",
+                            }
                         redaction_pairs = self._collect_redaction_pairs(run)
                         if redaction_pairs:
                             tool_result = redact_secret_values(tool_result, redaction_pairs)
@@ -5212,7 +5464,11 @@ class AgentOrchestrator(BrowserPreviewMixin, CaptchaMixin, WatchdogContextMixin)
                         }
                     )
 
+                await self._pause_for_manual_takeover_if_requested(run)
+
             if run.status == "running" and max_steps > 0:
+                await self._pause_for_manual_takeover_if_requested(run)
+                run.finishing = True
                 await self._validate_execution(run)
                 run.status = "validation_failed" if run.validation_attempted and not run.validation_passed else "completed"
                 max_steps_msg = f"已达到本轮最大执行步数上限（{max_steps} 步），任务暂停。"
@@ -5319,6 +5575,17 @@ class AgentOrchestrator(BrowserPreviewMixin, CaptchaMixin, WatchdogContextMixin)
             run.human_note = ""
             run.human_response.clear()
             run.pending_hitl_secret = False
+            if run.manual_takeover_requested:
+                self._emit_browser_action(
+                    run,
+                    run.manual_takeover_browser_id or "default",
+                    "takeover_requested",
+                    "接管已取消",
+                    active=False,
+                )
+            run.manual_takeover_requested = False
+            run.manual_takeover_browser_id = "default"
+            run.manual_takeover_reason = ""
             if run.status in ("completed", "stopped", "error", "validation_failed"):
                 run.execution_events.clear()
                 run.skill_context = ""
@@ -5760,6 +6027,7 @@ class AgentOrchestrator(BrowserPreviewMixin, CaptchaMixin, WatchdogContextMixin)
         *,
         browser_id: str = "",
         hitl_spec: dict[str, Any] | None = None,
+        notify: bool = True,
     ) -> dict[str, Any]:
         run.status = "waiting_for_human"
         run.human_resume_event.clear()
@@ -5773,14 +6041,15 @@ class AgentOrchestrator(BrowserPreviewMixin, CaptchaMixin, WatchdogContextMixin)
             ev_payload["browser_id"] = normalize_browser_id(browser_id) or "default"
         run.pending_hitl_secret = bool(ev_payload.get("secret"))
         self._record_event(run, "waiting_for_human", ev_payload)
-        self._notify_safe(
-            "waiting_for_human",
-            run=run,
-            title=run.title,
-            summary=str(ev_payload.get("title") or ev_payload.get("reason") or reason),
-            run_id=run.run_id,
-            status="waiting_for_human",
-        )
+        if notify:
+            self._notify_safe(
+                "waiting_for_human",
+                run=run,
+                title=run.title,
+                summary=str(ev_payload.get("title") or ev_payload.get("reason") or reason),
+                run_id=run.run_id,
+                status="waiting_for_human",
+            )
         await run.human_resume_event.wait()
         if run.stop_requested:
             raise asyncio.CancelledError()
@@ -5815,13 +6084,14 @@ class AgentOrchestrator(BrowserPreviewMixin, CaptchaMixin, WatchdogContextMixin)
             pre_bid,
             target=str(args.get("target") or ""),
         )
-        args = self.watchdog.restore_tool_args(
-            name,
-            args,
-            scope=run.watchdog_scope,
-            run_id=run.run_id,
-            target_context=target_ctx,
-        )
+        if name != "browser_act_batch":
+            args = self.watchdog.restore_tool_args(
+                name,
+                args,
+                scope=run.watchdog_scope,
+                run_id=run.run_id,
+                target_context=target_ctx,
+            )
         bid = normalize_browser_id(str(args.get("browser_id") or ""))
         sid = make_browser_session_key(run.run_id, bid)
 
@@ -6005,6 +6275,8 @@ class AgentOrchestrator(BrowserPreviewMixin, CaptchaMixin, WatchdogContextMixin)
                 ),
                 "reset": reset,
             }
+            if "chromeless" in args and args.get("chromeless") is not None:
+                start_body["chromeless"] = bool(args.get("chromeless"))
             if loaded_profile:
                 start_body["profile_id"] = loaded_profile["id"]
                 start_body["storage_state"] = loaded_profile.get("storage_state") or {"cookies": [], "origins": []}
@@ -6036,61 +6308,79 @@ class AgentOrchestrator(BrowserPreviewMixin, CaptchaMixin, WatchdogContextMixin)
                 merged_fp.update(raw_fp)
             if merged_fp:
                 start_body["fingerprint"] = merged_fp
-            res = await self.docker_mgr.sandbox_rpc(
-                "POST",
-                "browser/start",
-                json_body=start_body,
-            )
-            reused = bool(isinstance(res, dict) and res.get("reused"))
-            actual_sid = str(res.get("session_id") or sid) if isinstance(res, dict) else sid
-            self.mark_browser_opened(run.run_id, bid, session_id=actual_sid)
-            if not reused:
-                self._clear_browser_taint((run.run_id, bid))
             initial_url = str(args.get("initial_url") or "").strip()
-            if initial_url:
-                goto_res = await self.docker_mgr.sandbox_rpc(
+            open_label = "正在打开页面" if initial_url else "正在启动浏览器"
+            self._emit_browser_action(run, bid, "browser_open_session", open_label, active=True, url=initial_url)
+            final_open_url = initial_url
+            final_open_title = ""
+            try:
+                res = await self.docker_mgr.sandbox_rpc(
                     "POST",
-                    "browser/goto",
-                    json_body={"session_id": actual_sid, "url": initial_url},
+                    "browser/start",
+                    json_body=start_body,
                 )
-                if bool(args.get("auto_solve_captcha", False)) and isinstance(goto_res, dict) and goto_res.get("human_verification_required"):
-                    goto_res = await self._auto_resolve_page_challenge(run, actual_sid, bid, goto_res)
-                landed_url = (str(goto_res.get("url") or "") if isinstance(goto_res, dict) else "") or initial_url
-                g_tid, g_open_tids = self._extract_tab_context(goto_res)
+                reused = bool(isinstance(res, dict) and res.get("reused"))
+                actual_sid = str(res.get("session_id") or sid) if isinstance(res, dict) else sid
+                self.mark_browser_opened(run.run_id, bid, session_id=actual_sid)
+                if not reused:
+                    self._clear_browser_taint((run.run_id, bid))
+                if initial_url:
+                    goto_res = await self.docker_mgr.sandbox_rpc(
+                        "POST",
+                        "browser/goto",
+                        json_body={"session_id": actual_sid, "url": initial_url},
+                    )
+                    if bool(args.get("auto_solve_captcha", False)) and isinstance(goto_res, dict) and goto_res.get("human_verification_required"):
+                        goto_res = await self._auto_resolve_page_challenge(run, actual_sid, bid, goto_res)
+                    landed_url = (str(goto_res.get("url") or "") if isinstance(goto_res, dict) else "") or initial_url
+                    final_open_url = landed_url
+                    final_open_title = str(goto_res.get("title") or "") if isinstance(goto_res, dict) else ""
+                    g_tid, g_open_tids = self._extract_tab_context(goto_res)
+                    await self._schedule_browser_preview(
+                        run,
+                        actual_sid,
+                        bid,
+                        action=f"启动浏览器并打开 {self._safe_action_url(landed_url, run)}",
+                        url_hint=landed_url,
+                        is_navigation=True,
+                        allow_taint_clear=True,
+                        active_tab_id=g_tid,
+                        open_tab_ids=g_open_tids,
+                    )
+                    page_cvvs = self._get_all_cvv_scrubbers((run.run_id, bid))
+                    merged_open = {
+                        **(res if isinstance(res, dict) else {}),
+                        **(goto_res if isinstance(goto_res, dict) else {}),
+                        "browser_id": bid,
+                        "reused": reused,
+                    }
+                    return _scrub_cvv_values(merged_open, page_cvvs) if page_cvvs else merged_open
+
+                res_tid, res_open_tids = self._extract_tab_context(res)
+                final_open_url = str(res.get("current_url") or "") if isinstance(res, dict) else ""
                 await self._schedule_browser_preview(
                     run,
                     actual_sid,
                     bid,
-                    action=f"启动浏览器并打开 {self._safe_action_url(landed_url, run)}",
-                    url_hint=landed_url,
-                    is_navigation=True,
-                    allow_taint_clear=True,
-                    active_tab_id=g_tid,
-                    open_tab_ids=g_open_tids,
+                    action="已复用运行中的浏览器" if reused else "已启动受控浏览器",
+                    url_hint=final_open_url,
+                    allow_taint_clear=not reused,
+                    active_tab_id=res_tid,
+                    open_tab_ids=res_open_tids,
                 )
                 page_cvvs = self._get_all_cvv_scrubbers((run.run_id, bid))
-                merged_open = {
-                    **(res if isinstance(res, dict) else {}),
-                    **(goto_res if isinstance(goto_res, dict) else {}),
-                    "browser_id": bid,
-                    "reused": reused,
-                }
-                return _scrub_cvv_values(merged_open, page_cvvs) if page_cvvs else merged_open
-
-            res_tid, res_open_tids = self._extract_tab_context(res)
-            await self._schedule_browser_preview(
-                run,
-                actual_sid,
-                bid,
-                action="已复用运行中的浏览器" if reused else "已启动受控浏览器",
-                url_hint=str(res.get("current_url") or "") if isinstance(res, dict) else "",
-                allow_taint_clear=not reused,
-                active_tab_id=res_tid,
-                open_tab_ids=res_open_tids,
-            )
-            page_cvvs = self._get_all_cvv_scrubbers((run.run_id, bid))
-            out = {**(res if isinstance(res, dict) else {}), "browser_id": bid}
-            return _scrub_cvv_values(out, page_cvvs) if page_cvvs else out
+                out = {**(res if isinstance(res, dict) else {}), "browser_id": bid}
+                return _scrub_cvv_values(out, page_cvvs) if page_cvvs else out
+            finally:
+                self._emit_browser_action(
+                    run,
+                    bid,
+                    "browser_open_session",
+                    open_label,
+                    active=False,
+                    url=final_open_url,
+                    title=final_open_title,
+                )
 
         if name == "browser_close_session":
             res = await self.docker_mgr.sandbox_rpc(
@@ -6123,28 +6413,38 @@ class AgentOrchestrator(BrowserPreviewMixin, CaptchaMixin, WatchdogContextMixin)
                 goto_body["new_tab"] = True
             if tab_id:
                 goto_body["tab_id"] = tab_id
-            res = await self.docker_mgr.sandbox_rpc("POST", "browser/goto", json_body=goto_body)
-            if bool(args.get("auto_solve_captcha", False)) and isinstance(res, dict) and res.get("human_verification_required"):
-                res = await self._auto_resolve_page_challenge(run, sid, bid, res)
-            landed_url = (str(res.get("url") or "") if isinstance(res, dict) else "") or str(args.get("url") or "")
-            res_tid, res_open_tids = self._extract_tab_context(res)
-            can_clear_goto = (not new_tab) and (not tab_id or bool(res_tid))
-            await self._schedule_browser_preview(
-                run,
-                sid,
-                bid,
-                action=(
-                    f"新标签页打开 {self._safe_action_url(landed_url, run)}"
-                    if new_tab
-                    else f"打开页面 {self._safe_action_url(landed_url, run)}"
-                ),
-                url_hint=landed_url,
-                is_navigation=can_clear_goto,
-                allow_taint_clear=can_clear_goto,
-                active_tab_id=res_tid,
-                open_tab_ids=res_open_tids,
-            )
-            return _scrub_cvv_values(res, page_cvvs) if page_cvvs else res
+            req_url = str(args.get("url") or "")
+            self._emit_browser_action(run, bid, "browser_goto", "正在打开页面", active=True, url=req_url)
+            landed_url = req_url
+            landed_title = ""
+            try:
+                res = await self.docker_mgr.sandbox_rpc("POST", "browser/goto", json_body=goto_body)
+                if bool(args.get("auto_solve_captcha", False)) and isinstance(res, dict) and res.get("human_verification_required"):
+                    res = await self._auto_resolve_page_challenge(run, sid, bid, res)
+                landed_url = (str(res.get("url") or "") if isinstance(res, dict) else "") or req_url
+                landed_title = str(res.get("title") or "") if isinstance(res, dict) else ""
+                res_tid, res_open_tids = self._extract_tab_context(res)
+                can_clear_goto = (not new_tab) and (not tab_id or bool(res_tid))
+                await self._schedule_browser_preview(
+                    run,
+                    sid,
+                    bid,
+                    action=(
+                        f"新标签页打开 {self._safe_action_url(landed_url, run)}"
+                        if new_tab
+                        else f"打开页面 {self._safe_action_url(landed_url, run)}"
+                    ),
+                    url_hint=landed_url,
+                    is_navigation=can_clear_goto,
+                    allow_taint_clear=can_clear_goto,
+                    active_tab_id=res_tid,
+                    open_tab_ids=res_open_tids,
+                )
+                return _scrub_cvv_values(res, page_cvvs) if page_cvvs else res
+            finally:
+                self._emit_browser_action(
+                    run, bid, "browser_goto", "正在打开页面", active=False, url=landed_url, title=landed_title
+                )
 
         if name == "browser_new_tab":
             page_cvvs = self._get_all_cvv_scrubbers((run.run_id, bid))
@@ -6251,20 +6551,30 @@ class AgentOrchestrator(BrowserPreviewMixin, CaptchaMixin, WatchdogContextMixin)
 
         if name == "browser_click":
             page_cvvs = self._get_all_cvv_scrubbers((run.run_id, bid))
-            res = await self.docker_mgr.sandbox_rpc(
-                "POST", "browser/click", json_body={"session_id": sid, "target": args["target"]}
-            )
-            res_tid, res_open_tids = self._extract_tab_context(res)
-            await self._schedule_browser_preview(
-                run,
-                sid,
-                bid,
-                action=f"点击页面元素 {str(args.get('target') or '')[:48]}",
-                url_hint=str(res.get("url") or "") if isinstance(res, dict) else "",
-                active_tab_id=res_tid,
-                open_tab_ids=res_open_tids,
-            )
-            return _scrub_cvv_values(res, page_cvvs) if page_cvvs else res
+            self._emit_browser_action(run, bid, "browser_click", "正在点击元素", active=True)
+            click_url = ""
+            click_title = ""
+            try:
+                res = await self.docker_mgr.sandbox_rpc(
+                    "POST", "browser/click", json_body={"session_id": sid, "target": args["target"]}
+                )
+                click_url = str(res.get("url") or "") if isinstance(res, dict) else ""
+                click_title = str(res.get("title") or "") if isinstance(res, dict) else ""
+                res_tid, res_open_tids = self._extract_tab_context(res)
+                await self._schedule_browser_preview(
+                    run,
+                    sid,
+                    bid,
+                    action=f"点击页面元素 {str(args.get('target') or '')[:48]}",
+                    url_hint=click_url,
+                    active_tab_id=res_tid,
+                    open_tab_ids=res_open_tids,
+                )
+                return _scrub_cvv_values(res, page_cvvs) if page_cvvs else res
+            finally:
+                self._emit_browser_action(
+                    run, bid, "browser_click", "正在点击元素", active=False, url=click_url, title=click_title
+                )
 
         if name == "browser_drag":
             page_cvvs = self._get_all_cvv_scrubbers((run.run_id, bid))
@@ -6296,23 +6606,34 @@ class AgentOrchestrator(BrowserPreviewMixin, CaptchaMixin, WatchdogContextMixin)
                 if not math.isfinite(fval):
                     return {"ok": False, "error": f"{key} 不能是 NaN 或 Infinity", "error_kind": "fatal", "retryable": False}
                 body[key] = fval
-            res = await self.docker_mgr.sandbox_rpc("POST", "browser/drag", json_body=body)
-            res_tid, res_open_tids = self._extract_tab_context(res)
-            await self._schedule_browser_preview(
-                run,
-                sid,
-                bid,
-                action="拖拽页面元素",
-                url_hint=str(res.get("url") or "") if isinstance(res, dict) else "",
-                active_tab_id=res_tid,
-                open_tab_ids=res_open_tids,
-            )
-            return _scrub_cvv_values(res, page_cvvs) if page_cvvs else res
+            self._emit_browser_action(run, bid, "browser_drag", "正在拖拽滑块", active=True)
+            drag_url = ""
+            drag_title = ""
+            try:
+                res = await self.docker_mgr.sandbox_rpc("POST", "browser/drag", json_body=body)
+                drag_url = str(res.get("url") or "") if isinstance(res, dict) else ""
+                drag_title = str(res.get("title") or "") if isinstance(res, dict) else ""
+                res_tid, res_open_tids = self._extract_tab_context(res)
+                await self._schedule_browser_preview(
+                    run,
+                    sid,
+                    bid,
+                    action="拖拽页面元素",
+                    url_hint=drag_url,
+                    active_tab_id=res_tid,
+                    open_tab_ids=res_open_tids,
+                )
+                return _scrub_cvv_values(res, page_cvvs) if page_cvvs else res
+            finally:
+                self._emit_browser_action(
+                    run, bid, "browser_drag", "正在拖拽滑块", active=False, url=drag_url, title=drag_title
+                )
 
         if name == "browser_type":
             type_key = (run.run_id, bid)
             self._cancel_preview_task(type_key)
             target_str = str(args.get("target") or "")
+            typed_text = str(args.get("text") or "")
             prev_frame = self._browser_frames.get(type_key)
             self._sync_legacy_taint_into_tabs(type_key)
             # Block concurrent `?refresh=1` screenshots for the entire duration of `browser/type`,
@@ -6321,7 +6642,13 @@ class AgentOrchestrator(BrowserPreviewMixin, CaptchaMixin, WatchdogContextMixin)
             self._browser_type_inflight[type_key] = self._browser_type_inflight.get(type_key, 0) + 1
             self._browser_taint_gen[type_key] = self._browser_taint_gen.get(type_key, 0) + 1
             had_unknown_taint_before = "" in (self._browser_tab_taint.get(type_key) or {})
-            pre_tainted = had_vault_handle or self._is_sensitive_type_target(target_str, None)
+            is_sensitive_input = (
+                had_vault_handle
+                or self._is_sensitive_type_target(target_str, None)
+                or self._is_sensitive_target_ctx(target_ctx)
+                or self._is_sensitive_typed_value(run, typed_text)
+            )
+            pre_tainted = is_sensitive_input
             if pre_tainted:
                 self._browser_tab_taint.setdefault(type_key, {})[""] = ""
             if cvv_used_pairs:
@@ -6337,6 +6664,9 @@ class AgentOrchestrator(BrowserPreviewMixin, CaptchaMixin, WatchdogContextMixin)
             if pre_tainted or cvv_used_pairs:
                 self._sync_browser_taint_mirrors(type_key)
             active_cvvs = self._get_all_cvv_scrubbers(type_key)
+            self._emit_browser_action(run, bid, "browser_type", "正在输入内容", active=True)
+            type_res_url = ""
+            type_res_title = ""
             try:
                 try:
                     res = await self.docker_mgr.sandbox_rpc(
@@ -6349,6 +6679,7 @@ class AgentOrchestrator(BrowserPreviewMixin, CaptchaMixin, WatchdogContextMixin)
                             "clear": bool(args.get("clear", True)),
                             "sequential": True,
                             "press_enter": bool(args.get("press_enter", False)),
+                            "skip_overlay": is_sensitive_input,
                         },
                     )
                 except Exception as exc:
@@ -6368,6 +6699,8 @@ class AgentOrchestrator(BrowserPreviewMixin, CaptchaMixin, WatchdogContextMixin)
                 prev_frame = self._browser_frames.get(type_key)
                 is_sensitive_target = self._is_sensitive_type_target(target_str, res)
                 res_url = str(res.get("url") or "") if isinstance(res, dict) else ""
+                type_res_url = res_url
+                type_res_title = str(res.get("title") or "") if isinstance(res, dict) else ""
                 res_tid, res_open_tids = self._extract_tab_context(res)
                 cur_url = res_url or str((prev_frame or {}).get("url") or "")
                 self._prune_closed_tab_taint(type_key, res_open_tids)
@@ -6384,14 +6717,14 @@ class AgentOrchestrator(BrowserPreviewMixin, CaptchaMixin, WatchdogContextMixin)
                         if pair not in dst_list:
                             dst_list.append(pair)
                     tab_cvv_map[res_tid] = dst_list[-8:]
-                if had_vault_handle or is_sensitive_target:
+                if is_sensitive_input or is_sensitive_target:
                     self._browser_taint_gen[type_key] = self._browser_taint_gen.get(type_key, 0) + 1
                     tab_taint_map = self._browser_tab_taint.setdefault(type_key, {})
                     if res_tid and pre_tainted and not had_unknown_taint_before:
                         tab_taint_map.pop("", None)
                     # Refine taint only from `res["url"]`; never downgrade fail-closed `""` to stale `prev_frame["url"]`.
                     tab_taint_map[res_tid or ""] = self._url_origin_path(res_url)
-                if had_vault_handle or is_sensitive_target or cvv_used_pairs:
+                if is_sensitive_input or is_sensitive_target or cvv_used_pairs:
                     self._sync_browser_taint_mirrors(type_key)
                 active_cvvs = self._get_all_cvv_scrubbers(type_key)
                 if prev_frame is not None:
@@ -6415,40 +6748,384 @@ class AgentOrchestrator(BrowserPreviewMixin, CaptchaMixin, WatchdogContextMixin)
                     self._browser_type_inflight.pop(type_key, None)
                 else:
                     self._browser_type_inflight[type_key] = cur_cnt - 1
+                self._emit_browser_action(
+                    run, bid, "browser_type", "正在输入内容", active=False, url=type_res_url, title=type_res_title
+                )
 
         if name == "browser_press_key":
             page_cvvs = self._get_all_cvv_scrubbers((run.run_id, bid))
-            res = await self.docker_mgr.sandbox_rpc(
-                "POST", "browser/press", json_body={"session_id": sid, "key": args["key"]}
-            )
-            res_tid, res_open_tids = self._extract_tab_context(res)
-            await self._schedule_browser_preview(
-                run,
-                sid,
-                bid,
-                action=f"发送按键 {str(args.get('key') or '')[:24]}",
-                url_hint=str(res.get("url") or "") if isinstance(res, dict) else "",
-                active_tab_id=res_tid,
-                open_tab_ids=res_open_tids,
-            )
-            return _scrub_cvv_values(res, page_cvvs) if page_cvvs else res
+            self._emit_browser_action(run, bid, "browser_press_key", "正在发送按键", active=True)
+            press_url = ""
+            press_title = ""
+            try:
+                res = await self.docker_mgr.sandbox_rpc(
+                    "POST", "browser/press", json_body={"session_id": sid, "key": args["key"]}
+                )
+                press_url = str(res.get("url") or "") if isinstance(res, dict) else ""
+                press_title = str(res.get("title") or "") if isinstance(res, dict) else ""
+                res_tid, res_open_tids = self._extract_tab_context(res)
+                await self._schedule_browser_preview(
+                    run,
+                    sid,
+                    bid,
+                    action=f"发送按键 {str(args.get('key') or '')[:24]}",
+                    url_hint=press_url,
+                    active_tab_id=res_tid,
+                    open_tab_ids=res_open_tids,
+                )
+                return _scrub_cvv_values(res, page_cvvs) if page_cvvs else res
+            finally:
+                self._emit_browser_action(
+                    run, bid, "browser_press_key", "正在发送按键", active=False, url=press_url, title=press_title
+                )
 
         if name == "browser_scroll":
             page_cvvs = self._get_all_cvv_scrubbers((run.run_id, bid))
-            res = await self.docker_mgr.sandbox_rpc(
-                "POST", "browser/scroll", json_body={"session_id": sid, "delta_y": int(args.get("delta_y", 500))}
-            )
-            res_tid, res_open_tids = self._extract_tab_context(res)
-            await self._schedule_browser_preview(
-                run,
-                sid,
-                bid,
-                action="滚动浏览页面",
-                url_hint=str(res.get("url") or "") if isinstance(res, dict) else "",
-                active_tab_id=res_tid,
-                open_tab_ids=res_open_tids,
-            )
-            return _scrub_cvv_values(res, page_cvvs) if page_cvvs else res
+            self._emit_browser_action(run, bid, "browser_scroll", "正在滚动页面", active=True)
+            scroll_url = ""
+            scroll_title = ""
+            try:
+                res = await self.docker_mgr.sandbox_rpc(
+                    "POST", "browser/scroll", json_body={"session_id": sid, "delta_y": int(args.get("delta_y", 500))}
+                )
+                scroll_url = str(res.get("url") or "") if isinstance(res, dict) else ""
+                scroll_title = str(res.get("title") or "") if isinstance(res, dict) else ""
+                res_tid, res_open_tids = self._extract_tab_context(res)
+                await self._schedule_browser_preview(
+                    run,
+                    sid,
+                    bid,
+                    action="滚动浏览页面",
+                    url_hint=scroll_url,
+                    active_tab_id=res_tid,
+                    open_tab_ids=res_open_tids,
+                )
+                return _scrub_cvv_values(res, page_cvvs) if page_cvvs else res
+            finally:
+                self._emit_browser_action(
+                    run, bid, "browser_scroll", "正在滚动页面", active=False, url=scroll_url, title=scroll_title
+                )
+
+        if name == "browser_act_batch":
+            raw_steps = args.get("steps")
+            if not isinstance(raw_steps, list) or not raw_steps:
+                return {
+                    "ok": False,
+                    "error": "steps 必须是包含 1~10 个操作步骤的非空数组",
+                    "error_kind": "fatal",
+                    "retryable": False,
+                }
+            if len(raw_steps) > 10:
+                return {
+                    "ok": False,
+                    "error": "browser_act_batch 单次最多执行 10 个步骤，请拆分批次",
+                    "error_kind": "fatal",
+                    "retryable": False,
+                }
+            valid_actions = {"click", "type", "press_key", "scroll", "wait"}
+            handle_use_counts: dict[str, int] = {}
+            for idx, raw_step in enumerate(raw_steps):
+                if not isinstance(raw_step, dict):
+                    return {
+                        "ok": False,
+                        "error": f"第 {idx + 1} 步必须是 JSON 对象",
+                        "error_kind": "fatal",
+                        "retryable": False,
+                    }
+                act = str(raw_step.get("action") or "").strip().lower()
+                if act not in valid_actions:
+                    return {
+                        "ok": False,
+                        "error": f"第 {idx + 1} 步的 action `{act}` 不受支持（仅支持 click/type/press_key/scroll/wait）",
+                        "error_kind": "fatal",
+                        "retryable": False,
+                    }
+                if act != "type":
+                    if _find_vault_handles(raw_step):
+                        return {
+                            "ok": False,
+                            "error": f"安全策略禁止在 browser_act_batch 第 {idx + 1} 步（{act}）中使用保险库密钥句柄，仅 type 步骤的 text 允许使用。",
+                            "error_kind": "vault_field_not_allowed",
+                            "retryable": False,
+                        }
+                else:
+                    for k, v in raw_step.items():
+                        if k != "text" and _find_vault_handles(v):
+                            return {
+                                "ok": False,
+                                "error": f"安全策略禁止在 browser_act_batch 第 {idx + 1} 步的参数 {k} 中使用保险库密钥句柄，仅允许在 text 中使用。",
+                                "error_kind": "vault_field_not_allowed",
+                                "retryable": False,
+                            }
+                    for h in _find_vault_handles(raw_step.get("text")):
+                        handle_use_counts[h] = handle_use_counts.get(h, 0) + 1
+                if act in ("click", "type") and not str(raw_step.get("target") or "").strip():
+                    return {
+                        "ok": False,
+                        "error": f"第 {idx + 1} 步（{act}）缺少 target",
+                        "error_kind": "fatal",
+                        "retryable": False,
+                    }
+                if act == "type" and raw_step.get("text") is None:
+                    return {
+                        "ok": False,
+                        "error": f"第 {idx + 1} 步（type）缺少 text",
+                        "error_kind": "fatal",
+                        "retryable": False,
+                    }
+                if act == "press_key" and not str(raw_step.get("key") or "").strip():
+                    return {
+                        "ok": False,
+                        "error": f"第 {idx + 1} 步（press_key）缺少 key",
+                        "error_kind": "fatal",
+                        "retryable": False,
+                    }
+                if act == "scroll" and raw_step.get("delta_y") is not None:
+                    dy = raw_step.get("delta_y")
+                    if isinstance(dy, bool):
+                        return {"ok": False, "error": f"第 {idx + 1} 步 delta_y 不能是布尔值", "error_kind": "fatal", "retryable": False}
+                    try:
+                        int(dy)
+                    except (TypeError, ValueError, OverflowError):
+                        return {"ok": False, "error": f"第 {idx + 1} 步 delta_y 必须是整数", "error_kind": "fatal", "retryable": False}
+                if act == "wait" and raw_step.get("ms") is not None:
+                    ms_raw = raw_step.get("ms")
+                    if isinstance(ms_raw, bool):
+                        return {"ok": False, "error": f"第 {idx + 1} 步 ms 不能是布尔值", "error_kind": "fatal", "retryable": False}
+                    try:
+                        int(ms_raw)
+                    except (TypeError, ValueError, OverflowError):
+                        return {"ok": False, "error": f"第 {idx + 1} 步 ms 必须是整数", "error_kind": "fatal", "retryable": False}
+
+            # Verify all vault handles in the batch BEFORE consuming any single-use grant.
+            for handle, needed in handle_use_counts.items():
+                grant = run.vault_handles.get(handle)
+                expired = (
+                    grant is None
+                    or (grant.scope != "session" and grant.turn_id != run.turn_seq)
+                    or (grant.remaining_uses is not None and grant.remaining_uses < needed)
+                )
+                if expired:
+                    if grant is not None and (
+                        (grant.scope != "session" and grant.turn_id != run.turn_seq)
+                        or (grant.remaining_uses is not None and grant.remaining_uses <= 0)
+                    ):
+                        run.vault_handles.pop(handle, None)
+                    renew_tool = "vault_card_cvv" if handle.endswith(".cvv}}") else "vault_reference"
+                    return {
+                        "ok": False,
+                        "error": f"密钥句柄 {handle} 未授权、剩余次数不足或已跨轮失效，请重新调用 {renew_tool} 申请审批授权。",
+                        "error_kind": "vault_handle_expired",
+                        "retryable": False,
+                    }
+
+            resolved_steps: list[dict[str, Any]] = []
+            skip_overlay_steps: set[int] = set()
+            batch_cvv_pairs: list[tuple[str, str]] = []
+            batch_had_vault_handle = False
+            batch_has_type_step = False
+            batch_pre_tainted = False
+            vault_typed_targets: list[str] = []
+            all_typed_targets: list[str] = []
+
+            for idx, raw_step in enumerate(raw_steps):
+                act = str(raw_step.get("action") or "").strip().lower()
+                if act == "click":
+                    resolved_steps.append({"action": "click", "target": str(raw_step["target"])})
+                elif act == "press_key":
+                    resolved_steps.append({"action": "press_key", "key": str(raw_step["key"])})
+                elif act == "scroll":
+                    dy_raw = raw_step.get("delta_y")
+                    resolved_steps.append(
+                        {"action": "scroll", "delta_y": int(dy_raw) if dy_raw is not None else 500}
+                    )
+                elif act == "wait":
+                    ms_raw = raw_step.get("ms")
+                    ms_val = max(50, min(int(ms_raw) if ms_raw is not None else 500, 5000))
+                    resolved_steps.append({"action": "wait", "ms": ms_val})
+                elif act == "type":
+                    batch_has_type_step = True
+                    st_target = str(raw_step["target"])
+                    raw_text = str(raw_step["text"])
+                    all_typed_targets.append(st_target)
+                    step_had_vault = bool(_find_vault_handles(raw_text))
+                    step_args: dict[str, Any] = {"target": st_target, "text": raw_text}
+                    if step_had_vault:
+                        step_args, step_vault_err, step_cvvs = self._resolve_vault_handles_for_tool(
+                            run, "browser_type", step_args
+                        )
+                        if step_vault_err is not None:
+                            return step_vault_err
+                        batch_had_vault_handle = True
+                        vault_typed_targets.append(st_target)
+                        for pair in step_cvvs:
+                            if pair not in batch_cvv_pairs:
+                                batch_cvv_pairs.append(pair)
+                    step_target_ctx = self._get_watchdog_page_context(run.run_id, bid, target=st_target)
+                    pre_restore_text = str(step_args["text"])
+                    step_args = self.watchdog.restore_tool_args(
+                        "browser_type",
+                        step_args,
+                        scope=run.watchdog_scope,
+                        run_id=run.run_id,
+                        target_context=step_target_ctx,
+                    )
+                    final_text = str(step_args["text"])
+                    step_is_sensitive = (
+                        step_had_vault
+                        or self._is_sensitive_type_target(st_target, None)
+                        or self._is_sensitive_target_ctx(step_target_ctx)
+                        or self._is_sensitive_typed_value(run, final_text)
+                        or (final_text != pre_restore_text and "[OTP_" in pre_restore_text)
+                    )
+                    if step_is_sensitive:
+                        skip_overlay_steps.add(idx)
+                        batch_pre_tainted = True
+                    resolved_steps.append(
+                        {
+                            "action": "type",
+                            "target": st_target,
+                            "text": final_text,
+                            "clear": bool(raw_step.get("clear", True)),
+                            "press_enter": bool(raw_step.get("press_enter", False)),
+                        }
+                    )
+
+            batch_key = (run.run_id, bid)
+            taint_tracked = batch_has_type_step or batch_pre_tainted or bool(batch_cvv_pairs)
+            had_unknown_taint_before = False
+            if taint_tracked:
+                self._cancel_preview_task(batch_key)
+                self._sync_legacy_taint_into_tabs(batch_key)
+                self._browser_type_inflight[batch_key] = self._browser_type_inflight.get(batch_key, 0) + 1
+                self._browser_taint_gen[batch_key] = self._browser_taint_gen.get(batch_key, 0) + 1
+                had_unknown_taint_before = "" in (self._browser_tab_taint.get(batch_key) or {})
+                if batch_pre_tainted:
+                    self._browser_tab_taint.setdefault(batch_key, {})[""] = ""
+                if batch_cvv_pairs:
+                    cur_tmp_cvvs = list(self._browser_tab_cvv_scrubbers.setdefault(batch_key, {}).get("") or [])
+                    cur_sess_cvvs = list(self._browser_session_cvvs.get(batch_key) or [])
+                    for pair in batch_cvv_pairs:
+                        if pair not in cur_tmp_cvvs:
+                            cur_tmp_cvvs.append(pair)
+                        if pair not in cur_sess_cvvs:
+                            cur_sess_cvvs.append(pair)
+                    self._browser_tab_cvv_scrubbers[batch_key][""] = cur_tmp_cvvs[-8:]
+                    self._browser_session_cvvs[batch_key] = cur_sess_cvvs[-16:]
+                if batch_pre_tainted or batch_cvv_pairs:
+                    self._sync_browser_taint_mirrors(batch_key)
+
+            active_cvvs = self._get_all_cvv_scrubbers(batch_key)
+            self._emit_browser_action(run, bid, "browser_act_batch", "正在批量操作页面", active=True)
+            batch_res_url = ""
+            batch_res_title = ""
+            batch_res_tid = ""
+            batch_res_open_tids: set[str] | None = None
+            is_any_sensitive = batch_had_vault_handle or batch_pre_tainted
+            res: Any = None
+            try:
+                try:
+                    res = await self.docker_mgr.sandbox_rpc(
+                        "POST",
+                        "browser/act-batch",
+                        json_body={
+                            "session_id": sid,
+                            "steps": resolved_steps,
+                            "skip_overlay_steps": sorted(skip_overlay_steps),
+                        },
+                    )
+                except Exception as exc:
+                    if run.stop_requested:
+                        raise asyncio.CancelledError() from exc
+                    if not active_cvvs and not batch_had_vault_handle and not batch_pre_tainted:
+                        raise
+                    err_out = self._classify_tool_error(name, exc)
+                    if active_cvvs:
+                        err_out = _scrub_cvv_values(err_out, active_cvvs)
+                    red_pairs = self._collect_redaction_pairs(run)
+                    if red_pairs:
+                        err_out = redact_secret_values(err_out, red_pairs)
+                    return err_out
+
+                prev_frame = self._browser_frames.get(batch_key)
+                post_sensitive_target = any(
+                    self._is_sensitive_type_target(t, res) for t in all_typed_targets
+                )
+                is_any_sensitive = is_any_sensitive or post_sensitive_target
+                batch_res_url = str(res.get("url") or "") if isinstance(res, dict) else ""
+                batch_res_title = str(res.get("title") or "") if isinstance(res, dict) else ""
+                batch_res_tid, batch_res_open_tids = self._extract_tab_context(res)
+                cur_url = batch_res_url or str((prev_frame or {}).get("url") or "")
+                self._prune_closed_tab_taint(batch_key, batch_res_open_tids)
+                if batch_cvv_pairs and batch_res_tid:
+                    tab_cvv_map = self._browser_tab_cvv_scrubbers.setdefault(batch_key, {})
+                    tmp_list = tab_cvv_map.get("") or []
+                    rem_tmp = [p for p in tmp_list if p not in batch_cvv_pairs]
+                    if rem_tmp:
+                        tab_cvv_map[""] = rem_tmp
+                    else:
+                        tab_cvv_map.pop("", None)
+                    dst_list = list(tab_cvv_map.get(batch_res_tid) or [])
+                    for pair in batch_cvv_pairs:
+                        if pair not in dst_list:
+                            dst_list.append(pair)
+                    tab_cvv_map[batch_res_tid] = dst_list[-8:]
+                if is_any_sensitive:
+                    self._browser_taint_gen[batch_key] = self._browser_taint_gen.get(batch_key, 0) + 1
+                    tab_taint_map = self._browser_tab_taint.setdefault(batch_key, {})
+                    if batch_res_tid and batch_pre_tainted and not had_unknown_taint_before:
+                        tab_taint_map.pop("", None)
+                    tab_taint_map[batch_res_tid or ""] = self._url_origin_path(batch_res_url)
+                if is_any_sensitive or batch_cvv_pairs:
+                    self._sync_browser_taint_mirrors(batch_key)
+                active_cvvs = self._get_all_cvv_scrubbers(batch_key)
+                if is_any_sensitive and prev_frame is not None:
+                    self._store_browser_frame(
+                        run.run_id,
+                        bid,
+                        raw_bytes=bytes(prev_frame.get("bytes") or b""),
+                        url=cur_url or str(prev_frame.get("url") or ""),
+                        title=str(prev_frame.get("title") or ""),
+                        action=f"批量操作页面（{len(resolved_steps)} 步）",
+                        active=True,
+                    )
+                for vt in vault_typed_targets:
+                    res = _mask_typed_snapshot_target(res, vt)
+                if active_cvvs:
+                    res = _scrub_cvv_values(res, active_cvvs)
+                if is_any_sensitive:
+                    red_pairs = self._collect_redaction_pairs(run)
+                    if red_pairs:
+                        res = redact_secret_values(res, red_pairs)
+            finally:
+                if taint_tracked:
+                    cur_cnt = self._browser_type_inflight.get(batch_key, 0)
+                    if cur_cnt <= 1:
+                        self._browser_type_inflight.pop(batch_key, None)
+                    else:
+                        self._browser_type_inflight[batch_key] = cur_cnt - 1
+                self._emit_browser_action(
+                    run,
+                    bid,
+                    "browser_act_batch",
+                    "正在批量操作页面",
+                    active=False,
+                    url=batch_res_url,
+                    title=batch_res_title,
+                )
+
+            if not is_any_sensitive:
+                await self._schedule_browser_preview(
+                    run,
+                    sid,
+                    bid,
+                    action=f"批量操作页面（{len(resolved_steps)} 步）",
+                    url_hint=batch_res_url,
+                    is_navigation=bool(isinstance(res, dict) and res.get("stopped_reason") == "navigated"),
+                    active_tab_id=batch_res_tid,
+                    open_tab_ids=batch_res_open_tids,
+                )
+            return res
 
         if name == "browser_export_artifacts":
             return await self.docker_mgr.sandbox_rpc(
@@ -6541,10 +7218,18 @@ class AgentOrchestrator(BrowserPreviewMixin, CaptchaMixin, WatchdogContextMixin)
             )
 
         if name == "vision_solve_captcha":
-            return await self._vision_solve_captcha(run, sid, args)
+            self._emit_browser_action(run, bid, "vision_solve_captcha", "正在处理人机验证", active=True)
+            try:
+                return await self._vision_solve_captcha(run, sid, args)
+            finally:
+                self._emit_browser_action(run, bid, "vision_solve_captcha", "正在处理人机验证", active=False)
 
         if name == "captcha_driver":
-            return await self._captcha_driver(run, sid, args)
+            self._emit_browser_action(run, bid, "captcha_driver", "正在处理人机验证", active=True)
+            try:
+                return await self._captcha_driver(run, sid, args)
+            finally:
+                self._emit_browser_action(run, bid, "captcha_driver", "正在处理人机验证", active=False)
 
         if name == "captcha_solve_external":
             return await self._captcha_solve_external(run, sid, args)

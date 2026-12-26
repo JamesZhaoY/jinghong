@@ -718,6 +718,13 @@ def evaluate_fingerprint_diagnostics(
                 f"浏览器实际窗口 outer={obs_ow}x{obs_oh} 与目标窗口 {expected_window[0]}x{expected_window[1]} 偏差较大。"
             )
             mismatches.append("window")
+    obs_iw = int(obs.get("inner_width") or 0)
+    obs_ih = int(obs.get("inner_height") or 0)
+    if (obs_ow > 0 and obs_iw > obs_ow) or (obs_oh > 0 and obs_ih > obs_oh):
+        warnings.append(
+            f"浏览器实际视口 inner={obs_iw}x{obs_ih} 大于窗口 outer={obs_ow}x{obs_oh}（可能存在窗口/全屏尺寸错配）。"
+        )
+        mismatches.append("window_inner_exceeds_outer")
 
     obs_dpr = float(obs.get("device_pixel_ratio") or 0.0)
     if obs_dpr > 0 and abs(obs_dpr - float(expected_dpr)) > 0.05:

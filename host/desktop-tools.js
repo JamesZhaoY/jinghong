@@ -1,10 +1,17 @@
-import { mountClipboard } from './desktop-clipboard.mjs';
+import { mountClipboard } from './desktop-clipboard.mjs?v=2';
 
 // Desktop tools live inside the viewer, including when it is opened standalone.
-export function mountTools(getRfb) {
-  const focusDesktop = () => getRfb()?.focus();
+export function mountTools(getRfb, opts = {}) {
+  const embedded = Boolean(opts && opts.embedded);
+  const onClipboardChange = typeof opts?.onClipboardChange === 'function' ? opts.onClipboardChange : null;
+  let viewOnly = false;
+  const focusDesktop = () => {
+    const rfb = getRfb();
+    if (rfb && !viewOnly && !rfb.viewOnly) rfb.focus?.();
+  };
   const root = document.createElement('div');
   root.id = 'desktop-tools';
+  if (embedded) root.dataset.embedded = '1';
   root.innerHTML = `
     <style>
       #desktop-tools {
@@ -53,6 +60,7 @@ export function mountTools(getRfb) {
       #desktop-tools .size { position:absolute; right:0; top:0; width:22px; height:22px; cursor:nesw-resize;
         touch-action:none; color:var(--muted); user-select:none; display:grid; place-items:center }
       #desktop-tools .below .size { top:auto; bottom:0; transform:scaleY(-1); cursor:nwse-resize }
+      #desktop-tools[data-embedded="1"] .below .size { left:0; right:auto; top:auto; bottom:0; transform:scale(-1,-1); cursor:nesw-resize }
     </style>
     <nav aria-label="沙箱工具">
       <button class="grip" title="拖动工具栏，双击复位" aria-label="移动工具栏，方向键移动，回车复位">
@@ -73,8 +81,9 @@ export function mountTools(getRfb) {
   if (parentTheme) new MutationObserver(syncTheme).observe(parentTheme, { attributes:true, attributeFilter:['data-theme'] });
   syncTheme();
   const nav = root.querySelector('nav');
+  if (embedded) nav.style.display = 'none';
   const grip = nav.querySelector('.grip');
-  let position, drag, active;
+  let position, drag, active, clipboardEntry;
   const clamp = (v, max) => Math.max(8, Math.min(v, max - 8));
 
   function moveToolbar(x, y) {
@@ -84,6 +93,23 @@ export function mountTools(getRfb) {
   }
 
   function layout() {
+    if (embedded) {
+      root.dataset.edge = 'top';
+      root.style.left = '0px';
+      root.style.top = '0px';
+      root.style.bottom = '';
+      if (!active) return;
+      const panel = active.panel;
+      panel.classList.add('below');
+      const top = 12;
+      panel.style.maxHeight = Math.max(0, innerHeight - top - 16) + 'px';
+      panel.style.setProperty('--space', panel.style.maxHeight);
+      const parsedW = parseFloat(panel.style.width);
+      const panelW = Number.isFinite(parsedW) && parsedW > 0 ? parsedW : (panel.offsetWidth || 340);
+      panel.style.left = clamp(innerWidth - panelW - 12, innerWidth - panelW) + 'px';
+      panel.style.top = top + 'px';
+      return;
+    }
     const edge = position?.edge ?? 'bottom';
     root.dataset.edge = edge;
     const w = nav.offsetWidth, h = nav.offsetHeight;
@@ -121,30 +147,45 @@ export function mountTools(getRfb) {
   };
   function close() {
     if (!active) return;
+    const wasClipboard = Boolean(clipboardEntry && active.button === clipboardEntry.button);
     active.button.setAttribute('aria-expanded', 'false');
     active.controller.abort();
     active.panel.remove();
     active = null;
+    if (wasClipboard) onClipboardChange?.(false);
   }
-  function addTool(label, icon, render) {
+  function openOrToggle(button, label, render) {
+    const toggleOff = active?.button === button;
+    close();
+    if (toggleOff) {
+      focusDesktop();
+      return false;
+    }
+    const panel = document.createElement('section');
+    panel.setAttribute('aria-label', label);
+    const controller = new AbortController();
+    active = { button, panel, controller };
+    button.setAttribute('aria-expanded', 'true');
+    root.append(panel);
+    render({ panel, signal:controller.signal, layout, dismiss:() => { close(); focusDesktop(); } });
+    layout();
+    if (clipboardEntry && button === clipboardEntry.button) onClipboardChange?.(true);
+    return true;
+  }
+  function addTool(specOrLabel, iconArg, renderArg) {
+    const spec = typeof specOrLabel === 'object' && specOrLabel !== null
+      ? specOrLabel
+      : { id: '', label: specOrLabel, icon: iconArg, render: renderArg };
+    const { id = '', label, icon, render } = spec;
     const button = document.createElement('button');
     button.innerHTML = icon;
     button.append(label);
     button.setAttribute('aria-expanded', 'false');
+    if (id) button.dataset.toolId = id;
     nav.append(button);
-    button.onclick = () => {
-      const toggleOff = active?.button === button;
-      close();
-      if (toggleOff) return focusDesktop();
-      const panel = document.createElement('section');
-      panel.setAttribute('aria-label', label);
-      const controller = new AbortController();
-      active = { button, panel, controller };
-      button.setAttribute('aria-expanded', 'true');
-      root.append(panel);
-      render({ panel, signal:controller.signal, layout, dismiss:() => { close(); focusDesktop(); } });
-      layout();
-    };
+    const entry = { id, button, label, render };
+    if (id === 'clipboard' || (!id && label === '剪贴板')) clipboardEntry = entry;
+    button.onclick = () => openOrToggle(button, label, render);
     return button;
   }
   const clipboard = mountClipboard({ root, getRfb, addTool });
@@ -157,10 +198,32 @@ export function mountTools(getRfb) {
   document.addEventListener('pointerdown', e => { if (!root.contains(e.target)) close(); });
   window.addEventListener('resize', layout);
   root.hidden = true;
-  return { setConnected(connected) {
-    clipboard.cancel();
-    if (!connected) close();
-    root.hidden = !connected;
-    layout();
-  }};
+  function isClipboardOpen() {
+    return Boolean(active && clipboardEntry && active.button === clipboardEntry.button);
+  }
+  function toggleClipboard() {
+    if (!clipboardEntry || root.hidden) {
+      if (active) close();
+      else onClipboardChange?.(false);
+      return false;
+    }
+    return openOrToggle(clipboardEntry.button, clipboardEntry.label, clipboardEntry.render);
+  }
+  function setViewOnly(flag) {
+    viewOnly = Boolean(flag);
+    clipboard.setViewOnly?.(viewOnly);
+    if (viewOnly) clipboard.cancel?.();
+  }
+  return {
+    setConnected(connected) {
+      clipboard.cancel();
+      clipboard.setViewOnly?.(viewOnly);
+      if (!connected) close();
+      root.hidden = !connected;
+      layout();
+    },
+    setViewOnly,
+    toggleClipboard,
+    isClipboardOpen,
+  };
 }

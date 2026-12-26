@@ -203,6 +203,7 @@ export interface HitlSpec {
   secret?: boolean;
   codeLength?: number;
   browserId?: string;
+  manualTakeover?: boolean;
 }
 
 export interface HitlResumePayload {

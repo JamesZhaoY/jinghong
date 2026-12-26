@@ -13,7 +13,7 @@ import sys
 import time
 from contextlib import asynccontextmanager
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 from fastapi import Depends, FastAPI, Header, HTTPException, Request, Response, WebSocket
 from fastapi.responses import StreamingResponse
@@ -242,6 +242,7 @@ class BrowserStartRequest(BaseModel):
     firefox_user_prefs: dict[str, Any] = Field(default_factory=dict)
     camou_config: dict[str, Any] = Field(default_factory=dict)
     fingerprint: dict[str, Any] = Field(default_factory=dict)
+    chromeless: bool | None = None
 
 
 class BrowserNetworkSearchRequest(BaseModel):
@@ -267,6 +268,18 @@ class BrowserGotoRequest(BaseModel):
     wait_until: str = "domcontentloaded"
     new_tab: bool = False
     tab_id: str = ""
+    require_running: bool = False
+
+
+class BrowserReloadRequest(BaseModel):
+    session_id: str = ""
+    wait_until: Literal["load", "domcontentloaded", "networkidle", "commit"] = "domcontentloaded"
+
+
+class BrowserActBatchRequest(BaseModel):
+    session_id: str = ""
+    steps: list[dict[str, Any]]
+    skip_overlay_steps: list[int] = Field(default_factory=list)
 
 
 class BrowserTabNewRequest(BaseModel):
@@ -338,6 +351,7 @@ class BrowserTypeRequest(BaseModel):
     clear: bool = True
     sequential: bool = True
     press_enter: bool = False
+    skip_overlay: bool = False
 
 
 class BrowserKeyRequest(BaseModel):
@@ -721,6 +735,7 @@ async def browser_start(req: BrowserStartRequest) -> dict[str, Any]:
                 firefox_user_prefs=req.firefox_user_prefs or None,
                 camou_config=req.camou_config or None,
                 fingerprint=req.fingerprint or None,
+                chromeless=req.chromeless,
             ),
             session_id=sid,
             run_id=task_id,
@@ -792,12 +807,21 @@ async def protocol_request(req: ProtocolHttpRequest) -> dict[str, Any]:
         raise HTTPException(status_code=500, detail=str(exc)) from exc
 
 
+def _require_running_browser_session(sid: str):
+    mgr = camoucat_pool.get_existing(sid)
+    if mgr is None or not mgr.status().get("running"):
+        raise HTTPException(status_code=400, detail="浏览器会话未启动，请先启动浏览器")
+    return mgr
+
+
 @app.post("/browser/goto", dependencies=[Depends(verify_token)])
 async def browser_goto(req: BrowserGotoRequest) -> dict[str, Any]:
     sid = normalize_session_key(req.session_id)
     run_id, _ = parse_session_key(sid)
     try:
-        if req.tab_id.strip() or req.new_tab:
+        if req.require_running:
+            mgr = _require_running_browser_session(sid)
+        elif req.tab_id.strip() or req.new_tab:
             mgr = camoucat_pool.get_existing(sid)
             if mgr is None or not mgr.status().get("running"):
                 raise HTTPException(
@@ -810,6 +834,54 @@ async def browser_goto(req: BrowserGotoRequest) -> dict[str, Any]:
             mgr.goto(req.url, wait_until=req.wait_until, new_tab=req.new_tab, tab_id=req.tab_id),
             session_id=sid,
             run_id=run_id,
+        )
+    except HTTPException:
+        raise
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=str(exc)) from exc
+
+
+@app.post("/browser/back", dependencies=[Depends(verify_token)])
+async def browser_back(req: BrowserSessionRequest | None = None) -> dict[str, Any]:
+    sid = normalize_session_key(req.session_id if req else "")
+    run_id, _ = parse_session_key(sid)
+    try:
+        mgr = _require_running_browser_session(sid)
+        return await _run_cancellable(mgr.go_back(), session_id=sid, run_id=run_id)
+    except HTTPException:
+        raise
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=str(exc)) from exc
+
+
+@app.post("/browser/forward", dependencies=[Depends(verify_token)])
+async def browser_forward(req: BrowserSessionRequest | None = None) -> dict[str, Any]:
+    sid = normalize_session_key(req.session_id if req else "")
+    run_id, _ = parse_session_key(sid)
+    try:
+        mgr = _require_running_browser_session(sid)
+        return await _run_cancellable(mgr.go_forward(), session_id=sid, run_id=run_id)
+    except HTTPException:
+        raise
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=str(exc)) from exc
+
+
+@app.post("/browser/reload", dependencies=[Depends(verify_token)])
+async def browser_reload(req: BrowserReloadRequest | None = None) -> dict[str, Any]:
+    sid = normalize_session_key(req.session_id if req else "")
+    run_id, _ = parse_session_key(sid)
+    wait_until = req.wait_until if req else "domcontentloaded"
+    try:
+        mgr = _require_running_browser_session(sid)
+        return await _run_cancellable(
+            mgr.reload(wait_until=wait_until), session_id=sid, run_id=run_id
         )
     except HTTPException:
         raise
@@ -1137,12 +1209,35 @@ async def browser_type(req: BrowserTypeRequest) -> dict[str, Any]:
                 clear=req.clear,
                 sequential=req.sequential,
                 press_enter=req.press_enter,
+                skip_overlay=req.skip_overlay,
             ),
             session_id=sid,
             run_id=run_id,
         )
     except HTTPException:
         raise
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=str(exc)) from exc
+
+
+@app.post("/browser/act-batch", dependencies=[Depends(verify_token)])
+async def browser_act_batch(req: BrowserActBatchRequest) -> dict[str, Any]:
+    sid = normalize_session_key(req.session_id)
+    run_id, _ = parse_session_key(sid)
+    try:
+        mgr = _require_running_browser_session(sid)
+        skip_set = {int(i) for i in (req.skip_overlay_steps or [])}
+        return await _run_cancellable(
+            mgr.act_batch(req.steps, skip_overlay_steps=skip_set),
+            session_id=sid,
+            run_id=run_id,
+        )
+    except HTTPException:
+        raise
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
     except Exception as exc:
         raise HTTPException(status_code=500, detail=str(exc)) from exc
 

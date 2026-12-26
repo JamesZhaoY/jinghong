@@ -265,6 +265,8 @@ class RemoteApprovalManager:
             if isinstance(ev, dict) and ev.get("kind") in ("human_wait", "waiting_for_human"):
                 wait_meta = ev
                 break
+        if wait_meta.get("manual_takeover"):
+            return {}
         ev_seq = int(wait_meta.get("event_seq") or 0)
         if wait_meta.get("secret"):
             return {"mode": "human_wait", "secret": True}
@@ -324,6 +326,8 @@ class RemoteApprovalManager:
                 elif event == "waiting_for_human":
                     for ev in reversed(getattr(run, "events", []) or []):
                         if isinstance(ev, dict) and ev.get("kind") in ("human_wait", "waiting_for_human"):
+                            if ev.get("manual_takeover"):
+                                return ""
                             ev_seq = int(ev.get("event_seq") or 0)
                             break
         tok = self.mint_token(event=event, run_id=run_id, request_id=req_id, event_seq=ev_seq)

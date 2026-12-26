@@ -308,6 +308,8 @@ export function applyLiveEvent(
   };
   let pendingSteers = cur.pendingSteers ?? [];
   let browserPreviews = cur.browserPreviews;
+  let browserActions = cur.browserActions;
+  let takeoverPending = Boolean(cur.takeoverPending);
   let batchProgress = cur.batchProgress;
   let startedAt = cur.startedAt;
   let pending = cur.pendingProposals;
@@ -553,6 +555,21 @@ export function applyLiveEvent(
       t.steps = steps;
       const endedTool = String(ev.tool ?? ev.name ?? matchedToolName ?? "").trim();
       endedToolNameForControl = endedTool;
+      if (
+        browserActions &&
+        (endedTool.startsWith("browser_") ||
+          endedTool.startsWith("captcha_") ||
+          endedTool === "vision_solve_captcha")
+      ) {
+        const endedBid = String(ev.browser_id ?? "default").trim() || "default";
+        const curAct = browserActions[endedBid];
+        if (curAct?.active && curAct.action !== "takeover_requested") {
+          browserActions = {
+            ...browserActions,
+            [endedBid]: { ...curAct, active: false },
+          };
+        }
+      }
       if (nextStatus === "ok") {
         const usedRef = extractToolReference(endedTool, rawResult);
         if (usedRef) t.references = mergeChatReferences(t.references, [usedRef]);
@@ -738,6 +755,30 @@ export function applyLiveEvent(
       };
       break;
     }
+    case "browser_action": {
+      const bid = String(ev.browser_id || "default").trim() || "default";
+      const prev = browserActions?.[bid];
+      const actionName = String(ev.action || "");
+      const isActive = ev.active !== false;
+      const nextUrl = typeof ev.url === "string" && ev.url.trim() ? ev.url.trim() : prev?.url;
+      const nextTitle = typeof ev.title === "string" && ev.title.trim() ? ev.title.trim() : prev?.title;
+      if (actionName === "takeover_requested") {
+        takeoverPending = isActive;
+      }
+      browserActions = {
+        ...(browserActions ?? {}),
+        [bid]: {
+          browserId: bid,
+          action: actionName,
+          label: String(ev.label || ""),
+          active: isActive,
+          ts: Number(ev.ts) || currentNow,
+          ...(nextUrl ? { url: nextUrl } : {}),
+          ...(nextTitle ? { title: nextTitle } : {}),
+        },
+      };
+      break;
+    }
     case "browser_closed": {
       const closedId = String(ev.browser_id || "default").trim() || "default";
       const prev = browserPreviews?.[closedId];
@@ -754,6 +795,11 @@ export function applyLiveEvent(
           active: false,
         },
       };
+      if (browserActions?.[closedId]) {
+        const nextActions = { ...browserActions };
+        delete nextActions[closedId];
+        browserActions = nextActions;
+      }
       break;
     }
     case "batch_progress": {
@@ -935,6 +981,25 @@ export function applyLiveEvent(
       }
     }
   }
+  if (control.status !== "running") {
+    takeoverPending = false;
+    if (browserActions) {
+      let anyActive = false;
+      for (const item of Object.values(browserActions)) {
+        if (item.active) {
+          anyActive = true;
+          break;
+        }
+      }
+      if (anyActive) {
+        const cleared: NonNullable<RunSlice["browserActions"]> = {};
+        for (const [bid, item] of Object.entries(browserActions)) {
+          cleared[bid] = item.active ? { ...item, active: false } : item;
+        }
+        browserActions = cleared;
+      }
+    }
+  }
   const terminal = terminalStatuses.has(control.status);
   if (terminal && pendingSteers.length) pendingSteers = [];
   if (terminal) {
@@ -978,6 +1043,8 @@ export function applyLiveEvent(
       turns,
       pendingSteers,
       browserPreviews,
+      browserActions,
+      takeoverPending,
       batchProgress,
       resolvedProposalIds,
       lastBudgetMessage: control.lastBudgetMessage,

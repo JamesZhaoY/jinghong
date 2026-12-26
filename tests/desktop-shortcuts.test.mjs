@@ -411,3 +411,34 @@ test('copy keyup is suppressed after cancelling an older operation', () => {
   });
   assert.equal(prevented, true);
 });
+
+test('viewOnly prevents clipboard shortcut interception and cancels pending jobs', async () => {
+  const job = deferred();
+  const v = viewer({ copy:() => job.promise });
+  // Trigger a copy while interactive, then enter viewOnly -> pending copy is cancelled.
+  v.press('c');
+  assert.equal(v.requests.length, 1);
+  v.controls.setViewOnly(true);
+  job.resolve({ text:'should-not-write' });
+  await wait(0);
+  assert.deepEqual(v.writes, []);
+  assert.deepEqual(v.keys, []);
+
+  // While viewOnly=true, Ctrl+C and Ctrl+V are not intercepted and send no RPC/keystrokes.
+  assert.equal(v.press('c'), false);
+  assert.equal(v.press('v'), false);
+  v.paste();
+  await wait(0);
+  assert.equal(v.requests.length, 1);
+  assert.deepEqual(v.keys, []);
+
+  // Turning viewOnly back off restores normal clipboard shortcuts (first paste clears stale-copy guard).
+  v.controls.setViewOnly(false);
+  assert.equal(v.press('v'), true);
+  assert.match(v.notices.textContent, /上次复制未完成/);
+  v.press('v');
+  v.paste();
+  await wait(0);
+  assert.equal(v.requests.length, 2);
+  assert.deepEqual(v.keys, ['KeyV']);
+});

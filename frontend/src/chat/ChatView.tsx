@@ -179,7 +179,7 @@ function RunHistory({ runId }: { runId: string }) {
           if (ui.inspectorRunId === runId) {
             useUi.setState({ inspectorOpen: false, inspectorRunId: "", focusedTool: null, focusedEvidence: null });
           }
-          if (ui.stageRunId === runId) ui.setStageOpen(false);
+          if (ui.stageRunId === runId) ui.setStageOpen(false, { dismiss: false });
         }
         toast(error instanceof Error ? error.message : tr("会话历史读取失败"), true);
       }

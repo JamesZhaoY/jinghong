@@ -7,7 +7,7 @@ import json
 import re
 from typing import Any
 
-_INTERNAL_USER_MSG_RE = re.compile(r"^\[(?:熔断|恢复信息|系统|内部|提示)")
+_INTERNAL_USER_MSG_RE = re.compile(r"^\[(?:熔断|恢复信息|系统|内部|提示|人工接管)")
 _STEER_MSG_PREFIX = "[操作员运行中插话纠偏]"
 _OPERATOR_REF_MARKER = "\n\n[操作员手动引用]"
 

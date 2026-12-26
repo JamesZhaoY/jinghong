@@ -24,6 +24,7 @@ const BROWSER_TOOLS = new Set([
   "browser_type",
   "browser_press_key",
   "browser_scroll",
+  "browser_act_batch",
   "browser_wait_for_human",
   "vision_solve_captcha",
   "captcha_driver",
@@ -182,11 +183,13 @@ export function Topbar() {
             <span className="hidden flex-1 @[640px]:block" />
             <button
               type="button"
-              aria-label={tr("实时画面")}
-              title={tr("实时画面")}
+              aria-label={tr("内置浏览器")}
+              title={tr("内置浏览器")}
               onClick={() => setStageOpen(!stageOpen)}
               data-active={stageOpen || undefined}
-              className="grid h-[26px] w-[26px] shrink-0 place-items-center rounded-md text-tx3 hover:bg-accent/10 hover:text-tx"
+              className={`grid h-[26px] w-[26px] shrink-0 place-items-center rounded-md hover:bg-accent/10 ${
+                stageOpen ? "bg-accent/12 text-accent" : "text-tx3 hover:text-tx"
+              }`}
             >
               <MonitorPlay size={14} strokeWidth={1.7} />
             </button>

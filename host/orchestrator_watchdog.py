@@ -129,6 +129,7 @@ class WatchdogContextMixin:
             "browser_click",
             "browser_drag",
             "browser_type",
+            "browser_act_batch",
             "browser_press_key",
             "browser_new_tab",
             "browser_switch_tab",

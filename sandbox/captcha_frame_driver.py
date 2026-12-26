@@ -26,7 +26,7 @@ from urllib.parse import parse_qs, urlsplit
 
 from playwright.async_api import Locator, Page
 
-from .camoucat_driver import _jpeg_size
+from .camoucat_driver import _CLEAR_OVERLAY_JS, _jpeg_size
 from .path_guard import parse_session_key, resolve_output_path
 
 ANCHOR_SELECTOR = "iframe[src*='recaptcha/api2/anchor']"
@@ -416,6 +416,11 @@ async def _grid_shot(
             "width": box["width"],
             "height": box["height"],
         }
+    if hasattr(page, "evaluate"):
+        try:
+            await asyncio.wait_for(page.evaluate(_CLEAR_OVERLAY_JS), timeout=0.35)
+        except Exception:
+            pass
     try:
         raw = await page.screenshot(type="jpeg", quality=max(60, 82), clip=clip, animations="disabled")
     except Exception:

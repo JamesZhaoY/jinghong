@@ -3148,8 +3148,17 @@
           (targetSid && key === targetSid) ||
           (body.include_children && targetRun && (key === targetRun || key.startsWith(`${targetRun}::`)))
         ) {
+          const closedInfo = demo.browserSessions[key];
           delete demo.browserSessions[key];
           closedList.push(key);
+          if (closedInfo?.run_id) {
+            emit("agent_event", {
+              run_id: closedInfo.run_id,
+              kind: "browser_closed",
+              browser_id: closedInfo.browser_id || "default",
+              ts: Date.now() / 1000,
+            });
+          }
         }
       }
       return jsonResponse({
@@ -3328,6 +3337,40 @@
         run.status = "completed";
       }, 60);
       return jsonResponse({ run_id: rid, request_id: expectedReqId, decision, scope: "once" });
+    }
+    if (seg[0] === "api" && seg[1] === "agent" && seg[2] === "runs" && seg[4] === "takeover" && method === "POST") {
+      const rid = seg[3];
+      const run = demo.runs.find((r) => r.id === rid);
+      if (!run) return jsonResponse({ detail: "任务不存在" }, 404);
+      const hasPendingRef = Boolean(demo.pendingRefReqId && demo.pendingRefReqId.get(rid));
+      if (run.status === "waiting_for_human") {
+        if (hasPendingRef) {
+          return jsonResponse({ ok: true, run_id: rid, status: "waiting_for_human", taken_over: false, already_waiting: false, gate_kind: "reference" });
+        }
+        return jsonResponse({ ok: true, run_id: rid, status: "waiting_for_human", taken_over: true, already_waiting: true });
+      }
+      if (run.status !== "running") {
+        return jsonResponse({ ok: true, run_id: rid, status: run.status, taken_over: false, pending: false });
+      }
+      stopReplay();
+      run.status = "waiting_for_human";
+      const reason = String(body.reason || "").trim() || "操作员已接管内置浏览器，完成后点击「交回给 Agent」继续执行。";
+      setTimeout(() => {
+        emit("agent_event", {
+          run_id: rid,
+          kind: "waiting_for_human",
+          hitl_kind: "browser",
+          manual_takeover: true,
+          show_browser: true,
+          title: "人工接管浏览器",
+          allow_skip: false,
+          submit_label: "交回给 Agent",
+          browser_id: String(body.browser_id || "default"),
+          reason,
+          ts: Date.now() / 1000,
+        });
+      }, 40);
+      return jsonResponse({ ok: true, run_id: rid, status: "waiting_for_human", taken_over: true, pending: false });
     }
     if (seg[0] === "api" && seg[1] === "agent" && seg[2] === "runs" && seg[4] === "resume") {
       const rid = seg[3];
@@ -3890,6 +3933,86 @@
       });
     }
     if (route === "/api/sandbox/fs/delete") return jsonResponse({ ok: true });
+    const normalizeDemoBrowserUrl = (rawUrl, allowEmpty) => {
+      const raw = String(rawUrl || "").trim();
+      if (!raw) {
+        if (allowEmpty) return "";
+        throw new Error("网址不能为空");
+      }
+      if (/[\r\n\t\x00-\x1f]/.test(raw)) throw new Error("网址包含非法控制字符");
+      if (raw.toLowerCase() === "about:blank") return "about:blank";
+      const schemeMatch = /^([a-z][a-z0-9+.-]*):/i.exec(raw);
+      let normalized = raw;
+      if (schemeMatch) {
+        const scheme = schemeMatch[1].toLowerCase();
+        if (scheme !== "http" && scheme !== "https") {
+          throw new Error(`不支持的网址协议：${scheme}`);
+        }
+        if (!/^https?:\/\//i.test(raw)) throw new Error("网址格式无效");
+      } else {
+        const isLocal = /^(?:localhost|127(?:\.\d{1,3}){3}|\[::1\])(?::\d+)?(?:\/|$)/i.test(raw);
+        normalized = `${isLocal ? "http" : "https"}://${raw}`;
+      }
+      let parsed;
+      try {
+        parsed = new URL(normalized);
+      } catch (_) {
+        throw new Error("网址格式无效");
+      }
+      if (!parsed.hostname) throw new Error("网址缺少主机名");
+      return parsed.toString();
+    };
+    const titleForDemoUrl = (url) => {
+      if (!url || url === "about:blank") return "";
+      try {
+        return new URL(url).hostname;
+      } catch (_) {
+        return url;
+      }
+    };
+    const requireRunningDemoBrowser = (sid) => {
+      const key = String(sid || "default::default").trim() || "default::default";
+      const info = demo.browserSessions[key];
+      if (!info || !info.running) return null;
+      if (!Array.isArray(info.tabs) || !info.tabs.length) {
+        info.tabs = [
+          {
+            tab_id: "tab_0",
+            index: 0,
+            url: info.current_url || "https://acme-example.com",
+            title: info.current_title || "Acme Demo",
+            active: true,
+            _history: [info.current_url || "https://acme-example.com"],
+            _historyIdx: 0,
+          },
+        ];
+      }
+      return info;
+    };
+    const demoTabsPayload = (info) => {
+      const active = info.tabs.find((t) => t.active) || info.tabs[0];
+      info.current_url = active ? active.url : info.current_url || "";
+      info.current_title = active ? active.title : info.current_title || "";
+      const cleanTabs = info.tabs.map((t, idx) => ({
+        tab_id: t.tab_id,
+        index: idx,
+        url: t.url,
+        title: t.title,
+        active: Boolean(t.active),
+      }));
+      return {
+        ok: true,
+        session_id: info.session_id,
+        running: Boolean(info.running),
+        active_tab_id: active ? active.tab_id : "",
+        tab_count: cleanTabs.length,
+        tabs: cleanTabs,
+        url: info.current_url,
+        title: info.current_title,
+        current_url: info.current_url,
+        current_title: info.current_title,
+      };
+    };
     if (route === "/api/browser/start") {
       const rid = String(body.run_id || "default").trim() || "default";
       const bid = String(body.browser_id || "default").trim() || "default";
@@ -3902,9 +4025,118 @@
         running: true,
         display: ":99",
         current_url: "https://acme-example.com",
+        current_title: "Acme Demo",
+        tabs: [
+          {
+            tab_id: "tab_0",
+            index: 0,
+            url: "https://acme-example.com",
+            title: "Acme Demo",
+            active: true,
+            _history: ["https://acme-example.com"],
+            _historyIdx: 0,
+          },
+        ],
       };
       demo.browserSessions[sid] = info;
       return jsonResponse(info);
+    }
+    if (route === "/api/browser/tabs" && method === "GET") {
+      const params = new URLSearchParams(String(path).split("?")[1] || "");
+      const sid = params.get("session_id") || "default::default";
+      const info = demo.browserSessions[sid];
+      if (!info || !info.running) return jsonResponse({ session_id: sid, running: false, active_tab_id: "", tab_count: 0, tabs: [] });
+      return jsonResponse(demoTabsPayload(info));
+    }
+    if (route === "/api/browser/navigate" && method === "POST") {
+      let url;
+      try {
+        url = normalizeDemoBrowserUrl(body.url, false);
+      } catch (err) {
+        return jsonResponse({ detail: err.message || "网址格式无效" }, 400);
+      }
+      const info = requireRunningDemoBrowser(body.session_id);
+      if (!info) return jsonResponse({ detail: "浏览器会话未启动，请先启动浏览器" }, 400);
+      const active = info.tabs.find((t) => t.active) || info.tabs[0];
+      if (active) {
+        active.url = url;
+        active.title = titleForDemoUrl(url);
+        const hist = Array.isArray(active._history) ? active._history.slice(0, (active._historyIdx ?? 0) + 1) : [];
+        hist.push(url);
+        active._history = hist;
+        active._historyIdx = hist.length - 1;
+      }
+      return jsonResponse(demoTabsPayload(info));
+    }
+    if ((route === "/api/browser/back" || route === "/api/browser/forward" || route === "/api/browser/reload") && method === "POST") {
+      const info = requireRunningDemoBrowser(body.session_id);
+      if (!info) return jsonResponse({ detail: "浏览器会话未启动，请先启动浏览器" }, 400);
+      const active = info.tabs.find((t) => t.active) || info.tabs[0];
+      const hist = Array.isArray(active?._history) && active._history.length ? active._history : [active?.url || "about:blank"];
+      let idx = Number.isInteger(active?._historyIdx) ? active._historyIdx : hist.length - 1;
+      let navigated = route.endsWith("/reload");
+      if (route.endsWith("/back") && idx > 0) {
+        idx -= 1;
+        navigated = true;
+      } else if (route.endsWith("/forward") && idx < hist.length - 1) {
+        idx += 1;
+        navigated = true;
+      }
+      if (active) {
+        active._history = hist;
+        active._historyIdx = idx;
+        if (hist[idx]) {
+          active.url = hist[idx];
+          active.title = titleForDemoUrl(hist[idx]);
+        }
+      }
+      return jsonResponse({ ...demoTabsPayload(info), navigated });
+    }
+    if (route === "/api/browser/tabs/new" && method === "POST") {
+      let url = "";
+      try {
+        url = normalizeDemoBrowserUrl(body.url, true);
+      } catch (err) {
+        return jsonResponse({ detail: err.message || "网址格式无效" }, 400);
+      }
+      const info = requireRunningDemoBrowser(body.session_id);
+      if (!info) return jsonResponse({ detail: "浏览器会话未启动，请先启动浏览器" }, 400);
+      const shouldSwitch = body.switch !== false;
+      if (shouldSwitch) info.tabs.forEach((t) => { t.active = false; });
+      const nextId = `tab_${Date.now().toString(36)}`;
+      const tabUrl = url || "about:blank";
+      info.tabs.push({
+        tab_id: nextId,
+        index: info.tabs.length,
+        url: tabUrl,
+        title: titleForDemoUrl(tabUrl),
+        active: shouldSwitch,
+        _history: [tabUrl],
+        _historyIdx: 0,
+      });
+      return jsonResponse(demoTabsPayload(info));
+    }
+    if (route === "/api/browser/tabs/switch" && method === "POST") {
+      const info = requireRunningDemoBrowser(body.session_id);
+      if (!info) return jsonResponse({ detail: "浏览器会话未启动，请先启动浏览器" }, 400);
+      const target = String(body.tab_id || "").trim();
+      if (info.tabs.some((t) => t.tab_id === target)) {
+        info.tabs.forEach((t) => { t.active = t.tab_id === target; });
+      }
+      return jsonResponse(demoTabsPayload(info));
+    }
+    if (route === "/api/browser/tabs/close" && method === "POST") {
+      const info = requireRunningDemoBrowser(body.session_id);
+      if (!info) return jsonResponse({ detail: "浏览器会话未启动，请先启动浏览器" }, 400);
+      const target = String(body.tab_id || "").trim();
+      if (info.tabs.length > 1) {
+        info.tabs = info.tabs.filter((t) => t.tab_id !== target);
+        info.tabs.forEach((t, i) => { t.index = i; });
+        if (!info.tabs.some((t) => t.active) && info.tabs.length) {
+          info.tabs[info.tabs.length - 1].active = true;
+        }
+      }
+      return jsonResponse(demoTabsPayload(info));
     }
 
     return notFound(route);

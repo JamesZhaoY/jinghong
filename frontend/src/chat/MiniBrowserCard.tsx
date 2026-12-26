@@ -1,9 +1,10 @@
 import { tr } from "@/i18n";
 import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { ExternalLink, Globe, MonitorPlay, Pause, Play, RefreshCw } from "lucide-react";
+import { ExternalLink, Globe, Hand, MonitorPlay, RefreshCw, Sparkles } from "lucide-react";
 import { get } from "@/lib/api";
 import { fmtRelative } from "@/lib/format";
 import { useEvents, type BrowserPreviewState } from "@/stores/events";
+import { onRunRemoved } from "@/stores/runs";
 import { useUi } from "@/stores/ui";
 import { cn } from "@/components/ui/cn";
 import type { ToolCall } from "@/lib/types";
@@ -22,6 +23,7 @@ const BROWSER_OPEN_TOOLS = new Set([
   "browser_type",
   "browser_press_key",
   "browser_scroll",
+  "browser_act_batch",
   "browser_wait_for_human",
   "vision_solve_captcha",
   "captcha_driver",
@@ -70,6 +72,14 @@ function inferBrowsersFromTools(tools: ToolCall[]): Map<string, InferredBrowser>
   return byId;
 }
 
+const autoOpenedRounds = new Set<string>();
+onRunRemoved((removedRunId) => {
+  if (!removedRunId) return;
+  for (const key of autoOpenedRounds) {
+    if (key.startsWith(`${removedRunId}:`)) autoOpenedRounds.delete(key);
+  }
+});
+
 export const MiniBrowserCard = memo(function MiniBrowserCard({
   runId,
   tools,
@@ -80,13 +90,20 @@ export const MiniBrowserCard = memo(function MiniBrowserCard({
   isLive: boolean;
 }) {
   const previewsMap = useEvents((s) => s.byRun[runId]?.browserPreviews);
+  const actionsMap = useEvents((s) => s.byRun[runId]?.browserActions);
+  const runStatus = useEvents((s) => s.byRun[runId]?.status);
+  const takingOver = useEvents((s) => Boolean(s.byRun[runId]?.takingOver));
+  const takeoverPending = useEvents((s) => Boolean(s.byRun[runId]?.takeoverPending));
+  const latestRoundIdx = useEvents((s) => s.byRun[runId]?.planRounds?.length ?? 0);
   const usedBrowserEarlier = useEvents((s) => Boolean(s.byRun[runId]?.historyWindow?.toolSummary?.usedBrowser));
   const setBrowserPreview = useEvents((s) => s.setBrowserPreview);
   const openStage = useUi((s) => s.openStage);
   const stageOpen = useUi((s) => s.stageOpen);
+  const stageRunId = useUi((s) => s.stageRunId);
+  const stageBrowserId = useUi((s) => s.stageBrowserId);
+  const activeRunId = useUi((s) => s.activeRunId);
   const [selectedBid, setSelectedBid] = useState("");
   const [refreshing, setRefreshing] = useState(false);
-  const [autoRefresh, setAutoRefresh] = useState(true);
   const [inView, setInView] = useState(true);
   const [imgFailedKey, setImgFailedKey] = useState("");
   const [imgRetryNonce, setImgRetryNonce] = useState(0);
@@ -97,7 +114,7 @@ export const MiniBrowserCard = memo(function MiniBrowserCard({
   const mountedRef = useRef(true);
   const refreshInFlightRef = useRef(false);
   const consecutiveErrsRef = useRef(0);
-  const prevStageOpenRef = useRef(stageOpen);
+  const prevSyncedRef = useRef(false);
   const lastWsFrameAtRef = useRef(0);
   const lastPollSeqRef = useRef(0);
 
@@ -237,10 +254,14 @@ export const MiniBrowserCard = memo(function MiniBrowserCard({
     }
   }, [runId, inferredActiveKey, setBrowserPreview]);
 
-  const activePreview = useMemo(
-    () => activeBrowsers.find((b) => b.browserId === selectedBid) ?? activeBrowsers[0] ?? null,
-    [activeBrowsers, selectedBid]
-  );
+  const stageMatchesRun = stageOpen && (stageRunId ? stageRunId === runId : activeRunId === runId);
+  const activePreview = useMemo(() => {
+    if (stageMatchesRun && stageBrowserId) {
+      const staged = activeBrowsers.find((b) => b.browserId === stageBrowserId);
+      if (staged) return staged;
+    }
+    return activeBrowsers.find((b) => b.browserId === selectedBid) ?? activeBrowsers[0] ?? null;
+  }, [activeBrowsers, selectedBid, stageMatchesRun, stageBrowserId]);
   const activePreviewRef = useRef<BrowserPreviewState | null>(activePreview);
   activePreviewRef.current = activePreview;
 
@@ -254,6 +275,8 @@ export const MiniBrowserCard = memo(function MiniBrowserCard({
 
   const hasActiveBrowsers = activeBrowsers.length > 0;
   const browserId = activePreview?.browserId || "default";
+  const isSyncedInStage =
+    stageMatchesRun && (!stageBrowserId || stageBrowserId === browserId || activeBrowsers.length <= 1);
   const frameKey = activePreview ? `${runId}:${browserId}:${activePreview.seq}:${imgRetryNonce}` : "";
   const imgUrl = activePreview
     ? `/api/agent/runs/${encodeURIComponent(runId)}/browser-frame?browser_id=${encodeURIComponent(browserId)}&v=${activePreview.seq}${imgRetryNonce ? `&r=${imgRetryNonce}` : ""}`
@@ -279,10 +302,12 @@ export const MiniBrowserCard = memo(function MiniBrowserCard({
   }, [hasActiveBrowsers]);
 
   // Double-buffered image swap: keep the previous decoded frame visible while preloading
-  // the next frame so periodic/WS updates never flash white or jump.
+  // the next frame so periodic/WS updates never flash white or jump. Skip preloading while
+  // the right-side built-in browser pane is already displaying this session.
   useEffect(() => {
     const matchesCurrent =
       Boolean(loadedFrame) && loadedFrame!.runId === runId && loadedFrame!.browserId === browserId;
+    if (isSyncedInStage) return;
     if (!activePreview?.hasImage || !imgUrl) {
       if (matchesCurrent) setLoadedFrame(null);
       return;
@@ -323,7 +348,7 @@ export const MiniBrowserCard = memo(function MiniBrowserCard({
       preloader.onload = null;
       preloader.onerror = null;
     };
-  }, [activePreview?.hasImage, imgUrl, runId, browserId, frameKey, loadedFrame]);
+  }, [isSyncedInStage, activePreview?.hasImage, imgUrl, runId, browserId, frameKey, loadedFrame]);
 
   const refreshFrame = useCallback(
     async ({ silent = false, metadataOnly = false }: { silent?: boolean; metadataOnly?: boolean } = {}) => {
@@ -407,20 +432,34 @@ export const MiniBrowserCard = memo(function MiniBrowserCard({
     [runId, setBrowserPreview]
   );
 
-  // Immediately sync thumbnail when closing the full noVNC stage so manual interactions show up right away.
+  // Immediately sync thumbnail when closing or switching away from the full built-in browser pane.
   useEffect(() => {
-    const wasOpen = prevStageOpenRef.current;
-    prevStageOpenRef.current = stageOpen;
-    if (wasOpen && !stageOpen && hasActiveBrowsers) {
+    const wasSynced = prevSyncedRef.current;
+    prevSyncedRef.current = isSyncedInStage;
+    if (wasSynced && !isSyncedInStage && hasActiveBrowsers) {
       void refreshFrame({ silent: true });
     }
-  }, [stageOpen, hasActiveBrowsers, refreshFrame]);
+  }, [isSyncedInStage, hasActiveBrowsers, refreshFrame]);
 
-  // Adaptive non-overlapping real-time auto-refresh (paused while noVNC stage is open, tab hidden, or off-screen).
-  // Skips `?refresh=1` polling whenever WS `browser_frame` already pushed a frame within `intervalMs`,
-  // and backs off idle runs to 45s metadata-only (`refresh=0`) checks.
+  // Smart auto-open on wide single-pane desktop the first time a live round opens a browser,
+  // unless the user explicitly closed the browser panel for this run or has Inspector / multi-pane open.
   useEffect(() => {
-    if (!hasActiveBrowsers || !autoRefresh || !inView || stageOpen) return;
+    if (!hasActiveBrowsers || !isLive || runStatus !== "running" || !runId) return;
+    const roundKey = `${runId}:${latestRoundIdx}`;
+    if (autoOpenedRounds.has(roundKey)) return;
+    if (typeof window === "undefined" || typeof window.matchMedia !== "function") return;
+    if (!window.matchMedia("(min-width: 1200px)").matches) return;
+    const ui = useUi.getState();
+    if (ui.stageOpen || ui.inspectorOpen || ui.panes.length > 0 || ui.dismissedStageByRun[runId]) return;
+    if (ui.activeRunId !== runId) return;
+    autoOpenedRounds.add(roundKey);
+    ui.openStage(browserId, runId);
+  }, [hasActiveBrowsers, isLive, runStatus, runId, latestRoundIdx, browserId]);
+
+  // Adaptive non-overlapping real-time auto-refresh (paused while THIS session's built-in browser pane is open,
+  // tab hidden, or off-screen). Skips `?refresh=1` polling whenever WS `browser_frame` already pushed a frame.
+  useEffect(() => {
+    if (!hasActiveBrowsers || !inView || isSyncedInStage) return;
     let cancelled = false;
     let timer: number | undefined;
     const intervalMs = isLive ? 1800 : 45000;
@@ -461,7 +500,7 @@ export const MiniBrowserCard = memo(function MiniBrowserCard({
       if (timer !== undefined) window.clearTimeout(timer);
       document.removeEventListener("visibilitychange", onVisibility);
     };
-  }, [hasActiveBrowsers, autoRefresh, inView, stageOpen, isLive, browserId, refreshFrame]);
+  }, [hasActiveBrowsers, inView, isSyncedInStage, isLive, browserId, refreshFrame]);
 
   // Keep relative update timestamp fresh without polling the server.
   useEffect(() => {
@@ -474,12 +513,104 @@ export const MiniBrowserCard = memo(function MiniBrowserCard({
 
   if (!activePreview) return null;
 
+  const liveAction = actionsMap?.[browserId];
+  const isAgentControlling = runStatus === "running";
+  const takeoverBusy =
+    takingOver ||
+    takeoverPending ||
+    Boolean(liveAction?.active && liveAction.action === "takeover_requested");
+  const displayUrl = (liveAction?.url || activePreview.url || "").trim();
+  const displayAction =
+    (liveAction?.active && liveAction.label) ||
+    activePreview.action ||
+    activePreview.title ||
+    tr("内置浏览器运行中");
+
+  // When the right-side built-in browser pane is already open for this run, collapse into a sleek
+  // single-line synced status pill so we never duplicate the browser view in chat.
+  if (isSyncedInStage) {
+    return (
+      <div ref={cardRef} className="my-2">
+        <div
+          data-mini-browser-synced
+          className={cn(
+            "flex items-center justify-between gap-2 rounded-lg border px-2.5 py-1.5 text-[11px]",
+            isAgentControlling
+              ? "border-accent/35 bg-accent/8 text-tx"
+              : "border-line-strong bg-panel text-tx2"
+          )}
+        >
+          <div className="flex min-w-0 flex-1 items-center gap-2">
+            <span
+              className={cn(
+                "h-2 w-2 shrink-0 rounded-full",
+                isAgentControlling ? "animate-[breath_1.3s_ease-in-out_infinite] bg-accent" : "bg-teal"
+              )}
+            />
+            {activeBrowsers.length > 1 ? (
+              <div className="flex shrink-0 items-center gap-1">
+                {activeBrowsers.map((item) => (
+                  <button
+                    key={item.browserId}
+                    type="button"
+                    onClick={() => {
+                      setSelectedBid(item.browserId);
+                      openStage(item.browserId, runId);
+                    }}
+                    className={cn(
+                      "rounded px-1.5 py-0.5 font-mono text-[10px] font-medium transition-colors",
+                      item.browserId === browserId
+                        ? "bg-accent/18 text-accent"
+                        : "bg-panel2 text-tx3 hover:text-tx2"
+                    )}
+                  >
+                    {item.browserId}
+                  </button>
+                ))}
+              </div>
+            ) : (
+              <span className="inline-flex shrink-0 items-center gap-1 font-mono text-[10px] font-medium text-accent">
+                <Globe size={11} strokeWidth={1.9} />
+                {browserId === "default" ? tr("内置浏览器") : browserId}
+              </span>
+            )}
+            <span className="min-w-0 truncate text-[11px] text-tx" title={displayAction}>
+              {displayAction}
+            </span>
+            {displayUrl && (
+              <span className="hidden min-w-0 truncate font-mono text-[10px] text-tx3 sm:inline" title={displayUrl}>
+                {displayUrl.replace(/^https?:\/\//i, "")}
+              </span>
+            )}
+          </div>
+          <div className="flex shrink-0 items-center gap-1.5">
+            {isAgentControlling && (
+              <button
+                type="button"
+                disabled={takeoverBusy}
+                onClick={() => {
+                  openStage(browserId, runId);
+                  void useEvents.getState().requestTakeover(runId, browserId);
+                }}
+                className="inline-flex h-[22px] items-center gap-1 rounded-md border border-accent/40 bg-accent/14 px-2 text-[10px] font-semibold text-accent hover:bg-accent/24 disabled:opacity-50"
+              >
+                <Hand size={10} strokeWidth={2} />
+                {takeoverBusy ? tr("暂停中…") : tr("接管")}
+              </button>
+            )}
+            <span className="text-[10px] text-tx3 whitespace-nowrap">{tr("右侧已展开")}</span>
+          </div>
+        </div>
+      </div>
+    );
+  }
+
   const hasCurrentLoaded =
     Boolean(loadedFrame) && loadedFrame!.runId === runId && loadedFrame!.browserId === browserId;
   const displayedSrc = hasCurrentLoaded ? loadedFrame!.src : imgUrl;
   const showImg = activePreview.hasImage && (hasCurrentLoaded || imgFailedKey !== frameKey);
   const subtitle =
-    activePreview.title && activePreview.action && activePreview.title !== activePreview.action
+    activePreview.title && displayAction && activePreview.title !== displayAction
       ? activePreview.title
       : "";
 
@@ -487,18 +618,23 @@ export const MiniBrowserCard = memo(function MiniBrowserCard({
     <div ref={cardRef} className="@container my-2.5">
       <div
         data-mini-browser
-        className="grid overflow-hidden rounded-[12px] border border-line-strong bg-panel transition-colors hover:border-accent/40 @[460px]:grid-cols-[236px_minmax(0,1fr)]"
+        className={cn(
+          "grid overflow-hidden rounded-[12px] border bg-panel transition-colors @[460px]:grid-cols-[216px_minmax(0,1fr)]",
+          isAgentControlling
+            ? "border-accent/45 hover:border-accent/65"
+            : "border-line-strong hover:border-accent/40"
+        )}
       >
         <button
           type="button"
           onClick={() => openStage(browserId, runId)}
-          title={tr("点击打开实时浏览器接管 (noVNC)")}
-          className="group relative flex aspect-[16/10] w-full items-center justify-center overflow-hidden border-b border-line bg-[#0b0e16] text-left @[460px]:h-full @[460px]:min-h-[136px] @[460px]:border-b-0 @[460px]:border-r"
+          title={tr("打开内置浏览器")}
+          className="group relative flex aspect-[16/10] w-full items-center justify-center overflow-hidden border-b border-line bg-[#0b0e16] text-left @[460px]:h-full @[460px]:min-h-[124px] @[460px]:border-b-0 @[460px]:border-r"
         >
           {showImg ? (
             <img
               src={displayedSrc}
-              alt={tr("受控浏览器实时缩略图")}
+              alt={tr("内置浏览器缩略图")}
               onLoad={() => {
                 if (displayedSrc === imgUrl) {
                   setImgFailedKey("");
@@ -516,22 +652,33 @@ export const MiniBrowserCard = memo(function MiniBrowserCard({
             <div className="flex flex-col items-center gap-1.5 px-3 text-center text-tx3">
               <Globe size={20} strokeWidth={1.6} className="text-accent/70" />
               <span className="line-clamp-2 font-mono text-[10px]">
-                {activePreview.url || tr("受控浏览器已就绪")}
+                {displayUrl || tr("内置浏览器已就绪")}
               </span>
             </div>
           )}
-          <span className="absolute left-2 top-2 inline-flex items-center gap-1 rounded-full border border-teal/40 bg-[#08090d]/92 px-1.5 py-0.5 text-[9.5px] font-semibold text-teal">
-            <span
-              className={cn(
-                "h-1.5 w-1.5 rounded-full bg-teal",
-                (isLive || autoRefresh) && !stageOpen && "animate-[breath_1.8s_ease-in-out_infinite]"
-              )}
-            />
-            LIVE
+          <span
+            className={cn(
+              "absolute left-2 top-2 inline-flex items-center gap-1 rounded-full border bg-[#08090d]/92 px-1.5 py-0.5 text-[9.5px] font-semibold",
+              isAgentControlling
+                ? "border-accent/50 text-accent"
+                : "border-teal/40 text-teal"
+            )}
+          >
+            {isAgentControlling ? (
+              <Sparkles size={9.5} strokeWidth={2.1} className="animate-pulse" />
+            ) : (
+              <span
+                className={cn(
+                  "h-1.5 w-1.5 rounded-full bg-teal",
+                  isLive && !isSyncedInStage && "animate-[breath_1.8s_ease-in-out_infinite]"
+                )}
+              />
+            )}
+            {isAgentControlling ? tr("Agent 控制中") : "LIVE"}
           </span>
           <span className="pointer-events-none absolute inset-x-0 bottom-0 flex items-center justify-end bg-gradient-to-t from-black/80 via-black/35 to-transparent px-2 py-1.5 opacity-0 transition-opacity duration-150 group-hover:opacity-100">
             <span className="inline-flex items-center gap-1 rounded-md bg-black/85 px-1.5 py-0.5 text-[10px] font-medium text-white">
-              {tr("点击实时接管")}
+              {tr("打开内置浏览器")}
               <ExternalLink size={10} strokeWidth={2} />
             </span>
           </span>
@@ -560,20 +707,20 @@ export const MiniBrowserCard = memo(function MiniBrowserCard({
               </div>
             ) : (
               <span className="inline-flex items-center gap-1 rounded bg-accent/12 px-1.5 py-0.5 font-mono text-[10px] font-medium text-accent">
-                <MonitorPlay size={11} strokeWidth={1.8} />
+                <Globe size={10.5} strokeWidth={1.9} />
                 Camoucat · {browserId}
               </span>
             )}
-            {activePreview.url && (
-              <span className="min-w-0 flex-1 truncate font-mono text-[10.5px] text-tx2" title={activePreview.url}>
-                {activePreview.url}
+            {displayUrl && (
+              <span className="min-w-0 flex-1 truncate font-mono text-[10.5px] text-tx2" title={displayUrl}>
+                {displayUrl.replace(/^https?:\/\//i, "")}
               </span>
             )}
           </div>
 
           <div className="min-w-0 space-y-0.5">
             <p className="line-clamp-2 text-[11.5px] font-medium leading-snug text-tx">
-              {activePreview.action || activePreview.title || tr("受控浏览器运行中")}
+              {displayAction}
             </p>
             {subtitle && (
               <p className="truncate text-[10.5px] text-tx3" title={subtitle}>
@@ -585,41 +732,40 @@ export const MiniBrowserCard = memo(function MiniBrowserCard({
           <div className="flex flex-wrap items-center justify-between gap-2">
             <span className="text-[10px] text-tx3">
               {activePreview.ts > 0
-                ? tr("画面更新于 {0}", fmtRelative(activePreview.ts))
+                ? tr("更新于 {0}", fmtRelative(activePreview.ts))
                 : tr("独立隔离浏览器实例")}
             </span>
             <div className="flex flex-wrap items-center gap-1.5">
               <button
                 type="button"
-                onClick={() => setAutoRefresh((v) => !v)}
-                aria-pressed={autoRefresh}
-                title={autoRefresh ? tr("暂停小屏实时刷新") : tr("开启小屏实时刷新")}
-                className={cn(
-                  "inline-flex h-[26px] items-center gap-1 rounded-md border px-2 text-[10.5px] transition-colors",
-                  autoRefresh
-                    ? "border-teal/35 bg-teal/10 text-teal hover:bg-teal/15"
-                    : "border-line-strong bg-panel2 text-tx3 hover:border-accent/35 hover:text-tx"
-                )}
-              >
-                {autoRefresh ? <Pause size={10} strokeWidth={2} /> : <Play size={10} strokeWidth={2} />}
-                {autoRefresh ? tr("实时同步") : tr("已暂停")}
-              </button>
-              <button
-                type="button"
                 disabled={refreshing}
                 onClick={() => void refreshFrame({ silent: false })}
-                title={tr("刷新实时缩略帧")}
-                className="inline-flex h-[26px] items-center gap-1 rounded-md border border-line-strong bg-panel2 px-2 text-[10.5px] text-tx2 transition-colors hover:border-accent/35 hover:text-tx disabled:opacity-50"
+                aria-label={tr("刷新缩略帧")}
+                title={tr("刷新缩略帧")}
+                className="grid size-[26px] place-items-center rounded-md border border-line-strong bg-panel2 text-tx2 transition-colors hover:border-accent/35 hover:text-tx disabled:opacity-50"
               >
                 <RefreshCw size={11} strokeWidth={1.8} className={refreshing ? "animate-spin" : undefined} />
-                {tr("刷新画面")}
               </button>
+              {isAgentControlling && (
+                <button
+                  type="button"
+                  disabled={takeoverBusy}
+                  onClick={() => {
+                    openStage(browserId, runId);
+                    void useEvents.getState().requestTakeover(runId, browserId);
+                  }}
+                  className="inline-flex h-[26px] items-center gap-1 rounded-md border border-accent/45 bg-accent/14 px-2 text-[10.5px] font-semibold text-accent transition-colors hover:bg-accent/24 disabled:opacity-55"
+                >
+                  <Hand size={11} strokeWidth={2} />
+                  {takeoverBusy ? tr("暂停中…") : tr("接管")}
+                </button>
+              )}
               <button
                 type="button"
                 onClick={() => openStage(browserId, runId)}
                 className="inline-flex h-[26px] items-center gap-1 rounded-md bg-[image:var(--btn-primary-bg)] px-2.5 text-[10.5px] font-semibold text-[color:var(--btn-primary-fg)] transition-[filter] hover:brightness-105"
               >
-                {tr("打开实时接管 noVNC")}
+                {tr("打开内置浏览器")}
                 <ExternalLink size={11} strokeWidth={1.9} />
               </button>
             </div>

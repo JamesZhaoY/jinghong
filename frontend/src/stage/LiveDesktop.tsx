@@ -1,54 +1,95 @@
-import { memo, useEffect, useLayoutEffect, useRef } from "react";
+import { memo, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { tr } from "@/i18n";
 import { viewerUrl, type VncQuality, type VncScaleMode } from "@/lib/novnc";
 
 export type VncConnState = "connecting" | "connected" | "disconnected";
 
+function isSameOriginFrame(frame: HTMLIFrameElement | null): frame is HTMLIFrameElement {
+  if (!frame?.contentWindow || !frame.src) return false;
+  try {
+    return new URL(frame.src, window.location.href).origin === window.location.origin;
+  } catch {
+    return false;
+  }
+}
+
 export const LiveDesktop = memo(function LiveDesktop({
   sessionId,
   scaleMode = "fit",
   quality = "balanced",
+  embedded = true,
+  viewOnly = false,
   reconnectSeq = 0,
+  clipboardToggleSeq = 0,
   onStateChange,
+  onClipboardChange,
 }: {
   sessionId: string;
   scaleMode?: VncScaleMode;
   quality?: VncQuality;
+  embedded?: boolean;
+  viewOnly?: boolean;
   reconnectSeq?: number;
+  clipboardToggleSeq?: number;
   onStateChange?: (state: VncConnState) => void;
+  onClipboardChange?: (open: boolean) => void;
 }) {
   const frameRef = useRef<HTMLIFrameElement>(null);
+  const [clipboardOpen, setClipboardOpen] = useState(false);
   const viewerScale: "fit" | "native" = scaleMode === "native" ? "native" : "fit";
-  // Capture initial quality & scale per sessionId so switching modes uses live postMessage
-  // without changing iframe `src` (avoiding a full VNC reconnect).
-  const initialRef = useRef<{ sessionId: string; quality: VncQuality; scale: "fit" | "native" }>({
+  // Capture initial params per sessionId so live changes (quality, scale, viewOnly) use
+  // postMessage without changing iframe `src` (avoiding a full VNC reconnect).
+  const initialRef = useRef<{
+    sessionId: string;
+    quality: VncQuality;
+    scale: "fit" | "native";
+    embedded: boolean;
+    viewOnly: boolean;
+  }>({
     sessionId,
     quality,
     scale: viewerScale,
+    embedded,
+    viewOnly,
   });
   if (initialRef.current.sessionId !== sessionId) {
-    initialRef.current = { sessionId, quality, scale: viewerScale };
+    initialRef.current = { sessionId, quality, scale: viewerScale, embedded, viewOnly };
   }
   const latestQualityRef = useRef<VncQuality>(quality);
   latestQualityRef.current = quality;
   const latestViewerScaleRef = useRef<"fit" | "native">(viewerScale);
   latestViewerScaleRef.current = viewerScale;
+  const latestViewOnlyRef = useRef<boolean>(viewOnly);
+  latestViewOnlyRef.current = viewOnly;
   const onStateChangeRef = useRef(onStateChange);
   onStateChangeRef.current = onStateChange;
+  const onClipboardChangeRef = useRef(onClipboardChange);
+  onClipboardChangeRef.current = onClipboardChange;
+
+  // Initialize handled seq refs to the mount-time values so switching sessions (remounting
+  // with an already-incremented seq counter) never fires spurious reconnect/toggle commands.
+  const lastReconnectSeqRef = useRef(reconnectSeq);
+  const lastClipboardSeqRef = useRef(clipboardToggleSeq);
 
   useEffect(() => {
     onStateChangeRef.current?.("connecting");
+    setClipboardOpen(false);
+    onClipboardChangeRef.current?.(false);
     const frame = frameRef.current;
     if (!frame) return;
     const syncViewerPrefs = () => {
       try {
-        if (!frame.contentWindow || new URL(frame.src).origin !== window.location.origin) return;
-        frame.contentWindow.postMessage(
+        if (!isSameOriginFrame(frame)) return;
+        frame.contentWindow!.postMessage(
           { type: "setQuality", quality: latestQualityRef.current },
           window.location.origin,
         );
-        frame.contentWindow.postMessage(
+        frame.contentWindow!.postMessage(
           { type: "setScaleMode", mode: latestViewerScaleRef.current },
+          window.location.origin,
+        );
+        frame.contentWindow!.postMessage(
+          { type: "setViewOnly", viewOnly: latestViewOnlyRef.current },
           window.location.origin,
         );
       } catch {
@@ -57,39 +98,59 @@ export const LiveDesktop = memo(function LiveDesktop({
     };
     const onMessage = (event: MessageEvent) => {
       if (event.source !== frame.contentWindow || event.origin !== window.location.origin) return;
-      if (event.data?.source === "autowb_novnc" && event.data.type === "novnc_state") {
+      if (event.data?.source !== "autowb_novnc") return;
+      if (event.data.type === "novnc_state") {
         const st = event.data.state;
         if (st === "connecting" || st === "connected" || st === "disconnected") {
           onStateChangeRef.current?.(st);
         }
-        if (st === "connected") {
+        if (st === "connecting" || st === "connected") {
           syncViewerPrefs();
         }
+      } else if (event.data.type === "clipboard_state") {
+        const nextOpen = Boolean(event.data.open);
+        setClipboardOpen(nextOpen);
+        onClipboardChangeRef.current?.(nextOpen);
       }
     };
+    frame.addEventListener("load", syncViewerPrefs);
     window.addEventListener("message", onMessage);
-    return () => window.removeEventListener("message", onMessage);
+    return () => {
+      frame.removeEventListener("load", syncViewerPrefs);
+      window.removeEventListener("message", onMessage);
+    };
   }, [sessionId]);
 
   useEffect(() => {
-    if (!reconnectSeq) return;
+    if (reconnectSeq === lastReconnectSeqRef.current) return;
+    lastReconnectSeqRef.current = reconnectSeq;
     const frame = frameRef.current;
-    if (!frame?.contentWindow) return;
+    if (!isSameOriginFrame(frame)) return;
     try {
-      if (new URL(frame.src).origin !== window.location.origin) return;
       onStateChangeRef.current?.("connecting");
-      frame.contentWindow.postMessage({ type: "reconnect" }, window.location.origin);
+      frame.contentWindow!.postMessage({ type: "reconnect" }, window.location.origin);
     } catch {
       /* ignore cross-origin demo frame */
     }
   }, [reconnectSeq]);
 
   useEffect(() => {
+    if (clipboardToggleSeq === lastClipboardSeqRef.current) return;
+    lastClipboardSeqRef.current = clipboardToggleSeq;
     const frame = frameRef.current;
-    if (!frame?.contentWindow) return;
+    if (!isSameOriginFrame(frame)) return;
     try {
-      if (new URL(frame.src).origin !== window.location.origin) return;
-      frame.contentWindow.postMessage({ type: "setQuality", quality }, window.location.origin);
+      frame.contentWindow!.postMessage({ type: "toggleClipboard" }, window.location.origin);
+    } catch {
+      /* ignore cross-origin demo frame */
+    }
+  }, [clipboardToggleSeq]);
+
+  useEffect(() => {
+    const frame = frameRef.current;
+    if (!isSameOriginFrame(frame)) return;
+    try {
+      frame.contentWindow!.postMessage({ type: "setQuality", quality }, window.location.origin);
     } catch {
       /* ignore cross-origin demo frame */
     }
@@ -97,21 +158,32 @@ export const LiveDesktop = memo(function LiveDesktop({
 
   useEffect(() => {
     const frame = frameRef.current;
-    if (!frame?.contentWindow) return;
+    if (!isSameOriginFrame(frame)) return;
     try {
-      if (new URL(frame.src).origin !== window.location.origin) return;
-      frame.contentWindow.postMessage({ type: "setScaleMode", mode: viewerScale }, window.location.origin);
+      frame.contentWindow!.postMessage({ type: "setScaleMode", mode: viewerScale }, window.location.origin);
     } catch {
       /* ignore cross-origin demo frame */
     }
   }, [viewerScale, sessionId]);
 
-  const fill = scaleMode === "fill";
+  useEffect(() => {
+    const frame = frameRef.current;
+    if (!isSameOriginFrame(frame)) return;
+    try {
+      frame.contentWindow!.postMessage({ type: "setViewOnly", viewOnly }, window.location.origin);
+    } catch {
+      /* ignore cross-origin demo frame */
+    }
+  }, [viewOnly, sessionId]);
+
+  // Pause non-uniform iframe transform while the embedded clipboard popover is open so
+  // the popover text and resize handle stay crisp and undistorted.
+  const fill = scaleMode === "fill" && !clipboardOpen;
 
   useLayoutEffect(() => {
     const frame = frameRef.current;
     const pane = frame?.parentElement;
-    if (!frame || !pane || !fill || new URL(frame.src).origin !== window.location.origin) return;
+    if (!frame || !pane || !fill || !isSameOriginFrame(frame)) return;
 
     let canvas: HTMLCanvasElement | null = null;
     let resizeRaf: number | null = null;
@@ -172,8 +244,13 @@ export const LiveDesktop = memo(function LiveDesktop({
   return (
     <iframe
       ref={frameRef}
-      title={tr("Camoucat 实时画面")}
-      src={viewerUrl(sessionId, { quality: initialRef.current.quality, scale: initialRef.current.scale })}
+      title={tr("Camoucat 内置浏览器")}
+      src={viewerUrl(sessionId, {
+        quality: initialRef.current.quality,
+        scale: initialRef.current.scale,
+        embedded: initialRef.current.embedded,
+        viewOnly: initialRef.current.viewOnly,
+      })}
       className="absolute inset-0 block h-full w-full origin-top-left border-0"
       allow="clipboard-read; clipboard-write"
     />
