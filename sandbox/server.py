@@ -260,6 +260,7 @@ class BrowserSessionRequest(BaseModel):
     session_id: str = ""
     run_id: str = ""
     include_children: bool = False
+    lightweight: bool = False
 
 
 class BrowserGotoRequest(BaseModel):
@@ -269,11 +270,13 @@ class BrowserGotoRequest(BaseModel):
     new_tab: bool = False
     tab_id: str = ""
     require_running: bool = False
+    lightweight: bool = False
 
 
 class BrowserReloadRequest(BaseModel):
     session_id: str = ""
     wait_until: Literal["load", "domcontentloaded", "networkidle", "commit"] = "domcontentloaded"
+    lightweight: bool = False
 
 
 class BrowserActBatchRequest(BaseModel):
@@ -287,16 +290,19 @@ class BrowserTabNewRequest(BaseModel):
     url: str = ""
     wait_until: str = "domcontentloaded"
     switch: bool = True
+    lightweight: bool = False
 
 
 class BrowserTabSwitchRequest(BaseModel):
     session_id: str = ""
     tab_id: str
+    lightweight: bool = False
 
 
 class BrowserTabCloseRequest(BaseModel):
     session_id: str = ""
     tab_id: str = ""
+    lightweight: bool = False
 
 
 class BrowserClickRequest(BaseModel):
@@ -831,7 +837,13 @@ async def browser_goto(req: BrowserGotoRequest) -> dict[str, Any]:
         else:
             mgr = await camoucat_pool.get_or_create(sid)
         return await _run_cancellable(
-            mgr.goto(req.url, wait_until=req.wait_until, new_tab=req.new_tab, tab_id=req.tab_id),
+            mgr.goto(
+                req.url,
+                wait_until=req.wait_until,
+                new_tab=req.new_tab,
+                tab_id=req.tab_id,
+                lightweight=req.lightweight,
+            ),
             session_id=sid,
             run_id=run_id,
         )
@@ -847,9 +859,10 @@ async def browser_goto(req: BrowserGotoRequest) -> dict[str, Any]:
 async def browser_back(req: BrowserSessionRequest | None = None) -> dict[str, Any]:
     sid = normalize_session_key(req.session_id if req else "")
     run_id, _ = parse_session_key(sid)
+    lightweight = bool(req.lightweight) if req else False
     try:
         mgr = _require_running_browser_session(sid)
-        return await _run_cancellable(mgr.go_back(), session_id=sid, run_id=run_id)
+        return await _run_cancellable(mgr.go_back(lightweight=lightweight), session_id=sid, run_id=run_id)
     except HTTPException:
         raise
     except ValueError as exc:
@@ -862,9 +875,10 @@ async def browser_back(req: BrowserSessionRequest | None = None) -> dict[str, An
 async def browser_forward(req: BrowserSessionRequest | None = None) -> dict[str, Any]:
     sid = normalize_session_key(req.session_id if req else "")
     run_id, _ = parse_session_key(sid)
+    lightweight = bool(req.lightweight) if req else False
     try:
         mgr = _require_running_browser_session(sid)
-        return await _run_cancellable(mgr.go_forward(), session_id=sid, run_id=run_id)
+        return await _run_cancellable(mgr.go_forward(lightweight=lightweight), session_id=sid, run_id=run_id)
     except HTTPException:
         raise
     except ValueError as exc:
@@ -878,10 +892,11 @@ async def browser_reload(req: BrowserReloadRequest | None = None) -> dict[str, A
     sid = normalize_session_key(req.session_id if req else "")
     run_id, _ = parse_session_key(sid)
     wait_until = req.wait_until if req else "domcontentloaded"
+    lightweight = bool(req.lightweight) if req else False
     try:
         mgr = _require_running_browser_session(sid)
         return await _run_cancellable(
-            mgr.reload(wait_until=wait_until), session_id=sid, run_id=run_id
+            mgr.reload(wait_until=wait_until, lightweight=lightweight), session_id=sid, run_id=run_id
         )
     except HTTPException:
         raise
@@ -925,7 +940,7 @@ async def browser_new_tab(req: BrowserTabNewRequest) -> dict[str, Any]:
         )
     try:
         return await _run_cancellable(
-            mgr.new_tab(req.url, wait_until=req.wait_until, switch=req.switch),
+            mgr.new_tab(req.url, wait_until=req.wait_until, switch=req.switch, lightweight=req.lightweight),
             session_id=sid,
             run_id=run_id,
         )
@@ -945,7 +960,9 @@ async def browser_switch_tab(req: BrowserTabSwitchRequest) -> dict[str, Any]:
     if mgr is None:
         raise HTTPException(status_code=400, detail="当前浏览器未运行，无法切换标签页")
     try:
-        return await _run_cancellable(mgr.switch_tab(req.tab_id), session_id=sid, run_id=run_id)
+        return await _run_cancellable(
+            mgr.switch_tab(req.tab_id, lightweight=req.lightweight), session_id=sid, run_id=run_id
+        )
     except HTTPException:
         raise
     except ValueError as exc:
@@ -969,7 +986,9 @@ async def browser_close_tab(req: BrowserTabCloseRequest) -> dict[str, Any]:
             "tabs": [],
         }
     try:
-        return await _run_cancellable(mgr.close_tab(req.tab_id), session_id=sid, run_id=run_id)
+        return await _run_cancellable(
+            mgr.close_tab(req.tab_id, lightweight=req.lightweight), session_id=sid, run_id=run_id
+        )
     except HTTPException:
         raise
     except ValueError as exc:

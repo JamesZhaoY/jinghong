@@ -162,8 +162,12 @@ class WatchdogContextMixin:
             return
         cur = dict(self._browser_page_contexts.get(key) or {})
         new_url = str(result.get("url") or result.get("current_url") or "").strip()
-        if tool_name in ("browser_new_tab", "browser_switch_tab", "browser_close_tab", "browser_open_session"):
-            # Active tab/session changed -> always drop stale DOM refs before applying new snapshot.
+        if (
+            tool_name in ("browser_new_tab", "browser_switch_tab", "browser_close_tab", "browser_open_session")
+            or result.get("lightweight") is True
+        ):
+            # Active tab/session changed or operator used lightweight nav/reload -> always drop
+            # stale DOM refs before applying updated metadata.
             cur["elements"] = {}
             cur["has_payment_fields"] = False
         if new_url:

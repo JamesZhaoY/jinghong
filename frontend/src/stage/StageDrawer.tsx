@@ -76,6 +76,8 @@ interface BrowserInfo {
   capture_id?: string;
   current_url?: string;
   current_title?: string;
+  active_tab_id?: string;
+  tab_count?: number;
   tabs?: BrowserTabItem[];
   [k: string]: unknown;
 }
@@ -216,6 +218,7 @@ export function StageDrawer({ mobile }: { mobile: boolean }) {
   const [vncState, setVncState] = useState<VncConnState>("connecting");
   const [reconnectSeq, setReconnectSeq] = useState(0);
   const [clipboardToggleSeq, setClipboardToggleSeq] = useState(0);
+  const [focusSeq, setFocusSeq] = useState(0);
   const [clipboardOpen, setClipboardOpen] = useState(false);
   const [menuOpen, setMenuOpen] = useState(false);
   const [statusProbeSeq, setStatusProbeSeq] = useState(0);
@@ -228,6 +231,7 @@ export function StageDrawer({ mobile }: { mobile: boolean }) {
   const [addressFocused, setAddressFocused] = useState(false);
   const [addressDraft, setAddressDraft] = useState("");
   const tabsReqSeqRef = useRef(0);
+  const lastMutatedTabsAtRef = useRef<{ sid: string; at: number }>({ sid: "", at: 0 });
   const activeKeyRef = useRef("");
   const isAgentControllingRef = useRef(false);
 
@@ -520,6 +524,14 @@ export function StageDrawer({ mobile }: { mobile: boolean }) {
   );
 
   const sessionUrl = String(activeSession?.info.current_url || "");
+  const sessionTabsSig = useMemo(() => {
+    const info = activeSession?.info;
+    if (!info) return "";
+    const list = Array.isArray(info.tabs)
+      ? info.tabs.map((t) => `${t.tab_id}:${t.active ? "1" : "0"}:${t.url || ""}`).join("|")
+      : "";
+    return `${String(info.active_tab_id || "")}#${String(info.tab_count ?? "")}#${list}`;
+  }, [activeSession?.info]);
   const previewUrl = activePreviewMeta?.active ? String(activePreviewMeta.url || "") : "";
   const actionUrl = liveAction?.url ? String(liveAction.url) : "";
 
@@ -582,6 +594,7 @@ export function StageDrawer({ mobile }: { mobile: boolean }) {
       if (Array.isArray(res.tabs)) {
         setTabs(res.tabs);
         setTabsFetchedAt(now);
+        lastMutatedTabsAtRef.current = { sid, at: now };
       }
       const rawUrl = res.url !== undefined ? res.url : res.current_url;
       if (typeof rawUrl === "string") {
@@ -619,11 +632,25 @@ export function StageDrawer({ mobile }: { mobile: boolean }) {
       setTabsFetchedAt(0);
       return;
     }
+    const lastMut = lastMutatedTabsAtRef.current;
+    if (lastMut.sid === activeKey && Date.now() - lastMut.at < 900) {
+      return;
+    }
     const timer = window.setTimeout(() => {
       void fetchTabs(activeKey);
     }, 180);
     return () => window.clearTimeout(timer);
-  }, [open, ready, activeKey, sessionUrl, previewUrl, liveAction?.ts, activePreviewMeta?.seq, fetchTabs]);
+  }, [
+    open,
+    ready,
+    activeKey,
+    sessionUrl,
+    sessionTabsSig,
+    previewUrl,
+    liveAction?.ts,
+    activePreviewMeta?.seq,
+    fetchTabs,
+  ]);
 
   // Reset address bar draft, override URL & popover state when switching sessions.
   useEffect(() => {
@@ -679,10 +706,26 @@ export function StageDrawer({ mobile }: { mobile: boolean }) {
     endpoint: string,
     payload: Record<string, unknown>,
     fallbackError: string,
+    opts?: { optimisticTabId?: string; focusCanvas?: boolean; refreshStatus?: boolean },
   ): Promise<boolean> => {
     const targetSid = activeKey;
     if (!targetSid || navBusy || isAgentControlling) return false;
     setNavBusySessionId(targetSid);
+
+    let rollbackTabs: BrowserTabItem[] | null = null;
+    let rollbackOverride: { sessionId: string; url: string; at: number } | null | undefined;
+    if (opts?.optimisticTabId && tabs.some((t) => t.tab_id === opts.optimisticTabId)) {
+      rollbackTabs = tabs;
+      rollbackOverride = navOverrideUrl;
+      const now = Date.now();
+      const targetTab = tabs.find((t) => t.tab_id === opts.optimisticTabId);
+      setTabs(tabs.map((t) => ({ ...t, active: t.tab_id === opts.optimisticTabId })));
+      setTabsFetchedAt(now);
+      if (targetTab) {
+        setNavOverrideUrl({ sessionId: targetSid, url: targetTab.url || "about:blank", at: now });
+      }
+    }
+
     try {
       const res = await post<BrowserTabsResp>(endpoint, { session_id: targetSid, ...payload });
       if (activeKeyRef.current === targetSid) {
@@ -690,10 +733,19 @@ export function StageDrawer({ mobile }: { mobile: boolean }) {
         if (!Array.isArray(res?.tabs)) {
           void fetchTabs(targetSid);
         }
+        if (opts?.focusCanvas && !isAgentControllingRef.current) {
+          setFocusSeq((n) => (n + 1) & 0xffff);
+        }
       }
-      void useSystemStatusStore.getState().refreshStatus();
+      if (opts?.refreshStatus || !Array.isArray(res?.tabs)) {
+        void useSystemStatusStore.getState().refreshStatus();
+      }
       return true;
     } catch (err: any) {
+      if (rollbackTabs && activeKeyRef.current === targetSid) {
+        setTabs(rollbackTabs);
+        setNavOverrideUrl(rollbackOverride ?? null);
+      }
       toast(err?.message ?? fallbackError, true);
       return false;
     } finally {
@@ -706,7 +758,12 @@ export function StageDrawer({ mobile }: { mobile: boolean }) {
     if (!activeKey || navBusy || isAgentControlling) return;
     const raw = addressDraft.trim();
     if (!raw) return;
-    const ok = await runBrowserNav("/api/browser/navigate", { url: raw }, tr("打开页面失败"));
+    const ok = await runBrowserNav(
+      "/api/browser/navigate",
+      { url: raw },
+      tr("打开页面失败"),
+      { focusCanvas: true },
+    );
     if (ok) {
       setAddressFocused(false);
       addressInputRef.current?.blur();
@@ -879,7 +936,12 @@ export function StageDrawer({ mobile }: { mobile: boolean }) {
     ev.preventDefault();
     const targetTab = displayedTabs[nextIdx];
     if (targetTab) {
-      void runBrowserNav("/api/browser/tabs/switch", { tab_id: targetTab.tab_id }, tr("切换标签页失败"));
+      void runBrowserNav(
+        "/api/browser/tabs/switch",
+        { tab_id: targetTab.tab_id },
+        tr("切换标签页失败"),
+        { optimisticTabId: targetTab.tab_id, focusCanvas: true },
+      );
     }
   };
 
@@ -970,11 +1032,12 @@ export function StageDrawer({ mobile }: { mobile: boolean }) {
                         disabled={navBusy || (isAgentControlling && !tab.active)}
                         onKeyDown={(ev) => handleTabKeyDown(ev, idx)}
                         onClick={() => {
-                          if (!tab.active) {
+                          if (!tab.active || displayedTabs.length > 1) {
                             void runBrowserNav(
                               "/api/browser/tabs/switch",
                               { tab_id: tab.tab_id },
                               tr("切换标签页失败"),
+                              { optimisticTabId: tab.tab_id, focusCanvas: true },
                             );
                           }
                         }}
@@ -1009,6 +1072,7 @@ export function StageDrawer({ mobile }: { mobile: boolean }) {
                               "/api/browser/tabs/close",
                               { tab_id: tab.tab_id },
                               tr("关闭标签页失败"),
+                              { focusCanvas: true },
                             );
                           }}
                           className={cn(
@@ -1118,7 +1182,9 @@ export function StageDrawer({ mobile }: { mobile: boolean }) {
                   aria-label={tr("后退")}
                   title={isAgentControlling ? tr("Agent 控制中，点击「接管」后可操作") : tr("后退")}
                   disabled={navBusy || isAgentControlling}
-                  onClick={() => void runBrowserNav("/api/browser/back", {}, tr("后退失败"))}
+                  onClick={() =>
+                    void runBrowserNav("/api/browser/back", {}, tr("后退失败"), { focusCanvas: true })
+                  }
                 >
                   <ArrowLeft size={14} strokeWidth={1.8} />
                 </button>
@@ -1128,7 +1194,9 @@ export function StageDrawer({ mobile }: { mobile: boolean }) {
                   aria-label={tr("前进")}
                   title={isAgentControlling ? tr("Agent 控制中，点击「接管」后可操作") : tr("前进")}
                   disabled={navBusy || isAgentControlling}
-                  onClick={() => void runBrowserNav("/api/browser/forward", {}, tr("前进失败"))}
+                  onClick={() =>
+                    void runBrowserNav("/api/browser/forward", {}, tr("前进失败"), { focusCanvas: true })
+                  }
                 >
                   <ArrowRight size={14} strokeWidth={1.8} />
                 </button>
@@ -1138,7 +1206,9 @@ export function StageDrawer({ mobile }: { mobile: boolean }) {
                   aria-label={tr("刷新页面")}
                   title={isAgentControlling ? tr("Agent 控制中，点击「接管」后可操作") : tr("刷新页面")}
                   disabled={navBusy || isAgentControlling}
-                  onClick={() => void runBrowserNav("/api/browser/reload", {}, tr("刷新页面失败"))}
+                  onClick={() =>
+                    void runBrowserNav("/api/browser/reload", {}, tr("刷新页面失败"), { focusCanvas: true })
+                  }
                 >
                   <RotateCw size={13} strokeWidth={1.8} className={navBusy ? "animate-spin" : undefined} />
                 </button>
@@ -1538,6 +1608,7 @@ export function StageDrawer({ mobile }: { mobile: boolean }) {
                 viewOnly={isAgentControlling}
                 reconnectSeq={reconnectSeq}
                 clipboardToggleSeq={clipboardToggleSeq}
+                focusSeq={focusSeq}
                 onStateChange={handleVncStateChange}
                 onClipboardChange={setClipboardOpen}
               />

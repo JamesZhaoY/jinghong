@@ -263,6 +263,7 @@ def build_realtime_router(ctx: AppContext) -> APIRouter:
     }
     #screen:not(.native-mode) > div {
       overflow: hidden !important;
+      touch-action: none;
     }
     #screen.native-mode {
       display: block;
@@ -279,6 +280,8 @@ def build_realtime_router(ctx: AppContext) -> APIRouter:
     #screen canvas {
       outline: none;
       image-rendering: auto;
+      will-change: transform;
+      transform: translateZ(0);
     }
     #banner {
       position: fixed; top: 12px; left: 50%; transform: translateX(-50%);
@@ -300,9 +303,9 @@ def build_realtime_router(ctx: AppContext) -> APIRouter:
     import RFB from './core/rfb.js';
     import { mountTools } from './desktop-tools.js?v=2';
     const QUALITY_PRESETS = Object.assign(Object.create(null), {
-      smooth: { qualityLevel: 4, compressionLevel: 1 },
-      balanced: { qualityLevel: 6, compressionLevel: 1 },
-      hd: { qualityLevel: 8, compressionLevel: 2 },
+      smooth: { qualityLevel: 5, compressionLevel: 0 },
+      balanced: { qualityLevel: 6, compressionLevel: 0 },
+      hd: { qualityLevel: 8, compressionLevel: 1 },
     });
     function resolveQuality(mode) {
       return (typeof mode === 'string' && Object.prototype.hasOwnProperty.call(QUALITY_PRESETS, mode))

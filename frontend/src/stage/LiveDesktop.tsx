@@ -21,6 +21,7 @@ export const LiveDesktop = memo(function LiveDesktop({
   viewOnly = false,
   reconnectSeq = 0,
   clipboardToggleSeq = 0,
+  focusSeq = 0,
   onStateChange,
   onClipboardChange,
 }: {
@@ -31,6 +32,7 @@ export const LiveDesktop = memo(function LiveDesktop({
   viewOnly?: boolean;
   reconnectSeq?: number;
   clipboardToggleSeq?: number;
+  focusSeq?: number;
   onStateChange?: (state: VncConnState) => void;
   onClipboardChange?: (open: boolean) => void;
 }) {
@@ -70,6 +72,7 @@ export const LiveDesktop = memo(function LiveDesktop({
   // with an already-incremented seq counter) never fires spurious reconnect/toggle commands.
   const lastReconnectSeqRef = useRef(reconnectSeq);
   const lastClipboardSeqRef = useRef(clipboardToggleSeq);
+  const lastFocusSeqRef = useRef(focusSeq);
 
   useEffect(() => {
     onStateChangeRef.current?.("connecting");
@@ -145,6 +148,19 @@ export const LiveDesktop = memo(function LiveDesktop({
       /* ignore cross-origin demo frame */
     }
   }, [clipboardToggleSeq]);
+
+  useEffect(() => {
+    if (focusSeq === lastFocusSeqRef.current) return;
+    lastFocusSeqRef.current = focusSeq;
+    if (latestViewOnlyRef.current) return;
+    const frame = frameRef.current;
+    if (!isSameOriginFrame(frame)) return;
+    try {
+      frame.contentWindow!.postMessage({ type: "focus" }, window.location.origin);
+    } catch {
+      /* ignore cross-origin demo frame */
+    }
+  }, [focusSeq]);
 
   useEffect(() => {
     const frame = frameRef.current;
