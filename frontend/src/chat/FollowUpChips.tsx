@@ -195,7 +195,7 @@ export const FollowUpChips = memo(function FollowUpChips({
     if (activeBrowser) {
       chips.push({
         id: "open-stage",
-        label: tr("打开实时接管 noVNC"),
+        label: tr("打开内置浏览器"),
         icon: "browser",
         onClick: () => openStage(activeBrowser.browserId, runId),
       });
@@ -213,7 +213,7 @@ export const FollowUpChips = memo(function FollowUpChips({
     if (activeBrowser) {
       chips.push({
         id: "open-stage",
-        label: tr("打开实时接管 noVNC"),
+        label: tr("打开内置浏览器"),
         icon: "browser",
         onClick: () => openStage(activeBrowser.browserId, runId),
       });

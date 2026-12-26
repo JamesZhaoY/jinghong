@@ -23,6 +23,7 @@ BROWSER_DETAIL_TOOL_NAMES: frozenset[str] = frozenset(
         "browser_type",
         "browser_press_key",
         "browser_scroll",
+        "browser_act_batch",
         "browser_export_artifacts",
         "browser_save_profile",
         "browser_search_network",
@@ -284,6 +285,67 @@ def get_workbench_tools_schema() -> list[dict[str, Any]]:
                 "type": "object",
                 "properties": {"delta_y": {"type": "integer"}, "browser_id": _bid_prop},
                 "required": ["delta_y"],
+            },
+        },
+        {
+            "name": "browser_act_batch",
+            "description": (
+                "Execute 1–10 sequential browser interactions (click, type, press_key, scroll, wait) "
+                "in ONE round-trip when element refs/selectors are already known from the current snapshot "
+                "(e.g. fill email + password + click submit). Returns one final snapshot after all steps "
+                "or stops on the first failing step."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "steps": {
+                        "type": "array",
+                        "minItems": 1,
+                        "maxItems": 10,
+                        "description": "Ordered list of 1–10 actions to run sequentially on the active tab.",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "action": {
+                                    "type": "string",
+                                    "enum": ["click", "type", "press_key", "scroll", "wait"],
+                                    "description": "Step action type.",
+                                },
+                                "target": {
+                                    "type": "string",
+                                    "description": "Snapshot ref (e.g. 'e2') or CSS selector (for click/type).",
+                                },
+                                "text": {
+                                    "type": "string",
+                                    "description": "Text to type (for type; supports {{vault:...}} handles).",
+                                },
+                                "clear": {
+                                    "type": "boolean",
+                                    "description": "Clear input before typing (default true).",
+                                },
+                                "press_enter": {
+                                    "type": "boolean",
+                                    "description": "Press Enter after typing (default false).",
+                                },
+                                "key": {
+                                    "type": "string",
+                                    "description": "Key name for press_key (e.g. 'Enter', 'Tab', 'Escape').",
+                                },
+                                "delta_y": {
+                                    "type": "integer",
+                                    "description": "Vertical scroll offset in px for scroll (positive = down).",
+                                },
+                                "ms": {
+                                    "type": "integer",
+                                    "description": "Wait duration in ms for wait (50–5000).",
+                                },
+                            },
+                            "required": ["action"],
+                        },
+                    },
+                    "browser_id": _bid_prop,
+                },
+                "required": ["steps"],
             },
         },
         {

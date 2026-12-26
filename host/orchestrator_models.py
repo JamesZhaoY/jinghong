@@ -19,7 +19,7 @@ from .watchdog import WatchdogScope
 from .workflow_governor import WorkflowGovernor
 
 
-_INTERNAL_PROMPT_RE = re.compile(r"^\[(?:熔断|恢复信息|系统|内部|提示)")
+_INTERNAL_PROMPT_RE = re.compile(r"^\[(?:熔断|恢复信息|系统|内部|提示|人工接管)")
 _CLAUSE_SPLIT_RE = re.compile(
     r"(?:[，。！？；,;!?\n()（）]+|\b(?:and|but)\s+(?=(?:don['’]?t|do\s+not|never|no\s+need|avoid|without)\b))",
     re.IGNORECASE,
@@ -630,6 +630,9 @@ class ActiveRunState:
     human_note: str = field(default="", repr=False)
     human_response: dict[str, Any] = field(default_factory=dict, repr=False)
     pending_hitl_secret: bool = False
+    manual_takeover_requested: bool = False
+    manual_takeover_browser_id: str = "default"
+    manual_takeover_reason: str = ""
     stop_requested: bool = False
     stop_emitted: bool = False
     deleted: bool = False

@@ -61,6 +61,7 @@ export function eventKeyOf(runId: string, ev: any): string {
     ev?.steer_id,
     ev?.browser_id ?? "",
     ev?.seq ?? "",
+    ev?.kind === "browser_action" ? `${ev?.action ?? ""}:${ev?.active === false ? 0 : 1}` : "",
     ev?.kind === "batch_progress" ? (ev?.completed ?? "") : "",
     ev?.id,
   ].join("|");
@@ -571,6 +572,7 @@ export function normalizeHitlSpec(ev: Record<string, unknown>, fallbackTs = 0): 
     ...(ev.secret ? { secret: true } : {}),
     ...(typeof ev.code_length === "number" ? { codeLength: ev.code_length } : {}),
     ...(hitlBid ? { browserId: hitlBid } : {}),
+    ...(ev.manual_takeover ? { manualTakeover: true } : {}),
   };
 }
 

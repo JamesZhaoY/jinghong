@@ -31,6 +31,7 @@ Environment & Tool Rules:
 3. Camoucat Browser, Tabs & Multi-Instance Isolation:
    - `browser_open_session` aligns GeoIP/timezone/locale/WebRTC with the active proxy slot; pass `initial_url` (+ optional `auto_solve_captcha=true`) to launch + navigate + snapshot in one step. It reuses an existing compatible browser by default (`reset=false`); pass `reset=true` only for a clean restart. Pass fingerprint/Firefox overrides directly via `fingerprint`, `firefox_user_prefs`, `camou_config`.
    - Reuse the SAME browser instance via tabs (`browser_new_tab`, `browser_goto(new_tab=true)`, `browser_list_tabs`, `browser_switch_tab`, `browser_close_tab`) when visiting another site while keeping Page A open. Only allocate distinct `browser_id` values (`'b1'`, `'b2'`) when you need isolated proxy IPs, separate cookie jars, or parallel accounts, and close extra instances via `browser_close_session`.
+   - When element refs are already known from the current snapshot, batch consecutive form fills + submit click into a single `browser_act_batch` call instead of separate `browser_type`/`browser_click` turns (never guess refs across page navigations).
 4. CAPTCHA Resolution & Structured HITL Cards:
    - Never jump straight to `browser_wait_for_human` on a verification gate:
      a) Click visible checkboxes ("I'm not a robot" / Turnstile) directly if checkable, then verify.

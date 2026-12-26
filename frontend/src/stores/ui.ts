@@ -91,6 +91,7 @@ interface UiState {
   stageRunId: string;
   stageBrowserId: string;
   stageRequestSeq: number;
+  dismissedStageByRun: Record<string, true>;
   paletteOpen: boolean;
   banner: string | null;
   activeRunId: string;
@@ -135,7 +136,8 @@ interface UiState {
   clearFocusedEvidence: () => void;
   quoteEvidence: (runId: string, evidenceId: string) => void;
   consumeEvidenceQuote: (seq: number) => void;
-  setStageOpen: (open: boolean) => void;
+  setStageOpen: (open: boolean, opts?: { dismiss?: boolean }) => void;
+  setStageBrowserId: (browserId: string) => void;
   setStageWidthRatio: (ratio: number, persist?: boolean) => void;
   resetStageWidthRatio: () => void;
   openStage: (browserId?: string, runId?: string) => void;
@@ -249,6 +251,7 @@ export const useUi = create<UiState>((set, get) => ({
   stageRunId: "",
   stageBrowserId: "",
   stageRequestSeq: 0,
+  dismissedStageByRun: {},
   paletteOpen: false,
   banner: null,
   activeRunId: initialUrlState.activeRunId,
@@ -456,7 +459,7 @@ export const useUi = create<UiState>((set, get) => ({
         return {
           mobileInspectorOpen: nextOpen,
           ...(nextOpen
-            ? { stageOpen: false }
+            ? { stageOpen: false, stageRunId: "", stageBrowserId: "" }
             : { inspectorRunId: "", inspectorTabRequest: null, focusedTool: null, focusedEvidence: null }),
         };
       }
@@ -464,7 +467,7 @@ export const useUi = create<UiState>((set, get) => ({
       return {
         inspectorOpen: nextOpen,
         ...(nextOpen
-          ? { stageOpen: false }
+          ? { stageOpen: false, stageRunId: "", stageBrowserId: "" }
           : { inspectorRunId: "", inspectorTabRequest: null, focusedTool: null, focusedEvidence: null }),
       };
     });
@@ -486,19 +489,32 @@ export const useUi = create<UiState>((set, get) => ({
       };
     });
   },
-  setStageOpen: (stageOpen) =>
-    set((state) => ({
-      stageOpen,
-      stageBrowserId: "",
-      stageRunId: "",
-      view: "chat",
-      mobileInspectorOpen: false,
-      ...(state.mobileInspectorOpen && !state.inspectorOpen
-        ? { inspectorRunId: "", inspectorTabRequest: null, focusedTool: null }
-        : {}),
-      mobileSidebarOpen: false,
-      findPane: "",
-    })),
+  setStageOpen: (stageOpen, opts) =>
+    set((state) => {
+      const targetRunId = (state.stageRunId || state.activeRunId || "").trim();
+      let dismissedStageByRun = state.dismissedStageByRun;
+      if (!stageOpen && state.stageOpen && opts?.dismiss !== false && targetRunId) {
+        dismissedStageByRun = { ...dismissedStageByRun, [targetRunId]: true };
+      } else if (stageOpen && targetRunId && dismissedStageByRun[targetRunId]) {
+        const next = { ...dismissedStageByRun };
+        delete next[targetRunId];
+        dismissedStageByRun = next;
+      }
+      return {
+        stageOpen,
+        stageBrowserId: "",
+        stageRunId: "",
+        dismissedStageByRun,
+        ...(stageOpen ? { view: "chat" as const } : {}),
+        mobileInspectorOpen: false,
+        ...(state.mobileInspectorOpen && !state.inspectorOpen
+          ? { inspectorRunId: "", inspectorTabRequest: null, focusedTool: null }
+          : {}),
+        mobileSidebarOpen: false,
+        findPane: "",
+      };
+    }),
+  setStageBrowserId: (browserId) => set({ stageBrowserId: (browserId || "").trim() }),
   setStageWidthRatio: (ratio, persist = true) => {
     if (!Number.isFinite(ratio)) return;
     const clamped = Math.min(MAX_STAGE_RATIO, Math.max(MIN_STAGE_RATIO, ratio));
@@ -509,19 +525,30 @@ export const useUi = create<UiState>((set, get) => ({
     saveStageRatio(DEFAULT_STAGE_RATIO);
     set({ stageWidthRatio: DEFAULT_STAGE_RATIO });
   },
-  openStage: (browserId = "", runId = "") => set((state) => ({
-    stageOpen: true,
-    stageRunId: (runId || "").trim(),
-    stageBrowserId: (browserId || "").trim(),
-    stageRequestSeq: state.stageRequestSeq + 1,
-    view: "chat",
-    mobileInspectorOpen: false,
-    ...(state.mobileInspectorOpen && !state.inspectorOpen
-      ? { inspectorRunId: "", inspectorTabRequest: null, focusedTool: null }
-      : {}),
-    mobileSidebarOpen: false,
-    findPane: "",
-  })),
+  openStage: (browserId = "", runId = "") => set((state) => {
+    const cleanRun = (runId || "").trim();
+    const effectiveRun = cleanRun || state.activeRunId;
+    let dismissedStageByRun = state.dismissedStageByRun;
+    if (effectiveRun && dismissedStageByRun[effectiveRun]) {
+      const next = { ...dismissedStageByRun };
+      delete next[effectiveRun];
+      dismissedStageByRun = next;
+    }
+    return {
+      stageOpen: true,
+      stageRunId: cleanRun,
+      stageBrowserId: (browserId || "").trim(),
+      stageRequestSeq: state.stageRequestSeq + 1,
+      dismissedStageByRun,
+      view: "chat",
+      mobileInspectorOpen: false,
+      ...(state.mobileInspectorOpen && !state.inspectorOpen
+        ? { inspectorRunId: "", inspectorTabRequest: null, focusedTool: null }
+        : {}),
+      mobileSidebarOpen: false,
+      findPane: "",
+    };
+  }),
   setPaletteOpen: (paletteOpen) => set({ paletteOpen }),
   setBanner: (banner) => set({ banner }),
   openRun: (activeRunId, folderId = "") => {
@@ -714,12 +741,16 @@ onRunRemoved((removedRunId) => {
     const activeRemoved = state.activeRunId === removedRunId;
     const inspectorRemoved = state.inspectorRunId === removedRunId;
     const stageRemoved = state.stageRunId === removedRunId;
-    if (!activeRemoved && !inspectorRemoved && !stageRemoved && nextPanes.length === state.panes.length) {
+    const hasDismissed = Boolean(state.dismissedStageByRun[removedRunId]);
+    if (!activeRemoved && !inspectorRemoved && !stageRemoved && !hasDismissed && nextPanes.length === state.panes.length) {
       return state;
     }
+    const nextDismissed = hasDismissed ? { ...state.dismissedStageByRun } : state.dismissedStageByRun;
+    if (hasDismissed) delete nextDismissed[removedRunId];
     return {
       activeRunId: activeRemoved ? "" : state.activeRunId,
       panes: nextPanes,
+      ...(hasDismissed ? { dismissedStageByRun: nextDismissed } : {}),
       ...(inspectorRemoved
         ? { inspectorRunId: "", inspectorTabRequest: null, focusedTool: null, focusedEvidence: null, evidenceQuoteRequest: null }
         : {}),

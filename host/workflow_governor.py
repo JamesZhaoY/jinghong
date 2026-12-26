@@ -52,6 +52,7 @@ _BROWSER_SNAPSHOT_TOOLS = frozenset(
         "browser_snapshot",
         "browser_click",
         "browser_type",
+        "browser_act_batch",
         "browser_press_key",
         "browser_scroll",
         "browser_drag",
@@ -63,6 +64,7 @@ _BROWSER_SNAPSHOT_TOOLS = frozenset(
 _REPEATABLE_INTERACTION_TOOLS = frozenset(
     {
         "browser_click",
+        "browser_act_batch",
         "browser_press_key",
         "browser_drag",
         "browser_goto",
@@ -352,6 +354,24 @@ def find_blind_post_nav_refs(tool_calls: Sequence[Any]) -> dict[str, str]:
                     "请先等待本轮导航返回的最新快照，再按新 ref 操作（或使用明确 CSS 选择器）。"
                 )
                 continue
+        elif tname == "browser_act_batch" and bid in navigated_bids:
+            raw_steps = args_dict.get("steps")
+            if isinstance(raw_steps, list):
+                bad_refs = []
+                for step in raw_steps:
+                    if not isinstance(step, dict):
+                        continue
+                    act = str(step.get("action") or "").strip().lower()
+                    if act in ("click", "type"):
+                        st_target = str(step.get("target") or "").strip()
+                        if st_target and _SNAPSHOT_REF_RE.fullmatch(st_target) and st_target not in bad_refs:
+                            bad_refs.append(st_target)
+                if bad_refs:
+                    flagged[cid] = (
+                        f"同轮前置导航/切页将刷新页面 DOM，禁止在同一轮里盲猜旧元素 ref（{', '.join(bad_refs)}）；"
+                        "请先等待本轮导航返回的最新快照，再按新 ref 操作（或使用明确 CSS 选择器）。"
+                    )
+                    continue
 
         if (
             tname in _NAV_TOOLS
@@ -720,7 +740,7 @@ class WorkflowGovernor:
                         self._no_progress_counts.pop(k, None)
                     # If an interaction changed the page DOM/URL (e.g. fixed form or triggered a real resend state),
                     # clear previous mail-poll lockouts so the agent can verify the newly sent email.
-                    if prev_sig and tool in ("browser_click", "browser_type", "browser_press_key", "browser_goto"):
+                    if prev_sig and tool in ("browser_click", "browser_type", "browser_act_batch", "browser_press_key", "browser_goto"):
                         self._mail_misses.clear()
                         self._mail_email_misses.clear()
                 else:

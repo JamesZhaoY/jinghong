@@ -88,6 +88,7 @@ TOOL_RISK_CLASS: dict[str, str] = {
     "browser_click": "state_change",
     "browser_drag": "state_change",
     "browser_type": "state_change",
+    "browser_act_batch": "state_change",
     "browser_export_artifacts": "state_change",
     "browser_save_profile": "state_change",
     "protocol_http_request": "state_change",
@@ -275,6 +276,20 @@ def _extract_target_summary(tool_name: str, args: dict[str, Any]) -> str:
                 end_t = f"+({args.get('delta_x', 0)},{args.get('delta_y', 0)})"
         if start_t or end_t:
             return f"{start_t or '?'}->{end_t or '?'}"[:180]
+    if tool_name == "browser_act_batch":
+        steps = args.get("steps")
+        if isinstance(steps, list) and steps:
+            parts: list[str] = []
+            for st in steps[:5]:
+                if not isinstance(st, dict):
+                    continue
+                act = str(st.get("action") or "").strip().lower()
+                tgt = str(st.get("target") or st.get("key") or "").strip()
+                parts.append(f"{act}:{tgt[:32]}" if tgt else (act or "?"))
+            suffix = f" (+{len(steps) - 5})" if len(steps) > 5 else ""
+            if parts:
+                return f"batch({len(steps)}): {', '.join(parts)}{suffix}"[:180]
+        return "browser_act_batch"
     if tool_name == "workflow_run_batch":
         sp = str(args.get("script_path") or "").strip()
         return f"batch:{sp[:140]}" if sp else "workflow_run_batch"
@@ -689,7 +704,75 @@ def evaluate_action_gate(
         )
 
     if name == "browser_type":
-        if bool(safe_args.get("press_enter")):
+        raw_target = str(safe_args.get("target") or "").strip()
+        raw_text = str(safe_args.get("text") or "")
+        has_newline = bool(safe_args.get("has_newline")) or ("\n" in raw_text) or ("\r" in raw_text)
+        will_submit = bool(safe_args.get("press_enter")) or has_newline
+
+        elem_meta = _resolve_element_meta(raw_target, page_context, allow_primary_fallback=True)
+        label = _element_label_text(raw_target, elem_meta)
+        elem_tag = str((elem_meta or {}).get("tag") or "").strip().lower()
+        elem_role = str((elem_meta or {}).get("role") or elem_tag).strip().lower()
+        elem_type = str((elem_meta or {}).get("type") or "").strip().lower()
+        elem_href = _decode_url_for_gate(str((elem_meta or {}).get("href") or "").strip())
+        is_text_input = (
+            elem_tag == "textarea"
+            or elem_role == "textbox"
+            or (
+                elem_tag == "input"
+                and elem_type not in ("submit", "button", "image", "reset", "checkbox", "radio")
+            )
+        )
+        is_button_or_submit = (
+            elem_type in ("submit", "button", "image", "reset")
+            or elem_tag in ("button", "a")
+            or elem_role in ("button", "link")
+            or bool(elem_href)
+        )
+        raw_target_low = raw_target.lower()
+        selector_is_button_or_submit = (
+            elem_meta is None
+            and (
+                "button" in raw_target_low
+                or "submit" in raw_target_low
+                or bool(_PAYMENT_LABEL_RE.search(raw_target))
+                or (
+                    cfg.mode == "strict"
+                    and (bool(_DELETE_LABEL_RE.search(raw_target)) or bool(_PUBLISH_LABEL_RE.search(raw_target)))
+                )
+            )
+        )
+        has_non_input_risk_label = not is_text_input and bool(
+            _PAYMENT_LABEL_RE.search(label)
+            or (in_security_ctx and (_SECURITY_ACTION_LABEL_RE.search(label) or _SUBMIT_LABEL_RE.search(label)))
+            or (cfg.mode == "strict" and (_DELETE_LABEL_RE.search(label) or _PUBLISH_LABEL_RE.search(label)))
+        )
+        if not is_text_input and (is_button_or_submit or selector_is_button_or_submit or has_non_input_risk_label):
+            click_dec = evaluate_action_gate(
+                "browser_click",
+                {"target": raw_target},
+                config=cfg,
+                page_context=page_context,
+            )
+            if click_dec.decision in ("block", "require_approval", "flag"):
+                approval_target = (
+                    _safe_target_digest(name, click_dec.target, click_dec.category)
+                    if click_dec.decision == "require_approval"
+                    else ""
+                )
+                return GateDecision(
+                    decision=click_dec.decision,
+                    rule_id=click_dec.rule_id,
+                    risk_level=click_dec.risk_level,
+                    category=click_dec.category,
+                    target=click_dec.target,
+                    reason=click_dec.reason,
+                    risk_note=click_dec.risk_note,
+                    approval_target=approval_target,
+                    approval_label=click_dec.approval_label,
+                )
+
+        if will_submit:
             if in_payment_ctx:
                 return _enforce_or_flag(
                     cfg.mode,
@@ -734,8 +817,24 @@ def evaluate_action_gate(
         )
 
     if name == "browser_press_key":
-        key_val = str(safe_args.get("key") or "").strip().lower()
-        if key_val in _ACTIVATE_KEYS and in_payment_ctx:
+        raw_key = str(safe_args.get("key") or "")
+        if raw_key == " ":
+            key_val = "space"
+            base_key = "space"
+        else:
+            key_val = raw_key.strip().lower()
+            if "+" in raw_key:
+                tail = raw_key.rsplit("+", 1)[-1]
+                base_key = "space" if tail == " " else tail.strip().lower()
+            else:
+                base_key = key_val
+            if base_key == "spacebar":
+                base_key = "space"
+            if key_val == "spacebar":
+                key_val = "space"
+        is_activate_key = key_val in _ACTIVATE_KEYS or base_key in _ACTIVATE_KEYS
+        is_submit_key = key_val in _SUBMIT_KEYS or base_key in _SUBMIT_KEYS
+        if is_activate_key and in_payment_ctx:
             return _enforce_or_flag(
                 cfg.mode,
                 "require_approval",
@@ -747,7 +846,7 @@ def evaluate_action_gate(
                 risk_note=f"支付页面按键提交：{key_val}",
                 tool_name=name,
             )
-        if key_val in _ACTIVATE_KEYS and in_security_ctx:
+        if is_activate_key and in_security_ctx:
             return _enforce_or_flag(
                 cfg.mode,
                 "require_approval",
@@ -759,7 +858,7 @@ def evaluate_action_gate(
                 risk_note=f"安全页面按键提交：{key_val}",
                 tool_name=name,
             )
-        if key_val in _SUBMIT_KEYS:
+        if is_submit_key:
             return GateDecision(
                 decision="allow_with_notice",
                 rule_id="WD-GATE-KEY-SUBMIT",
@@ -776,6 +875,123 @@ def evaluate_action_gate(
             category="state_change",
             target=target,
             reason=f"按键操作：{key_val or target}",
+            risk_note=f"目标：{target}",
+        )
+
+    if name == "browser_act_batch":
+        raw_steps = safe_args.get("steps")
+        if not isinstance(raw_steps, list) or not raw_steps:
+            return GateDecision(
+                decision="allow_with_notice",
+                rule_id="WD-GATE-STATE-CHANGE",
+                risk_level="low",
+                category="state_change",
+                target=target,
+                reason="批量页面交互（空步骤）",
+                risk_note=f"目标：{target}",
+            )
+        _priority = {"block": 4, "require_approval": 3, "flag": 2, "allow_with_notice": 1, "allow": 0}
+        _risk_rank = {"critical": 3, "high": 2, "medium": 1, "low": 0}
+        worst: GateDecision | None = None
+        gated_approvals: list[tuple[int, str, GateDecision]] = []
+        for idx, step in enumerate(raw_steps):
+            if not isinstance(step, dict):
+                continue
+            act = str(step.get("action") or "").strip().lower()
+            sub_tool = {
+                "click": "browser_click",
+                "type": "browser_type",
+                "press_key": "browser_press_key",
+                "scroll": "browser_scroll",
+            }.get(act)
+            if not sub_tool:
+                continue
+            sub_args: dict[str, Any] = {}
+            if act == "click":
+                sub_args["target"] = step.get("target") or ""
+            elif act == "type":
+                raw_step_text = str(step.get("text") or "")
+                sub_args["target"] = step.get("target") or ""
+                sub_args["press_enter"] = bool(step.get("press_enter", False))
+                if "\n" in raw_step_text or "\r" in raw_step_text:
+                    sub_args["has_newline"] = True
+            elif act == "press_key":
+                sub_args["key"] = step.get("key") or ""
+            elif act == "scroll":
+                sub_args["delta_y"] = step.get("delta_y", 0)
+            step_ctx: dict[str, Any] | None = None
+            if isinstance(page_context, dict):
+                step_ctx = {k: v for k, v in page_context.items() if k != "element"}
+                st_target = str(sub_args.get("target") or "").strip()
+                if st_target:
+                    resolved_el = _resolve_element_meta(st_target, step_ctx, allow_primary_fallback=False)
+                    if isinstance(resolved_el, dict):
+                        step_ctx["element"] = resolved_el
+            sub_dec = evaluate_action_gate(sub_tool, sub_args, config=cfg, page_context=step_ctx)
+            if sub_dec.decision == "block":
+                return GateDecision(
+                    decision="block",
+                    rule_id=sub_dec.rule_id,
+                    risk_level=sub_dec.risk_level,
+                    category=sub_dec.category,
+                    target=f"step[{idx}] {sub_dec.target}"[:180],
+                    reason=f"批量操作第 {idx + 1} 步被阻止：{sub_dec.reason}",
+                    risk_note=sub_dec.risk_note,
+                )
+            if sub_dec.decision == "require_approval":
+                gated_approvals.append((idx, sub_tool, sub_dec))
+                continue
+            if worst is None or (
+                _priority.get(sub_dec.decision, 0),
+                _risk_rank.get(sub_dec.risk_level, 0),
+            ) > (
+                _priority.get(worst.decision, 0),
+                _risk_rank.get(worst.risk_level, 0),
+            ):
+                worst = sub_dec
+        if len(gated_approvals) == 1:
+            g_idx, g_tool, g_dec = gated_approvals[0]
+            return GateDecision(
+                decision="require_approval",
+                rule_id=g_dec.rule_id,
+                risk_level=g_dec.risk_level,
+                category=g_dec.category,
+                target=f"step[{g_idx}] {g_dec.target}"[:180],
+                reason=f"批量操作第 {g_idx + 1} 步触发风险门禁：{g_dec.reason}",
+                risk_note=g_dec.risk_note,
+                approval_target=_safe_target_digest(name, f"{g_idx}:{g_dec.target}", g_dec.category),
+                approval_label=f"{g_dec.category}: step[{g_idx}] {g_dec.target or g_tool}"[:160],
+            )
+        if len(gated_approvals) > 1:
+            primary_dec = max(gated_approvals, key=lambda item: _risk_rank.get(item[2].risk_level, 0))[2]
+            categories = list(dict.fromkeys(d.category for _, _, d in gated_approvals))
+            agg_category = categories[0] if len(categories) == 1 else "+".join(categories)
+            step_targets = [f"step[{i}] {d.target or st}" for i, st, d in gated_approvals]
+            step_reasons = [f"第 {i + 1} 步({d.category}): {d.reason}" for i, _, d in gated_approvals]
+            step_notes = [f"第 {i + 1} 步: {d.risk_note or d.reason}" for i, _, d in gated_approvals]
+            digest_input = "|".join(
+                f"{i}:{d.category}:{d.rule_id}:{d.target or st}" for i, st, d in gated_approvals
+            )
+            return GateDecision(
+                decision="require_approval",
+                rule_id=primary_dec.rule_id,
+                risk_level=primary_dec.risk_level,
+                category=agg_category,
+                target="; ".join(step_targets)[:180],
+                reason=f"批量操作包含 {len(gated_approvals)} 处高风险步骤（{'；'.join(step_reasons)}），需全部确认",
+                risk_note="；".join(step_notes),
+                approval_target=_safe_target_digest(name, digest_input, agg_category),
+                approval_label=f"{agg_category}: {'; '.join(step_targets)}"[:160],
+            )
+        if worst is not None and worst.decision != "allow":
+            return worst
+        return GateDecision(
+            decision="allow_with_notice",
+            rule_id="WD-GATE-STATE-CHANGE",
+            risk_level="low",
+            category="state_change",
+            target=target,
+            reason=f"批量页面交互：{target}",
             risk_note=f"目标：{target}",
         )
 

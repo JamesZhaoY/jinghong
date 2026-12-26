@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import io
+import ipaddress
 import json
 import mimetypes
 import os
@@ -14,16 +15,18 @@ import sqlite3
 import time
 from pathlib import Path
 from typing import Any
-from urllib.parse import unquote
+from urllib.parse import unquote, urlsplit
 
 from fastapi import APIRouter, HTTPException, Request, Response
 from fastapi.responses import FileResponse, StreamingResponse
+from pydantic import BaseModel
 
 from ..agent_orchestrator import (
     make_browser_session_key,
     normalize_browser_id,
     parse_browser_session_key,
 )
+from ..orchestrator_models import _scrub_cvv_values
 from ..chat_uploads import (
     MAX_CHAT_IMAGE_BYTES,
     MAX_CHAT_UPLOAD_BYTES,
@@ -60,6 +63,151 @@ from ..run_history import (
 # run-service.sh). Static assets must follow that root too, otherwise the Python side comes
 # from the overlay while the UI is still served from the baked-in image copy.
 from ._ctx import AppContext
+
+
+_FORBIDDEN_BROWSER_SCHEMES = frozenset(
+    {
+        "javascript",
+        "data",
+        "file",
+        "about",
+        "vbscript",
+        "blob",
+        "chrome",
+        "chrome-extension",
+        "moz-extension",
+        "resource",
+        "view-source",
+        "ftp",
+        "ftps",
+        "mailto",
+        "tel",
+        "ws",
+        "wss",
+    }
+)
+_FORBIDDEN_OPERATOR_HOSTS = frozenset(
+    {
+        "proxy-gateway",
+        "sandbox",
+        "workbench",
+        "169.254.169.254",
+    }
+)
+_URL_SCHEME_PREFIX_RE = re.compile(r"^([A-Za-z][A-Za-z0-9+.-]*):(.*)$")
+_HOST_PORT_REST_RE = re.compile(r"^\d{1,5}(?:[/?#]|$)")
+_CTRL_CHAR_RE = re.compile(r"[\x00-\x1f\x7f]")
+
+
+def _is_forbidden_operator_host(host: str) -> bool:
+    clean = (host or "").strip().lower().rstrip(".")
+    if not clean:
+        return True
+    if clean in _FORBIDDEN_OPERATOR_HOSTS:
+        return True
+    try:
+        ip = ipaddress.ip_address(clean)
+        if str(ip) == "169.254.169.254":
+            return True
+        mapped = getattr(ip, "ipv4_mapped", None)
+        if mapped is not None and str(mapped) == "169.254.169.254":
+            return True
+    except ValueError:
+        pass
+    return False
+
+
+def _normalize_operator_browser_url(raw_url: str, *, allow_empty: bool = False) -> str:
+    """Validate and normalize an operator-supplied browser URL (strictly http(s) or about:blank)."""
+    raw = str(raw_url or "").strip()
+    if _CTRL_CHAR_RE.search(raw):
+        raise ValueError("URL 包含非法控制字符")
+    if not raw:
+        if allow_empty:
+            return ""
+        raise ValueError("URL 不能为空")
+    if raw.lower() == "about:blank":
+        return "about:blank"
+    if raw.startswith(("/", "\\")):
+        raise ValueError("不支持的相对或本地路径，请输入 http(s):// URL 或域名")
+    if any(ch.isspace() for ch in raw):
+        raise ValueError("URL 不能包含空格")
+
+    explicit_http_scheme = False
+    m = _URL_SCHEME_PREFIX_RE.match(raw)
+    if m:
+        prefix = m.group(1).lower()
+        rest = m.group(2)
+        if prefix in ("http", "https"):
+            if not rest.startswith("//"):
+                raise ValueError("URL 格式无效，请使用完整的 http:// 或 https:// 地址")
+            explicit_http_scheme = True
+            candidate = raw
+        elif prefix == "about":
+            raise ValueError("仅允许访问 about:blank，禁止访问其他 about: 内部页面")
+        else:
+            # Distinguish `host:port` (e.g. `localhost:3000`, `example.com:8080/path`) from schemes like `javascript:`.
+            is_host_port = (
+                prefix not in _FORBIDDEN_BROWSER_SCHEMES
+                and bool(_HOST_PORT_REST_RE.match(rest))
+                and (prefix == "localhost" or "." in prefix)
+            )
+            if not is_host_port:
+                raise ValueError(f"禁止使用不安全的 URL 协议：{prefix}:")
+            scheme = "http" if (prefix == "localhost" or prefix.startswith("127.")) else "https"
+            candidate = f"{scheme}://{raw}"
+    else:
+        host_head = raw.split("/", 1)[0].split("?", 1)[0].split("#", 1)[0].lower()
+        scheme = "http" if (host_head == "localhost" or host_head.startswith("127.")) else "https"
+        candidate = f"{scheme}://{raw}"
+
+    parts = urlsplit(candidate)
+    host = (parts.hostname or "").strip().lower()
+    if parts.scheme.lower() not in ("http", "https") or not host:
+        raise ValueError("URL 缺少有效主机名")
+    try:
+        port = parts.port
+    except ValueError as exc:
+        raise ValueError("URL 端口号无效（有效范围 1~65535）") from exc
+    if port is not None and not (1 <= port <= 65535):
+        raise ValueError("URL 端口号超出有效范围（1~65535）")
+    if _is_forbidden_operator_host(host):
+        raise ValueError(f"禁止访问内部控制面或元数据地址：{host}")
+    if not explicit_http_scheme and "." not in host and host != "localhost" and ":" not in host:
+        raise ValueError("请输入有效的域名或完整 http(s):// 地址")
+    return candidate
+
+
+class _BrowserStartRequest(BrowserStartPayload):
+    chromeless: bool | None = None
+
+
+class _BrowserNavSessionPayload(BaseModel):
+    session_id: str = ""
+    run_id: str = ""
+    browser_id: str = ""
+
+
+class _BrowserNavigatePayload(_BrowserNavSessionPayload):
+    url: str
+
+
+class _BrowserReloadPayload(_BrowserNavSessionPayload):
+    wait_until: str = ""
+
+
+class _BrowserNewTabPayload(_BrowserNavSessionPayload):
+    url: str = ""
+    switch: bool = True
+
+
+class _BrowserTabIdPayload(_BrowserNavSessionPayload):
+    tab_id: str = ""
+
+
+class _AgentTakeoverPayload(BaseModel):
+    browser_id: str = "default"
+    reason: str = ""
 
 
 def _delivery_summary(store: Any, run_id: str) -> dict:
@@ -163,7 +311,7 @@ def build_agent_sandbox_router(ctx: AppContext) -> APIRouter:
         return {"deleted": True, "id": profile_id}
 
     @router.post("/api/browser/start")
-    async def browser_start(payload: BrowserStartPayload) -> dict[str, Any]:
+    async def browser_start(payload: _BrowserStartRequest) -> dict[str, Any]:
         try:
             rid = (payload.run_id or "").strip()
             bid = (payload.browser_id or "").strip()
@@ -228,6 +376,8 @@ def build_agent_sandbox_router(ctx: AppContext) -> APIRouter:
                 "block_heavy_media": payload.block_heavy_media,
                 "reset": payload.reset,
             }
+            if payload.chromeless is not None:
+                start_body["chromeless"] = payload.chromeless
             if loaded_prof:
                 start_body["profile_id"] = loaded_prof["id"]
                 start_body["storage_state"] = loaded_prof.get("storage_state") or {"cookies": [], "origins": []}
@@ -292,6 +442,282 @@ def build_agent_sandbox_router(ctx: AppContext) -> APIRouter:
                 merged.update(host_reclaimed)
                 res = {**res, "reclaimed": merged}
             return res
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    def _resolve_browser_sid(
+        session_id: str = "", run_id: str = "", browser_id: str = ""
+    ) -> tuple[str, str, str]:
+        sid = (session_id or "").strip()
+        rid = (run_id or "").strip()
+        bid = (browser_id or "").strip()
+        if sid and "::" in sid:
+            parsed_rid, parsed_bid = parse_browser_session_key(sid)
+            if rid and rid != parsed_rid:
+                raise HTTPException(status_code=400, detail="session_id 与 run_id/browser_id 不一致")
+            if bid and normalize_browser_id(bid) != parsed_bid:
+                raise HTTPException(status_code=400, detail="session_id 与 run_id/browser_id 不一致")
+        if not sid and rid:
+            sid = make_browser_session_key(rid, bid or "default")
+        if not sid:
+            sid = "default"
+        parsed_rid, parsed_bid = parse_browser_session_key(sid)
+        eff_rid = rid or (parsed_rid if parsed_rid and parsed_rid != "default" else "")
+        eff_bid = normalize_browser_id(bid) if bid else parsed_bid
+        return sid, eff_rid, eff_bid
+
+    def _ensure_operator_can_mutate_browser(eff_rid: str) -> None:
+        if not eff_rid:
+            return
+        active_run = orchestrator.active_runs.get(eff_rid)
+        if active_run is not None and active_run.status == "running":
+            raise HTTPException(
+                status_code=409,
+                detail="Agent 正在控制浏览器，请先点击「接管」暂停后再操作",
+            )
+
+    def _sync_operator_browser_state(
+        eff_rid: str,
+        eff_bid: str,
+        *,
+        sid: str,
+        res: Any,
+        url: str = "",
+        is_navigation: bool = False,
+        ctx_tool_name: str = "browser_goto",
+        pre_taint_gen: int | None = None,
+        tool_args: dict[str, Any] | None = None,
+    ) -> Any:
+        if eff_rid:
+            orchestrator.on_operator_browser_navigation(
+                eff_rid,
+                eff_bid,
+                sid=sid,
+                res=res,
+                url=url,
+                is_navigation=is_navigation,
+                ctx_tool_name=ctx_tool_name,
+                pre_taint_gen=pre_taint_gen,
+                tool_args=tool_args,
+            )
+            has_known_run = eff_rid in orchestrator.active_runs or store.get_agent_run_meta(eff_rid) is not None
+            if has_known_run:
+                async def _refresh_preview(rid_val: str = eff_rid, bid_val: str = eff_bid) -> None:
+                    try:
+                        await orchestrator.refresh_browser_preview(rid_val, browser_id=bid_val)
+                    except Exception:
+                        pass
+
+                _spawn_bg_task(_refresh_preview())
+            page_cvvs = orchestrator._get_all_cvv_scrubbers((eff_rid, eff_bid))
+            if page_cvvs:
+                res = _scrub_cvv_values(res, page_cvvs)
+        return res
+
+    @router.get("/api/browser/tabs")
+    async def browser_tabs_list(session_id: str = "", run_id: str = "", browser_id: str = "") -> dict[str, Any]:
+        sid, eff_rid, eff_bid = _resolve_browser_sid(session_id, run_id, browser_id)
+        try:
+            res = await docker_mgr.sandbox_rpc("GET", "browser/tabs", params={"session_id": sid})
+            if eff_rid:
+                _, open_tids = orchestrator._extract_tab_context(res)
+                orchestrator._prune_closed_tab_taint((eff_rid, eff_bid), open_tids)
+                page_cvvs = orchestrator._get_all_cvv_scrubbers((eff_rid, eff_bid))
+                if page_cvvs:
+                    res = _scrub_cvv_values(res, page_cvvs)
+            return res
+        except HTTPException:
+            raise
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @router.post("/api/browser/navigate")
+    async def browser_navigate(payload: _BrowserNavigatePayload) -> dict[str, Any]:
+        try:
+            clean_url = _normalize_operator_browser_url(payload.url, allow_empty=False)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        sid, eff_rid, eff_bid = _resolve_browser_sid(payload.session_id, payload.run_id, payload.browser_id)
+        _ensure_operator_can_mutate_browser(eff_rid)
+        pre_taint_gen = orchestrator._browser_taint_gen.get((eff_rid, eff_bid), 0)
+        try:
+            res = await docker_mgr.sandbox_rpc(
+                "POST",
+                "browser/goto",
+                json_body={"session_id": sid, "url": clean_url, "require_running": True},
+            )
+            return _sync_operator_browser_state(
+                eff_rid,
+                eff_bid,
+                sid=sid,
+                res=res,
+                url=clean_url,
+                is_navigation=True,
+                ctx_tool_name="browser_goto",
+                pre_taint_gen=pre_taint_gen,
+            )
+        except HTTPException:
+            raise
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @router.post("/api/browser/back")
+    async def browser_back(payload: _BrowserNavSessionPayload) -> dict[str, Any]:
+        sid, eff_rid, eff_bid = _resolve_browser_sid(payload.session_id, payload.run_id, payload.browser_id)
+        _ensure_operator_can_mutate_browser(eff_rid)
+        pre_taint_gen = orchestrator._browser_taint_gen.get((eff_rid, eff_bid), 0)
+        try:
+            res = await docker_mgr.sandbox_rpc(
+                "POST",
+                "browser/back",
+                json_body={"session_id": sid},
+            )
+            return _sync_operator_browser_state(
+                eff_rid,
+                eff_bid,
+                sid=sid,
+                res=res,
+                is_navigation=bool(isinstance(res, dict) and res.get("navigated")),
+                ctx_tool_name="browser_goto",
+                pre_taint_gen=pre_taint_gen,
+            )
+        except HTTPException:
+            raise
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @router.post("/api/browser/forward")
+    async def browser_forward(payload: _BrowserNavSessionPayload) -> dict[str, Any]:
+        sid, eff_rid, eff_bid = _resolve_browser_sid(payload.session_id, payload.run_id, payload.browser_id)
+        _ensure_operator_can_mutate_browser(eff_rid)
+        pre_taint_gen = orchestrator._browser_taint_gen.get((eff_rid, eff_bid), 0)
+        try:
+            res = await docker_mgr.sandbox_rpc(
+                "POST",
+                "browser/forward",
+                json_body={"session_id": sid},
+            )
+            return _sync_operator_browser_state(
+                eff_rid,
+                eff_bid,
+                sid=sid,
+                res=res,
+                is_navigation=bool(isinstance(res, dict) and res.get("navigated")),
+                ctx_tool_name="browser_goto",
+                pre_taint_gen=pre_taint_gen,
+            )
+        except HTTPException:
+            raise
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @router.post("/api/browser/reload")
+    async def browser_reload(payload: _BrowserReloadPayload) -> dict[str, Any]:
+        sid, eff_rid, eff_bid = _resolve_browser_sid(payload.session_id, payload.run_id, payload.browser_id)
+        _ensure_operator_can_mutate_browser(eff_rid)
+        pre_taint_gen = orchestrator._browser_taint_gen.get((eff_rid, eff_bid), 0)
+        body: dict[str, Any] = {"session_id": sid}
+        if (payload.wait_until or "").strip():
+            body["wait_until"] = payload.wait_until.strip()
+        try:
+            res = await docker_mgr.sandbox_rpc("POST", "browser/reload", json_body=body)
+            return _sync_operator_browser_state(
+                eff_rid,
+                eff_bid,
+                sid=sid,
+                res=res,
+                is_navigation=False,
+                ctx_tool_name="browser_snapshot",
+                pre_taint_gen=pre_taint_gen,
+            )
+        except HTTPException:
+            raise
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @router.post("/api/browser/tabs/new")
+    async def browser_tabs_new(payload: _BrowserNewTabPayload) -> dict[str, Any]:
+        try:
+            clean_url = _normalize_operator_browser_url(payload.url, allow_empty=True)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        sid, eff_rid, eff_bid = _resolve_browser_sid(payload.session_id, payload.run_id, payload.browser_id)
+        _ensure_operator_can_mutate_browser(eff_rid)
+        pre_taint_gen = orchestrator._browser_taint_gen.get((eff_rid, eff_bid), 0)
+        switch_flag = bool(payload.switch)
+        try:
+            res = await docker_mgr.sandbox_rpc(
+                "POST",
+                "browser/tabs/new",
+                json_body={"session_id": sid, "url": clean_url, "switch": switch_flag},
+            )
+            return _sync_operator_browser_state(
+                eff_rid,
+                eff_bid,
+                sid=sid,
+                res=res,
+                url=clean_url,
+                is_navigation=False,
+                ctx_tool_name="browser_new_tab",
+                pre_taint_gen=pre_taint_gen,
+                tool_args={"switch": switch_flag},
+            )
+        except HTTPException:
+            raise
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @router.post("/api/browser/tabs/switch")
+    async def browser_tabs_switch(payload: _BrowserTabIdPayload) -> dict[str, Any]:
+        tab_id = (payload.tab_id or "").strip()
+        if not tab_id:
+            raise HTTPException(status_code=400, detail="tab_id 不能为空")
+        sid, eff_rid, eff_bid = _resolve_browser_sid(payload.session_id, payload.run_id, payload.browser_id)
+        _ensure_operator_can_mutate_browser(eff_rid)
+        pre_taint_gen = orchestrator._browser_taint_gen.get((eff_rid, eff_bid), 0)
+        try:
+            res = await docker_mgr.sandbox_rpc(
+                "POST",
+                "browser/tabs/switch",
+                json_body={"session_id": sid, "tab_id": tab_id},
+            )
+            return _sync_operator_browser_state(
+                eff_rid,
+                eff_bid,
+                sid=sid,
+                res=res,
+                is_navigation=False,
+                ctx_tool_name="browser_switch_tab",
+                pre_taint_gen=pre_taint_gen,
+            )
+        except HTTPException:
+            raise
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @router.post("/api/browser/tabs/close")
+    async def browser_tabs_close(payload: _BrowserTabIdPayload) -> dict[str, Any]:
+        tab_id = (payload.tab_id or "").strip()
+        sid, eff_rid, eff_bid = _resolve_browser_sid(payload.session_id, payload.run_id, payload.browser_id)
+        _ensure_operator_can_mutate_browser(eff_rid)
+        pre_taint_gen = orchestrator._browser_taint_gen.get((eff_rid, eff_bid), 0)
+        try:
+            res = await docker_mgr.sandbox_rpc(
+                "POST",
+                "browser/tabs/close",
+                json_body={"session_id": sid, "tab_id": tab_id},
+            )
+            return _sync_operator_browser_state(
+                eff_rid,
+                eff_bid,
+                sid=sid,
+                res=res,
+                is_navigation=False,
+                ctx_tool_name="browser_close_tab",
+                pre_taint_gen=pre_taint_gen,
+            )
+        except HTTPException:
+            raise
         except Exception as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
@@ -991,6 +1417,22 @@ def build_agent_sandbox_router(ctx: AppContext) -> APIRouter:
         except KeyError as exc:
             detail = str(exc.args[0]) if exc.args else "Not found"
             raise HTTPException(status_code=404, detail=detail) from exc
+
+    @router.post("/api/agent/runs/{run_id}/takeover")
+    async def agent_takeover(
+        run_id: str, payload: _AgentTakeoverPayload | None = None
+    ) -> dict[str, Any]:
+        try:
+            return orchestrator.request_manual_takeover(
+                run_id,
+                browser_id=(payload.browser_id if payload else "default"),
+                reason=(payload.reason if payload else ""),
+            )
+        except KeyError as exc:
+            detail = str(exc.args[0]) if exc.args else "Not found"
+            raise HTTPException(status_code=404, detail=detail) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
 
     @router.post("/api/agent/runs/{run_id}/reference-approval")
     async def agent_reference_approval(run_id: str, payload: AgentReferenceApprovalPayload) -> dict[str, Any]:

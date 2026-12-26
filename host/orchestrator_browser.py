@@ -15,6 +15,7 @@ from .orchestrator_models import (
     MAX_BROWSER_PREVIEW_CACHE,
     SESSION_KEY_SEP,
     _sanitize_checkpoint_value,
+    _scrub_cvv_values,
     make_browser_session_key,
     normalize_browser_id,
     parse_browser_session_key,
@@ -23,6 +24,94 @@ from .state_db import redact_secret_values
 
 
 class BrowserPreviewMixin:
+    def _emit_browser_action(
+        self,
+        run: ActiveRunState,
+        browser_id: str,
+        action: str,
+        label: str,
+        *,
+        active: bool,
+        url: str = "",
+        title: str = "",
+    ) -> None:
+        if run.deleted:
+            return
+        bid = normalize_browser_id(browser_id) or "default"
+        cvv_pairs = self._get_all_cvv_scrubbers((run.run_id, bid))
+        raw_label = str(_scrub_cvv_values(str(label or ""), cvv_pairs)) if cvv_pairs else str(label or "")
+        safe_label = self._sanitize_for_external(raw_label, run, limit=120)
+        if cvv_pairs and safe_label:
+            safe_label = str(_scrub_cvv_values(safe_label, cvv_pairs))
+        payload: dict[str, Any] = {
+            "ts": time.time(),
+            "run_id": run.run_id,
+            "kind": "browser_action",
+            "browser_id": bid,
+            "action": str(action or "")[:64],
+            "label": safe_label,
+            "active": bool(active),
+        }
+        if url:
+            raw_url = str(_scrub_cvv_values(str(url), cvv_pairs)) if cvv_pairs else str(url)
+            safe_url = self._safe_action_url(raw_url, run)
+            if cvv_pairs and safe_url:
+                safe_url = str(_scrub_cvv_values(safe_url, cvv_pairs))
+            payload["url"] = safe_url
+        if title:
+            raw_title = str(_scrub_cvv_values(str(title), cvv_pairs)) if cvv_pairs else str(title)
+            safe_title = self._sanitize_for_external(raw_title, run, limit=120)
+            if cvv_pairs and safe_title:
+                safe_title = str(_scrub_cvv_values(safe_title, cvv_pairs))
+            payload["title"] = safe_title
+        self._broadcast("agent_event", payload)
+
+    def on_operator_browser_navigation(
+        self,
+        run_id: str,
+        browser_id: str,
+        *,
+        sid: str = "",
+        res: Any = None,
+        url: str = "",
+        is_navigation: bool = False,
+        ctx_tool_name: str = "browser_goto",
+        pre_taint_gen: int | None = None,
+        tool_args: dict[str, Any] | None = None,
+    ) -> None:
+        """Sync host taint state and watchdog page context after an operator browser control call."""
+        rid = (run_id or "").strip()
+        if not rid:
+            return
+        bid = normalize_browser_id(browser_id) or "default"
+        key = (rid, bid)
+        if sid:
+            self._browser_active_sids[key] = sid
+        res_tid, res_open_tids = self._extract_tab_context(res)
+        landed_url = (str(res.get("url") or "") if isinstance(res, dict) else "") or str(url or "")
+        self._prune_closed_tab_taint(key, res_open_tids)
+        if is_navigation:
+            taint_raced = (
+                self._browser_type_inflight.get(key, 0) > 0
+                or (
+                    pre_taint_gen is not None
+                    and self._browser_taint_gen.get(key, 0) != pre_taint_gen
+                )
+            )
+            # Clears active-tab taint ONLY when the active tab actually navigated to a different
+            # origin+path and no concurrent typing raced during the RPC; sibling tainted tabs and
+            # fail-closed unknown multi-tab taint remain intact.
+            self._evaluate_tab_taint_for_preview(
+                key,
+                active_tab_id=res_tid,
+                open_tab_ids=res_open_tids,
+                current_url=landed_url,
+                is_navigation=True,
+                allow_taint_clear=not taint_raced,
+            )
+        if isinstance(res, dict) and hasattr(self, "_update_watchdog_page_context"):
+            self._update_watchdog_page_context(rid, bid, ctx_tool_name, res, tool_args=tool_args)
+
     def _enter_preview_inflight(self, key: tuple[str, str]) -> None:
         self._browser_preview_inflight[key] = self._browser_preview_inflight.get(key, 0) + 1
 

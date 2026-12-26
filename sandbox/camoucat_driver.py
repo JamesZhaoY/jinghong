@@ -17,6 +17,7 @@ import signal
 import sys
 import tempfile
 import time
+from collections.abc import Sequence
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 from pathlib import Path
@@ -391,6 +392,413 @@ _CHALLENGE_TITLES = (
     "verify you are human",
     "security check",
 )
+
+_ACTION_OVERLAY_LABELS: frozenset[str] = frozenset({"点击", "输入", "拖拽", "按键", "滚动"})
+
+_CAMEL_BOUNDARY_RE_1 = re.compile(r"([a-z0-9])([A-Z])")
+_CAMEL_BOUNDARY_RE_2 = re.compile(r"([A-Z]+)([A-Z][a-z])")
+
+_SENSITIVE_TARGET_RE = re.compile(
+    r"(?i)(?:password|passwd|passphrase|passcode|secret|token|2fa|totp|"
+    r"security[-_\s]?code|credit[-_\s]?card|card[-_\s]?number|card[-_\s]?num|cc[-_\s]?num|"
+    r"cardnumber|card[-_\s]?holder|"
+    r"(?<![a-z])(?:pass|pwd|otp|pin|cvv|cvc|csc|pan|card)(?![a-z])|"
+    r"密码|验证码|安全码|卡号|银行卡)"
+)
+
+_JS_SENSITIVE_HELPER_SRC = (
+    "const normSens = (s) => String(s || '')"
+    ".replace(/([a-z0-9])([A-Z])/g, '$1 $2')"
+    ".replace(/([A-Z]+)([A-Z][a-z])/g, '$1 $2');"
+    "const sensRe = /(password|passwd|passphrase|passcode|secret|token|2fa|totp|"
+    "security[-_\\s]?code|credit[-_\\s]?card|card[-_\\s]?number|card[-_\\s]?num|cc[-_\\s]?num|"
+    "cardnumber|card[-_\\s]?holder|"
+    "(?:^|[^a-z])(?:pass|pwd|otp|pin|cvv|cvc|csc|pan|card)(?:$|[^a-z])|"
+    "密码|验证码|安全码|卡号|银行卡)/i;"
+)
+
+
+def _normalize_sensitive_text(text: str) -> str:
+    s = str(text or "")
+    if not s:
+        return ""
+    s = _CAMEL_BOUNDARY_RE_1.sub(r"\1 \2", s)
+    s = _CAMEL_BOUNDARY_RE_2.sub(r"\1 \2", s)
+    return s
+
+
+def _matches_sensitive_text(text: str) -> bool:
+    norm = _normalize_sensitive_text(text)
+    return bool(norm and _SENSITIVE_TARGET_RE.search(norm))
+
+
+def _scrub_step_error(err_text: str, secret_values: Sequence[str]) -> str:
+    """Replace any non-empty secret value (raw, repr(), or JSON-escaped) with '[redacted]'."""
+    out = str(err_text or "")
+    if not out:
+        return out
+    variants: set[str] = set()
+    for raw in secret_values:
+        if not isinstance(raw, str) or not raw:
+            continue
+        variants.add(raw)
+        r_val = repr(raw)
+        if r_val:
+            variants.add(r_val)
+            if len(r_val) >= 2 and r_val[0] == r_val[-1] and r_val[0] in ("'", '"'):
+                inner_r = r_val[1:-1]
+                if inner_r:
+                    variants.add(inner_r)
+        for ensure_ascii in (True, False):
+            try:
+                j_val = json.dumps(raw, ensure_ascii=ensure_ascii)
+            except Exception:
+                continue
+            if j_val:
+                variants.add(j_val)
+                if len(j_val) >= 2 and j_val[0] == '"' and j_val[-1] == '"':
+                    inner_j = j_val[1:-1]
+                    if inner_j:
+                        variants.add(inner_j)
+    if not variants:
+        return out
+    ordered = sorted(variants, key=len, reverse=True)
+    pattern = re.compile("|".join(re.escape(v) for v in ordered))
+    return pattern.sub("[redacted]", out)
+
+
+def _build_scrubbed_exception(exc: Exception, secret_values: Sequence[str]) -> Exception:
+    """Reconstruct `exc` with any secret values scrubbed from its message, or return `exc` unchanged."""
+    raw_msg = str(exc)
+    scrubbed = _scrub_step_error(raw_msg, secret_values)
+    if scrubbed == raw_msg:
+        return exc
+    exc_cls = type(exc)
+    try:
+        rebuilt = exc_cls(scrubbed)
+        rebuilt_msg = str(rebuilt)
+        if rebuilt_msg == scrubbed or not any(
+            isinstance(s, str) and s and s in rebuilt_msg for s in secret_values
+        ):
+            return rebuilt
+    except Exception:
+        pass
+    if isinstance(exc, (TimeoutError, asyncio.TimeoutError)) or "timeout" in exc_cls.__name__.lower():
+        return TimeoutError(scrubbed)
+    return RuntimeError(scrubbed)
+
+
+_VALID_WAIT_UNTIL: frozenset[str] = frozenset({"load", "domcontentloaded", "networkidle", "commit"})
+
+
+def _validate_wait_until(wait_until: str) -> str:
+    val = str(wait_until or "").strip()
+    if val not in _VALID_WAIT_UNTIL:
+        raise ValueError(
+            f"不支持的 wait_until={wait_until!r}（仅支持：{', '.join(sorted(_VALID_WAIT_UNTIL))}）"
+        )
+    return val
+
+
+def _is_recoverable_nav_error(exc: Exception) -> bool:
+    """Return True only for timeout or navigation-aborted errors; never swallow closed/crashed pages or ValueError."""
+    if isinstance(exc, (ValueError, TypeError)):
+        return False
+    cls_name = type(exc).__name__.lower()
+    msg_low = str(exc).lower()
+    fatal_markers = (
+        "targetclosed",
+        "target page",
+        "has been closed",
+        "session closed",
+        "crashed",
+        "connection closed",
+        "disconnected",
+        "browser closed",
+        "context closed",
+    )
+    if any(m in cls_name or m in msg_low for m in fatal_markers):
+        return False
+    if isinstance(exc, (TimeoutError, asyncio.TimeoutError)) or "timeout" in cls_name or "timeout" in msg_low:
+        return True
+    abort_markers = (
+        "ns_binding_aborted",
+        "err_aborted",
+        "aborted",
+        "interrupted by another navigation",
+        "frame was detached",
+        "cannot navigate",
+        "no history",
+    )
+    return any(m in msg_low for m in abort_markers)
+
+
+_CHECK_EDITABLE_TARGET_JS = """el => {
+    if (!el || el.nodeType !== 1) return { nonEditable: false };
+    if (el.isContentEditable) return { nonEditable: false };
+    const ceAttr = (el.getAttribute('contenteditable') || '').toLowerCase();
+    if (ceAttr === 'true' || ceAttr === 'plaintext-only') return { nonEditable: false };
+    const tag = (el.tagName || '').toLowerCase();
+    if (tag === 'textarea' || tag === 'select') return { nonEditable: false };
+    if (tag === 'input') {
+        const t = (el.getAttribute('type') || 'text').toLowerCase();
+        if (t === 'submit' || t === 'button' || t === 'image' || t === 'reset') {
+            return { nonEditable: true, tag, type: t };
+        }
+        return { nonEditable: false };
+    }
+    if (tag === 'button') {
+        return { nonEditable: true, tag };
+    }
+    if (tag === 'a' && el.hasAttribute('href')) {
+        return { nonEditable: true, tag };
+    }
+    const role = (el.getAttribute('role') || '').toLowerCase().trim();
+    if (role === 'button' || role === 'link') {
+        return { nonEditable: true, tag, role };
+    }
+    return { nonEditable: false };
+}"""
+
+_SPECIAL_OVERLAY_KEYS: frozenset[str] = frozenset(
+    {
+        "enter",
+        "return",
+        "tab",
+        "escape",
+        "esc",
+        "pagedown",
+        "pageup",
+        "home",
+        "end",
+        "arrowup",
+        "arrowdown",
+        "arrowleft",
+        "arrowright",
+        "up",
+        "down",
+        "left",
+        "right",
+        "backspace",
+        "delete",
+        "insert",
+        "f1",
+        "f2",
+        "f3",
+        "f4",
+        "f5",
+        "f6",
+        "f7",
+        "f8",
+        "f9",
+        "f10",
+        "f11",
+        "f12",
+    }
+)
+
+_ACT_BATCH_ALLOWED_ACTIONS: frozenset[str] = frozenset({"click", "type", "press_key", "scroll", "wait"})
+
+_LOCATOR_RECT_AND_SENSITIVE_JS = (
+    """el => {
+    const tag = (el.tagName || '').toLowerCase();
+    const t = (el.getAttribute('type') || '').toLowerCase();
+    const ac = (el.getAttribute('autocomplete') || '').toLowerCase();
+    const meta = [
+        el.id || '',
+        el.name || '',
+        el.getAttribute('aria-label') || '',
+        el.getAttribute('placeholder') || '',
+        el.getAttribute('title') || '',
+    ].join(' ');
+    __SENSITIVE_HELPER__
+    const sensitive = (tag === 'input' || tag === 'textarea' || Boolean(el.isContentEditable)) && (
+        t === 'password' || /(cc-|password|one-time-code)/.test(ac) || sensRe.test(normSens(meta))
+    );
+    const r = el.getBoundingClientRect();
+    return { x: r.left, y: r.top, width: r.width, height: r.height, sensitive };
+}"""
+).replace("__SENSITIVE_HELPER__", _JS_SENSITIVE_HELPER_SRC)
+
+_CLEAR_OVERLAY_JS = """() => {
+    try {
+        const tk = Symbol.for('__jh_ov_t');
+        if (window[tk]) {
+            clearTimeout(window[tk]);
+            delete window[tk];
+        }
+        if ('__jhOverlayTimer' in window) {
+            try { clearTimeout(window.__jhOverlayTimer); } catch (e) {}
+            delete window.__jhOverlayTimer;
+        }
+        const byId = document.getElementById('__jh_agent_overlay__');
+        if (byId) byId.remove();
+        document.querySelectorAll('[data-jh-overlay="1"]').forEach((n) => n.remove());
+    } catch (e) {}
+}"""
+
+_FLASH_OVERLAY_JS = (
+    """(opts) => {
+    try {
+        const ALLOWED = { '点击': 1, '输入': 1, '拖拽': 1, '按键': 1, '滚动': 1 };
+        const label = opts && typeof opts.label === 'string' && ALLOWED[opts.label] ? opts.label : '';
+        if (!label) return false;
+        const durationMs = Math.max(150, Math.min(Number(opts.durationMs) || 650, 2000));
+        const vw = Math.max(1, window.innerWidth || document.documentElement.clientWidth || 1280);
+        const vh = Math.max(1, window.innerHeight || document.documentElement.clientHeight || 720);
+
+        __SENSITIVE_HELPER__
+        const isSensitiveEl = (el) => {
+            if (!el || el.nodeType !== 1) return false;
+            const tag = (el.tagName || '').toLowerCase();
+            if (tag !== 'input' && tag !== 'textarea' && !el.isContentEditable) return false;
+            const t = (el.getAttribute('type') || '').toLowerCase();
+            if (t === 'password') return true;
+            const ac = (el.getAttribute('autocomplete') || '').toLowerCase();
+            if (/(cc-|password|one-time-code)/.test(ac)) return true;
+            const meta = [
+                el.id || '', el.name || '',
+                el.getAttribute('aria-label') || '',
+                el.getAttribute('placeholder') || '',
+                el.getAttribute('title') || ''
+            ].join(' ');
+            return sensRe.test(normSens(meta));
+        };
+
+        let box = null;
+        if (opts.rect && Number.isFinite(opts.rect.x) && Number.isFinite(opts.rect.y)) {
+            const rw = Math.max(12, Number(opts.rect.width) || 0);
+            const rh = Math.max(12, Number(opts.rect.height) || 0);
+            box = { x: Number(opts.rect.x), y: Number(opts.rect.y), width: rw, height: rh };
+        } else if (Array.isArray(opts.start) && opts.start.length >= 2) {
+            const sx = Number(opts.start[0]) || 0;
+            const sy = Number(opts.start[1]) || 0;
+            const hasEnd = Array.isArray(opts.end) && opts.end.length >= 2;
+            const ex = hasEnd ? (Number(opts.end[0]) || sx) : sx;
+            const ey = hasEnd ? (Number(opts.end[1]) || sy) : sy;
+            const minX = Math.min(sx, ex);
+            const minY = Math.min(sy, ey);
+            const maxX = Math.max(sx, ex);
+            const maxY = Math.max(sy, ey);
+            box = {
+                x: minX - 10,
+                y: minY - 10,
+                width: Math.max(24, (maxX - minX) + 20),
+                height: Math.max(24, (maxY - minY) + 20),
+                sx, sy, ex, ey,
+            };
+        } else if (label === '输入' || label === '按键' || label === '点击') {
+            const active = document.activeElement;
+            if (active && active !== document.body && active !== document.documentElement) {
+                if (opts.checkSensitive && isSensitiveEl(active)) {
+                    return false;
+                } else if (typeof active.getBoundingClientRect === 'function') {
+                    const r = active.getBoundingClientRect();
+                    if (r.width >= 4 && r.height >= 4) {
+                        box = { x: r.left, y: r.top, width: r.width, height: r.height };
+                    }
+                }
+            }
+        }
+        if (!box) {
+            const cx = Math.round(vw / 2);
+            const cy = label === '滚动'
+                ? Math.round(vh * (Number(opts.deltaY || 0) < 0 ? 0.25 : 0.75))
+                : Math.round(vh / 2);
+            box = { x: cx - 36, y: cy - 18, width: 72, height: 36 };
+        }
+
+        const tk = Symbol.for('__jh_ov_t');
+        if (window[tk]) {
+            clearTimeout(window[tk]);
+            delete window[tk];
+        }
+        if ('__jhOverlayTimer' in window) {
+            try { clearTimeout(window.__jhOverlayTimer); } catch (e) {}
+            delete window.__jhOverlayTimer;
+        }
+        const prev = document.getElementById('__jh_agent_overlay__');
+        if (prev) prev.remove();
+
+        const root = document.createElement('div');
+        root.id = '__jh_agent_overlay__';
+        root.setAttribute('data-jh-overlay', '1');
+        root.setAttribute('aria-hidden', 'true');
+        root.setAttribute('role', 'presentation');
+        root.style.cssText = 'position:fixed;top:0;left:0;width:0;height:0;overflow:visible;pointer-events:none!important;user-select:none!important;z-index:2147483646!important;';
+
+        const bx = Math.max(2, Math.min(vw - 14, box.x - 2));
+        const by = Math.max(2, Math.min(vh - 14, box.y - 2));
+        const bw = Math.max(12, Math.min(vw - bx - 2, box.width + 4));
+        const bh = Math.max(12, Math.min(vh - by - 2, box.height + 4));
+
+        const frame = document.createElement('div');
+        frame.setAttribute('data-jh-overlay', '1');
+        frame.style.cssText =
+            `position:fixed;left:${bx}px;top:${by}px;width:${bw}px;height:${bh}px;` +
+            'border:2px solid #6366f1;box-shadow:0 0 0 4px rgba(99,102,241,0.22);' +
+            'border-radius:6px;box-sizing:border-box;pointer-events:none!important;user-select:none!important;background:rgba(99,102,241,0.06);';
+        root.appendChild(frame);
+
+        const dotX = Number.isFinite(box.sx) ? box.sx : (bx + bw / 2);
+        const dotY = Number.isFinite(box.sy) ? box.sy : (by + bh / 2);
+        const dot = document.createElement('div');
+        dot.setAttribute('data-jh-overlay', '1');
+        dot.style.cssText =
+            `position:fixed;left:${dotX}px;top:${dotY}px;width:10px;height:10px;` +
+            'border-radius:9999px;background:#6366f1;box-shadow:0 0 0 4px rgba(99,102,241,0.3);' +
+            'transform:translate(-50%,-50%);pointer-events:none!important;user-select:none!important;';
+        root.appendChild(dot);
+        try {
+            if (typeof dot.animate === 'function') {
+                dot.animate(
+                    [
+                        { transform: 'translate(-50%, -50%) scale(0.75)', opacity: 0.95 },
+                        { transform: 'translate(-50%, -50%) scale(2.2)', opacity: 0 }
+                    ],
+                    { duration: Math.min(480, durationMs), easing: 'ease-out', fill: 'forwards' }
+                );
+            }
+        } catch (e) {}
+
+        if (Number.isFinite(box.ex) && Number.isFinite(box.ey)) {
+            const endDot = document.createElement('div');
+            endDot.setAttribute('data-jh-overlay', '1');
+            endDot.style.cssText =
+                `position:fixed;left:${box.ex}px;top:${box.ey}px;width:8px;height:8px;` +
+                'border-radius:9999px;background:#4f46e5;border:2px solid #ffffff;' +
+                'box-shadow:0 0 0 3px rgba(99,102,241,0.28);transform:translate(-50%,-50%);pointer-events:none!important;user-select:none!important;';
+            root.appendChild(endDot);
+        }
+
+        const pillTop = by >= 28 ? (by - 24) : Math.min(vh - 24, by + bh + 6);
+        const pillLeft = Math.max(4, Math.min(vw - 68, bx));
+        const pill = document.createElement('div');
+        pill.setAttribute('data-jh-overlay', '1');
+        pill.textContent = label;
+        pill.style.cssText =
+            `position:fixed;left:${pillLeft}px;top:${pillTop}px;padding:2px 8px;` +
+            'background:#4f46e5;color:#ffffff;font:600 11px/1.3 -apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;' +
+            'border-radius:9999px;box-shadow:0 2px 6px rgba(15,23,42,0.24);white-space:nowrap;pointer-events:none!important;user-select:none!important;';
+        root.appendChild(pill);
+
+        const host = document.documentElement || document.body;
+        if (!host) return false;
+        host.appendChild(root);
+
+        window[tk] = setTimeout(() => {
+            try {
+                const node = document.getElementById('__jh_agent_overlay__');
+                if (node) node.remove();
+            } catch (e) {}
+            try { delete window[tk]; } catch (e) {}
+        }, durationMs);
+        return true;
+    } catch (e) {
+        return false;
+    }
+}"""
+).replace("__SENSITIVE_HELPER__", _JS_SENSITIVE_HELPER_SRC)
 
 
 def _iso_now(ts: float | None = None) -> str:
@@ -1392,6 +1800,32 @@ def _get_libx11() -> Any:
     return _LIBX11_CACHE
 
 
+def _query_display_resolution(display_str: str) -> tuple[int, int] | None:
+    """Query actual `(width, height)` of a running X11 display root window, or return None."""
+    if sys.platform != "linux" or not display_str:
+        return None
+    try:
+        libx11 = _get_libx11()
+        if libx11 is None:
+            return None
+        dpy = libx11.XOpenDisplay(display_str.encode("utf-8"))
+        if not dpy:
+            return None
+        try:
+            root = libx11.XDefaultRootWindow(dpy)
+            rattr = _XWindowAttributes()
+            if not libx11.XGetWindowAttributes(dpy, root, ctypes.byref(rattr)):
+                return None
+            w, h = int(rattr.width), int(rattr.height)
+            if w >= 320 and h >= 240:
+                return (w, h)
+            return None
+        finally:
+            libx11.XCloseDisplay(dpy)
+    except Exception:
+        return None
+
+
 def _snap_browser_window_to_display(display_str: str) -> int:
     """Ensure mapped top-level browser windows on `display_str` sit flush at `(0, 0, root_w, root_h)`.
 
@@ -1754,6 +2188,7 @@ class CamoucatManager:
         self._on_context_page_cb: Any = None
         self._collector: LiveArtifactCollector | None = None
         self._element_refs: dict[str, str] = {}
+        self._sensitive_refs: set[str] = set()
         self._current_config: dict[str, Any] = {}
         self._last_title: str = ""
         self._tracked_pids: set[int] = set()
@@ -1776,6 +2211,7 @@ class CamoucatManager:
             if activate:
                 if self._active_tab_id != existing_tid:
                     self._element_refs.clear()
+                    self._sensitive_refs.clear()
                 self._active_tab_id = existing_tid
                 self._page = page
             return existing_tid
@@ -1795,6 +2231,7 @@ class CamoucatManager:
                 self._tab_titles.pop(closed_tid, None)
                 if self._active_tab_id == closed_tid:
                     self._element_refs.clear()
+                    self._sensitive_refs.clear()
                     remaining = [(k, p) for k, p in self._tabs.items() if not p.is_closed()]
                     if remaining:
                         self._active_tab_id, self._page = remaining[-1]
@@ -1812,6 +2249,7 @@ class CamoucatManager:
         if activate or not self._active_tab_id or self._page is None or self._page.is_closed():
             if self._active_tab_id != tid:
                 self._element_refs.clear()
+                self._sensitive_refs.clear()
             self._active_tab_id = tid
             self._page = page
         return tid
@@ -1842,11 +2280,13 @@ class CamoucatManager:
                 self._active_tab_id, self._page = list(self._tabs.items())[-1]
                 self._last_title = self._tab_titles.get(self._active_tab_id, "")
                 self._element_refs.clear()
+                self._sensitive_refs.clear()
             else:
                 self._active_tab_id = ""
                 self._page = None
                 self._last_title = ""
                 self._element_refs.clear()
+                self._sensitive_refs.clear()
 
         return list(self._tabs.items())
 
@@ -1942,6 +2382,7 @@ class CamoucatManager:
             "active_tab_id": self._active_tab_id if running else "",
             "tab_count": len(tabs) if running else 0,
             "tabs": tabs if running else [],
+            "chromeless": bool(cfg.get("chromeless", True)),
             "screen_resolution": str(cfg.get("screen_resolution") or self.display.screen_resolution),
             "window_size": list(cfg["window"]) if isinstance(cfg.get("window"), list) else None,
             "screen_size": list(cfg["screen_size"]) if isinstance(cfg.get("screen_size"), list) else None,
@@ -1972,6 +2413,7 @@ class CamoucatManager:
         firefox_user_prefs: dict[str, Any] | None = None,
         camou_config: dict[str, Any] | None = None,
         fingerprint: dict[str, Any] | None = None,
+        chromeless: bool | None = None,
         _reuse_any_running: bool = False,
     ) -> dict[str, Any]:
         overrides = normalize_browser_launch_overrides(
@@ -1998,6 +2440,8 @@ class CamoucatManager:
                 cur_tz = str(cur_cfg.get("timezone_id") or "").strip()
                 cur_prof = str(cur_cfg.get("profile_id") or "").strip()
                 cur_sig = str(cur_cfg.get("overrides_signature") or "")
+                cur_chromeless = bool(cur_cfg.get("chromeless", True))
+                chromeless_ok = (chromeless is None) or (bool(chromeless) == cur_chromeless)
                 prof_compatible = (not clean_prof_id and not storage_state) or (
                     bool(clean_prof_id) and clean_prof_id == cur_prof
                 )
@@ -2005,6 +2449,7 @@ class CamoucatManager:
                 config_compatible = _reuse_any_running or (
                     prof_compatible
                     and overrides_compatible
+                    and chromeless_ok
                     and want_proxy == cur_proxy
                     and (not want_exit_ip or not cur_exit_ip or want_exit_ip == cur_exit_ip)
                     and (not want_locale or not cur_locale or want_locale == cur_locale)
@@ -2027,10 +2472,22 @@ class CamoucatManager:
             if not rt["installed"]:
                 raise RuntimeError("Camoucat 浏览器尚未初始化，请先在「系统设置 → 版本与环境」点击安装或修复。")
             await self._close_unlocked()
+            want_chromeless = True if chromeless is None else bool(chromeless)
             target_os = str(fp.get("os") or "windows")
             base_w, base_h, _ = _parse_screen_res(os.environ.get("SCREEN_RES", "1440x900x24"))
             win_list = fp.get("window") or [base_w, base_h]
             win_w, win_h = int(win_list[0]), int(win_list[1])
+            if want_chromeless and not self.display.managed:
+                actual_res = await asyncio.to_thread(_query_display_resolution, self.display.display_str)
+                if actual_res is None and sys.platform == "linux" and _display_in_use(self.display.display_num):
+                    actual_res = (
+                        int(getattr(self.display, "_screen_width", 0) or base_w),
+                        int(getattr(self.display, "_screen_height", 0) or base_h),
+                    )
+                if actual_res is not None and actual_res[0] >= 320 and actual_res[1] >= 240:
+                    win_w, win_h = int(actual_res[0]), int(actual_res[1])
+                    self.display._screen_width = win_w
+                    self.display._screen_height = win_h
             await self.display.ensure_started(width=win_w, height=win_h)
 
             geo_res = resolve_locale_and_timezone(fp, geo, has_proxy=bool(proxy_url))
@@ -2088,6 +2545,12 @@ class CamoucatManager:
                     expected_dpr = 1.0
             if fp.get("enable_cache") is True:
                 ff_prefs.pop("browser.cache.disk.enable", None)
+            if want_chromeless:
+                # Force window.open(..., features) popups (OAuth / 3DS / SSO) into tabs inside the single
+                # kiosk window so they remain accessible and properly managed.
+                ff_prefs["browser.link.open_newwindow"] = 3
+                ff_prefs["browser.link.open_newwindow.restriction"] = 0
+                ff_prefs["browser.link.open_newwindow.override.external"] = 3
             if overrides["firefox_user_prefs"]:
                 ff_prefs.update(overrides["firefox_user_prefs"])
 
@@ -2110,6 +2573,11 @@ class CamoucatManager:
                 camou_cfg["screen.height"] = win_h
                 camou_cfg["screen.availWidth"] = win_w
                 camou_cfg["screen.availHeight"] = win_h
+            if want_chromeless:
+                if "window.outerWidth" not in overrides["camou_config"]:
+                    camou_cfg["window.outerWidth"] = win_w
+                if "window.outerHeight" not in overrides["camou_config"]:
+                    camou_cfg["window.outerHeight"] = win_h
 
             # Deterministic profile-scoped seed for consistent session behavior;
             # default `canvas_noise=False` prefers real runtime rendering over high-intensity randomization.
@@ -2133,6 +2601,12 @@ class CamoucatManager:
                 "virtual_display": self.display.display_str,
                 "i_know_what_im_doing": True,
             }
+            if want_chromeless:
+                existing_args = launch_kwargs.get("args")
+                merged_args = list(existing_args) if isinstance(existing_args, (list, tuple)) else []
+                if "--kiosk" not in merged_args:
+                    merged_args.append("--kiosk")
+                launch_kwargs["args"] = merged_args
             if (
                 _CamouScreen is not None
                 and not explicit_screen_override
@@ -2297,11 +2771,13 @@ class CamoucatManager:
             warnings = list(fp_diag.get("warnings") or [])
 
             self._element_refs.clear()
+            self._sensitive_refs.clear()
             self._last_title = ""
             self._current_config = {
                 "session_id": self.session_id,
                 "display": self.display.display_str,
                 "vnc_port": self.display.vnc_port,
+                "chromeless": want_chromeless,
                 "proxy_url": proxy_url,
                 "proxy_authority": proxy_authority,
                 "os": target_os,
@@ -2533,6 +3009,7 @@ class CamoucatManager:
             self._camoucat_cm = None
 
         self._element_refs.clear()
+        self._sensitive_refs.clear()
         self._last_title = ""
         self._current_config = {}
         self._last_screenshot_cache = None
@@ -2583,6 +3060,7 @@ class CamoucatManager:
         page = self._tabs[resolved_tid]
         if self._active_tab_id != resolved_tid:
             self._element_refs.clear()
+            self._sensitive_refs.clear()
         self._active_tab_id = resolved_tid
         self._page = page
         self._last_title = self._tab_titles.get(resolved_tid, "")
@@ -2719,6 +3197,7 @@ class CamoucatManager:
             self._tab_titles.pop(target_tid, None)
             if was_active:
                 self._element_refs.clear()
+                self._sensitive_refs.clear()
             remaining = self._sync_tabs()
             if not remaining:
                 return {
@@ -2735,6 +3214,7 @@ class CamoucatManager:
             if was_active or self._active_tab_id not in self._tabs:
                 self._active_tab_id, self._page = remaining[-1]
                 self._element_refs.clear()
+                self._sensitive_refs.clear()
             if self._page is not None:
                 try:
                     await self._page.bring_to_front()
@@ -2765,6 +3245,91 @@ class CamoucatManager:
             await self._refresh_fingerprint_diagnostics(page)
             snap = await self._snapshot_unlocked()
             snap["http_status"] = resp.status if resp else None
+            return snap
+
+    async def go_back(self, *, wait_until: str = "domcontentloaded") -> dict[str, Any]:
+        wu = _validate_wait_until(wait_until)
+        async with self._op_lock:
+            page = await self._require_page()
+            before_url = str(getattr(page, "url", "") or "")
+            resp = None
+            nav_warning = ""
+            try:
+                resp = await page.go_back(wait_until=wu, timeout=20000)
+            except Exception as exc:
+                if _is_recoverable_nav_error(exc):
+                    nav_warning = str(exc)
+                    log_exception("CamoucatManager.go_back", exc)
+                else:
+                    raise
+            await asyncio.sleep(0.15)
+            if page.is_closed():
+                raise RuntimeError("当前标签页已关闭，无法执行导航")
+            after_url = str(getattr(page, "url", "") or "")
+            navigated = resp is not None or (bool(after_url) and after_url != before_url)
+            if navigated:
+                await self._refresh_fingerprint_diagnostics(page)
+            snap = await self._snapshot_unlocked()
+            snap["ok"] = True
+            snap["navigated"] = navigated
+            snap["http_status"] = getattr(resp, "status", None) if resp is not None else None
+            if nav_warning:
+                snap["warning"] = nav_warning
+            return snap
+
+    async def go_forward(self, *, wait_until: str = "domcontentloaded") -> dict[str, Any]:
+        wu = _validate_wait_until(wait_until)
+        async with self._op_lock:
+            page = await self._require_page()
+            before_url = str(getattr(page, "url", "") or "")
+            resp = None
+            nav_warning = ""
+            try:
+                resp = await page.go_forward(wait_until=wu, timeout=20000)
+            except Exception as exc:
+                if _is_recoverable_nav_error(exc):
+                    nav_warning = str(exc)
+                    log_exception("CamoucatManager.go_forward", exc)
+                else:
+                    raise
+            await asyncio.sleep(0.15)
+            if page.is_closed():
+                raise RuntimeError("当前标签页已关闭，无法执行导航")
+            after_url = str(getattr(page, "url", "") or "")
+            navigated = resp is not None or (bool(after_url) and after_url != before_url)
+            if navigated:
+                await self._refresh_fingerprint_diagnostics(page)
+            snap = await self._snapshot_unlocked()
+            snap["ok"] = True
+            snap["navigated"] = navigated
+            snap["http_status"] = getattr(resp, "status", None) if resp is not None else None
+            if nav_warning:
+                snap["warning"] = nav_warning
+            return snap
+
+    async def reload(self, *, wait_until: str = "domcontentloaded") -> dict[str, Any]:
+        wu = _validate_wait_until(wait_until)
+        async with self._op_lock:
+            page = await self._require_page()
+            resp = None
+            nav_warning = ""
+            try:
+                resp = await page.reload(wait_until=wu, timeout=30000)
+            except Exception as exc:
+                if _is_recoverable_nav_error(exc):
+                    nav_warning = str(exc)
+                    log_exception("CamoucatManager.reload", exc)
+                else:
+                    raise
+            await asyncio.sleep(0.15)
+            if page.is_closed():
+                raise RuntimeError("当前标签页已关闭，无法执行导航")
+            await self._refresh_fingerprint_diagnostics(page)
+            snap = await self._snapshot_unlocked()
+            snap["ok"] = True
+            snap["http_status"] = getattr(resp, "status", None) if resp is not None else None
+            if nav_warning:
+                snap["warning"] = nav_warning
             return snap
 
     async def _refresh_fingerprint_diagnostics(self, page: Page) -> None:
@@ -2845,6 +3410,7 @@ class CamoucatManager:
         try:
             page = await self._require_page()
             page_tid = self._find_tab_id_for_page(page) or self._active_tab_id
+            await self._clear_action_overlay(page)
             raw = await page.screenshot(
                 type="jpeg", quality=max(30, min(int(quality), 90)), full_page=full_page, animations="disabled"
             )
@@ -2892,6 +3458,7 @@ class CamoucatManager:
         try:
             page = await self._require_page()
             page_tid = self._find_tab_id_for_page(page) or self._active_tab_id
+            await self._clear_action_overlay(page)
             raw = await page.screenshot(
                 type="jpeg", quality=max(30, min(int(quality), 90)), full_page=full_page, animations="disabled"
             )
@@ -2938,8 +3505,31 @@ class CamoucatManager:
         page_tid = self._find_tab_id_for_page(page) or self._active_tab_id
         url = page.url
 
+        # Always remove any ephemeral visual action overlay before ARIA and DOM extraction.
+        await self._clear_action_overlay(page)
+
         # Collect visible interactive controls and document.title in one JS evaluation
-        js_probe = """() => {
+        js_probe = (
+            """() => {
+            const isOverlayNode = (el) => {
+                if (!el || typeof el.closest !== 'function') return false;
+                return Boolean(el.closest('[data-jh-overlay="1"], #__jh_agent_overlay__'));
+            };
+            try {
+                const tk = Symbol.for('__jh_ov_t');
+                if (window[tk]) {
+                    clearTimeout(window[tk]);
+                    delete window[tk];
+                }
+                if ('__jhOverlayTimer' in window) {
+                    try { clearTimeout(window.__jhOverlayTimer); } catch (e) {}
+                    delete window.__jhOverlayTimer;
+                }
+                const ov = document.getElementById('__jh_agent_overlay__');
+                if (ov) ov.remove();
+                document.querySelectorAll('[data-jh-overlay="1"]').forEach((n) => n.remove());
+            } catch (e) {}
+
             const interactive = [];
             const candidates = document.querySelectorAll(
                 'a[href], button, input, textarea, select, [role="button"], [role="link"], [role="checkbox"], [role="tab"], [contenteditable="true"]'
@@ -2972,10 +3562,10 @@ class CamoucatManager:
                 return parts.join(' > ');
             };
 
-            const sensAttrRe = /(pass|secret|token|2fa|totp|security[-_\\s]?code|card[-_\\s]?num|cc[-_\\s]?num|(?:^|[^a-z])(?:pwd|otp|pin|cvv|cvc|csc|pan)(?:$|[^a-z])|密码|验证码|安全码|卡号|银行卡)/i;
+            __SENSITIVE_HELPER__
             const isSensitiveInput = (el) => {
                 const tag = (el.tagName || '').toLowerCase();
-                if (tag !== 'input' && tag !== 'textarea') return false;
+                if (tag !== 'input' && tag !== 'textarea' && !el.isContentEditable) return false;
                 const t = (el.getAttribute('type') || '').toLowerCase();
                 if (t === 'password') return true;
                 const ac = (el.getAttribute('autocomplete') || '').toLowerCase();
@@ -2987,12 +3577,13 @@ class CamoucatManager:
                     el.getAttribute('placeholder') || '',
                     el.getAttribute('title') || '',
                 ].join(' ');
-                return sensAttrRe.test(meta);
+                return sensRe.test(normSens(meta));
             };
 
             let seq = 1;
             for (const el of candidates) {
                 if (seq > 80) break;
+                if (isOverlayNode(el)) continue;
                 const rect = el.getBoundingClientRect();
                 const style = window.getComputedStyle(el);
                 if (rect.width < 2 || rect.height < 2 || style.visibility === 'hidden' || style.display === 'none') {
@@ -3030,14 +3621,17 @@ class CamoucatManager:
                 });
             }
 
-            const iframes = Array.from(document.querySelectorAll('iframe')).map(f => ({
-                src: f.src || '',
-                title: f.title || '',
-                visible: f.getBoundingClientRect().width > 10 && f.getBoundingClientRect().height > 10
-            }));
+            const iframes = Array.from(document.querySelectorAll('iframe'))
+                .filter(f => !isOverlayNode(f))
+                .map(f => ({
+                    src: f.src || '',
+                    title: f.title || '',
+                    visible: f.getBoundingClientRect().width > 10 && f.getBoundingClientRect().height > 10
+                }));
             const bodyPreview = (document.body ? document.body.innerText : '').replace(/\\s+/g, ' ').trim().slice(0, 1800);
             return { title: document.title || '', interactive, iframes, bodyPreview };
         }"""
+        ).replace("__SENSITIVE_HELPER__", _JS_SENSITIVE_HELPER_SRC)
 
         async def _get_aria() -> str:
             try:
@@ -3068,23 +3662,24 @@ class CamoucatManager:
 
         if aria_tree:
             # Redact typed values on sensitive textbox/spinbutton nodes in the aria snapshot
-            _aria_sens_re = re.compile(
-                r"(?i)(?:pass|secret|token|2fa|totp|security[-_\s]?code|card[-_\s]?num|cc[-_\s]?num|"
-                r"(?<![a-z])(?:pwd|otp|pin|cvv|cvc|csc|pan)(?![a-z])|密码|验证码|安全码|卡号|银行卡)"
-            )
             _aria_val_re = re.compile(
                 r'^(\s*-\s*(?:textbox|spinbutton|combobox|searchbox)\b(?:\s+"(?:[^"\\]|\\.)*")?[^:]*:\s*)(.+)$'
             )
             redacted_lines: list[str] = []
             for line in aria_tree.splitlines():
                 m_val = _aria_val_re.match(line)
-                if m_val and _aria_sens_re.search(m_val.group(1)):
+                if m_val and _matches_sensitive_text(m_val.group(1)):
                     redacted_lines.append(f"{m_val.group(1)}[masked]")
                 else:
                     redacted_lines.append(line)
             aria_tree = "\n".join(redacted_lines)
 
         self._element_refs = {item["ref"]: item["selector"] for item in probed.get("interactive", [])}
+        self._sensitive_refs = {
+            item["ref"]
+            for item in probed.get("interactive", [])
+            if self._is_interactive_item_sensitive(item)
+        }
 
         # Passive human verification gate detection (read-only marker; orchestrator guides the model to
         # self-solve first and only escalate to a human via browser_wait_for_human when unavoidable).
@@ -3126,6 +3721,170 @@ class CamoucatManager:
         return self._element_refs.get(t, target)
 
     @staticmethod
+    def _is_interactive_item_sensitive(item: dict[str, Any]) -> bool:
+        if not isinstance(item, dict):
+            return False
+        if str(item.get("type") or "").strip().lower() == "password":
+            return True
+        if str(item.get("value") or "") == "[masked]":
+            return True
+        ac = str(item.get("autocomplete") or "").strip().lower()
+        if ac and any(tok in ac for tok in ("cc-", "password", "one-time-code")):
+            return True
+        meta = " ".join(
+            str(item.get(k) or "")
+            for k in ("id", "name", "aria_label", "placeholder", "label", "selector")
+        )
+        return _matches_sensitive_text(meta)
+
+    def _is_sensitive_target(self, target: str, selector: str = "") -> bool:
+        clean_ref = str(target or "").strip().lstrip("@")
+        if clean_ref and clean_ref in getattr(self, "_sensitive_refs", set()):
+            return True
+        combined = f"{target or ''} {selector or ''}"
+        return _matches_sensitive_text(combined)
+
+    @staticmethod
+    def _should_flash_key(key: str) -> bool:
+        raw = str(key or "").strip()
+        if not raw or len(raw) <= 1:
+            return False
+        base = raw.rsplit("+", 1)[-1].strip().lower()
+        return base in _SPECIAL_OVERLAY_KEYS
+
+    @staticmethod
+    def _batch_route_key(url: str) -> str:
+        """Canonical route key for act_batch navigation checks.
+
+        Includes origin+path plus SPA hash routes (fragments starting with '/' or '!/'),
+        while ignoring plain in-page anchors like '#section-2'.
+        """
+        raw = str(url or "").strip()
+        if not raw:
+            return ""
+        try:
+            sp = urlsplit(raw)
+            if sp.scheme and sp.netloc:
+                base = f"{sp.scheme.lower()}://{sp.netloc.lower()}{sp.path or '/'}"
+            else:
+                base = raw.split("?", 1)[0].split("#", 1)[0]
+            frag = sp.fragment or ""
+            if frag.startswith("/") or frag.startswith("!/"):
+                hash_route = frag.split("?", 1)[0]
+                return f"{base}#{hash_route}"
+            return base
+        except Exception:
+            return raw
+
+    @staticmethod
+    async def _clear_action_overlay(page: Page) -> None:
+        """Best-effort removal of ephemeral visual action overlay before ARIA/DOM snapshots or screenshots."""
+        if not hasattr(page, "evaluate"):
+            return
+        try:
+            await asyncio.wait_for(page.evaluate(_CLEAR_OVERLAY_JS), timeout=0.35)
+        except Exception:
+            pass
+
+    @staticmethod
+    async def _clear_action_overlay_on_abort(page: Page | None) -> None:
+        """Shielded, short-timeout overlay cleanup safe inside BaseException / CancelledError handlers."""
+        if page is None or not hasattr(page, "evaluate"):
+            return
+        try:
+            if hasattr(page, "is_closed") and page.is_closed():
+                return
+        except Exception:
+            pass
+        task = asyncio.create_task(page.evaluate(_CLEAR_OVERLAY_JS))
+        try:
+            await asyncio.wait_for(asyncio.shield(task), timeout=0.3)
+        except BaseException:
+            if not task.done():
+                task.cancel()
+                task.add_done_callback(lambda t: t.exception() if not t.cancelled() else None)
+
+    @staticmethod
+    async def _flash_action_overlay(
+        page: Page,
+        *,
+        label: str,
+        locator: Any = None,
+        rect: dict[str, float] | None = None,
+        start: tuple[float, float] | None = None,
+        end: tuple[float, float] | None = None,
+        delta_y: int | None = None,
+        check_sensitive: bool = False,
+        duration_ms: int = 650,
+    ) -> bool:
+        """Briefly flash a non-intrusive visual highlight inside the active page.
+
+        Strictly displays only generic action labels from `_ACTION_OVERLAY_LABELS`
+        and never includes typed plaintext, secrets, or CSS selectors.
+        """
+        if label not in _ACTION_OVERLAY_LABELS or not hasattr(page, "evaluate"):
+            return False
+        resolved_rect = dict(rect) if isinstance(rect, dict) else None
+        if resolved_rect is None and locator is not None:
+            loc_info: Any = None
+            if hasattr(locator, "evaluate"):
+                try:
+                    loc_info = await asyncio.wait_for(
+                        locator.evaluate(_LOCATOR_RECT_AND_SENSITIVE_JS), timeout=0.25
+                    )
+                except Exception:
+                    loc_info = None
+            if isinstance(loc_info, dict):
+                if check_sensitive and loc_info.get("sensitive", True):
+                    return False
+                try:
+                    rx = float(loc_info["x"])
+                    ry = float(loc_info["y"])
+                    rw = float(loc_info["width"])
+                    rh = float(loc_info["height"])
+                    if all(math.isfinite(v) for v in (rx, ry, rw, rh)) and rw > 0 and rh > 0:
+                        resolved_rect = {"x": rx, "y": ry, "width": rw, "height": rh}
+                except (KeyError, TypeError, ValueError):
+                    resolved_rect = None
+            elif check_sensitive:
+                # Fail closed: never fall back to bounding_box() or activeElement when
+                # sensitivity inspection timed out, errored, or returned non-dict.
+                return False
+            if resolved_rect is None and not check_sensitive and hasattr(locator, "bounding_box"):
+                try:
+                    box = await asyncio.wait_for(locator.bounding_box(timeout=250), timeout=0.3)
+                    if isinstance(box, dict):
+                        rx = float(box["x"])
+                        ry = float(box["y"])
+                        rw = float(box["width"])
+                        rh = float(box["height"])
+                        if all(math.isfinite(v) for v in (rx, ry, rw, rh)) and rw > 0 and rh > 0:
+                            resolved_rect = {"x": rx, "y": ry, "width": rw, "height": rh}
+                except Exception:
+                    resolved_rect = None
+
+        payload: dict[str, Any] = {
+            "label": label,
+            "durationMs": max(150, min(int(duration_ms), 2000)),
+        }
+        if resolved_rect is not None:
+            payload["rect"] = resolved_rect
+        if start is not None:
+            payload["start"] = [round(float(start[0]), 1), round(float(start[1]), 1)]
+        if end is not None:
+            payload["end"] = [round(float(end[0]), 1), round(float(end[1]), 1)]
+        if delta_y is not None:
+            payload["deltaY"] = int(delta_y)
+        if check_sensitive:
+            payload["checkSensitive"] = True
+
+        try:
+            res = await asyncio.wait_for(page.evaluate(_FLASH_OVERLAY_JS, payload), timeout=0.4)
+            return bool(res)
+        except Exception:
+            return False
+
+    @staticmethod
     async def _scroll_to_center(loc: Any) -> None:
         """Scroll target to viewport center so sticky top headers / bottom bars do not intercept pointer events."""
         try:
@@ -3133,37 +3892,49 @@ class CamoucatManager:
         except Exception:
             await loc.scroll_into_view_if_needed(timeout=10000)
 
-    async def click(self, target: str) -> dict[str, Any]:
-        async with self._op_lock:
-            page = await self._require_page()
-            before_ids = {tid for tid, _ in self._sync_tabs()}
-            selector = self._resolve_selector(target)
-            loc = page.locator(selector).first
-            await self._scroll_to_center(loc)
-            await loc.click(timeout=15000)
-            await asyncio.sleep(0.25)
-            after_ids = [tid for tid, _ in self._sync_tabs()]
-            opened_ids = [tid for tid in after_ids if tid not in before_ids]
-            snap = await self._snapshot_unlocked()
-            if opened_ids:
-                snap["new_tabs_opened"] = opened_ids
-            return snap
+    async def _click_unlocked(self, page: Page, target: str, *, skip_overlay: bool = False) -> None:
+        selector = self._resolve_selector(target)
+        loc = page.locator(selector).first
+        await self._scroll_to_center(loc)
+        if skip_overlay or self._is_sensitive_target(target, selector):
+            await self._clear_action_overlay(page)
+        else:
+            flashed = await self._flash_action_overlay(page, label="点击", locator=loc, check_sensitive=True)
+            if not flashed:
+                await self._clear_action_overlay(page)
+        await loc.click(timeout=15000)
+        await asyncio.sleep(0.25)
 
-    async def type_text(
+    async def _type_text_unlocked(
         self,
+        page: Page,
         target: str,
         text: str,
         *,
         clear: bool = True,
         sequential: bool = True,
         press_enter: bool = False,
-    ) -> dict[str, Any]:
-        """Type into standard or React/Vue controlled inputs with readback verification."""
-        async with self._op_lock:
-            page = await self._require_page()
-            selector = self._resolve_selector(target)
-            loc = page.locator(selector).first
+        skip_overlay: bool = False,
+    ) -> None:
+        selector = self._resolve_selector(target)
+        loc = page.locator(selector).first
+        if hasattr(loc, "evaluate"):
+            edit_check: Any = None
+            try:
+                edit_check = await asyncio.wait_for(loc.evaluate(_CHECK_EDITABLE_TARGET_JS), timeout=0.4)
+            except Exception:
+                edit_check = None
+            if isinstance(edit_check, dict) and edit_check.get("nonEditable") is True:
+                raise ValueError("target element is not an editable input")
+
+        try:
             await self._scroll_to_center(loc)
+            if skip_overlay or self._is_sensitive_target(target, selector):
+                await self._clear_action_overlay(page)
+            else:
+                flashed = await self._flash_action_overlay(page, label="输入", locator=loc, check_sensitive=True)
+                if not flashed:
+                    await self._clear_action_overlay(page)
             try:
                 await loc.click(timeout=6000)
             except Exception:
@@ -3190,21 +3961,293 @@ class CamoucatManager:
             if press_enter:
                 await loc.press("Enter")
                 await asyncio.sleep(0.25)
-            return await self._snapshot_unlocked()
+        except Exception as exc:
+            rebuilt = _build_scrubbed_exception(exc, [text])
+            if rebuilt is not exc:
+                raise rebuilt from None
+            raise
+
+    async def _press_key_unlocked(self, page: Page, key: str, *, skip_overlay: bool = False) -> None:
+        is_special = self._should_flash_key(key)
+        if skip_overlay or not is_special:
+            await self._clear_action_overlay(page)
+        else:
+            flashed = await self._flash_action_overlay(page, label="按键", check_sensitive=True)
+            if not flashed:
+                await self._clear_action_overlay(page)
+        try:
+            await page.keyboard.press(key)
+        except Exception as exc:
+            if not is_special:
+                rebuilt = _build_scrubbed_exception(exc, [key])
+                if rebuilt is not exc:
+                    raise rebuilt from None
+            raise
+        await asyncio.sleep(0.15)
+
+    async def _scroll_unlocked(self, page: Page, delta_y: int = 500, *, skip_overlay: bool = False) -> None:
+        if not skip_overlay:
+            await self._flash_action_overlay(page, label="滚动", delta_y=delta_y)
+        await page.mouse.wheel(0, delta_y)
+        await asyncio.sleep(0.12)
+
+    async def click(self, target: str) -> dict[str, Any]:
+        async with self._op_lock:
+            page = await self._require_page()
+            try:
+                before_ids = {tid for tid, _ in self._sync_tabs()}
+                await self._click_unlocked(page, target)
+                after_ids = [tid for tid, _ in self._sync_tabs()]
+                opened_ids = [tid for tid in after_ids if tid not in before_ids]
+                snap = await self._snapshot_unlocked()
+                if opened_ids:
+                    snap["new_tabs_opened"] = opened_ids
+                return snap
+            except BaseException:
+                await self._clear_action_overlay_on_abort(page)
+                raise
+
+    async def type_text(
+        self,
+        target: str,
+        text: str,
+        *,
+        clear: bool = True,
+        sequential: bool = True,
+        press_enter: bool = False,
+        skip_overlay: bool = False,
+    ) -> dict[str, Any]:
+        """Type into standard or React/Vue controlled inputs with readback verification."""
+        async with self._op_lock:
+            page = await self._require_page()
+            try:
+                await self._type_text_unlocked(
+                    page,
+                    target,
+                    text,
+                    clear=clear,
+                    sequential=sequential,
+                    press_enter=press_enter,
+                    skip_overlay=skip_overlay,
+                )
+                return await self._snapshot_unlocked()
+            except BaseException:
+                await self._clear_action_overlay_on_abort(page)
+                raise
 
     async def press_key(self, key: str) -> dict[str, Any]:
         async with self._op_lock:
             page = await self._require_page()
-            await page.keyboard.press(key)
-            await asyncio.sleep(0.15)
-            return await self._snapshot_unlocked()
+            try:
+                await self._press_key_unlocked(page, key)
+                return await self._snapshot_unlocked()
+            except BaseException:
+                await self._clear_action_overlay_on_abort(page)
+                raise
 
     async def scroll(self, delta_y: int = 500) -> dict[str, Any]:
         async with self._op_lock:
             page = await self._require_page()
-            await page.mouse.wheel(0, delta_y)
-            await asyncio.sleep(0.12)
-            return await self._snapshot_unlocked()
+            try:
+                await self._scroll_unlocked(page, delta_y)
+                return await self._snapshot_unlocked()
+            except BaseException:
+                await self._clear_action_overlay_on_abort(page)
+                raise
+
+    async def act_batch(
+        self,
+        steps: list[dict[str, Any]],
+        *,
+        skip_overlay_steps: set[int] | None = None,
+    ) -> dict[str, Any]:
+        """Execute 1..10 ordered browser actions under a single lock with one final snapshot."""
+        if not isinstance(steps, list) or not (1 <= len(steps) <= 10):
+            raise ValueError("steps 必须是包含 1..10 个步骤的数组")
+
+        normalized_steps: list[dict[str, Any]] = []
+        for idx, raw_step in enumerate(steps):
+            if not isinstance(raw_step, dict):
+                raise ValueError(f"steps[{idx}] 必须是对象")
+            action = str(raw_step.get("action") or "").strip().lower()
+            if action not in _ACT_BATCH_ALLOWED_ACTIONS:
+                raise ValueError(
+                    f"steps[{idx}].action 不支持 {action!r}（仅支持：{', '.join(sorted(_ACT_BATCH_ALLOWED_ACTIONS))}）"
+                )
+            norm: dict[str, Any] = {
+                "action": action,
+                "skip_overlay": bool(raw_step.get("skip_overlay", False)),
+            }
+            if action == "click":
+                target = str(raw_step.get("target") or "").strip()
+                if not target:
+                    raise ValueError(f"steps[{idx}] (click) 缺少 target")
+                norm["target"] = target
+            elif action == "type":
+                target = str(raw_step.get("target") or "").strip()
+                if not target:
+                    raise ValueError(f"steps[{idx}] (type) 缺少 target")
+                raw_text = raw_step.get("text")
+                if raw_text is None or not isinstance(raw_text, str):
+                    raise ValueError(f"steps[{idx}] (type) 的 text 必须是字符串")
+                norm["target"] = target
+                norm["text"] = raw_text
+                norm["clear"] = bool(raw_step.get("clear", True))
+                norm["sequential"] = bool(raw_step.get("sequential", True))
+                norm["press_enter"] = bool(raw_step.get("press_enter", False))
+            elif action == "press_key":
+                key = str(raw_step.get("key") or "").strip()
+                if not key:
+                    raise ValueError(f"steps[{idx}] (press_key) 缺少 key")
+                norm["key"] = key
+            elif action == "scroll":
+                raw_dy = raw_step.get("delta_y", 500)
+                if isinstance(raw_dy, bool):
+                    raise ValueError(f"steps[{idx}] (scroll) 的 delta_y 不能是布尔值")
+                try:
+                    dy_f = float(raw_dy)
+                except (TypeError, ValueError) as exc:
+                    raise ValueError(f"steps[{idx}] (scroll) 的 delta_y 必须是整数") from exc
+                if not math.isfinite(dy_f):
+                    raise ValueError(f"steps[{idx}] (scroll) 的 delta_y 不能是 NaN 或 Infinity")
+                norm["delta_y"] = max(-50000, min(int(dy_f), 50000))
+            elif action == "wait":
+                raw_ms = raw_step.get("ms", 300)
+                if isinstance(raw_ms, bool):
+                    raise ValueError(f"steps[{idx}] (wait) 的 ms 不能是布尔值")
+                try:
+                    ms_f = float(raw_ms)
+                except (TypeError, ValueError) as exc:
+                    raise ValueError(f"steps[{idx}] (wait) 的 ms 必须是数字") from exc
+                if not math.isfinite(ms_f):
+                    raise ValueError(f"steps[{idx}] (wait) 的 ms 不能是 NaN 或 Infinity")
+                norm["ms"] = max(50, min(int(ms_f), 5000))
+            normalized_steps.append(norm)
+
+        skip_set: set[int] = {int(i) for i in skip_overlay_steps} if skip_overlay_steps else set()
+
+        async with self._op_lock:
+            page = await self._require_page()
+            try:
+                initial_route_key = self._batch_route_key(str(getattr(page, "url", "") or ""))
+                before_tab_ids = {tid for tid, _ in self._sync_tabs()}
+                step_results: list[dict[str, Any]] = []
+                stopped_reason = ""
+                error_count = 0
+                opened_ids: list[str] = []
+
+                for idx, step in enumerate(normalized_steps):
+                    action = step["action"]
+                    step_skip = (idx in skip_set) or bool(step.get("skip_overlay", False))
+                    entry: dict[str, Any] = {"index": idx, "action": action, "ok": True}
+                    if "target" in step:
+                        entry["target"] = step["target"]
+                    if action == "scroll":
+                        entry["delta_y"] = step["delta_y"]
+                    elif action == "wait":
+                        entry["ms"] = step["ms"]
+                    elif action == "press_key" and self._should_flash_key(step["key"]):
+                        entry["key"] = step["key"]
+
+                    try:
+                        if action == "click":
+                            await self._click_unlocked(page, step["target"], skip_overlay=step_skip)
+                        elif action == "type":
+                            await self._type_text_unlocked(
+                                page,
+                                step["target"],
+                                step["text"],
+                                clear=step["clear"],
+                                sequential=step["sequential"],
+                                press_enter=step["press_enter"],
+                                skip_overlay=step_skip,
+                            )
+                        elif action == "press_key":
+                            await self._press_key_unlocked(page, step["key"], skip_overlay=step_skip)
+                        elif action == "scroll":
+                            await self._scroll_unlocked(page, step["delta_y"], skip_overlay=step_skip)
+                        elif action == "wait":
+                            await asyncio.sleep(step["ms"] / 1000.0)
+                    except Exception as exc:
+                        error_count += 1
+                        entry["ok"] = False
+                        secrets: list[str] = []
+                        if action == "type":
+                            secrets.append(step["text"])
+                        elif action == "press_key" and not self._should_flash_key(step["key"]):
+                            secrets.append(step["key"])
+                        entry["error"] = _scrub_step_error(str(exc), secrets)
+                        step_results.append(entry)
+                        await self._clear_action_overlay_on_abort(page)
+                        stopped_reason = "step_error"
+                        break
+
+                    step_results.append(entry)
+
+                    if page.is_closed():
+                        after_ids = [tid for tid, _ in self._sync_tabs()]
+                        newly_opened = [tid for tid in after_ids if tid not in before_tab_ids]
+                        if newly_opened:
+                            opened_ids.extend(tid for tid in newly_opened if tid not in opened_ids)
+                            entry["new_tabs_opened"] = newly_opened
+                        stopped_reason = "tab_closed"
+                        break
+
+                    after_ids = [tid for tid, _ in self._sync_tabs()]
+                    newly_opened = [tid for tid in after_ids if tid not in before_tab_ids]
+                    if newly_opened:
+                        opened_ids.extend(tid for tid in newly_opened if tid not in opened_ids)
+                        entry["new_tabs_opened"] = newly_opened
+                        stopped_reason = "new_tab_opened"
+                        break
+
+                    cur_route_key = self._batch_route_key(str(getattr(page, "url", "") or ""))
+                    if cur_route_key != initial_route_key:
+                        entry["navigated_to"] = str(getattr(page, "url", "") or "")
+                        stopped_reason = "navigated"
+                        break
+
+                if stopped_reason == "navigated" and not page.is_closed():
+                    await self._refresh_fingerprint_diagnostics(page)
+
+                if page.is_closed():
+                    live_tabs = self._sync_tabs()
+                    if live_tabs:
+                        snap = await self._snapshot_unlocked()
+                    else:
+                        snap = {
+                            "session_id": self.session_id,
+                            "display": self.display.display_str,
+                            "url": "",
+                            "title": "",
+                            "active_tab_id": "",
+                            "tab_count": 0,
+                            "tabs": [],
+                            "human_verification_required": False,
+                            "verification_reason": "",
+                            "aria_snapshot": "",
+                            "interactive_elements": [],
+                            "text_preview": "",
+                            "har_entries": len(self._collector.entries) if self._collector else 0,
+                            "bundle_assets": len(self._collector.saved_assets) if self._collector else 0,
+                        }
+                else:
+                    snap = await self._snapshot_unlocked()
+
+                if opened_ids:
+                    snap["new_tabs_opened"] = opened_ids
+                return {
+                    **snap,
+                    "human_verification_required": bool(snap.get("human_verification_required", False)),
+                    "ok": error_count == 0,
+                    "executed_steps": len(step_results),
+                    "total_steps": len(normalized_steps),
+                    "stopped_reason": stopped_reason,
+                    "step_results": step_results,
+                }
+            except BaseException:
+                await self._clear_action_overlay_on_abort(page)
+                raise
 
     async def drag(
         self,
@@ -3255,109 +4298,114 @@ class CamoucatManager:
 
         async with self._op_lock:
             page = await self._require_page()
-            vw, vh = 1440.0, 900.0
             try:
-                inner = await page.evaluate("() => [window.innerWidth, window.innerHeight]")
-                if isinstance(inner, (list, tuple)) and len(inner) >= 2 and inner[0] and inner[1]:
-                    vw, vh = float(inner[0]), float(inner[1])
-            except Exception:
-                inner = None
-            if not vw or not vh or inner is None:
-                viewport = page.viewport_size
-                if viewport and viewport.get("width") and viewport.get("height"):
-                    vw, vh = float(viewport["width"]), float(viewport["height"])
+                vw, vh = 1440.0, 900.0
+                try:
+                    inner = await page.evaluate("() => [window.innerWidth, window.innerHeight]")
+                    if isinstance(inner, (list, tuple)) and len(inner) >= 2 and inner[0] and inner[1]:
+                        vw, vh = float(inner[0]), float(inner[1])
+                except Exception:
+                    inner = None
+                if not vw or not vh or inner is None:
+                    viewport = page.viewport_size
+                    if viewport and viewport.get("width") and viewport.get("height"):
+                        vw, vh = float(viewport["width"]), float(viewport["height"])
+                    else:
+                        cfg = self._current_config or {}
+                        display = getattr(self, "display", None)
+                        disp_w = getattr(display, "_screen_width", 0) or 0
+                        disp_h = getattr(display, "_screen_height", 0) or 0
+                        vw = float(disp_w or cfg.get("width") or cfg.get("screen_width") or vw or 1440)
+                        vh = float(disp_h or cfg.get("height") or cfg.get("screen_height") or vh or 900)
+                vw = max(1.0, vw)
+                vh = max(1.0, vh)
+
+                async def _center_of(selector_target: str) -> tuple[float, float]:
+                    selector = self._resolve_selector(selector_target)
+                    loc = page.locator(selector).first
+                    await self._scroll_to_center(loc)
+                    box = await loc.bounding_box(timeout=5000)
+                    if not box:
+                        raise ValueError(f"元素不可见或没有尺寸: {selector_target}")
+                    return float(box["x"]) + float(box["width"]) / 2, float(box["y"]) + float(box["height"]) / 2
+
+                if target.strip():
+                    sx, sy = await _center_of(target.strip())
+                elif s_x is not None and s_y is not None:
+                    sx, sy = s_x, s_y
                 else:
-                    cfg = self._current_config or {}
-                    display = getattr(self, "display", None)
-                    disp_w = getattr(display, "_screen_width", 0) or 0
-                    disp_h = getattr(display, "_screen_height", 0) or 0
-                    vw = float(disp_w or cfg.get("width") or cfg.get("screen_width") or vw or 1440)
-                    vh = float(disp_h or cfg.get("height") or cfg.get("screen_height") or vh or 900)
-            vw = max(1.0, vw)
-            vh = max(1.0, vh)
+                    raise ValueError("必须提供 target 或 (start_x, start_y) 作为拖拽起点")
 
-            async def _center_of(selector_target: str) -> tuple[float, float]:
-                selector = self._resolve_selector(selector_target)
-                loc = page.locator(selector).first
-                await self._scroll_to_center(loc)
-                box = await loc.bounding_box(timeout=5000)
-                if not box:
-                    raise ValueError(f"元素不可见或没有尺寸: {selector_target}")
-                return float(box["x"]) + float(box["width"]) / 2, float(box["y"]) + float(box["height"]) / 2
-
-            if target.strip():
-                sx, sy = await _center_of(target.strip())
-            elif s_x is not None and s_y is not None:
-                sx, sy = s_x, s_y
-            else:
-                raise ValueError("必须提供 target 或 (start_x, start_y) 作为拖拽起点")
-
-            if end_target.strip():
-                ex, ey = await _center_of(end_target.strip())
-            else:
-                # Relative offset mode: supplying only delta_x or only delta_y defaults the other to 0.
-                if d_x is not None or d_y is not None:
-                    ex = sx + (d_x if d_x is not None else 0.0)
-                    ey = sy + (d_y if d_y is not None else 0.0)
-                elif e_x is not None and e_y is not None:
-                    ex, ey = e_x, e_y
-                elif e_x is not None and e_y is None:
-                    ex, ey = e_x, sy
-                elif e_y is not None and e_x is None:
-                    ex, ey = sx, e_y
+                if end_target.strip():
+                    ex, ey = await _center_of(end_target.strip())
                 else:
-                    raise ValueError("必须提供 end_target、end_x/end_y 或 delta_x/delta_y 作为拖拽终点")
+                    # Relative offset mode: supplying only delta_x or only delta_y defaults the other to 0.
+                    if d_x is not None or d_y is not None:
+                        ex = sx + (d_x if d_x is not None else 0.0)
+                        ey = sy + (d_y if d_y is not None else 0.0)
+                    elif e_x is not None and e_y is not None:
+                        ex, ey = e_x, e_y
+                    elif e_x is not None and e_y is None:
+                        ex, ey = e_x, sy
+                    elif e_y is not None and e_x is None:
+                        ex, ey = sx, e_y
+                    else:
+                        raise ValueError("必须提供 end_target、end_x/end_y 或 delta_x/delta_y 作为拖拽终点")
 
-            def _clamp(x: float, y: float) -> tuple[float, float]:
-                return max(0.0, min(vw - 1, x)), max(0.0, min(vh - 1, y))
+                def _clamp(x: float, y: float) -> tuple[float, float]:
+                    return max(0.0, min(vw - 1, x)), max(0.0, min(vh - 1, y))
 
-            sx, sy = _clamp(sx, sy)
-            ex, ey = _clamp(ex, ey)
-            steps = max(6, min(int(steps_f or 24), 80))
-            duration_ms = max(150, min(int(duration_ms_f or 600), 4000))
-            per_step_ms = duration_ms / steps
+                sx, sy = _clamp(sx, sy)
+                ex, ey = _clamp(ex, ey)
+                await self._flash_action_overlay(page, label="拖拽", start=(sx, sy), end=(ex, ey))
+                steps = max(6, min(int(steps_f or 24), 80))
+                duration_ms = max(150, min(int(duration_ms_f or 600), 4000))
+                per_step_ms = duration_ms / steps
 
-            rng = random.Random()
-            await page.mouse.move(sx, sy)
-            await asyncio.sleep(0.09)
-            button_down = False
-            await page.mouse.down()
-            button_down = True
-            try:
-                await asyncio.sleep(0.06)
+                rng = random.Random()
+                await page.mouse.move(sx, sy)
+                await asyncio.sleep(0.09)
+                button_down = False
+                await page.mouse.down()
+                button_down = True
+                try:
+                    await asyncio.sleep(0.06)
 
-                amplitude = min(6.0, math.hypot(ex - sx, ey - sy) * 0.02)
-                phase = rng.uniform(0, math.pi)
-                step_sleep_s = max(4, int(per_step_ms)) / 1000.0
-                for i in range(1, steps + 1):
-                    t = i / steps
-                    # Ease-in-out cubic curve, plus tiny decaying lateral jitter (zero at both ends).
-                    eased = 4 * t * t * t if t < 0.5 else 1 - ((-2 * t + 2) ** 3) / 2
-                    jitter = math.sin(math.pi * t) * amplitude * math.sin(2 * math.pi * t + phase) * 0.35
-                    x = sx + (ex - sx) * eased
-                    y = sy + (ey - sy) * eased + jitter
-                    cx, cy = _clamp(x, y)
-                    await page.mouse.move(round(cx, 1), round(cy, 1))
-                    await asyncio.sleep(step_sleep_s)
-                await page.mouse.move(round(ex, 1), round(ey, 1))
-                await asyncio.sleep(0.07)
-            finally:
-                if button_down:
-                    try:
-                        await page.mouse.up()
-                    except Exception:
-                        pass
-                    button_down = False
-            await asyncio.sleep(0.25)
-            snap = await self._snapshot_unlocked()
-            snap["drag"] = {
-                "from": [round(sx, 1), round(sy, 1)],
-                "to": [round(ex, 1), round(ey, 1)],
-                "distance": round(math.hypot(ex - sx, ey - sy), 1),
-                "steps": steps,
-                "duration_ms": duration_ms,
-            }
-            return snap
+                    amplitude = min(6.0, math.hypot(ex - sx, ey - sy) * 0.02)
+                    phase = rng.uniform(0, math.pi)
+                    step_sleep_s = max(4, int(per_step_ms)) / 1000.0
+                    for i in range(1, steps + 1):
+                        t = i / steps
+                        # Ease-in-out cubic curve, plus tiny decaying lateral jitter (zero at both ends).
+                        eased = 4 * t * t * t if t < 0.5 else 1 - ((-2 * t + 2) ** 3) / 2
+                        jitter = math.sin(math.pi * t) * amplitude * math.sin(2 * math.pi * t + phase) * 0.35
+                        x = sx + (ex - sx) * eased
+                        y = sy + (ey - sy) * eased + jitter
+                        cx, cy = _clamp(x, y)
+                        await page.mouse.move(round(cx, 1), round(cy, 1))
+                        await asyncio.sleep(step_sleep_s)
+                    await page.mouse.move(round(ex, 1), round(ey, 1))
+                    await asyncio.sleep(0.07)
+                finally:
+                    if button_down:
+                        try:
+                            await page.mouse.up()
+                        except Exception:
+                            pass
+                        button_down = False
+                await asyncio.sleep(0.25)
+                snap = await self._snapshot_unlocked()
+                snap["drag"] = {
+                    "from": [round(sx, 1), round(sy, 1)],
+                    "to": [round(ex, 1), round(ey, 1)],
+                    "distance": round(math.hypot(ex - sx, ey - sy), 1),
+                    "steps": steps,
+                    "duration_ms": duration_ms,
+                }
+                return snap
+            except BaseException:
+                await self._clear_action_overlay_on_abort(page)
+                raise
 
     async def export_artifacts(self) -> dict[str, Any]:
         if self._collector is None:
@@ -3531,6 +4579,7 @@ class CamoucatSessionPool:
             "active_tab_id": "",
             "tab_count": 0,
             "tabs": [],
+            "chromeless": True,
             "screen_resolution": "1440x900",
             "capture_id": "",
             "har_entries": 0,

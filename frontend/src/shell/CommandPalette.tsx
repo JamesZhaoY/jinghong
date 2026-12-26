@@ -201,7 +201,7 @@ export function CommandPalette() {
           useUi.getState().toggleInspectorAdaptive();
         },
       },
-      { id: "stage", icon: MonitorPlay, label: tr("打开实时画面"), keywords: "browser live stage", onSelect: () => setStageOpen(true) },
+      { id: "stage", icon: MonitorPlay, label: tr("打开内置浏览器"), keywords: "实时画面 内置浏览器 browser live stage", onSelect: () => setStageOpen(true) },
       {
         id: "settings-providers",
         icon: Settings,

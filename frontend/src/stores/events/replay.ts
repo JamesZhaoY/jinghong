@@ -41,6 +41,7 @@ import {
   emptySlice,
   terminalStatuses,
   type BatchProgressState,
+  type BrowserActionState,
   type HistoryWindow,
   type PlanRound,
   type RawHistoryWindow,
@@ -132,6 +133,8 @@ export function buildReplaySlice(input: ReplayInput): RunSlice {
   let orphanUsedRefs: ChatReference[] = [];
   let pendingPickedRefs: ChatReference[] = [];
   let batchProgress: Record<string, BatchProgressState> | undefined = prevSlice?.batchProgress;
+  const browserActions: Record<string, BrowserActionState> = {};
+  let takeoverPending = false;
 
   for (const ev of list) {
     const kind = normalizeEventKind(ev);
@@ -140,6 +143,30 @@ export function buildReplaySlice(input: ReplayInput): RunSlice {
 
     if (kind === "batch_progress") {
       batchProgress = mergeBatchProgressEvent(batchProgress, ev, Number(ev.ts ?? 0) || 0);
+    }
+    if (kind === "browser_action") {
+      const bid = String(ev.browser_id || "default").trim() || "default";
+      const prev = browserActions[bid];
+      const actionName = String(ev.action || "");
+      const isActive = ev.active !== false;
+      const nextUrl = typeof ev.url === "string" && ev.url.trim() ? ev.url.trim() : prev?.url;
+      const nextTitle = typeof ev.title === "string" && ev.title.trim() ? ev.title.trim() : prev?.title;
+      if (actionName === "takeover_requested") {
+        takeoverPending = isActive;
+      }
+      browserActions[bid] = {
+        browserId: bid,
+        action: actionName,
+        label: String(ev.label || ""),
+        active: isActive,
+        ts: Number(ev.ts ?? 0) || 0,
+        ...(nextUrl ? { url: nextUrl } : {}),
+        ...(nextTitle ? { title: nextTitle } : {}),
+      };
+    }
+    if (kind === "browser_closed") {
+      const closedId = String(ev.browser_id || "default").trim() || "default";
+      delete browserActions[closedId];
     }
 
     if (kind === "reference_picked") {
@@ -327,7 +354,7 @@ export function buildReplaySlice(input: ReplayInput): RunSlice {
       const { text, steered: prefixSteered } = stripSteerPrefix(strippedNote);
       const steered = Boolean(message?.steered) || prefixSteered;
       const userAtts = normalizeChatAttachments(message?.attachments);
-      if ((!text.trim() && userAtts.length === 0) || (!steered && /^\[(?:熔断|恢复信息|系统|内部|提示)/.test(text))) {
+      if ((!text.trim() && userAtts.length === 0) || (!steered && /^\[(?:熔断|恢复信息|系统|内部|提示|人工接管)/.test(text))) {
         continue;
       }
       const userRefs = mergeChatReferences(
@@ -682,10 +709,20 @@ export function buildReplaySlice(input: ReplayInput): RunSlice {
   const historyWindow = normalizeHistoryWindow(rawHistoryWindow, history.length, planRounds.length, toolCallsCount);
   const base = prevSlice ?? emptySlice();
 
+  if (runStatus !== "running") {
+    takeoverPending = false;
+    for (const [bid, item] of Object.entries(browserActions)) {
+      if (item.active) browserActions[bid] = { ...item, active: false };
+    }
+  }
+
   return {
     ...base,
     turns,
     pendingSteers,
+    browserActions,
+    takingOver: false,
+    takeoverPending,
     batchProgress: batchProgress ?? base.batchProgress ?? {},
     lastBudgetMessage: control.lastBudgetMessage,
     stopReason,
@@ -934,7 +971,7 @@ export function buildPrependedHistory(input: PrependHistoryInput): RunSlice {
       const { text, steered: prefixSteered } = stripSteerPrefix(strippedNote);
       const steered = Boolean(message?.steered) || prefixSteered;
       const userAtts = normalizeChatAttachments(message?.attachments);
-      if ((!text.trim() && userAtts.length === 0) || (!steered && /^\[(?:熔断|恢复信息|系统|内部|提示)/.test(text))) {
+      if ((!text.trim() && userAtts.length === 0) || (!steered && /^\[(?:熔断|恢复信息|系统|内部|提示|人工接管)/.test(text))) {
         continue;
       }
       const userRefs = mergeChatReferences(

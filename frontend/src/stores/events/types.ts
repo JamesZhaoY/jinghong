@@ -124,6 +124,16 @@ export interface BrowserPreviewState {
   active: boolean;
 }
 
+export interface BrowserActionState {
+  browserId: string;
+  action: string;
+  label: string;
+  active: boolean;
+  ts: number;
+  url?: string;
+  title?: string;
+}
+
 export interface BatchCaseProgress {
   index: number;
   ok: boolean;
@@ -149,6 +159,7 @@ export interface RunSlice {
   turns: Turn[];
   pendingSteers: Turn[];
   browserPreviews?: Record<string, BrowserPreviewState>;
+  browserActions?: Record<string, BrowserActionState>;
   batchProgress?: Record<string, BatchProgressState>;
   resolvedProposalIds?: Record<string, true>;
   lastBudgetMessage?: string;
@@ -173,6 +184,8 @@ export interface RunSlice {
   activity: "thinking" | "tools";
   lastEventSeq?: number;
   resuming?: boolean;
+  takingOver?: boolean;
+  takeoverPending?: boolean;
   hydrated?: boolean;
   hydratedUpdatedAt?: number;
   loadingInitial?: boolean;
@@ -227,6 +240,7 @@ export interface EventsState {
     opts?: { note?: string; continueRun?: boolean; providerId?: string }
   ) => Promise<boolean>;
   resume: (runId: string, noteOrPayload: string | HitlResumePayload) => Promise<boolean>;
+  requestTakeover: (runId: string, browserId?: string, reason?: string) => Promise<boolean>;
   resolveReference: (
     runId: string,
     decision: "approve" | "deny",
@@ -253,6 +267,7 @@ export const emptySlice = (): RunSlice => ({
   turns: [],
   pendingSteers: [],
   browserPreviews: {},
+  browserActions: {},
   batchProgress: {},
   resolvedProposalIds: {},
   lastBudgetMessage: "",

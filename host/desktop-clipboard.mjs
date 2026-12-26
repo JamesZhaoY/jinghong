@@ -2,16 +2,30 @@ const tooLarge = text => new Blob([text]).size > 1024 * 1024;
 
 export function mountClipboard({ root, getRfb, addTool }) {
   const size = {};
-  const button = addTool('剪贴板', `<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true">
+  const embedded = root?.dataset?.embedded === '1';
+  let syncPanelViewOnly = null;
+  const button = addTool({
+    id: 'clipboard',
+    label: '剪贴板',
+    icon: `<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true">
     <rect x="8" y="2" width="8" height="5" rx="2"/><path d="M8 5H6a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7a2 2 0 0 0-2-2h-2M8 12h8M8 16h6"/>
-  </svg>`, context => {
-    clipboardPanel(context, shortcuts, size);
+  </svg>`,
+    render: context => {
+      clipboardPanel(context, shortcuts, size, {
+        getRfb,
+        embedded,
+        onSyncViewOnly(fn) { syncPanelViewOnly = fn; },
+      });
+    },
   });
   const shortcuts = installShortcuts(root, getRfb, {
     sourceChanged(value) {
       button.classList.toggle('sandbox-source', value);
       button.title = value ? '粘贴来源：沙箱。打开设置可切换至本地' : '剪贴板';
       button.setAttribute('aria-label', value ? '剪贴板，当前从沙箱粘贴' : '剪贴板');
+    },
+    viewOnlyChanged() {
+      syncPanelViewOnly?.();
     },
   });
   return shortcuts;
@@ -23,7 +37,7 @@ function pasteRemote(rfb) {
   finally { rfb.sendKey(0xffe3, 'ControlLeft', false); }
 }
 
-function clipboardPanel({ panel, signal, layout, dismiss }, shortcuts, size) {
+function clipboardPanel({ panel, signal, layout, dismiss }, shortcuts, size, { getRfb, embedded = false, onSyncViewOnly } = {}) {
   panel.innerHTML = `
     <header><strong>剪贴板</strong>
       <button class="settings" aria-label="剪贴板设置" aria-expanded="false" title="剪贴板设置">⚙</button>
@@ -74,7 +88,10 @@ function clipboardPanel({ panel, signal, layout, dismiss }, shortcuts, size) {
   };
   handle.onpointermove = e => {
     if (!start || !handle.hasPointerCapture(e.pointerId)) return;
-    size.width = Math.min(innerWidth - 16, Math.max(254, start.w + 2 * (e.clientX - start.x))) + 'px';
+    const nextW = embedded
+      ? start.w - (e.clientX - start.x)
+      : start.w + 2 * (e.clientX - start.x);
+    size.width = Math.min(innerWidth - 16, Math.max(254, nextW)) + 'px';
     size.height = Math.min(innerHeight, Math.max(64, start.h + start.direction * (e.clientY - start.y))) + 'px';
     applySize();
   };
@@ -84,13 +101,29 @@ function clipboardPanel({ panel, signal, layout, dismiss }, shortcuts, size) {
   const status = panel.querySelector('output');
   const hint = msg => { status.textContent = msg; layout(); };
   field.oninput = () => hint('');
+  let busy = false;
+  const isViewOnly = () => Boolean(shortcuts.viewOnly || getRfb?.()?.viewOnly);
+  const syncViewOnly = () => {
+    const ro = isViewOnly();
+    send.disabled = busy || ro;
+    send.title = ro ? '只读观察模式，点击「接管」后可写入沙箱' : '';
+  };
+  onSyncViewOnly?.(syncViewOnly);
+  signal?.addEventListener?.('abort', () => onSyncViewOnly?.(null));
+  syncViewOnly();
   async function transfer(outgoing) {
+    if (outgoing && isViewOnly()) {
+      syncViewOnly();
+      return hint('当前为只读观察模式，点击「接管」后才可复制至沙箱。');
+    }
+    busy = true;
     receive.disabled = send.disabled = field.readOnly = true;
     try {
       let text;
       if (outgoing) {
         try { text = field.value || await navigator.clipboard.readText(); }
         catch { field.focus(); field.select(); return hint('请把文本粘贴到上方，再点「复制至沙箱」。'); }
+        if (isViewOnly()) return hint('当前为只读观察模式，点击「接管」后才可复制至沙箱。');
         if (!text) return hint('本机剪贴板没有可用文本。');
         if (tooLarge(text)) return hint('文本超过 1 MB，请分段发送。');
       }
@@ -114,7 +147,9 @@ function clipboardPanel({ panel, signal, layout, dismiss }, shortcuts, size) {
     } catch (error) {
       if (!signal.aborted) hint(messageFor(error));
     } finally {
-      receive.disabled = send.disabled = field.readOnly = false;
+      busy = false;
+      receive.disabled = field.readOnly = false;
+      syncViewOnly();
     }
   }
   send.onclick = () => transfer(true);
@@ -142,10 +177,10 @@ async function exchange(data, signal) {
 
 export function installShortcuts(root, getRfb, {
   document = globalThis.document, window = globalThis.window, navigator = globalThis.navigator,
-  request = exchange, sourceChanged = () => {},
+  request = exchange, sourceChanged = () => {}, viewOnlyChanged = () => {},
 } = {}) {
   const setting = 'jinghong.desktop.clipboard.shortcuts';
-  let enabled = true, useSandbox = false;
+  let enabled = true, useSandbox = false, viewOnly = false;
   try { enabled = localStorage.getItem(setting) !== 'off'; } catch {}
   const notice = document.createElement('aside');
   notice.setAttribute('role', 'status');
@@ -181,7 +216,7 @@ export function installShortcuts(root, getRfb, {
       if (!queue) blockSubmit = false;
     }, 3000);
   }
-  const inViewer = target => enabled && !root.hidden && document.hasFocus()
+  const inViewer = target => enabled && !root.hidden && !viewOnly && !getRfb()?.viewOnly && document.hasFocus()
     && target === document.activeElement && target.matches?.('#screen canvas');
 
   // A click can move the insertion point while Ctrl+C is still in flight.
@@ -393,8 +428,15 @@ export function installShortcuts(root, getRfb, {
   window.addEventListener('blur', () => { deferredMeta = null; cancel(); });
   document.addEventListener('pointerdown', cancelPaste, true);
   document.addEventListener('visibilitychange', cancel);
+  function setViewOnly(flag) {
+    viewOnly = Boolean(flag);
+    if (viewOnly) cancel();
+    viewOnlyChanged(viewOnly);
+  }
   return {
     cancel,
+    setViewOnly,
+    get viewOnly() { return viewOnly; },
     get useSandbox() { return useSandbox; },
     set useSandbox(value) {
       cancel();

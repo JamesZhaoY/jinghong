@@ -228,11 +228,19 @@ def build_realtime_router(ctx: AppContext) -> APIRouter:
 
     @router.get("/novnc/desktop-clipboard.mjs")
     async def desktop_clipboard_module() -> Response:
-        return FileResponse(_host_dir / "desktop-clipboard.mjs", media_type="text/javascript")
+        return FileResponse(
+            _host_dir / "desktop-clipboard.mjs",
+            media_type="text/javascript",
+            headers={"Cache-Control": "no-cache"},
+        )
 
     @router.get("/novnc/desktop-tools.js")
     async def desktop_tools() -> Response:
-        return FileResponse(_host_dir / "desktop-tools.js", media_type="text/javascript")
+        return FileResponse(
+            _host_dir / "desktop-tools.js",
+            media_type="text/javascript",
+            headers={"Cache-Control": "no-cache"},
+        )
 
     @router.get("/novnc/viewer.html")
     async def serve_clean_novnc_viewer() -> Response:
@@ -290,8 +298,7 @@ def build_realtime_router(ctx: AppContext) -> APIRouter:
   </style>
   <script type="module">
     import RFB from './core/rfb.js';
-    import { mountTools } from './desktop-tools.js';
-    const tools = mountTools(() => rfb);
+    import { mountTools } from './desktop-tools.js?v=2';
     const QUALITY_PRESETS = Object.assign(Object.create(null), {
       smooth: { qualityLevel: 4, compressionLevel: 1 },
       balanced: { qualityLevel: 6, compressionLevel: 1 },
@@ -303,9 +310,16 @@ def build_realtime_router(ctx: AppContext) -> APIRouter:
         : 'balanced';
     }
     const initParams = new URLSearchParams(location.search);
+    const embedded = initParams.get('embedded') === '1';
+    let viewOnly = initParams.get('view_only') === '1';
     let rfb = null;
     let scaleMode = initParams.get('scale') === 'native' ? 'native' : 'fit';
     let qualityMode = resolveQuality(initParams.get('quality'));
+    const tools = mountTools(() => rfb, {
+      embedded,
+      onClipboardChange: (open) => notifyParent({ type: 'clipboard_state', open: Boolean(open) }),
+    });
+    tools.setViewOnly(viewOnly);
     let autoRetryTimer = null;
     let retryAttempt = 0;
     let connState = 'disconnected';
@@ -351,6 +365,18 @@ def build_realtime_router(ctx: AppContext) -> APIRouter:
       }
     }
 
+    function applyViewOnly(next) {
+      viewOnly = Boolean(next);
+      tools.setViewOnly(viewOnly);
+      if (rfb) {
+        try {
+          rfb.viewOnly = viewOnly;
+          rfb.focusOnClick = !viewOnly;
+          if (viewOnly) rfb.blur?.();
+        } catch (_) {}
+      }
+    }
+
     function notifyParent(payload) {
       try {
         if (window.parent && window.parent !== window && location.origin && location.origin !== 'null') {
@@ -369,6 +395,7 @@ def build_realtime_router(ctx: AppContext) -> APIRouter:
       }
       connState = 'connecting';
       tools.setConnected(false);
+      tools.setViewOnly(viewOnly);
       lastDisconnectClean = false;
       banner.classList.remove('hidden');
       retryBtn.style.display = 'none';
@@ -388,15 +415,19 @@ def build_realtime_router(ctx: AppContext) -> APIRouter:
       curRfb.scaleViewport = scaleMode === 'fit';
       curRfb.clipViewport = false;
       curRfb.background = '#0f0f12';
-      curRfb.focusOnClick = true;
+      curRfb.viewOnly = viewOnly;
+      curRfb.focusOnClick = !viewOnly;
 
       curRfb.addEventListener('connect', () => {
         if (rfb !== curRfb) return;
         retryAttempt = 0;
         connState = 'connected';
+        curRfb.viewOnly = viewOnly;
+        curRfb.focusOnClick = !viewOnly;
+        tools.setViewOnly(viewOnly);
         tools.setConnected(true);
         banner.classList.add('hidden');
-        notifyParent({ type: 'novnc_state', state: 'connected', scaleMode, qualityMode });
+        notifyParent({ type: 'novnc_state', state: 'connected', scaleMode, qualityMode, viewOnly });
       });
 
       curRfb.addEventListener('disconnect', (e) => {
@@ -441,10 +472,15 @@ def build_realtime_router(ctx: AppContext) -> APIRouter:
       } else if (d.type === 'setQuality') {
         applyQuality(d.quality);
         notifyParent({ type: 'novnc_quality', qualityMode });
+      } else if (d.type === 'setViewOnly') {
+        applyViewOnly(Boolean(d.viewOnly));
+        notifyParent({ type: 'novnc_view_only', viewOnly });
+      } else if (d.type === 'toggleClipboard') {
+        tools.toggleClipboard();
       } else if (d.type === 'reconnect') {
         connect(true);
-      } else if (d.type === 'focus' && rfb) {
-        rfb.focus();
+      } else if (d.type === 'focus') {
+        if (!viewOnly && rfb) rfb.focus();
       }
     });
 
@@ -457,7 +493,11 @@ def build_realtime_router(ctx: AppContext) -> APIRouter:
   <div id="screen"></div>
 </body>
 </html>"""
-        return Response(content=html_doc, media_type="text/html; charset=utf-8")
+        return Response(
+            content=html_doc,
+            media_type="text/html; charset=utf-8",
+            headers={"Cache-Control": "no-cache"},
+        )
 
     @router.get("/novnc/{subpath:path}")
     async def proxy_novnc_assets(subpath: str, request: Request) -> Response:

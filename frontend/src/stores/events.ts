@@ -1,7 +1,7 @@
 import { create } from "zustand";
 import { tr } from "@/i18n";
 import { ApiError, patch, post } from "@/lib/api";
-import type { BudgetLimits, HitlResumePayload } from "@/lib/types";
+import type { BudgetLimits, HitlResumePayload, RunStatus } from "@/lib/types";
 import { toast } from "./toast";
 import { onRunRemoved, useRuns } from "./runs";
 import { useUi } from "./ui";
@@ -29,6 +29,7 @@ import { emptySlice, terminalStatuses, type EventsState } from "./events/types";
 export type {
   BatchCaseProgress,
   BatchProgressState,
+  BrowserActionState,
   BrowserPreviewState,
   ContextCompactionInfo,
   EventsState,
@@ -184,12 +185,21 @@ export const useEvents = create<EventsState>((set, get) => ({
       ) {
         return s;
       }
+      const nextActions =
+        !preview.active && cur.browserActions?.[bid]
+          ? (() => {
+              const copy = { ...cur.browserActions };
+              delete copy[bid];
+              return copy;
+            })()
+          : cur.browserActions;
       return {
         byRun: {
           ...s.byRun,
           [runId]: {
             ...cur,
             browserPreviews: { ...(cur.browserPreviews ?? {}), [bid]: { ...preview, browserId: bid } },
+            ...(nextActions !== cur.browserActions ? { browserActions: nextActions } : {}),
           },
         },
       };
@@ -371,6 +381,120 @@ export const useEvents = create<EventsState>((set, get) => ({
       return false;
     } finally {
       setBusy(false);
+    }
+  },
+  requestTakeover: async (runId, browserId = "", reason = "") => {
+    if (!runId) return false;
+    const current = get().byRun[runId];
+    if (current?.takingOver || current?.takeoverPending) return false;
+    const setTakingOver = (takingOver: boolean) =>
+      set((state) => {
+        const slice = state.byRun[runId];
+        if (!slice) return state;
+        return { byRun: { ...state.byRun, [runId]: { ...slice, takingOver } } };
+      });
+    setTakingOver(true);
+    try {
+      const res = await post<{
+        ok?: boolean;
+        status?: string;
+        taken_over?: boolean;
+        pending?: boolean;
+        already_waiting?: boolean;
+        gate_kind?: string;
+      }>(`/api/agent/runs/${encodeURIComponent(runId)}/takeover`, {
+        browser_id: browserId || "",
+        reason: reason || "",
+      });
+      if (res?.taken_over === false) {
+        const nextStatus = res.status as RunStatus | undefined;
+        set((state) => {
+          const slice = state.byRun[runId];
+          if (!slice) return state;
+          const nextActions = slice.browserActions
+            ? Object.fromEntries(
+                Object.entries(slice.browserActions).map(([k, v]) => [k, v.active ? { ...v, active: false } : v]),
+              )
+            : slice.browserActions;
+          return {
+            byRun: {
+              ...state.byRun,
+              [runId]: {
+                ...slice,
+                takeoverPending: false,
+                browserActions: nextActions,
+                ...(nextStatus && nextStatus !== slice.status ? { status: nextStatus } : {}),
+              },
+            },
+          };
+        });
+        if (nextStatus === "waiting_for_human") {
+          toast(tr("当前有待处理的对话确认，请返回对话处理"));
+        } else {
+          toast(tr("任务当前未在运行，无需接管"));
+        }
+        void useRuns.getState().load({ force: true });
+        return false;
+      }
+      if (res?.already_waiting) {
+        if (get().byRun[runId]?.status === "running") {
+          void useRuns.getState().load({ force: true });
+        }
+        toast(tr("当前已处于手动接管模式"));
+      } else if (res?.pending) {
+        set((state) => {
+          const slice = state.byRun[runId];
+          if (!slice || slice.status !== "running") return state;
+          return {
+            byRun: {
+              ...state.byRun,
+              [runId]: { ...slice, takeoverPending: true },
+            },
+          };
+        });
+        toast(tr("已请求接管，当前操作完成后自动暂停"));
+      } else {
+        toast(tr("已接管内置浏览器"));
+      }
+      return true;
+    } catch (error) {
+      if (error instanceof ApiError && (error.status === 404 || error.status === 409)) {
+        set((state) => {
+          const slice = state.byRun[runId];
+          if (!slice) return state;
+          const nextActions = slice.browserActions
+            ? Object.fromEntries(
+                Object.entries(slice.browserActions).map(([k, v]) => [k, v.active ? { ...v, active: false } : v]),
+              )
+            : slice.browserActions;
+          return {
+            byRun: {
+              ...state.byRun,
+              [runId]: {
+                ...slice,
+                takeoverPending: false,
+                browserActions: nextActions,
+                ...(error.status === 404 && slice.status === "running"
+                  ? {
+                      status: "stopped" as const,
+                      stopReason: {
+                        code: "server_restarted" as const,
+                        message: tr("当前会话已停止或因服务重启中断，已自动解除浏览器锁定。"),
+                        hint: tr("可直接操作内置浏览器，或输入「继续」重新执行。"),
+                        ts: nowTs(),
+                      },
+                    }
+                  : {}),
+              },
+            },
+          };
+        });
+        void useRuns.getState().load({ force: true });
+      }
+      toast(error instanceof Error ? error.message : tr("请求接管浏览器失败"), true);
+      return false;
+    } finally {
+      setTakingOver(false);
     }
   },
   resolveReference: async (runId, decision, scope, requestId) => {

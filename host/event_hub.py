@@ -12,14 +12,18 @@ from fastapi import WebSocket
 
 from .log_utils import log_exception
 
-_DROPPABLE_EVENTS = frozenset({"assistant_delta", "reasoning_delta", "browser_preview", "browser_frame"})
+_DROPPABLE_EVENTS = frozenset({"assistant_delta", "reasoning_delta", "browser_preview", "browser_frame", "browser_action"})
 
 
 def _is_droppable(event_type: str, data: dict[str, Any] | None = None) -> bool:
+    if event_type == "browser_action":
+        return not (isinstance(data, dict) and data.get("active") is False)
     if event_type in _DROPPABLE_EVENTS:
         return True
     if event_type == "agent_event" and isinstance(data, dict):
         kind = str(data.get("kind") or "")
+        if kind == "browser_action":
+            return data.get("active") is not False
         if kind in _DROPPABLE_EVENTS:
             return True
     return False
