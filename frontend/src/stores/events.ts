@@ -3,7 +3,8 @@ import { tr } from "@/i18n";
 import { ApiError, patch, post } from "@/lib/api";
 import type { BudgetLimits, HitlResumePayload } from "@/lib/types";
 import { toast } from "./toast";
-import { useRuns } from "./runs";
+import { onRunRemoved, useRuns } from "./runs";
+import { useUi } from "./ui";
 import {
   dropPendingDeltas,
   flushPendingDeltas,
@@ -26,6 +27,8 @@ import { buildPrependedHistory, buildReplaySlice } from "./events/replay";
 import { emptySlice, terminalStatuses, type EventsState } from "./events/types";
 
 export type {
+  BatchCaseProgress,
+  BatchProgressState,
   BrowserPreviewState,
   ContextCompactionInfo,
   EventsState,
@@ -43,7 +46,54 @@ export { dropPendingDeltas, enqueueStreamDelta, flushPendingDeltas } from "./eve
 
 const seen = new Map<string, number>();
 const MAX_SEEN_KEYS = 4000;
+const MAX_TERMINAL_RUNS = 10;
 const seenSteerIdsByRun = new Map<string, Set<string>>();
+const recentRunAccess = new Map<string, number>();
+let runAccessSeq = 0;
+
+function touchRun(runId: string) {
+  if (!runId) return;
+  recentRunAccess.delete(runId);
+  recentRunAccess.set(runId, ++runAccessSeq);
+}
+
+function getProtectedRunIds(): Set<string> {
+  const ui = useUi.getState();
+  const protectedIds = new Set<string>();
+  if (ui.activeRunId) protectedIds.add(ui.activeRunId);
+  if (ui.inspectorRunId) protectedIds.add(ui.inspectorRunId);
+  if (ui.stageRunId) protectedIds.add(ui.stageRunId);
+  for (const pane of ui.panes) {
+    if (pane.runId) protectedIds.add(pane.runId);
+  }
+  return protectedIds;
+}
+
+function evictOverflowRuns(byRun: Record<string, EventsState["byRun"][string]>, keepId?: string) {
+  const keys = Object.keys(byRun);
+  if (keys.length <= MAX_TERMINAL_RUNS) return byRun;
+  const protectedIds = getProtectedRunIds();
+  const candidates: Array<{ id: string; at: number }> = [];
+  for (const id of keys) {
+    if (protectedIds.has(id)) continue;
+    const slice = byRun[id];
+    if (!slice || !terminalStatuses.has(slice.status)) continue;
+    candidates.push({ id, at: id === keepId ? Number.MAX_SAFE_INTEGER : (recentRunAccess.get(id) ?? 0) });
+  }
+  if (candidates.length <= MAX_TERMINAL_RUNS) return byRun;
+  candidates.sort((a, b) => a.at - b.at);
+  const excess = candidates.length - MAX_TERMINAL_RUNS;
+  const next = { ...byRun };
+  for (let i = 0; i < excess; i += 1) {
+    const rid = candidates[i].id;
+    if (rid === keepId) continue;
+    delete next[rid];
+    recentRunAccess.delete(rid);
+    dropPendingDeltas(rid);
+    clearSeenForRun(rid);
+  }
+  return next;
+}
 
 function rememberSeenKey(key: string) {
   seen.set(key, Date.now());
@@ -182,17 +232,23 @@ export const useEvents = create<EventsState>((set, get) => ({
       return changed ? { byRun: nextByRun } : s;
     });
   },
-  hydrate: (runId, turns, status) =>
+  hydrate: (runId, turns, status) => {
+    touchRun(runId);
     set((s) => ({
-      byRun: {
-        ...s.byRun,
-        [runId]: { ...(s.byRun[runId] ?? emptySlice()), turns, status: status ?? s.byRun[runId]?.status ?? "idle" },
-      },
-    })),
+      byRun: evictOverflowRuns(
+        {
+          ...s.byRun,
+          [runId]: { ...(s.byRun[runId] ?? emptySlice()), turns, status: status ?? s.byRun[runId]?.status ?? "idle" },
+        },
+        runId,
+      ),
+    }));
+  },
   reset: (runId) => {
     dropPendingDeltas(runId);
     clearSeenForRun(runId);
-    set((s) => ({ byRun: { ...s.byRun, [runId]: emptySlice() } }));
+    touchRun(runId);
+    set((s) => ({ byRun: evictOverflowRuns({ ...s.byRun, [runId]: emptySlice() }, runId) }));
   },
   planAction: async (runId, stepId, action, opts) => {
     if (!runId || !stepId) return false;
@@ -416,11 +472,15 @@ export const useEvents = create<EventsState>((set, get) => ({
         markSteerSeen(runId, ev);
       },
     });
+    touchRun(runId);
     set((s) => ({
-      byRun: {
-        ...s.byRun,
-        [runId]: nextSlice,
-      },
+      byRun: evictOverflowRuns(
+        {
+          ...s.byRun,
+          [runId]: nextSlice,
+        },
+        runId,
+      ),
     }));
   },
   compactContext: async (runId) => {
@@ -599,16 +659,20 @@ export const useEvents = create<EventsState>((set, get) => ({
     }
 
     let pendingNotify: { message: string; error?: boolean } | undefined;
+    touchRun(runId);
     set((s) => {
       const cur = s.byRun[runId] ?? emptySlice();
       const { next, notify } = applyLiveEvent(cur, ev);
       pendingNotify = notify;
       if (next === cur) return s;
+      const nextByRun = {
+        ...s.byRun,
+        [runId]: next,
+      };
       return {
-        byRun: {
-          ...s.byRun,
-          [runId]: next,
-        },
+        byRun: !(runId in s.byRun) || terminalStatuses.has(next.status)
+          ? evictOverflowRuns(nextByRun, runId)
+          : nextByRun,
       };
     });
     if (pendingNotify) toast(pendingNotify.message, pendingNotify.error);
@@ -642,3 +706,16 @@ registerDeltaBatchHandler((batch) => {
 });
 
 export const useRunSlice = (runId: string) => useEvents((s) => s.byRun[runId]);
+
+onRunRemoved((runId) => {
+  if (!runId) return;
+  dropPendingDeltas(runId);
+  clearSeenForRun(runId);
+  recentRunAccess.delete(runId);
+  useEvents.setState((s) => {
+    if (!(runId in s.byRun)) return s;
+    const next = { ...s.byRun };
+    delete next[runId];
+    return { byRun: next };
+  });
+});

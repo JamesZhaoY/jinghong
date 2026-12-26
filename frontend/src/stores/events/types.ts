@@ -124,10 +124,32 @@ export interface BrowserPreviewState {
   active: boolean;
 }
 
+export interface BatchCaseProgress {
+  index: number;
+  ok: boolean;
+  proxy_ip?: string;
+  proxy_country?: string;
+  mail_status?: string;
+  exit_code?: number;
+  error?: string;
+}
+
+export interface BatchProgressState {
+  toolCallId: string;
+  completed: number;
+  succeeded: number;
+  failed: number;
+  total: number;
+  latestCase?: BatchCaseProgress;
+  cases: BatchCaseProgress[];
+  updatedAt: number;
+}
+
 export interface RunSlice {
   turns: Turn[];
   pendingSteers: Turn[];
   browserPreviews?: Record<string, BrowserPreviewState>;
+  batchProgress?: Record<string, BatchProgressState>;
   resolvedProposalIds?: Record<string, true>;
   lastBudgetMessage?: string;
   stopReason?: StopReasonInfo | null;
@@ -231,6 +253,7 @@ export const emptySlice = (): RunSlice => ({
   turns: [],
   pendingSteers: [],
   browserPreviews: {},
+  batchProgress: {},
   resolvedProposalIds: {},
   lastBudgetMessage: "",
   stopReason: null,

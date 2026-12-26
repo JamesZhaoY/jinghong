@@ -2,9 +2,33 @@ import { tr } from "@/i18n";
 import { bilingual } from "@/i18n/locale";
 import * as React from "react";
 import { createPortal } from "react-dom";
-import { Check, ChevronDown, Search } from "lucide-react";
 import { cn } from "./cn";
 import { BlinkingEye } from "./BlinkingEye";
+
+function CheckSvg({ size, strokeWidth, className }: { size: number; strokeWidth: number; className?: string }) {
+  return (
+    <svg width={size} height={size} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth={strokeWidth} strokeLinecap="round" strokeLinejoin="round" className={className} aria-hidden="true">
+      <path d="M20 6 9 17l-5-5" />
+    </svg>
+  );
+}
+
+function ChevronDownSvg({ size, strokeWidth, className }: { size: number; strokeWidth: number; className?: string }) {
+  return (
+    <svg width={size} height={size} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth={strokeWidth} strokeLinecap="round" strokeLinejoin="round" className={className} aria-hidden="true">
+      <path d="m6 9 6 6 6-6" />
+    </svg>
+  );
+}
+
+function SearchSvg({ size, strokeWidth, className }: { size: number; strokeWidth: number; className?: string }) {
+  return (
+    <svg width={size} height={size} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth={strokeWidth} strokeLinecap="round" strokeLinejoin="round" className={className} aria-hidden="true">
+      <circle cx="11" cy="11" r="8" />
+      <path d="m21 21-4.3-4.3" />
+    </svg>
+  );
+}
 
 type BtnVariant = "ghost" | "primary" | "danger" | "amber" | "outline";
 type BtnSize = "sm" | "md" | "icon";
@@ -371,7 +395,7 @@ export function Select({
         <span className={cn("min-w-0 flex-1 truncate", !selected && !value && "text-tx3")}>
           {selected ? selected.label : value || placeholder || tr("请选择")}
         </span>
-        <ChevronDown
+        <ChevronDownSvg
           size={13}
           strokeWidth={1.8}
           className={cn("shrink-0 text-tx3 transition-transform duration-150", isOpen && "rotate-180 text-tx2")}
@@ -403,7 +427,7 @@ export function Select({
             >
               {showSearch && (
                 <div className="flex shrink-0 items-center gap-1.5 border-b border-line px-2 py-1.5">
-                  <Search size={12} strokeWidth={1.8} className="shrink-0 text-tx3" />
+                  <SearchSvg size={12} strokeWidth={1.8} className="shrink-0 text-tx3" />
                   <input
                     ref={searchRef}
                     type="text"
@@ -461,7 +485,7 @@ export function Select({
                         <span className="min-w-0 flex-1 truncate" title={opt.label}>
                           {opt.label}
                         </span>
-                        {isSelected && <Check size={12} strokeWidth={2} className="shrink-0 text-accent" />}
+                        {isSelected && <CheckSvg size={12} strokeWidth={2} className="shrink-0 text-accent" />}
                       </button>
                     );
                   })
@@ -511,7 +535,7 @@ export function Checkbox({
         className
       )}
     >
-      {checked && <Check size={11} strokeWidth={2.6} />}
+      {checked && <CheckSvg size={11} strokeWidth={2.6} />}
     </button>
   );
 }

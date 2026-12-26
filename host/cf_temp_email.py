@@ -12,6 +12,7 @@ Uses only the Python standard library and ``httpx`` (zero new dependencies).
 from __future__ import annotations
 
 import asyncio
+import http.cookiejar
 import ipaddress
 import json
 import math
@@ -19,12 +20,24 @@ import os
 import re
 import secrets
 import socket
+import weakref
+from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 from typing import Any, Awaitable, Callable
 from urllib.parse import urlsplit, urlunsplit
 
 import httpcore
 import httpx
+
+_ORIG_HTTPX_ASYNC_CLIENT = httpx.AsyncClient
+
+
+class _NoOpCookieJar(http.cookiejar.CookieJar):
+    def extract_cookies(self, response: Any, request: Any) -> None:  # type: ignore[override]
+        return None
+
+    def add_cookie_header(self, request: Any) -> None:  # type: ignore[override]
+        return None
 
 DEFAULT_TIMEOUT_SEC = 15.0
 ALLOWED_CF_HTTPS_PORTS: frozenset[int] = frozenset({443, 2053, 2083, 2087, 2096, 8443})
@@ -437,7 +450,7 @@ def _normalize_domains_list(raw: Any) -> list[str]:
 
 
 class CfTempEmailClient:
-    """Stateless async client for ``cloudflare_temp_email`` with injectable transport/DNS for tests."""
+    """Async client for ``cloudflare_temp_email`` with persistent connection pooling and injectable transport/DNS."""
 
     def __init__(
         self,
@@ -449,27 +462,75 @@ class CfTempEmailClient:
         self.timeout_sec = max(3.0, float(timeout_sec or DEFAULT_TIMEOUT_SEC))
         self._transport = transport
         self._dns_resolver = dns_resolver
+        self._pooled_clients: weakref.WeakKeyDictionary[
+            asyncio.AbstractEventLoop, dict[bool, httpx.AsyncClient]
+        ] = weakref.WeakKeyDictionary()
+        self._pool_locks: weakref.WeakKeyDictionary[
+            asyncio.AbstractEventLoop, asyncio.Lock
+        ] = weakref.WeakKeyDictionary()
 
-    def _build_client(self) -> httpx.AsyncClient:
+    def _build_client(self, *, use_env_proxy: bool | None = None) -> httpx.AsyncClient:
+        limits = httpx.Limits(max_connections=32, max_keepalive_connections=16, keepalive_expiry=60.0)
         if self._transport is not None:
             return httpx.AsyncClient(
                 transport=self._transport,
                 timeout=self.timeout_sec,
                 follow_redirects=False,
+                cookies=_NoOpCookieJar(),
             )
-        if self._dns_resolver is not None or not _has_env_https_proxy():
+        env_proxy = _has_env_https_proxy() if use_env_proxy is None else use_env_proxy
+        if self._dns_resolver is not None or not env_proxy:
             return httpx.AsyncClient(
                 transport=_build_safe_transport(dns_resolver=self._dns_resolver),
                 timeout=self.timeout_sec,
                 follow_redirects=False,
                 trust_env=False,
+                cookies=_NoOpCookieJar(),
             )
         # Explicit proxy env (e.g. HTTPS_PROXY for workers.dev): keep strict URL + no-redirect checks.
         return httpx.AsyncClient(
             timeout=self.timeout_sec,
             follow_redirects=False,
             trust_env=True,
+            cookies=_NoOpCookieJar(),
+            limits=limits,
         )
+
+    @asynccontextmanager
+    async def _acquire_client(self):
+        if httpx.AsyncClient is not _ORIG_HTTPX_ASYNC_CLIENT:
+            async with self._build_client() as ephemeral:
+                yield ephemeral
+            return
+        loop = asyncio.get_running_loop()
+        pool_lock = self._pool_locks.get(loop)
+        if pool_lock is None:
+            pool_lock = asyncio.Lock()
+            self._pool_locks[loop] = pool_lock
+        use_env_proxy = False if (self._transport is not None or self._dns_resolver is not None) else _has_env_https_proxy()
+        async with pool_lock:
+            loop_map = self._pooled_clients.get(loop)
+            if loop_map is None:
+                loop_map = {}
+                self._pooled_clients[loop] = loop_map
+            client = loop_map.get(use_env_proxy)
+            if client is None or client.is_closed:
+                client = self._build_client(use_env_proxy=use_env_proxy)
+                loop_map[use_env_proxy] = client
+        yield client
+
+    async def aclose(self) -> None:
+        clients: list[httpx.AsyncClient] = []
+        for loop_map in list(self._pooled_clients.values()):
+            clients.extend(loop_map.values())
+        self._pooled_clients.clear()
+        self._pool_locks.clear()
+        for client in clients:
+            try:
+                if not client.is_closed:
+                    await client.aclose()
+            except Exception:
+                pass
 
     @staticmethod
     def _validate_header_secret(value: str, *, label: str) -> str:
@@ -533,7 +594,7 @@ class CfTempEmailClient:
         )
         byte_cap = max(1024, int(max_response_bytes or MAX_META_RESPONSE_BYTES))
         try:
-            async with self._build_client() as client:
+            async with self._acquire_client() as client:
                 async with client.stream(
                     method,
                     url,

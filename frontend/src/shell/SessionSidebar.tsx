@@ -1,8 +1,8 @@
 import { tr } from "@/i18n";
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { DndContext, PointerSensor, useSensor, useSensors, type DragEndEvent, type DragStartEvent } from "@dnd-kit/core";
 import { Plus, Search, PanelLeftClose, FolderPlus } from "lucide-react";
-import { useUi } from "@/stores/ui";
+import { buildSyncedUrl, useUi } from "@/stores/ui";
 import { useRuns } from "@/stores/runs";
 import { toast } from "@/stores/toast";
 import { get } from "@/lib/api";
@@ -14,6 +14,7 @@ import { FolderGroup } from "@/sessions/FolderGroup";
 import { ContextMenu, icons, type MenuAction } from "@/sessions/ContextMenu";
 
 type Tab = "active" | "archived";
+const EMPTY_FOLDER_RUNS: RunMeta[] = [];
 
 export function SessionSidebar() {
   const activeRunId = useUi((s) => s.activeRunId);
@@ -29,7 +30,11 @@ export function SessionSidebar() {
   const runs = useRuns((s) => s.runs);
   const folders = useRuns((s) => s.folders);
   const load = useRuns((s) => s.load);
+  const loadMore = useRuns((s) => s.loadMore);
   const loading = useRuns((s) => s.loading);
+  const loadingMore = useRuns((s) => s.loadingMore);
+  const runsLimit = useRuns((s) => s.limit);
+  const totalActive = useRuns((s) => s.totalActive);
   const patchRun = useRuns((s) => s.patchRun);
   const removeRun = useRuns((s) => s.removeRun);
   const autoTitle = useRuns((s) => s.autoTitle);
@@ -40,6 +45,7 @@ export function SessionSidebar() {
 
   const [tab, setTab] = useState<Tab>("active");
   const [query, setQuery] = useState("");
+  const [visibleCount, setVisibleCount] = useState(40);
   const [archivedRuns, setArchivedRuns] = useState<RunMeta[]>([]);
   const [collapsed, setCollapsed] = useState<Record<string, boolean>>({});
   const [menu, setMenu] = useState<{ x: number; y: number; actions: MenuAction[] } | null>(null);
@@ -124,6 +130,10 @@ export function SessionSidebar() {
 
   const source = tab === "archived" ? archivedRuns : runs;
 
+  useEffect(() => {
+    setVisibleCount(40);
+  }, [tab, query]);
+
   const filtered = useMemo(() => {
     const q = query.trim().toLowerCase();
     if (!q) return source;
@@ -131,17 +141,31 @@ export function SessionSidebar() {
     return source.filter((r) => String(r.title ?? "").toLowerCase().includes(q) || r.id.toLowerCase().includes(q));
   }, [source, query, remoteHits]);
 
+  const visibleFiltered = useMemo(() => {
+    if (filtered.length <= visibleCount) return filtered;
+    const head = filtered.slice(0, visibleCount);
+    if (activeRunId && !head.some((r) => r.id === activeRunId)) {
+      const activeItem = filtered.find((r) => r.id === activeRunId);
+      if (activeItem) return [...head, activeItem];
+    }
+    return head;
+  }, [filtered, visibleCount, activeRunId]);
+
+  const hasMoreLocal = filtered.length > visibleCount;
+  const hasMoreRemote =
+    tab === "active" && !query.trim() && runs.length < totalActive && runsLimit < 200;
+
   const groups = useMemo(() => {
     const byFolder = new Map<string, RunMeta[]>();
     for (const f of folders) byFolder.set(f.id, []);
     const loose: RunMeta[] = [];
-    for (const r of filtered) {
+    for (const r of visibleFiltered) {
       const fid = String(r.folder_id ?? "");
       if (fid && byFolder.has(fid)) byFolder.get(fid)!.push(r);
       else loose.push(r);
     }
     return { byFolder, loose };
-  }, [filtered, folders]);
+  }, [visibleFiltered, folders]);
 
   const onDragStart = (e: DragStartEvent) => {
     const runId = String(e.active.data.current?.runId ?? "");
@@ -166,12 +190,21 @@ export function SessionSidebar() {
     }
   };
 
-  const createTask = (folderId = "") => {
+  const createTask = useCallback((folderId = "") => {
     setTab("active");
     setQuery("");
     if (folderId) setCollapsed((current) => ({ ...current, [folderId]: false }));
     openRun("", folderId);
-  };
+  }, [openRun]);
+
+  const handleToggleFolder = useCallback((folderKey: string) => {
+    setCollapsed((c) => ({ ...c, [folderKey]: !c[folderKey] }));
+  }, []);
+
+  const handleSelectRun = useCallback((runId: string) => {
+    openRun(runId);
+    setMobileSidebarOpen(false);
+  }, [openRun, setMobileSidebarOpen]);
 
   const startRename = (kind: "run" | "folder", id: string, value: string) =>
     setRenaming({ kind, id, value });
@@ -249,7 +282,15 @@ export function SessionSidebar() {
       key: "separate",
       label: tr("独立窗口打开"),
       icon: icons.ExternalLink,
-      onRun: () => window.open(`/?standalone=1&run=${encodeURIComponent(run.id)}`, "_blank", "noopener"),
+      onRun: () => {
+        const target =
+          buildSyncedUrl(window.location.href, {
+            view: "chat",
+            activeRunId: run.id,
+            standalone: true,
+          }) || `/?standalone=1&run=${encodeURIComponent(run.id)}`;
+        window.open(target, "_blank", "noopener");
+      },
     },
     {
       key: "copy",
@@ -317,6 +358,19 @@ export function SessionSidebar() {
       },
     },
   ];
+
+  const runActionsRef = useRef(runActions);
+  runActionsRef.current = runActions;
+  const folderActionsRef = useRef(folderActions);
+  folderActionsRef.current = folderActions;
+
+  const handleRunContext = useCallback((run: RunMeta, e: React.MouseEvent) => {
+    setMenu({ x: e.clientX, y: e.clientY, actions: runActionsRef.current(run) });
+  }, []);
+
+  const handleFolderContext = useCallback((folder: Folder, e: React.MouseEvent) => {
+    setMenu({ x: e.clientX, y: e.clientY, actions: folderActionsRef.current(folder) });
+  }, []);
 
   const submitFolder = async () => {
     const name = folderName.trim();
@@ -481,38 +535,56 @@ export function SessionSidebar() {
               {query ? tr("没有匹配的会话") : tab === "archived" ? tr("暂无已归档会话") : tr("还没有会话，点上方新建任务")}
             </p>
           )}
-          {folders.map((f) => (
-            <FolderGroup
-              key={f.id}
-              folder={f}
-              runs={groups.byFolder.get(f.id) ?? []}
-              collapsed={Boolean(collapsed[f.id])}
-              onToggle={() => setCollapsed((c) => ({ ...c, [f.id]: !c[f.id] }))}
-              activeRunId={activeRunId}
-              highlighted={draftFolderId === f.id || Boolean(groups.byFolder.get(f.id)?.some((run) => run.id === activeRunId))}
-              onCreateTask={() => createTask(f.id)}
-              onSelect={(runId) => {
-                openRun(runId);
-                setMobileSidebarOpen(false);
-              }}
-              onRunContext={(run, e) => setMenu({ x: e.clientX, y: e.clientY, actions: runActions(run) })}
-              onFolderContext={(folder, e) => setMenu({ x: e.clientX, y: e.clientY, actions: folderActions(folder) })}
-            />
-          ))}
+          {folders.map((f) => {
+            const folderRuns = groups.byFolder.get(f.id) ?? EMPTY_FOLDER_RUNS;
+            return (
+              <FolderGroup
+                key={f.id}
+                folderKey={f.id}
+                folder={f}
+                runs={folderRuns}
+                collapsed={Boolean(collapsed[f.id])}
+                onToggle={handleToggleFolder}
+                activeRunId={activeRunId}
+                highlighted={draftFolderId === f.id || folderRuns.some((run) => run.id === activeRunId)}
+                onCreateTask={createTask}
+                onSelect={handleSelectRun}
+                onRunContext={handleRunContext}
+                onFolderContext={handleFolderContext}
+              />
+            );
+          })}
           {(groups.loose.length > 0 || draggingFromFolder) && (
             <FolderGroup
+              folderKey="__loose"
               folder={null}
               runs={groups.loose}
               collapsed={draggingFromFolder ? false : Boolean(collapsed.__loose)}
-              onToggle={() => setCollapsed((c) => ({ ...c, __loose: !c.__loose }))}
+              onToggle={handleToggleFolder}
               activeRunId={activeRunId}
               highlighted={groups.loose.some((run) => run.id === activeRunId)}
-              onSelect={(runId) => {
-                openRun(runId);
-                setMobileSidebarOpen(false);
-              }}
-              onRunContext={(run, e) => setMenu({ x: e.clientX, y: e.clientY, actions: runActions(run) })}
+              onSelect={handleSelectRun}
+              onRunContext={handleRunContext}
             />
+          )}
+          {(hasMoreLocal || hasMoreRemote) && (
+            <div className="mt-2 px-1">
+              <button
+                type="button"
+                disabled={loadingMore}
+                onClick={() => {
+                  if (hasMoreLocal) {
+                    setVisibleCount((n) => n + 40);
+                  } else if (hasMoreRemote) {
+                    setVisibleCount((n) => n + 60);
+                    void loadMore();
+                  }
+                }}
+                className="flex h-7 w-full items-center justify-center rounded-md border border-line bg-panel2/70 text-[11px] text-tx2 transition-colors hover:border-accent/40 hover:text-tx disabled:opacity-50"
+              >
+                {loadingMore ? tr("加载中…") : tr("加载更多")}
+              </button>
+            </div>
           )}
         </div>
       </DndContext>

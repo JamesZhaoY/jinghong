@@ -13,15 +13,18 @@ const MAX_CACHE = 200;
 const cache = new Map<string, { code: string; html: string }>();
 
 let loader: Promise<HighlighterLike> | null = null;
+let highlighterLoads = 0;
 
-function normLang(lang: string): string {
-  const l = lang.toLowerCase();
-  if (l === "ts") return "typescript";
-  if (l === "js") return "javascript";
-  if (l === "py") return "python";
-  if (l === "sh" || l === "shell") return "bash";
+export function normLang(lang: string): string {
+  const l = (lang || "").trim().toLowerCase();
+  if (l === "ts" || l === "tsx") return "typescript";
+  if (l === "js" || l === "jsx" || l === "mjs" || l === "cjs") return "javascript";
+  if (l === "py" || l === "py3" || l === "python3") return "python";
+  if (l === "sh" || l === "shell" || l === "zsh") return "bash";
   if (l === "md") return "markdown";
   if (l === "yml") return "yaml";
+  if (l === "jsonc") return "json";
+  if (l === "htm" || l === "xml") return "html";
   return l || "text";
 }
 
@@ -38,6 +41,11 @@ const GRAMMARS: Record<string, () => Promise<GrammarModule>> = {
   html: () => import("shiki/langs/html.mjs"),
 };
 
+const THEMES: Record<string, () => Promise<GrammarModule>> = {
+  "github-dark": () => import("shiki/themes/github-dark.mjs"),
+  "github-light": () => import("shiki/themes/github-light.mjs"),
+};
+
 function fnv1aHash(str: string): string {
   let h = 0x811c9dc5;
   for (let i = 0; i < str.length; i += 1) {
@@ -47,8 +55,16 @@ function fnv1aHash(str: string): string {
   return (h >>> 0).toString(36);
 }
 
-function witness(lang: string): string {
+export function witness(lang: string): string {
   return GRAMMARS[lang] ? lang : "text";
+}
+
+export function shouldHighlightCode(lang: string): boolean {
+  return witness(normLang(lang)) !== "text";
+}
+
+export function __getHighlighterLoadCountForTest(): number {
+  return highlighterLoads;
 }
 
 function cacheKeyOf(code: string, lang: string, theme: string): string {
@@ -77,46 +93,69 @@ function putCachedHtml(key: string, code: string, html: string) {
   cache.set(key, { code, html });
 }
 
-async function loadHighlighter(): Promise<HighlighterLike> {
+async function loadHighlighter(initialTheme: string): Promise<HighlighterLike> {
   if (!loader) {
+    highlighterLoads += 1;
     loader = (async () => {
-      const [{ createHighlighterCore }, { createJavaScriptRegexEngine }] = await Promise.all([
+      const themeKey = THEMES[initialTheme] ? initialTheme : "github-dark";
+      const [{ createHighlighterCore }, { createJavaScriptRegexEngine }, initialThemeMod] = await Promise.all([
         import("shiki/core"),
         import("shiki/engine/javascript"),
+        THEMES[themeKey](),
       ]);
 
       const engine = createJavaScriptRegexEngine();
       const hl = await createHighlighterCore({
-        themes: [import("shiki/themes/github-dark.mjs"), import("shiki/themes/github-light.mjs")],
+        themes: [initialThemeMod.default as never],
         langs: [],
         engine,
       });
 
-      const loaded = new Set<string>();
-      const loading = new Map<string, Promise<void>>();
+      const loadedLangs = new Set<string>();
+      const loadingLangs = new Map<string, Promise<void>>();
+      const loadedThemes = new Set<string>([themeKey]);
+      const loadingThemes = new Map<string, Promise<void>>();
 
-      const warm = async (lang: string) => {
-        if (loaded.has(lang)) return;
+      const warmLang = async (lang: string) => {
+        if (loadedLangs.has(lang)) return;
         const factory = GRAMMARS[lang];
         if (!factory) return;
-        const inflight = loading.get(lang);
+        const inflight = loadingLangs.get(lang);
         if (inflight) return inflight;
         const job = factory()
           .then(async (mod) => {
             await hl.loadLanguage(mod.default as never);
-            loaded.add(lang);
+            loadedLangs.add(lang);
           })
           .finally(() => {
-            loading.delete(lang);
+            loadingLangs.delete(lang);
           });
-        loading.set(lang, job);
+        loadingLangs.set(lang, job);
+        return job;
+      };
+
+      const warmTheme = async (theme: string) => {
+        const target = THEMES[theme] ? theme : "github-dark";
+        if (loadedThemes.has(target)) return;
+        const inflight = loadingThemes.get(target);
+        if (inflight) return inflight;
+        const job = THEMES[target]()
+          .then(async (mod) => {
+            await hl.loadTheme(mod.default as never);
+            loadedThemes.add(target);
+          })
+          .finally(() => {
+            loadingThemes.delete(target);
+          });
+        loadingThemes.set(target, job);
         return job;
       };
 
       return {
         renderAsync: async (code: string, opts: { lang: string; theme: string }): Promise<string> => {
           const lang = witness(normLang(opts.lang));
-          const theme = opts.theme;
+          if (lang === "text") return "";
+          const theme = THEMES[opts.theme] ? opts.theme : "github-dark";
           const key = `${theme}|${lang}|${code.length}|${fnv1aHash(code)}`;
           const hit = cache.get(key);
           if (hit && hit.code === code) {
@@ -124,9 +163,7 @@ async function loadHighlighter(): Promise<HighlighterLike> {
             cache.set(key, hit);
             return hit.html;
           }
-          if (!loaded.has(lang)) {
-            await warm(lang);
-          }
+          await Promise.all([warmTheme(theme), warmLang(lang)]);
           const html = hl.codeToHtml(code, { lang, theme });
           putCachedHtml(key, code, html);
           return html;
@@ -151,7 +188,9 @@ const CodeBlock = memo(function CodeBlock({
 }) {
   const uiTheme = useUi((s) => s.theme);
   const theme = uiTheme === "light" ? "github-light" : "github-dark";
-  const syncHit = getCachedHtml(code, lang, theme);
+  const resolvedLang = witness(normLang(lang));
+  const isPlainText = resolvedLang === "text";
+  const syncHit = isPlainText ? "" : getCachedHtml(code, lang, theme);
   const [rendered, setRendered] = useState<{ key: string; html: string }>(() =>
     syncHit ? { key: cacheKeyOf(code, lang, theme), html: syncHit } : { key: "", html: "" }
   );
@@ -167,6 +206,11 @@ const CodeBlock = memo(function CodeBlock({
   }, []);
 
   useEffect(() => {
+    // Early-return before loading Shiki core/themes whenever the language resolves to plain text.
+    if (isPlainText) {
+      setFailed(false);
+      return;
+    }
     if (syncHit) {
       setFailed(false);
       setRendered((prev) => (prev.key === currentKey && prev.html === syncHit ? prev : { key: currentKey, html: syncHit }));
@@ -175,7 +219,7 @@ const CodeBlock = memo(function CodeBlock({
     let alive = true;
     setFailed(false);
     const run = () => {
-      loadHighlighter()
+      loadHighlighter(theme)
         .then((hl) => hl.renderAsync(code, { lang, theme }))
         .then((out) => {
           if (alive && out) setRendered({ key: currentKey, html: out });
@@ -196,7 +240,7 @@ const CodeBlock = memo(function CodeBlock({
     return () => {
       alive = false;
     };
-  }, [code, lang, theme, streaming, syncHit, currentKey]);
+  }, [code, lang, theme, streaming, syncHit, currentKey, isPlainText]);
 
   async function onCopy() {
     const ok = await copyText(code);
@@ -210,7 +254,7 @@ const CodeBlock = memo(function CodeBlock({
   }
 
   const displayLang = (lang || "").trim().toLowerCase() || "text";
-  const activeHtml = syncHit || (rendered.key === currentKey ? rendered.html : "");
+  const activeHtml = isPlainText ? "" : (syncHit || (rendered.key === currentKey ? rendered.html : ""));
 
   return (
     <div className="my-2 overflow-hidden rounded-md border border-line bg-bg">

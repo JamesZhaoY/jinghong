@@ -7,6 +7,7 @@ import { cn } from "@/components/ui/cn";
 import { RunItem } from "./RunItem";
 
 export const FolderGroup = memo(function FolderGroup({
+  folderKey,
   folder,
   runs,
   collapsed,
@@ -18,13 +19,14 @@ export const FolderGroup = memo(function FolderGroup({
   onRunContext,
   onFolderContext,
 }: {
+  folderKey: string;
   folder: FolderType | null;
   runs: RunMeta[];
   collapsed: boolean;
-  onToggle: () => void;
+  onToggle: (folderKey: string) => void;
   activeRunId: string;
   highlighted: boolean;
-  onCreateTask?: () => void;
+  onCreateTask?: (folderId: string) => void;
   onSelect: (runId: string) => void;
   onRunContext: (run: RunMeta, e: React.MouseEvent) => void;
   onFolderContext?: (folder: FolderType, e: React.MouseEvent) => void;
@@ -52,7 +54,7 @@ export const FolderGroup = memo(function FolderGroup({
       >
         <button
           type="button"
-          onClick={onToggle}
+          onClick={() => onToggle(folderKey)}
           aria-expanded={!collapsed}
           className="flex min-w-0 flex-1 items-center gap-1.5 py-1 text-left"
         >
@@ -83,7 +85,7 @@ export const FolderGroup = memo(function FolderGroup({
           {onCreateTask && (
             <button
               type="button"
-              onClick={onCreateTask}
+              onClick={() => onCreateTask(folder?.id ?? "")}
               aria-label={tr("新建任务（{0}）", folder?.name ?? tr("未分组"))}
               title={tr("新建任务")}
               className="absolute inset-0 grid place-items-center rounded-md text-tx3 transition-opacity hover:bg-accent/13 hover:text-tx focus-visible:opacity-100 pointer-fine:opacity-0 pointer-fine:group-hover/folder:opacity-100 pointer-fine:group-focus-within/folder:opacity-100"
@@ -100,8 +102,8 @@ export const FolderGroup = memo(function FolderGroup({
               key={run.id}
               run={run}
               active={run.id === activeRunId}
-              onSelect={() => onSelect(run.id)}
-              onContextMenu={(e) => onRunContext(run, e)}
+              onSelect={onSelect}
+              onContextMenu={onRunContext}
             />
           ))}
           {!runs.length && <p className="px-2 py-1 text-[10px] text-tx3">{tr("拖拽会话到此处归类")}</p>}

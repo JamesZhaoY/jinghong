@@ -34,8 +34,8 @@ export const RunItem = memo(function RunItem({
 }: {
   run: RunMeta;
   active: boolean;
-  onSelect: () => void;
-  onContextMenu: (e: React.MouseEvent) => void;
+  onSelect: (runId: string) => void;
+  onContextMenu: (run: RunMeta, e: React.MouseEvent) => void;
 }) {
   const { attributes, listeners, setNodeRef, isDragging } = useDraggable({
     id: `run:${run.id}`,
@@ -54,16 +54,16 @@ export const RunItem = memo(function RunItem({
       role="button"
       tabIndex={0}
       aria-current={active ? "true" : undefined}
-      onClick={onSelect}
+      onClick={() => onSelect(run.id)}
       onKeyDown={(e) => {
         if (e.key === "Enter" || e.key === " ") {
           e.preventDefault();
-          onSelect();
+          onSelect(run.id);
         }
       }}
       onContextMenu={(e) => {
         e.preventDefault();
-        onContextMenu(e);
+        onContextMenu(run, e);
       }}
       className={cn(
         "flex cursor-pointer items-start gap-2 rounded-[7px] px-2 py-1.5 transition-colors",

@@ -3,6 +3,42 @@
 本文件记录 `jinghong` 的版本变更。每次发布同时在 GitHub Releases 打标签，
 应用内的「版本与环境 → 版本更新日志」会读取本文件。
 
+## v1.8.10 · 2026-12-26
+
+**全链路性能、看门狗增量扫描、沙盒浏览器与前端体验深度优化：看门狗出站预编译加速、Prompt 固定开销再降 ~5.7k tokens、静态资源 GZip + immutable 长缓存、人机验证探测提速、iCloud IMAP 头部过滤、批跑进度卡片与待审核批量审批。**
+
+> 本版本未变更 `docker/` 与 `compose.yaml`，已有部署可直接在应用内「版本与环境」一键热更新至 `v1.8.10`，无需重建 Docker 镜像。
+
+### 新增与优化
+
+- **看门狗预编译与增量出站扫描（[host/watchdog/detectors.py](host/watchdog/detectors.py)、[host/watchdog/outbound.py](host/watchdog/outbound.py)、[host/llm_gateway.py](host/llm_gateway.py)）**：
+  - 密钥多编码变体与 OTP 正则按 `WatchdogScope` 预编译缓存；历史消息按 `(scope_fp, wd_cfg)` 缓存并在运行中新增密钥时仅做差量扫描（兼容 JSON `\/` 转义、OTP→非 OTP 边界放宽与 Anthropic `thinking_blocks` 完整性校验）；大载荷（>32 KB）出站预处理放入线程池执行，实测热路径提速最高百倍以上。
+- **Prompt / Schema 瘦身与辅助调用安全降级（[host/orchestrator_prompt.py](host/orchestrator_prompt.py)、[host/orchestrator_tool_schema.py](host/orchestrator_tool_schema.py)、[host/context_compactor.py](host/context_compactor.py)）**：
+  - `SYSTEM_PROMPT` 去重精简 **-57.6%**（30.7 KB → 13.0 KB），核心 22 工具 Schema 精简 **-16.7%**，每轮固定输入再省约 **5.7k tokens**。
+  - 上下文压缩、AI 标题、视觉打码新增 `prepare_auxiliary_provider` / `_auxiliary_provider` 安全降级：仅在原供应商开启思考强度且声明支持时降级并限制 `max_tokens`，不向非思考模型（如 `gpt-4o`）注入非法参数；上传图片异步带 LRU 缓存水合，保留最近一轮追问图而不再跨全历史重复回放。
+- **SQLite、证据存储与 Token 估算加速（[host/state_db.py](host/state_db.py)、[host/state_schema.py](host/state_schema.py)、[host/evidence_store.py](host/evidence_store.py)、[host/evidence_index.py](host/evidence_index.py)）**：
+  - 缓存解析后的 `secrets.json` 与零解密 `get_watchdog_settings()`（结合文件 stat 失效）；统一 `PRAGMA synchronous=NORMAL`、`mail_vault.db` 与 `EvidenceIndex` 线程连接池；新增 5 个索引及 `watchdog_events` / 已释放 `mail_leases` 定期维护清理；`EvidenceCenter.register()` 复用已脱敏摘要避免二次读盘与重复脱敏；`estimate_text_tokens` 提速 **40×**。
+- **人机验证、沙盒浏览器、邮箱与代理网关提速（[sandbox/captcha_frame_driver.py](sandbox/captcha_frame_driver.py)、[sandbox/camoucat_driver.py](sandbox/camoucat_driver.py)、[sandbox/rea_client.py](sandbox/rea_client.py)、[host/maildesk_bridge.py](host/maildesk_bridge.py)、[gateway/app.py](gateway/app.py)、[gateway/proxy_pool_server.py](gateway/proxy_pool_server.py)）**：
+  - 验证码 `probe()` 消除 3.6–4.8s 缺失选择器串行空等（无挑战页面实测 **31ms**）、复用 `apply()` 状态与按需 `include_shot`、九宫格改为单次 `evaluate_all()` RPC、加 `mgr._op_lock` 隔离预览竞争、YesCaptcha 改为阶梯轮询（1.5s 起）并使用 `_NoOpCookieJar`。
+  - 指纹诊断按会话仅首跳自检并去重 `warnings`；HAR 正文增设 64 MB 内存上限、补 `requestfailed` 清理与异步落盘/清理；`x11vnc` 改为 `/websockify` 首次连接懒启动；`ReaMcpClient` 后台排空 `stderr` 环形缓冲防 64 KB 管道死锁。
+  - iCloud IMAP 改为先批量仅拉头部过滤（合并 RFC 3501 尾部 `UID` 与 `UIDVALIDITY`）再按需拉正文；Microsoft Graph 并发查询 `inbox`/`junkemail`；`wait_for_verification` 遇到终态鉴权错误快速失败。
+  - 代理网关新增 24h GeoIP LRU 缓存、429 冷却、单次 `POST /slots/{id}/test` 接口（忙碌槽位返回 409 与代次守卫）、`TCP_NODELAY`、singleflight 网络健康检查及 `ProtocolHttpSessionPool` 域隔离连接池。
+- **HTTP 压缩缓存、批跑可观测性与前端流畅度/UX（[host/app.py](host/app.py)、[host/routes/assets.py](host/routes/assets.py)、[frontend/src/chat/BatchResultCard.tsx](frontend/src/chat/BatchResultCard.tsx)、[frontend/src/review/ReviewView.tsx](frontend/src/review/ReviewView.tsx)、[frontend/src/stage/StageDrawer.tsx](frontend/src/stage/StageDrawer.tsx)）**：
+  - `/static/assets/*` 启用 1 年 `immutable` 长缓存并接入符合 RFC 9110 的 `_SafeGZipMiddleware`（弱 ETag、全量 `Vary: Accept-Encoding`、`pathsend` 兼容、严格跳过 SSE / 二进制 / `206`），冷启动静态传输降约 **71%**；拆开 `ui-vendor`、解耦 `settingsApi`、纯文本跳过 Shiki 引擎与轻量化登录页。
+  - 消除流式输出期间 `ProcessTimeline` 30fps 重算；前端 `byRun`/`toolJournal`/`uploads` 增加删除清理与 LRU 上限；修复 `Thread.tsx` 历史分页；草稿持久化至 `sessionStorage` 并在登出时清理。
+  - `workflow_run_batch` 推送实时 `batch_progress` 事件并渲染 `BatchResultCard` 进度条、逐样本表、直达 `detail_evidence_id` 与「仅重试失败样本」；`StageDrawer` 新增人工接管悬浮续跑条（自动区分引用门禁与表单提问）；`ChatInspector` 新增执行状态筛选/搜索/证据直达；`ReviewView` 新增筛选内批量批准（带二次确认）/批量驳回接口。
+
+### 修复
+
+- 修复异步预览任务竞态可能抹除 `browser_type` 敏感输入污点并截屏密码/CVV 的安全隐患（调度快照 `taint_gen`/`open_gen`、`browser_type` 主动取消挂起预览且后台 worker 禁用 `allow_taint_clear`）。
+- 拆分 `run.proxy_slots` 与存活浏览器 `run.browser_slots`，修复纯协议任务与 `identity_generate` 误解锁浏览器工具、不释放代理槽位及 `evict_idle_runs` 内存不回收问题。
+- 修复 `_auto_resolve_page_challenge` 调用 `POST browser/snapshot` 永远报 405、`workflow_run_batch` 并发争抢 1 号槽位与提前清除 `batch_pw_*` 密钥、以及 `ToolDagScheduler` 中 `result_read` 与 `mail_wait_verification` 退化串行问题。
+- 修复 `ChatInspector` 计划页空引用崩溃、独立窗口深链（`?standalone=1&run=...`）与刷新上下文丢失、`MailView` 非 HTTPS 局域网剪贴板复制失效、`ExecutionPanel` 空记录永久加载、`ChatView` 漏监听细粒度提案事件，以及 `capture_executions` 漏记 14 类事件与 `jinghong_runtime._bridge_call` 非幂等超时重试。
+
+### 测试
+
+- 全量自动化验证合计 **1,140 项通过**：后端 CI `pytest` 1,037 passed（1 skipped）、前端 Vitest 71 passed + TypeScript / Vite 生产构建与 `web/` 零差异、桌面快捷键 32 passed、静态 Demo 62 文件构建、Ruff（`F,E9`）0 错误，以及容器实时联调与桌面/移动端真实浏览器 E2E 全部通过。
+
 ## v1.8.9 · 2026-12-25
 
 **工作流执行效率与 Token 成本深度优化：按阶段动态挂载工具、Prompt KV Cache 前缀保护、复合动作与 `Explore-1 -> Run-N` 宿主批跑器、护栏精准度修复及验收自愈闭环。**

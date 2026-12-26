@@ -15,7 +15,7 @@ from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any
 
-from fastapi import Depends, FastAPI, Header, HTTPException, Request, WebSocket
+from fastapi import Depends, FastAPI, Header, HTTPException, Request, Response, WebSocket
 from fastapi.responses import StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
@@ -220,6 +220,7 @@ async def lifespan(_app: FastAPI):
             except asyncio.CancelledError:
                 pass
         await camoucat_pool.close_all()
+        await protocol_pool.aclose_all()
         await source_exec_manager.stop_all()
         await rea_client.stop()
 
@@ -310,6 +311,24 @@ class BrowserCaptchaDriverRequest(BaseModel):
     commands: list[dict[str, Any]] = Field(default_factory=list)
     level: int = 1
     allow_token_injection: bool = False
+    include_shot: bool = True
+    force_shot: bool = False
+
+
+class CaptchaProbeRequest(BaseModel):
+    session_id: str = ""
+    level: int = 1
+    include_shot: bool = True
+    force_shot: bool = False
+
+
+class CaptchaApplyRequest(BaseModel):
+    session_id: str = ""
+    commands: list[dict[str, Any]] = Field(default_factory=list)
+    level: int = 1
+    allow_token_injection: bool = False
+    include_shot: bool = True
+    force_shot: bool = False
 
 
 class BrowserTypeRequest(BaseModel):
@@ -436,9 +455,31 @@ def _sandbox_runtime_info() -> dict[str, Any]:
     return dict(info)
 
 
+_HEALTH_RUNTIME_CACHE: tuple[float, dict[str, Any], bool] | None = None
+_HEALTH_RUNTIME_TTL_SEC = 5.0
+
+
+def invalidate_health_runtime_cache() -> None:
+    """Drop cached /health runtime disk checks (call after camoucat/REA install or pin changes)."""
+    global _HEALTH_RUNTIME_CACHE
+    _HEALTH_RUNTIME_CACHE = None
+
+
+def _get_cached_health_runtime() -> tuple[dict[str, Any], bool]:
+    global _HEALTH_RUNTIME_CACHE
+    now = time.monotonic()
+    cached = _HEALTH_RUNTIME_CACHE
+    if cached is not None and (now - cached[0]) < _HEALTH_RUNTIME_TTL_SEC:
+        return dict(cached[1]), cached[2]
+    cf_info = get_camoucat_runtime_info()
+    rea_installed = bool(resolve_rea_bin())
+    _HEALTH_RUNTIME_CACHE = (now, dict(cf_info), rea_installed)
+    return cf_info, rea_installed
+
+
 @app.get("/health", dependencies=[Depends(verify_token)])
 async def health() -> dict[str, Any]:
-    cf_info = get_camoucat_runtime_info()
+    cf_info, rea_installed = _get_cached_health_runtime()
     rt = _sandbox_runtime_info()
     return {
         "status": "ok",
@@ -452,12 +493,13 @@ async def health() -> dict[str, Any]:
         "camoucat_installed": cf_info["installed"],
         "camoucat_pin": cf_info["pin"],
         "rea_evidence_count": len(rea_client.evidence_ledger),
-        "rea_installed": bool(resolve_rea_bin()),
+        "rea_installed": rea_installed,
     }
 
 
 @app.post("/internal/reload", dependencies=[Depends(verify_token)])
 async def internal_reload() -> dict[str, Any]:
+    invalidate_health_runtime_cache()
     flag_raw = os.environ.get("JINGHONG_RELOAD_FLAG", "").strip()
     if not flag_raw:
         raise HTTPException(
@@ -537,7 +579,7 @@ async def vnc_websockify_bridge(ws: WebSocket) -> None:
     chosen = "binary" if "binary" in offered else (offered[0] if offered else None)
     await ws.accept(subprotocol=chosen)
     session_id = ws.query_params.get("session_id", "")
-    vnc_port = camoucat_pool.get_vnc_port(session_id)
+    vnc_port = await camoucat_pool.ensure_vnc_started(session_id)
     try:
         reader, writer = await asyncio.open_connection("127.0.0.1", vnc_port)
         raw_sock = writer.get_extra_info("socket")
@@ -688,6 +730,7 @@ async def browser_start(req: BrowserStartRequest) -> dict[str, Any]:
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     except Exception as exc:
+        invalidate_health_runtime_cache()
         raise HTTPException(status_code=500, detail=str(exc)) from exc
 
 
@@ -896,6 +939,105 @@ async def browser_screenshot(
         raise HTTPException(status_code=500, detail=str(exc)) from exc
 
 
+@app.get("/browser/screenshot-raw", dependencies=[Depends(verify_token)])
+async def browser_screenshot_raw(
+    session_id: str = "",
+    full_page: bool = False,
+    quality: int = 72,
+    max_side: int = 1600,
+    if_none_match: str = Header(default=""),
+) -> Response:
+    """Lightweight raw JPEG screenshot endpoint supporting ETag / If-None-Match -> 304 Not Modified."""
+    sid = normalize_session_key(session_id)
+    run_id, _ = parse_session_key(sid)
+    safe_max_side = max(120, min(int(max_side), 4096))
+    try:
+        mgr = await camoucat_pool.get_or_create(sid)
+        shot = await _run_cancellable(
+            mgr.screenshot_raw(full_page=full_page, quality=quality, max_side=safe_max_side),
+            session_id=sid,
+            run_id=run_id,
+        )
+    except HTTPException:
+        raise
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=str(exc)) from exc
+
+    etag_val = f'"{shot["etag"]}"'
+    incoming = (if_none_match or "").strip()
+    if incoming:
+        candidates = [tok.strip().removeprefix("W/") for tok in incoming.split(",") if tok.strip()]
+        if etag_val in candidates or shot["etag"] in candidates or "*" in candidates:
+            return Response(status_code=304, headers={"ETag": etag_val, "Cache-Control": "no-cache"})
+
+    headers = {
+        "ETag": etag_val,
+        "Cache-Control": "no-cache",
+        "X-Image-Width": str(shot.get("width", 0)),
+        "X-Image-Height": str(shot.get("height", 0)),
+        "X-Active-Tab-Id": str(shot.get("active_tab_id") or ""),
+    }
+    return Response(
+        content=shot["raw"],
+        status_code=200,
+        media_type=str(shot.get("image_mime") or "image/jpeg"),
+        headers=headers,
+    )
+
+
+async def _dispatch_captcha_driver(
+    *,
+    session_id: str,
+    action: str,
+    commands: list[dict[str, Any]] | None = None,
+    level: int = 1,
+    allow_token_injection: bool = False,
+    include_shot: bool = True,
+    force_shot: bool = False,
+) -> dict[str, Any]:
+    sid = normalize_session_key(session_id)
+    run_id, _ = parse_session_key(sid)
+    clean_action = (action or "probe").strip().lower()
+    try:
+        if clean_action == "read_commands":
+            cmds = await captcha_frame_driver.read_commands(sid)
+            return {"ok": True, "commands": cmds}
+        if clean_action not in ("probe", "apply"):
+            raise HTTPException(status_code=400, detail=f"未知动作: {clean_action}")
+
+        mgr = await camoucat_pool.get_or_create(sid)
+
+        async def _run_locked() -> dict[str, Any]:
+            async with mgr._op_lock:
+                page = await mgr._require_page()
+                if clean_action == "probe":
+                    return await captcha_frame_driver.probe(
+                        page,
+                        sid,
+                        level=max(1, level),
+                        include_shot=bool(include_shot),
+                        force_shot=bool(force_shot),
+                    )
+                resolved_cmds = commands or await captcha_frame_driver.read_commands(sid)
+                return await captcha_frame_driver.apply(
+                    page,
+                    sid,
+                    resolved_cmds,
+                    level=max(1, level),
+                    internal_token_injection=bool(allow_token_injection),
+                    include_shot=bool(include_shot),
+                    force_shot=bool(force_shot),
+                )
+
+        return await _run_cancellable(_run_locked(), session_id=sid, run_id=run_id)
+    except HTTPException:
+        raise
+    except captcha_frame_driver.CaptchaDriverError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=str(exc)) from exc
+
+
 @app.post("/browser/captcha-driver", dependencies=[Depends(verify_token)])
 async def browser_captcha_driver(req: BrowserCaptchaDriverRequest) -> dict[str, Any]:
     """Controlled iframe driver for verification widgets.
@@ -904,41 +1046,39 @@ async def browser_captcha_driver(req: BrowserCaptchaDriverRequest) -> dict[str, 
     `apply` runs one whitelisted command batch from the request body or from the
     per-session commands.json, then re-probes so the caller can verify the result.
     """
-    sid = normalize_session_key(req.session_id)
-    run_id, _ = parse_session_key(sid)
-    action = (req.action or "probe").strip().lower()
-    try:
-        mgr = await camoucat_pool.get_or_create(sid)
-        page = await mgr._require_page()
-        if action == "probe":
-            return await _run_cancellable(
-                captcha_frame_driver.probe(page, sid, level=max(1, req.level)),
-                session_id=sid,
-                run_id=run_id,
-            )
-        if action == "read_commands":
-            commands = await captcha_frame_driver.read_commands(sid)
-            return {"ok": True, "commands": commands}
-        if action == "apply":
-            commands = req.commands or await captcha_frame_driver.read_commands(sid)
-            return await _run_cancellable(
-                captcha_frame_driver.apply(
-                    page,
-                    sid,
-                    commands,
-                    level=max(1, req.level),
-                    internal_token_injection=bool(req.allow_token_injection),
-                ),
-                session_id=sid,
-                run_id=run_id,
-            )
-        raise HTTPException(status_code=400, detail=f"未知动作: {action}")
-    except HTTPException:
-        raise
-    except captcha_frame_driver.CaptchaDriverError as exc:
-        raise HTTPException(status_code=422, detail=str(exc)) from exc
-    except Exception as exc:
-        raise HTTPException(status_code=500, detail=str(exc)) from exc
+    return await _dispatch_captcha_driver(
+        session_id=req.session_id,
+        action=req.action,
+        commands=req.commands,
+        level=req.level,
+        allow_token_injection=req.allow_token_injection,
+        include_shot=req.include_shot,
+        force_shot=req.force_shot,
+    )
+
+
+@app.post("/captcha/probe", dependencies=[Depends(verify_token)])
+async def captcha_probe(req: CaptchaProbeRequest) -> dict[str, Any]:
+    return await _dispatch_captcha_driver(
+        session_id=req.session_id,
+        action="probe",
+        level=req.level,
+        include_shot=req.include_shot,
+        force_shot=req.force_shot,
+    )
+
+
+@app.post("/captcha/apply", dependencies=[Depends(verify_token)])
+async def captcha_apply(req: CaptchaApplyRequest) -> dict[str, Any]:
+    return await _dispatch_captcha_driver(
+        session_id=req.session_id,
+        action="apply",
+        commands=req.commands,
+        level=req.level,
+        allow_token_injection=req.allow_token_injection,
+        include_shot=req.include_shot,
+        force_shot=req.force_shot,
+    )
 
 
 @app.post("/browser/click", dependencies=[Depends(verify_token)])

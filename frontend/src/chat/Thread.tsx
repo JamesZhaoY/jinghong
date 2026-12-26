@@ -235,20 +235,42 @@ export const Thread = memo(function Thread({ runId, findOpen, children }: { runI
     setExpanded(false);
   }, [runId]);
 
+  const showAllLoaded = expanded || findOpen;
+  const visible = showAllLoaded ? turns : turns.slice(-CHUNK);
+  const hidden = turns.length - visible.length;
+
+  const expandLocalOlder = useCallback(() => {
+    if (hidden <= 0) return;
+    const el = scroller.current;
+    if (el) {
+      anchorRef.current = {
+        scrollHeight: el.scrollHeight,
+        scrollTop: el.scrollTop,
+        firstId: visible[0]?.id ?? "",
+      };
+    }
+    setStick(false);
+    setExpanded(true);
+  }, [hidden, visible]);
+
   const triggerLoadOlder = useCallback(() => {
+    if (hidden > 0) {
+      expandLocalOlder();
+      return;
+    }
     if (!runId || !hasMoreHistory || loadingOlder) return;
     const el = scroller.current;
     if (el) {
       anchorRef.current = {
         scrollHeight: el.scrollHeight,
         scrollTop: el.scrollTop,
-        firstId: turns[0]?.id ?? "",
+        firstId: visible[0]?.id ?? "",
       };
     }
     setExpanded(true);
     setStick(false);
     void loadOlderHistory(runId, { limitRounds: 2 });
-  }, [runId, hasMoreHistory, loadingOlder, turns]);
+  }, [hidden, expandLocalOlder, runId, hasMoreHistory, loadingOlder, visible]);
 
   useLayoutEffect(() => {
     if (findOpen) {
@@ -331,8 +353,7 @@ export const Thread = memo(function Thread({ runId, findOpen, children }: { runI
       initialSettledRef.current &&
       scrollingUp &&
       curTop <= 80 &&
-      hasMoreHistory &&
-      !loadingOlder
+      (hidden > 0 || (hasMoreHistory && !loadingOlder))
     ) {
       triggerLoadOlder();
     }
@@ -340,7 +361,7 @@ export const Thread = memo(function Thread({ runId, findOpen, children }: { runI
 
   const onWheel = (event: React.WheelEvent<HTMLDivElement>) => {
     const el = scroller.current;
-    if (!el || !hasMoreHistory || loadingOlder) return;
+    if (!el || (hidden <= 0 && (!hasMoreHistory || loadingOlder))) return;
     if (event.deltaY < -10 && el.scrollTop <= 4) {
       triggerLoadOlder();
     }
@@ -358,7 +379,7 @@ export const Thread = memo(function Thread({ runId, findOpen, children }: { runI
   const onTouchMove = (event: React.TouchEvent<HTMLDivElement>) => {
     const startY = touchStartYRef.current;
     const el = scroller.current;
-    if (startY === null || !el || !hasMoreHistory || loadingOlder) return;
+    if (startY === null || !el || (hidden <= 0 && (!hasMoreHistory || loadingOlder))) return;
     const curY = event.touches[0]?.clientY ?? startY;
     if (el.scrollTop <= 2 && curY - startY > 36) {
       touchStartYRef.current = null;
@@ -377,17 +398,17 @@ export const Thread = memo(function Thread({ runId, findOpen, children }: { runI
     if (!el) return;
 
     // Capture scroll anchor whenever older history load starts while not bottom-sticking (including ⌘F or Inspector).
-    if (loadingOlder && !wasLoadingOlder && !anchorRef.current && (!stick || findOpen) && turns.length > 0) {
+    if (loadingOlder && !wasLoadingOlder && !anchorRef.current && (!stick || findOpen) && visible.length > 0) {
       anchorRef.current = {
         scrollHeight: el.scrollHeight,
         scrollTop: el.scrollTop,
-        firstId: turns[0]?.id ?? "",
+        firstId: visible[0]?.id ?? "",
       };
     }
 
     const anchor = anchorRef.current;
     if (anchor) {
-      const currentFirstId = turns[0]?.id ?? "";
+      const currentFirstId = visible[0]?.id ?? "";
       if (currentFirstId && currentFirstId !== anchor.firstId) {
         const delta = el.scrollHeight - anchor.scrollHeight;
         el.scrollTop = Math.max(0, anchor.scrollTop + delta);
@@ -418,7 +439,7 @@ export const Thread = memo(function Thread({ runId, findOpen, children }: { runI
       cur.scrollTop = cur.scrollHeight;
       lastScrollTopRef.current = cur.scrollTop;
     });
-  }, [turns, slice?.stopReason, stick, findOpen, loadingOlder]);
+  }, [turns, visible, slice?.stopReason, stick, findOpen, loadingOlder]);
 
   useEffect(() => () => {
     if (stickScrollRafRef.current !== null) {
@@ -427,9 +448,6 @@ export const Thread = memo(function Thread({ runId, findOpen, children }: { runI
     }
   }, []);
 
-  const showAllLoaded = expanded || findOpen || Boolean(slice?.historyWindow);
-  const visible = showAllLoaded ? turns : turns.slice(-CHUNK);
-  const hidden = turns.length - visible.length;
   const toolsRevision = slice?.toolsRevision ?? 0;
   const turnsRef = useRef(turns);
   turnsRef.current = turns;
@@ -484,7 +502,7 @@ export const Thread = memo(function Thread({ runId, findOpen, children }: { runI
           aria-live="polite"
         >
           <div className="mx-auto flex max-w-[780px] flex-col gap-5 px-3 sm:px-5">
-            {hasMoreHistory && (
+            {hidden === 0 && hasMoreHistory && (
               <button
                 type="button"
                 data-load-older-history
@@ -505,10 +523,10 @@ export const Thread = memo(function Thread({ runId, findOpen, children }: { runI
                 )}
               </button>
             )}
-            {!hasMoreHistory && hidden > 0 && (
+            {hidden > 0 && (
               <button
                 type="button"
-                onClick={() => setExpanded(true)}
+                onClick={expandLocalOlder}
                 className="self-center rounded-md border border-line px-2.5 py-1 text-[10.5px] text-tx3 hover:text-tx2"
               >
                 {tr("显示更早的 {0} 轮", hidden)}

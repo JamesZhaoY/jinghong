@@ -4,6 +4,7 @@ import { LanguageToggle } from "@/components/ui/LanguageToggle";
 import { useEffect, useState } from "react";
 import { Sun, Moon, LogOut, Ellipsis } from "lucide-react";
 import { useUi, type ViewName } from "@/stores/ui";
+import { clearAllPersistedDrafts } from "@/stores/drafts";
 import { post } from "@/lib/api";
 import { useMediaQuery, usePendingProposals, useSystemStatus } from "./useHotkeysBridge";
 import { useUpdate } from "@/stores/update";
@@ -29,6 +30,12 @@ export function Rail() {
   }, []);
 
   const logout = async () => {
+    clearAllPersistedDrafts();
+    try {
+      window.sessionStorage?.removeItem("jh.msgqueue.v1");
+    } catch {
+      /* ignore storage errors */
+    }
     try {
       await post("/api/auth/logout");
     } catch {

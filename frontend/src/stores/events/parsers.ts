@@ -23,6 +23,8 @@ import type {
   WorkflowStallInfo,
 } from "@/lib/types";
 import type {
+  BatchCaseProgress,
+  BatchProgressState,
   ContextCompactionInfo,
   HistoryWindow,
   RawHistoryWindow,
@@ -59,8 +61,66 @@ export function eventKeyOf(runId: string, ev: any): string {
     ev?.steer_id,
     ev?.browser_id ?? "",
     ev?.seq ?? "",
+    ev?.kind === "batch_progress" ? (ev?.completed ?? "") : "",
     ev?.id,
   ].join("|");
+}
+
+export function parseBatchCase(raw: unknown): BatchCaseProgress | undefined {
+  if (!raw || typeof raw !== "object") return undefined;
+  const item = raw as Record<string, unknown>;
+  const idx = Number(item.index);
+  if (!Number.isFinite(idx)) return undefined;
+  const exitCodeRaw = item.exit_code;
+  const exitCode = typeof exitCodeRaw === "number" && Number.isFinite(exitCodeRaw) ? exitCodeRaw : undefined;
+  return {
+    index: idx,
+    ok: Boolean(item.ok),
+    ...(item.proxy_ip ? { proxy_ip: String(item.proxy_ip) } : {}),
+    ...(item.proxy_country ? { proxy_country: String(item.proxy_country) } : {}),
+    ...(item.mail_status ? { mail_status: String(item.mail_status) } : {}),
+    ...(exitCode !== undefined ? { exit_code: exitCode } : {}),
+    ...(item.error ? { error: String(item.error) } : {}),
+  };
+}
+
+export function mergeBatchProgressEvent(
+  prevMap: Record<string, BatchProgressState> | undefined,
+  ev: Record<string, unknown>,
+  fallbackTs = 0,
+): Record<string, BatchProgressState> | undefined {
+  const toolCallId = String(ev.tool_call_id ?? ev.call_id ?? "").trim();
+  if (!toolCallId) return prevMap;
+  const prev = prevMap?.[toolCallId];
+  const total = Math.max(0, Number(ev.total ?? prev?.total ?? 0) || 0);
+  const completed = Math.max(0, Number(ev.completed ?? prev?.completed ?? 0) || 0);
+  const succeeded = Math.max(0, Number(ev.succeeded ?? prev?.succeeded ?? 0) || 0);
+  const failed = Math.max(0, Number(ev.failed ?? prev?.failed ?? 0) || 0);
+  const latestCase = parseBatchCase(ev.latest_case);
+  const prevCases = prev?.cases ?? [];
+  let nextCases = prevCases;
+  if (latestCase) {
+    const idx = prevCases.findIndex((c) => c.index === latestCase.index);
+    if (idx >= 0) {
+      nextCases = prevCases.slice();
+      nextCases[idx] = latestCase;
+    } else {
+      nextCases = [...prevCases, latestCase].sort((a, b) => a.index - b.index).slice(-200);
+    }
+  }
+  return {
+    ...(prevMap ?? {}),
+    [toolCallId]: {
+      toolCallId,
+      completed,
+      succeeded,
+      failed,
+      total,
+      latestCase: latestCase ?? prev?.latestCase,
+      cases: nextCases,
+      updatedAt: Number(ev.ts ?? fallbackTs) || fallbackTs,
+    },
+  };
 }
 
 export function normalizeToolSummary(raw: RawRunToolSummary | undefined): RunToolSummary | undefined {

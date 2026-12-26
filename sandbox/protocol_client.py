@@ -2,13 +2,29 @@
 
 from __future__ import annotations
 
+import asyncio
+import copy
+from dataclasses import dataclass
 import re
 import time
+import weakref
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
 
 import httpx
+
+_ORIG_HTTPX_ASYNC_CLIENT = httpx.AsyncClient
+_POOL_IDLE_TTL_SEC = 300.0
+_POOL_MAX_CLIENTS = 64
+
+
+@dataclass
+class _PooledClientEntry:
+    client: httpx.AsyncClient
+    last_used: float
+    in_use: int = 0
+    pending_close: bool = False
 
 from .path_guard import (
     make_session_key,
@@ -57,11 +73,40 @@ def _detect_protocol_blocker(status_code: int, headers: dict[str, str], body_pre
 
 
 class ProtocolHttpSessionPool:
-    """Maintains isolated cookie jars per `(run_id, browser_id)` for fast protocol-level reverse engineering."""
+    """Maintains isolated cookie jars and pooled HTTP clients per `(session_id, proxy_url)`."""
 
-    def __init__(self) -> None:
+    def __init__(self, *, idle_ttl_sec: float = _POOL_IDLE_TTL_SEC, max_clients: int = _POOL_MAX_CLIENTS) -> None:
         self._jars: dict[str, httpx.Cookies] = {}
         self._jar_owners: dict[str, str] = {}
+        self._idle_ttl_sec = max(10.0, float(idle_ttl_sec))
+        self._max_clients = max(4, int(max_clients))
+        # Per-event-loop pool: (session_id, proxy_url) -> _PooledClientEntry
+        self._clients: weakref.WeakKeyDictionary[
+            asyncio.AbstractEventLoop, dict[tuple[str, str], _PooledClientEntry]
+        ] = weakref.WeakKeyDictionary()
+        self._pool_locks: weakref.WeakKeyDictionary[
+            asyncio.AbstractEventLoop, asyncio.Lock
+        ] = weakref.WeakKeyDictionary()
+
+    @staticmethod
+    def _copy_cookie_jar(src: httpx.Cookies, dst: httpx.Cookies) -> None:
+        """Copy cookies via underlying CookieJar preserving domain/path and avoiding CookieConflict."""
+        if src is dst:
+            return
+        for c in list(src.jar):
+            dst.jar.set_cookie(copy.copy(c))
+
+    @staticmethod
+    def _schedule_close_clients(clients: list[httpx.AsyncClient]) -> None:
+        if not clients:
+            return
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return
+        for client in clients:
+            if not client.is_closed:
+                loop.create_task(client.aclose())
 
     def clear_session(self, session_id: str, *, run_id: str = "", include_children: bool = False) -> list[str]:
         sid = normalize_session_key(session_id)
@@ -74,10 +119,39 @@ class ProtocolHttpSessionPool:
             ]
         else:
             keys = [sid] if sid in self._jars else []
+        key_set = set(keys) | ({sid} if not include_children else set())
         for k in keys:
             self._jars.pop(k, None)
             self._jar_owners.pop(k, None)
+        to_close: list[httpx.AsyncClient] = []
+        for loop_pool in list(self._clients.values()):
+            for ck in list(loop_pool.keys()):
+                if ck[0] in key_set or (include_children and session_matches_scope(ck[0], target_run)):
+                    entry = loop_pool.pop(ck)
+                    if entry.in_use > 0:
+                        entry.pending_close = True
+                    else:
+                        to_close.append(entry.client)
+        self._schedule_close_clients(to_close)
         return keys
+
+    async def aclose_all(self) -> None:
+        to_close: list[httpx.AsyncClient] = []
+        for loop_pool in list(self._clients.values()):
+            for entry in loop_pool.values():
+                if entry.in_use > 0:
+                    entry.pending_close = True
+                else:
+                    to_close.append(entry.client)
+            loop_pool.clear()
+        self._clients.clear()
+        self._pool_locks.clear()
+        for client in to_close:
+            try:
+                if not client.is_closed:
+                    await client.aclose()
+            except Exception:
+                pass
 
     def _get_jar(self, sid: str, *, reset: bool = False, owner_run_id: str = "") -> httpx.Cookies:
         if reset or sid not in self._jars:
@@ -87,6 +161,105 @@ class ProtocolHttpSessionPool:
         elif sid not in self._jar_owners:
             self._jar_owners[sid] = parse_session_key(sid)[0]
         return self._jars[sid]
+
+    async def _acquire_pooled_client(
+        self,
+        sid: str,
+        proxy_key: str,
+        jar: httpx.Cookies,
+        *,
+        reset_cookies: bool = False,
+    ) -> tuple[_PooledClientEntry, asyncio.AbstractEventLoop]:
+        loop = asyncio.get_running_loop()
+        pool_lock = self._pool_locks.get(loop)
+        if pool_lock is None:
+            pool_lock = asyncio.Lock()
+            self._pool_locks[loop] = pool_lock
+        evicted: list[httpx.AsyncClient] = []
+        now = time.monotonic()
+        pool_key = (sid, proxy_key)
+        async with pool_lock:
+            loop_pool = self._clients.get(loop)
+            if loop_pool is None:
+                loop_pool = {}
+                self._clients[loop] = loop_pool
+            # Evict idle/closed entries and any sibling `(sid, other_proxy)` entry when switching proxy or resetting.
+            for ck, e in list(loop_pool.items()):
+                if ck == pool_key:
+                    continue
+                is_sibling = ck[0] == sid
+                is_expired = e.client.is_closed or ((now - e.last_used) > self._idle_ttl_sec and e.in_use == 0)
+                if is_sibling or is_expired:
+                    loop_pool.pop(ck, None)
+                    if reset_cookies and is_sibling:
+                        e.client.cookies.clear()
+                    if e.in_use > 0:
+                        e.pending_close = True
+                    elif not e.client.is_closed:
+                        evicted.append(e.client)
+
+            entry = loop_pool.get(pool_key)
+            if entry is not None and not entry.client.is_closed:
+                if reset_cookies:
+                    entry.client.cookies.clear()
+                    self._copy_cookie_jar(jar, entry.client.cookies)
+                else:
+                    self._copy_cookie_jar(jar, entry.client.cookies)
+                entry.last_used = now
+                entry.in_use += 1
+            else:
+                if len(loop_pool) >= self._max_clients:
+                    idle_keys = [k for k, e in loop_pool.items() if e.in_use == 0]
+                    victim_key = (
+                        min(idle_keys, key=lambda k: loop_pool[k].last_used)
+                        if idle_keys
+                        else min(loop_pool.keys(), key=lambda k: loop_pool[k].last_used)
+                    )
+                    victim = loop_pool.pop(victim_key)
+                    if victim.in_use > 0:
+                        victim.pending_close = True
+                    elif not victim.client.is_closed:
+                        evicted.append(victim.client)
+                client_cookies = httpx.Cookies()
+                self._copy_cookie_jar(jar, client_cookies)
+                client_kwargs: dict[str, Any] = {
+                    "timeout": 25.0,
+                    "follow_redirects": True,
+                    "verify": True,
+                    "trust_env": False,
+                    "cookies": client_cookies,
+                    "limits": httpx.Limits(max_connections=16, max_keepalive_connections=8, keepalive_expiry=60.0),
+                }
+                if proxy_key:
+                    client_kwargs["proxy"] = proxy_key
+                client = httpx.AsyncClient(**client_kwargs)
+                entry = _PooledClientEntry(client=client, last_used=now, in_use=1, pending_close=False)
+                loop_pool[pool_key] = entry
+        for old in evicted:
+            try:
+                await old.aclose()
+            except Exception:
+                pass
+        return entry, loop
+
+    async def _release_pooled_client(self, entry: _PooledClientEntry, loop: asyncio.AbstractEventLoop) -> None:
+        pool_lock = self._pool_locks.get(loop)
+        should_close = False
+        if pool_lock is not None:
+            async with pool_lock:
+                entry.in_use = max(0, entry.in_use - 1)
+                entry.last_used = time.monotonic()
+                if entry.pending_close and entry.in_use == 0:
+                    should_close = True
+        else:
+            entry.in_use = max(0, entry.in_use - 1)
+            if entry.pending_close and entry.in_use == 0:
+                should_close = True
+        if should_close and not entry.client.is_closed:
+            try:
+                await entry.client.aclose()
+            except Exception:
+                pass
 
     async def request(
         self,
@@ -138,40 +311,60 @@ class ProtocolHttpSessionPool:
             safe_save_target = resolve_artifact_target(
                 save_to_path.strip(), owner_run, browser_id=eff_browser
             )
-            safe_save_target.parent.mkdir(parents=True, exist_ok=True)
             safe_save_target = resolve_sandbox_path(safe_save_target, allow_root=False)
 
-        client_kwargs: dict[str, Any] = {
-            "timeout": min(max(float(timeout_sec or 25.0), 2.0), 120.0),
+        req_timeout = min(max(float(timeout_sec or 25.0), 2.0), 120.0)
+        proxy_key = (proxy_url or "").strip()
+        req_kwargs: dict[str, Any] = {
+            "headers": req_headers,
+            "timeout": req_timeout,
             "follow_redirects": bool(follow_redirects),
-            "verify": True,
-            "trust_env": False,
-            "cookies": jar,
         }
-        if proxy_url and proxy_url.strip():
-            client_kwargs["proxy"] = proxy_url.strip()
+        if params:
+            req_kwargs["params"] = params
+        if json_body is not None:
+            req_kwargs["json"] = json_body
+        elif body is not None:
+            req_kwargs["content"] = body.encode("utf-8")
 
         t0 = time.perf_counter()
-        async with httpx.AsyncClient(**client_kwargs) as client:
-            req_kwargs: dict[str, Any] = {"headers": req_headers}
-            if params:
-                req_kwargs["params"] = params
-            if json_body is not None:
-                req_kwargs["json"] = json_body
-            elif body is not None:
-                req_kwargs["content"] = body.encode("utf-8")
-
-            resp = await client.request(verb, clean_url, **req_kwargs)
-            raw_bytes = resp.content
-            # Persist updated jar back to session store
-            self._jars[sid] = client.cookies
+        if httpx.AsyncClient is not _ORIG_HTTPX_ASYNC_CLIENT:
+            client_kwargs: dict[str, Any] = {
+                "timeout": req_timeout,
+                "follow_redirects": bool(follow_redirects),
+                "verify": True,
+                "trust_env": False,
+                "cookies": jar,
+            }
+            if proxy_key:
+                client_kwargs["proxy"] = proxy_key
+            async with httpx.AsyncClient(**client_kwargs) as client:
+                resp = await client.request(verb, clean_url, **req_kwargs)
+                raw_bytes = resp.content
+                resp_cookies = client.cookies
+                self._jars[sid] = resp_cookies
+        else:
+            entry, loop = await self._acquire_pooled_client(sid, proxy_key, jar, reset_cookies=reset_cookies)
+            try:
+                resp = await entry.client.request(verb, clean_url, **req_kwargs)
+                raw_bytes = resp.content
+                resp_cookies = httpx.Cookies()
+                self._copy_cookie_jar(entry.client.cookies, resp_cookies)
+                if not entry.pending_close:
+                    self._jars[sid] = resp_cookies
+            finally:
+                await self._release_pooled_client(entry, loop)
 
         dur_ms = round((time.perf_counter() - t0) * 1000, 1)
         resp_headers = dict(resp.headers)
         ctype = resp_headers.get("content-type", "")
         saved_path = ""
         if safe_save_target is not None:
-            safe_save_target.write_bytes(raw_bytes)
+            def _write_saved() -> None:
+                safe_save_target.parent.mkdir(parents=True, exist_ok=True)
+                safe_save_target.write_bytes(raw_bytes)
+
+            await asyncio.to_thread(_write_saved)
             saved_path = str(safe_save_target)
 
         text_preview = raw_bytes[:12000].decode("utf-8", errors="replace")
@@ -193,7 +386,7 @@ class ProtocolHttpSessionPool:
                     break
 
         blocker = _detect_protocol_blocker(resp.status_code, resp_headers, text_preview)
-        jar_cookies = {k: v for k, v in self._jars[sid].items()}
+        jar_cookies = {c.name: (c.value or "") for c in resp_cookies.jar}
 
         out: dict[str, Any] = {
             "session_id": sid,

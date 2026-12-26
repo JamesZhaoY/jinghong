@@ -11,6 +11,7 @@ import re
 import shutil
 import time
 import zipfile
+import zlib
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any
@@ -59,6 +60,285 @@ from .routes import (
 # from the overlay while the UI is still served from the baked-in image copy.
 WEB_DIR = (Path(os.environ.get("JINGHONG_CODE_ROOT") or PROJECT_ROOT) / "web").resolve()
 _IMAGE_EXTS = {".png", ".jpg", ".jpeg", ".gif", ".webp", ".svg"}
+
+_GZIP_COMPRESSIBLE_TYPES = frozenset(
+    {
+        "application/json",
+        "application/javascript",
+        "application/x-javascript",
+        "application/ecmascript",
+        "application/xml",
+        "application/manifest+json",
+        "image/svg+xml",
+    }
+)
+
+
+def _accepts_gzip(headers: list[tuple[bytes, bytes]]) -> bool:
+    for name, value in headers:
+        if name.lower() != b"accept-encoding":
+            continue
+        for token in value.decode("latin-1").split(","):
+            parts = [p.strip().lower() for p in token.split(";") if p.strip()]
+            if not parts or parts[0] != "gzip":
+                continue
+            q_zero = False
+            for param in parts[1:]:
+                if param.startswith("q="):
+                    try:
+                        if float(param[2:]) <= 0.0:
+                            q_zero = True
+                    except ValueError:
+                        pass
+            if not q_zero:
+                return True
+    return False
+
+
+def _is_gzip_excluded_path(path: str) -> bool:
+    if (
+        "/browser-frame" in path
+        or "/browser-preview" in path
+        or "/uploads/" in path
+        or "/novnc/" in path
+        or path.endswith("/bundle")
+        or "/bundle/" in path
+        or path.endswith("/archive")
+        or "/archive/" in path
+    ):
+        return True
+    return False
+
+
+def _is_gzip_compressible_content_type(raw_ct: str) -> bool:
+    media = (raw_ct or "").split(";", 1)[0].strip().lower()
+    if not media or media == "text/event-stream":
+        return False
+    if media.startswith("text/"):
+        return True
+    if media in _GZIP_COMPRESSIBLE_TYPES:
+        return True
+    if media.endswith("+json") or media.endswith("+xml"):
+        return True
+    return False
+
+
+def _with_vary_accept_encoding(
+    raw_headers: list[tuple[bytes, bytes]],
+) -> list[tuple[bytes, bytes]]:
+    out: list[tuple[bytes, bytes]] = []
+    vary_values: list[str] = []
+    for k, v in raw_headers:
+        if k.lower() == b"vary":
+            vary_values.extend(part.strip() for part in v.decode("latin-1").split(",") if part.strip())
+            continue
+        out.append((k, v))
+    if not any(item.lower() == "accept-encoding" for item in vary_values):
+        vary_values.append("Accept-Encoding")
+    out.append((b"vary", ", ".join(vary_values).encode("latin-1")))
+    return out
+
+
+def _with_gzip_headers(
+    raw_headers: list[tuple[bytes, bytes]],
+    *,
+    content_length: int | None,
+) -> list[tuple[bytes, bytes]]:
+    out: list[tuple[bytes, bytes]] = []
+    vary_values: list[str] = []
+    for k, v in raw_headers:
+        kl = k.lower()
+        if kl == b"content-length":
+            continue
+        if kl == b"etag":
+            raw_etag = v.decode("latin-1").strip()
+            if raw_etag and not raw_etag.startswith(("W/", "w/")):
+                out.append((k, f"W/{raw_etag}".encode("latin-1")))
+            else:
+                out.append((k, v))
+            continue
+        if kl == b"vary":
+            vary_values.extend(part.strip() for part in v.decode("latin-1").split(",") if part.strip())
+            continue
+        out.append((k, v))
+    out.append((b"content-encoding", b"gzip"))
+    if content_length is not None:
+        out.append((b"content-length", str(content_length).encode("ascii")))
+    if not any(item.lower() == "accept-encoding" for item in vary_values):
+        vary_values.append("Accept-Encoding")
+    out.append((b"vary", ", ".join(vary_values).encode("latin-1")))
+    return out
+
+
+class _SafeGZipMiddleware:
+    """ASGI GZip middleware that strictly skips SSE streams and binary/already-compressed routes."""
+
+    def __init__(self, app: Any, *, minimum_size: int = 1024, compresslevel: int = 6) -> None:
+        self.app = app
+        self.minimum_size = max(0, int(minimum_size))
+        self.compresslevel = int(compresslevel)
+
+    async def __call__(self, scope: dict[str, Any], receive: Any, send: Any) -> None:
+        if scope.get("type") != "http":
+            await self.app(scope, receive, send)
+            return
+        path = str(scope.get("path") or "")
+        if _is_gzip_excluded_path(path):
+            await self.app(scope, receive, send)
+            return
+
+        is_head = scope.get("method") == "HEAD"
+        can_gzip = (not is_head) and _accepts_gzip(scope.get("headers") or [])
+
+        if not can_gzip:
+            async def vary_only_send(message: dict[str, Any]) -> None:
+                if message.get("type") == "http.response.start":
+                    status = int(message.get("status") or 200)
+                    raw_headers: list[tuple[bytes, bytes]] = list(message.get("headers") or [])
+                    content_type = ""
+                    has_encoding = False
+                    has_content_range = False
+                    for k, v in raw_headers:
+                        kl = k.lower()
+                        if kl == b"content-encoding":
+                            has_encoding = True
+                        elif kl == b"content-range":
+                            has_content_range = True
+                        elif kl == b"content-type":
+                            content_type = v.decode("latin-1")
+                    if (
+                        status >= 200
+                        and status not in (204, 206, 304)
+                        and not has_encoding
+                        and not has_content_range
+                        and _is_gzip_compressible_content_type(content_type)
+                    ):
+                        message = {
+                            "type": "http.response.start",
+                            "status": status,
+                            "headers": _with_vary_accept_encoding(raw_headers),
+                        }
+                await send(message)
+
+            await self.app(scope, receive, vary_only_send)
+            return
+
+        initial_message: dict[str, Any] | None = None
+        passthrough = False
+        streaming_gzip = False
+        compressor: Any = None
+        buffered = bytearray()
+
+        async def send_wrapper(message: dict[str, Any]) -> None:
+            nonlocal initial_message, passthrough, streaming_gzip, compressor
+
+            if passthrough:
+                await send(message)
+                return
+
+            msg_type = message.get("type")
+            if msg_type == "http.response.start":
+                status = int(message.get("status") or 200)
+                raw_headers: list[tuple[bytes, bytes]] = list(message.get("headers") or [])
+                content_type = ""
+                has_encoding = False
+                has_content_range = False
+                declared_length: int | None = None
+                for k, v in raw_headers:
+                    kl = k.lower()
+                    if kl == b"content-encoding":
+                        has_encoding = True
+                    elif kl == b"content-range":
+                        has_content_range = True
+                    elif kl == b"content-type":
+                        content_type = v.decode("latin-1")
+                    elif kl == b"content-length":
+                        try:
+                            declared_length = int(v.decode("ascii").strip())
+                        except ValueError:
+                            declared_length = None
+
+                compressible = (
+                    status >= 200
+                    and status not in (204, 206, 304)
+                    and not has_encoding
+                    and not has_content_range
+                    and _is_gzip_compressible_content_type(content_type)
+                )
+                if not compressible or (declared_length is not None and declared_length < self.minimum_size):
+                    passthrough = True
+                    if compressible:
+                        message = {
+                            "type": "http.response.start",
+                            "status": status,
+                            "headers": _with_vary_accept_encoding(raw_headers),
+                        }
+                    await send(message)
+                    return
+
+                initial_message = {"type": "http.response.start", "status": status, "headers": raw_headers}
+                return
+
+            if msg_type == "http.response.pathsend":
+                passthrough = True
+                if initial_message is not None:
+                    start_msg = {
+                        "type": "http.response.start",
+                        "status": initial_message["status"],
+                        "headers": _with_vary_accept_encoding(initial_message["headers"]),
+                    }
+                    initial_message = None
+                    await send(start_msg)
+                await send(message)
+                return
+
+            if msg_type != "http.response.body" or initial_message is None:
+                await send(message)
+                return
+
+            chunk = bytes(message.get("body") or b"")
+            more_body = bool(message.get("more_body", False))
+
+            if streaming_gzip:
+                out_bytes = compressor.compress(chunk) if chunk else b""
+                if not more_body:
+                    out_bytes += compressor.flush()
+                elif chunk:
+                    out_bytes += compressor.flush(zlib.Z_SYNC_FLUSH)
+                await send({"type": "http.response.body", "body": out_bytes, "more_body": more_body})
+                return
+
+            buffered.extend(chunk)
+            if not more_body:
+                if len(buffered) < self.minimum_size:
+                    passthrough = True
+                    await send(
+                        {
+                            "type": "http.response.start",
+                            "status": initial_message["status"],
+                            "headers": _with_vary_accept_encoding(initial_message["headers"]),
+                        }
+                    )
+                    await send({"type": "http.response.body", "body": bytes(buffered), "more_body": False})
+                    return
+                comp = zlib.compressobj(self.compresslevel, zlib.DEFLATED, 16 + zlib.MAX_WBITS)
+                compressed = comp.compress(bytes(buffered)) + comp.flush()
+                headers = _with_gzip_headers(initial_message["headers"], content_length=len(compressed))
+                await send({"type": "http.response.start", "status": initial_message["status"], "headers": headers})
+                await send({"type": "http.response.body", "body": compressed, "more_body": False})
+                return
+
+            if len(buffered) >= self.minimum_size:
+                streaming_gzip = True
+                compressor = zlib.compressobj(self.compresslevel, zlib.DEFLATED, 16 + zlib.MAX_WBITS)
+                headers = _with_gzip_headers(initial_message["headers"], content_length=None)
+                await send({"type": "http.response.start", "status": initial_message["status"], "headers": headers})
+                first_compressed = compressor.compress(bytes(buffered)) + compressor.flush(zlib.Z_SYNC_FLUSH)
+                buffered.clear()
+                if first_compressed:
+                    await send({"type": "http.response.body", "body": first_compressed, "more_body": True})
+
+        await self.app(scope, receive, send_wrapper)
 
 
 def _resolve_sandbox_host_path(
@@ -309,7 +589,7 @@ def create_workbench_app(data_dir: Path | None = None) -> FastAPI:
         nonlocal novnc_http_client
         novnc_http_client = httpx.AsyncClient(timeout=15.0, trust_env=False)
         hub.bind_loop(asyncio.get_running_loop())
-        store.scrub_vault_secrets_from_runs(if_changed_only=True)
+        await asyncio.to_thread(store.scrub_vault_secrets_from_runs, if_changed_only=True)
         store.mark_stale_source_executions_stopped()
         orchestrator.recover_interrupted_runs()
         for cleanup in (orchestrator.diagnostics.recover_stale_running, orchestrator.evidence_center.purge_expired):
@@ -363,6 +643,14 @@ def create_workbench_app(data_dir: Path | None = None) -> FastAPI:
                 await llm_gw.aclose()
             if hasattr(docker_mgr, "aclose"):
                 await docker_mgr.aclose()
+            if hasattr(mail_gw, "aclose"):
+                await mail_gw.aclose()
+            try:
+                from .yescaptcha import aclose_pooled_clients as _aclose_yescaptcha
+
+                await _aclose_yescaptcha()
+            except Exception as exc:
+                log_exception("lifespan: aclose_yescaptcha", exc)
             if novnc_http_client is not None:
                 await novnc_http_client.aclose()
                 novnc_http_client = None
@@ -500,12 +788,21 @@ def create_workbench_app(data_dir: Path | None = None) -> FastAPI:
             },
         )
 
-    # --- Static Web Console SPA (with automatic cache-busting & no-store headers) ---
+    # --- Static Web Console SPA (immutable cache for content-hashed assets, no-store for shell) ---
     @app.middleware("http")
     async def disable_spa_stale_cache(request: Request, call_next):
         resp = await call_next(request)
         p = request.url.path
-        if p == "/" or p.startswith("/static/"):
+        if p.startswith("/static/assets/"):
+            if resp.status_code < 400:
+                resp.headers["Cache-Control"] = "public, max-age=31536000, immutable"
+                if "pragma" in resp.headers:
+                    del resp.headers["pragma"]
+                if "expires" in resp.headers:
+                    del resp.headers["expires"]
+            else:
+                resp.headers["Cache-Control"] = "no-cache, no-store, must-revalidate"
+        elif p == "/" or p == "/login" or p.startswith("/static/"):
             resp.headers["Cache-Control"] = "no-cache, no-store, must-revalidate"
             resp.headers["Pragma"] = "no-cache"
             resp.headers["Expires"] = "0"
@@ -549,6 +846,8 @@ def create_workbench_app(data_dir: Path | None = None) -> FastAPI:
                 "Expires": "0",
             },
         )
+
+    app.add_middleware(_SafeGZipMiddleware, minimum_size=1024)
 
     return app
 

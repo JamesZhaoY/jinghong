@@ -678,6 +678,25 @@ class ProvidersMixin:
                 return bound.rstrip("/")
         return self._effective_stored_yescaptcha_base(sec)
 
+    def get_watchdog_settings(self) -> dict[str, Any]:
+        """Zero-crypto fast path returning only watchdog settings without decrypting tokens."""
+        sec = self._read_secrets(readonly=True)
+        saved = sec.get("settings")
+        if not isinstance(saved, dict):
+            saved = {}
+        action_gate = (
+            bool(saved.get("watchdog_action_gate", False))
+            if "watchdog_gate_default_v2" in saved
+            else False
+        )
+        return {
+            "watchdog_mode": saved.get("watchdog_mode", "protect"),
+            "watchdog_inbound_isolation": bool(saved.get("watchdog_inbound_isolation", True)),
+            "watchdog_action_gate": action_gate,
+            "watchdog_redact_pii": bool(saved.get("watchdog_redact_pii", True)),
+            "watchdog_log_allowed": bool(saved.get("watchdog_log_allowed", False)),
+        }
+
     def get_settings(self) -> dict[str, Any]:
         defaults = {
             "icloud_prime_url": DEFAULT_ICLOUD_PRIME_URL,

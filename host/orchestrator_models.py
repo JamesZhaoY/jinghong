@@ -625,6 +625,7 @@ class ActiveRunState:
     events: list[dict[str, Any]] = field(default_factory=list)
     active_slot: dict[str, Any] = field(default_factory=dict)
     browser_slots: dict[str, dict[str, Any]] = field(default_factory=dict)
+    proxy_slots: dict[str, dict[str, Any]] = field(default_factory=dict)
     human_resume_event: asyncio.Event = field(default_factory=asyncio.Event)
     human_note: str = field(default="", repr=False)
     human_response: dict[str, Any] = field(default_factory=dict, repr=False)
@@ -680,6 +681,10 @@ class ActiveRunState:
     unlocked_tool_groups: set[str] = field(default_factory=set, repr=False)
     pre_completion_gate_retried: bool = False
     persisted_messages_sig: tuple[int, int] = field(default_factory=lambda: (-1, -1), repr=False)
+    last_persisted_event_seq: int = -1
+    last_persisted_exec_seq: int = -1
+    last_persisted_status: str = ""
+    exec_event_seq: int = 0
     msg_persist_json_cache: dict[int, tuple[int, str]] = field(default_factory=dict, repr=False)
     ev_persist_json_cache: dict[int, str] = field(default_factory=dict, repr=False)
     perf_metrics: dict[str, Any] = field(

@@ -1,5 +1,5 @@
 import { create } from "zustand";
-import { loadProviders, type ProviderRow } from "@/settings/settingsApi";
+import { loadProviders, type ProviderRow } from "./providersApi";
 
 const PROVIDER_KEY = "jh.chat.provider";
 const EFFORT_KEY = "jh.chat.reasoning_effort";

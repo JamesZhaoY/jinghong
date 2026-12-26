@@ -1,4 +1,4 @@
-import { memo, useState } from "react";
+import { memo, useRef, useState } from "react";
 import { ChevronRight, Sparkles } from "lucide-react";
 import { tr } from "@/i18n";
 import { useLocale } from "@/i18n/locale";
@@ -20,30 +20,89 @@ export interface PartitionedSteps {
   finalText: string;
 }
 
-export function partitionTurnSteps(steps: TurnStep[], isActive: boolean): PartitionedSteps {
-  if (!steps.length) return { processSteps: [], finalText: "" };
+const EMPTY_PROCESS_STEPS: TurnStep[] = [];
+
+function sameProcessStep(a: TurnStep, b: TurnStep): boolean {
+  if (a === b) return true;
+  if (
+    a.id !== b.id ||
+    a.step !== b.step ||
+    a.reasoning !== b.reasoning ||
+    Boolean(a.reasoningStreaming) !== Boolean(b.reasoningStreaming) ||
+    a.reasoningDurationMs !== b.reasoningDurationMs ||
+    a.reasoningStartedAt !== b.reasoningStartedAt ||
+    a.text !== b.text ||
+    Boolean(a.textStreaming) !== Boolean(b.textStreaming) ||
+    a.tools.length !== b.tools.length
+  ) {
+    return false;
+  }
+  for (let i = 0; i < a.tools.length; i += 1) {
+    if (a.tools[i] !== b.tools[i]) return false;
+  }
+  return true;
+}
+
+function stabilizeProcessSteps(prev: TurnStep[] | undefined, next: TurnStep[]): TurnStep[] {
+  if (!next.length) return EMPTY_PROCESS_STEPS;
+  if (prev && prev.length === next.length) {
+    let allEqual = true;
+    for (let i = 0; i < next.length; i += 1) {
+      if (!sameProcessStep(prev[i], next[i])) {
+        allEqual = false;
+        break;
+      }
+    }
+    if (allEqual) return prev;
+  }
+  return next;
+}
+
+export function partitionTurnSteps(
+  steps: TurnStep[],
+  isActive: boolean,
+  prevProcessSteps?: TurnStep[],
+): PartitionedSteps {
+  if (!steps.length) return { processSteps: EMPTY_PROCESS_STEPS, finalText: "" };
   const last = steps[steps.length - 1];
   const lastHasFinalText = last.tools.length === 0 && !last.hasToolCalls && last.text.trim().length > 0;
   if (!lastHasFinalText) {
-    return { processSteps: steps, finalText: "" };
+    return { processSteps: stabilizeProcessSteps(prevProcessSteps, steps), finalText: "" };
   }
   const earlier = steps.slice(0, -1);
   if (last.reasoning.trim() || (isActive && last.reasoningStreaming)) {
+    const thoughtId = `${last.id}_thought`;
+    const prevLast = prevProcessSteps?.[earlier.length];
+    const thoughtStep: TurnStep =
+      prevLast &&
+      prevLast.id === thoughtId &&
+      prevLast.reasoning === last.reasoning &&
+      Boolean(prevLast.reasoningStreaming) === Boolean(last.reasoningStreaming) &&
+      prevLast.reasoningDurationMs === last.reasoningDurationMs &&
+      prevLast.reasoningStartedAt === last.reasoningStartedAt &&
+      prevLast.text === "" &&
+      prevLast.tools.length === 0
+        ? prevLast
+        : {
+            ...last,
+            id: thoughtId,
+            text: "",
+            textStreaming: false,
+            tools: [],
+          };
     return {
-      processSteps: [
-        ...earlier,
-        {
-          ...last,
-          id: `${last.id}_thought`,
-          text: "",
-          textStreaming: false,
-          tools: [],
-        },
-      ],
+      processSteps: stabilizeProcessSteps(prevProcessSteps, [...earlier, thoughtStep]),
       finalText: last.text,
     };
   }
-  return { processSteps: earlier, finalText: last.text };
+  return { processSteps: stabilizeProcessSteps(prevProcessSteps, earlier), finalText: last.text };
+}
+
+export function usePartitionedSteps(steps: TurnStep[], isActive: boolean): PartitionedSteps {
+  const prevRef = useRef<TurnStep[] | undefined>(undefined);
+  const res = partitionTurnSteps(steps, isActive, prevRef.current);
+  prevRef.current = res.processSteps;
+  return res;
 }
 
 function isMeaningfulStep(step: TurnStep): boolean {

@@ -9,9 +9,11 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import sqlite3
 import threading
 import time
+import weakref
 from pathlib import Path
 from typing import Any, Iterable
 
@@ -44,6 +46,37 @@ _MAX_COMPARE_CHARS = 20000
 _SQLITE_TIMEOUT = 0.5
 _SQLITE_BUSY_TIMEOUT_MS = 500
 _SQLITE_RETRIES = 3
+_ORIG_INDEX_SQLITE_CONNECT = sqlite3.connect
+
+
+class _PooledIndexConn:
+    """Thread-local SQLite connection holder for EvidenceIndex."""
+
+    __slots__ = ("conn", "gen", "db_id", "in_use", "closed", "__weakref__")
+
+    def __init__(
+        self,
+        conn: sqlite3.Connection,
+        gen: int,
+        db_id: tuple[int, int] | None = None,
+    ) -> None:
+        self.conn = conn
+        self.gen = gen
+        self.db_id = db_id
+        self.in_use = False
+        self.closed = False
+
+    def close(self) -> None:
+        if self.closed:
+            return
+        self.closed = True
+        try:
+            self.conn.close()
+        except Exception:
+            pass
+
+    def __del__(self) -> None:
+        self.close()
 
 _SCHEMA_STATEMENTS = (
     """
@@ -170,13 +203,50 @@ def _build_search_text(payload: Any, *, limit: int = _MAX_SEARCH_TEXT_CHARS) -> 
     return " ".join(chunks)[:limit]
 
 
+def _node_hits_needles(node: Any, needles: tuple[str, ...]) -> bool:
+    """Return True if any string key or value inside `node` contains a needle."""
+    if not needles:
+        return False
+    if isinstance(node, str):
+        for n in needles:
+            if n in node:
+                return True
+        return False
+    if isinstance(node, dict):
+        for k, v in node.items():
+            sk = str(k)
+            for n in needles:
+                if n in sk:
+                    return True
+            if _node_hits_needles(v, needles):
+                return True
+        return False
+    if isinstance(node, (list, tuple)):
+        for item in node:
+            if _node_hits_needles(item, needles):
+                return True
+        return False
+    return False
+
+
 class EvidenceIndex:
-    """Lazy SQLite metadata index with explicit retry handling for lock contention."""
+    """Lazy SQLite metadata index with per-thread connection pooling and lock-retry handling."""
 
     def __init__(self, db_path: Path) -> None:
         self.db_path = Path(db_path)
         self._lock = threading.RLock()
-        self._initialized = False
+        self._initialized_db_id: tuple[int, int] | None = None
+        self._tls = threading.local()
+        self._pool_lock = threading.RLock()
+        self._conn_gen = 0
+        self._open_conns: weakref.WeakSet[_PooledIndexConn] = weakref.WeakSet()
+
+    def _db_file_id(self) -> tuple[int, int] | None:
+        try:
+            st = os.stat(self.db_path)
+            return (st.st_dev, st.st_ino)
+        except OSError:
+            return None
 
     def _open(self) -> sqlite3.Connection:
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
@@ -191,6 +261,86 @@ class EvidenceIndex:
         conn.execute("PRAGMA synchronous=NORMAL;")
         conn.execute("PRAGMA temp_store=MEMORY;")
         return conn
+
+    def _evict_holder(self, holder: _PooledIndexConn) -> None:
+        if getattr(self._tls, "holder", None) is holder:
+            self._tls.holder = None
+        with self._pool_lock:
+            self._open_conns.discard(holder)
+        holder.close()
+
+    def reset_connections(self) -> None:
+        """Close all idle pooled connections and invalidate active ones."""
+        with self._lock:
+            self._initialized_db_id = None
+        with self._pool_lock:
+            self._conn_gen += 1
+            holders = list(self._open_conns)
+            for h in holders:
+                if not h.in_use:
+                    self._open_conns.discard(h)
+        for h in holders:
+            if not h.in_use:
+                h.close()
+        cur_holder = getattr(self._tls, "holder", None)
+        if cur_holder is not None and not cur_holder.in_use:
+            self._tls.holder = None
+            cur_holder.close()
+
+    def close(self) -> None:
+        """Close all pooled connections held by this index."""
+        self.reset_connections()
+
+    def _acquire_conn(self) -> tuple[sqlite3.Connection, _PooledIndexConn | None]:
+        cur_holder: _PooledIndexConn | None = getattr(self._tls, "holder", None)
+        can_pool = (
+            sqlite3.connect is _ORIG_INDEX_SQLITE_CONNECT
+            and not (cur_holder is not None and cur_holder.in_use)
+        )
+        if not can_pool:
+            return self._open(), None
+        cur_db_id = self._db_file_id()
+        with self._pool_lock:
+            open_gen = self._conn_gen
+            if (
+                cur_holder is not None
+                and not cur_holder.closed
+                and cur_holder.gen == open_gen
+                and cur_db_id is not None
+                and cur_holder.db_id == cur_db_id
+            ):
+                cur_holder.in_use = True
+                return cur_holder.conn, cur_holder
+        if cur_holder is not None:
+            self._evict_holder(cur_holder)
+        raw_conn = self._open()
+        opened_db_id = self._db_file_id()
+        if cur_db_id is not None and opened_db_id is not None and cur_db_id != opened_db_id:
+            open_gen = -1
+        with self._pool_lock:
+            holder = _PooledIndexConn(raw_conn, open_gen, opened_db_id)
+            holder.in_use = True
+            self._open_conns.add(holder)
+        self._tls.holder = holder
+        return raw_conn, holder
+
+    def _release_conn(self, conn: sqlite3.Connection, holder: _PooledIndexConn | None) -> None:
+        if holder is None:
+            try:
+                conn.close()
+            except Exception:
+                pass
+            return
+        stale = False
+        with self._pool_lock:
+            holder.in_use = False
+            if holder.closed or holder.gen != self._conn_gen:
+                stale = True
+                self._open_conns.discard(holder)
+        if stale:
+            if getattr(self._tls, "holder", None) is holder:
+                self._tls.holder = None
+            holder.close()
 
     def _retry(self, fn: Any) -> Any:
         last_exc: BaseException | None = None
@@ -207,14 +357,16 @@ class EvidenceIndex:
         raise RuntimeError("sqlite operation failed")
 
     def _ensure_schema(self) -> None:
-        if self._initialized and self.db_path.exists():
+        cur_id = self._db_file_id()
+        if cur_id is not None and self._initialized_db_id == cur_id:
             return
         with self._lock:
-            if self._initialized and self.db_path.exists():
+            cur_id = self._db_file_id()
+            if cur_id is not None and self._initialized_db_id == cur_id:
                 return
 
-            def _create() -> None:
-                conn = self._open()
+            def _create() -> tuple[int, int] | None:
+                conn, holder = self._acquire_conn()
                 try:
                     conn.execute("BEGIN IMMEDIATE")
                     for statement in _SCHEMA_STATEMENTS:
@@ -223,25 +375,35 @@ class EvidenceIndex:
                         conn.execute("UPDATE evidence_index SET file_mtime = -1")
                         conn.execute("PRAGMA user_version = 1")
                     conn.execute("COMMIT")
+                    return self._db_file_id()
                 except BaseException:
                     if conn.in_transaction:
-                        conn.execute("ROLLBACK")
+                        try:
+                            conn.execute("ROLLBACK")
+                        except Exception:
+                            pass
                     raise
                 finally:
-                    conn.close()
+                    self._release_conn(conn, holder)
 
-            self._retry(_create)
-            self._initialized = True
+            self._initialized_db_id = self._retry(_create)
 
     def _read(self, fn: Any) -> Any:
         self._ensure_schema()
 
         def _op() -> Any:
-            conn = self._open()
+            conn, holder = self._acquire_conn()
             try:
                 return fn(conn)
+            except sqlite3.DatabaseError as exc:
+                msg = str(exc).lower()
+                if holder is not None and (
+                    "closed" in msg or "malformed" in msg or "disk i/o" in msg or "readonly" in msg
+                ):
+                    self._evict_holder(holder)
+                raise
             finally:
-                conn.close()
+                self._release_conn(conn, holder)
 
         return self._retry(_op)
 
@@ -249,18 +411,25 @@ class EvidenceIndex:
         self._ensure_schema()
 
         def _op() -> Any:
-            conn = self._open()
+            conn, holder = self._acquire_conn()
             try:
                 conn.execute("BEGIN IMMEDIATE")
                 result = fn(conn)
                 conn.execute("COMMIT")
                 return result
-            except BaseException:
+            except BaseException as exc:
                 if conn.in_transaction:
-                    conn.execute("ROLLBACK")
+                    try:
+                        conn.execute("ROLLBACK")
+                    except Exception:
+                        pass
+                if holder is not None and isinstance(exc, sqlite3.DatabaseError):
+                    msg = str(exc).lower()
+                    if "closed" in msg or "malformed" in msg or "disk i/o" in msg or "readonly" in msg:
+                        self._evict_holder(holder)
                 raise
             finally:
-                conn.close()
+                self._release_conn(conn, holder)
 
         return self._retry(_op)
 
@@ -419,6 +588,14 @@ class EvidenceCenter:
     @property
     def index_path(self) -> Path:
         return self._get_index().db_path
+
+    def close(self) -> None:
+        if self._index is not None:
+            self._index.close()
+
+    def reset_connections(self) -> None:
+        if self._index is not None:
+            self._index.reset_connections()
 
     def _validate_run_id(self, run_id: str) -> str:
         raw = "" if run_id is None else str(run_id)
@@ -580,9 +757,10 @@ class EvidenceCenter:
         record: dict[str, Any],
         mtime: float,
         file_size: int,
+        *,
+        summary: Any | None = None,
     ) -> dict[str, Any]:
-        payload = record.get("payload")
-        summary = summarize(payload)
+        resolved_summary = summarize(record.get("payload")) if summary is None else summary
         tags = [str(tag) for tag in (record.get("tags") or [])]
         return {
             "run_id": run_id,
@@ -597,7 +775,7 @@ class EvidenceCenter:
             "expires_at": _coerce_float(record.get("expires_at")),
             "retained": 1 if record.get("retained") else 0,
             "retain_reason": str(record.get("retain_reason") or ""),
-            "summary_json": json.dumps(summary, ensure_ascii=False),
+            "summary_json": json.dumps(resolved_summary, ensure_ascii=False),
             "file_mtime": float(mtime),
             "file_size": int(file_size),
             "indexed_at": time.time(),
@@ -611,10 +789,14 @@ class EvidenceCenter:
         raw: Any,
         record: dict[str, Any],
         row: dict[str, Any],
+        *,
+        summary: Any | None = None,
     ) -> dict[str, Any]:
         if not isinstance(raw, dict) or record != raw:
             saved, mtime = self.evidence_store.save_record(run_id, evidence_id, record)
-            row = self._row_from_record(run_id, evidence_id, saved, mtime, fp.stat().st_size)
+            row = self._row_from_record(
+                run_id, evidence_id, saved, mtime, fp.stat().st_size, summary=summary
+            )
         else:
             stat = fp.stat()
             row["file_mtime"] = float(stat.st_mtime)
@@ -727,26 +909,179 @@ class EvidenceCenter:
         source_call_id: str = "",
         kind: str = "tool",
         tags: Iterable[str] | None = None,
+        pre_redacted_record: dict[str, Any] | None = None,
+        summary: Any | None = None,
     ) -> dict[str, Any]:
         rid = self._validate_run_id(run_id)
         if not isinstance(evidence_id, str) or not _EVIDENCE_RE.fullmatch(evidence_id):
             raise ValueError("非法的 evidence_id")
+        index = self._get_index()
+        secret_pairs = self._known_secret_pairs()
+
+        # Fast path 1: caller supplied pre_redacted_record (re-verify & re-redact against current
+        # secret_pairs so stale callers can NEVER write newly added secrets into SQLite or disk).
+        # Fast path 2: EvidenceStore.put() just persisted & redacted this exact file (verified by
+        # full stat key (dev, ino, mtime_ns, size) + secret superset; entry is popped on use).
+        fast_record: dict[str, Any] | None = None
+        fast_summary: Any | None = summary
+        fast_fp: Path | None = None
+        fast_mtime = 0.0
+        fast_size = 0
+        from_pre_redacted = False
+
+        if pre_redacted_record is not None:
+            fp = self.evidence_store._evidence_path(rid, evidence_id)
+            if not fp.is_file():
+                raise KeyError(f"证据不存在或已过期：{evidence_id}")
+            st = fp.stat()
+            fast_record = dict(pre_redacted_record)
+            fast_fp = fp
+            fast_mtime = float(st.st_mtime)
+            fast_size = int(st.st_size)
+            from_pre_redacted = True
+        else:
+            recent_pop = getattr(self.evidence_store, "pop_recent_put", None)
+            if not callable(recent_pop):
+                recent_pop = getattr(self.evidence_store, "get_recent_put", None)
+            cached = recent_pop(rid, evidence_id) if callable(recent_pop) else None
+            if cached is not None:
+                c_fp, c_stat_key, c_mtime, c_meta, c_summary, c_pairs_set = cached
+                try:
+                    if c_fp.is_file():
+                        st = c_fp.stat()
+                        cur_stat_key = (st.st_dev, st.st_ino, st.st_mtime_ns, int(st.st_size))
+                        if cur_stat_key == c_stat_key:
+                            cur_pairs_set = {
+                                (str(a or ""), str(b or ""))
+                                for a, b in secret_pairs
+                                if str(b or "")
+                            }
+                            if cur_pairs_set.issubset(c_pairs_set):
+                                fast_record = dict(c_meta)
+                                fast_summary = c_summary if fast_summary is None else fast_summary
+                                fast_fp = c_fp
+                                fast_mtime = c_mtime
+                                fast_size = int(st.st_size)
+                except OSError:
+                    fast_record = None
+
+        if fast_record is not None and fast_fp is not None:
+            replacements = _build_secret_replacements(secret_pairs)
+            changed_meta = False
+            if from_pre_redacted:
+                # Re-redact all metadata fields and summary against current secret_pairs before upsert.
+                cur_tool = _clean_text(
+                    redact_evidence_value(str(fast_record.get("tool") or ""), secret_pairs=secret_pairs),
+                    _MAX_TOOL_CHARS,
+                ) or "unknown"
+                if fast_record.get("tool") != cur_tool:
+                    fast_record["tool"] = cur_tool
+                    changed_meta = True
+                cur_kind_val = _clean_text(
+                    redact_evidence_value(str(fast_record.get("kind") or ""), secret_pairs=secret_pairs),
+                    _MAX_KIND_CHARS,
+                ) or "tool"
+                if fast_record.get("kind") != cur_kind_val:
+                    fast_record["kind"] = cur_kind_val
+                    changed_meta = True
+                cur_tags_val = _clean_tags(fast_record.get("tags"), secret_pairs=secret_pairs)
+                if list(fast_record.get("tags") or []) != cur_tags_val:
+                    fast_record["tags"] = cur_tags_val
+                    changed_meta = True
+                cur_src_val = _clean_text(
+                    redact_evidence_value(str(fast_record.get("source_call_id") or ""), secret_pairs=secret_pairs),
+                    _MAX_SOURCE_CALL_ID_CHARS,
+                )
+                if str(fast_record.get("source_call_id") or "") != cur_src_val:
+                    fast_record["source_call_id"] = cur_src_val
+                    changed_meta = True
+                cur_reason_val = _clean_text(
+                    redact_evidence_value(str(fast_record.get("retain_reason") or ""), secret_pairs=secret_pairs),
+                    _MAX_RETAIN_REASON_CHARS,
+                )
+                if str(fast_record.get("retain_reason") or "") != cur_reason_val:
+                    fast_record["retain_reason"] = cur_reason_val
+                    changed_meta = True
+                if "payload" in fast_record and replacements:
+                    needles = tuple(n for n, _ in replacements)
+                    if _node_hits_needles(fast_record["payload"], needles):
+                        clean_payload = redact_evidence_value(
+                            fast_record["payload"], secret_pairs=secret_pairs
+                        )
+                        serialized = json.dumps(clean_payload, ensure_ascii=False)
+                        fast_record["payload"] = clean_payload
+                        fast_record["chars"] = len(serialized)
+                        fast_record["sha256"] = hashlib.sha256(
+                            serialized.encode("utf-8")
+                        ).hexdigest()
+                        fast_summary = summarize(clean_payload)
+                        changed_meta = True
+                if fast_summary is not None:
+                    fast_summary = self._redact_shaped_strings(fast_summary, replacements)
+
+            clean_kind = _clean_text(
+                redact_evidence_value(str(kind or ""), secret_pairs=secret_pairs),
+                _MAX_KIND_CHARS,
+            ) or "tool"
+            if clean_kind != "tool" and fast_record.get("kind") != clean_kind:
+                fast_record["kind"] = clean_kind
+                changed_meta = True
+            if tags is not None:
+                new_tags = _clean_tags(tags, secret_pairs=secret_pairs)
+                if list(fast_record.get("tags") or []) != new_tags:
+                    fast_record["tags"] = new_tags
+                    changed_meta = True
+            if str(source_call_id or "").strip():
+                new_src = _clean_text(
+                    redact_evidence_value(str(source_call_id), secret_pairs=secret_pairs),
+                    _MAX_SOURCE_CALL_ID_CHARS,
+                )
+                if fast_record.get("source_call_id") != new_src:
+                    fast_record["source_call_id"] = new_src
+                    changed_meta = True
+
+            can_finish_fast = True
+            if changed_meta:
+                if "payload" in fast_record:
+                    saved, new_mtime = self.evidence_store.save_record(rid, evidence_id, fast_record)
+                    fast_record = saved
+                    fast_mtime = float(new_mtime)
+                    fast_size = int(fast_fp.stat().st_size)
+                else:
+                    # Lightweight cache intentionally omits payload; fall back to full disk load
+                    # when metadata updates require rewriting the file.
+                    can_finish_fast = False
+            elif fast_summary is None and "payload" not in fast_record:
+                can_finish_fast = False
+
+            if can_finish_fast:
+                row = self._row_from_record(
+                    rid,
+                    evidence_id,
+                    fast_record,
+                    fast_mtime,
+                    fast_size,
+                    summary=fast_summary,
+                )
+                index.upsert(row)
+                return self._finalize_item(index.row_to_item(row), secret_pairs)
+
         load = self.evidence_store.load_record(rid, evidence_id)
         if load is None:
             raise KeyError(f"证据不存在或已过期：{evidence_id}")
         fp, raw, mtime = load
-        index = self._get_index()
         existing = index.get_row(rid, evidence_id)
-        secret_pairs = self._known_secret_pairs()
+        file_size = int(fp.stat().st_size)
         record, row, _payload = self._derive_entry(
             rid,
             evidence_id,
             raw,
             mtime,
-            int(fp.stat().st_size),
+            file_size,
             existing,
             secret_pairs,
         )
+        derived_summary = _parse_json_dict(row.get("summary_json")) if summary is None else summary
         clean_kind = _clean_text(
             redact_evidence_value(str(kind or ""), secret_pairs=secret_pairs),
             _MAX_KIND_CHARS,
@@ -761,9 +1096,11 @@ class EvidenceCenter:
                 _MAX_SOURCE_CALL_ID_CHARS,
             )
         row = self._row_from_record(
-            rid, evidence_id, record, fp.stat().st_mtime, int(fp.stat().st_size)
+            rid, evidence_id, record, mtime, file_size, summary=derived_summary
         )
-        row = self._persist_record_and_row(rid, evidence_id, fp, raw, record, row)
+        row = self._persist_record_and_row(
+            rid, evidence_id, fp, raw, record, row, summary=derived_summary
+        )
         return self._finalize_item(index.row_to_item(row), secret_pairs)
 
     @serialized_run

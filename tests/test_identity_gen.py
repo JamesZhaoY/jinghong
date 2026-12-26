@@ -244,7 +244,8 @@ def test_orchestrator_identity_generate_uses_active_slot_probed_slot_and_fallbac
     docker_mgr.allocate_working_slot.assert_not_awaited()
     docker_mgr.gateway_request.assert_awaited_once_with("POST", "slots/4/probe", timeout=15.0)
 
-    # 3. Unallocated browser automatically allocates & probes a slot and caches it in run.browser_slots
+    # 3. Unallocated session automatically allocates & probes a slot and caches it in run.proxy_slots
+    # (without polluting run.browser_slots when no live Camoucat browser exists)
     docker_mgr.allocate_working_slot = AsyncMock(
         return_value={
             "slot": {
@@ -257,7 +258,13 @@ def test_orchestrator_identity_generate_uses_active_slot_probed_slot_and_fallbac
     res3 = asyncio.run(orch._execute_tool(run, "identity_generate", {"browser_id": "b3"}))
     assert res3["geo_source"] == "probed_slot"
     assert res3["country_code"] == "KR"
-    assert "run_ident1::b3" in run.browser_slots
+    assert "run_ident1::b3" in run.proxy_slots
+    assert "run_ident1::b3" not in run.browser_slots
+    docker_mgr.allocate_working_slot.reset_mock()
+    res3_cached = asyncio.run(orch._execute_tool(run, "identity_generate", {"browser_id": "b3"}))
+    assert res3_cached["geo_source"] == "active_slot"
+    assert res3_cached["country_code"] == "KR"
+    docker_mgr.allocate_working_slot.assert_not_awaited()
 
     # 4. Offline gateway falls back gracefully to US with geo_warning
     docker_mgr.allocate_working_slot = AsyncMock(side_effect=RuntimeError("gateway offline"))

@@ -6,6 +6,7 @@ import socket
 import ssl
 import time
 import urllib.parse
+import weakref
 
 import httpx
 from python_socks._errors import (
@@ -45,6 +46,10 @@ _FORBIDDEN_CHAIN_HOSTS = frozenset(
 )
 
 _HEALTH_CACHE: dict[tuple[int, str, int], tuple[float, dict]] = {}
+_HEALTH_CACHE_GEN: int = 0
+_HEALTH_INFLIGHT: weakref.WeakKeyDictionary[
+    asyncio.AbstractEventLoop, dict[tuple[int, str, int], asyncio.Task[dict]]
+] = weakref.WeakKeyDictionary()
 
 
 class NetworkFailure(Exception):
@@ -196,29 +201,16 @@ def error_code(error: Exception) -> str:
 
 
 def invalidate_health_cache() -> None:
+    global _HEALTH_CACHE_GEN
+    _HEALTH_CACHE_GEN += 1
     _HEALTH_CACHE.clear()
+    _HEALTH_INFLIGHT.clear()
 
 
-async def network_health(*, use_cache: bool = False, probe_url: str = "") -> dict:
-    default_port = default_host_proxy_port()
-    target_host = HOST_NAME
-    target_port = default_port
-    if probe_url and probe_url.strip():
-        try:
-            clean = to_container_proxy_url(validate_chain_proxy_url(probe_url))
-            parsed = urllib.parse.urlsplit(clean)
-            if parsed.hostname and parsed.port:
-                target_host = parsed.hostname
-                target_port = parsed.port
-        except ValueError:
-            pass
-
-    cache_key = (default_port, target_host, target_port)
-    now = time.monotonic()
-    if use_cache:
-        cached = _HEALTH_CACHE.get(cache_key)
-        if cached and (now - cached[0]) < HEALTH_CACHE_TTL:
-            return dict(cached[1])
+async def _run_network_health_probe(
+    default_port: int, target_host: str, target_port: int, cache_key: tuple[int, str, int]
+) -> dict:
+    start_gen = _HEALTH_CACHE_GEN
 
     async def dns_check():
         try:
@@ -257,8 +249,48 @@ async def network_health(*, use_cache: bool = False, probe_url: str = "") -> dic
         "default_chain_url": f"http://{HOST_NAME}:{default_port}" if default_port else "",
         "chain_recommended": dns == "fake_ip" and status == "reachable",
     }
-    _HEALTH_CACHE[cache_key] = (time.monotonic(), dict(result))
+    if _HEALTH_CACHE_GEN == start_gen:
+        _HEALTH_CACHE[cache_key] = (time.monotonic(), dict(result))
     return result
+
+
+async def network_health(*, use_cache: bool = False, probe_url: str = "") -> dict:
+    default_port = default_host_proxy_port()
+    target_host = HOST_NAME
+    target_port = default_port
+    if probe_url and probe_url.strip():
+        try:
+            clean = to_container_proxy_url(validate_chain_proxy_url(probe_url))
+            parsed = urllib.parse.urlsplit(clean)
+            if parsed.hostname and parsed.port:
+                target_host = parsed.hostname
+                target_port = parsed.port
+        except ValueError:
+            pass
+
+    cache_key = (default_port, target_host, target_port)
+    now = time.monotonic()
+    if use_cache:
+        cached = _HEALTH_CACHE.get(cache_key)
+        if cached and (now - cached[0]) < HEALTH_CACHE_TTL:
+            return dict(cached[1])
+        loop = asyncio.get_running_loop()
+        loop_inflight = _HEALTH_INFLIGHT.get(loop)
+        if loop_inflight is None:
+            loop_inflight = {}
+            _HEALTH_INFLIGHT[loop] = loop_inflight
+        existing = loop_inflight.get(cache_key)
+        if existing is not None and not existing.done():
+            return dict(await asyncio.shield(existing))
+        task = asyncio.create_task(_run_network_health_probe(default_port, target_host, target_port, cache_key))
+        loop_inflight[cache_key] = task
+        try:
+            return dict(await asyncio.shield(task))
+        finally:
+            if loop_inflight.get(cache_key) is task:
+                loop_inflight.pop(cache_key, None)
+
+    return dict(await _run_network_health_probe(default_port, target_host, target_port, cache_key))
 
 
 async def resolve_chain_via_url(*, mode: str = "auto", custom_url: str = "", upstream_url: str = "") -> str:

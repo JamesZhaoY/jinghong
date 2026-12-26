@@ -16,6 +16,7 @@ import {
   defaultStopReasonForStatus,
   extractToolReference,
   lastAssistant,
+  mergeBatchProgressEvent,
   mergeChatReferences,
   mergeSiteMemories,
   normalizeChatAttachments,
@@ -39,6 +40,7 @@ import { normalizeEventKind, reduceControlEvent, type ControlEventState } from "
 import {
   emptySlice,
   terminalStatuses,
+  type BatchProgressState,
   type HistoryWindow,
   type PlanRound,
   type RawHistoryWindow,
@@ -129,11 +131,16 @@ export function buildReplaySlice(input: ReplayInput): RunSlice {
   const roundUsedRefs: ChatReference[][] = [];
   let orphanUsedRefs: ChatReference[] = [];
   let pendingPickedRefs: ChatReference[] = [];
+  let batchProgress: Record<string, BatchProgressState> | undefined = prevSlice?.batchProgress;
 
   for (const ev of list) {
     const kind = normalizeEventKind(ev);
     if (!kind) continue;
     onSeenEvent?.(ev);
+
+    if (kind === "batch_progress") {
+      batchProgress = mergeBatchProgressEvent(batchProgress, ev, Number(ev.ts ?? 0) || 0);
+    }
 
     if (kind === "reference_picked") {
       pendingPickedRefs = mergeChatReferences(pendingPickedRefs, normalizeChatReferences(ev.targets));
@@ -364,8 +371,11 @@ export function buildReplaySlice(input: ReplayInput): RunSlice {
         }
         const evMeta = toolEventsById.get(callId);
         const msgRes = toolResultById.get(callId);
-        const rawResult = evMeta?.result || msgRes?.content || "";
-        const usedRef = extractToolReference(name, msgRes?.content || rawResult);
+        const evRes = evMeta?.result || "";
+        const msgContent = msgRes?.content || "";
+        const rawResult = msgContent.length > evRes.length ? msgContent : (evRes || msgContent);
+        const resultCap = name === "workflow_run_batch" ? 8000 : 1200;
+        const usedRef = extractToolReference(name, msgContent || rawResult);
         if (usedRef) {
           assistant.references = mergeChatReferences(assistant.references, [usedRef]);
         }
@@ -382,7 +392,7 @@ export function buildReplaySlice(input: ReplayInput): RunSlice {
           callId,
           name,
           args: args ?? evMeta?.args,
-          result: rawResult ? rawResult.slice(0, 1200) : "",
+          result: rawResult ? rawResult.slice(0, resultCap) : "",
           status: callStatus,
           startedAt: evMeta?.ts || stepTs || undefined,
           durationMs: evMeta?.durationMs || undefined,
@@ -676,6 +686,7 @@ export function buildReplaySlice(input: ReplayInput): RunSlice {
     ...base,
     turns,
     pendingSteers,
+    batchProgress: batchProgress ?? base.batchProgress ?? {},
     lastBudgetMessage: control.lastBudgetMessage,
     stopReason,
     toolCallsCount,
@@ -965,8 +976,11 @@ export function buildPrependedHistory(input: PrependHistoryInput): RunSlice {
         }
         const evMeta = toolEventsById.get(callId);
         const msgRes = toolResultById.get(callId);
-        const rawResult = evMeta?.result || msgRes?.content || "";
-        const usedRef = extractToolReference(name, msgRes?.content || rawResult);
+        const evRes = evMeta?.result || "";
+        const msgContent = msgRes?.content || "";
+        const rawResult = msgContent.length > evRes.length ? msgContent : (evRes || msgContent);
+        const resultCap = name === "workflow_run_batch" ? 8000 : 1200;
+        const usedRef = extractToolReference(name, msgContent || rawResult);
         if (usedRef) {
           assistant.references = mergeChatReferences(assistant.references, [usedRef]);
         }
@@ -981,7 +995,7 @@ export function buildPrependedHistory(input: PrependHistoryInput): RunSlice {
           callId,
           name,
           args: args ?? evMeta?.args,
-          result: rawResult ? rawResult.slice(0, 1200) : "",
+          result: rawResult ? rawResult.slice(0, resultCap) : "",
           status: callStatus,
           startedAt: evMeta?.ts || stepTs || undefined,
           durationMs: evMeta?.durationMs || undefined,

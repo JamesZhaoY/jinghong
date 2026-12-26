@@ -22,7 +22,7 @@ import { fmtRelative } from "@/lib/format";
 import { toast } from "@/stores/toast";
 import { useEvents } from "@/stores/events";
 import { useUi } from "@/stores/ui";
-import { Button, EmptyState, IconButton, Input, Pill, Switch, Textarea } from "@/components/ui/primitives";
+import { Button, Checkbox, EmptyState, IconButton, Input, Pill, Segment, Select, Switch, Textarea } from "@/components/ui/primitives";
 import { Dialog } from "@/components/ui/Dialog";
 import { RevealCountdown, SecretCell, useSecretReveal } from "@/components/SecretReveal";
 import { TextDiffView } from "@/components/TextDiffView";
@@ -269,6 +269,13 @@ export function ReviewView() {
   const [docTab, setDocTab] = useState<"preview" | "diff" | "fields">("preview");
   const [baselineState, setBaselineState] = useState<{ proposalId: string; data: ProposalBaseline } | null>(null);
   const [previewModalOpen, setPreviewModalOpen] = useState(false);
+  const [kindFilter, setKindFilter] = useState<"all" | "credential" | "document" | "source_code">("all");
+  const [siteFilter, setSiteFilter] = useState("all");
+  const [checkedIds, setCheckedIds] = useState<string[]>([]);
+  const [batchBusy, setBatchBusy] = useState(false);
+  const [batchApproveOpen, setBatchApproveOpen] = useState(false);
+  const [batchRejectOpen, setBatchRejectOpen] = useState(false);
+  const [batchRejectNote, setBatchRejectNote] = useState("");
   const focusedProposalId = useUi((s) => s.focusedProposalId);
   const clearFocusedProposal = useUi((s) => s.clearFocusedProposal);
   const selectedIdRef = useRef("");
@@ -312,6 +319,7 @@ export function ReviewView() {
       setEditingById(prune);
       setConflictById(prune);
       setShowDiffById(prune);
+      setCheckedIds((prev) => prev.filter((id) => validIds.has(id)));
     } catch (err) {
       setError(err instanceof ApiError ? err.detail : tr("提案列表读取失败"));
     } finally {
@@ -333,7 +341,68 @@ export function ReviewView() {
     void load();
   }, [focusedProposalId, load]);
 
-  const selected = useMemo(() => items.find((p) => p.id === selectedId) ?? null, [items, selectedId]);
+  const availableSites = useMemo(() => {
+    const set = new Set<string>();
+    for (const p of items) {
+      const s = p.site.trim();
+      if (s) set.add(s);
+    }
+    return Array.from(set).sort((a, b) => a.localeCompare(b));
+  }, [items]);
+
+  useEffect(() => {
+    if (siteFilter !== "all" && !availableSites.includes(siteFilter)) {
+      setSiteFilter("all");
+    }
+  }, [availableSites, siteFilter]);
+
+  const filteredItems = useMemo(() => {
+    return items.filter((p) => {
+      if (kindFilter !== "all" && p.kind !== kindFilter) return false;
+      if (siteFilter !== "all" && p.site.trim() !== siteFilter) return false;
+      return true;
+    });
+  }, [items, kindFilter, siteFilter]);
+
+  useEffect(() => {
+    const visibleIds = new Set(filteredItems.map((p) => p.id));
+    setCheckedIds((prev) => {
+      const next = prev.filter((id) => visibleIds.has(id));
+      return next.length === prev.length ? prev : next;
+    });
+  }, [filteredItems]);
+
+  const checkedSet = useMemo(() => new Set(checkedIds), [checkedIds]);
+  const checkedVisibleItems = useMemo(
+    () => filteredItems.filter((p) => checkedSet.has(p.id)),
+    [filteredItems, checkedSet],
+  );
+  const checkedCredentialCount = useMemo(
+    () => checkedVisibleItems.filter((p) => p.kind === "credential").length,
+    [checkedVisibleItems],
+  );
+  const allVisibleChecked =
+    filteredItems.length > 0 && filteredItems.every((p) => checkedSet.has(p.id));
+
+  const toggleChecked = (id: string) => {
+    setCheckedIds((prev) => (prev.includes(id) ? prev.filter((x) => x !== id) : [...prev, id]));
+  };
+
+  const toggleAllVisible = () => {
+    if (allVisibleChecked) {
+      const visibleIds = new Set(filteredItems.map((p) => p.id));
+      setCheckedIds((prev) => prev.filter((id) => !visibleIds.has(id)));
+    } else {
+      const next = new Set(checkedIds);
+      for (const p of filteredItems) next.add(p.id);
+      setCheckedIds(Array.from(next));
+    }
+  };
+
+  const selected = useMemo(
+    () => filteredItems.find((p) => p.id === selectedId) ?? items.find((p) => p.id === selectedId) ?? null,
+    [filteredItems, items, selectedId],
+  );
   const baseline =
     baselineState && selected && baselineState.proposalId === selected.id ? baselineState.data : null;
   const savedDraft = useMemo(() => buildPayloadDraft(selected?.payload, selected?.kind), [selected]);
@@ -654,6 +723,123 @@ export function ReviewView() {
     }
   };
 
+  const runBatchApprove = async () => {
+    if (batchBusy || !checkedVisibleItems.length) return;
+    const targets = checkedVisibleItems;
+    if (targets.length > 100) {
+      toast(tr("单次最多批量处理 100 条提案，请分批操作"), true);
+      return;
+    }
+    const dirtyTargets = targets.filter((p) =>
+      computeThreeWayDraft(draftsById[p.id], buildPayloadDraft(p.payload, p.kind)).isDirty,
+    );
+    if (dirtyTargets.length > 0) {
+      toast(tr("所选提案中有 {0} 条存在未保存草稿，请先保存或取消编辑后再批量批准", dirtyTargets.length), true);
+      return;
+    }
+    setBatchBusy(true);
+    try {
+      const res = await post<{
+        ok?: boolean;
+        approved?: number;
+        failed?: number;
+        results?: Array<{ proposal_id: string; ok: boolean; detail?: string; proposal?: { run_id?: string } }>;
+      }>("/api/proposals/batch-approve", {
+        items: targets.map((p) => ({ proposal_id: p.id, expected_hash: p.content_hash })),
+        note: "",
+      });
+      const allResults = res?.results ?? [];
+      const succeeded = allResults.filter((r) => r.ok);
+      const failedItems = allResults.filter((r) => !r.ok);
+      for (const r of succeeded) {
+        const match = targets.find((p) => p.id === r.proposal_id);
+        clearProposalDraft(r.proposal_id);
+        secret.hide(r.proposal_id);
+        useEvents.getState().markProposalResolved(r.proposal_id, match?.run_id || r.proposal?.run_id || undefined);
+      }
+      const okCount = Number(res?.approved ?? succeeded.length);
+      const failCount = Number(res?.failed ?? failedItems.length);
+      setBatchApproveOpen(false);
+      if (failCount > 0) {
+        const firstDetail = failedItems.find((r) => r.detail)?.detail;
+        toast(
+          firstDetail
+            ? tr("批量批准完成：成功 {0} 条，失败 {1} 条（{2}）", okCount, failCount, firstDetail)
+            : tr("批量批准完成：成功 {0} 条，失败 {1} 条", okCount, failCount),
+          true,
+        );
+        setCheckedIds(failedItems.map((r) => r.proposal_id));
+      } else {
+        toast(tr("已批量批准 {0} 条提案", okCount));
+        setCheckedIds([]);
+      }
+      await load();
+      window.dispatchEvent(new Event("jh:proposals-changed"));
+    } catch (err) {
+      toast(err instanceof ApiError ? err.detail : tr("批量批准失败"), true);
+    } finally {
+      setBatchBusy(false);
+    }
+  };
+
+  const runBatchReject = async () => {
+    if (batchBusy || !checkedVisibleItems.length) return;
+    const reason = batchRejectNote.trim();
+    if (!reason) {
+      toast(tr("驳回需要填写原因"), true);
+      return;
+    }
+    const targets = checkedVisibleItems;
+    if (targets.length > 100) {
+      toast(tr("单次最多批量处理 100 条提案，请分批操作"), true);
+      return;
+    }
+    setBatchBusy(true);
+    try {
+      const res = await post<{
+        ok?: boolean;
+        rejected?: number;
+        failed?: number;
+        results?: Array<{ proposal_id: string; ok: boolean; detail?: string; proposal?: { run_id?: string } }>;
+      }>("/api/proposals/batch-reject", {
+        items: targets.map((p) => ({ proposal_id: p.id, expected_hash: p.content_hash })),
+        note: reason,
+      });
+      const allResults = res?.results ?? [];
+      const succeeded = allResults.filter((r) => r.ok);
+      const failedItems = allResults.filter((r) => !r.ok);
+      for (const r of succeeded) {
+        const match = targets.find((p) => p.id === r.proposal_id);
+        clearProposalDraft(r.proposal_id);
+        secret.hide(r.proposal_id);
+        useEvents.getState().markProposalResolved(r.proposal_id, match?.run_id || r.proposal?.run_id || undefined);
+      }
+      const okCount = Number(res?.rejected ?? succeeded.length);
+      const failCount = Number(res?.failed ?? failedItems.length);
+      setBatchRejectOpen(false);
+      setBatchRejectNote("");
+      if (failCount > 0) {
+        const firstDetail = failedItems.find((r) => r.detail)?.detail;
+        toast(
+          firstDetail
+            ? tr("批量驳回完成：成功 {0} 条，失败 {1} 条（{2}）", okCount, failCount, firstDetail)
+            : tr("批量驳回完成：成功 {0} 条，失败 {1} 条", okCount, failCount),
+          true,
+        );
+        setCheckedIds(failedItems.map((r) => r.proposal_id));
+      } else {
+        toast(tr("已批量驳回 {0} 条提案", okCount));
+        setCheckedIds([]);
+      }
+      await load();
+      window.dispatchEvent(new Event("jh:proposals-changed"));
+    } catch (err) {
+      toast(err instanceof ApiError ? err.detail : tr("批量驳回失败"), true);
+    } finally {
+      setBatchBusy(false);
+    }
+  };
+
   return (
     <div className="mx-auto flex min-h-0 w-full max-w-[1120px] flex-1 flex-col gap-3 overflow-hidden p-5 max-[980px]:overflow-y-auto max-[720px]:p-3">
       <div className="flex flex-wrap items-end gap-2.5">
@@ -677,32 +863,112 @@ export function ReviewView() {
         </div>
       )}
 
+      {items.length > 0 && (
+        <div className="flex flex-wrap items-center gap-2">
+          <Segment
+            value={kindFilter}
+            onChange={(v) => setKindFilter(v)}
+            options={[
+              { value: "all", label: tr("全部") },
+              { value: "credential", label: tr("凭据") },
+              { value: "document", label: tr("文档") },
+              { value: "source_code", label: tr("源码") },
+            ]}
+          />
+          {availableSites.length > 0 && (
+            <Select
+              value={siteFilter}
+              onChange={(v) => setSiteFilter(v)}
+              ariaLabel={tr("按站点筛选提案")}
+              size="sm"
+              className="w-[160px]"
+              options={[
+                { value: "all", label: tr("全部站点") },
+                ...availableSites.map((s) => ({ value: s, label: s })),
+              ]}
+            />
+          )}
+          <span className="font-mono text-[10px] text-tx3">
+            {filteredItems.length}/{items.length}
+          </span>
+          {checkedVisibleItems.length > 0 && (
+            <div className="ml-auto flex flex-wrap items-center gap-1.5 rounded-md border border-accent/30 bg-accent/8 px-2 py-1">
+              <span className="text-[10.5px] font-medium text-tx">
+                {tr("已选 {0} 条提案", checkedVisibleItems.length)}
+              </span>
+              <Button size="sm" variant="amber" disabled={batchBusy || busy} onClick={() => setBatchApproveOpen(true)}>
+                <Check size={12} strokeWidth={2} />
+                {batchBusy ? tr("处理中…") : tr("批量批准 ({0})", checkedVisibleItems.length)}
+              </Button>
+              <Button size="sm" disabled={batchBusy || busy} onClick={() => setBatchRejectOpen(true)}>
+                <X size={12} strokeWidth={2} />
+                {tr("批量驳回 ({0})", checkedVisibleItems.length)}
+              </Button>
+              <button
+                type="button"
+                onClick={() => setCheckedIds([])}
+                className="px-1 text-[10px] text-tx3 hover:text-tx"
+              >
+                {tr("取消选择")}
+              </button>
+            </div>
+          )}
+        </div>
+      )}
+
       <div className={`grid min-h-0 flex-1 gap-3 ${items.length ? "grid-cols-[280px_minmax(0,1fr)] max-[980px]:flex max-[980px]:flex-none max-[980px]:flex-col" : "grid-cols-1"}`}>
         <div className="min-h-0 overflow-auto rounded-[9px] border border-line bg-panel p-2 max-[980px]:max-h-[220px]">
           {loading && <p className="p-2 text-[11px] text-tx3">{tr("正在读取提案…")}</p>}
           {!loading && !items.length && <EmptyState title={tr("暂无待审核提案")} desc={tr("jinghong 提交凭据、文档或源码时会出现在这里。")} />}
-          {items.map((p) => {
+          {!loading && items.length > 0 && filteredItems.length > 0 && (
+            <div className="mb-1.5 flex items-center gap-2 border-b border-line/80 px-1.5 pb-1.5 text-[10.5px] text-tx3">
+              <Checkbox
+                checked={allVisibleChecked}
+                onChange={toggleAllVisible}
+                label={tr("全选当前列表")}
+              />
+              <button type="button" onClick={toggleAllVisible} className="hover:text-tx">
+                {tr("全选当前列表")}
+              </button>
+            </div>
+          )}
+          {!loading && items.length > 0 && !filteredItems.length && (
+            <p className="p-3 text-center text-[11px] text-tx3">{tr("当前筛选条件下没有待审核提案")}</p>
+          )}
+          {filteredItems.map((p) => {
             const hasLocalDraft = computeThreeWayDraft(draftsById[p.id], buildPayloadDraft(p.payload, p.kind)).isDirty;
+            const isChecked = checkedSet.has(p.id);
             return (
-              <button
+              <div
                 key={p.id}
-                type="button"
-                onClick={() => setSelectedId(p.id)}
-                className={`mb-1 block w-full rounded-md border px-2.5 py-2 text-left transition-colors hover:bg-accent/8 ${
+                className={`mb-1 flex items-start gap-2 rounded-md border px-2 py-2 transition-colors hover:bg-accent/8 ${
                   selectedId === p.id ? "border-amber/32 bg-amber/6" : "border-line"
                 }`}
               >
-                <span className="flex items-center gap-1.5">
-                  <Pill tone="idle">{KIND_LABEL[p.kind] ?? p.kind}</Pill>
-                  {hasLocalDraft && <Pill tone="warn">{tr("草稿")}</Pill>}
-                  <span className="ml-auto font-mono text-[9.5px] text-tx3">{fmtRelative(p.created_at)}</span>
-                </span>
-                <b className="mt-1.5 block truncate text-[11.5px] font-medium">{p.title}</b>
-                <span className="block truncate text-[10px] text-tx3">
-                  {p.agent_label}
-                  {p.run_id ? ` · ${p.run_id}` : ""}
-                </span>
-              </button>
+                <div className="pt-0.5" onClick={(e) => e.stopPropagation()}>
+                  <Checkbox
+                    checked={isChecked}
+                    onChange={() => toggleChecked(p.id)}
+                    label={tr("选择提案 {0}", p.title || p.id)}
+                  />
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setSelectedId(p.id)}
+                  className="min-w-0 flex-1 text-left"
+                >
+                  <span className="flex items-center gap-1.5">
+                    <Pill tone="idle">{KIND_LABEL[p.kind] ?? p.kind}</Pill>
+                    {hasLocalDraft && <Pill tone="warn">{tr("草稿")}</Pill>}
+                    <span className="ml-auto font-mono text-[9.5px] text-tx3">{fmtRelative(p.created_at)}</span>
+                  </span>
+                  <b className="mt-1.5 block truncate text-[11.5px] font-medium">{p.title}</b>
+                  <span className="block truncate text-[10px] text-tx3">
+                    {p.agent_label}
+                    {p.run_id ? ` · ${p.run_id}` : ""}
+                  </span>
+                </button>
+              </div>
             );
           })}
         </div>
@@ -1481,6 +1747,59 @@ export function ReviewView() {
         <div className="mt-2 rounded-[8px] border border-line bg-bg/70 px-3 py-4 text-[12.5px] leading-[1.75] text-tx sm:px-5">
           <DocMarkdown text={(payloadDraft.body_md ?? String(selected?.payload?.body_md ?? "")) || tr("_（正文为空）_")} />
         </div>
+      </Dialog>
+
+      <Dialog
+        open={batchApproveOpen}
+        onClose={() => !batchBusy && setBatchApproveOpen(false)}
+        title={tr("确认批量批准 {0} 条提案？", checkedVisibleItems.length)}
+        description={
+          checkedCredentialCount > 0
+            ? tr("所选包含 {0} 条凭据提案，批准后会直接写入保险库/文档/源码库，请确认均已核对。", checkedCredentialCount)
+            : tr("批准后所选提案会直接写入对应知识库或源码库，请确认均已核对。")
+        }
+        footer={
+          <>
+            <Button size="sm" disabled={batchBusy} onClick={() => setBatchApproveOpen(false)}>
+              {tr("取消")}
+            </Button>
+            <Button size="sm" variant="amber" disabled={batchBusy} onClick={() => void runBatchApprove()}>
+              {batchBusy ? tr("处理中…") : tr("确认批量批准")}
+            </Button>
+          </>
+        }
+      />
+
+      <Dialog
+        open={batchRejectOpen}
+        onClose={() => !batchBusy && setBatchRejectOpen(false)}
+        title={tr("批量驳回 {0} 条提案", checkedVisibleItems.length)}
+        description={tr("请填写统一驳回原因，所选提案会被标记为已驳回且不会落库。")}
+        footer={
+          <>
+            <Button size="sm" disabled={batchBusy} onClick={() => setBatchRejectOpen(false)}>
+              {tr("取消")}
+            </Button>
+            <Button size="sm" variant="danger" disabled={batchBusy || !batchRejectNote.trim()} onClick={() => void runBatchReject()}>
+              {batchBusy ? tr("处理中…") : tr("确认批量驳回")}
+            </Button>
+          </>
+        }
+      >
+        <Input
+          autoFocus
+          value={batchRejectNote}
+          onChange={(e) => setBatchRejectNote(e.target.value)}
+          placeholder={tr("输入驳回原因（必填）…")}
+          onKeyDown={(e) => {
+            if (e.nativeEvent.isComposing || e.keyCode === 229) return;
+            if (e.key === "Enter" && batchRejectNote.trim()) {
+              e.preventDefault();
+              void runBatchReject();
+            }
+          }}
+          className="mt-2"
+        />
       </Dialog>
 
       <Dialog

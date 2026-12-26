@@ -15,19 +15,47 @@ site. Calls are made with httpx, which the host image already ships.
 from __future__ import annotations
 
 import asyncio
+import http.cookiejar
 import ipaddress
 import math
 import re
 import time
+import weakref
 from typing import Any
 from urllib.parse import urlsplit
 
 import httpx
 
+
+class _NoOpCookieJar(http.cookiejar.CookieJar):
+    def extract_cookies(self, response: Any, request: Any) -> None:  # type: ignore[override]
+        return None
+
+    def add_cookie_header(self, request: Any) -> None:  # type: ignore[override]
+        return None
+
 DEFAULT_API_BASE = "https://api.yescaptcha.com"
 CREATE_TASK_PATH = "/createTask"
 GET_TASK_RESULT_PATH = "/getTaskResult"
 GET_BALANCE_PATH = "/getBalance"
+DEFAULT_POLL_SCHEDULE: tuple[float, ...] = (1.5, 2.0, 2.5, 3.0, 3.5, 4.0)
+
+_ORIG_HTTPX_ASYNC_CLIENT = httpx.AsyncClient
+_LOOP_HTTP_CLIENTS: weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, httpx.AsyncClient] = (
+    weakref.WeakKeyDictionary()
+)
+
+
+async def aclose_pooled_clients() -> None:
+    """Close any loop-scoped pooled YesCaptcha HTTP clients (e.g. during shutdown)."""
+    clients = list(_LOOP_HTTP_CLIENTS.values())
+    _LOOP_HTTP_CLIENTS.clear()
+    for client in clients:
+        try:
+            if not client.is_closed:
+                await client.aclose()
+        except Exception:
+            pass
 
 _SAFE_ERROR_CODE_RE = re.compile(r"^[A-Z][A-Z0-9_]{1,63}$")
 _INT_STR_RE = re.compile(r"^[+-]?\d+$")
@@ -143,12 +171,46 @@ class YesCaptchaClient:
         client_key: str,
         api_base: str = DEFAULT_API_BASE,
         timeout_sec: float = 180.0,
-        poll_interval_sec: float = 5.0,
+        poll_interval_sec: float | None = None,
     ) -> None:
         self.client_key = (client_key or "").strip()
         self.api_base = normalize_api_base(api_base)
         self.timeout_sec = max(10.0, float(timeout_sec or 180.0))
-        self.poll_interval_sec = max(0.5, float(poll_interval_sec or 5.0))
+        if poll_interval_sec is None:
+            self._custom_poll_interval: float | None = None
+            self.poll_interval_sec = DEFAULT_POLL_SCHEDULE[0]
+        else:
+            val = max(0.5, float(poll_interval_sec or DEFAULT_POLL_SCHEDULE[0]))
+            self._custom_poll_interval = val
+            self.poll_interval_sec = val
+
+    def _poll_delay(self, attempt_idx: int) -> float:
+        if self._custom_poll_interval is not None:
+            return self._custom_poll_interval
+        idx = max(0, min(attempt_idx, len(DEFAULT_POLL_SCHEDULE) - 1))
+        return DEFAULT_POLL_SCHEDULE[idx]
+
+    @staticmethod
+    def _acquire_client(explicit_client: httpx.AsyncClient | None) -> tuple[httpx.AsyncClient, bool]:
+        """Return `(http_client, should_close)` reusing a loop-scoped keep-alive pool when possible."""
+        if explicit_client is not None:
+            return explicit_client, False
+        if httpx.AsyncClient is not _ORIG_HTTPX_ASYNC_CLIENT:
+            return httpx.AsyncClient(), True
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return httpx.AsyncClient(), True
+        pooled = _LOOP_HTTP_CLIENTS.get(loop)
+        if pooled is not None and not pooled.is_closed:
+            return pooled, False
+        pooled = httpx.AsyncClient(
+            cookies=_NoOpCookieJar(),
+            limits=httpx.Limits(max_connections=16, max_keepalive_connections=8),
+            timeout=30.0,
+        )
+        _LOOP_HTTP_CLIENTS[loop] = pooled
+        return pooled, False
 
     @property
     def configured(self) -> bool:
@@ -215,8 +277,7 @@ class YesCaptchaClient:
         """Fetch the account balance; doubles as a cheap connectivity/credential check."""
         if not self.configured:
             raise YesCaptchaError("尚未配置 YesCaptcha clientKey")
-        owns_client = client is None
-        http = client or httpx.AsyncClient()
+        http, should_close = self._acquire_client(client)
         try:
             data = await self._post(http, GET_BALANCE_PATH, {"clientKey": self.client_key})
             if "balance" not in data:
@@ -238,7 +299,7 @@ class YesCaptchaClient:
                 raise YesCaptchaError("YesCaptcha 余额响应格式无效")
             return {"ok": True, "balance": balance}
         finally:
-            if owns_client:
+            if should_close:
                 await http.aclose()
 
     async def solve_token(
@@ -270,8 +331,7 @@ class YesCaptchaClient:
             if min_score is not None:
                 task["minScore"] = float(min_score)
 
-        owns_client = client is None
-        http = client or httpx.AsyncClient()
+        http, should_close = self._acquire_client(client)
         started = time.monotonic()
         try:
             created = await self.create_task(http, task)
@@ -292,8 +352,11 @@ class YesCaptchaClient:
                     raise YesCaptchaError("YesCaptcha 未返回 taskId")
                 raise YesCaptchaError("YesCaptcha 已完成，但结果中没有 token")
             deadline = time.monotonic() + self.timeout_sec
+            attempt = 0
             while time.monotonic() < deadline:
-                await asyncio.sleep(self.poll_interval_sec)
+                remaining = max(0.0, deadline - time.monotonic())
+                await asyncio.sleep(min(self._poll_delay(attempt), remaining))
+                attempt += 1
                 result = await self.get_task_result(http, task_id)
                 status = str(result.get("status") or "")
                 if status == "ready":
@@ -311,7 +374,7 @@ class YesCaptchaClient:
                     raise YesCaptchaError("YesCaptcha 返回未知任务状态")
             raise YesCaptchaError("YesCaptcha 求解超时", error_code="TIMEOUT")
         finally:
-            if owns_client:
+            if should_close:
                 await http.aclose()
 
     async def solve_image(
@@ -330,8 +393,7 @@ class YesCaptchaClient:
         task: dict[str, Any] = {"type": task_type or "ImageToTextTaskM1", "body": image_b64.strip()}
         if extra:
             task.update(extra)
-        owns_client = client is None
-        http = client or httpx.AsyncClient()
+        http, should_close = self._acquire_client(client)
         started = time.monotonic()
         try:
             created = await self.create_task(http, task)
@@ -350,8 +412,11 @@ class YesCaptchaClient:
             if not task_id:
                 raise YesCaptchaError("YesCaptcha 未返回 taskId")
             deadline = time.monotonic() + self.timeout_sec
+            attempt = 0
             while time.monotonic() < deadline:
-                await asyncio.sleep(self.poll_interval_sec)
+                remaining = max(0.0, deadline - time.monotonic())
+                await asyncio.sleep(min(self._poll_delay(attempt), remaining))
+                attempt += 1
                 result = await self.get_task_result(http, task_id)
                 status = str(result.get("status") or "")
                 if status == "ready":
@@ -370,5 +435,5 @@ class YesCaptchaClient:
                     raise YesCaptchaError("YesCaptcha 返回未知任务状态")
             raise YesCaptchaError("YesCaptcha 求解超时", error_code="TIMEOUT")
         finally:
-            if owns_client:
+            if should_close:
                 await http.aclose()

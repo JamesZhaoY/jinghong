@@ -22,7 +22,7 @@ from fastapi.responses import StreamingResponse
 from pydantic import BaseModel
 from starlette.background import BackgroundTask
 
-from .proxy_pool_server import LocalProxyPoolServer
+from .proxy_pool_server import LocalProxyPoolServer, SlotBusyError
 from .network_health import NetworkFailure, error_code, network_health, resolve_chain_via_url
 
 INTERNAL_TOKEN = os.environ.get("WORKBENCH_INTERNAL_TOKEN", "autowb-local-dev-token")
@@ -165,6 +165,22 @@ class SlotConfigRequest(BaseModel):
     probe_geoip: bool = False
 
 
+class SlotTestRequest(BaseModel):
+    mode: str = "custom_proxy"  # ghostproxies | custom_proxy | direct_egress
+    upstream_url: str = ""
+    proxy_url: str = ""
+    via_proxy_mode: str = "auto"  # auto | always | off
+    via_proxy_url: str = ""
+    label: str = ""
+    region: str = "any"
+    session_id: str = ""
+    key_id: str = ""
+    quota_limit_bytes: int = 0
+    reset_counters: bool = True
+    probe_geoip: bool = True
+    timeout: float | None = None
+
+
 _GATEWAY_RUNTIME_CACHE: tuple[tuple[str, str], dict[str, Any]] | None = None
 
 
@@ -300,6 +316,41 @@ async def configure_slot(slot_id: int, req: SlotConfigRequest) -> dict[str, Any]
             geo_error = error_code(exc)
 
     return {"slot": slot.to_public_dict(), "geo_error": geo_error}
+
+
+@app.post("/slots/{slot_id}/test", dependencies=[Depends(verify_internal_token)])
+async def test_slot(slot_id: int, req: SlotTestRequest) -> dict[str, Any]:
+    upstream = (req.upstream_url or req.proxy_url or "").strip()
+    effective_via = ""
+    if req.mode in ("custom_proxy", "ghostproxies"):
+        effective_via = await resolve_chain_via_url(
+            mode=req.via_proxy_mode,
+            custom_url=req.via_proxy_url,
+            upstream_url=upstream,
+        )
+    try:
+        return await proxy_pool.test_slot(
+            slot_id,
+            mode=req.mode,
+            upstream_url=upstream,
+            via_proxy_url=effective_via,
+            label=req.label,
+            region=req.region,
+            session_id=req.session_id,
+            key_id=req.key_id,
+            quota_limit_bytes=req.quota_limit_bytes,
+            timeout=req.timeout,
+        )
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except SlotBusyError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except NetworkFailure as exc:
+        raise HTTPException(status_code=502, detail=error_code(exc)) from exc
+    except Exception as exc:
+        raise HTTPException(status_code=502, detail="probe_failed") from exc
 
 
 @app.post("/slots/{slot_id}/probe", dependencies=[Depends(verify_internal_token)])

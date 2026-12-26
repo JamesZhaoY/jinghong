@@ -27,6 +27,11 @@ from typing import Any, Iterable
 
 _EVIDENCE_RE = re.compile(r"^ev_[A-Za-z0-9]{8,40}$")
 _RUN_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,160}$")
+_SHA256_HEX_RE = re.compile(r"^[0-9a-f]{64}$")
+_RECENT_PUT_CACHE_MAX = 32
+_RECENT_PUT_TTL_SECONDS = 30.0
+_RECENT_PUT_MAX_ENTRY_BYTES = 256 * 1024
+_RECENT_PUT_MAX_TOTAL_BYTES = 4 * 1024 * 1024
 _MAX_AGE_SECONDS = 7 * 24 * 3600
 _MAX_FILES_PER_RUN = 200
 DEFAULT_EVIDENCE_TTL_SECONDS = _MAX_AGE_SECONDS
@@ -527,15 +532,42 @@ def _describe_scalar(value: Any) -> Any:
 
 def _dig(value: Any, path: str) -> Any:
     """Walk a dotted path with numeric list indexes, e.g. `network.entries.3`."""
+    node, _ = _dig_with_sensitivity(value, path)
+    return node
+
+
+def _dig_with_sensitivity(
+    value: Any,
+    path: str,
+    *,
+    replacements: list[tuple[str, str]] | None = None,
+) -> tuple[Any, bool]:
+    """Walk a dotted path and also report whether any traversed ancestor key is sensitive.
+
+    Refuses to traverse dict keys whose raw name would be rewritten by `_redact_text`,
+    preventing callers from probing raw secret dict keys as an existence oracle.
+    """
     cur = value
+    sensitive = False
     if not path:
-        return cur
+        return cur, False
+    reps = replacements or []
     for part in path.split("."):
         if part == "":
             continue
         if isinstance(cur, dict):
             if part not in cur:
                 raise KeyError(f"路径不存在：{part}")
+            if _redact_text(part, reps) != part:
+                raise KeyError(f"路径不存在：{part}")
+            if not sensitive:
+                if _is_sensitive_key(part):
+                    sensitive = True
+                elif part.casefold() == "value" and any(
+                    str(k).casefold() == "name" and isinstance(v, str) and _is_sensitive_key(v)
+                    for k, v in cur.items()
+                ):
+                    sensitive = True
             cur = cur[part]
         elif isinstance(cur, list):
             try:
@@ -547,7 +579,24 @@ def _dig(value: Any, path: str) -> Any:
             cur = cur[idx]
         else:
             raise KeyError(f"路径无法继续深入：{part}（当前是 {type(cur).__name__}）")
-    return cur
+    return cur, sensitive
+
+
+def _normalize_secret_pairs_set(
+    pairs: Iterable[tuple[str, str]] | None,
+) -> frozenset[tuple[str, str]]:
+    if not pairs:
+        return frozenset()
+    out: set[tuple[str, str]] = set()
+    for pair in pairs:
+        try:
+            a, b = pair
+        except (TypeError, ValueError):
+            continue
+        sb = str(b or "")
+        if sb:
+            out.add((str(a or ""), sb))
+    return frozenset(out)
 
 
 class EvidenceStore:
@@ -556,6 +605,66 @@ class EvidenceStore:
     def __init__(self, root: Path) -> None:
         self.root = Path(root)
         self._retention_cache: dict[str, tuple[float, int, bool, float]] = {}
+        self._recent_put_lock = threading.Lock()
+        self._recent_put_cache: dict[
+            tuple[str, str],
+            tuple[
+                Path,
+                tuple[int, int, int, int],
+                float,
+                dict[str, Any],
+                Any,
+                frozenset[tuple[str, str]],
+                float,
+                int,
+            ],
+        ] = {}
+        self._recent_put_bytes = 0
+
+    def _evict_expired_recent_puts_locked(self, now_mono: float) -> None:
+        expired = [
+            k
+            for k, v in self._recent_put_cache.items()
+            if (now_mono - v[6]) > _RECENT_PUT_TTL_SECONDS
+        ]
+        for k in expired:
+            removed = self._recent_put_cache.pop(k, None)
+            if removed is not None:
+                self._recent_put_bytes = max(0, self._recent_put_bytes - removed[7])
+
+    def pop_recent_put(
+        self, run_id: str, evidence_id: str
+    ) -> tuple[Path, tuple[int, int, int, int], float, dict[str, Any], Any, frozenset[tuple[str, str]]] | None:
+        now_mono = time.monotonic()
+        with self._recent_put_lock:
+            self._evict_expired_recent_puts_locked(now_mono)
+            entry = self._recent_put_cache.pop((str(run_id), str(evidence_id)), None)
+            if entry is None:
+                return None
+            self._recent_put_bytes = max(0, self._recent_put_bytes - entry[7])
+            return entry[:6]
+
+    def get_recent_put(
+        self, run_id: str, evidence_id: str
+    ) -> tuple[Path, tuple[int, int, int, int], float, dict[str, Any], Any, frozenset[tuple[str, str]]] | None:
+        now_mono = time.monotonic()
+        with self._recent_put_lock:
+            self._evict_expired_recent_puts_locked(now_mono)
+            entry = self._recent_put_cache.get((str(run_id), str(evidence_id)))
+            return entry[:6] if entry is not None else None
+
+    def _drop_recent_put(self, run_id: str, evidence_id: str | None = None) -> None:
+        rid = str(run_id)
+        with self._recent_put_lock:
+            if evidence_id is not None:
+                removed = self._recent_put_cache.pop((rid, str(evidence_id)), None)
+                if removed is not None:
+                    self._recent_put_bytes = max(0, self._recent_put_bytes - removed[7])
+            else:
+                for key in [k for k in self._recent_put_cache if k[0] == rid]:
+                    removed = self._recent_put_cache.pop(key, None)
+                    if removed is not None:
+                        self._recent_put_bytes = max(0, self._recent_put_bytes - removed[7])
 
     def _run_dir(self, run_id: str) -> Path:
         return _safe_run_dir(self.root, run_id)
@@ -596,7 +705,7 @@ class EvidenceStore:
             raise
 
     @serialized_run
-    def put(
+    def put_with_record(
         self,
         run_id: str,
         payload: Any,
@@ -608,8 +717,8 @@ class EvidenceStore:
         expires_at: float | None = None,
         retained: bool = False,
         secret_pairs: Iterable[tuple[str, str]] | None = None,
-    ) -> dict[str, Any]:
-        """Persist one oversized result and return the reference the model receives."""
+    ) -> tuple[dict[str, Any], dict[str, Any], Any]:
+        """Persist one oversized result and return `(model_ref, redacted_record, summary)`."""
         run_dir = self._run_dir(run_id)
         run_dir.mkdir(parents=True, exist_ok=True)
         ev_id = f"ev_{uuid.uuid4().hex[:16]}"
@@ -645,8 +754,50 @@ class EvidenceStore:
             "retained": bool(retained),
             "retain_reason": "",
         }
-        self._write_json_atomic(run_dir / f"{ev_id}.json", record)
-        self._retention_cache.pop(str(run_dir / f"{ev_id}.json"), None)
+        fp = run_dir / f"{ev_id}.json"
+        self._write_json_atomic(fp, record)
+        self._retention_cache.pop(str(fp), None)
+        summary = summarize(clean_payload)
+        try:
+            st = fp.stat()
+            mtime = float(st.st_mtime)
+            file_size = int(st.st_size)
+            stat_key = (st.st_dev, st.st_ino, st.st_mtime_ns, file_size)
+            self._retention_cache[str(fp)] = (mtime, file_size, bool(retained), float(expires))
+            pairs_set = _normalize_secret_pairs_set(pairs)
+            # Store ONLY lightweight metadata (never raw `payload`) + precomputed `summary`
+            # so multi-MB tool outputs are never pinned in RAM.
+            light_meta = {k: v for k, v in record.items() if k != "payload"}
+            summary_bytes = len(json.dumps(summary, ensure_ascii=False)) + 512
+            if summary_bytes <= _RECENT_PUT_MAX_ENTRY_BYTES:
+                now_mono = time.monotonic()
+                cache_key = (str(run_id), ev_id)
+                with self._recent_put_lock:
+                    self._evict_expired_recent_puts_locked(now_mono)
+                    prev = self._recent_put_cache.pop(cache_key, None)
+                    if prev is not None:
+                        self._recent_put_bytes = max(0, self._recent_put_bytes - prev[7])
+                    while self._recent_put_cache and (
+                        len(self._recent_put_cache) >= _RECENT_PUT_CACHE_MAX
+                        or (self._recent_put_bytes + summary_bytes) > _RECENT_PUT_MAX_TOTAL_BYTES
+                    ):
+                        oldest_key = next(iter(self._recent_put_cache))
+                        removed = self._recent_put_cache.pop(oldest_key, None)
+                        if removed is not None:
+                            self._recent_put_bytes = max(0, self._recent_put_bytes - removed[7])
+                    self._recent_put_cache[cache_key] = (
+                        fp,
+                        stat_key,
+                        mtime,
+                        light_meta,
+                        summary,
+                        pairs_set,
+                        now_mono,
+                        summary_bytes,
+                    )
+                    self._recent_put_bytes += summary_bytes
+        except OSError:
+            pass
         self._prune(run_dir)
         evidence_ref = build_evidence_ref(
             run_id,
@@ -661,18 +812,47 @@ class EvidenceStore:
             expires_at=expires,
             retained=bool(retained),
         )
-        return {
+        ref = {
             "truncated": True,
             "evidence_id": ev_id,
             "tool": clean_tool,
             "total_chars": len(serialized),
-            "summary": summarize(clean_payload),
+            "summary": summary,
             "evidence_ref": evidence_ref,
             "hint": (
                 "完整结果已保存在服务端。用 result_read(evidence_id, path) 按路径取具体字段，"
                 "例如 path='network.entries.3'；先用 summary 判断该取哪一块，不要整份读取。"
             ),
         }
+        return ref, record, summary
+
+    @serialized_run
+    def put(
+        self,
+        run_id: str,
+        payload: Any,
+        *,
+        tool: str,
+        kind: str = "tool",
+        tags: Iterable[str] | None = None,
+        source_call_id: str = "",
+        expires_at: float | None = None,
+        retained: bool = False,
+        secret_pairs: Iterable[tuple[str, str]] | None = None,
+    ) -> dict[str, Any]:
+        """Persist one oversized result and return the reference the model receives."""
+        ref, _record, _summary = self.put_with_record(
+            run_id,
+            payload,
+            tool=tool,
+            kind=kind,
+            tags=tags,
+            source_call_id=source_call_id,
+            expires_at=expires_at,
+            retained=retained,
+            secret_pairs=secret_pairs,
+        )
+        return ref
 
     def _ref_from_record(
         self,
@@ -682,13 +862,34 @@ class EvidenceStore:
         clean_payload: Any,
         fallback_mtime: float,
         secret_pairs: Iterable[tuple[str, str]] | None = None,
+        *,
+        reuse_stored_digest: bool = False,
     ) -> dict[str, Any]:
         meta = record if isinstance(record, dict) and "payload" in record else {}
         created_at = _coerce_float(meta.get("created_at"))
         if created_at is None or created_at <= 0:
             created_at = fallback_mtime
-        serialized = _serialize_payload(clean_payload)
-        sha256 = _payload_sha256(serialized)
+        stored_chars = meta.get("chars")
+        stored_sha = meta.get("sha256")
+        if (
+            reuse_stored_digest
+            and isinstance(stored_chars, int)
+            and not isinstance(stored_chars, bool)
+            and stored_chars >= 0
+            and isinstance(stored_sha, str)
+            and _SHA256_HEX_RE.fullmatch(stored_sha)
+        ):
+            chars = stored_chars
+            sha256 = stored_sha
+        else:
+            effective_payload = (
+                clean_payload
+                if clean_payload is not None
+                else redact_evidence_value(_extract_payload(record), secret_pairs=secret_pairs)
+            )
+            serialized = _serialize_payload(effective_payload)
+            chars = len(serialized)
+            sha256 = _payload_sha256(serialized)
         expires_at = _coerce_float(meta.get("expires_at"))
         if expires_at is None:
             expires_at = created_at + _MAX_AGE_SECONDS
@@ -700,7 +901,7 @@ class EvidenceStore:
                 _MAX_TOOL_CHARS,
             ),
             created_at=created_at,
-            chars=len(serialized),
+            chars=chars,
             sha256=sha256,
             kind=_clean_text(
                 redact_evidence_value(str(meta.get("kind") or "tool"), secret_pairs=secret_pairs),
@@ -733,12 +934,40 @@ class EvidenceStore:
         if not fp.is_file():
             raise KeyError(f"证据不存在或已过期：{evidence_id}")
         record = json.loads(fp.read_text(encoding="utf-8"))
-        retained, expires_at = self._retention_state(record, fp.stat().st_mtime)
+        mtime = float(fp.stat().st_mtime)
+        retained, expires_at = self._retention_state(record, mtime)
         if not retained and expires_at <= time.time():
             raise KeyError(f"证据不存在或已过期：{evidence_id}")
         pairs = list(secret_pairs) if secret_pairs is not None else None
-        payload = redact_evidence_value(_extract_payload(record), secret_pairs=pairs)
-        node = _dig(payload, path)
+        replacements = _build_secret_replacements(pairs)
+        raw_payload = _extract_payload(record)
+        full_redacted_payload: Any = None
+        reuse_stored_digest = True
+        if path:
+            try:
+                raw_node, is_sensitive = _dig_with_sensitivity(
+                    raw_payload, path, replacements=replacements
+                )
+            except KeyError:
+                if "{{vault:" in path or "[redacted]" in path:
+                    full_redacted_payload = redact_evidence_value(raw_payload, secret_pairs=pairs)
+                    node = _dig(full_redacted_payload, path)
+                    if full_redacted_payload != raw_payload:
+                        reuse_stored_digest = False
+                else:
+                    raise
+            else:
+                if is_sensitive:
+                    node = _redact_sensitive_subtree(raw_node, replacements)
+                else:
+                    node = redact_evidence_value(raw_node, secret_pairs=pairs)
+                if node != raw_node:
+                    reuse_stored_digest = False
+        else:
+            full_redacted_payload = redact_evidence_value(raw_payload, secret_pairs=pairs)
+            node = full_redacted_payload
+            if full_redacted_payload != raw_payload:
+                reuse_stored_digest = False
         if isinstance(node, str):
             text = node
         else:
@@ -758,9 +987,10 @@ class EvidenceStore:
                 run_id,
                 evidence_id,
                 record,
-                payload,
-                fp.stat().st_mtime,
+                full_redacted_payload,
+                mtime,
                 secret_pairs=pairs,
+                reuse_stored_digest=reuse_stored_digest,
             ),
         }
         if start + len(chunk) < total:
@@ -867,6 +1097,7 @@ class EvidenceStore:
             )
         self._write_json_atomic(fp, record)
         self._retention_cache.pop(str(fp), None)
+        self._drop_recent_put(run_id, evidence_id)
         return record
 
     @serialized_run
@@ -908,11 +1139,14 @@ class EvidenceStore:
         )
         self._write_json_atomic(fp, normalized)
         self._retention_cache.pop(str(fp), None)
+        self._drop_recent_put(run_id, evidence_id)
         return normalized, fp.stat().st_mtime
 
     @serialized_run
     def delete_evidence(self, run_id: str, evidence_id: str) -> bool:
         fp = self._evidence_path(run_id, evidence_id)
+        self._retention_cache.pop(str(fp), None)
+        self._drop_recent_put(run_id, evidence_id)
         try:
             fp.unlink(missing_ok=True)
             return True
@@ -970,6 +1204,7 @@ class EvidenceStore:
                     try:
                         fp.unlink(missing_ok=True)
                         self._retention_cache.pop(str(fp), None)
+                        self._drop_recent_put(run_dir.name, fp.stem)
                     except OSError:
                         pass
                     continue
@@ -991,12 +1226,14 @@ class EvidenceStore:
             try:
                 fp.unlink(missing_ok=True)
                 self._retention_cache.pop(str(fp), None)
+                self._drop_recent_put(run_dir.name, fp.stem)
             except OSError:
                 pass
 
     @serialized_run
     def purge_run(self, run_id: str) -> None:
         """Drop everything retained for a run that was deleted."""
+        self._drop_recent_put(run_id)
         run_dir = self._run_dir(run_id)
         if not run_dir.is_dir():
             return

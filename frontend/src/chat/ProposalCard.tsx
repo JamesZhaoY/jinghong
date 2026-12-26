@@ -32,7 +32,6 @@ export function ProposalCard({
   runId?: string;
   proposal: NonNullable<Turn["proposals"]>[number];
 }) {
-  const setView = useUi((s) => s.setView);
   const isResolved = useEvents((s) =>
     Boolean(runId && s.byRun[runId]?.resolvedProposalIds?.[proposal.proposalId])
   );
@@ -329,7 +328,7 @@ export function ProposalCard({
           <button
             type="button"
             className="inline-flex h-[27px] items-center gap-1 rounded-[7px] border border-line-strong bg-panel2 px-2 text-[11px] text-tx2 transition-colors hover:bg-elev hover:text-tx"
-            onClick={() => setView("review")}
+            onClick={() => useUi.getState().openReview(proposal.proposalId)}
           >
             <span>{tr("完整审核页")}</span>
             <ExternalLink size={11} strokeWidth={1.7} />

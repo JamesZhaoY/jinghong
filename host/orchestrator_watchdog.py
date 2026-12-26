@@ -17,6 +17,8 @@ from .orchestrator_models import (
 )
 from .watchdog import WatchdogScope
 
+_PAYMENT_FIELD_RE = re.compile(r"(?i)(?:cc[-_ ]?num|card[-_ ]?num|cardnumber|cvv|cvc|csc|expir|卡号|安全码|有效期)")
+
 
 class WatchdogContextMixin:
     def _prepare_watchdog_scope(self, run: ActiveRunState) -> WatchdogScope:
@@ -175,7 +177,6 @@ class WatchdogContextMixin:
         if isinstance(raw_elems, list):
             elem_map: dict[str, dict[str, Any]] = {}
             has_payment_fields = False
-            pay_field_re = re.compile(r"(?i)(?:cc[-_ ]?num|card[-_ ]?num|cardnumber|cvv|cvc|csc|expir|卡号|安全码|有效期)")
             for item in raw_elems:
                 if not isinstance(item, dict):
                     continue
@@ -195,7 +196,7 @@ class WatchdogContextMixin:
                     "href": str(item.get("href") or ""),
                 }
                 sig = " ".join(meta.values())
-                if meta["tag"].lower() in ("input", "") and pay_field_re.search(sig):
+                if meta["tag"].lower() in ("input", "") and _PAYMENT_FIELD_RE.search(sig):
                     has_payment_fields = True
                 if ref:
                     elem_map[ref] = meta

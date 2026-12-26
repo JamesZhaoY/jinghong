@@ -69,6 +69,7 @@ class LazyErrorBoundary extends Component<
 export function App() {
   useLocale();
   const view = useUi((s) => s.view);
+  const standalone = useUi((s) => s.standalone);
   const sidebarOpen = useUi((s) => s.sidebarOpen);
   const mobileSidebarOpen = useUi((s) => s.mobileSidebarOpen);
   const setMobileSidebarOpen = useUi((s) => s.setMobileSidebarOpen);
@@ -90,9 +91,11 @@ export function App() {
     if (narrow && useUi.getState().findPane !== "main") useUi.getState().setFindPane("");
   }, [narrow, compact, setMobileSidebarOpen, setMobileInspectorOpen]);
 
+  const showRail = !narrow && !standalone;
   const showSidebar = view === "chat" && sidebarOpen && !stageOpen && !narrow;
   const showInspector = view === "chat" && inspectorOpen && !stageOpen && !compact;
-  const stageColumnWidth = `clamp(340px, ${(stageWidthRatio * 100).toFixed(1)}vw, max(340px, calc(100vw - 56px - 440px)))`;
+  const railOffset = showRail ? 56 : 0;
+  const stageColumnWidth = `clamp(340px, ${(stageWidthRatio * 100).toFixed(1)}vw, max(340px, calc(100vw - ${railOffset}px - 440px)))`;
 
   return (
     <div
@@ -103,13 +106,13 @@ export function App() {
         ["--stage-w" as string]: stageColumnWidth,
         gridTemplateColumns: narrow
           ? "minmax(0,1fr)"
-          : ["56px", showSidebar ? "var(--sidebar-w)" : null, "minmax(0,1fr)", showInspector ? "316px" : null, stageOpen ? "var(--stage-w)" : null]
+          : [showRail ? "56px" : null, showSidebar ? "var(--sidebar-w)" : null, "minmax(0,1fr)", showInspector ? "316px" : null, stageOpen ? "var(--stage-w)" : null]
               .filter(Boolean)
               .join(" "),
         gridTemplateRows: narrow ? "minmax(0,1fr) calc(58px + env(safe-area-inset-bottom))" : "minmax(0,1fr)",
       }}
     >
-      {!narrow && <Rail />}
+      {showRail && <Rail />}
       {showSidebar && <SessionSidebar />}
       {narrow && view === "chat" && mobileSidebarOpen && (
         <>

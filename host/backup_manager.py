@@ -1151,6 +1151,7 @@ def import_encrypted_backup(
     bundle: str,
     password: str,
     mode: Literal["merge", "replace"] = "merge",
+    evidence_center: Any | None = None,
 ) -> dict[str, Any]:
     """Verify, decrypt, and transactionally restore a ``jhbak1:`` backup bundle into ``store``."""
     if mode not in ("merge", "replace"):
@@ -2562,10 +2563,13 @@ def import_encrypted_backup(
                 sf.flush()
                 os.fsync(sf.fileno())
 
+            ev_center = evidence_center if evidence_center is not None else getattr(store, "evidence_center", None)
             db_switched = False
             secrets_switched = False
             if hasattr(store, "reset_connections"):
                 store.reset_connections()
+            if ev_center is not None and hasattr(ev_center, "reset_connections"):
+                ev_center.reset_connections()
             try:
                 _atomic_replace_sqlite(stage_db_path, store.db_path)
                 db_switched = True
@@ -2574,12 +2578,16 @@ def import_encrypted_backup(
                 os.chmod(store.secrets_path, 0o600)
                 if hasattr(store, "reset_connections"):
                     store.reset_connections()
+                if ev_center is not None and hasattr(ev_center, "reset_connections"):
+                    ev_center.reset_connections()
                 if hasattr(store, "bump_secrets_version"):
                     store.bump_secrets_version()
             except BaseException as switch_exc:
                 rollback_errors: list[str] = []
                 if hasattr(store, "reset_connections"):
                     store.reset_connections()
+                if ev_center is not None and hasattr(ev_center, "reset_connections"):
+                    ev_center.reset_connections()
                 if db_switched:
                     try:
                         _atomic_replace_sqlite(snap_db_path, store.db_path, keep_src=True)
@@ -2592,6 +2600,8 @@ def import_encrypted_backup(
                         rollback_errors.append(f"secrets: {rb_sec_exc}")
                 if hasattr(store, "reset_connections"):
                     store.reset_connections()
+                if ev_center is not None and hasattr(ev_center, "reset_connections"):
+                    ev_center.reset_connections()
                 if hasattr(store, "bump_secrets_version"):
                     store.bump_secrets_version()
                 if rollback_errors:

@@ -98,6 +98,8 @@ export const MiniBrowserCard = memo(function MiniBrowserCard({
   const refreshInFlightRef = useRef(false);
   const consecutiveErrsRef = useRef(0);
   const prevStageOpenRef = useRef(stageOpen);
+  const lastWsFrameAtRef = useRef(0);
+  const lastPollSeqRef = useRef(0);
 
   useEffect(() => {
     mountedRef.current = true;
@@ -113,6 +115,8 @@ export const MiniBrowserCard = memo(function MiniBrowserCard({
     setImgRetryNonce(0);
     setLoadedFrame(null);
     consecutiveErrsRef.current = 0;
+    lastWsFrameAtRef.current = 0;
+    lastPollSeqRef.current = 0;
   }, [runId]);
 
   const inferredMap = useMemo(() => inferBrowsersFromTools(tools), [tools]);
@@ -240,6 +244,14 @@ export const MiniBrowserCard = memo(function MiniBrowserCard({
   const activePreviewRef = useRef<BrowserPreviewState | null>(activePreview);
   activePreviewRef.current = activePreview;
 
+  // Record arrival time whenever a fresh WS `browser_frame` advances `seq` outside our own poll.
+  useEffect(() => {
+    const seq = activePreview?.seq ?? 0;
+    if (seq > 0 && seq !== lastPollSeqRef.current && !refreshInFlightRef.current) {
+      lastWsFrameAtRef.current = Date.now();
+    }
+  }, [activePreview?.seq, activePreview?.ts, runId, activePreview?.browserId]);
+
   const hasActiveBrowsers = activeBrowsers.length > 0;
   const browserId = activePreview?.browserId || "default";
   const frameKey = activePreview ? `${runId}:${browserId}:${activePreview.seq}:${imgRetryNonce}` : "";
@@ -314,7 +326,7 @@ export const MiniBrowserCard = memo(function MiniBrowserCard({
   }, [activePreview?.hasImage, imgUrl, runId, browserId, frameKey, loadedFrame]);
 
   const refreshFrame = useCallback(
-    async ({ silent = false }: { silent?: boolean } = {}) => {
+    async ({ silent = false, metadataOnly = false }: { silent?: boolean; metadataOnly?: boolean } = {}) => {
       const cur = activePreviewRef.current;
       if (!cur || refreshInFlightRef.current) return;
       const reqBid = cur.browserId || "default";
@@ -323,8 +335,9 @@ export const MiniBrowserCard = memo(function MiniBrowserCard({
       refreshInFlightRef.current = true;
       if (!silent) setRefreshing(true);
       try {
+        const refreshFlag = metadataOnly ? "0" : "1";
         const res = await get<PreviewResp>(
-          `/api/agent/runs/${encodeURIComponent(runId)}/browser-preview?browser_id=${encodeURIComponent(reqBid)}&refresh=1`
+          `/api/agent/runs/${encodeURIComponent(runId)}/browser-preview?browser_id=${encodeURIComponent(reqBid)}&refresh=${refreshFlag}`
         );
         if (!mountedRef.current) return;
         const p = res?.preview;
@@ -373,6 +386,7 @@ export const MiniBrowserCard = memo(function MiniBrowserCard({
             setImgRetryNonce((n) => (n + 1) & 0xffff);
           }
         }
+        lastPollSeqRef.current = nextSeq;
         setBrowserPreview(runId, {
           browserId: resolvedBid,
           url: String(p.url || (sameBrowser ? cur.url : existing?.url || "")),
@@ -403,23 +417,27 @@ export const MiniBrowserCard = memo(function MiniBrowserCard({
   }, [stageOpen, hasActiveBrowsers, refreshFrame]);
 
   // Adaptive non-overlapping real-time auto-refresh (paused while noVNC stage is open, tab hidden, or off-screen).
+  // Skips `?refresh=1` polling whenever WS `browser_frame` already pushed a frame within `intervalMs`,
+  // and backs off idle runs to 45s metadata-only (`refresh=0`) checks.
   useEffect(() => {
     if (!hasActiveBrowsers || !autoRefresh || !inView || stageOpen) return;
     let cancelled = false;
     let timer: number | undefined;
-    const intervalMs = isLive ? 1800 : 12000;
+    const intervalMs = isLive ? 1800 : 45000;
+    const maxBackoffMs = isLive ? 15000 : 90000;
 
     const nextDelay = () => {
       const errs = consecutiveErrsRef.current;
-      return errs > 0 ? Math.min(intervalMs * Math.pow(2, errs), 15000) : intervalMs;
+      return errs > 0 ? Math.min(intervalMs * Math.pow(2, errs), maxBackoffMs) : intervalMs;
     };
 
     const schedule = (delayMs: number) => {
       if (cancelled) return;
       timer = window.setTimeout(async () => {
         if (cancelled) return;
-        if (!document.hidden) {
-          await refreshFrame({ silent: true });
+        const freshFromWs = Date.now() - lastWsFrameAtRef.current < intervalMs;
+        if (!document.hidden && !freshFromWs) {
+          await refreshFrame({ silent: true, metadataOnly: !isLive });
         }
         schedule(nextDelay());
       }, delayMs);
@@ -428,7 +446,12 @@ export const MiniBrowserCard = memo(function MiniBrowserCard({
     const onVisibility = () => {
       if (cancelled || document.hidden) return;
       if (timer !== undefined) window.clearTimeout(timer);
-      void refreshFrame({ silent: true }).finally(() => schedule(nextDelay()));
+      const freshFromWs = Date.now() - lastWsFrameAtRef.current < intervalMs;
+      if (freshFromWs) {
+        schedule(nextDelay());
+        return;
+      }
+      void refreshFrame({ silent: true, metadataOnly: !isLive }).finally(() => schedule(nextDelay()));
     };
 
     schedule(intervalMs);

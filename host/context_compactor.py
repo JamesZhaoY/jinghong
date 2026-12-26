@@ -16,8 +16,10 @@ Design principles:
 
 from __future__ import annotations
 
+import copy
 import json
 import re
+import threading
 import time
 from typing import Any, Callable
 
@@ -84,6 +86,11 @@ _NON_OVERFLOW_STATUS_RE = re.compile(r"\bhttp\s+(\d{3})\b")
 _EVIDENCE_ID_RE = re.compile(r"\bev_[A-Za-z0-9_-]{4,40}\b")
 
 
+_TOKEN_CACHE_LOCK = threading.Lock()
+_SYS_TOKEN_CACHE: dict[tuple[int, int], tuple[str, int]] = {}
+_TOOLS_TOKEN_CACHE: dict[tuple[Any, ...], tuple[list[dict[str, Any]], int]] = {}
+
+
 def estimate_text_tokens(text: str) -> int:
     """CJK-aware token estimator.
 
@@ -91,13 +98,13 @@ def estimate_text_tokens(text: str) -> int:
     """
     if not text:
         return 0
-    ascii_chars = 0
-    non_ascii_chars = 0
-    for ch in text:
-        if ord(ch) < 128:
-            ascii_chars += 1
-        else:
-            non_ascii_chars += 1
+    total_chars = len(text)
+    if text.isascii():
+        ascii_chars = total_chars
+        non_ascii_chars = 0
+    else:
+        ascii_chars = len(text.encode("ascii", "ignore"))
+        non_ascii_chars = total_chars - ascii_chars
     return max(1, int(ascii_chars / 4.0 + non_ascii_chars / 1.5 + 0.5))
 
 
@@ -161,6 +168,54 @@ def estimate_message_tokens(msg: dict[str, Any]) -> int:
     return tokens
 
 
+def _estimate_system_tokens_cached(system_prompt: str) -> int:
+    if not system_prompt:
+        return 0
+    key = (len(system_prompt), hash(system_prompt))
+    with _TOKEN_CACHE_LOCK:
+        cached = _SYS_TOKEN_CACHE.get(key)
+        if cached is not None and cached[0] == system_prompt:
+            return cached[1]
+    tok = estimate_text_tokens(system_prompt)
+    with _TOKEN_CACHE_LOCK:
+        if len(_SYS_TOKEN_CACHE) >= 64:
+            _SYS_TOKEN_CACHE.clear()
+        _SYS_TOKEN_CACHE[key] = (system_prompt, tok)
+    return tok
+
+
+def _tools_token_signature(tools: list[dict[str, Any]]) -> tuple[Any, ...]:
+    return tuple(
+        (str(t.get("name") or ""), len(str(t.get("description") or "")), len(t))
+        if isinstance(t, dict)
+        else (type(t).__name__, 0, 0)
+        for t in tools
+    )
+
+
+def _estimate_tools_tokens_cached(tools: list[dict[str, Any]] | None) -> int:
+    if not tools:
+        return 0
+    sig = _tools_token_signature(tools)
+    with _TOKEN_CACHE_LOCK:
+        cached = _TOOLS_TOKEN_CACHE.get(sig)
+        if cached is not None and cached[0] == tools:
+            return cached[1]
+    try:
+        tok = estimate_text_tokens(json.dumps(tools, ensure_ascii=False))
+    except Exception:
+        tok = len(tools) * 120
+    try:
+        snap = copy.deepcopy(tools)
+    except Exception:
+        return tok
+    with _TOKEN_CACHE_LOCK:
+        if len(_TOOLS_TOKEN_CACHE) >= 32:
+            _TOOLS_TOKEN_CACHE.clear()
+        _TOOLS_TOKEN_CACHE[sig] = (snap, tok)
+    return tok
+
+
 def estimate_wire_tokens(
     messages: list[dict[str, Any]],
     *,
@@ -168,12 +223,9 @@ def estimate_wire_tokens(
     tools: list[dict[str, Any]] | None = None,
 ) -> int:
     """Estimate total input prompt tokens including system prompt, tool schemas, and wire messages."""
-    total = estimate_text_tokens(system_prompt) if system_prompt else 0
+    total = _estimate_system_tokens_cached(system_prompt) if system_prompt else 0
     if tools:
-        try:
-            total += estimate_text_tokens(json.dumps(tools, ensure_ascii=False))
-        except Exception:
-            total += len(tools) * 120
+        total += _estimate_tools_tokens_cached(tools)
     for msg in messages:
         total += estimate_message_tokens(msg)
     return total
@@ -670,6 +722,55 @@ def valid_summary(text: str, transcript: str, previous_summary: str) -> bool:
     return required.issubset(_EVIDENCE_ID_RE.findall(text))
 
 
+def prepare_auxiliary_provider(
+    provider: dict[str, Any],
+    *,
+    max_tokens: int,
+) -> dict[str, Any]:
+    """Return a shallow provider copy safely tuned for auxiliary LLM calls.
+
+    - Caps `max_tokens` to `min(existing, max_tokens)` when positive, else `max_tokens`.
+    - Leaves `reasoning_effort` untouched when unset or already `"off"`/`"none"` (avoids
+      emitting unsupported `reasoning_effort="none"` / `thinking: disabled` on non-reasoning
+      models such as `gpt-4o`).
+    - When `reasoning_effort` is actively enabled, downgrades to the lowest effort explicitly
+      declared in `reasoning_efforts` (`"off"`/`"none"` -> `"minimal"` -> `"low"`), or clears
+      it to `""` so the provider falls back to its own default safely.
+    """
+    out = dict(provider)
+    try:
+        cap = max(1, int(max_tokens))
+    except (TypeError, ValueError):
+        cap = 1536
+    raw_max = out.get("max_tokens")
+    if isinstance(raw_max, bool):
+        existing_max = 0
+    else:
+        try:
+            existing_max = int(raw_max or 0)
+        except (TypeError, ValueError):
+            existing_max = 0
+    out["max_tokens"] = min(existing_max, cap) if existing_max > 0 else cap
+
+    cur_effort = str(out.get("reasoning_effort") or "").strip().lower()
+    if cur_effort and cur_effort not in ("off", "none"):
+        raw_supported = out.get("reasoning_efforts")
+        supported = [
+            str(x).strip().lower()
+            for x in (raw_supported if isinstance(raw_supported, (list, tuple, set)) else ())
+            if str(x).strip()
+        ]
+        if "off" in supported or "none" in supported:
+            out["reasoning_effort"] = "off"
+        elif "minimal" in supported:
+            out["reasoning_effort"] = "minimal"
+        elif "low" in supported:
+            out["reasoning_effort"] = "low"
+        else:
+            out["reasoning_effort"] = ""
+    return out
+
+
 async def generate_compaction_summary(
     *,
     llm_gw: Any,
@@ -701,8 +802,9 @@ async def generate_compaction_summary(
 
     if llm_gw is not None and provider and callable(getattr(llm_gw, "complete", None)):
         try:
+            comp_provider = prepare_auxiliary_provider(provider, max_tokens=1536)
             resp = await llm_gw.complete(
-                provider,
+                comp_provider,
                 system_prompt=COMPACTION_SYSTEM_PROMPT,
                 messages=[{"role": "user", "content": transcript}],
                 tools=[],
