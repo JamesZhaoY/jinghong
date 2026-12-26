@@ -1,29 +1,22 @@
 import { tr } from "@/i18n";
 import { bilingual as t } from "@/i18n/locale";
 
-import { useEffect, useState } from "react";
+import { useEffect } from "react";
 import { KeyRound } from "lucide-react";
-import { get, listOf } from "@/lib/api";
+import { useChatProviders } from "@/stores/chatProviders";
 import { useUi } from "@/stores/ui";
 
 export function EmptyState({ fill }: { fill: (value: string) => void }) {
   const setView = useUi((s) => s.setView);
   const setSettingsTab = useUi((s) => s.setSettingsTab);
-  const [noProviders, setNoProviders] = useState(false);
+  const providersCount = useChatProviders((s) => s.providers.length);
+  const providersLoadedAt = useChatProviders((s) => s.loadedAt);
 
   useEffect(() => {
-    let alive = true;
-    get<unknown>("/api/providers")
-      .then((d) => {
-        if (!alive) return;
-        const list = listOf(d, ["providers", "items"]);
-        setNoProviders(list.length === 0);
-      })
-      .catch(() => {});
-    return () => {
-      alive = false;
-    };
+    void useChatProviders.getState().load();
   }, []);
+
+  const noProviders = providersLoadedAt > 0 && providersCount === 0;
 
   return (
     <div className="relative flex min-h-0 flex-1 flex-col items-center justify-center-safe overflow-auto px-5 py-8">

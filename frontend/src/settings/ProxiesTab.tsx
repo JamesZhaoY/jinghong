@@ -58,6 +58,8 @@ function statusTone(status: string): { tone: "ok" | "warn" | "err" | "idle"; tex
   }
 }
 
+const PROXIES_PAGE_SIZE = 100;
+
 export function ProxiesTab() {
   useLocale();
   const [data, setData] = useState<ProxiesPayload>({ proxies: [], slots: [] });
@@ -76,6 +78,7 @@ export function ProxiesTab() {
   const [proxyQuery, setProxyQuery] = useState("");
   const [statusFilter, setStatusFilter] = useState<"all" | "ok" | "failed" | "untested">("all");
   const [countryFilter, setCountryFilter] = useState("all");
+  const [proxyPage, setProxyPage] = useState(1);
   const [expandedSlotId, setExpandedSlotId] = useState("");
   const pollRef = useRef<number | undefined>(undefined);
   const mountedRef = useRef(true);
@@ -195,6 +198,23 @@ export function ProxiesTab() {
       return true;
     });
   }, [data.proxies, proxyQuery, statusFilter, countryFilter]);
+
+  useEffect(() => {
+    setProxyPage(1);
+  }, [proxyQuery, statusFilter, countryFilter]);
+
+  const totalProxyPages = Math.max(1, Math.ceil(filteredProxies.length / PROXIES_PAGE_SIZE));
+  const safeProxyPage = Math.min(proxyPage, totalProxyPages);
+  useEffect(() => {
+    if (proxyPage > totalProxyPages) {
+      setProxyPage(totalProxyPages);
+    }
+  }, [proxyPage, totalProxyPages]);
+  const pagedProxies = useMemo(() => {
+    if (filteredProxies.length <= PROXIES_PAGE_SIZE) return filteredProxies;
+    const start = (safeProxyPage - 1) * PROXIES_PAGE_SIZE;
+    return filteredProxies.slice(start, start + PROXIES_PAGE_SIZE);
+  }, [filteredProxies, safeProxyPage]);
 
   async function doImport() {
     if (!rawText.trim()) {
@@ -537,7 +557,7 @@ export function ProxiesTab() {
               </tr>
             </thead>
             <tbody>
-              {filteredProxies.map((row) => {
+              {pagedProxies.map((row) => {
                 const st = statusTone(row.status);
                 return (
                   <tr key={row.id} className="border-b border-line last:border-0 hover:bg-accent/6">
@@ -610,6 +630,29 @@ export function ProxiesTab() {
             </tbody>
           </table>
         </div>
+        {totalProxyPages > 1 && (
+          <div className="mt-2 flex flex-wrap items-center justify-between gap-2 text-[10.5px] text-tx3">
+            <span className="font-mono">
+              {tr("第 {0} / {1} 页 · 共 {2} 条", safeProxyPage, totalProxyPages, filteredProxies.length)}
+            </span>
+            <div className="flex items-center gap-1.5">
+              <Button
+                size="sm"
+                disabled={safeProxyPage <= 1}
+                onClick={() => setProxyPage(Math.max(1, safeProxyPage - 1))}
+              >
+                {tr("上一页")}
+              </Button>
+              <Button
+                size="sm"
+                disabled={safeProxyPage >= totalProxyPages}
+                onClick={() => setProxyPage(Math.min(totalProxyPages, safeProxyPage + 1))}
+              >
+                {tr("下一页")}
+              </Button>
+            </div>
+          </div>
+        )}
       </Panel>
 
       <Dialog

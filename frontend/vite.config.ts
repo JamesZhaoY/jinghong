@@ -89,12 +89,16 @@ export default defineConfig({
             return "markdown";
           }
           if (
-            /node_modules\/(motion|framer-motion|@tanstack\/|@dnd-kit\/|cmdk|@radix-ui\/|react-resizable-panels|react-remove-scroll)/.test(
+            /node_modules\/(cmdk|@radix-ui\/|react-remove-scroll|aria-hidden|react-style-singleton|use-callback-ref|use-sidecar|get-nonce)/.test(
               id
             )
           ) {
-            return "ui-vendor";
+            return "ui-dialog";
           }
+          if (/node_modules\/@tanstack\//.test(id)) return "ui-virtual";
+          if (/node_modules\/react-resizable-panels\//.test(id)) return "ui-panels";
+          if (/node_modules\/@dnd-kit\//.test(id)) return "ui-dnd";
+          if (/node_modules\/(motion|framer-motion)\//.test(id)) return "ui-motion";
           return undefined;
         },
       },

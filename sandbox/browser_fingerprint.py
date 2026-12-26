@@ -667,10 +667,11 @@ def evaluate_fingerprint_diagnostics(
             mismatches.append("ua_platform")
 
     if not isinstance(observed, Mapping) or not observed:
+        dedup_warnings = list(dict.fromkeys(w for w in warnings if w))
         return {
             "fingerprint_status": "partial" if mismatches else "unknown",
             "mismatch_fields": sorted(set(mismatches)),
-            "warnings": warnings,
+            "warnings": dedup_warnings,
             "geo_source": geo_source,
             "profile_id": profile_id,
             "proxy_authority": proxy_authority,
@@ -793,11 +794,12 @@ def evaluate_fingerprint_diagnostics(
             mismatches.append("webrtc_leak")
 
     dedup_mismatches = sorted(set(mismatches))
+    dedup_warnings = list(dict.fromkeys(w for w in warnings if w))
     status = "aligned" if not dedup_mismatches else "partial"
     return {
         "fingerprint_status": status,
         "mismatch_fields": dedup_mismatches,
-        "warnings": warnings,
+        "warnings": dedup_warnings,
         "geo_source": geo_source,
         "profile_id": profile_id,
         "proxy_authority": proxy_authority,

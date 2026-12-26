@@ -182,9 +182,6 @@ def init_host_state_db(conn: sqlite3.Connection) -> None:
             plan_json TEXT NOT NULL DEFAULT '{}',
             compaction_json TEXT NOT NULL DEFAULT '{}'
         );
-        DROP INDEX IF EXISTS idx_agent_runs_list;
-        CREATE INDEX IF NOT EXISTS idx_agent_runs_list
-            ON agent_runs(is_archived, is_pinned DESC, updated_at DESC);
 
         CREATE TABLE IF NOT EXISTS run_analysis (
             run_id TEXT PRIMARY KEY,
@@ -532,16 +529,35 @@ def init_host_state_db(conn: sqlite3.Connection) -> None:
         conn.execute("ALTER TABLE vault_entries_new RENAME TO vault_entries")
     conn.execute("CREATE INDEX IF NOT EXISTS idx_vault_entries_site ON vault_entries(site, updated_at DESC)")
     conn.execute("CREATE INDEX IF NOT EXISTS idx_vault_entries_updated ON vault_entries(updated_at DESC)")
+    desired_runs_list_sql = (
+        "CREATE INDEX idx_agent_runs_list ON agent_runs(is_archived, is_pinned DESC, updated_at DESC)"
+    )
+    existing_runs_list = conn.execute(
+        "SELECT sql FROM sqlite_master WHERE type = 'index' AND name = 'idx_agent_runs_list'"
+    ).fetchone()
+    existing_runs_list_sql = (
+        " ".join(str(existing_runs_list[0] or "").split()) if existing_runs_list else ""
+    )
+    if existing_runs_list_sql and existing_runs_list_sql.lower() != desired_runs_list_sql.lower():
+        conn.execute("DROP INDEX IF EXISTS idx_agent_runs_list")
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_agent_runs_list ON agent_runs(is_archived, is_pinned DESC, updated_at DESC)"
+    )
     conn.execute("CREATE INDEX IF NOT EXISTS idx_agent_runs_folder ON agent_runs(folder_id, is_archived)")
     conn.execute("CREATE INDEX IF NOT EXISTS idx_agent_runs_status ON agent_runs(is_archived, status, updated_at DESC)")
     conn.execute("CREATE INDEX IF NOT EXISTS idx_agent_runs_updated ON agent_runs(updated_at DESC)")
     conn.execute("CREATE INDEX IF NOT EXISTS idx_agent_runs_created ON agent_runs(created_at DESC)")
     conn.execute("CREATE INDEX IF NOT EXISTS idx_mail_accounts_source_synced ON mail_accounts(source, synced_at DESC, email ASC)")
     conn.execute("CREATE INDEX IF NOT EXISTS idx_mail_accounts_synced ON mail_accounts(synced_at DESC, email ASC)")
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_mail_leases_status_leased ON mail_leases(status, leased_at DESC)")
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_watchdog_events_run_ts ON watchdog_events(run_id, ts DESC)")
     conn.execute("CREATE INDEX IF NOT EXISTS idx_approval_proposals_status_upd ON approval_proposals(status, updated_at DESC, created_at DESC)")
     conn.execute("CREATE INDEX IF NOT EXISTS idx_approval_proposals_target ON approval_proposals(target_id)")
     conn.execute("CREATE INDEX IF NOT EXISTS idx_approval_proposals_run_kind_status ON approval_proposals(run_id, kind, status)")
     conn.execute("CREATE INDEX IF NOT EXISTS idx_research_documents_updated ON research_documents(updated_at DESC)")
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_research_documents_site_norm ON research_documents(LOWER(TRIM(site)), updated_at DESC)")
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_browser_profiles_site_lower ON browser_profiles(LOWER(site), updated_at DESC)")
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_site_resource_stats_kind_site_lower ON site_resource_stats(kind, LOWER(site))")
     conn.execute("CREATE INDEX IF NOT EXISTS idx_source_scripts_updated ON source_scripts(updated_at DESC)")
     conn.execute("CREATE INDEX IF NOT EXISTS idx_proxy_entries_status_used ON proxy_entries(status, last_used_at ASC)")
     conn.execute("CREATE INDEX IF NOT EXISTS idx_proxy_entries_created ON proxy_entries(created_at DESC)")

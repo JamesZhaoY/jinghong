@@ -35,7 +35,7 @@ import {
 } from "@/components/ui/primitives";
 import { Dialog, useConfirm } from "@/components/ui/Dialog";
 import { toast } from "@/stores/toast";
-import { fmtDay, fmtRelative, fmtTime } from "@/lib/format";
+import { copyText, fmtDay, fmtRelative, fmtTime } from "@/lib/format";
 import {
   batchDeleteAccounts,
   createDomainAddress,
@@ -228,15 +228,6 @@ function providerStatus(p: DomainMailProvider): { tone: "ok" | "warn" | "err" | 
     };
   }
   return { tone: "warn", text: tr("待测试") };
-}
-
-async function copyText(text: string): Promise<boolean> {
-  try {
-    await navigator.clipboard.writeText(text);
-    return true;
-  } catch {
-    return false;
-  }
 }
 
 function MessageCard({ msg }: { msg: MailMessage }) {

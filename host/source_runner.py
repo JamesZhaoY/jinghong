@@ -55,6 +55,9 @@ class ActiveSourceExecution:
     outputs: list[dict[str, Any]] = field(default_factory=list)
     saved_credentials_count: int = 0
     secret_values: list[str] = field(default_factory=list)
+    secret_version: int = 0
+    _scrub_cache: tuple[tuple[int, int, str], re.Pattern[str] | None, dict[str, str], int, bool] | None = None
+    _clean_log_key: tuple[int, int, str] | None = None
     slot_id: int = 0
     proxy_url: str = ""
     geo_profile: dict[str, Any] = field(default_factory=dict)
@@ -140,6 +143,17 @@ class SourceExecutionRunner:
             log_exception(f"SourceExecutionRunner._broadcast:{event}", exc)
 
     @staticmethod
+    def _secret_cache_key(sess: ActiveSourceExecution) -> tuple[int, int, str]:
+        return (sess.secret_version, len(sess.secret_values), sess.exec_token)
+
+    @staticmethod
+    def _register_secret(sess: ActiveSourceExecution, value: str, *, min_len: int = 4) -> None:
+        clean = str(value or "")
+        if len(clean) >= min_len and clean not in sess.secret_values:
+            sess.secret_values.append(clean)
+            sess.secret_version += 1
+
+    @staticmethod
     def _scrub_pairs(sess: ActiveSourceExecution) -> list[tuple[str, str]]:
         seen: dict[str, str] = {}
         if sess.exec_token:
@@ -149,19 +163,60 @@ class SourceExecutionRunner:
                 seen[sec] = "***"
         return sorted(seen.items(), key=lambda item: len(item[0]), reverse=True)
 
+    @classmethod
+    def _get_scrub_spec(
+        cls, sess: ActiveSourceExecution
+    ) -> tuple[tuple[int, int, str], re.Pattern[str] | None, dict[str, str], int, bool]:
+        cache_key = cls._secret_cache_key(sess)
+        cached = sess._scrub_cache
+        if cached is not None and cached[0] == cache_key:
+            return cached
+        pairs = cls._scrub_pairs(sess)
+        if not pairs:
+            spec: tuple[tuple[int, int, str], re.Pattern[str] | None, dict[str, str], int, bool] = (
+                cache_key,
+                None,
+                {},
+                0,
+                True,
+            )
+        else:
+            pat = re.compile("|".join(re.escape(needle) for needle, _ in pairs))
+            repl_map = dict(pairs)
+            max_len = len(pairs[0][0])
+            no_nl = all("\n" not in needle for needle, _ in pairs)
+            spec = (cache_key, pat, repl_map, max_len, no_nl)
+        sess._scrub_cache = spec
+        return spec
+
     def _scrub_text(self, sess: ActiveSourceExecution, text: str) -> str:
         if not text:
             return text
-        pairs = self._scrub_pairs(sess)
-        if not pairs:
+        _, pat, repl_map, _, _ = self._get_scrub_spec(sess)
+        if pat is None:
             return text
-        pat = re.compile("|".join(re.escape(needle) for needle, _ in pairs))
-        repl_map = dict(pairs)
         return pat.sub(lambda m: repl_map[m.group(0)], text)
+
+    def _get_full_scrubbed_log(self, sess: ActiveSourceExecution) -> str:
+        """Return full log text, skipping a 512KB re-scrub unless `secret_version` changed."""
+        if not sess.log_parts:
+            sess._clean_log_key = self._secret_cache_key(sess)
+            return ""
+        cache_key, pat, repl_map, _, _ = self._get_scrub_spec(sess)
+        joined = "".join(sess.log_parts)
+        if sess._clean_log_key == cache_key:
+            return joined
+        scrubbed = pat.sub(lambda m: repl_map[m.group(0)], joined) if pat is not None else joined
+        sess.log_parts = [scrubbed]
+        sess.log_chars = len(scrubbed)
+        sess._clean_log_key = cache_key
+        return scrubbed
 
     def _emit_scrubbed_log(self, sess: ActiveSourceExecution, stream: str, safe_text: str) -> None:
         if not safe_text:
             return
+        if not sess.log_parts:
+            sess._clean_log_key = self._secret_cache_key(sess)
         sess.log_seq += 1
         remaining = _MAX_LIVE_LOG_CHARS - sess.log_chars
         if remaining > 0:
@@ -186,22 +241,18 @@ class SourceExecutionRunner:
         if stream == "system":
             self._emit_scrubbed_log(sess, stream, self._scrub_text(sess, text))
             return
-        pairs = self._scrub_pairs(sess)
-        if not pairs:
+        _, pat, repl_map, max_len, no_nl = self._get_scrub_spec(sess)
+        if pat is None:
             buf = sess.scrub_buffers.pop(stream, "") + text
             self._emit_scrubbed_log(sess, stream, buf)
             return
         buf = sess.scrub_buffers.get(stream, "") + text
-        max_len = len(pairs[0][0])
         holdback = max(0, max_len - 1)
-        no_nl = all("\n" not in needle for needle, _ in pairs)
         nl_cut = (buf.rfind("\n") + 1) if (no_nl and "\n" in buf) else 0
         safe_cut = max(nl_cut, len(buf) - holdback)
         if safe_cut <= 0:
             sess.scrub_buffers[stream] = buf
             return
-        pat = re.compile("|".join(re.escape(needle) for needle, _ in pairs))
-        repl_map = dict(pairs)
         emitted: list[str] = []
         pos = 0
         for m in pat.finditer(buf):
@@ -318,7 +369,7 @@ class SourceExecutionRunner:
             "outputs_count": len(sess.outputs),
             "outputs": list(sess.outputs),
             "saved_credentials_count": sess.saved_credentials_count,
-            "log_text": self._scrub_text(sess, "".join(sess.log_parts)),
+            "log_text": self._get_full_scrubbed_log(sess),
             "log_seq": sess.log_seq,
             "started_at": sess.started_at,
             "ended_at": sess.ended_at,
@@ -535,7 +586,7 @@ class SourceExecutionRunner:
                     exec_id,
                     status=sess.status,
                     exit_code=-1,
-                    log_text=self._scrub_text(sess, "".join(sess.log_parts)),
+                    log_text=self._get_full_scrubbed_log(sess),
                     duration_ms=0.0,
                     error_message=sess.error_message,
                 )
@@ -567,7 +618,7 @@ class SourceExecutionRunner:
             except BaseException:
                 pass
             self._append_log(sess, "system", "[jinghong] 执行在启动阶段已被停止。\n")
-            full_scrubbed = self._scrub_text(sess, "".join(sess.log_parts))
+            full_scrubbed = self._get_full_scrubbed_log(sess)
             self.store.finish_source_execution(
                 exec_id,
                 status="stopped",
@@ -628,7 +679,7 @@ class SourceExecutionRunner:
         assert record is not None
         record["proxy_exit_ip"] = str(sess.geo_profile.get("ip") or "")
         record["proxy_country"] = str(sess.geo_profile.get("country_code") or "")
-        record["log_text"] = self._scrub_text(sess, "".join(sess.log_parts))
+        record["log_text"] = self._get_full_scrubbed_log(sess)
         record["log_seq"] = sess.log_seq
 
         sess.stream_task = asyncio.create_task(self._consume_sandbox_stream(sess))
@@ -673,7 +724,7 @@ class SourceExecutionRunner:
                                 flush_fn = getattr(self.store, "update_source_execution_log", None)
                                 if callable(flush_fn):
                                     try:
-                                        snapshot_log = self._scrub_text(sess, "".join(sess.log_parts))
+                                        snapshot_log = self._get_full_scrubbed_log(sess)
                                         await asyncio.to_thread(flush_fn, sess.exec_id, snapshot_log)
                                     except Exception:
                                         pass
@@ -737,7 +788,7 @@ class SourceExecutionRunner:
                     )
                 except Exception:
                     pass
-                full_scrubbed_log = self._scrub_text(sess, "".join(sess.log_parts))
+                full_scrubbed_log = self._get_full_scrubbed_log(sess)
                 if sess.status != "running":
                     mark_unknown = getattr(self.store, "mark_run_reserved_usages_unknown", None)
                     if callable(mark_unknown):
@@ -1053,14 +1104,12 @@ class SourceExecutionRunner:
             if not matched_entry:
                 raise PermissionError("未在本次已授权的保险库条目中找到目标凭据")
             sec_plain = str(matched_entry.get("secret") or "")
-            if len(sec_plain) >= 4 and sec_plain not in sess.secret_values:
-                sess.secret_values.append(sec_plain)
+            self._register_secret(sess, sec_plain, min_len=4)
             card_sec = matched_entry.get("card_secret")
             if isinstance(card_sec, dict):
                 for ck in ("card_number", "card_number_formatted", "cvv"):
                     cval = str(card_sec.get(ck) or "").strip()
-                    if len(cval) >= 3 and cval not in sess.secret_values:
-                        sess.secret_values.append(cval)
+                    self._register_secret(sess, cval, min_len=3)
             self.store.log_audit(
                 "vault",
                 "source_exec_read",
@@ -1087,8 +1136,7 @@ class SourceExecutionRunner:
             sec_val = str(payload.get("secret") or "").strip()
             if not sec_val:
                 raise ValueError("凭据 secret 不能为空")
-            if len(sec_val) >= 4 and sec_val not in sess.secret_values:
-                sess.secret_values.append(sec_val)
+            self._register_secret(sess, sec_val, min_len=4)
             site_val = str(payload.get("site") or sess.site or "general").strip()[:120] or "general"
             kind_val = str(payload.get("kind") or "account").strip().lower()
             if kind_val not in ("account", "api_key", "token", "cookie", "totp"):

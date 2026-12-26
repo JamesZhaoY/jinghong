@@ -15,6 +15,7 @@ export interface SystemStatusSnapshot {
 interface SystemStatusStore {
   status: SystemStatusSnapshot;
   pendingProposals: number;
+  pendingProposalsFetchedAt: number;
   refreshStatus: () => Promise<void>;
   refreshProposals: () => Promise<void>;
   setPendingProposals: (count: number) => void;
@@ -36,6 +37,7 @@ let proposalsInflight: Promise<void> | null = null;
 export const useSystemStatusStore = create<SystemStatusStore>((set) => ({
   status: initialStatus,
   pendingProposals: 0,
+  pendingProposalsFetchedAt: 0,
   refreshStatus: async () => {
     if (statusInflight) return statusInflight;
     statusInflight = get<Record<string, unknown>>("/api/system/status")
@@ -67,7 +69,10 @@ export const useSystemStatusStore = create<SystemStatusStore>((set) => ({
     if (proposalsInflight) return proposalsInflight;
     proposalsInflight = get<{ pending?: number; count?: number }>("/api/proposals/count")
       .then((data) => {
-        set({ pendingProposals: Number(data.pending ?? data.count ?? 0) });
+        set({
+          pendingProposals: Number(data.pending ?? data.count ?? 0),
+          pendingProposalsFetchedAt: Date.now(),
+        });
       })
       .catch(() => {
         /* 徽标静默不阻塞 */
@@ -79,7 +84,7 @@ export const useSystemStatusStore = create<SystemStatusStore>((set) => ({
   },
   setPendingProposals: (count) => {
     const clean = Math.max(0, Number(count) || 0);
-    set({ pendingProposals: clean });
+    set({ pendingProposals: clean, pendingProposalsFetchedAt: Date.now() });
   },
 }));
 

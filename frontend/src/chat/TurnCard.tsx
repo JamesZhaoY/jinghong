@@ -11,13 +11,15 @@ import { MiniBrowserCard } from "./MiniBrowserCard";
 import { ReferenceCard } from "./ReferenceCard";
 import { ProposalCard } from "./ProposalCard";
 import { ReasoningChain } from "./ReasoningChain";
-import { ProcessTimeline, partitionTurnSteps } from "./ProcessTimeline";
+import { ProcessTimeline, usePartitionedSteps } from "./ProcessTimeline";
 import { WorkflowPlanCard } from "./WorkflowPlanCard";
 import { DeliverySummaryCard } from "./DeliverySummaryCard";
 import { useEvents } from "@/stores/events";
 import { useUi } from "@/stores/ui";
-import type { ChatAttachment, ChatReference } from "@/lib/types";
+import type { ChatAttachment, ChatReference, TurnStep } from "@/lib/types";
 import type { TurnView } from "./eventsView";
+
+const EMPTY_TURN_STEPS: TurnStep[] = [];
 
 function fmtAttachmentSize(bytes: number): string {
   if (!bytes || bytes < 1024) return `${Math.max(0, bytes)}B`;
@@ -309,11 +311,11 @@ export const TurnCard = memo(function TurnCard({
   }
 
   const isLive = Boolean(activity) || waiting;
-  const steps = turn.steps ?? [];
+  const steps = turn.steps ?? EMPTY_TURN_STEPS;
   const hasSteps = steps.length > 0;
-  const { processSteps, finalText } = hasSteps
-    ? partitionTurnSteps(steps, isLive)
-    : { processSteps: [], finalText: turn.text };
+  const partitioned = usePartitionedSteps(steps, isLive);
+  const processSteps = partitioned.processSteps;
+  const finalText = hasSteps ? partitioned.finalText : turn.text;
   const lastStep = steps[steps.length - 1];
   const isStreamingReasoning = Boolean(activity && lastStep?.reasoningStreaming);
   const statusBadge = activity

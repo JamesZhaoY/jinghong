@@ -15,6 +15,7 @@ driver reads only what those iframes expose (instruction text, tile boxes, check
 
 from __future__ import annotations
 
+import asyncio
 import base64
 import json
 import re
@@ -147,9 +148,52 @@ def _write_json(path: Path, payload: Any) -> None:
     tmp.replace(path)
 
 
-async def _first_visible(locator: Locator, timeout_ms: int = 1200) -> bool:
+def _page_frame_state(page: Page, selector: str) -> tuple[bool, bool]:
+    """Return `(has_frames_api, has_matching_frame_url)` purely from in-memory `page.frames`."""
+    frames = getattr(page, "frames", None)
+    if not frames:
+        return False, False
+    markers = _SELECTOR_URL_MARKERS.get(selector, ())
+    if not markers:
+        return True, False
+    main_frame = getattr(page, "main_frame", None)
+    for fr in list(frames):
+        try:
+            if main_frame is not None and fr == main_frame:
+                continue
+        except Exception:
+            pass
+        furl = str(getattr(fr, "url", "") or "")
+        if any(marker in furl for marker in markers):
+            return True, True
+    return True, False
+
+
+async def _first_visible(locator: Locator, timeout_ms: int = 350, *, wait_if_present: bool = True) -> bool:
+    """Instant 0ms DOM check first; only use short bounded wait when element exists and is mid-paint."""
+    has_count = hasattr(locator, "count")
+    if has_count:
+        try:
+            if not await locator.count():
+                return False
+        except Exception:
+            return False
+    target = getattr(locator, "first", locator)
+    if hasattr(target, "is_visible"):
+        try:
+            if await target.is_visible():
+                return True
+        except Exception:
+            pass
+        if not wait_if_present or timeout_ms <= 0:
+            return False
+    elif not has_count:
+        # Minimal mock locator exposing only wait_for()
+        pass
+    elif not wait_if_present or timeout_ms <= 0:
+        return False
     try:
-        await locator.first.wait_for(state="visible", timeout=timeout_ms)
+        await target.wait_for(state="visible", timeout=max(1, int(timeout_ms)))
         return True
     except Exception:
         return False
@@ -194,20 +238,29 @@ async def _closed_shadow_frame(page: Page, selector: str, nth: int = 0) -> tuple
 
 
 async def _frame_handle(page: Page, selector: str, nth: int = 0) -> Any:
+    has_frames_api, has_matching_frame = _page_frame_state(page, selector)
     loc = page.locator(selector).nth(max(0, nth))
-    if await _first_visible(loc):
+    # Only allow short bounded wait if matching frame URL already exists (or mock lacks page.frames).
+    allow_wait = (not has_frames_api) or has_matching_frame
+    if await _first_visible(loc, timeout_ms=300 if allow_wait else 0, wait_if_present=allow_wait):
         return loc
-    found = await _closed_shadow_frame(page, selector, nth)
-    return found[1] if found else None
+    if has_matching_frame:
+        found = await _closed_shadow_frame(page, selector, nth)
+        return found[1] if found else None
+    return None
 
 
 async def _frame_locator(page: Page, selector: str) -> Any:
     """Frame/FrameLocator scoped to the first matching verification iframe, or None."""
+    has_frames_api, has_matching_frame = _page_frame_state(page, selector)
+    allow_wait = (not has_frames_api) or has_matching_frame
     if hasattr(page, "frame_locator"):
-        if await _first_visible(page.locator(selector)):
+        if await _first_visible(page.locator(selector), timeout_ms=300 if allow_wait else 0, wait_if_present=allow_wait):
             return page.frame_locator(selector).first
-    found = await _closed_shadow_frame(page, selector)
-    return found[0] if found else None
+    if has_matching_frame:
+        found = await _closed_shadow_frame(page, selector)
+        return found[0] if found else None
+    return None
 
 
 async def _read_text(frame: Any, selectors: tuple[str, ...]) -> str:
@@ -223,12 +276,80 @@ async def _read_text(frame: Any, selectors: tuple[str, ...]) -> str:
     return ""
 
 
-async def _tile_boxes(frame: Any) -> list[dict[str, Any]]:
-    """Bounding boxes of the challenge tiles, in DOM order (row-major for both 3x3 and 4x4)."""
+_TILE_BOXES_JS = """(els) => els.map((el, index) => {
+    const r = el.getBoundingClientRect();
+    const cls = String(el.getAttribute('class') || '');
+    const loading = Boolean(el.querySelector('.rc-image-tile-loading, .rc-image-tile-target-loading'));
+    return {
+        index,
+        x: r.x,
+        y: r.y,
+        w: r.width,
+        h: r.height,
+        selected: cls.includes('rc-imageselect-tileselected'),
+        loading,
+    };
+})"""
+
+
+async def _tile_boxes(frame: Any, *, frame_box: dict[str, Any] | None = None) -> list[dict[str, Any]]:
+    """Bounding boxes of the challenge tiles, in DOM order (row-major for both 3x3 and 4x4).
+
+    Uses a single `evaluate_all()` RPC per matched selector when `frame_box` is available so
+    click coordinates remain pixel-accurate in viewport space; falls back to per-cell
+    `cell.bounding_box()` whenever `frame_box` cannot be resolved.
+    """
+    has_frame_box = isinstance(frame_box, dict)
+    offset_x = float(frame_box.get("x", 0.0)) if has_frame_box else 0.0
+    offset_y = float(frame_box.get("y", 0.0)) if has_frame_box else 0.0
+    if not has_frame_box and hasattr(frame, "frame_element"):
+        try:
+            fel = await frame.frame_element()
+            fbox = await fel.bounding_box()
+            if isinstance(fbox, dict):
+                offset_x = float(fbox.get("x", 0.0))
+                offset_y = float(fbox.get("y", 0.0))
+                has_frame_box = True
+        except Exception:
+            pass
+
     boxes: list[dict[str, Any]] = []
     for sel in (".rc-imageselect-tile", "td.rc-imageselect-tile", "#rc-imageselect-target td"):
         try:
             locator = frame.locator(sel)
+        except Exception:
+            continue
+
+        if has_frame_box and hasattr(locator, "evaluate_all"):
+            try:
+                raw_tiles = await locator.evaluate_all(_TILE_BOXES_JS)
+            except Exception:
+                raw_tiles = None
+            if isinstance(raw_tiles, list) and raw_tiles:
+                for item in raw_tiles:
+                    if not isinstance(item, dict):
+                        continue
+                    w = float(item.get("w") or 0.0)
+                    h = float(item.get("h") or 0.0)
+                    if w <= 0.0 or h <= 0.0:
+                        continue
+                    boxes.append(
+                        {
+                            "index": int(item.get("index", len(boxes))),
+                            "x": round(offset_x + float(item.get("x") or 0.0)),
+                            "y": round(offset_y + float(item.get("y") or 0.0)),
+                            "w": round(w),
+                            "h": round(h),
+                            "selected": bool(item.get("selected")),
+                            "loading": bool(item.get("loading")),
+                        }
+                    )
+                if boxes:
+                    break
+            continue
+
+        # Fallback for mock locators that do not implement evaluate_all()
+        try:
             count = await locator.count()
         except Exception:
             continue
@@ -273,21 +394,28 @@ async def _tile_boxes(frame: Any) -> list[dict[str, Any]]:
     return boxes
 
 
-async def _grid_shot(page: Page, frame_handle: Locator | None, dest: Path) -> dict[str, Any]:
+async def _grid_shot(
+    page: Page,
+    frame_handle: Locator | None,
+    dest: Path,
+    *,
+    frame_box: dict[str, Any] | None = None,
+) -> dict[str, Any]:
     """Screenshot just the challenge frame when we can clip to it, else the whole viewport."""
     clip = None
-    if frame_handle is not None:
+    box = frame_box
+    if box is None and frame_handle is not None:
         try:
             box = await frame_handle.bounding_box()
-            if box and box["width"] > 40 and box["height"] > 40:
-                clip = {
-                    "x": max(0, box["x"]),
-                    "y": max(0, box["y"]),
-                    "width": box["width"],
-                    "height": box["height"],
-                }
         except Exception:
-            clip = None
+            box = None
+    if isinstance(box, dict) and box.get("width", 0) > 40 and box.get("height", 0) > 40:
+        clip = {
+            "x": max(0, box["x"]),
+            "y": max(0, box["y"]),
+            "width": box["width"],
+            "height": box["height"],
+        }
     try:
         raw = await page.screenshot(type="jpeg", quality=max(60, 82), clip=clip, animations="disabled")
     except Exception:
@@ -340,15 +468,25 @@ def sitekey_from_src(src: str, kind: str = "") -> str:
     return ""
 
 
-async def _probe_sitekey(page: Page, selector: str, kind: str = "") -> str:
-    selectors = [selector] if selector else []
+async def _probe_sitekey(page: Page, selector: str, kind: str = "", *, handle: Any = None) -> str:
+    if handle is not None:
+        try:
+            src = await handle.get_attribute("src")
+            key = sitekey_from_src(src or "", kind)
+            if key:
+                return key
+        except Exception:
+            pass
+    selectors: list[str] = []
+    if selector and handle is None:
+        selectors.append(selector)
     if selector == BFRAME_SELECTOR:
         selectors.append(ANCHOR_SELECTOR)
     for sel in selectors:
-        handle = await _frame_handle(page, sel)
-        if handle is not None:
+        h = await _frame_handle(page, sel)
+        if h is not None:
             try:
-                src = await handle.get_attribute("src")
+                src = await h.get_attribute("src")
                 key = sitekey_from_src(src or "", kind)
                 if key:
                     return key
@@ -397,35 +535,54 @@ async def _widget_present_hint(page: Page, kind: str = "") -> bool:
         return False
 
 
-async def probe(page: Page, session_id: str, *, level: int = 1) -> dict[str, Any]:
-    """Describe the current verification state without touching it."""
-    directory = _session_dir(session_id)
-    state: dict[str, Any] = {
-        "ok": True,
-        "ts": time.time(),
-        "url": page.url,
-        "kind": "none",
-        "instruction": "",
-        "tiles": [],
-        "frame": None,
-        "sitekey": "",
-    }
+_WIDGET_CONTAINER_HINT_SELECTOR = (
+    "iframe[src*='recaptcha'], .g-recaptcha, #g-recaptcha-response, "
+    "iframe[src*='hcaptcha'], .h-captcha, .cf-turnstile, input[name='cf-turnstile-response']"
+)
 
+
+async def _has_widget_container_hint(page: Page) -> bool:
+    try:
+        return (await page.locator(_WIDGET_CONTAINER_HINT_SELECTOR).count()) > 0
+    except Exception:
+        return False
+
+
+async def _probe_visible_iframes(
+    page: Page,
+    directory: Path,
+    state: dict[str, Any],
+    *,
+    level: int,
+    include_shot: bool,
+    force_shot: bool,
+) -> dict[str, Any] | None:
     bframe = await _frame_locator(page, BFRAME_SELECTOR)
     if bframe is not None:
         handle = await _frame_handle(page, BFRAME_SELECTOR)
+        frame_box = None
+        if handle is not None:
+            try:
+                frame_box = await handle.bounding_box()
+            except Exception:
+                frame_box = None
         instruction = await _read_text(bframe, INSTRUCTION_SELECTORS)
-        tiles = await _tile_boxes(bframe)
-        shot = await _grid_shot(page, handle, directory / f"grid-{level}.jpg")
-        has_audio = await _first_visible(bframe.locator("#recaptcha-audio-button"), 400)
+        tiles = await _tile_boxes(bframe, frame_box=frame_box)
+        kind = "recaptcha_grid" if tiles else "recaptcha_challenge"
+        shot = (
+            await _grid_shot(page, handle, directory / f"grid-{level}.jpg", frame_box=frame_box)
+            if ((include_shot and kind == "recaptcha_grid") or force_shot)
+            else None
+        )
+        has_audio = await _first_visible(bframe.locator("#recaptcha-audio-button"), 150, wait_if_present=False)
         state.update(
             {
-                "kind": "recaptcha_grid" if tiles else "recaptcha_challenge",
+                "kind": kind,
                 "instruction": instruction,
                 "tiles": tiles,
                 "grid": f"{len(tiles)} tiles" if tiles else "",
                 "audio_available": has_audio,
-                "sitekey": await _probe_sitekey(page, BFRAME_SELECTOR, "recaptcha"),
+                "sitekey": await _probe_sitekey(page, BFRAME_SELECTOR, "recaptcha", handle=handle),
                 "shot": shot,
             }
         )
@@ -450,8 +607,12 @@ async def probe(page: Page, session_id: str, *, level: int = 1) -> dict[str, Any
                     "instruction": instruction,
                     "frame": {k: round(v) for k, v in fbox.items()},
                     "widget_frame": {k: round(v) for k, v in fbox.items()},
-                    "sitekey": await _probe_sitekey(page, HCAPTCHA_SELECTOR, "hcaptcha"),
-                    "shot": await _grid_shot(page, fel, directory / f"frame-{level}.jpg"),
+                    "sitekey": await _probe_sitekey(page, HCAPTCHA_SELECTOR, "hcaptcha", handle=fel),
+                    "shot": (
+                        await _grid_shot(page, fel, directory / f"frame-{level}.jpg", frame_box=fbox)
+                        if force_shot
+                        else None
+                    ),
                 }
             )
             return state
@@ -506,14 +667,64 @@ async def probe(page: Page, session_id: str, *, level: int = 1) -> dict[str, Any
                 "widget_frame": {k: round(v) for k, v in effective_box.items()} if effective_box else None,
                 "response_filled": response_filled,
                 "checked": checked,
-                "sitekey": await _probe_sitekey(page, selector, kind),
-                "shot": await _grid_shot(page, handle, directory / f"frame-{level}.jpg"),
+                "sitekey": await _probe_sitekey(page, selector, kind, handle=handle),
+                "shot": (
+                    await _grid_shot(page, handle, directory / f"frame-{level}.jpg", frame_box=box)
+                    if force_shot
+                    else None
+                ),
             }
         )
         if response_filled or checked:
             state["solved_hint"] = True
         state["widget_present_hint"] = True
         return state
+    return None
+
+
+async def probe(
+    page: Page,
+    session_id: str,
+    *,
+    level: int = 1,
+    include_shot: bool = True,
+    force_shot: bool = False,
+) -> dict[str, Any]:
+    """Describe the current verification state without touching it."""
+    directory = _session_dir(session_id)
+    state: dict[str, Any] = {
+        "ok": True,
+        "ts": time.time(),
+        "url": page.url,
+        "kind": "none",
+        "instruction": "",
+        "tiles": [],
+        "frame": None,
+        "sitekey": "",
+        "shot": None,
+    }
+
+    found_iframe = await _probe_visible_iframes(
+        page, directory, state, level=level, include_shot=include_shot, force_shot=force_shot
+    )
+    if found_iframe is not None:
+        return found_iframe
+
+    # On initial probe (level == 1), if no iframe is visible yet but a widget container hint
+    # exists in the DOM (and no token is already filled), poll briefly (up to 600ms, every 150ms)
+    # so lazily mounted verification iframes are not missed as `kind="none"`.
+    if level == 1 and not await _any_response_filled(page) and await _has_widget_container_hint(page):
+        deadline = time.monotonic() + 0.6
+        while time.monotonic() < deadline:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            await asyncio.sleep(min(0.15, remaining))
+            found_iframe = await _probe_visible_iframes(
+                page, directory, state, level=level, include_shot=include_shot, force_shot=force_shot
+            )
+            if found_iframe is not None:
+                return found_iframe
 
     # Closed-shadow widgets may still be detected by frame URL when their bounding box
     # changed mid-flight, or the page has a bare container with token field.
@@ -536,7 +747,8 @@ async def probe(page: Page, session_id: str, *, level: int = 1) -> dict[str, Any
 
     state["widget_present_hint"] = await _widget_present_hint(page, "none")
     state["sitekey"] = await _probe_sitekey(page, "", "none")
-    state["shot"] = await _grid_shot(page, None, directory / f"page-{level}.jpg")
+    if force_shot:
+        state["shot"] = await _grid_shot(page, None, directory / f"page-{level}.jpg")
     return state
 
 
@@ -805,6 +1017,98 @@ async def _inject_token(page: Page, kind: str, token: str, callback_name: str = 
     }
 
 
+async def _any_response_filled(page: Page) -> bool:
+    for kind in ("recaptcha", "turnstile", "hcaptcha"):
+        if await _page_response_filled(page, kind):
+            return True
+    return False
+
+
+async def _bframe_loading_state(page: Page) -> tuple[bool, bool]:
+    """Return `(has_bframe, any_tile_loading)` with instant 0ms checks."""
+    bframe = await _frame_locator(page, BFRAME_SELECTOR)
+    if bframe is None:
+        return False, False
+    try:
+        loc = bframe.locator(".rc-image-tile-loading, .rc-image-tile-target-loading")
+        if hasattr(loc, "count"):
+            return True, (await loc.count()) > 0
+    except Exception:
+        pass
+    return True, False
+
+
+async def _smart_wait(page: Page, ms: int, *, prev_action: str = "") -> None:
+    """Poll DOM readiness every ~150ms capped at `ms` instead of blind fixed sleeps."""
+    total_sec = max(0.05, min(int(ms), 8000) / 1000.0)
+    deadline = time.monotonic() + total_sec
+    poll_sec = 0.15
+    min_settle_sec = min(total_sec, 0.25)
+    start = time.monotonic()
+    saw_loading = False
+
+    while True:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            break
+        await asyncio.sleep(min(poll_sec, remaining))
+        elapsed = time.monotonic() - start
+        if elapsed < min_settle_sec:
+            continue
+        try:
+            if await _any_response_filled(page):
+                break
+            if prev_action == "click_tile":
+                has_bf, is_loading = await _bframe_loading_state(page)
+                if not has_bf:
+                    break
+                if is_loading:
+                    saw_loading = True
+                elif saw_loading:
+                    break
+            elif prev_action == "click_submit":
+                has_bf, _ = await _bframe_loading_state(page)
+                if not has_bf:
+                    break
+            elif prev_action == "click_anchor":
+                bframe = await _frame_locator(page, BFRAME_SELECTOR)
+                if bframe is not None:
+                    tile_cnt = 0
+                    try:
+                        tloc = bframe.locator(".rc-imageselect-tile")
+                        if hasattr(tloc, "count"):
+                            tile_cnt = int(await tloc.count() or 0)
+                    except Exception:
+                        tile_cnt = 0
+                    if tile_cnt > 0:
+                        break
+                    if await _read_text(bframe, INSTRUCTION_SELECTORS):
+                        break
+            elif prev_action == "click_hcaptcha":
+                for fr in list(getattr(page, "frames", None) or []):
+                    furl = str(getattr(fr, "url", "") or "")
+                    if "hcaptcha.com" not in furl or "frame=challenge" not in furl:
+                        continue
+                    try:
+                        fel = await fr.frame_element()
+                        if not await fel.is_visible():
+                            continue
+                        fbox = await fel.bounding_box()
+                        if fbox and fbox.get("width", 0) >= 200 and fbox.get("height", 0) >= 150:
+                            return
+                    except Exception:
+                        continue
+            elif prev_action == "":
+                has_bf, is_loading = await _bframe_loading_state(page)
+                if has_bf:
+                    if is_loading:
+                        saw_loading = True
+                    elif saw_loading:
+                        break
+        except Exception:
+            continue
+
+
 async def apply(
     page: Page,
     session_id: str,
@@ -812,10 +1116,13 @@ async def apply(
     *,
     level: int = 1,
     internal_token_injection: bool = False,
+    include_shot: bool = True,
+    force_shot: bool = False,
 ) -> dict[str, Any]:
     """Execute one validated command batch, then photograph the result for verification."""
     directory = _session_dir(session_id)
     executed: list[dict[str, Any]] = []
+    prev_action = ""
     for cmd in _validate(commands, allow_token_injection=internal_token_injection):
         action = cmd["action"]
         try:
@@ -849,7 +1156,10 @@ async def apply(
             elif action == "press_key":
                 await page.keyboard.press(cmd["key"])
             elif action == "wait":
-                await page.wait_for_timeout(int(cmd["ms"]))
+                await _smart_wait(page, int(cmd["ms"]), prev_action=prev_action)
+                executed.append({"action": action, "ok": True})
+                prev_action = action
+                continue
             elif action == "inject_token":
                 executed.append(
                     {
@@ -858,22 +1168,44 @@ async def apply(
                         **await _inject_token(page, cmd["kind"], cmd["token"], cmd.get("callback_name", "")),
                     }
                 )
-                await page.wait_for_timeout(180)
+                prev_action = action
+                await asyncio.sleep(0.18)
                 continue
             executed.append({"action": action, "ok": True})
+            prev_action = action
         except Exception as exc:
             executed.append({"action": action, "ok": False, "error": str(exc)[:300]})
             break
-        await page.wait_for_timeout(180)
+        await asyncio.sleep(0.18)
 
-    state = await probe(page, session_id, level=level + 1)
+    state = await probe(
+        page,
+        session_id,
+        level=level + 1,
+        include_shot=include_shot,
+        force_shot=force_shot,
+    )
+    shot_obj = state.get("shot")
     result = {
         "ok": all(item["ok"] for item in executed),
         "executed": executed,
         "state": {k: v for k, v in state.items() if k != "shot"},
-        "shot": state.get("shot"),
+        "shot": shot_obj,
     }
-    _write_json(directory / "result.json", result)
+    persisted_shot = (
+        {k: v for k, v in shot_obj.items() if k != "image_b64"}
+        if isinstance(shot_obj, dict)
+        else None
+    )
+    _write_json(
+        directory / "result.json",
+        {
+            "ok": result["ok"],
+            "executed": result["executed"],
+            "state": result["state"],
+            "shot": persisted_shot,
+        },
+    )
     return result
 
 

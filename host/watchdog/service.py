@@ -31,6 +31,7 @@ _PROXY_AUTH_RE = re.compile(r"//([^:/\s]+):([^@/\s]+)@")
 _SENSITIVE_COOKIE_NAME_RE = re.compile(
     r"(?i)(?:session|sess|sid|token|auth|jwt|csrf|xsrf|access|refresh|id_token)"
 )
+_NO_STAT_KEY = ()
 
 
 class SystemWatchdog:
@@ -41,6 +42,8 @@ class SystemWatchdog:
         self.ledger = ledger or WatchdogLedger(store=store)
         self._cfg_lock = threading.Lock()
         self._fallback_config = WatchdogConfig(action_gate=False)
+        self._cfg_cache_key: tuple[int, Any] | None = None
+        self._cfg_cache_val: WatchdogConfig | None = None
         self._known_cache_lock = threading.Lock()
         self._known_cache_ver: int = -1
         self._known_cache_pairs: list[tuple[str, str]] = []
@@ -48,19 +51,39 @@ class SystemWatchdog:
         self._mail_link_cache_pairs: list[tuple[str, str]] = []
 
     def get_config(self) -> WatchdogConfig:
-        if self.store is not None and callable(getattr(self.store, "get_settings", None)):
-            try:
-                settings = self.store.get_settings()
-                if isinstance(settings, dict):
-                    return WatchdogConfig(
-                        mode=normalize_mode(settings.get("watchdog_mode", "protect")),
-                        inbound_isolation=bool(settings.get("watchdog_inbound_isolation", True)),
-                        action_gate=bool(settings.get("watchdog_action_gate", False)),
-                        redact_pii=bool(settings.get("watchdog_redact_pii", True)),
-                        log_allowed=bool(settings.get("watchdog_log_allowed", False)),
-                    )
-            except Exception:
-                pass
+        if self.store is not None:
+            store_ver = getattr(self.store, "secrets_version", None)
+            stat_fn = getattr(self.store, "_secrets_file_stat_key", None)
+            stat_key: Any = stat_fn() if callable(stat_fn) else _NO_STAT_KEY
+            cache_key = (store_ver, stat_key) if (isinstance(store_ver, int) and stat_key is not None) else None
+            if cache_key is not None:
+                with self._cfg_lock:
+                    if self._cfg_cache_key == cache_key and self._cfg_cache_val is not None:
+                        return self._cfg_cache_val
+            getter = getattr(self.store, "get_watchdog_settings", None)
+            if not callable(getter):
+                getter = getattr(self.store, "get_settings", None)
+            if callable(getter):
+                try:
+                    settings = getter()
+                    if isinstance(settings, dict):
+                        cfg = WatchdogConfig(
+                            mode=normalize_mode(settings.get("watchdog_mode", "protect")),
+                            inbound_isolation=bool(settings.get("watchdog_inbound_isolation", True)),
+                            action_gate=bool(settings.get("watchdog_action_gate", False)),
+                            redact_pii=bool(settings.get("watchdog_redact_pii", True)),
+                            log_allowed=bool(settings.get("watchdog_log_allowed", False)),
+                        )
+                        if cache_key is not None:
+                            post_ver = getattr(self.store, "secrets_version", None)
+                            post_stat = stat_fn() if callable(stat_fn) else _NO_STAT_KEY
+                            if post_ver == store_ver and post_stat == stat_key:
+                                with self._cfg_lock:
+                                    self._cfg_cache_key = cache_key
+                                    self._cfg_cache_val = cfg
+                        return cfg
+                except Exception:
+                    pass
         with self._cfg_lock:
             return self._fallback_config
 
@@ -71,8 +94,13 @@ class SystemWatchdog:
         prev = self.get_config()
         if self.store is not None and callable(getattr(self.store, "update_settings", None)):
             self.store.update_settings(validated)
+            with self._cfg_lock:
+                self._cfg_cache_key = None
+                self._cfg_cache_val = None
         else:
             with self._cfg_lock:
+                self._cfg_cache_key = None
+                self._cfg_cache_val = None
                 self._fallback_config = WatchdogConfig(
                     mode=normalize_mode(validated.get("watchdog_mode", prev.mode)),
                     inbound_isolation=bool(validated.get("watchdog_inbound_isolation", prev.inbound_isolation)),

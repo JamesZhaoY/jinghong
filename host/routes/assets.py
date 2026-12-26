@@ -9,6 +9,7 @@ import time
 from typing import Any
 
 from fastapi import APIRouter, Header, HTTPException, Request, Response
+from pydantic import BaseModel, Field
 
 from ..document_parser import parse_builtin_document
 from ..source_params import inspect_source_parameters
@@ -38,6 +39,17 @@ from ..api_models import (
 # run-service.sh). Static assets must follow that root too, otherwise the Python side comes
 # from the overlay while the UI is still served from the baked-in image copy.
 from ._ctx import AppContext
+
+
+class _ProposalBatchItem(BaseModel):
+    proposal_id: str
+    expected_hash: str | None = None
+    note: str = ""
+
+
+class _ProposalBatchPayload(BaseModel):
+    items: list[_ProposalBatchItem] = Field(default_factory=list)
+    note: str = ""
 
 
 def build_assets_router(ctx: AppContext) -> APIRouter:
@@ -515,6 +527,172 @@ def build_assets_router(ctx: AppContext) -> APIRouter:
     @router.get("/api/proposals/count")
     async def proposals_count() -> dict[str, Any]:
         return {"pending": store.count_pending_proposals()}
+
+    @router.post("/api/proposals/batch-approve")
+    async def proposals_batch_approve(payload: _ProposalBatchPayload) -> dict[str, Any]:
+        deduped: list[_ProposalBatchItem] = []
+        seen_ids: set[str] = set()
+        for item in payload.items:
+            pid = str(item.proposal_id or "").strip()
+            if not pid or pid in seen_ids:
+                continue
+            seen_ids.add(pid)
+            deduped.append(item)
+        if not deduped:
+            raise HTTPException(status_code=400, detail="至少选择一条待审核提案")
+        if len(deduped) > 100:
+            raise HTTPException(status_code=400, detail="单次最多批量处理 100 条提案，请分批操作")
+
+        results: list[dict[str, Any]] = []
+        approved = 0
+        failed = 0
+        resolved_events: list[tuple[str, str]] = []
+        pending_count = 0
+
+        def _run_batch() -> None:
+            nonlocal approved, failed, pending_count
+            try:
+                for item in deduped:
+                    pid = str(item.proposal_id).strip()
+                    expected_hash = str(item.expected_hash or "").strip()
+                    item_note = (item.note or payload.note or "").strip()
+                    if not expected_hash:
+                        failed += 1
+                        results.append({"proposal_id": pid, "ok": False, "status": 400, "detail": "缺少内容校验哈希"})
+                        continue
+                    try:
+                        proposal = store.approve_proposal(pid, expected_hash=expected_hash, note=item_note)
+                    except KeyError:
+                        failed += 1
+                        results.append({"proposal_id": pid, "ok": False, "status": 404, "detail": "提案不存在"})
+                        continue
+                    except ValueError as exc:
+                        failed += 1
+                        status_code = 409 if "内容已变更" in str(exc) else 400
+                        results.append({"proposal_id": pid, "ok": False, "status": status_code, "detail": str(exc)})
+                        continue
+                    approved += 1
+                    resolved_events.append((str(proposal.get("run_id") or "").strip(), str(proposal.get("id") or pid)))
+                    results.append({"proposal_id": pid, "ok": True, "status": 200, "proposal": proposal})
+            finally:
+                try:
+                    pending_count = store.count_pending_proposals()
+                except Exception:
+                    pending_count = 0
+                if approved > 0:
+                    try:
+                        store.log_audit(
+                            "approval",
+                            "batch_approve",
+                            {"approved": approved, "failed": failed, "total": len(deduped)},
+                        )
+                    except Exception:
+                        pass
+
+        try:
+            await asyncio.to_thread(_run_batch)
+        finally:
+            for run_id, resolved_id in resolved_events:
+                hub.emit(
+                    "agent_event",
+                    {
+                        "ts": time.time(),
+                        "run_id": run_id,
+                        "kind": "proposal_resolved",
+                        "proposal_id": resolved_id,
+                        "status": "approved",
+                        "pending_proposals": pending_count,
+                    },
+                )
+        return {
+            "ok": failed == 0,
+            "approved": approved,
+            "failed": failed,
+            "total": len(deduped),
+            "pending_proposals": pending_count,
+            "results": results,
+        }
+
+    @router.post("/api/proposals/batch-reject")
+    async def proposals_batch_reject(payload: _ProposalBatchPayload) -> dict[str, Any]:
+        deduped: list[_ProposalBatchItem] = []
+        seen_ids: set[str] = set()
+        for item in payload.items:
+            pid = str(item.proposal_id or "").strip()
+            if not pid or pid in seen_ids:
+                continue
+            seen_ids.add(pid)
+            deduped.append(item)
+        if not deduped:
+            raise HTTPException(status_code=400, detail="至少选择一条待审核提案")
+        if len(deduped) > 100:
+            raise HTTPException(status_code=400, detail="单次最多批量处理 100 条提案，请分批操作")
+
+        results: list[dict[str, Any]] = []
+        rejected = 0
+        failed = 0
+        resolved_events: list[tuple[str, str]] = []
+        pending_count = 0
+
+        def _run_batch() -> None:
+            nonlocal rejected, failed, pending_count
+            try:
+                for item in deduped:
+                    pid = str(item.proposal_id).strip()
+                    item_note = (item.note or payload.note or "").strip()
+                    expected_hash = item.expected_hash.strip() if isinstance(item.expected_hash, str) else None
+                    try:
+                        proposal = store.reject_proposal(pid, note=item_note, expected_hash=expected_hash)
+                    except KeyError:
+                        failed += 1
+                        results.append({"proposal_id": pid, "ok": False, "status": 404, "detail": "提案不存在"})
+                        continue
+                    except ValueError as exc:
+                        failed += 1
+                        status_code = 409 if "内容已变更" in str(exc) else 400
+                        results.append({"proposal_id": pid, "ok": False, "status": status_code, "detail": str(exc)})
+                        continue
+                    rejected += 1
+                    resolved_events.append((str(proposal.get("run_id") or "").strip(), str(proposal.get("id") or pid)))
+                    results.append({"proposal_id": pid, "ok": True, "status": 200, "proposal": proposal})
+            finally:
+                try:
+                    pending_count = store.count_pending_proposals()
+                except Exception:
+                    pending_count = 0
+                if rejected > 0:
+                    try:
+                        store.log_audit(
+                            "approval",
+                            "batch_reject",
+                            {"rejected": rejected, "failed": failed, "total": len(deduped)},
+                        )
+                    except Exception:
+                        pass
+
+        try:
+            await asyncio.to_thread(_run_batch)
+        finally:
+            for run_id, resolved_id in resolved_events:
+                hub.emit(
+                    "agent_event",
+                    {
+                        "ts": time.time(),
+                        "run_id": run_id,
+                        "kind": "proposal_resolved",
+                        "proposal_id": resolved_id,
+                        "status": "rejected",
+                        "pending_proposals": pending_count,
+                    },
+                )
+        return {
+            "ok": failed == 0,
+            "rejected": rejected,
+            "failed": failed,
+            "total": len(deduped),
+            "pending_proposals": pending_count,
+            "results": results,
+        }
 
     @router.get("/api/proposals/{proposal_id}")
     async def proposals_get(proposal_id: str) -> dict[str, Any]:

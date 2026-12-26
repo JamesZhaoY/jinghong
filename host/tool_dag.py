@@ -78,11 +78,10 @@ _BROWSER_TOOLS = {
     "browser_wait_for_human",
 }
 
-# Tools that read/write the shared screen or a single mailbox must not interleave.
+# Tools that read/write the shared screen or export shared browser artifacts must not interleave.
 _EXCLUSIVE_TOOLS = {
     "browser_wait_for_human",
     "browser_export_artifacts",
-    "result_read",
 }
 
 
@@ -180,7 +179,11 @@ def resource_keys(tool: str, arguments: dict[str, Any]) -> tuple[str, ...]:
         keys.append(f"browser:{normalize_browser_id(args.get('browser_id'))}")
         keys.append("captcha:yescaptcha")
     if tool in ("mail_lease_address", "mail_wait_verification"):
-        keys.append(f"mail:{str(args.get('address') or args.get('mailbox') or 'default')}")
+        mail_target = (
+            str(args.get("email") or args.get("address") or args.get("mailbox") or "default").strip().lower()
+            or "default"
+        )
+        keys.append(f"mail:{mail_target}")
     if tool in _EXCLUSIVE_TOOLS:
         keys.append("exclusive")
     if tool == "sandbox_fs":

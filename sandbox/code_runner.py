@@ -42,7 +42,17 @@ _STAGE_MAX_FILE_BYTES = 64 * 1024 * 1024
 _STAGE_MAX_TOTAL_BYTES = 256 * 1024 * 1024
 _STAGE_MAX_FILES = 500
 _STAGE_HASH_MAX_BYTES = 2 * 1024 * 1024
+_SYNC_SKIP_MIN_BYTES = 65536
+_SYNC_RACY_STAT_WINDOW_NS = 2_000_000_000
 _STAGE_SKIP_DIRS = frozenset({".cache", "__pycache__"})
+
+
+class _ExecManifest(dict):
+    """Per-stage exec manifest carrying `(st_ctime_ns, st_ino)` metadata without global state."""
+
+    def __init__(self, *args: Any, stat_meta: dict[str, tuple[int, int]] | None = None, **kwargs: Any) -> None:
+        super().__init__(*args, **kwargs)
+        self.stat_meta: dict[str, tuple[int, int]] = stat_meta if stat_meta is not None else {}
 
 
 def _kill_process_group(proc: asyncio.subprocess.Process) -> None:
@@ -122,10 +132,12 @@ def _stage_in_workdir(
     exec_dir: Path,
     *,
     required_rel: Path | None = None,
-) -> tuple[dict[str, tuple[int, int, str]], dict[str, tuple[int, int, str]]]:
+    return_stat_meta: bool = False,
+) -> Any:
     """Copy non-symlink regular files from `work_dir` into container-local `exec_dir`."""
     work_manifest: dict[str, tuple[int, int, str]] = {}
-    exec_manifest: dict[str, tuple[int, int, str]] = {}
+    exec_stat_meta: dict[str, tuple[int, int]] = {}
+    exec_manifest = _ExecManifest(stat_meta=exec_stat_meta)
     total_bytes = 0
     file_count = 0
 
@@ -164,13 +176,18 @@ def _stage_in_workdir(
             shutil.copy2(src, dst)
             total_bytes += st.st_size
             file_count += 1
-            work_manifest[rel_key] = _file_signature(src, st)
+            # Hash src once and reuse the BLAKE2b digest for the exact dst copy.
+            src_sig = _file_signature(src, st)
+            work_manifest[rel_key] = src_sig
             try:
                 est = os.lstat(dst)
-                exec_manifest[rel_key] = _file_signature(dst, est)
+                exec_manifest[rel_key] = (est.st_size, est.st_mtime_ns, src_sig[2])
+                exec_stat_meta[rel_key] = (est.st_ctime_ns, est.st_ino)
             except OSError:
                 pass
 
+    if return_stat_meta:
+        return work_manifest, exec_manifest, exec_stat_meta
     return work_manifest, exec_manifest
 
 
@@ -179,12 +196,16 @@ def _sync_back_workdir(
     work_dir: Path,
     work_manifest: dict[str, tuple[int, int, str]],
     exec_manifest: dict[str, tuple[int, int, str]],
+    *,
+    exec_stat_meta: dict[str, tuple[int, int]] | None = None,
 ) -> dict[str, int]:
     """Sync files created/modified/deleted inside `exec_dir` safely back into `work_dir`."""
     written = 0
     deleted = 0
     total_bytes = 0
     seen_files: set[str] = set()
+    stat_meta = exec_stat_meta if exec_stat_meta is not None else getattr(exec_manifest, "stat_meta", None)
+    now_ns = time.time_ns()
 
     for dirpath, dirnames, filenames in os.walk(exec_dir, topdown=True, followlinks=False):
         cur_dir = Path(dirpath)
@@ -219,8 +240,22 @@ def _sync_back_workdir(
                 continue
             seen_files.add(rel_key)
             prev_sig = exec_manifest.get(rel_key)
-            if prev_sig is not None and _file_signature(src, st) == prev_sig:
-                continue
+            if prev_sig is not None:
+                # Fail closed: always re-hash small files (<= 64 KiB), files within the 2s
+                # racy-stat window, or files lacking per-stage `(ctime_ns, ino)` metadata.
+                orig_meta = stat_meta.get(rel_key) if isinstance(stat_meta, dict) else None
+                if (
+                    orig_meta is not None
+                    and st.st_size > _SYNC_SKIP_MIN_BYTES
+                    and abs(now_ns - st.st_mtime_ns) >= _SYNC_RACY_STAT_WINDOW_NS
+                    and st.st_size == prev_sig[0]
+                    and st.st_mtime_ns == prev_sig[1]
+                    and st.st_ctime_ns == orig_meta[0]
+                    and st.st_ino == orig_meta[1]
+                ):
+                    continue
+                if _file_signature(src, st) == prev_sig:
+                    continue
             if written >= _STAGE_MAX_FILES or st.st_size > _STAGE_MAX_FILE_BYTES:
                 continue
             if total_bytes + st.st_size > _STAGE_MAX_TOTAL_BYTES:
@@ -365,6 +400,7 @@ async def run_python_script(
     exec_dir: Path | None = None
     work_manifest: dict[str, tuple[int, int, str]] = {}
     exec_manifest: dict[str, tuple[int, int, str]] = {}
+    exec_stat_meta: dict[str, tuple[int, int]] = {}
     run_cwd = work_dir
     exec_script = target_file
     if use_staging:
@@ -374,8 +410,8 @@ async def run_python_script(
                 rel_target = target_file.relative_to(work_dir)
             except ValueError:
                 rel_target = None
-            work_manifest, exec_manifest = await asyncio.to_thread(
-                _stage_in_workdir, work_dir, exec_dir, required_rel=rel_target
+            work_manifest, exec_manifest, exec_stat_meta = await asyncio.to_thread(
+                _stage_in_workdir, work_dir, exec_dir, required_rel=rel_target, return_stat_meta=True
             )
             run_cwd = exec_dir
             if rel_target is not None:
@@ -385,7 +421,7 @@ async def run_python_script(
                 shutil.copy2(target_file, staged_copy)
                 exec_script = staged_copy
         except BaseException:
-            shutil.rmtree(exec_dir, ignore_errors=True)
+            await asyncio.to_thread(shutil.rmtree, exec_dir, True)
             raise
 
     # Scrub internal token from child process environment!
@@ -445,11 +481,18 @@ async def run_python_script(
                 pass
         if exec_dir is not None:
             try:
-                await asyncio.to_thread(_sync_back_workdir, exec_dir, work_dir, work_manifest, exec_manifest)
+                await asyncio.to_thread(
+                    _sync_back_workdir,
+                    exec_dir,
+                    work_dir,
+                    work_manifest,
+                    exec_manifest,
+                    exec_stat_meta=exec_stat_meta,
+                )
             except Exception as exc:
                 log_exception("run_python_script: sync_back", exc)
             finally:
-                shutil.rmtree(exec_dir, ignore_errors=True)
+                await asyncio.to_thread(shutil.rmtree, exec_dir, True)
 
     return {
         "script_path": str(target_file),

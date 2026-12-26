@@ -11,15 +11,17 @@ import stat
 import time
 import uuid
 from contextlib import ExitStack
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from fastapi import APIRouter, Depends, HTTPException, Request, Response
 from pydantic import BaseModel, Field
 
 from .chat_uploads import detect_raster_image
-from .routes._ctx import AppContext
 from .run_history import _is_visible_round_start
 from .state_common import redact_secret_values
+
+if TYPE_CHECKING:
+    from .routes._ctx import AppContext
 
 _RULE_KINDS = {"contains", "json_equals", "http_status", "file_exists", "manual", "answer_min_chars", "tool_succeeded", "tool_limit"}
 _IDENTIFIER = re.compile(r"[A-Za-z0-9_.-]{1,120}")
@@ -369,10 +371,16 @@ def capture_executions(conn: sqlite3.Connection, run_id: str, status: str, event
                 del turns[existing_id]
     for execution_id, group in turns.items():
         existing = conn.execute(
-            "SELECT timeline_json FROM task_executions WHERE execution_id=? AND run_id=?", (execution_id, run_id)
+            "SELECT status, ended_at, summary_json, timeline_json FROM task_executions WHERE execution_id=? AND run_id=?",
+            (execution_id, run_id),
         ).fetchone()
+        if existing is not None:
+            prev_status, prev_ended_at, prev_summary_json, prev_timeline_json = existing
+            rows = json.loads(prev_timeline_json)
+        else:
+            prev_status = prev_ended_at = prev_summary_json = prev_timeline_json = None
+            rows = []
         last = execution_id == latest
-        rows = json.loads(existing[0]) if existing else []
         by_seq = {row["seq"]: row for row in rows}
         for index, event in enumerate(group):
             if isinstance(event.get("kind"), str) and event["kind"] in _EVENT_KINDS:
@@ -383,14 +391,25 @@ def capture_executions(conn: sqlite3.Connection, run_id: str, status: str, event
         items = [by_seq[key] for key in sorted(by_seq)]
         state = status if last else next((item["status"] for item in reversed(items)
                                         if item.get("status") in _TERMINAL), "unknown")
+        ended_at = items[-1]["ts"] if state in _TERMINAL else None
+        summary_json = json.dumps(_summary(items, state))
+        timeline_json = json.dumps(items)
+        if (
+            existing is not None
+            and prev_status == state
+            and prev_ended_at == ended_at
+            and prev_summary_json == summary_json
+            and prev_timeline_json == timeline_json
+        ):
+            continue
         parent_id = _tag(group[0].get("parent_execution_id"))
         conn.execute("""INSERT INTO task_executions
             (execution_id,run_id,parent_execution_id,status,started_at,ended_at,summary_json,timeline_json)
             VALUES (?,?,?,?,?,?,?,?) ON CONFLICT(execution_id) DO UPDATE SET
             status=excluded.status, ended_at=excluded.ended_at, summary_json=excluded.summary_json,
             timeline_json=excluded.timeline_json WHERE task_executions.run_id=excluded.run_id""",
-            (execution_id, run_id, parent_id, state, items[0]["ts"], items[-1]["ts"] if state in _TERMINAL else None,
-             json.dumps(_summary(items, state)), json.dumps(items)))
+            (execution_id, run_id, parent_id, state, items[0]["ts"], ended_at,
+             summary_json, timeline_json))
 
 
 def _backfill(conn: sqlite3.Connection, run_id: str) -> None:

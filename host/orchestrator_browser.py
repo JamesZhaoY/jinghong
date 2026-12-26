@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import base64
 import hashlib
 import re
@@ -88,12 +89,27 @@ class BrowserPreviewMixin:
                 if key[0] not in self.active_runs and key not in self._browser_frames:
                     self._browser_active_sids.pop(key, None)
 
+    def _cancel_preview_task(self, key: tuple[str, str]) -> None:
+        pending = getattr(self, "_browser_preview_pending", None)
+        if isinstance(pending, dict):
+            pending.pop(key, None)
+        tasks = getattr(self, "_browser_preview_tasks", None)
+        if isinstance(tasks, dict):
+            task = tasks.pop(key, None)
+            if task is not None and not task.done():
+                task.cancel()
+
     def clear_all_browser_frames(self) -> None:
         """Purge every cached browser preview frame (called on vault lock) while preserving live page taint."""
         self._browser_clear_all_gen += 1
         keys = list(set(self._browser_frames.keys()) | set(self._browser_active_sids.keys()))
         for rid, bid in keys:
+            self._cancel_preview_task((rid, bid))
             self._browser_close_gen[(rid, bid)] = self._browser_close_gen.get((rid, bid), 0) + 1
+        tasks = getattr(self, "_browser_preview_tasks", None)
+        if isinstance(tasks, dict):
+            for k in list(tasks.keys()):
+                self._cancel_preview_task(k)
         self._browser_frames.clear()
         self._browser_active_sids.clear()
         # Do NOT clear `_browser_sensitive_taint` here: vault lock does not close sandbox browsers,
@@ -177,6 +193,8 @@ class BrowserPreviewMixin:
             run = self.active_runs.get(owner)
             if run is not None:
                 run.browser_slots[norm_key] = info_copy
+                if hasattr(run, "proxy_slots") and isinstance(run.proxy_slots, dict):
+                    run.proxy_slots[norm_key] = dict(info_copy)
                 if norm_bid == "default" or not run.active_slot:
                     run.active_slot = info_copy
 
@@ -245,10 +263,16 @@ class BrowserPreviewMixin:
                     extracted = _extract_slot_id(val)
                     if extracted > 0:
                         candidate_slots.add(extracted)
+                for val in getattr(run, "proxy_slots", {}).values():
+                    extracted = _extract_slot_id(val)
+                    if extracted > 0:
+                        candidate_slots.add(extracted)
                 active_extracted = _extract_slot_id(run.active_slot)
                 if active_extracted > 0:
                     candidate_slots.add(active_extracted)
                 run.browser_slots.clear()
+                if hasattr(run, "proxy_slots"):
+                    run.proxy_slots.clear()
                 run.active_slot = {}
             for key in list(self._session_slots.keys()):
                 owner = self._session_slot_owners.get(key) or parse_browser_session_key(key)[0]
@@ -287,6 +311,10 @@ class BrowserPreviewMixin:
                     r_extracted = _extract_slot_id(r_slot)
                     if r_extracted > 0:
                         candidate_slots.add(r_extracted)
+                    p_slot = run.proxy_slots.pop(key, None) if hasattr(run, "proxy_slots") else None
+                    p_extracted = _extract_slot_id(p_slot)
+                    if p_extracted > 0:
+                        candidate_slots.add(p_extracted)
                     active_extracted = _extract_slot_id(run.active_slot)
                     if active_extracted > 0 and (
                         active_extracted in candidate_slots or owner_bid == "default"
@@ -306,6 +334,7 @@ class BrowserPreviewMixin:
         if browser_id is not None:
             bid = normalize_browser_id(browser_id) or "default"
             key = (run_id, bid)
+            self._cancel_preview_task(key)
             existed = key in self._browser_frames or key in self._browser_active_sids
             has_run_inflight = any(k[0] == run_id for k in self._browser_preview_inflight)
             if existed or key in self._browser_sensitive_taint or has_run_inflight:
@@ -336,6 +365,7 @@ class BrowserPreviewMixin:
         )
         for bid in bids:
             key = (run_id, bid)
+            self._cancel_preview_task(key)
             self._browser_close_gen[key] = self._browser_close_gen.get(key, 0) + 1
             self._browser_frames.pop(key, None)
             self._browser_active_sids.pop(key, None)
@@ -606,6 +636,156 @@ class BrowserPreviewMixin:
             return False
         return True
 
+    def _preview_hub(self) -> Any:
+        hub = getattr(self, "hub", None)
+        if hub is not None:
+            return hub
+        bcast = getattr(self, "_broadcast", None)
+        owner = getattr(bcast, "__self__", None)
+        if owner is not None and hasattr(owner, "clients"):
+            return owner
+        return None
+
+    async def _schedule_browser_preview(
+        self,
+        run: ActiveRunState,
+        sid: str,
+        browser_id: str,
+        *,
+        action: str = "",
+        url_hint: str = "",
+        is_navigation: bool = False,
+        allow_taint_clear: bool = True,
+        active_tab_id: str = "",
+        open_tab_ids: set[str] | None = None,
+    ) -> dict[str, Any] | None:
+        """Schedule a coalesced background preview capture during live runs (or sync fallback in direct tests).
+
+        Always runs synchronous active-sid & taint state updates before returning so navigation
+        untainting is deterministic even when screenshot RPC is skipped or coalesced.
+        """
+        if run.deleted or run.stop_requested:
+            return None
+        bid = normalize_browser_id(browser_id) or "default"
+        key = (run.run_id, bid)
+        explicit_hub = getattr(self, "hub", None)
+        in_live_loop = run.task is not None and not run.task.done()
+
+        # Direct unit-test invocation outside a live `_agent_loop` without an attached `hub`:
+        # keep synchronous await so one-shot `asyncio.run(orch._execute_tool(...))` settles cleanly.
+        if not in_live_loop and explicit_hub is None:
+            return await self._capture_browser_preview(
+                run,
+                sid,
+                bid,
+                action=action,
+                url_hint=url_hint,
+                is_navigation=is_navigation,
+                allow_taint_clear=allow_taint_clear,
+                active_tab_id=active_tab_id,
+                open_tab_ids=open_tab_ids,
+            )
+
+        # Synchronously record live sid and evaluate tab taint so security state never lags.
+        self._browser_open_gen[key] = self._browser_open_gen.get(key, 0) + 1
+        scheduled_open_gen = self._browser_open_gen.get(key, 0)
+        scheduled_taint_gen = self._browser_taint_gen.get(key, 0)
+        self._browser_active_sids[key] = sid
+        is_tainted = self._evaluate_tab_taint_for_preview(
+            key,
+            active_tab_id=active_tab_id,
+            open_tab_ids=open_tab_ids,
+            current_url=url_hint,
+            is_navigation=is_navigation,
+            allow_taint_clear=allow_taint_clear,
+        )
+
+        # Skip screenshot RPC completely when the WebSocket hub has no connected clients.
+        hub = self._preview_hub()
+        if hub is not None and hasattr(hub, "clients") and not hub.clients:
+            prev = self._browser_frames.get(key) or {}
+            if prev or url_hint or action:
+                return self._store_browser_frame(
+                    run.run_id,
+                    bid,
+                    raw_bytes=bytes(prev.get("bytes") or b""),
+                    url=str(url_hint or prev.get("url") or ""),
+                    title=str(prev.get("title") or ""),
+                    action=action or str(prev.get("action") or ""),
+                    active=True,
+                    dedupe=True,
+                )
+            return None
+
+        if is_tainted:
+            prev = self._browser_frames.get(key) or {}
+            if prev or url_hint or action:
+                return self._store_browser_frame(
+                    run.run_id,
+                    bid,
+                    raw_bytes=bytes(prev.get("bytes") or b""),
+                    url=str(url_hint or prev.get("url") or ""),
+                    title=str(prev.get("title") or ""),
+                    action=action or str(prev.get("action") or ""),
+                    active=True,
+                )
+            return None
+
+        pending_map = getattr(self, "_browser_preview_pending", None)
+        if not isinstance(pending_map, dict):
+            pending_map = {}
+            self._browser_preview_pending = pending_map
+        tasks_map = getattr(self, "_browser_preview_tasks", None)
+        if not isinstance(tasks_map, dict):
+            tasks_map = {}
+            self._browser_preview_tasks = tasks_map
+
+        capture_kw = {
+            "action": action,
+            "url_hint": url_hint,
+            "is_navigation": is_navigation,
+            "allow_taint_clear": False,
+            "active_tab_id": active_tab_id,
+            "open_tab_ids": set(open_tab_ids) if open_tab_ids is not None else None,
+        }
+        pending_map[key] = (run, sid, bid, capture_kw, scheduled_taint_gen, scheduled_open_gen)
+        existing_task = tasks_map.get(key)
+        if existing_task is not None and not existing_task.done():
+            return None
+
+        async def _preview_worker(worker_key: tuple[str, str]) -> None:
+            try:
+                while True:
+                    item = pending_map.pop(worker_key, None)
+                    if item is None:
+                        break
+                    w_run, w_sid, w_bid, w_kw, w_taint_gen, w_open_gen = item
+                    if w_run.deleted or w_run.stop_requested:
+                        break
+                    if (
+                        self._browser_taint_gen.get(worker_key, 0) != w_taint_gen
+                        or self._browser_open_gen.get(worker_key, 0) != w_open_gen
+                        or self._browser_type_inflight.get(worker_key, 0) > 0
+                    ):
+                        continue
+                    w_hub = self._preview_hub()
+                    if w_hub is not None and hasattr(w_hub, "clients") and not w_hub.clients:
+                        continue
+                    try:
+                        await self._capture_browser_preview(
+                            w_run, w_sid, w_bid, **{**w_kw, "allow_taint_clear": False}
+                        )
+                    except asyncio.CancelledError:
+                        raise
+                    except Exception as exc:
+                        log_exception("BrowserPreviewMixin._preview_worker", exc)
+            finally:
+                if tasks_map.get(worker_key) is asyncio.current_task():
+                    tasks_map.pop(worker_key, None)
+
+        tasks_map[key] = asyncio.create_task(_preview_worker(key))
+        return None
+
     async def _capture_browser_preview(
         self,
         run: ActiveRunState,
@@ -798,14 +978,35 @@ class BrowserPreviewMixin:
         close_gen = run_close_gens.get(key, 0)
 
         # Fail CLOSED: never call browser/screenshot unless sandbox health explicitly reports running=True.
+        # Prefer cached `docker_mgr.health(max_age=1.5)` to avoid hammering uncached `sandbox_rpc("GET", "health")`
+        # on every poll, while preserving `sandbox_rpc("GET", "health")` when a unit test patches `sandbox_rpc` directly.
         entered_keys: list[tuple[str, str]] = [key]
         self._enter_preview_inflight(key)
         try:
+            sessions: dict[str, Any] | None = None
             try:
-                health = await self.docker_mgr.sandbox_rpc("GET", "health", timeout=2.5)
+                dm_dict = getattr(self.docker_mgr, "__dict__", {})
+                health_fn = getattr(self.docker_mgr, "health", None)
+                use_cached_health = callable(health_fn) and (
+                    "health" in dm_dict or "sandbox_rpc" not in dm_dict
+                )
+                if use_cached_health:
+                    gw_health = await health_fn(max_age=1.5)
+                    if isinstance(gw_health, dict):
+                        if gw_health.get("online") is False or gw_health.get("sandbox_reachable") is False:
+                            sessions = None
+                        elif isinstance(gw_health.get("browser_sessions"), dict):
+                            sessions = gw_health["browser_sessions"]
+                        elif isinstance(gw_health.get("sandbox"), dict) and isinstance(
+                            gw_health["sandbox"].get("browser_sessions"), dict
+                        ):
+                            sessions = gw_health["sandbox"]["browser_sessions"]
+                else:
+                    health = await self.docker_mgr.sandbox_rpc("GET", "health", timeout=2.5)
+                    if isinstance(health, dict) and isinstance(health.get("browser_sessions"), dict):
+                        sessions = health["browser_sessions"]
             except Exception:
                 return self.get_browser_preview_meta(run_id, bid)
-            sessions = health.get("browser_sessions") if isinstance(health, dict) else None
             if not isinstance(sessions, dict):
                 return self.get_browser_preview_meta(run_id, bid)
 

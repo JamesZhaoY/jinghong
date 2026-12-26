@@ -922,6 +922,7 @@ export function Composer({ runId, draftKey, folderId, setText, onStart }: {
         <textarea
           ref={ref}
           data-composer
+          data-composer-run={runId || ""}
           value={text}
           aria-label={tr("输入指令")}
           placeholder={

@@ -46,7 +46,18 @@ events.subscribe((msg) => {
     if (hasPendingCount) {
       useSystemStatusStore.getState().setPendingProposals(msg.data.pending_proposals);
     }
-    if (kind === "proposal_resolved" || kind === "proposal") {
+    const isProposalEvent =
+      kind === "proposal_resolved" ||
+      kind === "proposal" ||
+      kind === "proposal_created" ||
+      kind === "document_proposal_created" ||
+      kind === "source_proposal_created" ||
+      kind === "vault_proposal_created" ||
+      Boolean(msg.data?.proposal_id);
+    if (isProposalEvent) {
+      if (!hasPendingCount) {
+        void useSystemStatusStore.getState().refreshProposals();
+      }
       window.dispatchEvent(
         new CustomEvent("jh:proposals-changed", {
           detail: hasPendingCount ? { count: msg.data.pending_proposals } : undefined,

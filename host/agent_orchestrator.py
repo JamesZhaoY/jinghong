@@ -3,12 +3,15 @@
 from __future__ import annotations
 
 import asyncio
+from collections import OrderedDict
 import copy
 import hashlib
+import inspect
 import json
 import math
 import os
 import re
+import threading
 import time
 import uuid
 from pathlib import Path
@@ -34,6 +37,7 @@ from .chat_uploads import (
     purge_run_chat_uploads,
 )
 from .ai_diagnostics import Diagnostics, classify_error
+from .executions import _EVENT_KINDS as _EXECUTION_EVENT_KINDS
 from .evidence_index import EvidenceCenter
 from .evidence_memory import EvidenceMemory
 from .evidence_store import EvidenceStore, run_lock
@@ -113,6 +117,12 @@ _VAULT_EXT_INTENT_RE = re.compile(
     r"|2fa|totp|otpauth|cvv|cvc|vault|credit\s*card|bank\s*card)",
     re.IGNORECASE,
 )
+_SENSITIVE_TYPE_TARGET_RE = re.compile(
+    r"(?i)(?:pass|secret|token|key|2fa|totp|code|card|auth|security[-_\s]?code|"
+    r"(?<![a-z])(?:pwd|otp|pin|cvv|cvc|csc|pan)(?![a-z])|密码|验证码|安全码|卡号|银行卡)"
+)
+_IMAGE_B64_CACHE_MAX_ITEMS = 32
+_IMAGE_B64_CACHE_MAX_BYTES = 32 * 1024 * 1024
 _PHASE_EXPLORATION_TOOLS = frozenset(
     {
         "rea_inspect_evidence_view",
@@ -213,6 +223,13 @@ class AgentOrchestrator(BrowserPreviewMixin, CaptchaMixin, WatchdogContextMixin)
         self._browser_tab_cvv_scrubbers: dict[tuple[str, str], dict[str, list[tuple[str, str]]]] = {}
         self._browser_page_contexts: dict[tuple[str, str], dict[str, Any]] = {}
         self._browser_frame_seq: int = 0
+        self._browser_preview_tasks: dict[tuple[str, str], asyncio.Task[Any]] = {}
+        self._browser_preview_pending: dict[tuple[str, str], tuple[Any, ...]] = {}
+        self._image_b64_cache: OrderedDict[tuple[str, str], tuple[str, str]] = OrderedDict()
+        self._image_b64_cache_bytes: int = 0
+        self._image_b64_cache_lock = threading.Lock()
+        self._save_run_sig_fn: Any = None
+        self._save_run_sig_caps: frozenset[str] = frozenset()
         self._manual_compact_locks: dict[str, asyncio.Lock] = {}
         self._fixed_prompt_overhead_cache: dict[tuple[str, ...], int] = {}
         self.evidence = EvidenceStore(Path(store.data_dir) / "tool_evidence")
@@ -273,11 +290,7 @@ class AgentOrchestrator(BrowserPreviewMixin, CaptchaMixin, WatchdogContextMixin)
 
     @staticmethod
     def _is_sensitive_type_target(target_str: str, res: Any) -> bool:
-        sens_re = re.compile(
-            r"(?i)(?:pass|secret|token|key|2fa|totp|code|card|auth|security[-_\s]?code|"
-            r"(?<![a-z])(?:pwd|otp|pin|cvv|cvc|csc|pan)(?![a-z])|密码|验证码|安全码|卡号|银行卡)"
-        )
-        if sens_re.search(target_str):
+        if _SENSITIVE_TYPE_TARGET_RE.search(target_str):
             return True
         if isinstance(res, dict):
             elements = res.get("interactive_elements")
@@ -295,7 +308,7 @@ class AgentOrchestrator(BrowserPreviewMixin, CaptchaMixin, WatchdogContextMixin)
                             str(el.get(k) or "")
                             for k in ("label", "name", "selector", "placeholder", "aria_label", "id", "text")
                         )
-                        if sens_re.search(meta_blob):
+                        if _SENSITIVE_TYPE_TARGET_RE.search(meta_blob):
                             return True
                         break
         return False
@@ -387,11 +400,13 @@ class AgentOrchestrator(BrowserPreviewMixin, CaptchaMixin, WatchdogContextMixin)
             run = self.active_runs.get(eff_rid)
             if run is not None:
                 removed = run.browser_slots.pop(norm_key, None)
+                removed_proxy = run.proxy_slots.pop(norm_key, None)
+                removed_slot = removed if isinstance(removed, dict) else removed_proxy
                 if eff_bid == "default" or (
-                    isinstance(removed, dict)
-                    and removed.get("slot_id")
+                    isinstance(removed_slot, dict)
+                    and removed_slot.get("slot_id")
                     and isinstance(run.active_slot, dict)
-                    and run.active_slot.get("slot_id") == removed.get("slot_id")
+                    and run.active_slot.get("slot_id") == removed_slot.get("slot_id")
                 ):
                     run.active_slot = {}
 
@@ -426,6 +441,9 @@ class AgentOrchestrator(BrowserPreviewMixin, CaptchaMixin, WatchdogContextMixin)
                 cached_run_slot = run_obj.browser_slots.get(sid)
                 if isinstance(cached_run_slot, dict) and cached_run_slot.get("slot_id") == existing:
                     run_obj.browser_slots.pop(sid, None)
+                cached_proxy_slot = run_obj.proxy_slots.get(sid)
+                if isinstance(cached_proxy_slot, dict) and cached_proxy_slot.get("slot_id") == existing:
+                    run_obj.proxy_slots.pop(sid, None)
                 if isinstance(run_obj.active_slot, dict) and run_obj.active_slot.get("slot_id") == existing:
                     run_obj.active_slot = {}
         used_by_active = {
@@ -476,6 +494,19 @@ class AgentOrchestrator(BrowserPreviewMixin, CaptchaMixin, WatchdogContextMixin)
         for d_key in list(self._direct_browser_sids):
             if parse_browser_session_key(d_key)[0] == rid:
                 self._direct_browser_sids.discard(d_key)
+        run_obj = self.active_runs.get(rid)
+        if run_obj is not None:
+            for ps_val in run_obj.proxy_slots.values():
+                if isinstance(ps_val, dict):
+                    ps_id = ps_val.get("slot_id")
+                    if isinstance(ps_id, int) and not isinstance(ps_id, bool) and ps_id > 0:
+                        candidate_slots.add(ps_id)
+            run_obj.proxy_slots.clear()
+            if not run_obj.browser_slots:
+                active_id = (run_obj.active_slot or {}).get("slot_id") if isinstance(run_obj.active_slot, dict) else None
+                if isinstance(active_id, int) and not isinstance(active_id, bool) and active_id > 0:
+                    candidate_slots.add(active_id)
+                run_obj.active_slot = {}
         if candidate_slots:
             try:
                 loop = asyncio.get_running_loop()
@@ -1851,6 +1882,30 @@ class AgentOrchestrator(BrowserPreviewMixin, CaptchaMixin, WatchdogContextMixin)
             if self._manual_compact_locks.get(rid) is lock and not lock.locked():
                 self._manual_compact_locks.pop(rid, None)
 
+    def _save_run_supported_kwargs(self, fn: Any) -> frozenset[str]:
+        cached_fn = getattr(self, "_save_run_sig_fn", None)
+        if cached_fn is fn:
+            return self._save_run_sig_caps
+        caps: set[str] = set()
+        try:
+            sig = inspect.signature(fn)
+            has_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values())
+            for k in (
+                "messages_json_override",
+                "events_json_override",
+                "skip_messages_update",
+                "skip_events_update",
+                "skip_execution_capture",
+            ):
+                if has_var_kw or k in sig.parameters:
+                    caps.add(k)
+        except (TypeError, ValueError):
+            pass
+        frozen = frozenset(caps)
+        self._save_run_sig_fn = fn
+        self._save_run_sig_caps = frozen
+        return frozen
+
     def _persist_run(self, run: ActiveRunState) -> None:
         """Snapshot the run and hand the SQLite write to a worker thread.
 
@@ -1876,6 +1931,20 @@ class AgentOrchestrator(BrowserPreviewMixin, CaptchaMixin, WatchdogContextMixin)
             # (compaction replaces dicts instead of mutating them), so shallow list copies
             # avoid multi-millisecond `copy.deepcopy` stalls on the event loop.
             cur_msg_sig = (len(run.messages), int(getattr(run, "messages_revision", 0)))
+            cur_event_seq = max(int(getattr(run, "event_seq", 0) or 0), len(run.events))
+            cur_exec_seq = int(getattr(run, "exec_event_seq", 0) or 0)
+            skip_messages = bool(cur_msg_sig == run.persisted_messages_sig and run.last_persist_ok)
+            skip_events = bool(
+                run.last_persist_ok
+                and run.last_persisted_event_seq >= 0
+                and cur_event_seq == run.last_persisted_event_seq
+            )
+            skip_exec_capture = bool(
+                run.last_persist_ok
+                and run.last_persisted_exec_seq >= 0
+                and cur_exec_seq == run.last_persisted_exec_seq
+                and run.status == run.last_persisted_status
+            )
             return {
                 "title": run.title,
                 "provider_id": run.provider_id,
@@ -1888,7 +1957,11 @@ class AgentOrchestrator(BrowserPreviewMixin, CaptchaMixin, WatchdogContextMixin)
                 "workflow_plan": copy.deepcopy(run.workflow_plan) if run.workflow_plan else {},
                 "compaction": copy.deepcopy(run.context_compaction) if run.context_compaction else {},
                 "msg_sig": cur_msg_sig,
-                "skip_messages": bool(cur_msg_sig == run.persisted_messages_sig and run.last_persist_ok),
+                "event_seq": cur_event_seq,
+                "exec_seq": cur_exec_seq,
+                "skip_messages": skip_messages,
+                "skip_events": skip_events,
+                "skip_exec_capture": skip_exec_capture,
             }
 
         try:
@@ -1942,7 +2015,10 @@ class AgentOrchestrator(BrowserPreviewMixin, CaptchaMixin, WatchdogContextMixin)
 
         def _write() -> None:
             try:
-                ev_json_str = _encode_events_incremental(snap["events"])
+                save_fn = self.store.save_agent_run
+                caps = self._save_run_supported_kwargs(save_fn)
+                can_skip_events = "skip_events_update" in caps and bool(snap["skip_events"])
+                ev_json_str: str | None = None if can_skip_events else _encode_events_incremental(snap["events"])
                 msg_json_str = None if snap["skip_messages"] else _encode_messages_incremental(snap["messages"])
                 while not run.deleted:
                     last_exc: Exception | None = None
@@ -1965,18 +2041,35 @@ class AgentOrchestrator(BrowserPreviewMixin, CaptchaMixin, WatchdogContextMixin)
                                 "workflow_plan": snap["workflow_plan"],
                                 "compaction": snap["compaction"],
                             }
+                            opt_kw: dict[str, Any] = {}
+                            if "messages_json_override" in caps:
+                                opt_kw["messages_json_override"] = msg_json_str
+                            if "events_json_override" in caps:
+                                opt_kw["events_json_override"] = ev_json_str
+                            if "skip_messages_update" in caps:
+                                opt_kw["skip_messages_update"] = bool(snap["skip_messages"])
+                            v190_kw: dict[str, Any] = {}
+                            if "skip_events_update" in caps:
+                                v190_kw["skip_events_update"] = bool(snap["skip_events"])
+                            if "skip_execution_capture" in caps:
+                                v190_kw["skip_execution_capture"] = bool(snap["skip_exec_capture"])
                             try:
-                                self.store.save_agent_run(
-                                    run.run_id,
-                                    **save_kw,
-                                    messages_json_override=msg_json_str,
-                                    events_json_override=ev_json_str,
-                                    skip_messages_update=bool(snap["skip_messages"]),
-                                )
+                                save_fn(run.run_id, **save_kw, **opt_kw, **v190_kw)
                             except TypeError:
-                                # Fallback for lightweight mock stores in unit tests that do not accept override kwargs.
-                                self.store.save_agent_run(run.run_id, **save_kw)
+                                if v190_kw:
+                                    # Degrade cleanly when wrapped store doesn't yet accept v1.90 skip kwargs.
+                                    if "events_json_override" in opt_kw and opt_kw["events_json_override"] is None:
+                                        opt_kw["events_json_override"] = _encode_events_incremental(snap["events"])
+                                    try:
+                                        save_fn(run.run_id, **save_kw, **opt_kw)
+                                    except TypeError:
+                                        save_fn(run.run_id, **save_kw)
+                                else:
+                                    save_fn(run.run_id, **save_kw)
                             run.persisted_messages_sig = snap["msg_sig"]
+                            run.last_persisted_event_seq = snap["event_seq"]
+                            run.last_persisted_exec_seq = snap["exec_seq"]
+                            run.last_persisted_status = snap["status"]
                             run.last_persist_ok = True
                             run.last_persist_error = ""
                             last_exc = None
@@ -2000,7 +2093,11 @@ class AgentOrchestrator(BrowserPreviewMixin, CaptchaMixin, WatchdogContextMixin)
         if origin_loop is None:
             _write()  # no loop (tests / shutdown): stay synchronous rather than drop data
             return
-        run.persist_future = origin_loop.run_in_executor(None, _write)
+        try:
+            run.persist_future = origin_loop.run_in_executor(None, _write)
+        except RuntimeError:
+            # Event loop default executor is shutting down: flush synchronously rather than dropping terminal state.
+            _write()
 
     def _schedule_persist_retry(self, run: ActiveRunState) -> None:
         """Schedule a bounded background retry pass after a persistence failure."""
@@ -2083,6 +2180,8 @@ class AgentOrchestrator(BrowserPreviewMixin, CaptchaMixin, WatchdogContextMixin)
         entry = {"ts": time.time(), "run_id": run.run_id, "kind": kind, **payload, "event_seq": run.event_seq}
         if run.execution_id:
             entry["execution_id"] = run.execution_id
+            if kind in _EXECUTION_EVENT_KINDS:
+                run.exec_event_seq += 1
             if run.validation_rules and kind in {"user_message", "tool_end", "assistant_message"}:
                 run.execution_events.append(entry)
         run.events.append(entry)
@@ -2091,7 +2190,10 @@ class AgentOrchestrator(BrowserPreviewMixin, CaptchaMixin, WatchdogContextMixin)
             # snapshot, and rebinding the attribute would leave it walking a list the
             # loop no longer owns. `del` on a live list is atomic under the GIL.
             del run.events[: len(run.events) - 400]
-        if kind == "proposal":
+        if (
+            kind in {"proposal", "document_proposal_created", "source_proposal_created", "vault_proposal_created", "proposal_created"}
+            or (bool(payload.get("proposal_id")) and "proposal" in kind)
+        ):
             try:
                 entry["pending_proposals"] = self.store.count_pending_proposals()
             except Exception:
@@ -2140,7 +2242,8 @@ class AgentOrchestrator(BrowserPreviewMixin, CaptchaMixin, WatchdogContextMixin)
                 continue
             if run.last_persisted_at > cutoff:
                 continue
-            if run.browser_slots or run.active_slot:
+            has_live_browser = bool(run.browser_slots) or any(k[0] == rid for k in self._browser_active_sids)
+            if has_live_browser:
                 continue
             # Ensure no compact lock (automatic or manual) is held
             if run.compaction_lock.locked():
@@ -2148,6 +2251,18 @@ class AgentOrchestrator(BrowserPreviewMixin, CaptchaMixin, WatchdogContextMixin)
             manual_lock = self._manual_compact_locks.get(rid)
             if manual_lock is not None and manual_lock.locked():
                 continue
+            # Release any lingering proxy-only slots before evicting this terminal run from RAM.
+            if (
+                run.proxy_slots
+                or run.active_slot
+                or any(
+                    (self._session_slot_owners.get(k) or parse_browser_session_key(k)[0]) == rid
+                    for k in self._session_slots
+                )
+            ):
+                self._release_run_slots(rid)
+            run.proxy_slots.clear()
+            run.active_slot = {}
             run.vault_handles.clear()
             run.seen_vault_secrets.clear()
             run.watchdog_runtime_secrets.clear()
@@ -2490,6 +2605,12 @@ class AgentOrchestrator(BrowserPreviewMixin, CaptchaMixin, WatchdogContextMixin)
             "reasoning_effort": run.reasoning_effort if run.reasoning_effort_override else str(provider.get("reasoning_effort") or ""),
         }
 
+    @staticmethod
+    def _auxiliary_provider(prov: dict[str, Any], *, max_tokens: int | None = None) -> dict[str, Any]:
+        from .orchestrator_captcha import _auxiliary_provider as _aux
+
+        return _aux(prov, max_tokens=max_tokens)
+
     async def _generate_ai_title(self, provider: dict[str, Any], prompt_text: str) -> str:
         snippet = (prompt_text or "").strip()[:900]
         if not snippet:
@@ -2498,8 +2619,9 @@ class AgentOrchestrator(BrowserPreviewMixin, CaptchaMixin, WatchdogContextMixin)
         util_prov = util_getter(include_secret=True) if callable(util_getter) else None
         if util_prov and str(util_prov.get("id") or "") != str((provider or {}).get("id") or ""):
             try:
+                title_util_prov = self._auxiliary_provider(util_prov, max_tokens=64)
                 resp = await self.llm_gw.complete(
-                    util_prov,
+                    title_util_prov,
                     system_prompt=TITLE_GEN_SYSTEM_PROMPT,
                     messages=[{"role": "user", "content": snippet}],
                     tools=[],
@@ -2510,8 +2632,9 @@ class AgentOrchestrator(BrowserPreviewMixin, CaptchaMixin, WatchdogContextMixin)
                     return cand
             except Exception:
                 pass
+        title_prov = self._auxiliary_provider(provider, max_tokens=64)
         resp = await self.llm_gw.complete(
-            provider,
+            title_prov,
             system_prompt=TITLE_GEN_SYSTEM_PROMPT,
             messages=[{"role": "user", "content": snippet}],
             tools=[],
@@ -3918,7 +4041,7 @@ class AgentOrchestrator(BrowserPreviewMixin, CaptchaMixin, WatchdogContextMixin)
         return folded
 
     async def _auto_resolve_page_challenge(
-        self, run: ActiveRunState, sid: str, bid: str, snap: dict[str, Any]
+        self, run: ActiveRunState, sid: str, bid: str, snap: dict[str, Any], *, max_rounds: int = 6
     ) -> dict[str, Any]:
         """Deterministically run bounded iframe/external challenge resolution inside one navigation call."""
         if not isinstance(snap, dict) or not snap.get("human_verification_required"):
@@ -3927,7 +4050,7 @@ class AgentOrchestrator(BrowserPreviewMixin, CaptchaMixin, WatchdogContextMixin)
             solve_res = await self._captcha_driver(
                 run,
                 sid,
-                {"action": "solve", "max_rounds": 4, "auto_external": True},
+                {"action": "solve", "max_rounds": max_rounds, "auto_external": True},
             )
         except Exception as exc:
             log_exception("AgentOrchestrator._auto_resolve_page_challenge", exc)
@@ -3937,21 +4060,11 @@ class AgentOrchestrator(BrowserPreviewMixin, CaptchaMixin, WatchdogContextMixin)
             }
 
         try:
-            fresh = await self.docker_mgr.sandbox_rpc("POST", "browser/snapshot", json_body={"session_id": sid})
+            fresh = await self.docker_mgr.sandbox_rpc("GET", "browser/snapshot", params={"session_id": sid})
         except Exception:
             fresh = snap
         if not isinstance(fresh, dict):
             fresh = snap
-        res_tid, res_open_tids = self._extract_tab_context(fresh)
-        await self._capture_browser_preview(
-            run,
-            sid,
-            bid,
-            action="自动处理人机验证并刷新快照",
-            url_hint=str(fresh.get("url") or snap.get("url") or ""),
-            active_tab_id=res_tid,
-            open_tab_ids=res_open_tids,
-        )
         cleared = not bool(fresh.get("human_verification_required"))
         return {
             **fresh,
@@ -4162,7 +4275,7 @@ class AgentOrchestrator(BrowserPreviewMixin, CaptchaMixin, WatchdogContextMixin)
                         checkpoint=run.checkpoint,
                     ),
                 )
-                wire_messages, hydrated_images = self._hydrate_multimodal_messages(llm_base_messages)
+                wire_messages, hydrated_images = await self._hydrate_multimodal_messages_async(llm_base_messages)
                 wd_scope = self._prepare_watchdog_scope(run)
                 llm_call_started_at = time.perf_counter()
                 with watchdog_scope(wd_scope), self.diagnostics.scope(run.run_id, "model", step_idx):
@@ -4214,7 +4327,7 @@ class AgentOrchestrator(BrowserPreviewMixin, CaptchaMixin, WatchdogContextMixin)
                                         checkpoint=run.checkpoint,
                                     ),
                                 )
-                                wire_messages, hydrated_images = self._hydrate_multimodal_messages(llm_base_messages)
+                                wire_messages, hydrated_images = await self._hydrate_multimodal_messages_async(llm_base_messages)
                                 try:
                                     llm_resp = await self.llm_gw.stream_complete(
                                         provider,
@@ -4840,7 +4953,9 @@ class AgentOrchestrator(BrowserPreviewMixin, CaptchaMixin, WatchdogContextMixin)
                         else:
                             try:
                                 with self.diagnostics.scope(run.run_id, "tool", step_idx):
-                                    t_res = await self._execute_tool(run, tc_obj.name, tc_obj.arguments)
+                                    t_res = await self._execute_tool(
+                                        run, tc_obj.name, tc_obj.arguments, tool_call_id=str(tc_obj.id or "")
+                                    )
                             except Exception as tool_exc:
                                 if run.stop_requested:
                                     raise asyncio.CancelledError() from tool_exc
@@ -5196,6 +5311,8 @@ class AgentOrchestrator(BrowserPreviewMixin, CaptchaMixin, WatchdogContextMixin)
             )
             if run.status in ("completed", "stopped", "error", "validation_failed") and not has_live_browser:
                 self._release_run_slots(run.run_id)
+                run.proxy_slots.clear()
+                run.active_slot = {}
             for handle, grant in list(run.vault_handles.items()):
                 if grant.entry_id.startswith("cred_hitl_"):
                     run.vault_handles.pop(handle, None)
@@ -5231,26 +5348,104 @@ class AgentOrchestrator(BrowserPreviewMixin, CaptchaMixin, WatchdogContextMixin)
                     except Exception as exc:
                         log_exception("AgentOrchestrator.mark_run_reserved_usages_unknown", exc)
 
-    def _hydrate_multimodal_messages(
-        self, messages: list[dict[str, Any]]
-    ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
-        """Return a shallow wire copy of `messages` with recent uploaded raster images hydrated as base64.
+    def _select_multimodal_turn_indices(self, messages: list[dict[str, Any]]) -> set[int]:
+        """Choose image-bearing user turn indices to hydrate, skipping stale historical turns.
 
-        SQLite persistence never stores giant base64 image payloads; only lightweight attachment
-        metadata lives in `run.messages`. We hydrate at most the 3 most recent image-bearing user
-        turns (up to 4 images per turn, 16 MiB total) right before calling the LLM.
+        Historical user turns that already have a subsequent final assistant text reply (no pending
+        `tool_calls`) are skipped to avoid re-sending stale base64 images on every later turn; the
+        current/latest user turn, any turn whose assistant reply hasn't finished, and the most recent
+        image-bearing user turn across 1 immediate follow-up user turn are kept hydrated.
         """
+        real_user_indices: list[int] = []
         img_turn_indices: list[int] = []
         for idx, m in enumerate(messages):
-            if m.get("role") != "user":
+            if not isinstance(m, dict) or m.get("role") != "user":
                 continue
+            txt = str(m.get("content") or "").lstrip()
+            if not _INTERNAL_PROMPT_RE.match(txt):
+                real_user_indices.append(idx)
             atts = m.get("attachments")
             if isinstance(atts, list) and any(isinstance(a, dict) and a.get("kind") == "image" for a in atts):
                 img_turn_indices.append(idx)
         if not img_turn_indices:
+            return set()
+
+        latest_user_idx = real_user_indices[-1] if real_user_indices else -1
+        last_img_idx = img_turn_indices[-1]
+        followups_after_last_img = sum(1 for u_idx in real_user_indices if u_idx > last_img_idx)
+
+        eligible: list[int] = []
+        for idx in img_turn_indices:
+            if idx == latest_user_idx:
+                eligible.append(idx)
+                continue
+            if idx == last_img_idx and followups_after_last_img <= 1:
+                eligible.append(idx)
+                continue
+            has_final_reply = False
+            for j in range(idx + 1, len(messages)):
+                later = messages[j]
+                if not isinstance(later, dict) or later.get("role") != "assistant":
+                    continue
+                if not later.get("tool_calls") and str(later.get("content") or "").strip():
+                    has_final_reply = True
+                    break
+            if not has_final_reply:
+                eligible.append(idx)
+        return set(eligible[-3:])
+
+    def _get_cached_image_b64(self, uid: str) -> tuple[str, str] | None:
+        key = (str(self.store.sandbox_root), uid)
+        with self._image_b64_cache_lock:
+            hit = self._image_b64_cache.get(key)
+            if hit is not None:
+                self._image_b64_cache.move_to_end(key)
+            return hit
+
+    def _put_cached_image_b64(self, uid: str, loaded: tuple[str, str]) -> None:
+        key = (str(self.store.sandbox_root), uid)
+        entry_bytes = len(loaded[1])
+        if entry_bytes > _IMAGE_B64_CACHE_MAX_BYTES // 2:
+            return
+        with self._image_b64_cache_lock:
+            prev = self._image_b64_cache.pop(key, None)
+            if prev is not None:
+                self._image_b64_cache_bytes = max(0, self._image_b64_cache_bytes - len(prev[1]))
+            self._image_b64_cache[key] = loaded
+            self._image_b64_cache_bytes += entry_bytes
+            while (
+                len(self._image_b64_cache) > _IMAGE_B64_CACHE_MAX_ITEMS
+                or self._image_b64_cache_bytes > _IMAGE_B64_CACHE_MAX_BYTES
+            ) and self._image_b64_cache:
+                _, evicted = self._image_b64_cache.popitem(last=False)
+                self._image_b64_cache_bytes = max(0, self._image_b64_cache_bytes - len(evicted[1]))
+
+    def _load_image_b64_cached(self, uid: str) -> tuple[str, str] | None:
+        cached = self._get_cached_image_b64(uid)
+        if cached is not None:
+            return cached
+        loaded = load_image_attachment_b64(self.store.sandbox_root, uid)
+        if loaded is not None:
+            self._put_cached_image_b64(uid, loaded)
+        return loaded
+
+    def _hydrate_multimodal_messages(
+        self,
+        messages: list[dict[str, Any]],
+        *,
+        preloaded: dict[str, tuple[str, str] | None] | None = None,
+    ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+        """Return a shallow wire copy of `messages` with active uploaded raster images hydrated as base64.
+
+        SQLite persistence never stores giant base64 image payloads; only lightweight attachment
+        metadata lives in `run.messages`. We hydrate at most the 3 most recent active image-bearing
+        user turns (skipping historical turns that already received a final assistant reply), up to
+        4 images per turn and 16 MiB total, right before calling the LLM.
+        """
+        active_indices = self._select_multimodal_turn_indices(messages)
+        if not active_indices:
             return messages, []
 
-        active_indices = set(img_turn_indices[-3:])
         total_b64_bytes = 0
         max_total_b64 = 22 * 1024 * 1024  # ~16 MiB raw bytes
         wire: list[dict[str, Any]] = []
@@ -5265,7 +5460,12 @@ class AgentOrchestrator(BrowserPreviewMixin, CaptchaMixin, WatchdogContextMixin)
                 if not isinstance(a, dict) or a.get("kind") != "image" or len(imgs) >= 4:
                     continue
                 uid = str(a.get("id") or "").strip()
-                loaded = load_image_attachment_b64(self.store.sandbox_root, uid)
+                if not uid:
+                    continue
+                if preloaded is not None and uid in preloaded:
+                    loaded = preloaded[uid]
+                else:
+                    loaded = self._load_image_b64_cached(uid)
                 if loaded is None:
                     continue
                 mime, b64 = loaded
@@ -5288,6 +5488,44 @@ class AgentOrchestrator(BrowserPreviewMixin, CaptchaMixin, WatchdogContextMixin)
             else:
                 wire.append(m)
         return wire, hydrated_meta
+
+    async def _hydrate_multimodal_messages_async(
+        self, messages: list[dict[str, Any]]
+    ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+        """Async wrapper that offloads uncached image attachment disk reads to a worker thread."""
+        active_indices = self._select_multimodal_turn_indices(messages)
+        if not active_indices:
+            return messages, []
+
+        missing_uids: list[str] = []
+        seen_uids: set[str] = set()
+        for idx in sorted(active_indices):
+            atts = messages[idx].get("attachments") or []
+            img_cnt = 0
+            for a in atts:
+                if not isinstance(a, dict) or a.get("kind") != "image" or img_cnt >= 4:
+                    continue
+                img_cnt += 1
+                uid = str(a.get("id") or "").strip()
+                if not uid or uid in seen_uids:
+                    continue
+                seen_uids.add(uid)
+                if self._get_cached_image_b64(uid) is None:
+                    missing_uids.append(uid)
+
+        preloaded: dict[str, tuple[str, str] | None] = {}
+        if missing_uids:
+            sandbox_root = self.store.sandbox_root
+
+            def _read_missing() -> dict[str, tuple[str, str] | None]:
+                return {u: load_image_attachment_b64(sandbox_root, u) for u in missing_uids}
+
+            fetched = await asyncio.to_thread(_read_missing)
+            for u, val in fetched.items():
+                if val is not None:
+                    self._put_cached_image_b64(u, val)
+                preloaded[u] = val
+        return self._hydrate_multimodal_messages(messages, preloaded=preloaded)
 
     @staticmethod
     def _looks_like_multimodal_unsupported(exc: Exception) -> bool:
@@ -5332,18 +5570,20 @@ class AgentOrchestrator(BrowserPreviewMixin, CaptchaMixin, WatchdogContextMixin)
         messages: list[dict[str, Any]],
         hydrated_images: list[dict[str, Any]],
     ) -> list[dict[str, Any]]:
-        """Fallback when primary LLM rejects image parts: transcribe with auxiliary vision provider or note paths."""
+        """Fallback when primary LLM rejects image parts: transcribe with auxiliary vision provider in parallel."""
         vision_prov = self.store.get_vision_provider(include_secret=True)
-        notes_by_idx: dict[int, list[str]] = {}
-        for item in hydrated_images[-4:]:
+        vprov = self._auxiliary_provider(vision_prov, max_tokens=1024) if isinstance(vision_prov, dict) else None
+        targets = hydrated_images[-4:]
+
+        async def _describe_one(item: dict[str, Any]) -> tuple[int, str]:
             idx = int(item["msg_idx"])
             name = item["name"]
             sb_path = item["sandbox_path"]
             desc = ""
-            if vision_prov:
+            if vprov:
                 try:
                     vresp = await self.llm_gw.vision_complete(
-                        vision_prov,
+                        vprov,
                         system_prompt="You accurately describe uploaded images, UI screenshots, errors, text, and tables for an engineering assistant. Be concise and faithful.",
                         user_prompt=f"请准确提取并描述图片 `{name}` 中的全部关键文字、界面元素、错误信息或数据内容。",
                         image_b64=item["data_b64"],
@@ -5356,13 +5596,16 @@ class AgentOrchestrator(BrowserPreviewMixin, CaptchaMixin, WatchdogContextMixin)
                 except Exception as exc:
                     log_exception("AgentOrchestrator._fallback_multimodal_messages_to_text: vision_complete", exc)
             if desc:
-                notes_by_idx.setdefault(idx, []).append(
-                    f"[视觉模型解析图片 {name}（路径 {sb_path}）]\n{desc}"
-                )
-            else:
-                notes_by_idx.setdefault(idx, []).append(
-                    f"[提示：当前主模型不支持直接读取图片输入；图片 {name} 已保存在沙盒路径 `{sb_path}`，可使用脚本/工具查看或提示用户切换支持视觉的模型]"
-                )
+                return idx, f"[视觉模型解析图片 {name}（路径 {sb_path}）]\n{desc}"
+            return (
+                idx,
+                f"[提示：当前主模型不支持直接读取图片输入；图片 {name} 已保存在沙盒路径 `{sb_path}`，可使用脚本/工具查看或提示用户切换支持视觉的模型]",
+            )
+
+        described = await asyncio.gather(*(_describe_one(item) for item in targets)) if targets else []
+        notes_by_idx: dict[int, list[str]] = {}
+        for idx, note in described:
+            notes_by_idx.setdefault(idx, []).append(note)
         out: list[dict[str, Any]] = []
         for idx, m in enumerate(messages):
             if idx in notes_by_idx:
@@ -5556,7 +5799,9 @@ class AgentOrchestrator(BrowserPreviewMixin, CaptchaMixin, WatchdogContextMixin)
             run.human_response.clear()
         return out
 
-    async def _execute_tool(self, run: ActiveRunState, name: str, args: dict[str, Any]) -> Any:
+    async def _execute_tool(
+        self, run: ActiveRunState, name: str, args: dict[str, Any], *, tool_call_id: str = ""
+    ) -> Any:
         if not permits(run, name):
             return {"ok": False, "error": "当前任务策略禁止此工具", "error_kind": "policy_denied", "retryable": False}
         had_vault_handle = bool(_find_vault_handles(args))
@@ -5579,47 +5824,54 @@ class AgentOrchestrator(BrowserPreviewMixin, CaptchaMixin, WatchdogContextMixin)
         )
         bid = normalize_browser_id(str(args.get("browser_id") or ""))
         sid = make_browser_session_key(run.run_id, bid)
-        slot_id = self.get_slot_id_for_session(sid, run_id=run.run_id)
 
         if name == "proxy_allocate_slot":
+            slot_id = self.get_slot_id_for_session(sid, run_id=run.run_id)
             res = await self.docker_mgr.allocate_working_slot(
                 slot_id=slot_id,
                 region=str(args.get("region") or ""),
                 sticky_session=str(args.get("sticky_session") or ""),
             )
             slot_info = res.get("slot") or {}
-            run.browser_slots[sid] = slot_info
+            run.proxy_slots[sid] = slot_info
             if slot_info:
-                self._session_slot_info[sid] = dict(slot_info)
                 self._direct_browser_sids.discard(sid)
+                if (run.run_id, bid) in self._browser_active_sids or sid in run.browser_slots:
+                    run.browser_slots[sid] = slot_info
+                    self._session_slot_info[sid] = dict(slot_info)
             if bid == "default" or not run.active_slot:
                 run.active_slot = slot_info
             return {**res, "browser_id": bid, "session_id": sid}
 
         if name == "protocol_http_request":
             use_proxy = bool(args.get("use_active_proxy", True))
-            cur_slot = (
-                run.browser_slots.get(sid)
-                or self._session_slot_info.get(sid)
-                or (run.active_slot if bid == "default" else {})
-            )
-            if (
-                isinstance(cur_slot, dict)
-                and slot_id > 0
-                and cur_slot.get("slot_id")
-                and int(cur_slot.get("slot_id") or 0) != slot_id
-            ):
-                cur_slot = {}
-            if cur_slot and sid not in run.browser_slots:
-                run.browser_slots[sid] = dict(cur_slot)
-            if use_proxy and not cur_slot:
-                slot_res = await self.docker_mgr.allocate_working_slot(slot_id=slot_id)
-                cur_slot = slot_res.get("slot") or {}
-                run.browser_slots[sid] = cur_slot
-                if cur_slot:
-                    self._session_slot_info[sid] = dict(cur_slot)
-                if bid == "default" or not run.active_slot:
-                    run.active_slot = cur_slot
+            cur_slot: dict[str, Any] = {}
+            if use_proxy:
+                slot_id = self.get_slot_id_for_session(sid, run_id=run.run_id)
+                cur_slot = (
+                    run.proxy_slots.get(sid)
+                    or run.browser_slots.get(sid)
+                    or self._session_slot_info.get(sid)
+                    or (run.active_slot if bid == "default" else {})
+                )
+                if (
+                    isinstance(cur_slot, dict)
+                    and slot_id > 0
+                    and cur_slot.get("slot_id")
+                    and int(cur_slot.get("slot_id") or 0) != slot_id
+                ):
+                    cur_slot = {}
+                if cur_slot and sid not in run.proxy_slots:
+                    run.proxy_slots[sid] = dict(cur_slot)
+                if not cur_slot:
+                    slot_res = await self.docker_mgr.allocate_working_slot(slot_id=slot_id)
+                    cur_slot = slot_res.get("slot") or {}
+                    run.proxy_slots[sid] = cur_slot
+                    if cur_slot and ((run.run_id, bid) in self._browser_active_sids or sid in run.browser_slots):
+                        run.browser_slots[sid] = cur_slot
+                        self._session_slot_info[sid] = dict(cur_slot)
+                    if bid == "default" or not run.active_slot:
+                        run.active_slot = cur_slot
             proxy_url = cur_slot.get("proxy_url", "") if use_proxy else ""
             try:
                 res = await self.docker_mgr.sandbox_rpc(
@@ -5693,9 +5945,11 @@ class AgentOrchestrator(BrowserPreviewMixin, CaptchaMixin, WatchdogContextMixin)
                 use_proxy = True
             cur_slot: dict[str, Any] = {}
             if use_proxy:
+                slot_id = self.get_slot_id_for_session(sid, run_id=run.run_id)
                 self._direct_browser_sids.discard(sid)
                 cur_slot = (
                     run.browser_slots.get(sid)
+                    or run.proxy_slots.get(sid)
                     or self._session_slot_info.get(sid)
                     or (run.active_slot if bid == "default" else {})
                 )
@@ -5708,6 +5962,9 @@ class AgentOrchestrator(BrowserPreviewMixin, CaptchaMixin, WatchdogContextMixin)
                     cur_slot = {}
                 if cur_slot and sid not in run.browser_slots:
                     run.browser_slots[sid] = dict(cur_slot)
+                if cur_slot:
+                    run.proxy_slots[sid] = dict(cur_slot)
+                    self._session_slot_info[sid] = dict(cur_slot)
                 if not cur_slot:
                     prof_reg = str((loaded_profile or {}).get("proxy_region") or "").strip()
                     alloc_kw: dict[str, Any] = {"slot_id": slot_id}
@@ -5716,6 +5973,7 @@ class AgentOrchestrator(BrowserPreviewMixin, CaptchaMixin, WatchdogContextMixin)
                     slot_res = await self.docker_mgr.allocate_working_slot(**alloc_kw)
                     cur_slot = slot_res.get("slot") or {}
                     run.browser_slots[sid] = cur_slot
+                    run.proxy_slots[sid] = cur_slot
                     if cur_slot:
                         self._session_slot_info[sid] = dict(cur_slot)
                     if bid == "default" or not run.active_slot:
@@ -5799,7 +6057,7 @@ class AgentOrchestrator(BrowserPreviewMixin, CaptchaMixin, WatchdogContextMixin)
                     goto_res = await self._auto_resolve_page_challenge(run, actual_sid, bid, goto_res)
                 landed_url = (str(goto_res.get("url") or "") if isinstance(goto_res, dict) else "") or initial_url
                 g_tid, g_open_tids = self._extract_tab_context(goto_res)
-                await self._capture_browser_preview(
+                await self._schedule_browser_preview(
                     run,
                     actual_sid,
                     bid,
@@ -5820,7 +6078,7 @@ class AgentOrchestrator(BrowserPreviewMixin, CaptchaMixin, WatchdogContextMixin)
                 return _scrub_cvv_values(merged_open, page_cvvs) if page_cvvs else merged_open
 
             res_tid, res_open_tids = self._extract_tab_context(res)
-            await self._capture_browser_preview(
+            await self._schedule_browser_preview(
                 run,
                 actual_sid,
                 bid,
@@ -5871,7 +6129,7 @@ class AgentOrchestrator(BrowserPreviewMixin, CaptchaMixin, WatchdogContextMixin)
             landed_url = (str(res.get("url") or "") if isinstance(res, dict) else "") or str(args.get("url") or "")
             res_tid, res_open_tids = self._extract_tab_context(res)
             can_clear_goto = (not new_tab) and (not tab_id or bool(res_tid))
-            await self._capture_browser_preview(
+            await self._schedule_browser_preview(
                 run,
                 sid,
                 bid,
@@ -5900,7 +6158,7 @@ class AgentOrchestrator(BrowserPreviewMixin, CaptchaMixin, WatchdogContextMixin)
             landed_url = (str(res.get("url") or "") if isinstance(res, dict) else "") or tab_url
             res_tid, res_open_tids = self._extract_tab_context(res)
             if switch:
-                await self._capture_browser_preview(
+                await self._schedule_browser_preview(
                     run,
                     sid,
                     bid,
@@ -5934,7 +6192,7 @@ class AgentOrchestrator(BrowserPreviewMixin, CaptchaMixin, WatchdogContextMixin)
             )
             landed_url = str(res.get("url") or "") if isinstance(res, dict) else ""
             res_tid, res_open_tids = self._extract_tab_context(res)
-            await self._capture_browser_preview(
+            await self._schedule_browser_preview(
                 run,
                 sid,
                 bid,
@@ -5960,7 +6218,7 @@ class AgentOrchestrator(BrowserPreviewMixin, CaptchaMixin, WatchdogContextMixin)
             res_tid, res_open_tids = self._extract_tab_context(res)
             if isinstance(res, dict) and res.get("closed"):
                 if res.get("running", True) and res_tid:
-                    await self._capture_browser_preview(
+                    await self._schedule_browser_preview(
                         run,
                         sid,
                         bid,
@@ -5980,7 +6238,7 @@ class AgentOrchestrator(BrowserPreviewMixin, CaptchaMixin, WatchdogContextMixin)
             page_cvvs = self._get_all_cvv_scrubbers((run.run_id, bid))
             res = await self.docker_mgr.sandbox_rpc("GET", "browser/snapshot", params={"session_id": sid})
             res_tid, res_open_tids = self._extract_tab_context(res)
-            await self._capture_browser_preview(
+            await self._schedule_browser_preview(
                 run,
                 sid,
                 bid,
@@ -5997,7 +6255,7 @@ class AgentOrchestrator(BrowserPreviewMixin, CaptchaMixin, WatchdogContextMixin)
                 "POST", "browser/click", json_body={"session_id": sid, "target": args["target"]}
             )
             res_tid, res_open_tids = self._extract_tab_context(res)
-            await self._capture_browser_preview(
+            await self._schedule_browser_preview(
                 run,
                 sid,
                 bid,
@@ -6040,7 +6298,7 @@ class AgentOrchestrator(BrowserPreviewMixin, CaptchaMixin, WatchdogContextMixin)
                 body[key] = fval
             res = await self.docker_mgr.sandbox_rpc("POST", "browser/drag", json_body=body)
             res_tid, res_open_tids = self._extract_tab_context(res)
-            await self._capture_browser_preview(
+            await self._schedule_browser_preview(
                 run,
                 sid,
                 bid,
@@ -6053,6 +6311,7 @@ class AgentOrchestrator(BrowserPreviewMixin, CaptchaMixin, WatchdogContextMixin)
 
         if name == "browser_type":
             type_key = (run.run_id, bid)
+            self._cancel_preview_task(type_key)
             target_str = str(args.get("target") or "")
             prev_frame = self._browser_frames.get(type_key)
             self._sync_legacy_taint_into_tabs(type_key)
@@ -6163,7 +6422,7 @@ class AgentOrchestrator(BrowserPreviewMixin, CaptchaMixin, WatchdogContextMixin)
                 "POST", "browser/press", json_body={"session_id": sid, "key": args["key"]}
             )
             res_tid, res_open_tids = self._extract_tab_context(res)
-            await self._capture_browser_preview(
+            await self._schedule_browser_preview(
                 run,
                 sid,
                 bid,
@@ -6180,7 +6439,7 @@ class AgentOrchestrator(BrowserPreviewMixin, CaptchaMixin, WatchdogContextMixin)
                 "POST", "browser/scroll", json_body={"session_id": sid, "delta_y": int(args.get("delta_y", 500))}
             )
             res_tid, res_open_tids = self._extract_tab_context(res)
-            await self._capture_browser_preview(
+            await self._schedule_browser_preview(
                 run,
                 sid,
                 bid,
@@ -6205,7 +6464,7 @@ class AgentOrchestrator(BrowserPreviewMixin, CaptchaMixin, WatchdogContextMixin)
             )
             cur_url = str(exported.get("current_url") or "")
             auto_site = (urlsplit(cur_url).hostname or "").strip().lower() if cur_url else ""
-            cur_slot = run.browser_slots.get(sid) or self._session_slot_info.get(sid) or {}
+            cur_slot = run.browser_slots.get(sid) or run.proxy_slots.get(sid) or self._session_slot_info.get(sid) or {}
             saved_prof = self.store.upsert_browser_profile(
                 profile_id=str(args.get("profile_id") or ""),
                 name=prof_name,
@@ -6446,13 +6705,18 @@ class AgentOrchestrator(BrowserPreviewMixin, CaptchaMixin, WatchdogContextMixin)
             if explicit_cc:
                 target_cc = explicit_cc
             else:
-                cur_slot = run.browser_slots.get(sid) or (run.active_slot if bid == "default" else {})
+                cur_slot = (
+                    run.browser_slots.get(sid)
+                    or run.proxy_slots.get(sid)
+                    or (run.active_slot if bid == "default" else {})
+                )
                 slot_geo = cur_slot.get("geo_profile") if isinstance(cur_slot, dict) else None
                 if isinstance(slot_geo, dict) and str(slot_geo.get("country_code") or "").strip():
                     geo = slot_geo
                     geo_source = "active_slot"
                 else:
                     try:
+                        slot_id = self.get_slot_id_for_session(sid, run_id=run.run_id)
                         probe_slot_id = slot_id
                         if isinstance(cur_slot, dict) and (cur_slot.get("slot_id") or cur_slot.get("proxy_url")):
                             # Reuse the already-allocated slot without rotating its exit IP; just probe GeoIP.
@@ -6463,7 +6727,9 @@ class AgentOrchestrator(BrowserPreviewMixin, CaptchaMixin, WatchdogContextMixin)
                             alloc_res = await self.docker_mgr.allocate_working_slot(slot_id=slot_id)
                             probed_slot = alloc_res.get("slot") if isinstance(alloc_res, dict) else None
                             if isinstance(probed_slot, dict):
-                                run.browser_slots[sid] = probed_slot
+                                run.proxy_slots[sid] = probed_slot
+                                if sid in run.browser_slots or (run.run_id, bid) in self._browser_active_sids:
+                                    run.browser_slots[sid] = probed_slot
                                 if bid == "default" or not run.active_slot:
                                     run.active_slot = probed_slot
                                 cur_slot = probed_slot
@@ -6495,7 +6761,9 @@ class AgentOrchestrator(BrowserPreviewMixin, CaptchaMixin, WatchdogContextMixin)
                                 geo_source = "probed_slot"
                                 if isinstance(cur_slot, dict) and cur_slot:
                                     cur_slot = {**cur_slot, "geo_profile": p_geo}
-                                    run.browser_slots[sid] = cur_slot
+                                    run.proxy_slots[sid] = cur_slot
+                                    if sid in run.browser_slots or (run.run_id, bid) in self._browser_active_sids:
+                                        run.browser_slots[sid] = cur_slot
                                     if bid == "default":
                                         run.active_slot = cur_slot
                             else:
@@ -6533,7 +6801,7 @@ class AgentOrchestrator(BrowserPreviewMixin, CaptchaMixin, WatchdogContextMixin)
 
         if name == "sandbox_run_python":
             use_px = bool(args.get("use_active_proxy", False))
-            cur_slot = run.browser_slots.get(sid) or run.active_slot
+            cur_slot = run.proxy_slots.get(sid) or run.browser_slots.get(sid) or run.active_slot
             px_url = cur_slot.get("proxy_url", "") if use_px else ""
             py_body: dict[str, Any] = {
                 "session_id": sid,
@@ -6553,7 +6821,7 @@ class AgentOrchestrator(BrowserPreviewMixin, CaptchaMixin, WatchdogContextMixin)
             return await self.docker_mgr.sandbox_rpc("POST", "exec/python", json_body=py_body)
 
         if name == "workflow_run_batch":
-            return await run_parameterized_batch(self, run, args)
+            return await run_parameterized_batch(self, run, args, tool_call_id=tool_call_id)
 
         if name == "result_read":
             evidence_id = str(args.get("evidence_id") or "")

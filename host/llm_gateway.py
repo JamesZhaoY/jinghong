@@ -12,8 +12,6 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import contextvars
-import copy
-import hashlib
 import html
 import http.cookiejar
 import inspect
@@ -22,6 +20,7 @@ import logging
 import os
 import random
 import re
+import threading
 import time
 import urllib.parse
 import uuid
@@ -34,6 +33,7 @@ import httpx
 from .ai_diagnostics import Diagnostics, classify_error, current_trace
 from .context_compactor import estimate_wire_tokens
 from .watchdog import SystemWatchdog, WatchdogScope, current_watchdog_scope
+from .watchdog.detectors import CompiledSecretMatcher
 
 from .llm_catalog import (
     DEFAULT_MAX_TOKENS,
@@ -545,6 +545,71 @@ def _is_cache_param_rejected(exc: Exception) -> bool:
     )
 
 
+_PREPARE_OFFLOAD_CHAR_THRESHOLD = 32_768
+
+
+@dataclass
+class _StaticOutboundCacheEntry:
+    clean_value: Any
+    flat_text: str
+    verified_known_fp: str
+    verified_matcher: CompiledSecretMatcher
+
+
+def _flatten_static_strings(node: Any) -> str:
+    parts: list[str] = []
+
+    def _walk(cur: Any) -> None:
+        if isinstance(cur, str):
+            if cur:
+                parts.append(cur)
+        elif isinstance(cur, dict):
+            for k, v in cur.items():
+                if isinstance(k, str) and k:
+                    parts.append(k)
+                _walk(v)
+        elif isinstance(cur, (list, tuple)):
+            for item in cur:
+                _walk(item)
+
+    _walk(node)
+    return "\n".join(parts)
+
+
+def _static_tools_signature(raw_tools: list[dict[str, Any]]) -> tuple[Any, ...]:
+    return tuple(
+        (str(t.get("name") or ""), len(str(t.get("description") or "")), len(t))
+        if isinstance(t, dict)
+        else (type(t).__name__, 0, 0)
+        for t in raw_tools
+    )
+
+
+def _static_text_hits_delta(
+    flat_text: str,
+    prev_matcher: CompiledSecretMatcher,
+    cur_matcher: CompiledSecretMatcher,
+) -> bool:
+    if not flat_text:
+        return False
+    prev_variants = prev_matcher.variant_set
+    prev_unrestricted = prev_matcher.unrestricted_variants
+    for needle in cur_matcher.needles:
+        if needle.variant in prev_variants and not (
+            needle.digit_pattern is None and needle.variant not in prev_unrestricted
+        ):
+            continue
+        if needle.variant in flat_text:
+            if needle.digit_pattern is None or needle.digit_pattern.search(flat_text) is not None:
+                return True
+    if cur_matcher.raw_blob_secrets and "data:image/" in flat_text.lower():
+        prev_blobs = set(prev_matcher.raw_blob_secrets)
+        for blob_sec in cur_matcher.raw_blob_secrets:
+            if blob_sec not in prev_blobs and blob_sec in flat_text:
+                return True
+    return False
+
+
 class UnifiedLLMGateway:
     """Executes streaming tool-enabled LLM turns and model discovery on the Control Plane."""
 
@@ -561,7 +626,8 @@ class UnifiedLLMGateway:
         self._http_pool_locks: weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, asyncio.Lock] = weakref.WeakKeyDictionary()
         self._closing_clients: set[asyncio.Task[None]] = set()
         self._cache_unsupported_endpoints: set[tuple[str, str]] = set()
-        self._static_outbound_clean: dict[tuple[Any, ...], Any] = {}
+        self._static_cache_lock = threading.Lock()
+        self._static_outbound_clean: dict[tuple[Any, ...], _StaticOutboundCacheEntry] = {}
 
     async def _close_client(self, client: httpx.AsyncClient) -> None:
         try:
@@ -823,6 +889,69 @@ class UnifiedLLMGateway:
         except Exception:
             pass
 
+    @staticmethod
+    def _estimate_raw_payload_chars(
+        system_prompt: str,
+        messages: list[dict[str, Any]],
+        tools: list[dict[str, Any]] | None,
+    ) -> int:
+        total = len(system_prompt or "")
+        if total > _PREPARE_OFFLOAD_CHAR_THRESHOLD:
+            return total
+        for m in messages or ():
+            if not isinstance(m, dict):
+                continue
+            c = m.get("content")
+            if isinstance(c, str):
+                total += len(c)
+            elif isinstance(c, list):
+                for p in c:
+                    if isinstance(p, dict) and isinstance(p.get("text"), str):
+                        total += len(p["text"])
+                    elif isinstance(p, str):
+                        total += len(p)
+            r = m.get("reasoning")
+            if isinstance(r, str):
+                total += len(r)
+            if total > _PREPARE_OFFLOAD_CHAR_THRESHOLD:
+                return total
+        if tools:
+            for t in tools:
+                if isinstance(t, dict):
+                    total += len(str(t.get("description") or "")) + 256
+                    if total > _PREPARE_OFFLOAD_CHAR_THRESHOLD:
+                        return total
+        return total
+
+    async def _prepare_outbound_payload_async(
+        self,
+        *,
+        protocol: str,
+        system_prompt: str,
+        messages: list[dict[str, Any]],
+        tools: list[dict[str, Any]] | None,
+        extra_keys: list[str] | None = None,
+        target: str = "llm",
+    ) -> tuple[str, list[dict[str, Any]], list[dict[str, Any]], WatchdogScope, bool]:
+        if self._estimate_raw_payload_chars(system_prompt, messages, tools) > _PREPARE_OFFLOAD_CHAR_THRESHOLD:
+            return await asyncio.to_thread(
+                self._prepare_outbound_payload,
+                protocol=protocol,
+                system_prompt=system_prompt,
+                messages=messages,
+                tools=tools,
+                extra_keys=extra_keys,
+                target=target,
+            )
+        return self._prepare_outbound_payload(
+            protocol=protocol,
+            system_prompt=system_prompt,
+            messages=messages,
+            tools=tools,
+            extra_keys=extra_keys,
+            target=target,
+        )
+
     def _prepare_outbound_payload(
         self,
         *,
@@ -833,7 +962,7 @@ class UnifiedLLMGateway:
         extra_keys: list[str] | None = None,
         target: str = "llm",
     ) -> tuple[str, list[dict[str, Any]], list[dict[str, Any]], WatchdogScope, bool]:
-        """Run unified pre-send watchdog inspection on a deep-copied payload.
+        """Run unified pre-send watchdog inspection without mutating caller inputs.
 
         Returns `(safe_sys, safe_messages, safe_tools, active_scope, owns_scope)`.
         """
@@ -846,49 +975,64 @@ class UnifiedLLMGateway:
             scope.merge_known_secrets(known)
 
         sys_copy = str(system_prompt or "")
-        msgs_copy = copy.deepcopy(messages)
-        raw_tools = tools or []
         # Non-Anthropic protocols never send `thinking_blocks` on the wire; strip them
-        # before outbound inspection so switching providers never bricks a session on
-        # historical Anthropic signed thinking blocks.
+        # shallowly without deep-copying the entire message list or mutating caller dicts.
         if not str(protocol or "").strip().lower().startswith("anthropic"):
-            for m in msgs_copy:
-                if isinstance(m, dict) and "thinking_blocks" in m:
-                    m.pop("thinking_blocks", None)
+            msgs_for_scan = [
+                {k: v for k, v in m.items() if k != "thinking_blocks"}
+                if (isinstance(m, dict) and "thinking_blocks" in m)
+                else m
+                for m in messages
+            ]
+        else:
+            msgs_for_scan = list(messages)
+        raw_tools = tools or []
 
         # Fast path: static system_prompt and immutable tool schemas do not change across turns.
-        # Once verified clean (zero findings) under the current scope secret fingerprint + watchdog config,
-        # skip re-deepcopying and regex-scanning ~73KB of static schema on every single LLM step.
+        # Key by lightweight structural signature + watchdog config (no per-turn json.dumps(sort_keys=True)),
+        # and when runtime secrets grow, check only the newly added needle delta before falling back to rescan.
         wd_cfg = self.watchdog.get_config() if self.watchdog else None
-        store_ver = getattr(getattr(self.watchdog, "store", None), "secrets_version", None)
         cache_eligible = bool(wd_cfg is not None and wd_cfg.mode != "audit")
         sys_cached: str | None = None
         tools_cached: list[dict[str, Any]] | None = None
         sys_key: tuple[Any, ...] | None = None
         tools_key: tuple[Any, ...] | None = None
+        cur_matcher: CompiledSecretMatcher | None = None
+        cur_known_fp = ""
         if cache_eligible and wd_cfg is not None:
-            scope_fp = scope.secrets_fingerprint()
-            base_tag = (store_ver, wd_cfg.mode, bool(wd_cfg.redact_pii), scope_fp)
+            cur_matcher, cur_known_fp = scope.get_compiled_needles()
+            cfg_tag = (wd_cfg.mode, bool(wd_cfg.redact_pii))
             if sys_copy:
-                sys_digest = hashlib.sha256(sys_copy.encode("utf-8", errors="ignore")).hexdigest()
-                sys_key = ("sys", base_tag, sys_digest)
-                cached_val = self._static_outbound_clean.get(sys_key)
-                if isinstance(cached_val, str):
-                    sys_cached = cached_val
+                sys_key = ("sys", cfg_tag, len(sys_copy), hash(sys_copy))
+                with self._static_cache_lock:
+                    entry = self._static_outbound_clean.get(sys_key)
+                if isinstance(entry, _StaticOutboundCacheEntry) and entry.clean_value == sys_copy:
+                    if entry.verified_known_fp == cur_known_fp:
+                        sys_cached = entry.clean_value
+                    elif not _static_text_hits_delta(entry.flat_text, entry.verified_matcher, cur_matcher):
+                        with self._static_cache_lock:
+                            entry.verified_known_fp = cur_known_fp
+                            entry.verified_matcher = cur_matcher
+                        sys_cached = entry.clean_value
             if raw_tools:
-                tools_digest = hashlib.sha256(
-                    json.dumps(raw_tools, sort_keys=True, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
-                ).hexdigest()
-                tools_key = ("tools", base_tag, tools_digest)
-                cached_tools = self._static_outbound_clean.get(tools_key)
-                if isinstance(cached_tools, list):
-                    tools_cached = cached_tools
+                tools_sig = _static_tools_signature(raw_tools)
+                tools_key = ("tools", cfg_tag, tools_sig)
+                with self._static_cache_lock:
+                    t_entry = self._static_outbound_clean.get(tools_key)
+                if isinstance(t_entry, _StaticOutboundCacheEntry) and t_entry.clean_value == raw_tools:
+                    if t_entry.verified_known_fp == cur_known_fp:
+                        tools_cached = t_entry.clean_value
+                    elif not _static_text_hits_delta(t_entry.flat_text, t_entry.verified_matcher, cur_matcher):
+                        with self._static_cache_lock:
+                            t_entry.verified_known_fp = cur_known_fp
+                            t_entry.verified_matcher = cur_matcher
+                        tools_cached = t_entry.clean_value
 
-        inspect_payload: dict[str, Any] = {"messages": msgs_copy}
+        inspect_payload: dict[str, Any] = {"messages": msgs_for_scan}
         if sys_cached is None:
             inspect_payload["system_prompt"] = sys_copy
         if tools_cached is None:
-            inspect_payload["tools"] = copy.deepcopy(raw_tools)
+            inspect_payload["tools"] = raw_tools
 
         safe_bundle, findings = self.watchdog.inspect_outbound(
             inspect_payload,
@@ -899,15 +1043,26 @@ class UnifiedLLMGateway:
         safe_sys = sys_cached if sys_cached is not None else str(safe_bundle.get("system_prompt") or "")
         safe_tools = tools_cached if tools_cached is not None else list(safe_bundle.get("tools") or [])
 
-        if cache_eligible:
+        if cache_eligible and cur_matcher is not None:
             sys_findings = [f for f in findings if str(getattr(f, "field_path", "") or "").startswith("request.system_prompt")]
             tool_findings = [f for f in findings if str(getattr(f, "field_path", "") or "").startswith("request.tools")]
-            if len(self._static_outbound_clean) > 32:
-                self._static_outbound_clean.clear()
-            if sys_key is not None and sys_cached is None and not sys_findings and safe_sys == sys_copy:
-                self._static_outbound_clean[sys_key] = safe_sys
-            if tools_key is not None and tools_cached is None and not tool_findings:
-                self._static_outbound_clean[tools_key] = safe_tools
+            with self._static_cache_lock:
+                if len(self._static_outbound_clean) > 32:
+                    self._static_outbound_clean.clear()
+                if sys_key is not None and sys_cached is None and not sys_findings and safe_sys == sys_copy:
+                    self._static_outbound_clean[sys_key] = _StaticOutboundCacheEntry(
+                        clean_value=safe_sys,
+                        flat_text=safe_sys,
+                        verified_known_fp=cur_known_fp,
+                        verified_matcher=cur_matcher,
+                    )
+                if tools_key is not None and tools_cached is None and not tool_findings and safe_tools == raw_tools:
+                    self._static_outbound_clean[tools_key] = _StaticOutboundCacheEntry(
+                        clean_value=safe_tools,
+                        flat_text=_flatten_static_strings(safe_tools),
+                        verified_known_fp=cur_known_fp,
+                        verified_matcher=cur_matcher,
+                    )
 
         return (
             safe_sys,
@@ -1191,7 +1346,7 @@ class UnifiedLLMGateway:
         candidates = self.key_pool.pick_candidates(prov)
         can_rotate = len(candidates) > 1
         last_exc: Exception | None = None
-        safe_sys, safe_msgs, safe_tools, active_scope, owns_scope = self._prepare_outbound_payload(
+        safe_sys, safe_msgs, safe_tools, active_scope, owns_scope = await self._prepare_outbound_payload_async(
             protocol=protocol,
             system_prompt=system_prompt,
             messages=messages,
@@ -1331,7 +1486,7 @@ class UnifiedLLMGateway:
         candidates = self.key_pool.pick_candidates(prov)
         can_rotate = len(candidates) > 1
         last_exc: Exception | None = None
-        safe_sys, safe_msgs, safe_tools, active_scope, owns_scope = self._prepare_outbound_payload(
+        safe_sys, safe_msgs, safe_tools, active_scope, owns_scope = await self._prepare_outbound_payload_async(
             protocol=protocol,
             system_prompt=system_prompt,
             messages=messages,
@@ -1530,7 +1685,7 @@ class UnifiedLLMGateway:
         candidates = self.key_pool.pick_candidates(prov)
         can_rotate = len(candidates) > 1
         last_exc: Exception | None = None
-        safe_sys, safe_msgs, _unused_tools, active_scope, owns_scope = self._prepare_outbound_payload(
+        safe_sys, safe_msgs, _unused_tools, active_scope, owns_scope = await self._prepare_outbound_payload_async(
             protocol=protocol,
             system_prompt=system_prompt,
             messages=[{"role": "user", "content": user_prompt}],

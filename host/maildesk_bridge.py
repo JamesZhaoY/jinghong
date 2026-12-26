@@ -3,12 +3,15 @@
 from __future__ import annotations
 
 import asyncio
+from collections import OrderedDict
+import contextlib
 import email as py_email
 import email.header
 import email.message
 import email.utils
 import hashlib
 import html
+import http.cookiejar
 from html.parser import HTMLParser
 import imaplib
 import ipaddress
@@ -19,10 +22,44 @@ import socket
 import time
 import urllib.parse
 import uuid
+import weakref
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
 import httpx
+
+_ORIG_HTTPX_ASYNC_CLIENT = httpx.AsyncClient
+
+
+class _NoOpCookieJar(http.cookiejar.CookieJar):
+    def extract_cookies(self, response: Any, request: Any) -> None:  # type: ignore[override]
+        return None
+
+    def add_cookie_header(self, request: Any) -> None:  # type: ignore[override]
+        return None
+
+
+class _TimeoutBoundHttpClient:
+    __slots__ = ("_client", "_timeout")
+
+    def __init__(self, client: httpx.AsyncClient, timeout: float) -> None:
+        self._client = client
+        self._timeout = timeout
+
+    def get(self, url: str, **kwargs: Any):
+        kwargs.setdefault("timeout", self._timeout)
+        return self._client.get(url, **kwargs)
+
+    def post(self, url: str, **kwargs: Any):
+        kwargs.setdefault("timeout", self._timeout)
+        return self._client.post(url, **kwargs)
+
+    def stream(self, method: str, url: str, **kwargs: Any):
+        kwargs.setdefault("timeout", self._timeout)
+        return self._client.stream(method, url, **kwargs)
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._client, name)
 
 from .cf_temp_email import (
     MAX_RAW_EMAIL_CHARS,
@@ -404,7 +441,86 @@ def extract_verification_artifacts(
     }
 
 
-def build_graph_folder_url(folder: str = "inbox", top: int = 10, include_body: bool = True, keyword: str = "") -> str:
+_IMAP_HEADER_FETCH_SPEC = (
+    "(UID INTERNALDATE BODY.PEEK[HEADER.FIELDS "
+    "(To Cc Delivered-To Original-Recipient X-Original-To Envelope-To "
+    "X-Forwarded-To X-Apple-HME X-iCloud-HME Received Date Subject From Message-ID)])"
+)
+_IMAP_UID_RE = re.compile(rb"\bUID\s+(\d+)\b", re.IGNORECASE)
+_IMAP_INTERNALDATE_RE = re.compile(rb'INTERNALDATE\s+"([^"]+)"', re.IGNORECASE)
+_MAILBOX_STATUS_CACHE_TTL_SEC = 60.0
+_MAILBOX_STATUS_CACHE_MAX = 1024
+_TERMINAL_POLL_ERROR_MARKERS = (
+    "invalid_grant",
+    "jwt_invalid",
+    "jwt_missing",
+    "admin_auth_invalid",
+    "admin_auth_required",
+    "site_auth_invalid",
+    "auth_admin_credential_invalid",
+    "auth_site_password_invalid",
+    "invalid_client",
+    "aadsts70008",
+    "aadsts50173",
+    "aadsts700016",
+    "aadsts7000215",
+    "authenticationfailed",
+    "authentication failed",
+    "缺少 client id 或 refresh token",
+    "未找到邮箱",
+    "尚未配置应用专用密码",
+    "未配置 imap 应用专用密码或取件链接",
+)
+
+
+def _is_terminal_mail_error(exc: Exception) -> bool:
+    """Return True for non-recoverable auth/config errors that should fast-fail verification polling."""
+    cur: BaseException | None = exc
+    seen: set[int] = set()
+    while cur is not None and id(cur) not in seen:
+        seen.add(id(cur))
+        code = str(getattr(cur, "code", "") or "").strip().lower()
+        if code in (
+            "jwt_invalid",
+            "jwt_missing",
+            "admin_auth_invalid",
+            "admin_auth_required",
+            "site_auth_invalid",
+            "invalid_credential",
+        ):
+            return True
+        msg_low = str(cur).lower()
+        if any(marker in msg_low for marker in _TERMINAL_POLL_ERROR_MARKERS):
+            return True
+        cur = getattr(cur, "__cause__", None) or getattr(cur, "__context__", None)
+    return False
+
+
+def _parse_imap_internaldate(meta_bytes: bytes) -> float:
+    m = _IMAP_INTERNALDATE_RE.search(meta_bytes or b"")
+    if not m:
+        return 0.0
+    raw = m.group(1).decode("ascii", errors="ignore").strip()
+    if not raw:
+        return 0.0
+    for fmt in ("%d-%b-%Y %H:%M:%S %z", "%d-%b-%Y %H:%M:%S"):
+        try:
+            dt = datetime.strptime(raw, fmt)
+            if dt.tzinfo is None:
+                dt = dt.replace(tzinfo=timezone.utc)
+            return dt.timestamp()
+        except ValueError:
+            continue
+    return 0.0
+
+
+def build_graph_folder_url(
+    folder: str = "inbox",
+    top: int = 10,
+    include_body: bool = True,
+    keyword: str = "",
+    since_epoch: float = 0.0,
+) -> str:
     """Build Microsoft Graph folder messages URL."""
     f_key = folder.lower().strip()
     if f_key not in ("inbox", "junkemail", "sentitems", "archive", "deleteditems"):
@@ -420,6 +536,11 @@ def build_graph_folder_url(folder: str = "inbox", top: int = 10, include_body: b
         params["$search"] = f'"{keyword.strip()}"'
     else:
         params["$orderby"] = "receivedDateTime desc"
+        if since_epoch > 0:
+            since_iso = datetime.fromtimestamp(max(since_epoch - 15.0, 0.0), tz=timezone.utc).strftime(
+                "%Y-%m-%dT%H:%M:%SZ"
+            )
+            params["$filter"] = f"receivedDateTime ge {since_iso}"
     qs = urllib.parse.urlencode(params)
     return f"{GRAPH_ROOT}/mailFolders/{f_key}/messages?{qs}"
 
@@ -768,6 +889,82 @@ class MaildeskScopedGateway:
         self.cf_client = cf_client or CfTempEmailClient()
         self._ms_token_cache: dict[str, dict[str, Any]] = {}
         self._ms_token_locks: dict[str, asyncio.Lock] = {}
+        self._last_mailbox_status: OrderedDict[str, tuple[str, str, float]] = OrderedDict()
+        self._http_clients: weakref.WeakKeyDictionary[
+            asyncio.AbstractEventLoop, dict[tuple[bool, bool], httpx.AsyncClient]
+        ] = weakref.WeakKeyDictionary()
+        self._http_locks: weakref.WeakKeyDictionary[
+            asyncio.AbstractEventLoop, asyncio.Lock
+        ] = weakref.WeakKeyDictionary()
+
+    @contextlib.asynccontextmanager
+    async def _acquire_http_client(
+        self,
+        *,
+        timeout: float = 25.0,
+        trust_env: bool = True,
+        follow_redirects: bool = False,
+    ):
+        if httpx.AsyncClient is not _ORIG_HTTPX_ASYNC_CLIENT:
+            async with httpx.AsyncClient(
+                timeout=timeout,
+                trust_env=trust_env,
+                follow_redirects=follow_redirects,
+            ) as ephemeral:
+                yield ephemeral
+            return
+        loop = asyncio.get_running_loop()
+        pool_lock = self._http_locks.get(loop)
+        if pool_lock is None:
+            pool_lock = asyncio.Lock()
+            self._http_locks[loop] = pool_lock
+        key = (bool(trust_env), bool(follow_redirects))
+        async with pool_lock:
+            loop_map = self._http_clients.get(loop)
+            if loop_map is None:
+                loop_map = {}
+                self._http_clients[loop] = loop_map
+            client = loop_map.get(key)
+            if client is None or client.is_closed:
+                client = httpx.AsyncClient(
+                    timeout=30.0,
+                    trust_env=bool(trust_env),
+                    follow_redirects=bool(follow_redirects),
+                    cookies=_NoOpCookieJar(),
+                    limits=httpx.Limits(max_connections=32, max_keepalive_connections=16, keepalive_expiry=60.0),
+                )
+                loop_map[key] = client
+        yield _TimeoutBoundHttpClient(client, timeout)
+
+    async def aclose(self) -> None:
+        clients: list[httpx.AsyncClient] = []
+        for loop_map in list(self._http_clients.values()):
+            clients.extend(loop_map.values())
+        self._http_clients.clear()
+        self._http_locks.clear()
+        for client in clients:
+            try:
+                if not client.is_closed:
+                    await client.aclose()
+            except Exception:
+                pass
+        if hasattr(self.cf_client, "aclose"):
+            await self.cf_client.aclose()
+
+    def _update_mailbox_status_if_changed(self, email_addr: str, *, status: str, last_error: str) -> None:
+        addr = email_addr.strip().lower()
+        st = str(status or "")
+        err = str(last_error or "")
+        now = time.monotonic()
+        prev = self._last_mailbox_status.get(addr)
+        if prev is not None and prev[0] == st and prev[1] == err and (now - prev[2]) < _MAILBOX_STATUS_CACHE_TTL_SEC:
+            self._last_mailbox_status.move_to_end(addr)
+            return
+        self.store.update_mailbox_status(addr, status=st, last_error=err)
+        self._last_mailbox_status[addr] = (st, err, now)
+        self._last_mailbox_status.move_to_end(addr)
+        while len(self._last_mailbox_status) > _MAILBOX_STATUS_CACHE_MAX:
+            self._last_mailbox_status.popitem(last=False)
 
     @staticmethod
     def _docker_host_url(url: str) -> str:
@@ -959,7 +1156,7 @@ class MaildeskScopedGateway:
         raw_base = self._raw_icloud_prime_url
         eff_url = self._docker_host_url(raw_base)
         headers = self._icloud_prime_headers(base_url=raw_base, target_url=eff_url)
-        async with httpx.AsyncClient(timeout=12.0, trust_env=False, follow_redirects=False) as client:
+        async with self._acquire_http_client(timeout=12.0, trust_env=False, follow_redirects=False) as client:
             resp = await client.get(f"{eff_url}/api/accounts", headers=headers)
         payload = self._parse_json_dict(resp, context="连接 iCloud Prime 失败：")
         if resp.status_code != 200 or not payload.get("success"):
@@ -989,7 +1186,7 @@ class MaildeskScopedGateway:
         raw_base = self._raw_icloud_prime_url
         eff_url = self._docker_host_url(raw_base)
         headers = self._icloud_prime_headers(base_url=raw_base, target_url=eff_url)
-        async with httpx.AsyncClient(timeout=20.0, trust_env=False, follow_redirects=False) as client:
+        async with self._acquire_http_client(timeout=20.0, trust_env=False, follow_redirects=False) as client:
             resp = await client.get(
                 f"{eff_url}/api/aliases",
                 params={"account_id": acc_id, "refresh": "1"},
@@ -1057,7 +1254,7 @@ class MaildeskScopedGateway:
         raw_base = self._raw_icloud_prime_url
         eff_url = self._docker_host_url(raw_base)
         headers = {**self._icloud_prime_headers(base_url=raw_base, target_url=eff_url), "Content-Type": "application/json"}
-        async with httpx.AsyncClient(timeout=25.0, trust_env=False, follow_redirects=False) as client:
+        async with self._acquire_http_client(timeout=25.0, trust_env=False, follow_redirects=False) as client:
             resp = await client.post(
                 f"{eff_url}/api/create",
                 headers=headers,
@@ -1521,6 +1718,7 @@ class MaildeskScopedGateway:
                     site_password=str(provider.get("site_password") or ""),
                 )
         report = self.store.delete_mailbox_with_report(addr)
+        self._last_mailbox_status.pop(addr, None)
         deleted = bool(report["deleted"])
         if deleted or remote_deleted:
             self.store.log_audit(
@@ -1746,6 +1944,7 @@ class MaildeskScopedGateway:
         *,
         preferred_scope: str = "",
         force_refresh: bool = False,
+        stale_access_token: str = "",
     ) -> str:
         addr = email_addr.strip().lower()
         lock = self._get_ms_lock(addr)
@@ -1759,8 +1958,15 @@ class MaildeskScopedGateway:
 
             cached = self._ms_token_cache.get(addr)
             now = time.time()
+            # If another concurrent folder fetch already refreshed past `stale_access_token`, reuse it!
+            already_refreshed = bool(
+                force_refresh
+                and stale_access_token
+                and cached
+                and cached.get("access_token") != stale_access_token
+            )
             if (
-                not force_refresh
+                (not force_refresh or already_refreshed)
                 and cached
                 and cached["expires_at"] > now + 60
                 and cached.get("client_id") == client_id
@@ -1779,7 +1985,7 @@ class MaildeskScopedGateway:
             saw_scope_error = False
             non_mail_granted_scope = ""
 
-            async with httpx.AsyncClient(timeout=20.0) as client:
+            async with self._acquire_http_client(timeout=20.0, trust_env=True, follow_redirects=False) as client:
                 for cand in candidates:
                     form_data: dict[str, str] = {
                         "client_id": client_id,
@@ -1844,20 +2050,20 @@ class MaildeskScopedGateway:
             detail_suffix = f": {last_err_desc}" if last_err_desc else ""
             if non_mail_granted_scope:
                 msg = f"账号授权 scope 不含 Graph 读信权限（实际授权: {non_mail_granted_scope[:120]}）"
-                self.store.update_mailbox_status(addr, status="error", last_error=msg)
+                self._update_mailbox_status_if_changed(addr, status="error", last_error=msg)
                 raise RuntimeError(f"微软邮箱 {addr} {msg}")
             if saw_scope_error and not _MS_TERMINAL_AADSTS_RE.search(last_err_desc):
                 msg = f"OAuth scope 不匹配（已尝试 Mail.Read / Mail.ReadWrite / 默认 scope）{detail_suffix}"
-                self.store.update_mailbox_status(addr, status="error", last_error=msg)
+                self._update_mailbox_status_if_changed(addr, status="error", last_error=msg)
                 raise RuntimeError(f"微软令牌换取失败 ({last_err_code}): {msg}")
             if last_err_code == "invalid_grant":
-                self.store.update_mailbox_status(
+                self._update_mailbox_status_if_changed(
                     addr,
                     status="invalid",
                     last_error=last_err_desc or "Refresh Token 已过期或失效",
                 )
                 raise RuntimeError(f"微软刷新令牌已失效 (invalid_grant){detail_suffix}，请更新账号: {addr}")
-            self.store.update_mailbox_status(addr, status="error", last_error=last_err_desc or last_err_code)
+            self._update_mailbox_status_if_changed(addr, status="error", last_error=last_err_desc or last_err_code)
             raise RuntimeError(f"微软令牌换取失败 ({last_err_code}){detail_suffix}")
 
     async def _fetch_microsoft_native(
@@ -1868,6 +2074,7 @@ class MaildeskScopedGateway:
         folders: tuple[str, ...],
         top: int,
         include_sanitized_body: bool,
+        since_epoch: float = 0.0,
     ) -> list[dict[str, Any]]:
         client_id = str(cred.get("client_id") or "").strip()
         refresh_token = str(cred.get("refresh_token") or "").strip()
@@ -1881,72 +2088,78 @@ class MaildeskScopedGateway:
             refresh_token,
             preferred_scope=preferred_scope,
         )
-        collected: list[dict[str, Any]] = []
-        seen_ids: set[str] = set()
 
-        async with httpx.AsyncClient(timeout=25.0) as client:
-            for folder in folders:
-                g_url = build_graph_folder_url(folder=folder, top=top, include_body=True)
+        async def _fetch_one_folder(client: Any, folder: str) -> tuple[str, list[dict[str, Any]]]:
+            tok = access_tok
+            g_url = build_graph_folder_url(folder=folder, top=top, include_body=True, since_epoch=since_epoch)
+            resp = await client.get(
+                g_url,
+                headers={
+                    "Authorization": f"Bearer {tok}",
+                    "Prefer": 'outlook.body-content-type="html"',
+                },
+            )
+            if resp.status_code == 401:
+                _, fresh_cred = self.store.get_mailbox_credential(email_addr)
+                tok = await self._get_microsoft_access_token(
+                    email_addr,
+                    client_id,
+                    str(fresh_cred.get("refresh_token") or refresh_token),
+                    preferred_scope=str(fresh_cred.get("oauth_scope") or fresh_cred.get("scope") or preferred_scope),
+                    force_refresh=True,
+                    stale_access_token=tok,
+                )
                 resp = await client.get(
                     g_url,
                     headers={
-                        "Authorization": f"Bearer {access_tok}",
+                        "Authorization": f"Bearer {tok}",
                         "Prefer": 'outlook.body-content-type="html"',
                     },
                 )
-                if resp.status_code == 401:
-                    self._ms_token_cache.pop(email_addr.strip().lower(), None)
-                    _, fresh_cred = self.store.get_mailbox_credential(email_addr)
-                    access_tok = await self._get_microsoft_access_token(
-                        email_addr,
-                        client_id,
-                        str(fresh_cred.get("refresh_token") or refresh_token),
-                        preferred_scope=str(fresh_cred.get("oauth_scope") or fresh_cred.get("scope") or preferred_scope),
-                        force_refresh=True,
-                    )
-                    resp = await client.get(
-                        g_url,
-                        headers={
-                            "Authorization": f"Bearer {access_tok}",
-                            "Prefer": 'outlook.body-content-type="html"',
-                        },
-                    )
-                if resp.status_code != 200:
-                    raise RuntimeError(f"Microsoft Graph 读取失败 ({resp.status_code}): {resp.text[:240]}")
+            if resp.status_code != 200:
+                raise RuntimeError(f"Microsoft Graph 读取失败 ({resp.status_code}): {resp.text[:240]}")
+            data = resp.json()
+            raw_list = data.get("value", []) if isinstance(data, dict) else []
+            return folder, raw_list if isinstance(raw_list, list) else []
 
-                data = resp.json()
-                for msg in data.get("value", []) if isinstance(data, dict) else []:
-                    mid = str(msg.get("id") or "")
-                    if mid in seen_ids:
-                        continue
-                    seen_ids.add(mid)
-                    subj = str(msg.get("subject") or "")
-                    from_addr = ((msg.get("from") or {}).get("emailAddress") or {}).get("address") or ""
-                    recv_str = str(msg.get("receivedDateTime") or "")
-                    recv_ts = 0.0
-                    if recv_str:
-                        try:
-                            recv_ts = datetime.fromisoformat(recv_str.replace("Z", "+00:00")).timestamp()
-                        except Exception:
-                            recv_ts = 0.0
-                    body_obj = msg.get("body") or {}
-                    raw_content = str(body_obj.get("content") or "")
-                    preview = str(msg.get("bodyPreview") or "")
-                    collected.append(
-                        _build_normalized_message(
-                            msg_id=mid,
-                            folder=folder,
-                            subject=subj,
-                            from_addr=from_addr,
-                            received_at=recv_str,
-                            received_epoch=recv_ts,
-                            raw_content=raw_content,
-                            preview=preview,
-                            include_sanitized_body=include_sanitized_body,
-                        )
-                    )
+        async with self._acquire_http_client(timeout=25.0, trust_env=True, follow_redirects=False) as client:
+            folder_batches = await asyncio.gather(*(_fetch_one_folder(client, f) for f in folders))
 
-        self.store.update_mailbox_status(email_addr, status="active", last_error="")
+        collected: list[dict[str, Any]] = []
+        seen_ids: set[str] = set()
+        for folder, raw_list in folder_batches:
+            for msg in raw_list:
+                mid = str(msg.get("id") or "")
+                if mid in seen_ids:
+                    continue
+                seen_ids.add(mid)
+                subj = str(msg.get("subject") or "")
+                from_addr = ((msg.get("from") or {}).get("emailAddress") or {}).get("address") or ""
+                recv_str = str(msg.get("receivedDateTime") or "")
+                recv_ts = 0.0
+                if recv_str:
+                    try:
+                        recv_ts = datetime.fromisoformat(recv_str.replace("Z", "+00:00")).timestamp()
+                    except Exception:
+                        recv_ts = 0.0
+                body_obj = msg.get("body") or {}
+                raw_content = str(body_obj.get("content") or "")
+                preview = str(msg.get("bodyPreview") or "")
+                collected.append(
+                    _build_normalized_message(
+                        msg_id=mid,
+                        folder=folder,
+                        subject=subj,
+                        from_addr=from_addr,
+                        received_at=recv_str,
+                        received_epoch=recv_ts,
+                        raw_content=raw_content,
+                        preview=preview,
+                        include_sanitized_body=include_sanitized_body,
+                    )
+                )
+
+        self._update_mailbox_status_if_changed(email_addr, status="active", last_error="")
         return collected
 
     # --- Engine 2A: Native iCloud IMAP SSL Direct Pickup (Master & Hide-My-Email Aliases) ---
@@ -1960,16 +2173,45 @@ class MaildeskScopedGateway:
         imap_port: int,
         top: int,
         include_sanitized_body: bool,
+        since_epoch: float = 0.0,
+        seen_nonmatching_uids: set[tuple[str, str, str]] | None = None,
     ) -> list[dict[str, Any]]:
         target_low = target_email.strip().lower()
         master_low = master_email.strip().lower()
         filter_by_alias = target_low != master_low
 
-        since_dt = datetime.now(timezone.utc) - timedelta(days=14)
+        if since_epoch > 0:
+            since_dt = datetime.fromtimestamp(max(since_epoch - 86400.0, 0.0), tz=timezone.utc)
+        else:
+            since_dt = datetime.now(timezone.utc) - timedelta(days=14)
         imap_since = f"{since_dt.day:02d}-{_IMAP_MONTHS[since_dt.month - 1]}-{since_dt.year}"
 
         results: list[dict[str, Any]] = []
         seen_keys: set[str] = set()
+
+        def _extract_uid_from_meta(meta: bytes, expected_uids: list[bytes]) -> bytes:
+            m = _IMAP_UID_RE.search(meta or b"")
+            if m:
+                return m.group(1)
+            if len(expected_uids) == 1:
+                return expected_uids[0]
+            return b""
+
+        def _iter_imap_fetch_items(parts: list[Any]) -> list[tuple[bytes, bytes]]:
+            items: list[tuple[bytes, bytes]] = []
+            i = 0
+            n = len(parts)
+            while i < n:
+                part = parts[i]
+                if isinstance(part, tuple) and len(part) >= 2 and isinstance(part[1], (bytes, bytearray)):
+                    meta_b = bytes(part[0]) if isinstance(part[0], (bytes, bytearray)) else b""
+                    payload_b = bytes(part[1])
+                    if i + 1 < n and isinstance(parts[i + 1], (bytes, bytearray)):
+                        meta_b = meta_b + b" " + bytes(parts[i + 1])
+                        i += 1
+                    items.append((meta_b, payload_b))
+                i += 1
+            return items
 
         conn = imaplib.IMAP4_SSL(imap_host, imap_port, timeout=20)
         try:
@@ -1978,6 +2220,20 @@ class MaildeskScopedGateway:
                 sel_status, _ = conn.select(f'"{folder_name}"', readonly=True)
                 if sel_status != "OK":
                     continue
+                uidvalidity = ""
+                resp_fn = getattr(conn, "response", None)
+                if callable(resp_fn):
+                    try:
+                        _uv_typ, uv_vals = resp_fn("UIDVALIDITY")
+                        if uv_vals and uv_vals[0]:
+                            raw_uv = uv_vals[0]
+                            uidvalidity = (
+                                raw_uv.decode("ascii", errors="ignore").strip()
+                                if isinstance(raw_uv, (bytes, bytearray))
+                                else str(raw_uv).strip()
+                            )
+                    except Exception:
+                        uidvalidity = ""
                 uids: list[bytes] = []
                 used_targeted_search = False
                 if filter_by_alias and target_low and not any(ch in target_low for ch in ('"', "\\", "\r", "\n")):
@@ -1997,10 +2253,127 @@ class MaildeskScopedGateway:
                     except Exception:
                         uids = []
 
+                def _append_full_message(uid_bytes: bytes, raw_bytes: bytes) -> bool:
+                    parsed_msg = py_email.message_from_bytes(raw_bytes)
+                    uid_str = uid_bytes.decode("ascii", errors="ignore")
+                    if filter_by_alias and not _imap_recipient_matches(parsed_msg, target_low):
+                        if seen_nonmatching_uids is not None and uid_str:
+                            seen_nonmatching_uids.add((folder_name, uidvalidity, uid_str))
+                        return False
+
+                    msg_id = str(parsed_msg.get("Message-ID") or f"{folder_name}:{uid_str}").strip()
+                    if msg_id in seen_keys:
+                        return False
+                    seen_keys.add(msg_id)
+
+                    subj = _decode_mime_header(parsed_msg.get("Subject"))
+                    from_raw = _decode_mime_header(parsed_msg.get("From"))
+                    _, from_addr = py_email.utils.parseaddr(from_raw)
+                    from_display = from_addr or from_raw
+
+                    date_hdr = parsed_msg.get("Date") or ""
+                    recv_ts = 0.0
+                    recv_iso = date_hdr
+                    if date_hdr:
+                        try:
+                            dt = py_email.utils.parsedate_to_datetime(date_hdr)
+                            if dt.tzinfo is None:
+                                dt = dt.replace(tzinfo=timezone.utc)
+                            recv_ts = dt.timestamp()
+                            recv_iso = dt.astimezone(timezone.utc).isoformat().replace("+00:00", "Z")
+                        except Exception:
+                            recv_ts = 0.0
+
+                    html_body, text_body, preview = _extract_mime_parts(parsed_msg)
+                    raw_content = html_body or text_body
+                    extra_artifact_text = text_body if (html_body and text_body) else ""
+                    results.append(
+                        _build_normalized_message(
+                            msg_id=f"{folder_name}:{uid_str}",
+                            folder=folder_label,
+                            subject=subj,
+                            from_addr=from_display,
+                            received_at=recv_iso,
+                            received_epoch=recv_ts,
+                            raw_content=raw_content,
+                            preview=preview,
+                            include_sanitized_body=include_sanitized_body,
+                            extra_artifact_text=extra_artifact_text,
+                        )
+                    )
+                    return True
+
                 def _fetch_folder_uids(cand_uids: list[bytes], limit_window: int) -> int:
+                    recent_all = list(reversed(cand_uids[-limit_window:]))
+                    if seen_nonmatching_uids is not None:
+                        recent = [
+                            u
+                            for u in recent_all
+                            if (folder_name, uidvalidity, u.decode("ascii", errors="ignore")) not in seen_nonmatching_uids
+                        ]
+                    else:
+                        recent = recent_all
+                    if not recent:
+                        return 0
+
+                    # Phase 1: batch-fetch headers only in ONE UID FETCH command to filter locally
+                    # by recipient alias & timestamp before downloading any full message bodies.
+                    uids_to_download: list[bytes] | None = None
+                    if filter_by_alias or since_epoch > 0 or len(recent) > top:
+                        batch_spec = b",".join(recent)
+                        h_st, h_parts = conn.uid("FETCH", batch_spec, _IMAP_HEADER_FETCH_SPEC)
+                        if h_st == "OK" and h_parts:
+                            matched_set: set[bytes] = set()
+                            parsed_any_header = False
+                            for meta_b, hdr_b in _iter_imap_fetch_items(h_parts):
+                                uid_b = _extract_uid_from_meta(meta_b, recent)
+                                if not uid_b:
+                                    continue
+                                parsed_any_header = True
+                                uid_str = uid_b.decode("ascii", errors="ignore")
+                                hdr_msg = py_email.message_from_bytes(hdr_b)
+                                if filter_by_alias and not _imap_recipient_matches(hdr_msg, target_low):
+                                    if seen_nonmatching_uids is not None and uid_str:
+                                        seen_nonmatching_uids.add((folder_name, uidvalidity, uid_str))
+                                    continue
+                                if since_epoch > 0:
+                                    hdr_ts = _parse_email_timestamp(str(hdr_msg.get("Date") or ""))
+                                    if hdr_ts <= 0:
+                                        hdr_ts = _parse_imap_internaldate(meta_b)
+                                    if hdr_ts > 0 and hdr_ts < (since_epoch - 15):
+                                        if seen_nonmatching_uids is not None and uid_str:
+                                            seen_nonmatching_uids.add((folder_name, uidvalidity, uid_str))
+                                        continue
+                                matched_set.add(uid_b)
+                            if parsed_any_header:
+                                uids_to_download = [u for u in recent if u in matched_set][:top]
+
+                    if uids_to_download is None:
+                        uids_to_download = recent[:top] if not filter_by_alias else recent
+
+                    if not uids_to_download:
+                        return 0
+
+                    # Phase 2: fetch BODY.PEEK[] only for matched UIDs.
                     matched_cnt = 0
-                    recent = list(reversed(cand_uids[-limit_window:]))
-                    for uid_bytes in recent:
+                    if len(uids_to_download) > 1:
+                        b_st, b_parts = conn.uid("FETCH", b",".join(uids_to_download), "(UID BODY.PEEK[])")
+                        if b_st == "OK" and b_parts:
+                            body_by_uid: dict[bytes, bytes] = {}
+                            for meta_b, payload_b in _iter_imap_fetch_items(b_parts):
+                                uid_b = _extract_uid_from_meta(meta_b, uids_to_download)
+                                if uid_b:
+                                    body_by_uid[uid_b] = payload_b
+                            if body_by_uid:
+                                for uid_bytes in uids_to_download:
+                                    if matched_cnt >= top:
+                                        break
+                                    raw_bytes = body_by_uid.get(uid_bytes)
+                                    if raw_bytes and _append_full_message(uid_bytes, raw_bytes):
+                                        matched_cnt += 1
+                                return matched_cnt
+
+                    for uid_bytes in uids_to_download:
                         if matched_cnt >= top:
                             break
                         f_st, msg_parts = conn.uid("FETCH", uid_bytes, "(BODY.PEEK[])")
@@ -2011,55 +2384,8 @@ class MaildeskScopedGateway:
                             if isinstance(part, tuple) and isinstance(part[1], (bytes, bytearray)):
                                 raw_bytes = bytes(part[1])
                                 break
-                        if not raw_bytes:
-                            continue
-
-                        parsed_msg = py_email.message_from_bytes(raw_bytes)
-                        if filter_by_alias and not _imap_recipient_matches(parsed_msg, target_low):
-                            continue
-
-                        uid_str = uid_bytes.decode("ascii", errors="ignore")
-                        msg_id = str(parsed_msg.get("Message-ID") or f"{folder_name}:{uid_str}").strip()
-                        if msg_id in seen_keys:
-                            continue
-                        seen_keys.add(msg_id)
-
-                        subj = _decode_mime_header(parsed_msg.get("Subject"))
-                        from_raw = _decode_mime_header(parsed_msg.get("From"))
-                        _, from_addr = py_email.utils.parseaddr(from_raw)
-                        from_display = from_addr or from_raw
-
-                        date_hdr = parsed_msg.get("Date") or ""
-                        recv_ts = 0.0
-                        recv_iso = date_hdr
-                        if date_hdr:
-                            try:
-                                dt = py_email.utils.parsedate_to_datetime(date_hdr)
-                                if dt.tzinfo is None:
-                                    dt = dt.replace(tzinfo=timezone.utc)
-                                recv_ts = dt.timestamp()
-                                recv_iso = dt.astimezone(timezone.utc).isoformat().replace("+00:00", "Z")
-                            except Exception:
-                                recv_ts = 0.0
-
-                        html_body, text_body, preview = _extract_mime_parts(parsed_msg)
-                        raw_content = html_body or text_body
-                        extra_artifact_text = text_body if (html_body and text_body) else ""
-                        results.append(
-                            _build_normalized_message(
-                                msg_id=f"{folder_name}:{uid_str}",
-                                folder=folder_label,
-                                subject=subj,
-                                from_addr=from_display,
-                                received_at=recv_iso,
-                                received_epoch=recv_ts,
-                                raw_content=raw_content,
-                                preview=preview,
-                                include_sanitized_body=include_sanitized_body,
-                                extra_artifact_text=extra_artifact_text,
-                            )
-                        )
-                        matched_cnt += 1
+                        if raw_bytes and _append_full_message(uid_bytes, raw_bytes):
+                            matched_cnt += 1
                     return matched_cnt
 
                 folder_matches = 0
@@ -2126,7 +2452,9 @@ class MaildeskScopedGateway:
                 else {"limit": str(min(max(top, 1), 30)), "days": "14", "body": "1", "format": "json"}
             )
             try:
-                async with httpx.AsyncClient(timeout=30.0, trust_env=use_trust_env, follow_redirects=False) as client:
+                async with self._acquire_http_client(
+                    timeout=30.0, trust_env=use_trust_env, follow_redirects=False
+                ) as client:
                     async with client.stream("GET", pickup_url, headers=req_headers, params=req_params) as resp:
                         resp_status = resp.status_code
                         resp_ct = (resp.headers.get("content-type") or "").lower()
@@ -2193,7 +2521,7 @@ class MaildeskScopedGateway:
             eff_url = self._docker_host_url(raw_base)
             headers = self._icloud_prime_headers(base_url=raw_base, target_url=eff_url)
             try:
-                async with httpx.AsyncClient(timeout=30.0, trust_env=False, follow_redirects=False) as client:
+                async with self._acquire_http_client(timeout=30.0, trust_env=False, follow_redirects=False) as client:
                     resp = await client.get(
                         f"{eff_url}/api/inbox",
                         params={
@@ -2275,7 +2603,7 @@ class MaildeskScopedGateway:
                 )
             )
 
-        self.store.update_mailbox_status(email_addr, status="active", last_error="")
+        self._update_mailbox_status_if_changed(email_addr, status="active", last_error="")
         return out
 
     async def _fetch_cf_temp_email(
@@ -2337,7 +2665,7 @@ class MaildeskScopedGateway:
             )
 
         parsed = self._parse_cf_raw_rows(raw_rows, include_sanitized_body=include_sanitized_body)
-        self.store.update_mailbox_status(email_addr, status="active", last_error="")
+        self._update_mailbox_status_if_changed(email_addr, status="active", last_error="")
         return parsed
 
     # --- Unified Message Dispatcher ---
@@ -2351,6 +2679,7 @@ class MaildeskScopedGateway:
         sender_keyword: str = "",
         since_epoch: float = 0.0,
         include_sanitized_body: bool = False,
+        seen_nonmatching_uids: set[tuple[str, str, str]] | None = None,
     ) -> list[dict[str, Any]]:
         """Natively read Inbox + JunkEmail for Microsoft Graph, iCloud, or Cloudflare Temp Email mailboxes."""
         addr = email.strip().lower()
@@ -2364,6 +2693,7 @@ class MaildeskScopedGateway:
                 folders=folders,
                 top=top,
                 include_sanitized_body=include_sanitized_body,
+                since_epoch=since_epoch,
             )
         elif kind == "icloud_imap":
             master_email = str(cred.get("master_email") or (meta.get("master_email") if meta else "") or addr)
@@ -2380,10 +2710,12 @@ class MaildeskScopedGateway:
                     imap_port=int(cred.get("imap_port") or 993),
                     top=top,
                     include_sanitized_body=include_sanitized_body,
+                    since_epoch=since_epoch,
+                    seen_nonmatching_uids=seen_nonmatching_uids,
                 )
-                self.store.update_mailbox_status(addr, status="active", last_error="")
+                self._update_mailbox_status_if_changed(addr, status="active", last_error="")
             except Exception as exc:
-                self.store.update_mailbox_status(addr, status="error", last_error=str(exc))
+                self._update_mailbox_status_if_changed(addr, status="error", last_error=str(exc))
                 raise RuntimeError(f"iCloud IMAP 取件失败: {exc}") from exc
         elif kind in ("icloud_pickup", "icloud_prime"):
             try:
@@ -2394,7 +2726,7 @@ class MaildeskScopedGateway:
                     include_sanitized_body=include_sanitized_body,
                 )
             except Exception as exc:
-                self.store.update_mailbox_status(addr, status="error", last_error=str(exc))
+                self._update_mailbox_status_if_changed(addr, status="error", last_error=str(exc))
                 raise
         elif kind in ("cf_temp_email", "cf_temp_email_jwt"):
             try:
@@ -2406,10 +2738,10 @@ class MaildeskScopedGateway:
                 )
             except CfTempEmailError as exc:
                 st = "invalid" if exc.code in ("JWT_INVALID", "ADMIN_AUTH_INVALID", "SITE_AUTH_INVALID") else "error"
-                self.store.update_mailbox_status(addr, status=st, last_error=str(exc))
+                self._update_mailbox_status_if_changed(addr, status=st, last_error=str(exc))
                 raise RuntimeError(f"域名邮箱取件失败: {exc}") from exc
             except Exception as exc:
-                self.store.update_mailbox_status(addr, status="error", last_error=str(exc))
+                self._update_mailbox_status_if_changed(addr, status="error", last_error=str(exc))
                 raise RuntimeError(f"域名邮箱取件失败: {exc}") from exc
         else:
             catchall_provider = self._find_catchall_cf_provider(addr)
@@ -2456,6 +2788,9 @@ class MaildeskScopedGateway:
         """Poll Inbox + JunkEmail until a matching verification email arrives or timeout expires."""
         deadline = time.time() + min(max(timeout_sec, 5.0), 180.0)
         last_error = ""
+        seen_nonmatching_uids: set[tuple[str, str, str]] = set()
+        backoff_steps = (2.0, 3.0, 4.0, 6.0)
+        attempt = 0
 
         while time.time() < deadline:
             try:
@@ -2465,6 +2800,7 @@ class MaildeskScopedGateway:
                     sender_keyword=sender_keyword,
                     since_epoch=since_epoch,
                     include_sanitized_body=True,
+                    seen_nonmatching_uids=seen_nonmatching_uids,
                 )
                 if msgs:
                     top_msg = msgs[0]
@@ -2498,7 +2834,22 @@ class MaildeskScopedGateway:
                     return {"found": True, "email": email, "message": top_msg}
             except Exception as exc:
                 last_error = str(exc)
+                if _is_terminal_mail_error(exc):
+                    return {
+                        "found": False,
+                        "email": email,
+                        "last_error": last_error,
+                        "terminal_error": True,
+                    }
 
-            await asyncio.sleep(poll_interval_sec)
+            remaining = max(0.0, deadline - time.time())
+            if remaining <= 0.0:
+                break
+            if poll_interval_sec >= 2.0:
+                step_interval = backoff_steps[min(attempt, len(backoff_steps) - 1)]
+            else:
+                step_interval = max(0.01, float(poll_interval_sec))
+            attempt += 1
+            await asyncio.sleep(min(step_interval, remaining))
 
         return {"found": False, "email": email, "last_error": last_error}

@@ -1,5 +1,6 @@
 import { create } from "zustand";
 import { del, uploadBinary } from "@/lib/api";
+import { onRunRemoved } from "@/stores/runs";
 import { toast } from "@/stores/toast";
 import { tr } from "@/i18n";
 import type { ChatAttachment } from "@/lib/types";
@@ -221,3 +222,24 @@ export const useChatUploads = create<ChatUploadsState>((set, get) => ({
     });
   },
 }));
+
+onRunRemoved((runId) => {
+  if (!runId) return;
+  const state = useChatUploads.getState();
+  const matching = Object.keys(state.byComposer).filter((k) => k === runId || k.startsWith(`${runId}:`));
+  if (!matching.length) return;
+  for (const key of matching) {
+    (state.byComposer[key] ?? []).forEach(revokePreview);
+  }
+  useChatUploads.setState((s) => {
+    const next = { ...s.byComposer };
+    let changed = false;
+    for (const key of matching) {
+      if (key in next) {
+        delete next[key];
+        changed = true;
+      }
+    }
+    return changed ? { byComposer: next } : s;
+  });
+});

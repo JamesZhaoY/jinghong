@@ -5,14 +5,159 @@ from __future__ import annotations
 import contextlib
 import hashlib
 import json
+import math
 import re
 import threading
 from contextvars import ContextVar
 from dataclasses import dataclass, field
 from typing import Any, Iterator
 
-from .detectors import detect_secrets, is_placeholder_token, secret_digest
+from .detectors import (
+    CompiledNeedle,
+    CompiledSecretMatcher,
+    compile_known_secret_needles,
+    detect_secrets,
+    is_placeholder_token,
+    secret_digest,
+)
 from .policy import RESTORABLE_PLACEHOLDER_PREFIXES, RESTORATION_ALLOWED_ACTIONS
+
+
+_UNHASHABLE_SENTINEL = object()
+_MSG_CACHE_MAX_ENTRIES = 512
+_MATCHER_CACHE_MAX_ENTRIES = 32
+_DELTA_CACHE_MAX_ENTRIES = 64
+
+
+def _hash_known_pairs(pairs: list[tuple[str, str]]) -> str:
+    h = hashlib.sha256()
+    for lbl, val in sorted({(str(k or ""), str(v or "")) for k, v in pairs if v}):
+        el = lbl.encode("utf-8", errors="ignore")
+        ev = val.encode("utf-8", errors="ignore")
+        h.update(len(el).to_bytes(4, "big", signed=False))
+        h.update(el)
+        h.update(len(ev).to_bytes(4, "big", signed=False))
+        h.update(ev)
+    return h.hexdigest()[:32]
+
+
+def _clone_containers(node: Any) -> Any:
+    """Shallow-to-deep container copy keeping immutable leaf values shared."""
+    t = type(node)
+    if t is str or t is int or t is float or t is bool or node is None or t is bytes:
+        return node
+    if t is dict:
+        return {k: _clone_containers(v) for k, v in node.items()}
+    if t is list:
+        return [_clone_containers(item) for item in node]
+    if t is tuple:
+        return tuple(_clone_containers(item) for item in node)
+    if isinstance(node, dict):
+        return {k: _clone_containers(v) for k, v in node.items()}
+    if isinstance(node, list):
+        return [_clone_containers(item) for item in node]
+    if isinstance(node, tuple):
+        return tuple(_clone_containers(item) for item in node)
+    return node
+
+
+def _freeze_msg_key(node: Any, budget: list[int]) -> Any:
+    """Build a cheap, mutation-sensitive hashable key for a chat message dict."""
+    rem = budget[0]
+    if rem <= 0:
+        return _UNHASHABLE_SENTINEL
+    budget[0] = rem - 1
+    t = type(node)
+    if t is str or node is None or t is bytes:
+        return node
+    if t is bool or t is int:
+        return (t, node)
+    if t is float:
+        if math.isnan(node):
+            return _UNHASHABLE_SENTINEL
+        return (t, node)
+    if t is dict:
+        items: list[tuple[Any, Any]] = []
+        for k, v in node.items():
+            if type(k) is not str:
+                return _UNHASHABLE_SENTINEL
+            fv = _freeze_msg_key(v, budget)
+            if fv is _UNHASHABLE_SENTINEL:
+                return _UNHASHABLE_SENTINEL
+            items.append((k, fv))
+        return ("__D__", tuple(items))
+    if t is list:
+        seq: list[Any] = []
+        for item in node:
+            fi = _freeze_msg_key(item, budget)
+            if fi is _UNHASHABLE_SENTINEL:
+                return _UNHASHABLE_SENTINEL
+            seq.append(fi)
+        return ("__L__", tuple(seq))
+    if t is tuple:
+        seq_t: list[Any] = []
+        for item in node:
+            fi = _freeze_msg_key(item, budget)
+            if fi is _UNHASHABLE_SENTINEL:
+                return _UNHASHABLE_SENTINEL
+            seq_t.append(fi)
+        return ("__T__", tuple(seq_t))
+    return _UNHASHABLE_SENTINEL
+
+
+def _node_hits_needle_delta(
+    node: Any,
+    delta_needles: tuple[CompiledNeedle, ...],
+    delta_blobs: tuple[str, ...],
+    *,
+    path: str = "",
+) -> bool:
+    """Return True if any newly added needle/blob might match any string leaf in `node`."""
+    if isinstance(node, str):
+        if not node:
+            return False
+        if path.endswith(_PURE_IMAGE_WIRE_PATHS) and _DATA_IMAGE_FULL_RE.fullmatch(node):
+            return False
+        # Conservative fallback for JSON strings containing unicode (\uXXXX) or slash (\/)
+        # escapes, which json.loads decodes before _scrub_maybe_json_str scans inner strings.
+        if "\\u" in node or "\\/" in node:
+            stripped = node.lstrip()
+            if stripped.startswith(("{", "[")):
+                return True
+        for needle in delta_needles:
+            if needle.variant in node:
+                if needle.digit_pattern is None or needle.digit_pattern.search(node) is not None:
+                    return True
+        if delta_blobs and "data:image/" in node.lower():
+            for blob_sec in delta_blobs:
+                if blob_sec in node:
+                    return True
+        return False
+    if isinstance(node, dict):
+        for k, v in node.items():
+            sk = str(k)
+            if sk in _STRUCTURAL_KEYS_SKIP and isinstance(v, str):
+                continue
+            if sk == "data_b64" and isinstance(v, str):
+                continue
+            if sk == "_watchdog":
+                continue
+            if _node_hits_needle_delta(v, delta_needles, delta_blobs, path=f"{path}.{sk}"):
+                return True
+        return False
+    if isinstance(node, (list, tuple)):
+        for item in node:
+            if _node_hits_needle_delta(item, delta_needles, delta_blobs, path=path):
+                return True
+        return False
+    return False
+
+
+@dataclass
+class _CachedMsgEntry:
+    known_fp: str
+    sanitized: dict[str, Any]
+    findings: tuple[OutboundFindingRecord, ...]
 
 
 class WatchdogThinkingIntegrityError(RuntimeError):
@@ -230,6 +375,18 @@ class WatchdogScope:
     _placeholder_meta: dict[str, dict[str, Any]] = field(default_factory=dict, repr=False)
     _counters: dict[str, int] = field(default_factory=dict, repr=False)
     _lock: threading.RLock = field(default_factory=threading.RLock, repr=False)
+    _cached_fp_known_snapshot: list[tuple[str, str]] | None = field(default=None, repr=False)
+    _cached_fp_ph_count: int = field(default=-1, repr=False)
+    _cached_fp: str = field(default="", repr=False)
+    _compiled_known_snapshot: list[tuple[str, str]] | None = field(default=None, repr=False)
+    _compiled_known_set: frozenset[tuple[str, str]] = field(default_factory=frozenset, repr=False)
+    _compiled_known_fp: str = field(default="", repr=False)
+    _compiled_known_matcher: CompiledSecretMatcher | None = field(default=None, repr=False)
+    _matcher_by_fp: dict[str, CompiledSecretMatcher] = field(default_factory=dict, repr=False)
+    _delta_cache: dict[tuple[str, str], tuple[bool, tuple[CompiledNeedle, ...], tuple[str, ...]]] = field(
+        default_factory=dict, repr=False
+    )
+    _msg_cache: dict[Any, _CachedMsgEntry] = field(default_factory=dict, repr=False)
 
     def __repr__(self) -> str:
         with self._lock:
@@ -241,6 +398,7 @@ class WatchdogScope:
             return
         with self._lock:
             existing = {(lbl, val) for lbl, val in self.known_secrets}
+            added = False
             for lbl, val in pairs:
                 sval = str(val or "")
                 if not sval:
@@ -249,6 +407,10 @@ class WatchdogScope:
                 if key not in existing:
                     existing.add(key)
                     self.known_secrets.append(key)
+                    added = True
+            if added:
+                self._cached_fp = ""
+                self._cached_fp_known_snapshot = None
 
     def snapshot_known_secrets(self) -> list[tuple[str, str]]:
         with self._lock:
@@ -256,14 +418,132 @@ class WatchdogScope:
 
     def secrets_fingerprint(self) -> str:
         """Return a deterministic digest of all secret values tracked in this scope."""
-        h = hashlib.sha256()
         with self._lock:
+            ph_count = len(self._placeholder_to_value)
+            if (
+                self._cached_fp
+                and self._cached_fp_ph_count == ph_count
+                and self._cached_fp_known_snapshot == self.known_secrets
+            ):
+                return self._cached_fp
             vals = sorted({v for _, v in self.known_secrets if v} | {v for v in self._placeholder_to_value.values() if v})
-        for v in vals:
-            encoded = v.encode("utf-8", errors="ignore")
-            h.update(len(encoded).to_bytes(4, "big", signed=False))
-            h.update(encoded)
-        return h.hexdigest()[:32]
+            h = hashlib.sha256()
+            for v in vals:
+                encoded = v.encode("utf-8", errors="ignore")
+                h.update(len(encoded).to_bytes(4, "big", signed=False))
+                h.update(encoded)
+            digest = h.hexdigest()[:32]
+            self._cached_fp = digest
+            self._cached_fp_ph_count = ph_count
+            self._cached_fp_known_snapshot = list(self.known_secrets)
+            return digest
+
+    def get_compiled_needles(
+        self,
+        extra_known_secrets: list[tuple[str, str]] | None = None,
+    ) -> tuple[CompiledSecretMatcher, str]:
+        """Return `(CompiledSecretMatcher, known_secrets_fp)` cached safely on this scope."""
+        with self._lock:
+            if (
+                self._compiled_known_matcher is None
+                or self._compiled_known_snapshot != self.known_secrets
+            ):
+                snap = list(self.known_secrets)
+                known_fp = _hash_known_pairs(snap)
+                matcher = self._matcher_by_fp.get(known_fp)
+                if matcher is None:
+                    matcher = compile_known_secret_needles(snap)
+                    if len(self._matcher_by_fp) >= _MATCHER_CACHE_MAX_ENTRIES:
+                        self._matcher_by_fp.clear()
+                        self._delta_cache.clear()
+                    self._matcher_by_fp[known_fp] = matcher
+                self._compiled_known_snapshot = snap
+                self._compiled_known_set = frozenset(snap)
+                self._compiled_known_fp = known_fp
+                self._compiled_known_matcher = matcher
+
+            if not extra_known_secrets:
+                return self._compiled_known_matcher, self._compiled_known_fp
+
+            extras_new: list[tuple[str, str]] = []
+            seen = set(self._compiled_known_set)
+            for lbl, val in extra_known_secrets:
+                sval = str(val or "")
+                if not sval:
+                    continue
+                pair = (str(lbl or ""), sval)
+                if pair not in seen:
+                    seen.add(pair)
+                    extras_new.append(pair)
+            if not extras_new:
+                return self._compiled_known_matcher, self._compiled_known_fp
+
+            merged = [*self._compiled_known_snapshot, *extras_new]
+            merged_fp = _hash_known_pairs(merged)
+            merged_matcher = self._matcher_by_fp.get(merged_fp)
+            if merged_matcher is None:
+                merged_matcher = compile_known_secret_needles(merged)
+                if len(self._matcher_by_fp) >= _MATCHER_CACHE_MAX_ENTRIES:
+                    self._matcher_by_fp.clear()
+                    self._delta_cache.clear()
+                self._matcher_by_fp[merged_fp] = merged_matcher
+            return merged_matcher, merged_fp
+
+    def get_needle_delta(
+        self,
+        prev_fp: str,
+        cur_fp: str,
+        cur_matcher: CompiledSecretMatcher,
+    ) -> tuple[bool, tuple[CompiledNeedle, ...], tuple[str, ...]]:
+        """Compute newly added needles between `prev_fp` and `cur_fp` when monotonic."""
+        if prev_fp == cur_fp:
+            return True, (), ()
+        key = (prev_fp, cur_fp)
+        with self._lock:
+            cached = self._delta_cache.get(key)
+            if cached is not None:
+                return cached
+            prev_matcher = self._matcher_by_fp.get(prev_fp)
+            if prev_matcher is None:
+                return False, (), ()
+            if not prev_matcher.variant_set.issubset(cur_matcher.variant_set):
+                return False, (), ()
+            if not prev_matcher.unrestricted_variants.issubset(cur_matcher.unrestricted_variants):
+                return False, (), ()
+            prev_variants = prev_matcher.variant_set
+            prev_unrestricted = prev_matcher.unrestricted_variants
+            prev_blobs = set(prev_matcher.raw_blob_secrets)
+            if not prev_blobs.issubset(cur_matcher.raw_blob_secrets):
+                return False, (), ()
+            delta_needles = tuple(
+                n
+                for n in cur_matcher.needles
+                if n.variant not in prev_variants
+                or (n.digit_pattern is None and n.variant not in prev_unrestricted)
+            )
+            delta_blobs = tuple(b for b in cur_matcher.raw_blob_secrets if b not in prev_blobs)
+            res = (True, delta_needles, delta_blobs)
+            if len(self._delta_cache) >= _DELTA_CACHE_MAX_ENTRIES:
+                self._delta_cache.clear()
+            self._delta_cache[key] = res
+            return res
+
+    def _get_cached_msg(self, cache_key: Any) -> _CachedMsgEntry | None:
+        with self._lock:
+            return self._msg_cache.get(cache_key)
+
+    def _put_cached_msg(self, cache_key: Any, entry: _CachedMsgEntry) -> None:
+        with self._lock:
+            if len(self._msg_cache) >= _MSG_CACHE_MAX_ENTRIES and cache_key not in self._msg_cache:
+                # Evict oldest quarter to avoid thrashing on long runs.
+                drop_n = _MSG_CACHE_MAX_ENTRIES // 4
+                for k in list(self._msg_cache.keys())[:drop_n]:
+                    self._msg_cache.pop(k, None)
+            self._msg_cache[cache_key] = entry
+
+    def _advance_cached_msg_fp(self, entry: _CachedMsgEntry, new_fp: str) -> None:
+        with self._lock:
+            entry.known_fp = new_fp
 
     def snapshot_redacted_values(self) -> list[str]:
         """Return raw sensitive strings redacted in this scope solely for exception scrubbing."""
@@ -566,6 +846,16 @@ class WatchdogScope:
             self._placeholder_to_value.clear()
             self._placeholder_meta.clear()
             self._counters.clear()
+            self._cached_fp_known_snapshot = None
+            self._cached_fp_ph_count = -1
+            self._cached_fp = ""
+            self._compiled_known_snapshot = None
+            self._compiled_known_set = frozenset()
+            self._compiled_known_fp = ""
+            self._compiled_known_matcher = None
+            self._matcher_by_fp.clear()
+            self._delta_cache.clear()
+            self._msg_cache.clear()
 
 
 _CURRENT_SCOPE: ContextVar[WatchdogScope | None] = ContextVar("jinghong_watchdog_scope", default=None)
@@ -600,13 +890,7 @@ def sanitize_for_outbound(
     In `audit` mode, detectors still run and emit findings with `action="flagged"`,
     while the returned copy leaves content untouched.
     """
-    all_secrets = scope.snapshot_known_secrets()
-    if known_secrets:
-        seen = set(all_secrets)
-        for pair in known_secrets:
-            if pair not in seen:
-                seen.add(pair)
-                all_secrets.append(pair)
+    compiled_matcher, cur_known_fp = scope.get_compiled_needles(known_secrets)
 
     findings: list[OutboundFindingRecord] = []
     should_redact = mode in ("protect", "strict")
@@ -617,7 +901,7 @@ def sanitize_for_outbound(
             return text
         found = detect_secrets(
             text,
-            known_secrets=all_secrets,
+            compiled_needles=compiled_matcher,
             redact_pii=eff_redact_pii,
             source_trust=trust,
         )
@@ -684,9 +968,9 @@ def sanitize_for_outbound(
             b64_blob = m.group(2)
             # Even inside a glued base64 suffix on a text field, exact known secrets MUST be caught.
             blob_scrubbed = b64_blob
-            if all_secrets and not path.endswith(_PURE_IMAGE_WIRE_PATHS):
-                for lbl, sec in sorted(all_secrets, key=lambda kv: len(kv[1]), reverse=True):
-                    if len(sec) >= 6 and sec in blob_scrubbed:
+            if compiled_matcher.raw_blob_secrets and not path.endswith(_PURE_IMAGE_WIRE_PATHS):
+                for sec in compiled_matcher.raw_blob_secrets:
+                    if sec in blob_scrubbed:
                         ph = (
                             scope.allocate_placeholder("SECRET", sec, kind="secret", rule_id="WD-KNOWN-SECRET", restorable=False, source_trust="known_secret")
                             if should_redact
@@ -800,20 +1084,57 @@ def sanitize_for_outbound(
             # Historical completed turns may safely omit conflicting thinking blocks without
             # permanently bricking the conversation when policy tightens.
             is_msg_list = bool(node) and all(isinstance(it, dict) and "role" in it for it in node)
+            if not is_msg_list:
+                return [
+                    _walk(item, f"{path}[{idx}]", trust, allow_drop_thinking=allow_drop_thinking)
+                    for idx, item in enumerate(node)
+                ]
             last_user_idx = -1
-            if is_msg_list:
-                for i, it in enumerate(node):
-                    if str(it.get("role") or "") == "user":
-                        last_user_idx = i
-            return [
-                _walk(
-                    item,
-                    f"{path}[{idx}]",
-                    trust,
-                    allow_drop_thinking=(allow_drop_thinking or (is_msg_list and last_user_idx >= 0 and idx < last_user_idx)),
-                )
-                for idx, item in enumerate(node)
-            ]
+            for i, it in enumerate(node):
+                if str(it.get("role") or "") == "user":
+                    last_user_idx = i
+            out_msgs: list[Any] = []
+            for idx, item in enumerate(node):
+                item_path = f"{path}[{idx}]"
+                item_allow_drop = allow_drop_thinking or (last_user_idx >= 0 and idx < last_user_idx)
+                frozen = _freeze_msg_key(item, [256])
+                if frozen is not _UNHASHABLE_SENTINEL:
+                    adt_key = item_allow_drop if "thinking_blocks" in item else False
+                    cache_key = (frozen, item_path, trust, mode, eff_redact_pii, adt_key)
+                    cached_entry = scope._get_cached_msg(cache_key)
+                    if cached_entry is not None:
+                        if cached_entry.known_fp == cur_known_fp:
+                            if cached_entry.findings:
+                                findings.extend(cached_entry.findings)
+                            out_msgs.append(_clone_containers(cached_entry.sanitized))
+                            continue
+                        delta_ok, delta_needles, delta_blobs = scope.get_needle_delta(
+                            cached_entry.known_fp, cur_known_fp, compiled_matcher
+                        )
+                        if delta_ok and (
+                            (not delta_needles and not delta_blobs)
+                            or not _node_hits_needle_delta(item, delta_needles, delta_blobs, path=item_path)
+                        ):
+                            scope._advance_cached_msg_fp(cached_entry, cur_known_fp)
+                            if cached_entry.findings:
+                                findings.extend(cached_entry.findings)
+                            out_msgs.append(_clone_containers(cached_entry.sanitized))
+                            continue
+                    before_len = len(findings)
+                    sanitized_item = _walk(item, item_path, trust, allow_drop_thinking=item_allow_drop)
+                    if isinstance(sanitized_item, dict):
+                        scope._put_cached_msg(
+                            cache_key,
+                            _CachedMsgEntry(
+                                known_fp=cur_known_fp,
+                                sanitized=_clone_containers(sanitized_item),
+                                findings=tuple(findings[before_len:]),
+                            ),
+                        )
+                    out_msgs.append(sanitized_item)
+                else:
+                    out_msgs.append(_walk(item, item_path, trust, allow_drop_thinking=item_allow_drop))
+            return out_msgs
         if isinstance(node, tuple):
             return tuple(_walk(item, f"{path}[{idx}]", trust, allow_drop_thinking=allow_drop_thinking) for idx, item in enumerate(node))
         if isinstance(node, dict):

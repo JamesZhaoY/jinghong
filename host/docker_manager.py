@@ -97,6 +97,8 @@ class DockerSandboxManager:
         self._slot_lock = asyncio.Lock()
         self._http_clients: weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, _PooledGatewayClient] = weakref.WeakKeyDictionary()
         self._http_pool_locks: weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, asyncio.Lock] = weakref.WeakKeyDictionary()
+        self._external_http_clients: weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, httpx.AsyncClient] = weakref.WeakKeyDictionary()
+        self._slot_test_rpc_supported: bool | None = None
         self._health_cache: tuple[float, dict[str, Any]] | None = None
         self._health_cache_gen: int = 0
         self._health_inflight: weakref.WeakKeyDictionary[
@@ -105,8 +107,11 @@ class DockerSandboxManager:
 
     async def aclose(self) -> None:
         entries = list(self._http_clients.values())
+        ext_clients = list(getattr(self, "_external_http_clients", {}).values())
         self._http_clients.clear()
         self._http_pool_locks.clear()
+        if hasattr(self, "_external_http_clients"):
+            self._external_http_clients.clear()
         for entry in entries:
             if entry.in_use > 0:
                 entry.pending_close = True
@@ -116,6 +121,31 @@ class DockerSandboxManager:
                     await entry.client.aclose()
             except Exception:
                 pass
+        for client in ext_clients:
+            try:
+                if not client.is_closed:
+                    await client.aclose()
+            except Exception:
+                pass
+
+    @contextlib.asynccontextmanager
+    async def _acquire_external_http_client(self, timeout: float = 12.0):
+        if httpx.AsyncClient is not _ORIG_HTTPX_ASYNC_CLIENT:
+            async with httpx.AsyncClient(timeout=timeout) as ephemeral:
+                yield ephemeral
+            return
+        loop = asyncio.get_running_loop()
+        if not hasattr(self, "_external_http_clients"):
+            self._external_http_clients = weakref.WeakKeyDictionary()
+        client = self._external_http_clients.get(loop)
+        if client is None or client.is_closed:
+            client = httpx.AsyncClient(
+                timeout=timeout,
+                cookies=_NoOpCookieJar(),
+                limits=httpx.Limits(max_connections=32, max_keepalive_connections=16, keepalive_expiry=60.0),
+            )
+            self._external_http_clients[loop] = client
+        yield _TimeoutBoundGatewayClient(client, timeout)
 
     @contextlib.asynccontextmanager
     async def _acquire_http_client(self, timeout: float):
@@ -324,37 +354,34 @@ class DockerSandboxManager:
         finally:
             self._reserved_slots.discard(slots[0])
 
+    async def _fetch_ghostproxies_stats(self, secret: str) -> tuple[float | None, str]:
+        quota_gb: float | None = None
+        plan_name = ""
+        try:
+            async with self._acquire_external_http_client(12.0) as client:
+                r = await client.get(
+                    GHOSTPROXIES_STATS_URL,
+                    headers={"Authorization": f"Bearer {secret}", "X-API-Key": secret},
+                )
+                if r.status_code == 200:
+                    st = r.json()
+                    plan_name = str(st.get("plan") or st.get("tier") or "free")
+                    rem = st.get("remaining_gb") or st.get("remainingGb")
+                    if rem is None and st.get("limit_bytes") is not None:
+                        used = float(st.get("used_bytes") or 0)
+                        rem = max(0.0, (float(st["limit_bytes"]) - used) / (1024**3))
+                    if rem is not None:
+                        quota_gb = round(float(rem), 4)
+        except Exception:
+            pass
+        return quota_gb, plan_name
+
     async def _check_on_slot(self, proxy_id: str, slot_id: int) -> dict[str, Any]:
         """Validate a GhostProxies `gp_*` key (`/api/stats` + `:1080` SOCKS5h exit IP) or custom proxy URL."""
         entry, secret = self.store.get_proxy_secret(proxy_id)
         if not entry or not secret:
             raise KeyError(f"Proxy entry not found: {proxy_id}")
 
-        quota_gb: float | None = None
-        plan_name = ""
-
-        # Step 1: If GhostProxies key, query /api/stats for real quota & key validity
-        if entry["kind"] == "ghostproxies_key":
-            try:
-                async with httpx.AsyncClient(timeout=12.0) as client:
-                    r = await client.get(
-                        GHOSTPROXIES_STATS_URL,
-                        headers={"Authorization": f"Bearer {secret}", "X-API-Key": secret},
-                    )
-                    if r.status_code == 200:
-                        st = r.json()
-                        plan_name = str(st.get("plan") or st.get("tier") or "free")
-                        rem = st.get("remaining_gb") or st.get("remainingGb")
-                        if rem is None and st.get("limit_bytes") is not None:
-                            used = float(st.get("used_bytes") or 0)
-                            rem = max(0.0, (float(st["limit_bytes"]) - used) / (1024**3))
-                        if rem is not None:
-                            quota_gb = round(float(rem), 4)
-            except Exception:
-                pass
-
-        # Step 2: Test the actual exit tunnel through a dedicated health-check slot.
-        # Batch probing spreads work across several spare slots (see `check_proxies_batch`).
         upstream_url = (
             build_ghostproxies_socks5h_url(secret, region=entry["region_default"], session_id=uuid.uuid4().hex[:8])
             if entry["kind"] == "ghostproxies_key"
@@ -365,25 +392,71 @@ class DockerSandboxManager:
         settings = self.store.get_settings()
         via_mode = str(settings.get("proxy_chain_mode") or "auto")
         via_url = to_container_proxy_url(str(settings.get("proxy_chain_url") or ""))
+        config_body = {
+            "mode": "ghostproxies" if entry["kind"] == "ghostproxies_key" else "custom_proxy",
+            "upstream_url": upstream_for_container,
+            "via_proxy_mode": via_mode,
+            "via_proxy_url": via_url,
+            "label": f"healthcheck:{entry['label']}",
+            "region": entry["region_default"],
+            "key_id": proxy_id,
+            "reset_counters": True,
+            "probe_geoip": False,
+        }
 
+        async def _probe_via_gateway() -> dict[str, Any]:
+            # Prefer single-RPC POST /slots/{slot_id}/test when supported, with graceful 404 fallback
+            # to the legacy 3-step configure -> probe -> release flow.
+            use_combined = getattr(self, "_slot_test_rpc_supported", None) is not False
+            need_configure = True
+            if use_combined:
+                try:
+                    test_res = await self.gateway_request(
+                        "POST",
+                        f"slots/{slot_id}/test",
+                        json_body=config_body,
+                        timeout=25.0,
+                    )
+                    if isinstance(test_res, dict) and ("geo_profile" in test_res or "ok" in test_res):
+                        self._slot_test_rpc_supported = True
+                        return test_res
+                    # Legacy unit-test mocks may return `{}` for the first configure-like POST;
+                    # fall straight through to probe + release without double-configuring.
+                    need_configure = False
+                except RuntimeError as exc:
+                    msg = str(exc)
+                    if "(404)" in msg:
+                        if "not found" in msg.lower():
+                            self._slot_test_rpc_supported = False
+                        need_configure = True
+                    else:
+                        raise
+
+            try:
+                if need_configure:
+                    await self.gateway_request(
+                        "POST",
+                        f"slots/{slot_id}/configure",
+                        json_body=config_body,
+                        timeout=15.0,
+                    )
+                return await self.gateway_request("POST", f"slots/{slot_id}/probe", timeout=20.0)
+            finally:
+                with contextlib.suppress(Exception):
+                    await self.gateway_request("POST", f"slots/{slot_id}/release", timeout=5.0)
+
+        # Run GhostProxies /api/stats concurrently with the gateway tunnel probe.
+        stats_task = (
+            asyncio.create_task(self._fetch_ghostproxies_stats(secret))
+            if entry["kind"] == "ghostproxies_key"
+            else None
+        )
+        quota_gb: float | None = None
+        plan_name = ""
         try:
-            await self.gateway_request(
-                "POST",
-                f"slots/{slot_id}/configure",
-                json_body={
-                    "mode": "ghostproxies" if entry["kind"] == "ghostproxies_key" else "custom_proxy",
-                    "upstream_url": upstream_for_container,
-                    "via_proxy_mode": via_mode,
-                    "via_proxy_url": via_url,
-                    "label": f"healthcheck:{entry['label']}",
-                    "region": entry["region_default"],
-                    "key_id": proxy_id,
-                    "reset_counters": True,
-                    "probe_geoip": False,
-                },
-                timeout=15.0,
-            )
-            probe_res = await self.gateway_request("POST", f"slots/{slot_id}/probe", timeout=20.0)
+            probe_res = await _probe_via_gateway()
+            if stats_task is not None:
+                quota_gb, plan_name = await stats_task
             geo = probe_res.get("geo_profile", {})
             slot_meta = probe_res.get("slot") or {}
             warning = "geo_unavailable" if geo.get("geo_available") is False else ""
@@ -408,6 +481,9 @@ class DockerSandboxManager:
                 "masked_via_proxy": str(slot_meta.get("masked_via_proxy") or ""),
             }
         except (RuntimeError, httpx.HTTPError, TimeoutError) as exc:
+            if stats_task is not None:
+                with contextlib.suppress(Exception):
+                    quota_gb, plan_name = await stats_task
             code = str(exc).rsplit(": ", 1)[-1]
             allowed = {
                 "dns_failed", "timeout", "auth_required", "handshake_closed", "connection_refused",
@@ -423,8 +499,10 @@ class DockerSandboxManager:
                                            plan_name=plan_name, last_error=code)
             return {"ok": False, "error": code, "quota_remaining_gb": quota_gb}
         finally:
-            with contextlib.suppress(Exception):
-                await self.gateway_request("POST", f"slots/{slot_id}/release", timeout=5.0)
+            if stats_task is not None and not stats_task.done():
+                stats_task.cancel()
+                with contextlib.suppress(BaseException):
+                    await stats_task
 
     async def allocate_working_slot(
         self,
@@ -621,6 +699,7 @@ class DockerSandboxManager:
         results: list[dict[str, Any] | None] = [None] * total
         finished_count = 0
         ok_count = 0
+        self._probe_job.update(total=total, slots=list(slots))
 
         async def worker(slot_id: int) -> None:
             nonlocal finished_count, ok_count

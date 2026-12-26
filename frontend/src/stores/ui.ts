@@ -1,5 +1,6 @@
 import { create } from "zustand";
 import { useAttachments } from "./attachments";
+import { onRunRemoved } from "./runs";
 
 export type ViewName =
   | "home" | "chat" | "space" | "vault" | "docs" | "sources" | "review" | "mail" | "settings";
@@ -10,6 +11,60 @@ const THEME_KEY = "awb.theme";
 const MOTION_KEY = "jh.motion";
 const STAGE_RATIO_KEY = "jh.stage_ratio";
 
+const VALID_VIEWS = new Set<ViewName>([
+  "home",
+  "chat",
+  "space",
+  "vault",
+  "docs",
+  "sources",
+  "review",
+  "mail",
+  "settings",
+]);
+
+export interface UrlUiState {
+  view: ViewName;
+  activeRunId: string;
+  standalone: boolean;
+}
+
+export function readInitialUrlState(search?: string): UrlUiState {
+  try {
+    const rawSearch =
+      search !== undefined
+        ? search
+        : typeof window !== "undefined" && typeof window.location !== "undefined"
+          ? window.location.search
+          : "";
+    const params = new URLSearchParams(rawSearch);
+    const rawView = (params.get("view") ?? "").trim().toLowerCase() as ViewName;
+    const activeRunId = (params.get("run") ?? "").trim();
+    const rawStandalone = (params.get("standalone") ?? "").trim().toLowerCase();
+    const standalone = rawStandalone === "1" || rawStandalone === "true";
+    const view: ViewName = VALID_VIEWS.has(rawView) ? rawView : "chat";
+    return { view, activeRunId, standalone };
+  } catch {
+    return { view: "chat", activeRunId: "", standalone: false };
+  }
+}
+
+export function buildSyncedUrl(currentHref: string, state: UrlUiState): string | null {
+  try {
+    const url = new URL(currentHref);
+    if (url.protocol !== "http:" && url.protocol !== "https:") return null;
+    if (state.view && state.view !== "chat") url.searchParams.set("view", state.view);
+    else url.searchParams.delete("view");
+    if (state.activeRunId) url.searchParams.set("run", state.activeRunId);
+    else url.searchParams.delete("run");
+    if (state.standalone) url.searchParams.set("standalone", "1");
+    else url.searchParams.delete("standalone");
+    return `${url.pathname}${url.search}${url.hash}`;
+  } catch {
+    return null;
+  }
+}
+
 export const DEFAULT_STAGE_RATIO = 0.56;
 export const MIN_STAGE_RATIO = 0.34;
 export const MAX_STAGE_RATIO = 0.72;
@@ -18,6 +73,8 @@ export type MotionMode = "auto" | "reduced";
 
 interface UiState {
   view: ViewName;
+  standalone: boolean;
+  setStandalone: (standalone: boolean) => void;
   theme: "dark" | "light";
   motion: MotionMode;
   sidebarOpen: boolean;
@@ -163,16 +220,20 @@ function saveStageRatio(ratio: number) {
 applyTheme(readTheme());
 applyMotion(readMotion());
 
+const initialUrlState = readInitialUrlState();
+
 export const MAX_PANES = 6;
 let nextPaneId = 0;
 let nextRequestSeq = 0;
 const requestSeq = () => ++nextRequestSeq;
 
 export const useUi = create<UiState>((set, get) => ({
-  view: "chat",
+  view: initialUrlState.view,
+  standalone: initialUrlState.standalone,
+  setStandalone: (standalone) => set({ standalone }),
   theme: readTheme(),
   motion: readMotion(),
-  sidebarOpen: true,
+  sidebarOpen: !initialUrlState.standalone,
   mobileSidebarOpen: false,
   mobileInspectorOpen: false,
   sidebarWidth: 264,
@@ -190,7 +251,7 @@ export const useUi = create<UiState>((set, get) => ({
   stageRequestSeq: 0,
   paletteOpen: false,
   banner: null,
-  activeRunId: "",
+  activeRunId: initialUrlState.activeRunId,
   draftFolderId: "",
   draftRevision: 0,
   pendingDraftText: "",
@@ -599,3 +660,70 @@ if (typeof document !== "undefined") {
     if (state.view !== previous.view) document.documentElement.dataset.view = state.view;
   });
 }
+
+let applyingPopstate = false;
+
+function syncUrlFromState(state: UrlUiState) {
+  if (applyingPopstate) return;
+  if (typeof window === "undefined" || typeof window.location === "undefined" || typeof window.history === "undefined") {
+    return;
+  }
+  if (typeof window.history.replaceState !== "function") return;
+  try {
+    const nextRelative = buildSyncedUrl(window.location.href, state);
+    if (!nextRelative) return;
+    const currentRelative = `${window.location.pathname}${window.location.search}${window.location.hash}`;
+    if (nextRelative !== currentRelative) {
+      window.history.replaceState(window.history.state, "", nextRelative);
+    }
+  } catch {
+    /* ignore restricted history environments */
+  }
+}
+
+if (typeof window !== "undefined") {
+  useUi.subscribe((state, previous) => {
+    if (
+      state.view !== previous.view ||
+      state.activeRunId !== previous.activeRunId ||
+      state.standalone !== previous.standalone
+    ) {
+      syncUrlFromState(state);
+    }
+  });
+  window.addEventListener("popstate", () => {
+    const next = readInitialUrlState(window.location.search);
+    applyingPopstate = true;
+    try {
+      useUi.setState((cur) => ({
+        view: next.view,
+        activeRunId: next.activeRunId,
+        standalone: next.standalone,
+        sidebarOpen: next.standalone ? false : cur.sidebarOpen,
+      }));
+    } finally {
+      applyingPopstate = false;
+    }
+  });
+}
+
+onRunRemoved((removedRunId) => {
+  if (!removedRunId) return;
+  useUi.setState((state) => {
+    const nextPanes = state.panes.filter((p) => p.runId !== removedRunId);
+    const activeRemoved = state.activeRunId === removedRunId;
+    const inspectorRemoved = state.inspectorRunId === removedRunId;
+    const stageRemoved = state.stageRunId === removedRunId;
+    if (!activeRemoved && !inspectorRemoved && !stageRemoved && nextPanes.length === state.panes.length) {
+      return state;
+    }
+    return {
+      activeRunId: activeRemoved ? "" : state.activeRunId,
+      panes: nextPanes,
+      ...(inspectorRemoved
+        ? { inspectorRunId: "", inspectorTabRequest: null, focusedTool: null, focusedEvidence: null, evidenceQuoteRequest: null }
+        : {}),
+      ...(stageRemoved ? { stageRunId: "", stageBrowserId: "", stageOpen: false } : {}),
+    };
+  });
+});

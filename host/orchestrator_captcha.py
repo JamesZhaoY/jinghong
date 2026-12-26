@@ -98,6 +98,65 @@ def extract_captcha_answer(raw: str) -> str:
     return ""
 
 
+def _auxiliary_provider(prov: dict[str, Any], *, max_tokens: int | None = None) -> dict[str, Any]:
+    """Return a copy of `prov` tuned for fast auxiliary calls without injecting unsupported `reasoning_effort`."""
+    out = dict(prov)
+    if max_tokens is not None and max_tokens > 0:
+        try:
+            existing_mt = int(out.get("max_tokens") or 0)
+        except (TypeError, ValueError):
+            existing_mt = 0
+        out["max_tokens"] = min(existing_mt, max_tokens) if existing_mt > 0 else max_tokens
+    cur_effort = str(out.get("reasoning_effort") or "").strip().lower()
+    if cur_effort and cur_effort not in ("off", "none"):
+        raw_efforts = out.get("reasoning_efforts") or out.get("supported_efforts") or []
+        supported_efforts = {
+            str(e).strip().lower()
+            for e in (raw_efforts if isinstance(raw_efforts, (list, tuple, set)) else [])
+            if str(e).strip()
+        }
+        if "off" in supported_efforts or "none" in supported_efforts:
+            out["reasoning_effort"] = "off"
+        elif "minimal" in supported_efforts:
+            out["reasoning_effort"] = "minimal"
+        elif "low" in supported_efforts:
+            out["reasoning_effort"] = "low"
+        else:
+            out["reasoning_effort"] = ""
+    return out
+
+
+def _extract_reusable_applied_state(applied: Any) -> dict[str, Any] | None:
+    """Reuse `apply()`'s post-action probe state (plus `shot`) for the next round without re-probing.
+
+    Returns `None` for minimal test stubs that omit `url` or grid `tiles`/`shot`, or for
+    `recaptcha_challenge` (where async tiles haven't rendered yet), so the next round issues a
+    fresh `probe()` RPC.
+    """
+    if not isinstance(applied, dict):
+        return None
+    after = applied.get("state")
+    if not isinstance(after, dict) or not after.get("kind"):
+        return None
+    if not str(after.get("url") or "").strip():
+        return None
+    merged = dict(after)
+    shot = applied.get("shot") or after.get("shot")
+    if isinstance(shot, dict) and shot:
+        merged["shot"] = shot
+    kind = str(merged.get("kind") or "")
+    if kind == "recaptcha_challenge":
+        return None
+    if kind == "recaptcha_grid":
+        tiles = merged.get("tiles")
+        if not isinstance(tiles, list) or not tiles:
+            return None
+        if not any(isinstance(t, dict) and t.get("loading") for t in tiles):
+            if not (isinstance(merged.get("shot"), dict) and merged["shot"].get("image_b64")):
+                return None
+    return merged
+
+
 class CaptchaMixin:
     async def _vision_solve_captcha(
         self, run: ActiveRunState, sid: str, args: dict[str, Any]
@@ -141,8 +200,9 @@ class CaptchaMixin:
             f"{question}\n\n"
             "Reply in this shape:\nANSWER: <exact answer or action>\nSTEPS: <one short line on where/how to input it>"
         )
+        vprov = _auxiliary_provider(provider, max_tokens=512)
         resp = await self.llm_gw.vision_complete(
-            provider,
+            vprov,
             system_prompt=system_prompt,
             user_prompt=user_prompt,
             image_b64=image_b64,
@@ -180,6 +240,8 @@ class CaptchaMixin:
 
         if action in {"probe", "apply"}:
             payload: dict[str, Any] = {"session_id": sid, "action": action, "level": 1}
+            if args.get("include_shot") is False:
+                payload["include_shot"] = False
             if action == "apply" and isinstance(args.get("commands"), list):
                 # Never forward model-supplied `allow_token_injection`; token injection is
                 # restricted to `_captcha_solve_external` below.
@@ -224,8 +286,10 @@ class CaptchaMixin:
         routing: dict[str, Any] = {}
         page_url = ""
         last_kind = ""
+        last_sitekey = ""
         applied_any = False
         grid_rounds = 0
+        cached_state: dict[str, Any] | None = None
 
         async def _try_external_fallback(reason: str) -> dict[str, Any] | None:
             nonlocal external_attempted
@@ -246,7 +310,12 @@ class CaptchaMixin:
             if not client.configured:
                 return None
             external_attempted = True
-            ext = await self._captcha_solve_external(run, sid, {"kind": ext_kind, "inject": True})
+            ext_args: dict[str, Any] = {"kind": ext_kind, "inject": True}
+            if page_url:
+                ext_args["website_url"] = page_url
+            if last_sitekey:
+                ext_args["website_key"] = last_sitekey
+            ext = await self._captcha_solve_external(run, sid, ext_args)
             if ext.get("injected"):
                 ext["ok"] = True
                 ext["solved"] = False
@@ -256,17 +325,29 @@ class CaptchaMixin:
             return ext
 
         for round_no in range(1, max_rounds + 1):
-            try:
-                state = await self.docker_mgr.sandbox_rpc(
-                    "POST", "browser/captcha-driver",
-                    json_body={"session_id": sid, "action": "probe", "level": round_no},
-                    timeout=90.0,
-                )
-            except Exception as exc:
-                self._record_captcha_outcome(page_url, "", ok=False)
-                return {"ok": False, "reason": "driver_error", "message": str(exc)[:400], "rounds": rounds, "routing": routing}
+            if cached_state is not None:
+                state = cached_state
+                cached_state = None
+            else:
+                try:
+                    state = await self.docker_mgr.sandbox_rpc(
+                        "POST",
+                        "browser/captcha-driver",
+                        json_body={
+                            "session_id": sid,
+                            "action": "probe",
+                            "level": round_no,
+                            "include_shot": True,
+                        },
+                        timeout=90.0,
+                    )
+                except Exception as exc:
+                    self._record_captcha_outcome(page_url, "", ok=False, sitekey=last_sitekey)
+                    return {"ok": False, "reason": "driver_error", "message": str(exc)[:400], "rounds": rounds, "routing": routing}
 
             page_url = page_url or str(state.get("url") or "")
+            if state.get("sitekey"):
+                last_sitekey = str(state.get("sitekey") or "")
             kind = str(state.get("kind") or "none")
             if kind == "none":
                 if not applied_any and not state.get("response_filled"):
@@ -277,7 +358,7 @@ class CaptchaMixin:
                         "reason": "widget_not_detected",
                         "rounds": rounds,
                         "routing": routing,
-                        "sitekey": str(state.get("sitekey") or ""),
+                        "sitekey": last_sitekey,
                         "message": (
                             "驱动在当前页面未探测到可见的验证 iframe/控件（可能为隐藏/托管挑战、已勾选后跳转，"
                             "或 iframe 嵌套在特殊结构中）。请勿直接判定已通过：可尝试 captcha_solve_external"
@@ -287,7 +368,7 @@ class CaptchaMixin:
                 rounds.append({"round": round_no, "kind": kind, "result": "challenge gone"})
                 # Remember the kind that actually cleared, not the now-empty probe, so the
                 # next visit on this host can take the shortcut.
-                self._record_captcha_outcome(page_url, last_kind, ok=True)
+                self._record_captcha_outcome(page_url, last_kind, ok=True, sitekey=last_sitekey)
                 return {"ok": True, "solved": True, "rounds": rounds, "routing": routing}
 
             last_kind = kind
@@ -297,14 +378,14 @@ class CaptchaMixin:
                 fallback = await _try_external_fallback("hcaptcha_interactive_overlay")
                 if fallback is not None:
                     return fallback
-                self._record_captcha_outcome(page_url, kind, ok=False)
+                self._record_captcha_outcome(page_url, kind, ok=False, sitekey=last_sitekey)
                 return {
                     "ok": False,
                     "solved": False,
                     "reason": "hcaptcha_overlay_needs_external",
                     "rounds": rounds,
                     "routing": routing,
-                    "sitekey": str(state.get("sitekey") or ""),
+                    "sitekey": last_sitekey,
                     "message": (
                         "hCaptcha 已弹出交互挑战层。本地驱动无法直接点选该弹层，请调用 "
                         "captcha_solve_external(kind='hcaptcha', inject=True)，完成后点击页面 Submit 按钮验证。"
@@ -316,14 +397,14 @@ class CaptchaMixin:
                 fallback = await _try_external_fallback("hcaptcha_popup_blocking_checkbox")
                 if fallback is not None:
                     return fallback
-                self._record_captcha_outcome(page_url, kind, ok=False)
+                self._record_captcha_outcome(page_url, kind, ok=False, sitekey=last_sitekey)
                 return {
                     "ok": False,
                     "solved": False,
                     "reason": "hcaptcha_popup_blocking_checkbox",
                     "rounds": rounds,
                     "routing": routing,
-                    "sitekey": str(state.get("sitekey") or ""),
+                    "sitekey": last_sitekey,
                     "message": (
                         "已点击 hCaptcha 复选框，但弹出的交互挑战层阻挡了原复选框，纯本地模式无法继续点选。"
                         "建议启用 YesCaptcha（captcha_solve_external(kind='hcaptcha')）或人工接管。"
@@ -345,11 +426,22 @@ class CaptchaMixin:
                     "routing": routing,
                     "message": f"{kind} 已完成勾选/token 已写入（response_filled={bool(state.get('response_filled'))}, checked={bool(state.get('checked'))}），但验证框仍在页面。请点击页面的注册/登录/提交按钮，然后重新 browser_snapshot 确认已放行，不要重复点击复选框。",
                 }
-            # Ask the site memory which path this host usually serves, then let the live probe
+            # Ask the site memory which path this host+sitekey usually serves, then let the live probe
             # override it: a driver that just reported `turnstile` is authoritative even if
             # history said `grid`.
-            decision = self._decide_captcha_route(page_url, kind)
+            decision = self._decide_captcha_route(page_url, kind, sitekey=last_sitekey)
             routing = decision
+            # Fast-track directly to external token solver when site history shows repeated local failures.
+            if (
+                round_no == 1
+                and auto_external
+                and not external_attempted
+                and kind in {"recaptcha_anchor", "recaptcha_grid", "recaptcha_challenge", "hcaptcha", "turnstile"}
+                and self._policy_prefers_external_fast_track(page_url, sitekey=last_sitekey)
+            ):
+                fallback = await _try_external_fallback("policy_repeated_local_failures")
+                if fallback is not None:
+                    return fallback
             if decision.get("path") == "direct":
                 click_action = {
                     "recaptcha_anchor": "click_anchor",
@@ -376,7 +468,7 @@ class CaptchaMixin:
                     fallback = await _try_external_fallback("grid_round_limit")
                     if fallback is not None:
                         return fallback
-                    self._record_captcha_outcome(page_url, kind, ok=False)
+                    self._record_captcha_outcome(page_url, kind, ok=False, sitekey=last_sitekey)
                     return {
                         "ok": False,
                         "solved": False,
@@ -404,7 +496,7 @@ class CaptchaMixin:
                     if fallback is not None:
                         return fallback
                     rounds.append({"round": round_no, "kind": kind, "result": picked})
-                    self._record_captcha_outcome(page_url, kind, ok=False)
+                    self._record_captcha_outcome(page_url, kind, ok=False, sitekey=last_sitekey)
                     return {"ok": False, "reason": picked.get("reason"), "rounds": rounds, "routing": routing}
                 selected_set = {int(t["index"]) for t in tiles if t.get("selected")}
                 indices = [i for i in picked["tiles"] if i not in selected_set]
@@ -425,7 +517,7 @@ class CaptchaMixin:
                 if fallback is not None:
                     return fallback
                 rounds.append({"round": round_no, "kind": kind, "result": "challenge without tiles; needs manual read"})
-                self._record_captcha_outcome(page_url, kind, ok=False)
+                self._record_captcha_outcome(page_url, kind, ok=False, sitekey=last_sitekey)
                 return {
                     "ok": False,
                     "reason": "unstructured_challenge",
@@ -435,16 +527,27 @@ class CaptchaMixin:
                     "message": "该挑战没有可点选的图块（可能是滑块或文字题），请改用 vision_solve_captcha 或 browser_wait_for_human。",
                 }
 
+            apply_include_shot = kind in {"recaptcha_grid", "recaptcha_anchor"}
             try:
                 applied = await self.docker_mgr.sandbox_rpc(
-                    "POST", "browser/captcha-driver",
-                    json_body={"session_id": sid, "action": "apply", "commands": commands, "level": round_no},
+                    "POST",
+                    "browser/captcha-driver",
+                    json_body={
+                        "session_id": sid,
+                        "action": "apply",
+                        "commands": commands,
+                        "level": round_no,
+                        "include_shot": apply_include_shot,
+                    },
                     timeout=90.0,
                 )
             except Exception as exc:
-                self._record_captcha_outcome(page_url, kind, ok=False)
+                self._record_captcha_outcome(page_url, kind, ok=False, sitekey=last_sitekey)
                 return {"ok": False, "reason": "driver_error", "message": str(exc)[:400], "rounds": rounds, "routing": routing}
             applied_any = True
+            after_state = applied.get("state") or {}
+            if after_state.get("sitekey"):
+                last_sitekey = str(after_state.get("sitekey") or "")
             rounds.append(
                 {
                     "round": round_no,
@@ -452,17 +555,16 @@ class CaptchaMixin:
                     "instruction": str(state.get("instruction") or "")[:160],
                     "action": kind_note,
                     "executed": applied.get("executed"),
-                    "state_after": (applied.get("state") or {}).get("kind"),
+                    "state_after": after_state.get("kind"),
                 }
             )
-            after_state = applied.get("state") or {}
             if after_state.get("kind") == "none":
-                self._record_captcha_outcome(page_url, kind, ok=True)
+                self._record_captcha_outcome(page_url, kind, ok=True, sitekey=last_sitekey)
                 return {"ok": True, "solved": True, "rounds": rounds, "routing": routing}
             if after_state.get("kind") in ("recaptcha_anchor", "hcaptcha", "turnstile") and (
                 after_state.get("response_filled") or after_state.get("checked")
             ):
-                self._record_captcha_outcome(page_url, kind, ok=True)
+                self._record_captcha_outcome(page_url, kind, ok=True, sitekey=last_sitekey)
                 return {
                     "ok": False,
                     "solved": False,
@@ -480,13 +582,15 @@ class CaptchaMixin:
                 fallback = await _try_external_fallback("local_command_failed")
                 if fallback is not None:
                     return fallback
-                self._record_captcha_outcome(page_url, kind, ok=False)
+                self._record_captcha_outcome(page_url, kind, ok=False, sitekey=last_sitekey)
                 if not applied.get("ok"):
                     return {"ok": False, "reason": "command_failed", "rounds": rounds, "routing": routing}
+            cached_state = _extract_reusable_applied_state(applied)
 
         fallback = await _try_external_fallback("max_rounds")
         if fallback is not None:
             return fallback
+        self._record_captcha_outcome(page_url, last_kind, ok=False, sitekey=last_sitekey)
         return {
             "ok": False,
             "reason": "max_rounds",
@@ -535,8 +639,9 @@ class CaptchaMixin:
         if not website_key or not website_url:
             try:
                 page_state = await self.docker_mgr.sandbox_rpc(
-                    "POST", "browser/captcha-driver",
-                    json_body={"session_id": sid, "action": "probe", "level": 1},
+                    "POST",
+                    "browser/captcha-driver",
+                    json_body={"session_id": sid, "action": "probe", "level": 1, "include_shot": False},
                     timeout=90.0,
                 )
             except Exception as exc:
@@ -581,6 +686,7 @@ class CaptchaMixin:
                     "commands": [inject_cmd],
                     "level": 1,
                     "allow_token_injection": True,
+                    "include_shot": False,
                 },
                 timeout=90.0,
             )
@@ -615,23 +721,47 @@ class CaptchaMixin:
             out["reason"] = "inject_failed"
         return out
 
-    def _decide_captcha_route(self, url: str, kind: str) -> dict[str, Any]:
+    def _decide_captcha_route(self, url: str, kind: str, *, sitekey: str = "") -> dict[str, Any]:
         """Site memory lookup wrapped so a policy failure never breaks the challenge flow."""
         try:
-            return self.captcha_policy.decide(url, probe_kind=kind).to_dict()
+            return self.captcha_policy.decide(url, sitekey=sitekey, probe_kind=kind).to_dict()
         except Exception as exc:
             log_exception("AgentOrchestrator._decide_captcha_route", exc)
             return {"site": "", "path": "unknown", "source": "default", "confidence": 0.0, "note": "policy unavailable"}
 
-    def _record_captcha_outcome(self, url: str, kind: str, *, ok: bool) -> None:
+    def _policy_prefers_external_fast_track(self, url: str, *, sitekey: str = "") -> bool:
+        """Return True when fresh site+sitekey history shows repeated local failures (>=2 consecutive)."""
+        if not url:
+            return False
+        try:
+            decision = self.captcha_policy.decide(url, sitekey=sitekey)
+            note = str(getattr(decision, "note", "") or "").lower()
+            if "history expired" in note:
+                return False
+            rec = getattr(decision, "record", None)
+            if rec is None:
+                return False
+            ttl = getattr(self.captcha_policy, "_ttl", None)
+            now_fn = getattr(self.captcha_policy, "_now", time.time)
+            if isinstance(ttl, (int, float)) and ttl > 0:
+                last_seen = float(getattr(rec, "last_seen_at", 0.0) or 0.0)
+                if last_seen > 0 and (float(now_fn()) - last_seen) > float(ttl):
+                    return False
+            if int(getattr(rec, "consecutive_failures", 0) or 0) >= 2:
+                return True
+        except Exception as exc:
+            log_exception("AgentOrchestrator._policy_prefers_external_fast_track", exc)
+        return False
+
+    def _record_captcha_outcome(self, url: str, kind: str, *, ok: bool, sitekey: str = "") -> None:
         """Remember how a challenge ended so the next visit on this host can take a shortcut."""
         if not url:
             return
         try:
             if ok:
-                self.captcha_policy.record_success(url, kind=kind)
+                self.captcha_policy.record_success(url, sitekey=sitekey, kind=kind)
             elif kind:
-                self.captcha_policy.record_failure(url, kind=kind)
+                self.captcha_policy.record_failure(url, sitekey=sitekey, kind=kind)
         except Exception as exc:
             log_exception("AgentOrchestrator._record_captcha_outcome", exc)
 
@@ -661,9 +791,10 @@ class CaptchaMixin:
             f"Grid layout ({len(tiles)} tiles):\n{listing}\n\n"
             "Reply with exactly one line: TILES: 0,3,5 (zero-based indices), or TILES: none"
         )
+        vprov = _auxiliary_provider(provider, max_tokens=512)
         try:
             resp = await self.llm_gw.vision_complete(
-                provider,
+                vprov,
                 system_prompt=system_prompt,
                 user_prompt=user_prompt,
                 image_b64=image_b64,

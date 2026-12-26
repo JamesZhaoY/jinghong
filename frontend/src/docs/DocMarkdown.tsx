@@ -1,7 +1,8 @@
-import { memo } from "react";
+import { lazy, memo, Suspense } from "react";
 import ReactMarkdown, { type Components } from "react-markdown";
 import remarkGfm from "remark-gfm";
 
+const CodeBlock = lazy(() => import("@/chat/CodeBlock"));
 const REMARK_PLUGINS = [remarkGfm];
 const DOC_MARKDOWN_COMPONENTS: Components = {
   h1: (p) => <h1 className="mb-2 mt-4 border-b border-line pb-1 text-[16px] font-semibold first:mt-0" {...p} />,
@@ -13,15 +14,30 @@ const DOC_MARKDOWN_COMPONENTS: Components = {
   blockquote: (p) => (
     <blockquote className="my-2 border-l-2 border-accent/30 pl-3 text-tx2" {...p} />
   ),
-  code: (p) => (
-    <code className="rounded bg-accent/10 px-1 py-px font-mono text-[11px]" {...p} />
-  ),
-  pre: (p) => (
-    <pre
-      className="my-2 overflow-auto rounded-md border border-line bg-bg p-2.5 font-mono text-[10.5px] leading-relaxed"
-      {...p}
-    />
-  ),
+  pre: ({ children }) => <>{children}</>,
+  code({ className, children, ...rest }) {
+    const raw = String(children ?? "");
+    const lang = /language-([^\s]+)/.exec(className ?? "")?.[1] ?? "";
+    const inline = !raw.includes("\n") && !lang;
+    if (inline) {
+      return (
+        <code className="rounded bg-accent/10 px-1 py-px font-mono text-[11px]" {...rest}>
+          {children}
+        </code>
+      );
+    }
+    return (
+      <Suspense
+        fallback={
+          <pre className="my-2 overflow-auto rounded-md border border-line bg-bg p-2.5 font-mono text-[10.5px] leading-relaxed">
+            {raw}
+          </pre>
+        }
+      >
+        <CodeBlock code={raw.replace(/\n$/, "")} lang={lang} />
+      </Suspense>
+    );
+  },
   table: (p) => (
     <div className="my-2 overflow-auto">
       <table className="w-full border-collapse text-[11px]" {...p} />

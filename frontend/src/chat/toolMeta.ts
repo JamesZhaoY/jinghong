@@ -1,4 +1,5 @@
 import { tr } from "@/i18n";
+import { getLocale } from "@/i18n/locale";
 import { fmtDuration } from "@/lib/format";
 export interface ToolMeta {
   glyph: string;
@@ -62,8 +63,13 @@ export function isToolResultFailure(preview: string, explicitError?: unknown): b
   if (!preview) return false;
   try {
     const result = JSON.parse(preview);
-    return result?.ok === false || Boolean(result?.error) || Boolean(result?.aborted);
+    if (result?.aborted) return true;
+    if (result?.partial_ok === true && Number(result?.succeeded ?? 0) > 0) return false;
+    return result?.ok === false || Boolean(result?.error);
   } catch {
+    if (/"partial_ok"\s*:\s*true/.test(preview) && /"succeeded"\s*:\s*[1-9]/.test(preview)) {
+      return false;
+    }
     return /(?:^|[{,])\s*(?:"ok"\s*:\s*false|"aborted"\s*:\s*true|"error"\s*:\s*(?!null\b|false\b|""|0\b)\S)/.test(preview);
   }
 }
@@ -263,18 +269,58 @@ export function fmtMs(ms: number | undefined): string {
   return ms >= 1000 ? `${(ms / 1000).toFixed(1)}s` : `${Math.round(ms)}ms`;
 }
 
-export function summarizeResult(toolName: string, preview: string): { ok: boolean; text: string } {
+export interface ToolResultSummary {
+  ok: boolean;
+  partial?: boolean;
+  text: string;
+}
+
+const MAX_SUMMARY_CACHE = 400;
+const summaryCache = new Map<string, { preview: string; out: ToolResultSummary }>();
+
+function computeSummary(toolName: string, preview: string): ToolResultSummary {
   if (!preview) return { ok: true, text: tr("完成") };
   let parsed: unknown = null;
   try {
     parsed = JSON.parse(preview);
   } catch {
+    if (toolName === "workflow_run_batch") {
+      const num = (key: string) => {
+        const m = new RegExp(`"${key}"\\s*:\\s*(\\d+)`).exec(preview);
+        return m ? Number(m[1]) : NaN;
+      };
+      const total = num("total");
+      const succeeded = num("succeeded");
+      const failed = num("failed");
+      if (Number.isFinite(total) && total > 0) {
+        const s = Number.isFinite(succeeded) ? succeeded : 0;
+        const f = Number.isFinite(failed) ? failed : Math.max(0, total - s);
+        const text = f > 0 ? tr("{0}/{1} 成功 · {2} 失败", s, total, f) : tr("{0}/{1} 成功", s, total);
+        if (s <= 0) return { ok: false, text };
+        if (/"partial_ok"\s*:\s*true/.test(preview) || f > 0) return { ok: true, partial: true, text };
+        return { ok: true, text };
+      }
+    }
     const failure = isToolResultFailure(preview);
     const message = /"error"\s*:\s*"([^"\\]*(?:\\.[^"\\]*)*)"/.exec(preview)?.[1];
     if (failure) return { ok: false, text: (message || tr("工具执行失败")).slice(0, 80) };
     return { ok: true, text: /^\s*[\[{]/.test(preview) ? tr("完成") : preview.slice(0, 60) };
   }
   const obj = (parsed && typeof parsed === "object" ? parsed : {}) as Record<string, unknown>;
+  if (toolName === "workflow_run_batch") {
+    const total = Number(obj.total ?? 0);
+    const succeeded = Number(obj.succeeded ?? 0);
+    const failed = Number(obj.failed ?? (Number.isFinite(total) && Number.isFinite(succeeded) ? Math.max(0, total - succeeded) : 0));
+    if (Number.isFinite(total) && total > 0) {
+      const text =
+        failed > 0
+          ? tr("{0}/{1} 成功 · {2} 失败", succeeded, total, failed)
+          : tr("{0}/{1} 成功", succeeded, total);
+      if (succeeded <= 0) return { ok: false, text };
+      if (Boolean(obj.partial_ok) || failed > 0) return { ok: true, partial: true, text };
+      return { ok: true, text };
+    }
+  }
   const bad = Boolean(obj.error) || obj.ok === false || Boolean(obj.aborted);
   if (bad) {
     const msg = str(obj.error) || (obj.aborted ? tr("上游取消") : tr("失败"));
@@ -283,4 +329,25 @@ export function summarizeResult(toolName: string, preview: string): { ok: boolea
   if (toolName === "browser_snapshot" && obj.nodes) return { ok: true, text: tr("{0} 节点", str(obj.nodes)) };
   if (toolName === "protocol_http_request" && obj.status) return { ok: true, text: `HTTP ${str(obj.status)}` };
   return { ok: true, text: tr("完成") };
+}
+
+export function summarizeResult(toolName: string, preview: string, callId?: string): ToolResultSummary {
+  if (!preview) return { ok: true, text: tr("完成") };
+  const locale = getLocale();
+  const key = callId
+    ? `${locale}|id:${callId}:${preview.length}`
+    : `${locale}|t:${toolName}:${preview.length}:${preview.slice(0, 48)}`;
+  const hit = summaryCache.get(key);
+  if (hit && hit.preview === preview) {
+    summaryCache.delete(key);
+    summaryCache.set(key, hit);
+    return hit.out;
+  }
+  const out = computeSummary(toolName, preview);
+  if (summaryCache.size >= MAX_SUMMARY_CACHE) {
+    const oldest = summaryCache.keys().next().value;
+    if (oldest !== undefined) summaryCache.delete(oldest);
+  }
+  summaryCache.set(key, { preview, out });
+  return out;
 }

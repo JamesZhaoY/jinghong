@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+from collections import deque
 import json
 import os
 import shutil
@@ -39,15 +40,43 @@ class ReaMcpClient:
         self._active_env_procs: dict[asyncio.subprocess.Process, str] = {}
         self._tools_cache: dict[str, dict[str, Any]] = {}
         self.evidence_ledger: list[dict[str, Any]] = []
+        self._stderr_lines: deque[str] = deque(maxlen=200)
+        self._stderr_task: asyncio.Task[None] | None = None
+
+    async def _drain_stderr(self, proc: asyncio.subprocess.Process) -> None:
+        """Continuously drain `proc.stderr` into a bounded ring buffer to prevent 64KB pipe deadlock."""
+        stream = proc.stderr
+        if stream is None:
+            return
+        try:
+            while True:
+                raw = await stream.readline()
+                if not raw:
+                    break
+                line = raw.decode("utf-8", errors="replace").rstrip("\r\n")
+                if line:
+                    self._stderr_lines.append(line[:2000])
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            pass
+
+    def _recent_stderr_tail(self, max_lines: int = 30, max_chars: int = 4000) -> str:
+        if not self._stderr_lines:
+            return ""
+        tail = "\n".join(list(self._stderr_lines)[-max_lines:])
+        return tail[-max_chars:] if len(tail) > max_chars else tail
 
     async def ensure_started(self) -> None:
         if self._proc is not None and self._proc.returncode is None:
             return
+        await self.stop()
         rea_bin = resolve_rea_bin()
         if not rea_bin:
             raise RuntimeError("REA 运行时尚未安装，请在「系统设置 → 运行时环境」中初始化。")
         env = dict(os.environ)
         env.setdefault("REA_WABT_BIN_DIRECTORY", "/usr/bin")
+        self._stderr_lines.clear()
         self._proc = await asyncio.create_subprocess_exec(
             rea_bin,
             "--mcp",
@@ -58,19 +87,24 @@ class ReaMcpClient:
             env=env,
             limit=32 * 1024 * 1024,  # 32 MiB line buffer for large REA JSON responses
         )
-        init_res = await self._rpc_raw(
-            "initialize",
-            {
-                "protocolVersion": "2024-11-05",
-                "capabilities": {},
-                "clientInfo": {"name": "jinghong-sandbox", "version": "1.0.0"},
-            },
-        )
-        _ = init_res
-        await self._notify_raw("notifications/initialized", {})
-        tools_res = await self._rpc_raw("tools/list", {})
-        for t in tools_res.get("tools", []):
-            self._tools_cache[t["name"]] = t
+        self._stderr_task = asyncio.create_task(self._drain_stderr(self._proc))
+        try:
+            init_res = await self._rpc_raw(
+                "initialize",
+                {
+                    "protocolVersion": "2024-11-05",
+                    "capabilities": {},
+                    "clientInfo": {"name": "jinghong-sandbox", "version": "1.0.0"},
+                },
+            )
+            _ = init_res
+            await self._notify_raw("notifications/initialized", {})
+            tools_res = await self._rpc_raw("tools/list", {})
+            for t in tools_res.get("tools", []):
+                self._tools_cache[t["name"]] = t
+        except BaseException:
+            await self.stop()
+            raise
 
     async def stop(self) -> None:
         if self._proc is not None and self._proc.returncode is None:
@@ -85,6 +119,14 @@ class ReaMcpClient:
                     # The child ignored SIGKILL or is a zombie; the MCP session is reset
                     # either way, but a leaked pid would exhaust the container.
                     log_exception("ReaMcpClient.stop: reap after kill", exc)
+        stderr_task = self._stderr_task
+        self._stderr_task = None
+        if stderr_task is not None and not stderr_task.done():
+            stderr_task.cancel()
+            try:
+                await asyncio.wait_for(stderr_task, timeout=1.0)
+            except (asyncio.CancelledError, asyncio.TimeoutError, Exception):
+                pass
         self._proc = None
         self._busy_rpc = False
         self._busy_rpc_run_id = ""
@@ -144,16 +186,12 @@ class ReaMcpClient:
             while True:
                 line = await asyncio.wait_for(self._proc.stdout.readline(), timeout=timeout)
                 if not line:
-                    stderr_tail = ""
-                    if self._proc.stderr:
+                    if self._stderr_task is not None and not self._stderr_task.done():
                         try:
-                            stderr_tail = (await asyncio.wait_for(self._proc.stderr.read(4096), timeout=1.0)).decode(
-                                "utf-8", errors="replace"
-                            )
-                        except Exception as exc:
-                            # Losing the stderr tail makes the crash reason unreadable;
-                            # note it so an empty "exited unexpectedly" is explainable.
-                            log_exception("ReaMcpClient._rpc: read stderr tail", exc)
+                            await asyncio.wait_for(asyncio.shield(self._stderr_task), timeout=0.25)
+                        except (asyncio.TimeoutError, asyncio.CancelledError, Exception):
+                            pass
+                    stderr_tail = self._recent_stderr_tail()
                     raise RuntimeError(f"REA MCP process exited unexpectedly. {stderr_tail}")
                 msg = json.loads(line.decode("utf-8", errors="replace"))
                 if msg.get("id") == rid:

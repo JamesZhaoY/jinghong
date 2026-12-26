@@ -74,9 +74,9 @@ export function toggleLocale() {
 
 export const getLocale = () => locale;
 const getSnapshot = () => `${locale}:${revision}`;
-export const useLocaleKey = (): string => useSyncExternalStore(subscribe, getSnapshot);
+export const useLocaleKey = (): string => useSyncExternalStore(subscribe, getSnapshot, getSnapshot);
 export const useLocale = (): Locale => {
-  useSyncExternalStore(subscribe, getSnapshot);
+  useSyncExternalStore(subscribe, getSnapshot, getSnapshot);
   return locale;
 };
 export const bilingual = (chinese: string, english: string) => (locale === "en" ? english : chinese);

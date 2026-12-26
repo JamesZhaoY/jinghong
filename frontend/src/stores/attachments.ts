@@ -1,4 +1,5 @@
 import { create } from "zustand";
+import { onRunRemoved } from "./runs";
 
 export interface AttachmentRef {
   id: string;
@@ -48,3 +49,14 @@ export const useAttachments = create<AttachmentState>((set) => ({
       return { byComposer: next };
     }),
 }));
+
+onRunRemoved((runId) => {
+  if (!runId) return;
+  useAttachments.setState((s) => {
+    const keys = Object.keys(s.byComposer).filter((key) => key === runId || key.startsWith(`${runId}:`));
+    if (!keys.length) return s;
+    const next = { ...s.byComposer };
+    for (const key of keys) delete next[key];
+    return { byComposer: next };
+  });
+});

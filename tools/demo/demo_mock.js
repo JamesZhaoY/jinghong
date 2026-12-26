@@ -1997,6 +1997,119 @@
       const pending = demo.proposals.filter((p) => p.status === "pending").length;
       return jsonResponse({ pending, count: pending });
     }
+    if (route === "/api/proposals/batch-approve" && method === "POST") {
+      const rawItems = Array.isArray(body.items) ? body.items : [];
+      const seen = new Set();
+      const deduped = [];
+      for (const entry of rawItems) {
+        const pid = String(entry?.proposal_id || "").trim();
+        if (!pid || seen.has(pid)) continue;
+        seen.add(pid);
+        deduped.push({ pid, entry });
+      }
+      if (!deduped.length) return jsonResponse({ detail: "至少选择一条待审核提案" }, 400);
+      if (deduped.length > 100) return jsonResponse({ detail: "单次最多批量处理 100 条提案，请分批操作" }, 400);
+      const results = [];
+      let approved = 0;
+      let failed = 0;
+      for (const { pid, entry } of deduped) {
+        const item = demo.proposals.find((p) => p.id === pid);
+        const expectedHash = typeof entry?.expected_hash === "string" ? entry.expected_hash.trim() : "";
+        if (!expectedHash) {
+          failed += 1;
+          results.push({ proposal_id: pid, ok: false, status: 400, detail: "缺少内容校验哈希" });
+          continue;
+        }
+        if (!item) {
+          failed += 1;
+          results.push({ proposal_id: pid, ok: false, status: 404, detail: "提案不存在" });
+          continue;
+        }
+        if (item.status !== "pending") {
+          failed += 1;
+          results.push({ proposal_id: pid, ok: false, status: 400, detail: "该提案已处理，无法重复批准" });
+          continue;
+        }
+        if (expectedHash !== item.content_hash) {
+          failed += 1;
+          results.push({ proposal_id: pid, ok: false, status: 409, detail: "提案内容已变更，请刷新后重新核对" });
+          continue;
+        }
+        item.status = "approved";
+        item.review_note = String(entry?.note || body.note || "").trim();
+        if (item.kind === "source_code") {
+          const p = serializeProposal(item).payload || {};
+          const newId = `src_demo_${Date.now().toString(36)}_${approved}`;
+          const nowTs = Date.now() / 1000;
+          demo.sourceScripts.unshift({
+            id: newId,
+            site: String(p.site || item.site || "").trim(),
+            title: String(p.title || item.title || "未命名脚本").trim(),
+            filename: String(p.filename || "script.py").trim() || "script.py",
+            language: String(p.language || "python"),
+            description: String(p.description || item.summary || "").trim(),
+            code: String(p.code || ""),
+            tags: Array.isArray(p.tags) ? p.tags : [],
+            default_use_proxy: p.default_use_proxy !== false,
+            default_proxy_region: String(p.default_proxy_region || "any"),
+            default_use_mail: p.default_use_mail !== false,
+            default_mail_provider: String(p.default_mail_provider || "any"),
+            version: 1,
+            created_at: nowTs,
+            updated_at: nowTs,
+          });
+          item.target_id = newId;
+        } else {
+          item.target_id = item.target_id || (item.kind === "document" ? "doc_demo_approved" : "vault_demo_approved");
+        }
+        approved += 1;
+        results.push({ proposal_id: pid, ok: true, status: 200, proposal: serializeProposal(item) });
+      }
+      const pending = demo.proposals.filter((p) => p.status === "pending").length;
+      return jsonResponse({ ok: failed === 0, approved, failed, total: results.length, pending_proposals: pending, results });
+    }
+    if (route === "/api/proposals/batch-reject" && method === "POST") {
+      const rawItems = Array.isArray(body.items) ? body.items : [];
+      const seen = new Set();
+      const deduped = [];
+      for (const entry of rawItems) {
+        const pid = String(entry?.proposal_id || "").trim();
+        if (!pid || seen.has(pid)) continue;
+        seen.add(pid);
+        deduped.push({ pid, entry });
+      }
+      if (!deduped.length) return jsonResponse({ detail: "至少选择一条待审核提案" }, 400);
+      if (deduped.length > 100) return jsonResponse({ detail: "单次最多批量处理 100 条提案，请分批操作" }, 400);
+      const results = [];
+      let rejected = 0;
+      let failed = 0;
+      for (const { pid, entry } of deduped) {
+        const item = demo.proposals.find((p) => p.id === pid);
+        const note = String(entry?.note || body.note || "").trim();
+        const expectedHash = typeof entry?.expected_hash === "string" ? entry.expected_hash.trim() : null;
+        if (!item) {
+          failed += 1;
+          results.push({ proposal_id: pid, ok: false, status: 404, detail: "提案不存在" });
+          continue;
+        }
+        if (item.status !== "pending") {
+          failed += 1;
+          results.push({ proposal_id: pid, ok: false, status: 400, detail: "该提案已处理，无法重复驳回" });
+          continue;
+        }
+        if (expectedHash !== null && expectedHash !== item.content_hash) {
+          failed += 1;
+          results.push({ proposal_id: pid, ok: false, status: 409, detail: "提案内容已变更，请刷新后重新核对" });
+          continue;
+        }
+        item.status = "rejected";
+        item.review_note = note;
+        rejected += 1;
+        results.push({ proposal_id: pid, ok: true, status: 200, proposal: serializeProposal(item) });
+      }
+      const pending = demo.proposals.filter((p) => p.status === "pending").length;
+      return jsonResponse({ ok: failed === 0, rejected, failed, total: results.length, pending_proposals: pending, results });
+    }
     if (seg[1] === "proposals" && seg[2]) {
       const id = seg[2];
       const item = demo.proposals.find((p) => p.id === id);

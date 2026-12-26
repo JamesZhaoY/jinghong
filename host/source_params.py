@@ -1055,14 +1055,17 @@ Usage inside Source Code Management scripts:
 
 from __future__ import annotations
 
+import http.client
 import json
 import os
-import urllib.error
-import urllib.request
+import threading
+import urllib.parse
 from typing import Any
 
 
 _EXEC_TOKEN = ""
+_BRIDGE_LOCAL = threading.local()
+_IDEMPOTENT_BRIDGE_ACTIONS = frozenset({"proxy/info", "proxy/get", "identity/generate", "password/generate"})
 
 
 def _set_exec_token(token: str) -> None:
@@ -1072,35 +1075,111 @@ def _set_exec_token(token: str) -> None:
         _EXEC_TOKEN = tok
 
 
+def _close_bridge_conn() -> None:
+    conn = getattr(_BRIDGE_LOCAL, "conn", None)
+    if conn is not None:
+        try:
+            conn.close()
+        except Exception:
+            pass
+    _BRIDGE_LOCAL.conn = None
+    _BRIDGE_LOCAL.conn_key = None
+
+
+def _get_bridge_conn(scheme: str, host: str, port: int, timeout: float) -> tuple[http.client.HTTPConnection, bool]:
+    key = (scheme, host, port)
+    conn = getattr(_BRIDGE_LOCAL, "conn", None)
+    conn_key = getattr(_BRIDGE_LOCAL, "conn_key", None)
+    if conn is not None and conn_key == key and conn.sock is not None:
+        conn.timeout = timeout
+        try:
+            conn.sock.settimeout(timeout)
+        except OSError:
+            pass
+        return conn, True
+    _close_bridge_conn()
+    conn_cls = http.client.HTTPSConnection if scheme == "https" else http.client.HTTPConnection
+    conn = conn_cls(host, port, timeout=timeout)
+    _BRIDGE_LOCAL.conn = conn
+    _BRIDGE_LOCAL.conn_key = key
+    return conn, False
+
+
 def _bridge_call(action: str, payload: dict[str, Any] | None = None, timeout: float = 120.0) -> dict[str, Any]:
     base = (os.environ.get("JINGHONG_BRIDGE_URL") or "").strip().rstrip("/")
     token = _EXEC_TOKEN or (os.environ.get("JINGHONG_EXEC_TOKEN") or "").strip()
     if not base or not token:
         raise RuntimeError("当前运行环境未启用 jinghong 系统运行时桥接（请通过源码管理「一键执行」启动）")
-    url = f"{base}/{action.lstrip('/')}"
+    parsed = urllib.parse.urlsplit(base)
+    scheme = (parsed.scheme or "http").lower()
+    host = parsed.hostname or ""
+    if scheme not in ("http", "https") or not host:
+        raise RuntimeError(f"非法的 jinghong 运行时桥接地址：{base}")
+    port = parsed.port or (443 if scheme == "https" else 80)
+    base_path = (parsed.path or "").rstrip("/")
+    clean_action = action.strip().lstrip("/")
+    req_path = f"{base_path}/{clean_action}"
     data = json.dumps(payload or {}, ensure_ascii=False).encode("utf-8")
-    req = urllib.request.Request(
-        url,
-        data=data,
-        method="POST",
-        headers={
-            "Content-Type": "application/json",
-            "X-Exec-Token": token,
-        },
-    )
-    # Bypass HTTP(S)_PROXY strictly for internal proxy-gateway bridge calls.
-    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
-    try:
-        with opener.open(req, timeout=timeout) as resp:
-            raw = resp.read().decode("utf-8", errors="replace")
-            return json.loads(raw) if raw else {}
-    except urllib.error.HTTPError as exc:
-        body = exc.read().decode("utf-8", errors="replace")
+    headers = {
+        "Content-Type": "application/json",
+        "X-Exec-Token": token,
+        "Connection": "keep-alive",
+    }
+    is_idempotent = clean_action in _IDEMPOTENT_BRIDGE_ACTIONS
+
+    # Thread-local persistent HTTP/1.1 connection directly to proxy-gateway (bypasses HTTP(S)_PROXY).
+    # Never retry TimeoutError; only auto-reconnect on reused connections when the failure occurred
+    # before request bytes were sent or the action is strictly read-only/idempotent.
+    for attempt in range(2):
+        conn, reused = _get_bridge_conn(scheme, host, port, timeout)
         try:
-            detail = json.loads(body).get("detail", body)
+            try:
+                conn.request("POST", req_path, body=data, headers=headers)
+            except TimeoutError:
+                _close_bridge_conn()
+                raise
+            except (http.client.CannotSendRequest, BrokenPipeError):
+                _close_bridge_conn()
+                if reused and attempt == 0:
+                    continue
+                raise
+            resp = conn.getresponse()
+            raw_bytes = resp.read()
+            status = resp.status
+            will_close = bool(getattr(resp, "will_close", False))
+        except TimeoutError:
+            _close_bridge_conn()
+            raise
+        except (
+            http.client.RemoteDisconnected,
+            http.client.BadStatusLine,
+            http.client.CannotSendRequest,
+            http.client.ResponseNotReady,
+            ConnectionResetError,
+            BrokenPipeError,
+            EOFError,
+            OSError,
+        ):
+            _close_bridge_conn()
+            if reused and attempt == 0 and is_idempotent:
+                continue
+            raise
         except Exception:
-            detail = body
-        raise RuntimeError(f"jinghong runtime bridge error ({exc.code}): {detail}") from exc
+            _close_bridge_conn()
+            raise
+
+        if will_close:
+            _close_bridge_conn()
+
+        body = raw_bytes.decode("utf-8", errors="replace")
+        if status >= 400:
+            try:
+                detail = json.loads(body).get("detail", body)
+            except Exception:
+                detail = body
+            raise RuntimeError(f"jinghong runtime bridge error ({status}): {detail}")
+        return json.loads(body) if body else {}
+    return {}
 
 
 def get_proxy() -> str:

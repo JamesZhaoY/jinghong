@@ -216,8 +216,11 @@ def luhn_check(raw_digits: str) -> bool:
 
 def _protected_spans(text: str) -> list[tuple[int, int]]:
     spans: list[tuple[int, int]] = []
-    for regex in (_VAULT_HANDLE_RE, _WATCHDOG_PLACEHOLDER_RE):
-        for m in regex.finditer(text):
+    if "{{vault:" in text:
+        for m in _VAULT_HANDLE_RE.finditer(text):
+            spans.append((m.start(), m.end()))
+    if "[" in text and "_" in text:
+        for m in _WATCHDOG_PLACEHOLDER_RE.finditer(text):
             spans.append((m.start(), m.end()))
     return spans
 
@@ -275,37 +278,118 @@ def _known_variants(secret: str, *, min_len: int) -> list[str]:
     return out
 
 
-def _detect_known_secrets(
-    text: str,
-    known_secrets: list[tuple[str, str]],
-    protected: list[tuple[int, int]],
-) -> list[Finding]:
-    if not known_secrets or not text:
-        return []
-    # Build candidate needles longest-first so full tokens replace before substrings.
-    needles: list[tuple[str, str, str, bool, bool]] = []
-    seen_needles: set[str] = set()
+@dataclass(frozen=True)
+class CompiledNeedle:
+    variant: str
+    prefix: str
+    data_type: str
+    restorable: bool
+    digit_pattern: re.Pattern[str] | None = None
+
+
+@dataclass(frozen=True)
+class CompiledSecretMatcher:
+    """Precompiled known-secret needles and OTP regexes reused across string leaves."""
+
+    needles: tuple[CompiledNeedle, ...] = ()
+    raw_blob_secrets: tuple[str, ...] = ()
+    variant_set: frozenset[str] = frozenset()
+    unrestricted_variants: frozenset[str] = frozenset()
+
+    def __bool__(self) -> bool:
+        return bool(self.needles or self.raw_blob_secrets)
+
+    def any_hit_in(self, text: str) -> bool:
+        if not text:
+            return False
+        for n in self.needles:
+            if n.variant in text:
+                if n.digit_pattern is None or n.digit_pattern.search(text) is not None:
+                    return True
+        return False
+
+
+def compile_known_secret_needles(
+    known_secrets: list[tuple[str, str]] | tuple[tuple[str, str], ...] | None,
+) -> CompiledSecretMatcher:
+    """Precompute encoded variants, deduplicate, sort longest-first, and precompile OTP regexes."""
+    if not known_secrets:
+        return CompiledSecretMatcher()
+    needles_by_variant: dict[str, CompiledNeedle] = {}
+    raw_blob_seen: set[str] = set()
+    raw_blobs: list[str] = []
     for label, secret in known_secrets:
         raw = str(secret or "")
         if not raw or is_placeholder_token(raw):
             continue
+        if len(raw) >= 6 and raw not in raw_blob_seen:
+            raw_blob_seen.add(raw)
+            raw_blobs.append(raw)
         prefix, data_type, restorable = _prefix_for_label(label)
         is_short_code = prefix == "OTP" or "mail_code" in str(label or "").lower()
         min_len = 4 if is_short_code else 6
         for variant in _known_variants(raw, min_len=min_len):
-            if variant in seen_needles or is_placeholder_token(variant):
+            if is_placeholder_token(variant):
                 continue
-            seen_needles.add(variant)
-            needles.append((variant, prefix, data_type, restorable, is_short_code and variant.isdigit()))
-    needles.sort(key=lambda item: len(item[0]), reverse=True)
+            pat = (
+                re.compile(rf"(?<!\d){re.escape(variant)}(?!\d)")
+                if (is_short_code and variant.isdigit())
+                else None
+            )
+            existing = needles_by_variant.get(variant)
+            if existing is not None:
+                if existing.digit_pattern is not None and pat is None:
+                    # Relaxing a digit-bounded OTP needle to an unrestricted secret needle
+                    # MUST replace the restricted needle so embedded occurrences match.
+                    needles_by_variant[variant] = CompiledNeedle(
+                        variant=variant,
+                        prefix=prefix,
+                        data_type=data_type,
+                        restorable=restorable,
+                        digit_pattern=None,
+                    )
+                continue
+            needles_by_variant[variant] = CompiledNeedle(
+                variant=variant,
+                prefix=prefix,
+                data_type=data_type,
+                restorable=restorable,
+                digit_pattern=pat,
+            )
+    needles = sorted(needles_by_variant.values(), key=lambda item: len(item.variant), reverse=True)
+    raw_blobs.sort(key=len, reverse=True)
+    unrestricted = frozenset(n.variant for n in needles if n.digit_pattern is None)
+    return CompiledSecretMatcher(
+        needles=tuple(needles),
+        raw_blob_secrets=tuple(raw_blobs),
+        variant_set=frozenset(needles_by_variant.keys()),
+        unrestricted_variants=unrestricted,
+    )
+
+
+def _detect_known_secrets(
+    text: str,
+    known_secrets: list[tuple[str, str]] | None,
+    protected: list[tuple[int, int]],
+    *,
+    compiled_needles: CompiledSecretMatcher | None = None,
+) -> list[Finding]:
+    if not text:
+        return []
+    matcher = compiled_needles if compiled_needles is not None else compile_known_secret_needles(known_secrets)
+    if not matcher.needles:
+        return []
 
     findings: list[Finding] = []
-    for variant, prefix, data_type, restorable, require_digit_boundary in needles:
+    for needle in matcher.needles:
+        variant = needle.variant
         if variant not in text:
             continue
-        if require_digit_boundary:
-            pat = re.compile(rf"(?<!\d){re.escape(variant)}(?!\d)")
-            for m in pat.finditer(text):
+        prefix = needle.prefix
+        data_type = needle.data_type
+        restorable = needle.restorable
+        if needle.digit_pattern is not None:
+            for m in needle.digit_pattern.finditer(text):
                 if not _overlaps(m.start(), m.end(), protected):
                     findings.append(
                         Finding(
@@ -361,6 +445,7 @@ def detect_secrets(
     text: str,
     *,
     known_secrets: list[tuple[str, str]] | None = None,
+    compiled_needles: CompiledSecretMatcher | None = None,
     redact_pii: bool = True,
     source_trust: str = "unknown",
 ) -> list[Finding]:
@@ -369,115 +454,139 @@ def detect_secrets(
         return []
     protected = _protected_spans(text)
     candidates: list[Finding] = []
+    text_len = len(text)
+    text_low = text.lower()
 
-    if known_secrets:
+    if compiled_needles is not None:
+        if compiled_needles.needles:
+            candidates.extend(_detect_known_secrets(text, None, protected, compiled_needles=compiled_needles))
+    elif known_secrets:
         candidates.extend(_detect_known_secrets(text, known_secrets, protected))
 
     # 1. PEM Private Keys
-    for m in _PEM_PRIVATE_KEY_RE.finditer(text):
-        candidates.append(Finding("WD-KEY-PEM", "private_key", "KEY", m.start(), m.end(), m.group(0)))
-    if not any(c.rule_id == "WD-KEY-PEM" for c in candidates):
-        for m in _PEM_PARTIAL_RE.finditer(text):
+    if "PRIVATE KEY-----" in text:
+        for m in _PEM_PRIVATE_KEY_RE.finditer(text):
             candidates.append(Finding("WD-KEY-PEM", "private_key", "KEY", m.start(), m.end(), m.group(0)))
+        if not any(c.rule_id == "WD-KEY-PEM" for c in candidates):
+            for m in _PEM_PARTIAL_RE.finditer(text):
+                candidates.append(Finding("WD-KEY-PEM", "private_key", "KEY", m.start(), m.end(), m.group(0)))
 
     # 2. JWT
-    for m in _JWT_RE.finditer(text):
-        candidates.append(Finding("WD-TOK-JWT", "jwt", "TOKEN", m.start(), m.end(), m.group(0)))
+    if "eyJ" in text:
+        for m in _JWT_RE.finditer(text):
+            candidates.append(Finding("WD-TOK-JWT", "jwt", "TOKEN", m.start(), m.end(), m.group(0)))
 
     # 3. Authorization header / Bearer tokens
-    for m in _AUTH_HEADER_RE.finditer(text):
-        val = m.group(2)
-        if not _is_ignored_kv_value(val):
-            candidates.append(Finding("WD-AUTH-HDR", "authorization", "AUTH", m.start(2), m.end(2), val))
-    for m in _BEARER_INLINE_RE.finditer(text):
-        val = m.group(2)
-        if not _is_ignored_kv_value(val):
-            candidates.append(Finding("WD-AUTH-HDR", "authorization", "AUTH", m.start(2), m.end(2), val))
+    if "authorization" in text_low:
+        for m in _AUTH_HEADER_RE.finditer(text):
+            val = m.group(2)
+            if not _is_ignored_kv_value(val):
+                candidates.append(Finding("WD-AUTH-HDR", "authorization", "AUTH", m.start(2), m.end(2), val))
+    if "bearer" in text_low:
+        for m in _BEARER_INLINE_RE.finditer(text):
+            val = m.group(2)
+            if not _is_ignored_kv_value(val):
+                candidates.append(Finding("WD-AUTH-HDR", "authorization", "AUTH", m.start(2), m.end(2), val))
 
     # 4. Cookie / Set-Cookie headers carrying session/auth tokens
-    for m in _COOKIE_HEADER_RE.finditer(text):
-        val = m.group(2).strip()
-        if not _is_ignored_kv_value(val) and _COOKIE_SENSITIVE_NAME_RE.search(val):
-            candidates.append(Finding("WD-COOKIE-HDR", "cookie", "COOKIE", m.start(2), m.end(2), m.group(2)))
+    if "cookie" in text_low:
+        for m in _COOKIE_HEADER_RE.finditer(text):
+            val = m.group(2).strip()
+            if not _is_ignored_kv_value(val) and _COOKIE_SENSITIVE_NAME_RE.search(val):
+                candidates.append(Finding("WD-COOKIE-HDR", "cookie", "COOKIE", m.start(2), m.end(2), m.group(2)))
 
     # 5. API keys by well-known prefix
-    for m in _API_KEY_RE.finditer(text):
-        candidates.append(Finding("WD-APIKEY-KNOWN", "api_key", "KEY", m.start(), m.end(), m.group(0)))
+    if text_len >= 19:
+        for m in _API_KEY_RE.finditer(text):
+            candidates.append(Finding("WD-APIKEY-KNOWN", "api_key", "KEY", m.start(), m.end(), m.group(0)))
 
     # 6. URL userinfo & sensitive query parameters
-    for m in _URL_USERINFO_RE.finditer(text):
-        val = m.group(2)
-        if not _is_ignored_kv_value(val):
-            candidates.append(Finding("WD-URL-USERINFO", "url_credential", "SECRET", m.start(2), m.end(2), val))
-    for m in _URL_QUERY_SECRET_RE.finditer(text):
-        val = m.group(2)
-        if not _is_ignored_kv_value(val):
-            candidates.append(Finding("WD-URL-QUERY", "url_secret", "SECRET", m.start(2), m.end(2), val))
+    if "://" in text and "@" in text:
+        for m in _URL_USERINFO_RE.finditer(text):
+            val = m.group(2)
+            if not _is_ignored_kv_value(val):
+                candidates.append(Finding("WD-URL-USERINFO", "url_credential", "SECRET", m.start(2), m.end(2), val))
+    if "=" in text and ("?" in text or "&" in text):
+        for m in _URL_QUERY_SECRET_RE.finditer(text):
+            val = m.group(2)
+            if not _is_ignored_kv_value(val):
+                candidates.append(Finding("WD-URL-QUERY", "url_secret", "SECRET", m.start(2), m.end(2), val))
 
     # 7. Contextual key=value secrets
-    for m in _KV_SECRET_RE.finditer(text):
-        val = m.group(2)
-        if not _is_ignored_kv_value(val):
-            candidates.append(Finding("WD-KV-SECRET", "secret", "SECRET", m.start(2), m.end(2), val))
+    if ":" in text or "=" in text:
+        for m in _KV_SECRET_RE.finditer(text):
+            val = m.group(2)
+            if not _is_ignored_kv_value(val):
+                candidates.append(Finding("WD-KV-SECRET", "secret", "SECRET", m.start(2), m.end(2), val))
 
     # 8. Contextual OTP / verification codes
-    for m in _OTP_CONTEXT_RE.finditer(text):
-        val = m.group(2)
-        candidates.append(
-            Finding(
-                "WD-OTP-HINT",
-                "otp",
-                "OTP",
-                m.start(2),
-                m.end(2),
-                val,
-                restorable=(source_trust != "untrusted_external"),
-                source_trust=source_trust,
-            )
-        )
-
-    # 9. PII detectors (always active when `redact_pii=True`, including strict mode).
-    if redact_pii:
-        for m in _CARD_CANDIDATE_RE.finditer(text):
-            raw = m.group(0)
-            if luhn_check(raw):
-                candidates.append(Finding("WD-PII-CARD", "card", "CARD", m.start(), m.end(), raw))
-
-        for m in _EMAIL_RE.finditer(text):
-            val = m.group(1)
-            low = val.lower()
-            if low.endswith(_IMAGE_AT_SUFFIXES):
-                continue
+    if text_len >= 7:
+        for m in _OTP_CONTEXT_RE.finditer(text):
+            val = m.group(2)
             candidates.append(
                 Finding(
-                    "WD-PII-EMAIL",
-                    "email",
-                    "EMAIL",
-                    m.start(1),
-                    m.end(1),
+                    "WD-OTP-HINT",
+                    "otp",
+                    "OTP",
+                    m.start(2),
+                    m.end(2),
                     val,
                     restorable=(source_trust != "untrusted_external"),
                     source_trust=source_trust,
                 )
             )
 
-        for regex in (_INTL_PHONE_RE, _CN_PHONE_RE, _US_PHONE_RE):
-            for m in regex.finditer(text):
-                raw = m.group(1)
-                digits_only = re.sub(r"\D", "", raw)
-                if 10 <= len(digits_only) <= 15:
-                    candidates.append(
-                        Finding(
-                            "WD-PII-PHONE",
-                            "phone",
-                            "PHONE",
-                            m.start(1),
-                            m.end(1),
-                            raw,
-                            restorable=(source_trust != "untrusted_external"),
-                            source_trust=source_trust,
-                        )
+    # 9. PII detectors (always active when `redact_pii=True`, including strict mode).
+    if redact_pii:
+        if text_len >= 13:
+            for m in _CARD_CANDIDATE_RE.finditer(text):
+                raw = m.group(0)
+                if luhn_check(raw):
+                    candidates.append(Finding("WD-PII-CARD", "card", "CARD", m.start(), m.end(), raw))
+
+        if "@" in text and "." in text:
+            for m in _EMAIL_RE.finditer(text):
+                val = m.group(1)
+                low = val.lower()
+                if low.endswith(_IMAGE_AT_SUFFIXES):
+                    continue
+                candidates.append(
+                    Finding(
+                        "WD-PII-EMAIL",
+                        "email",
+                        "EMAIL",
+                        m.start(1),
+                        m.end(1),
+                        val,
+                        restorable=(source_trust != "untrusted_external"),
+                        source_trust=source_trust,
                     )
+                )
+
+        if text_len >= 11:
+            phone_regexes: list[re.Pattern[str]] = []
+            if "+" in text:
+                phone_regexes.append(_INTL_PHONE_RE)
+            phone_regexes.append(_CN_PHONE_RE)
+            if text_len >= 12 and ("-" in text or "(" in text):
+                phone_regexes.append(_US_PHONE_RE)
+            for regex in phone_regexes:
+                for m in regex.finditer(text):
+                    raw = m.group(1)
+                    digits_only = re.sub(r"\D", "", raw)
+                    if 10 <= len(digits_only) <= 15:
+                        candidates.append(
+                            Finding(
+                                "WD-PII-PHONE",
+                                "phone",
+                                "PHONE",
+                                m.start(1),
+                                m.end(1),
+                                raw,
+                                restorable=(source_trust != "untrusted_external"),
+                                source_trust=source_trust,
+                            )
+                        )
 
     # Resolve overlaps deterministically:
     # known secrets first, then credential/URL rules, then PII, then longer spans.
@@ -580,27 +689,87 @@ def normalize_hidden_content(text: str) -> tuple[str, dict[str, int], list[Inbou
     if not text:
         return text, {"stripped_hidden_chars": 0, "stripped_hidden_blocks": 0}, []
 
-    findings = detect_hidden_and_injections(text)
-    zw_count = len(_ZERO_WIDTH_BIDI_RE.findall(text))
-    cleaned = _ZERO_WIDTH_BIDI_RE.sub("", text)
+    findings: list[InboundFinding] = []
+    cleaned, zw_count = _ZERO_WIDTH_BIDI_RE.subn("", text)
+    if zw_count:
+        findings.append(
+            InboundFinding(
+                rule_id="WD-INB-ZERO-WIDTH",
+                severity="medium",
+                kind="hidden_chars",
+                summary=f"检测到 {zw_count} 个零宽或双向控制字符",
+                digest_sha256=secret_digest(text[:200]),
+                count=zw_count,
+            )
+        )
 
     comment_count = 0
+    comments: list[str] = []
+    if "<!--" in cleaned:
+        def _replace_comment(match: re.Match[str]) -> str:
+            nonlocal comment_count
+            comment_count += 1
+            comments.append(match.group(1))
+            return " "
 
-    def _replace_comment(match: re.Match[str]) -> str:
-        nonlocal comment_count
-        comment_count += 1
-        return " "
-
-    cleaned = _HTML_COMMENT_RE.sub(_replace_comment, cleaned)
+        cleaned = _HTML_COMMENT_RE.sub(_replace_comment, cleaned)
+        if comments:
+            inj_in_comment = any(pat.search(c) for c in comments for _, _, pat in _INJECTION_RULES)
+            findings.append(
+                InboundFinding(
+                    rule_id="WD-INB-HTML-COMMENT",
+                    severity="high" if inj_in_comment else "low",
+                    kind="html_comment",
+                    summary=(
+                        f"检测到 {len(comments)} 段 HTML 注释（其中含可疑指令）"
+                        if inj_in_comment
+                        else f"检测到 {len(comments)} 段 HTML 注释"
+                    ),
+                    digest_sha256=secret_digest("".join(comments)[:200]),
+                    count=len(comments),
+                )
+            )
 
     hidden_block_count = 0
+    hidden_contents: list[str] = []
+    if "<" in cleaned:
+        cleaned_low = cleaned.lower()
+        if "hidden" in cleaned_low or "style" in cleaned_low:
+            def _replace_hidden(match: re.Match[str]) -> str:
+                nonlocal hidden_block_count
+                hidden_block_count += 1
+                hidden_contents.append(match.group(2))
+                return " [已隔离隐藏内容] "
 
-    def _replace_hidden(match: re.Match[str]) -> str:
-        nonlocal hidden_block_count
-        hidden_block_count += 1
-        return " [已隔离隐藏内容] "
+            cleaned = _HIDDEN_HTML_TAG_RE.sub(_replace_hidden, cleaned)
+            if hidden_contents:
+                findings.append(
+                    InboundFinding(
+                        rule_id="WD-INB-HIDDEN-HTML",
+                        severity="high",
+                        kind="hidden_html",
+                        summary=f"检测到 {len(hidden_contents)} 段隐藏 HTML/CSS 文本块",
+                        digest_sha256=secret_digest("".join(hidden_contents)[:200]),
+                        count=len(hidden_contents),
+                    )
+                )
 
-    cleaned = _HIDDEN_HTML_TAG_RE.sub(_replace_hidden, cleaned)
+    for rule_id, severity, pat in _INJECTION_RULES:
+        m = pat.search(text)
+        if m is None and zw_count:
+            m = pat.search(cleaned)
+        if m:
+            findings.append(
+                InboundFinding(
+                    rule_id=rule_id,
+                    severity=severity,
+                    kind="prompt_injection",
+                    summary=f"检测到疑似提示词注入特征（{rule_id}）",
+                    digest_sha256=secret_digest(m.group(0)),
+                    count=1,
+                )
+            )
+
     stats = {
         "stripped_hidden_chars": zw_count,
         "stripped_hidden_blocks": comment_count + hidden_block_count,

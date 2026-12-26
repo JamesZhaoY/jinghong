@@ -10,10 +10,19 @@ import uuid
 from typing import Any
 from .state_common import (
     _protect_hitl_history,
-    redact_secret_values,
+    build_secret_redactor,
 )
 from .budget import normalize_budget_limits
 from .document_parser import normalize_document_site
+
+_INLINE_SECRET_RE = re.compile(
+    r"(?:\bsk-[A-Za-z0-9_\-]{16,}\b|\bgh[pousr]_[A-Za-z0-9]{20,}\b|\bBearer\s+[A-Za-z0-9._\-]{20,}\b)"
+)
+_BROWSER_PROFILE_META_COLS = (
+    "id, name, site, proxy_region, locale, timezone, notes, "
+    "cookie_count, origin_count, fingerprint_json, created_at, updated_at, "
+    "LENGTH(storage_state_enc) AS enc_len, SUBSTR(storage_state_enc, -24) AS enc_tail"
+)
 
 _PROFILE_FP_KEYS = {
     "os", "window", "webgl_config", "cpu", "fonts",
@@ -103,25 +112,64 @@ class RunsMixin:
         messages_json_override: str | None = None,
         events_json_override: str | None = None,
         skip_messages_update: bool = False,
+        skip_events_update: bool = False,
+        skip_execution_capture: bool = False,
     ) -> None:
         now = time.time()
         clean_folder = (folder_id or "").strip()
-        ev_json = (
-            events_json_override
-            if events_json_override is not None
-            else json.dumps(events[-300:], ensure_ascii=False)
-        )
         usage_json = json.dumps(usage or {}, ensure_ascii=False)
         cp_json = json.dumps(checkpoint or {}, ensure_ascii=False)
         plan_json = json.dumps(workflow_plan or {}, ensure_ascii=False)
         comp_json = json.dumps(compaction or {}, ensure_ascii=False)
+
+        def _get_ev_json() -> str:
+            return (
+                events_json_override
+                if events_json_override is not None
+                else json.dumps(events[-300:], ensure_ascii=False)
+            )
+
+        def _get_msg_json() -> str:
+            return (
+                messages_json_override
+                if messages_json_override is not None
+                else json.dumps(_protect_hitl_history(messages), ensure_ascii=False)
+            )
+
         with self._lock, self._connect() as conn:
             if clean_folder:
                 exists = conn.execute("SELECT 1 FROM run_folders WHERE id = ?", (clean_folder,)).fetchone()
                 if not exists:
                     clean_folder = ""
             did_fast_update = False
-            if skip_messages_update:
+            if skip_messages_update and skip_events_update:
+                cur = conn.execute(
+                    """
+                    UPDATE agent_runs
+                    SET status = ?,
+                        updated_at = ?,
+                        usage_json = ?,
+                        checkpoint_json = CASE WHEN ? = '{}' THEN agent_runs.checkpoint_json ELSE ? END,
+                        plan_json = CASE WHEN ? = '{}' THEN agent_runs.plan_json ELSE ? END,
+                        compaction_json = CASE WHEN ? = '{}' THEN agent_runs.compaction_json ELSE ? END
+                    WHERE id = ?
+                    """,
+                    (
+                        status,
+                        now,
+                        usage_json,
+                        cp_json,
+                        cp_json,
+                        plan_json,
+                        plan_json,
+                        comp_json,
+                        comp_json,
+                        run_id,
+                    ),
+                )
+                did_fast_update = cur.rowcount > 0
+            elif skip_messages_update:
+                ev_json = _get_ev_json()
                 cur = conn.execute(
                     """
                     UPDATE agent_runs
@@ -149,12 +197,38 @@ class RunsMixin:
                     ),
                 )
                 did_fast_update = cur.rowcount > 0
-            if not did_fast_update:
-                msg_json = (
-                    messages_json_override
-                    if messages_json_override is not None
-                    else json.dumps(_protect_hitl_history(messages), ensure_ascii=False)
+            elif skip_events_update:
+                msg_json = _get_msg_json()
+                cur = conn.execute(
+                    """
+                    UPDATE agent_runs
+                    SET status = ?,
+                        updated_at = ?,
+                        messages_json = ?,
+                        usage_json = ?,
+                        checkpoint_json = CASE WHEN ? = '{}' THEN agent_runs.checkpoint_json ELSE ? END,
+                        plan_json = CASE WHEN ? = '{}' THEN agent_runs.plan_json ELSE ? END,
+                        compaction_json = CASE WHEN ? = '{}' THEN agent_runs.compaction_json ELSE ? END
+                    WHERE id = ?
+                    """,
+                    (
+                        status,
+                        now,
+                        msg_json,
+                        usage_json,
+                        cp_json,
+                        cp_json,
+                        plan_json,
+                        plan_json,
+                        comp_json,
+                        comp_json,
+                        run_id,
+                    ),
                 )
+                did_fast_update = cur.rowcount > 0
+            if not did_fast_update:
+                msg_json = _get_msg_json()
+                ev_json = _get_ev_json()
                 conn.execute(
                     """
                     INSERT INTO agent_runs (id, title, provider_id, status, created_at, updated_at, folder_id, messages_json, events_json, usage_json, checkpoint_json, plan_json, compaction_json)
@@ -185,18 +259,19 @@ class RunsMixin:
                         comp_json,
                     ),
                 )
-            from .executions import capture_executions
-            for event in reversed(events):
-                if isinstance(event, dict) and event.get("kind") == "user_message" and event.get("execution_id"):
-                    if event.get("project_id") and not conn.execute(
-                        "SELECT 1 FROM task_executions WHERE execution_id=?", (event["execution_id"],)
-                    ).fetchone():
-                        conn.execute(
-                            "INSERT OR IGNORE INTO project_runs(project_id,run_id) SELECT id,? FROM projects WHERE id=?",
-                            (run_id, event["project_id"]),
-                        )
-                    break
-            capture_executions(conn, run_id, status, events)
+            if not skip_execution_capture:
+                from .executions import capture_executions
+                for event in reversed(events):
+                    if isinstance(event, dict) and event.get("kind") == "user_message" and event.get("execution_id"):
+                        if event.get("project_id") and not conn.execute(
+                            "SELECT 1 FROM task_executions WHERE execution_id=?", (event["execution_id"],)
+                        ).fetchone():
+                            conn.execute(
+                                "INSERT OR IGNORE INTO project_runs(project_id,run_id) SELECT id,? FROM projects WHERE id=?",
+                                (run_id, event["project_id"]),
+                            )
+                        break
+                capture_executions(conn, run_id, status, events)
 
     def update_agent_run_compaction(self, run_id: str, compaction: dict[str, Any]) -> bool:
         with self._lock, self._connect() as conn:
@@ -603,36 +678,107 @@ class RunsMixin:
                 {"profile_id": pid, "name": clean_name, "site": clean_site, "cookie_count": cookie_count},
                 ts=now,
             )
+            key_tag = self._get_vault_key_tag()
+            if storage_state is not None or existing is None:
+                unreadable_now = False
+            else:
+                _, unreadable_now = self.verify_encrypted_field(state_enc)
+            if len(self._profile_verify_cache) >= 512:
+                self._profile_verify_cache.clear()
+            self._profile_verify_cache[(pid, now, len(state_enc), state_enc[-24:], key_tag)] = bool(unreadable_now)
         prof = self.get_browser_profile(pid, include_state=False)
         assert prof is not None
         return prof
+
+    def _resolve_profile_unreadable_batch(
+        self, conn: sqlite3.Connection, rows: list[sqlite3.Row]
+    ) -> dict[str, bool]:
+        key_tag = self._get_vault_key_tag()
+        result: dict[str, bool] = {}
+        missing_ids: list[str] = []
+        row_cache_keys: dict[str, tuple[str, float, int, str, bytes]] = {}
+        for r in rows:
+            pid = str(r["id"])
+            upd = float(r["updated_at"] or 0.0)
+            enc_len = int(r["enc_len"] or 0)
+            enc_tail = str(r["enc_tail"] or "")
+            ckey = (pid, upd, enc_len, enc_tail, key_tag)
+            row_cache_keys[pid] = ckey
+            cached = self._profile_verify_cache.get(ckey)
+            if cached is not None:
+                result[pid] = cached
+            else:
+                missing_ids.append(pid)
+        if missing_ids:
+            placeholders = ",".join("?" for _ in missing_ids)
+            enc_rows = conn.execute(
+                f"SELECT id, storage_state_enc FROM browser_profiles WHERE id IN ({placeholders})",
+                tuple(missing_ids),
+            ).fetchall()
+            if len(self._profile_verify_cache) >= 512:
+                self._profile_verify_cache.clear()
+            for er in enc_rows:
+                pid = str(er["id"])
+                _, unreadable = self.verify_encrypted_field(str(er["storage_state_enc"] or ""))
+                result[pid] = bool(unreadable)
+                ckey = row_cache_keys.get(pid)
+                if ckey is not None:
+                    self._profile_verify_cache[ckey] = bool(unreadable)
+        return result
 
     def list_browser_profiles(self, *, site: str = "") -> list[dict[str, Any]]:
         clean_site = (normalize_document_site(site) or site.strip().lower()) if (site or "").strip() else ""
         with self._lock, self._connect() as conn:
             if clean_site:
                 rows = conn.execute(
-                    "SELECT * FROM browser_profiles WHERE LOWER(site) = LOWER(?) ORDER BY updated_at DESC",
+                    f"SELECT {_BROWSER_PROFILE_META_COLS} FROM browser_profiles WHERE LOWER(site) = LOWER(?) ORDER BY updated_at DESC",
                     (clean_site,),
                 ).fetchall()
             else:
                 rows = conn.execute(
-                    "SELECT * FROM browser_profiles ORDER BY updated_at DESC"
+                    f"SELECT {_BROWSER_PROFILE_META_COLS} FROM browser_profiles ORDER BY updated_at DESC"
                 ).fetchall()
-        return [self._row_to_browser_profile(r, include_state=False) for r in rows]
+            unreadable_map = self._resolve_profile_unreadable_batch(conn, rows)
+        return [
+            self._row_to_browser_profile(
+                r, include_state=False, preverified_unreadable=unreadable_map.get(str(r["id"]), False)
+            )
+            for r in rows
+        ]
 
     def get_browser_profile(self, profile_id: str, *, include_state: bool = False) -> dict[str, Any] | None:
         with self._lock, self._connect() as conn:
-            row = conn.execute("SELECT * FROM browser_profiles WHERE id = ?", (profile_id,)).fetchone()
-        if not row:
-            return None
-        return self._row_to_browser_profile(row, include_state=include_state)
+            if include_state:
+                row = conn.execute("SELECT * FROM browser_profiles WHERE id = ?", (profile_id,)).fetchone()
+                if not row:
+                    return None
+                return self._row_to_browser_profile(row, include_state=True)
+            row = conn.execute(
+                f"SELECT {_BROWSER_PROFILE_META_COLS} FROM browser_profiles WHERE id = ?",
+                (profile_id,),
+            ).fetchone()
+            if not row:
+                return None
+            unreadable_map = self._resolve_profile_unreadable_batch(conn, [row])
+            return self._row_to_browser_profile(
+                row, include_state=False, preverified_unreadable=unreadable_map.get(str(row["id"]), False)
+            )
 
-    def _row_to_browser_profile(self, row: sqlite3.Row, *, include_state: bool = False) -> dict[str, Any]:
-        enc = str(row["storage_state_enc"] or "")
+    def _row_to_browser_profile(
+        self,
+        row: sqlite3.Row,
+        *,
+        include_state: bool = False,
+        preverified_unreadable: bool | None = None,
+    ) -> dict[str, Any]:
         if include_state:
+            enc = str(row["storage_state_enc"] or "")
             plain, _, unreadable = self._inspect_encrypted_field(enc)
+        elif preverified_unreadable is not None:
+            plain = ""
+            unreadable = bool(preverified_unreadable)
         else:
+            enc = str(row["storage_state_enc"] or "") if "storage_state_enc" in row.keys() else ""
             plain = ""
             _, unreadable = self.verify_encrypted_field(enc)
         raw_fp_json = str(row["fingerprint_json"] or "{}") if "fingerprint_json" in row.keys() else "{}"
@@ -663,6 +809,8 @@ class RunsMixin:
         with self._lock, self._connect() as conn:
             cur = conn.execute("DELETE FROM browser_profiles WHERE id = ?", (profile_id,))
             if cur.rowcount > 0:
+                for k in [k for k in self._profile_verify_cache if k[0] == profile_id]:
+                    self._profile_verify_cache.pop(k, None)
                 self._insert_audit_in_conn(conn, "browser_profile", "delete", {"profile_id": profile_id})
                 return True
         return False
@@ -857,23 +1005,21 @@ class RunsMixin:
             ).fetchall()
 
         secret_pairs = [*self.get_vault_secret_pairs(), *self.get_provider_secret_pairs()]
-        inline_secret_re = re.compile(
-            r"(?:\bsk-[A-Za-z0-9_\-]{16,}\b|\bgh[pousr]_[A-Za-z0-9]{20,}\b|\bBearer\s+[A-Za-z0-9._\-]{20,}\b)"
-        )
+        redactor = build_secret_redactor(secret_pairs, apply_patterns=True)
         results: list[dict[str, Any]] = []
         for r in rows:
             body_excerpt = str(r["body_md"] or "").strip()[:600]
-            clean_title = inline_secret_re.sub(
+            clean_title = _INLINE_SECRET_RE.sub(
                 "[REDACTED]",
-                str(redact_secret_values(str(r["title"] or ""), secret_pairs, apply_patterns=True)),
+                str(redactor(str(r["title"] or ""))),
             )
-            clean_summary = inline_secret_re.sub(
+            clean_summary = _INLINE_SECRET_RE.sub(
                 "[REDACTED]",
-                str(redact_secret_values(str(r["summary"] or ""), secret_pairs, apply_patterns=True)),
+                str(redactor(str(r["summary"] or ""))),
             )[:300]
-            clean_excerpt = inline_secret_re.sub(
+            clean_excerpt = _INLINE_SECRET_RE.sub(
                 "[REDACTED]",
-                str(redact_secret_values(body_excerpt, secret_pairs, apply_patterns=True)),
+                str(redactor(body_excerpt)),
             )
             results.append(
                 {

@@ -2,7 +2,7 @@ import { tr } from "@/i18n";
 import { Attention } from "./Attention";
 import { SiteArchive } from "./SiteArchive";
 import { bilingual as t } from "@/i18n/locale";
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   Plus,
   CheckCircle2,
@@ -13,6 +13,7 @@ import {
 } from "lucide-react";
 import { Button, EmptyState, Panel, Pill } from "@/components/ui/primitives";
 import { get, listOf } from "@/lib/api";
+import { useRuns } from "@/stores/runs";
 import { useUi } from "@/stores/ui";
 import { fmtRelative } from "@/lib/format";
 import type { OverviewCounts, Prompt, RunMeta, SourceScript } from "@/lib/types";
@@ -145,6 +146,9 @@ export function HomeView() {
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState("");
   const [pendingError, setPendingError] = useState("");
+  const [manualRefreshTick, setManualRefreshTick] = useState(0);
+  const detailsOpenRef = useRef(false);
+  const [diagLoading, setDiagLoading] = useState(false);
   const setView = useUi((s) => s.setView);
   const openRun = useUi((s) => s.openRun);
   const openReview = useUi((s) => s.openReview);
@@ -152,17 +156,40 @@ export function HomeView() {
 
   const openSource = useUi((s) => s.openSource);
 
+  const loadDiagSummary = useCallback(async () => {
+    setDiagLoading(true);
+    try {
+      const summary = await get<DiagSummary>("/api/system/diagnostics/summary?days=7");
+      if (summary) {
+        setData((current) => ({ ...current, diagSummary: summary }));
+      }
+    } catch {
+      /* optional panel */
+    } finally {
+      setDiagLoading(false);
+    }
+  }, []);
+
   const refresh = useCallback(async (force = false) => {
     setLoading(true);
     setError("");
     setPendingError("");
-    const [overviewResult, pendingResult, systemResult, runsResult, sourcesResult, diagResult] = await Promise.allSettled([
+    if (force) setManualRefreshTick((n) => n + 1);
+    const runsState = useRuns.getState();
+    const canReuseStoreRuns = !force && runsState.loadedAt > 0 && Date.now() - runsState.loadedAt < 30_000;
+    const runsTask = canReuseStoreRuns
+      ? Promise.resolve(runsState.runs.slice(0, 6))
+      : useRuns
+          .getState()
+          .load({ force })
+          .then(() => useRuns.getState().runs.slice(0, 6));
+
+    const [overviewResult, pendingResult, systemResult, runsResult, sourcesResult] = await Promise.allSettled([
       loadOverview(),
       loadPending(5),
       loadSystemStatus(force),
-      get<unknown>("/api/agent/runs?limit=6"),
+      runsTask,
       get<unknown>("/api/sources"),
-      get<DiagSummary>("/api/system/diagnostics/summary?days=7"),
     ]);
     if (pendingResult.status === "rejected") {
       setPendingError(pendingResult.reason instanceof Error ? pendingResult.reason.message : tr("待审核列表读取失败"));
@@ -183,16 +210,13 @@ export function HomeView() {
         next.pendingTotal = pendingResult.value.length;
       }
       if (runsResult.status === "fulfilled") {
-        next.recentRuns = listOf<RunMeta>(runsResult.value, ["runs", "items"]).slice(0, 6);
+        next.recentRuns = runsResult.value;
       }
       if (sourcesResult.status === "fulfilled") {
         const allSrc = listOf<SourceScript>(sourcesResult.value, ["sources", "items"]);
         const enabledSrc = allSrc.filter((s) => Boolean(s.schedule_enabled));
         next.scheduledSources = enabledSrc.slice(0, 5);
         next.scheduledTotal = enabledSrc.length;
-      }
-      if (diagResult.status === "fulfilled" && diagResult.value) {
-        next.diagSummary = diagResult.value;
       }
       if (systemResult.status === "fulfilled") {
         const system = systemResult.value;
@@ -212,8 +236,11 @@ export function HomeView() {
       }
       return next;
     });
+    if (detailsOpenRef.current && force) {
+      void loadDiagSummary();
+    }
     setLoading(false);
-  }, []);
+  }, [loadDiagSummary]);
 
   const retryPending = useCallback(async () => {
     setPendingError("");
@@ -276,9 +303,9 @@ export function HomeView() {
           </div>
         )}
 
-        <Attention refreshed={data.fetchedAt} />
+        <Attention refreshed={manualRefreshTick} />
         <div className="grid items-start gap-3 lg:grid-cols-2">
-          <SiteArchive refreshed={data.fetchedAt} />
+          <SiteArchive refreshed={manualRefreshTick} />
           <div className="flex min-w-0 flex-col gap-3">
             {(pendingError || data.pending.length > 0 || !!counts?.pending_approvals) && (
             <Panel title={tr("待处理")} extra={tr("{0} 条待审核", Math.max(counts?.pending_approvals ?? 0, data.pendingTotal))}>
@@ -370,7 +397,16 @@ export function HomeView() {
             )}
           </div>
         </div>
-        <details className="group rounded-lg border border-line bg-panel/40 p-3">
+        <details
+          className="group rounded-lg border border-line bg-panel/40 p-3"
+          onToggle={(e) => {
+            const nextOpen = e.currentTarget.open;
+            detailsOpenRef.current = nextOpen;
+            if (nextOpen && !data.diagSummary && !diagLoading) {
+              void loadDiagSummary();
+            }
+          }}
+        >
           <summary className="cursor-pointer text-xs text-tx2">
             {t("系统状态与统计", "System and usage")}
             <span className={allHealthy ? "ml-3 text-teal" : "ml-3 text-amber"}>{lights ? (allHealthy ? tr("核心服务正常") : tr("部分服务需要留意")) : tr("状态未知")}</span>

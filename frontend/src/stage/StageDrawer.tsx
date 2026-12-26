@@ -1,6 +1,6 @@
 import { tr } from "@/i18n";
 import { useEffect, useMemo, useRef, useState } from "react";
-import { BookmarkPlus, ChevronsDown, ChevronsUp, Maximize, Minimize, Monitor, Power, PowerOff, RefreshCw, Trash2, X } from "lucide-react";
+import { AlertTriangle, BookmarkPlus, Check, ChevronsDown, ChevronsUp, Maximize, Minimize, Monitor, Power, PowerOff, RefreshCw, Trash2, X } from "lucide-react";
 import { del, get, post } from "@/lib/api";
 import { LiveDesktop, type VncConnState } from "./LiveDesktop";
 import type { VncQuality, VncScaleMode } from "@/lib/novnc";
@@ -110,6 +110,35 @@ export function StageDrawer({ mobile }: { mobile: boolean }) {
   const [statusProbeSeq, setStatusProbeSeq] = useState(0);
   const cleanupDragRef = useRef<(() => void) | null>(null);
   const previewsMap = useEvents((s) => (runId ? s.byRun[runId]?.browserPreviews : undefined));
+  const runStatus = useEvents((s) => (runId ? s.byRun[runId]?.status : undefined));
+  const resuming = useEvents((s) => (runId ? Boolean(s.byRun[runId]?.resuming) : false));
+  const pendingGate = useEvents((s) => {
+    if (!runId) return null;
+    const turns = s.byRun[runId]?.turns ?? [];
+    for (let i = turns.length - 1; i >= 0; i -= 1) {
+      const turn = turns[i];
+      if (turn.reference) {
+        return {
+          kind: "reference" as const,
+          reason: turn.reference.detail?.risk_note || turn.reference.label || "",
+        };
+      }
+      if (turn.hitl) {
+        const mode = String(turn.hitl.kind || "").toLowerCase();
+        const isStructured =
+          mode === "choice" ||
+          mode === "multi_choice" ||
+          mode === "otp" ||
+          mode === "input" ||
+          (Array.isArray(turn.hitl.options) && turn.hitl.options.length > 0);
+        return {
+          kind: isStructured ? ("structured_hitl" as const) : ("takeover" as const),
+          reason: turn.hitl.reason || "",
+        };
+      }
+    }
+    return null;
+  });
   const previewLifecycleSig = useMemo(() => {
     if (!previewsMap) return "";
     return Object.entries(previewsMap)
@@ -267,11 +296,6 @@ export function StageDrawer({ mobile }: { mobile: boolean }) {
 
   useEffect(() => {
     if (!open) return;
-    return retainSystemStatusPolling({ fast: true });
-  }, [open]);
-
-  useEffect(() => {
-    if (!open) return;
     if (!sharedAppOk && sharedFetchedAt > 0) {
       setStatus(null);
       return;
@@ -335,6 +359,12 @@ export function StageDrawer({ mobile }: { mobile: boolean }) {
       ? previewUrl
       : sessionUrl || previewUrl;
   const ready = Boolean(status?.docker?.online && status?.docker?.sandbox_reachable && activeKey);
+  const needsFastStatus = !ready || vncState !== "connected";
+
+  useEffect(() => {
+    if (!open) return;
+    return retainSystemStatusPolling({ fast: needsFastStatus });
+  }, [open, needsFastStatus]);
 
   const handleVncStateChange = (nextState: VncConnState) => {
     setVncState(nextState);
@@ -653,6 +683,53 @@ export function StageDrawer({ mobile }: { mobile: boolean }) {
         >
           <ChevronsDown size={14} />
         </button>
+      )}
+
+      {runId && runStatus === "waiting_for_human" && (
+        <div
+          role="status"
+          data-stage-hitl-banner
+          className="relative z-10 flex flex-wrap items-center justify-between gap-2 border-b border-amber/35 bg-amber/12 px-2.5 py-1.5 text-[11px]"
+        >
+          <div className="flex min-w-0 flex-1 items-center gap-1.5 text-amber">
+            <AlertTriangle size={13} strokeWidth={1.9} className="shrink-0" aria-hidden="true" />
+            <span
+              className="truncate font-medium"
+              title={
+                pendingGate?.kind === "reference"
+                  ? pendingGate.reason || tr("有待确认的授权引用，请返回对话处理")
+                  : pendingGate?.kind === "structured_hitl"
+                    ? pendingGate.reason || tr("需要选择选项或填写信息，请返回对话处理")
+                    : pendingGate?.reason || tr("等待人工操作")
+              }
+            >
+              {pendingGate?.kind === "reference"
+                ? pendingGate.reason || tr("有待确认的授权引用，请返回对话处理")
+                : pendingGate?.kind === "structured_hitl"
+                  ? pendingGate.reason || tr("需要选择选项或填写信息，请返回对话处理")
+                  : pendingGate?.reason || tr("等待人工操作")}
+            </span>
+          </div>
+          {pendingGate?.kind === "takeover" ? (
+            <button
+              type="button"
+              disabled={resuming}
+              onClick={() => void useEvents.getState().resume(runId, "已在实时浏览器完成操作，请继续")}
+              className="inline-flex h-[26px] shrink-0 items-center gap-1 rounded-md bg-amber px-2.5 text-[11px] font-semibold text-[color:var(--amber-fg)] transition-[filter] hover:brightness-105 disabled:opacity-50"
+            >
+              <Check size={12} strokeWidth={2.2} aria-hidden="true" />
+              <span>{resuming ? tr("正在恢复…") : tr("已完成操作，继续任务")}</span>
+            </button>
+          ) : (
+            <button
+              type="button"
+              onClick={() => setOpen(false)}
+              className="inline-flex h-[26px] shrink-0 items-center gap-1 rounded-md border border-amber/40 bg-amber/15 px-2.5 text-[11px] font-semibold text-amber transition-colors hover:bg-amber/25"
+            >
+              <span>{tr("返回对话处理")}</span>
+            </button>
+          )}
+        </div>
       )}
 
       {!mobile && !fullscreen && (

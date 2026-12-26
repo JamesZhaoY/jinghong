@@ -203,7 +203,7 @@ def _reap_zombies_nonblocking() -> int:
 
 async def _sweep_session_browser_processes(display_str: str, tracked_pids: set[int]) -> int:
     """SIGTERM then SIGKILL any surviving Camoucat/Firefox subprocesses for a closed session."""
-    pids = _find_session_browser_pids(display_str, tracked_pids)
+    pids = await asyncio.to_thread(_find_session_browser_pids, display_str, tracked_pids)
     if not pids:
         _reap_zombies_nonblocking()
         return 0
@@ -217,11 +217,11 @@ async def _sweep_session_browser_processes(display_str: str, tracked_pids: set[i
     deadline = time.monotonic() + 1.5
     while time.monotonic() < deadline:
         _reap_zombies_nonblocking()
-        remaining = _find_session_browser_pids(display_str, pids)
+        remaining = await asyncio.to_thread(_find_session_browser_pids, display_str, pids)
         if not remaining:
             return len(pids)
         await asyncio.sleep(0.15)
-    remaining = _find_session_browser_pids(display_str, pids)
+    remaining = await asyncio.to_thread(_find_session_browser_pids, display_str, pids)
     for pid in remaining:
         try:
             os.kill(pid, signal.SIGKILL)
@@ -446,7 +446,16 @@ def _safe_rel_asset_path(url: str, content_type: str) -> Path | None:
 class LiveArtifactCollector:
     """Incrementally records valid HAR 1.2 traffic and archives JS/SourceMap/WASM files for REA."""
 
-    def __init__(self, capture_id: str, session_id: str = "", *, browser_id: str = "") -> None:
+    DEFAULT_MAX_BODY_BYTES = 64 * 1024 * 1024
+
+    def __init__(
+        self,
+        capture_id: str,
+        session_id: str = "",
+        *,
+        browser_id: str = "",
+        max_body_bytes: int = DEFAULT_MAX_BODY_BYTES,
+    ) -> None:
         self.capture_id = re.sub(r"[^a-zA-Z0-9._-]", "_", capture_id or f"run_{int(time.time())}")
         if (session_id or "").strip():
             parsed_run, parsed_bid = parse_session_key(session_id)
@@ -474,13 +483,23 @@ class LiveArtifactCollector:
         self.entries: list[dict[str, Any]] = []
         self.saved_assets: dict[str, dict[str, Any]] = {}
         self._tasks: set[asyncio.Task[Any]] = set()
+        self._max_body_bytes: int = max(0, int(max_body_bytes))
+        self._body_bytes_used: int = 0
 
     def attach(self, context: BrowserContext) -> None:
         context.on("request", self._on_request)
         context.on("response", self._on_response)
+        try:
+            context.on("requestfailed", self._on_request_failed)
+        except Exception:
+            pass
 
     def detach(self, context: BrowserContext) -> None:
-        for ev_name, handler in (("request", self._on_request), ("response", self._on_response)):
+        for ev_name, handler in (
+            ("request", self._on_request),
+            ("response", self._on_response),
+            ("requestfailed", self._on_request_failed),
+        ):
             try:
                 context.remove_listener(ev_name, handler)
             except Exception:
@@ -502,6 +521,7 @@ class LiveArtifactCollector:
         self._req_start.clear()
         self.entries.clear()
         self.saved_assets.clear()
+        self._body_bytes_used = 0
         return {"cleared_entries": cleared_entries, "cleared_assets": cleared_assets}
 
     def remove_if_empty(self) -> bool:
@@ -522,6 +542,9 @@ class LiveArtifactCollector:
 
     def _on_request(self, req: Request) -> None:
         self._req_start[id(req)] = time.time()
+
+    def _on_request_failed(self, req: Request) -> None:
+        self._req_start.pop(id(req), None)
 
     def _on_response(self, resp: Response) -> None:
         task = asyncio.create_task(self._capture_response(resp))
@@ -561,7 +584,9 @@ class LiveArtifactCollector:
 
         body_bytes = b""
         ct_low = content_type.lower().strip()
-        skip_heavy_body = ct_low.startswith(("image/", "font/", "audio/", "video/"))
+        path_low = (sp.path or "").lower()
+        is_css = ct_low.startswith("text/css") or path_low.endswith(".css")
+        skip_heavy_body = is_css or ct_low.startswith(("image/", "font/", "audio/", "video/"))
         if not skip_heavy_body and resp.status not in (204, 301, 302, 303, 304, 307, 308):
             try:
                 body_bytes = await asyncio.wait_for(resp.body(), timeout=8.0)
@@ -575,16 +600,48 @@ class LiveArtifactCollector:
             except (TypeError, ValueError):
                 declared_size = 0
 
+        # Persist static JS / SourceMap / WASM artifacts to web_bundle/ first so we never
+        # duplicate them inline inside in-memory HAR entries.
+        persisted_asset_rel = ""
+        if body_bytes and len(body_bytes) <= 15 * 1024 * 1024 and 200 <= resp.status < 300:
+            rel_asset = _safe_rel_asset_path(req.url, content_type)
+            if rel_asset is not None:
+                dest = resolve_sandbox_path(self.bundle_dir / rel_asset)
+
+                def _write_asset() -> str:
+                    dest.parent.mkdir(parents=True, exist_ok=True)
+                    dest.write_bytes(body_bytes)
+                    return hashlib.sha256(body_bytes).hexdigest()
+
+                sha256 = await asyncio.to_thread(_write_asset)
+                persisted_asset_rel = str(dest.relative_to(self.bundle_dir))
+                self.saved_assets[persisted_asset_rel] = {
+                    "relative_path": persisted_asset_rel,
+                    "absolute_path": str(dest),
+                    "url": req.url,
+                    "content_type": content_type,
+                    "size_bytes": len(body_bytes),
+                    "sha256": sha256,
+                }
+
         content_obj: dict[str, Any] = {
             "size": declared_size,
             "mimeType": content_type or "application/octet-stream",
         }
-        if body_bytes and len(body_bytes) <= 2 * 1024 * 1024:
+        if persisted_asset_rel:
+            content_obj["comment"] = f"persisted:web_bundle/{persisted_asset_rel}"
+        elif (
+            body_bytes
+            and not is_css
+            and len(body_bytes) <= 2 * 1024 * 1024
+            and (self._body_bytes_used + len(body_bytes)) <= self._max_body_bytes
+        ):
             if any(t in ct_low for t in ("json", "text", "javascript", "xml", "html", "urlencoded", "graphql")):
                 content_obj["text"] = body_bytes.decode("utf-8", errors="replace")
             else:
                 content_obj["text"] = base64.b64encode(body_bytes).decode("ascii")
                 content_obj["encoding"] = "base64"
+            self._body_bytes_used += len(body_bytes)
 
         har_req: dict[str, Any] = {
             "method": req.method,
@@ -619,28 +676,6 @@ class LiveArtifactCollector:
         }
         if len(self.entries) < 5000:
             self.entries.append(entry)
-
-        # Save static JS / SourceMap / WASM artifacts for REA static analysis off the event loop
-        if body_bytes and len(body_bytes) <= 15 * 1024 * 1024 and 200 <= resp.status < 300:
-            rel_asset = _safe_rel_asset_path(req.url, content_type)
-            if rel_asset is not None:
-                dest = resolve_sandbox_path(self.bundle_dir / rel_asset)
-
-                def _write_asset() -> str:
-                    dest.parent.mkdir(parents=True, exist_ok=True)
-                    dest.write_bytes(body_bytes)
-                    return hashlib.sha256(body_bytes).hexdigest()
-
-                sha256 = await asyncio.to_thread(_write_asset)
-                rel_str = str(dest.relative_to(self.bundle_dir))
-                self.saved_assets[rel_str] = {
-                    "relative_path": rel_str,
-                    "absolute_path": str(dest),
-                    "url": req.url,
-                    "content_type": content_type,
-                    "size_bytes": len(body_bytes),
-                    "sha256": sha256,
-                }
 
     @staticmethod
     def _summarize_har_api_endpoints(entries_snap: list[dict[str, Any]]) -> dict[str, Any]:
@@ -776,10 +811,12 @@ class LiveArtifactCollector:
             self.base_dir.mkdir(parents=True, exist_ok=True)
             self.bundle_dir.mkdir(parents=True, exist_ok=True)
             har_tmp = self.har_path.with_suffix(".har.tmp")
-            har_tmp.write_text(json.dumps(har_doc, ensure_ascii=False), encoding="utf-8")
+            with har_tmp.open("w", encoding="utf-8") as fh:
+                json.dump(har_doc, fh, ensure_ascii=False)
             har_tmp.replace(self.har_path)
             m_tmp = self.manifest_path.with_suffix(".json.tmp")
-            m_tmp.write_text(json.dumps(manifest_doc, ensure_ascii=False, indent=2), encoding="utf-8")
+            with m_tmp.open("w", encoding="utf-8") as fh:
+                json.dump(manifest_doc, fh, ensure_ascii=False, indent=2)
             m_tmp.replace(self.manifest_path)
 
         await asyncio.to_thread(_write_files)
@@ -1301,16 +1338,15 @@ _EXACT_CAMOU_SCREENS: frozenset[tuple[int, int]] = frozenset(
 )
 
 
-def _snap_browser_window_to_display(display_str: str) -> int:
-    """Ensure mapped top-level browser windows on `display_str` sit flush at `(0, 0, root_w, root_h)`.
+_LIBX11_CACHE: Any = None
+_LIBX11_LOADED: bool = False
 
-    Sends EWMH `_NET_MOVERESIZE_WINDOW` to the window manager (Fluxbox) for managed client windows
-    and aligns their frame to `(0, 0, root_w, root_h)` so Camoucat's initial `screenX`/`screenY`
-    or post-map resize can never push borders off the virtual display. Best-effort and silent on
-    non-Linux hosts.
-    """
-    if sys.platform != "linux" or not display_str:
-        return 0
+
+def _get_libx11() -> Any:
+    global _LIBX11_CACHE, _LIBX11_LOADED
+    if _LIBX11_LOADED:
+        return _LIBX11_CACHE
+    _LIBX11_LOADED = True
     try:
         libx11 = ctypes.CDLL("libX11.so.6")
         libx11.XOpenDisplay.argtypes = [ctypes.c_char_p]
@@ -1350,11 +1386,31 @@ def _snap_browser_window_to_display(display_str: str) -> int:
         ]
         libx11.XSync.argtypes = [ctypes.c_void_p, ctypes.c_int]
         libx11.XFree.argtypes = [ctypes.c_void_p]
+        _LIBX11_CACHE = libx11
+    except Exception:
+        _LIBX11_CACHE = None
+    return _LIBX11_CACHE
 
+
+def _snap_browser_window_to_display(display_str: str) -> int:
+    """Ensure mapped top-level browser windows on `display_str` sit flush at `(0, 0, root_w, root_h)`.
+
+    Sends EWMH `_NET_MOVERESIZE_WINDOW` to the window manager (Fluxbox) for managed client windows
+    and aligns their frame to `(0, 0, root_w, root_h)` so Camoucat's initial `screenX`/`screenY`
+    or post-map resize can never push borders off the virtual display. Returns count of aligned
+    viewable windows (>0 if snapped or already flush). Best-effort and silent on non-Linux hosts.
+    """
+    if sys.platform != "linux" or not display_str:
+        return 0
+    try:
+        libx11 = _get_libx11()
+        if libx11 is None:
+            return 0
         dpy = libx11.XOpenDisplay(display_str.encode("utf-8"))
         if not dpy:
             return 0
         snapped = 0
+        aligned = 0
         try:
             root = libx11.XDefaultRootWindow(dpy)
             rattr = _XWindowAttributes()
@@ -1405,6 +1461,7 @@ def _snap_browser_window_to_display(display_str: str) -> int:
                             _send_ewmh_moveresize(win)
                             libx11.XMoveResizeWindow(dpy, win, 0, 0, root_w, root_h)
                             snapped += 1
+                        aligned += 1
                     else:
                         # Fluxbox reparenting frame carries override_redirect=1; send EWMH
                         # _NET_MOVERESIZE_WINDOW for managed client children and align the frame.
@@ -1417,6 +1474,7 @@ def _snap_browser_window_to_display(display_str: str) -> int:
                         ):
                             try:
                                 child_snapped = False
+                                child_aligned = False
                                 for j in range(n2.value):
                                     cwin = ch2[j]
                                     cattr = _XWindowAttributes()
@@ -1427,14 +1485,17 @@ def _snap_browser_window_to_display(display_str: str) -> int:
                                         and cattr.override_redirect == 0
                                         and cattr.width >= 300
                                         and cattr.height >= 200
-                                        and (needs_snap or cattr.width != root_w or cattr.height != root_h)
                                     ):
-                                        _send_ewmh_moveresize(cwin)
-                                        libx11.XMoveResizeWindow(dpy, cwin, 0, 0, root_w, root_h)
-                                        child_snapped = True
+                                        child_aligned = True
+                                        if needs_snap or cattr.width != root_w or cattr.height != root_h:
+                                            _send_ewmh_moveresize(cwin)
+                                            libx11.XMoveResizeWindow(dpy, cwin, 0, 0, root_w, root_h)
+                                            child_snapped = True
                                 if child_snapped or needs_snap:
                                     libx11.XMoveResizeWindow(dpy, win, 0, 0, root_w, root_h)
                                     snapped += 1
+                                if child_aligned or not needs_snap:
+                                    aligned += 1
                             finally:
                                 if ch2:
                                     libx11.XFree(ch2)
@@ -1445,13 +1506,13 @@ def _snap_browser_window_to_display(display_str: str) -> int:
                 libx11.XSync(dpy, 0)
         finally:
             libx11.XCloseDisplay(dpy)
-        return snapped
+        return aligned
     except Exception:
         return 0
 
 
 class _SessionDisplay:
-    """Isolated Xvfb + Fluxbox + x11vnc display stack dedicated to a single browser session."""
+    """Isolated Xvfb + Fluxbox + lazy x11vnc display stack dedicated to a single browser session."""
 
     def __init__(self, display_num: int, vnc_port: int, *, managed: bool = True) -> None:
         self.display_num = display_num
@@ -1477,14 +1538,16 @@ class _SessionDisplay:
     def is_ready(self) -> bool:
         if not self.managed:
             return True
-        return (
-            self._xvfb_proc is not None
-            and self._xvfb_proc.returncode is None
-            and self._vnc_proc is not None
-            and self._vnc_proc.returncode is None
-        )
+        return self._xvfb_proc is not None and self._xvfb_proc.returncode is None
+
+    @property
+    def vnc_ready(self) -> bool:
+        if not self.managed:
+            return True
+        return self._vnc_proc is not None and self._vnc_proc.returncode is None
 
     async def ensure_started(self, *, width: int = 0, height: int = 0) -> None:
+        """Start Xvfb + Fluxbox for this session; x11vnc starts lazily via `ensure_vnc_started()`."""
         if not self.managed:
             return
         async with self._lock:
@@ -1528,12 +1591,12 @@ class _SessionDisplay:
                     start_new_session=True,
                 )
                 sock_path = Path(f"/tmp/.X11-unix/X{d_num}")
-                for _ in range(30):
+                for _ in range(180):
                     if sock_path.exists():
                         break
                     if self._xvfb_proc.returncode is not None:
                         raise RuntimeError(f"Xvfb failed to start on {d_str} (rc={self._xvfb_proc.returncode})")
-                    await asyncio.sleep(0.15)
+                    await asyncio.sleep(0.025)
                 if not sock_path.exists():
                     await self._stop_unlocked()
                     raise RuntimeError(f"Timed out waiting for Xvfb socket on {d_str}")
@@ -1549,6 +1612,20 @@ class _SessionDisplay:
                 stderr=asyncio.subprocess.DEVNULL,
                 start_new_session=True,
             )
+
+    async def ensure_vnc_started(self) -> int:
+        """Lazily spawn x11vnc on first /websockify connection so automated runs pay zero VNC CPU."""
+        if not self.managed:
+            return self.vnc_port
+        async with self._lock:
+            if self._xvfb_proc is None or self._xvfb_proc.returncode is not None:
+                return 0
+            if self._vnc_proc is not None and self._vnc_proc.returncode is None:
+                return self.vnc_port
+
+            d_str = self.display_str
+            wm_env = dict(os.environ)
+            wm_env["DISPLAY"] = d_str
             self._vnc_proc = await asyncio.create_subprocess_exec(
                 "x11vnc",
                 "-display",
@@ -1577,7 +1654,7 @@ class _SessionDisplay:
             )
 
             # Wait briefly until x11vnc listens on localhost:<vnc_port>
-            for _ in range(25):
+            for _ in range(50):
                 try:
                     _, writer = await asyncio.wait_for(
                         asyncio.open_connection("127.0.0.1", self.vnc_port), timeout=0.3
@@ -1587,12 +1664,13 @@ class _SessionDisplay:
                         await writer.wait_closed()
                     except Exception as exc:
                         # The probe already succeeded; a close error cannot change that.
-                        log_exception("_SessionDisplay.start: socket wait_closed", exc)
+                        log_exception("_SessionDisplay.ensure_vnc_started: socket wait_closed", exc)
                     break
                 except Exception:
                     if self._vnc_proc.returncode is not None:
                         break
-                    await asyncio.sleep(0.15)
+                    await asyncio.sleep(0.05)
+            return self.vnc_port
 
     async def stop(self) -> None:
         if not self.managed:
@@ -1661,6 +1739,10 @@ class CamoucatManager:
         self._tab_lock = asyncio.Lock()
         self._op_lock = asyncio.Lock()
         self._last_screenshot_cache: dict[str, Any] | None = None
+        self._last_screenshot_raw_cache: dict[str, Any] | None = None
+        self._post_nav_fp_checked: bool = False
+        self._static_fp_warnings: list[str] = []
+        self._static_fp_mismatches: list[str] = []
         self._camoucat_cm: Any = None
         self._browser: Browser | None = None
         self._context: BrowserContext | None = None
@@ -2093,11 +2175,12 @@ class CamoucatManager:
             prior_warnings.extend(font_warnings)
             prior_mismatches.extend(font_mismatches)
 
-            pids_before = _snapshot_browser_pids(display_str=self.display.display_str)
+            pids_before = await asyncio.to_thread(_snapshot_browser_pids, display_str=self.display.display_str)
             cm = AsyncCamoucat(**launch_kwargs)
             launched_obj: Any = await cm.__aenter__()
             self._camoucat_cm = cm
-            self._tracked_pids = _snapshot_browser_pids(display_str=self.display.display_str) - pids_before
+            pids_after = await asyncio.to_thread(_snapshot_browser_pids, display_str=self.display.display_str)
+            self._tracked_pids = pids_after - pids_before
 
             ctx_kwargs: dict[str, Any] = {
                 "locale": locale,
@@ -2163,9 +2246,10 @@ class CamoucatManager:
 
             initial_page = await self._context.new_page()
             self._register_tab(initial_page, activate=True)
-            await asyncio.to_thread(_snap_browser_window_to_display, self.display.display_str)
-            await asyncio.sleep(0.15)
-            await asyncio.to_thread(_snap_browser_window_to_display, self.display.display_str)
+            first_snap = await asyncio.to_thread(_snap_browser_window_to_display, self.display.display_str)
+            if not first_snap:
+                await asyncio.sleep(0.15)
+                await asyncio.to_thread(_snap_browser_window_to_display, self.display.display_str)
 
             # Read-only post-launch fingerprint consistency self-check (never silently mutates browser state).
             observed_fp: dict[str, Any] | None = None
@@ -2183,6 +2267,9 @@ class CamoucatManager:
                 except Exception as exc:
                     log_exception("CamoucatManager.start_or_reset_session: fingerprint self-check", exc)
 
+            self._post_nav_fp_checked = False
+            self._static_fp_warnings = list(prior_warnings)
+            self._static_fp_mismatches = list(prior_mismatches)
             exp_hc = overrides["camou_config"].get("navigator.hardwareConcurrency")
             exp_hc_int = int(exp_hc) if isinstance(exp_hc, int) and not isinstance(exp_hc, bool) and exp_hc > 0 else None
             exp_webgl = (fp["webgl_config"][0], fp["webgl_config"][1]) if "webgl_config" in fp else None
@@ -2233,6 +2320,8 @@ class CamoucatManager:
                 "capture_id": self._collector.capture_id,
                 "artifacts_dir": str(self._collector.base_dir),
                 "overrides_signature": overrides["signature"],
+                "noise_seed": profile_seed,
+                "canvas_noise": canvas_noise_enabled,
                 "fingerprint_status": fp_diag["fingerprint_status"],
                 "mismatch_fields": fp_diag["mismatch_fields"],
                 "fingerprint_diagnostics": fp_diag,
@@ -2447,6 +2536,10 @@ class CamoucatManager:
         self._last_title = ""
         self._current_config = {}
         self._last_screenshot_cache = None
+        self._last_screenshot_raw_cache = None
+        self._post_nav_fp_checked = False
+        self._static_fp_warnings = []
+        self._static_fp_mismatches = []
 
         # Sweep any orphaned Camoucat/Firefox child processes that survived Playwright close.
         tracked = set(self._tracked_pids)
@@ -2458,13 +2551,13 @@ class CamoucatManager:
             try:
                 captcha_dir = resolve_sandbox_path(SANDBOX_ROOT / "tmp" / self.run_id / "captcha")
                 if captcha_dir.is_dir():
-                    shutil.rmtree(captcha_dir, ignore_errors=True)
+                    await asyncio.to_thread(shutil.rmtree, captcha_dir, True)
                     removed_captcha_tmp = not captcha_dir.exists()
             except Exception:
                 pass
 
-        removed_temp_dirs, freed_tmp_bytes = _cleanup_orphan_temp_profiles()
-        gc.collect()
+        removed_temp_dirs, freed_tmp_bytes = await asyncio.to_thread(_cleanup_orphan_temp_profiles)
+        await asyncio.to_thread(gc.collect)
         return {
             "cleared_har_entries": cleared_har_entries,
             "killed_orphan_pids": killed_orphan_pids,
@@ -2675,22 +2768,36 @@ class CamoucatManager:
             return snap
 
     async def _refresh_fingerprint_diagnostics(self, page: Page) -> None:
-        """Re-check the exposed environment after the first real navigation."""
+        """Re-check the exposed environment ONCE on the first real http(s):// navigation."""
+        if getattr(self, "_post_nav_fp_checked", False):
+            return
         cfg = self._current_config or {}
         if not cfg or not hasattr(page, "evaluate"):
             return
+        page_url = str(getattr(page, "url", "") or "").strip().lower()
+        if not page_url.startswith(("http://", "https://")):
+            return
         try:
+            fp_cfg = cfg.get("fingerprint") if isinstance(cfg.get("fingerprint"), dict) else {}
+            camou_cfg = cfg.get("camou_config") if isinstance(cfg.get("camou_config"), dict) else {}
             observed = await asyncio.wait_for(
                 page.evaluate(
                     FINGERPRINT_SELF_CHECK_JS,
-                    {"checkWebrtc": bool(cfg.get("proxy_url")) and not bool(
-                        (cfg.get("fingerprint") or {}).get("block_webrtc")
-                    )},
+                    {"checkWebrtc": bool(cfg.get("proxy_url")) and not bool(fp_cfg.get("block_webrtc"))},
                 ),
                 timeout=2.0,
             )
             if not isinstance(observed, dict):
                 return
+            self._post_nav_fp_checked = True
+            exp_hc = camou_cfg.get("navigator.hardwareConcurrency")
+            exp_hc_int = int(exp_hc) if isinstance(exp_hc, int) and not isinstance(exp_hc, bool) and exp_hc > 0 else None
+            raw_webgl = fp_cfg.get("webgl_config")
+            exp_webgl = (
+                (str(raw_webgl[0]), str(raw_webgl[1]))
+                if isinstance(raw_webgl, (list, tuple)) and len(raw_webgl) == 2
+                else None
+            )
             diag = evaluate_fingerprint_diagnostics(
                 observed,
                 expected_os=str(cfg.get("os") or "windows"),
@@ -2699,19 +2806,75 @@ class CamoucatManager:
                 expected_dpr=float(cfg.get("expected_dpr") or 1.0),
                 expected_locale=str(cfg.get("locale") or "en-US"),
                 expected_timezone=str(cfg.get("timezone_id") or "UTC"),
+                expected_hardware_concurrency=exp_hc_int,
+                expected_webgl=exp_webgl,
                 has_proxy=bool(cfg.get("proxy_url")),
                 expected_exit_ip=str(cfg.get("exit_ip") or ""),
                 geo_source=str(cfg.get("geo_source") or ""),
                 profile_id=str(cfg.get("profile_id") or ""),
                 proxy_authority=str(cfg.get("proxy_authority") or "direct"),
-                prior_warnings=list((cfg.get("fingerprint_diagnostics") or {}).get("warnings") or []),
-                prior_mismatches=list((cfg.get("fingerprint_diagnostics") or {}).get("mismatch_fields") or []),
+                noise_seed=cfg.get("noise_seed"),
+                canvas_noise=bool(cfg.get("canvas_noise", False)),
+                prior_warnings=list(getattr(self, "_static_fp_warnings", []) or []),
+                prior_mismatches=list(getattr(self, "_static_fp_mismatches", []) or []),
+                manual_ua_override=str(camou_cfg.get("navigator.userAgent") or ""),
             )
             cfg["fingerprint_diagnostics"] = diag
             cfg["fingerprint_status"] = diag["fingerprint_status"]
             cfg["mismatch_fields"] = diag["mismatch_fields"]
+            if diag.get("warnings"):
+                cfg["warnings"] = list(diag["warnings"])
+            else:
+                cfg.pop("warnings", None)
         except Exception as exc:
             log_exception("CamoucatManager._refresh_fingerprint_diagnostics", exc)
+
+    async def screenshot_raw(self, *, full_page: bool = False, quality: int = 72, max_side: int = 1600) -> dict[str, Any]:
+        """Capture viewport JPEG bytes + Blake2b ETag without base64 inflation (for /browser/screenshot-raw)."""
+        is_preview = not full_page and int(quality) <= 65 and int(max_side) <= 960
+        acquired = False
+        if is_preview and self._op_lock.locked():
+            try:
+                await asyncio.wait_for(self._op_lock.acquire(), timeout=0.35)
+                acquired = True
+            except asyncio.TimeoutError:
+                if getattr(self, "_last_screenshot_raw_cache", None) is not None:
+                    return {**self._last_screenshot_raw_cache, "cached": True}  # type: ignore[dict-item]
+        if not acquired:
+            await self._op_lock.acquire()
+        try:
+            page = await self._require_page()
+            page_tid = self._find_tab_id_for_page(page) or self._active_tab_id
+            raw = await page.screenshot(
+                type="jpeg", quality=max(30, min(int(quality), 90)), full_page=full_page, animations="disabled"
+            )
+            cached_title = self._tab_titles.get(page_tid, "") or getattr(self, "_last_title", "")
+            width, height = _jpeg_size(raw)
+            etag = hashlib.blake2b(raw, digest_size=16).hexdigest()
+            if is_preview and cached_title:
+                title = cached_title
+            else:
+                try:
+                    title = await page.title()
+                except Exception:
+                    title = cached_title
+            result = {
+                "session_id": self.session_id,
+                "url": page.url,
+                "title": title,
+                "active_tab_id": page_tid,
+                "raw": raw,
+                "etag": etag,
+                "image_mime": "image/jpeg",
+                "width": width,
+                "height": height,
+                "bytes": len(raw),
+            }
+            if not full_page:
+                self._last_screenshot_raw_cache = dict(result)
+            return result
+        finally:
+            self._op_lock.release()
 
     async def screenshot(self, *, full_page: bool = False, quality: int = 72, max_side: int = 1600) -> dict[str, Any]:
         """Capture the viewport as base64 JPEG, serialized against mutating browser actions."""
@@ -2838,8 +3001,9 @@ class CamoucatManager:
                 const ref = `e${seq++}`;
                 const sensitive = isSensitiveInput(el);
                 const rawVal = (el.value || '').toString();
+                const txt = (el.innerText || '');
                 const label = (
-                    el.innerText ||
+                    txt ||
                     el.getAttribute('aria-label') ||
                     el.getAttribute('placeholder') ||
                     el.getAttribute('title') ||
@@ -2857,7 +3021,7 @@ class CamoucatManager:
                     placeholder: (el.getAttribute('placeholder') || '').slice(0, 90),
                     aria_label: (el.getAttribute('aria-label') || '').slice(0, 90),
                     autocomplete: (el.getAttribute('autocomplete') || '').slice(0, 40),
-                    text: (el.innerText || '').trim().replace(/\\s+/g, ' ').slice(0, 90),
+                    text: txt.trim().replace(/\\s+/g, ' ').slice(0, 90),
                     href: el.tagName.toLowerCase() === 'a' ? (el.getAttribute('href') || '').slice(0, 200) : '',
                     label,
                     value: sensitive ? (rawVal ? '[masked]' : '') : rawVal.slice(0, 60),
@@ -3155,15 +3319,16 @@ class CamoucatManager:
 
             rng = random.Random()
             await page.mouse.move(sx, sy)
-            await page.wait_for_timeout(90)
+            await asyncio.sleep(0.09)
             button_down = False
             await page.mouse.down()
             button_down = True
             try:
-                await page.wait_for_timeout(60)
+                await asyncio.sleep(0.06)
 
                 amplitude = min(6.0, math.hypot(ex - sx, ey - sy) * 0.02)
                 phase = rng.uniform(0, math.pi)
+                step_sleep_s = max(4, int(per_step_ms)) / 1000.0
                 for i in range(1, steps + 1):
                     t = i / steps
                     # Ease-in-out cubic curve, plus tiny decaying lateral jitter (zero at both ends).
@@ -3173,9 +3338,9 @@ class CamoucatManager:
                     y = sy + (ey - sy) * eased + jitter
                     cx, cy = _clamp(x, y)
                     await page.mouse.move(round(cx, 1), round(cy, 1))
-                    await page.wait_for_timeout(max(4, int(per_step_ms)))
+                    await asyncio.sleep(step_sleep_s)
                 await page.mouse.move(round(ex, 1), round(ey, 1))
-                await page.wait_for_timeout(70)
+                await asyncio.sleep(0.07)
             finally:
                 if button_down:
                     try:
@@ -3183,7 +3348,7 @@ class CamoucatManager:
                     except Exception:
                         pass
                     button_down = False
-            await page.wait_for_timeout(250)
+            await asyncio.sleep(0.25)
             snap = await self._snapshot_unlocked()
             snap["drag"] = {
                 "from": [round(sx, 1), round(sy, 1)],
@@ -3337,6 +3502,16 @@ class CamoucatSessionPool:
             return mgr.display.vnc_port
         return 5900
 
+    async def ensure_vnc_started(self, session_id: str = "") -> int:
+        """Ensure x11vnc is running for `session_id`'s virtual display before bridging /websockify."""
+        sid = normalize_session_key(session_id)
+        mgr = self.sessions.get(sid)
+        if mgr is not None and mgr.display.is_ready:
+            port = await mgr.display.ensure_vnc_started()
+            if port:
+                return port
+        return 5900
+
     def status(self, session_id: str = "") -> dict[str, Any]:
         sid = normalize_session_key(session_id)
         mgr = self.sessions.get(sid)
@@ -3442,10 +3617,10 @@ class CamoucatSessionPool:
             closed_keys.append(k)
         # Even if session was already evicted, sweep orphaned /tmp browser profiles if pool is empty.
         if not mgrs and not self.sessions:
-            rem_dirs, freed_b = _cleanup_orphan_temp_profiles()
+            rem_dirs, freed_b = await asyncio.to_thread(_cleanup_orphan_temp_profiles)
             totals["removed_temp_dirs"] += rem_dirs
             totals["freed_tmp_bytes"] += freed_b
-            gc.collect()
+            await asyncio.to_thread(gc.collect)
         return closed_keys, totals
 
     async def reap_idle_sessions(self, idle_ttl_sec: float = 900.0) -> list[str]:

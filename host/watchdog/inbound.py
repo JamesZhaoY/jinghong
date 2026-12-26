@@ -90,17 +90,34 @@ def normalize_and_isolate_external_content(
             all_findings.extend(found)
             return cleaned
         if isinstance(node, list):
+            if not should_mutate:
+                for item in node:
+                    _walk(item)
+                return node
             return [_walk(item) for item in node]
         if isinstance(node, dict):
+            if not should_mutate:
+                for k, v in node.items():
+                    if k != "_watchdog":
+                        _walk(v)
+                return node
             return {
-                k: (v if k == "_watchdog" else _walk(v))
+                k: (copy.deepcopy(v) if k == "_watchdog" else _walk(v))
                 for k, v in node.items()
             }
+        if isinstance(node, tuple):
+            if not should_mutate:
+                for item in node:
+                    _walk(item)
+                return node
+            return tuple(_walk(item) for item in node)
+        if should_mutate and not isinstance(node, (int, float, bool, type(None), bytes)):
+            return copy.deepcopy(node)
         return node
 
-    isolated = _walk(copy.deepcopy(result)) if should_mutate else result
+    isolated = _walk(result) if should_mutate else result
     if not should_mutate:
-        # Still inspect raw strings recursively in audit mode.
+        # Still inspect raw strings recursively in audit mode without rebuilding containers.
         _walk(result)
 
     deduped = _merge_inbound_findings(all_findings)

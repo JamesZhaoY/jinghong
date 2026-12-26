@@ -5,7 +5,22 @@ import { createRoot } from "react-dom/client";
 import "@/styles/tokens.css";
 import { Button, Checkbox, Input } from "@/components/ui/primitives";
 import { post } from "@/lib/api";
-import { Eye, EyeOff } from "lucide-react";
+
+function EyeSvg({ hidden }: { hidden: boolean }) {
+  return hidden ? (
+    <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.7" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+      <path d="M10.733 5.076a10.744 10.744 0 0 1 11.205 6.575 1 1 0 0 1 0 .696 10.747 10.747 0 0 1-1.444 2.49" />
+      <path d="M14.084 14.158a3 3 0 0 1-4.242-4.242" />
+      <path d="M17.479 17.499a10.75 10.75 0 0 1-15.417-5.151 1 1 0 0 1 0-.696 10.75 10.75 0 0 1 4.446-5.143" />
+      <path d="m2 2 20 20" />
+    </svg>
+  ) : (
+    <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.7" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+      <path d="M2.062 12.348a1 1 0 0 1 0-.696 10.75 10.75 0 0 1 19.876 0 1 1 0 0 1 0 .696 10.75 10.75 0 0 1-19.876 0" />
+      <circle cx="12" cy="12" r="3" />
+    </svg>
+  );
+}
 
 const VERSION = String((window as any).__JINGHONG_VERSION__ ?? "");
 
@@ -90,7 +105,7 @@ function LoginPage() {
             title={peek ? bilingual("隐藏密码", "Hide password") : bilingual("显示密码", "Show password")}
             className="absolute top-1/2 right-1 grid h-7 w-7 -translate-y-1/2 place-items-center rounded text-tx3 hover:text-tx"
           >
-            {peek ? <EyeOff size={14} strokeWidth={1.7} /> : <Eye size={14} strokeWidth={1.7} />}
+            <EyeSvg hidden={peek} />
           </button>
         </div>
 

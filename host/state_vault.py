@@ -14,10 +14,10 @@ import uuid
 from typing import Any
 from .state_common import (
     MIN_REDACT_SECRET_LEN,
+    build_secret_redactor,
     json_load,
     mask_secret,
     mask_totp_secret,
-    redact_secret_values,
 )
 from .bank_card import (
     build_bank_card_info,
@@ -182,56 +182,64 @@ class VaultMixin:
                 "vault secret load incomplete during history scrub (%d unreadable secret(s)); watermark will not advance",
                 failed_secret_reads,
             )
+        redactor = build_secret_redactor(pairs)
         scrubbed_runs = 0
         scrubbed_evidence = 0
+        _empty_json_vals = ("", "{}", "[]")
 
         with self._lock, self._connect() as conn:
+            read_cur = conn.cursor()
+            write_cur = conn.cursor()
             if run_ids:
                 placeholders = ",".join("?" for _ in run_ids)
-                rows = conn.execute(
+                read_cur.execute(
                     f"SELECT id, messages_json, events_json, checkpoint_json, plan_json, compaction_json FROM agent_runs WHERE id IN ({placeholders})",
                     tuple(run_ids),
-                ).fetchall()
+                )
             else:
-                rows = conn.execute(
+                read_cur.execute(
                     "SELECT id, messages_json, events_json, checkpoint_json, plan_json, compaction_json FROM agent_runs"
-                ).fetchall()
+                )
 
-            for row in rows:
-                rid = str(row["id"])
-                changed = False
-                next_fields: dict[str, str] = {}
-                for col in ("messages_json", "events_json", "checkpoint_json", "plan_json", "compaction_json"):
-                    raw_str = str(row[col] or "")
-                    if not raw_str:
-                        next_fields[col] = raw_str
-                        continue
-                    try:
-                        parsed = json.loads(raw_str)
-                    except (TypeError, ValueError):
-                        cleaned = redact_secret_values(raw_str, pairs)
-                        if cleaned != raw_str:
+            while True:
+                chunk = read_cur.fetchmany(50)
+                if not chunk:
+                    break
+                for row in chunk:
+                    rid = str(row["id"])
+                    changed = False
+                    next_fields: dict[str, str] = {}
+                    for col in ("messages_json", "events_json", "checkpoint_json", "plan_json", "compaction_json"):
+                        raw_str = str(row[col] or "")
+                        if raw_str in _empty_json_vals:
+                            next_fields[col] = raw_str
+                            continue
+                        try:
+                            parsed = json.loads(raw_str)
+                        except (TypeError, ValueError):
+                            cleaned = redactor(raw_str)
+                            if cleaned != raw_str:
+                                changed = True
+                            next_fields[col] = cleaned
+                            continue
+                        cleaned_obj = redactor(parsed)
+                        cleaned_str = json.dumps(cleaned_obj, ensure_ascii=False)
+                        if cleaned_str != raw_str:
                             changed = True
-                        next_fields[col] = cleaned
-                        continue
-                    cleaned_obj = redact_secret_values(parsed, pairs)
-                    cleaned_str = json.dumps(cleaned_obj, ensure_ascii=False)
-                    if cleaned_str != raw_str:
-                        changed = True
-                    next_fields[col] = cleaned_str
-                if changed:
-                    conn.execute(
-                        "UPDATE agent_runs SET messages_json = ?, events_json = ?, checkpoint_json = ?, plan_json = ?, compaction_json = ? WHERE id = ?",
-                        (
-                            next_fields["messages_json"],
-                            next_fields["events_json"],
-                            next_fields["checkpoint_json"],
-                            next_fields["plan_json"],
-                            next_fields["compaction_json"],
-                            rid,
-                        ),
-                    )
-                    scrubbed_runs += 1
+                        next_fields[col] = cleaned_str
+                    if changed:
+                        write_cur.execute(
+                            "UPDATE agent_runs SET messages_json = ?, events_json = ?, checkpoint_json = ?, plan_json = ?, compaction_json = ? WHERE id = ?",
+                            (
+                                next_fields["messages_json"],
+                                next_fields["events_json"],
+                                next_fields["checkpoint_json"],
+                                next_fields["plan_json"],
+                                next_fields["compaction_json"],
+                                rid,
+                            ),
+                        )
+                        scrubbed_runs += 1
 
         failed_files = 0
         evidence_root = self.data_dir / "tool_evidence"
@@ -251,7 +259,7 @@ class VaultMixin:
                         try:
                             raw = ev_file.read_text(encoding="utf-8")
                             parsed = json.loads(raw)
-                            cleaned_obj = redact_secret_values(parsed, pairs)
+                            cleaned_obj = redactor(parsed)
                             cleaned_str = json.dumps(cleaned_obj, ensure_ascii=False)
                             if cleaned_str != raw:
                                 if isinstance(cleaned_obj, dict):

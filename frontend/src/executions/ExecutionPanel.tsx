@@ -361,19 +361,33 @@ function Review({ id, close, onPin }: { id: string; close: () => void; onPin: (v
   </div>;
 }
 
-export const ExecutionPanel = memo(function ExecutionPanel({ runId }: { runId: string }) {
+export const ExecutionPanel = memo(function ExecutionPanel({
+  runId,
+  initialOpen = false,
+  onClose,
+}: {
+  runId: string;
+  initialOpen?: boolean;
+  onClose?: () => void;
+}) {
   useLocale();
   const status = useEvents(state => state.byRun[runId]?.status);
   const [items, setItems] = useState<Execution[]>([]);
   const [selected, setSelected] = useState("");
-  const [open, setOpen] = useState(false);
+  const [open, setOpen] = useState(initialOpen);
+  const [loading, setLoading] = useState(true);
   const [error, setError] = useState("");
   const [revision, setRevision] = useState(0);
   const active = status === "running" || status === "waiting_for_human";
+  const handleClose = () => {
+    setOpen(false);
+    onClose?.();
+  };
   useEffect(() => {
     if (!runId || !status || (!open && active)) return;
     const controller = new AbortController();
     let timer = 0;
+    setLoading(true);
     const refresh = (attempt: number) => {
       get<{ items: Execution[] }>("/api/agent/runs/" + encodeURIComponent(runId) + "/executions", controller.signal).then(response => {
         if (controller.signal.aborted) return;
@@ -384,7 +398,13 @@ export const ExecutionPanel = memo(function ExecutionPanel({ runId }: { runId: s
         setItems(response.items ?? []);
         setSelected(previous => response.items?.some(row => row.execution_id === previous) && open ? previous : response.items?.[0]?.execution_id ?? "");
         setError("");
-      }).catch(reason => { if (!controller.signal.aborted) setError(String(reason)); });
+        setLoading(false);
+      }).catch(reason => {
+        if (!controller.signal.aborted) {
+          setError(String(reason));
+          setLoading(false);
+        }
+      });
     };
     timer = window.setTimeout(() => refresh(0), open ? 0 : 450);
     return () => { window.clearTimeout(timer); controller.abort(); };
@@ -393,12 +413,14 @@ export const ExecutionPanel = memo(function ExecutionPanel({ runId }: { runId: s
   const latest = items[0];
   if (!open && !latest && !error) return null;
   return <div className="mx-auto w-full min-w-0 max-w-4xl shrink-0 px-4 pb-1">
-    <button type="button" onClick={() => setOpen(true)} className="flex w-full min-w-0 items-center gap-2 rounded-md px-2 py-1 text-left text-[11px] text-tx3 hover:bg-accent/10 hover:text-tx">
-      <History size={13} className="shrink-0" />
-      <span className="min-w-0 flex-1 truncate">{t("归档与复现", "Archive & replay")}{latest && " · " + fmtMs(latest.summary.duration_ms)}</span>
-      <ChevronRight size={13} />
-    </button>
-    <Dialog title={t("归档与复现", "Archive & replay")} width={880} open={open} onClose={() => setOpen(false)}>
+    {!initialOpen && (
+      <button type="button" onClick={() => setOpen(true)} className="flex w-full min-w-0 items-center gap-2 rounded-md px-2 py-1 text-left text-[11px] text-tx3 hover:bg-accent/10 hover:text-tx">
+        <History size={13} className="shrink-0" />
+        <span className="min-w-0 flex-1 truncate">{t("归档与复现", "Archive & replay")}{latest && " · " + fmtMs(latest.summary.duration_ms)}</span>
+        <ChevronRight size={13} />
+      </button>
+    )}
+    <Dialog title={t("归档与复现", "Archive & replay")} width={880} open={open} onClose={handleClose}>
       <div className="mb-3 flex items-center gap-1">
         <div className="min-w-0 flex-1">
           <Select ariaLabel={t("执行轮次", "Execution")} value={selected} onChange={setSelected}
@@ -406,10 +428,18 @@ export const ExecutionPanel = memo(function ExecutionPanel({ runId }: { runId: s
               label: ["#" + (items.length - index), timestamp(row.started_at), label(row.status), row.baseline ? t("基线", "Baseline") : ""].filter(Boolean).join(" · ") }))} />
         </div>
         <IconButton label={t("刷新", "Refresh")} onClick={() => setRevision(previous => previous + 1)}><RotateCw size={14} /></IconButton>
-        <IconButton label={t("关闭", "Close")} onClick={() => setOpen(false)}><X size={16} /></IconButton>
+        <IconButton label={t("关闭", "Close")} onClick={handleClose}><X size={16} /></IconButton>
       </div>
-      {error ? <p className="text-danger">{error}</p> : selected && <Review key={selected + revision} id={selected} close={() => setOpen(false)}
-        onPin={enabled => setItems(previous => previous.map(row => row.execution_id === selected ? { ...row, baseline: Number(enabled) } : row))} />}
+      {error ? (
+        <p className="text-danger">{error}</p>
+      ) : selected ? (
+        <Review key={selected + revision} id={selected} close={handleClose}
+          onPin={enabled => setItems(previous => previous.map(row => row.execution_id === selected ? { ...row, baseline: Number(enabled) } : row))} />
+      ) : loading ? (
+        <p className="py-6 text-center text-[11px] text-tx3">{t("正在读取执行记录…", "Loading execution history…")}</p>
+      ) : (
+        <p className="py-6 text-center text-[11px] text-tx3">{t("暂无已归档的执行记录", "No archived execution records yet")}</p>
+      )}
     </Dialog>
   </div>;
 });

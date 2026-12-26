@@ -23,6 +23,7 @@ import {
   extractToolReference,
   isFresherCompaction,
   isFresherWorkflowPlan,
+  mergeBatchProgressEvent,
   mergeChatAttachments,
   mergeChatReferences,
   mergeSiteMemories,
@@ -307,6 +308,7 @@ export function applyLiveEvent(
   };
   let pendingSteers = cur.pendingSteers ?? [];
   let browserPreviews = cur.browserPreviews;
+  let batchProgress = cur.batchProgress;
   let startedAt = cur.startedAt;
   let pending = cur.pendingProposals;
   let resolvedProposalIds = cur.resolvedProposalIds ?? {};
@@ -754,6 +756,10 @@ export function applyLiveEvent(
       };
       break;
     }
+    case "batch_progress": {
+      batchProgress = mergeBatchProgressEvent(batchProgress, ev, currentNow);
+      break;
+    }
     case "budget_exceeded": {
       pendingSteers = [];
       const t = cloneLastAssistant(ensureTurns());
@@ -972,6 +978,7 @@ export function applyLiveEvent(
       turns,
       pendingSteers,
       browserPreviews,
+      batchProgress,
       resolvedProposalIds,
       lastBudgetMessage: control.lastBudgetMessage,
       stopReason: control.stopReason,

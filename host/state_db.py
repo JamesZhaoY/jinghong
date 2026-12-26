@@ -70,6 +70,38 @@ _DEFAULT_BUSY_TIMEOUT_MS = 15000
 _logger = logging.getLogger("jinghong.state_db")
 
 
+def _clone_json_obj(node: Any) -> Any:
+    """Fast container-only clone for parsed JSON dicts/lists (immutable scalars shared)."""
+    t = type(node)
+    if t is str or t is int or t is float or t is bool or node is None:
+        return node
+    if t is dict:
+        return {k: _clone_json_obj(v) for k, v in node.items()}
+    if t is list:
+        return [_clone_json_obj(item) for item in node]
+    if isinstance(node, dict):
+        return {k: _clone_json_obj(v) for k, v in node.items()}
+    if isinstance(node, list):
+        return [_clone_json_obj(item) for item in node]
+    return node
+
+
+def _apply_secrets_defaults(data: dict[str, Any]) -> dict[str, Any]:
+    data.setdefault("providers", {})
+    data.setdefault("proxies", {})
+    data.setdefault("settings", {})
+    data.setdefault("mail_credentials", {})
+    data.setdefault("icloud_masters", {})
+    data.setdefault("icloud_prime_token", "")
+    data.setdefault("icloud_prime_token_bound_url", "")
+    data.setdefault("cf_temp_email_providers", {})
+    data.setdefault("yescaptcha_client_key", "")
+    data.setdefault("yescaptcha_key_api_base", "")
+    data.setdefault("auth", {})
+    data.setdefault("session_secret", "")
+    return data
+
+
 class _PooledSqliteConn:
     """Thread-local SQLite connection holder that auto-closes when its thread exits."""
 
@@ -119,10 +151,14 @@ class HostStateStore(ProvidersMixin, MailMixin, RunsMixin, VaultMixin, SourcesMi
         self._swap_owner_tid: int | None = None
         self._active_conns = 0
         self._open_conns: weakref.WeakSet[_PooledSqliteConn] = weakref.WeakSet()
+        self._open_mail_conns: weakref.WeakSet[_PooledSqliteConn] = weakref.WeakSet()
         self._secret_cache_lock = threading.Lock()
         self._secrets_version = 1
         self._secret_pairs_cache: dict[str, tuple[int, list[tuple[str, str]]]] = {}
-        self._secrets_file_cache: tuple[tuple[int, int, int, int], str] | None = None
+        self._secrets_file_cache: tuple[tuple[int, int, int, int], dict[str, Any]] | None = None
+        self._secrets_own_write_stat: tuple[int, int, int, int] | None = None
+        self._last_db_id: tuple[int, int] | None = None
+        self._profile_verify_cache: dict[tuple[str, float, int, str, bytes], bool] = {}
         self._db_metrics_lock = threading.Lock()
         self._db_metrics: dict[str, float | int] = {
             "connections": 0,
@@ -137,6 +173,11 @@ class HostStateStore(ProvidersMixin, MailMixin, RunsMixin, VaultMixin, SourcesMi
             (self.sandbox_root / sub).mkdir(parents=True, exist_ok=True)
 
         self._vault_master_key = self._load_vault_key()
+        self._vault_subkeys_master: bytes | None = None
+        self._vault_enc_key: bytes = b""
+        self._vault_mac_key: bytes = b""
+        self._vault_master_key_tag: bytes = b""
+        self._vault_subkeys()
         self._init_secrets_file()
         self._migrate_plaintext_yescaptcha_key()
         self._migrate_plaintext_icloud_prime_token()
@@ -177,9 +218,49 @@ class HostStateStore(ProvidersMixin, MailMixin, RunsMixin, VaultMixin, SourcesMi
         return key
 
     def _vault_subkeys(self) -> tuple[bytes, bytes]:
-        enc_key = hmac.new(self._vault_master_key, b"jinghong-vault-enc-v1", hashlib.sha256).digest()
-        mac_key = hmac.new(self._vault_master_key, b"jinghong-vault-mac-v1", hashlib.sha256).digest()
+        master = self._vault_master_key
+        if master is self._vault_subkeys_master and self._vault_enc_key and self._vault_mac_key:
+            return self._vault_enc_key, self._vault_mac_key
+        enc_key = hmac.new(master, b"jinghong-vault-enc-v1", hashlib.sha256).digest()
+        mac_key = hmac.new(master, b"jinghong-vault-mac-v1", hashlib.sha256).digest()
+        self._vault_enc_key = enc_key
+        self._vault_mac_key = mac_key
+        self._vault_master_key_tag = hashlib.sha256(master).digest()[:8]
+        self._vault_subkeys_master = master
         return enc_key, mac_key
+
+    def _get_vault_key_tag(self) -> bytes:
+        if self._vault_master_key is not self._vault_subkeys_master or not self._vault_master_key_tag:
+            self._vault_subkeys()
+        return self._vault_master_key_tag
+
+    @staticmethod
+    def _xor_stream(enc_key: bytes, nonce: bytes, data: bytes) -> bytes:
+        n = len(data)
+        if n == 0:
+            return b""
+        base_mac = hmac.new(enc_key, nonce, hashlib.sha256)
+        full_blocks = n // 32
+        rem = n % 32
+        chunks: list[bytes] = []
+        mv = memoryview(data)
+        from_bytes = int.from_bytes
+        to_bytes = int.to_bytes
+        for block_idx in range(full_blocks):
+            m = base_mac.copy()
+            m.update(block_idx.to_bytes(8, "big"))
+            stream = m.digest()
+            off = block_idx * 32
+            xored = from_bytes(mv[off : off + 32], "big") ^ from_bytes(stream, "big")
+            chunks.append(to_bytes(xored, 32, "big"))
+        if rem:
+            m = base_mac.copy()
+            m.update(full_blocks.to_bytes(8, "big"))
+            stream = m.digest()
+            off = full_blocks * 32
+            xored = from_bytes(mv[off:], "big") ^ from_bytes(stream[:rem], "big")
+            chunks.append(to_bytes(xored, rem, "big"))
+        return b"".join(chunks)
 
     def encrypt_secret(self, plaintext: str) -> str:
         """Encrypt to `v1:` + base64(nonce ‖ ciphertext ‖ tag); empty input stays empty."""
@@ -188,14 +269,7 @@ class HostStateStore(ProvidersMixin, MailMixin, RunsMixin, VaultMixin, SourcesMi
         enc_key, mac_key = self._vault_subkeys()
         data = plaintext.encode("utf-8")
         nonce = secrets.token_bytes(VAULT_NONCE_LEN)
-        out = bytearray()
-        for block_idx in range((len(data) + 31) // 32):
-            stream = hmac.new(
-                enc_key, nonce + block_idx.to_bytes(8, "big"), hashlib.sha256
-            ).digest()
-            chunk = data[block_idx * 32 : (block_idx + 1) * 32]
-            out.extend(b ^ k for b, k in zip(chunk, stream))
-        ciphertext = bytes(out)
+        ciphertext = self._xor_stream(enc_key, nonce, data)
         tag = hmac.new(mac_key, nonce + ciphertext, hashlib.sha256).digest()[:VAULT_TAG_LEN]
         return VAULT_PREFIX + base64.b64encode(nonce + ciphertext + tag).decode("ascii")
 
@@ -219,14 +293,7 @@ class HostStateStore(ProvidersMixin, MailMixin, RunsMixin, VaultMixin, SourcesMi
         expected = hmac.new(mac_key, nonce + ciphertext, hashlib.sha256).digest()[:VAULT_TAG_LEN]
         if not hmac.compare_digest(tag, expected):
             raise ValueError("密文校验失败（可能已被篡改或密钥不匹配）")
-        out = bytearray()
-        for block_idx in range((len(ciphertext) + 31) // 32):
-            stream = hmac.new(
-                enc_key, nonce + block_idx.to_bytes(8, "big"), hashlib.sha256
-            ).digest()
-            chunk = ciphertext[block_idx * 32 : (block_idx + 1) * 32]
-            out.extend(b ^ k for b, k in zip(chunk, stream))
-        return bytes(out).decode("utf-8")
+        return self._xor_stream(enc_key, nonce, ciphertext).decode("utf-8")
 
     def verify_encrypted_field(self, raw: Any) -> tuple[bool, bool]:
         """Verify HMAC integrity of an encrypted field without running the XOR decryption loop.
@@ -272,86 +339,84 @@ class HostStateStore(ProvidersMixin, MailMixin, RunsMixin, VaultMixin, SourcesMi
         else:
             os.chmod(self.secrets_path, 0o600)
 
-    def _read_secrets(self, *, strict: bool = False) -> dict[str, Any]:
+    def _secrets_file_stat_key(self) -> tuple[int, int, int, int] | None:
+        """Return cacheable stat key `(dev, ino, mtime_ns, size)` for `secrets.json`, or `None` if racy/missing."""
+        try:
+            st = os.stat(self.secrets_path)
+        except OSError:
+            return None
+        stat_key = (st.st_dev, st.st_ino, st.st_mtime_ns, st.st_size)
+        if self._secrets_own_write_stat == stat_key:
+            return stat_key
+        if abs(time.time_ns() - st.st_mtime_ns) < 2_000_000_000:
+            return None
+        return stat_key
+
+    def _read_secrets(self, *, strict: bool = False, readonly: bool = False) -> dict[str, Any]:
         with self._lock:
-            raw_text: str | None = None
             stat_key: tuple[int, int, int, int] | None = None
             try:
                 st = os.stat(self.secrets_path)
                 stat_key = (st.st_dev, st.st_ino, st.st_mtime_ns, st.st_size)
+                is_racy = (
+                    self._secrets_own_write_stat != stat_key
+                    and abs(time.time_ns() - st.st_mtime_ns) < 2_000_000_000
+                )
                 cached = self._secrets_file_cache
-                if cached is not None and cached[0] == stat_key:
-                    raw_text = cached[1]
+                if not is_racy and cached is not None and cached[0] == stat_key:
+                    return cached[1] if readonly else _clone_json_obj(cached[1])
+                if self._secrets_own_write_stat != stat_key:
+                    self._secrets_own_write_stat = None
             except FileNotFoundError:
                 self._secrets_file_cache = None
+                self._secrets_own_write_stat = None
                 if strict:
                     raise
+                return _apply_secrets_defaults({})
             except Exception:
                 self._secrets_file_cache = None
+                self._secrets_own_write_stat = None
                 if strict:
                     raise
+                return _apply_secrets_defaults({})
 
-            if raw_text is None:
-                try:
-                    raw_text = self.secrets_path.read_text(encoding="utf-8")
-                    if stat_key is None:
-                        st = os.stat(self.secrets_path)
-                        stat_key = (st.st_dev, st.st_ino, st.st_mtime_ns, st.st_size)
-                except FileNotFoundError:
+            try:
+                raw_text = self.secrets_path.read_text(encoding="utf-8")
+                if stat_key is None:
+                    st = os.stat(self.secrets_path)
+                    stat_key = (st.st_dev, st.st_ino, st.st_mtime_ns, st.st_size)
+            except FileNotFoundError:
+                self._secrets_file_cache = None
+                self._secrets_own_write_stat = None
+                if strict:
+                    raise
+                return _apply_secrets_defaults({})
+            except Exception:
+                self._secrets_file_cache = None
+                self._secrets_own_write_stat = None
+                if strict:
+                    raise
+                return _apply_secrets_defaults({})
+
+            try:
+                parsed = json.loads(raw_text)
+                if not isinstance(parsed, dict):
                     self._secrets_file_cache = None
+                    self._secrets_own_write_stat = None
                     if strict:
-                        raise
-                    data: dict[str, Any] = {}
-                except Exception:
-                    self._secrets_file_cache = None
-                    if strict:
-                        raise
-                    data = {}
-                else:
-                    try:
-                        parsed = json.loads(raw_text)
-                        if not isinstance(parsed, dict):
-                            self._secrets_file_cache = None
-                            if strict:
-                                raise ValueError("secrets.json root must be a JSON object")
-                            data = {}
-                        else:
-                            if stat_key is not None:
-                                self._secrets_file_cache = (stat_key, raw_text)
-                            data = parsed
-                    except Exception:
-                        self._secrets_file_cache = None
-                        if strict:
-                            raise
-                        data = {}
-            else:
-                try:
-                    parsed = json.loads(raw_text)
-                    if not isinstance(parsed, dict):
-                        self._secrets_file_cache = None
-                        if strict:
-                            raise ValueError("secrets.json root must be a JSON object")
-                        data = {}
-                    else:
-                        data = parsed
-                except Exception:
-                    self._secrets_file_cache = None
-                    if strict:
-                        raise
-                    data = {}
-            data.setdefault("providers", {})
-            data.setdefault("proxies", {})
-            data.setdefault("settings", {})
-            data.setdefault("mail_credentials", {})
-            data.setdefault("icloud_masters", {})
-            data.setdefault("icloud_prime_token", "")
-            data.setdefault("icloud_prime_token_bound_url", "")
-            data.setdefault("cf_temp_email_providers", {})
-            data.setdefault("yescaptcha_client_key", "")
-            data.setdefault("yescaptcha_key_api_base", "")
-            data.setdefault("auth", {})
-            data.setdefault("session_secret", "")
-            return data
+                        raise ValueError("secrets.json root must be a JSON object")
+                    return _apply_secrets_defaults({})
+            except Exception:
+                self._secrets_file_cache = None
+                self._secrets_own_write_stat = None
+                if strict:
+                    raise
+                return _apply_secrets_defaults({})
+
+            _apply_secrets_defaults(parsed)
+            if stat_key is not None:
+                self._secrets_file_cache = (stat_key, parsed)
+            return parsed if readonly else _clone_json_obj(parsed)
 
     @property
     def secrets_version(self) -> int:
@@ -431,9 +496,13 @@ class HostStateStore(ProvidersMixin, MailMixin, RunsMixin, VaultMixin, SourcesMi
             os.chmod(self.secrets_path, 0o600)
             try:
                 st = os.stat(self.secrets_path)
-                self._secrets_file_cache = ((st.st_dev, st.st_ino, st.st_mtime_ns, st.st_size), serialized)
+                written_stat = (st.st_dev, st.st_ino, st.st_mtime_ns, st.st_size)
+                cached_copy = _apply_secrets_defaults(_clone_json_obj(payload))
+                self._secrets_file_cache = (written_stat, cached_copy)
+                self._secrets_own_write_stat = written_stat
             except OSError:
                 self._secrets_file_cache = None
+                self._secrets_own_write_stat = None
         self.bump_secrets_version()
 
     @staticmethod
@@ -454,23 +523,47 @@ class HostStateStore(ProvidersMixin, MailMixin, RunsMixin, VaultMixin, SourcesMi
         except OSError:
             return None
 
+    def _mail_vault_file_id(self) -> tuple[int, int] | None:
+        try:
+            st = os.stat(self.mail_vault_path)
+            return (st.st_dev, st.st_ino)
+        except OSError:
+            return None
+
     def reset_connections(self) -> None:
-        """Close all idle pooled SQLite connections and mark active ones stale (for atomic DB swap)."""
+        """Close all idle pooled SQLite connections (host_state + mail_vault) and mark active ones stale."""
         with self._lock:
             self._secrets_file_cache = None
+            self._secrets_own_write_stat = None
+            self._profile_verify_cache.clear()
+        self.bump_secrets_version()
+        with self._secret_cache_lock:
+            self._secret_pairs_cache.clear()
         with self._conn_pool_lock:
             self._conn_generation += 1
+            self._last_db_id = None
             holders = list(self._open_conns)
+            mail_holders = list(self._open_mail_conns)
             for h in holders:
                 if not h.in_use:
                     self._open_conns.discard(h)
+            for mh in mail_holders:
+                if not mh.in_use:
+                    self._open_mail_conns.discard(mh)
         for h in holders:
             if not h.in_use:
                 h.close()
+        for mh in mail_holders:
+            if not mh.in_use:
+                mh.close()
         cur_holder = getattr(self._tls, "holder", None)
         if cur_holder is not None and not cur_holder.in_use:
             self._tls.holder = None
             cur_holder.close()
+        cur_mail_holder = getattr(self._tls, "mail_holder", None)
+        if cur_mail_holder is not None and not cur_mail_holder.in_use:
+            self._tls.mail_holder = None
+            cur_mail_holder.close()
 
     @contextmanager
     def suspend_connections_for_swap(self, *, drain_timeout: float = 5.0) -> Iterator[None]:
@@ -518,17 +611,26 @@ class HostStateStore(ProvidersMixin, MailMixin, RunsMixin, VaultMixin, SourcesMi
             with self._conn_pool_cond:
                 self._conn_generation += 1
                 holders = [h for h in list(self._open_conns) if not h.in_use]
+                mail_holders = [mh for mh in list(self._open_mail_conns) if not mh.in_use]
                 for h in holders:
                     self._open_conns.discard(h)
+                for mh in mail_holders:
+                    self._open_mail_conns.discard(mh)
                 self._pool_suspended = False
                 self._swap_owner_tid = None
                 self._conn_pool_cond.notify_all()
             for h in holders:
                 h.close()
+            for mh in mail_holders:
+                mh.close()
             cur_holder = getattr(self._tls, "holder", None)
             if cur_holder is not None and not cur_holder.in_use:
                 self._tls.holder = None
                 cur_holder.close()
+            cur_mail_holder = getattr(self._tls, "mail_holder", None)
+            if cur_mail_holder is not None and not cur_mail_holder.in_use:
+                self._tls.mail_holder = None
+                cur_mail_holder.close()
 
     def _open_configured_conn(self, *, immediate: bool = False) -> sqlite3.Connection:
         conn = sqlite3.connect(
@@ -539,7 +641,7 @@ class HostStateStore(ProvidersMixin, MailMixin, RunsMixin, VaultMixin, SourcesMi
         )
         conn.row_factory = sqlite3.Row
         conn.execute(f"PRAGMA busy_timeout={_DEFAULT_BUSY_TIMEOUT_MS};")
-        conn.execute("PRAGMA synchronous=FULL;")
+        conn.execute("PRAGMA synchronous=NORMAL;")
         conn.execute("PRAGMA foreign_keys=ON;")
         conn.execute("PRAGMA temp_store=MEMORY;")
         conn.execute("PRAGMA cache_size=-16000;")
@@ -581,24 +683,44 @@ class HostStateStore(ProvidersMixin, MailMixin, RunsMixin, VaultMixin, SourcesMi
             try:
                 if can_pool:
                     cur_db_id = self._db_file_id()
+                    inode_changed = False
                     with self._conn_pool_lock:
-                        cur_gen = self._conn_generation
+                        open_gen = self._conn_generation
+                        if cur_db_id is not None:
+                            if self._last_db_id is not None and self._last_db_id != cur_db_id:
+                                inode_changed = True
+                            self._last_db_id = cur_db_id
+                        if (
+                            cur_holder is not None
+                            and cur_db_id is not None
+                            and cur_holder.db_id is not None
+                            and cur_holder.db_id != cur_db_id
+                        ):
+                            inode_changed = True
                         if (
                             cur_holder is not None
                             and not cur_holder.closed
-                            and cur_holder.gen == cur_gen
+                            and cur_holder.gen == open_gen
                             and (cur_db_id is None or cur_holder.db_id == cur_db_id)
                         ):
                             holder = cur_holder
                             holder.in_use = True
+                    if inode_changed:
+                        self._profile_verify_cache.clear()
                     if holder is None:
                         if cur_holder is not None:
                             self._evict_holder(cur_holder)
                         raw_conn = self._open_configured_conn(immediate=False)
                         opened_db_id = self._db_file_id()
+                        if cur_db_id is not None and opened_db_id is not None and cur_db_id != opened_db_id:
+                            open_gen = -1
+                            self._profile_verify_cache.clear()
                         with self._conn_pool_lock:
-                            cur_gen = self._conn_generation
-                            holder = _PooledSqliteConn(raw_conn, cur_gen, opened_db_id)
+                            if opened_db_id is not None:
+                                if self._last_db_id is not None and self._last_db_id != opened_db_id:
+                                    self._profile_verify_cache.clear()
+                                self._last_db_id = opened_db_id
+                            holder = _PooledSqliteConn(raw_conn, open_gen, opened_db_id)
                             holder.in_use = True
                             self._open_conns.add(holder)
                         self._tls.holder = holder
@@ -699,11 +821,16 @@ class HostStateStore(ProvidersMixin, MailMixin, RunsMixin, VaultMixin, SourcesMi
         max_diag_rows: int = 50000,
         diag_ttl_days: int = 30,
         max_source_exec_rows: int = 5000,
+        max_watchdog_rows: int = 50000,
+        watchdog_ttl_days: int = 30,
+        released_lease_ttl_days: int = 30,
     ) -> dict[str, int]:
         """Periodic retention pruning on append-only telemetry tables plus `PRAGMA optimize`."""
         pruned_audit = 0
         pruned_diag = 0
         pruned_exec = 0
+        pruned_watchdog = 0
+        pruned_leases = 0
         now = time.time()
         with self._lock, self._connect() as conn:
             try:
@@ -749,6 +876,32 @@ class HostStateStore(ProvidersMixin, MailMixin, RunsMixin, VaultMixin, SourcesMi
             except sqlite3.OperationalError:
                 pass
             try:
+                wd_cutoff = now - max(1, int(watchdog_ttl_days)) * 86400.0
+                cur = conn.execute(
+                    """
+                    DELETE FROM watchdog_events
+                    WHERE ts < ? OR id NOT IN (
+                        SELECT id FROM watchdog_events ORDER BY ts DESC, id DESC LIMIT ?
+                    )
+                    """,
+                    (wd_cutoff, max(1, int(max_watchdog_rows))),
+                )
+                pruned_watchdog = max(0, cur.rowcount)
+            except sqlite3.OperationalError:
+                pass
+            try:
+                lease_cutoff = now - max(1, int(released_lease_ttl_days)) * 86400.0
+                cur = conn.execute(
+                    """
+                    DELETE FROM mail_leases
+                    WHERE status = 'released' AND leased_at < ?
+                    """,
+                    (lease_cutoff,),
+                )
+                pruned_leases = max(0, cur.rowcount)
+            except sqlite3.OperationalError:
+                pass
+            try:
                 conn.execute("PRAGMA optimize;")
             except sqlite3.OperationalError:
                 pass
@@ -756,6 +909,8 @@ class HostStateStore(ProvidersMixin, MailMixin, RunsMixin, VaultMixin, SourcesMi
             "pruned_audit": pruned_audit,
             "pruned_diag": pruned_diag,
             "pruned_source_executions": pruned_exec,
+            "pruned_watchdog_events": pruned_watchdog,
+            "pruned_mail_leases": pruned_leases,
         }
 
     def _record_db_metric(self, duration_ms: float, busy_error: bool = False) -> None:
@@ -778,20 +933,102 @@ class HostStateStore(ProvidersMixin, MailMixin, RunsMixin, VaultMixin, SourcesMi
         metrics["max_ms"] = round(float(metrics["max_ms"]), 2)
         return metrics
 
-    @contextmanager
-    def _connect_mail_vault(self) -> Iterator[sqlite3.Connection]:
+    def _open_mail_vault_conn(self) -> sqlite3.Connection:
         if not self.mail_vault_path.exists():
             fd = os.open(str(self.mail_vault_path), os.O_WRONLY | os.O_CREAT, 0o600)
             os.close(fd)
         conn = sqlite3.connect(str(self.mail_vault_path), timeout=15.0, check_same_thread=False)
         conn.row_factory = sqlite3.Row
+        conn.execute(f"PRAGMA busy_timeout={_DEFAULT_BUSY_TIMEOUT_MS};")
+        conn.execute("PRAGMA synchronous=NORMAL;")
+        conn.execute("PRAGMA temp_store=MEMORY;")
+        conn.execute("PRAGMA cache_size=-4000;")
+        return conn
+
+    def _evict_mail_holder(self, holder: _PooledSqliteConn) -> None:
+        if getattr(self._tls, "mail_holder", None) is holder:
+            self._tls.mail_holder = None
+        with self._conn_pool_lock:
+            self._open_mail_conns.discard(holder)
+        holder.close()
+
+    @contextmanager
+    def _connect_mail_vault(self) -> Iterator[sqlite3.Connection]:
+        pooled = False
+        holder: _PooledSqliteConn | None = None
+        conn: sqlite3.Connection | None = None
+        tid = threading.get_ident()
+        with self._conn_pool_cond:
+            while self._pool_suspended and self._swap_owner_tid != tid:
+                self._conn_pool_cond.wait()
+            self._active_conns += 1
+            pool_suspended_for_self = self._pool_suspended
+        self._tls.active_depth = int(getattr(self._tls, "active_depth", 0) or 0) + 1
+        cur_holder: _PooledSqliteConn | None = getattr(self._tls, "mail_holder", None)
+        can_pool = (
+            sqlite3.connect is _ORIG_SQLITE_CONNECT
+            and not pool_suspended_for_self
+            and not (cur_holder is not None and cur_holder.in_use)
+        )
         try:
-            conn.execute("PRAGMA busy_timeout=15000;")
-            conn.execute("PRAGMA temp_store=MEMORY;")
-            with conn:
-                yield conn
+            try:
+                if can_pool:
+                    cur_db_id = self._mail_vault_file_id()
+                    with self._conn_pool_lock:
+                        open_gen = self._conn_generation
+                        if (
+                            cur_holder is not None
+                            and not cur_holder.closed
+                            and cur_holder.gen == open_gen
+                            and cur_db_id is not None
+                            and cur_holder.db_id == cur_db_id
+                        ):
+                            holder = cur_holder
+                            holder.in_use = True
+                    if holder is None:
+                        if cur_holder is not None:
+                            self._evict_mail_holder(cur_holder)
+                        raw_conn = self._open_mail_vault_conn()
+                        opened_db_id = self._mail_vault_file_id()
+                        if cur_db_id is not None and opened_db_id is not None and cur_db_id != opened_db_id:
+                            open_gen = -1
+                        with self._conn_pool_lock:
+                            holder = _PooledSqliteConn(raw_conn, open_gen, opened_db_id)
+                            holder.in_use = True
+                            self._open_mail_conns.add(holder)
+                        self._tls.mail_holder = holder
+                    conn = holder.conn
+                    pooled = True
+                    with conn:
+                        yield conn
+                else:
+                    conn = self._open_mail_vault_conn()
+                    with conn:
+                        yield conn
+            except sqlite3.DatabaseError as exc:
+                msg = str(exc).lower()
+                if pooled and holder is not None and ("closed" in msg or "malformed" in msg or "disk i/o" in msg):
+                    self._evict_mail_holder(holder)
+                raise
         finally:
-            conn.close()
+            if pooled and holder is not None:
+                stale = False
+                with self._conn_pool_cond:
+                    holder.in_use = False
+                    if holder.gen != self._conn_generation or self._pool_suspended:
+                        stale = True
+                        self._open_mail_conns.discard(holder)
+                if stale:
+                    if getattr(self._tls, "mail_holder", None) is holder:
+                        self._tls.mail_holder = None
+                    holder.close()
+            elif conn is not None:
+                conn.close()
+            self._tls.active_depth = max(0, int(getattr(self._tls, "active_depth", 1) or 1) - 1)
+            with self._conn_pool_cond:
+                self._active_conns = max(0, self._active_conns - 1)
+                if self._pool_suspended:
+                    self._conn_pool_cond.notify_all()
 
     def _init_mail_vault(self) -> None:
         with self._lock:

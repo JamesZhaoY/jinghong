@@ -15,6 +15,7 @@ import {
   ChevronRight,
   Copy,
   Download,
+  FileSearch,
   Gauge,
   GitBranch,
   Layers,
@@ -29,6 +30,7 @@ import {
   ShieldCheck,
   SkipForward,
   Target,
+  X,
   XCircle,
 } from "lucide-react";
 import { cn } from "@/components/ui/cn";
@@ -44,6 +46,7 @@ import { loadOlderHistory } from "./runHistory";
 import { copyText, fmtTime } from "@/lib/format";
 import { RunElapsed } from "./RunElapsed";
 import { StepStatusIcon, stepStatusLabel, summarizeWorkflowPlan } from "./WorkflowPlanCard";
+import { BatchResultCard } from "./BatchResultCard";
 import type { TaskValidationReport, ToolPlanBatch, WorkflowPlan, WorkflowStallInfo } from "@/lib/types";
 
 const EMPTY_USAGE = emptyUsage();
@@ -81,10 +84,12 @@ export function ChatInspector({ sheet = false }: { sheet?: boolean }) {
   const subscribe = useCallback((notify: () => void) => subscribeJournal((id) => {
     if (id === runId) notify();
   }), [runId]);
-  const events = useSyncExternalStore(subscribe, () => getJournal(runId));
+  const events = useSyncExternalStore(subscribe, () => getJournal(runId), () => getJournal(runId));
   const [focusId, setFocusId] = useState("");
   const [openId, setOpenId] = useState("");
   const [following, setFollowing] = useState(true);
+  const [statusFilter, setStatusFilter] = useState<"" | "running" | "ok" | "fail" | "skipped">("");
+  const [execQuery, setExecQuery] = useState("");
   const listRef = useRef<HTMLDivElement>(null);
   const focusLoadAttemptedRef = useRef("");
   const focusMissingToastRef = useRef("");
@@ -104,6 +109,8 @@ export function ChatInspector({ sheet = false }: { sheet?: boolean }) {
     setOpenId("");
     setFocusId("");
     setFollowing(true);
+    setStatusFilter("");
+    setExecQuery("");
     focusLoadAttemptedRef.current = "";
     focusMissingToastRef.current = "";
   }, [runId]);
@@ -119,6 +126,8 @@ export function ChatInspector({ sheet = false }: { sheet?: boolean }) {
     const applyFocus = (callId: string) => {
       if (!callId) return;
       setTab("exec");
+      setStatusFilter("");
+      setExecQuery("");
       setFollowing(false);
       setFocusId(callId);
       setOpenId(callId);
@@ -137,6 +146,8 @@ export function ChatInspector({ sheet = false }: { sheet?: boolean }) {
     if (!focusedTool?.callId) return;
     if (focusedTool.runId && focusedTool.runId !== runId) return;
     setTab("exec");
+    setStatusFilter("");
+    setExecQuery("");
     setFollowing(false);
     setFocusId(focusedTool.callId);
     setOpenId(focusedTool.callId);
@@ -173,6 +184,19 @@ export function ChatInspector({ sheet = false }: { sheet?: boolean }) {
     return totals;
   }, [timeline]);
 
+  const filteredTimeline = useMemo(() => {
+    const q = execQuery.trim().toLowerCase();
+    if (!statusFilter && !q) return timeline;
+    return timeline.filter((entry) => {
+      if (statusFilter && entry.status !== statusFilter) return false;
+      if (!q) return true;
+      const meta = toolMeta(entry.name);
+      const target = describeTool(entry.name, entry.args);
+      const hay = `${meta.label} ${entry.name} ${target} ${entry.callId} ${entry.resultPreview.slice(0, 240)}`.toLowerCase();
+      return hay.includes(q);
+    });
+  }, [timeline, statusFilter, execQuery]);
+
   const dagInfoByCallId = useMemo(() => {
     const map = new Map<
       string,
@@ -197,17 +221,22 @@ export function ChatInspector({ sheet = false }: { sheet?: boolean }) {
     return map;
   }, [toolPlans]);
 
-  const virtualizeTimeline = tab === "exec" && timeline.length > 35;
+  const virtualizeTimeline = tab === "exec" && filteredTimeline.length > 35;
   const rowVirtualizer = useVirtualizer({
-    count: virtualizeTimeline ? timeline.length : 0,
+    count: virtualizeTimeline ? filteredTimeline.length : 0,
     getScrollElement: () => listRef.current,
-    estimateSize: (index) => (timeline[index]?.callId === openId ? 240 : 42),
+    estimateSize: (index) => (filteredTimeline[index]?.callId === openId ? 240 : 42),
     overscan: 10,
   });
 
-  const focusedInTimeline = useMemo(
+  const focusedInAnyTimeline = useMemo(
     () => Boolean(focusId && timeline.some((entry) => entry.callId === focusId)),
     [focusId, timeline],
+  );
+
+  const focusedInTimeline = useMemo(
+    () => Boolean(focusId && filteredTimeline.some((entry) => entry.callId === focusId)),
+    [focusId, filteredTimeline],
   );
 
   const [downloadingBundle, setDownloadingBundle] = useState(false);
@@ -245,27 +274,27 @@ export function ChatInspector({ sheet = false }: { sheet?: boolean }) {
   }, [runId, downloadingBundle]);
 
   useLayoutEffect(() => {
-    if (tab !== "exec" || !following || !timeline.length) return;
+    if (tab !== "exec" || !following || !filteredTimeline.length) return;
     if (virtualizeTimeline) {
-      rowVirtualizer.scrollToIndex(timeline.length - 1, { align: "end" });
+      rowVirtualizer.scrollToIndex(filteredTimeline.length - 1, { align: "end" });
       return;
     }
     const list = listRef.current;
     if (list) list.scrollTop = list.scrollHeight;
-  }, [tab, following, timeline, runId, virtualizeTimeline, rowVirtualizer]);
+  }, [tab, following, filteredTimeline, runId, virtualizeTimeline, rowVirtualizer]);
 
   useLayoutEffect(() => {
     if (tab !== "exec" || !focusId || !focusedInTimeline) return;
     if (virtualizeTimeline) {
-      const idx = timeline.findIndex((entry) => entry.callId === focusId);
+      const idx = filteredTimeline.findIndex((entry) => entry.callId === focusId);
       if (idx >= 0) rowVirtualizer.scrollToIndex(idx, { align: "center" });
       return;
     }
     document.getElementById(`ev-${focusId}`)?.scrollIntoView({ block: "nearest" });
-  }, [tab, focusId, focusedInTimeline, virtualizeTimeline, timeline, rowVirtualizer]);
+  }, [tab, focusId, focusedInTimeline, virtualizeTimeline, filteredTimeline, rowVirtualizer]);
 
   useEffect(() => {
-    if (tab !== "exec" || !focusId || focusedInTimeline || !runId) return;
+    if (tab !== "exec" || !focusId || focusedInAnyTimeline || !runId) return;
     const focusKey = `${runId}:${focusId}`;
     if (hasMoreHistory && !loadingOlder) {
       if (focusLoadAttemptedRef.current !== focusKey) {
@@ -278,7 +307,7 @@ export function ChatInspector({ sheet = false }: { sheet?: boolean }) {
       focusMissingToastRef.current = focusKey;
       toast(tr("未找到对应工具调用记录（可能尚未开始执行或已被裁剪）"));
     }
-  }, [tab, focusId, focusedInTimeline, hasMoreHistory, loadingOlder, runId]);
+  }, [tab, focusId, focusedInAnyTimeline, hasMoreHistory, loadingOlder, runId]);
 
   return (
     <aside aria-label={tr("会话执行记录")} className="flex h-full min-h-0 min-w-0 flex-col border-l border-line bg-panel">
@@ -338,11 +367,36 @@ export function ChatInspector({ sheet = false }: { sheet?: boolean }) {
               <h3 className="font-medium">{tr("执行记录概览")} · {tr("{0} 次调用", timeline.length)}</h3>
               {runId && <RunElapsed runId={runId} />}
             </div>
-            <div className="mt-1 flex flex-wrap items-center gap-x-2 gap-y-1 text-[10px]">
-              <span className="text-accent">{tr("运行")} {counts.running}</span>
-              <span className="text-teal">{tr("完成")} {counts.ok}</span>
-              <span className="text-danger">{tr("异常")} {counts.fail}</span>
-              {counts.skipped > 0 && <span className="text-amber">{tr("已跳过")} {counts.skipped}</span>}
+            <div className="mt-1 flex flex-wrap items-center gap-1 text-[10px]">
+              {(
+                [
+                  { key: "running" as const, label: tr("运行"), count: counts.running, tone: "text-accent border-accent/35 bg-accent/10" },
+                  { key: "ok" as const, label: tr("完成"), count: counts.ok, tone: "text-teal border-teal/35 bg-teal/10" },
+                  { key: "fail" as const, label: tr("异常"), count: counts.fail, tone: "text-danger border-danger/35 bg-danger/10" },
+                  ...(counts.skipped > 0
+                    ? [{ key: "skipped" as const, label: tr("已跳过"), count: counts.skipped, tone: "text-amber border-amber/35 bg-amber/10" }]
+                    : []),
+                ]
+              ).map((item) => {
+                const active = statusFilter === item.key;
+                return (
+                  <button
+                    key={item.key}
+                    type="button"
+                    aria-pressed={active}
+                    onClick={() => setStatusFilter((cur) => (cur === item.key ? "" : item.key))}
+                    className={cn(
+                      "inline-flex h-5 items-center gap-1 rounded border px-1.5 font-mono transition-colors",
+                      active
+                        ? item.tone
+                        : "border-transparent text-tx2 hover:border-line hover:bg-panel2",
+                    )}
+                  >
+                    <span className={active ? undefined : item.tone.split(" ")[0]}>{item.label}</span>
+                    <span>{item.count}</span>
+                  </button>
+                );
+              })}
               {timeline.length > 0 && (
                 <button
                   type="button"
@@ -359,6 +413,33 @@ export function ChatInspector({ sheet = false }: { sheet?: boolean }) {
                 </button>
               )}
             </div>
+            {timeline.length > 0 && (
+              <div className="mt-1.5 flex items-center gap-1 rounded-md border border-line bg-bg/70 px-1.5 py-0.5 text-[10px] focus-within:border-accent/55">
+                <Search size={11} className="shrink-0 text-tx3" aria-hidden="true" />
+                <input
+                  type="text"
+                  value={execQuery}
+                  onChange={(e) => setExecQuery(e.target.value)}
+                  placeholder={tr("筛选工具调用…")}
+                  aria-label={tr("筛选工具调用")}
+                  className="h-5 min-w-0 flex-1 bg-transparent text-[10.5px] text-tx outline-none placeholder:text-tx3"
+                />
+                {(execQuery || statusFilter) && (
+                  <button
+                    type="button"
+                    aria-label={tr("清除筛选")}
+                    title={tr("清除筛选")}
+                    onClick={() => {
+                      setExecQuery("");
+                      setStatusFilter("");
+                    }}
+                    className="grid h-4 w-4 place-items-center rounded text-tx3 hover:bg-panel2 hover:text-tx"
+                  >
+                    <X size={10} />
+                  </button>
+                )}
+              </div>
+            )}
           </section>
           <div
             ref={listRef}
@@ -388,21 +469,36 @@ export function ChatInspector({ sheet = false }: { sheet?: boolean }) {
                 {tr("还没有工具调用记录。发起任务后，这里会按时间列出每次调用的参数与结果。")}
               </p>
             )}
+            {timeline.length > 0 && filteredTimeline.length === 0 && (
+              <div className="flex flex-col items-center gap-1.5 px-2 py-6 text-center text-[10.5px] text-tx3">
+                <p>{tr("没有匹配的工具调用")}</p>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setStatusFilter("");
+                    setExecQuery("");
+                  }}
+                  className="rounded border border-line bg-panel2 px-2 py-0.5 text-[10px] text-tx2 hover:border-accent/40 hover:text-tx"
+                >
+                  {tr("清除筛选")}
+                </button>
+              </div>
+            )}
             {virtualizeTimeline ? (
               <div style={{ height: `${rowVirtualizer.getTotalSize()}px`, position: "relative", width: "100%" }}>
                 {rowVirtualizer.getVirtualItems().map((vRow) => {
                   const i = vRow.index;
-                  const ev = timeline[i];
+                  const ev = filteredTimeline[i];
                   const meta = toolMeta(ev.name);
                   const target = describeTool(ev.name, ev.args);
-                  const sum = summarizeResult(ev.name, ev.resultPreview);
+                  const sum = summarizeResult(ev.name, ev.resultPreview, ev.callId);
                   const open = openId === ev.callId;
                   const dagInfo = ev.callId ? dagInfoByCallId.get(ev.callId) : undefined;
                   const statusText = ev.status === "skipped"
                     ? tr("已跳过")
                     : ev.status === "running"
                       ? tr("执行中")
-                      : ev.status === "fail" && sum.ok
+                      : ev.status === "fail" && sum.ok && !sum.partial
                         ? tr("执行失败")
                         : ev.resultPreview
                           ? sum.text
@@ -431,9 +527,9 @@ export function ChatInspector({ sheet = false }: { sheet?: boolean }) {
                             className={cn(
                               "h-1.5 w-1.5 rounded-full",
                               ev.status === "running" && "bg-accent",
-                              ev.status === "ok" && "bg-teal",
-                              ev.status === "fail" && "bg-danger",
-                              ev.status === "skipped" && "bg-amber"
+                              ev.status === "ok" && !sum.partial && "bg-teal",
+                              (sum.partial || ev.status === "skipped") && "bg-amber",
+                              ev.status === "fail" && !sum.partial && "bg-danger"
                             )}
                           />
                           <span className="mt-0.5 w-px flex-1 bg-line" style={{ minHeight: 10 }} />
@@ -459,25 +555,30 @@ export function ChatInspector({ sheet = false }: { sheet?: boolean }) {
                             <p className="px-2 py-1 font-mono text-[9.5px] text-tx3">{ev.name}</p>
                           )}
                           {ev.repeatFailure && <p className="px-2 py-1 text-[10px] text-danger">{tr("重复失败熔断")}</p>}
-                          <ToolDetail label={tr("参数")} value={ev.args} />
-                          {ev.resultPreview && <ToolDetail label={tr("结果")} value={ev.resultPreview} />}
+                          {ev.name === "workflow_run_batch" && (
+                            <div className="px-2 pb-1.5">
+                              <BatchResultCard runId={runId} callId={ev.callId} status={ev.status} result={ev.resultPreview} compact />
+                            </div>
+                          )}
+                          <ToolDetail runId={runId} label={tr("参数")} value={ev.args} />
+                          {ev.resultPreview && <ToolDetail runId={runId} label={tr("结果")} value={ev.resultPreview} />}
                         </div>
                       )}
                     </div>
                   );
                 })}
               </div>
-            ) : timeline.map((ev, i) => {
+            ) : filteredTimeline.map((ev, i) => {
               const meta = toolMeta(ev.name);
               const target = describeTool(ev.name, ev.args);
-              const sum = summarizeResult(ev.name, ev.resultPreview);
+              const sum = summarizeResult(ev.name, ev.resultPreview, ev.callId);
               const open = openId === ev.callId;
               const dagInfo = ev.callId ? dagInfoByCallId.get(ev.callId) : undefined;
               const statusText = ev.status === "skipped"
                 ? tr("已跳过")
                 : ev.status === "running"
                   ? tr("执行中")
-                  : ev.status === "fail" && sum.ok
+                  : ev.status === "fail" && sum.ok && !sum.partial
                     ? tr("执行失败")
                     : ev.resultPreview
                       ? sum.text
@@ -500,9 +601,9 @@ export function ChatInspector({ sheet = false }: { sheet?: boolean }) {
                         className={cn(
                           "h-1.5 w-1.5 rounded-full",
                           ev.status === "running" && "bg-accent",
-                          ev.status === "ok" && "bg-teal",
-                          ev.status === "fail" && "bg-danger",
-                          ev.status === "skipped" && "bg-amber"
+                          ev.status === "ok" && !sum.partial && "bg-teal",
+                          (sum.partial || ev.status === "skipped") && "bg-amber",
+                          ev.status === "fail" && !sum.partial && "bg-danger"
                         )}
                       />
                       <span className="mt-0.5 w-px flex-1 bg-line" style={{ minHeight: 10 }} />
@@ -550,8 +651,13 @@ export function ChatInspector({ sheet = false }: { sheet?: boolean }) {
                         </div>
                       )}
                       {ev.repeatFailure && <p className="px-2 py-1 text-[10px] text-danger">{tr("重复失败熔断")}</p>}
-                      <ToolDetail label={tr("参数")} value={ev.args} />
-                      {ev.resultPreview && <ToolDetail label={tr("结果")} value={ev.resultPreview} />}
+                      {ev.name === "workflow_run_batch" && (
+                        <div className="px-2 pb-1.5">
+                          <BatchResultCard runId={runId} callId={ev.callId} status={ev.status} result={ev.resultPreview} compact />
+                        </div>
+                      )}
+                      <ToolDetail runId={runId} label={tr("参数")} value={ev.args} />
+                      {ev.resultPreview && <ToolDetail runId={runId} label={tr("结果")} value={ev.resultPreview} />}
                     </div>
                   )}
                 </div>
@@ -1149,7 +1255,7 @@ function ToolDagScheduleCard({ runId, batches }: { runId: string; batches: ToolP
   );
 }
 
-function TaskProgress({ runId }: { runId: string }) {
+export function TaskProgress({ runId }: { runId: string }) {
   const status = useEvents((s) => s.byRun[runId]?.status ?? "idle");
   const workflowPlan = useEvents((s) => s.byRun[runId]?.workflowPlan ?? null);
   const workflowStall = useEvents((s) => s.byRun[runId]?.workflowStall ?? null);
@@ -1215,7 +1321,7 @@ function TaskProgress({ runId }: { runId: string }) {
         <WorkflowPlanSection runId={runId} plan={workflowPlan} status={status} />
       )}
       {validationReport && <ValidationReportCard runId={runId} report={validationReport} />}
-      {toolPlans.length > 0 && <ToolDagScheduleCard runId={runId} batches={toolPlans} />}
+      {safeToolPlans.length > 0 && <ToolDagScheduleCard runId={runId} batches={safeToolPlans} />}
 
       {hasMoreHistory && (
         <div className="flex items-center justify-between gap-2 rounded-md border border-line bg-panel2/70 px-2 py-1.5 text-[10px] text-tx3">
@@ -1315,19 +1421,71 @@ function TaskProgress({ runId }: { runId: string }) {
   );
 }
 
-function ToolDetail({ label, value }: { label: string; value: unknown }) {
+export function extractEvidenceIds(value: unknown): string[] {
+  const found = new Set<string>();
+  const addId = (raw: unknown) => {
+    if (typeof raw !== "string") return;
+    const clean = raw.trim();
+    if (clean && clean.length <= 120) found.add(clean);
+  };
+  const visit = (node: unknown, depth: number) => {
+    if (!node || depth > 3 || found.size >= 4) return;
+    if (Array.isArray(node)) {
+      for (const item of node.slice(0, 20)) visit(item, depth + 1);
+      return;
+    }
+    if (typeof node === "object") {
+      for (const [k, v] of Object.entries(node as Record<string, unknown>)) {
+        if (k === "evidence_id" || k === "detail_evidence_id") addId(v);
+        else if (typeof v === "object" && v !== null) visit(v, depth + 1);
+      }
+    }
+  };
+  if (typeof value === "string") {
+    try {
+      visit(JSON.parse(value), 0);
+    } catch {
+      const re = /"(?:detail_)?evidence_id"\s*:\s*"([^"\\]+)"/g;
+      let match: RegExpExecArray | null;
+      while ((match = re.exec(value)) !== null && found.size < 4) {
+        addId(match[1]);
+      }
+    }
+  } else {
+    visit(value, 0);
+  }
+  return Array.from(found);
+}
+
+function ToolDetail({ runId, label, value }: { runId: string; label: string; value: unknown }) {
   const text = formatJson(value);
+  const evidenceIds = useMemo(() => extractEvidenceIds(value), [value]);
   const copy = async () => {
     const copied = await copyText(text).catch(() => false);
     toast(copied ? tr("已复制{0}", label) : tr("复制失败"), !copied);
   };
   return (
     <>
-      <div className="flex items-center justify-between border-y border-line px-2 py-1 text-[10px] text-tx3">
+      <div className="flex flex-wrap items-center justify-between gap-1.5 border-y border-line px-2 py-1 text-[10px] text-tx3">
         <span>{label}</span>
-        <button type="button" onClick={copy} className="inline-flex items-center gap-1 hover:text-tx">
-          <Copy size={10} />{tr("复制{0}", label)}
-        </button>
+        <div className="flex items-center gap-2">
+          {runId &&
+            evidenceIds.map((eid) => (
+              <button
+                key={eid}
+                type="button"
+                title={eid}
+                onClick={() => useUi.getState().openEvidence(runId, eid)}
+                className="inline-flex items-center gap-1 rounded border border-accent/30 bg-accent/8 px-1.5 py-px text-[9.5px] font-medium text-accent hover:bg-accent/16"
+              >
+                <FileSearch size={10} aria-hidden="true" />
+                {tr("打开证据")}
+              </button>
+            ))}
+          <button type="button" onClick={copy} className="inline-flex items-center gap-1 hover:text-tx">
+            <Copy size={10} />{tr("复制{0}", label)}
+          </button>
+        </div>
       </div>
       <pre className="max-h-[220px] overflow-auto whitespace-pre-wrap break-all p-2 font-mono text-[10px] leading-relaxed text-tx2">{text}</pre>
     </>
