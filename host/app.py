@@ -36,6 +36,7 @@ from .log_utils import log_exception
 from .maildesk_bridge import MaildeskScopedGateway
 from .watchdog import SystemWatchdog
 from .rea_provisioner import ReaProvisioner
+from .rea_tools_provisioner import ReaToolsProvisioner
 from .remote_approval import RemoteApprovalManager
 from .source_runner import SourceExecutionRunner
 from .state_db import PROJECT_ROOT, HostStateStore, RedactionUnavailable
@@ -449,6 +450,11 @@ def create_workbench_app(data_dir: Path | None = None) -> FastAPI:
         notifier=orchestrator.notifier,
     )
     rea_provisioner = ReaProvisioner(store.data_dir)
+    rea_tools_provisioner = ReaToolsProvisioner(
+        store.data_dir,
+        docker_mgr=docker_mgr,
+        enabled_getter=lambda: bool(store.get_settings().get("rea_extended_tools")),
+    )
     camoucat_provisioner = CamoucatProvisioner(store.data_dir, docker_mgr=docker_mgr)
     app_updater = AppReleaseChecker(
         PROJECT_ROOT,
@@ -597,6 +603,10 @@ def create_workbench_app(data_dir: Path | None = None) -> FastAPI:
                 await asyncio.to_thread(cleanup)
             except Exception as exc:
                 log_exception("analysis startup maintenance", exc)
+        try:
+            await asyncio.to_thread(rea_tools_provisioner.cleanup_stale_dirs)
+        except Exception as exc:
+            log_exception("rea_tools startup cleanup", exc)
         source_runner.start_scheduler()
         await app_updater.reconcile_boot_health()
         await feishu_ws.reconcile()
@@ -638,6 +648,10 @@ def create_workbench_app(data_dir: Path | None = None) -> FastAPI:
                 pass
             await feishu_ws.stop()
             await source_runner.shutdown()
+            try:
+                await rea_tools_provisioner.shutdown()
+            except Exception as exc:
+                log_exception("lifespan: rea_tools shutdown", exc)
             await orchestrator.notifier.aclose()
             if hasattr(llm_gw, "aclose"):
                 await llm_gw.aclose()
@@ -670,6 +684,7 @@ def create_workbench_app(data_dir: Path | None = None) -> FastAPI:
     app.state.orchestrator = orchestrator
     app.state.source_runner = source_runner
     app.state.rea_provisioner = rea_provisioner
+    app.state.rea_tools_provisioner = rea_tools_provisioner
     app.state.camoucat_provisioner = camoucat_provisioner
     app.state.app_updater = app_updater
     bg_tasks: set[asyncio.Task[Any]] = set()
@@ -699,6 +714,7 @@ def create_workbench_app(data_dir: Path | None = None) -> FastAPI:
         feishu_ws=feishu_ws,
         source_runner=source_runner,
         rea_provisioner=rea_provisioner,
+        rea_tools_provisioner=rea_tools_provisioner,
         camoucat_provisioner=camoucat_provisioner,
         app_updater=app_updater,
         auth=auth,

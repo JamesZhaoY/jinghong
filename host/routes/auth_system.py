@@ -52,6 +52,7 @@ def build_auth_system_router(ctx: AppContext) -> APIRouter:
     feishu_ws = ctx.feishu_ws
     source_runner = ctx.source_runner
     rea_provisioner = ctx.rea_provisioner
+    rea_tools_provisioner = ctx.rea_tools_provisioner
     camoucat_provisioner = ctx.camoucat_provisioner
     app_updater = ctx.app_updater
     auth = ctx.auth
@@ -238,7 +239,18 @@ def build_auth_system_router(ctx: AppContext) -> APIRouter:
 
                 validate_config_patch(wd_keys, actor="host_api")
             if other_keys:
+                prev_rea_tools = bool(store.get_settings().get("rea_extended_tools", False))
                 store.update_settings(other_keys)
+                if "rea_extended_tools" in other_keys:
+                    new_rea_tools = bool(other_keys["rea_extended_tools"])
+                    if new_rea_tools and not prev_rea_tools:
+                        rea_tools_provisioner.start_install()
+                    elif not new_rea_tools and (
+                        prev_rea_tools
+                        or rea_tools_provisioner.home.exists()
+                        or bool(rea_tools_provisioner._task and not rea_tools_provisioner._task.done())
+                    ):
+                        await rea_tools_provisioner.remove_async()
             if wd_keys:
                 await asyncio.to_thread(watchdog.update_config, wd_keys, actor="host_api")
             return {"settings": store.get_settings()}
@@ -261,12 +273,16 @@ def build_auth_system_router(ctx: AppContext) -> APIRouter:
         if backup_import_lock.locked():
             raise HTTPException(status_code=409, detail="备份恢复正在执行中，请勿重复提交")
         async with backup_import_lock:
-            if any(
-                run.status in {"running", "waiting_for_human"}
-                or (run.task and not run.task.done())
-                or bool(getattr(run, "persist_inflight", False))
-                for run in orchestrator.active_runs.values()
-            ) or bool(source_runner.list_active_executions()):
+            if (
+                any(
+                    run.status in {"running", "waiting_for_human"}
+                    or (run.task and not run.task.done())
+                    or bool(getattr(run, "persist_inflight", False))
+                    for run in orchestrator.active_runs.values()
+                )
+                or orchestrator.has_running_subagents()
+                or bool(source_runner.list_active_executions())
+            ):
                 raise HTTPException(status_code=409, detail="仍有任务或源码脚本正在执行中，请等待结束或停止后再导入备份")
             try:
                 res = await asyncio.to_thread(
@@ -285,6 +301,7 @@ def build_auth_system_router(ctx: AppContext) -> APIRouter:
                         and not getattr(rstate, "persist_inflight", False)
                     ):
                         orchestrator.active_runs.pop(rid, None)
+                await orchestrator.clear_inactive_subagents()
                 return res
             except ValueError as exc:
                 raise HTTPException(status_code=400, detail=str(exc)) from exc
@@ -568,6 +585,28 @@ def build_auth_system_router(ctx: AppContext) -> APIRouter:
             "version": st["version"],
             "log": st["log"],
         }
+
+    # --- Opt-in REA extended analyzer toolchain (downloaded only after enabling) ---
+    @router.get("/api/system/rea/tools/status")
+    async def rea_tools_status() -> dict[str, Any]:
+        return await rea_tools_provisioner.status_async()
+
+    @router.post("/api/system/rea/tools/enable")
+    async def rea_tools_enable() -> dict[str, Any]:
+        store.update_settings({"rea_extended_tools": True})
+        rea_tools_provisioner.start_install()
+        return await rea_tools_provisioner.status_async()
+
+    @router.post("/api/system/rea/tools/disable")
+    async def rea_tools_disable() -> dict[str, Any]:
+        store.update_settings({"rea_extended_tools": False})
+        return await rea_tools_provisioner.remove_async()
+
+    @router.post("/api/system/rea/tools/repair")
+    async def rea_tools_repair() -> dict[str, Any]:
+        store.update_settings({"rea_extended_tools": True})
+        rea_tools_provisioner.start_install(force=True)
+        return await rea_tools_provisioner.status_async()
 
     # --- Overview (首页统计) ---
     @router.get("/api/overview")

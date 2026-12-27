@@ -707,6 +707,7 @@ class ProvidersMixin:
             "proxy_chain_mode": "auto",
             "proxy_chain_url": "",
             "block_heavy_media_default": False,
+            "rea_extended_tools": False,
             "yescaptcha_api_base": YESCAPTCHA_DEFAULT_API_BASE,
             "default_max_steps_per_run": 0,
             "default_max_tokens_per_run": 0,
@@ -838,6 +839,14 @@ class ProvidersMixin:
             ):
                 if k in patch:
                     cur[k] = patch[k]
+            if "rea_extended_tools" in patch:
+                rv = patch["rea_extended_tools"]
+                if isinstance(rv, bool):
+                    cur["rea_extended_tools"] = rv
+                elif isinstance(rv, int) and rv in (0, 1):
+                    cur["rea_extended_tools"] = bool(rv)
+                else:
+                    raise ValueError("rea_extended_tools 须为布尔值")
             if "proxy_chain_mode" in patch:
                 cur["proxy_chain_mode"] = normalize_proxy_chain_mode(patch["proxy_chain_mode"])
             if "proxy_chain_url" in patch:

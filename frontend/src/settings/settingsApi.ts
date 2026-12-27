@@ -144,6 +144,31 @@ export interface RuntimeStatus {
   log?: string[];
 }
 
+export interface ReaToolComponent {
+  id: string;
+  name: string;
+  version: string;
+  installed: boolean;
+  size_bytes?: number;
+  error?: string;
+}
+
+export interface ReaToolsStatus {
+  enabled: boolean;
+  phase: string;
+  running: boolean;
+  progress: number;
+  message: string;
+  installed: boolean;
+  arch: string;
+  size_bytes: number;
+  installed_at?: number;
+  components: ReaToolComponent[];
+  log?: string[];
+  host_home?: string;
+  sandbox_home?: string;
+}
+
 export interface AllUpdatesPayload {
   app: AppVersionPayload;
   camoucat: RuntimeStatus;
@@ -313,6 +338,22 @@ export function reaAction(action: "install" | "repair", payload?: { version?: st
 
 export function reaLog() {
   return get<{ log?: string[]; phase?: string; message?: string }>("/api/system/rea/log");
+}
+
+export function reaToolsStatus() {
+  return get<ReaToolsStatus>("/api/system/rea/tools/status");
+}
+
+export function reaToolsEnable() {
+  return post<ReaToolsStatus>("/api/system/rea/tools/enable");
+}
+
+export function reaToolsDisable() {
+  return post<ReaToolsStatus>("/api/system/rea/tools/disable");
+}
+
+export function reaToolsRepair() {
+  return post<ReaToolsStatus>("/api/system/rea/tools/repair");
 }
 
 export async function loadSessions(): Promise<{ sessions: AuthSession[]; currentId: string }> {

@@ -1378,6 +1378,13 @@ async def rea_env_build(req: ReaEnvBuildRequest) -> dict[str, Any]:
         raise HTTPException(status_code=500, detail=str(exc)) from exc
 
 
+@app.post("/rea/restart", dependencies=[Depends(verify_token)])
+async def rea_restart() -> dict[str, Any]:
+    """Reset the persistent REA MCP process so freshly provisioned tool env is picked up."""
+    await rea_client.restart()
+    return {"ok": True, "rea_installed": bool(resolve_rea_bin())}
+
+
 # --- Sandbox Virtual Filesystem & Script Execution ---
 @app.get("/fs/list", dependencies=[Depends(verify_token)])
 async def fs_list(path: str = "") -> dict[str, Any]:

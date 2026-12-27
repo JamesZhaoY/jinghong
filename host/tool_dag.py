@@ -210,6 +210,17 @@ def resource_keys(tool: str, arguments: dict[str, Any]) -> tuple[str, ...]:
         sp = _normalize_fs_key(args.get("sandbox_path"))
         if sp:
             keys.append(f"fs:{sp}")
+    if tool in ("subagent_spawn", "subagent_send", "subagent_stop"):
+        sname = str(args.get("name") or "").strip().lower()
+        if sname:
+            keys.append(f"subagent:{sname}")
+    if tool == "subagent_wait":
+        raw_names = args.get("names")
+        names = [raw_names] if isinstance(raw_names, str) else (raw_names if isinstance(raw_names, list) else [])
+        for raw_name in names:
+            sname = str(raw_name or "").strip().lower()
+            if sname:
+                keys.append(f"subagent:{sname}")
     return tuple(dict.fromkeys(keys))
 
 
@@ -329,14 +340,57 @@ def _explicit_deps(arguments: dict[str, Any]) -> tuple[list[str], DependencyPoli
     return deps, policy
 
 
+_FS_MUTATING_ACTIONS = frozenset(
+    {
+        "write",
+        "append",
+        "create",
+        "edit",
+        "replace",
+        "overwrite",
+        "save",
+        "delete",
+        "remove",
+        "rm",
+        "mkdir",
+        "move",
+        "rename",
+    }
+)
+
+
+def _is_file_writer_call(tool_name: str, raw_args: dict[str, Any]) -> bool:
+    if tool_name == "browser_export_artifacts":
+        return True
+    if tool_name == "protocol_http_request":
+        return bool(_normalize_fs_key(raw_args.get("save_to_path")))
+    if tool_name == "sandbox_fs":
+        action = str(raw_args.get("action") or raw_args.get("op") or "read").strip().lower()
+        return action in _FS_MUTATING_ACTIONS
+    return False
+
+
+def _subagent_wait_names_empty(raw_args: dict[str, Any]) -> bool:
+    raw_names = raw_args.get("names")
+    if raw_names is None:
+        return True
+    if isinstance(raw_names, str):
+        return not raw_names.strip()
+    if isinstance(raw_names, list):
+        return not any(str(n or "").strip() for n in raw_names)
+    return True
+
+
 def build_dag(tool_calls: Sequence[Any]) -> list[ToolNode]:
     """Infer ordering edges for one turn's calls.
 
     Explicit `_depends_on` is honored as given. Without it, a call depends on the
     previous call that shares any of its resource keys. Cross-tool file/artifact
     dependencies (`sandbox_fs` <-> `sandbox_run_python`, `browser_export_artifacts`
-    -> `rea_*`) are also inferred so writes settle before reads/executions.
-    The directive keys are removed from the arguments the tool will receive.
+    -> `rea_*`, file writers -> `subagent_spawn`/`subagent_send`, and subagent
+    mutators -> `subagent_wait()`/`subagent_list`) are also inferred so writes
+    settle before reads/executions. The directive keys are removed from the
+    arguments the tool will receive.
     """
     nodes: list[ToolNode] = []
     last_holder: dict[str, str] = {}
@@ -344,6 +398,8 @@ def build_dag(tool_calls: Sequence[Any]) -> list[ToolNode]:
     by_id: dict[str, ToolNode] = {}
     last_barrier = ""
     last_artifact_export = ""
+    subagent_mutators: list[str] = []
+    file_writers: list[str] = []
 
     for idx, call in enumerate(tool_calls):
         raw_args = dict(getattr(call, "arguments", None) or {})
@@ -413,6 +469,17 @@ def build_dag(tool_calls: Sequence[Any]) -> list[ToolNode]:
             holder = last_order_holder.get(okey)
             if holder and holder not in dependencies and holder not in ordered_after:
                 ordered_after.append(holder)
+        # Ensure teammates never race prior file writes from Lead in the same turn,
+        # while keeping multiple `subagent_spawn` calls completely parallel with each other.
+        if node.tool in ("subagent_spawn", "subagent_send"):
+            for writer_id in file_writers:
+                if writer_id not in dependencies and writer_id not in ordered_after:
+                    ordered_after.append(writer_id)
+        # Ensure `subagent_wait` (all) and `subagent_list` observe prior spawn/send/stop calls.
+        if node.tool == "subagent_list" or (node.tool == "subagent_wait" and _subagent_wait_names_empty(raw_args)):
+            for mut_id in subagent_mutators:
+                if mut_id not in dependencies and mut_id not in ordered_after:
+                    ordered_after.append(mut_id)
         node.ordered_after = ordered_after
 
         for key in node.keys:
@@ -421,6 +488,10 @@ def build_dag(tool_calls: Sequence[Any]) -> list[ToolNode]:
             last_order_holder[okey] = node.id
         if node.tool == "browser_export_artifacts":
             last_artifact_export = node.id
+        if _is_file_writer_call(node.tool, raw_args):
+            file_writers.append(node.id)
+        if node.tool in ("subagent_spawn", "subagent_send", "subagent_stop"):
+            subagent_mutators.append(node.id)
         if node.tool in {"task_plan", "task_checkpoint", "task_validate"}:
             for prior in nodes:
                 if prior.id != node.id and prior.id not in node.depends_on:

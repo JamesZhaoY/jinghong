@@ -1,5 +1,5 @@
 import { tr } from "@/i18n";
-import { getLocale } from "@/i18n/locale";
+import { bilingual, getLocale } from "@/i18n/locale";
 import { fmtDuration } from "@/lib/format";
 export interface ToolMeta {
   glyph: string;
@@ -53,6 +53,11 @@ const META: Record<string, ToolMeta> = {
   task_plan: { glyph: "☰", get label() { return tr("工作流计划"); } },
   task_checkpoint: { glyph: "⚑", get label() { return tr("任务检查点"); } },
   task_validate: { glyph: "✓", get label() { return tr("任务校验"); } },
+  subagent_spawn: { glyph: "⑂", get label() { return tr("启动子代理"); } },
+  subagent_wait: { glyph: "◷", get label() { return tr("等待子代理"); } },
+  subagent_list: { glyph: "☰", get label() { return tr("子代理列表"); } },
+  subagent_send: { glyph: "➤", get label() { return tr("指示子代理"); } },
+  subagent_stop: { glyph: "■", get label() { return tr("停止子代理"); } },
   password_generate: { glyph: "✳", get label() { return tr("生成密码"); } },
   identity_generate: { glyph: "◈", get label() { return tr("生成随机身份"); } },
 };
@@ -69,6 +74,18 @@ export function isToolResultFailure(preview: string, explicitError?: unknown): b
     return result?.ok === false || Boolean(result?.error);
   } catch {
     if (/"partial_ok"\s*:\s*true/.test(preview) && /"succeeded"\s*:\s*[1-9]/.test(preview)) {
+      return false;
+    }
+    // Truncated JSON starting with top-level `"ok": true` (e.g. `subagent_wait` whose
+    // nested agent text/objects happen to contain `"error": "..."`) is not a tool failure.
+    if (
+      /^\s*\{(?:\s*"[^"]*"\s*:\s*(?:true|false|null|-?\d+(?:\.\d+)?|"[^"\\]*(?:\\.[^"\\]*)*")\s*,)*\s*"ok"\s*:\s*true\b/.test(
+        preview
+      ) &&
+      !/^\s*\{(?:\s*"[^"]*"\s*:\s*(?:true|false|null|-?\d+(?:\.\d+)?|"[^"\\]*(?:\\.[^"\\]*)*")\s*,)*\s*"aborted"\s*:\s*true\b/.test(
+        preview
+      )
+    ) {
       return false;
     }
     return /(?:^|[{,])\s*(?:"ok"\s*:\s*false|"aborted"\s*:\s*true|"error"\s*:\s*(?!null\b|false\b|""|0\b)\S)/.test(preview);
@@ -255,6 +272,26 @@ export function describeTool(name: string, rawArgs: unknown): string {
     case "task_validate":
       target = str(a.goal).slice(0, 40);
       break;
+    case "subagent_spawn":
+      target = [str(a.name), str(a.role)].filter(Boolean).join(" · ");
+      break;
+    case "subagent_wait": {
+      if (Array.isArray(a.names)) {
+        const list = a.names.map((item) => str(item).trim()).filter(Boolean);
+        target = list.length ? list.join(", ") : tr("全部子代理");
+      } else {
+        const single = str(a.names).trim();
+        target = single || tr("全部子代理");
+      }
+      break;
+    }
+    case "subagent_list":
+      target = tr("当前会话");
+      break;
+    case "subagent_send":
+    case "subagent_stop":
+      target = str(a.name);
+      break;
     case "result_read":
       target = [str(a.evidence_id), str(a.path)].filter(Boolean).join(" · ");
       break;
@@ -310,6 +347,49 @@ function computeSummary(toolName: string, preview: string): ToolResultSummary {
     const failure = isToolResultFailure(preview);
     const message = /"error"\s*:\s*"([^"\\]*(?:\\.[^"\\]*)*)"/.exec(preview)?.[1];
     if (failure) return { ok: false, text: (message || tr("工具执行失败")).slice(0, 80) };
+    if (toolName === "subagent_spawn") return { ok: true, text: bilingual("后台运行中", "Running") };
+    if (toolName === "subagent_stop") return { ok: true, text: bilingual("已停止", "Stopped") };
+    if (toolName === "subagent_send") {
+      if (/"queued"\s*:\s*true/.test(preview)) return { ok: true, text: bilingual("已加入队列", "Queued") };
+      if (/"resumed"\s*:\s*true/.test(preview)) return { ok: true, text: bilingual("已恢复运行", "Resumed") };
+      return { ok: true, text: bilingual("已发送", "Sent") };
+    }
+    if (toolName === "subagent_wait" || toolName === "subagent_list") {
+      const statuses = Array.from(preview.matchAll(/"status"\s*:\s*"(completed|running|error|stopped)"/g)).map((m) => m[1]);
+      const timedOut = /"timed_out"\s*:\s*true/.test(preview);
+      const done = statuses.filter((s) => s === "completed").length;
+      const running = statuses.filter((s) => s === "running").length;
+      const failed = statuses.filter((s) => s === "error" || s === "stopped").length;
+      const total = statuses.length;
+      if (toolName === "subagent_wait") {
+        if (timedOut || running > 0) {
+          const text =
+            total > 0
+              ? bilingual(`${done}/${total} 完成 · ${running || 1} 运行中`, `${done}/${total} done · ${running || 1} running`)
+              : bilingual("仍有子代理运行中", "Teammates running");
+          return { ok: true, partial: true, text };
+        }
+        if (total > 0 && failed > 0) {
+          return {
+            ok: true,
+            partial: true,
+            text: bilingual(`${done}/${total} 完成 · ${failed} 异常`, `${done}/${total} done · ${failed} failed`),
+          };
+        }
+        if (total > 0) return { ok: true, text: bilingual(`${done}/${total} 完成`, `${done}/${total} done`) };
+        return { ok: true, text: bilingual("已收集结果", "Collected") };
+      }
+      if (total > 0) {
+        return {
+          ok: true,
+          text:
+            running > 0
+              ? bilingual(`${total} 个 · ${running} 运行中`, `${total} total · ${running} running`)
+              : bilingual(`${total} 个子代理`, `${total} subagents`),
+        };
+      }
+      return { ok: true, text: bilingual("子代理列表", "Subagent list") };
+    }
     return { ok: true, text: /^\s*[\[{]/.test(preview) ? tr("完成") : preview.slice(0, 60) };
   }
   const obj = (parsed && typeof parsed === "object" ? parsed : {}) as Record<string, unknown>;
@@ -331,6 +411,49 @@ function computeSummary(toolName: string, preview: string): ToolResultSummary {
   if (bad) {
     const msg = str(obj.error) || (obj.aborted ? tr("上游取消") : tr("失败"));
     return { ok: false, text: msg.slice(0, 80) };
+  }
+  if (toolName === "subagent_spawn") return { ok: true, text: bilingual("后台运行中", "Running") };
+  if (toolName === "subagent_stop") return { ok: true, text: bilingual("已停止", "Stopped") };
+  if (toolName === "subagent_send") {
+    if (obj.queued) return { ok: true, text: bilingual("已加入队列", "Queued") };
+    if (obj.resumed) return { ok: true, text: bilingual("已恢复运行", "Resumed") };
+    return { ok: true, text: bilingual("已发送", "Sent") };
+  }
+  if (toolName === "subagent_wait") {
+    const list = Array.isArray(obj.agents) ? (obj.agents as Array<Record<string, unknown>>) : [];
+    const total = list.length;
+    const done = list.filter((item) => item?.status === "completed").length;
+    const running = list.filter((item) => item?.status === "running").length;
+    const failed = list.filter((item) => item?.status === "error" || item?.status === "stopped").length;
+    if (Boolean(obj.timed_out) || running > 0) {
+      const text =
+        total > 0
+          ? bilingual(`${done}/${total} 完成 · ${running} 运行中`, `${done}/${total} done · ${running} running`)
+          : bilingual("仍有子代理运行中", "Teammates running");
+      return { ok: true, partial: true, text };
+    }
+    if (total > 0 && failed > 0) {
+      return {
+        ok: true,
+        partial: true,
+        text: bilingual(`${done}/${total} 完成 · ${failed} 异常`, `${done}/${total} done · ${failed} failed`),
+      };
+    }
+    if (total > 0) return { ok: true, text: bilingual(`${done}/${total} 完成`, `${done}/${total} done`) };
+    return { ok: true, text: bilingual("已收集结果", "Collected") };
+  }
+  if (toolName === "subagent_list") {
+    const list = Array.isArray(obj.agents) ? (obj.agents as Array<Record<string, unknown>>) : [];
+    const total = list.length;
+    const running = list.filter((item) => item?.status === "running").length;
+    if (total === 0) return { ok: true, text: bilingual("无子代理", "No subagents") };
+    return {
+      ok: true,
+      text:
+        running > 0
+          ? bilingual(`${total} 个 · ${running} 运行中`, `${total} total · ${running} running`)
+          : bilingual(`${total} 个子代理`, `${total} subagents`),
+    };
   }
   if (toolName === "browser_snapshot" && obj.nodes) return { ok: true, text: tr("{0} 节点", str(obj.nodes)) };
   if (toolName === "browser_act_batch" && obj.executed_steps != null && obj.total_steps != null) {

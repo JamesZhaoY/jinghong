@@ -6,17 +6,117 @@ import asyncio
 from collections import deque
 import json
 import os
+import platform
 import shutil
 import signal
 import time
+from pathlib import Path
 from typing import Any
 
 from .log_utils import log_exception
 from .path_guard import SANDBOX_ROOT, resolve_sandbox_path
 
-_PATH_FIELDS_SINGLE = ("input_path", "capture_path", "path", "output_directory", "save_path", "binary_path")
+_PATH_FIELDS_SINGLE = (
+    "input_path",
+    "capture_path",
+    "path",
+    "output_directory",
+    "save_path",
+    "binary_path",
+    "mapping_path",
+    "snapshot_path",
+    "symbol_path",
+    "pdb_path",
+    "script_path",
+    "project_path",
+    "project_directory",
+    "output_path",
+    "target_path",
+    "source_path",
+    "working_directory",
+)
 _PATH_FIELDS_LIST = ("glue_paths", "candidate_paths", "rule_paths", "additional_paths")
+_ALL_PATH_FIELDS = frozenset(_PATH_FIELDS_SINGLE) | frozenset(_PATH_FIELDS_LIST)
+_PATH_KEY_SUFFIXES = ("_path", "_paths", "_dir", "_directory")
 REA_HOME = os.environ.get("REA_HOME", "/opt/rea")
+REA_TOOLS_HOME = os.path.join(REA_HOME, "tools")
+
+
+def _is_executable_file(path: Path) -> bool:
+    return path.is_file() and os.access(path, os.X_OK)
+
+
+def _ghidra_native_decompiler_rel() -> str:
+    machine = platform.machine().lower()
+    if machine in ("x86_64", "amd64"):
+        return "Ghidra/Features/Decompiler/os/linux_x86_64/decompile"
+    if machine in ("aarch64", "arm64"):
+        return "Ghidra/Features/Decompiler/os/linux_arm_64/decompile"
+    return ""
+
+
+def rea_tool_env(base_env: dict[str, str] | None = None) -> dict[str, str]:
+    """Expose the host-provisioned, opt-in extended analyzer toolchain to REA.
+
+    The host materialises `/opt/rea/tools` (read-only bind mount) only after the
+    operator enables 「REA 扩展分析工具」; `manifest.json` is written atomically on
+    install and the whole directory is removed on disable, so its presence is the
+    single source of truth. Without it REA sees exactly the base image toolset
+    (wabt + sqlite3).
+
+    Java-dependent tools (`GHIDRA_INSTALL_DIR`, `REA_JADX_MCP_JAR`,
+    `REA_APKTOOL_COMMAND`) are only injected when the bundled JDK's `java`
+    binary is executable, and Ghidra additionally requires both `analyzeHeadless`
+    and the native architecture `decompile` binary to be executable.
+    """
+    env = dict(base_env if base_env is not None else os.environ)
+    tools = Path(REA_TOOLS_HOME)
+    if not (tools / "manifest.json").is_file():
+        return env
+
+    path_parts: list[str] = []
+    jdk_home = tools / "jdk"
+    jdk_ok = _is_executable_file(jdk_home / "bin" / "java")
+    if jdk_ok:
+        env["JAVA_HOME"] = str(jdk_home)
+        path_parts.append(str(jdk_home / "bin"))
+
+    bin_dir = tools / "bin"
+    if jdk_ok:
+        ghidra = tools / "ghidra"
+        decomp_rel = _ghidra_native_decompiler_rel()
+        if (
+            _is_executable_file(ghidra / "support" / "analyzeHeadless")
+            and decomp_rel
+            and _is_executable_file(ghidra / decomp_rel)
+        ):
+            env["GHIDRA_INSTALL_DIR"] = str(ghidra)
+
+        jadx_dir = tools / "jadx-mcp"
+        if jadx_dir.is_dir():
+            jars = sorted(p for p in jadx_dir.glob("*.jar") if p.is_file())
+            if jars:
+                env["REA_JADX_MCP_JAR"] = str(jars[0])
+
+        if _is_executable_file(bin_dir / "apktool"):
+            env["REA_APKTOOL_COMMAND"] = str(bin_dir / "apktool")
+
+    rizin_wrapper = bin_dir / "rizin"
+    rizin_bin = tools / "rizin" / "bin" / "rizin"
+    rizin_ok = False
+    if _is_executable_file(rizin_wrapper):
+        env["REA_RIZIN_COMMAND"] = str(rizin_wrapper)
+        rizin_ok = True
+    elif _is_executable_file(rizin_bin):
+        env["REA_RIZIN_COMMAND"] = str(rizin_bin)
+        rizin_ok = True
+
+    if bin_dir.is_dir() and (jdk_ok or rizin_ok):
+        path_parts.append(str(bin_dir))
+    if path_parts:
+        existing = env.get("PATH", "")
+        env["PATH"] = ":".join(path_parts + ([existing] if existing else []))
+    return env
 
 
 def resolve_rea_bin() -> str:
@@ -74,7 +174,7 @@ class ReaMcpClient:
         rea_bin = resolve_rea_bin()
         if not rea_bin:
             raise RuntimeError("REA 运行时尚未安装，请在「系统设置 → 运行时环境」中初始化。")
-        env = dict(os.environ)
+        env = rea_tool_env()
         env.setdefault("REA_WABT_BIN_DIRECTORY", "/usr/bin")
         self._stderr_lines.clear()
         self._proc = await asyncio.create_subprocess_exec(
@@ -130,6 +230,12 @@ class ReaMcpClient:
         self._proc = None
         self._busy_rpc = False
         self._busy_rpc_run_id = ""
+
+    async def restart(self) -> None:
+        """Stop the persistent MCP subprocess under `_io_lock` and clear cached tool schemas."""
+        async with self._io_lock:
+            await self.stop()
+            self._tools_cache.clear()
 
     async def abort_active(self, *, run_id: str = "") -> dict[str, Any]:
         """Kill matching `rea environment-build` subprocesses and reset `rea --mcp` only if this run owns the RPC."""
@@ -206,19 +312,37 @@ class ReaMcpClient:
             self._busy_rpc = False
             self._busy_rpc_run_id = ""
 
+    @classmethod
+    def _sanitize_value(cls, value: Any, *, key: str = "") -> Any:
+        key_low = key.strip().lower()
+        if key_low == "inferior_tty":
+            if value is not None and str(value).strip():
+                raise ValueError("不允许指定外部 TTY 设备路径")
+            return value
+
+        is_path_key = bool(key_low) and (
+            key_low in _ALL_PATH_FIELDS or key_low.endswith(_PATH_KEY_SUFFIXES)
+        )
+        if isinstance(value, dict):
+            return {k: cls._sanitize_value(v, key=str(k)) for k, v in value.items()}
+        if isinstance(value, list):
+            if is_path_key:
+                out_list: list[Any] = []
+                for item in value:
+                    if isinstance(item, str):
+                        if item.strip():
+                            out_list.append(str(resolve_sandbox_path(item, allow_root=False)))
+                    else:
+                        out_list.append(cls._sanitize_value(item))
+                return out_list
+            return [cls._sanitize_value(item) for item in value]
+        if isinstance(value, str) and is_path_key and value.strip():
+            return str(resolve_sandbox_path(value, allow_root=False))
+        return value
+
     def _sanitize_arguments(self, tool_name: str, arguments: dict[str, Any]) -> dict[str, Any]:
-        args = dict(arguments or {})
-        # Enforce strict /sandbox confinement on every filesystem path argument
-        for key in _PATH_FIELDS_SINGLE:
-            if key in args and isinstance(args[key], str) and args[key].strip():
-                args[key] = str(resolve_sandbox_path(args[key], allow_root=False))
-        for key in _PATH_FIELDS_LIST:
-            if key in args and isinstance(args[key], list):
-                args[key] = [
-                    str(resolve_sandbox_path(item, allow_root=False))
-                    for item in args[key]
-                    if isinstance(item, str) and item.strip()
-                ]
+        # Enforce strict /sandbox confinement recursively on all filesystem path arguments
+        args = self._sanitize_value(dict(arguments or {}))
 
         # Enforce Summary-First guardrail on potentially large JS bundle analyses
         if tool_name == "analyze_javascript_application":
@@ -335,6 +459,7 @@ class ReaMcpClient:
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
             cwd=str(SANDBOX_ROOT),
+            env=rea_tool_env(),
             start_new_session=True,
         )
         self._active_env_procs[proc] = (run_id or "").strip()

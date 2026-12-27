@@ -77,8 +77,11 @@ class ReaProvisioner:
             mtime = 0.0
         if mtime and mtime == self._cached_size_mtime and self._cached_size_bytes > 0:
             return self._cached_size_bytes
+        home_str = str(self.home)
         total = 0
-        for root_str, _, files in os.walk(self.home):
+        for root_str, dirs, files in os.walk(self.home):
+            if root_str == home_str:
+                dirs[:] = [d for d in dirs if d != "tools" and not d.startswith(".tools_")]
             for fn in files:
                 try:
                     total += os.path.getsize(os.path.join(root_str, fn))

@@ -23,6 +23,7 @@ class AppContext:
     feishu_ws: Any
     source_runner: Any
     rea_provisioner: Any
+    rea_tools_provisioner: Any
     camoucat_provisioner: Any
     app_updater: Any
     auth: Any

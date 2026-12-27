@@ -16,6 +16,7 @@ from .bank_card import passes_luhn
 from .budget import BudgetLimits, resolve_context_window
 from .failure_guard import RepeatFailureGuard
 from .watchdog import WatchdogScope
+from .watchdog.detectors import _WATCHDOG_PLACEHOLDER_RE, is_placeholder_token
 from .workflow_governor import WorkflowGovernor
 
 
@@ -194,7 +195,6 @@ _PLACEHOLDER_SECRET_EXACT = frozenset(
         "已脱敏",
     }
 )
-from .watchdog.detectors import _WATCHDOG_PLACEHOLDER_RE, is_placeholder_token
 
 _ANGLE_PLACEHOLDER_RE = re.compile(r"^<[^<>\s]{1,40}>$")
 _MASKED_SECRET_RE = re.compile(r"^(?:[\*•·]{3,}|[^\s]{1,6}(?:\*{3,}|•{3,})|[^\s]{6}\.{3}[^\s]{4})$")
@@ -621,6 +621,18 @@ class ActiveRunState:
     reasoning_effort_override: bool = False
     status: str = "running"  # running | waiting_for_human | completed | stopped | error
     folder_id: str = ""
+    # Lead + teammate subagent orchestration. A teammate is an in-memory child run driven
+    # by the same agent loop with its own context; it is never persisted, never listed as
+    # an operator session, and shares the Lead run's sandbox scope so it can inspect the
+    # artifacts the Lead downloaded.
+    is_subagent: bool = False
+    parent_run_id: str = ""
+    subagent_name: str = ""
+    subagent_role: str = ""
+    subagent_description: str = ""
+    system_prompt_override: str = ""
+    tool_allowlist: frozenset[str] | None = None
+    sandbox_scope_run_id: str = ""
     messages: list[dict[str, Any]] = field(default_factory=list)
     events: list[dict[str, Any]] = field(default_factory=list)
     active_slot: dict[str, Any] = field(default_factory=dict)
@@ -635,6 +647,7 @@ class ActiveRunState:
     manual_takeover_reason: str = ""
     stop_requested: bool = False
     stop_emitted: bool = False
+    stop_reason: str = ""
     deleted: bool = False
     title_user_customized: bool = False
     active_tools: dict[str, dict[str, Any]] = field(default_factory=dict)
@@ -758,6 +771,11 @@ class ActiveRunState:
     reference_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
     plan_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
     compaction_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
+
+    @property
+    def sandbox_scope_id(self) -> str:
+        """Run id that owns this run's sandbox folders (the Lead id for teammate subagents)."""
+        return self.sandbox_scope_run_id or self.run_id
 
 
 # Results above this size are retained instead of inlined into the model's context.
