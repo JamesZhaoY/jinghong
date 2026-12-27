@@ -3,6 +3,35 @@
 本文件记录 `jinghong` 的版本变更。每次发布同时在 GitHub Releases 打标签，
 应用内的「版本与环境 → 版本更新日志」会读取本文件。
 
+## v1.8.13 · 2026-12-27
+
+**新增 REA 扩展分析工具按需激活与子代理团队模式（Subagent Team Mode），并完成双主线全量安全审计与并发可靠性加固。**
+
+> 本版本未变更 `docker/` 与 `compose.yaml`，已有部署可直接在应用内「版本与环境」一键热更新至 `v1.8.13`，无需重建 Docker 镜像。
+
+### 新增
+
+- **REA 扩展分析工具按需安装（[host/rea_tools_provisioner.py](host/rea_tools_provisioner.py)、[sandbox/rea_client.py](sandbox/rea_client.py)、[frontend/src/settings/RuntimesTab.tsx](frontend/src/settings/RuntimesTab.tsx)）**：
+  - 在「系统设置 → 版本与环境」新增「REA 扩展分析工具」卡片（与 `REA` / `Camoucat` 统一的安装、修复、移除与日志按钮交互），按架构自动匹配当前 `rea-agents` 版本所需的外部逆向工具链（`arm64`：Temurin JDK、jadx-headless-mcp、Apktool；`x64` 额外含 Ghidra 与 Rizin），按需下载到持久化数据卷 `data/rea_env/tools`，不增加镜像体积，移除即自动重载沙盒 REA 会话。
+  - 新增 `GET /api/system/rea/tools/status` 与 `POST /api/system/rea/tools/{enable,disable,repair}` 管理接口及沙盒 `POST /rea/restart` 持锁重载入口，并同步兼容静态 Demo。
+- **子代理团队模式（[host/orchestrator_subagents.py](host/orchestrator_subagents.py)、[host/agent_orchestrator.py](host/agent_orchestrator.py)、[host/orchestrator_tool_schema.py](host/orchestrator_tool_schema.py)、[frontend/src/chat/toolMeta.ts](frontend/src/chat/toolMeta.ts)）**：
+  - 新增 `subagent_spawn`、`subagent_wait`、`subagent_list`、`subagent_send`、`subagent_stop` 5 个团队编排工具：主代理（Lead）可并行派生多名离线分析队友协作处理逆向、抓包、代码与脚本计算任务，支持运行中追加纠偏、完成后续跑、批量收集结果及主任务取消级联停止；子代理以内存态运行，不污染左侧会话栏，执行过程与摘要在工作台工具时间线清晰展示。
+
+### 修复与安全加固
+
+- **REA 工具链解压、架构与沙盒安全加固（[host/rea_tools_provisioner.py](host/rea_tools_provisioner.py)、[sandbox/rea_client.py](sandbox/rea_client.py)、[host/watchdog/policy.py](host/watchdog/policy.py)、[host/routes/auth_system.py](host/routes/auth_system.py)）**：
+  - 修复 ZIP 解压剥离 Unix `+x` 权限位导致 Ghidra `analyzeHeadless` / `decompile` 在只读挂载下无法执行的问题，并补齐 Zip Slip 防护、解压炸弹上限、`a+rX` 权限规范、HTTPS-only + 域名白名单 + 重定向 SSRF 防护与凭据日志脱敏；按架构门控 ARM64 下无原生反编译器的 Ghidra，且缺失可用 JDK 时不注入 Java 工具环境变量。
+  - 双层封堵 Rizin `!cmd` 任意命令执行风险：`tools/bin/rizin` 封装脚本强制启用 `-e cfg.sandbox=true` 并拒绝降级，看门狗拦截 `execute_rizin_command` 的 shell 逃逸并对 Rizin 调试会话强制人工审批；`ReaMcpClient._sanitize_arguments()` 递归收口 `mapping_path`、`snapshot_path` 及所有 `*_path`/`*_dir` 参数并拒绝外部 `inferior_tty`。
+  - 修复并发启停/取消下载竞态、全失败丢失 `phase="error"` 状态、`PUT /api/system/settings` 与磁盘状态脱节、服务启停残留 `.tools_*` 临时目录及 `POST /rea/restart` 未持 `_io_lock` 的问题。
+- **子代理隔离、看门狗、预算与编排加固（[host/orchestrator_subagents.py](host/orchestrator_subagents.py)、[host/agent_orchestrator.py](host/agent_orchestrator.py)、[host/tool_dag.py](host/tool_dag.py)、[host/failure_guard.py](host/failure_guard.py)）**：
+  - 修复子代理触发看门狗 `require_approval` 静默死锁 900s 的问题（改为立即返回 `watchdog_approval_required` 回报 Lead），修复 `script_path` 门禁未读取 `sandbox_scope_id` 脚本内容的绕过漏洞，合并父会话运行期动态敏感值与 CVV 脱敏规则防止证据读取与结束事件泄漏。
+  - 封堵子代理通过 `identity_generate` + `sandbox_run_python(use_active_proxy=True)` 分配代理出网的逃逸路径；服务端强制约束子代理写盘仅限 `sub_<name>/` 且禁止 `persist=True`；继承父任务策略与剩余 Token/费用预算并实时无重复回写用量，`subagent_send` 恢复与 `subagent_spawn` 共用并发上限校验并新增单任务累计派生上限。
+  - 修复 `tool_dag` 在无参 `subagent_wait`/`subagent_list` 与同轮写文件后派生子代理的排序竞态、修复 `RepeatFailureGuard` 将正常 `subagent_wait` 轮询超时误判为熔断失败、统一证据归属 `sandbox_scope_id` 使 Lead 可直接读取子代理 `evidence_id` 且零孤儿残留、屏蔽子代理压缩的 `usage` WS 广播泄漏、统一名称小写归一化与前端截断结果误判失败问题，并修复 3 位 CVV 脱敏回归测试偶发与浮点时间戳撞号。
+
+### 测试
+
+- 全量自动化验证合计 **1,267 项通过**：后端 CI `pytest` 1,152 passed（1 skipped，含 REA 工具链与子代理团队模式 64 项新增回归测试）、前端 Vitest 82 passed（15 files）+ TypeScript / Vite 生产构建与 `web/` 零差异、桌面快捷键 33 passed、Ruff（`F,E9`）0 错误、静态 Demo 62 文件构建、17 项隔离边界复现回归及三容器重建实测与桌面/手机实时浏览器 E2E 全部通过。
+
 ## v1.8.12 · 2026-12-26
 
 **修复无边框内置浏览器多标签页切换始终显示首页的问题，并全链路优化多标签切换速度与实时画面流畅度。**

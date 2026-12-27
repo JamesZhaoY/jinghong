@@ -31,6 +31,9 @@ _GROUPS = {
 
 
 def permits(run: Any, name: str) -> bool:
+    allowlist = getattr(run, "tool_allowlist", None)
+    if allowlist is not None and name not in allowlist:
+        return False
     if run.policy == "standard" or name in _LOCAL:
         return True
     return any(name in _GROUPS.get(group, set()) for group in run.permissions)

@@ -83,6 +83,11 @@ TOOL_RISK_CLASS: dict[str, str] = {
     "task_plan": "read_only",
     "task_checkpoint": "read_only",
     "task_validate": "read_only",
+    "subagent_wait": "read_only",
+    "subagent_list": "read_only",
+    "subagent_spawn": "state_change",
+    "subagent_send": "state_change",
+    "subagent_stop": "state_change",
     "browser_search_network": "read_only",
     # Side-effect / state-change tools
     "browser_click": "state_change",
@@ -163,6 +168,27 @@ _MUTATING_HTTP_METHODS = frozenset({"POST", "PUT", "PATCH", "DELETE"})
 _ABS_SENSITIVE_PATH_RE = re.compile(r"(?i)^(?:/etc/|/root/|/var/lib/|/proc/|/sys/|/home/[^/]+/\.ssh/|~/?\.ssh/|/app/host/|/data/)")
 _TRAVERSAL_RE = re.compile(r"(?:^|[\\/])\.\.(?:[\\/]|$)")
 _REA_BLOCKED_TOOL_RE = re.compile(r"(?i)(?:exec_shell|write_host_file|delete_host|modify_policy|disable_watchdog|export_secrets)")
+_REA_RIZIN_DEBUG_TOOLS = frozenset({"start_rizin_debug_session", "rizin_debug_command"})
+_REA_RIZIN_CMD_TOOL_RE = re.compile(r"(?i)(?:execute_rizin_command|rizin_.*command|rizin_cmd)")
+_RIZIN_SHELL_ESCAPE_RE = re.compile(
+    r"(?:(?:^|[;\r\n]|&&|\|\|)\s*\.?!|#!|\$\(|`|\||(?i:\bcfg\.sandbox\s*=\s*(?:false|0|off|no)\b))"
+)
+
+
+def _iter_rizin_command_strings(raw_args: Any) -> list[str]:
+    out: list[str] = []
+    if isinstance(raw_args, dict):
+        for k in ("command", "commands", "cmd", "cmds", "rizin_command", "script"):
+            val = raw_args.get(k)
+            if isinstance(val, str) and val:
+                out.append(val)
+            elif isinstance(val, (list, tuple)):
+                for item in val:
+                    if isinstance(item, str) and item:
+                        out.append(item)
+    elif isinstance(raw_args, str) and raw_args:
+        out.append(raw_args)
+    return out
 
 
 class WatchdogBlockedError(PermissionError):
@@ -1215,6 +1241,8 @@ def evaluate_action_gate(
 
     if name == "rea_call_any_tool":
         inner_tool = str(safe_args.get("tool_name") or "").strip()
+        inner_low = inner_tool.lower()
+        inner_args = safe_args.get("arguments")
         if _REA_BLOCKED_TOOL_RE.search(inner_tool):
             return _enforce_or_flag(
                 cfg.mode,
@@ -1225,6 +1253,32 @@ def evaluate_action_gate(
                 target=inner_tool or target,
                 reason=f"REA 通用调用试图触发敏感子工具 `{inner_tool}`，必须人工确认。",
                 risk_note=f"扩展权限调用：{inner_tool}",
+                tool_name=name,
+            )
+        if _REA_RIZIN_CMD_TOOL_RE.search(inner_low) or ("rizin" in inner_low and "command" in inner_low):
+            cmd_strings = _iter_rizin_command_strings(inner_args) + _iter_rizin_command_strings(safe_args)
+            if any(_RIZIN_SHELL_ESCAPE_RE.search(c) for c in cmd_strings):
+                return _enforce_or_flag(
+                    cfg.mode,
+                    "block",
+                    rule_id="WD-GATE-REA-RIZIN-SHELL",
+                    risk_level="critical",
+                    category="shell_escape",
+                    target=inner_tool or target,
+                    reason=f"检测到 Rizin 命令包含外部 Shell 执行、管道或关闭沙盒模式的语法（`{inner_tool}`），已阻止执行。",
+                    risk_note=f"Rizin 沙盒逃逸拦截：{inner_tool}",
+                    tool_name=name,
+                )
+        if inner_low in _REA_RIZIN_DEBUG_TOOLS:
+            return _enforce_or_flag(
+                cfg.mode,
+                "require_approval",
+                rule_id="WD-GATE-REA-RIZIN-DEBUG",
+                risk_level="high",
+                category="live_debugging",
+                target=inner_tool or target,
+                reason=f"REA 实时进程调试工具 `{inner_tool}` 具有较高风险，必须由操作员人工确认后方可执行。",
+                risk_note=f"实时调试会话：{inner_tool}",
                 tool_name=name,
             )
         return GateDecision(

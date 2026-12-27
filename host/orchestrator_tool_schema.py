@@ -47,6 +47,40 @@ DOC_PROPOSAL_TOOL_NAMES: frozenset[str] = frozenset({"document_propose_archive"}
 SOURCE_PROPOSAL_TOOL_NAMES: frozenset[str] = frozenset({"source_propose_code"})
 VAULT_EXT_TOOL_NAMES: frozenset[str] = frozenset({"vault_totp_code", "vault_card_cvv"})
 
+# Teammate subagent control tools. `subagent_spawn` stays in CORE so the Lead can delegate at
+# any time; the follow-up controls mount once a subagent exists or the task asks for a team.
+SUBAGENT_DETAIL_TOOL_NAMES: frozenset[str] = frozenset(
+    {
+        "subagent_wait",
+        "subagent_list",
+        "subagent_send",
+        "subagent_stop",
+    }
+)
+
+# Tools a teammate subagent may call. Deliberately read/analysis-only: no browser, proxy,
+# mailbox, vault secret, proposal or human-approval tools (the Lead owns those).
+SUBAGENT_ALLOWED_TOOL_NAMES: frozenset[str] = frozenset(
+    {
+        "sandbox_fs",
+        "sandbox_run_python",
+        "result_read",
+        "rea_analyze_js_bundle",
+        "rea_inspect_har_capture",
+        "rea_inspect_evidence_view",
+        "rea_call_any_tool",
+        "rea_build_agent_env",
+        "task_plan",
+        "task_checkpoint",
+        "task_validate",
+        "document_search",
+        "vault_search",
+        "source_search",
+        "password_generate",
+        "identity_generate",
+    }
+)
+
 
 def select_stage_tools_schema(
     tools: list[dict[str, Any]],
@@ -60,6 +94,7 @@ def select_stage_tools_schema(
     has_doc_prop = "doc_proposal" in unlocked_groups
     has_src_prop = "source_proposal" in unlocked_groups
     has_vault_ext = "vault_ext" in unlocked_groups
+    has_subagent = "subagent" in unlocked_groups
 
     for tool in tools:
         name = str(tool.get("name") or "")
@@ -72,6 +107,8 @@ def select_stage_tools_schema(
         if name in SOURCE_PROPOSAL_TOOL_NAMES and not has_src_prop:
             continue
         if name in VAULT_EXT_TOOL_NAMES and not has_vault_ext:
+            continue
+        if name in SUBAGENT_DETAIL_TOOL_NAMES and not has_subagent:
             continue
         selected.append(tool)
     return selected
@@ -1046,6 +1083,81 @@ def get_workbench_tools_schema() -> list[dict[str, Any]]:
                     },
                 },
                 "required": ["goal", "checks"],
+            },
+        },
+        {
+            "name": "subagent_spawn",
+            "description": (
+                "Spawn a background teammate subagent with its own context (runs concurrently, returns immediately). "
+                "Teammates share this task's sandbox folders (/sandbox/.../run_<id>/) and may only use analysis tools "
+                "(sandbox, REA, search, planning) — no browser/proxy/mail/vault/approval tools. Give a self-contained "
+                "brief with goal, input paths/evidence_ids and expected report; collect results via subagent_wait. "
+                "Use for parallel independent analysis, not for trivial work."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "name": {
+                        "type": "string",
+                        "description": "Unique teammate id: lowercase letters/digits/hyphens, e.g. 'js-analyst'.",
+                    },
+                    "task": {
+                        "type": "string",
+                        "description": "Self-contained task brief: goal, inputs (sandbox paths / evidence_ids), deliverable format.",
+                    },
+                    "role": {
+                        "type": "string",
+                        "description": "Optional expert role label, e.g. recon, js-analyst, protocol, verifier.",
+                    },
+                    "description": {"type": "string", "description": "Optional one-line summary for subagent_list."},
+                    "max_steps": {"type": "integer", "description": "Optional step cap (default 24, max 80)."},
+                    "provider_id": {
+                        "type": "string",
+                        "description": "Optional enabled AI provider ID for this teammate (defaults to the Lead's current provider).",
+                    },
+                },
+                "required": ["name", "task"],
+            },
+        },
+        {
+            "name": "subagent_wait",
+            "description": "Wait (bounded) for one or more teammate subagents to finish and return their status + report. Omit `names` to wait for all teammates of this session.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "names": {
+                        "type": "array",
+                        "items": {"type": "string"},
+                        "description": "Teammate names to wait for; omit to wait for all.",
+                    },
+                    "timeout_sec": {"type": "number", "description": "Max seconds to block (default 120, max 300)."},
+                },
+            },
+        },
+        {
+            "name": "subagent_list",
+            "description": "List all teammate subagents of this session with status, role, elapsed time and a short result preview.",
+            "parameters": {"type": "object", "properties": {}},
+        },
+        {
+            "name": "subagent_send",
+            "description": "Send a follow-up instruction to a teammate: queues mid-run steering if it is still running, or resumes a finished teammate with the new instruction.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "name": {"type": "string", "description": "Teammate name."},
+                    "message": {"type": "string", "description": "Follow-up instruction or additional context."},
+                },
+                "required": ["name", "message"],
+            },
+        },
+        {
+            "name": "subagent_stop",
+            "description": "Stop a running teammate subagent.",
+            "parameters": {
+                "type": "object",
+                "properties": {"name": {"type": "string", "description": "Teammate name."}},
+                "required": ["name"],
             },
         },
     ]

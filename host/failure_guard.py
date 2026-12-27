@@ -60,6 +60,8 @@ def error_class(result: Any) -> str:
         if result.get("is_error") is True:
             return "rea_error"
         if result.get("timed_out") is True:
+            if result.get("ok") is True and ("running" in result or isinstance(result.get("agents"), list)):
+                return ""
             return "timeout"
         exit_code = result.get("exit_code")
         if isinstance(exit_code, int) and not isinstance(exit_code, bool) and exit_code != 0:
@@ -195,7 +197,17 @@ class RepeatFailureGuard:
         """
         args_dict = arguments if isinstance(arguments, dict) else {}
         fp = fingerprint(tool, arguments)
-        kind = error_class(result)
+        kind = (
+            ""
+            if (
+                tool == "subagent_wait"
+                and isinstance(result, dict)
+                and result.get("ok") is True
+                and not result.get("error")
+                and not result.get("aborted")
+            )
+            else error_class(result)
+        )
         if not kind:
             self._records.pop(fp, None)
             self._suppressed.pop(fp, None)

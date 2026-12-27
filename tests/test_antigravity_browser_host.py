@@ -1340,7 +1340,7 @@ def test_p2_1_p2_2_browser_action_ephemeral_cvv_scrub_and_event_hub_backpressure
     ev = emitted[0]
     assert ev["kind"] == "browser_action"
     assert ev["run_id"] == run.run_id
-    dumped = json.dumps(ev, ensure_ascii=False)
+    dumped = json.dumps({k: v for k, v in ev.items() if k != "ts"}, ensure_ascii=False)
     assert "842" not in dumped
 
     # EventHub backpressure: active=True is droppable, active=False is non-droppable/reliable

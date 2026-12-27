@@ -328,6 +328,23 @@
     }
   }
 
+  function buildDemoReaToolsComponents(arch) {
+    const items = [
+      { id: "jdk", name: "Temurin JDK 25", version: "25", installed: false, size_bytes: 0, error: "" },
+    ];
+    if (arch === "x64") {
+      items.push({ id: "ghidra", name: "Ghidra", version: "12.2", installed: false, size_bytes: 0, error: "" });
+    }
+    items.push(
+      { id: "jadx-mcp", name: "jadx-headless-mcp", version: "0.8.0", installed: false, size_bytes: 0, error: "" },
+      { id: "apktool", name: "Apktool", version: "3.0.3", installed: false, size_bytes: 0, error: "" }
+    );
+    if (arch === "x64") {
+      items.push({ id: "rizin", name: "Rizin", version: "0.9.1", installed: false, size_bytes: 0, error: "" });
+    }
+    return items;
+  }
+
   const rtState = {
     app: {
       name: "jinghong",
@@ -388,6 +405,19 @@
       installed_at: NOW - 86400 * 6,
       last_checked_at: NOW - 200,
       mode: "",
+    },
+    reaTools: {
+      enabled: false,
+      phase: "idle",
+      running: false,
+      progress: 0,
+      message: "",
+      installed: false,
+      arch: "arm64",
+      size_bytes: 0,
+      installed_at: 0,
+      components: buildDemoReaToolsComponents("arm64"),
+      log: [],
     },
   };
 
@@ -2320,6 +2350,22 @@
     }
     if (route === "/api/system/rea/install" || route === "/api/system/rea/repair") {
       return jsonResponse({ ...clone(rtState.rea), running: false, message: "演示环境不会真正安装运行时。" });
+    }
+    if (route === "/api/system/rea/tools/status") return jsonResponse(clone(rtState.reaTools));
+    if (route === "/api/system/rea/tools/enable" || route === "/api/system/rea/tools/repair") {
+      return jsonResponse({
+        ...clone(rtState.reaTools),
+        running: false,
+        message: "演示环境不会真正下载扩展分析工具。",
+      });
+    }
+    if (route === "/api/system/rea/tools/disable") {
+      return jsonResponse({
+        ...clone(rtState.reaTools),
+        enabled: false,
+        running: false,
+        message: "演示环境已保持关闭（未修改本地文件）。",
+      });
     }
     if (route === "/api/system/runtimes/check-updates") {
       return jsonResponse({ app: clone(rtState.app), camoucat: clone(rtState.camoucat), rea: clone(rtState.rea) });

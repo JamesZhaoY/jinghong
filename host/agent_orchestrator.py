@@ -101,38 +101,6 @@ from .orchestrator_tool_schema import (
 )
 from .state_common import _protect_hitl_history
 from .workflow_batch import run_parameterized_batch
-
-_BROWSER_STAGE_INTENT_RE = re.compile(
-    r"(?:浏览器|网页|页面|点击|截图|登录页|注册页|滑块|验证码|抓包|元素|标签页|弹窗|视口"
-    r"|camoucat|novnc|browser|webpage|screenshot|captcha|turnstile|recaptcha|hcaptcha|iframe|gui|dom)",
-    re.IGNORECASE,
-)
-_REA_STAGE_INTENT_RE = re.compile(
-    r"(?:逆向|签名|加密|混淆|解混淆|抓包|协议分析|反编译|前端包|源码分析"
-    r"|\.har\b|\.wasm\b|web_bundle|bundle|webpack|sourcemap|ast\b|reverse|deobfuscat|rea\b)",
-    re.IGNORECASE,
-)
-_VAULT_EXT_INTENT_RE = re.compile(
-    r"(?:保险库|密钥|凭据|动态码|二步验证|两步验证|银行卡|信用卡|安全码|支付"
-    r"|2fa|totp|otpauth|cvv|cvc|vault|credit\s*card|bank\s*card)",
-    re.IGNORECASE,
-)
-_SENSITIVE_TYPE_TARGET_RE = re.compile(
-    r"(?i)(?:pass|secret|token|key|2fa|totp|code|card|auth|security[-_\s]?code|"
-    r"(?<![a-z])(?:pwd|otp|pin|cvv|cvc|csc|pan)(?![a-z])|密码|验证码|安全码|卡号|银行卡)"
-)
-_IMAGE_B64_CACHE_MAX_ITEMS = 32
-_IMAGE_B64_CACHE_MAX_BYTES = 32 * 1024 * 1024
-_PHASE_EXPLORATION_TOOLS = frozenset(
-    {
-        "rea_inspect_evidence_view",
-        "rea_analyze_js_bundle",
-        "rea_inspect_har_capture",
-        "rea_call_any_tool",
-        "result_read",
-        "browser_search_network",
-    }
-)
 from .task_policy import TaskOptions, check_references, permits, policy_context, resolve_options
 from .orchestrator_models import (
     _INTERNAL_PROMPT_RE,
@@ -174,10 +142,126 @@ from .orchestrator_models import (
 )
 from .orchestrator_browser import BrowserPreviewMixin
 from .orchestrator_captcha import CaptchaMixin
+from .orchestrator_subagents import SubagentMixin
 from .orchestrator_watchdog import WatchdogContextMixin
 
+_BROWSER_STAGE_INTENT_RE = re.compile(
+    r"(?:浏览器|网页|页面|点击|截图|登录页|注册页|滑块|验证码|抓包|元素|标签页|弹窗|视口"
+    r"|camoucat|novnc|browser|webpage|screenshot|captcha|turnstile|recaptcha|hcaptcha|iframe|gui|dom)",
+    re.IGNORECASE,
+)
+_REA_STAGE_INTENT_RE = re.compile(
+    r"(?:逆向|签名|加密|混淆|解混淆|抓包|协议分析|反编译|前端包|源码分析"
+    r"|\.har\b|\.wasm\b|web_bundle|bundle|webpack|sourcemap|ast\b|reverse|deobfuscat|rea\b)",
+    re.IGNORECASE,
+)
+_VAULT_EXT_INTENT_RE = re.compile(
+    r"(?:保险库|密钥|凭据|动态码|二步验证|两步验证|银行卡|信用卡|安全码|支付"
+    r"|2fa|totp|otpauth|cvv|cvc|vault|credit\s*card|bank\s*card)",
+    re.IGNORECASE,
+)
+_SUBAGENT_STAGE_INTENT_RE = re.compile(
+    r"(?:子代理|子任务|子智能体|代理团队|智能体团队|团队|分工|并行|并发|多线程|多路"
+    r"|sub-?agent|teammate|multi-?agent|delegate|parallel|team)",
+    re.IGNORECASE,
+)
+_SENSITIVE_TYPE_TARGET_RE = re.compile(
+    r"(?i)(?:pass|secret|token|key|2fa|totp|code|card|auth|security[-_\s]?code|"
+    r"(?<![a-z])(?:pwd|otp|pin|cvv|cvc|csc|pan)(?![a-z])|密码|验证码|安全码|卡号|银行卡)"
+)
+_IMAGE_B64_CACHE_MAX_ITEMS = 32
+_IMAGE_B64_CACHE_MAX_BYTES = 32 * 1024 * 1024
+_PHASE_EXPLORATION_TOOLS = frozenset(
+    {
+        "rea_inspect_evidence_view",
+        "rea_analyze_js_bundle",
+        "rea_inspect_har_capture",
+        "rea_call_any_tool",
+        "result_read",
+        "browser_search_network",
+    }
+)
 
-class AgentOrchestrator(BrowserPreviewMixin, CaptchaMixin, WatchdogContextMixin):
+_SUBAGENT_MUTATING_FS_ACTIONS = frozenset(
+    {
+        "write",
+        "append",
+        "create",
+        "edit",
+        "replace",
+        "overwrite",
+        "save",
+        "delete",
+        "remove",
+        "rm",
+        "mkdir",
+        "move",
+        "rename",
+    }
+)
+
+
+def _is_allowed_subagent_write_path(
+    raw_path: Any,
+    *,
+    subagent_name: str,
+    sandbox_scope_id: str,
+    allow_dir_itself: bool = False,
+) -> bool:
+    """Enforce that a teammate's mutating sandbox_fs target stays strictly inside `sub_<name>/`."""
+    sname = (subagent_name or "").strip().lower()
+    if not sname:
+        return False
+    raw = str(raw_path or "").strip().replace("\\", "/")
+    if not raw or "\x00" in raw:
+        return False
+    raw_parts = [seg for seg in raw.split("/") if seg and seg != "."]
+    if any(seg == ".." for seg in raw_parts):
+        return False
+    if raw.startswith("/"):
+        if not raw.startswith("/sandbox/"):
+            return False
+        raw = raw[len("/sandbox/") :]
+    parts = [seg for seg in raw.split("/") if seg and seg != "."]
+    if not parts:
+        return False
+    if parts[0] in ("workspace", "artifacts"):
+        return False
+    scope_dir = sandbox_scope_id if sandbox_scope_id.startswith("run_") else f"run_{sandbox_scope_id}"
+    while parts and parts[0] == "tmp":
+        parts = parts[1:]
+    if parts and parts[0].startswith("run_"):
+        if parts[0] != scope_dir:
+            return False
+        while parts and parts[0] == scope_dir:
+            parts = parts[1:]
+    expected_dir = f"sub_{sname}"
+    min_depth = 1 if allow_dir_itself else 2
+    return len(parts) >= min_depth and parts[0] == expected_dir
+
+
+def _subagent_evidence_id_visible(run: ActiveRunState, evidence_id: str) -> bool:
+    """Return True if `evidence_id` was passed to or produced during this subagent's own conversation."""
+    eid = (evidence_id or "").strip()
+    if not eid:
+        return False
+    for msg in run.messages:
+        if not isinstance(msg, dict):
+            continue
+        content = msg.get("content")
+        if isinstance(content, str):
+            if eid in content:
+                return True
+        elif isinstance(content, list):
+            for block in content:
+                if isinstance(block, dict) and eid in str(block.get("text") or ""):
+                    return True
+                if isinstance(block, str) and eid in block:
+                    return True
+    return False
+
+
+class AgentOrchestrator(BrowserPreviewMixin, CaptchaMixin, SubagentMixin, WatchdogContextMixin):
     """Drives multi-step AI workflows across Camoucat, Multi-Protocol Proxy Pool, Built-in Mailboxes, REA, and Sandbox."""
 
     def __init__(
@@ -345,6 +429,101 @@ class AgentOrchestrator(BrowserPreviewMixin, CaptchaMixin, WatchdogContextMixin)
         origin_path = self._url_origin_path(raw_url)
         return self._sanitize_for_external(origin_path or str(raw_url or "").strip(), run, limit=90)
 
+    def _collect_cvv_pairs_for_run(self, run: ActiveRunState) -> list[tuple[str, str]]:
+        """Collect in-memory browser session CVV scrubbers for `run` (plus Lead parent for subagents)."""
+        target_rids = [run.run_id]
+        if getattr(run, "is_subagent", False) and getattr(run, "parent_run_id", ""):
+            if run.parent_run_id not in target_rids:
+                target_rids.append(run.parent_run_id)
+        out: list[tuple[str, str]] = []
+        seen: set[tuple[str, str]] = set()
+        for store_map in (
+            getattr(self, "_browser_session_cvvs", None),
+            getattr(self, "_browser_cvv_scrubbers", None),
+        ):
+            if not isinstance(store_map, dict):
+                continue
+            for (rid, _bid), pairs in list(store_map.items()):
+                if rid not in target_rids or not isinstance(pairs, list):
+                    continue
+                for pair in pairs:
+                    if isinstance(pair, tuple) and len(pair) == 2 and pair[1] and pair not in seen:
+                        seen.add(pair)
+                        out.append(pair)
+        return out
+
+    def _collect_redaction_pairs(self, run: ActiveRunState, *, include_mail_otp: bool = False) -> list[tuple[str, str]]:
+        out = super()._collect_redaction_pairs(run, include_mail_otp=include_mail_otp)
+        if not (getattr(run, "is_subagent", False) and getattr(run, "parent_run_id", "")):
+            return out
+        parent = self.active_runs.get(run.parent_run_id)
+        if parent is None:
+            return out
+        seen: set[tuple[str, str]] = set(out)
+
+        def _add(entry_id: str, secret: str) -> None:
+            if not secret:
+                return
+            key = (entry_id, secret)
+            if key not in seen:
+                seen.add(key)
+                out.append(key)
+
+        for entry_id, secret in parent.seen_vault_secrets.items():
+            _add(entry_id, secret)
+        for grant in parent.vault_handles.values():
+            if grant.redact and grant.secret:
+                _add(grant.entry_id, grant.secret)
+        for k, v in (getattr(parent, "watchdog_runtime_secrets", None) or {}).items():
+            if not v:
+                continue
+            sk = str(k)
+            if not include_mail_otp and sk.startswith(("mail_code:", "mail_token:")):
+                continue
+            _add(sk, str(v))
+        return out
+
+    def _prepare_watchdog_scope(self, run: ActiveRunState) -> Any:
+        if getattr(run, "is_subagent", False) and getattr(run, "parent_run_id", ""):
+            parent = self.active_runs.get(run.parent_run_id)
+            if parent is not None:
+                self._snapshot_parent_secrets_to_child(parent, run)
+        return super()._prepare_watchdog_scope(run)
+
+    def _read_sandbox_script_for_gate(self, run_id: str, script_path: str) -> str:
+        """Read a sandbox script inside `run_id`'s task folders (matching sandbox `run_<id>` layout too)."""
+        text = super()._read_sandbox_script_for_gate(run_id, script_path)
+        if text:
+            return text
+        clean = str(script_path or "").strip().replace("\\", "/")
+        if not clean or ".." in Path(clean).parts:
+            return ""
+        root = getattr(self.store, "sandbox_root", None)
+        if not root:
+            return ""
+        base_root = Path(root).resolve()
+        scope_dir = run_id if run_id.startswith("run_") else f"run_{run_id}"
+        rel_parts = [p for p in clean.removeprefix("/sandbox/").lstrip("/").split("/") if p and p != "."]
+        while rel_parts and rel_parts[0] in ("tmp", "workspace"):
+            rel_parts = rel_parts[1:]
+        while rel_parts and rel_parts[0] == scope_dir:
+            rel_parts = rel_parts[1:]
+        if not rel_parts:
+            return ""
+        rel = Path(*rel_parts)
+        for bucket in ("tmp", "workspace"):
+            cand = (base_root / bucket / scope_dir / rel).resolve()
+            try:
+                cand.relative_to(base_root)
+            except ValueError:
+                continue
+            if cand.is_file():
+                try:
+                    return cand.read_text(encoding="utf-8", errors="replace")[:65536]
+                except OSError:
+                    return ""
+        return ""
+
     def _collect_redaction_pairs_for_run(self, run: ActiveRunState | None) -> list[tuple[str, str]]:
         if run is not None:
             return self._collect_redaction_pairs(run, include_mail_otp=True)
@@ -378,6 +557,9 @@ class AgentOrchestrator(BrowserPreviewMixin, CaptchaMixin, WatchdogContextMixin)
         status: str = "",
         site: str = "",
     ) -> None:
+        if run is not None and getattr(run, "is_subagent", False):
+            # Teammate subagents have no operator channel; the Lead reports the outcome.
+            return
         sanitize = self._external_sanitizer(run)
         self.notifier.emit(
             event,
@@ -584,19 +766,20 @@ class AgentOrchestrator(BrowserPreviewMixin, CaptchaMixin, WatchdogContextMixin)
             "max_cost_usd": run.budget_limits.max_cost_usd,
         }
         if not usage_reported(usage):
-            self._broadcast(
-                "agent_event",
-                {
-                    "ts": time.time(),
-                    "run_id": run.run_id,
-                    "kind": "usage",
-                    "step": step,
-                    "reported": False,
-                    "context_window": ctx_window,
-                    "context_window_estimated": ctx_estimated,
-                    "totals": dict(totals),
-                },
-            )
+            if not run.is_subagent:
+                self._broadcast(
+                    "agent_event",
+                    {
+                        "ts": time.time(),
+                        "run_id": run.run_id,
+                        "kind": "usage",
+                        "step": step,
+                        "reported": False,
+                        "context_window": ctx_window,
+                        "context_window_estimated": ctx_estimated,
+                        "totals": dict(totals),
+                    },
+                )
             return
         totals["prompt_tokens"] = int(totals.get("prompt_tokens") or 0) + usage["prompt_tokens"]
         totals["completion_tokens"] = int(totals.get("completion_tokens") or 0) + usage["completion_tokens"]
@@ -633,32 +816,41 @@ class AgentOrchestrator(BrowserPreviewMixin, CaptchaMixin, WatchdogContextMixin)
             run.turn_cost_usd = round(run.turn_cost_usd + step_cost, 6)
             run.turn_cost_priced = True
         est_cost = totals.get("estimated_cost_usd")
-        self._broadcast(
-            "agent_event",
-            {
-                "ts": time.time(),
-                "run_id": run.run_id,
-                "kind": "usage",
-                "step": step,
-                "reported": True,
-                "turn": usage,
-                "last_turn_prompt_tokens": ctx_metrics["last_turn_prompt_tokens"],
-                "context_window": ctx_metrics["context_window"],
-                "context_window_estimated": ctx_metrics["context_window_estimated"],
-                "estimated_cost_usd": est_cost,
-                "totals": dict(totals),
-            },
-        )
+        if not run.is_subagent:
+            self._broadcast(
+                "agent_event",
+                {
+                    "ts": time.time(),
+                    "run_id": run.run_id,
+                    "kind": "usage",
+                    "step": step,
+                    "reported": True,
+                    "turn": usage,
+                    "last_turn_prompt_tokens": ctx_metrics["last_turn_prompt_tokens"],
+                    "context_window": ctx_metrics["context_window"],
+                    "context_window_estimated": ctx_metrics["context_window_estimated"],
+                    "estimated_cost_usd": est_cost,
+                    "totals": dict(totals),
+                },
+            )
 
     def _prepare_analysis(self, run: ActiveRunState) -> None:
         run.evidence_context = ""
         if not permits(run, "result_read"):
             run.analysis_mode, run.selected_evidence = "manual", []
             return
+        # Teammates share the Lead's evidence namespace so they can read the artifacts the
+        # Lead retained; a standalone run uses its own run_id.
+        scope_id = run.sandbox_scope_id
         try:
-            mode, selected = self.store.get_run_analysis(run.run_id)
+            mode, selected = self.store.get_run_analysis(scope_id)
             if mode not in ("auto", "index_first", "deep", "manual") or not isinstance(selected, list):
                 raise ValueError("分析配置无效")
+            if getattr(run, "is_subagent", False) and mode == "auto" and not selected:
+                parent = self.active_runs.get(run.parent_run_id)
+                if parent is not None and parent.analysis_mode in ("index_first", "deep", "manual"):
+                    mode = parent.analysis_mode
+                    selected = list(parent.selected_evidence)
         except Exception as exc:
             run.analysis_mode, run.selected_evidence = "manual", []
             run.evidence_context = "分析配置读取失败，本轮禁止读取或关联证据。请提示操作员稍后重试。"
@@ -667,20 +859,20 @@ class AgentOrchestrator(BrowserPreviewMixin, CaptchaMixin, WatchdogContextMixin)
         run.analysis_mode, run.selected_evidence = mode, selected
         try:
             if run.analysis_mode in ("deep", "manual"):
-                rows = [self.evidence_center.get(run.run_id, key) for key in selected]
+                rows = [self.evidence_center.get(scope_id, key) for key in selected]
             else:
-                rows = self.evidence_center.list(run.run_id, limit=12)["items"]
+                rows = self.evidence_center.list(scope_id, limit=12)["items"]
                 latest = next((str(msg.get("content", "")) for msg in reversed(run.messages)
                                if msg.get("role") == "user"), "")
                 cited = list(dict.fromkeys(re.findall(r"\[证据:(ev_[a-zA-Z0-9]{8,40})\]", latest)))[:6]
                 if cited:
-                    rows = [self.evidence_center.get(run.run_id, key) for key in cited] + [
+                    rows = [self.evidence_center.get(scope_id, key) for key in cited] + [
                         item for item in rows if item["evidence_id"] not in cited
                     ]
             if not rows and not selected:
                 return
             try:
-                seen = set(self.evidence_memory.hydrate(run.run_id).get("read_ids", []))
+                seen = set(self.evidence_memory.hydrate(scope_id).get("read_ids", []))
             except Exception as exc:
                 log_exception("load_evidence_memory", exc)
                 seen = set()
@@ -759,17 +951,28 @@ class AgentOrchestrator(BrowserPreviewMixin, CaptchaMixin, WatchdogContextMixin)
         )
         dag["last_batch"] = {"step": step_idx, **stats}
 
-    def _fixed_prompt_overhead(self, tools_schema: list[dict[str, Any]] | None) -> int:
-        """Cache token overhead of static SYSTEM_PROMPT + active tool schema set."""
+    def _fixed_prompt_overhead(
+        self,
+        tools_schema: list[dict[str, Any]] | None,
+        *,
+        system_prompt: str = "",
+    ) -> int:
+        """Cache token overhead of static system prompt + active tool schema set."""
         cache = getattr(self, "_fixed_prompt_overhead_cache", None)
         if cache is None:
             cache = {}
             self._fixed_prompt_overhead_cache = cache
-        key = tuple(str(t.get("name") or "") for t in (tools_schema or []) if isinstance(t, dict))
+        eff_prompt = system_prompt or SYSTEM_PROMPT
+        prompt_sig = (
+            "default"
+            if eff_prompt == SYSTEM_PROMPT
+            else hashlib.sha1(eff_prompt.encode("utf-8", errors="ignore")).hexdigest()[:16]
+        )
+        key = (prompt_sig, *(str(t.get("name") or "") for t in (tools_schema or []) if isinstance(t, dict)))
         hit = cache.get(key)
         if hit is not None:
             return hit
-        overhead = estimate_wire_tokens([], system_prompt=SYSTEM_PROMPT, tools=tools_schema)
+        overhead = estimate_wire_tokens([], system_prompt=eff_prompt, tools=tools_schema)
         if len(cache) > 64:
             cache.clear()
         cache[key] = overhead
@@ -855,6 +1058,8 @@ class AgentOrchestrator(BrowserPreviewMixin, CaptchaMixin, WatchdogContextMixin)
         payload: Any,
         call_id: str,
         pairs: list[tuple[str, str]],
+        *,
+        tags: tuple[str, ...] = (),
     ) -> dict[str, Any]:
         kind = {"sandbox": "workspace", "browser": "browser", "protocol": "protocol",
                 "document": "document", "task": "task"}.get(tool.partition("_")[0], "tool")
@@ -863,7 +1068,13 @@ class AgentOrchestrator(BrowserPreviewMixin, CaptchaMixin, WatchdogContextMixin)
                 raise KeyError("任务已删除")
             ref = self.evidence.put(run_id, payload, tool=tool, kind=kind, source_call_id=call_id, secret_pairs=pairs)
             try:
-                self.evidence_center.register(run_id, ref["evidence_id"], source_call_id=call_id, kind=kind)
+                self.evidence_center.register(
+                    run_id,
+                    ref["evidence_id"],
+                    source_call_id=call_id,
+                    kind=kind,
+                    tags=tags or None,
+                )
             except Exception as exc:
                 log_exception("register_evidence", exc)
         return ref
@@ -871,7 +1082,9 @@ class AgentOrchestrator(BrowserPreviewMixin, CaptchaMixin, WatchdogContextMixin)
     def _retain_result(self, run: ActiveRunState, tool: str, payload: Any, call_id: str) -> dict[str, Any]:
         t0 = time.perf_counter()
         pairs = self._collect_redaction_pairs(run, include_mail_otp=True)
-        ref = self._retain_result_worker(run.run_id, lambda: run.deleted, tool, payload, call_id, pairs)
+        scope_id = run.sandbox_scope_id
+        tags = (f"subagent:{run.subagent_name}",) if (run.is_subagent and run.subagent_name) else ()
+        ref = self._retain_result_worker(scope_id, lambda: run.deleted, tool, payload, call_id, pairs, tags=tags)
         self._record_perf_duration(run, "evidence_persist", (time.perf_counter() - t0) * 1000.0)
         return ref
 
@@ -885,14 +1098,17 @@ class AgentOrchestrator(BrowserPreviewMixin, CaptchaMixin, WatchdogContextMixin)
             raise KeyError("任务已删除")
         t0 = time.perf_counter()
         pairs = list(self._collect_redaction_pairs(run, include_mail_otp=True))
+        scope_id = run.sandbox_scope_id
+        tags = (f"subagent:{run.subagent_name}",) if (run.is_subagent and run.subagent_name) else ()
         ref = await asyncio.to_thread(
             self._retain_result_worker,
-            run.run_id,
+            scope_id,
             lambda: run.deleted,
             tool,
             payload,
             call_id,
             pairs,
+            tags=tags,
         )
         self._record_perf_duration(run, "evidence_persist", (time.perf_counter() - t0) * 1000.0)
         return ref
@@ -1582,7 +1798,10 @@ class AgentOrchestrator(BrowserPreviewMixin, CaptchaMixin, WatchdogContextMixin)
                 workflow_plan=run.workflow_plan,
                 checkpoint=run.checkpoint,
             )
-            fixed_overhead = self._fixed_prompt_overhead(tools_schema)
+            fixed_overhead = self._fixed_prompt_overhead(
+                tools_schema,
+                system_prompt=run.system_prompt_override or SYSTEM_PROMPT,
+            )
             pre_msg_tokens = sum(self._estimate_message_tokens_cached(run, m, cacheable=False) for m in pre_wire)
             pre_est_tokens = fixed_overhead + pre_msg_tokens
             pre_est_tokens = self.diagnostics.calibrate(provider, pre_est_tokens)
@@ -1666,7 +1885,9 @@ class AgentOrchestrator(BrowserPreviewMixin, CaptchaMixin, WatchdogContextMixin)
             summary = ""
             used_llm = False
             llm_usage: dict[str, int] = {}
-            with watchdog_scope(wd_scope), self.diagnostics.scope(run.run_id, "compact"):
+            with watchdog_scope(wd_scope), self.diagnostics.scope(
+                run.sandbox_scope_id, "subagent_compact" if run.is_subagent else "compact"
+            ):
                 if util_prov and str(util_prov.get("id") or "") != str((provider or {}).get("id") or ""):
                     util_win, _ = resolve_context_window(
                         str(util_prov.get("model") or ""),
@@ -1773,7 +1994,8 @@ class AgentOrchestrator(BrowserPreviewMixin, CaptchaMixin, WatchdogContextMixin)
                 }
 
             self._record_event(run, "context_compacted", dict(record))
-            self._broadcast("agent_event", usage_ev)
+            if not run.is_subagent:
+                self._broadcast("agent_event", usage_ev)
             if persist_live:
                 self._persist_run(run)
             return {
@@ -1944,6 +2166,9 @@ class AgentOrchestrator(BrowserPreviewMixin, CaptchaMixin, WatchdogContextMixin)
         latest state wins, which keeps an old snapshot from overwriting a newer one.
         """
         if run.deleted:
+            return
+        if getattr(run, "is_subagent", False):
+            # Teammate runs live only in memory and never show up in the session list.
             return
         run.last_persisted_at = time.monotonic()
         if run.persist_inflight:
@@ -2202,6 +2427,11 @@ class AgentOrchestrator(BrowserPreviewMixin, CaptchaMixin, WatchdogContextMixin)
     ) -> dict[str, Any] | None:
         if run.deleted:
             return None
+        if getattr(run, "is_subagent", False):
+            # A teammate's event log stays private to its own context: no WebSocket push,
+            # no SQLite write. The Lead gets `subagent_*` events on its own run instead.
+            persist = False
+            broadcast = False
         if run.event_seq < len(run.events):
             run.event_seq = self._next_event_seq_seed(run.events)
         run.event_seq += 1
@@ -2266,6 +2496,8 @@ class AgentOrchestrator(BrowserPreviewMixin, CaptchaMixin, WatchdogContextMixin)
                 continue
             if run.task is not None and not run.task.done():
                 continue
+            if self._running_subagent_count(parent_run_id=rid) > 0:
+                continue
             if run.persist_inflight or run.persist_dirty or not run.last_persist_ok:
                 continue
             if run.last_persisted_at > cutoff:
@@ -2294,6 +2526,8 @@ class AgentOrchestrator(BrowserPreviewMixin, CaptchaMixin, WatchdogContextMixin)
             run.vault_handles.clear()
             run.seen_vault_secrets.clear()
             run.watchdog_runtime_secrets.clear()
+            self._cancel_subagents_for_parent(rid, reason="parent_finished")
+            self._drop_subagent_registry(rid)
             self.active_runs.pop(rid, None)
             self._manual_compact_locks.pop(rid, None)
             evicted += 1
@@ -3456,7 +3690,8 @@ class AgentOrchestrator(BrowserPreviewMixin, CaptchaMixin, WatchdogContextMixin)
         if merged_refs:
             self._record_event(run, "reference_picked", {"targets": merged_refs})
         combined = "\n\n".join(texts)
-        body = f"[操作员运行中插话纠偏] {combined}"
+        steer_prefix = "[Lead 追加指示]" if getattr(run, "is_subagent", False) else "[操作员运行中插话纠偏]"
+        body = f"{steer_prefix} {combined}"
         if merged_refs:
             lines = [f"- {r.get('kind', 'document')}: {r.get('id', '')}" for r in merged_refs if r.get("id")]
             if lines:
@@ -3477,6 +3712,7 @@ class AgentOrchestrator(BrowserPreviewMixin, CaptchaMixin, WatchdogContextMixin)
         if merged_attachments:
             msg["attachments"] = merged_attachments
         run.messages.append(msg)
+        run.messages_revision += 1
         self._record_event(
             run,
             "steer_applied",
@@ -3632,6 +3868,8 @@ class AgentOrchestrator(BrowserPreviewMixin, CaptchaMixin, WatchdogContextMixin)
         detail: dict[str, Any] | None = None,
     ) -> tuple[bool, str]:
         """Return (allowed, reason). Pauses the run until the operator answers."""
+        if getattr(run, "is_subagent", False):
+            return False, "subagent_denied"
         key = (tool, target)
         # High-sensitivity CVV and watchdog action-gate approvals NEVER skip human
         # confirmation or grant session-wide bypasses.
@@ -3859,6 +4097,14 @@ class AgentOrchestrator(BrowserPreviewMixin, CaptchaMixin, WatchdogContextMixin)
         )
 
         run.status = "stopped"
+        if getattr(run, "is_subagent", False) and stop_code == "user_stopped":
+            s_reason = str(getattr(run, "stop_reason", "") or "")
+            if s_reason in ("parent_finished", "parent_stopped", "parent_deleted", "cancelled_with_parent"):
+                stop_code = "cancelled_with_parent"
+                reason = "主任务已结束或停止，子代理随之取消。"
+            else:
+                stop_code = "stopped_by_lead"
+                reason = "已由 Lead 停止子代理。"
         if not run.stop_emitted:
             run.stop_emitted = True
             self._record_event(
@@ -3882,6 +4128,11 @@ class AgentOrchestrator(BrowserPreviewMixin, CaptchaMixin, WatchdogContextMixin)
             run.reference_decision.set()
             if run.task and not run.task.done():
                 run.task.cancel()
+            # Cascade-stop every teammate subagent of this Lead run.
+            try:
+                await self._stop_subagents_for_run(run_id, reason="parent_stopped", timeout_sec=5.0)
+            except Exception as exc:
+                log_exception("AgentOrchestrator.stop_run: subagents", exc)
 
             sandbox_abort: dict[str, Any] = {}
             if was_running:
@@ -3996,6 +4247,7 @@ class AgentOrchestrator(BrowserPreviewMixin, CaptchaMixin, WatchdogContextMixin)
 
     async def delete_run(self, run_id: str) -> bool:
         run = self.active_runs.pop(run_id, None)
+        was_running = False
         if run:
             was_running = bool(run.task and not run.task.done()) or run.status in ("running", "waiting_for_human")
             run.deleted = True
@@ -4008,6 +4260,11 @@ class AgentOrchestrator(BrowserPreviewMixin, CaptchaMixin, WatchdogContextMixin)
                 run.title_task.cancel()
             if run.persist_retry_task and not run.persist_retry_task.done():
                 run.persist_retry_task.cancel()
+        try:
+            await self._stop_subagents_for_run(run_id, reason="parent_deleted", timeout_sec=5.0)
+        except Exception as exc:
+            log_exception("AgentOrchestrator.delete_run: subagents", exc)
+        if run:
             if run.persist_future is not None and not run.persist_future.done():
                 try:
                     await asyncio.shield(run.persist_future)
@@ -4072,6 +4329,12 @@ class AgentOrchestrator(BrowserPreviewMixin, CaptchaMixin, WatchdogContextMixin)
                 await asyncio.to_thread(purge, run_id)
             except Exception as exc:
                 log_exception("AgentOrchestrator.delete_run: analysis cleanup", exc)
+        for child_id in self._drop_subagent_registry(run_id):
+            for purge in (self.evidence_center.purge_run, self.evidence_memory.clear_run, self.diagnostics.purge_run):
+                try:
+                    await asyncio.to_thread(purge, child_id)
+                except Exception as exc:
+                    log_exception("AgentOrchestrator.delete_run: subagent cleanup", exc)
         try:
             purge_run_chat_uploads(self.store.sandbox_root, run_id)
         except Exception as exc:
@@ -4091,6 +4354,9 @@ class AgentOrchestrator(BrowserPreviewMixin, CaptchaMixin, WatchdogContextMixin)
         (e.g. during rolling/hot updates) cleanly returns 404 and skips cleanup instead of wiping
         the task's persistent `workspace` folder.
         """
+        if getattr(run, "is_subagent", False):
+            # Teammates share the Lead's sandbox scope; never wipe the Lead's tmp/artifacts.
+            return
         try:
             purge_res = await self.docker_mgr.sandbox_rpc(
                 "POST",
@@ -4139,6 +4405,8 @@ class AgentOrchestrator(BrowserPreviewMixin, CaptchaMixin, WatchdogContextMixin)
                 groups.add("vault_ext")
         if "proposal" in (run.permissions or []):
             groups.add("doc_proposal")
+        if not run.is_subagent and self._subagent_records_for(run.run_id):
+            groups.add("subagent")
         if _operator_requested_write(run, "document") and any(
             isinstance(m, dict) and m.get("role") == "user" for m in run.messages
         ):
@@ -4161,6 +4429,8 @@ class AgentOrchestrator(BrowserPreviewMixin, CaptchaMixin, WatchdogContextMixin)
                         groups.add("rea")
                     if "vault_ext" not in groups and _VAULT_EXT_INTENT_RE.search(txt):
                         groups.add("vault_ext")
+                    if "subagent" not in groups and not run.is_subagent and _SUBAGENT_STAGE_INTENT_RE.search(txt):
+                        groups.add("subagent")
             elif role == "assistant":
                 for tc in msg.get("tool_calls") or []:
                     if not isinstance(tc, dict):
@@ -4172,6 +4442,8 @@ class AgentOrchestrator(BrowserPreviewMixin, CaptchaMixin, WatchdogContextMixin)
                         groups.add("rea")
                     if tname in ("vault_search", "vault_reference") or tname in VAULT_EXT_TOOL_NAMES:
                         groups.add("vault_ext")
+                    if tname == "subagent_spawn":
+                        groups.add("subagent")
             elif role == "tool":
                 tname = str(msg.get("name") or "")
                 tcontent = str(msg.get("content") or "")
@@ -4186,6 +4458,8 @@ class AgentOrchestrator(BrowserPreviewMixin, CaptchaMixin, WatchdogContextMixin)
                     groups.add("rea")
                 if tname in ("vault_search", "vault_reference") or tname in VAULT_EXT_TOOL_NAMES:
                     groups.add("vault_ext")
+                if tname == "subagent_spawn":
+                    groups.add("subagent")
 
         selected = select_stage_tools_schema(permitted_tools, unlocked_groups=groups)
         if isinstance(getattr(run, "perf_metrics", None), dict):
@@ -4283,11 +4557,12 @@ class AgentOrchestrator(BrowserPreviewMixin, CaptchaMixin, WatchdogContextMixin)
     async def _agent_loop(self, run: ActiveRunState, *, max_steps: int = 0) -> None:
         if run.task is None:
             run.task = asyncio.current_task()
+        system_prompt = run.system_prompt_override or SYSTEM_PROMPT
         permitted_tools = [tool for tool in get_workbench_tools_schema() if permits(run, tool["name"])]
         sandbox_root = getattr(self.store, "sandbox_root", None)
         if sandbox_root:
             run.workflow_governor.set_artifact_fingerprint_fn(
-                lambda norm_path, _bid="default", _root=sandbox_root, _rid=run.run_id: compute_sandbox_artifact_fingerprint(
+                lambda norm_path, _bid="default", _root=sandbox_root, _rid=run.sandbox_scope_id: compute_sandbox_artifact_fingerprint(
                     _root, norm_path, run_id=_rid, browser_id=_bid
                 )
             )
@@ -4325,6 +4600,8 @@ class AgentOrchestrator(BrowserPreviewMixin, CaptchaMixin, WatchdogContextMixin)
                     run.finishing = True
                     self._drop_pending_steers(run, "budget_exceeded")
                     if not run.stop_requested and not run.deleted:
+                        if not run.is_subagent:
+                            await self._stop_subagents_for_run(run.run_id, reason="parent_finished", timeout_sec=5.0)
                         await self._cleanup_intermediate_files(run)
                     run.status = "stopped"
                     budget_hint = "可输入「继续」再开启一轮预算，或在会话右上角调高预算上限。"
@@ -4412,6 +4689,9 @@ class AgentOrchestrator(BrowserPreviewMixin, CaptchaMixin, WatchdogContextMixin)
                     _delta_chars = 0
                     if run.stop_requested or run.deleted or not merged or not kind:
                         return
+                    if run.is_subagent:
+                        # Teammate deltas are private to the teammate's own context.
+                        return
                     self._broadcast(
                         "agent_event",
                         {
@@ -4488,12 +4768,14 @@ class AgentOrchestrator(BrowserPreviewMixin, CaptchaMixin, WatchdogContextMixin)
                 wire_messages, hydrated_images = await self._hydrate_multimodal_messages_async(llm_base_messages)
                 wd_scope = self._prepare_watchdog_scope(run)
                 llm_call_started_at = time.perf_counter()
-                with watchdog_scope(wd_scope), self.diagnostics.scope(run.run_id, "model", step_idx):
+                with watchdog_scope(wd_scope), self.diagnostics.scope(
+                    run.sandbox_scope_id, "subagent_model" if run.is_subagent else "model", step_idx
+                ):
                     try:
                         try:
                             llm_resp = await self.llm_gw.stream_complete(
                                 call_provider,
-                                system_prompt=SYSTEM_PROMPT,
+                                system_prompt=system_prompt,
                                 messages=wire_messages,
                                 tools=tools_schema,
                                 on_text_delta=_on_text_chunk,
@@ -4504,7 +4786,7 @@ class AgentOrchestrator(BrowserPreviewMixin, CaptchaMixin, WatchdogContextMixin)
                                 fallback_msgs = await self._fallback_multimodal_messages_to_text(llm_base_messages, hydrated_images)
                                 llm_resp = await self.llm_gw.stream_complete(
                                     provider,
-                                    system_prompt=SYSTEM_PROMPT,
+                                    system_prompt=system_prompt,
                                     messages=fallback_msgs,
                                     tools=tools_schema,
                                     on_text_delta=_on_text_chunk,
@@ -4541,7 +4823,7 @@ class AgentOrchestrator(BrowserPreviewMixin, CaptchaMixin, WatchdogContextMixin)
                                 try:
                                     llm_resp = await self.llm_gw.stream_complete(
                                         provider,
-                                        system_prompt=SYSTEM_PROMPT,
+                                        system_prompt=system_prompt,
                                         messages=wire_messages,
                                         tools=tools_schema,
                                         on_text_delta=_on_text_chunk,
@@ -4554,7 +4836,7 @@ class AgentOrchestrator(BrowserPreviewMixin, CaptchaMixin, WatchdogContextMixin)
                                         )
                                         llm_resp = await self.llm_gw.stream_complete(
                                             provider,
-                                            system_prompt=SYSTEM_PROMPT,
+                                            system_prompt=system_prompt,
                                             messages=fallback_msgs,
                                             tools=tools_schema,
                                             on_text_delta=_on_text_chunk,
@@ -4896,6 +5178,8 @@ class AgentOrchestrator(BrowserPreviewMixin, CaptchaMixin, WatchdogContextMixin)
                     # holding `run.task` busy after the UI re-enables the composer.
                     await self._validate_execution(run)
                     if not run.stop_requested and not run.deleted:
+                        if not run.is_subagent:
+                            await self._stop_subagents_for_run(run.run_id, reason="parent_finished", timeout_sec=5.0)
                         await self._cleanup_intermediate_files(run)
                     if run.stop_requested:
                         raise asyncio.CancelledError()
@@ -5087,7 +5371,7 @@ class AgentOrchestrator(BrowserPreviewMixin, CaptchaMixin, WatchdogContextMixin)
                     )
                     if tc_obj.name in ("sandbox_run_python", "workflow_run_batch") and tc_obj.arguments.get("script_path"):
                         disk_text = self._read_sandbox_script_for_gate(
-                            run.run_id,
+                            run.sandbox_scope_id,
                             str(tc_obj.arguments.get("script_path") or ""),
                         )
                         if disk_text:
@@ -5122,6 +5406,33 @@ class AgentOrchestrator(BrowserPreviewMixin, CaptchaMixin, WatchdogContextMixin)
                         )
                         return tc_obj, blocked_res, blocked_ser
                     if gate_decision.decision == "require_approval":
+                        if run.is_subagent:
+                            denied_res = {
+                                "ok": False,
+                                "error": (
+                                    f"该高风险操作需要操作员人工审批（{gate_decision.reason}），"
+                                    "子代理不能在后台等待人工审批；请停止尝试并将该情况汇报给 Lead，由 Lead 在主会话发起审批。"
+                                ),
+                                "error_kind": "watchdog_approval_required",
+                                "rule_id": gate_decision.rule_id,
+                                "retryable": False,
+                            }
+                            denied_ser = json.dumps(denied_res, ensure_ascii=False)
+                            self._record_event(
+                                run,
+                                "tool_end",
+                                {
+                                    "step": step_idx,
+                                    "tool_call_id": tc_obj.id,
+                                    "tool": tc_obj.name,
+                                    "duration_ms": 0,
+                                    "ok": False,
+                                    "error_kind": "watchdog_approval_required",
+                                    "result_preview": denied_ser[:1200],
+                                    "watchdog_rule": gate_decision.rule_id,
+                                },
+                            )
+                            return tc_obj, denied_res, denied_ser
                         approved, approval_scope = await self._authorize_reference(
                             run,
                             f"watchdog:{tc_obj.name}",
@@ -5196,7 +5507,9 @@ class AgentOrchestrator(BrowserPreviewMixin, CaptchaMixin, WatchdogContextMixin)
                             }
                         else:
                             try:
-                                with self.diagnostics.scope(run.run_id, "tool", step_idx):
+                                with self.diagnostics.scope(
+                                    run.sandbox_scope_id, "subagent_tool" if run.is_subagent else "tool", step_idx
+                                ):
                                     t_res = await self._execute_tool(
                                         run, tc_obj.name, tc_obj.arguments, tool_call_id=str(tc_obj.id or "")
                                     )
@@ -5614,6 +5927,16 @@ class AgentOrchestrator(BrowserPreviewMixin, CaptchaMixin, WatchdogContextMixin)
                         )
                     except Exception as exc:
                         log_exception("AgentOrchestrator.mark_run_reserved_usages_unknown", exc)
+                if not run.is_subagent:
+                    # A terminal Lead can no longer consume teammate output; stop any still
+                    # running teammates so no orphan LLM calls keep billing in the background.
+                    if self._running_subagent_count(parent_run_id=run.run_id) > 0:
+                        try:
+                            await self._stop_subagents_for_run(run.run_id, reason="parent_finished", timeout_sec=5.0)
+                        except BaseException as exc:
+                            log_exception("AgentOrchestrator._agent_loop: stop subagents", exc)
+                    else:
+                        self._cancel_subagents_for_parent(run.run_id, reason="parent_finished")
 
     def _select_multimodal_turn_indices(self, messages: list[dict[str, Any]]) -> set[int]:
         """Choose image-bearing user turn indices to hydrate, skipping stale historical turns.
@@ -6073,6 +6396,17 @@ class AgentOrchestrator(BrowserPreviewMixin, CaptchaMixin, WatchdogContextMixin)
     ) -> Any:
         if not permits(run, name):
             return {"ok": False, "error": "当前任务策略禁止此工具", "error_kind": "policy_denied", "retryable": False}
+        # Lead-side teammate subagent tools (never available inside a teammate itself).
+        if name == "subagent_spawn":
+            return await self._tool_subagent_spawn(run, args)
+        if name == "subagent_wait":
+            return await self._tool_subagent_wait(run, args)
+        if name == "subagent_list":
+            return await self._tool_subagent_list(run, args)
+        if name == "subagent_send":
+            return await self._tool_subagent_send(run, args)
+        if name == "subagent_stop":
+            return await self._tool_subagent_stop(run, args)
         had_vault_handle = bool(_find_vault_handles(args))
         args, vault_err, cvv_used_pairs = self._resolve_vault_handles_for_tool(run, name, args)
         if vault_err is not None:
@@ -6094,6 +6428,10 @@ class AgentOrchestrator(BrowserPreviewMixin, CaptchaMixin, WatchdogContextMixin)
             )
         bid = normalize_browser_id(str(args.get("browser_id") or ""))
         sid = make_browser_session_key(run.run_id, bid)
+        # Teammate subagents share the Lead's sandbox/evidence scope so they can read the
+        # artifacts the Lead downloaded; browser/proxy keys still use the run's own id.
+        sandbox_scope_id = run.sandbox_scope_id
+        sandbox_sid = sid if sandbox_scope_id == run.run_id else make_browser_session_key(sandbox_scope_id, bid)
 
         if name == "proxy_allocate_slot":
             slot_id = self.get_slot_id_for_session(sid, run_id=run.run_id)
@@ -7284,7 +7622,7 @@ class AgentOrchestrator(BrowserPreviewMixin, CaptchaMixin, WatchdogContextMixin)
             return await self.docker_mgr.sandbox_rpc(
                 "POST",
                 "rea/call",
-                json_body={"session_id": sid, "tool_name": "analyze_javascript_application", "arguments": rea_args},
+                json_body={"session_id": sandbox_sid, "tool_name": "analyze_javascript_application", "arguments": rea_args},
                 timeout=180.0,
             )
 
@@ -7295,7 +7633,7 @@ class AgentOrchestrator(BrowserPreviewMixin, CaptchaMixin, WatchdogContextMixin)
             return await self.docker_mgr.sandbox_rpc(
                 "POST",
                 "rea/call",
-                json_body={"session_id": sid, "tool_name": "inspect_web_network_capture", "arguments": rea_args},
+                json_body={"session_id": sandbox_sid, "tool_name": "inspect_web_network_capture", "arguments": rea_args},
                 timeout=150.0,
             )
 
@@ -7304,7 +7642,7 @@ class AgentOrchestrator(BrowserPreviewMixin, CaptchaMixin, WatchdogContextMixin)
                 "POST",
                 "rea/call",
                 json_body={
-                    "session_id": sid,
+                    "session_id": sandbox_sid,
                     "tool_name": "inspect_analysis_view",
                     "arguments": {
                         "source": {"kind": "retained-evidence", "evidence_id": args["evidence_id"]},
@@ -7317,7 +7655,7 @@ class AgentOrchestrator(BrowserPreviewMixin, CaptchaMixin, WatchdogContextMixin)
             return await self.docker_mgr.sandbox_rpc(
                 "POST",
                 "rea/call",
-                json_body={"session_id": sid, "tool_name": args["tool_name"], "arguments": args.get("arguments") or {}},
+                json_body={"session_id": sandbox_sid, "tool_name": args["tool_name"], "arguments": args.get("arguments") or {}},
                 timeout=180.0,
             )
 
@@ -7325,17 +7663,51 @@ class AgentOrchestrator(BrowserPreviewMixin, CaptchaMixin, WatchdogContextMixin)
             return await self.docker_mgr.sandbox_rpc(
                 "POST",
                 "rea/environment-build",
-                json_body={"session_id": sid, "har_path": args["har_path"], "output_dir": args["output_dir"]},
+                json_body={"session_id": sandbox_sid, "har_path": args["har_path"], "output_dir": args["output_dir"]},
                 timeout=150.0,
             )
 
         if name == "sandbox_fs":
             act = args["action"]
             p = args["path"]
+            if run.is_subagent:
+                if args.get("persist") is True:
+                    return {
+                        "ok": False,
+                        "error": (
+                            "子代理禁止使用 persist=true 写入持久化工作区；"
+                            f"请将临时文件写入 `sub_{run.subagent_name}/` 并将成果汇报给 Lead。"
+                        ),
+                        "error_kind": "policy_denied",
+                        "retryable": False,
+                    }
+                act_low = str(act or "").strip().lower()
+                if act_low in _SUBAGENT_MUTATING_FS_ACTIONS:
+                    check_paths = [p]
+                    if act_low in ("move", "rename"):
+                        for extra_k in ("dst", "new_path", "target", "dest", "to"):
+                            if extra_k in args and args.get(extra_k) is not None:
+                                check_paths.append(args.get(extra_k))
+                    for candidate_path in check_paths:
+                        if not _is_allowed_subagent_write_path(
+                            candidate_path,
+                            subagent_name=run.subagent_name,
+                            sandbox_scope_id=sandbox_scope_id,
+                            allow_dir_itself=(act_low == "mkdir"),
+                        ):
+                            return {
+                                "ok": False,
+                                "error": (
+                                    f"子代理仅允许在专属目录 `sub_{run.subagent_name}/`（或 `tmp/sub_{run.subagent_name}/`）内写入或修改文件，"
+                                    f"禁止修改 Lead 或其他子代理的文件（拒绝路径：{candidate_path}）。"
+                                ),
+                                "error_kind": "policy_denied",
+                                "retryable": False,
+                            }
             if act == "list":
                 return await self.docker_mgr.sandbox_rpc("GET", "fs/list", params={"path": p})
             if act == "read":
-                read_params: dict[str, Any] = {"path": p, "session_id": sid, "run_id": run.run_id}
+                read_params: dict[str, Any] = {"path": p, "session_id": sandbox_sid, "run_id": sandbox_scope_id}
                 if bid != "default":
                     read_params["browser_id"] = bid
                 return await self.docker_mgr.sandbox_rpc("GET", "fs/read", params=read_params)
@@ -7354,9 +7726,9 @@ class AgentOrchestrator(BrowserPreviewMixin, CaptchaMixin, WatchdogContextMixin)
                 return await self.docker_mgr.sandbox_rpc(
                     "POST", "fs/write", json_body={
                         "path": p, "content": str(args.get("content") or ""),
-                        "session_id": sid, "run_id": run.run_id,
+                        "session_id": sandbox_sid, "run_id": sandbox_scope_id,
                         "browser_id": "" if bid == "default" else bid,
-                        "persist": args.get("persist") is True,
+                        "persist": False if run.is_subagent else (args.get("persist") is True),
                         "append": args.get("append") is True,
                     }
                 )
@@ -7389,6 +7761,10 @@ class AgentOrchestrator(BrowserPreviewMixin, CaptchaMixin, WatchdogContextMixin)
             geo_warning = ""
             if explicit_cc:
                 target_cc = explicit_cc
+            elif run.is_subagent:
+                # Subagents are air-gapped from proxy slots and gateway GeoIP probes.
+                geo_source = "subagent_offline"
+                target_cc = "US"
             else:
                 cur_slot = (
                     run.browser_slots.get(sid)
@@ -7486,11 +7862,21 @@ class AgentOrchestrator(BrowserPreviewMixin, CaptchaMixin, WatchdogContextMixin)
 
         if name == "sandbox_run_python":
             use_px = bool(args.get("use_active_proxy", False))
-            cur_slot = run.proxy_slots.get(sid) or run.browser_slots.get(sid) or run.active_slot
-            px_url = cur_slot.get("proxy_url", "") if use_px else ""
+            if run.is_subagent:
+                if use_px:
+                    return {
+                        "ok": False,
+                        "error": "子代理不支持使用外网代理槽位，请仅执行离线分析，或将需要外网访问的步骤交由 Lead 执行。",
+                        "error_kind": "policy_denied",
+                        "retryable": False,
+                    }
+                px_url = ""
+            else:
+                cur_slot = run.proxy_slots.get(sid) or run.browser_slots.get(sid) or run.active_slot
+                px_url = cur_slot.get("proxy_url", "") if use_px else ""
             py_body: dict[str, Any] = {
-                "session_id": sid,
-                "run_id": run.run_id,
+                "session_id": sandbox_sid,
+                "run_id": sandbox_scope_id,
                 "browser_id": "" if bid == "default" else bid,
                 "code": str(args.get("code") or ""),
                 "script_path": str(args.get("script_path") or ""),
@@ -7511,22 +7897,43 @@ class AgentOrchestrator(BrowserPreviewMixin, CaptchaMixin, WatchdogContextMixin)
         if name == "result_read":
             evidence_id = str(args.get("evidence_id") or "")
             if run.analysis_mode == "manual" and evidence_id not in run.selected_evidence:
-                return {"error": "手动模式只允许读取操作员选择的证据。"}
-            try:
-                page = await asyncio.to_thread(
-                    self.evidence.read,
-                    run.run_id,
-                    evidence_id,
-                    secret_pairs=self._collect_redaction_pairs(run, include_mail_otp=True),
-                    path=str(args.get("path") or ""),
-                    offset=int(args.get("offset") or 0),
-                    limit=max(1, min(8000, int(args.get("limit") or 8000))),
-                )
-            except (KeyError, ValueError) as exc:
-                return {"error": str(exc)}
+                if not (run.is_subagent and _subagent_evidence_id_visible(run, evidence_id)):
+                    return {"error": "手动模式只允许读取操作员选择的证据。"}
+            # Subagent evidence is retained under `sandbox_scope_id` (Lead's run_id) so Lead
+            # and teammates share a single clean namespace; keep legacy child-id fallbacks too.
+            scope_id = run.sandbox_scope_id
+            if run.is_subagent:
+                read_ids = [scope_id] if scope_id == run.run_id else [scope_id, run.run_id]
+            else:
+                read_ids = [run.run_id]
+                for rec in self._subagent_records_for(run.run_id).values():
+                    if rec.run_id and rec.run_id not in read_ids:
+                        read_ids.append(rec.run_id)
+            page: Any = None
+            last_error = ""
+            redaction_pairs = self._collect_redaction_pairs(run, include_mail_otp=True)
+            for rid in read_ids:
+                try:
+                    page = await asyncio.to_thread(
+                        self.evidence.read,
+                        rid,
+                        evidence_id,
+                        secret_pairs=redaction_pairs,
+                        path=str(args.get("path") or ""),
+                        offset=int(args.get("offset") or 0),
+                        limit=max(1, min(8000, int(args.get("limit") or 8000))),
+                    )
+                    break
+                except (KeyError, ValueError) as exc:
+                    last_error = str(exc)
+            if page is None:
+                return {"error": last_error or f"证据不存在：{evidence_id}"}
+            cvv_pairs = self._collect_cvv_pairs_for_run(run)
+            if cvv_pairs:
+                page = _scrub_cvv_values(page, cvv_pairs)
 
             try:
-                await asyncio.to_thread(self.evidence_memory.record, run.run_id, evidence_id, ref_line=evidence_id)
+                await asyncio.to_thread(self.evidence_memory.record, scope_id, evidence_id, ref_line=evidence_id)
             except Exception as exc:
                 log_exception("record_evidence", exc)
             return page
@@ -8592,7 +8999,7 @@ class AgentOrchestrator(BrowserPreviewMixin, CaptchaMixin, WatchdogContextMixin)
                     if run.persist_inflight and not run.deleted:
                         self._persist_run(run)
                     return {"ok": False, "error": persist_err or "无法将工作流计划写入持久化存储。"}
-                if plan_ev is not None:
+                if plan_ev is not None and not run.is_subagent:
                     self._broadcast("agent_event", plan_ev)
                 out_plan: dict[str, Any] = {"ok": True, "plan": plan, "summary": summary, "saved": True}
                 if warnings:
@@ -8672,8 +9079,9 @@ class AgentOrchestrator(BrowserPreviewMixin, CaptchaMixin, WatchdogContextMixin)
                     if run.persist_inflight and not run.deleted:
                         self._persist_run(run)
                     return {"ok": False, "error": persist_err or "无法将检查点写入持久化存储。"}
-                for ev in appended_evs:
-                    self._broadcast("agent_event", ev)
+                if not run.is_subagent:
+                    for ev in appended_evs:
+                        self._broadcast("agent_event", ev)
                 folded_cnt = 0
                 if args.get("fold_exploration", True) is not False:
                     folded_cnt = await self._fold_completed_phase_explorations_async(run)

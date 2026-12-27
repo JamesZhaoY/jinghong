@@ -1,4 +1,5 @@
 import { tr } from "@/i18n";
+import { bilingual } from "@/i18n/locale";
 import { useCallback, useEffect, useRef, useState } from "react";
 import {
   AlertTriangle,
@@ -11,6 +12,7 @@ import {
   RotateCcw,
   Stethoscope,
   Terminal,
+  Trash2,
   Wrench,
 } from "lucide-react";
 import { Button, Pill } from "@/components/ui/primitives";
@@ -30,14 +32,19 @@ import {
   reaAction,
   reaLog,
   reaStatus,
+  reaToolsDisable,
+  reaToolsEnable,
+  reaToolsRepair,
+  reaToolsStatus,
   rollback,
   type AppVersionPayload,
   type ChangelogEntry,
+  type ReaToolsStatus,
   type RuntimeStatus,
 } from "./settingsApi";
 
 type LogTab = "changelog" | "exec";
-type LogSource = "app" | "camoucat" | "rea";
+type LogSource = "app" | "camoucat" | "rea" | "rea_tools";
 
 function RuntimeCard({
   title,
@@ -141,6 +148,7 @@ export function RuntimesTab() {
   const [app, setApp] = useState<AppVersionPayload | null>(null);
   const [cf, setCf] = useState<RuntimeStatus | null>(null);
   const [rea, setRea] = useState<RuntimeStatus | null>(null);
+  const [reaTools, setReaTools] = useState<ReaToolsStatus | null>(null);
   const [reaLogLines, setReaLogLines] = useState<string[]>([]);
   const [logTab, setLogTab] = useState<LogTab>("changelog");
   const [logSource, setLogSource] = useState<LogSource>("app");
@@ -161,15 +169,17 @@ export function RuntimesTab() {
 
   const load = useCallback(async () => {
     try {
-      const [a, c, r] = await Promise.all([
+      const [a, c, r, rt] = await Promise.all([
         appVersion().catch(() => null),
         camoucatStatus().catch(() => null),
         reaStatus().catch(() => null),
+        reaToolsStatus().catch(() => null),
       ]);
       setApp(a);
       setCf(c);
       setRea(r);
-      return { a, c, r };
+      if (rt) setReaTools(rt);
+      return { a, c, r, rt };
     } finally {
       setLoading(false);
     }
@@ -195,7 +205,7 @@ export function RuntimesTab() {
     }
   }, []);
 
-  const anyRunning = Boolean(app?.running || cf?.running || rea?.running);
+  const anyRunning = Boolean(app?.running || cf?.running || rea?.running || reaTools?.running);
 
   useEffect(() => {
     void load().then((res) => {
@@ -234,16 +244,23 @@ export function RuntimesTab() {
   }, [load, anyRunning]);
 
   const openExecLog = useCallback(
-    async (source: LogSource, scroll = true) => {
+    async (source: LogSource, scroll = true, skipFetch = false) => {
       setLogTab("exec");
       setLogSource(source);
-      if (source === "rea") {
+      if (source === "rea" && !skipFetch) {
         try {
           const res = await reaLog();
           setReaLogLines(res.log ?? rea?.log ?? []);
         } catch (err) {
           setReaLogLines(rea?.log ?? []);
           toast(err instanceof Error ? err.message : tr("读取日志失败"), true);
+        }
+      }
+      if (source === "rea_tools" && !skipFetch) {
+        try {
+          setReaTools(await reaToolsStatus());
+        } catch {
+          /* 保留上一次轮询到的状态与日志 */
         }
       }
       if (scroll) {
@@ -351,6 +368,72 @@ export function RuntimesTab() {
     }
   }
 
+  async function toggleReaTools(next: boolean) {
+    if (next) {
+      const ok = await confirm({
+        title: bilingual("安装 REA 扩展分析工具？", "Install REA extended analyzers?"),
+        text: bilingual(
+          "将按需下载当前架构可用的外部分析器到数据卷，不打包进镜像；不需要时可随时移除。",
+          "Downloads external analyzers supported on this architecture into the data volume without bloating the image; you can remove them anytime."
+        ),
+        okText: tr("安装"),
+        tone: "primary",
+      });
+      if (!ok) return;
+      setBusy("rea_tools:toggle");
+      try {
+        const res = await reaToolsEnable();
+        setReaTools(res);
+        toast(res.message || tr("已开始下载扩展分析工具"));
+        void openExecLog("rea_tools", true, true);
+      } catch (err) {
+        toast(err instanceof Error ? err.message : tr("操作失败"), true);
+      } finally {
+        setBusy("");
+      }
+      return;
+    }
+    const isDownloading = Boolean(reaTools?.running);
+    const ok = await confirm({
+      title: isDownloading
+        ? bilingual("取消下载 REA 扩展分析工具？", "Cancel REA extended analyzers download?")
+        : bilingual("移除 REA 扩展分析工具？", "Remove REA extended analyzers?"),
+      text: isDownloading
+        ? bilingual(
+            "将中止当前下载并清理已下载的临时文件，REA 会保持仅使用内置解析器的状态。",
+            "Aborts the active download and cleans up partial files; REA will keep using only its built-in parsers."
+          )
+        : tr("将移除已下载的外部分析器，REA 会回到仅使用内置解析器的状态。"),
+      okText: isDownloading ? bilingual("取消下载", "Cancel download") : bilingual("移除", "Remove"),
+      tone: "danger",
+    });
+    if (!ok) return;
+    setBusy("rea_tools:toggle");
+    try {
+      const res = await reaToolsDisable();
+      setReaTools(res);
+      toast(res.message || tr("已关闭并移除扩展分析工具"));
+    } catch (err) {
+      toast(err instanceof Error ? err.message : tr("操作失败"), true);
+    } finally {
+      setBusy("");
+    }
+  }
+
+  async function repairReaTools() {
+    setBusy("rea_tools:repair");
+    void openExecLog("rea_tools", true, true);
+    try {
+      const res = await reaToolsRepair();
+      setReaTools(res);
+      toast(res.message || tr("已开始重新下载扩展分析工具"));
+    } catch (err) {
+      toast(err instanceof Error ? err.message : tr("操作失败"), true);
+    } finally {
+      setBusy("");
+    }
+  }
+
   const version = app?.current_version ?? "";
   const hasUpdate = app ? Boolean(app.update_available) : sharedUpdate;
   const latest = app?.latest_version || sharedLatest || "";
@@ -358,9 +441,17 @@ export function RuntimesTab() {
   const appLogs = app?.log ?? [];
   const cfLogs = cf?.log ?? [];
   const reaLogs = rea?.log?.length ? rea.log : reaLogLines;
-  const totalExecLogs = appLogs.length + cfLogs.length + reaLogs.length;
+  const reaToolsLogs = reaTools?.log ?? [];
+  const totalExecLogs = appLogs.length + cfLogs.length + reaLogs.length + reaToolsLogs.length;
 
-  const activeExecLines = logSource === "app" ? appLogs : logSource === "camoucat" ? cfLogs : reaLogs;
+  const activeExecLines =
+    logSource === "app"
+      ? appLogs
+      : logSource === "camoucat"
+        ? cfLogs
+        : logSource === "rea_tools"
+          ? reaToolsLogs
+          : reaLogs;
   const activeExecEmpty =
     logSource === "app"
       ? app?.last_update_result?.message ||
@@ -520,6 +611,140 @@ export function RuntimesTab() {
         />
       </div>
 
+      <section className="flex flex-col rounded-[9px] border border-line bg-panel px-3 py-2.5">
+        <header className="flex items-center gap-2">
+          <h3 className="flex-1 text-[12px] font-semibold">{tr("REA 扩展分析工具")}</h3>
+          {reaTools?.running ? (
+            <Pill tone="warn">{tr("下载中")}</Pill>
+          ) : reaTools?.phase === "error" ? (
+            <Pill tone="err">{bilingual("安装异常", "Install error")}</Pill>
+          ) : (
+            <Pill tone={reaTools?.installed ? "ok" : "idle"}>
+              {reaTools?.installed ? tr("已安装") : tr("未安装")}
+            </Pill>
+          )}
+        </header>
+        <p className="mt-1 text-[10.5px] leading-relaxed text-tx3">
+          {bilingual(
+            "按需安装到数据卷的外部分析器（不随镜像打包），不需要时可随时移除。",
+            "Optional external analyzers installed into the data volume on demand (not bundled in the image); removable anytime."
+          )}
+        </p>
+        {reaTools?.running && (
+          <div className="mt-2 h-[3px] overflow-hidden rounded-full bg-accent/15">
+            <div
+              className="h-full rounded-full bg-[image:var(--btn-primary-bg)] transition-[width] duration-300"
+              style={{ width: `${Math.max(0, Math.min(100, reaTools?.progress ?? 0))}%` }}
+            />
+          </div>
+        )}
+        {reaTools?.message ? (
+          <p
+            className={cn(
+              "mt-1.5 text-[10px] leading-relaxed",
+              reaTools.phase === "error" ? "text-danger" : "text-tx2"
+            )}
+          >
+            {reaTools.message}
+          </p>
+        ) : null}
+        {reaTools?.components?.length ? (
+          <div className="mt-2 flex flex-wrap gap-1.5">
+            {reaTools.components.map((c) => (
+              <span
+                key={c.id}
+                title={c.error || undefined}
+                className={cn(
+                  "inline-flex h-[21px] items-center gap-1.5 rounded-md border px-2 text-[10px] font-medium",
+                  c.installed
+                    ? "border-line bg-bg/60 text-tx2"
+                    : c.error
+                      ? "border-danger/30 bg-danger/10 text-danger"
+                      : "border-line bg-bg/40 text-tx3"
+                )}
+              >
+                <span
+                  className={cn(
+                    "h-[5px] w-[5px] rounded-full",
+                    c.installed ? "bg-teal" : c.error ? "bg-danger" : "bg-tx3/45"
+                  )}
+                />
+                {c.name}
+                <span className="font-mono text-[9.5px] text-tx3">{c.version}</span>
+              </span>
+            ))}
+          </div>
+        ) : null}
+        {reaTools?.components?.some((c) => c.error) ? (
+          <ul className="mt-1.5 flex flex-col gap-1 rounded-md border border-danger/25 bg-danger/6 px-2.5 py-1.5 text-[10px] leading-relaxed text-danger">
+            {reaTools.components
+              .filter((c) => c.error)
+              .map((c) => (
+                <li key={c.id} className="break-words">
+                  <span className="font-semibold">{c.name}</span>：{c.error}
+                </li>
+              ))}
+          </ul>
+        ) : null}
+        <div className="mt-auto flex flex-wrap gap-1.5 pt-2">
+          {reaTools?.running ? (
+            <Button
+              size="sm"
+              variant="danger"
+              onClick={() => void toggleReaTools(false)}
+              disabled={busy === "rea_tools:toggle"}
+            >
+              {bilingual("取消下载", "Cancel download")}
+            </Button>
+          ) : !reaTools?.installed && !reaTools?.enabled ? (
+            <Button
+              size="sm"
+              variant="primary"
+              onClick={() => void toggleReaTools(true)}
+              disabled={busy === "rea_tools:toggle" || !reaTools}
+            >
+              <ArrowDownToLine size={12} strokeWidth={1.7} />
+              {tr("安装")}
+            </Button>
+          ) : (
+            <>
+              <Button
+                size="sm"
+                onClick={() => void repairReaTools()}
+                disabled={busy === "rea_tools:repair" || busy === "rea_tools:toggle"}
+              >
+                <Wrench size={12} strokeWidth={1.7} />
+                {tr("修复")}
+              </Button>
+              <Button
+                size="sm"
+                variant="danger"
+                onClick={() => void toggleReaTools(false)}
+                disabled={busy === "rea_tools:toggle" || busy === "rea_tools:repair"}
+              >
+                <Trash2 size={12} strokeWidth={1.7} />
+                {bilingual("移除", "Remove")}
+              </Button>
+            </>
+          )}
+          <Button
+            size="sm"
+            onClick={() => void openExecLog("rea_tools")}
+            className={
+              logTab === "exec" && logSource === "rea_tools"
+                ? "border-accent/45 bg-accent/10 text-accent"
+                : undefined
+            }
+          >
+            <Terminal size={12} strokeWidth={1.7} />
+            {tr("日志")}
+            {reaToolsLogs.length > 0 && (
+              <span className="font-mono text-[9.5px] text-tx3">({reaToolsLogs.length})</span>
+            )}
+          </Button>
+        </div>
+      </section>
+
       {busy === "camoucat:repair" || busy === "rea:repair" ? (
         <p className="flex items-center gap-1.5 text-[10px] text-tx3">
           <Stethoscope size={12} strokeWidth={1.7} />
@@ -580,6 +805,7 @@ export function RuntimesTab() {
                   { id: "app", label: "jinghong", count: appLogs.length, running: appRunning },
                   { id: "camoucat", label: "Camoucat", count: cfLogs.length, running: Boolean(cf?.running) },
                   { id: "rea", label: "REA", count: reaLogs.length, running: Boolean(rea?.running) },
+                  { id: "rea_tools", label: tr("REA 扩展"), count: reaToolsLogs.length, running: Boolean(reaTools?.running) },
                 ] as const
               ).map((src) => (
                 <button
