@@ -17,6 +17,7 @@ export interface ProviderInput {
   output_price_per_1m?: number;
   is_vision?: boolean;
   is_utility?: boolean;
+  is_judge?: boolean;
   reasoning_effort?: string;
   reasoning_efforts?: string[];
   is_default?: boolean;

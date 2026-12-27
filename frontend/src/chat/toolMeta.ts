@@ -26,6 +26,7 @@ const META: Record<string, ToolMeta> = {
   browser_export_artifacts: { glyph: "⤓", get label() { return tr("导出产物"); } },
   browser_wait_for_human: { glyph: "✋", get label() { return tr("等待人工"); } },
   vision_solve_captcha: { glyph: "◎", get label() { return tr("视觉识别验证码"); } },
+  judge_captcha: { glyph: "⚖", get label() { return tr("判断模型决策"); } },
   captcha_driver: { glyph: "⌘", get label() { return tr("验证码驱动"); } },
   captcha_solve_external: { glyph: "❖", get label() { return tr("外部验证码服务"); } },
   mail_lease_address: { glyph: "✉", get label() { return tr("租用邮箱"); } },
@@ -226,6 +227,9 @@ export function describeTool(name: string, rawArgs: unknown): string {
     }
     case "vision_solve_captcha":
       target = str(a.kind ?? a.captcha ?? tr("图像验证"));
+      break;
+    case "judge_captcha":
+      target = str(a.question ?? "").slice(0, 40) || tr("结构化判断");
       break;
     case "captcha_solve_external":
       target = [str(a.kind), str(a.website_url)].filter(Boolean).join(" · ") || tr("外部验证");
@@ -465,6 +469,26 @@ function computeSummary(toolName: string, preview: string): ToolResultSummary {
         ? tr("已执行 {0}/1 步", execCount)
         : tr("已执行 {0}/{1} 步", execCount, str(obj.total_steps)),
     };
+  }
+  if (toolName === "judge_captcha") {
+    if (obj.kind === "tiles" && Array.isArray(obj.tiles)) {
+      const count = obj.tiles.length;
+      return { ok: true, text: count > 0 ? tr("命中 {0} 块图块", count) : tr("未命中图块") };
+    }
+    const ans = obj.answer && typeof obj.answer === "object" ? (obj.answer as Record<string, unknown>) : null;
+    if (ans) {
+      if (typeof ans.choice === "string" && ans.choice.trim()) {
+        return { ok: true, text: tr("判定：{0}", ans.choice.trim()) };
+      }
+      if (typeof ans.value === "boolean") {
+        const prob = typeof ans.probability === "number" && Number.isFinite(ans.probability)
+          ? Math.round(ans.probability * 100)
+          : null;
+        if (prob !== null) {
+          return { ok: true, text: ans.value ? tr("判定：是（{0}%）", prob) : tr("判定：否（{0}%）", prob) };
+        }
+      }
+    }
   }
   if (toolName === "protocol_http_request" && obj.status) return { ok: true, text: `HTTP ${str(obj.status)}` };
   return { ok: true, text: tr("完成") };

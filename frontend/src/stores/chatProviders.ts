@@ -1,5 +1,5 @@
 import { create } from "zustand";
-import { loadProviders, type ProviderRow } from "./providersApi";
+import { filterChatProviders, loadProviders, type ProviderRow } from "./providersApi";
 
 const PROVIDER_KEY = "jh.chat.provider";
 const EFFORT_KEY = "jh.chat.reasoning_effort";
@@ -116,10 +116,13 @@ export const useChatProviders = create<ChatProviders>((set, get) => ({
 }));
 
 export function useSelectedProvider(id?: string) {
-  return useChatProviders(({ providers, preferred }) =>
-    providers.find((provider) => provider.id === id)
-    ?? providers.find((provider) => provider.id === preferred)
-    ?? providers.find((provider) => provider.is_default)
-    ?? providers[0]
-  );
+  return useChatProviders(({ providers, preferred }) => {
+    const chatProviders = filterChatProviders(providers);
+    return (
+      chatProviders.find((provider) => provider.id === id)
+      ?? chatProviders.find((provider) => provider.id === preferred)
+      ?? chatProviders.find((provider) => provider.is_default)
+      ?? chatProviders[0]
+    );
+  });
 }

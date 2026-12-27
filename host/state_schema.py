@@ -23,6 +23,7 @@ def init_host_state_db(conn: sqlite3.Connection) -> None:
             max_tokens INTEGER NOT NULL DEFAULT 8192,
             is_vision INTEGER NOT NULL DEFAULT 0,
             is_utility INTEGER NOT NULL DEFAULT 0,
+            is_judge INTEGER NOT NULL DEFAULT 0,
             is_default INTEGER NOT NULL DEFAULT 0,
             reasoning_effort TEXT NOT NULL DEFAULT '',
             reasoning_efforts_json TEXT NOT NULL DEFAULT '[]',
@@ -443,6 +444,8 @@ def init_host_state_db(conn: sqlite3.Connection) -> None:
         conn.execute("ALTER TABLE ai_providers ADD COLUMN is_vision INTEGER NOT NULL DEFAULT 0")
     if "is_utility" not in prov_cols:
         conn.execute("ALTER TABLE ai_providers ADD COLUMN is_utility INTEGER NOT NULL DEFAULT 0")
+    if "is_judge" not in prov_cols:
+        conn.execute("ALTER TABLE ai_providers ADD COLUMN is_judge INTEGER NOT NULL DEFAULT 0")
     if "context_window" not in prov_cols:
         conn.execute("ALTER TABLE ai_providers ADD COLUMN context_window INTEGER NOT NULL DEFAULT 0")
     if "input_price_per_1m" not in prov_cols:

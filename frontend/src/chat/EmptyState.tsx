@@ -4,12 +4,13 @@ import { bilingual as t } from "@/i18n/locale";
 import { useEffect } from "react";
 import { KeyRound } from "lucide-react";
 import { useChatProviders } from "@/stores/chatProviders";
+import { filterChatProviders } from "@/stores/providersApi";
 import { useUi } from "@/stores/ui";
 
 export function EmptyState({ fill }: { fill: (value: string) => void }) {
   const setView = useUi((s) => s.setView);
   const setSettingsTab = useUi((s) => s.setSettingsTab);
-  const providersCount = useChatProviders((s) => s.providers.length);
+  const providersCount = useChatProviders((s) => filterChatProviders(s.providers).length);
   const providersLoadedAt = useChatProviders((s) => s.loadedAt);
 
   useEffect(() => {

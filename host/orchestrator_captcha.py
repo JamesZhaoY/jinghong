@@ -2,13 +2,22 @@
 
 from __future__ import annotations
 
+import json
+import math
 import re
 import time
 from typing import Any
 
+from .budget import estimate_cost_usd
+from .judge_client import JudgeError, normalize_answer, systemone_complete
 from .log_utils import log_exception
 from .orchestrator_models import ActiveRunState
 from .yescaptcha import YesCaptchaError
+
+
+JUDGE_ROUTE_MIN_CONFIDENCE = 0.6
+JUDGE_TILE_THRESHOLD = 0.5
+JUDGE_TILE_CONFIRM_BELOW = 0.55
 
 
 _SAFE_CALLBACK_NAME_RE = re.compile(r"^[A-Za-z_$][A-Za-z0-9_$]*(?:\.[A-Za-z_$][A-Za-z0-9_$]*){0,3}$")
@@ -157,7 +166,582 @@ def _extract_reusable_applied_state(applied: Any) -> dict[str, Any] | None:
     return merged
 
 
+def _judge_route_questions() -> dict[str, Any]:
+    """System One question asking the judge which path to take for the current challenge."""
+    return {
+        "next_action": {
+            "type": "choice",
+            "instructions": (
+                "You are the decision model for an authorized browser-automation workbench solving "
+                "a human-verification challenge. Choose the single best next action for the "
+                "challenge described in the state."
+            ),
+            "criteria": {
+                "direct": "A simple checkbox/anchor or non-interactive gate that only needs one click; no puzzle to read.",
+                "vision": "A visual grid, image, text, or slider puzzle that must be read from the screenshot and solved locally.",
+                "external": "Local solving is unlikely to succeed; delegate to the configured external captcha service.",
+                "human": "Do not automate this challenge; pause and ask the human operator to take over.",
+            },
+        }
+    }
+
+
+def _judge_tile_questions(tiles: list[dict[str, Any]], instruction: str) -> dict[str, Any]:
+    """One noul question per unselected tile: does this tile satisfy the challenge instruction?"""
+    questions: dict[str, Any] = {}
+    hint = (instruction or "").strip() or "read the challenge instruction from the image"
+    for tile in tiles:
+        if not isinstance(tile, dict):
+            continue
+        idx = int(tile.get("index", -1))
+        if idx < 0 or tile.get("selected"):
+            continue
+        questions[f"tile_{idx}"] = {
+            "type": "noul",
+            "instructions": (
+                f"Does tile {idx} (row {tile.get('row')}, col {tile.get('col')}) satisfy the "
+                f"challenge instruction: {hint}?"
+            ),
+            "criteria": {
+                "true": "This tile contains content that satisfies the challenge instruction.",
+                "false": "This tile does not satisfy the challenge instruction.",
+            },
+        }
+    return questions
+
+
+def _captcha_state_digest(state: dict[str, Any], *, round_no: int) -> str:
+    tiles = state.get("tiles") or []
+    selected = [
+        int(t.get("index", -1))
+        for t in tiles
+        if isinstance(t, dict) and t.get("selected")
+    ]
+    return (
+        f"page_url: {state.get('url') or ''}\n"
+        f"challenge_kind: {state.get('kind') or ''}\n"
+        f"instruction: {state.get('instruction') or ''}\n"
+        f"tile_count: {len(tiles)}\n"
+        f"tiles_selected: {selected}\n"
+        f"checked: {bool(state.get('checked'))}\n"
+        f"response_filled: {bool(state.get('response_filled'))}\n"
+        f"round: {round_no}"
+    )
+
+
+def _parse_json_object(text: str) -> dict[str, Any] | None:
+    raw = (text or "").strip()
+    if not raw:
+        return None
+    if raw.startswith("```"):
+        raw = re.sub(r"^```[A-Za-z0-9_-]*\s*", "", raw)
+        raw = re.sub(r"\s*```$", "", raw)
+    try:
+        val = json.loads(raw)
+        if isinstance(val, dict):
+            return val
+    except Exception:
+        pass
+    start = raw.find("{")
+    end = raw.rfind("}")
+    if start >= 0 and end > start:
+        try:
+            val = json.loads(raw[start : end + 1])
+            if isinstance(val, dict):
+                return val
+        except Exception:
+            return None
+    return None
+
+
+def _sanitize_judge_structure(node: Any, sanitize_str: Any, *, limit: int = 2000) -> Any:
+    """Recursively sanitize both dict keys and string values before sending questions to a judge model."""
+    if isinstance(node, str):
+        return sanitize_str(node, limit)
+    if isinstance(node, dict):
+        return {
+            sanitize_str(str(k), 512): _sanitize_judge_structure(v, sanitize_str, limit=limit)
+            for k, v in node.items()
+        }
+    if isinstance(node, list):
+        return [_sanitize_judge_structure(item, sanitize_str, limit=limit) for item in node]
+    if isinstance(node, tuple):
+        return [_sanitize_judge_structure(item, sanitize_str, limit=limit) for item in node]
+    return node
+
+
 class CaptchaMixin:
+    def _record_judge_usage(
+        self,
+        run: ActiveRunState,
+        raw_usage: Any,
+        *,
+        provider: dict[str, Any] | None = None,
+    ) -> None:
+        """Fold auxiliary judge token/cost usage into run totals without overwriting chat context metrics."""
+        totals = getattr(run, "usage_totals", None)
+        if not isinstance(totals, dict):
+            return
+        usage = raw_usage if isinstance(raw_usage, dict) else {}
+        try:
+            prompt_t = max(0, int(usage.get("prompt_tokens") or usage.get("input_tokens") or 0))
+            comp_t = max(0, int(usage.get("completion_tokens") or usage.get("output_tokens") or 0))
+            cached_t = max(0, int(usage.get("cached_tokens") or usage.get("cache_read_input_tokens") or 0))
+        except (TypeError, ValueError):
+            prompt_t = comp_t = cached_t = 0
+        totals["calls"] = int(totals.get("calls") or 0) + 1
+        if prompt_t <= 0 and comp_t <= 0 and cached_t <= 0:
+            return
+        totals["prompt_tokens"] = int(totals.get("prompt_tokens") or 0) + prompt_t
+        totals["completion_tokens"] = int(totals.get("completion_tokens") or 0) + comp_t
+        totals["cached_tokens"] = int(totals.get("cached_tokens") or 0) + cached_t
+        in_price = float((provider or {}).get("input_price_per_1m") or 0.0)
+        out_price = float((provider or {}).get("output_price_per_1m") or 0.0)
+        step_cost = estimate_cost_usd(
+            prompt_t,
+            comp_t,
+            cached_tokens=cached_t,
+            input_price_per_1m=in_price,
+            output_price_per_1m=out_price,
+        )
+        if step_cost is not None:
+            prev_cost = totals.get("estimated_cost_usd")
+            base_cost = float(prev_cost) if isinstance(prev_cost, (int, float)) and math.isfinite(float(prev_cost)) else 0.0
+            totals["estimated_cost_usd"] = round(base_cost + step_cost, 6)
+            if hasattr(run, "turn_cost_usd"):
+                run.turn_cost_usd = round(float(getattr(run, "turn_cost_usd", 0.0) or 0.0) + step_cost, 6)
+                run.turn_cost_priced = True
+
+    def _judge_provider(self) -> dict[str, Any] | None:
+        """Return the operator-designated judge provider (e.g. Jev / TypeSafe System One)."""
+        getter = getattr(self.store, "get_judge_provider", None)
+        if not callable(getter):
+            return None
+        try:
+            return getter(include_secret=True)
+        except Exception as exc:
+            log_exception("AgentOrchestrator._judge_provider", exc)
+            return None
+
+    async def _judge_ask(
+        self,
+        run: ActiveRunState,
+        provider: dict[str, Any],
+        *,
+        state_text: str,
+        questions: dict[str, Any],
+        image_b64: str = "",
+        image_mime: str = "image/jpeg",
+        timeout: float = 45.0,
+    ) -> dict[str, Any]:
+        """Ask the judge provider a set of System One questions and return normalized answers.
+
+        `typesafe_systemone` providers use the native structured API; any other protocol falls
+        back to the LLM gateway with a strict JSON answer contract so route decisions still work.
+        """
+        sanitize_factory = getattr(self, "_external_sanitizer", None)
+        if callable(sanitize_factory):
+            sanitize_str = sanitize_factory(run)
+            safe_state = sanitize_str(state_text, 4000)
+            safe_questions = _sanitize_judge_structure(questions, sanitize_str, limit=2000)
+        else:
+            safe_state = str(state_text or "")[:4000]
+            safe_questions = questions
+        protocol = str(provider.get("protocol") or "openai_chat").strip().lower()
+        if protocol == "typesafe_systemone":
+            try:
+                gw_sysone = getattr(self.llm_gw, "systemone_complete", None)
+                if callable(gw_sysone):
+                    res = await gw_sysone(
+                        provider,
+                        state=safe_state,
+                        questions=safe_questions,
+                        image_b64=image_b64,
+                        image_mime=image_mime,
+                        timeout=timeout,
+                    )
+                else:
+                    res = await systemone_complete(
+                        provider,
+                        state=safe_state,
+                        questions=safe_questions,
+                        image_b64=image_b64,
+                        image_mime=image_mime,
+                        timeout=timeout,
+                    )
+            except JudgeError as exc:
+                return {"ok": False, "reason": exc.code or "judge_failed", "message": str(exc)[:300]}
+            except Exception as exc:
+                return {"ok": False, "reason": "judge_failed", "message": f"{type(exc).__name__}: {exc}"[:300]}
+            self._record_judge_usage(run, res.get("usage"), provider=provider)
+            res["provider"] = str(provider.get("name") or "")
+            return res
+
+        # Generic fallback: any text/multimodal model answers a strict JSON contract.
+        system_prompt = (
+            "You are the JUDGE model of an authorized browser-automation workbench. "
+            "Answer the questions about the given STATE with strict JSON only — no prose, no code fences. "
+            'Output shape: {"answers": {"<question_name>": {"value": true|false, "confidence": 0..1}}} '
+            '(where confidence 0.0 means pure 50/50 guess and 1.0 means completely certain in your value) '
+            'for noul questions, or {"answers": {"<question_name>": {"choice": "<criteria key>", "confidence": 0..1}}} '
+            "for choice questions. Base every answer only on the state and the criteria."
+        )
+        user_prompt = (
+            f"STATE:\n{safe_state}\n\n"
+            f"QUESTIONS (JSON):\n{json.dumps(safe_questions, ensure_ascii=False)}"
+        )
+        try:
+            if image_b64:
+                # Never silently strip the screenshot on a generic judge model: `is_vision` is a
+                # single-select routing role, not a capability flag. Sending via `vision_complete`
+                # lets multimodal judges inspect the image and fails cleanly on text-only models.
+                resp = await self.llm_gw.vision_complete(
+                    _auxiliary_provider(provider, max_tokens=512),
+                    system_prompt=system_prompt,
+                    user_prompt=user_prompt,
+                    image_b64=image_b64,
+                    image_mime=image_mime,
+                    timeout=timeout,
+                )
+            else:
+                resp = await self.llm_gw.complete(
+                    _auxiliary_provider(provider, max_tokens=512),
+                    system_prompt=system_prompt,
+                    messages=[{"role": "user", "content": user_prompt}],
+                    timeout=timeout,
+                )
+        except Exception as exc:
+            return {"ok": False, "reason": "judge_call_failed", "message": f"{type(exc).__name__}: {exc}"[:300]}
+        resp_usage = getattr(resp, "usage", None)
+        self._record_judge_usage(run, resp_usage, provider=provider)
+        content = str(getattr(resp, "content", "") or "")
+        parsed = _parse_json_object(content)
+        raw_answers = parsed.get("answers") if isinstance(parsed, dict) else None
+        if not isinstance(raw_answers, dict):
+            return {"ok": False, "reason": "unparsable_answer", "raw": content[:300]}
+        answers: dict[str, Any] = {}
+        for name, ans in raw_answers.items():
+            if not isinstance(ans, dict):
+                continue
+            qtype = str((safe_questions.get(name) or {}).get("type") or "").strip().lower()
+            if qtype == "choice":
+                try:
+                    conf = float(ans.get("confidence", 0.0))
+                except (TypeError, ValueError):
+                    conf = 0.0
+                if conf != conf:
+                    conf = 0.0
+                answers[name] = {
+                    "type": "choice",
+                    "choice": str(ans.get("choice") or ""),
+                    "confidence": max(0.0, min(1.0, conf)),
+                    "probabilities": {},
+                }
+                continue
+            if "noul" in ans or "probability" in ans:
+                answers[name] = normalize_answer(
+                    {"type": "noul", "noul": ans.get("noul", ans.get("probability", 0.5))}
+                )
+            elif "value" in ans:
+                val = ans.get("value")
+                if isinstance(val, str):
+                    val = val.strip().lower() in {"true", "yes", "1"}
+                val = bool(val)
+                try:
+                    conf = float(ans.get("confidence", 0.5))
+                except (TypeError, ValueError):
+                    conf = 0.5
+                if conf != conf:
+                    conf = 0.0
+                conf = max(0.0, min(1.0, conf))
+                # Map (boolean decision, certainty in [0, 1]) monotonically around 0.5:
+                # value=True -> [0.5, 1.0]; value=False -> [0.0, 0.49] (never inverted into >=0.5).
+                prob = (0.5 + 0.5 * conf) if val else min(0.49, 0.5 - 0.5 * conf)
+                answers[name] = {
+                    "type": "noul",
+                    "probability": prob,
+                    "value": val,
+                    "confidence": conf,
+                }
+        return {
+            "ok": True,
+            "model": str(getattr(resp, "raw_model", "") or provider.get("model") or ""),
+            "answers": answers,
+            "usage": resp_usage if isinstance(resp_usage, dict) else {},
+            "source": "generic",
+            "provider": str(provider.get("name") or ""),
+        }
+
+    async def _judge_decide_route(
+        self,
+        run: ActiveRunState,
+        provider: dict[str, Any],
+        *,
+        state: dict[str, Any],
+        round_no: int,
+    ) -> dict[str, Any]:
+        """Ask the judge which path to take for the detected challenge."""
+        shot = state.get("shot") or {}
+        res = await self._judge_ask(
+            run,
+            provider,
+            state_text=_captcha_state_digest(state, round_no=round_no),
+            questions=_judge_route_questions(),
+            image_b64=str(shot.get("image_b64") or ""),
+            image_mime=str(shot.get("image_mime") or "image/jpeg"),
+        )
+        if not res.get("ok"):
+            return {"ok": False, "reason": res.get("reason") or "judge_failed", "message": res.get("message") or ""}
+        ans = (res.get("answers") or {}).get("next_action") or {}
+        action = str(ans.get("choice") or "").strip().lower()
+        try:
+            confidence = float(ans.get("confidence") or 0.0)
+        except (TypeError, ValueError):
+            confidence = 0.0
+        base = {
+            "model": res.get("model") or "",
+            "provider": res.get("provider") or "",
+            "source": res.get("source") or "",
+            "confidence": confidence,
+            "action": action,
+            "probabilities": ans.get("probabilities") or {},
+        }
+        if action not in {"direct", "vision", "external", "human"}:
+            return {**base, "ok": False, "reason": "bad_judge_answer"}
+        if confidence < JUDGE_ROUTE_MIN_CONFIDENCE:
+            return {**base, "ok": False, "reason": "low_confidence"}
+        return {**base, "ok": True}
+
+    async def _judge_pick_tiles(
+        self,
+        run: ActiveRunState,
+        provider: dict[str, Any],
+        *,
+        instruction: str,
+        state: dict[str, Any],
+    ) -> dict[str, Any]:
+        """Ask the judge, per unselected tile, whether it matches the challenge instruction."""
+        shot = state.get("shot") or {}
+        image_b64 = str(shot.get("image_b64") or "")
+        if not image_b64:
+            return {"ok": False, "reason": "no_grid_image", "message": "驱动未返回裁切图块截图"}
+        tiles = [t for t in (state.get("tiles") or []) if isinstance(t, dict)]
+        unselected = [t for t in tiles if not t.get("selected")]
+        if not unselected:
+            return {"ok": True, "tiles": [], "none": True, "source": "judge", "probabilities": {}}
+        questions = _judge_tile_questions(unselected, instruction)
+        state_text = (
+            f"Human-verification grid challenge with {len(tiles)} tiles (zero-based indices, row-major). "
+            f"Instruction: {instruction or '(read from the image)'}. "
+            "The attached image shows the grid. For each question, decide whether that unselected "
+            "tile satisfies the instruction."
+        )
+        res = await self._judge_ask(
+            run,
+            provider,
+            state_text=state_text,
+            questions=questions,
+            image_b64=image_b64,
+            image_mime=str(shot.get("image_mime") or "image/jpeg"),
+        )
+        if not res.get("ok"):
+            return {"ok": False, "reason": res.get("reason") or "judge_failed", "message": res.get("message") or ""}
+        answers = res.get("answers") or {}
+        probabilities: dict[int, float] = {}
+        tile_confidences: dict[int, float] = {}
+        missing_tiles: list[int] = []
+        picked: list[int] = []
+        for tile in unselected:
+            idx = int(tile.get("index", -1))
+            ans = answers.get(f"tile_{idx}")
+            if not isinstance(ans, dict) or ans.get("probability") is None:
+                missing_tiles.append(idx)
+                continue
+            try:
+                prob = float(ans["probability"])
+            except (TypeError, ValueError):
+                missing_tiles.append(idx)
+                continue
+            if prob != prob:  # NaN
+                missing_tiles.append(idx)
+                continue
+            prob = max(0.0, min(1.0, prob))
+            probabilities[idx] = prob
+            # Decisiveness confidence matches System One's `noul` formula: abs(prob - 0.5) * 2.
+            tile_confidences[idx] = abs(prob - 0.5) * 2.0
+            if prob >= JUDGE_TILE_THRESHOLD and ans.get("value", True) is not False:
+                picked.append(idx)
+        if missing_tiles:
+            return {
+                "ok": False,
+                "reason": "incomplete_judge_answers",
+                "missing_tiles": missing_tiles,
+                "message": f"判断模型未返回全部图块判定（缺失 {len(missing_tiles)} 块）",
+            }
+        picked.sort()
+        confidence = min(tile_confidences.values()) if tile_confidences else 0.0
+        return {
+            "ok": True,
+            "tiles": picked,
+            "none": not picked,
+            "probabilities": probabilities,
+            "confidence": max(0.0, min(1.0, confidence)),
+            "source": "judge",
+            "model": res.get("model") or "",
+            "provider": res.get("provider") or "",
+        }
+
+    async def _judge_captcha(
+        self, run: ActiveRunState, sid: str, args: dict[str, Any]
+    ) -> dict[str, Any]:
+        """Standalone judge tool: structured decision about the current page / challenge."""
+        provider = self._judge_provider()
+        if not provider:
+            return {
+                "ok": False,
+                "reason": "no_judge_provider",
+                "message": (
+                    "未配置判断模型。请在系统设置 → 模型配置中将某个供应商设为「判断模型」"
+                    "（如 TypeSafe System One / Jev，或任意支持结构化判定的模型）。"
+                ),
+            }
+        kind = str(args.get("kind") or "yes_no").strip().lower()
+        if kind not in {"yes_no", "choice", "tiles"}:
+            return {"ok": False, "reason": "bad_kind", "message": "kind 只支持 yes_no / choice / tiles"}
+        question = str(args.get("question") or "").strip()
+        if not question:
+            return {"ok": False, "reason": "missing_question", "message": "question 不能为空"}
+
+        if kind == "tiles":
+            try:
+                state = await self.docker_mgr.sandbox_rpc(
+                    "POST",
+                    "browser/captcha-driver",
+                    json_body={"session_id": sid, "action": "probe", "level": 1, "include_shot": True},
+                    timeout=90.0,
+                )
+            except Exception as exc:
+                return {"ok": False, "reason": "driver_error", "message": str(exc)[:300]}
+            picked = await self._judge_pick_tiles(run, provider, instruction=question, state=state)
+            if not picked.get("ok"):
+                return picked
+            return {
+                "ok": True,
+                "kind": "tiles",
+                "question": question,
+                "tiles": picked.get("tiles") or [],
+                "probabilities": picked.get("probabilities") or {},
+                "confidence": picked.get("confidence"),
+                "model": picked.get("model") or provider.get("model"),
+                "provider": provider.get("name") or "",
+                "source": "judge",
+            }
+
+        image_b64 = ""
+        image_mime = "image/jpeg"
+        page_url = ""
+        title = ""
+        if args.get("include_screenshot", True) is not False:
+            try:
+                shot = await self.docker_mgr.sandbox_rpc(
+                    "GET",
+                    "browser/screenshot",
+                    params={"session_id": sid, "full_page": "false", "quality": 72},
+                )
+            except Exception as exc:
+                return {"ok": False, "reason": "capture_failed", "message": str(exc)[:300]}
+            image_b64 = str(shot.get("image_b64") or "")
+            image_mime = str(shot.get("image_mime") or "image/jpeg")
+            page_url = str(shot.get("url") or "")
+            title = str(shot.get("title") or "")
+        valid_options: list[str] = []
+        if kind == "choice":
+            raw_options = args.get("options")
+            raw_clean = (
+                [str(o).strip() for o in raw_options if str(o).strip()]
+                if isinstance(raw_options, list)
+                else []
+            )
+            sanitize_factory = getattr(self, "_external_sanitizer", None)
+            sanitize_str = sanitize_factory(run) if callable(sanitize_factory) else None
+            seen_opts: set[str] = set()
+            for opt in raw_clean:
+                clean_opt = sanitize_str(opt, 512) if callable(sanitize_str) else opt
+                if clean_opt and clean_opt not in seen_opts:
+                    seen_opts.add(clean_opt)
+                    valid_options.append(clean_opt)
+            if len(valid_options) < 2:
+                return {"ok": False, "reason": "bad_options", "message": "kind='choice' 需要至少 2 个有效且互异的 options"}
+            questions = {
+                "answer": {
+                    "type": "choice",
+                    "instructions": question,
+                    "criteria": {opt: opt for opt in valid_options},
+                }
+            }
+        else:
+            questions = {
+                "answer": {
+                    "type": "noul",
+                    "instructions": question,
+                    "criteria": {
+                        "true": "Yes — the question/statement is true for this state.",
+                        "false": "No — the question/statement is false for this state.",
+                    },
+                }
+            }
+        state_text = f"Page: {page_url}\nTitle: {title}\n\n{question}"
+        res = await self._judge_ask(
+            run,
+            provider,
+            state_text=state_text,
+            questions=questions,
+            image_b64=image_b64,
+            image_mime=image_mime,
+        )
+        if not res.get("ok"):
+            return res
+        ans = (res.get("answers") or {}).get("answer")
+        if not isinstance(ans, dict) or not ans:
+            return {
+                "ok": False,
+                "reason": "bad_judge_answer",
+                "message": "判断模型未返回有效的 answer 字段",
+                "model": res.get("model") or provider.get("model"),
+                "provider": provider.get("name") or "",
+            }
+        if kind == "choice":
+            chosen = str(ans.get("choice") or "").strip()
+            if chosen not in valid_options:
+                return {
+                    "ok": False,
+                    "reason": "bad_judge_answer",
+                    "answer": ans,
+                    "options": valid_options,
+                    "message": "判断模型返回的选项不在候选列表中",
+                    "model": res.get("model") or provider.get("model"),
+                    "provider": provider.get("name") or "",
+                }
+        elif ans.get("probability") is None:
+            return {
+                "ok": False,
+                "reason": "bad_judge_answer",
+                "answer": ans,
+                "message": "判断模型未返回有效的布尔概率",
+                "model": res.get("model") or provider.get("model"),
+                "provider": provider.get("name") or "",
+            }
+        return {
+            "ok": True,
+            "kind": kind,
+            "question": question,
+            "answer": ans,
+            "answers": res.get("answers") or {},
+            "model": res.get("model") or provider.get("model"),
+            "provider": provider.get("name") or "",
+            "source": res.get("source") or "",
+        }
+
     async def _vision_solve_captcha(
         self, run: ActiveRunState, sid: str, args: dict[str, Any]
     ) -> dict[str, Any]:
@@ -276,6 +860,7 @@ class CaptchaMixin:
         # non-interactive widget) needs only a click, so it must not be blocked by a missing
         # vision model. Only the grid/text paths below require one.
         provider = self.store.get_vision_provider(include_secret=True)
+        judge_provider = self._judge_provider()
         requested_rounds = int(args.get("max_rounds") or 8)
         max_rounds = max(1, min(requested_rounds, 12))
         auto_external = args.get("auto_external", True) is not False
@@ -290,6 +875,8 @@ class CaptchaMixin:
         applied_any = False
         grid_rounds = 0
         cached_state: dict[str, Any] | None = None
+        judge_route_kind = ""
+        judge_route_decision: dict[str, Any] = {}
 
         async def _try_external_fallback(reason: str) -> dict[str, Any] | None:
             nonlocal external_attempted
@@ -431,6 +1018,47 @@ class CaptchaMixin:
             # history said `grid`.
             decision = self._decide_captcha_route(page_url, kind, sitekey=last_sitekey)
             routing = decision
+            # Judge model (e.g. Jev / TypeSafe System One) decides how to handle the challenge
+            # before the local heuristics; low confidence or a judge failure falls back cleanly.
+            judge_action = ""
+            if judge_provider is not None:
+                if judge_route_kind != kind:
+                    judge_route_decision = await self._judge_decide_route(
+                        run, judge_provider, state=state, round_no=round_no
+                    )
+                    judge_route_kind = kind
+                if judge_route_decision.get("ok"):
+                    routing = {**decision, "judge": judge_route_decision}
+                    judge_action = str(judge_route_decision.get("action") or "")
+                    if judge_action == "human":
+                        rounds.append(
+                            {
+                                "round": round_no,
+                                "kind": kind,
+                                "result": "judge_escalate_human",
+                                "judge": judge_route_decision,
+                            }
+                        )
+                        return {
+                            "ok": False,
+                            "solved": False,
+                            "reason": "judge_escalate_human",
+                            "rounds": rounds,
+                            "routing": routing,
+                            "judge": judge_route_decision,
+                            "message": (
+                                f"判断模型（{judge_route_decision.get('model') or 'judge'}）判定该人机验证不适合自动处理"
+                                f"（置信度 {float(judge_route_decision.get('confidence') or 0):.2f}），"
+                                "请调用 browser_wait_for_human 请求人工接管。"
+                            ),
+                        }
+                    if judge_action == "external":
+                        if auto_external and not external_attempted:
+                            fallback = await _try_external_fallback("judge_route_external")
+                            if fallback is not None:
+                                fallback["judge"] = judge_route_decision
+                                return fallback
+                        judge_action = ""
             # Fast-track directly to external token solver when site history shows repeated local failures.
             if (
                 round_no == 1
@@ -442,12 +1070,16 @@ class CaptchaMixin:
                 fallback = await _try_external_fallback("policy_repeated_local_failures")
                 if fallback is not None:
                     return fallback
-            if decision.get("path") == "direct":
+            picked_by = ""
+            direct_kind = kind in {"recaptcha_anchor", "turnstile", "hcaptcha"}
+            if direct_kind and judge_action != "vision" and (
+                decision.get("path") == "direct" or judge_action == "direct"
+            ):
                 click_action = {
                     "recaptcha_anchor": "click_anchor",
                     "turnstile": "click_turnstile",
                     "hcaptcha": "click_hcaptcha",
-                }.get(kind, "click_anchor")
+                }[kind]
                 commands = [{"action": click_action}, {"action": "wait", "ms": 1800}]
                 kind_note = f"fast path: clicked {kind} without vision"
             elif kind == "recaptcha_anchor" or kind in {"hcaptcha", "turnstile"}:
@@ -477,25 +1109,46 @@ class CaptchaMixin:
                         "routing": routing,
                         "message": "宫格动态替换轮次过多仍未收敛，建议改用 captcha_solve_external(kind='recaptcha_v2') 或人工接管。",
                     }
-                if not provider:
-                    fallback = await _try_external_fallback("no_vision_provider")
-                    if fallback is not None:
-                        return fallback
-                    return {
+                instruction = str(state.get("instruction") or "")
+                picked: dict[str, Any]
+                if judge_provider is not None:
+                    picked = await self._judge_pick_tiles(
+                        run, judge_provider, instruction=instruction, state=state
+                    )
+                    picked_by = "judge"
+                    # A low-confidence judge verdict is confirmed by the vision model when available.
+                    if (
+                        picked.get("ok")
+                        and float(picked.get("confidence") or 0.0) < JUDGE_TILE_CONFIRM_BELOW
+                        and provider is not None
+                    ):
+                        vision_picked = await self._vision_pick_tiles(
+                            provider, instruction=instruction, state=state
+                        )
+                        if vision_picked.get("ok"):
+                            picked = vision_picked
+                            picked_by = "vision"
+                    if not picked.get("ok") and provider is not None:
+                        picked = await self._vision_pick_tiles(
+                            provider, instruction=instruction, state=state
+                        )
+                        picked_by = "vision"
+                elif provider is not None:
+                    picked = await self._vision_pick_tiles(
+                        provider, instruction=instruction, state=state
+                    )
+                    picked_by = "vision"
+                else:
+                    picked = {
                         "ok": False,
                         "reason": "no_vision_provider",
-                        "message": "该挑战需要视觉模型判图。请在系统设置中勾选「视觉辅助模型」。",
-                        "rounds": rounds,
-                        "routing": routing,
+                        "message": "未配置视觉辅助模型或判断模型。请在系统设置中勾选「视觉辅助模型」或「判断模型」。",
                     }
-                picked = await self._vision_pick_tiles(
-                    provider, instruction=str(state.get("instruction") or ""), state=state
-                )
                 if not picked.get("ok"):
                     fallback = await _try_external_fallback(str(picked.get("reason") or "vision_failed"))
                     if fallback is not None:
                         return fallback
-                    rounds.append({"round": round_no, "kind": kind, "result": picked})
+                    rounds.append({"round": round_no, "kind": kind, "result": picked, "picked_by": picked_by})
                     self._record_captcha_outcome(page_url, kind, ok=False, sitekey=last_sitekey)
                     return {"ok": False, "reason": picked.get("reason"), "rounds": rounds, "routing": routing}
                 selected_set = {int(t["index"]) for t in tiles if t.get("selected")}
@@ -506,10 +1159,13 @@ class CaptchaMixin:
                     commands = [{"action": "click_tile", "index": i} for i in indices] + [
                         {"action": "wait", "ms": 2800}
                     ]
-                    kind_note = f"clicked tiles {indices}; waiting for dynamic tile refresh"
+                    kind_note = f"clicked tiles {indices} (picked by {picked_by}); waiting for dynamic tile refresh"
                 else:
                     commands = [{"action": "click_submit"}, {"action": "wait", "ms": 2800}]
-                    kind_note = f"no unselected matching tiles (already selected={sorted(selected_set)}); clicked submit"
+                    kind_note = (
+                        f"no unselected matching tiles (picked by {picked_by}, already selected={sorted(selected_set)}); "
+                        "clicked submit"
+                    )
             else:
                 # `tiles` is empty (`[]`): never invoke `_vision_pick_tiles` on a 0-tile grid
                 # (which wastes a full vision LLM call and always fails with `no_valid_tiles`).
@@ -556,6 +1212,7 @@ class CaptchaMixin:
                     "action": kind_note,
                     "executed": applied.get("executed"),
                     "state_after": after_state.get("kind"),
+                    "picked_by": picked_by,
                 }
             )
             if after_state.get("kind") == "none":

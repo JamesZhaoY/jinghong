@@ -3,6 +3,31 @@
 本文件记录 `jinghong` 的版本变更。每次发布同时在 GitHub Releases 打标签，
 应用内的「版本与环境 → 版本更新日志」会读取本文件。
 
+## v1.8.15 · 2026-12-27
+
+**新增 TypeSafe 判断模型（System One / Jev）支持与结构化验证码决策工作流，完成出站脱敏、多 Key 轮询、协议角色隔离与宫格置信度全链路加固。**
+
+> 本版本未变更 `docker/` 与 `compose.yaml`，已有部署可直接在应用内「版本与环境」一键热更新至 `v1.8.15`，无需重建 Docker 镜像。
+
+### 新增与优化
+
+- **TypeSafe System One（Jev）判断模型接入（[host/judge_client.py](host/judge_client.py)、[host/llm_gateway.py](host/llm_gateway.py)、[host/orchestrator_captcha.py](host/orchestrator_captcha.py)）**：
+  - 新增 `typesafe_systemone` 协议客户端，支持 `POST /v1/systemone` 的纯文本 JSON 与带图 `multipart/form-data`（`<image:...>` 资产占位符）结构化问答，统一归一 `noul` / `choice` / `score` / `box` 返回；同时支持任意通用多模态模型通过严格 JSON 契约担任判断模型。
+  - 在 `captcha_driver(action="solve")` 中内置判断模型路由与宫格选块链路：先决策 `direct` / `vision` / `external` / `human` 处置路径，再对未选图块逐块输出概率并按边界确信度自动跳过或触发视觉辅助模型复核；新增独立 `judge_captcha` 工具（支持 `yes_no` / `choice` / `tiles`），纳入看门狗入站隔离与工具 DAG 编排。
+  - 通过 `UnifiedLLMGateway.systemone_complete()` 统一收口判断请求：复用连接池、接入多 Key 轮询与 401/402/403/429/5xx 故障切换、记录 Diagnostics 诊断指标并将用量汇入任务总计（不覆盖主模型上下文窗口）。
+- **模型配置 UI 与加密备份支持（[frontend/src/settings/ProvidersTab.tsx](frontend/src/settings/ProvidersTab.tsx)、[frontend/src/chat/Composer.tsx](frontend/src/chat/Composer.tsx)、[frontend/src/chat/toolMeta.ts](frontend/src/chat/toolMeta.ts)、[host/backup_manager.py](host/backup_manager.py)）**：
+  - 「系统设置 → 模型配置」新增 `TypeSafe` 协议（默认预填 `https://api.typesafe.ai` 与 `jev-latest`，隐藏无关配置）、供应商列表 `判断` 徽章与 4 列「模型路由 → 判断模型」单选配置；对话选择器与默认/视觉/轻量路由自动隔离纯判断协议。
+  - 补齐 `judge_captcha` 工具结果摘要、中英文 i18n、静态 Demo `is_judge` 单选持久化与加密备份导出/合并同步。
+
+### 修复与安全加固
+
+- **出站安全与凭据保护**：对 `questions`（含 `criteria` 字典键与值）与 `state` 递归执行 Watchdog 出站脱敏与保险库密文替换；传输与 HTTP 异常统一清洗所有 API Key 与代理 URL 密码。
+- **决策正确性与边界加固**：修正通用判断模型 `value=false` 低置信度概率反转问题；缺失任意未选图块回答时不再按 `confidence=1.0` 盲点提交而是立即回退视觉模型；统一使用 `min(abs(p - 0.5) * 2)` 判定是否需要视觉复核；修复非 `is_vision` 通用多模态判断模型静默丢图、历史 `direct` 覆盖宫格 `vision` 判定、`choice` 越界选项未校验、`upsert_provider` 局部更新误清 `is_judge` 与 Data URI base64 解码损坏等问题。
+
+### 测试
+
+- 全量自动化验证合计 **1,313 项通过**：后端 CI `pytest` 1,196 passed（1 skipped，含 [tests/test_judge_model.py](tests/test_judge_model.py) 24 项专项与回归测试）、前端 Vitest 84 passed（16 files，含 [frontend/src/__tests__/judgeModel.test.ts](frontend/src/__tests__/judgeModel.test.ts) 与 i18n 校验）+ TypeScript / Vite 生产构建与 `web/` 60 文件字节级一致、桌面快捷键 33 passed、Ruff（`F,E9`）0 错误、静态 Demo 62 文件构建通过。
+
 ## v1.8.14 · 2026-12-27
 
 **全链路代理流量优化：文件下载默认直连本机出口、公共静态 CDN 网关级分流、浏览器后台遥测/追踪拦截与 GeoIP 探测瘦身，大幅降低付费代理池带宽消耗。**

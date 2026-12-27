@@ -1108,6 +1108,11 @@ class UnifiedLLMGateway:
         base = _strip_endpoint_suffix(str(prov.get("base_url") or ""))
         if not base:
             raise ValueError("Base URL 不能为空")
+        if protocol == "typesafe_systemone":
+            from .judge_client import DEFAULT_JUDGE_MODEL, normalize_judge_base
+
+            normalize_judge_base(base)
+            return [{"id": DEFAULT_JUDGE_MODEL, "label": f"{DEFAULT_JUDGE_MODEL} (TypeSafe System One)"}]
         extra_headers = dict(prov.get("extra_headers") or {})
         should_mutate = bool(mutate_pool and str(prov.get("id") or "").strip())
         has_key_pool = len(parse_provider_keys(prov)) > 1
@@ -1342,6 +1347,8 @@ class UnifiedLLMGateway:
         """Non-streaming completion (used for quick connectivity probe & tests)."""
         prov = self._normalize_provider(provider)
         protocol = str(prov.get("protocol") or "openai_chat").strip().lower()
+        if protocol == "typesafe_systemone":
+            raise ValueError("TypeSafe System One 仅支持作为判断模型，不能用于常规对话推理。")
         has_key_pool = len(parse_provider_keys(prov)) > 1
         candidates = self.key_pool.pick_candidates(prov)
         can_rotate = len(candidates) > 1
@@ -1482,6 +1489,8 @@ class UnifiedLLMGateway:
         """Real-time token streaming completion across all 4 protocols with automatic JSON fallback."""
         prov = self._normalize_provider(provider)
         protocol = str(prov.get("protocol") or "openai_chat").strip().lower()
+        if protocol == "typesafe_systemone":
+            raise ValueError("TypeSafe System One 仅支持作为判断模型，不能用于流式对话推理。")
         has_key_pool = len(parse_provider_keys(prov)) > 1
         candidates = self.key_pool.pick_candidates(prov)
         can_rotate = len(candidates) > 1
@@ -1588,9 +1597,147 @@ class UnifiedLLMGateway:
             if owns_scope:
                 active_scope.clear()
 
+    @staticmethod
+    def _encode_dict_keys_for_watchdog(node: Any) -> Any:
+        if isinstance(node, dict):
+            return {"__pairs__": [[str(k), UnifiedLLMGateway._encode_dict_keys_for_watchdog(v)] for k, v in node.items()]}
+        if isinstance(node, (list, tuple)):
+            return [UnifiedLLMGateway._encode_dict_keys_for_watchdog(item) for item in node]
+        return node
+
+    @staticmethod
+    def _decode_dict_keys_from_watchdog(node: Any) -> Any:
+        if isinstance(node, dict) and "__pairs__" in node and len(node) == 1:
+            return {
+                str(pair[0]): UnifiedLLMGateway._decode_dict_keys_from_watchdog(pair[1])
+                for pair in node["__pairs__"]
+                if isinstance(pair, (list, tuple)) and len(pair) == 2
+            }
+        if isinstance(node, list):
+            return [UnifiedLLMGateway._decode_dict_keys_from_watchdog(item) for item in node]
+        return node
+
+    async def systemone_complete(
+        self,
+        provider: dict[str, Any],
+        *,
+        state: str,
+        questions: dict[str, Any],
+        image_b64: str = "",
+        image_mime: str = "image/jpeg",
+        timeout: float = 45.0,
+        mutate_pool: bool = True,
+    ) -> dict[str, Any]:
+        """Execute a TypeSafe System One judge call through watchdog, connection pool, key rotation, and diagnostics."""
+        from . import judge_client
+
+        prov = self._normalize_provider(provider)
+        all_keys = parse_provider_keys(prov)
+        raw_proxy = str(provider.get("proxy_url") or prov.get("proxy_url") or "")
+        existing_scope = current_watchdog_scope()
+        owns_scope = existing_scope is None
+        scope = existing_scope if existing_scope is not None else WatchdogScope()
+        extra_pairs = [(f"provider_key:{idx}", k) for idx, k in enumerate(all_keys) if k]
+        known = self.watchdog.collect_known_secrets(extra_pairs=extra_pairs) if self.watchdog else extra_pairs
+        if known:
+            scope.merge_known_secrets(known)
+
+        inspect_payload = {
+            "state": str(state or ""),
+            "questions": self._encode_dict_keys_for_watchdog(questions),
+        }
+        try:
+            if self.watchdog is not None:
+                safe_bundle, _findings = self.watchdog.inspect_outbound(
+                    inspect_payload,
+                    scope=scope,
+                    target="judge:typesafe_systemone",
+                    field_path="request",
+                )
+            else:
+                safe_bundle = inspect_payload
+            safe_state = str(safe_bundle.get("state") or "")
+            decoded_questions = self._decode_dict_keys_from_watchdog(safe_bundle.get("questions"))
+            safe_questions = decoded_questions if isinstance(decoded_questions, dict) else questions
+            image_count = 1 if str(image_b64 or "").strip() else 0
+
+            async with self._diagnostics_call(
+                provider=prov,
+                protocol="typesafe_systemone",
+                system_prompt="",
+                messages=[{"role": "user", "content": safe_state}],
+                tools=[],
+                image_count=image_count,
+                phase="judge",
+            ) as call:
+                async with self._acquire_client(prov, timeout) as client:
+                    res = await judge_client.systemone_complete(
+                        prov,
+                        state=safe_state,
+                        questions=safe_questions,
+                        image_b64=image_b64,
+                        image_mime=image_mime,
+                        timeout=timeout,
+                        client=client,
+                        key_pool=self.key_pool,
+                        mutate_pool=mutate_pool,
+                    )
+                if call is not None:
+                    raw_usage = res.get("usage") if isinstance(res.get("usage"), dict) else {}
+                    norm_usage = {
+                        "prompt_tokens": int(raw_usage.get("prompt_tokens") or raw_usage.get("input_tokens") or 0),
+                        "completion_tokens": int(raw_usage.get("completion_tokens") or raw_usage.get("output_tokens") or 0),
+                        "cached_tokens": int(raw_usage.get("cached_tokens") or raw_usage.get("cache_read_input_tokens") or 0),
+                    }
+                    call.observe_response(
+                        NormalizedLLMResponse(
+                            content="",
+                            raw_model=str(res.get("model") or prov.get("model") or ""),
+                            usage=norm_usage,
+                        )
+                    )
+                return res
+        except judge_client.JudgeError as exc:
+            scope_secrets = list(all_keys)
+            for val in scope.snapshot_redacted_values():
+                if val not in scope_secrets:
+                    scope_secrets.append(val)
+            cleaned = judge_client.scrub_judge_text(str(exc), scope_secrets, proxy_url=raw_proxy)
+            if cleaned != str(exc):
+                raise judge_client.JudgeError(cleaned, code=exc.code, status_code=exc.status_code) from None
+            raise
+        finally:
+            if owns_scope:
+                scope.clear()
+
     async def test_provider(self, provider: dict[str, Any]) -> dict[str, Any]:
         """Verify live connectivity and structured Tool Calling capability of a custom provider."""
         t0 = time.perf_counter()
+        if _provider_protocol(provider) == "typesafe_systemone":
+            res = await self.systemone_complete(
+                provider,
+                state="Connectivity probe: the word ready appears in this sentence.",
+                questions={
+                    "probe": {
+                        "type": "noul",
+                        "instructions": "Does the state contain the word 'ready'?",
+                        "criteria": {"true": "The word ready is present.", "false": "The word ready is absent."},
+                    }
+                },
+                timeout=30.0,
+            )
+            latency_ms = round((time.perf_counter() - t0) * 1000, 1)
+            ans = (res.get("answers") or {}).get("probe") or {}
+            return {
+                "ok": True,
+                "latency_ms": latency_ms,
+                "protocol": "typesafe_systemone",
+                "model": res.get("model") or provider.get("model"),
+                "key_count": len(parse_provider_keys(provider)),
+                "tool_call_verified": False,
+                "tool_calls": [],
+                "content_preview": f"noul probe probability={ans.get('probability')}",
+            }
         probe_tools = [
             {
                 "name": "workbench_ping",
@@ -1677,6 +1824,8 @@ class UnifiedLLMGateway:
         """
         prov = self._normalize_provider(provider)
         protocol = str(prov.get("protocol") or "openai_chat").strip().lower()
+        if protocol == "typesafe_systemone":
+            raise ValueError("TypeSafe System One 仅支持作为判断模型，不能用于视觉辅助推理。")
         mime = (image_mime or "image/png").strip()
         b64 = str(image_b64 or "").strip()
         if not b64:

@@ -435,6 +435,7 @@ export interface Provider {
   protocol: string;
   is_vision?: number | boolean;
   is_utility?: number | boolean;
+  is_judge?: number | boolean;
   has_secret?: boolean;
   max_tokens?: number;
   context_window?: number;

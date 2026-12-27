@@ -26,6 +26,7 @@ const BROWSER_OPEN_TOOLS = new Set([
   "browser_act_batch",
   "browser_wait_for_human",
   "vision_solve_captcha",
+  "judge_captcha",
   "captcha_driver",
   "captcha_solve_external",
 ]);

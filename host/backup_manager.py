@@ -481,6 +481,7 @@ def export_encrypted_backup(store: HostStateStore, *, password: str) -> dict[str
                         "is_default": bool(full_p.get("is_default")),
                         "is_vision": bool(full_p.get("is_vision")),
                         "is_utility": bool(full_p.get("is_utility")),
+                        "is_judge": bool(full_p.get("is_judge")),
                         "reasoning_effort": str(full_p.get("reasoning_effort") or ""),
                         "reasoning_efforts": list(full_p.get("reasoning_efforts") or []),
                         "created_at": float(full_p.get("created_at") or 0.0),
@@ -1294,6 +1295,7 @@ def import_encrypted_backup(
                 existing_provs_by_meta: dict[tuple[str, str, str, str], list[tuple[str, str]]] = {}
                 has_default_prov = False
                 has_utility_prov = False
+                has_judge_prov = False
                 for r in stage_conn.execute("SELECT * FROM ai_providers").fetchall():
                     epid = str(r["id"])
                     raw_ep_sec = staged_secrets.get("providers", {}).get(epid, "")
@@ -1338,6 +1340,8 @@ def import_encrypted_backup(
                         has_default_prov = True
                     if r["is_utility"]:
                         has_utility_prov = True
+                    if r["is_judge"]:
+                        has_judge_prov = True
 
                 for p in payload.get("providers") or []:
                     if not isinstance(p, dict):
@@ -1369,9 +1373,13 @@ def import_encrypted_backup(
                         _safe_float(p.get("output_price_per_1m"), "provider.output_price_per_1m", 0.0),
                         cap=10_000.0,
                     )
-                    want_vision = bool(p.get("is_vision"))
-                    want_utility = bool(p.get("is_utility"))
-                    want_default = bool(p.get("is_default"))
+                    from .judge_client import is_judge_only_protocol
+
+                    is_judge_only = is_judge_only_protocol(p_proto)
+                    want_vision = False if is_judge_only else bool(p.get("is_vision"))
+                    want_utility = False if is_judge_only else bool(p.get("is_utility"))
+                    want_judge = bool(p.get("is_judge"))
+                    want_default = False if is_judge_only else bool(p.get("is_default"))
                     p_efforts = normalize_reasoning_efforts(p.get("reasoning_efforts"))
                     p_effort = normalize_reasoning_effort_token(p.get("reasoning_effort"))
                     if p_effort and p_efforts and p_effort not in p_efforts:
@@ -1395,9 +1403,22 @@ def import_encrypted_backup(
                     )
                     meta_k = (p_proto.lower(), p_base.lower(), p_model.lower(), p_name.lower())
 
+                    def _sync_singleton_roles(existing_pid: str) -> None:
+                        nonlocal has_default_prov, has_utility_prov, has_judge_prov
+                        if want_default and not has_default_prov and not is_judge_only:
+                            stage_conn.execute("UPDATE ai_providers SET is_default = 1 WHERE id = ?", (existing_pid,))
+                            has_default_prov = True
+                        if want_utility and not has_utility_prov and not is_judge_only:
+                            stage_conn.execute("UPDATE ai_providers SET is_utility = 1 WHERE id = ?", (existing_pid,))
+                            has_utility_prov = True
+                        if want_judge and not has_judge_prov:
+                            stage_conn.execute("UPDATE ai_providers SET is_judge = 1 WHERE id = ?", (existing_pid,))
+                            has_judge_prov = True
+
                     target_pid = cand_pid
                     if cand_pid in existing_provs_by_id:
                         if existing_provs_by_id[cand_pid] == phash:
+                            _sync_singleton_roles(cand_pid)
                             skipped["providers"] += 1
                             if orig_pid:
                                 id_map["providers"][orig_pid] = cand_pid
@@ -1405,6 +1426,7 @@ def import_encrypted_backup(
                         if mode == "merge" and meta_k in existing_provs_by_meta:
                             already_p = next((eid for eid, eh in existing_provs_by_meta[meta_k] if eh == phash), "")
                             if already_p:
+                                _sync_singleton_roles(already_p)
                                 skipped["providers"] += 1
                                 if orig_pid:
                                     id_map["providers"][orig_pid] = already_p
@@ -1425,6 +1447,7 @@ def import_encrypted_backup(
                     elif mode == "merge" and meta_k in existing_provs_by_meta:
                         same_p = next((eid for eid, eh in existing_provs_by_meta[meta_k] if eh == phash), "")
                         if same_p:
+                            _sync_singleton_roles(same_p)
                             skipped["providers"] += 1
                             if orig_pid:
                                 id_map["providers"][orig_pid] = same_p
@@ -1441,12 +1464,15 @@ def import_encrypted_backup(
                             }
                         )
 
-                    make_def = 1 if (want_default and not has_default_prov) else 0
+                    make_def = 1 if (want_default and not has_default_prov and not is_judge_only) else 0
                     if make_def:
                         has_default_prov = True
-                    make_util = 1 if (want_utility and not has_utility_prov) else 0
+                    make_util = 1 if (want_utility and not has_utility_prov and not is_judge_only) else 0
                     if make_util:
                         has_utility_prov = True
+                    make_judge = 1 if (want_judge and not has_judge_prov) else 0
+                    if make_judge:
+                        has_judge_prov = True
                     p_created = _safe_float(p.get("created_at"), "provider.created_at", now) or now
 
                     staged_secrets.setdefault("providers", {})[target_pid] = (
@@ -1458,9 +1484,9 @@ def import_encrypted_backup(
                             id, name, protocol, base_url, model, extra_headers_json,
                             proxy_url, temperature, max_tokens, context_window,
                             input_price_per_1m, output_price_per_1m,
-                            is_vision, is_utility, is_default, reasoning_effort,
+                            is_vision, is_utility, is_judge, is_default, reasoning_effort,
                             reasoning_efforts_json, created_at
-                        ) VALUES (?, ?, ?, ?, ?, ?, ?, 0.0, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, 0.0, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                         """,
                         (
                             target_pid,
@@ -1476,6 +1502,7 @@ def import_encrypted_backup(
                             clean_out_p,
                             1 if want_vision else 0,
                             make_util,
+                            make_judge,
                             make_def,
                             p_effort,
                             json.dumps(p_efforts, ensure_ascii=False),
@@ -1490,8 +1517,12 @@ def import_encrypted_backup(
                     restored["providers"] += 1
 
                 if not has_default_prov and restored_ids["providers"]:
-                    first_pid = restored_ids["providers"][0]
-                    stage_conn.execute("UPDATE ai_providers SET is_default = 1 WHERE id = ?", (first_pid,))
+                    row_def = stage_conn.execute(
+                        "SELECT id FROM ai_providers WHERE LOWER(protocol) != 'typesafe_systemone' "
+                        "ORDER BY created_at ASC LIMIT 1"
+                    ).fetchone()
+                    if row_def is not None:
+                        stage_conn.execute("UPDATE ai_providers SET is_default = 1 WHERE id = ?", (row_def["id"],))
 
                 # --- 2. Proxies ---
                 existing_px_by_id: dict[str, str] = {}

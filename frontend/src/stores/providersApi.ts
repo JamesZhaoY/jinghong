@@ -15,6 +15,7 @@ export interface ProviderRow {
   is_default?: boolean;
   is_vision?: boolean | number;
   is_utility?: boolean | number;
+  is_judge?: boolean | number;
   reasoning_effort?: string;
   reasoning_efforts?: string[];
   has_api_key?: boolean;
@@ -25,6 +26,16 @@ export interface ProviderRow {
   proxy_url?: string;
   extra_headers?: Record<string, string>;
   created_at?: number;
+}
+
+export const JUDGE_ONLY_PROTOCOLS = new Set(["typesafe_systemone"]);
+
+export function isJudgeOnlyProtocol(protocol?: string | null): boolean {
+  return JUDGE_ONLY_PROTOCOLS.has(String(protocol ?? "").trim().toLowerCase());
+}
+
+export function filterChatProviders(providers: ProviderRow[]): ProviderRow[] {
+  return providers.filter((provider) => !isJudgeOnlyProtocol(provider.protocol));
 }
 
 export async function loadProviders(): Promise<ProviderRow[]> {

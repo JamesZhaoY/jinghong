@@ -1,5 +1,5 @@
 import { tr } from "@/i18n";
-import { memo, useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
+import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import {
   ArrowUp,
@@ -25,6 +25,7 @@ import { toast } from "@/stores/toast";
 import { useDrafts } from "@/stores/drafts";
 import { useEvents, useRunSlice } from "@/stores/events";
 import { resolveEffectiveEffort, useChatProviders, useSelectedProvider } from "@/stores/chatProviders";
+import { filterChatProviders } from "@/stores/providersApi";
 import { useAttachments, type AttachmentRef } from "@/stores/attachments";
 import { useUi } from "@/stores/ui";
 import { normalizeServerAttachment, useChatUploads, type PendingChatUpload } from "@/stores/uploads";
@@ -116,7 +117,8 @@ export function Composer({ runId, draftKey, folderId, setText, onStart }: {
   const [sending, setSending] = useState(false);
   const [cancellingSteerId, setCancellingSteerId] = useState("");
   const [dragActive, setDragActive] = useState(false);
-  const providers = useChatProviders((state) => state.providers);
+  const allProviders = useChatProviders((state) => state.providers);
+  const providers = useMemo(() => filterChatProviders(allProviders), [allProviders]);
   const effortByProvider = useChatProviders((state) => state.effortByProvider);
   const [providerId, setProviderId] = useState("");
   const [providerOpen, setProviderOpen] = useState(false);
