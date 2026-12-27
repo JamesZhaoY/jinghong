@@ -157,13 +157,24 @@ def build_providers_proxies_router(ctx: AppContext) -> APIRouter:
     @router.get("/api/proxies")
     async def list_proxies() -> dict[str, Any]:
         slots: list[dict[str, Any]] = []
+        direct_egress: dict[str, Any] = {}
         try:
             s_res = await docker_mgr.gateway_request("GET", "slots", timeout=4.0)
-            slots = s_res.get("slots", [])
+            if isinstance(s_res, dict):
+                slots = s_res.get("slots", [])
+                raw_de = s_res.get("direct_egress")
+                if isinstance(raw_de, dict):
+                    direct_egress = raw_de
         except Exception as exc:
             log_exception("list_proxies: gateway slots", exc)
             slots = []
-        return {"proxies": store.list_proxies(), "slots": slots, "settings": store.get_settings()}
+            direct_egress = {}
+        return {
+            "proxies": store.list_proxies(),
+            "slots": slots,
+            "direct_egress": direct_egress,
+            "settings": store.get_settings(),
+        }
 
     @router.get("/api/proxies/network")
     async def proxy_network() -> dict[str, Any]:

@@ -6,11 +6,13 @@ import asyncio
 import base64
 import contextlib
 import ipaddress
+import re
 import socket
 import ssl
 import time
 import urllib.parse
 from collections import OrderedDict, deque
+from collections.abc import Iterable
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -33,6 +35,7 @@ from .network_health import (
     NetworkFailure,
     error_code,
     mask_proxy_url,
+    resolve_chain_via_url,
     should_skip_via_proxy,
 )
 
@@ -120,6 +123,85 @@ _BLOCKED_SUFFIXES = (
     ".internal",
     ".home.arpa",
 )
+
+# Strictly public, non-auth static libraries / fonts / release downloads.
+# NEVER include auth, captcha, payment, or IP-check hosts here.
+DEFAULT_DIRECT_STATIC_CDN_HOSTS: frozenset[str] = frozenset(
+    {
+        "fonts.googleapis.com",
+        "fonts.gstatic.com",
+        "cdnjs.cloudflare.com",
+        "cdn.jsdelivr.net",
+        "unpkg.com",
+        "ajax.googleapis.com",
+        "code.jquery.com",
+        "stackpath.bootstrapcdn.com",
+        "cdn.bootcdn.net",
+        "objects.githubusercontent.com",
+        "release-assets.githubusercontent.com",
+        "github-releases.githubusercontent.com",
+        "files.pythonhosted.org",
+        "registry.npmjs.org",
+    }
+)
+
+# Captcha, challenge, payment, and IP/fingerprint checker hosts are NEVER bypassed
+# to host direct egress, even if misconfigured in user `direct_domains`.
+_NEVER_BYPASS_DIRECT_HOSTS: frozenset[str] = frozenset(
+    {
+        "challenges.cloudflare.com",
+        "hcaptcha.com",
+        "recaptcha.net",
+        "ipwho.is",
+        "ipinfo.io",
+        "ipify.org",
+        "api.ipify.org",
+        "icanhazip.com",
+        "ifconfig.me",
+        "whoer.net",
+        "browserleaks.com",
+        "pixelscan.net",
+        "stripe.com",
+        "paypal.com",
+    }
+)
+
+_VALID_DOMAIN_RE = re.compile(r"^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+$")
+_MAX_DIRECT_BYPASS_DOMAINS = 256
+
+
+def _host_matches_any(host: str, patterns: Iterable[str]) -> bool:
+    h = (host or "").strip().strip("[]").lower().rstrip(".")
+    if not h:
+        return False
+    return any(h == p or h.endswith("." + p) for p in patterns if p)
+
+
+def _normalize_direct_domain(raw: str) -> str:
+    text = str(raw or "").strip()
+    if not text or len(text) > 255 or any(ord(ch) < 32 or ch.isspace() for ch in text):
+        return ""
+    if "://" in text:
+        try:
+            host = (urllib.parse.urlsplit(text).hostname or "").strip()
+        except ValueError:
+            return ""
+    else:
+        host = text.split("/", 1)[0].split(":", 1)[0].strip()
+    host = host.strip("[]").lower().rstrip(".")
+    if host.startswith("*."):
+        host = host[2:]
+    host = host.lstrip(".")
+    if not host or not _VALID_DOMAIN_RE.match(host):
+        return ""
+    try:
+        ipaddress.ip_address(host)
+        return ""
+    except ValueError:
+        pass
+    if is_ssrf_blocked_host(host) or _host_matches_any(host, _NEVER_BYPASS_DIRECT_HOSTS):
+        return ""
+    return host
 
 
 def is_ssrf_blocked_ip(ip_str: str) -> bool:
@@ -227,6 +309,7 @@ def _parse_proxy_spec(raw_url: str) -> _ParsedProxySpec | None:
 _GEO_IP_CACHE_TTL_SEC = 86400.0
 _GEO_IP_CACHE_MAX_ENTRIES = 2048
 _GEO_PROVIDER_COOLDOWN_SEC = 60.0
+_IPWHOIS_COMPACT_FIELDS = "ip,success,country,country_code,city,latitude,longitude,timezone.id,connection.isp"
 _GEO_PROVIDERS: tuple[tuple[str, str], ...] = (
     ("ipwhois", "https://ipwho.is/"),
     ("ipinfo", "https://ipinfo.io/json"),
@@ -234,6 +317,19 @@ _GEO_PROVIDERS: tuple[tuple[str, str], ...] = (
 )
 _RELAY_CHUNK_BYTES = 65536
 _RELAY_DRAIN_HIGH_WATER = 65536
+
+
+@dataclass
+class DirectEgressStats:
+    bytes_up: int = 0
+    bytes_down: int = 0
+    total_requests: int = 0
+    active_connections: int = 0
+    direct_requests: int = 0
+    direct_bytes: int = 0
+    bypass_requests: int = 0
+    bypass_bytes_saved: int = 0
+    last_error: str = ""
 
 
 def _infer_locale(country_code: str) -> str:
@@ -256,6 +352,8 @@ class ProxySlot:
     quota_limit_bytes: int = 0  # 0 = unlimited
     bytes_up: int = 0
     bytes_down: int = 0
+    bytes_saved_direct: int = 0
+    bypass_requests: int = 0
     total_requests: int = 0
     active_connections: int = 0
     failed_connects: int = 0
@@ -303,6 +401,8 @@ class ProxySlot:
             "bytes_up": self.bytes_up,
             "bytes_down": self.bytes_down,
             "bytes_total": self.bytes_up + self.bytes_down,
+            "bytes_saved_direct": self.bytes_saved_direct,
+            "bypass_requests": self.bypass_requests,
             "total_requests": self.total_requests,
             "active_connections": self.active_connections,
             "failed_connects": self.failed_connects,
@@ -323,15 +423,18 @@ class LocalProxyPoolServer:
         advertise_host: str = "proxy-gateway",
         base_port: int = 19001,
         slot_count: int = 16,
+        direct_port: int | None = None,
     ) -> None:
         self.bind_host = bind_host
         self.advertise_host = advertise_host
         self.base_port = base_port
         self.slot_count = slot_count
+        self._direct_port_configured: bool = direct_port is not None and int(direct_port) >= 0
+        self.direct_port: int = int(direct_port) if self._direct_port_configured else 0
         self.slots: dict[int, ProxySlot] = {
             i: ProxySlot(
                 slot_id=i,
-                port=base_port + i - 1,
+                port=(0 if base_port == 0 else base_port + i - 1),
                 advertise_host=advertise_host,
             )
             for i in range(1, slot_count + 1)
@@ -340,6 +443,12 @@ class LocalProxyPoolServer:
         self._slot_writers: dict[int, set[asyncio.StreamWriter]] = {
             i: set() for i in range(1, slot_count + 1)
         }
+        self._direct_stats = DirectEgressStats()
+        self._direct_writers: set[asyncio.StreamWriter] = set()
+        self.direct_static_cdns_enabled: bool = True
+        self.direct_bypass_domains: tuple[str, ...] = ()
+        self.direct_via_mode: str = "auto"
+        self.direct_via_url: str = ""
         self._geo_ip_cache: OrderedDict[str, tuple[float, dict[str, Any]]] = OrderedDict()
         self._geo_provider_cooldown_until: dict[str, float] = {}
 
@@ -374,16 +483,107 @@ class LocalProxyPoolServer:
                 host=self.bind_host,
                 port=slot.port,
             )
+            if slot.port == 0 and srv.sockets:
+                slot.port = int(srv.sockets[0].getsockname()[1])
             self._servers.append(srv)
+        if self._direct_port_configured:
+            direct_srv = await asyncio.start_server(
+                self._handle_direct_client,
+                host=self.bind_host,
+                port=self.direct_port,
+            )
+            if direct_srv.sockets:
+                self.direct_port = int(direct_srv.sockets[0].getsockname()[1])
+            self._servers.append(direct_srv)
 
     async def stop(self) -> None:
         for slot_id in list(self._slot_writers.keys()):
             self._close_slot_connections(slot_id)
+        self._close_direct_connections()
         for srv in self._servers:
             srv.close()
         if self._servers:
             await asyncio.gather(*(s.wait_closed() for s in self._servers), return_exceptions=True)
         self._servers.clear()
+
+    def _close_direct_connections(self) -> int:
+        writers = list(self._direct_writers)
+        closed = 0
+        for w in writers:
+            try:
+                if not w.is_closing():
+                    w.close()
+                transport = getattr(w, "transport", None)
+                if transport is not None and not transport.is_closing():
+                    transport.abort()
+                closed += 1
+            except Exception:
+                pass
+        self._direct_writers.clear()
+        return closed
+
+    def configure_traffic_policy(
+        self,
+        *,
+        direct_static_cdns: bool | None = None,
+        direct_domains: list[str] | tuple[str, ...] | None = None,
+        via_proxy_mode: str | None = None,
+        via_proxy_url: str | None = None,
+    ) -> dict[str, Any]:
+        if direct_static_cdns is not None:
+            self.direct_static_cdns_enabled = bool(direct_static_cdns)
+        if direct_domains is not None:
+            seen: set[str] = set()
+            normalized: list[str] = []
+            for raw in direct_domains:
+                dom = _normalize_direct_domain(str(raw or ""))
+                if dom and dom not in seen:
+                    seen.add(dom)
+                    normalized.append(dom)
+                    if len(normalized) >= _MAX_DIRECT_BYPASS_DOMAINS:
+                        break
+            self.direct_bypass_domains = tuple(normalized)
+        if via_proxy_mode is not None:
+            mode_clean = str(via_proxy_mode or "").strip().lower()
+            if mode_clean in ("auto", "always", "off"):
+                self.direct_via_mode = mode_clean
+        if via_proxy_url is not None:
+            self.direct_via_url = str(via_proxy_url or "").strip()
+        return self.direct_egress_public_dict()
+
+    def should_bypass_to_direct(self, dest_host: str) -> bool:
+        clean = (dest_host or "").strip().strip("[]").lower().rstrip(".")
+        if not clean:
+            return False
+        if is_ssrf_blocked_host(clean):
+            return False
+        if _host_matches_any(clean, _NEVER_BYPASS_DIRECT_HOSTS):
+            return False
+        if self.direct_static_cdns_enabled and _host_matches_any(clean, DEFAULT_DIRECT_STATIC_CDN_HOSTS):
+            return True
+        if self.direct_bypass_domains and _host_matches_any(clean, self.direct_bypass_domains):
+            return True
+        return False
+
+    def direct_egress_public_dict(self) -> dict[str, Any]:
+        stats = self._direct_stats
+        return {
+            "port": self.direct_port,
+            "proxy_url": f"http://{self.advertise_host}:{self.direct_port}" if self.direct_port > 0 else "",
+            "bytes_up": stats.bytes_up,
+            "bytes_down": stats.bytes_down,
+            "bytes_total": stats.bytes_up + stats.bytes_down,
+            "total_requests": stats.total_requests,
+            "active_connections": stats.active_connections,
+            "direct_requests": stats.direct_requests,
+            "direct_bytes": stats.direct_bytes,
+            "bypass_requests": stats.bypass_requests,
+            "bypass_bytes_saved": stats.bypass_bytes_saved,
+            "saved_proxy_bytes": stats.direct_bytes + stats.bypass_bytes_saved,
+            "direct_static_cdns": self.direct_static_cdns_enabled,
+            "direct_domains": list(self.direct_bypass_domains),
+            "last_error": stats.last_error,
+        }
 
     def _close_slot_connections(self, slot_id: int) -> int:
         """Force-close all active client/upstream TCP relay streams bound to `slot_id`."""
@@ -448,6 +648,8 @@ class LocalProxyPoolServer:
         if reset_counters:
             slot.bytes_up = 0
             slot.bytes_down = 0
+            slot.bytes_saved_direct = 0
+            slot.bypass_requests = 0
             slot.total_requests = 0
             slot.failed_connects = 0
             slot.total_connect_ms = 0.0
@@ -474,6 +676,8 @@ class LocalProxyPoolServer:
         slot.key_id = ""
         slot.last_error = ""
         slot.geo_profile = {}
+        slot.bytes_saved_direct = 0
+        slot.bypass_requests = 0
         slot.failed_connects = 0
         slot.total_connect_ms = 0.0
         slot.connect_samples = 0
@@ -574,7 +778,12 @@ class LocalProxyPoolServer:
                     previous = slot.failed_connects
                     t_attempt = time.perf_counter()
                     try:
-                        resp = await client.get(url, headers={"User-Agent": "curl/8.5.0"})
+                        req_kwargs: dict[str, Any] = {
+                            "headers": {"User-Agent": "curl/8.5.0", "Accept-Encoding": "gzip"}
+                        }
+                        if kind == "ipwhois":
+                            req_kwargs["params"] = {"fields": _IPWHOIS_COMPACT_FIELDS}
+                        resp = await client.get(url, **req_kwargs)
                     except httpx.HTTPError as exc:
                         failure = slot.last_error if slot.failed_connects > previous else error_code(exc)
                         if failure in _PROXY_LEVEL_ERRORS:
@@ -789,6 +998,205 @@ class LocalProxyPoolServer:
         _set_tcp_nodelay(writer)
         return reader, writer
 
+    async def _open_host_direct(self, dest_host: str, dest_port: int) -> tuple[asyncio.StreamReader, asyncio.StreamWriter]:
+        if is_ssrf_blocked_host(dest_host):
+            raise PermissionError(f"SSRF Guard blocked target host: {dest_host}")
+
+        upstream_hint = f"https://{_format_authority(dest_host, dest_port)}"
+        if self.direct_via_mode == "always":
+            relay = await resolve_chain_via_url(
+                mode="always",
+                custom_url=self.direct_via_url,
+                upstream_url=upstream_hint,
+            )
+            if relay:
+                return await self._open_via_tunnel(relay, dest_host, dest_port)
+
+        loop = asyncio.get_running_loop()
+        infos = await loop.getaddrinfo(dest_host, dest_port, type=socket.SOCK_STREAM)
+        if not infos:
+            raise OSError(f"Unable to resolve {dest_host}")
+        has_fake_ip = False
+        for info in infos:
+            resolved_ip = info[4][0]
+            if ipaddress.ip_address(resolved_ip) in FAKE_RANGE:
+                has_fake_ip = True
+            elif is_ssrf_blocked_ip(resolved_ip):
+                raise PermissionError(f"SSRF Guard blocked resolved private IP {resolved_ip} for {dest_host}")
+
+        if has_fake_ip:
+            if self.direct_via_mode != "off":
+                relay = await resolve_chain_via_url(
+                    mode=self.direct_via_mode,
+                    custom_url=self.direct_via_url,
+                    upstream_url=upstream_hint,
+                )
+                if not relay:
+                    relay = await resolve_chain_via_url(
+                        mode="always",
+                        custom_url=self.direct_via_url,
+                        upstream_url=upstream_hint,
+                    )
+                if relay:
+                    return await self._open_via_tunnel(relay, dest_host, dest_port)
+            raise NetworkFailure("virtual_dns")
+
+        target_ip = infos[0][4][0]
+        reader, writer = await asyncio.wait_for(asyncio.open_connection(target_ip, dest_port), timeout=15.0)
+        _set_tcp_nodelay(writer)
+        return reader, writer
+
+    async def _handle_direct_client(
+        self,
+        client_reader: asyncio.StreamReader,
+        client_writer: asyncio.StreamWriter,
+    ) -> None:
+        upstream_writer: asyncio.StreamWriter | None = None
+        self._direct_writers.add(client_writer)
+        self._direct_stats.active_connections += 1
+        _set_tcp_nodelay(client_writer)
+        try:
+            raw_head = await asyncio.wait_for(client_reader.readuntil(b"\r\n\r\n"), timeout=15.0)
+            if len(raw_head) > 65536:
+                client_writer.write(b"HTTP/1.1 431 Request Header Fields Too Large\r\n\r\n")
+                await client_writer.drain()
+                return
+
+            lines = raw_head[:-4].decode("latin-1").split("\r\n")
+            req_line = lines[0]
+            parts = req_line.split(" ")
+            if len(parts) < 3:
+                client_writer.write(b"HTTP/1.1 400 Bad Request\r\n\r\n")
+                await client_writer.drain()
+                return
+
+            method, target, version = parts[0].upper(), parts[1], parts[2]
+            self._direct_stats.total_requests += 1
+            self._direct_stats.direct_requests += 1
+
+            if method == "CONNECT":
+                if ":" in target and not target.endswith("]"):
+                    host, port_s = target.rsplit(":", 1)
+                    port = int(port_s)
+                else:
+                    host, port = target, 443
+                host = host.strip("[]")
+                up_reader, upstream_writer = await self._open_host_direct(host, port)
+                self._direct_writers.add(upstream_writer)
+                client_writer.write(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+                await client_writer.drain()
+                await self._relay_direct_bidirectional(client_reader, client_writer, up_reader, upstream_writer)
+            else:
+                parsed_url = urllib.parse.urlsplit(target)
+                if not parsed_url.scheme or not parsed_url.hostname:
+                    client_writer.write(b"HTTP/1.1 400 Absolute URI Required\r\n\r\n")
+                    await client_writer.drain()
+                    return
+                host = parsed_url.hostname
+                port = parsed_url.port or (443 if parsed_url.scheme == "https" else 80)
+                rel_path = urllib.parse.urlunsplit(("", "", parsed_url.path or "/", parsed_url.query, ""))
+                up_reader, upstream_writer = await self._open_host_direct(host, port)
+                self._direct_writers.add(upstream_writer)
+                filtered_headers = [f"{method} {rel_path} {version}"]
+                has_upgrade = False
+                for hline in lines[1:]:
+                    low = hline.lower()
+                    if low.startswith("proxy-connection:") or low.startswith("proxy-authorization:"):
+                        continue
+                    if low.startswith("connection:"):
+                        if "upgrade" in low:
+                            has_upgrade = True
+                            filtered_headers.append(hline)
+                        continue
+                    filtered_headers.append(hline)
+                if not has_upgrade:
+                    filtered_headers.append("Connection: close")
+                rebuilt = ("\r\n".join(filtered_headers) + "\r\n\r\n").encode("latin-1")
+                upstream_writer.write(rebuilt)
+                self._direct_stats.bytes_up += len(rebuilt)
+                self._direct_stats.direct_bytes += len(rebuilt)
+                await upstream_writer.drain()
+                await self._relay_direct_bidirectional(client_reader, client_writer, up_reader, upstream_writer)
+        except PermissionError as exc:
+            self._direct_stats.last_error = error_code(exc)
+            try:
+                msg = f"HTTP/1.1 403 Forbidden\r\nContent-Type: text/plain\r\n\r\n{error_code(exc)}\r\n".encode()
+                client_writer.write(msg)
+                await client_writer.drain()
+            except Exception:
+                pass
+        except Exception as exc:
+            self._direct_stats.last_error = error_code(exc)
+            try:
+                msg = f"HTTP/1.1 502 Bad Gateway\r\nContent-Type: text/plain\r\n\r\nProxy Error: {error_code(exc)}\r\n".encode()
+                client_writer.write(msg)
+                await client_writer.drain()
+            except Exception:
+                pass
+        finally:
+            self._direct_stats.active_connections = max(0, self._direct_stats.active_connections - 1)
+            self._direct_writers.discard(client_writer)
+            if upstream_writer is not None:
+                self._direct_writers.discard(upstream_writer)
+                try:
+                    upstream_writer.close()
+                    await asyncio.wait_for(upstream_writer.wait_closed(), timeout=0.5)
+                except Exception:
+                    pass
+            try:
+                client_writer.close()
+                await asyncio.wait_for(client_writer.wait_closed(), timeout=0.5)
+            except Exception:
+                pass
+
+    async def _relay_direct_bidirectional(
+        self,
+        c_reader: asyncio.StreamReader,
+        c_writer: asyncio.StreamWriter,
+        u_reader: asyncio.StreamReader,
+        u_writer: asyncio.StreamWriter,
+    ) -> None:
+        async def pipe(src: asyncio.StreamReader, dst: asyncio.StreamWriter, direction: str) -> None:
+            try:
+                while True:
+                    if dst.is_closing():
+                        break
+                    chunk = await asyncio.wait_for(src.read(_RELAY_CHUNK_BYTES), timeout=300.0)
+                    if not chunk:
+                        break
+                    if dst.is_closing():
+                        break
+                    dst.write(chunk)
+                    n = len(chunk)
+                    if direction == "up":
+                        self._direct_stats.bytes_up += n
+                    else:
+                        self._direct_stats.bytes_down += n
+                    self._direct_stats.direct_bytes += n
+                    transport = getattr(dst, "transport", None)
+                    if dst.is_closing() or transport is None or transport.get_write_buffer_size() > _RELAY_DRAIN_HIGH_WATER:
+                        await dst.drain()
+            except Exception:
+                pass
+            finally:
+                try:
+                    transport = getattr(dst, "transport", None)
+                    if not dst.is_closing() and transport is not None and transport.get_write_buffer_size() > 0:
+                        await asyncio.wait_for(dst.drain(), timeout=5.0)
+                except Exception:
+                    pass
+                try:
+                    if dst.can_write_eof():
+                        dst.write_eof()
+                except Exception:
+                    pass
+
+        await asyncio.gather(
+            pipe(c_reader, u_writer, "up"),
+            pipe(u_reader, c_writer, "down"),
+            return_exceptions=True,
+        )
+
     async def _open_upstream(self, slot: ProxySlot, dest_host: str, dest_port: int) -> tuple[asyncio.StreamReader, asyncio.StreamWriter]:
         if slot.mode == "disabled":
             raise PermissionError("Proxy slot is disabled")
@@ -959,14 +1367,38 @@ class LocalProxyPoolServer:
                     host, port = target, 443
                 host = host.strip("[]")
                 t_conn = time.perf_counter()
-                up_reader, upstream_writer = await self._open_upstream(slot, host, port)
+                bypassed = False
+                if slot.mode in ("custom_proxy", "ghostproxies") and self.should_bypass_to_direct(host):
+                    if slot.quota_limit_bytes > 0 and (slot.bytes_up + slot.bytes_down) >= slot.quota_limit_bytes:
+                        raise PermissionError("Proxy slot bandwidth quota exceeded")
+                    try:
+                        up_reader, upstream_writer = await self._open_host_direct(host, port)
+                        bypassed = True
+                    except PermissionError:
+                        raise
+                    except (NetworkFailure, OSError, TimeoutError):
+                        up_reader, upstream_writer = await self._open_upstream(slot, host, port)
+                else:
+                    up_reader, upstream_writer = await self._open_upstream(slot, host, port)
                 slot.record_connect_timing((time.perf_counter() - t_conn) * 1000.0)
                 if slot.mode == "disabled" or slot.generation != slot_gen:
                     return
+                if bypassed:
+                    slot.bypass_requests += 1
+                    self._direct_stats.bypass_requests += 1
+                    self._direct_stats.total_requests += 1
                 slot_writers.add(upstream_writer)
                 client_writer.write(b"HTTP/1.1 200 Connection Established\r\n\r\n")
                 await client_writer.drain()
-                await self._relay_bidirectional(slot, slot_gen, client_reader, client_writer, up_reader, upstream_writer)
+                await self._relay_bidirectional(
+                    slot,
+                    slot_gen,
+                    client_reader,
+                    client_writer,
+                    up_reader,
+                    upstream_writer,
+                    count_as_bypass=bypassed,
+                )
             else:
                 parsed_url = urllib.parse.urlsplit(target)
                 if not parsed_url.scheme or not parsed_url.hostname:
@@ -978,67 +1410,120 @@ class LocalProxyPoolServer:
                 if is_ssrf_blocked_host(host):
                     raise PermissionError(f"SSRF Guard blocked target host: {host}")
 
-                up_spec = (
-                    slot._parsed_upstream
-                    if (slot._parsed_upstream is not None and slot._parsed_upstream.raw_url == slot.upstream_url)
-                    else (_parse_proxy_spec(slot.upstream_url) if slot.upstream_url else None)
-                )
-
-                # Standard HTTP/HTTPS upstream proxy: forward absolute-URI HTTP request directly
-                if slot.mode not in ("disabled", "direct_egress") and up_spec and up_spec.scheme in ("http", "https"):
-                    effective_via = (
-                        "" if should_skip_via_proxy(slot.upstream_url, slot.via_proxy_url) else slot.via_proxy_url
-                    )
-                    via_spec = (
-                        slot._parsed_via
-                        if (effective_via and slot._parsed_via is not None and slot._parsed_via.raw_url == effective_via)
-                        else None
-                    )
+                bypassed = False
+                bypass_reader: asyncio.StreamReader | None = None
+                if slot.mode in ("custom_proxy", "ghostproxies") and self.should_bypass_to_direct(host):
+                    if slot.quota_limit_bytes > 0 and (slot.bytes_up + slot.bytes_down) >= slot.quota_limit_bytes:
+                        raise PermissionError("Proxy slot bandwidth quota exceeded")
                     t_conn = time.perf_counter()
-                    up_reader, upstream_writer = await self._dial_http_proxy_endpoint(
-                        up_spec.host,
-                        up_spec.port,
-                        use_tls=up_spec.use_tls,
-                        effective_via=effective_via,
-                        parsed_via=via_spec,
-                    )
-                    slot.record_connect_timing((time.perf_counter() - t_conn) * 1000.0)
+                    try:
+                        bypass_reader, upstream_writer = await self._open_host_direct(host, port)
+                        bypassed = True
+                        slot.record_connect_timing((time.perf_counter() - t_conn) * 1000.0)
+                    except PermissionError:
+                        raise
+                    except (NetworkFailure, OSError, TimeoutError):
+                        bypass_reader = None
+                        upstream_writer = None
+
+                if bypassed and bypass_reader is not None and upstream_writer is not None:
                     if slot.mode == "disabled" or slot.generation != slot_gen:
                         return
+                    slot.bypass_requests += 1
+                    self._direct_stats.bypass_requests += 1
+                    self._direct_stats.total_requests += 1
                     slot_writers.add(upstream_writer)
-                    forwarded_headers = [f"{method} {target} {version}"]
+                    rel_path = urllib.parse.urlunsplit(("", "", parsed_url.path or "/", parsed_url.query, ""))
+                    filtered_headers = [f"{method} {rel_path} {version}"]
+                    has_upgrade = False
                     for hline in lines[1:]:
                         low = hline.lower()
                         if low.startswith("proxy-connection:") or low.startswith("proxy-authorization:"):
                             continue
-                        forwarded_headers.append(hline)
-                    if up_spec.basic_auth_header:
-                        forwarded_headers.append(up_spec.basic_auth_header)
-                    forwarded_headers.append("Connection: close")
-                    rebuilt = ("\r\n".join(forwarded_headers) + "\r\n\r\n").encode("latin-1")
-                    upstream_writer.write(rebuilt)
-                    slot.bytes_up += len(rebuilt)
-                    await upstream_writer.drain()
-                    await self._relay_bidirectional(slot, slot_gen, client_reader, client_writer, up_reader, upstream_writer)
-                else:
-                    rel_path = urllib.parse.urlunsplit(("", "", parsed_url.path or "/", parsed_url.query, ""))
-                    t_conn = time.perf_counter()
-                    up_reader, upstream_writer = await self._open_upstream(slot, host, port)
-                    slot.record_connect_timing((time.perf_counter() - t_conn) * 1000.0)
-                    if slot.mode == "disabled" or slot.generation != slot_gen:
-                        return
-                    slot_writers.add(upstream_writer)
-                    filtered_headers = [f"{method} {rel_path} {version}"]
-                    for hline in lines[1:]:
-                        low = hline.lower()
-                        if low.startswith("proxy-connection:") or low.startswith("proxy-authorization:"):
+                        if low.startswith("connection:"):
+                            if "upgrade" in low:
+                                has_upgrade = True
+                                filtered_headers.append(hline)
                             continue
                         filtered_headers.append(hline)
+                    if not has_upgrade:
+                        filtered_headers.append("Connection: close")
                     rebuilt = ("\r\n".join(filtered_headers) + "\r\n\r\n").encode("latin-1")
                     upstream_writer.write(rebuilt)
-                    slot.bytes_up += len(rebuilt)
+                    slot.bytes_saved_direct += len(rebuilt)
+                    self._direct_stats.bypass_bytes_saved += len(rebuilt)
                     await upstream_writer.drain()
-                    await self._relay_bidirectional(slot, slot_gen, client_reader, client_writer, up_reader, upstream_writer)
+                    await self._relay_bidirectional(
+                        slot,
+                        slot_gen,
+                        client_reader,
+                        client_writer,
+                        bypass_reader,
+                        upstream_writer,
+                        count_as_bypass=True,
+                    )
+                else:
+                    up_spec = (
+                        slot._parsed_upstream
+                        if (slot._parsed_upstream is not None and slot._parsed_upstream.raw_url == slot.upstream_url)
+                        else (_parse_proxy_spec(slot.upstream_url) if slot.upstream_url else None)
+                    )
+
+                    # Standard HTTP/HTTPS upstream proxy: forward absolute-URI HTTP request directly
+                    if slot.mode not in ("disabled", "direct_egress") and up_spec and up_spec.scheme in ("http", "https"):
+                        effective_via = (
+                            "" if should_skip_via_proxy(slot.upstream_url, slot.via_proxy_url) else slot.via_proxy_url
+                        )
+                        via_spec = (
+                            slot._parsed_via
+                            if (effective_via and slot._parsed_via is not None and slot._parsed_via.raw_url == effective_via)
+                            else None
+                        )
+                        t_conn = time.perf_counter()
+                        up_reader, upstream_writer = await self._dial_http_proxy_endpoint(
+                            up_spec.host,
+                            up_spec.port,
+                            use_tls=up_spec.use_tls,
+                            effective_via=effective_via,
+                            parsed_via=via_spec,
+                        )
+                        slot.record_connect_timing((time.perf_counter() - t_conn) * 1000.0)
+                        if slot.mode == "disabled" or slot.generation != slot_gen:
+                            return
+                        slot_writers.add(upstream_writer)
+                        forwarded_headers = [f"{method} {target} {version}"]
+                        for hline in lines[1:]:
+                            low = hline.lower()
+                            if low.startswith("proxy-connection:") or low.startswith("proxy-authorization:"):
+                                continue
+                            forwarded_headers.append(hline)
+                        if up_spec.basic_auth_header:
+                            forwarded_headers.append(up_spec.basic_auth_header)
+                        forwarded_headers.append("Connection: close")
+                        rebuilt = ("\r\n".join(forwarded_headers) + "\r\n\r\n").encode("latin-1")
+                        upstream_writer.write(rebuilt)
+                        slot.bytes_up += len(rebuilt)
+                        await upstream_writer.drain()
+                        await self._relay_bidirectional(slot, slot_gen, client_reader, client_writer, up_reader, upstream_writer)
+                    else:
+                        rel_path = urllib.parse.urlunsplit(("", "", parsed_url.path or "/", parsed_url.query, ""))
+                        t_conn = time.perf_counter()
+                        up_reader, upstream_writer = await self._open_upstream(slot, host, port)
+                        slot.record_connect_timing((time.perf_counter() - t_conn) * 1000.0)
+                        if slot.mode == "disabled" or slot.generation != slot_gen:
+                            return
+                        slot_writers.add(upstream_writer)
+                        filtered_headers = [f"{method} {rel_path} {version}"]
+                        for hline in lines[1:]:
+                            low = hline.lower()
+                            if low.startswith("proxy-connection:") or low.startswith("proxy-authorization:"):
+                                continue
+                            filtered_headers.append(hline)
+                        rebuilt = ("\r\n".join(filtered_headers) + "\r\n\r\n").encode("latin-1")
+                        upstream_writer.write(rebuilt)
+                        slot.bytes_up += len(rebuilt)
+                        await upstream_writer.drain()
+                        await self._relay_bidirectional(slot, slot_gen, client_reader, client_writer, up_reader, upstream_writer)
 
         except PermissionError as exc:
             if slot.generation == slot_gen:
@@ -1082,6 +1567,8 @@ class LocalProxyPoolServer:
         c_writer: asyncio.StreamWriter,
         u_reader: asyncio.StreamReader,
         u_writer: asyncio.StreamWriter,
+        *,
+        count_as_bypass: bool = False,
     ) -> None:
         async def pipe(src: asyncio.StreamReader, dst: asyncio.StreamWriter, direction: str) -> None:
             try:
@@ -1093,13 +1580,21 @@ class LocalProxyPoolServer:
                         break
                     if slot.mode == "disabled" or slot.generation != slot_gen or dst.is_closing():
                         break
-                    if slot.quota_limit_bytes > 0 and (slot.bytes_up + slot.bytes_down) >= slot.quota_limit_bytes:
+                    if (
+                        not count_as_bypass
+                        and slot.quota_limit_bytes > 0
+                        and (slot.bytes_up + slot.bytes_down) >= slot.quota_limit_bytes
+                    ):
                         break
                     dst.write(chunk)
-                    if direction == "up":
-                        slot.bytes_up += len(chunk)
+                    n = len(chunk)
+                    if count_as_bypass:
+                        slot.bytes_saved_direct += n
+                        self._direct_stats.bypass_bytes_saved += n
+                    elif direction == "up":
+                        slot.bytes_up += n
                     else:
-                        slot.bytes_down += len(chunk)
+                        slot.bytes_down += n
                     transport = getattr(dst, "transport", None)
                     if dst.is_closing() or transport is None or transport.get_write_buffer_size() > _RELAY_DRAIN_HIGH_WATER:
                         await dst.drain()

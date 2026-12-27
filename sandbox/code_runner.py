@@ -373,6 +373,7 @@ async def run_python_script(
     script_path: str = "",
     args: list[str] | None = None,
     proxy_url: str = "",
+    direct_proxy_url: str = "",
     timeout_sec: float = 60.0,
     session_id: str = "",
     task_id: str = "",
@@ -442,6 +443,9 @@ async def run_python_script(
         clean_env["HTTP_PROXY"] = proxy_url
         clean_env["HTTPS_PROXY"] = proxy_url
         clean_env["ALL_PROXY"] = proxy_url
+    clean_direct_proxy = str(direct_proxy_url or "").strip()
+    if clean_direct_proxy:
+        clean_env["JINGHONG_DIRECT_PROXY"] = clean_direct_proxy
 
     cmd = [sys.executable, "-I", "-S", str(launcher), str(exec_script), *(args or [])]
     t0 = time.perf_counter()
@@ -612,6 +616,7 @@ class SourceExecManager:
         args: list[str] | None = None,
         env_vars: dict[str, str] | None = None,
         proxy_url: str = "",
+        direct_proxy_url: str = "",
         proxy_geo_json: str = "",
         bridge_url: str = "",
         exec_token: str = "",
@@ -695,6 +700,9 @@ class SourceExecManager:
                 clean_env["https_proxy"] = proxy_url
                 clean_env["all_proxy"] = proxy_url
                 clean_env["JINGHONG_PROXY_URL"] = proxy_url
+            clean_direct_proxy = str(direct_proxy_url or "").strip()
+            if clean_direct_proxy:
+                clean_env["JINGHONG_DIRECT_PROXY"] = clean_direct_proxy
             if proxy_geo_json:
                 clean_env["JINGHONG_PROXY_GEO_JSON"] = proxy_geo_json
             if bridge_url:

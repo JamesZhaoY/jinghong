@@ -47,6 +47,7 @@ from .llm_gateway import (
 from .mail_site_usage import normalize_purpose, normalize_site_key, normalize_tag_name
 from .source_params import infer_language_from_filename, normalize_source_filename
 from .state_common import normalize_proxy_chain_mode, normalize_proxy_chain_url
+from .state_providers import normalize_proxy_direct_domains
 from .state_db import (
     SUPPORTED_PROXY_PROTOCOLS,
     HostStateStore,
@@ -76,6 +77,10 @@ SAFE_SETTING_KEYS = (
     "proxy_chain_mode",
     "proxy_chain_url",
     "block_heavy_media_default",
+    "proxy_direct_downloads",
+    "proxy_direct_static_cdns",
+    "proxy_direct_domains",
+    "proxy_block_trackers",
     "default_max_steps_per_run",
     "default_max_tokens_per_run",
     "default_max_cost_usd_per_run",
@@ -1119,6 +1124,17 @@ def _apply_safe_settings(staged_secrets: dict[str, Any], raw_settings: dict[str,
         cur["proxy_chain_url"] = normalize_proxy_chain_url(raw_settings["proxy_chain_url"])
     if "block_heavy_media_default" in raw_settings:
         cur["block_heavy_media_default"] = bool(raw_settings["block_heavy_media_default"])
+    for pk in ("proxy_direct_downloads", "proxy_direct_static_cdns", "proxy_block_trackers"):
+        if pk in raw_settings:
+            pv = raw_settings[pk]
+            if isinstance(pv, bool):
+                cur[pk] = pv
+            elif isinstance(pv, int) and pv in (0, 1):
+                cur[pk] = bool(pv)
+            else:
+                raise ValueError(f"备份包设置项 {pk} 类型无效（需要布尔值）")
+    if "proxy_direct_domains" in raw_settings:
+        cur["proxy_direct_domains"] = normalize_proxy_direct_domains(raw_settings["proxy_direct_domains"])
     if any(
         k in raw_settings
         for k in ("default_max_steps_per_run", "default_max_tokens_per_run", "default_max_cost_usd_per_run")

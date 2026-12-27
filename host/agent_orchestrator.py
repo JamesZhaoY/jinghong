@@ -200,6 +200,83 @@ _SUBAGENT_MUTATING_FS_ACTIONS = frozenset(
     }
 )
 
+_STATIC_DOWNLOAD_EXTENSIONS: frozenset[str] = frozenset(
+    {
+        ".js",
+        ".mjs",
+        ".cjs",
+        ".css",
+        ".wasm",
+        ".map",
+        ".apk",
+        ".ipa",
+        ".zip",
+        ".tar",
+        ".gz",
+        ".tgz",
+        ".xz",
+        ".7z",
+        ".rar",
+        ".bin",
+        ".exe",
+        ".dmg",
+        ".msi",
+        ".pkg",
+        ".deb",
+        ".rpm",
+        ".so",
+        ".dll",
+        ".dylib",
+        ".jar",
+        ".whl",
+        ".pdf",
+        ".mp4",
+        ".webm",
+        ".mp3",
+        ".wav",
+        ".png",
+        ".jpg",
+        ".jpeg",
+        ".webp",
+        ".gif",
+        ".svg",
+        ".ico",
+        ".woff",
+        ".woff2",
+        ".ttf",
+        ".otf",
+    }
+)
+
+
+def _should_route_protocol_direct(args: dict[str, Any], settings: dict[str, Any]) -> tuple[bool, str]:
+    """Decide whether `protocol_http_request` should route via host direct egress (0 paid proxy bytes)."""
+    if "use_active_proxy" in args and args["use_active_proxy"] is not None:
+        if bool(args["use_active_proxy"]):
+            return False, "explicit_proxy"
+        return True, "explicit_direct"
+    if bool(settings.get("proxy_direct_downloads", True)):
+        if str(args.get("save_to_path") or "").strip():
+            return True, "file_download"
+        method = str(args.get("method") or "GET").strip().upper()
+        if method in ("GET", "HEAD"):
+            raw_headers = args.get("headers") if isinstance(args.get("headers"), dict) else {}
+            has_auth_hdr = any(
+                str(k or "").strip().lower() in ("authorization", "cookie")
+                and str(v or "").strip() != ""
+                for k, v in raw_headers.items()
+            )
+            raw_cookies = args.get("cookies") if isinstance(args.get("cookies"), dict) else {}
+            has_body = bool(args.get("body")) or args.get("json_body") is not None
+            if not has_auth_hdr and not raw_cookies and not has_body:
+                url_path = (urlsplit(str(args.get("url") or "")).path or "").strip().lower()
+                basename = url_path.rsplit("/", 1)[-1]
+                if "." in basename:
+                    ext = "." + basename.rsplit(".", 1)[-1]
+                    if ext in _STATIC_DOWNLOAD_EXTENSIONS:
+                        return True, "static_asset"
+    return False, "default_proxy"
+
 
 def _is_allowed_subagent_write_path(
     raw_path: Any,
@@ -6391,6 +6468,34 @@ class AgentOrchestrator(BrowserPreviewMixin, CaptchaMixin, SubagentMixin, Watchd
             run.human_response.clear()
         return out
 
+    def _get_direct_egress_url(self) -> str:
+        fn = getattr(self.docker_mgr, "get_direct_egress_url", None)
+        if callable(fn):
+            try:
+                return str(fn() or "").strip()
+            except Exception:
+                return ""
+        return ""
+
+    async def _allocate_slot_compat(
+        self,
+        *,
+        slot_id: int,
+        probe_geoip: bool = True,
+        **extra: Any,
+    ) -> dict[str, Any]:
+        alloc_fn = self.docker_mgr.allocate_working_slot
+        kw: dict[str, Any] = {"slot_id": slot_id, **extra}
+        try:
+            sig = inspect.signature(alloc_fn)
+            params = sig.parameters
+            accepts_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+            if accepts_kw or "probe_geoip" in params:
+                kw["probe_geoip"] = bool(probe_geoip)
+        except (TypeError, ValueError):
+            kw["probe_geoip"] = bool(probe_geoip)
+        return await alloc_fn(**kw)
+
     async def _execute_tool(
         self, run: ActiveRunState, name: str, args: dict[str, Any], *, tool_call_id: str = ""
     ) -> Any:
@@ -6452,72 +6557,166 @@ class AgentOrchestrator(BrowserPreviewMixin, CaptchaMixin, SubagentMixin, Watchd
             return {**res, "browser_id": bid, "session_id": sid}
 
         if name == "protocol_http_request":
-            use_proxy = bool(args.get("use_active_proxy", True))
-            cur_slot: dict[str, Any] = {}
-            if use_proxy:
-                slot_id = self.get_slot_id_for_session(sid, run_id=run.run_id)
-                cur_slot = (
+            settings = self.store.get_settings()
+            route_direct, egress_reason = _should_route_protocol_direct(args, settings)
+            req_timeout = min(max(float(args.get("timeout_sec") or 25.0) + 15.0, 20.0), 140.0)
+
+            def _build_protocol_body(px_url: str) -> dict[str, Any]:
+                return {
+                    "session_id": sid,
+                    "run_id": run.run_id,
+                    "browser_id": "" if bid == "default" else bid,
+                    "method": str(args.get("method") or "GET"),
+                    "url": str(args["url"]),
+                    "headers": args.get("headers") if isinstance(args.get("headers"), dict) else {},
+                    "params": args.get("params") if isinstance(args.get("params"), dict) else {},
+                    "json_body": args.get("json_body"),
+                    "body": args.get("body"),
+                    "cookies": args.get("cookies") if isinstance(args.get("cookies"), dict) else {},
+                    "reset_cookies": bool(args.get("reset_cookies", False)),
+                    "proxy_url": px_url,
+                    "follow_redirects": bool(args.get("follow_redirects", True)),
+                    "save_to_path": str(args.get("save_to_path") or ""),
+                    "timeout_sec": float(args.get("timeout_sec") or 25.0),
+                }
+
+            def _existing_session_slot() -> dict[str, Any]:
+                cand = (
                     run.proxy_slots.get(sid)
                     or run.browser_slots.get(sid)
                     or self._session_slot_info.get(sid)
                     or (run.active_slot if bid == "default" else {})
                 )
-                if (
-                    isinstance(cur_slot, dict)
-                    and slot_id > 0
-                    and cur_slot.get("slot_id")
-                    and int(cur_slot.get("slot_id") or 0) != slot_id
-                ):
-                    cur_slot = {}
-                if cur_slot and sid not in run.proxy_slots:
-                    run.proxy_slots[sid] = dict(cur_slot)
-                if not cur_slot:
-                    slot_res = await self.docker_mgr.allocate_working_slot(slot_id=slot_id)
-                    cur_slot = slot_res.get("slot") or {}
-                    run.proxy_slots[sid] = cur_slot
-                    if cur_slot and ((run.run_id, bid) in self._browser_active_sids or sid in run.browser_slots):
-                        run.browser_slots[sid] = cur_slot
-                        self._session_slot_info[sid] = dict(cur_slot)
-                    if bid == "default" or not run.active_slot:
-                        run.active_slot = cur_slot
-            proxy_url = cur_slot.get("proxy_url", "") if use_proxy else ""
-            try:
-                res = await self.docker_mgr.sandbox_rpc(
-                    "POST",
-                    "protocol/request",
-                    json_body={
-                        "session_id": sid,
-                        "run_id": run.run_id,
-                        "browser_id": "" if bid == "default" else bid,
-                        "method": str(args.get("method") or "GET"),
-                        "url": str(args["url"]),
-                        "headers": args.get("headers") if isinstance(args.get("headers"), dict) else {},
-                        "params": args.get("params") if isinstance(args.get("params"), dict) else {},
-                        "json_body": args.get("json_body"),
-                        "body": args.get("body"),
-                        "cookies": args.get("cookies") if isinstance(args.get("cookies"), dict) else {},
-                        "reset_cookies": bool(args.get("reset_cookies", False)),
-                        "proxy_url": proxy_url,
-                        "follow_redirects": bool(args.get("follow_redirects", True)),
-                        "save_to_path": str(args.get("save_to_path") or ""),
-                        "timeout_sec": float(args.get("timeout_sec") or 25.0),
-                    },
-                    timeout=min(max(float(args.get("timeout_sec") or 25.0) + 15.0, 20.0), 140.0),
+                return cand if isinstance(cand, dict) else {}
+
+            def _has_usable_proxy() -> bool:
+                ex = _existing_session_slot()
+                if ex and ex.get("mode") != "direct_egress" and (ex.get("proxy_url") or ex.get("slot_id")):
+                    return True
+                try:
+                    proxies_list = self.store.list_proxies()
+                except Exception:
+                    return False
+                return any(
+                    str(p.get("status") or "unchecked").strip().lower() not in ("error", "failed", "disabled")
+                    for p in proxies_list
                 )
-            except Exception as exc:
-                if run.stop_requested:
-                    raise asyncio.CancelledError() from exc
-                if not cvv_used_pairs and not had_vault_handle:
-                    raise
-                err_out = self._classify_tool_error(name, exc)
-                if cvv_used_pairs:
-                    err_out = _scrub_cvv_values(err_out, cvv_used_pairs)
-                red_pairs = self._collect_redaction_pairs(run)
-                if red_pairs:
-                    err_out = redact_secret_values(err_out, red_pairs)
-                return err_out
-            out = {**res, "browser_id": bid}
-            if use_proxy and isinstance(cur_slot, dict) and cur_slot.get("key_id"):
+
+            async def _ensure_protocol_proxy_slot() -> dict[str, Any]:
+                slot_id = self.get_slot_id_for_session(sid, run_id=run.run_id)
+                slot = _existing_session_slot()
+                if (
+                    slot
+                    and slot_id > 0
+                    and slot.get("slot_id")
+                    and int(slot.get("slot_id") or 0) != slot_id
+                ):
+                    slot = {}
+                if slot and sid not in run.proxy_slots:
+                    run.proxy_slots[sid] = dict(slot)
+                if not slot:
+                    slot_res = await self._allocate_slot_compat(slot_id=slot_id, probe_geoip=False)
+                    slot = slot_res.get("slot") or {}
+                    run.proxy_slots[sid] = slot
+                    if slot and ((run.run_id, bid) in self._browser_active_sids or sid in run.browser_slots):
+                        run.browser_slots[sid] = slot
+                        self._session_slot_info[sid] = dict(slot)
+                    if bid == "default" or not run.active_slot:
+                        run.active_slot = slot
+                return slot
+
+            cur_slot: dict[str, Any] = {}
+            used_proxy = False
+            egress_tag = "proxy"
+            egress_reason_out = egress_reason
+            res: Any = None
+
+            if route_direct:
+                direct_proxy = self._get_direct_egress_url()
+                direct_exc: Exception | None = None
+                try:
+                    res = await self.docker_mgr.sandbox_rpc(
+                        "POST",
+                        "protocol/request",
+                        json_body=_build_protocol_body(direct_proxy),
+                        timeout=req_timeout,
+                    )
+                except Exception as exc:
+                    if run.stop_requested:
+                        raise asyncio.CancelledError() from exc
+                    direct_exc = exc
+
+                needs_fallback = False
+                if egress_reason in ("file_download", "static_asset"):
+                    if direct_exc is not None:
+                        needs_fallback = True
+                    elif isinstance(res, dict):
+                        st_code = int(res.get("status_code") or res.get("status") or 0)
+                        if st_code in (401, 403, 407, 451) or bool(res.get("protocol_blocked_reason")):
+                            needs_fallback = True
+
+                if needs_fallback and _has_usable_proxy():
+                    try:
+                        cur_slot = await _ensure_protocol_proxy_slot()
+                        fallback_proxy = cur_slot.get("proxy_url", "")
+                        res = await self.docker_mgr.sandbox_rpc(
+                            "POST",
+                            "protocol/request",
+                            json_body=_build_protocol_body(fallback_proxy),
+                            timeout=req_timeout,
+                        )
+                        direct_exc = None
+                        used_proxy = True
+                        egress_tag = "proxy_fallback"
+                        egress_reason_out = f"{egress_reason}_fallback"
+                    except Exception as fb_exc:
+                        if run.stop_requested:
+                            raise asyncio.CancelledError() from fb_exc
+                        if res is None:
+                            direct_exc = fb_exc
+
+                if direct_exc is not None:
+                    if not cvv_used_pairs and not had_vault_handle:
+                        raise direct_exc
+                    err_out = self._classify_tool_error(name, direct_exc)
+                    if cvv_used_pairs:
+                        err_out = _scrub_cvv_values(err_out, cvv_used_pairs)
+                    red_pairs = self._collect_redaction_pairs(run)
+                    if red_pairs:
+                        err_out = redact_secret_values(err_out, red_pairs)
+                    return err_out
+
+                if not used_proxy:
+                    egress_tag = "direct_host"
+            else:
+                cur_slot = await _ensure_protocol_proxy_slot()
+                proxy_url = cur_slot.get("proxy_url", "")
+                used_proxy = True
+                egress_tag = "proxy"
+                try:
+                    res = await self.docker_mgr.sandbox_rpc(
+                        "POST",
+                        "protocol/request",
+                        json_body=_build_protocol_body(proxy_url),
+                        timeout=req_timeout,
+                    )
+                except Exception as exc:
+                    if run.stop_requested:
+                        raise asyncio.CancelledError() from exc
+                    if not cvv_used_pairs and not had_vault_handle:
+                        raise
+                    err_out = self._classify_tool_error(name, exc)
+                    if cvv_used_pairs:
+                        err_out = _scrub_cvv_values(err_out, cvv_used_pairs)
+                    red_pairs = self._collect_redaction_pairs(run)
+                    if red_pairs:
+                        err_out = redact_secret_values(err_out, red_pairs)
+                    return err_out
+
+            out = {**(res if isinstance(res, dict) else {}), "browser_id": bid, "egress": egress_tag}
+            if egress_tag != "proxy":
+                out["egress_reason"] = egress_reason_out
+            if used_proxy and isinstance(cur_slot, dict) and cur_slot.get("key_id"):
                 try:
                     req_host = (urlsplit(str(args.get("url") or "")).hostname or "").strip().lower()
                     st_code = int(res.get("status_code") or res.get("status") or 0) if isinstance(res, dict) else 0
@@ -6552,6 +6751,7 @@ class AgentOrchestrator(BrowserPreviewMixin, CaptchaMixin, SubagentMixin, Watchd
             else:
                 use_proxy = True
             cur_slot: dict[str, Any] = {}
+            reused_existing_slot = False
             if use_proxy:
                 slot_id = self.get_slot_id_for_session(sid, run_id=run.run_id)
                 self._direct_browser_sids.discard(sid)
@@ -6568,6 +6768,8 @@ class AgentOrchestrator(BrowserPreviewMixin, CaptchaMixin, SubagentMixin, Watchd
                     and int(cur_slot.get("slot_id") or 0) != slot_id
                 ):
                     cur_slot = {}
+                if cur_slot:
+                    reused_existing_slot = True
                 if cur_slot and sid not in run.browser_slots:
                     run.browser_slots[sid] = dict(cur_slot)
                 if cur_slot:
@@ -6586,6 +6788,37 @@ class AgentOrchestrator(BrowserPreviewMixin, CaptchaMixin, SubagentMixin, Watchd
                         self._session_slot_info[sid] = dict(cur_slot)
                     if bid == "default" or not run.active_slot:
                         run.active_slot = cur_slot
+                elif isinstance(cur_slot, dict) and reused_existing_slot:
+                    probe_sid = int(cur_slot.get("slot_id") or 0)
+                    cur_geo = cur_slot.get("geo_profile") if isinstance(cur_slot.get("geo_profile"), dict) else {}
+                    if (
+                        probe_sid > 0
+                        and not str(cur_geo.get("ip") or "").strip()
+                        and not cur_slot.get("_geo_probed")
+                    ):
+                        try:
+                            probe_res = await self.docker_mgr.gateway_request(
+                                "POST", f"slots/{probe_sid}/probe", timeout=20.0
+                            )
+                            probed_geo: dict[str, Any] = {}
+                            if isinstance(probe_res, dict):
+                                if isinstance(probe_res.get("geo_profile"), dict) and probe_res.get("geo_profile"):
+                                    probed_geo = dict(probe_res["geo_profile"])
+                                elif isinstance((probe_res.get("slot") or {}).get("geo_profile"), dict):
+                                    probed_geo = dict(probe_res["slot"]["geo_profile"])
+                            cur_slot = {**cur_slot, "_geo_probed": True}
+                            if probed_geo:
+                                cur_slot["geo_profile"] = probed_geo
+                            run.browser_slots[sid] = cur_slot
+                            run.proxy_slots[sid] = cur_slot
+                            self._session_slot_info[sid] = dict(cur_slot)
+                            if bid == "default" or (
+                                isinstance(run.active_slot, dict)
+                                and int(run.active_slot.get("slot_id") or 0) == probe_sid
+                            ):
+                                run.active_slot = cur_slot
+                        except Exception as exc:
+                            log_exception("browser_open_session: lazy geoip probe", exc)
             else:
                 self.register_direct_browser(sid, run_id=run.run_id, browser_id=bid)
             proxy_url = cur_slot.get("proxy_url", "") if use_proxy else ""
@@ -6601,6 +6834,12 @@ class AgentOrchestrator(BrowserPreviewMixin, CaptchaMixin, SubagentMixin, Watchd
                 if profile_filled_geo and not str(geo_profile.get("ip") or "").strip():
                     geo_profile.setdefault("source", "profile")
             self.mark_browser_opened(run.run_id, bid)
+            settings = self.store.get_settings()
+            block_trackers_val = (
+                args.get("block_trackers")
+                if args.get("block_trackers") is not None
+                else settings.get("proxy_block_trackers", True)
+            )
             start_body: dict[str, Any] = {
                 "session_id": sid,
                 "run_id": run.run_id,
@@ -6609,10 +6848,15 @@ class AgentOrchestrator(BrowserPreviewMixin, CaptchaMixin, SubagentMixin, Watchd
                 "geo_profile": geo_profile,
                 "capture_id": str(args.get("capture_id") or f"{run.run_id}_{bid}"),
                 "block_heavy_media": bool(
-                    args.get("block_heavy_media", self.store.get_settings().get("block_heavy_media_default", False))
+                    args.get("block_heavy_media", settings.get("block_heavy_media_default", False))
                 ),
+                "block_trackers": bool(block_trackers_val),
                 "reset": reset,
             }
+            if use_proxy and bool(settings.get("proxy_direct_downloads", True)):
+                direct_egress_url = self._get_direct_egress_url()
+                if direct_egress_url:
+                    start_body["direct_egress_url"] = direct_egress_url
             if "chromeless" in args and args.get("chromeless") is not None:
                 start_body["chromeless"] = bool(args.get("chromeless"))
             if loaded_profile:
@@ -7862,18 +8106,32 @@ class AgentOrchestrator(BrowserPreviewMixin, CaptchaMixin, SubagentMixin, Watchd
 
         if name == "sandbox_run_python":
             use_px = bool(args.get("use_active_proxy", False))
+            use_direct = bool(args.get("use_direct_egress", False))
+            direct_proxy_url = ""
             if run.is_subagent:
-                if use_px:
+                if use_px or use_direct:
                     return {
                         "ok": False,
-                        "error": "子代理不支持使用外网代理槽位，请仅执行离线分析，或将需要外网访问的步骤交由 Lead 执行。",
+                        "error": "子代理不支持使用外网代理槽位或本机直连出口，请仅执行离线分析，或将需要外网访问的步骤交由 Lead 执行。",
                         "error_kind": "policy_denied",
                         "retryable": False,
                     }
                 px_url = ""
+                direct_proxy_url = ""
             else:
-                cur_slot = run.proxy_slots.get(sid) or run.browser_slots.get(sid) or run.active_slot
-                px_url = cur_slot.get("proxy_url", "") if use_px else ""
+                settings = self.store.get_settings()
+                direct_url = self._get_direct_egress_url()
+                if use_px:
+                    cur_slot = run.proxy_slots.get(sid) or run.browser_slots.get(sid) or run.active_slot
+                    px_url = cur_slot.get("proxy_url", "") if isinstance(cur_slot, dict) else ""
+                    if direct_url and (use_direct or bool(settings.get("proxy_direct_downloads", True))):
+                        direct_proxy_url = direct_url
+                elif use_direct:
+                    px_url = direct_url
+                    if direct_url:
+                        direct_proxy_url = direct_url
+                else:
+                    px_url = ""
             py_body: dict[str, Any] = {
                 "session_id": sandbox_sid,
                 "run_id": sandbox_scope_id,
@@ -7882,6 +8140,10 @@ class AgentOrchestrator(BrowserPreviewMixin, CaptchaMixin, SubagentMixin, Watchd
                 "script_path": str(args.get("script_path") or ""),
                 "proxy_url": px_url,
             }
+            if run.is_subagent:
+                py_body["direct_proxy_url"] = ""
+            elif direct_proxy_url:
+                py_body["direct_proxy_url"] = direct_proxy_url
             if isinstance(args.get("args"), list):
                 py_body["args"] = [str(x) for x in args["args"][:64]]
             if args.get("timeout_sec") is not None:

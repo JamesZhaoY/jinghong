@@ -24,6 +24,7 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import parse_qsl, urlsplit
 
+import httpx
 from camoucat.async_api import AsyncCamoucat
 from camoucat.browser_pin import load_pin
 from camoucat.pkgman import camoucat_path
@@ -369,12 +370,30 @@ _ANALYTICS_BLOCK_HOSTS = (
     "google-analytics.com",
     "googletagmanager.com",
     "doubleclick.net",
+    "googlesyndication.com",
+    "googleadservices.com",
+    "adservice.google.com",
     "hotjar.com",
     "mixpanel.com",
     "segment.io",
     "clarity.ms",
     "sentry.io",
     "datadoghq.com",
+    "analytics.tiktok.com",
+    "bat.bing.com",
+    "snap.licdn.com",
+    "amplitude.com",
+    "fullstory.com",
+    "logrocket.com",
+    "nr-data.net",
+    "newrelic.com",
+    "bugsnag.com",
+    "incoming.telemetry.mozilla.org",
+    "firefox.settings.services.mozilla.com",
+    "detectportal.firefox.com",
+    "push.services.mozilla.com",
+    "aus5.mozilla.org",
+    "shavar.services.mozilla.com",
 )
 
 _CHALLENGE_IFRAME_PATTERNS = (
@@ -385,6 +404,83 @@ _CHALLENGE_IFRAME_PATTERNS = (
     "recaptcha.net",
     "altcha",
 )
+
+_CHALLENGE_EXEMPT_HOSTS = (
+    "challenges.cloudflare.com",
+    "hcaptcha.com",
+    "recaptcha.net",
+    "arkoselabs.com",
+    "funcaptcha.com",
+    "geetest.com",
+    "captcha-delivery.com",
+    "datadome.co",
+    "stripe.com",
+    "js.stripe.com",
+    "paypal.com",
+)
+
+_DIRECT_DOWNLOAD_EXTENSIONS = (
+    ".zip",
+    ".tar.gz",
+    ".tgz",
+    ".xz",
+    ".7z",
+    ".rar",
+    ".apk",
+    ".ipa",
+    ".exe",
+    ".dmg",
+    ".msi",
+    ".deb",
+    ".rpm",
+    ".iso",
+    ".pkg",
+    ".appimage",
+    ".whl",
+)
+_DIRECT_DOWNLOAD_MAX_BYTES = 64 * 1024 * 1024
+_HOP_BY_HOP_HEADERS = frozenset(
+    {
+        "connection",
+        "keep-alive",
+        "proxy-authenticate",
+        "proxy-authorization",
+        "te",
+        "trailers",
+        "transfer-encoding",
+        "upgrade",
+        "content-encoding",
+        "content-length",
+    }
+)
+
+
+def _is_challenge_url(url: str) -> bool:
+    low = str(url or "").lower()
+    if not low:
+        return False
+    parsed = urlsplit(low)
+    host = (parsed.hostname or "").strip(".")
+    if any(host == d or host.endswith("." + d) for d in _CHALLENGE_EXEMPT_HOSTS):
+        return True
+    if any(pat in low for pat in _CHALLENGE_IFRAME_PATTERNS):
+        return True
+    return False
+
+
+def _is_offloadable_binary_download(req: Any, url: str) -> bool:
+    if str(getattr(req, "method", "GET") or "GET").upper() != "GET":
+        return False
+    parsed = urlsplit(url)
+    if parsed.scheme.lower() not in ("http", "https"):
+        return False
+    path_low = (parsed.path or "").lower()
+    if not any(path_low.endswith(ext) for ext in _DIRECT_DOWNLOAD_EXTENSIONS):
+        return False
+    req_headers = getattr(req, "headers", None) or {}
+    if any(str(k).lower() == "authorization" and str(v).strip() for k, v in req_headers.items()):
+        return False
+    return True
 
 _CHALLENGE_TITLES = (
     "just a moment...",
@@ -2448,6 +2544,8 @@ class CamoucatManager:
         self._active_tab_id: str = ""
         self._on_context_page_cb: Any = None
         self._collector: LiveArtifactCollector | None = None
+        self._direct_http_client: httpx.AsyncClient | None = None
+        self._direct_http_client_proxy: str = ""
         self._element_refs: dict[str, str] = {}
         self._sensitive_refs: set[str] = set()
         self._current_config: dict[str, Any] = {}
@@ -2637,6 +2735,8 @@ class CamoucatManager:
         public_cfg = dict(cfg)
         if "proxy_url" in public_cfg:
             public_cfg["proxy_url"] = _mask_proxy_url(str(public_cfg.get("proxy_url") or ""))
+        if "direct_egress_url" in public_cfg:
+            public_cfg["direct_egress_url"] = _mask_proxy_url(str(public_cfg.get("direct_egress_url") or ""))
         return {
             "session_id": self.session_id,
             "run_id": self.run_id,
@@ -2672,6 +2772,8 @@ class CamoucatManager:
         geo_profile: dict[str, Any] | None = None,
         capture_id: str = "",
         block_heavy_media: bool = False,
+        block_trackers: bool = True,
+        direct_egress_url: str = "",
         task_id: str = "",
         browser_id: str = "",
         reset: bool = False,
@@ -2772,21 +2874,45 @@ class CamoucatManager:
                 "media.peerconnection.ice.proxy_only_if_behind_proxy": True,
                 "media.peerconnection.ice.default_address_only": True,
                 "network.dns.disablePrefetch": True,
+                "network.prefetch-next": False,
+                "network.http.speculative-parallel-limit": 0,
+                "network.predictor.enabled": False,
+                "network.predictor.enable-prefetch": False,
+                "browser.places.speculativeConnect.enabled": False,
+                "browser.urlbar.speculativeConnect.enabled": False,
+                "network.captive-portal-service.enabled": False,
+                "network.connectivity-service.enabled": False,
+                "app.update.enabled": False,
+                "app.update.auto": False,
+                "extensions.update.enabled": False,
+                "extensions.blocklist.enabled": False,
+                "services.settings.server": "",
+                "dom.push.enabled": False,
                 "intl.accept_languages": accept_lang,
                 "browser.tabs.inTitlebar": 1,
                 # Avoid choppy multi-frame software scroll/tab animations over VNC (internal chrome only).
                 "general.smoothScroll": False,
                 "browser.tabs.animate": False,
                 "toolkit.cosmeticAnimations.enabled": False,
-                # Keep ephemeral Camoucat sessions lean in RAM and disk footprint.
+                # Keep ephemeral Camoucat sessions lean in RAM/disk while caching SPA bundles in RAM.
                 "browser.cache.disk.enable": False,
-                "browser.cache.memory.capacity": 65536,
+                "browser.cache.memory.capacity": 131072,
+                "browser.cache.memory.max_entry_size": 16384,
                 "browser.sessionstore.interval": 3600000,
                 "browser.sessionstore.max_tabs_undo": 0,
                 "toolkit.telemetry.enabled": False,
+                "toolkit.telemetry.unified": False,
+                "toolkit.telemetry.server": "",
+                "browser.newtabpage.activity-stream.feeds.telemetry": False,
+                "browser.ping-centre.telemetry": False,
                 "datareporting.healthreport.uploadEnabled": False,
                 "browser.safebrowsing.malware.enabled": False,
                 "browser.safebrowsing.phishing.enabled": False,
+                "browser.safebrowsing.downloads.enabled": False,
+                "browser.safebrowsing.downloads.remote.enabled": False,
+                "browser.safebrowsing.blockedURIs.enabled": False,
+                "media.autoplay.default": 5,
+                "media.autoplay.blocking_policy": 2,
             }
             # Pin default CSS scale to 1:1 with the Xvfb framebuffer unless the caller explicitly
             # requests HiDPI via `window.devicePixelRatio` or `layout.css.devPixelsPerPx`. Without
@@ -2963,8 +3089,14 @@ class CamoucatManager:
             self._collector = LiveArtifactCollector(cid, self.run_id, browser_id=self.browser_id)
             self._collector.attach(self._context)
 
-            if block_heavy_media:
-                await self._install_resource_filter(self._context)
+            eff_direct_egress = str(direct_egress_url or "").strip() if proxy_url else ""
+            if block_heavy_media or block_trackers or eff_direct_egress:
+                await self._install_resource_filter(
+                    self._context,
+                    block_heavy_media=block_heavy_media,
+                    block_trackers=block_trackers,
+                    direct_egress_url=eff_direct_egress,
+                )
 
             hydrated_cookies = 0
             hydrated_origins = 0
@@ -3087,6 +3219,8 @@ class CamoucatManager:
                 "geo_source": geo_source,
                 "exit_ip": exit_ip,
                 "block_heavy_media": block_heavy_media,
+                "block_trackers": bool(block_trackers),
+                "direct_egress_url": str(direct_egress_url or "").strip(),
                 "profile_id": clean_prof_id,
                 "hydrated_cookies": hydrated_cookies,
                 "hydrated_origins": hydrated_origins,
@@ -3186,17 +3320,99 @@ class CamoucatManager:
                 log_exception("CamoucatManager._apply_storage_state:add_init_script", exc)
         return len(valid_cookies), len(origin_map)
 
-    async def _install_resource_filter(self, context: BrowserContext) -> None:
+    async def _get_direct_http_client(self, direct_egress_url: str) -> httpx.AsyncClient:
+        clean_url = str(direct_egress_url or "").strip()
+        existing = getattr(self, "_direct_http_client", None)
+        existing_proxy = getattr(self, "_direct_http_client_proxy", "")
+        if existing is not None and not existing.is_closed:
+            if existing_proxy == clean_url:
+                return existing
+            try:
+                await asyncio.wait_for(existing.aclose(), timeout=2.0)
+            except Exception:
+                pass
+        client = httpx.AsyncClient(
+            proxy=clean_url,
+            trust_env=False,
+            follow_redirects=True,
+            timeout=30.0,
+        )
+        self._direct_http_client = client
+        self._direct_http_client_proxy = clean_url
+        return client
+
+    async def _try_fulfill_via_direct_egress(
+        self,
+        route: Any,
+        req: Any,
+        url: str,
+        direct_egress_url: str,
+    ) -> bool:
+        try:
+            client = await self._get_direct_http_client(direct_egress_url)
+            fwd_headers: dict[str, str] = {}
+            req_headers = getattr(req, "headers", None) or {}
+            for k, v in req_headers.items():
+                kl = str(k).lower()
+                if kl in ("user-agent", "accept", "accept-language", "referer") and v:
+                    fwd_headers[kl] = str(v)
+            async with client.stream("GET", url, headers=fwd_headers) as resp:
+                if not (200 <= resp.status_code < 300):
+                    return False
+                cl_raw = resp.headers.get("content-length")
+                if cl_raw:
+                    try:
+                        if int(cl_raw) > _DIRECT_DOWNLOAD_MAX_BYTES:
+                            return False
+                    except ValueError:
+                        pass
+                buf = bytearray()
+                async for chunk in resp.aiter_bytes():
+                    if len(buf) + len(chunk) > _DIRECT_DOWNLOAD_MAX_BYTES:
+                        return False
+                    buf.extend(chunk)
+                safe_headers = {
+                    k: v for k, v in resp.headers.items() if k.lower() not in _HOP_BY_HOP_HEADERS
+                }
+                safe_headers["content-length"] = str(len(buf))
+                status_code = resp.status_code
+                body_bytes = bytes(buf)
+        except Exception:
+            return False
+        await route.fulfill(status=status_code, headers=safe_headers, body=body_bytes)
+        return True
+
+    async def _install_resource_filter(
+        self,
+        context: BrowserContext,
+        *,
+        block_heavy_media: bool = False,
+        block_trackers: bool = True,
+        direct_egress_url: str = "",
+    ) -> None:
+        if not hasattr(context, "route"):
+            return
+        clean_direct_url = str(direct_egress_url or "").strip()
+
         async def _handler(route) -> None:
             try:
                 req = route.request
-                if req.resource_type in ("media", "font"):
+                url = str(getattr(req, "url", "") or "")
+                if _is_challenge_url(url):
+                    await route.continue_()
+                    return
+                res_type = str(getattr(req, "resource_type", "") or "").lower()
+                if block_heavy_media and res_type in ("media", "font"):
                     await route.abort()
                     return
-                host = (urlsplit(req.url).hostname or "").lower()
-                if any(host == d or host.endswith("." + d) for d in _ANALYTICS_BLOCK_HOSTS):
-                    await route.abort()
-                    return
+                host = (urlsplit(url).hostname or "").lower().rstrip(".")
+                if block_trackers and res_type != "document" and host:
+                    if any(host == d or host.endswith("." + d) for d in _ANALYTICS_BLOCK_HOSTS):
+                        await route.abort()
+                        return
+                if clean_direct_url and _is_offloadable_binary_download(req, url):
+                    if await self._try_fulfill_via_direct_egress(route, req, url, clean_direct_url):
+                        return
                 await route.continue_()
             except Exception as exc:
                 # The request may have been cancelled by navigation; without a trace a
@@ -3311,6 +3527,15 @@ class CamoucatManager:
             except Exception as exc:
                 log_exception("CamoucatManager._close_unlocked: camoucat __aexit__", exc)
             self._camoucat_cm = None
+
+        direct_client = getattr(self, "_direct_http_client", None)
+        self._direct_http_client = None
+        self._direct_http_client_proxy = ""
+        if direct_client is not None:
+            try:
+                await asyncio.wait_for(direct_client.aclose(), timeout=3.0)
+            except Exception as exc:
+                log_exception("CamoucatManager._close_unlocked: direct_http_client.aclose", exc)
 
         self._element_refs.clear()
         self._sensitive_refs.clear()

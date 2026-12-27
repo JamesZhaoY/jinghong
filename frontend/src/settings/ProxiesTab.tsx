@@ -1,5 +1,5 @@
 import { tr } from "@/i18n";
-import { useLocale } from "@/i18n/locale";
+import { bilingual as bi, useLocale } from "@/i18n/locale";
 import { NetworkPanel, networkMessage } from "./NetworkPanel";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Eraser, Filter, Gauge, Plus, RefreshCw, Search, ShieldAlert, Trash2 } from "lucide-react";
@@ -7,7 +7,7 @@ import { Button, EmptyState, IconButton, Input, Panel, Pill, Segment, Select, Te
 import { Dialog, useConfirm } from "@/components/ui/Dialog";
 import { toast } from "@/stores/toast";
 import { get, listOf } from "@/lib/api";
-import { fmtRelative } from "@/lib/format";
+import { fmtBytes, fmtRelative } from "@/lib/format";
 import type { SiteResourceStat } from "@/lib/types";
 import {
   batchStatus,
@@ -326,12 +326,22 @@ export function ProxiesTab() {
 
   return (
     <div className="flex flex-col gap-2.5">
-      <NetworkPanel prepare={url => {
-        setRawText(url);
-        setProtocol("http");
-        setRegion("any");
-        setImportOpen(true);
-      }} />
+      <NetworkPanel
+        directEgress={data.direct_egress}
+        settings={data.settings}
+        onSettingsChange={(nextSettings) =>
+          setData((prev) => ({
+            ...prev,
+            settings: nextSettings,
+          }))
+        }
+        prepare={(url) => {
+          setRawText(url);
+          setProtocol("http");
+          setRegion("any");
+          setImportOpen(true);
+        }}
+      />
       <Panel
         title={tr("代理池")}
         extra={
@@ -416,6 +426,7 @@ export function ProxiesTab() {
                 const sid = String(s.slot_id ?? `slot${i}`);
                 const fails = Number(s.failed_connects ?? 0);
                 const avgMs = typeof s.avg_connect_ms === "number" && s.avg_connect_ms > 0 ? Math.round(s.avg_connect_ms) : null;
+                const savedDirect = Number(s.bytes_saved_direct ?? 0);
                 const formattedErrs = Array.isArray(s.recent_errors)
                   ? s.recent_errors.map(formatSlotError).filter(Boolean)
                   : [];
@@ -439,6 +450,14 @@ export function ProxiesTab() {
                     ) : null}
                     {s.exit_ip ? <span className="text-tx3">· {s.exit_ip}</span> : null}
                     {avgMs !== null ? <span className="text-teal">· {avgMs}ms</span> : null}
+                    {savedDirect > 0 ? (
+                      <span
+                        className="text-teal"
+                        title={bi("通过本机出口分流节省的代理流量", "Proxy bandwidth saved via host direct egress")}
+                      >
+                        · {bi(`已省 ${fmtBytes(savedDirect)}`, `saved ${fmtBytes(savedDirect)}`)}
+                      </span>
+                    ) : null}
                     {fails > 0 ? <span className="text-danger">· ✕{fails}</span> : null}
                   </button>
                 );

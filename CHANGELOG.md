@@ -3,6 +3,29 @@
 本文件记录 `jinghong` 的版本变更。每次发布同时在 GitHub Releases 打标签，
 应用内的「版本与环境 → 版本更新日志」会读取本文件。
 
+## v1.8.14 · 2026-12-27
+
+**全链路代理流量优化：文件下载默认直连本机出口、公共静态 CDN 网关级分流、浏览器后台遥测/追踪拦截与 GeoIP 探测瘦身，大幅降低付费代理池带宽消耗。**
+
+> 本版本未变更 `docker/` 与 `compose.yaml`，已有部署可直接在应用内「版本与环境」一键热更新至 `v1.8.14`，无需重建 Docker 镜像。
+
+### 新增与优化
+
+- **网关常驻本机出口通道与静态 CDN 分流（[gateway/proxy_pool_server.py](gateway/proxy_pool_server.py)、[gateway/app.py](gateway/app.py)、[host/docker_manager.py](host/docker_manager.py)）**：
+  - 在 `proxy-gateway` 新增常驻本机出口监听端口（默认 `http://proxy-gateway:19000`），公网 DNS 下直连并执行严格 SSRF 主机与内网 IP 校验，Fake-IP/TUN 环境下自动经宿主机本地出口转发，不占用代理池槽位与付费流量。
+  - 付费代理槽位在 CONNECT / HTTP 层透明将公共静态 CDN（`fonts.gstatic.com`、`cdnjs.cloudflare.com`、`cdn.jsdelivr.net`、`unpkg.com`、`objects.githubusercontent.com`、`files.pythonhosted.org`、`registry.npmjs.org` 等）及自定义直连域名分流至本机出口，不计入代理池已用配额并统计已节省字节数；严格豁免验证码、风控、支付及 IP 检测域，直连异常时无缝回退代理。
+  - 新增 `POST /traffic-policy` 动态策略同步接口并在 `GET /slots` / `GET /api/proxies` 返回 `direct_egress` 实时省流统计；GeoIP 探测启用 `Accept-Encoding: gzip` 与精简字段过滤。
+- **文件下载直连本机出口与自动回退（[host/agent_orchestrator.py](host/agent_orchestrator.py)、[sandbox/camoucat_driver.py](sandbox/camoucat_driver.py)、[sandbox/code_runner.py](sandbox/code_runner.py)）**：
+  - `protocol_http_request` 在传入 `save_to_path` 或无鉴权 `GET/HEAD` 拉取静态/二进制文件时自动走本机出口（零代理槽位分配），遇到 `401`/`403`/`407`/`451`、WAF 或网络异常自动回退代理重试一次；显式传 `use_active_proxy=true/false` 严格生效。
+  - 纯协议调用分配代理槽位时跳过多余 GeoIP 探测，仅在拉起 Camoucat 浏览器时按需补测一次；`sandbox_run_python` 为主代理新增 `use_direct_egress=true` 并向 `use_active_proxy=true` 脚本注入 `JINGHONG_DIRECT_PROXY` 环境变量（子代理保持严格气隙拦截）。
+  - Camoucat 浏览器内拦截无鉴权二进制归档/安装包下载（64 MiB 上限）分流至本机出口并在异常时回退代理；禁用 Firefox 预加载、后台遥测、Captive Portal、Remote Settings 同步、Push、SafeBrowsing 下载校验与视频自动播放，内存 HTTP 缓存提至 128 MB，并默认拦截第三方统计/广告追踪脚本（严格豁免验证码与风控域）。
+- **可视化流量优化面板与备份支持（[frontend/src/settings/NetworkPanel.tsx](frontend/src/settings/NetworkPanel.tsx)、[frontend/src/settings/ProxiesTab.tsx](frontend/src/settings/ProxiesTab.tsx)、[host/state_providers.py](host/state_providers.py)、[host/backup_manager.py](host/backup_manager.py)）**：
+  - 「系统设置 → 代理配置 → 网络环境」新增「代理流量优化」配置卡片，实时展示本机出口分流已省流量与单槽位省流数据，支持一键切换 4 项省流开关与维护自定义直连域名列表，并完整纳入加密备份导出/恢复与静态 Demo。
+
+### 测试
+
+- 全量自动化验证合计 **1,287 项通过**：后端 CI `pytest` 1,172 passed（1 skipped，含网关与编排层代理省流专项回归测试）、前端 Vitest 82 passed（15 files）+ TypeScript / Vite 生产构建、桌面快捷键 33 passed、Ruff（`F,E9`）0 错误、静态 Demo 62 文件构建，以及三容器直连端口实测与桌面/移动端实时浏览器 UI 验收全部通过。
+
 ## v1.8.13 · 2026-12-27
 
 **新增 REA 扩展分析工具按需激活与子代理团队模式（Subagent Team Mode），并完成双主线全量安全审计与并发可靠性加固。**

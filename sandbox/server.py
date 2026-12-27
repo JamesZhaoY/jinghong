@@ -236,6 +236,8 @@ class BrowserStartRequest(BaseModel):
     geo_profile: dict[str, Any] = Field(default_factory=dict)
     capture_id: str = ""
     block_heavy_media: bool = False
+    block_trackers: bool = True
+    direct_egress_url: str = ""
     reset: bool = False
     profile_id: str = ""
     storage_state: dict[str, Any] | None = None
@@ -405,6 +407,7 @@ class SourceExecStartRequest(BaseModel):
     args: list[str] = Field(default_factory=list)
     env_vars: dict[str, str] = Field(default_factory=dict)
     proxy_url: str = ""
+    direct_proxy_url: str = ""
     proxy_geo_json: str = ""
     bridge_url: str = ""
     exec_token: str = ""
@@ -420,6 +423,7 @@ class ExecPythonRequest(BaseModel):
     script_path: str = ""
     args: list[str] = Field(default_factory=list)
     proxy_url: str = ""
+    direct_proxy_url: str = ""
     timeout_sec: float = 60.0
 
 
@@ -733,6 +737,8 @@ async def browser_start(req: BrowserStartRequest) -> dict[str, Any]:
                 geo_profile=req.geo_profile,
                 capture_id=req.capture_id,
                 block_heavy_media=req.block_heavy_media,
+                block_trackers=req.block_trackers,
+                direct_egress_url=req.direct_egress_url,
                 task_id=task_id,
                 browser_id=eff_browser,
                 reset=req.reset,
@@ -1517,6 +1523,7 @@ async def exec_python(req: ExecPythonRequest) -> dict[str, Any]:
                 script_path=req.script_path,
                 args=req.args,
                 proxy_url=req.proxy_url,
+                direct_proxy_url=req.direct_proxy_url,
                 timeout_sec=req.timeout_sec,
                 session_id=sid,
                 task_id=task_id,
@@ -1545,6 +1552,7 @@ async def source_exec_start(req: SourceExecStartRequest) -> dict[str, Any]:
             args=req.args,
             env_vars=req.env_vars,
             proxy_url=req.proxy_url,
+            direct_proxy_url=req.direct_proxy_url,
             proxy_geo_json=req.proxy_geo_json,
             bridge_url=req.bridge_url,
             exec_token=req.exec_token,

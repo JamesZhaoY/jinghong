@@ -610,6 +610,10 @@ def create_workbench_app(data_dir: Path | None = None) -> FastAPI:
         source_runner.start_scheduler()
         await app_updater.reconcile_boot_health()
         await feishu_ws.reconcile()
+        try:
+            await docker_mgr.sync_gateway_traffic_policy()
+        except Exception as exc:
+            log_exception("startup sync_gateway_traffic_policy", exc)
         maintenance_stop = asyncio.Event()
 
         async def _maintenance_loop() -> None:

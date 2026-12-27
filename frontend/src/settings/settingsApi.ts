@@ -53,6 +53,26 @@ export interface ProxyBatchStatus {
 
 export type SlotErrorEntry = string | { at?: number; error?: string };
 
+export interface DirectEgressStats {
+  enabled?: boolean;
+  port?: number;
+  proxy_url?: string;
+  direct_static_cdns?: boolean;
+  direct_domains?: string[];
+  total_requests?: number;
+  direct_requests?: number;
+  direct_bytes?: number;
+  bypass_requests?: number;
+  bypass_bytes_saved?: number;
+  saved_proxy_bytes?: number;
+  bytes_up?: number;
+  bytes_down?: number;
+  bytes_total?: number;
+  active_connections?: number;
+  last_error?: string;
+  [key: string]: unknown;
+}
+
 export interface SlotRow {
   slot_id?: string | number;
   proxy_id?: string;
@@ -63,11 +83,18 @@ export interface SlotRow {
   failed_connects?: number;
   avg_connect_ms?: number | null;
   recent_errors?: SlotErrorEntry[];
+  bytes_up?: number;
+  bytes_down?: number;
+  bytes_saved_direct?: number;
 }
+
+export type ProxySlot = SlotRow;
 
 export interface ProxiesPayload {
   proxies: ProxyRow[];
   slots: SlotRow[];
+  direct_egress?: DirectEgressStats;
+  settings?: SystemSettings;
 }
 
 export interface AuthSession {
@@ -187,6 +214,11 @@ export interface SystemSettings {
   default_max_cost_usd_per_run?: number;
   proxy_chain_mode?: "auto" | "always" | "off";
   proxy_chain_url?: string;
+  block_heavy_media_default?: boolean;
+  proxy_direct_downloads?: boolean;
+  proxy_direct_static_cdns?: boolean;
+  proxy_direct_domains?: string[];
+  proxy_block_trackers?: boolean;
   [key: string]: unknown;
 }
 
@@ -195,7 +227,12 @@ export async function loadSystemSettings(): Promise<SystemSettings> {
   return data.settings ?? {};
 }
 
-export function saveSystemSettings(patch: Partial<SystemSettings> & { clear_yescaptcha_client_key?: boolean }) {
+export function saveSystemSettings(
+  patch: Omit<Partial<SystemSettings>, "proxy_direct_domains"> & {
+    proxy_direct_domains?: string[] | string;
+    clear_yescaptcha_client_key?: boolean;
+  }
+) {
   return put<{ settings: SystemSettings }>("/api/system/settings", patch);
 }
 
@@ -236,7 +273,12 @@ export function fetchModels(payload: { id?: string; protocol: string; base_url: 
 
 export async function loadProxies(): Promise<ProxiesPayload> {
   const data = await get<Partial<ProxiesPayload>>("/api/proxies");
-  return { proxies: data.proxies ?? [], slots: data.slots ?? [] };
+  return {
+    proxies: data.proxies ?? [],
+    slots: data.slots ?? [],
+    direct_egress: data.direct_egress,
+    settings: data.settings,
+  };
 }
 
 export function importProxies(rawText: string, defaultProtocol: string, regionDefault: string) {

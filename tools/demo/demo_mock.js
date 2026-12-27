@@ -711,7 +711,11 @@
       proxy_chain_mode: "auto",
       proxy_chain_url: "",
       allow_direct_egress_fallback: false,
-      block_heavy_media_default: true,
+      block_heavy_media_default: false,
+      proxy_direct_downloads: true,
+      proxy_direct_static_cdns: true,
+      proxy_direct_domains: [],
+      proxy_block_trackers: true,
       yescaptcha_api_base: "https://api.yescaptcha.com",
       has_yescaptcha_key: false,
       yescaptcha_key_status: "missing",
@@ -2449,6 +2453,41 @@
       }
       delete next.yescaptcha_client_key;
       delete next.clear_yescaptcha_client_key;
+      if ("proxy_direct_domains" in body) {
+        const rawDomains = body.proxy_direct_domains;
+        const parts = Array.isArray(rawDomains)
+          ? rawDomains.map((d) => String(d || ""))
+          : String(rawDomains || "").split(/[\r\n,;\s]+/);
+        const seenDomains = new Set();
+        const cleanedDomains = [];
+        for (const item of parts) {
+          let host = item.trim();
+          if (!host) continue;
+          if (host.includes("://")) {
+            try {
+              host = new URL(host).hostname || "";
+            } catch {
+              return jsonResponse({ detail: `无效的直连域名：${item}` }, 400);
+            }
+          } else {
+            host = host.replace(/^\*\./, "").replace(/^\.+/, "").split(/[/?#]/)[0].split(":")[0];
+          }
+          host = host.trim().toLowerCase().replace(/\.+$/, "");
+          if (
+            !host ||
+            ["localhost", "sandbox", "proxy-gateway", "host.docker.internal"].includes(host) ||
+            /\.(local|internal|localhost)$/.test(host) ||
+            !/^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+$/.test(host)
+          ) {
+            return jsonResponse({ detail: `无效或受限的直连域名：${item}` }, 400);
+          }
+          if (!seenDomains.has(host)) {
+            seenDomains.add(host);
+            cleanedDomains.push(host);
+          }
+        }
+        next.proxy_direct_domains = cleanedDomains.slice(0, 64);
+      }
       demo.settings = next;
       return jsonResponse({ settings: clone(demo.settings) });
     }
@@ -3032,11 +3071,30 @@
           {
             slot_id: 1,
             mode: "proxy",
+            exit_ip: "203.0.113.24",
             geo_profile: { ip: "203.0.113.24", country_code: "SG", timezone: "Asia/Singapore" },
             bytes_up: 184320,
             bytes_down: 2148352,
+            bytes_saved_direct: 18944000,
           },
         ],
+        direct_egress: {
+          enabled: true,
+          port: 19000,
+          proxy_url: "http://proxy-gateway:19000",
+          direct_static_cdns: Boolean(demo.settings.proxy_direct_static_cdns ?? true),
+          direct_domains: clone(demo.settings.proxy_direct_domains || []),
+          total_requests: 64,
+          direct_requests: 64,
+          direct_bytes: 25725337,
+          bypass_requests: 54,
+          bypass_bytes_saved: 18944000,
+          saved_proxy_bytes: 44669337,
+          bytes_up: 312400,
+          bytes_down: 25412937,
+          bytes_total: 25725337,
+          active_connections: 0,
+        },
         settings: clone(demo.settings),
       });
     }
