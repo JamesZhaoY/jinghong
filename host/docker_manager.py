@@ -10,12 +10,14 @@ import http.cookiejar
 import os
 import secrets
 import time
+import urllib.parse
 import uuid
 import weakref
 from typing import Any
 
 import httpx
 
+from .log_utils import log_exception
 from .state_common import to_container_proxy_url
 from .state_db import PROJECT_ROOT, HostStateStore
 
@@ -202,6 +204,58 @@ class DockerSandboxManager:
     @property
     def auth_headers(self) -> dict[str, str]:
         return {"X-Workbench-Token": self.internal_token}
+
+    def get_direct_egress_url(self) -> str:
+        """Return the host direct-egress proxy URL reachable by the sandbox (empty on bare-metal)."""
+        explicit = str(os.environ.get("PROXY_DIRECT_EGRESS_URL") or "").strip()
+        if explicit:
+            return explicit
+        in_docker = os.environ.get("WORKBENCH_IN_DOCKER") == "1" or bool(getattr(self, "in_docker", False))
+        gw_host = ""
+        if getattr(self, "gateway_url", ""):
+            try:
+                gw_host = (urllib.parse.urlsplit(self.gateway_url).hostname or "").strip().lower()
+            except ValueError:
+                gw_host = ""
+        is_container_gw = bool(gw_host) and gw_host not in ("127.0.0.1", "localhost", "::1")
+        if not in_docker and not is_container_gw:
+            return ""
+        try:
+            base_port = int(os.environ.get("PROXY_SLOT_BASE_PORT", "19001"))
+        except ValueError:
+            base_port = 19001
+        try:
+            direct_port = int(os.environ.get("PROXY_DIRECT_EGRESS_PORT", str(base_port - 1)))
+        except ValueError:
+            direct_port = base_port - 1
+        advertise = (
+            os.environ.get("PROXY_SLOT_ADVERTISE_HOST")
+            or (gw_host if is_container_gw else "proxy-gateway")
+        ).strip() or "proxy-gateway"
+        return f"http://{advertise}:{direct_port}"
+
+    async def sync_gateway_traffic_policy(self) -> dict[str, Any]:
+        """Push proxy traffic optimization settings to proxy-gateway (best-effort)."""
+        settings = self.store.get_settings()
+        via_mode = str(settings.get("proxy_chain_mode") or "auto")
+        via_url = to_container_proxy_url(str(settings.get("proxy_chain_url") or ""))
+        direct_cdns = bool(settings.get("proxy_direct_static_cdns", True))
+        direct_domains = list(settings.get("proxy_direct_domains") or [])
+        body = {
+            "direct_static_cdns": direct_cdns,
+            "direct_domains": direct_domains,
+            "via_proxy_mode": via_mode,
+            "via_proxy_url": via_url,
+            "proxy_direct_static_cdns": direct_cdns,
+            "proxy_direct_domains": direct_domains,
+            "proxy_chain_mode": via_mode,
+            "proxy_chain_url": via_url,
+        }
+        try:
+            return await self.gateway_request("POST", "traffic-policy", json_body=body, timeout=5.0)
+        except Exception as exc:
+            log_exception("sync_gateway_traffic_policy", exc)
+            return {}
 
     async def compose_up(self, build: bool = False) -> dict[str, Any]:
         if self.in_docker:
@@ -513,8 +567,9 @@ class DockerSandboxManager:
         sticky_session: str = "",
         allow_direct_fallback: bool | None = None,
         target_site: str = "",
+        probe_geoip: bool = True,
     ) -> dict[str, Any]:
-        """Configure a gateway proxy slot, probe its exit GeoIP, and return aligned Camoucat parameters."""
+        """Configure a gateway proxy slot, optionally probe its exit GeoIP, and return aligned Camoucat parameters."""
         settings = self.store.get_settings()
         reg = region or settings.get("default_proxy_region") or "any"
         sid = sticky_session or uuid.uuid4().hex[:10]
@@ -552,7 +607,7 @@ class DockerSandboxManager:
                     "session_id": sid,
                     "key_id": entry["id"],
                     "reset_counters": True,
-                    "probe_geoip": True,
+                    "probe_geoip": bool(probe_geoip),
                 },
                 timeout=25.0,
             )
@@ -584,7 +639,7 @@ class DockerSandboxManager:
                     "region": "direct",
                     "session_id": sid,
                     "reset_counters": True,
-                    "probe_geoip": True,
+                    "probe_geoip": bool(probe_geoip),
                 },
                 timeout=20.0,
             )

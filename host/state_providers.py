@@ -8,6 +8,7 @@ import math
 import os
 import re
 import time
+import urllib.parse
 import uuid
 from typing import Any
 from .state_common import (
@@ -59,6 +60,121 @@ from .notifications import (
     validate_telegram_token,
 )
 from .yescaptcha import DEFAULT_API_BASE as YESCAPTCHA_DEFAULT_API_BASE, normalize_api_base as normalize_yescaptcha_api_base
+
+MAX_PROXY_DIRECT_DOMAINS = 64
+_PROXY_DIRECT_DOMAIN_RE = re.compile(
+    r"^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+$"
+)
+_PROXY_DIRECT_BLOCKED_HOSTS = frozenset(
+    {
+        "localhost",
+        "localhost.localdomain",
+        "sandbox",
+        "proxy-gateway",
+        "workbench",
+        "caddy",
+        "redis",
+        "postgres",
+        "jinghong-sandbox",
+        "jinghong-gateway",
+        "jinghong-web",
+        "autoworkbench-sandbox",
+        "autoworkbench-gateway",
+        "host.docker.internal",
+        "gateway.docker.internal",
+        "metadata.google.internal",
+        "metadata",
+    }
+)
+_PROXY_DIRECT_BLOCKED_SUFFIXES = (
+    ".local",
+    ".internal",
+    ".localhost",
+    ".lan",
+    ".home.arpa",
+    ".docker",
+    ".svc",
+    ".cluster.local",
+)
+
+
+def normalize_proxy_direct_domains(raw: Any) -> list[str]:
+    """Validate and normalize user-configured direct-egress bypass domains.
+
+    Accepts a list/tuple of strings or a comma/newline/semicolon-separated string,
+    strips URL scheme/path/port and leading `*.` / `.`, validates public hostnames,
+    rejects internal/localhost/Docker/IP hosts, deduplicates, and caps at 64 entries.
+    """
+    if raw is None:
+        return []
+    if isinstance(raw, str):
+        tokens = [t.strip() for t in re.split(r"[\r\n,;\s]+", raw) if t.strip()]
+    elif isinstance(raw, (list, tuple)):
+        tokens = []
+        for item in raw:
+            if not isinstance(item, str):
+                raise ValueError("proxy_direct_domains 列表项须为字符串")
+            for part in re.split(r"[\r\n,;\s]+", item):
+                cleaned = part.strip()
+                if cleaned:
+                    tokens.append(cleaned)
+    else:
+        raise ValueError("proxy_direct_domains 须为域名列表或逗号分隔文本")
+
+    out: list[str] = []
+    seen: set[str] = set()
+    for token in tokens:
+        if len(token) > 512 or any(ord(ch) < 32 for ch in token):
+            raise ValueError(f"无效的直连域名：{token}")
+        host = ""
+        if "://" in token:
+            try:
+                parsed = urllib.parse.urlsplit(token)
+            except ValueError as exc:
+                raise ValueError(f"无效的直连域名 URL：{token}") from exc
+            host = (parsed.hostname or "").strip()
+        else:
+            stripped = token
+            if stripped.startswith("*."):
+                stripped = stripped[2:]
+            stripped = stripped.lstrip(".")
+            stripped = stripped.split("/", 1)[0].split("?", 1)[0].split("#", 1)[0].strip()
+            if "@" in stripped:
+                stripped = stripped.rsplit("@", 1)[-1]
+            if ":" in stripped and stripped.count(":") == 1:
+                host_part, port_part = stripped.split(":", 1)
+                if port_part.isdigit():
+                    stripped = host_part
+            host = stripped
+
+        if host.startswith("*."):
+            host = host[2:]
+        host = host.strip().strip("[]").lower().rstrip(".")
+        if host.startswith("."):
+            host = host.lstrip(".")
+        if not host:
+            raise ValueError(f"无效的直连域名：{token}")
+
+        try:
+            ipaddress.ip_address(host)
+        except ValueError:
+            pass
+        else:
+            raise ValueError(f"直连域名仅支持公网域名，不支持 IP 地址：{host}")
+
+        if host in _PROXY_DIRECT_BLOCKED_HOSTS or any(host.endswith(suf) for suf in _PROXY_DIRECT_BLOCKED_SUFFIXES):
+            raise ValueError(f"禁止将本机或容器内网主机加入直连域名：{host}")
+
+        if len(host) > 253 or not _PROXY_DIRECT_DOMAIN_RE.fullmatch(host):
+            raise ValueError(f"无效的直连域名格式：{token}")
+        if host.rsplit(".", 1)[-1].isdigit():
+            raise ValueError(f"无效的直连域名顶级域：{host}")
+
+        if host not in seen:
+            seen.add(host)
+            out.append(host)
+
+    return out[:MAX_PROXY_DIRECT_DOMAINS]
 
 
 class ProvidersMixin:
@@ -707,6 +823,10 @@ class ProvidersMixin:
             "proxy_chain_mode": "auto",
             "proxy_chain_url": "",
             "block_heavy_media_default": False,
+            "proxy_direct_downloads": True,
+            "proxy_direct_static_cdns": True,
+            "proxy_direct_domains": [],
+            "proxy_block_trackers": True,
             "rea_extended_tools": False,
             "yescaptcha_api_base": YESCAPTCHA_DEFAULT_API_BASE,
             "default_max_steps_per_run": 0,
@@ -721,6 +841,12 @@ class ProvidersMixin:
         sec = self._read_secrets()
         saved = sec.get("settings", {})
         merged = {**defaults, **saved}
+        if not isinstance(merged.get("proxy_direct_domains"), list):
+            merged["proxy_direct_domains"] = []
+        else:
+            merged["proxy_direct_domains"] = [
+                str(d).strip().lower() for d in merged["proxy_direct_domains"] if str(d or "").strip()
+            ][:MAX_PROXY_DIRECT_DOMAINS]
         if "watchdog_gate_default_v2" not in saved:
             # One-time product default migration: keep automatic LLM egress redaction and
             # inbound isolation on, while making high-risk action approval opt-in.
@@ -839,6 +965,17 @@ class ProvidersMixin:
             ):
                 if k in patch:
                     cur[k] = patch[k]
+            for pk in ("proxy_direct_downloads", "proxy_direct_static_cdns", "proxy_block_trackers"):
+                if pk in patch:
+                    pv = patch[pk]
+                    if isinstance(pv, bool):
+                        cur[pk] = pv
+                    elif isinstance(pv, int) and pv in (0, 1):
+                        cur[pk] = bool(pv)
+                    else:
+                        raise ValueError(f"代理流量优化开关 {pk} 须为布尔值")
+            if "proxy_direct_domains" in patch:
+                cur["proxy_direct_domains"] = normalize_proxy_direct_domains(patch["proxy_direct_domains"])
             if "rea_extended_tools" in patch:
                 rv = patch["rea_extended_tools"]
                 if isinstance(rv, bool):

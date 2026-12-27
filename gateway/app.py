@@ -46,11 +46,13 @@ _EXEC_BRIDGE_ALLOWED_ACTIONS = frozenset(
     }
 )
 
+_base_port = int(os.environ.get("PROXY_SLOT_BASE_PORT", "19001"))
 proxy_pool = LocalProxyPoolServer(
     bind_host=os.environ.get("PROXY_SLOT_HOST", "0.0.0.0"),
     advertise_host=os.environ.get("PROXY_SLOT_ADVERTISE_HOST", "proxy-gateway"),
-    base_port=int(os.environ.get("PROXY_SLOT_BASE_PORT", "19001")),
+    base_port=_base_port,
     slot_count=int(os.environ.get("PROXY_SLOT_COUNT", "16")),
+    direct_port=int(os.environ.get("PROXY_DIRECT_EGRESS_PORT", str(_base_port - 1))),
 )
 
 
@@ -181,6 +183,13 @@ class SlotTestRequest(BaseModel):
     timeout: float | None = None
 
 
+class TrafficPolicyRequest(BaseModel):
+    direct_static_cdns: bool | None = None
+    direct_domains: list[str] | None = None
+    via_proxy_mode: str | None = None
+    via_proxy_url: str | None = None
+
+
 _GATEWAY_RUNTIME_CACHE: tuple[tuple[str, str], dict[str, Any]] | None = None
 
 
@@ -247,6 +256,7 @@ async def health() -> dict[str, Any]:
         "reload_supported": rt["reload_supported"],
         "slot_count": proxy_pool.slot_count,
         "active_slots": sum(1 for s in proxy_pool.slots.values() if s.mode != "disabled"),
+        "direct_egress_url": proxy_pool.direct_egress_public_dict()["proxy_url"],
         "sandbox_reachable": sandbox_ok,
         "sandbox": sandbox_detail,
     }
@@ -280,7 +290,21 @@ async def diagnose_network(via_proxy_url: str = "") -> dict[str, Any]:
 
 @app.get("/slots", dependencies=[Depends(verify_internal_token)])
 async def list_slots() -> dict[str, Any]:
-    return {"slots": [s.to_public_dict() for s in proxy_pool.slots.values()]}
+    return {
+        "slots": [s.to_public_dict() for s in proxy_pool.slots.values()],
+        "direct_egress": proxy_pool.direct_egress_public_dict(),
+    }
+
+
+@app.post("/traffic-policy", dependencies=[Depends(verify_internal_token)])
+async def update_traffic_policy(req: TrafficPolicyRequest) -> dict[str, Any]:
+    direct_egress = proxy_pool.configure_traffic_policy(
+        direct_static_cdns=req.direct_static_cdns,
+        direct_domains=req.direct_domains,
+        via_proxy_mode=req.via_proxy_mode,
+        via_proxy_url=req.via_proxy_url,
+    )
+    return {"ok": True, "direct_egress": direct_egress}
 
 
 @app.post("/slots/{slot_id}/configure", dependencies=[Depends(verify_internal_token)])
