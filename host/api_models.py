@@ -11,7 +11,7 @@ from .task_policy import TaskOptions
 class ProviderPayload(BaseModel):
     id: str = ""
     name: str
-    protocol: str  # openai_chat | openai_responses | anthropic_messages | gemini_native
+    protocol: str  # openai_chat | openai_responses | anthropic_messages | gemini_native | typesafe_systemone
     base_url: str
     model: str
     api_key: str = ""
@@ -26,6 +26,7 @@ class ProviderPayload(BaseModel):
     is_default: bool = False
     is_vision: bool = False
     is_utility: bool | None = None
+    is_judge: bool | None = None
     reasoning_effort: str = ""
     reasoning_efforts: list[str] = Field(default_factory=list)
 

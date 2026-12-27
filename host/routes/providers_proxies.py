@@ -7,6 +7,7 @@ from typing import Any
 
 from fastapi import APIRouter, HTTPException
 
+from ..judge_client import is_judge_only_protocol, scrub_judge_text
 from ..llm_gateway import _scrub_keys_from_text
 from ..log_utils import log_exception
 from ..state_common import to_container_proxy_url
@@ -62,6 +63,7 @@ def build_providers_proxies_router(ctx: AppContext) -> APIRouter:
                 is_default=payload.is_default,
                 is_vision=payload.is_vision,
                 is_utility=payload.is_utility,
+                is_judge=payload.is_judge,
                 reasoning_effort=payload.reasoning_effort,
                 reasoning_efforts=payload.reasoning_efforts,
             )
@@ -125,10 +127,14 @@ def build_providers_proxies_router(ctx: AppContext) -> APIRouter:
         try:
             res = await llm_gw.test_provider(prov)
         except Exception as exc:
-            safe_detail = _scrub_keys_from_text(str(exc), list(prov.get("api_keys") or []))
+            safe_detail = scrub_judge_text(
+                str(exc),
+                list(prov.get("api_keys") or []),
+                proxy_url=str(prov.get("proxy_url") or ""),
+            )
             raise HTTPException(status_code=502, detail=safe_detail) from exc
         # Best-effort auto-backfill of `context_window` from upstream `/models` when currently 0 (auto)
-        if int(prov.get("context_window") or 0) <= 0:
+        if not is_judge_only_protocol(prov.get("protocol")) and int(prov.get("context_window") or 0) <= 0:
             try:
                 catalog = await llm_gw.fetch_models(prov, timeout=8.0, mutate_pool=False)
                 target_mid = str(prov.get("model") or "").strip()
@@ -144,7 +150,11 @@ def build_providers_proxies_router(ctx: AppContext) -> APIRouter:
 
     @router.post("/api/providers/{provider_id}/default")
     async def set_default_provider(provider_id: str) -> dict[str, Any]:
-        if not store.set_default_provider(provider_id):
+        try:
+            ok = store.set_default_provider(provider_id)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        if not ok:
             raise HTTPException(status_code=404, detail="Provider not found")
         return {"ok": True}
 

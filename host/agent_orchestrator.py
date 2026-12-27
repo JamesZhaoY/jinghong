@@ -7813,6 +7813,13 @@ class AgentOrchestrator(BrowserPreviewMixin, CaptchaMixin, SubagentMixin, Watchd
             finally:
                 self._emit_browser_action(run, bid, "captcha_driver", "正在处理人机验证", active=False)
 
+        if name == "judge_captcha":
+            self._emit_browser_action(run, bid, "judge_captcha", "正在判断人机验证", active=True)
+            try:
+                return await self._judge_captcha(run, sid, args)
+            finally:
+                self._emit_browser_action(run, bid, "judge_captcha", "正在判断人机验证", active=False)
+
         if name == "captcha_solve_external":
             return await self._captcha_solve_external(run, sid, args)
 

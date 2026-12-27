@@ -76,6 +76,7 @@ _BROWSER_TOOLS = {
     "captcha_driver",
     "captcha_solve_external",
     "vision_solve_captcha",
+    "judge_captcha",
     "browser_wait_for_human",
 }
 
@@ -171,7 +172,7 @@ def resource_keys(tool: str, arguments: dict[str, Any]) -> tuple[str, ...]:
     if tool == "identity_generate" and not str(args.get("country_code") or "").strip():
         # Wait for any proxy_allocate_slot on the same browser_id so exit IP geo_profile is populated.
         keys.append(f"browser:{normalize_browser_id(args.get('browser_id'))}")
-    if tool in ("captcha_driver", "vision_solve_captcha"):
+    if tool in ("captcha_driver", "vision_solve_captcha", "judge_captcha"):
         # Both drive the same visual surface and the same vision provider.
         keys.append(f"browser:{normalize_browser_id(args.get('browser_id'))}")
         keys.append("vision")
@@ -251,6 +252,7 @@ def serialization_keys(tool: str, arguments: dict[str, Any]) -> tuple[str, ...]:
 _VISION_CAPTCHA_TOOLS = frozenset(
     {
         "vision_solve_captcha",
+        "judge_captcha",
         "captcha_driver",
         "captcha_solve_external",
     }

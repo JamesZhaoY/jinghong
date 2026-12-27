@@ -179,10 +179,15 @@ def normalize_proxy_direct_domains(raw: Any) -> list[str]:
 
 class ProvidersMixin:
     def set_default_provider(self, provider_id: str) -> bool:
+        from .judge_client import is_judge_only_protocol
+
         with self._lock, self._connect() as conn:
             conn.execute("BEGIN IMMEDIATE")
-            if conn.execute("SELECT 1 FROM ai_providers WHERE id = ?", (provider_id,)).fetchone() is None:
+            row = conn.execute("SELECT protocol FROM ai_providers WHERE id = ?", (provider_id,)).fetchone()
+            if row is None:
                 return False
+            if is_judge_only_protocol(row["protocol"]):
+                raise ValueError("TypeSafe System One 仅支持作为判断模型，不能设为默认主模型。")
             conn.execute(
                 "UPDATE ai_providers SET is_default = (id = ?) WHERE is_default = 1 OR id = ?",
                 (provider_id, provider_id),
@@ -276,6 +281,7 @@ class ProvidersMixin:
             item["is_default"] = bool(item["is_default"])
             item["is_vision"] = bool(item.get("is_vision", 0))
             item["is_utility"] = bool(item.get("is_utility", 0))
+            item["is_judge"] = bool(item.get("is_judge", 0))
             res_win, res_est = resolve_context_window(
                 str(item.get("model") or ""), int(item.get("context_window") or 0)
             )
@@ -307,7 +313,10 @@ class ProvidersMixin:
             if provider_id:
                 row = conn.execute("SELECT * FROM ai_providers WHERE id = ?", (provider_id,)).fetchone()
             else:
-                row = conn.execute("SELECT * FROM ai_providers ORDER BY is_default DESC, created_at ASC LIMIT 1").fetchone()
+                row = conn.execute(
+                    "SELECT * FROM ai_providers WHERE LOWER(protocol) != 'typesafe_systemone' "
+                    "ORDER BY is_default DESC, created_at ASC LIMIT 1"
+                ).fetchone()
         if not row:
             return None
         item = dict(row)
@@ -315,6 +324,7 @@ class ProvidersMixin:
         item["is_default"] = bool(item["is_default"])
         item["is_vision"] = bool(item.get("is_vision", 0))
         item["is_utility"] = bool(item.get("is_utility", 0))
+        item["is_judge"] = bool(item.get("is_judge", 0))
         res_win, res_est = resolve_context_window(
             str(item.get("model") or ""), int(item.get("context_window") or 0)
         )
@@ -363,6 +373,18 @@ class ProvidersMixin:
                 return prov
         return None
 
+    def get_judge_provider(self, *, include_secret: bool = True) -> dict[str, Any] | None:
+        """Return the designated decision/judge model provider (e.g. Jev / TypeSafe System One)."""
+        with self._lock, self._connect() as conn:
+            rows = conn.execute(
+                "SELECT id FROM ai_providers WHERE is_judge = 1 ORDER BY created_at ASC"
+            ).fetchall()
+        for row in rows:
+            prov = self.get_provider(str(row["id"]), include_secret=include_secret)
+            if prov and prov.get("has_api_key"):
+                return prov
+        return None
+
     def delete_provider(self, provider_id: str) -> bool:
         with self._lock:
             secrets = self._read_secrets()
@@ -372,8 +394,13 @@ class ProvidersMixin:
                 cur = conn.execute("DELETE FROM ai_providers WHERE id = ?", (provider_id,))
                 deleted = cur.rowcount > 0
                 if deleted:
-                    rem = conn.execute("SELECT id FROM ai_providers ORDER BY created_at ASC LIMIT 1").fetchone()
-                    has_def = conn.execute("SELECT COUNT(*) FROM ai_providers WHERE is_default = 1").fetchone()[0]
+                    rem = conn.execute(
+                        "SELECT id FROM ai_providers WHERE LOWER(protocol) != 'typesafe_systemone' "
+                        "ORDER BY created_at ASC LIMIT 1"
+                    ).fetchone()
+                    has_def = conn.execute(
+                        "SELECT COUNT(*) FROM ai_providers WHERE is_default = 1 AND LOWER(protocol) != 'typesafe_systemone'"
+                    ).fetchone()[0]
                     if rem and not has_def:
                         conn.execute("UPDATE ai_providers SET is_default = 1 WHERE id = ?", (rem["id"],))
                 return deleted

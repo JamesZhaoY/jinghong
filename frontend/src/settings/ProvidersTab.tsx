@@ -1,10 +1,11 @@
 import { tr } from "@/i18n";
 import { useLocale } from "@/i18n/locale";
 import { useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
-import { Eye, EyeOff, Gauge, Pencil, Plus, RefreshCw, Star, Trash2, Zap } from "lucide-react";
+import { Eye, EyeOff, Gauge, Pencil, Plus, RefreshCw, Scale, Star, Trash2, Zap } from "lucide-react";
 import { Button, EmptyState, IconButton, Input, Panel, Pill, Segment, Select, Switch, Textarea } from "@/components/ui/primitives";
 import { Dialog, useConfirm } from "@/components/ui/Dialog";
 import { useChatProviders } from "@/stores/chatProviders";
+import { filterChatProviders, isJudgeOnlyProtocol } from "@/stores/providersApi";
 import { toast } from "@/stores/toast";
 import {
   fetchModels,
@@ -27,6 +28,7 @@ const PROTOCOLS = [
   { value: "openai_responses", label: "OpenAI Responses" },
   { value: "anthropic_messages", label: "Anthropic" },
   { value: "gemini_native", label: "Gemini" },
+  { value: "typesafe_systemone", label: "TypeSafe" },
 ];
 
 const EMPTY_FORM: ProviderInput = {
@@ -41,6 +43,7 @@ const EMPTY_FORM: ProviderInput = {
   output_price_per_1m: 0,
   is_vision: false,
   is_utility: false,
+  is_judge: false,
   reasoning_effort: "",
   reasoning_efforts: [],
 };
@@ -79,7 +82,10 @@ function pickEffectiveVisionId(rows: ProviderRow[]): string {
   return sorted[0].id;
 }
 
-function buildRolePatch(row: ProviderRow, patch: { is_vision: boolean; is_utility: boolean }): ProviderInput {
+function buildRolePatch(
+  row: ProviderRow,
+  patch: { is_vision: boolean; is_utility: boolean; is_judge?: boolean }
+): ProviderInput {
   return {
     id: row.id,
     name: row.name,
@@ -88,6 +94,7 @@ function buildRolePatch(row: ProviderRow, patch: { is_vision: boolean; is_utilit
     model: row.model,
     is_vision: patch.is_vision,
     is_utility: patch.is_utility,
+    is_judge: patch.is_judge ?? Boolean(row.is_judge),
     reasoning_effort: row.reasoning_effort ?? "",
     reasoning_efforts: row.reasoning_efforts ?? [],
     max_tokens: row.max_tokens ?? 0,
@@ -118,7 +125,7 @@ export function ProvidersTab() {
   const manualMaxTokens = useRef(false);
   const manualCtxWindow = useRef(false);
   const [testingId, setTestingId] = useState("");
-  const [routingBusy, setRoutingBusy] = useState<"" | "default" | "vision" | "utility">("");
+  const [routingBusy, setRoutingBusy] = useState<"" | "default" | "vision" | "utility" | "judge">("");
   const [ycSettings, setYcSettings] = useState<SystemSettings>({});
   const [ycBase, setYcBase] = useState("");
   const [ycKey, setYcKey] = useState("");
@@ -301,6 +308,7 @@ export function ProvidersTab() {
       output_price_per_1m: row.output_price_per_1m ?? 0,
       is_vision: Boolean(row.is_vision),
       is_utility: Boolean(row.is_utility),
+      is_judge: Boolean(row.is_judge),
       reasoning_effort: String(row.reasoning_effort ?? ""),
       reasoning_efforts: Array.isArray(row.reasoning_efforts) ? row.reasoning_efforts : [],
       is_default: Boolean(row.is_default),
@@ -340,12 +348,16 @@ export function ProvidersTab() {
     }
     setSaving(true);
     try {
+      const judgeOnly = isJudgeOnlyProtocol(form.protocol);
       const saved = await saveProvider({
         ...form,
+        is_default: judgeOnly ? false : form.is_default,
+        is_vision: judgeOnly ? false : form.is_vision,
+        is_utility: judgeOnly ? false : form.is_utility,
         reasoning_effort: "",
         api_key: parsedKeys[0] ?? "",
         api_keys: parsedKeys,
-        context_window: Math.max(0, Math.floor(ctxVal)),
+        context_window: judgeOnly ? 0 : Math.max(0, Math.floor(ctxVal)),
         input_price_per_1m: Math.max(0, inVal),
         output_price_per_1m: Math.max(0, outVal),
       });
@@ -421,6 +433,44 @@ export function ProvidersTab() {
         }
         await load();
         toast(tr("已关闭轻量辅助（将跟随主模型）"));
+      }
+    } catch (err) {
+      await load();
+      toast(err instanceof Error ? err.message : tr("设置失败"), true);
+    } finally {
+      setRoutingBusy("");
+    }
+  }
+
+  async function selectJudge(targetId: string) {
+    if (routingBusy) return;
+    setRoutingBusy("judge");
+    try {
+      if (targetId) {
+        const target = rows.find((r) => r.id === targetId);
+        if (!target) return;
+        await saveProvider(
+          buildRolePatch(target, {
+            is_vision: Boolean(target.is_vision),
+            is_utility: Boolean(target.is_utility),
+            is_judge: true,
+          })
+        );
+        await load();
+        toast(tr("{0} 已设为判断模型（验证码决策）", target.name));
+      } else {
+        const activeJudges = rows.filter((r) => Boolean(r.is_judge));
+        for (const old of activeJudges) {
+          await saveProvider(
+            buildRolePatch(old, {
+              is_vision: Boolean(old.is_vision),
+              is_utility: Boolean(old.is_utility),
+              is_judge: false,
+            })
+          );
+        }
+        await load();
+        toast(tr("已关闭判断模型"));
       }
     } catch (err) {
       await load();
@@ -558,19 +608,32 @@ export function ProvidersTab() {
     }
   }
 
+  const chatRows = useMemo(() => filterChatProviders(rows), [rows]);
   const defaultProviderId = useMemo(
-    () => rows.find((r) => Boolean(r.is_default))?.id ?? "",
-    [rows]
+    () => chatRows.find((r) => Boolean(r.is_default))?.id ?? "",
+    [chatRows]
   );
-  const visionFlaggedRows = useMemo(() => rows.filter((r) => Boolean(r.is_vision)), [rows]);
-  const activeVisionId = useMemo(() => pickEffectiveVisionId(rows), [rows]);
+  const visionFlaggedRows = useMemo(() => chatRows.filter((r) => Boolean(r.is_vision)), [chatRows]);
+  const activeVisionId = useMemo(() => pickEffectiveVisionId(chatRows), [chatRows]);
   const activeVisionName = useMemo(
-    () => rows.find((r) => r.id === activeVisionId)?.name ?? "",
-    [rows, activeVisionId]
+    () => chatRows.find((r) => r.id === activeVisionId)?.name ?? "",
+    [chatRows, activeVisionId]
   );
   const activeUtilityId = useMemo(
-    () => rows.find((r) => Boolean(r.is_utility))?.id ?? "",
+    () => chatRows.find((r) => Boolean(r.is_utility))?.id ?? "",
+    [chatRows]
+  );
+  const activeJudgeId = useMemo(
+    () => rows.find((r) => Boolean(r.is_judge))?.id ?? "",
     [rows]
+  );
+  const chatProviderSelectOptions = useMemo(
+    () =>
+      chatRows.map((r) => ({
+        value: r.id,
+        label: r.has_api_key ? `${r.name} · ${r.model}` : `${r.name} · ${r.model} (${tr("缺少密钥")})`,
+      })),
+    [chatRows]
   );
   const providerSelectOptions = useMemo(
     () =>
@@ -581,13 +644,18 @@ export function ProvidersTab() {
     [rows]
   );
   const visionSelectOptions = useMemo(
+    () => [{ value: "", label: tr("不启用") }, ...chatProviderSelectOptions],
+    [chatProviderSelectOptions]
+  );
+  const utilitySelectOptions = useMemo(
+    () => [{ value: "", label: tr("不启用（跟随主模型）") }, ...chatProviderSelectOptions],
+    [chatProviderSelectOptions]
+  );
+  const judgeSelectOptions = useMemo(
     () => [{ value: "", label: tr("不启用") }, ...providerSelectOptions],
     [providerSelectOptions]
   );
-  const utilitySelectOptions = useMemo(
-    () => [{ value: "", label: tr("不启用（跟随主模型）") }, ...providerSelectOptions],
-    [providerSelectOptions]
-  );
+  const isJudgeOnlyForm = isJudgeOnlyProtocol(form.protocol);
 
   return (
     <div className="flex flex-col gap-2.5">
@@ -655,17 +723,25 @@ export function ProvidersTab() {
                         {tr("轻量")}
                       </Pill>
                     )}
+                    {row.id === activeJudgeId && (
+                      <Pill tone="idle" className="text-tx2">
+                        <Scale size={10} strokeWidth={1.8} className="text-accent" aria-hidden="true" />
+                        {tr("判断")}
+                      </Pill>
+                    )}
                   </div>
                   <div className="mt-0.5 truncate font-mono text-[9.5px] text-tx3" title={row.base_url}>
                     {row.base_url}
                   </div>
                 </td>
-                <td className="px-2.5 py-2.5">
-                  <Pill tone="idle">{protocolLabel(row.protocol)}</Pill>
+                <td className="overflow-hidden px-2.5 py-2.5">
+                  <Pill tone="idle" className="max-w-full truncate">
+                    {protocolLabel(row.protocol)}
+                  </Pill>
                 </td>
                 <td className="px-2.5 py-2.5 font-mono text-[10px] text-tx2" title={row.model}>
                   <div className="truncate">{row.model}</div>
-                  {(() => {
+                  {!isJudgeOnlyProtocol(row.protocol) && (() => {
                     const effWin = row.context_window && row.context_window > 0 ? row.context_window : row.resolved_context_window;
                     const efforts = row.reasoning_efforts ?? [];
                     if (!effWin && !efforts.length) return null;
@@ -717,9 +793,15 @@ export function ProvidersTab() {
                 <td className="px-2.5 py-2.5">
                   <div className="flex justify-end gap-0.5">
                     <IconButton
-                      label={row.is_default ? tr("{0} 是默认模型", row.name) : tr("将 {0} 设为默认模型", row.name)}
+                      label={
+                        isJudgeOnlyProtocol(row.protocol)
+                          ? tr("{0} 仅支持作为判断模型", row.name)
+                          : row.is_default
+                            ? tr("{0} 是默认模型", row.name)
+                            : tr("将 {0} 设为默认模型", row.name)
+                      }
                       aria-pressed={Boolean(row.is_default)}
-                      disabled={Boolean(routingBusy) || Boolean(row.is_default)}
+                      disabled={Boolean(routingBusy) || Boolean(row.is_default) || isJudgeOnlyProtocol(row.protocol)}
                       onClick={() => void makeDefault(row)}
                       className={row.is_default ? "text-accent" : undefined}
                     >
@@ -770,12 +852,12 @@ export function ProvidersTab() {
         </table>
         </div>
         <div className="border-t border-line px-2.5 py-2 text-[9.5px] text-tx3">
-          {tr("请求不携带 temperature；max_tokens 由每个供应商单独配置。默认、视觉辅助与轻量辅助请在下方「模型路由」统一指定。")}
+          {tr("请求不携带 temperature；max_tokens 由每个供应商单独配置。默认、视觉辅助、轻量辅助与判断模型请在下方「模型路由」统一指定。")}
         </div>
       </Panel>
 
       <Panel title={tr("模型路由")} extra={tr("按职责分配已配置的供应商")}>
-        <div className="grid gap-3 sm:grid-cols-3">
+        <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
           <div className="flex min-w-0 flex-col gap-1.5">
             <span className="inline-flex items-center gap-1.5 text-[11px] font-medium text-tx">
               <Star size={12} strokeWidth={1.8} className="text-accent" aria-hidden="true" />
@@ -783,13 +865,13 @@ export function ProvidersTab() {
             </span>
             <Select
               value={defaultProviderId}
-              disabled={!rows.length || Boolean(routingBusy)}
-              options={providerSelectOptions}
-              placeholder={rows.length ? tr("选择模型") : tr("请先新增供应商")}
+              disabled={!chatRows.length || Boolean(routingBusy)}
+              options={chatProviderSelectOptions}
+              placeholder={chatRows.length ? tr("选择模型") : tr("请先新增供应商")}
               ariaLabel={tr("默认主模型")}
               onChange={(nextId) => {
                 if (!nextId || nextId === defaultProviderId) return;
-                const target = rows.find((r) => r.id === nextId);
+                const target = chatRows.find((r) => r.id === nextId);
                 if (target) void makeDefault(target);
               }}
             />
@@ -803,9 +885,9 @@ export function ProvidersTab() {
             </span>
             <Select
               value={activeVisionId}
-              disabled={!rows.length || Boolean(routingBusy)}
+              disabled={!chatRows.length || Boolean(routingBusy)}
               options={visionSelectOptions}
-              placeholder={rows.length ? tr("不启用") : tr("请先新增供应商")}
+              placeholder={chatRows.length ? tr("不启用") : tr("请先新增供应商")}
               ariaLabel={tr("视觉辅助模型")}
               onChange={(nextId) => {
                 if (nextId === activeVisionId && visionFlaggedRows.length <= 1) return;
@@ -827,9 +909,9 @@ export function ProvidersTab() {
             </span>
             <Select
               value={activeUtilityId}
-              disabled={!rows.length || Boolean(routingBusy)}
+              disabled={!chatRows.length || Boolean(routingBusy)}
               options={utilitySelectOptions}
-              placeholder={rows.length ? tr("不启用（跟随主模型）") : tr("请先新增供应商")}
+              placeholder={chatRows.length ? tr("不启用（跟随主模型）") : tr("请先新增供应商")}
               ariaLabel={tr("轻量辅助模型")}
               onChange={(nextId) => {
                 if (nextId === activeUtilityId) return;
@@ -837,6 +919,27 @@ export function ProvidersTab() {
               }}
             />
             <p className="text-[10px] leading-relaxed text-tx3">{tr("用于上下文压缩摘要与新任务自动起标题，节省主模型费用。")}</p>
+          </div>
+
+          <div className="flex min-w-0 flex-col gap-1.5">
+            <span className="inline-flex items-center gap-1.5 text-[11px] font-medium text-tx">
+              <Scale size={12} strokeWidth={1.8} className="text-accent" aria-hidden="true" />
+              {tr("判断模型")}
+            </span>
+            <Select
+              value={activeJudgeId}
+              disabled={!rows.length || Boolean(routingBusy)}
+              options={judgeSelectOptions}
+              placeholder={rows.length ? tr("不启用") : tr("请先新增供应商")}
+              ariaLabel={tr("判断模型")}
+              onChange={(nextId) => {
+                if (nextId === activeJudgeId) return;
+                void selectJudge(nextId);
+              }}
+            />
+            <p className="text-[10px] leading-relaxed text-tx3">
+              {tr("用于验证码的路径判断与宫格选块（如 TypeSafe System One / Jev），未配置时回退到视觉辅助模型。")}
+            </p>
           </div>
         </div>
       </Panel>
@@ -1030,12 +1133,32 @@ export function ProvidersTab() {
               onChange={(protocol) => {
                 if (protocol === form.protocol) return;
                 resetModels();
+                if (isJudgeOnlyProtocol(protocol)) {
+                  setForm({
+                    ...form,
+                    protocol,
+                    base_url: form.base_url.trim() ? form.base_url : "https://api.typesafe.ai",
+                    model: form.model.trim() ? form.model : "jev-latest",
+                    is_default: false,
+                    is_vision: false,
+                    is_utility: false,
+                    is_judge: editing ? Boolean(form.is_judge) : true,
+                    reasoning_efforts: [],
+                    reasoning_effort: "",
+                  });
+                  return;
+                }
                 setForm({ ...form, protocol, reasoning_efforts: [], reasoning_effort: "" });
               }}
               options={PROTOCOLS}
               className="flex-wrap"
             />
           </div>
+          {isJudgeOnlyForm && (
+            <p className="rounded-md border border-line bg-bg/40 px-2.5 py-1.5 text-[10px] leading-relaxed text-tx3">
+              {tr("TypeSafe 仅支持作为判断模型，默认端点为 https://api.typesafe.ai，模型 ID 默认为 jev-latest。")}
+            </p>
+          )}
           <label className="flex flex-col gap-1 text-[10px] text-tx3">
             Base URL
             <Input
@@ -1044,6 +1167,7 @@ export function ProvidersTab() {
                 resetModels();
                 setForm({ ...form, base_url: event.target.value, reasoning_efforts: [], reasoning_effort: "" });
               }}
+              placeholder={isJudgeOnlyForm ? "https://api.typesafe.ai" : undefined}
               className="font-mono"
             />
           </label>
@@ -1053,14 +1177,16 @@ export function ProvidersTab() {
               <Input
                 value={form.model}
                 onChange={(event) => changeModel(event.target.value)}
-                placeholder={tr("输入模型 ID")}
+                placeholder={isJudgeOnlyForm ? "jev-latest" : tr("输入模型 ID")}
                 className="font-mono"
                 autoComplete="off"
               />
             </label>
-            <Button className="max-sm:h-9 shrink-0" onClick={() => void doFetchModels()} disabled={fetchingModels || !form.base_url.trim()}>
-              {fetchingModels ? tr("拉取中…") : tr("拉取模型")}
-            </Button>
+            {!isJudgeOnlyForm && (
+              <Button className="max-sm:h-9 shrink-0" onClick={() => void doFetchModels()} disabled={fetchingModels || !form.base_url.trim()}>
+                {fetchingModels ? tr("拉取中…") : tr("拉取模型")}
+              </Button>
+            )}
           </div>
           {!!models.length && (
             <div className="flex min-w-0 flex-col gap-1 text-[10px] text-tx3">
@@ -1207,7 +1333,7 @@ export function ProvidersTab() {
               />
             </label>
           </div>
-          {(() => {
+          {!isJudgeOnlyForm && (() => {
             const effortOptions = form.reasoning_efforts ?? [];
             const hasEffortOptions = effortOptions.length > 0;
             const hasFetchedCatalog = models.length > 0;
@@ -1252,32 +1378,50 @@ export function ProvidersTab() {
             );
           })()}
           <div className="grid gap-2 pt-0.5 sm:grid-cols-2">
+            {!isJudgeOnlyForm && (
+              <div className="flex items-center justify-between gap-2 rounded-md border border-line bg-bg/50 px-2.5 py-2">
+                <div className="min-w-0">
+                  <div className="inline-flex items-center gap-1.5 text-[10.5px] font-medium text-tx">
+                    <Eye size={12} strokeWidth={1.8} className="text-accent" aria-hidden="true" />
+                    {tr("作为视觉辅助模型")}
+                  </div>
+                  <div className="mt-0.5 truncate text-[9.5px] text-tx3">{tr("验证码或 DOM 无法定位时调用")}</div>
+                </div>
+                <Switch
+                  on={Boolean(form.is_vision)}
+                  label={tr("作为视觉辅助模型")}
+                  onToggle={() => setForm({ ...form, is_vision: !form.is_vision })}
+                />
+              </div>
+            )}
+            {!isJudgeOnlyForm && (
+              <div className="flex items-center justify-between gap-2 rounded-md border border-line bg-bg/50 px-2.5 py-2">
+                <div className="min-w-0">
+                  <div className="inline-flex items-center gap-1.5 text-[10.5px] font-medium text-tx">
+                    <Zap size={12} strokeWidth={1.8} className="text-teal" aria-hidden="true" />
+                    {tr("作为轻量辅助模型")}
+                  </div>
+                  <div className="mt-0.5 truncate text-[9.5px] text-tx3">{tr("上下文压缩摘要与自动起标题")}</div>
+                </div>
+                <Switch
+                  on={Boolean(form.is_utility)}
+                  label={tr("作为轻量辅助模型")}
+                  onToggle={() => setForm({ ...form, is_utility: !form.is_utility })}
+                />
+              </div>
+            )}
             <div className="flex items-center justify-between gap-2 rounded-md border border-line bg-bg/50 px-2.5 py-2">
               <div className="min-w-0">
                 <div className="inline-flex items-center gap-1.5 text-[10.5px] font-medium text-tx">
-                  <Eye size={12} strokeWidth={1.8} className="text-accent" aria-hidden="true" />
-                  {tr("作为视觉辅助模型")}
+                  <Scale size={12} strokeWidth={1.8} className="text-accent" aria-hidden="true" />
+                  {tr("作为判断模型")}
                 </div>
-                <div className="mt-0.5 truncate text-[9.5px] text-tx3">{tr("验证码或 DOM 无法定位时调用")}</div>
+                <div className="mt-0.5 truncate text-[9.5px] text-tx3">{tr("验证码路径判断与宫格选块")}</div>
               </div>
               <Switch
-                on={Boolean(form.is_vision)}
-                label={tr("作为视觉辅助模型")}
-                onToggle={() => setForm({ ...form, is_vision: !form.is_vision })}
-              />
-            </div>
-            <div className="flex items-center justify-between gap-2 rounded-md border border-line bg-bg/50 px-2.5 py-2">
-              <div className="min-w-0">
-                <div className="inline-flex items-center gap-1.5 text-[10.5px] font-medium text-tx">
-                  <Zap size={12} strokeWidth={1.8} className="text-teal" aria-hidden="true" />
-                  {tr("作为轻量辅助模型")}
-                </div>
-                <div className="mt-0.5 truncate text-[9.5px] text-tx3">{tr("上下文压缩摘要与自动起标题")}</div>
-              </div>
-              <Switch
-                on={Boolean(form.is_utility)}
-                label={tr("作为轻量辅助模型")}
-                onToggle={() => setForm({ ...form, is_utility: !form.is_utility })}
+                on={Boolean(form.is_judge)}
+                label={tr("作为判断模型")}
+                onToggle={() => setForm({ ...form, is_judge: !form.is_judge })}
               />
             </div>
           </div>

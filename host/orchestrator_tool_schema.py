@@ -28,6 +28,7 @@ BROWSER_DETAIL_TOOL_NAMES: frozenset[str] = frozenset(
         "browser_save_profile",
         "browser_search_network",
         "vision_solve_captcha",
+        "judge_captcha",
         "captcha_driver",
         "captcha_solve_external",
     }
@@ -507,6 +508,35 @@ def get_workbench_tools_schema() -> list[dict[str, Any]]:
                     },
                     "browser_id": _bid_prop,
                 },
+            },
+        },
+        {
+            "name": "judge_captcha",
+            "description": "Ask the configured JUDGE model (e.g. TypeSafe System One / Jev, or any model set as 判断模型) to make a structured decision about the current page / human-verification challenge from the live screenshot. Returns typed answers instead of free-form OCR: yes/no with probability (kind='yes_no'), a single choice with confidence (kind='choice' + options), or which grid tiles match the instruction (kind='tiles'). Use it when you need a decision — is the challenge still present, should it be solved locally / externally / by a human, which tiles match — rather than a visual reading; captcha_driver(action='solve') already consults the judge automatically when configured.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "question": {
+                        "type": "string",
+                        "description": "The decision question, e.g. 'Is a human verification challenge still visible and unsolved?' or the grid instruction for kind='tiles'.",
+                    },
+                    "kind": {
+                        "type": "string",
+                        "enum": ["yes_no", "choice", "tiles"],
+                        "description": "Question type: yes_no (true/false probability), choice (single choice among options), tiles (which grid tiles satisfy the instruction). Default yes_no.",
+                    },
+                    "options": {
+                        "type": "array",
+                        "items": {"type": "string"},
+                        "description": "Candidate choices for kind='choice' (at least 2).",
+                    },
+                    "include_screenshot": {
+                        "type": "boolean",
+                        "description": "Attach the current viewport screenshot (default true; ignored for kind='tiles' which uses the cropped grid image).",
+                    },
+                    "browser_id": _bid_prop,
+                },
+                "required": ["question"],
             },
         },
         {

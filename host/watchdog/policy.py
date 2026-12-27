@@ -65,6 +65,7 @@ TOOL_RISK_CLASS: dict[str, str] = {
     "browser_press_key": "state_change",
     "browser_wait_for_human": "read_only",
     "vision_solve_captcha": "read_only",
+    "judge_captcha": "read_only",
     "captcha_driver": "read_only",
     "captcha_solve_external": "read_only",
     "mail_lease_address": "read_only",

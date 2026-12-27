@@ -1341,12 +1341,19 @@ class HostStateStore(ProvidersMixin, MailMixin, RunsMixin, VaultMixin, SourcesMi
         is_default: bool = False,
         is_vision: bool = False,
         is_utility: bool | None = None,
+        is_judge: bool | None = None,
         reasoning_effort: str = "",
         reasoning_efforts: list[str] | None = None,
         provider_id: str = "",
     ) -> dict[str, Any]:
+        from .judge_client import is_judge_only_protocol
+
         pid = provider_id or f"prov_{uuid.uuid4().hex[:10]}"
         now = time.time()
+        clean_proto = protocol.strip()
+        judge_only = is_judge_only_protocol(clean_proto)
+        if judge_only and (is_default or is_vision or is_utility is True):
+            raise ValueError("TypeSafe System One 仅支持作为判断模型，不能设为默认主模型、视觉辅助或轻量辅助模型。")
         headers_json = json.dumps(extra_headers or {}, ensure_ascii=False)
         clean_effort = normalize_reasoning_effort_token(reasoning_effort)
         clean_efforts = normalize_reasoning_efforts(reasoning_efforts) if reasoning_efforts is not None else []
@@ -1388,7 +1395,7 @@ class HostStateStore(ProvidersMixin, MailMixin, RunsMixin, VaultMixin, SourcesMi
                             old_headers = {}
                     except Exception:
                         old_headers = {}
-                    new_proto = protocol.strip().lower()
+                    new_proto = clean_proto.lower()
                     new_base = base_url.strip().rstrip("/")
                     new_proxy = proxy_url.strip()
                     new_headers = dict(extra_headers or {})
@@ -1408,22 +1415,28 @@ class HostStateStore(ProvidersMixin, MailMixin, RunsMixin, VaultMixin, SourcesMi
             self._write_secrets(secrets)
 
             with self._connect() as conn:
-                existing_count = conn.execute("SELECT COUNT(*) FROM ai_providers").fetchone()[0]
-                make_def = 1 if (is_default or existing_count == 0) else 0
+                non_judge_count = conn.execute(
+                    "SELECT COUNT(*) FROM ai_providers WHERE LOWER(protocol) != 'typesafe_systemone'"
+                ).fetchone()[0]
+                make_def = 0 if judge_only else (1 if (is_default or non_judge_count == 0) else 0)
                 if make_def:
                     conn.execute("UPDATE ai_providers SET is_default = 0")
                 if is_utility is True:
                     conn.execute("UPDATE ai_providers SET is_utility = 0 WHERE id != ?", (pid,))
-                insert_util = 1 if is_utility else 0
-                update_util_arg = None if is_utility is None else (1 if is_utility else 0)
+                if is_judge is True:
+                    conn.execute("UPDATE ai_providers SET is_judge = 0 WHERE id != ?", (pid,))
+                insert_util = 0 if judge_only else (1 if is_utility else 0)
+                update_util_arg = 0 if judge_only else (None if is_utility is None else (1 if is_utility else 0))
+                insert_judge = 1 if is_judge else 0
+                update_judge_arg = None if is_judge is None else (1 if is_judge else 0)
                 conn.execute(
                     """
                     INSERT INTO ai_providers (
                         id, name, protocol, base_url, model, extra_headers_json,
                         proxy_url, temperature, max_tokens, context_window,
                         input_price_per_1m, output_price_per_1m,
-                        is_vision, is_utility, is_default, reasoning_effort, reasoning_efforts_json, created_at
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        is_vision, is_utility, is_judge, is_default, reasoning_effort, reasoning_efforts_json, created_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     ON CONFLICT(id) DO UPDATE SET
                         name=excluded.name,
                         protocol=excluded.protocol,
@@ -1438,14 +1451,19 @@ class HostStateStore(ProvidersMixin, MailMixin, RunsMixin, VaultMixin, SourcesMi
                         output_price_per_1m=excluded.output_price_per_1m,
                         is_vision=excluded.is_vision,
                         is_utility=CASE WHEN ? IS NULL THEN ai_providers.is_utility ELSE ? END,
-                        is_default=CASE WHEN excluded.is_default=1 THEN 1 ELSE ai_providers.is_default END,
+                        is_judge=CASE WHEN ? IS NULL THEN ai_providers.is_judge ELSE ? END,
+                        is_default=CASE
+                            WHEN LOWER(excluded.protocol) = 'typesafe_systemone' THEN 0
+                            WHEN excluded.is_default=1 THEN 1
+                            ELSE ai_providers.is_default
+                        END,
                         reasoning_effort=excluded.reasoning_effort,
                         reasoning_efforts_json=excluded.reasoning_efforts_json
                     """,
                     (
                         pid,
                         name.strip(),
-                        protocol.strip(),
+                        clean_proto,
                         base_url.strip().rstrip("/"),
                         model.strip(),
                         headers_json,
@@ -1455,14 +1473,17 @@ class HostStateStore(ProvidersMixin, MailMixin, RunsMixin, VaultMixin, SourcesMi
                         clean_ctx,
                         clean_in_price,
                         clean_out_price,
-                        1 if is_vision else 0,
+                        0 if judge_only else (1 if is_vision else 0),
                         insert_util,
+                        insert_judge,
                         make_def,
                         clean_effort,
                         efforts_json,
                         now,
                         update_util_arg,
                         update_util_arg,
+                        update_judge_arg,
+                        update_judge_arg,
                     ),
                 )
         self.log_audit("ai_provider", "upsert", {"provider_id": pid, "name": name, "protocol": protocol, "model": model})

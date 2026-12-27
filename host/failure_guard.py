@@ -332,7 +332,7 @@ class RepeatFailureGuard:
         """Clear suppressed browser/mail/captcha failures after human takeover."""
         bid = _normalize_guard_bid(browser_id) if browser_id else ""
         for fp, rec in list(self._records.items()):
-            if rec.tool in ("mail_wait_verification", "captcha_driver", "vision_solve_captcha", "captcha_solve_external"):
+            if rec.tool in ("mail_wait_verification", "captcha_driver", "vision_solve_captcha", "judge_captcha", "captcha_solve_external"):
                 self._records.pop(fp, None)
                 self._suppressed.pop(fp, None)
             elif rec.tool.startswith("browser_") and (not bid or rec.browser_id == bid):
@@ -462,7 +462,7 @@ def _pivot_hint_for_tool(tool: str) -> str:
         return "协议层请求已连续多次失败；建议检查响应头/Cookie 或切换代理槽位，若存在 JS/TLS 强校验可转入 Camoucat 浏览器执行。"
     if tool in ("browser_click", "browser_type", "browser_act_batch", "browser_press_key", "browser_drag"):
         return "页面交互已连续失败；建议先重新 browser_snapshot 检查元素 ref、弹窗遮罩、iframe 或标签页切换，再更新计划步骤。"
-    if tool in ("captcha_driver", "vision_solve_captcha", "captcha_solve_external"):
+    if tool in ("captcha_driver", "vision_solve_captcha", "judge_captcha", "captcha_solve_external"):
         return "验证码自动识别已连续失败；建议切换识别通道或刷新验证控件，确属不可解时调用 browser_wait_for_human 请求人工协助。"
     if tool == "mail_wait_verification":
         return "等待验证邮件连续超时；建议核对发件人/主题关键词、确认网页是否实际触发重发，或切换其他邮箱通道。"

@@ -2988,22 +2988,36 @@
       // 与 /api/providers 的真实语义一致：带 id 视为 upsert，否则新建。
       // 视觉辅助开关走的就是这条路径，漏掉 upsert 会让开关点了也不生效。
       const existing = body.id ? demo.providers.find((x) => x.id === body.id) : null;
-      const nextUtility = body.is_utility !== undefined ? Boolean(body.is_utility) : Boolean(existing?.is_utility);
+      const nextProto = String(body.protocol ?? existing?.protocol ?? "openai_chat").trim();
+      const judgeOnly = nextProto.toLowerCase() === "typesafe_systemone";
+      const nextUtility = judgeOnly
+        ? false
+        : body.is_utility !== undefined
+          ? Boolean(body.is_utility)
+          : Boolean(existing?.is_utility);
+      const nextJudge = body.is_judge !== undefined ? Boolean(body.is_judge) : Boolean(existing?.is_judge);
       if (nextUtility) {
         demo.providers.forEach((item) => {
           item.is_utility = false;
         });
       }
+      if (nextJudge) {
+        demo.providers.forEach((item) => {
+          item.is_judge = false;
+        });
+      }
       if (existing) {
         Object.assign(existing, {
           name: body.name ?? existing.name,
-          protocol: body.protocol ?? existing.protocol,
+          protocol: nextProto,
           base_url: body.base_url ?? existing.base_url,
           model: body.model ?? existing.model,
-          is_vision: Boolean(body.is_vision),
+          is_default: judgeOnly ? false : Boolean(existing.is_default),
+          is_vision: judgeOnly ? false : Boolean(body.is_vision),
           is_utility: nextUtility,
+          is_judge: nextJudge,
           max_tokens: body.max_tokens ?? existing.max_tokens ?? 0,
-          context_window: body.context_window ?? existing.context_window ?? 0,
+          context_window: judgeOnly ? 0 : (body.context_window ?? existing.context_window ?? 0),
           input_price_per_1m: body.input_price_per_1m ?? existing.input_price_per_1m ?? 0,
           output_price_per_1m: body.output_price_per_1m ?? existing.output_price_per_1m ?? 0,
           proxy_url: body.proxy_url ?? existing.proxy_url ?? "",
@@ -3015,15 +3029,17 @@
       const p = {
         id: randomId("prov_demo_"),
         name: body.name || "演示供应商",
-        protocol: body.protocol || "openai_chat",
+        protocol: nextProto,
         base_url: body.base_url || "",
         model: body.model || "demo-model",
         masked_api_key: body.api_key ? "••••••••" + String(body.api_key).slice(-4) : "",
+        has_api_key: Boolean(body.api_key || (Array.isArray(body.api_keys) && body.api_keys.length)),
         is_default: false,
-        is_vision: Boolean(body.is_vision),
+        is_vision: judgeOnly ? false : Boolean(body.is_vision),
         is_utility: nextUtility,
+        is_judge: nextJudge,
         max_tokens: body.max_tokens || 0,
-        context_window: body.context_window || 0,
+        context_window: judgeOnly ? 0 : (body.context_window || 0),
         input_price_per_1m: body.input_price_per_1m || 0,
         output_price_per_1m: body.output_price_per_1m || 0,
         proxy_url: body.proxy_url || "",
@@ -3046,6 +3062,9 @@
     if (seg[0] === "api" && seg[1] === "providers" && seg[3] === "default" && method === "POST") {
       const provider = demo.providers.find((item) => item.id === seg[2]);
       if (!provider) return notFound(route);
+      if (String(provider.protocol || "").toLowerCase() === "typesafe_systemone") {
+        return jsonResponse({ detail: "TypeSafe System One 仅支持作为判断模型，不能设为默认主模型。" }, 400);
+      }
       demo.providers.forEach((item) => { item.is_default = item === provider; });
       return jsonResponse({ ok: true });
     }

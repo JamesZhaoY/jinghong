@@ -22,6 +22,7 @@ TOOL_INBOUND_POLICY: dict[str, tuple[str, str, TrustLevel]] = {
     "protocol_http_request": ("http_response", "protocol_http", "untrusted_external"),
     "mail_wait_verification": ("email", "mail_poll", "untrusted_external"),
     "vision_solve_captcha": ("screenshot_ocr", "vision_model", "untrusted_external"),
+    "judge_captcha": ("screenshot_ocr", "judge_model", "untrusted_external"),
     "captcha_driver": ("captcha_service", "external_solver", "untrusted_external"),
     "captcha_solve_external": ("captcha_service", "external_solver", "untrusted_external"),
     "rea_analyze_js_bundle": ("rea_analysis", "external_tool", "untrusted_external"),
