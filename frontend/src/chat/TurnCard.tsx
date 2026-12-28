@@ -116,7 +116,7 @@ function AttachmentStrip({ items }: { items: ChatAttachment[] }) {
                 loading="lazy"
                 className="max-h-[140px] max-w-[200px] min-h-[56px] min-w-[56px] object-cover"
               />
-              <span className="pointer-events-none absolute inset-x-0 bottom-0 truncate bg-black/55 px-1.5 py-0.5 text-left font-mono text-[9px] text-white opacity-0 transition-opacity group-hover:opacity-100">
+              <span className="pointer-events-none absolute inset-x-0 bottom-0 truncate bg-[var(--jh-overlay-bg)] px-1.5 py-0.5 text-left font-mono text-[9px] text-[color:var(--jh-overlay-fg)] opacity-0 transition-opacity group-hover:opacity-100">
                 {img.name}
               </span>
             </button>
@@ -156,7 +156,7 @@ function AttachmentStrip({ items }: { items: ChatAttachment[] }) {
           onClick={() => setLightbox(null)}
         >
           <div
-            className="relative flex max-h-[90dvh] max-w-[92vw] flex-col overflow-hidden rounded-xl border border-line-strong bg-elev shadow-[var(--shadow-overlay)]"
+            className="relative flex max-h-[90dvh] max-w-[92vw] flex-col overflow-hidden rounded-xl border border-line-strong bg-[var(--jh-popover)] shadow-[var(--shadow-overlay)]"
             onClick={(e) => e.stopPropagation()}
           >
             <div className="flex items-center justify-between gap-3 border-b border-line px-3 py-2 text-[11.5px]">
@@ -287,7 +287,7 @@ export const TurnCard = memo(function TurnCard({
         )}
         <div
           data-message
-          className="max-w-[min(84%,600px)] rounded-[16px] rounded-br-[4px] border border-accent/26 bg-[linear-gradient(180deg,rgba(126,139,240,.14),rgba(126,139,240,.08))] px-3.5 py-2.5 text-[13.5px] leading-relaxed text-tx shadow-[0_6px_20px_-14px_rgba(0,0,0,.45)]"
+          className="max-w-[min(84%,600px)] rounded-[16px] rounded-br-[4px] border border-[var(--jh-user-bubble-line)] bg-[var(--jh-user-bubble)] px-3.5 py-2.5 text-[13.5px] leading-relaxed text-[var(--jh-tx-1)] shadow-[var(--jh-sheen)]"
         >
           {refs.length > 0 && (
             <div className="mb-2 flex flex-wrap items-center gap-1.5 border-b border-line/80 pb-2" data-user-refs>

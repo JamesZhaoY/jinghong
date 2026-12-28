@@ -4,6 +4,7 @@ import { NetworkPanel, networkMessage } from "./NetworkPanel";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Eraser, Filter, Gauge, Plus, RefreshCw, Search, ShieldAlert, Trash2 } from "lucide-react";
 import { Button, EmptyState, IconButton, Input, Panel, Pill, Segment, Select, Textarea } from "@/components/ui/primitives";
+import { PaginationBar } from "@/components/ui/PaginationBar";
 import { Dialog, useConfirm } from "@/components/ui/Dialog";
 import { toast } from "@/stores/toast";
 import { get, listOf } from "@/lib/api";
@@ -552,10 +553,11 @@ export function ProxiesTab() {
         </div>
 
         <p className="mt-2 text-[10px] text-tx3 min-[720px]:hidden">{tr("左右滑动查看代理详情和操作")}</p>
-        <div className="mt-2.5 overflow-x-auto rounded-md border border-line">
+        <div className="jh-surface mt-2.5 overflow-hidden rounded-[11px]">
+          <div className="overflow-x-auto">
           <table className="w-full min-w-[700px] table-fixed border-collapse text-left">
             <thead>
-              <tr>
+              <tr className="whitespace-nowrap">
                 {[
                   [tr("出口"), "30%"],
                   [tr("协议"), "12%"],
@@ -568,7 +570,7 @@ export function ProxiesTab() {
                   <th
                     key={label}
                     style={{ width: w }}
-                    className="h-7 border-b border-line bg-accent/5 px-2 text-[9px] font-semibold tracking-wide text-tx3"
+                    className="h-9 whitespace-nowrap border-b border-[var(--jh-line)] bg-[var(--jh-sidebar)] px-2 text-[10px] font-semibold tracking-wide text-tx3"
                   >
                     {label}
                   </th>
@@ -595,7 +597,7 @@ export function ProxiesTab() {
                     <td className="truncate px-2 py-1.5 font-mono text-[10px] text-tx3">
                       {row.last_country || row.region_default || "any"}
                     </td>
-                    <td className="px-2 py-1.5 font-mono text-[10px] text-tx3">
+                    <td className="whitespace-nowrap px-2 py-1.5 font-mono text-[10px] tabular-nums text-tx3">
                       {row.last_latency_ms ? `${Math.round(row.last_latency_ms)} ms` : "—"}
                     </td>
                     <td className="px-2 py-1.5">
@@ -635,9 +637,9 @@ export function ProxiesTab() {
                     {loading ? (
                       <div className="py-7 text-center text-[11px] text-tx3">{tr("正在读取代理池…")}</div>
                     ) : data.proxies.length > 0 ? (
-                      <EmptyState title={tr("没有匹配的代理节点")} desc={tr("可调整搜索词、状态或地区筛选后重试。")} />
+                      <EmptyState icon={Gauge} title={tr("没有匹配的代理节点")} desc={tr("可调整搜索词、状态或地区筛选后重试。")} />
                     ) : (
-                      <EmptyState title={tr("代理池为空")} desc={tr("导入 socks5h / http(s) 代理后可以全量测活并分配槽位。")}>
+                      <EmptyState icon={Gauge} title={tr("代理池为空")} desc={tr("导入 socks5h / http(s) 代理后可以全量测活并分配槽位。")}>
                         <Button size="sm" onClick={() => setImportOpen(true)}>
                           {tr("导入代理")}
                         </Button>
@@ -648,30 +650,16 @@ export function ProxiesTab() {
               )}
             </tbody>
           </table>
-        </div>
-        {totalProxyPages > 1 && (
-          <div className="mt-2 flex flex-wrap items-center justify-between gap-2 text-[10.5px] text-tx3">
-            <span className="font-mono">
-              {tr("第 {0} / {1} 页 · 共 {2} 条", safeProxyPage, totalProxyPages, filteredProxies.length)}
-            </span>
-            <div className="flex items-center gap-1.5">
-              <Button
-                size="sm"
-                disabled={safeProxyPage <= 1}
-                onClick={() => setProxyPage(Math.max(1, safeProxyPage - 1))}
-              >
-                {tr("上一页")}
-              </Button>
-              <Button
-                size="sm"
-                disabled={safeProxyPage >= totalProxyPages}
-                onClick={() => setProxyPage(Math.min(totalProxyPages, safeProxyPage + 1))}
-              >
-                {tr("下一页")}
-              </Button>
-            </div>
           </div>
-        )}
+          {filteredProxies.length > 0 && (
+            <PaginationBar
+              page={safeProxyPage}
+              pageSize={PROXIES_PAGE_SIZE}
+              total={filteredProxies.length}
+              onPageChange={setProxyPage}
+            />
+          )}
+        </div>
       </Panel>
 
       <Dialog

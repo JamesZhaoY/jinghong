@@ -1,9 +1,11 @@
 import { tr } from "@/i18n";
 import { bilingual } from "@/i18n/locale";
-import { Suspense } from "react";
-import { Bell, BookOpenCheck, KeyRound, Network, Package, ScrollText, Shield, ShieldCheck } from "lucide-react";
+import { Suspense, useEffect, useMemo } from "react";
+import { Bell, BookOpenCheck, KeyRound, Network, Package, Palette, ScrollText, Shield, ShieldCheck } from "lucide-react";
 import { lazyRetry } from "@/lib/lazyRetry";
 import { useUi } from "@/stores/ui";
+import { useSystemStatusStore } from "@/stores/systemStatus";
+import { useTopbarSlot } from "@/shell/topbarSlot";
 
 const ProvidersTab = lazyRetry(() => import("./ProvidersTab").then((m) => ({ default: m.ProvidersTab })));
 const ProxiesTab = lazyRetry(() => import("./ProxiesTab").then((m) => ({ default: m.ProxiesTab })));
@@ -13,6 +15,7 @@ const WatchdogTab = lazyRetry(() => import("./WatchdogTab").then((m) => ({ defau
 const AuditTab = lazyRetry(() => import("./AuditTab").then((m) => ({ default: m.AuditTab })));
 const AccountTab = lazyRetry(() => import("./AccountTab").then((m) => ({ default: m.AccountTab })));
 const SkillsTab = lazyRetry(() => import("@/knowledge/SkillsTab").then((m) => ({ default: m.SkillsTab })));
+const TokensTab = lazyRetry(() => import("./TokensTab").then((m) => ({ default: m.TokensTab })));
 
 type SettingsTab = ReturnType<typeof useUi.getState>["settingsTab"];
 
@@ -20,7 +23,7 @@ const TABS: Array<{ value: SettingsTab; label: string; icon: typeof KeyRound }> 
   { value: "providers", get label() { return tr("模型配置"); }, icon: KeyRound },
   { value: "skills", get label() { return bilingual("技能库", "Skills"); }, icon: BookOpenCheck },
   { value: "proxies", get label() { return tr("代理配置"); }, icon: Network },
-  { value: "runtimes", get label() { return tr("版本与环境"); }, icon: Package },
+  { value: "runtimes", get label() { return tr("运行环境"); }, icon: Package },
   { value: "notifications", get label() { return tr("推送通知"); }, icon: Bell },
   { value: "watchdog", get label() { return tr("系统看门狗"); }, icon: Shield },
   { value: "audit", get label() { return tr("审计日志"); }, icon: ScrollText },
@@ -30,47 +33,79 @@ const TABS: Array<{ value: SettingsTab; label: string; icon: typeof KeyRound }> 
 export function SettingsView() {
   const tab = useUi((state) => state.settingsTab);
   const setTab = useUi((state) => state.setSettingsTab);
+  const version = useSystemStatusStore((state) => state.status.version);
+
+  useEffect(() => {
+    if (!version) void useSystemStatusStore.getState().refreshStatus();
+  }, [version]);
+
+  const topbarActions = useMemo(
+    () =>
+      version ? (
+        <span className="whitespace-nowrap font-mono text-[10.5px] tabular-nums text-tx3">
+          v{version.replace(/^v/, "")}
+        </span>
+      ) : null,
+    [version],
+  );
+  useTopbarSlot({ actions: topbarActions });
 
   return (
-    <div className="min-h-0 flex-1 overflow-auto [scrollbar-gutter:stable]">
-      <div className="mx-auto flex w-full max-w-[1180px] flex-col gap-3 px-3 py-4 sm:px-5">
-        <header>
-          <h2 className="text-[17px] font-semibold tracking-tight">{tr("系统设置")}</h2>
-          <p className="mt-0.5 text-[11px] text-tx3">{bilingual("管理模型、技能、运行环境、通知和安全。", "Manage models, skills, runtime, notifications and security.")}</p>
-        </header>
+    <div className="grid min-h-0 flex-1 grid-cols-[180px_minmax(0,1fr)] grid-rows-[minmax(0,1fr)] bg-[var(--jh-canvas)] max-[980px]:grid-cols-1 max-[980px]:grid-rows-[auto_minmax(0,1fr)]">
+      <aside className="flex min-h-0 flex-col overflow-y-auto border-r border-[var(--jh-line)] bg-[var(--jh-sidebar)] p-2.5 max-[980px]:overflow-visible max-[980px]:border-b max-[980px]:border-r-0">
+        <nav aria-label={tr("设置分区")} className="flex flex-col gap-0.5 max-[980px]:grid max-[980px]:grid-cols-2 max-[980px]:gap-1 sm:max-[980px]:flex sm:max-[980px]:flex-row sm:max-[980px]:flex-wrap">
+          {TABS.map(({ value, label, icon: Icon }) => (
+            <button
+              key={value}
+              type="button"
+              onClick={() => setTab(value)}
+              aria-current={tab === value ? "page" : undefined}
+              className={`relative flex min-w-0 items-center gap-2 whitespace-nowrap rounded-[8px] px-2.5 py-2 text-left text-[11.5px] transition-colors ${
+                tab === value
+                  ? "bg-[var(--jh-brand-soft)] font-medium text-[var(--jh-brand)] shadow-[inset_0_0_0_1px_var(--jh-brand-line)]"
+                  : "text-tx2 hover:bg-[var(--jh-hover)] hover:text-tx"
+              }`}
+            >
+              {tab === value && (
+                <span aria-hidden className="absolute left-0 top-2 h-4 w-[2px] rounded-r bg-[var(--jh-brand)]" />
+              )}
+              <Icon size={14} strokeWidth={1.7} className="shrink-0" />
+              <span className="truncate">{label}</span>
+            </button>
+          ))}
+          <span aria-hidden className="col-span-full my-1.5 hidden h-px bg-[var(--jh-line)] min-[981px]:block" />
+          <button
+            type="button"
+            onClick={() => setTab("tokens")}
+            aria-current={tab === "tokens" ? "page" : undefined}
+            className={`relative flex min-w-0 items-center gap-2 whitespace-nowrap rounded-[8px] px-2.5 py-2 text-left text-[11.5px] transition-colors ${
+              tab === "tokens"
+                ? "bg-[var(--jh-brand-soft)] font-medium text-[var(--jh-brand)] shadow-[inset_0_0_0_1px_var(--jh-brand-line)]"
+                : "text-tx2 hover:bg-[var(--jh-hover)] hover:text-tx"
+            }`}
+          >
+            {tab === "tokens" && (
+              <span aria-hidden className="absolute left-0 top-2 h-4 w-[2px] rounded-r bg-[var(--jh-brand)]" />
+            )}
+            <Palette size={14} strokeWidth={1.7} className="shrink-0" />
+            <span className="truncate">{bilingual("外观主题", "Appearance")}</span>
+          </button>
+        </nav>
+      </aside>
 
-        <div className="grid min-w-0 grid-cols-1 items-start gap-3.5 lg:grid-cols-[168px_minmax(0,1fr)]">
-          <nav aria-label={tr("设置分区")} className="grid grid-cols-2 gap-1 sm:flex sm:flex-wrap lg:grid lg:grid-cols-1 lg:flex-col">
-            {TABS.map(({ value, label, icon: Icon }) => (
-              <button
-                key={value}
-                type="button"
-                onClick={() => setTab(value)}
-                aria-current={tab === value ? "page" : undefined}
-                className={`flex min-w-0 items-center gap-2 rounded-md px-2.5 py-1.5 text-left text-[11px] transition-colors ${
-                  tab === value
-                    ? "bg-accent/13 text-tx"
-                    : "text-tx3 hover:bg-accent/8 hover:text-tx2"
-                }`}
-              >
-                <Icon size={14} strokeWidth={1.7} className="shrink-0" />
-                <span className="truncate">{label}</span>
-              </button>
-            ))}
-          </nav>
-
-          <div className="min-w-0">
-            <Suspense fallback={<div className="py-8 text-center text-[11px] text-tx3">{tr("正在加载视图…")}</div>}>
-              {tab === "providers" && <ProvidersTab />}
-              {tab === "skills" && <SkillsTab />}
-              {tab === "proxies" && <ProxiesTab />}
-              {tab === "runtimes" && <RuntimesTab />}
-              {tab === "notifications" && <NotificationsTab />}
-              {tab === "watchdog" && <WatchdogTab />}
-              {tab === "audit" && <AuditTab />}
-              {tab === "account" && <AccountTab />}
-            </Suspense>
-          </div>
+      <div className="min-h-0 min-w-0 overflow-y-auto [scrollbar-gutter:stable]">
+        <div className="mx-auto w-full max-w-[1060px] px-5 py-5 max-[720px]:px-3 max-[720px]:py-4">
+          <Suspense fallback={<div className="py-8 text-center text-[11px] text-tx3">{tr("正在加载视图…")}</div>}>
+            {tab === "providers" && <ProvidersTab />}
+            {tab === "skills" && <SkillsTab />}
+            {tab === "proxies" && <ProxiesTab />}
+            {tab === "runtimes" && <RuntimesTab />}
+            {tab === "notifications" && <NotificationsTab />}
+            {tab === "watchdog" && <WatchdogTab />}
+            {tab === "audit" && <AuditTab />}
+            {tab === "account" && <AccountTab />}
+            {tab === "tokens" && <TokensTab />}
+          </Suspense>
         </div>
       </div>
     </div>

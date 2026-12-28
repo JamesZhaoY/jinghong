@@ -378,6 +378,10 @@ def build_agent_sandbox_router(ctx: AppContext) -> APIRouter:
             }
             if payload.chromeless is not None:
                 start_body["chromeless"] = payload.chromeless
+            sys_settings = store.get_settings()
+            eff_engine = (payload.browser_engine or "").strip().lower() or str(sys_settings.get("default_browser_engine") or "").strip().lower()
+            if eff_engine:
+                start_body["browser_engine"] = eff_engine
             if loaded_prof:
                 start_body["profile_id"] = loaded_prof["id"]
                 start_body["storage_state"] = loaded_prof.get("storage_state") or {"cookies": [], "origins": []}
@@ -393,6 +397,9 @@ def build_agent_sandbox_router(ctx: AppContext) -> APIRouter:
             merged_fp: dict[str, Any] = dict(pinned_fp)
             if payload.fingerprint:
                 merged_fp.update(payload.fingerprint)
+            if eff_engine == "chrome" and not str(merged_fp.get("os") or "").strip():
+                eff_chrome_os = str(sys_settings.get("default_chrome_os") or "windows").strip().lower()
+                merged_fp["os"] = eff_chrome_os if eff_chrome_os in ("windows", "linux", "macos") else "windows"
             if merged_fp:
                 start_body["fingerprint"] = merged_fp
             res = await docker_mgr.sandbox_rpc(

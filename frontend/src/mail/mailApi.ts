@@ -155,6 +155,12 @@ export interface PrimeAccount {
   email: string;
   has_cookies: boolean;
   has_app_password: boolean;
+  synced_alias_count?: number;
+  pickup_alias_count?: number;
+  has_pickup_url?: boolean;
+  can_pickup?: boolean;
+  can_manage_aliases?: boolean;
+  pickup_only?: boolean;
 }
 
 export interface PrimeServiceSettings {

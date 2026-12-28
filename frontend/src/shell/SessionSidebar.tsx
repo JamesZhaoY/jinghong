@@ -44,6 +44,7 @@ export function SessionSidebar() {
   const deleteFolder = useRuns((s) => s.deleteFolder);
 
   const [tab, setTab] = useState<Tab>("active");
+  const [statusFilter, setStatusFilter] = useState<"all" | "pending" | "done">("all");
   const [query, setQuery] = useState("");
   const [visibleCount, setVisibleCount] = useState(40);
   const [archivedRuns, setArchivedRuns] = useState<RunMeta[]>([]);
@@ -132,14 +133,37 @@ export function SessionSidebar() {
 
   useEffect(() => {
     setVisibleCount(40);
-  }, [tab, query]);
+  }, [tab, query, statusFilter]);
+
+  const matchesStatus = useCallback((r: RunMeta, f: "all" | "pending" | "done") => {
+    if (f === "pending") return r.status === "waiting_for_human" || r.status === "validation_failed";
+    if (f === "done") return r.status === "completed";
+    return true;
+  }, []);
+
+  const statusCounts = useMemo(() => {
+    let pending = 0;
+    let done = 0;
+    for (const r of source) {
+      if (r.status === "waiting_for_human" || r.status === "validation_failed") pending += 1;
+      else if (r.status === "completed") done += 1;
+    }
+    return { pending, done };
+  }, [source]);
+
+  const statusScoped = useMemo(
+    () => (statusFilter === "all" ? source : source.filter((r) => matchesStatus(r, statusFilter))),
+    [source, statusFilter, matchesStatus],
+  );
 
   const filtered = useMemo(() => {
     const q = query.trim().toLowerCase();
-    if (!q) return source;
-    if (remoteHits !== null) return remoteHits;
-    return source.filter((r) => String(r.title ?? "").toLowerCase().includes(q) || r.id.toLowerCase().includes(q));
-  }, [source, query, remoteHits]);
+    if (!q) return statusScoped;
+    if (remoteHits !== null) {
+      return statusFilter === "all" ? remoteHits : remoteHits.filter((r) => matchesStatus(r, statusFilter));
+    }
+    return statusScoped.filter((r) => String(r.title ?? "").toLowerCase().includes(q) || r.id.toLowerCase().includes(q));
+  }, [statusScoped, query, remoteHits, statusFilter, matchesStatus]);
 
   const visibleFiltered = useMemo(() => {
     if (filtered.length <= visibleCount) return filtered;
@@ -192,6 +216,7 @@ export function SessionSidebar() {
 
   const createTask = useCallback((folderId = "") => {
     setTab("active");
+    setStatusFilter("all");
     setQuery("");
     if (folderId) setCollapsed((current) => ({ ...current, [folderId]: false }));
     openRun("", folderId);
@@ -466,19 +491,34 @@ export function SessionSidebar() {
     <aside
       ref={rootRef}
       aria-label={tr("会话列表")}
-      className="relative flex h-full min-h-0 flex-col border-r border-line bg-panel"
+      className="relative flex h-full min-h-0 select-none flex-col border-r border-[var(--jh-line)] bg-[var(--jh-sidebar)]"
       style={{ width: mobileSidebarOpen ? "100%" : "var(--sidebar-w)" }}
     >
-      <div className="flex flex-col gap-2 px-3 pb-2 pt-3">
-        <div className="flex items-center justify-between px-0.5">
-          <span className="text-[10.5px] font-semibold uppercase tracking-[0.06em] text-tx3">{tr("会话")}</span>
+      <div className="flex flex-col gap-2 px-3 pb-2.5 pt-3">
+        <div className="flex h-7 items-center justify-between px-0.5">
+          <span className="flex items-center gap-1.5">
+            <span className="text-[13px] font-semibold tracking-tight text-[var(--jh-tx-1)]">{tr("会话")}</span>
+            <span className="rounded-full bg-[var(--jh-subtle)] px-1.5 py-0.5 font-mono text-[10px] tabular-nums text-[var(--jh-tx-2)]">
+              {tab === "active" && statusFilter === "all" && !query.trim()
+                ? Math.max(totalActive, filtered.length)
+                : filtered.length}
+            </span>
+          </span>
           <div className="flex items-center gap-1">
+            <button
+              type="button"
+              onClick={() => createTask()}
+              className="inline-flex h-7 items-center gap-1 whitespace-nowrap rounded-[7px] border border-[var(--jh-brand-line)] bg-[var(--jh-brand-soft)] px-2.5 text-[11.5px] font-medium text-[var(--jh-brand)] shadow-[var(--jh-sheen)] transition-colors hover:border-[var(--jh-brand)] hover:bg-[var(--jh-brand-glow)]"
+            >
+              <Plus size={13} strokeWidth={2} />
+              {tr("新建")}
+            </button>
             <button
               type="button"
               aria-label={tr("新建目录")}
               title={tr("新建目录")}
               onClick={() => setFolderDialog(true)}
-              className="grid h-[26px] w-[26px] place-items-center rounded-md text-tx3 hover:bg-accent/10 hover:text-tx"
+              className="grid h-7 w-7 place-items-center rounded-[7px] text-[var(--jh-tx-3)] transition-colors hover:bg-[var(--jh-hover)] hover:text-[var(--jh-tx-1)]"
             >
               <FolderPlus size={14} strokeWidth={1.7} />
             </button>
@@ -488,28 +528,19 @@ export function SessionSidebar() {
           </div>
         </div>
 
-        <button
-          type="button"
-          onClick={() => createTask()}
-          className="flex h-[31px] items-center justify-center gap-1.5 rounded-lg bg-[image:var(--btn-primary-bg)] text-[12px] font-semibold text-[color:var(--btn-primary-fg)] shadow-[inset_0_1px_0_rgba(255,255,255,.18)] hover:brightness-105"
-        >
-          <Plus size={14} strokeWidth={2} />
-          {tr("新建任务")}
-        </button>
-
-        <label className="flex h-[30px] max-sm:h-9 items-center gap-1.5 rounded-lg border border-line bg-panel2 px-2 text-tx3 transition-[border-color,box-shadow] focus-within:border-accent/65 focus-within:shadow-[0_0_0_3px_var(--accent-soft)]">
+        <label className="flex h-8 max-sm:h-9 items-center gap-1.5 rounded-[8px] border border-[var(--jh-line)] bg-[var(--jh-canvas)] px-2 text-[var(--jh-tx-3)] transition-[border-color,box-shadow] focus-within:border-[var(--jh-brand-line)] focus-within:shadow-[0_0_0_3px_var(--jh-brand-soft)]">
           <Search size={14} strokeWidth={1.7} className="shrink-0" />
           <Input
             value={query}
             onChange={(e) => setQuery(e.target.value)}
-            placeholder={tr("搜索会话…")}
+            placeholder={tr("搜索会话 / IP…")}
             aria-label={tr("搜索会话")}
             className="h-auto max-sm:h-auto border-0 bg-transparent p-0 text-[12px] focus:border-0 focus:shadow-none"
           />
-          <span className="shrink-0 rounded border border-line-strong px-1 py-0.5 font-mono text-[10px] text-tx3">⌘K</span>
+          <span className="shrink-0 rounded border border-[var(--jh-line)] bg-[var(--jh-subtle)] px-1 py-0.5 font-mono text-[10px] text-[var(--jh-tx-2)]">⌘K</span>
         </label>
 
-        <div role="tablist" aria-label={tr("会话范围")} className="flex gap-0.5 rounded-[7px] border border-line bg-panel2 p-0.5">
+        <div role="tablist" aria-label={tr("会话范围")} className="flex gap-0.5 rounded-[8px] border border-[var(--jh-line)] bg-[var(--jh-canvas)] p-0.5">
           {(["active", "archived"] as Tab[]).map((t) => (
             <button
               key={t}
@@ -517,11 +548,37 @@ export function SessionSidebar() {
               aria-selected={tab === t}
               type="button"
               onClick={() => setTab(t)}
-              className={`h-6 flex-1 rounded-[5px] text-[11px] ${
-                tab === t ? "bg-elev text-tx shadow-[0_1px_2px_rgba(0,0,0,.25)]" : "text-tx3"
+              className={`h-6 flex-1 whitespace-nowrap rounded-[6px] text-[11.5px] font-medium transition-colors ${
+                tab === t
+                  ? "bg-[var(--jh-elevated)] text-[var(--jh-tx-1)] shadow-[var(--jh-sheen)]"
+                  : "text-[var(--jh-tx-3)] hover:text-[var(--jh-tx-2)]"
               }`}
             >
               {t === "active" ? tr("活跃") : tr("已归档")}
+            </button>
+          ))}
+        </div>
+
+        <div role="tablist" aria-label={tr("会话状态")} className="flex flex-wrap items-center gap-1">
+          {([
+            ["all", tr("全部"), 0],
+            ["pending", tr("待确认"), statusCounts.pending],
+            ["done", tr("已完成"), statusCounts.done],
+          ] as const).map(([value, label, count]) => (
+            <button
+              key={value}
+              type="button"
+              role="tab"
+              aria-selected={statusFilter === value}
+              onClick={() => setStatusFilter(value)}
+              className={`inline-flex h-[24px] items-center gap-1 whitespace-nowrap rounded-[6px] border px-2 text-[10.5px] transition-colors ${
+                statusFilter === value
+                  ? "border-[var(--jh-line-strong)] bg-[var(--jh-elevated)] font-medium text-[var(--jh-tx-1)] shadow-[var(--jh-sheen)]"
+                  : "border-transparent text-[var(--jh-tx-3)] hover:bg-[var(--jh-hover)] hover:text-[var(--jh-tx-1)]"
+              }`}
+            >
+              {label}
+              {value === "pending" && count > 0 && <span className="font-mono tabular-nums">({count})</span>}
             </button>
           ))}
         </div>
@@ -532,7 +589,7 @@ export function SessionSidebar() {
           {loading && !source.length && <p className="px-2 py-3 text-[11px] text-tx3">{tr("正在读取会话…")}</p>}
           {!loading && !filtered.length && (
             <p className="px-2 py-3 text-[11px] text-tx3">
-              {query ? tr("没有匹配的会话") : tab === "archived" ? tr("暂无已归档会话") : tr("还没有会话，点上方新建任务")}
+              {query || statusFilter !== "all" ? tr("没有匹配的会话") : tab === "archived" ? tr("暂无已归档会话") : tr("还没有会话，点上方新建任务")}
             </p>
           )}
           {folders.map((f) => {
@@ -580,7 +637,7 @@ export function SessionSidebar() {
                     void loadMore();
                   }
                 }}
-                className="flex h-7 w-full items-center justify-center rounded-md border border-line bg-panel2/70 text-[11px] text-tx2 transition-colors hover:border-accent/40 hover:text-tx disabled:opacity-50"
+                className="flex h-7 w-full items-center justify-center whitespace-nowrap rounded-[7px] border border-[var(--jh-line)] bg-[var(--jh-elevated)] text-[11px] text-[var(--jh-tx-2)] transition-colors hover:border-[var(--jh-line-strong)] hover:text-[var(--jh-tx-1)] disabled:opacity-50"
               >
                 {loadingMore ? tr("加载中…") : tr("加载更多")}
               </button>

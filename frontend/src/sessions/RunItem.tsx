@@ -7,13 +7,13 @@ import { cn } from "@/components/ui/cn";
 import { useEvents } from "@/stores/events";
 
 const DOT: Record<string, string> = {
-  running: "bg-accent shadow-[0_0_0_3px_rgba(126,139,240,.15)]",
-  waiting_for_human: "bg-amber shadow-[0_0_0_3px_rgba(227,165,74,.15)]",
-  completed: "bg-teal",
-  validation_failed: "bg-amber",
-  stopped: "bg-tx3",
-  error: "bg-danger",
-  idle: "bg-tx3",
+  running: "bg-[var(--jh-brand)] jh-pulse-dot",
+  waiting_for_human: "bg-[var(--jh-amber)] jh-pulse-dot",
+  completed: "bg-[var(--jh-emerald)]",
+  validation_failed: "bg-[var(--jh-amber)]",
+  stopped: "bg-[var(--jh-tx-3)]",
+  error: "bg-[var(--jh-rose)]",
+  idle: "bg-[var(--jh-tx-3)]",
 };
 
 const LABEL: Record<string, string> = {
@@ -66,21 +66,24 @@ export const RunItem = memo(function RunItem({
         onContextMenu(run, e);
       }}
       className={cn(
-        "flex cursor-pointer items-start gap-2 rounded-[7px] px-2 py-1.5 transition-colors",
-        active ? "bg-accent/13" : "hover:bg-accent/8",
+        "relative flex cursor-pointer items-start gap-2 rounded-[8px] px-2.5 py-2 transition-all duration-150",
+        active
+          ? "bg-[var(--jh-elevated)] text-[var(--jh-tx-1)] shadow-[inset_0_0_0_1px_var(--jh-line-strong),var(--jh-sheen)]"
+          : "text-[var(--jh-tx-2)] hover:bg-[var(--jh-hover)]/75 hover:text-[var(--jh-tx-1)]",
         isDragging && "opacity-50"
       )}
     >
-      <span className={cn("mt-1.5 h-[5px] w-[5px] flex-none rounded-full", DOT[status] ?? "bg-tx3")} />
+      {active && <span className="absolute bottom-2 left-0 top-2 w-[2px] rounded-r bg-[var(--jh-brand)]" />}
+      <span className={cn("mt-1.5 h-1.5 w-1.5 flex-none rounded-full", DOT[status] ?? "bg-[var(--jh-tx-3)]")} />
       <span className="min-w-0 flex-1">
-        <span className={cn("block truncate text-[12px]", active ? "text-tx" : "text-tx2")}>
+        <span className={cn("block truncate text-[12.5px] font-medium leading-snug", active ? "text-[var(--jh-tx-1)]" : "text-[var(--jh-tx-2)]")}>
           {run.title || tr("未命名任务")}
         </span>
-        <span className="mt-px flex items-center gap-1.5 text-[10px] text-tx3">
+        <span className="mt-1 flex items-center gap-1.5 text-[10.5px] text-[var(--jh-tx-3)]">
           <span>{LABEL[status] ?? status}</span>
           <span>·</span>
           <span>{fmtRelative(Number(run.updated_at ?? run.created_at ?? 0))}</span>
-          {pinned && <span className="text-accent/70">{tr("置顶")}</span>}
+          {pinned && <span className="text-[var(--jh-brand)]">{tr("置顶")}</span>}
         </span>
       </span>
     </div>

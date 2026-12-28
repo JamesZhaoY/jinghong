@@ -181,3 +181,82 @@ def test_prime_parse_json_dict_and_pickup_ssrf_guard(tmp_path: Path):
                     include_sanitized_body=False,
                 )
             )
+
+
+def test_list_icloud_prime_accounts_reports_pickup_readiness_without_cookies(tmp_path: Path):
+    store = HostStateStore(data_dir=tmp_path)
+    store.update_settings({"icloud_prime_url": "http://127.0.0.1:8081"})
+    # Seed 2 synced aliases with fixed pickup_url under acc_pickup_only, 1 synced alias with empty pickup_url under acc_empty, and 1 orphan
+    with store._lock:
+        store.upsert_mailbox_credentials(
+            [
+                ("a1@icloud.com", {"kind": "icloud_prime", "prime_account_id": "acc_pickup_only", "pickup_url": "HTTP://127.0.0.1:8081/api/pickup/tok1"}),
+                ("a2@icloud.com", {"kind": "icloud_prime", "prime_account_id": "acc_pickup_only", "pickup_url": "https://prime.example.com/api/pickup/tok2"}),
+                ("empty@icloud.com", {"kind": "icloud_prime", "prime_account_id": "acc_empty", "pickup_url": ""}),
+                ("orphan@icloud.com", {"kind": "icloud_prime", "prime_account_id": "acc_empty", "pickup_url": "http://127.0.0.1:8081/api/pickup/stale"}),
+            ]
+        )
+        with store._connect() as conn:
+            conn.executemany(
+                "INSERT INTO mail_accounts (email, source, kind, master_email, label, status, has_token, synced_at) VALUES (?, 'icloud', 'icloud_prime', ?, 'lbl', 'ready', 1, 1.0)",
+                [
+                    ("a1@icloud.com", "acc_pickup_only"),
+                    ("a2@icloud.com", "acc_pickup_only"),
+                    ("empty@icloud.com", "acc_empty"),
+                ],
+            )
+
+    gw = MaildeskScopedGateway(store)
+
+    def _handler(request: httpx.Request) -> httpx.Response:
+        assert request.url.path == "/api/accounts"
+        return httpx.Response(
+            200,
+            json={
+                "success": True,
+                "data": [
+                    {"id": "acc_pickup_only", "name": "Fixed Pickup", "icloud_email": "p@icloud.com", "has_cookies": False, "has_app_password": False},
+                    {"id": "acc_remote_pickup", "name": "Remote Pickup", "icloud_email": "r@icloud.com", "has_cookies": False, "has_app_password": False, "pickup_alias_count": 3, "has_pickup_url": True},
+                    {"id": "acc_app_pwd", "name": "App Pwd", "icloud_email": "m@icloud.com", "has_cookies": False, "has_app_password": True},
+                    {"id": "acc_empty", "name": "No Auth", "icloud_email": "n@icloud.com", "has_cookies": False, "has_app_password": False},
+                    {"id": "acc_signed_in", "name": "Full", "icloud_email": "f@icloud.com", "has_cookies": True, "has_app_password": False},
+                ],
+            },
+        )
+
+    from contextlib import asynccontextmanager
+
+    @asynccontextmanager
+    async def _fake_client(**kw):
+        async with httpx.AsyncClient(transport=httpx.MockTransport(_handler)) as c:
+            yield c
+
+    gw._acquire_http_client = _fake_client  # type: ignore[method-assign]
+    accounts = {a["id"]: a for a in asyncio.run(gw.list_icloud_prime_accounts())}
+
+    assert accounts["acc_pickup_only"]["has_cookies"] is False
+    assert accounts["acc_pickup_only"]["synced_alias_count"] == 2
+    assert accounts["acc_pickup_only"]["pickup_alias_count"] == 2
+    assert accounts["acc_pickup_only"]["has_pickup_url"] is True
+    assert accounts["acc_pickup_only"]["can_pickup"] is True
+    assert accounts["acc_pickup_only"]["can_manage_aliases"] is False
+    assert accounts["acc_pickup_only"]["pickup_only"] is True
+
+    assert accounts["acc_remote_pickup"]["pickup_alias_count"] == 3
+    assert accounts["acc_remote_pickup"]["has_pickup_url"] is True
+    assert accounts["acc_remote_pickup"]["can_pickup"] is True
+    assert accounts["acc_remote_pickup"]["pickup_only"] is True
+
+    assert accounts["acc_app_pwd"]["can_pickup"] is True
+    assert accounts["acc_app_pwd"]["pickup_only"] is True
+
+    # Synced alias with empty pickup_url + orphan credential must not falsely mark acc_empty as pickup-ready
+    assert accounts["acc_empty"]["synced_alias_count"] == 1
+    assert accounts["acc_empty"]["pickup_alias_count"] == 0
+    assert accounts["acc_empty"]["can_pickup"] is False
+    assert accounts["acc_empty"]["pickup_only"] is False
+
+    assert accounts["acc_signed_in"]["has_cookies"] is True
+    assert accounts["acc_signed_in"]["can_pickup"] is True
+    assert accounts["acc_signed_in"]["can_manage_aliases"] is True
+    assert accounts["acc_signed_in"]["pickup_only"] is False

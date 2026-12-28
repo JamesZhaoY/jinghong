@@ -3,6 +3,7 @@ import { Fragment, useCallback, useEffect, useMemo, useRef, useState } from "rea
 import { ChevronDown, ChevronRight, RefreshCw, Search, X } from "lucide-react";
 import { ApiError, get } from "@/lib/api";
 import { Button, EmptyState, IconButton, Input, Panel, Pill } from "@/components/ui/primitives";
+import { PaginationBar } from "@/components/ui/PaginationBar";
 
 const PAGE_SIZE = 60;
 
@@ -377,10 +378,6 @@ export function AuditTab() {
   }, [serverCategories]);
 
   const hasFilter = Boolean(category || debouncedQuery);
-  const pageStart = total > 0 ? offset + 1 : 0;
-  const pageEnd = Math.min(offset + logs.length, total);
-  const currentPage = Math.floor(offset / PAGE_SIZE) + 1;
-  const totalPages = Math.max(1, Math.ceil(total / PAGE_SIZE));
 
   function selectCategory(next: string) {
     if (next === category) return;
@@ -494,7 +491,7 @@ export function AuditTab() {
               <col />
             </colgroup>
             <thead>
-              <tr className="h-7 border-b border-line bg-accent/5 text-[9.5px] font-semibold tracking-wide text-tx3">
+              <tr className="h-9 whitespace-nowrap border-b border-[var(--jh-line)] bg-[var(--jh-sidebar)] text-[10px] font-semibold tracking-wide text-tx3">
                 <th className="px-1.5" />
                 <th className="px-2">{tr("时间")}</th>
                 <th className="px-2">{tr("分类")}</th>
@@ -514,6 +511,7 @@ export function AuditTab() {
                 <tr>
                   <td colSpan={5}>
                     <EmptyState
+                      icon={Search}
                       title={hasFilter ? tr("没有匹配的审计日志") : tr("暂无审计日志")}
                       desc={
                         hasFilter
@@ -600,28 +598,13 @@ export function AuditTab() {
           </table>
         </div>
 
-        <div className="flex flex-wrap items-center gap-2 border-t border-line px-2.5 py-2 text-[9.5px] text-tx3">
-          <span>
-            {total > 0
-              ? tr("第 {0} / {1} 页 · {2}–{3} / {4}", currentPage, totalPages, pageStart, pageEnd, total)
-              : tr("共 0 条")}
-          </span>
-          <span className="flex-1" />
-          <Button
-            size="sm"
-            disabled={loading || offset === 0 || total === 0}
-            onClick={() => setOffset(Math.max(0, offset - PAGE_SIZE))}
-          >
-            {tr("上一页")}
-          </Button>
-          <Button
-            size="sm"
-            disabled={loading || pageEnd >= total}
-            onClick={() => setOffset(offset + PAGE_SIZE)}
-          >
-            {tr("下一页")}
-          </Button>
-        </div>
+        <PaginationBar
+          page={Math.floor(offset / PAGE_SIZE) + 1}
+          pageSize={PAGE_SIZE}
+          total={total}
+          disabled={loading}
+          onPageChange={(nextPage) => setOffset(Math.max(0, nextPage - 1) * PAGE_SIZE)}
+        />
       </Panel>
     </div>
   );

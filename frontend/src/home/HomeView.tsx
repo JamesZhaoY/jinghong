@@ -1,7 +1,7 @@
 import { tr } from "@/i18n";
 import { Attention } from "./Attention";
 import { SiteArchive } from "./SiteArchive";
-import { bilingual as t } from "@/i18n/locale";
+import { bilingual as t, useLocaleKey } from "@/i18n/locale";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   Plus,
@@ -10,11 +10,14 @@ import {
   Gauge,
   KeyRound,
   RefreshCw,
+  FileText,
+  Code2,
 } from "lucide-react";
 import { Button, EmptyState, Panel, Pill } from "@/components/ui/primitives";
 import { get, listOf } from "@/lib/api";
 import { useRuns } from "@/stores/runs";
 import { useUi } from "@/stores/ui";
+import { useTopbarSlot } from "@/shell/topbarSlot";
 import { fmtRelative } from "@/lib/format";
 import type { OverviewCounts, Prompt, RunMeta, SourceScript } from "@/lib/types";
 import { loadOverview, loadPending, loadSystemStatus, type RuntimeLights } from "./homeApi";
@@ -92,22 +95,55 @@ function MetricCard({
   onClick?: () => void;
 }) {
   const color = tone === "amber" ? "text-amber" : tone === "accent" ? "text-accent" : "text-tx";
-  const cls = "rounded-[9px] border border-line bg-panel px-3 py-2.5 text-left transition-colors";
+  const cls = "jh-surface group rounded-[11px] px-3.5 py-3 text-left transition-[border-color,transform] duration-150 hover:-translate-y-px hover:border-[var(--jh-line-strong)]";
   if (onClick) {
     return (
-      <button type="button" onClick={onClick} className={`${cls} hover:border-accent/40 hover:bg-panel2/60`}>
-        <div className="text-[9.5px] text-tx3">{label}</div>
-        <div className={`mt-0.5 text-[17px] leading-tight font-semibold tracking-tight ${color}`}>{value}</div>
-        {note && <div className="mt-0.5 text-[9.5px] text-tx3">{note}</div>}
+      <button type="button" onClick={onClick} className={cls}>
+        <div className="whitespace-nowrap text-[10.5px] text-tx3">{label}</div>
+        <div className={`mt-1.5 font-mono text-[20px] leading-none font-semibold tracking-tight tabular-nums ${color}`}>{value}</div>
+        {note && <div className="mt-1.5 text-[10px] leading-snug text-tx3">{note}</div>}
       </button>
     );
   }
   return (
     <div className={cls}>
-      <div className="text-[9.5px] text-tx3">{label}</div>
-      <div className={`mt-0.5 text-[17px] leading-tight font-semibold tracking-tight ${color}`}>{value}</div>
-      {note && <div className="mt-0.5 text-[9.5px] text-tx3">{note}</div>}
+      <div className="whitespace-nowrap text-[10.5px] text-tx3">{label}</div>
+      <div className={`mt-1.5 font-mono text-[20px] leading-none font-semibold tracking-tight tabular-nums ${color}`}>{value}</div>
+      {note && <div className="mt-1.5 text-[10px] leading-snug text-tx3">{note}</div>}
     </div>
+  );
+}
+
+function StatCard({
+  label,
+  value,
+  note,
+  icon: Icon,
+  iconClass,
+  onClick,
+}: {
+  label: string;
+  value?: number;
+  note: string;
+  icon: typeof KeyRound;
+  iconClass?: string;
+  onClick?: () => void;
+}) {
+  return (
+    <button
+      type="button"
+      onClick={onClick}
+      className="jh-surface group rounded-[11px] p-3.5 text-left transition-[border-color,transform] duration-150 hover:-translate-y-px hover:border-[var(--jh-line-strong)]"
+    >
+      <div className="flex items-center justify-between gap-2">
+        <span className="whitespace-nowrap text-[10.5px] text-tx3">{label}</span>
+        <Icon size={15} strokeWidth={1.7} className={iconClass ?? "text-tx3"} />
+      </div>
+      <div className="mt-1.5 font-mono text-[22px] leading-none font-semibold tracking-tight tabular-nums text-tx">
+        {value === undefined ? "—" : value}
+      </div>
+      <div className="mt-2 text-[10px] leading-snug text-tx3">{note}</div>
+    </button>
   );
 }
 
@@ -127,15 +163,20 @@ function HealthRow({ ok, name, detail }: { ok: boolean; name: string; detail: st
 function PendingRow({ item, onOpen }: { item: Prompt; onOpen: () => void }) {
   const tone = item.kind === "credential" ? "idle" : item.kind === "source_code" ? "accent" : "warn";
   const label = item.kind === "credential" ? tr("凭据") : item.kind === "source_code" ? tr("源码") : tr("文档");
+  const subtitle = [item.agent_label || "Agent", item.summary].filter(Boolean).join(" · ");
   return (
     <button
       type="button"
       onClick={onOpen}
-      className="group flex w-full items-center gap-2 rounded-md border-b border-line px-1.5 py-2.5 text-left last:border-0 hover:bg-accent/8"
+      className="group flex w-full items-center gap-2.5 rounded-md border-b border-line px-1.5 py-2.5 text-left last:border-0 hover:bg-accent/8"
     >
-      <Pill tone={tone}>{label}</Pill>
-      <span className="min-w-0 flex-1 truncate text-[10.5px] text-tx2">{item.title || item.site || tr("未命名提案")}</span>
-      <span className="flex-none font-mono text-[9.5px] text-tx3">{fmtRelative(item.created_at)}</span>
+      <Pill tone={tone} className="flex-none">{label}</Pill>
+      <span className="min-w-0 flex-1">
+        <span className="block truncate text-[11.5px] font-medium text-tx">{item.title || item.site || tr("未命名提案")}</span>
+        <span className="mt-0.5 block truncate text-[10px] text-tx3">
+          {subtitle ? `${subtitle} · ` : ""}{fmtRelative(item.created_at)}
+        </span>
+      </span>
       <span aria-hidden="true" className="flex-none text-[11px] text-tx3 transition-colors group-hover:text-accent">→</span>
     </button>
   );
@@ -264,27 +305,48 @@ export function HomeView() {
   const lights = data.lights;
   const allHealthy = useMemo(() => {
     if (!lights) return false;
-    return lights.app.ok && lights.sandbox.ok && lights.gateway.ok && lights.camoucat.ok;
+    return lights.app.ok && lights.sandbox.ok && lights.gateway.ok && lights.browserOk;
   }, [lights]);
 
   const counts = data.overview;
+  const showPending = Boolean(pendingError || data.pending.length > 0 || counts?.pending_approvals);
+
+  const localeKey = useLocaleKey();
+  const topbarStatus = useMemo(
+    () =>
+      data.fetchedAt > 0 ? (
+        <span className="hidden whitespace-nowrap font-mono text-[10px] text-tx3 sm:inline">
+          {tr("更新于")} {fmtRelative(data.fetchedAt / 1000)}
+        </span>
+      ) : null,
+    [data.fetchedAt, localeKey],
+  );
+  const topbarActions = useMemo(
+    () => (
+      <>
+        <Button
+          size="sm"
+          onClick={() => void refresh(true)}
+          disabled={loading}
+          aria-label={loading ? tr("刷新中") : tr("刷新状态")}
+          title={loading ? tr("刷新中") : tr("刷新状态")}
+        >
+          <RefreshCw size={13} strokeWidth={1.7} className={loading ? "animate-spin" : undefined} />
+          <span className="max-sm:hidden">{loading ? tr("刷新中") : tr("刷新状态")}</span>
+        </Button>
+        <Button size="sm" variant="primary" onClick={() => openRun("")}>
+          <Plus size={13} strokeWidth={1.8} />
+          {tr("新建任务")}
+        </Button>
+      </>
+    ),
+    [loading, refresh, openRun, localeKey],
+  );
+  useTopbarSlot({ status: topbarStatus, actions: topbarActions });
 
   return (
-    <div className="min-h-0 flex-1 overflow-auto [scrollbar-gutter:stable]">
+    <div className="min-h-0 flex-1 overflow-auto bg-[var(--jh-canvas)] [scrollbar-gutter:stable]">
       <div className="mx-auto flex w-full max-w-[1180px] flex-col gap-3 px-3 py-4 sm:px-5">
-        <header className="flex flex-wrap items-end gap-3">
-          <h2 className="mr-auto text-lg font-medium">{tr("首页")}</h2>
-          <Button variant="primary" size="sm" onClick={() => openRun("")}><Plus size={14} />{tr("新建任务")}</Button>
-          <span className="flex-1" />
-          {data.fetchedAt > 0 && (
-            <span className="font-mono text-[9.5px] text-tx3">{tr("更新于")} {fmtRelative(data.fetchedAt / 1000)}</span>
-          )}
-          <Button size="sm" onClick={() => void refresh(true)} disabled={loading}>
-            <RefreshCw size={14} strokeWidth={1.7} className={loading ? "animate-spin" : undefined} />
-            {loading ? tr("刷新中") : tr("刷新状态")}
-          </Button>
-        </header>
-
         {error && (
           <p role="alert" className="rounded-md border border-danger/25 bg-danger/10 px-2.5 py-2 text-[11px] text-danger">
             {error}
@@ -304,11 +366,61 @@ export function HomeView() {
         )}
 
         <Attention refreshed={manualRefreshTick} />
+        <div className="grid grid-cols-2 gap-3 lg:grid-cols-4">
+          <StatCard
+            label={tr("凭据")}
+            value={counts?.vault_entries}
+            note={tr("0600 加密")}
+            icon={KeyRound}
+            iconClass="text-accent"
+            onClick={() => setView("vault")}
+          />
+          <StatCard
+            label={tr("文档")}
+            value={counts?.documents}
+            note="Markdown"
+            icon={FileText}
+            iconClass="text-tx2"
+            onClick={() => setView("docs")}
+          />
+          <StatCard
+            label={tr("源码")}
+            value={counts?.source_scripts}
+            note={tr("代理 / 邮箱池")}
+            icon={Code2}
+            iconClass="text-teal"
+            onClick={() => setView("sources")}
+          />
+          <StatCard
+            label={tr("待审核")}
+            value={counts?.pending_approvals}
+            note={tr("待复核")}
+            icon={CheckCircle2}
+            iconClass="text-amber"
+            onClick={() => openReview("")}
+          />
+        </div>
         <div className="grid items-start gap-3 lg:grid-cols-2">
-          <SiteArchive refreshed={manualRefreshTick} />
-          <div className="flex min-w-0 flex-col gap-3">
-            {(pendingError || data.pending.length > 0 || !!counts?.pending_approvals) && (
-            <Panel title={tr("待处理")} extra={tr("{0} 条待审核", Math.max(counts?.pending_approvals ?? 0, data.pendingTotal))}>
+            {showPending && (
+            <Panel
+              title={
+                <span className="inline-flex items-center gap-1.5">
+                  {tr("待审核")}
+                  <span className="rounded-full bg-[var(--jh-subtle)] px-1.5 py-0.5 font-mono text-[10px] tabular-nums text-tx2">
+                    {Math.max(counts?.pending_approvals ?? 0, data.pendingTotal)}
+                  </span>
+                </span>
+              }
+              extra={
+                <button
+                  type="button"
+                  onClick={() => openReview("")}
+                  className="inline-flex items-center gap-1 whitespace-nowrap text-[10.5px] text-accent hover:underline"
+                >
+                  {tr("查看全部")} →
+                </button>
+              }
+            >
               {pendingError ? (
                 <div role="alert" className="flex flex-wrap items-center gap-2 py-2 text-[11px] text-danger">
                   <span>{tr("待审核列表读取失败")}</span>
@@ -326,41 +438,70 @@ export function HomeView() {
                   {tr("暂无待审核提案")}
                 </div>
               )}
-              {data.pending.length > 0 && (
-                <div className="flex justify-end border-t border-line pt-2">
-                  <Button size="sm" variant="ghost" onClick={() => openReview("")}>
-                    {tr("查看全部待审核")}
-                  </Button>
-                </div>
-              )}
             </Panel>
             )}
-            <Panel title={tr("近期与活跃任务")} extra={tr("{0} 条", data.recentRuns.length)}>
+            <Panel
+              className={showPending ? undefined : "lg:col-span-2"}
+              title={
+                <span className="inline-flex items-center gap-1.5">
+                  {tr("近期任务")}
+                  <span className="rounded-full bg-[var(--jh-subtle)] px-1.5 py-0.5 font-mono text-[10px] tabular-nums text-tx2">
+                    {data.recentRuns.length}
+                  </span>
+                </span>
+              }
+              extra={
+                <button
+                  type="button"
+                  onClick={() => setView("chat")}
+                  className="inline-flex items-center gap-1 whitespace-nowrap text-[10.5px] text-accent hover:underline"
+                >
+                  {tr("进入工作台")} →
+                </button>
+              }
+            >
               {data.recentRuns.length ? (
                 data.recentRuns.map((r) => {
-                  const active = r.status === "running" || r.status === "waiting_for_human";
+                  const statusLabel =
+                    r.status === "running"
+                      ? tr("执行中")
+                      : r.status === "waiting_for_human"
+                        ? tr("等待人工")
+                        : r.status === "completed"
+                          ? tr("已完成")
+                          : r.status === "stopped"
+                            ? tr("已停止")
+                            : r.status === "error"
+                              ? tr("执行中断")
+                              : r.status === "validation_failed"
+                                ? tr("待核验")
+                                : tr("待命");
+                  const dotCls =
+                    r.status === "running"
+                      ? "bg-[var(--jh-brand)] jh-pulse-dot"
+                      : r.status === "waiting_for_human" || r.status === "validation_failed"
+                        ? "bg-[var(--jh-amber)]"
+                        : r.status === "completed"
+                          ? "bg-[var(--jh-emerald)]"
+                          : r.status === "error"
+                            ? "bg-[var(--jh-rose)]"
+                            : "bg-[var(--jh-tx-3)]";
                   return (
                     <button
                       key={r.id}
                       type="button"
                       onClick={() => openRun(r.id)}
-                      className="group flex w-full items-center gap-2 rounded-md border-b border-line px-1.5 py-2 text-left last:border-0 hover:bg-accent/8"
+                      className="group flex w-full items-center gap-2.5 rounded-md border-b border-line px-1.5 py-2 text-left transition-colors last:border-0 hover:bg-[var(--jh-hover)]/60"
                     >
-                      <Pill tone={active ? "accent" : r.status === "error" ? "err" : r.status === "validation_failed" ? "warn" : "idle"}>
-                        {r.status === "running"
-                          ? tr("执行中")
-                          : r.status === "waiting_for_human"
-                            ? tr("等待人工")
-                            : r.status === "completed"
-                              ? tr("已完成")
-                              : r.status === "stopped"
-                                ? tr("已停止")
-                                : r.status === "error"
-                                  ? tr("执行中断")
-                                  : r.status === "validation_failed" ? tr("待核验") : tr("待命")}
-                      </Pill>
-                      <span className="min-w-0 flex-1 truncate text-[10.5px] text-tx2">{r.title || r.id}</span>
-                      <span className="flex-none font-mono text-[9.5px] text-tx3">{fmtRelative(r.updated_at ?? 0)}</span>
+                      <span className="min-w-0 flex-1">
+                        <span className="flex items-center gap-2">
+                          <span className={`h-1.5 w-1.5 shrink-0 rounded-full ${dotCls}`} aria-label={statusLabel} title={statusLabel} />
+                          <span className="truncate text-[11.5px] font-medium text-tx">{r.title || r.id}</span>
+                        </span>
+                        <span className="mt-0.5 block truncate pl-3.5 font-mono text-[10px] text-tx3">
+                          {statusLabel} · {fmtRelative(r.updated_at ?? 0)}
+                        </span>
+                      </span>
                       <span aria-hidden="true" className="flex-none text-[11px] text-tx3 group-hover:text-accent">→</span>
                     </button>
                   );
@@ -370,7 +511,11 @@ export function HomeView() {
               )}
             </Panel>
             {data.scheduledSources.length > 0 && (
-              <Panel title={tr("定时运行脚本")} extra={tr("{0} 个启用", data.scheduledTotal || data.scheduledSources.length)}>
+              <Panel
+                className="lg:col-span-2"
+                title={tr("定时运行脚本")}
+                extra={tr("{0} 个启用", data.scheduledTotal || data.scheduledSources.length)}
+              >
                 {data.scheduledSources.map((src) => (
                   <button
                     key={src.id}
@@ -396,9 +541,9 @@ export function HomeView() {
               </Panel>
             )}
           </div>
-        </div>
+        <SiteArchive refreshed={manualRefreshTick} sandboxOk={lights?.sandbox.ok} />
         <details
-          className="group rounded-lg border border-line bg-panel/40 p-3"
+          className="jh-surface group rounded-[11px] p-3.5"
           onToggle={(e) => {
             const nextOpen = e.currentTarget.open;
             detailsOpenRef.current = nextOpen;
@@ -407,9 +552,9 @@ export function HomeView() {
             }
           }}
         >
-          <summary className="cursor-pointer text-xs text-tx2">
+          <summary className="cursor-pointer text-[12px] font-medium text-tx2">
             {t("系统状态与统计", "System and usage")}
-            <span className={allHealthy ? "ml-3 text-teal" : "ml-3 text-amber"}>{lights ? (allHealthy ? tr("核心服务正常") : tr("部分服务需要留意")) : tr("状态未知")}</span>
+            <span className={`ml-3 inline-block whitespace-nowrap ${allHealthy ? "text-teal" : "text-amber"}`}>{lights ? (allHealthy ? tr("核心服务正常") : tr("部分服务需要留意")) : tr("状态未知")}</span>
           </summary>
           <div className="mt-3 space-y-3">
         <div className="grid grid-cols-2 gap-2 lg:grid-cols-4">
@@ -450,13 +595,22 @@ export function HomeView() {
           />
         </div>
           <div className="grid items-start gap-3 lg:grid-cols-2">
-            <Panel title={tr("系统与运行环境")} extra={data.version ? `v${data.version.replace(/^v/, "")}` : "—"}>
+            <Panel title={tr("系统与运行环境")} extra={<span className="font-mono tabular-nums">{data.version ? `v${data.version.replace(/^v/, "")}` : "—"}</span>}>
               {lights ? (
                 <>
                   <HealthRow ok={lights.app.ok} name={tr("工作台服务")} detail={lights.app.label} />
                   <HealthRow ok={lights.sandbox.ok} name={tr("自动化沙盒")} detail={lights.sandbox.label} />
                   <HealthRow ok={lights.gateway.ok} name={tr("代理网关")} detail={lights.gateway.label} />
-                  <HealthRow ok={lights.camoucat.ok} name="Camoucat" detail={lights.camoucat.label} />
+                  <HealthRow
+                    ok={lights.camoucat.ok}
+                    name={lights.defaultBrowserEngine === "firefox" ? "Camoucat (Firefox)" : "Camoucat"}
+                    detail={lights.camoucat.label}
+                  />
+                  <HealthRow
+                    ok={lights.chrome.ok}
+                    name={lights.defaultBrowserEngine === "chrome" ? "Chrome (Patchright)" : "Chrome"}
+                    detail={lights.chrome.label}
+                  />
                 </>
               ) : (
                 <div className="py-3 text-[10.5px] text-tx3">{tr("正在检测…")}</div>
@@ -525,7 +679,7 @@ export function HomeView() {
         </details>
 
         {!loading && !counts && !error && (
-          <EmptyState title={tr("暂无统计数据")} desc={tr("后端未返回 overview 数据，请检查工作台服务是否正常。")}>
+          <EmptyState icon={Gauge} title={tr("暂无统计数据")} desc={tr("后端未返回 overview 数据，请检查工作台服务是否正常。")}>
             <Button size="sm" onClick={() => void refresh()}>
               {tr("重试")}
             </Button>

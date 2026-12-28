@@ -45,7 +45,7 @@ export const ToolCapsule = memo(function ToolCapsule({
       {ev.status === "running" && (
         <span
           aria-hidden
-          className="pointer-events-none absolute inset-0 animate-[beam_1.6s_linear_infinite] bg-[linear-gradient(90deg,transparent,rgba(126,139,240,.16),transparent)]"
+          className="pointer-events-none absolute inset-0 animate-[beam_1.6s_linear_infinite] bg-[linear-gradient(90deg,transparent,var(--jh-brand-soft),transparent)]"
         />
       )}
       <span
@@ -146,7 +146,7 @@ export const InlineToolList = memo(function InlineToolList({
               {call.status === "running" && (
                 <span
                   aria-hidden
-                  className="pointer-events-none absolute inset-0 -translate-x-full animate-[beam_1.8s_linear_infinite] bg-[linear-gradient(90deg,transparent,rgba(126,139,240,.14),transparent)]"
+                  className="pointer-events-none absolute inset-0 -translate-x-full animate-[beam_1.8s_linear_infinite] bg-[linear-gradient(90deg,transparent,var(--jh-brand-soft),transparent)]"
                 />
               )}
               <span

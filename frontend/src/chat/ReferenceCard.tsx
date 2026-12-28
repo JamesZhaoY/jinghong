@@ -33,8 +33,8 @@ export function ReferenceCard({
       data-reference-card={reference.tool || "reference"}
       className={
         isHighRisk
-          ? "my-3 overflow-hidden rounded-[10px] border border-danger/38 bg-[linear-gradient(180deg,rgba(232,102,115,.10),rgba(227,165,74,.03))]"
-          : "my-3 overflow-hidden rounded-[10px] border border-amber/32 bg-[linear-gradient(180deg,rgba(227,165,74,.08),rgba(227,165,74,.02))]"
+          ? "my-3 overflow-hidden rounded-[10px] border border-[var(--jh-rose-line)] bg-[linear-gradient(180deg,var(--jh-rose-soft),transparent)]"
+          : "my-3 overflow-hidden rounded-[10px] border border-[var(--jh-amber-line)] bg-[linear-gradient(180deg,var(--jh-amber-soft),transparent)]"
       }
     >
       <div
@@ -143,7 +143,7 @@ export function ReferenceCard({
             onClick={() => void answer("approve", "once")}
             className={
               isHighRisk
-                ? "h-7 rounded-[7px] bg-danger px-2.5 text-[11px] font-semibold text-white hover:brightness-105 disabled:opacity-50"
+                ? "h-7 rounded-[7px] bg-danger px-2.5 text-[11px] font-semibold text-[color:var(--jh-rose-fg)] hover:brightness-105 disabled:opacity-50"
                 : "h-7 rounded-[7px] border border-amber/40 px-2.5 text-[11px] font-medium text-amber hover:bg-amber/10 disabled:opacity-50"
             }
           >

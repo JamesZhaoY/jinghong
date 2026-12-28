@@ -14,48 +14,307 @@
   --color-teal: var(--teal);
   --color-amber: var(--amber);
   --color-danger: var(--red);
+  --font-sans: "Inter", -apple-system, BlinkMacSystemFont, "PingFang SC", "Hiragino Sans GB", "Noto Sans SC", "Microsoft YaHei", sans-serif;
   --font-mono: var(--mono);
   --radius-card: 10px;
 }
 
+/* ============ Obsidian Ink & Celadon — Design Variables ============ */
+/* Dark theme (default) — Obsidian Ink & Celadon Instrument */
 :root, [data-theme="dark"] {
-  --bg: #08090d; --panel: #0d0f15; --panel-2: #11141b; --elev: #161922;
-  --line: rgba(255,255,255,.065); --line-strong: rgba(255,255,255,.12);
-  --tx: #e8ebf2; --tx-2: #98a0b0; --tx-3: #616878;
-  --accent: #7e8bf0; --accent-soft: rgba(126,139,240,.13);
-  --teal: #3ecfb2; --teal-soft: rgba(62,207,178,.12);
-  --amber: #e3a54a; --amber-soft: rgba(227,165,74,.13);
-  --red: #e2607a; --red-soft: rgba(226,96,122,.12);
-  --tag-emerald: #4ade80; --tag-orange: #fb923c; --tag-violet: #c084fc;
-  --btn-primary-bg: linear-gradient(180deg,#8794f5,#6f7de9);
-  --btn-primary-fg: #0b0c16;
-  --amber-fg: #140d03;
-  --teal-fg: #041c17;
+  --jh-font-scale: 1;
+  --jh-canvas: #0b0c0e;
+  --jh-rail: #0f1114;
+  --jh-sidebar: #131519;
+  --jh-elevated: #191c22;
+  --jh-popover: #1d2129;
+  --jh-subtle: #21252d;
+  --jh-hover: #282d37;
+
+  --jh-line: rgba(255, 255, 255, 0.085);
+  --jh-line-strong: rgba(255, 255, 255, 0.155);
+  --jh-sheen: inset 0 1px 0 rgba(255, 255, 255, 0.055);
+  --jh-shadow-card: 0 1px 0 rgba(255, 255, 255, 0.04) inset, 0 12px 32px rgba(0, 0, 0, 0.48);
+  --jh-btn-shadow: 0 1px 2px rgba(0, 0, 0, 0.32);
+
+  --jh-brand: #56a8f5;
+  --jh-brand-soft: rgba(86, 168, 245, 0.13);
+  --jh-brand-line: rgba(86, 168, 245, 0.36);
+  --jh-brand-glow: rgba(86, 168, 245, 0.12);
+  --jh-brand-fg: #09111a;
+
+  --jh-emerald: #32d296;
+  --jh-emerald-soft: rgba(50, 210, 150, 0.13);
+  --jh-emerald-line: rgba(50, 210, 150, 0.34);
+  --jh-emerald-fg: #081510;
+
+  --jh-amber: #f0b24a;
+  --jh-amber-soft: rgba(240, 178, 74, 0.14);
+  --jh-amber-line: rgba(240, 178, 74, 0.36);
+  --jh-amber-fg: #181207;
+
+  --jh-rose: #f06a74;
+  --jh-rose-soft: rgba(240, 106, 116, 0.13);
+  --jh-rose-line: rgba(240, 106, 116, 0.34);
+  --jh-rose-fg: #1a0b0d;
+  --jh-control-knob: #ffffff;
+  --jh-overlay-bg: rgba(4, 6, 10, 0.84);
+  --jh-overlay-fg: #ffffff;
+
+  --jh-user-bubble: #162230;
+  --jh-user-bubble-line: rgba(86, 168, 245, 0.28);
+  --jh-terminal-bg: #0c0f16;
+  --jh-terminal-fg: #e5e7eb;
+  --jh-terminal-line: rgba(255, 255, 255, 0.12);
+  --jh-terminal-err: #ff8b94;
+  --jh-terminal-err-soft: rgba(255, 139, 148, 0.16);
+  --jh-terminal-sys: #5fe0a8;
+  --jh-terminal-sys-soft: rgba(95, 224, 168, 0.16);
+
+  --jh-tx-1: #f1f3f6;
+  --jh-tx-2: #a5aebc;
+  --jh-tx-3: #747e8e;
+
+  /* Legacy semantic tokens bridged onto --jh-* (components keep working unchanged) */
+  --bg: var(--jh-canvas);
+  --panel: var(--jh-elevated);
+  --panel-2: var(--jh-subtle);
+  --elev: var(--jh-hover);
+  --line: var(--jh-line);
+  --line-strong: var(--jh-line-strong);
+  --tx: var(--jh-tx-1);
+  --tx-2: var(--jh-tx-2);
+  --tx-3: var(--jh-tx-3);
+  --accent: var(--jh-brand);
+  --accent-soft: var(--jh-brand-soft);
+  --accent-fg: var(--jh-brand-fg);
+  --teal: var(--jh-emerald);
+  --teal-soft: var(--jh-emerald-soft);
+  --amber: var(--jh-amber);
+  --amber-soft: var(--jh-amber-soft);
+  --red: var(--jh-rose);
+  --red-soft: var(--jh-rose-soft);
+  --tag-emerald: #4ade80;
+  --tag-orange: #fb923c;
+  --tag-violet: #c084fc;
+  --btn-primary-bg: linear-gradient(180deg, var(--jh-brand), var(--jh-brand));
+  --btn-primary-fg: var(--jh-brand-fg);
+  --amber-fg: var(--jh-amber-fg);
+  --teal-fg: var(--jh-emerald-fg);
   --backdrop: rgba(5, 6, 10, .64);
   --shadow-overlay: 0 24px 64px -24px rgba(0, 0, 0, .86), 0 0 0 1px rgba(255, 255, 255, .025);
-  --scrollbar-thumb: rgba(255,255,255,.14);
-  --scrollbar-thumb-hover: rgba(255,255,255,.26);
-  --mono: "SF Mono", ui-monospace, Menlo, Consolas, monospace;
+  --scrollbar-thumb: var(--jh-line-strong);
+  --scrollbar-thumb-hover: var(--jh-tx-3);
+  --mono: "JetBrains Mono", "SF Mono", ui-monospace, Menlo, Consolas, monospace;
   color-scheme: dark;
 }
 
+/* Explicit light theme override */
 [data-theme="light"] {
-  --bg: #f6f7fa; --panel: #ffffff; --panel-2: #f1f2f6; --elev: #e9ebf1;
-  --line: rgba(12,16,26,.09); --line-strong: rgba(12,16,26,.16);
-  --tx: #1a1e27; --tx-2: #4d5563; --tx-3: #7b8494;
-  --accent: #4f5bd5; --accent-soft: rgba(79,91,213,.10);
-  --teal: #0d9d84; --teal-soft: rgba(13,157,132,.10);
-  --amber: #a9741a; --amber-soft: rgba(169,116,26,.12);
-  --red: #c33a56; --red-soft: rgba(195,58,86,.10);
+  --jh-canvas: #f5f5f2;
+  --jh-rail: #ebebea;
+  --jh-sidebar: #fafaf8;
+  --jh-elevated: #ffffff;
+  --jh-popover: #ffffff;
+  --jh-subtle: #eeeeea;
+  --jh-hover: #e5e6e1;
+
+  --jh-line: rgba(20, 24, 31, 0.085);
+  --jh-line-strong: rgba(20, 24, 31, 0.15);
+  --jh-sheen: inset 0 1px 0 rgba(255, 255, 255, 0.95);
+  --jh-shadow-card: 0 1px 2px rgba(15, 20, 28, 0.05), 0 8px 24px rgba(15, 20, 28, 0.06);
+  --jh-btn-shadow: 0 1px 2px rgba(15, 20, 28, 0.14);
+
+  --jh-brand: #1f6feb;
+  --jh-brand-soft: rgba(31, 111, 235, 0.1);
+  --jh-brand-line: rgba(31, 111, 235, 0.3);
+  --jh-brand-glow: rgba(31, 111, 235, 0.12);
+  --jh-brand-fg: #ffffff;
+
+  --jh-emerald: #0e9364;
+  --jh-emerald-soft: rgba(14, 147, 100, 0.1);
+  --jh-emerald-line: rgba(14, 147, 100, 0.3);
+  --jh-emerald-fg: #ffffff;
+
+  --jh-amber: #c27808;
+  --jh-amber-soft: rgba(194, 120, 8, 0.11);
+  --jh-amber-line: rgba(194, 120, 8, 0.32);
+  --jh-amber-fg: #1a1203;
+
+  --jh-rose: #cf3846;
+  --jh-rose-soft: rgba(207, 56, 70, 0.1);
+  --jh-rose-line: rgba(207, 56, 70, 0.3);
+  --jh-rose-fg: #ffffff;
+  --jh-control-knob: #ffffff;
+  --jh-overlay-bg: rgba(8, 10, 14, 0.78);
+  --jh-overlay-fg: #ffffff;
+
+  --jh-user-bubble: #eaf2fe;
+  --jh-user-bubble-line: rgba(31, 111, 235, 0.22);
+  --jh-terminal-bg: #10141c;
+  --jh-terminal-fg: #e5e7eb;
+  --jh-terminal-line: rgba(255, 255, 255, 0.12);
+  --jh-terminal-err: #ff8b94;
+  --jh-terminal-err-soft: rgba(255, 139, 148, 0.16);
+  --jh-terminal-sys: #5fe0a8;
+  --jh-terminal-sys-soft: rgba(95, 224, 168, 0.16);
+
+  --jh-tx-1: #15181e;
+  --jh-tx-2: #4c5462;
+  --jh-tx-3: #78808f;
+
+  --bg: var(--jh-canvas);
+  --panel: var(--jh-elevated);
+  --panel-2: var(--jh-subtle);
+  --elev: var(--jh-hover);
+  --line: var(--jh-line);
+  --line-strong: var(--jh-line-strong);
+  --tx: var(--jh-tx-1);
+  --tx-2: var(--jh-tx-2);
+  --tx-3: var(--jh-tx-3);
+  --accent: var(--jh-brand);
+  --accent-soft: var(--jh-brand-soft);
+  --accent-fg: var(--jh-brand-fg);
+  --teal: var(--jh-emerald);
+  --teal-soft: var(--jh-emerald-soft);
+  --amber: var(--jh-amber);
+  --amber-soft: var(--jh-amber-soft);
+  --red: var(--jh-rose);
+  --red-soft: var(--jh-rose-soft);
   --tag-emerald: #15803d; --tag-orange: #c2410c; --tag-violet: #7e22ce;
-  --btn-primary-bg: linear-gradient(180deg,#5b67e1,#4854cc);
-  --btn-primary-fg: #ffffff;
-  --amber-fg: #140d03;
-  --teal-fg: #041c17;
+  --btn-primary-bg: linear-gradient(180deg, var(--jh-brand), var(--jh-brand));
+  --btn-primary-fg: var(--jh-brand-fg);
+  --amber-fg: var(--jh-amber-fg);
+  --teal-fg: var(--jh-emerald-fg);
   --backdrop: rgba(16, 23, 38, .32);
   --shadow-overlay: 0 24px 56px -24px rgba(35, 42, 76, .32), 0 2px 8px rgba(25, 32, 60, .08);
-  --scrollbar-thumb: rgba(15,23,42,.16);
-  --scrollbar-thumb-hover: rgba(15,23,42,.30);
+  --scrollbar-thumb: var(--jh-line-strong);
+  --scrollbar-thumb-hover: var(--jh-tx-3);
+  color-scheme: light;
+}
+
+/* ============ Curated Built-In Theme Presets ============ */
+[data-preset="midnight-emerald"] {
+  --jh-canvas: #080c0b;
+  --jh-rail: #0c110f;
+  --jh-sidebar: #101714;
+  --jh-elevated: #151f1b;
+  --jh-popover: #192520;
+  --jh-subtle: #1c2924;
+  --jh-hover: #23332d;
+  --jh-line: rgba(220, 255, 242, 0.085);
+  --jh-line-strong: rgba(220, 255, 242, 0.16);
+  --jh-sheen: inset 0 1px 0 rgba(220, 255, 242, 0.055);
+  --jh-brand: #34d399;
+  --jh-brand-soft: rgba(52, 211, 153, 0.13);
+  --jh-brand-line: rgba(52, 211, 153, 0.36);
+  --jh-brand-glow: rgba(52, 211, 153, 0.14);
+  --jh-brand-fg: #04150e;
+  --jh-emerald: #38bdf8;
+  --jh-emerald-soft: rgba(56, 189, 248, 0.13);
+  --jh-emerald-line: rgba(56, 189, 248, 0.34);
+  --jh-emerald-fg: #05131c;
+  --jh-user-bubble: #10241d;
+  --jh-user-bubble-line: rgba(52, 211, 153, 0.28);
+  --jh-tx-1: #eef6f2;
+  --jh-tx-2: #9eb3aa;
+  --jh-tx-3: #6e877d;
+  color-scheme: dark;
+}
+
+[data-preset="graphite-amber"] {
+  --jh-canvas: #0e0d0b;
+  --jh-rail: #12110f;
+  --jh-sidebar: #171512;
+  --jh-elevated: #1e1b17;
+  --jh-popover: #24201b;
+  --jh-subtle: #27231d;
+  --jh-hover: #312c24;
+  --jh-line: rgba(255, 244, 224, 0.085);
+  --jh-line-strong: rgba(255, 244, 224, 0.16);
+  --jh-sheen: inset 0 1px 0 rgba(255, 244, 224, 0.055);
+  --jh-brand: #ebb04d;
+  --jh-brand-soft: rgba(235, 176, 77, 0.14);
+  --jh-brand-line: rgba(235, 176, 77, 0.38);
+  --jh-brand-glow: rgba(235, 176, 77, 0.14);
+  --jh-brand-fg: #191206;
+  --jh-emerald: #34d399;
+  --jh-emerald-soft: rgba(52, 211, 153, 0.13);
+  --jh-emerald-line: rgba(52, 211, 153, 0.34);
+  --jh-emerald-fg: #07160f;
+  --jh-user-bubble: #261e13;
+  --jh-user-bubble-line: rgba(235, 176, 77, 0.3);
+  --jh-tx-1: #f5f1ea;
+  --jh-tx-2: #b8afa2;
+  --jh-tx-3: #8a8175;
+  color-scheme: dark;
+}
+
+[data-preset="nordic-frost"] {
+  --jh-canvas: #0d121a;
+  --jh-rail: #101722;
+  --jh-sidebar: #141d2b;
+  --jh-elevated: #1a2536;
+  --jh-popover: #202d41;
+  --jh-subtle: #223045;
+  --jh-hover: #2a3b54;
+  --jh-line: rgba(205, 225, 255, 0.09);
+  --jh-line-strong: rgba(205, 225, 255, 0.17);
+  --jh-sheen: inset 0 1px 0 rgba(205, 225, 255, 0.06);
+  --jh-brand: #7dd3fc;
+  --jh-brand-soft: rgba(125, 211, 252, 0.14);
+  --jh-brand-line: rgba(125, 211, 252, 0.38);
+  --jh-brand-glow: rgba(125, 211, 252, 0.14);
+  --jh-brand-fg: #08131d;
+  --jh-emerald: #4ade80;
+  --jh-emerald-soft: rgba(74, 222, 128, 0.13);
+  --jh-emerald-line: rgba(74, 222, 128, 0.34);
+  --jh-emerald-fg: #07170d;
+  --jh-amber: #fbbf24;
+  --jh-amber-soft: rgba(251, 191, 36, 0.14);
+  --jh-amber-line: rgba(251, 191, 36, 0.36);
+  --jh-rose: #fb7185;
+  --jh-rose-soft: rgba(251, 113, 133, 0.14);
+  --jh-rose-line: rgba(251, 113, 133, 0.36);
+  --jh-user-bubble: #152538;
+  --jh-user-bubble-line: rgba(125, 211, 252, 0.28);
+  --jh-tx-1: #eef4fc;
+  --jh-tx-2: #aac0da;
+  --jh-tx-3: #7c90ad;
+  color-scheme: dark;
+}
+
+[data-preset="cool-studio"] {
+  --jh-canvas: #f2f5f9;
+  --jh-rail: #e8edf4;
+  --jh-sidebar: #f9fbfd;
+  --jh-elevated: #ffffff;
+  --jh-popover: #ffffff;
+  --jh-subtle: #e9eef5;
+  --jh-hover: #dfe6f0;
+  --jh-line: rgba(15, 23, 42, 0.09);
+  --jh-line-strong: rgba(15, 23, 42, 0.16);
+  --jh-sheen: inset 0 1px 0 rgba(255, 255, 255, 0.96);
+  --jh-brand: #3b5bdb;
+  --jh-brand-soft: rgba(59, 91, 219, 0.1);
+  --jh-brand-line: rgba(59, 91, 219, 0.32);
+  --jh-brand-glow: rgba(59, 91, 219, 0.13);
+  --jh-brand-fg: #ffffff;
+  --jh-emerald: #0d9488;
+  --jh-emerald-soft: rgba(13, 148, 136, 0.1);
+  --jh-emerald-line: rgba(13, 148, 136, 0.32);
+  --jh-emerald-fg: #ffffff;
+  --jh-amber: #b45309;
+  --jh-amber-soft: rgba(180, 83, 9, 0.11);
+  --jh-amber-line: rgba(180, 83, 9, 0.32);
+  --jh-rose: #dc2626;
+  --jh-rose-soft: rgba(220, 38, 38, 0.1);
+  --jh-rose-line: rgba(220, 38, 38, 0.3);
+  --jh-user-bubble: #e8eefc;
+  --jh-user-bubble-line: rgba(59, 91, 219, 0.24);
+  --jh-tx-1: #0f172a;
+  --jh-tx-2: #475569;
+  --jh-tx-3: #64748b;
   color-scheme: light;
 }
 
@@ -64,11 +323,13 @@
   html, body, #root, #login-root { height: 100%; }
   body {
     margin: 0; background: var(--bg); color: var(--tx);
-    font: 13px/1.55 -apple-system, BlinkMacSystemFont, "Inter", "Segoe UI", system-ui, sans-serif;
+    font-family: var(--font-sans);
+    font-size: calc(13px * var(--jh-font-scale, 1)); line-height: 1.55;
     -webkit-font-smoothing: antialiased; overflow: hidden;
   }
   button { font: inherit; color: inherit; background: none; border: none; cursor: pointer; }
   button, [role="button"] { -webkit-tap-highlight-color: transparent; }
+  [role="tab"] { white-space: nowrap; }
   button:disabled { cursor: not-allowed; }
   input, textarea, select { font: inherit; color: inherit; }
   input::placeholder, textarea::placeholder { color: var(--tx-3); opacity: .8; }
@@ -76,12 +337,65 @@
   :focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
   textarea[data-composer]:focus-visible { outline: none; }
 }
+
+/* ============ Precision Surface Utilities (Obsidian Ink & Celadon) ============ */
+/* Layered as components so Tailwind utility overrides (hover:border-*, bg-*, ...) still win. */
+@layer components {
+  .jh-surface {
+    background-color: var(--jh-elevated);
+    border: 1px solid var(--jh-line);
+    box-shadow: var(--jh-sheen);
+  }
+
+  .jh-surface-raised {
+    background-color: var(--jh-elevated);
+    border: 1px solid var(--jh-line-strong);
+    box-shadow: var(--jh-shadow-card);
+  }
+
+  .jh-dot-grid {
+    background-image: radial-gradient(circle, var(--jh-line-strong) 1px, transparent 1px);
+    background-size: 24px 24px;
+  }
+}
+
+/* Restrained running tool shimmer */
+@keyframes jh-shimmer-slide {
+  0% { background-position: -200% 0; }
+  100% { background-position: 200% 0; }
+}
+
+.jh-shimmer-text {
+  background: linear-gradient(
+    90deg,
+    var(--jh-tx-2) 0%,
+    var(--jh-tx-1) 44%,
+    var(--jh-brand) 50%,
+    var(--jh-tx-1) 56%,
+    var(--jh-tx-2) 100%
+  );
+  background-size: 200% 100%;
+  -webkit-background-clip: text;
+  background-clip: text;
+  color: transparent;
+  animation: jh-shimmer-slide 2.4s linear infinite;
+}
+
+@keyframes jh-pulse-soft {
+  0%, 100% { opacity: 1; transform: scale(1); }
+  50% { opacity: 0.45; transform: scale(0.92); }
+}
+
+.jh-pulse-dot {
+  animation: jh-pulse-soft 2s ease-in-out infinite;
+}
+
 @media (max-width: 639px) {
   input:not([type="checkbox"]):not([type="radio"]):not([type="range"]),
-  select, textarea { font-size: 16px !important; }
+  select, textarea { font-size: max(16px, calc(14px * var(--jh-font-scale, 1))) !important; }
 }
-::selection { background: rgba(126,139,240,.28); }
-::highlight(conversation) { background-color: rgba(227,165,74,.28); }
+::selection { background: color-mix(in srgb, var(--jh-brand) 28%, transparent); }
+::highlight(conversation) { background-color: color-mix(in srgb, var(--jh-amber) 28%, transparent); }
 ::highlight(current-match) { background-color: var(--amber); color: var(--bg); }
 [data-message][data-match] { outline: 1px solid var(--amber); }
 

@@ -301,6 +301,7 @@ class BrowserStartPayload(BaseModel):
     session_id: str = ""
     run_id: str = ""
     browser_id: str = ""
+    browser_engine: str = ""
     use_slot_id: int = 0
     use_proxy: bool = True
     capture_id: str = ""

@@ -12,6 +12,7 @@ import {
   MessagesSquare,
   Minimize2,
   Languages,
+  PanelLeft,
   PanelRight,
   Settings,
   SunMoon,
@@ -191,6 +192,15 @@ export function CommandPalette() {
         },
       },
       {
+        id: "toggle-rail",
+        icon: PanelLeft,
+        label: bilingual("显示/隐藏导航栏", "Toggle navigation rail"),
+        keywords: "rail sidebar nav navigation 导航栏 侧栏",
+        onSelect: () => {
+          useUi.getState().toggleRail();
+        },
+      },
+      {
         id: "toggle-inspector",
         icon: PanelRight,
         label: tr("展开/收起执行检查器"),
@@ -233,8 +243,8 @@ export function CommandPalette() {
       {
         id: "settings-runtimes",
         icon: Settings,
-        label: `${tr("系统设置")} · ${tr("版本与环境")}`,
-        keywords: "settings runtimes camoucat rea update 版本 更新",
+        label: `${tr("系统设置")} · ${tr("运行环境")}`,
+        keywords: "settings runtimes camoucat chrome rea update 版本 环境 更新",
         onSelect: () => { useUi.getState().setSettingsTab("runtimes"); setView("settings"); },
       },
       {
@@ -243,6 +253,13 @@ export function CommandPalette() {
         label: `${tr("系统设置")} · ${tr("账户安全")}`,
         keywords: "settings account password backup 备份 账户 密码",
         onSelect: () => { useUi.getState().setSettingsTab("account"); setView("settings"); },
+      },
+      {
+        id: "settings-appearance",
+        icon: SunMoon,
+        label: `${tr("系统设置")} · ${bilingual("外观主题", "Appearance")}`,
+        keywords: "settings theme preset appearance color 主题 配色 外观",
+        onSelect: () => { useUi.getState().setSettingsTab("tokens"); setView("settings"); },
       },
       ...(activeRunId
         ? [
@@ -345,9 +362,9 @@ export function CommandPalette() {
         value={selectedValue}
         onValueChange={setSelectedValue}
         shouldFilter={false}
-        className="w-[min(560px,92vw)] overflow-hidden rounded-xl border border-line-strong bg-elev shadow-[var(--shadow-overlay)]"
+        className="jh-surface-raised w-[min(560px,92vw)] overflow-hidden rounded-[13px]"
       >
-        <div className="flex items-center gap-2 border-b border-line px-3 py-2.5">
+        <div className="flex items-center gap-2 border-b border-[var(--jh-line)] bg-[var(--jh-sidebar)]/65 px-3 py-2.5">
           <Search size={14} strokeWidth={1.7} className="shrink-0 text-tx3" />
           <Command.Input
             autoFocus
@@ -362,7 +379,7 @@ export function CommandPalette() {
           <button
             type="button"
             onClick={() => setOpen(false)}
-            className="rounded border border-line-strong px-1.5 py-0.5 font-mono text-[10px] text-tx3 hover:text-tx"
+            className="whitespace-nowrap rounded border border-line-strong bg-[var(--jh-elevated)] px-1.5 py-0.5 font-mono text-[10px] text-tx3 hover:text-tx"
           >
             Esc
           </button>
@@ -506,7 +523,7 @@ function Item({
       value={value ?? label}
       disabled={disabled}
       onSelect={onSelect}
-      className="flex h-8 cursor-pointer items-center gap-2 rounded-md px-2 text-[11.5px] text-tx2 data-[disabled=true]:cursor-not-allowed data-[disabled=true]:opacity-45 data-[selected=true]:bg-accent/13 data-[selected=true]:text-tx"
+      className="flex h-8 cursor-pointer items-center gap-2 whitespace-nowrap rounded-[7px] px-2 text-[11.5px] text-tx2 data-[disabled=true]:cursor-not-allowed data-[disabled=true]:opacity-45 data-[selected=true]:bg-[var(--jh-brand-soft)] data-[selected=true]:text-[var(--jh-tx-1)] data-[selected=true]:shadow-[inset_0_0_0_1px_var(--jh-brand-line)]"
     >
       <Icon size={13} strokeWidth={1.7} className="shrink-0 text-tx3" />
       <span className="flex-1 truncate">{label}</span>

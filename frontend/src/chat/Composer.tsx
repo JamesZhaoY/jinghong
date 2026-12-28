@@ -787,8 +787,8 @@ export function Composer({ runId, draftKey, folderId, setText, onStart }: {
         )}
         <div
           ref={composerBoxRef}
-          className={`relative w-full rounded-[14px] border bg-panel2 transition-colors duration-150 focus-within:border-accent/45 ${
-            dragActive ? "border-accent/80 ring-2 ring-accent/25" : "border-line-strong"
+          className={`relative w-full rounded-[14px] border bg-[var(--jh-elevated)] shadow-[var(--jh-sheen)] transition-colors duration-150 focus-within:border-[var(--jh-brand-line)] ${
+            dragActive ? "border-[var(--jh-brand)] ring-2 ring-[var(--jh-brand-soft)]" : "border-[var(--jh-line-strong)]"
           }`}
           onDragOver={(e) => {
             if (Array.from(e.dataTransfer.types).includes("Files")) {
@@ -820,7 +820,7 @@ export function Composer({ runId, draftKey, folderId, setText, onStart }: {
         />
         {dragActive && (
           <div className="pointer-events-none absolute inset-0 z-30 grid place-items-center rounded-[14px] bg-accent/10 backdrop-blur-[1px]">
-            <span className="rounded-lg border border-accent/45 bg-elev/95 px-3 py-1.5 text-[11.5px] font-medium text-accent shadow-sm">
+            <span className="rounded-lg border border-accent/45 bg-[var(--jh-popover)]/95 px-3 py-1.5 text-[11.5px] font-medium text-accent shadow-sm">
               {tr("松开以上传图片或文件")}
             </span>
           </div>
@@ -1000,15 +1000,15 @@ export function Composer({ runId, draftKey, folderId, setText, onStart }: {
               role="combobox"
               aria-haspopup="listbox"
               aria-expanded={providerOpen}
-              className="inline-flex h-[24px] max-sm:h-7 w-full max-w-[280px] items-center gap-1 rounded-md border border-line bg-panel2 px-2 text-[10.5px] text-tx2 hover:border-accent/35 hover:text-tx"
-              title={tr("切换模型供应商")}
+              className="inline-flex h-[24px] max-sm:h-7 w-full max-w-[280px] items-center gap-1 whitespace-nowrap rounded-md border border-line bg-panel2 px-2 text-[10.5px] text-tx2 hover:border-accent/35 hover:text-tx"
+              title={selectedProvider ? `${selectedProvider.name} · ${selectedProvider.model}` : tr("切换模型供应商")}
               onClick={() => {
                 setEffortOpen(false);
                 setProviderOpen((open) => !open);
               }}
             >
               <Bot size={12} className="flex-none" strokeWidth={1.7} />
-              <span className="truncate">{selectedProvider ? `${selectedProvider.name} · ${selectedProvider.model}` : tr("配置模型")}</span>
+              <span className="truncate">{selectedProvider ? selectedProvider.model : tr("配置模型")}</span>
               <ChevronUp size={11} className={`flex-none transition-transform ${providerOpen ? "" : "rotate-180"}`} />
             </button>
             {providerOpen && providerPos && typeof document !== "undefined" && createPortal(
@@ -1017,7 +1017,7 @@ export function Composer({ runId, draftKey, folderId, setText, onStart }: {
                 role="listbox"
                 aria-label={tr("切换模型供应商")}
                 style={{ left: providerPos.left, bottom: providerPos.bottom, width: providerPos.width, maxHeight: providerPos.maxHeight }}
-                className="fixed z-[85] overflow-auto overscroll-contain rounded-lg border border-line-strong bg-elev p-1.5 shadow-[var(--shadow-overlay)]"
+                className="fixed z-[85] overflow-auto overscroll-contain rounded-lg border border-line-strong bg-[var(--jh-popover)] p-1.5 shadow-[var(--shadow-overlay)]"
               >
                 {providers.map((provider, idx) => {
                   const isSelected = provider.id === effectiveProviderId;
@@ -1100,7 +1100,7 @@ export function Composer({ runId, draftKey, folderId, setText, onStart }: {
                   role="listbox"
                   aria-label={tr("切换思考强度")}
                   style={{ left: effortPos.left, bottom: effortPos.bottom, width: effortPos.width, maxHeight: effortPos.maxHeight }}
-                  className="fixed z-[85] overflow-auto overscroll-contain rounded-lg border border-line-strong bg-elev p-1.5 shadow-[var(--shadow-overlay)]"
+                  className="fixed z-[85] overflow-auto overscroll-contain rounded-lg border border-line-strong bg-[var(--jh-popover)] p-1.5 shadow-[var(--shadow-overlay)]"
                 >
                   <div className="mb-1 px-2 pt-0.5">
                     <div className="text-[10.5px] font-medium text-tx">{tr("思考强度")}</div>
@@ -1192,7 +1192,7 @@ export function Composer({ runId, draftKey, folderId, setText, onStart }: {
               aria-label={tr("上传图片或文件")}
               title={tr("上传图片或文件（支持拖拽与粘贴截图）")}
               disabled={uploads.length >= 6}
-              className="inline-flex h-[23px] items-center gap-1 rounded-md border border-line bg-panel2 px-1.5 @[470px]:px-2 text-[10.5px] text-tx2 hover:border-accent/35 hover:text-tx disabled:opacity-50"
+              className="inline-flex h-[23px] items-center gap-1 whitespace-nowrap rounded-md border border-line bg-panel2 px-1.5 @[470px]:px-2 text-[10.5px] text-tx2 hover:border-accent/35 hover:text-tx disabled:opacity-50"
               onClick={() => fileInputRef.current?.click()}
             >
               <Plus size={12} strokeWidth={1.7} />
@@ -1204,7 +1204,7 @@ export function Composer({ runId, draftKey, folderId, setText, onStart }: {
               aria-expanded={pickerOpen}
               aria-label={tr("引用文档或密钥")}
               title={tr("引用文档或密钥")}
-              className="inline-flex h-[23px] items-center gap-1 rounded-md border border-line bg-panel2 px-1.5 @[470px]:px-2 text-[10.5px] text-tx2 hover:border-accent/35 hover:text-tx"
+              className="inline-flex h-[23px] items-center gap-1 whitespace-nowrap rounded-md border border-line bg-panel2 px-1.5 @[470px]:px-2 text-[10.5px] text-tx2 hover:border-accent/35 hover:text-tx"
               onClick={() => setPickerOpen((open) => !open)}
             >
               <Paperclip size={12} strokeWidth={1.7} />
@@ -1236,8 +1236,8 @@ export function Composer({ runId, draftKey, folderId, setText, onStart }: {
                 }}
                 className={
                   busyMode === "queue"
-                    ? "inline-flex h-[27px] items-center gap-1 rounded-[7px] border border-accent/55 bg-accent/18 px-1.5 @[420px]:px-2 text-[10.5px] font-semibold text-accent transition-colors hover:bg-accent/26 disabled:opacity-40"
-                    : "inline-flex h-[27px] items-center gap-1 rounded-[7px] border border-line-strong bg-panel px-1.5 @[420px]:px-2 text-[10.5px] font-medium text-tx2 transition-colors hover:border-accent/40 hover:text-tx disabled:opacity-40"
+                    ? "inline-flex h-[27px] items-center gap-1 whitespace-nowrap rounded-[7px] border border-accent/55 bg-accent/18 px-1.5 @[420px]:px-2 text-[10.5px] font-semibold text-accent transition-colors hover:bg-accent/26 disabled:opacity-40"
+                    : "inline-flex h-[27px] items-center gap-1 whitespace-nowrap rounded-[7px] border border-line-strong bg-panel px-1.5 @[420px]:px-2 text-[10.5px] font-medium text-tx2 transition-colors hover:border-accent/40 hover:text-tx disabled:opacity-40"
                 }
               >
                 <ListOrdered size={12} strokeWidth={1.9} />
@@ -1258,8 +1258,8 @@ export function Composer({ runId, draftKey, folderId, setText, onStart }: {
                 }}
                 className={
                   busyMode === "steer"
-                    ? "inline-flex h-[27px] items-center gap-1 rounded-[7px] border border-amber/60 bg-amber/20 px-1.5 @[420px]:px-2 text-[10.5px] font-semibold text-amber transition-colors hover:bg-amber/28 disabled:opacity-40"
-                    : "inline-flex h-[27px] items-center gap-1 rounded-[7px] border border-line-strong bg-panel px-1.5 @[420px]:px-2 text-[10.5px] font-medium text-tx2 transition-colors hover:border-amber/45 hover:text-amber disabled:opacity-40"
+                    ? "inline-flex h-[27px] items-center gap-1 whitespace-nowrap rounded-[7px] border border-amber/60 bg-amber/20 px-1.5 @[420px]:px-2 text-[10.5px] font-semibold text-amber transition-colors hover:bg-amber/28 disabled:opacity-40"
+                    : "inline-flex h-[27px] items-center gap-1 whitespace-nowrap rounded-[7px] border border-line-strong bg-panel px-1.5 @[420px]:px-2 text-[10.5px] font-medium text-tx2 transition-colors hover:border-amber/45 hover:text-amber disabled:opacity-40"
                 }
               >
                 <CornerDownRight size={12} strokeWidth={1.9} />
@@ -1282,7 +1282,7 @@ export function Composer({ runId, draftKey, folderId, setText, onStart }: {
               title={tr("发送")}
               disabled={skillPicker.open || sending || uploadingCount > 0 || resuming || pendingReference || queueDispatching || (!text.trim() && readyUploads.length === 0)}
               onClick={() => void send()}
-              className="ml-auto grid h-[27px] w-[27px] shrink-0 place-items-center rounded-[7px] bg-[image:var(--btn-primary-bg)] text-[color:var(--btn-primary-fg)] disabled:opacity-40 @[480px]:ml-0"
+              className="ml-auto grid h-7 w-7 shrink-0 place-items-center rounded-[8px] bg-[var(--jh-brand)] text-[color:var(--jh-brand-fg)] shadow-[0_2px_12px_var(--jh-brand-glow)] transition-all duration-150 hover:brightness-110 disabled:opacity-40 @[480px]:ml-0"
             >
               <ArrowUp size={14} strokeWidth={1.9} />
             </button>

@@ -850,6 +850,8 @@ class ProvidersMixin:
             "proxy_chain_mode": "auto",
             "proxy_chain_url": "",
             "block_heavy_media_default": False,
+            "default_browser_engine": "firefox",
+            "default_chrome_os": "windows",
             "proxy_direct_downloads": True,
             "proxy_direct_static_cdns": True,
             "proxy_direct_domains": [],
@@ -992,6 +994,16 @@ class ProvidersMixin:
             ):
                 if k in patch:
                     cur[k] = patch[k]
+            if "default_browser_engine" in patch:
+                be_val = str(patch["default_browser_engine"] or "").strip().lower()
+                if be_val not in ("chrome", "firefox"):
+                    raise ValueError("default_browser_engine 仅支持 chrome 或 firefox")
+                cur["default_browser_engine"] = be_val
+            if "default_chrome_os" in patch:
+                cos_val = str(patch["default_chrome_os"] or "").strip().lower()
+                if cos_val not in ("windows", "linux", "macos"):
+                    raise ValueError("default_chrome_os 仅支持 windows、linux 或 macos")
+                cur["default_chrome_os"] = cos_val
             for pk in ("proxy_direct_downloads", "proxy_direct_static_cdns", "proxy_block_trackers"):
                 if pk in patch:
                     pv = patch[pk]

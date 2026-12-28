@@ -1,4 +1,5 @@
 import { tr } from "@/i18n";
+import { useLocaleKey } from "@/i18n/locale";
 import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useVirtualizer } from "@tanstack/react-virtual";
 import {
@@ -25,7 +26,6 @@ import {
   RefreshCw,
   RotateCcw,
   Search,
-  SlidersHorizontal,
   Sparkles,
   Square,
   Terminal,
@@ -48,7 +48,7 @@ import { TextDiffView } from "@/components/TextDiffView";
 import { Button, EmptyState, IconButton, Input, Pill, Select, Switch, Textarea } from "@/components/ui/primitives";
 import { Dialog, useConfirm } from "@/components/ui/Dialog";
 import { cn } from "@/components/ui/cn";
-import { siteInitial } from "@/vault/vaultMeta";
+import { useTopbarSlot } from "@/shell/topbarSlot";
 
 const CodeBlock = lazy(() => import("@/chat/CodeBlock"));
 
@@ -182,10 +182,10 @@ function SourceLogTerminal({
       ref={terminalRef}
       onScroll={onScroll}
       data-testid="source-live-terminal"
-      className="min-h-[200px] flex-1 overflow-auto p-3 font-mono text-[11.5px] leading-[1.6] whitespace-pre-wrap break-words"
+      className="min-h-0 flex-1 overflow-auto p-3 font-mono text-[11.5px] leading-[1.6] whitespace-pre-wrap break-words"
     >
       {lines.length === 0 ? (
-        <span className="text-white/35">
+        <span className="text-[color:var(--jh-terminal-fg)]/45">
           {hasTotalLogs
             ? tr("没有匹配的日志输出")
             : isRunning
@@ -210,10 +210,10 @@ function SourceLogTerminal({
                 }}
                 className={
                   line.stream === "stderr"
-                    ? "text-[#fca5a5]"
+                    ? "text-[color:var(--jh-terminal-err)]"
                     : line.stream === "system"
-                    ? "text-[#5eead4]"
-                    : "text-[#e5e7eb]"
+                    ? "text-[color:var(--jh-terminal-sys)]"
+                    : "text-[color:var(--jh-terminal-fg)]"
                 }
               >
                 {line.text.endsWith("\n") ? line.text.slice(0, -1) || "\u00a0" : line.text}
@@ -227,10 +227,10 @@ function SourceLogTerminal({
             key={line.id}
             className={
               line.stream === "stderr"
-                ? "text-[#fca5a5]"
+                ? "text-[color:var(--jh-terminal-err)]"
                 : line.stream === "system"
-                ? "text-[#5eead4]"
-                : "text-[#e5e7eb]"
+                ? "text-[color:var(--jh-terminal-sys)]"
+                : "text-[color:var(--jh-terminal-fg)]"
             }
           >
             {line.text.endsWith("\n") ? line.text.slice(0, -1) || "\u00a0" : line.text}
@@ -487,7 +487,6 @@ export function SourcesView() {
   const [query, setQuery] = useState("");
   const [siteFilter, setSiteFilter] = useState("");
   const [scheduledOnly, setScheduledOnly] = useState(false);
-  const [siteQuery, setSiteQuery] = useState("");
   const [activeTab, setActiveTab] = useState<"runner" | "code">("runner");
 
   // Dynamic parameter & runtime controls
@@ -1055,11 +1054,6 @@ export function SourcesView() {
     };
   }, [editor?.code, editor?.language]);
 
-  const filteredSites = useMemo(() => {
-    const q = siteQuery.trim().toLowerCase();
-    return q ? sites.filter((s) => formatSiteLabel(s.site).toLowerCase().includes(q) || s.site.toLowerCase().includes(q)) : sites;
-  }, [sites, siteQuery]);
-
   const regionOptions = useMemo(() => {
     const norm = proxyRegion.trim().toLowerCase() || "any";
     const exists = PROXY_REGIONS.some((r) => r.value === norm);
@@ -1581,161 +1575,92 @@ export function SourcesView() {
     setPinnedBottom(nearBottom);
   };
 
-  return (
-    <div className="mx-auto flex min-h-0 w-full max-w-[1440px] flex-1 flex-col gap-3 overflow-hidden p-5 max-[820px]:overflow-y-auto max-[720px]:p-3">
-      {/* Header */}
-      <div className="flex shrink-0 flex-wrap items-end gap-2.5">
-        <div className="min-w-0">
-          <h2 className="text-[17px] font-semibold tracking-[-.01em]">{tr("源码管理")}</h2>
-          <p className="mt-0.5 text-[11px] text-tx3">
-            {tr("统一管理 AI 交付与自定义的可执行脚本；动态识别参数，默认接入系统代理池与系统邮箱池，支持一键执行与实时日志。")}
-          </p>
-        </div>
-        <span className="flex-1" />
-        <Button size="sm" variant="primary" onClick={() => setEditor(emptyEditor(siteFilter === "通用" ? "" : siteFilter))}>
+  const localeKey = useLocaleKey();
+  const openNewSource = useCallback(() => {
+    const curSite = siteFilterRef.current;
+    setEditor(emptyEditor(curSite === "通用" ? "" : curSite));
+  }, []);
+
+  const topbarActions = useMemo(
+    () => (
+      <>
+        <IconButton label={tr("刷新源码列表")} size="sm" onClick={() => void loadList()}>
+          <RefreshCw size={13} strokeWidth={1.7} />
+        </IconButton>
+        <Button size="sm" variant="primary" onClick={openNewSource}>
           <FilePlus2 size={13} strokeWidth={1.8} />
           {tr("新建源码")}
         </Button>
-        <IconButton label={tr("刷新源码列表")} onClick={loadList}>
-          <RefreshCw size={14} strokeWidth={1.7} />
-        </IconButton>
-      </div>
+      </>
+    ),
+    [loadList, openNewSource, localeKey]
+  );
 
-      {error && (
-        <div className="shrink-0 rounded-md border border-danger/30 bg-danger/10 px-3 py-2 text-[11px] text-danger">
-          {error}
-          <button type="button" className="ml-2 underline" onClick={loadList}>
-            {tr("重试")}
-          </button>
-        </div>
-      )}
+  useTopbarSlot({
+    actions: topbarActions,
+  });
 
-      {/* Horizontal Site Filter Bar for <= 1120px viewports */}
-      {sites.length > 0 && (
-        <div className="hidden shrink-0 items-center gap-1.5 overflow-x-auto pb-0.5 max-[1120px]:flex">
-          <button
-            type="button"
-            onClick={() => setSiteFilter("")}
-            className={cn(
-              "shrink-0 rounded-md border px-2.5 py-1 text-[11px] transition-colors",
-              !siteFilter
-                ? "border-accent/40 bg-accent/14 font-medium text-accent"
-                : "border-line bg-panel text-tx2 hover:bg-accent/8"
-            )}
-          >
-            {tr("全部站点")} ({totalCount})
-          </button>
-          {sites.map((s) => (
-            <button
-              key={s.site}
-              type="button"
-              onClick={() => setSiteFilter(s.site)}
-              className={cn(
-                "shrink-0 rounded-md border px-2.5 py-1 text-[11px] transition-colors",
-                siteFilter === s.site
-                  ? "border-accent/40 bg-accent/14 font-medium text-accent"
-                  : "border-line bg-panel text-tx2 hover:bg-accent/8"
-              )}
-            >
-              {formatSiteLabel(s.site)} ({s.count})
-            </button>
-          ))}
-        </div>
-      )}
-
-      {/* 3-Column Workspace */}
-      <div className="grid min-h-0 flex-1 grid-cols-[185px_276px_minmax(0,1fr)] gap-3 max-[1120px]:grid-cols-[240px_minmax(0,1fr)] max-[820px]:flex max-[820px]:flex-none max-[820px]:flex-col">
-        {/* Left: Sites Sidebar */}
-        <aside className="flex min-h-0 flex-col overflow-hidden rounded-[9px] border border-line bg-panel max-[1120px]:hidden">
-          <div className="border-b border-line p-2">
-            <div className="relative">
-              <Search size={12} className="pointer-events-none absolute top-1/2 left-2 -translate-y-1/2 text-tx3" />
-              <Input
-                value={siteQuery}
-                onChange={(e) => setSiteQuery(e.target.value)}
-                placeholder={tr("筛选站点…")}
-                aria-label={tr("筛选站点…")}
-                className="h-7 pl-7 text-[11px]"
-              />
-            </div>
+  return (
+    <div className="grid min-h-0 flex-1 grid-cols-[284px_minmax(0,1fr)] grid-rows-[minmax(0,1fr)] bg-[var(--jh-canvas)] max-[980px]:grid-cols-1 max-[980px]:grid-rows-[minmax(0,clamp(140px,36dvh,340px))_minmax(0,1fr)]">
+      <aside
+        className="flex min-h-0 min-w-0 flex-col border-r border-[var(--jh-line)] bg-[var(--jh-sidebar)] max-[980px]:border-r-0 max-[980px]:border-b"
+        aria-label={tr("源码列表")}
+      >
+        <div className="flex flex-none flex-col gap-1.5 border-b border-[var(--jh-line)] p-2.5">
+          <div className="relative">
+            <Search size={12} className="pointer-events-none absolute top-1/2 left-2 -translate-y-1/2 text-tx3" />
+            <Input
+              value={query}
+              onChange={(e) => setQuery(e.target.value)}
+              placeholder={tr("搜索标题、文件名或标签…")}
+              aria-label={tr("搜索标题、文件名或标签…")}
+              className="h-[30px] pl-7 text-[11.5px] max-sm:h-9"
+            />
           </div>
-          <div className="min-h-0 flex-1 overflow-auto p-1.5">
+          <div className="flex min-w-0 flex-wrap items-center gap-1.5">
             <button
               type="button"
-              onClick={() => setSiteFilter("")}
+              onClick={() => setScheduledOnly(false)}
               className={cn(
-                "mb-1 flex w-full items-center gap-2 rounded-md px-2 py-1.5 text-left text-[11px] transition-colors",
-                !siteFilter ? "bg-accent/14 font-medium text-accent" : "text-tx2 hover:bg-accent/8 hover:text-tx"
+                "inline-flex h-[26px] shrink-0 items-center whitespace-nowrap rounded-md border px-2 text-[10.5px] transition-colors",
+                !scheduledOnly
+                  ? "border-[var(--jh-brand-line)] bg-[var(--jh-brand-soft)] font-medium text-accent"
+                  : "border-line text-tx3 hover:text-tx"
               )}
             >
-              <span className="min-w-0 flex-1 truncate">{tr("全部站点")}</span>
-              <span className="font-mono text-[10px] opacity-80">{totalCount}</span>
+              {tr("全部 ({0})", sources.length)}
             </button>
-            {filteredSites.map((s) => (
-              <button
-                key={s.site}
-                type="button"
-                onClick={() => setSiteFilter(s.site)}
-                className={cn(
-                  "mb-0.5 flex w-full items-center gap-2 rounded-md px-2 py-1.5 text-left text-[11px] transition-colors",
-                  siteFilter === s.site
-                    ? "bg-accent/14 font-medium text-accent"
-                    : "text-tx2 hover:bg-accent/8 hover:text-tx"
-                )}
-              >
-                <span className="grid h-4 w-4 flex-none place-items-center rounded bg-accent/12 font-mono text-[9.5px] font-semibold text-accent">
-                  {siteInitial(formatSiteLabel(s.site))}
-                </span>
-                <span className="min-w-0 flex-1 truncate" title={formatSiteLabel(s.site)}>
-                  {formatSiteLabel(s.site)}
-                </span>
-                <span className="font-mono text-[10px] opacity-75">{s.count}</span>
-              </button>
-            ))}
+            <button
+              type="button"
+              onClick={() => setScheduledOnly(true)}
+              className={cn(
+                "inline-flex h-[26px] shrink-0 items-center gap-1 whitespace-nowrap rounded-md border px-2 text-[10.5px] transition-colors",
+                scheduledOnly ? "border-teal/45 bg-teal/12 font-medium text-teal" : "border-line text-tx3 hover:text-tx"
+              )}
+            >
+              <Clock size={10} />
+              {tr("定时运行 ({0})", scheduledCount)}
+            </button>
           </div>
-        </aside>
-
-        {/* Middle: Script List */}
-        <section className="flex min-h-0 flex-col overflow-hidden rounded-[9px] border border-line bg-panel max-[820px]:max-h-[220px]">
-          <div className="flex flex-col gap-1.5 border-b border-line p-2">
-            <div className="relative">
-              <Search size={12} className="pointer-events-none absolute top-1/2 left-2 -translate-y-1/2 text-tx3" />
-              <Input
-                value={query}
-                onChange={(e) => setQuery(e.target.value)}
-                placeholder={tr("搜索标题、文件名或标签…")}
-                aria-label={tr("搜索标题、文件名或标签…")}
-                className="h-7 pl-7 text-[11px]"
-              />
-            </div>
-            <div className="flex items-center gap-1">
-              <button
-                type="button"
-                onClick={() => setScheduledOnly(false)}
-                className={cn(
-                  "rounded border px-2 py-0.5 text-[10px] transition-colors",
-                  !scheduledOnly ? "border-accent/40 bg-accent/12 font-medium text-accent" : "border-line text-tx3 hover:text-tx"
-                )}
-              >
-                {tr("全部 ({0})", sources.length)}
-              </button>
-              <button
-                type="button"
-                onClick={() => setScheduledOnly(true)}
-                className={cn(
-                  "inline-flex items-center gap-1 rounded border px-2 py-0.5 text-[10px] transition-colors",
-                  scheduledOnly ? "border-teal/45 bg-teal/12 font-medium text-teal" : "border-line text-tx3 hover:text-tx"
-                )}
-              >
-                <Clock size={10} />
-                {tr("定时运行 ({0})", scheduledCount)}
-              </button>
-            </div>
-          </div>
-          <div className="min-h-0 flex-1 overflow-auto p-1.5">
+          <Select
+            className="w-full min-w-0"
+            size="xs"
+            value={siteFilter}
+            onChange={setSiteFilter}
+            options={[
+              { value: "", label: `${tr("全部站点")} · ${totalCount}` },
+              ...sites.map((s) => ({ value: s.site, label: `${formatSiteLabel(s.site)} · ${s.count}` })),
+            ]}
+            ariaLabel={tr("筛选站点…")}
+          />
+        </div>
+        <div className="min-h-0 flex-1 overflow-auto p-2">
             {loading && <p className="p-2 text-[11px] text-tx3">{tr("正在读取源码列表…")}</p>}
             {!loading && !visibleSources.length && (
               <EmptyState
+                compact
+                className="py-4"
+                icon={scheduledOnly ? Clock : Code2}
                 title={scheduledOnly ? tr("暂无定时运行脚本") : tr("暂无源码")}
                 desc={scheduledOnly ? tr("点击任意脚本右上角的「定时」即可配置自动周期执行。") : tr("可点击右上角「新建源码」，或在对话中明确要求 AI 将完整脚本交付到源码管理。")}
               >
@@ -1769,8 +1694,10 @@ export function SourcesView() {
                     setSelectedId(item.id);
                   }}
                   className={cn(
-                    "mb-1 block w-full rounded-md border px-2.5 py-2 text-left transition-colors hover:bg-accent/7",
-                    active ? "border-accent/40 bg-accent/10" : "border-line"
+                    "mb-1 block w-full rounded-[9px] border px-2.5 py-2 text-left transition-colors",
+                    active
+                      ? "border-[var(--jh-brand-line)] bg-[var(--jh-brand-soft)]"
+                      : "border-[var(--jh-line)] bg-[var(--jh-elevated)] hover:border-[var(--jh-line-strong)] hover:bg-[var(--jh-hover)]"
                   )}
                 >
                   <div className="flex items-center gap-1.5">
@@ -1805,13 +1732,22 @@ export function SourcesView() {
               );
             })}
           </div>
-        </section>
+      </aside>
 
-        {/* Right: Detail + One-Click Runner + Real-Time Logs */}
-        <section className="flex min-h-0 flex-col overflow-hidden rounded-[9px] border border-line bg-panel max-[820px]:min-h-[520px]">
+      <section className="min-h-0 min-w-0 overflow-y-auto">
+        <div className="mx-auto flex w-full max-w-[1040px] flex-col gap-3 px-4 py-4 max-sm:px-3">
+          {error && (
+            <div className="rounded-md border border-danger/30 bg-danger/10 px-3 py-2 text-[11px] text-danger">
+              {error}
+              <button type="button" className="ml-2 underline" onClick={loadList}>
+                {tr("重试")}
+              </button>
+            </div>
+          )}
           {!detail && !detailLoading && (
-            <div className="grid flex-1 place-items-center p-6">
+            <div className="jh-surface grid place-items-center rounded-[11px] px-4 py-16">
               <EmptyState
+                icon={Code2}
                 title={tr("选择一份源码开始管理或执行")}
                 desc={tr("系统会自动静态解析脚本的 CLI 参数与环境变量，默认接入系统代理池与系统邮箱池。")}
               />
@@ -1819,206 +1755,201 @@ export function SourcesView() {
           )}
 
           {detailLoading && !detail && (
-            <div className="grid flex-1 place-items-center text-[11px] text-tx3">{tr("正在读取源码详情…")}</div>
+            <div className="jh-surface grid place-items-center rounded-[11px] px-4 py-16 text-[11px] text-tx3">{tr("正在读取源码详情…")}</div>
           )}
 
           {detail && (
             <>
-              {/* Detail Top Bar */}
-              <div className="flex flex-wrap items-center gap-2 border-b border-line px-3.5 py-2.5">
-                <div className="min-w-0 flex-1">
-                  <div className="flex flex-wrap items-center gap-1.5">
-                    <h3 className="truncate text-[13.5px] font-semibold text-tx">{detail.title}</h3>
-                    <Pill tone="idle">{detail.filename}</Pill>
-                    <Pill tone="accent">{LANG_LABELS[detail.language] ?? detail.language}</Pill>
-                    {detail.site && <Pill tone="idle">{formatSiteLabel(detail.site)}</Pill>}
-                    {detail.site && detail.site !== "通用" && (
-                      <>
+              {/* Detail Header Card */}
+              <div className="jh-surface flex flex-col rounded-[11px]">
+                <div className="flex flex-col gap-2.5 p-4">
+                  <div className="flex flex-wrap items-start gap-x-3 gap-y-2">
+                    <div className="flex min-w-0 flex-1 flex-col gap-1">
+                      <div className="flex min-w-0 flex-wrap items-center gap-1.5">
+                        <h3 className="min-w-0 max-w-full truncate text-[14px] font-semibold tracking-[-.01em] text-tx" title={detail.title}>
+                          {detail.title}
+                        </h3>
+                        <Pill tone="idle">v{detail.version}</Pill>
+                        <Pill tone="accent">{LANG_LABELS[detail.language] ?? detail.language}</Pill>
+                        {detail.schedule_enabled && (
+                          <Pill tone="ok">
+                            <Clock size={10} />
+                            {tr("每 {0}m", detail.schedule_interval_min || 60)}
+                          </Pill>
+                        )}
+                      </div>
+                      {detail.description ? (
+                        <p className="text-[11px] leading-relaxed text-tx3" title={detail.description}>
+                          {detail.description}
+                        </p>
+                      ) : null}
+                    </div>
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      {detail.site && detail.site !== "通用" && (
+                        <>
+                          <Button size="sm" onClick={() => useUi.getState().openSiteIn("docs", detail.site)}>
+                            <FileText size={12} strokeWidth={1.7} />
+                            {tr("同站文档")}
+                          </Button>
+                          <Button size="sm" onClick={() => useUi.getState().openSiteIn("vault", detail.site)}>
+                            <KeyRound size={12} strokeWidth={1.7} />
+                            {tr("同站凭据")}
+                          </Button>
+                        </>
+                      )}
+                      {isRunning ? (
+                        <Button size="sm" variant="danger" onClick={() => void handleStop()} disabled={isStoppingCurrent}>
+                          <Square size={11} strokeWidth={2} />
+                          {isStoppingCurrent ? tr("停止中…") : tr("停止执行")}
+                        </Button>
+                      ) : (
                         <button
                           type="button"
-                          onClick={() => useUi.getState().openSiteIn("docs", detail.site)}
-                          className="inline-flex items-center gap-1 rounded border border-line bg-panel2/70 px-1.5 py-0.5 text-[9.5px] text-tx2 hover:border-accent/40 hover:text-tx"
+                          onClick={() => void handleRun()}
+                          disabled={isStartingThis || detail.executable === false}
+                          title={detail.executable === false ? tr("当前仅支持一键执行 Python / Bash 脚本") : undefined}
+                          className="inline-flex h-7 shrink-0 items-center justify-center gap-1.5 whitespace-nowrap rounded-md border border-transparent bg-[var(--jh-emerald)] px-2.5 text-[11px] font-semibold text-[color:var(--jh-emerald-fg)] shadow-[var(--jh-btn-shadow)] transition-[filter,transform] duration-150 hover:brightness-105 active:translate-y-px disabled:pointer-events-none disabled:opacity-45"
                         >
-                          <FileText size={10} strokeWidth={1.7} />
-                          {tr("同站文档")}
+                          {isStartingThis ? <Loader2 size={12} className="animate-spin" /> : <Play size={12} strokeWidth={2} />}
+                          {isStartingThis ? tr("启动中…") : tr("一键执行")}
                         </button>
-                        <button
-                          type="button"
-                          onClick={() => useUi.getState().openSiteIn("vault", detail.site)}
-                          className="inline-flex items-center gap-1 rounded border border-line bg-panel2/70 px-1.5 py-0.5 text-[9.5px] text-tx2 hover:border-accent/40 hover:text-tx"
-                        >
-                          <KeyRound size={10} strokeWidth={1.7} />
-                          {tr("同站凭据")}
-                        </button>
-                      </>
-                    )}
-                    {detail.schedule_enabled && (
-                      <Pill tone="ok">
-                        <Clock size={10} />
-                        {tr("每 {0}m", detail.schedule_interval_min || 60)}
-                      </Pill>
-                    )}
-                    <span className="font-mono text-[10px] text-tx3">v{detail.version}</span>
+                      )}
+                    </div>
                   </div>
-                  {detail.description && (
-                    <p className="mt-1 truncate text-[11px] text-tx3" title={detail.description}>
-                      {detail.description}
-                    </p>
-                  )}
-                </div>
-
-                <div className="flex flex-wrap items-center gap-1.5">
-                  {isRunning ? (
-                    <Button size="sm" variant="danger" onClick={() => void handleStop()} disabled={isStoppingCurrent}>
-                      <Square size={11} strokeWidth={2} />
-                      {isStoppingCurrent ? tr("停止中…") : tr("停止执行")}
-                    </Button>
-                  ) : (
-                    <Button
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    {detail.runtime_hints?.uses_jinghong_runtime && <Pill tone="ok">jinghong_runtime</Pill>}
+                    {detail.tags?.slice(0, 5).map((tag) => (
+                      <span key={tag} className="rounded border border-line bg-panel2 px-1.5 py-0.5 font-mono text-[9.5px] text-tx2">
+                        #{tag}
+                      </span>
+                    ))}
+                    <span className="flex-1" />
+                    <IconButton label={tr("编辑")} size="sm" onClick={openEdit}>
+                      <Pencil size={13} strokeWidth={1.7} />
+                    </IconButton>
+                    {detail.executable !== false && (
+                      <IconButton label={tr("定时")} size="sm" onClick={openScheduleModal} data-testid="source-schedule-btn">
+                        <Clock size={13} strokeWidth={1.7} />
+                      </IconButton>
+                    )}
+                    <IconButton label={tr("历史版本")} size="sm" onClick={() => void openRevisionsModal()} data-testid="source-revisions-btn">
+                      <History size={13} strokeWidth={1.7} />
+                    </IconButton>
+                    <IconButton label={tr("下载源码")} size="sm" onClick={downloadSource}>
+                      <Download size={13} strokeWidth={1.7} />
+                    </IconButton>
+                    <IconButton
+                      label={tr("删除源码")}
                       size="sm"
-                      variant="primary"
-                      onClick={() => void handleRun()}
-                      disabled={isStartingThis || detail.executable === false}
-                      title={detail.executable === false ? tr("当前仅支持一键执行 Python / Bash 脚本") : undefined}
+                      onClick={() => void removeSource()}
+                      disabled={deletingSourceId === detail.id}
+                      className="hover:text-danger disabled:opacity-45"
                     >
-                      {isStartingThis ? <Loader2 size={12} className="animate-spin" /> : <Play size={12} strokeWidth={2} />}
-                      {isStartingThis ? tr("启动中…") : tr("一键执行")}
-                    </Button>
-                  )}
-                  <Button size="sm" onClick={openEdit}>
-                    <Pencil size={12} strokeWidth={1.7} />
-                    {tr("编辑")}
-                  </Button>
-                  {detail.executable !== false && (
-                    <Button size="sm" onClick={openScheduleModal} data-testid="source-schedule-btn">
-                      <Clock size={12} strokeWidth={1.7} />
-                      {tr("定时")}
-                    </Button>
-                  )}
-                  <Button size="sm" onClick={() => void openRevisionsModal()} data-testid="source-revisions-btn">
-                    <History size={12} strokeWidth={1.7} />
-                    {tr("历史版本")}
-                  </Button>
-                  <IconButton label={tr("下载源码")} onClick={downloadSource}>
-                    <Download size={13} strokeWidth={1.7} />
-                  </IconButton>
-                  <IconButton
-                    label={tr("删除源码")}
-                    onClick={() => void removeSource()}
-                    disabled={deletingSourceId === detail.id}
-                    className="hover:text-danger disabled:opacity-45"
-                  >
-                    <Trash2 size={13} strokeWidth={1.7} />
-                  </IconButton>
-                </div>
-              </div>
-
-              {/* Sub-tabs */}
-              <div className="flex flex-wrap items-center gap-2 border-b border-line bg-panel2/40 px-3.5 py-1.5">
-                <div role="tablist" aria-label={tr("源码视图切换")} className="inline-flex items-center gap-1 rounded-[7px] border border-line bg-bg/70 p-0.5">
-                  <button
-                    type="button"
-                    role="tab"
-                    aria-selected={activeTab === "runner"}
-                    onClick={() => setActiveTab("runner")}
-                    className={cn(
-                      "inline-flex h-6 items-center gap-1.5 rounded-[5px] px-2.5 text-[11px] font-medium transition-colors",
-                      activeTab === "runner" ? "bg-panel text-tx shadow-xs" : "text-tx3 hover:text-tx"
-                    )}
-                  >
-                    <Terminal size={12} strokeWidth={1.7} />
-                    {tr("运行台")}
-                    <span className="rounded bg-accent/12 px-1 font-mono text-[9.5px] text-accent">
-                      {detectedParams.length}
-                    </span>
-                  </button>
-                  <button
-                    type="button"
-                    role="tab"
-                    aria-selected={activeTab === "code"}
-                    onClick={() => setActiveTab("code")}
-                    className={cn(
-                      "inline-flex h-6 items-center gap-1.5 rounded-[5px] px-2.5 text-[11px] font-medium transition-colors",
-                      activeTab === "code" ? "bg-panel text-tx shadow-xs" : "text-tx3 hover:text-tx"
-                    )}
-                  >
-                    <Code2 size={12} strokeWidth={1.7} />
-                    {tr("源码预览")}
-                    <span className="font-mono text-[9.5px] text-tx3">{detail.code_lines ?? 0}L</span>
-                  </button>
-                </div>
-
-                {detail.runtime_hints?.uses_jinghong_runtime && <Pill tone="ok">jinghong_runtime</Pill>}
-                {detail.tags?.slice(0, 5).map((tag) => (
-                  <span key={tag} className="rounded bg-accent/10 px-1.5 py-0.5 font-mono text-[9.5px] text-accent">
-                    #{tag}
-                  </span>
-                ))}
-                <span className="flex-1" />
-                {currentExec && (
-                  <div className="flex flex-wrap items-center gap-1.5">
-                    <Pill tone={statusTone(currentExec.status)}>
-                      {currentExec.status === "running" && <Loader2 size={10} className="animate-spin" />}
-                      {statusLabel(currentExec.status)}
-                      <SourceElapsedBadge
-                        status={currentExec.status}
-                        startedAt={currentExec.started_at}
-                        exitCode={currentExec.exit_code}
-                      />
-                    </Pill>
-                    {currentExec.proxy_exit_ip && (
-                      <Pill tone="idle">
-                        <Globe size={10} />
-                        {currentExec.proxy_country ? `${currentExec.proxy_country} ` : ""}
-                        {currentExec.proxy_exit_ip}
-                      </Pill>
-                    )}
-                    {(currentExec.saved_credentials_count ?? 0) > 0 && (
-                      <Pill tone="ok">
-                        <KeyRound size={10} />
-                        {tr("凭据 +{0}", currentExec.saved_credentials_count ?? 0)}
-                      </Pill>
-                    )}
-                    {(currentExec.outputs_count ?? 0) > 0 && (
-                      <>
-                        <Button
-                          size="sm"
-                          className="h-[22px] px-2 text-[10px]"
-                          onClick={() => void exportExecutionOutputs("json")}
-                          disabled={exportingOutputs}
-                        >
-                          <Download size={10.5} />
-                          {tr("导出 JSON ({0})", currentExec.outputs_count ?? 0)}
-                        </Button>
-                        <Button
-                          size="sm"
-                          className="h-[22px] px-2 text-[10px]"
-                          onClick={() => void exportExecutionOutputs("csv")}
-                          disabled={exportingOutputs}
-                        >
-                          <Download size={10.5} />
-                          CSV
-                        </Button>
-                      </>
-                    )}
-                    {(currentExec.status === "failed" || currentExec.status === "timeout") && (
-                      <Button
-                        size="sm"
-                        variant="primary"
-                        className="h-[22px] px-2 text-[10px]"
-                        onClick={askAiToDiagnose}
-                        data-testid="source-ai-diagnose-btn"
-                      >
-                        <Sparkles size={10.5} />
-                        {tr("交给 AI 诊断修复")}
-                      </Button>
-                    )}
+                      <Trash2 size={13} strokeWidth={1.7} />
+                    </IconButton>
                   </div>
-                )}
+                </div>
+                <div className="flex flex-wrap items-center gap-2 border-t border-[var(--jh-line)] px-4 py-2">
+                  <div role="tablist" aria-label={tr("源码视图切换")} className="inline-flex items-center gap-1.5">
+                    <button
+                      type="button"
+                      role="tab"
+                      aria-selected={activeTab === "runner"}
+                      onClick={() => setActiveTab("runner")}
+                      className={cn(
+                        "inline-flex h-7 items-center gap-1.5 rounded-[7px] border px-2.5 text-[11px] font-medium transition-colors",
+                        activeTab === "runner"
+                          ? "border-[var(--jh-brand-line)] bg-[var(--jh-brand-soft)] text-[var(--jh-brand)]"
+                          : "border-transparent text-tx3 hover:bg-[var(--jh-hover)] hover:text-tx"
+                      )}
+                    >
+                      <Terminal size={12} strokeWidth={1.7} />
+                      {tr("运行台")}
+                      <span className="font-mono text-[10px] opacity-85">({detectedParams.length})</span>
+                    </button>
+                    <button
+                      type="button"
+                      role="tab"
+                      aria-selected={activeTab === "code"}
+                      onClick={() => setActiveTab("code")}
+                      className={cn(
+                        "inline-flex h-7 items-center gap-1.5 rounded-[7px] border px-2.5 text-[11px] font-medium transition-colors",
+                        activeTab === "code"
+                          ? "border-[var(--jh-brand-line)] bg-[var(--jh-brand-soft)] text-[var(--jh-brand)]"
+                          : "border-transparent text-tx3 hover:bg-[var(--jh-hover)] hover:text-tx"
+                      )}
+                    >
+                      <Code2 size={12} strokeWidth={1.7} />
+                      {tr("源码预览")}
+                      <span className="font-mono text-[10px] opacity-75">{detail.code_lines ?? 0}L</span>
+                    </button>
+                  </div>
+                  <span className="flex-1" />
+                  {currentExec && (
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      <Pill tone={statusTone(currentExec.status)}>
+                        {currentExec.status === "running" && <Loader2 size={10} className="animate-spin" />}
+                        {statusLabel(currentExec.status)}
+                        <SourceElapsedBadge
+                          status={currentExec.status}
+                          startedAt={currentExec.started_at}
+                          exitCode={currentExec.exit_code}
+                        />
+                      </Pill>
+                      {currentExec.proxy_exit_ip && (
+                        <Pill tone="idle">
+                          <Globe size={10} />
+                          {currentExec.proxy_country ? `${currentExec.proxy_country} ` : ""}
+                          {currentExec.proxy_exit_ip}
+                        </Pill>
+                      )}
+                      {(currentExec.saved_credentials_count ?? 0) > 0 && (
+                        <Pill tone="ok">
+                          <KeyRound size={10} />
+                          {tr("凭据 +{0}", currentExec.saved_credentials_count ?? 0)}
+                        </Pill>
+                      )}
+                      {(currentExec.outputs_count ?? 0) > 0 && (
+                        <>
+                          <Button
+                            size="sm"
+                            className="h-[22px] px-2 text-[10px]"
+                            onClick={() => void exportExecutionOutputs("json")}
+                            disabled={exportingOutputs}
+                          >
+                            <Download size={10.5} />
+                            {tr("导出 JSON ({0})", currentExec.outputs_count ?? 0)}
+                          </Button>
+                          <Button
+                            size="sm"
+                            className="h-[22px] px-2 text-[10px]"
+                            onClick={() => void exportExecutionOutputs("csv")}
+                            disabled={exportingOutputs}
+                          >
+                            <Download size={10.5} />
+                            CSV
+                          </Button>
+                        </>
+                      )}
+                      {(currentExec.status === "failed" || currentExec.status === "timeout") && (
+                        <Button
+                          size="sm"
+                          variant="primary"
+                          className="h-[22px] px-2 text-[10px]"
+                          onClick={askAiToDiagnose}
+                          data-testid="source-ai-diagnose-btn"
+                        >
+                          <Sparkles size={10.5} />
+                          {tr("交给 AI 诊断修复")}
+                        </Button>
+                      )}
+                    </div>
+                  )}
+                </div>
               </div>
 
               {activeTab === "runner" ? (
-                <div className="flex min-h-0 flex-1 flex-col gap-3 overflow-auto p-3.5">
+                <div className="flex min-w-0 flex-col gap-3">
                   {detail.params_schema?.syntax_error && (
                     <div className="flex items-center gap-2 rounded-md border border-danger/35 bg-danger/10 px-3 py-2 text-[11px] text-danger">
                       <AlertTriangle size={14} className="shrink-0" />
@@ -2040,15 +1971,18 @@ export function SourcesView() {
                     </div>
                   )}
 
+                  <div className="grid min-w-0 grid-cols-1 items-start gap-3 lg:grid-cols-2">
                   {/* System Proxy & Mailbox Runtime Bar (Defaults ON) */}
-                  <div className="rounded-[9px] border border-line bg-bg/60 p-3">
+                  <div className="jh-surface min-w-0 rounded-[11px] p-3">
                     <div className="mb-2 flex flex-wrap items-center gap-2">
-                      <span className="text-[11px] font-semibold text-tx">{tr("系统运行环境（默认启用系统代理与邮箱）")}</span>
-                      <span className="text-[10px] text-tx3">
-                        {tr("自动注入 HTTP(S)_PROXY 与 jinghong_runtime 运行时桥接")}
-                      </span>
+                      <span className="text-[11.5px] font-semibold text-tx">{tr("运行环境")}</span>
+                      <span className="flex-1" />
+                      <span className="text-[10px] text-teal">{tr("隔离")}</span>
                     </div>
-                    <div className="grid grid-cols-1 gap-2.5 md:grid-cols-2">
+                    <p className="mb-2 text-[10px] leading-relaxed text-tx3">
+                      {tr("自动注入 HTTP(S)_PROXY 与 jinghong_runtime 运行环境桥接")}
+                    </p>
+                    <div className="flex flex-col gap-2">
                       {/* System Proxy Toggle */}
                       <div className="flex flex-col gap-1.5 rounded-md border border-line bg-panel/60 px-2.5 py-2">
                         <div className="flex items-center gap-2">
@@ -2208,10 +2142,9 @@ export function SourcesView() {
                   </div>
 
                   {/* Dynamic Discovered Parameters Form */}
-                  <div className="rounded-[9px] border border-line bg-bg/60 p-3">
+                  <div className="jh-surface min-w-0 rounded-[11px] p-3">
                     <div className="mb-2 flex flex-wrap items-center gap-2">
-                      <SlidersHorizontal size={13} className="text-accent" />
-                      <span className="text-[11px] font-semibold text-tx">{tr("脚本运行参数（自动识别）")}</span>
+                      <span className="text-[11.5px] font-semibold text-tx">{tr("运行参数")}</span>
                       <Pill tone="idle">{tr("共 {0} 项", detectedParams.length)}</Pill>
                       <span className="flex-1" />
                       <div className="flex items-center gap-1.5 text-[10.5px] text-tx3">
@@ -2233,7 +2166,7 @@ export function SourcesView() {
                         {tr("未检测到显式 CLI/环境变量参数，可直接点击「一键执行」运行，或在下方高级选项中附加参数。")}
                       </p>
                     ) : (
-                      <div className="grid grid-cols-1 gap-2.5 md:grid-cols-2">
+                      <div className="flex flex-col gap-2">
                         {detectedParams.map((spec) => {
                           const val = paramValues[spec.name];
                           const isSecret = spec.type === "secret";
@@ -2357,7 +2290,7 @@ export function SourcesView() {
                         {tr("高级附加参数（额外 CLI 参数 / 自定义环境变量）")}
                       </button>
                       {showAdvanced && (
-                        <div className="mt-2 grid grid-cols-1 gap-2 md:grid-cols-2">
+                        <div className="mt-2 grid grid-cols-1 gap-2">
                           <label className="flex flex-col gap-1">
                             <span className="text-[10px] text-tx3">{tr("附加命令行参数")}</span>
                             <Input
@@ -2381,16 +2314,17 @@ export function SourcesView() {
                       )}
                     </div>
                   </div>
+                  </div>
 
                   {/* Live Real-Time Log Terminal */}
-                  <div className="flex min-h-[240px] flex-1 flex-col overflow-hidden rounded-[9px] border border-line-strong bg-[#0c0f16] text-[#e5e7eb]">
-                    <div className="flex flex-wrap items-center gap-1.5 border-b border-white/10 bg-white/[0.03] px-3 py-1.5 text-[11px]">
+                  <div className="flex h-[min(460px,55dvh)] min-h-[260px] flex-col overflow-hidden rounded-[10px] border border-[var(--jh-terminal-line)] bg-[var(--jh-terminal-bg)] text-[color:var(--jh-terminal-fg)]">
+                    <div className="flex shrink-0 flex-wrap items-center gap-1.5 border-b border-[var(--jh-terminal-line)] bg-[color:var(--jh-terminal-line)]/40 px-3 py-1.5 text-[11px]">
                       <Terminal size={12} className="shrink-0 text-teal" />
-                      <span className="shrink-0 font-medium text-white/90">{tr("实时执行日志")}</span>
+                      <span className="shrink-0 whitespace-nowrap font-medium text-[color:var(--jh-terminal-fg)]">{tr("实时执行日志")}</span>
                       {currentExec && (
-                        <span className="min-w-0 truncate font-mono text-[10px] text-white/45">{currentExec.id}</span>
+                        <span className="min-w-0 truncate font-mono text-[10px] text-[color:var(--jh-terminal-fg)]/50">{currentExec.id}</span>
                       )}
-                      <div className="ml-1 inline-flex items-center gap-0.5 rounded border border-white/10 bg-black/25 p-0.5 text-[9.5px]">
+                      <div className="ml-1 inline-flex items-center gap-0.5 rounded border border-[var(--jh-terminal-line)] bg-[var(--jh-terminal-bg)] p-0.5 text-[9.5px]">
                         {(["all", "stdout", "stderr", "system"] as const).map((st) => (
                           <button
                             key={st}
@@ -2400,11 +2334,11 @@ export function SourcesView() {
                               "rounded px-1.5 py-0.5 transition-colors",
                               logStreamFilter === st
                                 ? st === "stderr"
-                                  ? "bg-[#fca5a5]/25 text-[#fca5a5]"
+                                  ? "bg-[var(--jh-terminal-err-soft)] text-[var(--jh-terminal-err)]"
                                   : st === "system"
-                                  ? "bg-[#5eead4]/25 text-[#5eead4]"
-                                  : "bg-white/20 text-white"
-                                : "text-white/50 hover:text-white/85"
+                                  ? "bg-[var(--jh-terminal-sys-soft)] text-[var(--jh-terminal-sys)]"
+                                  : "bg-[var(--jh-terminal-line)] text-[var(--jh-terminal-fg)]"
+                                : "text-[color:var(--jh-terminal-fg)]/55 hover:text-[color:var(--jh-terminal-fg)]"
                             )}
                           >
                             {st === "all" ? tr("全部") : st}
@@ -2416,7 +2350,7 @@ export function SourcesView() {
                         onChange={(e) => setLogKeyword(e.target.value)}
                         placeholder={tr("筛选日志…")}
                         aria-label={tr("筛选日志关键字")}
-                        className="h-5 w-[112px] rounded border border-white/10 bg-black/25 px-1.5 font-mono text-[10px] text-white placeholder:text-white/35 outline-none focus:border-accent/60"
+                        className="h-5 w-[112px] rounded border border-[var(--jh-terminal-line)] bg-[var(--jh-terminal-bg)] px-1.5 font-mono text-[10px] text-[color:var(--jh-terminal-fg)] placeholder:text-[color:var(--jh-terminal-fg)]/35 outline-none focus:border-accent/60"
                       />
                       <span className="flex-1" />
                       {!pinnedBottom && (
@@ -2426,7 +2360,7 @@ export function SourcesView() {
                             setPinnedBottom(true);
                             if (terminalRef.current) terminalRef.current.scrollTop = terminalRef.current.scrollHeight;
                           }}
-                          className="inline-flex items-center gap-1 rounded bg-accent/25 px-2 py-0.5 text-[10px] text-accent hover:bg-accent/35"
+                          className="inline-flex items-center gap-1 rounded bg-[var(--jh-terminal-sys-soft)] px-2 py-0.5 text-[10px] font-medium text-[var(--jh-terminal-sys)] hover:bg-[var(--jh-terminal-line)]"
                         >
                           <ArrowDown size={10} />
                           {tr("回到底部")}
@@ -2436,7 +2370,7 @@ export function SourcesView() {
                         type="button"
                         onClick={downloadLogs}
                         disabled={!filteredLogChunks.length}
-                        className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[10px] text-white/65 hover:bg-white/10 hover:text-white disabled:opacity-40"
+                        className="inline-flex items-center gap-1 whitespace-nowrap rounded px-1.5 py-0.5 text-[10px] text-[color:var(--jh-terminal-fg)]/65 hover:bg-[var(--jh-terminal-line)] hover:text-[color:var(--jh-terminal-fg)] disabled:opacity-40"
                       >
                         <Download size={11} />
                         .log
@@ -2445,7 +2379,7 @@ export function SourcesView() {
                         type="button"
                         onClick={() => void copyLogs()}
                         disabled={!logChunks.length}
-                        className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[10px] text-white/65 hover:bg-white/10 hover:text-white disabled:opacity-40"
+                        className="inline-flex items-center gap-1 whitespace-nowrap rounded px-1.5 py-0.5 text-[10px] text-[color:var(--jh-terminal-fg)]/65 hover:bg-[var(--jh-terminal-line)] hover:text-[color:var(--jh-terminal-fg)] disabled:opacity-40"
                       >
                         <Copy size={11} />
                         {tr("复制日志")}
@@ -2467,7 +2401,7 @@ export function SourcesView() {
                           setLogStreamFilter("all");
                         }}
                         disabled={!logChunks.length || isRunning}
-                        className="rounded px-1.5 py-0.5 text-[10px] text-white/65 hover:bg-white/10 hover:text-white disabled:opacity-40"
+                        className="whitespace-nowrap rounded px-1.5 py-0.5 text-[10px] text-[color:var(--jh-terminal-fg)]/65 hover:bg-[var(--jh-terminal-line)] hover:text-[color:var(--jh-terminal-fg)] disabled:opacity-40"
                       >
                         {tr("清空")}
                       </button>
@@ -2541,7 +2475,7 @@ export function SourcesView() {
                 </div>
               ) : (
                 /* Source Code Preview Tab */
-                <div className="flex min-h-0 flex-1 flex-col overflow-hidden p-3.5">
+                <div className="flex min-w-0 flex-col gap-2">
                   <div className="mb-2 flex flex-wrap items-center gap-2">
                     <span className="font-mono text-[11px] text-tx3">
                       {detail.filename} · {detail.code_lines ?? 0} {tr("行")} · {((detail.code_bytes ?? 0) / 1024).toFixed(1)} KB
@@ -2552,7 +2486,7 @@ export function SourcesView() {
                       {copiedCode ? tr("已复制") : tr("复制源码")}
                     </Button>
                   </div>
-                  <div className="min-h-0 flex-1 overflow-auto rounded-[9px] border border-line bg-bg/80 p-1 [&_pre]:m-0 [&_pre]:border-0 [&_pre]:bg-transparent">
+                  <div className="jh-surface max-h-[72vh] min-h-[240px] overflow-auto rounded-[11px] p-1 [&_pre]:m-0 [&_pre]:border-0 [&_pre]:bg-transparent">
                     <Suspense
                       fallback={
                         <pre className="p-2.5 font-mono text-[11.5px] leading-[1.65] text-tx">
@@ -2567,8 +2501,8 @@ export function SourcesView() {
               )}
             </>
           )}
-        </section>
-      </div>
+        </div>
+      </section>
 
       {/* Create / Edit Source Modal */}
       <Dialog

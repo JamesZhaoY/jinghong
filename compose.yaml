@@ -20,6 +20,7 @@ services:
       - ./data/sandbox_root:/sandbox:rw
       - ./data/rea_env:/opt/rea:ro
       - ./data/camoucat_cache:/opt/camoucat-cache:rw
+      - ./data/chrome_cache:/opt/chrome-cache:rw
       - ./data/app_runtime:/opt/jinghong-runtime:ro
     environment:
       DISPLAY: ":99"

@@ -231,8 +231,8 @@ export function HitlCard({
       data-hitl-kind={kind}
       className={
         isAccentCard
-          ? "my-3 overflow-hidden rounded-[10px] border border-accent/35 bg-[linear-gradient(180deg,rgba(126,139,240,.10),rgba(126,139,240,.02))]"
-          : "my-3 overflow-hidden rounded-[10px] border border-amber/32 bg-[linear-gradient(180deg,rgba(227,165,74,.09),rgba(227,165,74,.02))]"
+          ? "my-3 overflow-hidden rounded-[10px] border border-[var(--jh-brand-line)] bg-[linear-gradient(180deg,var(--jh-brand-soft),transparent)]"
+          : "my-3 overflow-hidden rounded-[10px] border border-[var(--jh-amber-line)] bg-[linear-gradient(180deg,var(--jh-amber-soft),transparent)]"
       }
     >
       <div

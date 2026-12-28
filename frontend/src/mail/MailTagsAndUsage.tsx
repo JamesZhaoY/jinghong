@@ -684,6 +684,7 @@ export function SiteUsageDialog({
             <div className="py-6 text-center text-[11px] text-tx3">{tr("正在读取记录…")}</div>
           ) : usages.length === 0 ? (
             <EmptyState
+              icon={Tag}
               title={tr("暂无站点注册占用记录")}
               desc={tr("当通过结构化 site_key 分配此邮箱执行注册或绑定时，系统会自动生成占用记录。")}
             />

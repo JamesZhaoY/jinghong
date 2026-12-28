@@ -1,15 +1,15 @@
 import { tr } from "@/i18n";
 import { views } from "./navigation";
 import { useEffect, useMemo } from "react";
-import { MonitorPlay, PanelRight, Columns2, Command, PanelLeftOpen, Folder } from "lucide-react";
+import { MonitorPlay, PanelLeft, PanelRight, Columns2, Command, PanelLeftOpen, Folder } from "lucide-react";
 import { useUi, MAX_PANES } from "@/stores/ui";
 import { useRuns } from "@/stores/runs";
 import { useEvents } from "@/stores/events";
 import { RunElapsed } from "@/chat/RunElapsed";
 import { toast } from "@/stores/toast";
-import { Pill } from "@/components/ui/primitives";
 import { useMediaQuery } from "./useHotkeysBridge";
 import { useChatProviders } from "@/stores/chatProviders";
+import { useTopbarSlotStore } from "./topbarSlot";
 
 const BROWSER_TOOLS = new Set([
   "browser_open_session",
@@ -57,6 +57,9 @@ export function Topbar() {
   const inspectorOpen = useUi((state) => compact ? state.mobileInspectorOpen : state.inspectorOpen && !state.stageOpen);
   const sidebarOpen = useUi((s) => s.sidebarOpen);
   const toggleSidebar = useUi((s) => s.toggleSidebar);
+  const standalone = useUi((s) => s.standalone);
+  const railOpen = useUi((s) => s.railOpen);
+  const toggleRail = useUi((s) => s.toggleRail);
   const setMobileSidebarOpen = useUi((s) => s.setMobileSidebarOpen);
   const setMobileInspectorOpen = useUi((s) => s.setMobileInspectorOpen);
   const setPaletteOpen = useUi((s) => s.setPaletteOpen);
@@ -77,6 +80,9 @@ export function Topbar() {
   });
 
   const isChat = view === "chat";
+  const ViewIcon = views[view].icon;
+  const slotStatus = useTopbarSlotStore((s) => s.status);
+  const slotActions = useTopbarSlotStore((s) => s.actions);
   const narrow = useMediaQuery("(max-width: 980px)");
   const running = runStatus === "running" || runStatus === "waiting_for_human";
 
@@ -109,7 +115,18 @@ export function Topbar() {
 
   return (
     <>
-      <header className="@container flex h-12 flex-none items-center gap-1.5 border-b border-line bg-panel px-2.5 @[520px]:gap-2 @[520px]:px-3.5">
+      <header className="@container flex h-12 flex-none items-center gap-1.5 border-b border-[var(--jh-line)] bg-[var(--jh-canvas)] px-2.5 @[520px]:gap-2 @[520px]:px-5">
+        {!narrow && !standalone && !railOpen && (
+          <button
+            type="button"
+            aria-label={tr("显示导航栏")}
+            title={tr("显示导航栏")}
+            onClick={toggleRail}
+            className="grid h-[26px] w-[26px] flex-none place-items-center rounded-md text-tx3 hover:bg-accent/10 hover:text-tx"
+          >
+            <PanelLeft size={14} strokeWidth={1.7} />
+          </button>
+        )}
         {isChat && narrow && (
           <button
             type="button"
@@ -136,52 +153,62 @@ export function Topbar() {
         {isChat ? (
           <>
             {activeRunId ? (
-            <span
-                role="status"
-                aria-live="polite"
-                className={`inline-flex h-[23px] flex-none items-center gap-1.5 rounded-md border px-2 text-[10.5px] font-medium ${pulse.cls}`}
-              >
-                <span className="relative flex h-1.5 w-1.5">
-                  <span className="h-1.5 w-1.5 rounded-full bg-current" />
-                  {pulse.animate && (
-                    <span
-                      className="absolute -inset-1 rounded-full border border-current"
-                      style={{
-                        animation: phase === "waiting_for_human" ? "breath 1.5s ease-in-out infinite" : "ring 2.2s ease-out infinite",
-                      }}
-                    />
+              <>
+                <span
+                  role="status"
+                  aria-live="polite"
+                  className={`inline-flex h-[23px] flex-none items-center gap-1.5 rounded-md border px-2 text-[10.5px] font-medium ${pulse.cls}`}
+                >
+                  <span className="relative flex h-1.5 w-1.5">
+                    <span className="h-1.5 w-1.5 rounded-full bg-current" />
+                    {pulse.animate && (
+                      <span
+                        className="absolute -inset-1 rounded-full border border-current"
+                        style={{
+                          animation: phase === "waiting_for_human" ? "breath 1.5s ease-in-out infinite" : "ring 2.2s ease-out infinite",
+                        }}
+                      />
+                    )}
+                  </span>
+                  {phase === "error" && tools > 0 ? tr("已执行 {0} 次 · 中断", tools) : pulse.label}
+                </span>
+
+                <span className="flex min-w-0 flex-1 items-center gap-1.5 @[640px]:max-w-[480px] @[640px]:flex-initial">
+                  {folderName && (
+                    <span title={tr("所属目录：{0}", folderName)} className="hidden min-w-0 max-w-[40%] shrink-0 items-center gap-1 text-[10.5px] text-accent @[440px]:inline-flex">
+                      <Folder size={12} aria-hidden="true" className="shrink-0" />
+                      <span className="truncate">{folderName}</span>
+                    </span>
+                  )}
+                  {folderName && <span aria-hidden="true" className="hidden text-tx3 @[440px]:inline">/</span>}
+                  <span className="min-w-0 truncate text-[12.5px] font-medium">
+                    {run?.title || tr("未命名任务")}
+                  </span>
+                </span>
+                <span className="hidden items-center gap-1.5 whitespace-nowrap text-[10px] text-tx3 @[760px]:flex">
+                  <span className="font-mono">{activeRunId}</span>
+                  <span>·</span>
+                  <span>{tr("{0} 次调用", tools)}</span>
+                  {running && (
+                    <>
+                      <span>·</span>
+                      <RunElapsed runId={activeRunId} />
+                    </>
                   )}
                 </span>
-                {phase === "error" && tools > 0 ? tr("已执行 {0} 次 · 中断", tools) : pulse.label}
-              </span>
+                <span className="hidden flex-1 @[640px]:block" />
+              </>
             ) : (
-              <Pill tone="idle">{tr("待命")}</Pill>
+              <>
+                {folderName && (
+                  <span title={tr("所属目录：{0}", folderName)} className="inline-flex min-w-0 max-w-[220px] items-center gap-1 rounded-md border border-[var(--jh-line)] bg-[var(--jh-elevated)] px-2 py-0.5 text-[10.5px] text-accent">
+                    <Folder size={12} aria-hidden="true" className="shrink-0" />
+                    <span className="truncate">{folderName}</span>
+                  </span>
+                )}
+                <span className="flex-1" />
+              </>
             )}
-
-            <span className="flex min-w-0 flex-1 items-center gap-1.5 @[640px]:max-w-[480px] @[640px]:flex-initial">
-              {folderName && (
-                <span title={tr("所属目录：{0}", folderName)} className="hidden min-w-0 max-w-[40%] shrink-0 items-center gap-1 text-[10.5px] text-accent @[440px]:inline-flex">
-                  <Folder size={12} aria-hidden="true" className="shrink-0" />
-                  <span className="truncate">{folderName}</span>
-                </span>
-              )}
-              {folderName && <span aria-hidden="true" className="hidden text-tx3 @[440px]:inline">/</span>}
-              <span className="min-w-0 truncate text-[12.5px] font-medium">
-                {run?.title || (activeRunId ? tr("未命名任务") : tr("新任务"))}
-              </span>
-            </span>
-            <span className="hidden items-center gap-1.5 whitespace-nowrap text-[10px] text-tx3 @[760px]:flex">
-              {activeRunId && <span className="font-mono">{activeRunId}</span>}
-              {activeRunId && <span>·</span>}
-              <span>{tr("{0} 次调用", tools)}</span>
-              {running && (
-                <>
-                  <span>·</span>
-                  <RunElapsed runId={activeRunId} />
-                </>
-              )}
-            </span>
-            <span className="hidden flex-1 @[640px]:block" />
             <button
               type="button"
               aria-label={tr("内置浏览器")}
@@ -222,21 +249,31 @@ export function Topbar() {
           </>
         ) : (
           <>
-            <span className="text-[12.5px] font-medium">{viewLabel}</span>
-            <span className="flex-1" />
+            <h1 className="sr-only">{viewLabel}</h1>
+            <ViewIcon size={15} strokeWidth={1.7} className="flex-none text-[var(--jh-tx-3)]" />
+            <span className="min-w-0 shrink truncate text-[12.5px] font-medium">{viewLabel}</span>
+            {slotStatus}
+            <span className="min-w-1 flex-1" />
+            {slotActions && (
+              <div className="flex min-w-0 items-center justify-end gap-1.5 overflow-x-auto [scrollbar-width:none] [&::-webkit-scrollbar]:hidden">
+                {slotActions}
+              </div>
+            )}
           </>
         )}
 
-        <button
-          type="button"
-          aria-label={tr("命令面板 ⌘K")}
-          title={tr("命令面板 ⌘K")}
-          onClick={() => setPaletteOpen(true)}
-          className={`inline-flex h-[26px] flex-none items-center justify-center gap-1.5 rounded-md text-tx3 hover:bg-accent/10 hover:text-tx ${isChat ? "w-[26px]" : "border border-line-strong bg-panel2 px-2"}`}
-        >
-          <Command size={14} strokeWidth={1.7} />
-          {!isChat && <kbd className="text-[10px]">⌘K</kbd>}
-        </button>
+        {(isChat || narrow || !railOpen || standalone) && (
+          <button
+            type="button"
+            aria-label={tr("命令面板 ⌘K")}
+            title={tr("命令面板 ⌘K")}
+            onClick={() => setPaletteOpen(true)}
+            className={`inline-flex h-[26px] flex-none items-center justify-center gap-1.5 rounded-[7px] text-[var(--jh-tx-3)] hover:bg-[var(--jh-hover)] hover:text-[var(--jh-tx-1)] ${isChat ? "w-[26px]" : "border border-[var(--jh-line-strong)] bg-[var(--jh-elevated)] px-2"}`}
+          >
+            <Command size={14} strokeWidth={1.7} />
+            {!isChat && <kbd className="hidden text-[10px] sm:inline">⌘K</kbd>}
+          </button>
+        )}
       </header>
     </>
   );

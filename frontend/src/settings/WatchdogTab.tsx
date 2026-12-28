@@ -1,7 +1,8 @@
 import { tr } from "@/i18n";
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { Lock, RefreshCw, Search, Shield, ShieldAlert, ShieldCheck, X } from "lucide-react";
 import { Button, EmptyState, IconButton, Input, Panel, Pill, Select, Switch } from "@/components/ui/primitives";
+import { PaginationBar } from "@/components/ui/PaginationBar";
 import { useConfirm } from "@/components/ui/Dialog";
 import { toast } from "@/stores/toast";
 import {
@@ -131,6 +132,8 @@ export function WatchdogTab() {
   const [query, setQuery] = useState("");
   const [offset, setOffset] = useState(0);
   const { confirm, confirmNode } = useConfirm();
+  const ledgerAbortRef = useRef<AbortController | null>(null);
+  const ledgerSeqRef = useRef(0);
 
   const refreshStatus = useCallback(async () => {
     setLoadingStatus(true);
@@ -146,6 +149,10 @@ export function WatchdogTab() {
   }, []);
 
   const refreshLedger = useCallback(async () => {
+    ledgerAbortRef.current?.abort();
+    const controller = new AbortController();
+    ledgerAbortRef.current = controller;
+    const seq = ++ledgerSeqRef.current;
     setLoadingLedger(true);
     setLedgerError("");
     try {
@@ -155,13 +162,27 @@ export function WatchdogTab() {
         q: query,
         limit: PAGE_SIZE,
         offset,
+        signal: controller.signal,
       });
-      setEvents(Array.isArray(data.events) ? data.events : []);
-      setTotal(Number(data.total || 0));
+      if (seq !== ledgerSeqRef.current) return;
+      const nextEvents = Array.isArray(data.events) ? data.events : [];
+      const rawTotal = Number(data.total || 0);
+      const nextTotal = Number.isFinite(rawTotal) && rawTotal > 0 ? Math.floor(rawTotal) : 0;
+      if (offset > 0 && nextEvents.length === 0) {
+        const clampedOffset = nextTotal > 0 ? Math.max(0, Math.floor((nextTotal - 1) / PAGE_SIZE) * PAGE_SIZE) : 0;
+        if (clampedOffset < offset) {
+          setOffset(clampedOffset);
+          return;
+        }
+      }
+      setEvents(nextEvents);
+      setTotal(nextTotal);
     } catch (err) {
+      if (controller.signal.aborted || (err instanceof DOMException && err.name === "AbortError")) return;
+      if (seq !== ledgerSeqRef.current) return;
       setLedgerError(err instanceof Error ? err.message : tr("读取看门狗账本失败"));
     } finally {
-      setLoadingLedger(false);
+      if (seq === ledgerSeqRef.current) setLoadingLedger(false);
     }
   }, [direction, actionFilter, query, offset]);
 
@@ -171,6 +192,7 @@ export function WatchdogTab() {
 
   useEffect(() => {
     void refreshLedger();
+    return () => ledgerAbortRef.current?.abort();
   }, [refreshLedger]);
 
   async function applyPatch(patch: Partial<WatchdogConfigState>) {
@@ -488,12 +510,13 @@ export function WatchdogTab() {
           ) : loadingLedger && events.length === 0 ? (
             <div className="py-6 text-center text-[11px] text-tx3">{tr("正在加载事件账本…")}</div>
           ) : events.length === 0 ? (
-            <EmptyState title={tr("暂无看门狗事件")} desc={tr("账本仅记录脱敏后的规则编号、动作、目标与摘要哈希，不存储任何明文密钥。")} />
+            <EmptyState icon={Shield} title={tr("暂无看门狗事件")} desc={tr("账本仅记录脱敏后的规则编号、动作、目标与摘要哈希，不存储任何明文密钥。")} />
           ) : (
-            <div className="overflow-x-auto rounded-lg border border-line">
+            <div className="jh-surface overflow-hidden rounded-[11px]">
+              <div className="overflow-x-auto">
               <table className="w-full min-w-[680px] border-collapse text-left text-[11px]">
-                <thead className="border-b border-line bg-bg/70 text-[10px] text-tx3">
-                  <tr>
+                <thead className="border-b border-[var(--jh-line)] bg-[var(--jh-sidebar)] text-[10px] text-tx3">
+                  <tr className="whitespace-nowrap">
                     <th className="px-2.5 py-1.5 font-medium">{tr("时间")}</th>
                     <th className="px-2.5 py-1.5 font-medium">{tr("方向")}</th>
                     <th className="px-2.5 py-1.5 font-medium">{tr("动作")}</th>
@@ -526,24 +549,14 @@ export function WatchdogTab() {
                   ))}
                 </tbody>
               </table>
-            </div>
-          )}
-
-          {total > PAGE_SIZE && (
-            <div className="flex items-center justify-end gap-2 text-[11px] text-tx3">
-              <Button size="sm" disabled={offset === 0 || loadingLedger} onClick={() => setOffset(Math.max(0, offset - PAGE_SIZE))}>
-                {tr("上一页")}
-              </Button>
-              <span className="font-mono text-[10.5px]">
-                {Math.floor(offset / PAGE_SIZE) + 1} / {Math.max(1, Math.ceil(total / PAGE_SIZE))}
-              </span>
-              <Button
-                size="sm"
-                disabled={offset + PAGE_SIZE >= total || loadingLedger}
-                onClick={() => setOffset(offset + PAGE_SIZE)}
-              >
-                {tr("下一页")}
-              </Button>
+              </div>
+              <PaginationBar
+                page={Math.floor(offset / PAGE_SIZE) + 1}
+                pageSize={PAGE_SIZE}
+                total={total}
+                disabled={loadingLedger}
+                onPageChange={(nextPage) => setOffset(Math.max(0, nextPage - 1) * PAGE_SIZE)}
+              />
             </div>
           )}
         </div>

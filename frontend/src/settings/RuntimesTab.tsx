@@ -17,6 +17,7 @@ import {
 } from "lucide-react";
 import { Button, Pill } from "@/components/ui/primitives";
 import { useConfirm } from "@/components/ui/Dialog";
+import { useSystemStatusStore } from "@/stores/systemStatus";
 import { useUpdate } from "@/stores/update";
 import { toast } from "@/stores/toast";
 import { copyText, fmtRelative } from "@/lib/format";
@@ -27,6 +28,10 @@ import {
   applyUpdate,
   camoucatAction,
   camoucatStatus,
+  chromeAction,
+  chromeStatus,
+  loadSystemSettings,
+  saveSystemSettings,
   changelog,
   checkAllUpdates,
   reaAction,
@@ -43,8 +48,38 @@ import {
   type RuntimeStatus,
 } from "./settingsApi";
 
+export function needsRuntimeAutoCheck(res: {
+  a?: { last_checked_at?: number } | null;
+  c?: { last_checked_at?: number } | null;
+  ch?: { last_checked_at?: number } | null;
+  r?: { last_checked_at?: number } | null;
+}): boolean {
+  return Boolean(
+    (res.a && !res.a.last_checked_at) ||
+      (res.c && !res.c.last_checked_at) ||
+      (res.ch && !res.ch.last_checked_at) ||
+      (res.r && !res.r.last_checked_at)
+  );
+}
+
+export function evaluateDefaultEngineSwitch(
+  target: "chrome" | "firefox",
+  current: "chrome" | "firefox",
+  runtimes: {
+    cf?: { installed?: boolean; running?: boolean; mode?: string } | null;
+    chromeRt?: { installed?: boolean; running?: boolean; mode?: string } | null;
+  }
+): "noop" | "switch" | "installing" | "need_install" | "unavailable" {
+  if (target === current) return "noop";
+  const targetRt = target === "chrome" ? runtimes.chromeRt : runtimes.cf;
+  if (!targetRt) return "unavailable";
+  if (targetRt.running && (!targetRt.installed || targetRt.mode === "install")) return "installing";
+  if (targetRt.installed) return "switch";
+  return "need_install";
+}
+
 type LogTab = "changelog" | "exec";
-type LogSource = "app" | "camoucat" | "rea" | "rea_tools";
+type LogSource = "app" | "camoucat" | "chrome" | "rea" | "rea_tools";
 
 function RuntimeCard({
   title,
@@ -68,13 +103,19 @@ function RuntimeCard({
   const installed = Boolean(status?.installed);
   const running = Boolean(status?.running);
   const updateAvailable = Boolean(installed && status?.update_available);
+  const runningLabel = (() => {
+    if (!running) return "";
+    if (status?.phase === "verifying") return tr("自检中");
+    if (status?.mode === "update" || installed) return tr("更新中");
+    return tr("安装中");
+  })();
 
   return (
-    <section className="flex flex-col rounded-[9px] border border-line bg-panel px-3 py-2.5">
+    <section className="jh-surface flex flex-col rounded-[11px] px-3.5 py-3">
       <header className="flex items-center gap-2">
         <h3 className="flex-1 text-[12px] font-semibold">{title}</h3>
         {running ? (
-          <Pill tone="warn">{status?.phase || tr("处理中")}</Pill>
+          <Pill tone="warn">{runningLabel}</Pill>
         ) : (
           <>
             <Pill tone={installed ? "ok" : "err"}>{installed ? tr("已安装") : tr("未安装")}</Pill>
@@ -90,16 +131,20 @@ function RuntimeCard({
           </>
         )}
       </header>
-      <p className="mt-1 text-[10.5px] leading-relaxed text-tx3">
+      <p className="mt-1 font-mono text-[10.5px] leading-relaxed tabular-nums text-tx3">
         {loading
           ? tr("正在读取状态…")
           : status
-            ? tr(
-                "版本 {0}{1}{2}",
-                status.version || "—",
-                status.latest_version && (!installed || updateAvailable) ? tr(" · 最新 {0}", status.latest_version) : "",
-                updateAvailable ? tr(" · 有可用更新") : ""
-              )
+            ? running && status.installing_version
+              ? status.version && status.version !== status.installing_version
+                ? tr("版本 {0} → {1}", status.version, status.installing_version)
+                : tr("正在安装 {0}", status.installing_version)
+              : tr(
+                  "版本 {0}{1}{2}",
+                  status.version || "—",
+                  status.latest_version && (!installed || updateAvailable) ? tr(" · 最新 {0}", status.latest_version) : "",
+                  updateAvailable ? tr(" · 有可用更新") : ""
+                )
             : tr("状态不可用")}
       </p>
       {running && (
@@ -147,6 +192,9 @@ function normVer(v: string | undefined) {
 export function RuntimesTab() {
   const [app, setApp] = useState<AppVersionPayload | null>(null);
   const [cf, setCf] = useState<RuntimeStatus | null>(null);
+  const [chromeRt, setChromeRt] = useState<RuntimeStatus | null>(null);
+  const [defaultEngine, setDefaultEngine] = useState<"chrome" | "firefox">("firefox");
+  const [defaultChromeOs, setDefaultChromeOs] = useState<"windows" | "linux" | "macos">("windows");
   const [rea, setRea] = useState<RuntimeStatus | null>(null);
   const [reaTools, setReaTools] = useState<ReaToolsStatus | null>(null);
   const [reaLogLines, setReaLogLines] = useState<string[]>([]);
@@ -166,20 +214,33 @@ export function RuntimesTab() {
   const syncShared = useUpdate((s) => s.sync);
   const autoCheckedRef = useRef(false);
   const logSectionRef = useRef<HTMLElement | null>(null);
+  const settingsWriteGenRef = useRef(0);
 
   const load = useCallback(async () => {
+    const readGen = settingsWriteGenRef.current;
     try {
-      const [a, c, r, rt] = await Promise.all([
+      const [a, c, r, rt, ch, sysSt] = await Promise.all([
         appVersion().catch(() => null),
         camoucatStatus().catch(() => null),
         reaStatus().catch(() => null),
         reaToolsStatus().catch(() => null),
+        chromeStatus().catch(() => null),
+        loadSystemSettings().catch(() => null),
       ]);
-      setApp(a);
-      setCf(c);
-      setRea(r);
+      if (a !== null) setApp(a);
+      if (c !== null) setCf(c);
+      if (r !== null) setRea(r);
+      if (ch !== null) setChromeRt(ch);
+      if (readGen === settingsWriteGenRef.current) {
+        if (sysSt?.default_browser_engine === "chrome" || sysSt?.default_browser_engine === "firefox") {
+          setDefaultEngine(sysSt.default_browser_engine);
+        }
+        if (sysSt?.default_chrome_os === "windows" || sysSt?.default_chrome_os === "linux" || sysSt?.default_chrome_os === "macos") {
+          setDefaultChromeOs(sysSt.default_chrome_os);
+        }
+      }
       if (rt) setReaTools(rt);
-      return { a, c, r, rt };
+      return { a, c, ch, r, rt };
     } finally {
       setLoading(false);
     }
@@ -205,21 +266,26 @@ export function RuntimesTab() {
     }
   }, []);
 
-  const anyRunning = Boolean(app?.running || cf?.running || rea?.running || reaTools?.running);
+  const anyRunning = Boolean(app?.running || cf?.running || chromeRt?.running || rea?.running || reaTools?.running);
+  const prevAnyRunningRef = useRef(false);
+
+  useEffect(() => {
+    if (prevAnyRunningRef.current && !anyRunning) {
+      void useSystemStatusStore.getState().refreshStatus();
+    }
+    prevAnyRunningRef.current = anyRunning;
+  }, [anyRunning]);
 
   useEffect(() => {
     void load().then((res) => {
       if (autoCheckedRef.current || !res) return;
-      const needsCheck =
-        (res.a && !res.a.last_checked_at) ||
-        (res.c && !res.c.last_checked_at) ||
-        (res.r && !res.r.last_checked_at);
-      if (needsCheck) {
+      if (needsRuntimeAutoCheck(res)) {
         autoCheckedRef.current = true;
         void checkAllUpdates()
           .then((all) => {
             setApp(all.app);
             setCf(all.camoucat);
+            if (all.chrome) setChromeRt(all.chrome);
             setRea(all.rea);
             syncShared(
               String(all.app.latest_version ?? ""),
@@ -278,6 +344,7 @@ export function RuntimesTab() {
       const res = await checkAllUpdates();
       setApp(res.app);
       setCf(res.camoucat);
+      if (res.chrome) setChromeRt(res.chrome);
       setRea(res.rea);
       syncShared(
         String(res.app.latest_version ?? ""),
@@ -288,6 +355,9 @@ export function RuntimesTab() {
       if (res.app.update_available && res.app.latest_version) updates.push(`jinghong v${normVer(res.app.latest_version)}`);
       if (res.camoucat.installed && res.camoucat.update_available && res.camoucat.latest_version) {
         updates.push(`Camoucat ${res.camoucat.latest_version}`);
+      }
+      if (res.chrome?.installed && res.chrome?.update_available && res.chrome?.latest_version) {
+        updates.push(`Chrome ${res.chrome.latest_version}`);
       }
       if (res.rea.installed && res.rea.update_available && res.rea.latest_version) {
         updates.push(`REA ${res.rea.latest_version}`);
@@ -342,11 +412,11 @@ export function RuntimesTab() {
     }
   }
 
-  async function runRuntime(kind: "camoucat" | "rea", action: "install" | "repair") {
+  async function runRuntime(kind: "camoucat" | "chrome" | "rea", action: "install" | "repair") {
     setBusy(`${kind}:${action}`);
     void openExecLog(kind);
     try {
-      const cur = kind === "camoucat" ? cf : rea;
+      const cur = kind === "camoucat" ? cf : kind === "chrome" ? chromeRt : rea;
       const installPayload =
         action === "install" && cur?.installed && cur?.update_available && cur?.latest_version
           ? { version: cur.latest_version, mode: "update" }
@@ -354,7 +424,9 @@ export function RuntimesTab() {
       const res =
         kind === "camoucat"
           ? await camoucatAction(action, installPayload)
-          : await reaAction(action, installPayload);
+          : kind === "chrome"
+            ? await chromeAction(action, installPayload)
+            : await reaAction(action, installPayload);
       toast(res.message || (action === "install" ? tr("已开始安装/更新") : tr("已开始修复")));
       await load();
       if (kind === "rea") {
@@ -440,16 +512,19 @@ export function RuntimesTab() {
   const appRunning = Boolean(app?.running);
   const appLogs = app?.log ?? [];
   const cfLogs = cf?.log ?? [];
+  const chromeLogs = chromeRt?.log ?? [];
   const reaLogs = rea?.log?.length ? rea.log : reaLogLines;
   const reaToolsLogs = reaTools?.log ?? [];
-  const totalExecLogs = appLogs.length + cfLogs.length + reaLogs.length + reaToolsLogs.length;
+  const totalExecLogs = appLogs.length + cfLogs.length + chromeLogs.length + reaLogs.length + reaToolsLogs.length;
 
   const activeExecLines =
     logSource === "app"
       ? appLogs
       : logSource === "camoucat"
         ? cfLogs
-        : logSource === "rea_tools"
+        : logSource === "chrome"
+          ? chromeLogs
+          : logSource === "rea_tools"
           ? reaToolsLogs
           : reaLogs;
   const activeExecEmpty =
@@ -461,7 +536,7 @@ export function RuntimesTab() {
   return (
     <div className="flex flex-col gap-2.5">
       {/* 上半区：组件与版本状态卡片 */}
-      <section className="rounded-[9px] border border-line bg-panel px-3 py-2.5">
+      <section className="jh-surface rounded-[11px] px-3.5 py-3">
         <header className="flex flex-wrap items-center gap-2">
           <h3 className="flex-1 text-[12px] font-semibold">{tr("版本与环境")}</h3>
           {appRunning ? (
@@ -588,9 +663,9 @@ export function RuntimesTab() {
         )}
       </section>
 
-      <div className="grid items-stretch gap-2.5 lg:grid-cols-2">
+      <div className="grid items-stretch gap-2.5 lg:grid-cols-3">
         <RuntimeCard
-          title="Camoucat"
+          title="Camoucat (Firefox)"
           status={cf}
           loading={loading}
           onInstall={() => void runRuntime("camoucat", "install")}
@@ -598,6 +673,16 @@ export function RuntimesTab() {
           onLog={() => void openExecLog("camoucat")}
           logCount={cfLogs.length}
           logActive={logTab === "exec" && logSource === "camoucat"}
+        />
+        <RuntimeCard
+          title={bilingual("Chrome 159 + Patchright", "Chrome 159 + Patchright")}
+          status={chromeRt}
+          loading={loading}
+          onInstall={() => void runRuntime("chrome", "install")}
+          onRepair={() => void runRuntime("chrome", "repair")}
+          onLog={() => void openExecLog("chrome")}
+          logCount={chromeLogs.length}
+          logActive={logTab === "exec" && logSource === "chrome"}
         />
         <RuntimeCard
           title="REA"
@@ -611,7 +696,163 @@ export function RuntimesTab() {
         />
       </div>
 
-      <section className="flex flex-col rounded-[9px] border border-line bg-panel px-3 py-2.5">
+      <section className="jh-surface flex flex-col gap-3 rounded-[11px] px-3.5 py-3">
+        <div className="flex flex-wrap items-center gap-3">
+          <div className="min-w-[220px] flex-1">
+            <h3 className="text-[12px] font-semibold">{bilingual("默认浏览器引擎", "Default browser engine")}</h3>
+            <p className="mt-1 text-[10.5px] leading-relaxed text-tx3">
+              {bilingual(
+                "执行任务未单独指定引擎时使用该默认值；也可以在输入框「任务设置」或手动启动浏览器时临时指定 Chrome 或 Firefox。",
+                "Used when a task does not specify an engine. You can also pick Chrome or Firefox per task in Task settings."
+              )}
+            </p>
+          </div>
+          <div className="flex items-center gap-1 rounded-lg border border-line bg-bg p-1">
+            {(["firefox", "chrome"] as const).map((eng) => {
+              const rt = eng === "chrome" ? chromeRt : cf;
+              const isSelected = defaultEngine === eng;
+              const statusKnown = !loading && Boolean(rt);
+              const isInstalled = Boolean(rt?.installed);
+              const isRunning = Boolean(rt?.running);
+              const isFirstInstalling = isRunning && (!isInstalled || rt?.mode === "install");
+              const isReadyToSwitch = isInstalled && !isFirstInstalling;
+              const label = eng === "chrome" ? "Chrome + Patchright" : "Firefox (Camoucat)";
+              return (
+                <button
+                  key={eng}
+                  type="button"
+                  disabled={busy === "default_engine" || loading}
+                  aria-pressed={isSelected}
+                  title={
+                    statusKnown && !isReadyToSwitch && !isSelected
+                      ? isFirstInstalling
+                        ? bilingual(`${label} 正在安装中，完成后可切换`, `${label} is installing; switch once complete`)
+                        : bilingual(`${label} 尚未安装，点击可确认并开始安装`, `${label} is not installed; click to install first`)
+                      : undefined
+                  }
+                  onClick={async () => {
+                    const action = evaluateDefaultEngineSwitch(eng, defaultEngine, { cf, chromeRt });
+                    if (action === "noop") return;
+                    if (action === "unavailable") {
+                      toast(
+                        bilingual(
+                          `暂无法确认 ${label} 安装状态，请稍后刷新重试`,
+                          `Unable to verify ${label} installation status; please refresh and retry`
+                        ),
+                        true
+                      );
+                      return;
+                    }
+                    if (action === "installing") {
+                      toast(
+                        bilingual(
+                          `${label} 正在安装中，请等待安装完成后再切换为默认引擎`,
+                          `${label} is installing; please switch after installation finishes`
+                        ),
+                        true
+                      );
+                      return;
+                    }
+                    if (action === "need_install") {
+                      const ok = await confirm({
+                        title: bilingual(`${label} 尚未安装`, `${label} is not installed`),
+                        text: bilingual(
+                          `切换默认引擎前需先安装 ${label}，避免系统浏览器状态变为未就绪。是否立即开始安装？`,
+                          `${label} must be installed before setting it as default so tasks do not fail. Install it now?`
+                        ),
+                        okText: tr("开始安装"),
+                        tone: "primary",
+                      });
+                      if (ok) {
+                        void runRuntime(eng === "chrome" ? "chrome" : "camoucat", "install");
+                      }
+                      return;
+                    }
+                    const prev = defaultEngine;
+                    settingsWriteGenRef.current += 1;
+                    setDefaultEngine(eng);
+                    setBusy("default_engine");
+                    try {
+                      await saveSystemSettings({ default_browser_engine: eng });
+                      void useSystemStatusStore.getState().refreshStatus();
+                      toast(
+                        eng === "chrome"
+                          ? bilingual("默认引擎已切换为 Chrome", "Default engine switched to Chrome")
+                          : bilingual("默认引擎已切换为 Firefox", "Default engine switched to Firefox")
+                      );
+                    } catch (err) {
+                      setDefaultEngine(prev);
+                      toast(err instanceof Error ? err.message : tr("保存失败"), true);
+                    } finally {
+                      setBusy("");
+                    }
+                  }}
+                  className={
+                    "inline-flex items-center gap-1.5 whitespace-nowrap rounded-md px-3 py-1 text-[11px] font-medium transition-colors " +
+                    (isSelected
+                      ? "bg-accent/15 text-accent"
+                      : !statusKnown || isReadyToSwitch
+                        ? "text-tx3 hover:text-tx"
+                        : "text-tx3/70 hover:text-tx2")
+                  }
+                >
+                  <span>{label}</span>
+                  {statusKnown && !isReadyToSwitch && !isSelected && (
+                    <span className="rounded border border-line px-1 py-px text-[9px] text-tx3">
+                      {isFirstInstalling ? tr("安装中") : tr("未安装")}
+                    </span>
+                  )}
+                </button>
+              );
+            })}
+          </div>
+        </div>
+
+        <div className="flex flex-wrap items-center gap-3 border-t border-line pt-3">
+          <div className="min-w-[220px] flex-1">
+            <h3 className="text-[12px] font-semibold">{bilingual("Chrome 默认指纹系统", "Chrome default OS fingerprint")}</h3>
+            <p className="mt-1 text-[10.5px] leading-relaxed text-tx3">
+              {bilingual(
+                "默认模拟 Windows（对齐 UA、Client Hints、navigator.platform 并复用原生 Windows 字体）；Linux x86_64 具有最高跨层一致性，可在「任务设置」中按单次任务覆盖。",
+                "Defaults to Windows (aligned UA, Client Hints, navigator.platform & bundled Windows fonts). Linux x86_64 offers the highest internal consistency; overridable per task in Task settings."
+              )}
+            </p>
+          </div>
+          <div className="flex items-center gap-1 rounded-lg border border-line bg-bg p-1">
+            {([
+              ["windows", "Windows"],
+              ["linux", "Linux x86_64"],
+              ["macos", "macOS"],
+            ] as const).map(([osKey, label]) => (
+              <button
+                key={osKey}
+                type="button"
+                disabled={busy === "default_chrome_os"}
+                onClick={async () => {
+                  const prev = defaultChromeOs;
+                  settingsWriteGenRef.current += 1;
+                  setDefaultChromeOs(osKey);
+                  setBusy("default_chrome_os");
+                  try {
+                    await saveSystemSettings({ default_chrome_os: osKey });
+                    toast(bilingual(`Chrome 默认指纹系统已切换为 ${label}`, `Chrome default OS switched to ${label}`));
+                  } catch (err) {
+                    setDefaultChromeOs(prev);
+                    toast(err instanceof Error ? err.message : tr("保存失败"), true);
+                  } finally {
+                    setBusy("");
+                  }
+                }}
+                className={"whitespace-nowrap rounded-md px-3 py-1 text-[11px] font-medium transition-colors " + (defaultChromeOs === osKey ? "bg-accent/15 text-accent" : "text-tx3 hover:text-tx")}
+              >
+                {label}
+              </button>
+            ))}
+          </div>
+        </div>
+      </section>
+
+      <section className="jh-surface flex flex-col rounded-[11px] px-3.5 py-3">
         <header className="flex items-center gap-2">
           <h3 className="flex-1 text-[12px] font-semibold">{tr("REA 扩展分析工具")}</h3>
           {reaTools?.running ? (
@@ -745,7 +986,7 @@ export function RuntimesTab() {
         </div>
       </section>
 
-      {busy === "camoucat:repair" || busy === "rea:repair" ? (
+      {busy === "camoucat:repair" || busy === "chrome:repair" || busy === "rea:repair" ? (
         <p className="flex items-center gap-1.5 text-[10px] text-tx3">
           <Stethoscope size={12} strokeWidth={1.7} />
           {tr("正在修复运行环境，页面会自动刷新状态。")}
@@ -753,7 +994,7 @@ export function RuntimesTab() {
       ) : null}
 
       {/* 下半区：统一日志面板（版本更新日志 + 执行日志） */}
-      <section ref={logSectionRef} className="rounded-[9px] border border-line bg-panel px-3 py-2.5">
+      <section ref={logSectionRef} className="jh-surface rounded-[11px] px-3.5 py-3">
         <header className="flex flex-wrap items-center justify-between gap-2">
           <div role="tablist" aria-label={tr("日志")} className="inline-flex items-center gap-1 rounded-[7px] border border-line bg-bg/70 p-0.5">
             <button
@@ -804,6 +1045,7 @@ export function RuntimesTab() {
                 [
                   { id: "app", label: "jinghong", count: appLogs.length, running: appRunning },
                   { id: "camoucat", label: "Camoucat", count: cfLogs.length, running: Boolean(cf?.running) },
+                  { id: "chrome", label: "Chrome", count: chromeLogs.length, running: Boolean(chromeRt?.running) },
                   { id: "rea", label: "REA", count: reaLogs.length, running: Boolean(rea?.running) },
                   { id: "rea_tools", label: tr("REA 扩展"), count: reaToolsLogs.length, running: Boolean(reaTools?.running) },
                 ] as const

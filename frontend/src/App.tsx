@@ -2,7 +2,8 @@ import { tr } from "@/i18n";
 import { useLocale } from "@/i18n/locale";
 import { Component, type ReactNode, Suspense, useEffect } from "react";
 import { lazyRetry } from "@/lib/lazyRetry";
-import { useMediaQuery } from "@/shell/useHotkeys";
+import { useGlobalHotkeys, useMediaQuery } from "@/shell/useHotkeys";
+import { usePendingProposals, useSystemStatus } from "@/shell/useSystemStatus";
 import { Rail } from "@/shell/Rail";
 import { SessionSidebar } from "@/shell/SessionSidebar";
 import { Topbar } from "@/shell/Topbar";
@@ -10,6 +11,7 @@ import { Toast } from "@/components/Toast";
 import { Button } from "@/components/ui/primitives";
 import { toast } from "@/stores/toast";
 import { useUi } from "@/stores/ui";
+import { useUpdate } from "@/stores/update";
 import { ChatView } from "@/chat/ChatView";
 
 const HomeView = lazyRetry(() => import("@/home/HomeView").then((m) => ({ default: m.HomeView })));
@@ -68,9 +70,19 @@ class LazyErrorBoundary extends Component<
 
 export function App() {
   useLocale();
+  // Keep global shortcuts, system status polling, proposal count polling, and update checks active
+  // even when <Rail /> is hidden (railOpen = false) or in ?standalone=1 mode.
+  useGlobalHotkeys();
+  usePendingProposals();
+  useSystemStatus();
+  useEffect(() => {
+    void useUpdate.getState().checkIfStale();
+  }, []);
+
   const view = useUi((s) => s.view);
   const standalone = useUi((s) => s.standalone);
   const sidebarOpen = useUi((s) => s.sidebarOpen);
+  const railOpen = useUi((s) => s.railOpen);
   const mobileSidebarOpen = useUi((s) => s.mobileSidebarOpen);
   const setMobileSidebarOpen = useUi((s) => s.setMobileSidebarOpen);
   const mobileInspectorOpen = useUi((s) => s.mobileInspectorOpen);
@@ -91,10 +103,10 @@ export function App() {
     if (narrow && useUi.getState().findPane !== "main") useUi.getState().setFindPane("");
   }, [narrow, compact, setMobileSidebarOpen, setMobileInspectorOpen]);
 
-  const showRail = !narrow && !standalone;
+  const showRail = !narrow && !standalone && railOpen;
   const showSidebar = view === "chat" && sidebarOpen && !stageOpen && !narrow;
   const showInspector = view === "chat" && inspectorOpen && !stageOpen && !compact;
-  const railOffset = showRail ? 56 : 0;
+  const railOffset = showRail ? 54 : 0;
   const stageColumnWidth = `clamp(340px, ${(stageWidthRatio * 100).toFixed(1)}vw, max(340px, calc(100vw - ${railOffset}px - 440px)))`;
 
   return (
@@ -106,7 +118,7 @@ export function App() {
         ["--stage-w" as string]: stageColumnWidth,
         gridTemplateColumns: narrow
           ? "minmax(0,1fr)"
-          : [showRail ? "56px" : null, showSidebar ? "var(--sidebar-w)" : null, "minmax(0,1fr)", showInspector ? "316px" : null, stageOpen ? "var(--stage-w)" : null]
+          : [showRail ? "54px" : null, showSidebar ? "var(--sidebar-w)" : null, "minmax(0,1fr)", showInspector ? "316px" : null, stageOpen ? "var(--stage-w)" : null]
               .filter(Boolean)
               .join(" "),
         gridTemplateRows: narrow ? "minmax(0,1fr) calc(58px + env(safe-area-inset-bottom))" : "minmax(0,1fr)",
@@ -127,7 +139,7 @@ export function App() {
           </div>
         </>
       )}
-      <main className="flex min-h-0 min-w-0 flex-col bg-bg">
+      <main className="flex min-h-0 min-w-0 flex-col bg-[var(--jh-canvas)]">
         <Topbar />
         <LazyErrorBoundary resetKey={view}>
           <Suspense fallback={<div className="grid flex-1 place-items-center text-[11px] text-tx3">{tr("正在加载视图…")}</div>}>

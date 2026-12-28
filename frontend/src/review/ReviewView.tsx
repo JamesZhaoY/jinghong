@@ -1,9 +1,10 @@
 import { tr } from "@/i18n";
-import { getLocale, useLocale } from "@/i18n/locale";
+import { bilingual, getLocale, useLocaleKey } from "@/i18n/locale";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   AlertTriangle,
   Check,
+  CircleCheck,
   Code2,
   CreditCard,
   ExternalLink,
@@ -24,10 +25,11 @@ import { useEvents } from "@/stores/events";
 import { useUi } from "@/stores/ui";
 import { Button, Checkbox, EmptyState, IconButton, Input, Pill, Segment, Select, Switch, Textarea } from "@/components/ui/primitives";
 import { Dialog } from "@/components/ui/Dialog";
-import { RevealCountdown, SecretCell, useSecretReveal } from "@/components/SecretReveal";
+import { RevealCountdown, useSecretReveal } from "@/components/SecretReveal";
 import { TextDiffView } from "@/components/TextDiffView";
 import { DocMarkdown } from "@/docs/DocMarkdown";
 import { cn } from "@/components/ui/cn";
+import { useTopbarSlot } from "@/shell/topbarSlot";
 
 interface ProposalBaseline {
   kind: "document" | "source_code";
@@ -251,7 +253,7 @@ function computeThreeWayDraft(
 }
 
 export function ReviewView() {
-  useLocale();
+  const localeKey = useLocaleKey();
   const [items, setItems] = useState<ProposalRow[]>([]);
   const [selectedId, setSelectedId] = useState("");
   const [loading, setLoading] = useState(true);
@@ -840,86 +842,95 @@ export function ReviewView() {
     }
   };
 
+  const topbarStatus = useMemo(
+    () =>
+      items.length > 0 ? (
+        <Pill tone="warn" className="font-mono tabular-nums">
+          {items.length}
+        </Pill>
+      ) : null,
+    [items.length]
+  );
+  const topbarActions = useMemo(
+    () => (
+      <IconButton label={tr("刷新待审核列表")} onClick={load}>
+        <RefreshCw size={14} strokeWidth={1.7} className={loading ? "animate-spin" : undefined} />
+      </IconButton>
+    ),
+    [load, loading, localeKey]
+  );
+  const topbarSlot = useMemo(
+    () => ({ status: topbarStatus, actions: topbarActions }),
+    [topbarStatus, topbarActions]
+  );
+  useTopbarSlot(topbarSlot);
+
   return (
-    <div className="mx-auto flex min-h-0 w-full max-w-[1120px] flex-1 flex-col gap-3 overflow-hidden p-5 max-[980px]:overflow-y-auto max-[720px]:p-3">
-      <div className="flex flex-wrap items-end gap-2.5">
-        <div className="min-w-0">
-          <h2 className="text-[17px] font-semibold tracking-[-.01em]">{tr("待审核")}</h2>
-          <p className="mt-0.5 text-[11px] text-tx3">{tr("jinghong 提交的凭据、文档与源码提案，需逐条核对后才会写入。")}</p>
-        </div>
-        <span className="flex-1" />
-        {items.length > 0 && <Pill tone="warn">{items.length} {tr("条待处理")}</Pill>}
-        <IconButton label={tr("刷新待审核列表")} onClick={load}>
-          <RefreshCw size={14} strokeWidth={1.7} />
-        </IconButton>
-      </div>
-
-      {error && (
-        <div className="rounded-md border border-danger/30 bg-danger/10 px-3 py-2 text-[11px] text-danger">
-          {error}
-          <button type="button" className="ml-2 underline" onClick={load}>
-            {tr("重试")}
-          </button>
-        </div>
-      )}
-
-      {items.length > 0 && (
-        <div className="flex flex-wrap items-center gap-2">
-          <Segment
-            value={kindFilter}
-            onChange={(v) => setKindFilter(v)}
-            options={[
-              { value: "all", label: tr("全部") },
-              { value: "credential", label: tr("凭据") },
-              { value: "document", label: tr("文档") },
-              { value: "source_code", label: tr("源码") },
-            ]}
-          />
-          {availableSites.length > 0 && (
-            <Select
-              value={siteFilter}
-              onChange={(v) => setSiteFilter(v)}
-              ariaLabel={tr("按站点筛选提案")}
-              size="sm"
-              className="w-[160px]"
+    <div className="grid min-h-0 flex-1 grid-cols-[280px_minmax(0,1fr)] grid-rows-[minmax(0,1fr)] bg-[var(--jh-canvas)] max-[980px]:grid-cols-1 max-[980px]:grid-rows-[auto_minmax(min-content,1fr)] max-[980px]:overflow-y-auto">
+      <aside
+        aria-label={tr("待审核")}
+        className="flex min-h-0 flex-col border-r border-[var(--jh-line)] bg-[var(--jh-sidebar)] max-[980px]:max-h-[300px] max-[980px]:border-b max-[980px]:border-r-0"
+      >
+        {items.length > 0 && (
+          <div className="flex flex-none flex-col gap-1.5 border-b border-[var(--jh-line)] p-2.5">
+            <Segment
+              value={kindFilter}
+              onChange={(v) => setKindFilter(v)}
               options={[
-                { value: "all", label: tr("全部站点") },
-                ...availableSites.map((s) => ({ value: s, label: s })),
+                { value: "all", label: tr("全部") },
+                { value: "credential", label: tr("凭据") },
+                { value: "document", label: tr("文档") },
+                { value: "source_code", label: tr("源码") },
               ]}
             />
-          )}
-          <span className="font-mono text-[10px] text-tx3">
-            {filteredItems.length}/{items.length}
-          </span>
-          {checkedVisibleItems.length > 0 && (
-            <div className="ml-auto flex flex-wrap items-center gap-1.5 rounded-md border border-accent/30 bg-accent/8 px-2 py-1">
-              <span className="text-[10.5px] font-medium text-tx">
-                {tr("已选 {0} 条提案", checkedVisibleItems.length)}
+            <div className="flex items-center gap-1.5">
+              {availableSites.length > 0 && (
+                <Select
+                  value={siteFilter}
+                  onChange={(v) => setSiteFilter(v)}
+                  ariaLabel={tr("按站点筛选提案")}
+                  size="xs"
+                  className="min-w-0 flex-1"
+                  options={[
+                    { value: "all", label: tr("全部站点") },
+                    ...availableSites.map((s) => ({ value: s, label: s })),
+                  ]}
+                />
+              )}
+              <span className="ml-auto shrink-0 font-mono text-[10px] tabular-nums text-tx3">
+                {filteredItems.length}/{items.length}
               </span>
-              <Button size="sm" variant="amber" disabled={batchBusy || busy} onClick={() => setBatchApproveOpen(true)}>
-                <Check size={12} strokeWidth={2} />
-                {batchBusy ? tr("处理中…") : tr("批量批准 ({0})", checkedVisibleItems.length)}
-              </Button>
-              <Button size="sm" disabled={batchBusy || busy} onClick={() => setBatchRejectOpen(true)}>
-                <X size={12} strokeWidth={2} />
-                {tr("批量驳回 ({0})", checkedVisibleItems.length)}
-              </Button>
-              <button
-                type="button"
-                onClick={() => setCheckedIds([])}
-                className="px-1 text-[10px] text-tx3 hover:text-tx"
-              >
-                {tr("取消选择")}
-              </button>
             </div>
-          )}
-        </div>
-      )}
+            {checkedVisibleItems.length > 0 && (
+              <div className="flex flex-wrap items-center gap-1 rounded-md border border-accent/30 bg-accent/8 px-2 py-1.5">
+                <span className="text-[10px] font-medium text-tx">
+                  {tr("已选 {0} 条提案", checkedVisibleItems.length)}
+                </span>
+                <div className="ml-auto flex flex-wrap items-center gap-1">
+                  <Button size="sm" variant="amber" className="h-6 px-2 text-[10px]" disabled={batchBusy || busy} onClick={() => setBatchApproveOpen(true)}>
+                    <Check size={11} strokeWidth={2} />
+                    {batchBusy ? tr("处理中…") : tr("批量批准 ({0})", checkedVisibleItems.length)}
+                  </Button>
+                  <Button size="sm" className="h-6 px-2 text-[10px]" disabled={batchBusy || busy} onClick={() => setBatchRejectOpen(true)}>
+                    <X size={11} strokeWidth={2} />
+                    {tr("批量驳回 ({0})", checkedVisibleItems.length)}
+                  </Button>
+                  <button
+                    type="button"
+                    onClick={() => setCheckedIds([])}
+                    className="px-1 text-[10px] text-tx3 hover:text-tx"
+                  >
+                    {tr("取消选择")}
+                  </button>
+                </div>
+              </div>
+            )}
+          </div>
+        )}
 
-      <div className={`grid min-h-0 flex-1 gap-3 ${items.length ? "grid-cols-[280px_minmax(0,1fr)] max-[980px]:flex max-[980px]:flex-none max-[980px]:flex-col" : "grid-cols-1"}`}>
-        <div className="min-h-0 overflow-auto rounded-[9px] border border-line bg-panel p-2 max-[980px]:max-h-[220px]">
+        <div className="min-h-0 flex-1 overflow-auto p-2">
           {loading && <p className="p-2 text-[11px] text-tx3">{tr("正在读取提案…")}</p>}
-          {!loading && !items.length && <EmptyState title={tr("暂无待审核提案")} desc={tr("jinghong 提交凭据、文档或源码时会出现在这里。")} />}
+          {!loading && !items.length && <EmptyState compact icon={CircleCheck} title={tr("暂无待审核提案")} desc={tr("jinghong 提交凭据、文档或源码时会出现在这里。")} />}
           {!loading && items.length > 0 && filteredItems.length > 0 && (
             <div className="mb-1.5 flex items-center gap-2 border-b border-line/80 px-1.5 pb-1.5 text-[10.5px] text-tx3">
               <Checkbox
@@ -941,8 +952,8 @@ export function ReviewView() {
             return (
               <div
                 key={p.id}
-                className={`mb-1 flex items-start gap-2 rounded-md border px-2 py-2 transition-colors hover:bg-accent/8 ${
-                  selectedId === p.id ? "border-amber/32 bg-amber/6" : "border-line"
+                className={`mb-1.5 flex items-start gap-2 rounded-[9px] border px-2.5 py-2 transition-colors hover:bg-[var(--jh-hover)]/70 ${
+                  selectedId === p.id ? "border-[var(--jh-amber-line)] bg-[var(--jh-elevated)] shadow-[var(--jh-sheen)]" : "border-transparent hover:border-[var(--jh-line)]"
                 }`}
               >
                 <div className="pt-0.5" onClick={(e) => e.stopPropagation()}>
@@ -962,7 +973,7 @@ export function ReviewView() {
                     {hasLocalDraft && <Pill tone="warn">{tr("草稿")}</Pill>}
                     <span className="ml-auto font-mono text-[9.5px] text-tx3">{fmtRelative(p.created_at)}</span>
                   </span>
-                  <b className="mt-1.5 block truncate text-[11.5px] font-medium">{p.title}</b>
+                  <b className="mt-1.5 block truncate text-[11.5px] font-medium text-tx">{p.title}</b>
                   <span className="block truncate text-[10px] text-tx3">
                     {p.agent_label}
                     {p.run_id ? ` · ${p.run_id}` : ""}
@@ -972,18 +983,56 @@ export function ReviewView() {
             );
           })}
         </div>
+      </aside>
 
-        <div hidden={!items.length} className="min-h-0 overflow-auto rounded-[9px] border border-line bg-panel p-3 max-[980px]:min-h-[420px]">
-          {!selected && !loading && items.length > 0 && <EmptyState title={tr("选择提案开始核对")} />}
+      <div className="min-h-0 min-w-0 overflow-y-auto px-5 py-5 max-[720px]:px-3 max-[720px]:py-4">
+        <div className="mx-auto flex w-full max-w-[820px] flex-col gap-3">
+          {error && (
+            <div className="rounded-md border border-danger/30 bg-danger/10 px-3 py-2 text-[11px] text-danger">
+              {error}
+              <button type="button" className="ml-2 underline" onClick={load}>
+                {tr("重试")}
+              </button>
+            </div>
+          )}
+          {!items.length && !loading && (
+            <div className="jh-surface rounded-[11px] p-6">
+              <EmptyState icon={CircleCheck} title={tr("暂无待审核提案")} desc={tr("jinghong 提交凭据、文档或源码时会出现在这里。")} />
+            </div>
+          )}
+          {!selected && !loading && items.length > 0 && (
+            <div className="jh-surface rounded-[11px] p-4">
+              <EmptyState icon={CircleCheck} title={tr("选择提案开始核对")} />
+            </div>
+          )}
           {selected && (
-            <>
+            <div className="jh-surface mx-auto flex w-full max-w-[820px] flex-col rounded-[12px] p-4 sm:p-5">
               <div className="mb-2 flex flex-wrap items-center gap-2">
-                <h3 className="min-w-0 flex-1 truncate text-[12.5px] font-semibold">
-                  {KIND_LABEL[selected.kind] ?? selected.kind}{tr("提案 ·")} {selected.site || selected.title}
-                </h3>
+                <Pill tone={selected.kind === "credential" ? "accent" : selected.kind === "document" ? "warn" : "idle"}>
+                  {tr("{0}提案", KIND_LABEL[selected.kind] ?? selected.kind)}
+                </Pill>
+                {selected.site ? (
+                  <span className="min-w-0 truncate font-mono text-[10.5px] text-tx3">{selected.site}</span>
+                ) : null}
+                <span className="flex-1" />
+                {conflict || unresolvedConflicts.length > 0 ? (
+                  <Pill tone="err">{bilingual("版本冲突", "Conflict")}</Pill>
+                ) : isDirty ? (
+                  <Pill tone="warn">{bilingual("有未保存修改", "Unsaved")}</Pill>
+                ) : (
+                  <Pill tone="ok">{tr("一致")}</Pill>
+                )}
+              </div>
+              <h3 className="mb-1 break-words text-[15px] font-semibold tracking-[-.01em] text-tx">
+                {selected.title || `${KIND_LABEL[selected.kind] ?? selected.kind} · ${selected.site || selected.id}`}
+              </h3>
+              <div className="mb-2 flex flex-wrap items-center gap-2 text-[10px] text-tx3">
+                <span className="min-w-0 truncate font-mono" title={selected.content_hash}>
+                  SHA-256: {selected.content_hash}
+                </span>
                 <Pill tone="idle">{selected.status}</Pill>
               </div>
-              <div className="mb-2.5 flex flex-wrap items-center gap-1.5 text-[10.5px] leading-relaxed text-tx3">
+              <div className="mb-3 flex flex-wrap items-center gap-1.5 text-[10.5px] leading-relaxed text-tx3">
                 <span>{selected.summary || tr("jinghong 未填写摘要。")}</span>
                 {selected.run_id ? (
                   <button
@@ -996,14 +1045,6 @@ export function ReviewView() {
                     <ExternalLink size={10} strokeWidth={1.8} />
                   </button>
                 ) : null}
-              </div>
-
-              <div className="mb-2 flex flex-col gap-1">
-                <span className="text-[10px] text-tx3">{tr("内容哈希（expected_hash）")}</span>
-                <div className="flex items-center gap-2">
-                  <Input readOnly className="font-mono text-[10px]" value={selected.content_hash} />
-                  <Pill tone="ok">{tr("一致")}</Pill>
-                </div>
               </div>
 
               {selected.kind === "credential" && (() => {
@@ -1053,20 +1094,42 @@ export function ReviewView() {
                     </div>
                   );
                 }
+                const revealedKey = secret.shown[selected.id];
+                const isRevealed = typeof revealedKey === "string";
                 return (
-                  <div className="mb-2 flex flex-col gap-1">
-                    <span className="text-[10px] text-tx3">{tr("待写入的密钥值")}</span>
-                    <div className="flex items-center gap-2">
-                      <SecretCell
-                        value={secret.shown[selected.id]}
-                        expiresAt={secret.expiresAt[selected.id]}
-                        mask={selected.secret_masked || "••••••••••••"}
-                        onReveal={() => setAskingSecret(true)}
-                        onHide={() => secret.hide(selected.id)}
-                        label={tr("这条提案的密钥")}
-                      />
-                      <span className="text-[9.5px] text-tx3">{tr("显示即写审计日志，8 秒后自动隐藏；需先二次确认。")}</span>
+                  <div className="mb-3 flex flex-col gap-1.5">
+                    <div className="flex flex-wrap items-center gap-2 rounded-[10px] border border-amber/35 bg-amber/5 px-3 py-2.5">
+                      <div className="min-w-0 flex-1">
+                        <div className="text-[9.5px] text-tx3">{tr("待写入的密钥值")}</div>
+                        <code
+                          className={cn(
+                            "mt-1 block font-mono text-[11.5px] tracking-[.06em] text-tx",
+                            isRevealed ? "break-all" : "truncate"
+                          )}
+                          title={isRevealed ? tr("正在显示明文") : tr("已隐藏")}
+                        >
+                          {isRevealed ? revealedKey || tr("（空）") : selected.secret_masked || "••••••••••••"}
+                        </code>
+                      </div>
+                      {isRevealed ? (
+                        <span className="flex shrink-0 items-center gap-1.5">
+                          <RevealCountdown
+                            expiresAt={secret.expiresAt[selected.id]}
+                            className="font-mono text-[10px] tabular-nums text-amber"
+                          />
+                          <Button size="sm" onClick={() => secret.hide(selected.id)}>
+                            <EyeOff size={12} strokeWidth={1.7} />
+                            {tr("隐藏")}
+                          </Button>
+                        </span>
+                      ) : (
+                        <Button size="sm" className="shrink-0" onClick={() => setAskingSecret(true)}>
+                          <Eye size={12} strokeWidth={1.7} />
+                          {tr("二次确认显示 (8s)")}
+                        </Button>
+                      )}
                     </div>
+                    <span className="text-[9.5px] text-tx3">{tr("显示即写审计日志，8 秒后自动隐藏；需先二次确认。")}</span>
                   </div>
                 );
               })()}
@@ -1486,9 +1549,11 @@ export function ReviewView() {
                   </div>
                 );
               })() : (
-                <div className="mb-2 flex flex-col gap-1.5">
+                <div className="mb-3 flex flex-col gap-1.5">
                   <div className="flex items-center gap-2">
-                    <span className="text-[10px] text-tx3">{tr("提案载荷")}</span>
+                    <span className="text-[10px] font-medium uppercase tracking-wide text-tx3">
+                      {tr("提案载荷")} (PAYLOAD)
+                    </span>
                     <span className="flex-1" />
                     {editing ? (
                       <>
@@ -1511,17 +1576,20 @@ export function ReviewView() {
                       </Button>
                     )}
                   </div>
-                  <div className="grid grid-cols-1 gap-1.5">
+                  <div className="overflow-hidden rounded-[9px] border border-line">
                     {Object.keys(payloadDraft).length === 0 && (
-                      <p className="text-[10.5px] text-tx3">{tr("该提案没有可编辑字段。")}</p>
+                      <p className="px-3 py-2 text-[10.5px] text-tx3">{tr("该提案没有可编辑字段。")}</p>
                     )}
                     {Object.entries(payloadDraft).map(([k, v]) => {
                       const lockedField = selected.kind === "credential" && IMMUTABLE_CRED_FIELDS.has(k);
                       const isReadOnly = !editing || lockedField;
                       return (
-                        <label key={k} className="flex flex-col gap-1">
-                          <span className="flex items-center gap-1.5 font-mono text-[9.5px] text-tx3">
-                            <span>{k}</span>
+                        <div
+                          key={k}
+                          className="grid grid-cols-[132px_minmax(0,1fr)] items-stretch border-b border-line last:border-0 max-[520px]:grid-cols-1"
+                        >
+                          <span className="flex items-center gap-1.5 bg-[var(--jh-sidebar)]/45 px-3 py-2 font-mono text-[10px] text-tx3">
+                            <span className="truncate">{k}</span>
                             {lockedField && editing && (
                               <span className="text-[9px] text-tx3/80">({tr("只读")})</span>
                             )}
@@ -1532,9 +1600,15 @@ export function ReviewView() {
                             onChange={(e) => {
                               if (!lockedField) updateDraftField(k, e.target.value);
                             }}
-                            className={isReadOnly ? "border-transparent bg-transparent px-0 text-tx2 hover:border-transparent focus:border-transparent focus:shadow-none" : ""}
+                            aria-label={k}
+                            className={cn(
+                              "h-full min-h-[34px] rounded-none px-3 py-2 font-mono text-[10.5px] shadow-none",
+                              isReadOnly
+                                ? "border-0 bg-transparent text-tx2 hover:border-transparent focus:border-transparent focus:shadow-none"
+                                : "border border-[var(--jh-line-strong)] bg-[var(--jh-canvas)]/70 text-tx focus:border-[var(--jh-brand-line)] focus:ring-1 focus:ring-inset focus:ring-[var(--jh-brand-line)]"
+                            )}
                           />
-                        </label>
+                        </div>
                       );
                     })}
                   </div>
@@ -1690,22 +1764,32 @@ export function ReviewView() {
                 </div>
               )}
 
-              <label className="mb-2 flex flex-col gap-1">
-                <span className="text-[10px] text-tx3">{tr("审核备注（驳回时必填）")}</span>
-                <Input value={note} onChange={(e) => setNote(e.target.value)} placeholder={tr("说明批准依据或驳回原因")} />
-              </label>
+              <div className="mb-3 border-t border-line pt-3">
+                <Input
+                  value={note}
+                  onChange={(e) => setNote(e.target.value)}
+                  aria-label={tr("审核备注（驳回时必填）")}
+                  placeholder={tr("审核备注（驳回必填）…")}
+                />
+              </div>
 
               <div className="flex justify-end gap-2">
-                <Button size="sm" onClick={reject} disabled={busy || !note.trim()}>
+                <Button
+                  size="sm"
+                  onClick={reject}
+                  disabled={busy || !note.trim()}
+                  className="border-[var(--jh-rose-line)] text-[color:var(--jh-rose)] hover:border-[var(--jh-rose-line)] hover:bg-[var(--jh-rose-soft)] hover:text-[color:var(--jh-rose)]"
+                >
                   <X size={13} strokeWidth={1.7} />
                   {tr("驳回")}
                 </Button>
                 <Button
                   size="sm"
-                  variant="amber"
+                  variant="outline"
                   onClick={approve}
                   disabled={busy || isDirty}
                   title={isDirty ? tr("请先保存载荷或放弃未保存修改后再批准") : undefined}
+                  className="border-transparent bg-[var(--jh-emerald)] font-semibold text-[color:var(--jh-emerald-fg)] shadow-[var(--jh-btn-shadow)] hover:border-transparent hover:bg-[var(--jh-emerald)] hover:text-[color:var(--jh-emerald-fg)] hover:brightness-105 active:bg-[var(--jh-emerald)]"
                 >
                   <Check size={13} strokeWidth={1.7} />
                   {tr("批准写入")}
@@ -1719,7 +1803,7 @@ export function ReviewView() {
                   )}
                 </span>
               </div>
-            </>
+            </div>
           )}
         </div>
       </div>

@@ -41,7 +41,7 @@ export function LanguageToggle({ variant, onSelect }: {
       type="button"
       aria-label={label}
       title={label}
-      className={`${layout[variant]} rounded-lg text-tx3 transition-colors hover:bg-accent/10 hover:text-tx`}
+      className={`${layout[variant]} rounded-[8px] text-[var(--jh-tx-3)] transition-colors hover:bg-[var(--jh-hover)] hover:text-[var(--jh-tx-1)]`}
       onClick={() => {
         toggleLocale();
         onSelect?.();

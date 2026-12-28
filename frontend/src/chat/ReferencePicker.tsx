@@ -104,7 +104,7 @@ export function ReferencePicker({ onPick, onClose, initialQuery = "", site = "",
   };
 
   return (
-    <div data-picker className="w-full overflow-hidden rounded-lg border border-line-strong bg-elev shadow-[var(--shadow-overlay)]">
+    <div data-picker className="w-full overflow-hidden rounded-lg border border-line-strong bg-[var(--jh-popover)] shadow-[var(--shadow-overlay)]">
       <div className="flex items-center gap-1 border-b border-line px-1.5 py-1.5">
         {site && <span className="min-w-0 flex-1 truncate px-2 text-xs text-accent">{site}</span>}
         {(["document", "vault"] as const).map((key) => (

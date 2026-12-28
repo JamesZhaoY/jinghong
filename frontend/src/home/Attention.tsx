@@ -55,10 +55,10 @@ export function Attention({ refreshed }: { refreshed: number }) {
     ...snapshot.alerts.filter((item) => item.status === "running"),
   ];
   if (!items.length && !snapshot.due_count) return null;
-  return <section className="rounded-lg border border-line bg-panel p-3">
+  return <section className="jh-surface rounded-[11px] p-3.5">
     <div className="mb-1 flex flex-wrap items-center justify-between gap-2 text-xs font-medium">
-      <h2>{t("任务动态", "Task activity")}</h2>
-      {snapshot.due_count > 0 && <button className="text-amber hover:underline" onClick={() => setView("docs")}>
+      <h2 className="whitespace-nowrap">{t("任务动态", "Task activity")}</h2>
+      {snapshot.due_count > 0 && <button className="whitespace-nowrap text-amber hover:underline" onClick={() => setView("docs")}>
         {t("文档待复核", "Documents due")} · {snapshot.due_count} →
       </button>}
     </div>

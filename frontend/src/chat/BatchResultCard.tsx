@@ -266,7 +266,7 @@ export const BatchResultCard = memo(function BatchResultCard({
         <div className="mt-2 overflow-x-auto rounded-md border border-line bg-bg/70">
           <table className="w-full min-w-[420px] border-collapse text-left text-[10px]">
             <thead>
-              <tr className="border-b border-line bg-panel2/70 text-tx3">
+              <tr className="whitespace-nowrap border-b border-line bg-panel2/70 text-tx3">
                 <th className="px-2 py-1 font-medium">#</th>
                 <th className="px-2 py-1 font-medium">{tr("状态")}</th>
                 <th className="px-2 py-1 font-medium">{tr("代理出口")}</th>

@@ -630,7 +630,7 @@ export const MiniBrowserCard = memo(function MiniBrowserCard({
           type="button"
           onClick={() => openStage(browserId, runId)}
           title={tr("打开内置浏览器")}
-          className="group relative flex aspect-[16/10] w-full items-center justify-center overflow-hidden border-b border-line bg-[#0b0e16] text-left @[460px]:h-full @[460px]:min-h-[124px] @[460px]:border-b-0 @[460px]:border-r"
+          className="group relative flex aspect-[16/10] w-full items-center justify-center overflow-hidden border-b border-[var(--jh-line)] bg-[var(--jh-canvas)] text-left @[460px]:h-full @[460px]:min-h-[124px] @[460px]:border-b-0 @[460px]:border-r"
         >
           {showImg ? (
             <img
@@ -647,7 +647,7 @@ export const MiniBrowserCard = memo(function MiniBrowserCard({
                   setImgFailedKey(frameKey);
                 }
               }}
-              className="h-full w-full bg-[#0b0e16] object-contain object-center transition-transform duration-200 group-hover:scale-[1.02]"
+              className="h-full w-full bg-[var(--jh-canvas)] object-contain object-center transition-transform duration-200 group-hover:scale-[1.02]"
             />
           ) : (
             <div className="flex flex-col items-center gap-1.5 px-3 text-center text-tx3">
@@ -659,7 +659,7 @@ export const MiniBrowserCard = memo(function MiniBrowserCard({
           )}
           <span
             className={cn(
-              "absolute left-2 top-2 inline-flex items-center gap-1 rounded-full border bg-[#08090d]/92 px-1.5 py-0.5 text-[9.5px] font-semibold",
+              "absolute left-2 top-2 inline-flex items-center gap-1 whitespace-nowrap rounded-full border bg-[var(--jh-sidebar)]/95 px-1.5 py-0.5 text-[9.5px] font-semibold shadow-[var(--jh-sheen)]",
               isAgentControlling
                 ? "border-accent/50 text-accent"
                 : "border-teal/40 text-teal"
@@ -677,8 +677,8 @@ export const MiniBrowserCard = memo(function MiniBrowserCard({
             )}
             {isAgentControlling ? tr("Agent 控制中") : "LIVE"}
           </span>
-          <span className="pointer-events-none absolute inset-x-0 bottom-0 flex items-center justify-end bg-gradient-to-t from-black/80 via-black/35 to-transparent px-2 py-1.5 opacity-0 transition-opacity duration-150 group-hover:opacity-100">
-            <span className="inline-flex items-center gap-1 rounded-md bg-black/85 px-1.5 py-0.5 text-[10px] font-medium text-white">
+          <span className="pointer-events-none absolute inset-x-0 bottom-0 flex items-center justify-end bg-gradient-to-t from-[var(--jh-overlay-bg)] to-transparent px-2 py-1.5 opacity-0 transition-opacity duration-150 group-hover:opacity-100">
+            <span className="inline-flex items-center gap-1 whitespace-nowrap rounded-md bg-[var(--jh-overlay-bg)] px-1.5 py-0.5 text-[10px] font-medium text-[color:var(--jh-overlay-fg)]">
               {tr("打开内置浏览器")}
               <ExternalLink size={10} strokeWidth={2} />
             </span>
