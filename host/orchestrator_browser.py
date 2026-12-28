@@ -24,6 +24,15 @@ from .state_db import redact_secret_values
 
 
 class BrowserPreviewMixin:
+    @staticmethod
+    def _normalize_preview_engine(raw: Any) -> str:
+        s = str(raw or "").strip().lower()
+        if s in ("chrome", "chromium", "patchright"):
+            return "chrome"
+        if s in ("firefox", "camoucat", "camoufox"):
+            return "firefox"
+        return ""
+
     def _emit_browser_action(
         self,
         run: ActiveRunState,
@@ -177,6 +186,21 @@ class BrowserPreviewMixin:
                     break
                 if key[0] not in self.active_runs and key not in self._browser_frames:
                     self._browser_active_sids.pop(key, None)
+        engines = getattr(self, "_browser_engines", None)
+        if isinstance(engines, dict) and len(engines) > 512:
+            for key in list(engines.keys()):
+                if len(engines) <= 256:
+                    break
+                if key[0] not in self.active_runs and key not in self._browser_frames and key not in self._browser_active_sids:
+                    engines.pop(key, None)
+        engine_gens = getattr(self, "_browser_engine_gen", None)
+        if isinstance(engine_gens, dict) and len(engine_gens) > 512:
+            keep_eng = set(self._browser_frames.keys()) | set(self._browser_active_sids.keys()) | inflight_keys
+            for key in list(engine_gens.keys()):
+                if len(engine_gens) <= 256:
+                    break
+                if key not in keep_eng and key[0] not in self.active_runs:
+                    engine_gens.pop(key, None)
 
     def _cancel_preview_task(self, key: tuple[str, str]) -> None:
         pending = getattr(self, "_browser_preview_pending", None)
@@ -201,6 +225,12 @@ class BrowserPreviewMixin:
                 self._cancel_preview_task(k)
         self._browser_frames.clear()
         self._browser_active_sids.clear()
+        engines = getattr(self, "_browser_engines", None)
+        if isinstance(engines, dict):
+            engines.clear()
+        engine_gens = getattr(self, "_browser_engine_gen", None)
+        if isinstance(engine_gens, dict):
+            engine_gens.clear()
         # Do NOT clear `_browser_sensitive_taint` here: vault lock does not close sandbox browsers,
         # so live tainted pages must remain protected against automatic/manual preview screenshots.
         self._prune_gen_maps()
@@ -430,6 +460,12 @@ class BrowserPreviewMixin:
                 self._browser_close_gen[key] = self._browser_close_gen.get(key, 0) + 1
             self._browser_frames.pop(key, None)
             self._browser_active_sids.pop(key, None)
+            engines = getattr(self, "_browser_engines", None)
+            if isinstance(engines, dict):
+                engines.pop(key, None)
+            engine_gens = getattr(self, "_browser_engine_gen", None)
+            if isinstance(engine_gens, dict):
+                engine_gens[key] = engine_gens.get(key, 0) + 1
             self._clear_browser_taint(key)
             self._direct_browser_sids.discard(make_browser_session_key(run_id, bid))
             self._prune_gen_maps()
@@ -458,6 +494,12 @@ class BrowserPreviewMixin:
             self._browser_close_gen[key] = self._browser_close_gen.get(key, 0) + 1
             self._browser_frames.pop(key, None)
             self._browser_active_sids.pop(key, None)
+            engines = getattr(self, "_browser_engines", None)
+            if isinstance(engines, dict):
+                engines.pop(key, None)
+            engine_gens = getattr(self, "_browser_engine_gen", None)
+            if isinstance(engine_gens, dict):
+                engine_gens[key] = engine_gens.get(key, 0) + 1
             self._clear_browser_taint(key)
             self._direct_browser_sids.discard(make_browser_session_key(run_id, bid))
             if broadcast_closed:
@@ -465,6 +507,14 @@ class BrowserPreviewMixin:
                     "agent_event",
                     {"ts": time.time(), "run_id": run_id, "kind": "browser_closed", "browser_id": bid},
                 )
+        engines = getattr(self, "_browser_engines", None)
+        if isinstance(engines, dict):
+            for key in [k for k in engines if k[0] == run_id]:
+                engines.pop(key, None)
+        engine_gens = getattr(self, "_browser_engine_gen", None)
+        if isinstance(engine_gens, dict):
+            for key in [k for k in engine_gens if k[0] == run_id]:
+                engine_gens.pop(key, None)
         self._prune_gen_maps()
 
     def _store_browser_frame(
@@ -478,6 +528,7 @@ class BrowserPreviewMixin:
         action: str,
         active: bool = True,
         dedupe: bool = False,
+        engine: str = "",
     ) -> dict[str, Any]:
         bid = normalize_browser_id(browser_id) or "default"
         run = self.active_runs.get(run_id)
@@ -490,6 +541,14 @@ class BrowserPreviewMixin:
         now = time.time()
         key = (run_id, bid)
         prev = self._browser_frames.get(key)
+        engines = getattr(self, "_browser_engines", None)
+        eff_engine = (
+            self._normalize_preview_engine(engine)
+            or (engines.get(key, "") if isinstance(engines, dict) else "")
+            or self._normalize_preview_engine(prev.get("engine") if (prev and prev.get("active")) else "")
+        )
+        if eff_engine and isinstance(engines, dict):
+            engines[key] = eff_engine
         if (
             dedupe
             and prev is not None
@@ -498,6 +557,7 @@ class BrowserPreviewMixin:
             and str(prev.get("url") or "") == safe_url
             and str(prev.get("title") or "") == safe_title
             and str(prev.get("action") or "") == safe_action
+            and str(prev.get("engine") or "") == eff_engine
             and bool(prev.get("bytes")) == bool(valid_bytes)
         ):
             prev["ts"] = now
@@ -512,6 +572,8 @@ class BrowserPreviewMixin:
             # Never evict `_browser_sensitive_taint` or live run `_browser_active_sids` on frame LRU eviction.
             if oldest_key[0] not in self.active_runs:
                 self._browser_active_sids.pop(oldest_key, None)
+                if isinstance(engines, dict):
+                    engines.pop(oldest_key, None)
         entry = {
             "bytes": valid_bytes,
             "frame_hash": frame_hash,
@@ -520,6 +582,7 @@ class BrowserPreviewMixin:
             "url": safe_url,
             "title": safe_title,
             "action": safe_action,
+            "engine": eff_engine,
             "ts": now,
             "seq": seq,
             "active": active,
@@ -531,6 +594,7 @@ class BrowserPreviewMixin:
             "url": safe_url,
             "title": safe_title,
             "action": safe_action,
+            "engine": eff_engine,
             "ts": now,
             "seq": seq,
             "has_image": bool(valid_bytes),
@@ -984,12 +1048,21 @@ class BrowserPreviewMixin:
                 entry = max(matching, key=lambda item: float(item.get("ts") or 0.0))
         if not entry:
             return None
+        engines = getattr(self, "_browser_engines", None)
+        entry_key = (str(entry["run_id"]), str(entry["browser_id"]))
+        is_active = bool(entry.get("active", False))
+        live_eng = engines.get(entry_key, "") if (is_active and isinstance(engines, dict)) else ""
+        eff_engine = (
+            self._normalize_preview_engine(live_eng)
+            or (self._normalize_preview_engine(entry.get("engine")) if is_active else "")
+        )
         return {
             "run_id": str(entry["run_id"]),
             "browser_id": str(entry["browser_id"]),
             "url": str(entry.get("url") or ""),
             "title": str(entry.get("title") or ""),
             "action": str(entry.get("action") or ""),
+            "engine": eff_engine,
             "ts": float(entry.get("ts") or 0.0),
             "seq": int(entry.get("seq") or 0),
             "has_image": bool(entry.get("bytes")),
@@ -1064,6 +1137,12 @@ class BrowserPreviewMixin:
         run_close_gens = {k: v for k, v in self._browser_close_gen.items() if k[0] == run_id}
         run_open_gens = {k: v for k, v in self._browser_open_gen.items() if k[0] == run_id}
         run_taint_gens = {k: v for k, v in self._browser_taint_gen.items() if k[0] == run_id}
+        engine_gens_map = getattr(self, "_browser_engine_gen", None)
+        run_engine_gens = (
+            {k: v for k, v in engine_gens_map.items() if k[0] == run_id}
+            if isinstance(engine_gens_map, dict)
+            else {}
+        )
         close_gen = run_close_gens.get(key, 0)
 
         # Fail CLOSED: never call browser/screenshot unless sandbox health explicitly reports running=True.
@@ -1144,12 +1223,16 @@ class BrowserPreviewMixin:
                 if self._browser_open_gen.get(key, 0) != run_open_gens.get(key, 0):
                     return self.get_browser_preview_meta(run_id, bid)
                 self._browser_active_sids.pop(key, None)
+                engines = getattr(self, "_browser_engines", None)
+                if isinstance(engines, dict):
+                    engines.pop(key, None)
                 self._clear_browser_taint(key)
                 self._direct_browser_sids.discard(make_browser_session_key(run_id, bid))
                 prev = self._browser_frames.get(key)
                 if prev and prev.get("active"):
                     prev["active"] = False
                     prev["bytes"] = b""
+                    prev["engine"] = ""
                     self._broadcast(
                         "agent_event",
                         {"ts": time.time(), "run_id": run_id, "kind": "browser_closed", "browser_id": bid},
@@ -1159,6 +1242,15 @@ class BrowserPreviewMixin:
             # Respect per-tab sensitive-input taint on manual refresh; clear ONLY if health confirms
             # the active tainted tab itself navigated away from its known tainted origin+path.
             sess_info = sessions.get(live_sid) if isinstance(sessions.get(live_sid), dict) else {}
+            sess_engine = self._normalize_preview_engine(sess_info.get("engine"))
+            engine_raced = (
+                isinstance(engine_gens_map, dict)
+                and engine_gens_map.get(key, 0) != run_engine_gens.get(key, 0)
+            )
+            if sess_engine and not engine_raced:
+                engines = getattr(self, "_browser_engines", None)
+                if isinstance(engines, dict):
+                    engines[key] = sess_engine
             live_tid, live_open_tids = self._extract_tab_context(sess_info)
             if self._evaluate_tab_taint_for_preview(
                 key,
@@ -1200,6 +1292,10 @@ class BrowserPreviewMixin:
 
             new_bytes = self._decode_preview_jpeg(shot)
             prev = self._browser_frames.get(key) or {}
+            final_engine_raced = (
+                isinstance(engine_gens_map, dict)
+                and engine_gens_map.get(key, 0) != run_engine_gens.get(key, 0)
+            )
             return self._store_browser_frame(
                 run_id,
                 bid,
@@ -1209,6 +1305,7 @@ class BrowserPreviewMixin:
                 action=str(prev.get("action") or "已刷新实时画面"),
                 active=True,
                 dedupe=True,
+                engine="" if final_engine_raced else sess_engine,
             )
         finally:
             for k in entered_keys:

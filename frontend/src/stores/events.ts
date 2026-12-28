@@ -180,6 +180,7 @@ export const useEvents = create<EventsState>((set, get) => ({
         prev.url === preview.url &&
         prev.title === preview.title &&
         prev.action === preview.action &&
+        prev.engine === preview.engine &&
         prev.hasImage === preview.hasImage &&
         prev.ts === preview.ts
       ) {

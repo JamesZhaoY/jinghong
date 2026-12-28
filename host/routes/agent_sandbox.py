@@ -379,9 +379,12 @@ def build_agent_sandbox_router(ctx: AppContext) -> APIRouter:
             if payload.chromeless is not None:
                 start_body["chromeless"] = payload.chromeless
             sys_settings = store.get_settings()
-            eff_engine = (payload.browser_engine or "").strip().lower() or str(sys_settings.get("default_browser_engine") or "").strip().lower()
-            if eff_engine:
-                start_body["browser_engine"] = eff_engine
+            eff_engine = (
+                (payload.browser_engine or "").strip().lower()
+                or str(sys_settings.get("default_browser_engine") or "firefox").strip().lower()
+                or "firefox"
+            )
+            start_body["browser_engine"] = eff_engine
             if loaded_prof:
                 start_body["profile_id"] = loaded_prof["id"]
                 start_body["storage_state"] = loaded_prof.get("storage_state") or {"cookies": [], "origins": []}
@@ -409,7 +412,8 @@ def build_agent_sandbox_router(ctx: AppContext) -> APIRouter:
             )
             if eff_rid:
                 actual_sid = str(res.get("session_id") or sid) if isinstance(res, dict) else sid
-                orchestrator.mark_browser_opened(eff_rid, eff_bid, session_id=actual_sid)
+                actual_engine = str(res.get("engine") or eff_engine) if isinstance(res, dict) else eff_engine
+                orchestrator.mark_browser_opened(eff_rid, eff_bid, session_id=actual_sid, engine=actual_engine)
                 has_known_run = eff_rid in orchestrator.active_runs or store.get_agent_run_meta(eff_rid) is not None
                 if has_known_run and isinstance(res, dict) and res.get("running"):
                     async def _capture_initial_preview(rid_val: str = eff_rid, bid_val: str = eff_bid) -> None:

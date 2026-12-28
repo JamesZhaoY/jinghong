@@ -370,6 +370,8 @@ class AgentOrchestrator(BrowserPreviewMixin, CaptchaMixin, SubagentMixin, Watchd
         self._direct_browser_sids: set[str] = set()
         self._browser_frames: dict[tuple[str, str], dict[str, Any]] = {}
         self._browser_active_sids: dict[tuple[str, str], str] = {}
+        self._browser_engines: dict[tuple[str, str], str] = {}
+        self._browser_engine_gen: dict[tuple[str, str], int] = {}
         self._browser_close_gen: dict[tuple[str, str], int] = {}
         self._browser_open_gen: dict[tuple[str, str], int] = {}
         self._run_delete_gen: dict[str, int] = {}
@@ -656,7 +658,14 @@ class AgentOrchestrator(BrowserPreviewMixin, CaptchaMixin, SubagentMixin, Watchd
             raise KeyError(rid)
         return rid
 
-    def mark_browser_opened(self, run_id: str, browser_id: str = "default", *, session_id: str = "") -> None:
+    def mark_browser_opened(
+        self,
+        run_id: str,
+        browser_id: str = "default",
+        *,
+        session_id: str = "",
+        engine: str = "",
+    ) -> None:
         rid = (run_id or "").strip()
         if not rid:
             return
@@ -665,6 +674,12 @@ class AgentOrchestrator(BrowserPreviewMixin, CaptchaMixin, SubagentMixin, Watchd
         self._browser_open_gen[key] = self._browser_open_gen.get(key, 0) + 1
         if (session_id or "").strip():
             self._browser_active_sids[key] = session_id.strip()
+        norm_eng = self._normalize_preview_engine(engine)
+        if norm_eng:
+            self._browser_engines[key] = norm_eng
+            self._browser_engine_gen[key] = self._browser_engine_gen.get(key, 0) + 1
+            if len(self._browser_engines) > 512:
+                self._prune_gen_maps()
 
     def register_direct_browser(
         self,
@@ -2607,6 +2622,10 @@ class AgentOrchestrator(BrowserPreviewMixin, CaptchaMixin, SubagentMixin, Watchd
             self._drop_subagent_registry(rid)
             self.active_runs.pop(rid, None)
             self._manual_compact_locks.pop(rid, None)
+            for key in [k for k in self._browser_engines if k[0] == rid and k not in self._browser_frames]:
+                self._browser_engines.pop(key, None)
+            for key in [k for k in self._browser_engine_gen if k[0] == rid and k not in self._browser_frames]:
+                self._browser_engine_gen.pop(key, None)
             evicted += 1
         return evicted
 
@@ -6927,7 +6946,8 @@ class AgentOrchestrator(BrowserPreviewMixin, CaptchaMixin, SubagentMixin, Watchd
                 )
                 reused = bool(isinstance(res, dict) and res.get("reused"))
                 actual_sid = str(res.get("session_id") or sid) if isinstance(res, dict) else sid
-                self.mark_browser_opened(run.run_id, bid, session_id=actual_sid)
+                actual_engine = str(res.get("engine") or raw_engine) if isinstance(res, dict) else raw_engine
+                self.mark_browser_opened(run.run_id, bid, session_id=actual_sid, engine=actual_engine)
                 if not reused:
                     self._clear_browser_taint((run.run_id, bid))
                 if initial_url:
@@ -6955,6 +6975,7 @@ class AgentOrchestrator(BrowserPreviewMixin, CaptchaMixin, SubagentMixin, Watchd
                     )
                     page_cvvs = self._get_all_cvv_scrubbers((run.run_id, bid))
                     merged_open = {
+                        "engine": actual_engine,
                         **(res if isinstance(res, dict) else {}),
                         **(goto_res if isinstance(goto_res, dict) else {}),
                         "browser_id": bid,
@@ -6975,7 +6996,7 @@ class AgentOrchestrator(BrowserPreviewMixin, CaptchaMixin, SubagentMixin, Watchd
                     open_tab_ids=res_open_tids,
                 )
                 page_cvvs = self._get_all_cvv_scrubbers((run.run_id, bid))
-                out = {**(res if isinstance(res, dict) else {}), "browser_id": bid}
+                out = {"engine": actual_engine, **(res if isinstance(res, dict) else {}), "browser_id": bid}
                 return _scrub_cvv_values(out, page_cvvs) if page_cvvs else out
             finally:
                 self._emit_browser_action(

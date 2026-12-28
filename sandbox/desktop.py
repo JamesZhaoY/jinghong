@@ -10,6 +10,14 @@ _LEGACY_BROWSER_RULE = """[app] (name=Navigator) (class=[Cc]amoufox)
 [end]
 """
 
+_STRUT_RULE = """[app] (name=jh-taskbar-strut)
+  [Deco]        {NONE}
+  [Layer]       {12}
+  [Maximized]   {no}
+  [FocusHidden] {yes}
+[end]
+"""
+
 _BROWSER_RULE = """[app] (name=Navigator) (class=[Cc]amou(cat|fox))
   [Deco]        {NONE}
   [Position]    (UPPERLEFT) {0 0}
@@ -25,9 +33,14 @@ def configure_browser_desktop(apps: Path = Path("/home/sandbox/.fluxbox/apps")) 
     try:
         current = apps.read_text(encoding="utf-8")
         cleaned = current.replace(_LEGACY_BROWSER_RULE, "")
-        if _BROWSER_RULE in cleaned and cleaned == current:
+        prefix = ""
+        if _STRUT_RULE not in cleaned:
+            prefix += _STRUT_RULE
+        if _BROWSER_RULE not in cleaned:
+            prefix += _BROWSER_RULE
+        next_text = prefix + cleaned
+        if next_text == current:
             return
-        next_text = cleaned if _BROWSER_RULE in cleaned else (_BROWSER_RULE + cleaned)
         updated = apps.with_name("apps.tmp")
         updated.write_text(next_text, encoding="utf-8")
         updated.replace(apps)

@@ -30,6 +30,12 @@ background.color: #0f0f12
 EOF
 
 cat > "${HOME}/.fluxbox/apps" <<'EOF'
+[app] (name=jh-taskbar-strut)
+  [Deco]        {NONE}
+  [Layer]       {12}
+  [Maximized]   {no}
+  [FocusHidden] {yes}
+[end]
 [app] (name=.*)
   [Deco]        {NONE}
   [Position]    (UPPERLEFT) {0 0}
