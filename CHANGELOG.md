@@ -3,6 +3,39 @@
 本文件记录 `jinghong` 的版本变更。每次发布同时在 GitHub Releases 打标签，
 应用内的「版本与环境 → 版本更新日志」会读取本文件。
 
+## v1.9.0 · 2026-12-28
+
+**全面升级 Obsidian Ink & Celadon 设计系统与主题字号体系，新增 Chrome 159 + Patchright 双浏览器引擎（默认 Windows 指纹可切换）及跨层指纹/下载安全全链路加固。**
+
+> 本版本更新了 `compose.yaml`、`docker/Dockerfile.sandbox` 与 `docker/requirements-sandbox.txt`（新增 Patchright 依赖、Windows 字体环境与 `chrome_cache` 数据卷挂载），已有部署升级至 `v1.9.0` 后请执行 `docker compose up -d --build` 重建容器镜像。
+
+### 新增与优化
+
+- **Obsidian Ink & Celadon 设计系统、内置主题与全局字号调节（[frontend/src/styles/tokens.css](frontend/src/styles/tokens.css)、[frontend/src/styles/themes.ts](frontend/src/styles/themes.ts)、[frontend/src/styles/scalableFontCss.ts](frontend/src/styles/scalableFontCss.ts)、[frontend/src/settings/TokensTab.tsx](frontend/src/settings/TokensTab.tsx)）**：
+  - 全量迁移 9 个一级视图与系统设置全部子页至统一的 `--jh-*` 语义变量体系，引入公共 `EmptyState` 与 `PaginationBar` 组件，统一保险库、邮箱、代理池、审计日志、看门狗账本分页与空态交互，移除侧栏底部冗余状态圆点。
+  - 「系统设置 → 外观与主题」新增多套内置浅/深配色主题与全局字号缩放（85%–125%、4 档预设 + 滑块 + 实时预览），在启动 HTML 首屏预注入主题与字号变量，消除刷新闪烁（FOUC）。
+- **Chrome 159 + Patchright 双浏览器引擎与按需运行环境管理（[host/chrome_provisioner.py](host/chrome_provisioner.py)、[sandbox/chrome_driver.py](sandbox/chrome_driver.py)、[frontend/src/settings/RuntimesTab.tsx](frontend/src/settings/RuntimesTab.tsx)、[frontend/src/chat/TaskControls.tsx](frontend/src/chat/TaskControls.tsx)）**：
+  - 「系统设置 → 版本与环境」新增「Chrome 159 + Patchright」运行时卡片（自动按架构从 Chrome for Testing 官方源按需下载至持久化卷 `data/chrome_cache`，零镜像膨胀、无需 License），支持安装、更新、自检修复与实时执行日志。
+  - 新增「默认浏览器引擎」切换（`Firefox (Camoucat)` / `Chrome + Patchright`）与「Chrome 默认指纹系统」切换（默认 `Windows`，支持按需切换 `Linux x86_64` / `macOS`），同时支持在工作台「任务设置」与 `browser_open_session` 工具参数中按单次任务覆盖引擎与系统指纹；同一会话切换引擎自动回收旧内核并无缝共享 Xvfb/noVNC 画面槽位。
+- **Chrome 跨层指纹一致性与 GeoIP 区域对齐（[sandbox/chrome_driver.py](sandbox/chrome_driver.py)、[sandbox/browser_fingerprint.py](sandbox/browser_fingerprint.py)、[gateway/proxy_pool_server.py](gateway/proxy_pool_server.py)）**：
+  - 引入双浏览器级 CDP 会话（监听 + 控制，带 `Target.receivedMessageFromTarget` 完成确认），同步伪装 Window、Dedicated Worker、Shared Worker 与 Service Worker 的 UA、Client Hints、`navigator.platform`、时区、语言与硬件并发数，消除跨上下文平台与内存自相矛盾。
+  - 构建独立 Win11 字体隔离配置（零 Linux/HoloLens 字体混入）、预置通知权限首选项消除 Window/Worker 权限分歧、引入按出口 IP 绑定的确定性 Canvas/WebGL/Audio/ClientRects 设备身份种子，并移除与 `--lang` 冲突的 Playwright `locale`/`user_agent` 覆盖以消除语言失配扣分。
+  - 扩充网关 GeoIP 语言映射至 88 个国家/地区并规范化单时区国家与 IANA 别名（如越南 `Asia/Ho_Chi_Minh` / `vi-VN`、阿联酋 `ar-AE`），避免上游 IP 库邻国时区漂移。
+
+### 修复与安全加固
+
+- **Chrome 下载 SSRF 防护与状态机一致性（[host/chrome_provisioner.py](host/chrome_provisioner.py)、[host/camoucat_provisioner.py](host/camoucat_provisioner.py)、[host/routes/auth_system.py](host/routes/auth_system.py)）**：
+  - 版本检查与安装包下载全面禁用自动重定向（`follow_redirects=False`），对初始地址与每一跳重定向执行逐跳 DNS/SSRF 安全校验（含 IDNA / Unicode 点号规范化、单标签主机、混淆 IPv4 与内网地址拦截）；同时加固分段 `HTTP 206` 续传、跨主机重定向状态重置、永久 `4xx` 快速失败与非法版本号返回 HTTP 400。
+  - 修复 Chrome 安装/更新/自检期间状态快照与进度卡片短暂不一致问题，统一磁盘态 `mode` 归属、保留启动探测失败后的错误态，并在前后端（`RuntimesTab` 引导确认 + `PUT /api/system/settings` HTTP 400 校验）禁止将默认浏览器引擎切换到尚未安装完成的运行时。
+- **运行环境统计、邮箱状态与列表交互修复（[host/routes/auth_system.py](host/routes/auth_system.py)、[frontend/src/stores/systemStatus.ts](frontend/src/stores/systemStatus.ts)、[host/maildesk_bridge.py](host/maildesk_bridge.py)、[frontend/src/mail/MailView.tsx](frontend/src/mail/MailView.tsx)、[frontend/src/vault/VaultView.tsx](frontend/src/vault/VaultView.tsx)）**：
+  - 系统状态运行环境统计纳入 Chrome（`total_count=3`）并纳入首次自动更新检查；浏览器就绪状态严格按当前默认引擎判定，避免默认引擎未装却误报就绪。
+  - iCloud Prime 已绑定固定 `pickup_url` 或专用密码的账号改为准确展示绿色「可取件」状态，不再在网页 Cookie 失效时误导提示无法取件。
+  - 修复保险库跨页全选误删与深链定位未滚动、看门狗分页竞态与空页回退、`@layer components` 样式层级及双主题对比度问题。
+
+### 测试
+
+- 全量自动化验证合计 **1,345 项通过**：后端 CI `pytest` 1,218 passed（1 skipped，含 [tests/test_chrome_engine.py](tests/test_chrome_engine.py) 21 项与 [tests/test_icloud_prime_settings.py](tests/test_icloud_prime_settings.py) 专项回归测试）、前端 Vitest 94 passed（18 files，含 [appearanceAndFontScale.test.ts](frontend/src/__tests__/appearanceAndFontScale.test.ts) 与 [systemStatusBrowserReady.test.ts](frontend/src/__tests__/systemStatusBrowserReady.test.ts)）+ TypeScript / Vite 生产构建与 `web/` 静态资源引用零缺失、桌面快捷键 33 passed、Ruff（`F,E9`）0 错误、Playwright 36 组桌面/移动双主题 UI 实测全过。
+
 ## v1.8.15 · 2026-12-27
 
 **新增 TypeSafe 判断模型（System One / Jev）支持与结构化验证码决策工作流，完成出站脱敏、多 Key 轮询、协议角色隔离与宫格置信度全链路加固。**
