@@ -1725,7 +1725,12 @@ def _validate_fingerprint_options(raw: Any) -> dict[str, Any]:
         if (
             not isinstance(fonts, list)
             or len(fonts) > _MAX_OVERRIDE_ENTRIES
-            or not all(isinstance(f, str) and 0 < len(f.strip()) <= 128 for f in fonts)
+            or not all(
+                isinstance(f, str)
+                and 0 < len(f.strip()) <= 128
+                and not re.search(r"[\x00-\x1f\x7f]", f)
+                for f in fonts
+            )
         ):
             raise ValueError(f"fingerprint.fonts 必须是最多 {_MAX_OVERRIDE_ENTRIES} 个字体名称的字符串数组")
         cleaned["fonts"] = [f.strip() for f in fonts]
@@ -1844,6 +1849,8 @@ _EXACT_CAMOU_SCREENS: frozenset[tuple[int, int]] = frozenset(
 
 _LIBX11_CACHE: Any = None
 _LIBX11_LOADED: bool = False
+_X11_ERROR_HANDLER_TYPE = ctypes.CFUNCTYPE(ctypes.c_int, ctypes.c_void_p, ctypes.c_void_p)
+_X11_ERROR_HANDLER_CB = _X11_ERROR_HANDLER_TYPE(lambda _dpy, _err: 0)
 
 
 def _get_libx11() -> Any:
@@ -1853,6 +1860,13 @@ def _get_libx11() -> Any:
     _LIBX11_LOADED = True
     try:
         libx11 = ctypes.CDLL("libX11.so.6")
+        if hasattr(libx11, "XInitThreads"):
+            libx11.XInitThreads.restype = ctypes.c_int
+            libx11.XInitThreads()
+        if hasattr(libx11, "XSetErrorHandler"):
+            libx11.XSetErrorHandler.argtypes = [_X11_ERROR_HANDLER_TYPE]
+            libx11.XSetErrorHandler.restype = ctypes.c_void_p
+            libx11.XSetErrorHandler(_X11_ERROR_HANDLER_CB)
         libx11.XOpenDisplay.argtypes = [ctypes.c_char_p]
         libx11.XOpenDisplay.restype = ctypes.c_void_p
         libx11.XCloseDisplay.argtypes = [ctypes.c_void_p]
@@ -1938,13 +1952,45 @@ def _query_display_resolution(display_str: str) -> tuple[int, int] | None:
         return None
 
 
-def _snap_browser_window_to_display(display_str: str) -> int:
-    """Ensure mapped top-level browser windows on `display_str` sit flush at `(0, 0, root_w, root_h)`.
+def _query_display_workarea(display_str: str) -> tuple[int, int, int, int] | None:
+    """Query EWMH `_NET_WORKAREA` `(x, y, width, height)` on `display_str`, or return None."""
+    if sys.platform != "linux" or not display_str:
+        return None
+    try:
+        libx11 = _get_libx11()
+        if libx11 is None:
+            return None
+        dpy = libx11.XOpenDisplay(display_str.encode("utf-8"))
+        if not dpy:
+            return None
+        try:
+            root = libx11.XDefaultRootWindow(dpy)
+            rattr = _XWindowAttributes()
+            if not libx11.XGetWindowAttributes(dpy, root, ctypes.byref(rattr)):
+                return None
+            root_w, root_h = int(rattr.width), int(rattr.height)
+            if root_w < 320 or root_h < 240:
+                return None
+            wa = _x11_get_ulongs_prop(libx11, dpy, root, b"_NET_WORKAREA")
+            if len(wa) >= 4:
+                wx, wy, ww, wh = int(wa[0]), int(wa[1]), int(wa[2]), int(wa[3])
+                if ww >= 320 and wh >= 240 and wx >= 0 and wy >= 0 and wx + ww <= root_w and wy + wh <= root_h:
+                    return (wx, wy, ww, wh)
+            return None
+        finally:
+            libx11.XCloseDisplay(dpy)
+    except Exception:
+        return None
 
+
+def _snap_browser_window_to_display(display_str: str) -> int:
+    """Ensure mapped top-level browser windows on `display_str` sit flush in the active workarea.
+
+    Honors EWMH `_NET_WORKAREA` when a taskbar strut is present (falling back to `(0, 0, root_w, root_h)`).
     Sends EWMH `_NET_MOVERESIZE_WINDOW` to the window manager (Fluxbox) for managed client windows
-    and aligns their frame to `(0, 0, root_w, root_h)` so Camoucat's initial `screenX`/`screenY`
-    or post-map resize can never push borders off the virtual display. Returns count of aligned
-    viewable windows (>0 if snapped or already flush). Best-effort and silent on non-Linux hosts.
+    and aligns their frame so initial `screenX`/`screenY` or post-map resize can never push borders
+    off the virtual display. Returns count of aligned viewable windows (>0 if snapped or already flush).
+    Best-effort and silent on non-Linux hosts.
     """
     if sys.platform != "linux" or not display_str:
         return 0
@@ -1965,7 +2011,20 @@ def _snap_browser_window_to_display(display_str: str) -> int:
             root_w, root_h = int(rattr.width), int(rattr.height)
             if root_w < 320 or root_h < 240:
                 return 0
+            target_x, target_y, target_w, target_h = 0, 0, root_w, root_h
+            wa = _x11_get_ulongs_prop(libx11, dpy, root, b"_NET_WORKAREA")
+            if len(wa) >= 4:
+                wx, wy, ww, wh = int(wa[0]), int(wa[1]), int(wa[2]), int(wa[3])
+                if ww >= 320 and wh >= 240 and wx >= 0 and wy >= 0 and wx + ww <= root_w and wy + wh <= root_h:
+                    target_x, target_y, target_w, target_h = wx, wy, ww, wh
             atom_mr = libx11.XInternAtom(dpy, b"_NET_MOVERESIZE_WINDOW", 0)
+            atom_type = libx11.XInternAtom(dpy, b"_NET_WM_WINDOW_TYPE", 0)
+            atom_dock = libx11.XInternAtom(dpy, b"_NET_WM_WINDOW_TYPE_DOCK", 0)
+
+            def _is_dock_window(wid: int) -> bool:
+                if not atom_type or not atom_dock:
+                    return False
+                return atom_dock in _x11_get_ulongs_prop_by_atom(libx11, dpy, wid, atom_type)
 
             def _send_ewmh_moveresize(client_win: int) -> None:
                 if not atom_mr:
@@ -1977,10 +2036,10 @@ def _snap_browser_window_to_display(display_str: str) -> int:
                 ev.format = 32
                 # StaticGravity(10) | X | Y | W | H | Source=2(pager)
                 ev.data[0] = 10 | (1 << 8) | (1 << 9) | (1 << 10) | (1 << 11) | (2 << 12)
-                ev.data[1] = 0
-                ev.data[2] = 0
-                ev.data[3] = root_w
-                ev.data[4] = root_h
+                ev.data[1] = target_x
+                ev.data[2] = target_y
+                ev.data[3] = target_w
+                ev.data[4] = target_h
                 # SubstructureRedirectMask | SubstructureNotifyMask
                 libx11.XSendEvent(dpy, root, 0, (1 << 20) | (1 << 19), ctypes.byref(ev))
 
@@ -1998,14 +2057,21 @@ def _snap_browser_window_to_display(display_str: str) -> int:
                     attr = _XWindowAttributes()
                     if not libx11.XGetWindowAttributes(dpy, win, ctypes.byref(attr)):
                         continue
-                    # IsViewable == 2; skip tiny helper/tooltip/popup windows.
+                    # IsViewable == 2; skip tiny helper/tooltip/popup/dock-strut windows.
                     if attr.map_state != 2 or attr.width < 300 or attr.height < 200:
                         continue
-                    needs_snap = attr.x != 0 or attr.y != 0 or attr.width != root_w or attr.height != root_h
+                    if _is_dock_window(win):
+                        continue
+                    needs_snap = (
+                        attr.x != target_x
+                        or attr.y != target_y
+                        or attr.width != target_w
+                        or attr.height != target_h
+                    )
                     if attr.override_redirect == 0:
                         if needs_snap:
                             _send_ewmh_moveresize(win)
-                            libx11.XMoveResizeWindow(dpy, win, 0, 0, root_w, root_h)
+                            libx11.XMoveResizeWindow(dpy, win, target_x, target_y, target_w, target_h)
                             snapped += 1
                         aligned += 1
                     else:
@@ -2031,16 +2097,17 @@ def _snap_browser_window_to_display(display_str: str) -> int:
                                         and cattr.override_redirect == 0
                                         and cattr.width >= 300
                                         and cattr.height >= 200
+                                        and not _is_dock_window(cwin)
                                     ):
                                         child_aligned = True
-                                        if needs_snap or cattr.width != root_w or cattr.height != root_h:
+                                        if needs_snap or cattr.width != target_w or cattr.height != target_h:
                                             _send_ewmh_moveresize(cwin)
-                                            libx11.XMoveResizeWindow(dpy, cwin, 0, 0, root_w, root_h)
+                                            libx11.XMoveResizeWindow(dpy, cwin, 0, 0, target_w, target_h)
                                             child_snapped = True
-                                if child_snapped or needs_snap:
-                                    libx11.XMoveResizeWindow(dpy, win, 0, 0, root_w, root_h)
+                                if child_aligned and (child_snapped or needs_snap):
+                                    libx11.XMoveResizeWindow(dpy, win, target_x, target_y, target_w, target_h)
                                     snapped += 1
-                                if child_aligned or not needs_snap:
+                                if child_aligned:
                                     aligned += 1
                             finally:
                                 if ch2:
@@ -2057,8 +2124,7 @@ def _snap_browser_window_to_display(display_str: str) -> int:
         return 0
 
 
-def _x11_get_ulongs_prop(libx11: Any, dpy: Any, wid: int, atom_name: bytes) -> list[int]:
-    atom = libx11.XInternAtom(dpy, atom_name, 0)
+def _x11_get_ulongs_prop_by_atom(libx11: Any, dpy: Any, wid: int, atom: int) -> list[int]:
     if not atom:
         return []
     atype = ctypes.c_ulong()
@@ -2089,6 +2155,30 @@ def _x11_get_ulongs_prop(libx11: Any, dpy: Any, wid: int, atom_name: bytes) -> l
         if data.value:
             libx11.XFree(data)
     return out
+
+
+def _x11_get_ulongs_prop(libx11: Any, dpy: Any, wid: int, atom_name: bytes) -> list[int]:
+    atom = libx11.XInternAtom(dpy, atom_name, 0)
+    return _x11_get_ulongs_prop_by_atom(libx11, dpy, wid, atom)
+
+
+def _has_ewmh_wm(display_str: str) -> bool:
+    if sys.platform != "linux" or not display_str:
+        return False
+    try:
+        libx11 = _get_libx11()
+        if libx11 is None:
+            return False
+        dpy = libx11.XOpenDisplay(display_str.encode("utf-8"))
+        if not dpy:
+            return False
+        try:
+            root = libx11.XDefaultRootWindow(dpy)
+            return bool(_x11_get_ulongs_prop(libx11, dpy, root, b"_NET_SUPPORTING_WM_CHECK"))
+        finally:
+            libx11.XCloseDisplay(dpy)
+    except Exception:
+        return False
 
 
 def _x11_get_string_prop(libx11: Any, dpy: Any, wid: int, atom_name: bytes) -> str:
@@ -2398,6 +2488,13 @@ class _SessionDisplay:
                 stderr=asyncio.subprocess.DEVNULL,
                 start_new_session=True,
             )
+            wm_deadline = time.monotonic() + 1.0
+            while time.monotonic() < wm_deadline:
+                if self._wm_proc.returncode is not None:
+                    break
+                if await asyncio.to_thread(_has_ewmh_wm, d_str):
+                    break
+                await asyncio.sleep(0.03)
 
     async def ensure_vnc_started(self) -> int:
         """Lazily spawn x11vnc on first /websockify connection so automated runs pay zero VNC CPU."""
@@ -2741,6 +2838,7 @@ class CamoucatManager:
             "session_id": self.session_id,
             "run_id": self.run_id,
             "browser_id": self.browser_id,
+            "engine": _BROWSER_ENGINE,
             "running": running,
             "display": self.display.display_str,
             "vnc_port": self.display.vnc_port,
@@ -4152,11 +4250,18 @@ class CamoucatManager:
                 else None
             )
             expect_webgl_avail = (cfg.get("webgl_mode") != "disabled") if cfg.get("engine") == "chrome" else None
+            raw_wa = cfg.get("work_area")
+            exp_work_area = (
+                (int(raw_wa[0]), int(raw_wa[1]), int(raw_wa[2]), int(raw_wa[3]))
+                if isinstance(raw_wa, (list, tuple)) and len(raw_wa) == 4
+                else None
+            )
             diag = evaluate_fingerprint_diagnostics(
                 observed,
                 expected_os=str(cfg.get("os") or "windows"),
                 expected_window=tuple(cfg.get("window") or (1440, 900)),
                 expected_screen=tuple(cfg.get("screen_size") or cfg.get("window") or (1440, 900)),
+                expected_work_area=exp_work_area,
                 expected_dpr=float(cfg.get("expected_dpr") or 1.0),
                 expected_locale=str(cfg.get("locale") or "en-US"),
                 expected_timezone=str(cfg.get("timezone_id") or "UTC"),

@@ -12,6 +12,7 @@ import gc
 import hashlib
 import json
 import os
+import random
 import re
 import shutil
 import signal
@@ -41,6 +42,7 @@ from .camoucat_driver import (
     _display_in_use,
     _parse_screen_res,
     _query_display_resolution,
+    _query_display_workarea,
     _snap_browser_window_to_display,
     normalize_browser_launch_overrides,
     normalize_session_id,
@@ -276,15 +278,30 @@ def _build_chrome_accept_language(locale: str) -> str:
     return f"{clean},{base},en-US,en"
 
 
-def _write_chrome_default_preferences(udd: Path, *, accept_lang: str) -> None:
+def _chrome_taskbar_insets(target_os: str) -> tuple[int, int]:
+    """Return realistic OS `(top, bottom)` desktop panel/taskbar insets in CSS pixels."""
+    os_key = normalize_chrome_os(target_os)
+    if os_key == "windows":
+        return (0, 40)
+    if os_key == "macos":
+        return (25, 0)
+    return (27, 0)
+
+
+def _write_chrome_default_preferences(
+    udd: Path,
+    *,
+    accept_lang: str,
+    disable_non_proxied_udp: bool = False,
+) -> None:
     """Pre-seed Chrome Default/Preferences before launch.
 
-    1. Sets `profile.default_content_setting_values.notifications = 2` (native Chrome "block
-       notifications") so Window, DedicatedWorker, SharedWorker, and ServiceWorker all report a
-       consistent `denied,denied` state — eliminating Chromium Linux's `prompt,default` vs
-       Worker `prompt,denied` mismatch (CreepJS `hasPermissionsBug`) without any JS hooks.
-    2. Seeds `intl.accept_languages` / `intl.selected_languages` so Chrome's baseline HTTP
-       `Accept-Language` matches `navigator.languages` from the very first request.
+    Seeds `intl.accept_languages` / `intl.selected_languages` so Chrome's baseline HTTP
+    `Accept-Language` matches `navigator.languages` from the very first request, and writes
+    `webrtc.ip_handling_policy` when non-proxied UDP must be disabled (Chrome 159+ reads
+    the Preferences key instead of the legacy `--force-webrtc-ip-handling-policy` switch).
+    Intentionally leaves notification permission at Chrome's native default (`default`/`prompt`)
+    so CreepJS `notificationIsDenied` is not triggered.
     """
     try:
         def_dir = udd / "Default"
@@ -298,15 +315,16 @@ def _write_chrome_default_preferences(udd: Path, *, accept_lang: str) -> None:
                     prefs = loaded
             except Exception:
                 prefs = {}
-        profile_cfg = prefs.setdefault("profile", {})
-        if isinstance(profile_cfg, dict):
-            dcsv = profile_cfg.setdefault("default_content_setting_values", {})
-            if isinstance(dcsv, dict):
-                dcsv["notifications"] = 2
-        intl_cfg = prefs.setdefault("intl", {})
-        if isinstance(intl_cfg, dict) and accept_lang:
+        if not isinstance(prefs.get("intl"), dict):
+            prefs["intl"] = {}
+        intl_cfg = prefs["intl"]
+        if accept_lang:
             intl_cfg["accept_languages"] = accept_lang
             intl_cfg["selected_languages"] = accept_lang
+        if disable_non_proxied_udp:
+            if not isinstance(prefs.get("webrtc"), dict):
+                prefs["webrtc"] = {}
+            prefs["webrtc"]["ip_handling_policy"] = "disable_non_proxied_udp"
         prefs_path.write_text(json.dumps(prefs, separators=(",", ":")), encoding="utf-8")
     except OSError as exc:
         log_exception("ChromeManager._write_chrome_default_preferences", exc)
@@ -622,11 +640,183 @@ def _find_camoucat_bundle_dir() -> Path | None:
     return None
 
 
+_LINUX_CORE_FONTS: tuple[str, ...] = (
+    "Abyssinica SIL",
+    "Ani",
+    "AnjaliOldLipi",
+    "Chandas",
+    "Chilanka",
+    "DejaVu Sans",
+    "DejaVu Sans Mono",
+    "DejaVu Serif",
+    "Droid Sans Fallback",
+    "Dyuthi",
+    "FreeMono",
+    "FreeSans",
+    "FreeSerif",
+    "Gargi",
+    "Garuda",
+    "Gubbi",
+    "Jamrul",
+    "KacstBook",
+    "KacstDecorative",
+    "KacstDigital",
+    "KacstFarsi",
+    "KacstLetter",
+    "KacstNaskh",
+    "KacstOffice",
+    "KacstOne",
+    "KacstPen",
+    "KacstPoster",
+    "KacstQurn",
+    "KacstScreen",
+    "KacstTitle",
+    "KacstTitleL",
+    "Kalapi",
+    "Kalimati",
+    "Karumbi",
+    "Keraleeyam",
+    "Kinnari",
+    "LKLUG",
+    "Laksaman",
+    "Liberation Mono",
+    "Liberation Sans",
+    "Liberation Sans Narrow",
+    "Liberation Serif",
+    "Likhan",
+    "Lohit Assamese",
+    "Lohit Devanagari",
+    "Lohit Gujarati",
+    "Lohit Gurmukhi",
+    "Lohit Kannada",
+    "Lohit Malayalam",
+    "Lohit Odia",
+    "Lohit Tamil",
+    "Lohit Telugu",
+    "Loma",
+    "Manjari",
+    "Meera",
+    "Nakula",
+    "Navilu",
+    "Norasi",
+    "Noto Color Emoji",
+    "Noto Mono",
+    "Noto Sans CJK HK",
+    "Noto Sans CJK KR",
+    "Noto Sans Mono CJK JP",
+    "Noto Sans Mono CJK SC",
+    "Noto Serif CJK JP",
+    "Noto Serif CJK SC",
+    "OpenSymbol",
+    "Padauk",
+    "Padauk Book",
+    "Pagul",
+    "Phetsarath OT",
+    "Pothana2000",
+    "Purisa",
+    "Rachana",
+    "Rekha",
+    "Saab",
+    "Sahadeva",
+    "Samanata",
+    "Samyak Devanagari",
+    "Samyak Gujarati",
+    "Samyak Tamil",
+    "Sarai",
+    "Sawasdee",
+    "Suruma",
+    "Tibetan Machine Uni",
+    "Tlwg Mono",
+    "Tlwg Typewriter",
+    "Tlwg Typist",
+    "Tlwg Typo",
+    "Ubuntu",
+    "Umpush",
+    "Uroob",
+    "Vemana2000",
+    "Waree",
+    "mry_KacstQurn",
+    "ori1Uni",
+    "padmaa",
+)
+
+# Authentic optional Ubuntu/GNOME/CJK/URW desktop fonts sampled per profile seed so
+# different profiles get distinct font hashes while staying in a realistic ~115-145 count
+# and excluding obscure server/script fonts (e.g. aakar, Gunjala Gondi, Cuneiform).
+_LINUX_OPTIONAL_DESKTOP_FONTS: tuple[str, ...] = (
+    "Ubuntu Mono",
+    "Ubuntu Condensed",
+    "Ubuntu Light",
+    "Ubuntu Thin",
+    "Cantarell",
+    "Cantarell Light",
+    "Cantarell Extra Bold",
+    "DejaVu Sans Condensed",
+    "DejaVu Sans Light",
+    "DejaVu Serif Condensed",
+    "DejaVu Math TeX Gyre",
+    "Noto Sans",
+    "Noto Serif",
+    "Noto Sans Mono",
+    "Noto Sans CJK JP",
+    "Noto Sans CJK SC",
+    "Noto Sans CJK TC",
+    "Noto Serif CJK HK",
+    "Noto Serif CJK KR",
+    "Noto Serif CJK TC",
+    "Noto Sans Mono CJK HK",
+    "Noto Sans Mono CJK KR",
+    "Noto Sans Mono CJK TC",
+    "Nimbus Sans",
+    "Nimbus Sans Narrow",
+    "Nimbus Roman",
+    "Nimbus Mono PS",
+    "URW Bookman",
+    "URW Gothic",
+    "C059",
+    "P052",
+    "Z003",
+    "D050000L",
+    "Standard Symbols PS",
+    "Khmer OS",
+    "Khmer OS System",
+    "WenQuanYi Micro Hei",
+    "WenQuanYi Micro Hei Mono",
+    "Lohit Bengali",
+    "KacstArt",
+)
+
+
+def _select_linux_profile_fonts(
+    seed: int,
+    extra_fonts: list[str] | tuple[str, ...] | None = None,
+) -> list[str]:
+    """Return deterministic curated Ubuntu desktop font families for a profile seed.
+
+    Always preserves all 97 core Linux families so OS-font consistency checks stay green,
+    plus a deterministic subset (10-22 families) of common Ubuntu desktop fonts.
+    """
+    rng = random.Random(int(seed) ^ 0x4C494E46)
+    pick_count = rng.randint(10, min(22, len(_LINUX_OPTIONAL_DESKTOP_FONTS)))
+    picked = sorted(rng.sample(_LINUX_OPTIONAL_DESKTOP_FONTS, pick_count))
+    seen: set[str] = set()
+    ordered: list[str] = []
+    for name in (*_LINUX_CORE_FONTS, *picked, *(extra_fonts or ())):
+        clean = re.sub(r"[\x00-\x1f\x7f]+", "", str(name or "")).strip()
+        if clean and clean not in seen:
+            seen.add(clean)
+            ordered.append(clean)
+    return ordered
+
+
 def _prepare_chrome_fontconfig(
     target_os: str,
     work_dir: Path,
     *,
     camoucat_dir: Path | None = None,
+    seed: int = 0,
+    extra_fonts: list[str] | tuple[str, ...] | None = None,
+    system_fonts_conf: Path | None = None,
 ) -> tuple[str, str, list[str]]:
     """Build a per-session fontconfig XML for Chrome so OS fonts load natively via FreeType/Skia.
 
@@ -634,6 +824,34 @@ def _prepare_chrome_fontconfig(
     """
     os_key = normalize_chrome_os(target_os)
     if os_key == "linux":
+        sys_conf = system_fonts_conf if system_fonts_conf is not None else Path("/etc/fonts/fonts.conf")
+        if sys_conf.is_file():
+            try:
+                allowed_families = _select_linux_profile_fonts(seed, extra_fonts=extra_fonts)
+                accept_xml = "\n".join(
+                    f'      <pattern><patelt name="family"><string>{_xml_escape(f)}</string></patelt></pattern>'
+                    for f in allowed_families
+                )
+                fc_xml = (
+                    '<?xml version="1.0"?>\n'
+                    '<!DOCTYPE fontconfig SYSTEM "urn:fontconfig:fonts.dtd">\n'
+                    "<fontconfig>\n"
+                    f'  <include ignore_missing="yes">{_xml_escape(str(sys_conf))}</include>\n'
+                    "  <selectfont>\n"
+                    "    <acceptfont>\n"
+                    f"{accept_xml}\n"
+                    "    </acceptfont>\n"
+                    "    <rejectfont>\n"
+                    "      <pattern/>\n"
+                    "    </rejectfont>\n"
+                    "  </selectfont>\n"
+                    "</fontconfig>\n"
+                )
+                out_path = work_dir / "chrome-fonts.conf"
+                out_path.write_text(fc_xml, encoding="utf-8")
+                return str(out_path), "linux_curated_profile", []
+            except OSError as exc:
+                log_exception("ChromeManager._prepare_chrome_fontconfig.linux", exc)
         return "", "system_fontconfig", []
 
     bundle = camoucat_dir if camoucat_dir is not None else _find_camoucat_bundle_dir()
@@ -730,6 +948,101 @@ class ChromeManager(CamoucatManager):
         self._cdp_pending_acks: dict[int, asyncio.Future[Any]] = {}
         self._cdp_tasks: set[asyncio.Task[Any]] = set()
         self._cdp_msg_seq: int = 1000
+        self._taskbar_strut_proc: asyncio.subprocess.Process | None = None
+
+    async def _stop_taskbar_strut(self) -> None:
+        proc = getattr(self, "_taskbar_strut_proc", None)
+        self._taskbar_strut_proc = None
+        if proc is None:
+            return
+        try:
+            if proc.stdin is not None:
+                try:
+                    proc.stdin.close()
+                except Exception:
+                    pass
+            if proc.returncode is None:
+                try:
+                    proc.terminate()
+                except ProcessLookupError:
+                    pass
+                try:
+                    await asyncio.wait_for(proc.wait(), timeout=1.0)
+                except asyncio.TimeoutError:
+                    try:
+                        proc.kill()
+                        await asyncio.wait_for(proc.wait(), timeout=1.0)
+                    except Exception:
+                        pass
+        except Exception:
+            pass
+
+    async def _start_taskbar_strut(
+        self,
+        *,
+        target_os: str,
+        width: int,
+        height: int,
+    ) -> tuple[int, int, int, int]:
+        """Reserve an EWMH taskbar/menu-bar strut on Xvfb so Chrome exposes realistic `screen.availHeight`."""
+        await self._stop_taskbar_strut()
+        top, bottom = _chrome_taskbar_insets(target_os)
+        fallback = (0, 0, width, height)
+        if sys.platform != "linux" or (top == 0 and bottom == 0) or height - top - bottom < 240:
+            return fallback
+        helper_path = Path(__file__).resolve().with_name("_x11_strut.py")
+        if not helper_path.is_file():
+            return fallback
+        disp_str = str(getattr(self.display, "display_str", "") or "")
+        if not disp_str:
+            return fallback
+        expected_wa = (0, top, width, height - top - bottom)
+        try:
+            proc = await asyncio.create_subprocess_exec(
+                sys.executable,
+                "-S",
+                str(helper_path),
+                disp_str,
+                str(width),
+                str(height),
+                str(top),
+                str(bottom),
+                stdin=asyncio.subprocess.PIPE,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.DEVNULL,
+                start_new_session=True,
+            )
+            self._taskbar_strut_proc = proc
+            if proc.stdout is not None:
+                try:
+                    line = await asyncio.wait_for(proc.stdout.readline(), timeout=1.0)
+                    if not line.strip():
+                        await self._stop_taskbar_strut()
+                        return fallback
+                except asyncio.TimeoutError:
+                    await self._stop_taskbar_strut()
+                    return fallback
+            # Wait briefly for Fluxbox to process _NET_WM_STRUT_PARTIAL and publish _NET_WORKAREA.
+            deadline = time.monotonic() + 1.0
+            while time.monotonic() < deadline:
+                if proc.returncode is not None:
+                    await self._stop_taskbar_strut()
+                    return fallback
+                wa = await asyncio.to_thread(_query_display_workarea, disp_str)
+                if wa == expected_wa:
+                    return expected_wa
+                await asyncio.sleep(0.04)
+            wa_final = await asyncio.to_thread(_query_display_workarea, disp_str)
+            if wa_final == expected_wa:
+                return expected_wa
+            await self._stop_taskbar_strut()
+        except Exception as exc:
+            log_exception("ChromeManager._start_taskbar_strut", exc)
+            await self._stop_taskbar_strut()
+        except BaseException:
+            await self._stop_taskbar_strut()
+            raise
+        return fallback
 
     def _schedule_cdp_task(self, coro: Any) -> asyncio.Task[Any] | None:
         try:
@@ -1176,86 +1489,114 @@ class ChromeManager(CamoucatManager):
                     self.display._screen_width = win_w
                     self.display._screen_height = win_h
             await self.display.ensure_started(width=win_w, height=win_h)
-
-            geo_res = resolve_locale_and_timezone(fp, geo, has_proxy=bool(proxy_url))
-            locale = str(geo_res["locale"])
-            timezone_id = str(geo_res["timezone_id"])
-            geo_source = str(geo_res["geo_source"])
-            exit_ip = str(geo.get("ip") or "").strip()
-            accept_lang = _build_chrome_accept_language(locale)
-            has_geo_coords = geo.get("latitude") is not None and geo.get("longitude") is not None
-            expected_dpr = 1.0
-            seed_scope = self.session_id if clean_prof_id or not exit_ip else f"{self.session_id}:{exit_ip}"
-            seed_vals = derive_profile_noise_seed(clean_prof_id, seed_scope)
-            self._hardware_concurrency = _derive_chrome_hardware_concurrency(seed_vals["seed"])
-            self._locale_override = locale
-            self._timezone_override = timezone_id
-
-            prior_warnings: list[str] = list(geo_res.get("warnings") or [])
-            prior_mismatches: list[str] = list(geo_res.get("mismatch_fields") or [])
-            font_warnings, font_mismatches = check_fonts_for_os(target_os, fp.get("fonts"))
-            prior_warnings.extend(font_warnings)
-            prior_mismatches.extend(font_mismatches)
-
-            cpu_cfg = fp.get("cpu") if isinstance(fp.get("cpu"), dict) else {}
-            req_cpu_arch = str(cpu_cfg.get("arch") or "").strip().lower()
-            manual_ua = str(clean_camou.get("navigator.userAgent") or "").strip()
-            ua_str = manual_ua or _build_chrome_user_agent(target_os, rt["version"])
-            block_webgl = bool(fp.get("block_webgl", False))
-            launch_args = [
-                f"--window-size={win_w},{win_h}",
-                "--window-position=0,0",
-                f"--lang={locale}",
-                f"--accept-lang={accept_lang}",
-                f"--user-agent={ua_str}",
-                "--no-first-run",
-                "--no-default-browser-check",
-                "--disable-background-networking",
-                "--disable-component-update",
-                "--disable-sync",
-                "--metrics-recording-only",
-                "--disable-domain-reliability",
-            ]
-            if block_webgl:
-                launch_args.extend(["--disable-webgl", "--disable-webgl2"])
+            root_res = (
+                (win_w, win_h)
+                if self.display.managed
+                else (await asyncio.to_thread(_query_display_resolution, self.display.display_str) or (win_w, win_h))
+            )
+            apply_strut = want_chromeless or (win_w == root_res[0] and win_h == root_res[1])
+            if apply_strut:
+                work_x, work_y, work_w, work_h = await self._start_taskbar_strut(
+                    target_os=target_os,
+                    width=win_w,
+                    height=win_h,
+                )
             else:
-                # Chrome 137+ disables SwiftShader fallback by default; restore WebGL/WebGL2 in GPU-less sandbox.
-                launch_args.append("--enable-unsafe-swiftshader")
-            block_webrtc = bool(fp.get("block_webrtc", bool(proxy_url)))
-            if proxy_url or block_webrtc:
-                launch_args.append("--force-webrtc-ip-handling-policy=disable_non_proxied_udp")
-            if fp.get("block_images"):
-                launch_args.append("--blink-settings=imagesEnabled=false")
+                work_x, work_y, work_w, work_h = (0, 0, win_w, win_h)
 
-            proxy_arg: dict[str, str] | None = None
-            proxy_authority = "direct"
-            if proxy_url:
-                proxy_arg = {"server": proxy_url}
-                proxy_authority = "chrome_launch"
-
-            safe_sid = re.sub(r"[^A-Za-z0-9._-]+", "_", self.session_id)[:48]
-            udd = Path(tempfile.mkdtemp(prefix=f"{_CHROME_TMP_PREFIX}{safe_sid}-"))
-            self._chrome_udd = udd
-            await asyncio.to_thread(_write_chrome_default_preferences, udd, accept_lang=accept_lang)
-            fc_file, font_source, fc_warnings = await asyncio.to_thread(_prepare_chrome_fontconfig, target_os, udd)
-            prior_warnings.extend(fc_warnings)
-
-            env_extra = dict(os.environ)
-            env_extra.pop("LC_ALL", None)
-            env_extra.pop("LANGUAGE", None)
-            env_extra["DISPLAY"] = self.display.display_str
-            env_extra["TZ"] = timezone_id
-            env_extra["LANG"] = f"{locale.replace('-', '_')}.UTF-8"
-            if fc_file:
-                env_extra["FONTCONFIG_FILE"] = fc_file
-            else:
-                env_extra.pop("FONTCONFIG_FILE", None)
-
-            pids_before = await asyncio.to_thread(self._snapshot_chrome_pids, self.display.display_str)
-            from patchright.async_api import async_playwright as async_patchright_playwright
-            self._pw_cm = async_patchright_playwright()
-            self._pw = await self._pw_cm.__aenter__()
+            udd: Path | None = None
             try:
+                geo_res = resolve_locale_and_timezone(fp, geo, has_proxy=bool(proxy_url))
+                locale = str(geo_res["locale"])
+                timezone_id = str(geo_res["timezone_id"])
+                geo_source = str(geo_res["geo_source"])
+                exit_ip = str(geo.get("ip") or "").strip()
+                accept_lang = _build_chrome_accept_language(locale)
+                has_geo_coords = geo.get("latitude") is not None and geo.get("longitude") is not None
+                expected_dpr = 1.0
+                seed_scope = self.session_id if clean_prof_id or not exit_ip else f"{self.session_id}:{exit_ip}"
+                seed_vals = derive_profile_noise_seed(clean_prof_id, seed_scope)
+                self._hardware_concurrency = _derive_chrome_hardware_concurrency(seed_vals["seed"])
+                self._locale_override = locale
+                self._timezone_override = timezone_id
+
+                prior_warnings: list[str] = list(geo_res.get("warnings") or [])
+                prior_mismatches: list[str] = list(geo_res.get("mismatch_fields") or [])
+                font_warnings, font_mismatches = check_fonts_for_os(target_os, fp.get("fonts"))
+                prior_warnings.extend(font_warnings)
+                prior_mismatches.extend(font_mismatches)
+
+                cpu_cfg = fp.get("cpu") if isinstance(fp.get("cpu"), dict) else {}
+                req_cpu_arch = str(cpu_cfg.get("arch") or "").strip().lower()
+                manual_ua = str(clean_camou.get("navigator.userAgent") or "").strip()
+                ua_str = manual_ua or _build_chrome_user_agent(target_os, rt["version"])
+                block_webgl = bool(fp.get("block_webgl", False))
+                launch_args = [
+                    f"--window-size={work_w},{work_h}",
+                    f"--window-position={work_x},{work_y}",
+                    f"--lang={locale}",
+                    f"--accept-lang={accept_lang}",
+                    f"--user-agent={ua_str}",
+                    "--no-first-run",
+                    "--no-default-browser-check",
+                    "--disable-background-networking",
+                    "--disable-component-update",
+                    "--disable-sync",
+                    "--metrics-recording-only",
+                    "--disable-domain-reliability",
+                    # Provide standard ungranted desktop audio/video device slots (empty labels/IDs before permission)
+                    # in hardware-less containers without bypassing permission UI (`--use-fake-ui-for-media-stream`).
+                    "--use-fake-device-for-media-stream",
+                ]
+                if block_webgl:
+                    launch_args.extend(["--disable-webgl", "--disable-webgl2"])
+                else:
+                    # Chrome 137+ disables SwiftShader fallback by default; restore WebGL/WebGL2 in GPU-less sandbox.
+                    launch_args.append("--enable-unsafe-swiftshader")
+                block_webrtc = bool(fp.get("block_webrtc", bool(proxy_url)))
+                disable_non_proxied_udp = bool(proxy_url or block_webrtc)
+                if fp.get("block_images"):
+                    launch_args.append("--blink-settings=imagesEnabled=false")
+
+                proxy_arg: dict[str, str] | None = None
+                proxy_authority = "direct"
+                if proxy_url:
+                    proxy_arg = {"server": proxy_url}
+                    proxy_authority = "chrome_launch"
+
+                safe_sid = re.sub(r"[^A-Za-z0-9._-]+", "_", self.session_id)[:48]
+                udd = Path(tempfile.mkdtemp(prefix=f"{_CHROME_TMP_PREFIX}{safe_sid}-"))
+                self._chrome_udd = udd
+                await asyncio.to_thread(
+                    _write_chrome_default_preferences,
+                    udd,
+                    accept_lang=accept_lang,
+                    disable_non_proxied_udp=disable_non_proxied_udp,
+                )
+                fc_file, font_source, fc_warnings = await asyncio.to_thread(
+                    _prepare_chrome_fontconfig,
+                    target_os,
+                    udd,
+                    seed=seed_vals["seed"],
+                    extra_fonts=fp.get("fonts") if isinstance(fp.get("fonts"), list) else None,
+                )
+                prior_warnings.extend(fc_warnings)
+
+                env_extra = dict(os.environ)
+                env_extra.pop("LC_ALL", None)
+                env_extra.pop("LANGUAGE", None)
+                env_extra["DISPLAY"] = self.display.display_str
+                env_extra["TZ"] = timezone_id
+                env_extra["LANG"] = f"{locale.replace('-', '_')}.UTF-8"
+                if fc_file:
+                    env_extra["FONTCONFIG_FILE"] = fc_file
+                else:
+                    env_extra.pop("FONTCONFIG_FILE", None)
+
+                pids_before = await asyncio.to_thread(self._snapshot_chrome_pids, self.display.display_str)
+                from patchright.async_api import async_playwright as async_patchright_playwright
+                self._pw_cm = async_patchright_playwright()
+                self._pw = await self._pw_cm.__aenter__()
                 # Intentionally omit Playwright's `locale` and `user_agent` kwargs:
                 # - Playwright `locale` injects bare single-tag `Accept-Language` on fetch/XHR (trips BrowserScan -10%).
                 # - Playwright `user_agent` sends bare `Emulation.setUserAgentOverride` without platform/Client Hints.
@@ -1282,159 +1623,155 @@ class ChromeManager(CamoucatManager):
                 self._context = await self._pw.chromium.launch_persistent_context(str(udd), **ctx_kwargs)
                 self._browser = None
                 self._chrome_version = str(self._context.browser.version or "") if self._context.browser else ""
-            except BaseException:
-                try:
-                    await self._pw_cm.__aexit__(None, None, None)
-                except Exception:
-                    pass
-                self._pw_cm = None
-                self._pw = None
-                shutil.rmtree(udd, ignore_errors=True)
-                self._chrome_udd = None
-                raise
 
-            pids_after = await asyncio.to_thread(self._snapshot_chrome_pids, self.display.display_str)
-            self._tracked_pids = (pids_after - pids_before) | self._snapshot_udd_pids(udd)
+                pids_after = await asyncio.to_thread(self._snapshot_chrome_pids, self.display.display_str)
+                self._tracked_pids = (pids_after - pids_before) | self._snapshot_udd_pids(udd)
 
-            granted_geo_origins: list[str] = []
-            req_geo_origins = list(fp.get("geolocation_origins") or [])
-            if has_geo_coords and req_geo_origins and self._context is not None:
-                for orig in req_geo_origins:
-                    try:
-                        await self._context.grant_permissions(["geolocation"], origin=orig)
-                        granted_geo_origins.append(orig)
-                    except Exception as exc:
-                        log_exception("ChromeManager.grant_permissions", exc)
+                granted_geo_origins: list[str] = []
+                req_geo_origins = list(fp.get("geolocation_origins") or [])
+                if has_geo_coords and req_geo_origins and self._context is not None:
+                    for orig in req_geo_origins:
+                        try:
+                            await self._context.grant_permissions(["geolocation"], origin=orig)
+                            granted_geo_origins.append(orig)
+                        except Exception as exc:
+                            log_exception("ChromeManager.grant_permissions", exc)
 
-            # Populate Chrome brand + full Client Hints + navigator.platform natively via CDP (CFT ships Chromium-only brand).
-            eff_version = self._chrome_version or rt["version"]
-            if not manual_ua:
-                ua_str = _build_chrome_user_agent(target_os, eff_version)
-            self._ua_override_payload = _build_chrome_ua_override_payload(
-                target_os,
-                eff_version,
-                ua_str,
-                accept_lang,
-                cpu_arch=req_cpu_arch,
-            )
-            await self._setup_browser_cdp_worker_overrides()
-            for pg in list(self._context.pages):
-                await self._apply_ua_override(pg)
-
-            if task_id:
-                self.run_id = normalize_session_id(task_id)
-            if browser_id:
-                self.browser_id = normalize_browser_subdir(browser_id) or "default"
-            cid = capture_id or f"{self.run_id}_{self.browser_id}_{int(time.time())}"
-            self._collector = LiveArtifactCollector(cid, self.run_id, browser_id=self.browser_id)
-            self._collector.attach(self._context)
-
-            eff_direct_egress = str(direct_egress_url or "").strip() if proxy_url else ""
-            if block_heavy_media or block_trackers or eff_direct_egress:
-                await self._install_resource_filter(
-                    self._context,
-                    block_heavy_media=block_heavy_media,
-                    block_trackers=block_trackers,
-                    direct_egress_url=eff_direct_egress,
+                # Populate Chrome brand + full Client Hints + navigator.platform natively via CDP (CFT ships Chromium-only brand).
+                eff_version = self._chrome_version or rt["version"]
+                if not manual_ua:
+                    ua_str = _build_chrome_user_agent(target_os, eff_version)
+                self._ua_override_payload = _build_chrome_ua_override_payload(
+                    target_os,
+                    eff_version,
+                    ua_str,
+                    accept_lang,
+                    cpu_arch=req_cpu_arch,
                 )
+                await self._setup_browser_cdp_worker_overrides()
+                for pg in list(self._context.pages):
+                    await self._apply_ua_override(pg)
 
-            hydrated_cookies = 0
-            hydrated_origins = 0
-            if isinstance(storage_state, dict):
-                hydrated_cookies, hydrated_origins = await self._apply_storage_state(self._context, storage_state)
+                if task_id:
+                    self.run_id = normalize_session_id(task_id)
+                if browser_id:
+                    self.browser_id = normalize_browser_subdir(browser_id) or "default"
+                cid = capture_id or f"{self.run_id}_{self.browser_id}_{int(time.time())}"
+                self._collector = LiveArtifactCollector(cid, self.run_id, browser_id=self.browser_id)
+                self._collector.attach(self._context)
 
-            def _on_ctx_page(new_page: Any) -> None:
-                try:
-                    if new_page is not None and not new_page.is_closed():
-                        self._schedule_cdp_task(self._apply_ua_override(new_page))
-                        human_triggered = not self._op_lock.locked() and not self._lock.locked()
-                        prev_active_tid = self._active_tab_id
-                        known_wids = set(self._tab_x11_windows.values())
-                        new_tid = self._register_tab(new_page, activate=human_triggered)
-                        if not self._in_managed_new_page:
-                            self._schedule_bg_tab_task(
-                                self._bind_popup_tab_window(
-                                    new_tid, new_page, known_wids=known_wids,
-                                    fallback_tid=prev_active_tid, raise_window=human_triggered,
-                                )
-                            )
-                except Exception:
-                    pass
+                eff_direct_egress = str(direct_egress_url or "").strip() if proxy_url else ""
+                if block_heavy_media or block_trackers or eff_direct_egress:
+                    await self._install_resource_filter(
+                        self._context,
+                        block_heavy_media=block_heavy_media,
+                        block_trackers=block_trackers,
+                        direct_egress_url=eff_direct_egress,
+                    )
 
-            self._on_context_page_cb = _on_ctx_page
-            try:
-                self._context.on("page", _on_ctx_page)
-            except Exception:
-                self._on_context_page_cb = None
+                hydrated_cookies = 0
+                hydrated_origins = 0
+                if isinstance(storage_state, dict):
+                    hydrated_cookies, hydrated_origins = await self._apply_storage_state(self._context, storage_state)
 
-            initial_page: Any = None
-            for p in list(self._context.pages):
-                if not p.is_closed() and p.url in ("about:blank", ""):
-                    initial_page = p
-                    break
-            if initial_page is None:
-                self._in_managed_new_page = True
-                try:
-                    initial_page = await self._context.new_page()
-                finally:
-                    self._in_managed_new_page = False
-            initial_tid = self._register_tab(initial_page, activate=True)
-            # Close extra blank tabs that Chromium may open on first run.
-            for extra in list(self._context.pages):
-                if extra is not initial_page and not extra.is_closed() and extra.url in ("about:blank", ""):
+                def _on_ctx_page(new_page: Any) -> None:
                     try:
-                        await extra.close()
+                        if new_page is not None and not new_page.is_closed():
+                            self._schedule_cdp_task(self._apply_ua_override(new_page))
+                            human_triggered = not self._op_lock.locked() and not self._lock.locked()
+                            prev_active_tid = self._active_tab_id
+                            known_wids = set(self._tab_x11_windows.values())
+                            new_tid = self._register_tab(new_page, activate=human_triggered)
+                            if not self._in_managed_new_page:
+                                self._schedule_bg_tab_task(
+                                    self._bind_popup_tab_window(
+                                        new_tid, new_page, known_wids=known_wids,
+                                        fallback_tid=prev_active_tid, raise_window=human_triggered,
+                                    )
+                                )
                     except Exception:
                         pass
-            first_snap = await asyncio.to_thread(_snap_browser_window_to_display, self.display.display_str)
-            if not first_snap:
-                await asyncio.sleep(0.15)
-                await asyncio.to_thread(_snap_browser_window_to_display, self.display.display_str)
-            # Ensure initial tab is the active tab for browser snapshot methods.
-            self._page = initial_page
-            self._active_tab_id = initial_tid
-            await self._apply_ua_override(initial_page)
 
-            observed_fp: dict[str, Any] | None = None
-            try:
-                raw_obs = await asyncio.wait_for(
-                    initial_page.evaluate(
-                        FINGERPRINT_SELF_CHECK_JS,
-                        {"checkWebrtc": bool(proxy_url) and not bool(fp.get("block_webrtc"))},
-                    ),
-                    timeout=3.0,
+                self._on_context_page_cb = _on_ctx_page
+                try:
+                    self._context.on("page", _on_ctx_page)
+                except Exception:
+                    self._on_context_page_cb = None
+
+                initial_page: Any = None
+                for p in list(self._context.pages):
+                    if not p.is_closed() and p.url in ("about:blank", ""):
+                        initial_page = p
+                        break
+                if initial_page is None:
+                    self._in_managed_new_page = True
+                    try:
+                        initial_page = await self._context.new_page()
+                    finally:
+                        self._in_managed_new_page = False
+                initial_tid = self._register_tab(initial_page, activate=True)
+                # Close extra blank tabs that Chromium may open on first run.
+                for extra in list(self._context.pages):
+                    if extra is not initial_page and not extra.is_closed() and extra.url in ("about:blank", ""):
+                        try:
+                            await extra.close()
+                        except Exception:
+                            pass
+                first_snap = await asyncio.to_thread(_snap_browser_window_to_display, self.display.display_str)
+                if not first_snap:
+                    await asyncio.sleep(0.15)
+                    await asyncio.to_thread(_snap_browser_window_to_display, self.display.display_str)
+                # Ensure initial tab is the active tab for browser snapshot methods.
+                self._page = initial_page
+                self._active_tab_id = initial_tid
+                await self._apply_ua_override(initial_page)
+
+                observed_fp: dict[str, Any] | None = None
+                try:
+                    raw_obs = await asyncio.wait_for(
+                        initial_page.evaluate(
+                            FINGERPRINT_SELF_CHECK_JS,
+                            {"checkWebrtc": bool(proxy_url) and not bool(fp.get("block_webrtc"))},
+                        ),
+                        timeout=3.0,
+                    )
+                    if isinstance(raw_obs, dict):
+                        observed_fp = raw_obs
+                except Exception as exc:
+                    log_exception("ChromeManager: fingerprint self-check", exc)
+
+                self._post_nav_fp_checked = False
+                self._static_fp_warnings = list(dict.fromkeys(prior_warnings))
+                self._static_fp_mismatches = list(dict.fromkeys(prior_mismatches))
+                exp_webgl = (fp["webgl_config"][0], fp["webgl_config"][1]) if "webgl_config" in fp else None
+                fp_diag = evaluate_fingerprint_diagnostics(
+                    observed_fp,
+                    expected_os=target_os,
+                    expected_window=(work_w, work_h),
+                    expected_screen=(win_w, win_h),
+                    expected_work_area=(work_x, work_y, work_w, work_h),
+                    expected_dpr=expected_dpr,
+                    expected_locale=locale,
+                    expected_timezone=timezone_id,
+                    expected_hardware_concurrency=self._hardware_concurrency,
+                    expected_webgl=exp_webgl,
+                    expect_webgl_available=(not block_webgl),
+                    has_proxy=bool(proxy_url),
+                    geo_source=geo_source,
+                    profile_id=clean_prof_id,
+                    proxy_authority=proxy_authority,
+                    expected_exit_ip=exit_ip,
+                    noise_seed=seed_vals["seed"],
+                    canvas_noise=False,
+                    prior_warnings=self._static_fp_warnings,
+                    prior_mismatches=self._static_fp_mismatches,
+                    manual_ua_override=manual_ua,
                 )
-                if isinstance(raw_obs, dict):
-                    observed_fp = raw_obs
-            except Exception as exc:
-                log_exception("ChromeManager: fingerprint self-check", exc)
-
-            self._post_nav_fp_checked = False
-            self._static_fp_warnings = list(dict.fromkeys(prior_warnings))
-            self._static_fp_mismatches = list(dict.fromkeys(prior_mismatches))
-            exp_webgl = (fp["webgl_config"][0], fp["webgl_config"][1]) if "webgl_config" in fp else None
-            fp_diag = evaluate_fingerprint_diagnostics(
-                observed_fp,
-                expected_os=target_os,
-                expected_window=(win_w, win_h),
-                expected_screen=(win_w, win_h),
-                expected_dpr=expected_dpr,
-                expected_locale=locale,
-                expected_timezone=timezone_id,
-                expected_hardware_concurrency=self._hardware_concurrency,
-                expected_webgl=exp_webgl,
-                expect_webgl_available=(not block_webgl),
-                has_proxy=bool(proxy_url),
-                geo_source=geo_source,
-                profile_id=clean_prof_id,
-                proxy_authority=proxy_authority,
-                expected_exit_ip=exit_ip,
-                noise_seed=seed_vals["seed"],
-                canvas_noise=False,
-                prior_warnings=self._static_fp_warnings,
-                prior_mismatches=self._static_fp_mismatches,
-                manual_ua_override=manual_ua,
-            )
+            except BaseException:
+                await self._close_unlocked(flush_artifacts=False, clean_run_captcha_tmp=False)
+                if udd is not None:
+                    shutil.rmtree(udd, ignore_errors=True)
+                raise
             warnings = list(fp_diag.get("warnings") or [])
             self._element_refs.clear()
             self._sensitive_refs.clear()
@@ -1455,7 +1792,8 @@ class ChromeManager(CamoucatManager):
                 "hardware_concurrency": self._hardware_concurrency,
                 "webgl_mode": "disabled" if block_webgl else "swiftshader",
                 "noise_seed": seed_vals["seed"],
-                "window": [win_w, win_h],
+                "window": [work_w, work_h],
+                "work_area": [work_x, work_y, work_w, work_h],
                 "screen_size": [win_w, win_h],
                 "expected_dpr": expected_dpr,
                 "screen_resolution": f"{win_w}x{win_h}",
@@ -1576,10 +1914,14 @@ class ChromeManager(CamoucatManager):
                 await asyncio.wait_for(cdp.detach(), timeout=1.0)
             except Exception:
                 pass
-        stats = await super()._close_unlocked(
-            flush_artifacts=flush_artifacts,
-            clean_run_captcha_tmp=clean_run_captcha_tmp,
-        )
+        stats: dict[str, Any] = {}
+        try:
+            stats = await super()._close_unlocked(
+                flush_artifacts=flush_artifacts,
+                clean_run_captcha_tmp=clean_run_captcha_tmp,
+            )
+        finally:
+            await self._stop_taskbar_strut()
         pw_cm = getattr(self, "_pw_cm", None)
         self._pw_cm = None
         self._pw = None
@@ -1775,7 +2117,12 @@ class BrowserSessionPool:
         }
 
     def all_sessions_status(self) -> dict[str, dict[str, Any]]:
-        return {k: mgr.status() for k, mgr in self.sessions.items()}
+        out: dict[str, dict[str, Any]] = {}
+        for k, mgr in self.sessions.items():
+            st = mgr.status()
+            st["engine"] = self._session_engine.get(k, st.get("engine") or FIREFOX_ENGINE)
+            out[k] = st
+        return out
 
     def summary_status(self) -> dict[str, Any]:
         running = sum(1 for mgr in self.sessions.values() if mgr.status().get("running"))

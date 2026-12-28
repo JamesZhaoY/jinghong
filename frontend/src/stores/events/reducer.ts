@@ -740,6 +740,14 @@ export function applyLiveEvent(
       const bid = String(ev.browser_id || "default").trim() || "default";
       const prev = browserPreviews?.[bid];
       const activePrev = prev?.active ? prev : undefined;
+      const isActive = ev.active !== false;
+      const normEng = (raw: unknown): string => {
+        const s = typeof raw === "string" ? raw.trim().toLowerCase() : "";
+        if (s === "chrome" || s === "chromium" || s === "patchright") return "chrome";
+        if (s === "firefox" || s === "camoucat" || s === "camoufox") return "firefox";
+        return "";
+      };
+      const engine = isActive ? normEng(ev.engine) || normEng(activePrev?.engine) || undefined : undefined;
       browserPreviews = {
         ...(browserPreviews ?? {}),
         [bid]: {
@@ -747,10 +755,11 @@ export function applyLiveEvent(
           url: String(ev.url || activePrev?.url || ""),
           title: String(ev.title || activePrev?.title || ""),
           action: String(ev.action || activePrev?.action || ""),
+          ...(engine ? { engine } : {}),
           ts: Number(ev.ts) || currentNow,
           seq: Number(ev.seq ?? (prev?.seq ?? 0) + 1),
           hasImage: Boolean(ev.has_image),
-          active: ev.active !== false,
+          active: isActive,
         },
       };
       break;

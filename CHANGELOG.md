@@ -3,6 +3,32 @@
 本文件记录 `jinghong` 的版本变更。每次发布同时在 GitHub Releases 打标签，
 应用内的「版本与环境 → 版本更新日志」会读取本文件。
 
+## v1.9.1.beta · 2026-12-28
+
+**Chrome 159 Linux/Windows 底层指纹深度加固（Pixelscan 全绿、Fingerprint.com 无 Bot/无篡改、BrowserScan 100%）、按 Profile 收敛 Linux 桌面字体隔离，以及内置浏览器预览卡片动态引擎识别。**
+
+> 本版本更新了 `docker/Dockerfile.sandbox` 与 `docker/entrypoint-sandbox.sh`（新增 Ubuntu/Linux 桌面核心字体包与 EWMH 任务栏工作区窗口规则），已有部署升级至 `v1.9.1.beta` 后请执行 `docker compose up -d --build` 重建沙盒与工作台镜像。
+
+### 新增与优化
+
+- **Chrome Xvfb EWMH 任务栏工作区与通知权限原生对齐（[sandbox/_x11_strut.py](sandbox/_x11_strut.py)、[sandbox/chrome_driver.py](sandbox/chrome_driver.py)、[sandbox/camoucat_driver.py](sandbox/camoucat_driver.py)、[docker/entrypoint-sandbox.sh](docker/entrypoint-sandbox.sh)、[sandbox/desktop.py](sandbox/desktop.py)）**：
+  - 新增独立轻量级 X11 EWMH Dock 辅助子进程 `sandbox/_x11_strut.py`，原生设置 `_NET_WM_STRUT_PARTIAL` 保留按操作系统区分的桌面任务栏/顶栏高度（Windows 底部 40px、Linux 顶部 27px、macOS 顶部 25px），通过 Fluxbox 原生计算 `_NET_WORKAREA` 消除无头检测 `noTaskbar`，零 JS 注入；同时配合 `WM_NORMAL_HINTS` 锁定尺寸、`_NET_WM_STATE_BELOW`、`[Layer] {12}` 与 `apps` 例外规则防止黑屏遮挡。
+  - 移除预置 `notifications = 2` 拒绝项，保留原生默认通知权限语义，消除 CreepJS `notificationIsDenied`（Headless 评分由 63% 降至 44%、`0% headless`、`0% stealth`）。
+  - 诊断模块新增 `expected_work_area` 识别，避免任务栏工作区高度触发误报 `window_screen_mismatch`；在 `_get_libx11()` 初始化 `XInitThreads()` 与非致命 `XSetErrorHandler`，防止瞬态 X11 `BadWindow` 导致沙盒主进程退出。
+- **Linux 桌面核心字体齐备与按 Profile 收敛去重（[docker/Dockerfile.sandbox](docker/Dockerfile.sandbox)、[sandbox/chrome_driver.py](sandbox/chrome_driver.py)、[sandbox/browser_fingerprint.py](sandbox/browser_fingerprint.py)）**：
+  - 沙盒镜像补齐 Ubuntu/Linux 桌面字体集（含 `Ubuntu`、`Sarai` 等全部 97 个 Linux 核心字体），Pixelscan Linux 字体一致性校验由红转全绿（`osFontsStatus=true`）。
+  - Chrome `os="linux"` 启动时按 `profile_id`（无 profile 时按 `session_id:exit_ip`）通过原生 Fontconfig `<selectfont>` 生成隔离 `chrome-fonts.conf`：完整保留 97 个核心字体并确定性抽选 10–22 个常见 Ubuntu/GNOME/CJK 桌面字体，直接从 FreeType/Skia 层屏蔽 250+ 冷门服务器字体（如 `aakar`、生僻语系字体），将总命中字体从 402 收敛至 ~120–130 且不同 profile 字体哈希彼此独立、同 profile 长期稳定。
+  - 同步补齐 `OS_FONT_WHITELIST["linux"]`（修复 `tlwg typewriter` 拼写并覆盖全部 137 个精选字体）与 `fingerprint.fonts` 控制字符校验。
+- **Chrome 媒体设备槽位与 WebRTC 策略落盘修复（[sandbox/chrome_driver.py](sandbox/chrome_driver.py)）**：
+  - 启动参数追加 `--use-fake-device-for-media-stream`（不绕过权限 UI），在无硬件容器中原生提供桌面端标准 3 路未授权媒体设备槽位（空 `label`/`deviceId`），消除 WebRTC `devices: blocked`。
+  - 替换 Chrome 159 中已失效的 `--force-webrtc-ip-handling-policy` 命令行参数，改为写入 `Default/Preferences` 的 `webrtc.ip_handling_policy = "disable_non_proxied_udp"`（并对非字典旧值安全覆写）。
+- **聊天内置浏览器预览卡片动态引擎识别（[host/agent_orchestrator.py](host/agent_orchestrator.py)、[host/orchestrator_browser.py](host/orchestrator_browser.py)、[host/routes/agent_sandbox.py](host/routes/agent_sandbox.py)、[frontend/src/chat/MiniBrowserCard.tsx](frontend/src/chat/MiniBrowserCard.tsx)、[frontend/src/stores/events/reducer.ts](frontend/src/stores/events/reducer.ts)）**：
+  - 后端全链路追踪并随 `browser_frame` 事件、`/browser-preview` 与 `browser_open_session` 结果透传实际浏览器引擎（`chrome` / `firefox`），带 `_browser_engine_gen` 并发代际防竞态与关闭/删除/锁库全量清理；前端迷你预览卡与右侧展开同步条动态显示 `Chrome · b1` / `Camoucat · b1`，不再写死 `Camoucat`。
+
+### 验证
+
+- 全量自动化回归通过：后端 CI `pytest` **1,220 passed**（1 skipped，含 [tests/test_chrome_engine.py](tests/test_chrome_engine.py) 23 项与 [tests/test_bank_card_vault.py](tests/test_bank_card_vault.py) 时间戳防碰撞修复）、前端 Vitest **96 passed**（18 files，含 [antigravityBrowser.test.ts](frontend/src/__tests__/antigravityBrowser.test.ts) 10 项）、TypeScript / Vite 生产构建、静态 Demo 构建、桌面快捷键测试（33 passed）与 Ruff（`F,E9`）0 错误；沙盒容器内完成 X11 像素级可见性、Linux 97/97 核心字体与跨 Profile 哈希隔离、WebRTC 设备/首选项端到端实测。
+
 ## v1.9.0 · 2026-12-28
 
 **全面升级 Obsidian Ink & Celadon 设计系统与主题字号体系，新增 Chrome 159 + Patchright 双浏览器引擎（默认 Windows 指纹可切换）及跨层指纹/下载安全全链路加固。**

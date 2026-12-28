@@ -118,6 +118,7 @@ export interface BrowserPreviewState {
   url: string;
   title: string;
   action: string;
+  engine?: string;
   ts: number;
   seq: number;
   hasImage: boolean;

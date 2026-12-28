@@ -138,9 +138,72 @@ def test_prepare_chrome_fontconfig_reuses_camoucat_windows_pack(tmp_path: Path) 
     assert str(bundle / "fonts" / "LMW") in xml
     assert "<cachedir>" in xml
 
-    # Linux uses system fontconfig directly without warnings.
-    fc_lin, src_lin, warns_lin = _prepare_chrome_fontconfig("linux", work, camoucat_dir=bundle)
-    assert fc_lin == "" and src_lin == "system_fontconfig" and warns_lin == []
+    # Linux with system fonts.conf builds a curated profile-seeded fontconfig XML
+    # that preserves all 97 core Linux families, excludes obscure server fonts, and varies by seed.
+    fake_sys_fc = tmp_path / "sys_fonts.conf"
+    fake_sys_fc.write_text("<fontconfig></fontconfig>", encoding="utf-8")
+    work_lin_a = tmp_path / "work_lin_a"
+    work_lin_b = tmp_path / "work_lin_b"
+    work_lin_a.mkdir()
+    work_lin_b.mkdir()
+    fc_a, src_a, warns_a = _prepare_chrome_fontconfig(
+        "linux",
+        work_lin_a,
+        camoucat_dir=bundle,
+        seed=1001,
+        extra_fonts=["Custom & Co\x00"],
+        system_fonts_conf=fake_sys_fc,
+    )
+    fc_b, src_b, warns_b = _prepare_chrome_fontconfig(
+        "linux",
+        work_lin_b,
+        camoucat_dir=bundle,
+        seed=2002,
+        extra_fonts=["Custom & Co"],
+        system_fonts_conf=fake_sys_fc,
+    )
+    assert src_a == "linux_curated_profile" and warns_a == [] and Path(fc_a).is_file()
+    assert src_b == "linux_curated_profile" and warns_b == [] and Path(fc_b).is_file()
+    xml_a = Path(fc_a).read_text(encoding="utf-8")
+    xml_b = Path(fc_b).read_text(encoding="utf-8")
+    assert "<rejectfont>" in xml_a and "<pattern/>" in xml_a
+    assert "<string>Ubuntu</string>" in xml_a and "<string>Sarai</string>" in xml_a
+    assert "<string>Custom &amp; Co</string>" in xml_a and "\x00" not in xml_a
+    assert "<string>aakar</string>" not in xml_a
+    assert xml_a != xml_b
+    # Deterministic for the same seed
+    work_lin_a2 = tmp_path / "work_lin_a2"
+    work_lin_a2.mkdir()
+    fc_a2, _, _ = _prepare_chrome_fontconfig(
+        "linux",
+        work_lin_a2,
+        camoucat_dir=bundle,
+        seed=1001,
+        extra_fonts=["Custom & Co"],
+        system_fonts_conf=fake_sys_fc,
+    )
+    assert Path(fc_a2).read_text(encoding="utf-8") == xml_a
+
+    # OS_FONT_WHITELIST["linux"] must cover every curated Linux font (core + optional)
+    from sandbox.browser_fingerprint import OS_FONT_WHITELIST
+    from sandbox.camoucat_driver import _validate_fingerprint_options
+    from sandbox.chrome_driver import _LINUX_CORE_FONTS, _LINUX_OPTIONAL_DESKTOP_FONTS
+
+    missing_wl = {
+        f.lower() for f in (*_LINUX_CORE_FONTS, *_LINUX_OPTIONAL_DESKTOP_FONTS)
+    } - OS_FONT_WHITELIST["linux"]
+    assert missing_wl == set()
+    with pytest.raises(ValueError):
+        _validate_fingerprint_options({"fonts": ["Ubuntu\x00"]})
+
+    # Linux falls back cleanly when system fonts.conf is unavailable
+    fc_lin_fb, src_lin_fb, warns_lin_fb = _prepare_chrome_fontconfig(
+        "linux",
+        work,
+        camoucat_dir=bundle,
+        system_fonts_conf=tmp_path / "missing.conf",
+    )
+    assert fc_lin_fb == "" and src_lin_fb == "system_fontconfig" and warns_lin_fb == []
 
     # macOS without M font group falls back cleanly with an explanatory warning.
     fc_mac, src_mac, warns_mac = _prepare_chrome_fontconfig("macos", work, camoucat_dir=bundle)
@@ -380,16 +443,73 @@ def test_chrome_accept_language_and_default_preferences(tmp_path: Path) -> None:
 
     _write_chrome_default_preferences(tmp_path, accept_lang="pt-BR,pt,en-US,en")
     prefs = json.loads((tmp_path / "Default" / "Preferences").read_text(encoding="utf-8"))
-    assert prefs["profile"]["default_content_setting_values"]["notifications"] == 2
+    assert "notifications" not in (prefs.get("profile") or {}).get("default_content_setting_values", {})
+    assert "webrtc" not in prefs
     assert prefs["intl"]["accept_languages"] == "pt-BR,pt,en-US,en"
     assert prefs["intl"]["selected_languages"] == "pt-BR,pt,en-US,en"
 
-    # Corrupt existing Preferences is recovered cleanly
+    # Corrupt existing Preferences is recovered cleanly and writes webrtc.ip_handling_policy when requested
     (tmp_path / "Default" / "Preferences").write_text("{corrupt", encoding="utf-8")
-    _write_chrome_default_preferences(tmp_path, accept_lang="ja-JP,ja,en-US,en")
+    _write_chrome_default_preferences(
+        tmp_path,
+        accept_lang="ja-JP,ja,en-US,en",
+        disable_non_proxied_udp=True,
+    )
     prefs2 = json.loads((tmp_path / "Default" / "Preferences").read_text(encoding="utf-8"))
-    assert prefs2["profile"]["default_content_setting_values"]["notifications"] == 2
+    assert "notifications" not in (prefs2.get("profile") or {}).get("default_content_setting_values", {})
     assert prefs2["intl"]["accept_languages"] == "ja-JP,ja,en-US,en"
+    assert prefs2["webrtc"]["ip_handling_policy"] == "disable_non_proxied_udp"
+
+    # Non-dict existing Preferences fields (`null` / string) are replaced cleanly
+    (tmp_path / "Default" / "Preferences").write_text(
+        json.dumps({"intl": None, "webrtc": "invalid"}), encoding="utf-8"
+    )
+    _write_chrome_default_preferences(
+        tmp_path,
+        accept_lang="de-DE,de,en-US,en",
+        disable_non_proxied_udp=True,
+    )
+    prefs3 = json.loads((tmp_path / "Default" / "Preferences").read_text(encoding="utf-8"))
+    assert prefs3["intl"]["accept_languages"] == "de-DE,de,en-US,en"
+    assert prefs3["webrtc"]["ip_handling_policy"] == "disable_non_proxied_udp"
+
+    # OS taskbar insets match desktop conventions and work_area does not trip window_screen_mismatch
+    from sandbox.chrome_driver import _chrome_taskbar_insets
+
+    assert _chrome_taskbar_insets("windows") == (0, 40)
+    assert _chrome_taskbar_insets("linux") == (27, 0)
+    assert _chrome_taskbar_insets("macos") == (25, 0)
+
+    diag_wa = evaluate_fingerprint_diagnostics(
+        {
+            "language": "en-US",
+            "timezone": "America/New_York",
+            "screen_width": 1440,
+            "screen_height": 900,
+            "outer_width": 1440,
+            "outer_height": 860,
+            "inner_width": 1440,
+            "inner_height": 773,
+            "device_pixel_ratio": 1.0,
+            "hardware_concurrency": 8,
+            "user_agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/159.0.0.0 Safari/537.36",
+            "platform": "Win32",
+            "ua_data_platform": "Windows",
+            "ua_data_architecture": "x86",
+            "webgl_available": True,
+        },
+        expected_os="windows",
+        expected_window=(1440, 860),
+        expected_screen=(1440, 900),
+        expected_work_area=(0, 0, 1440, 860),
+        expected_locale="en-US",
+        expected_timezone="America/New_York",
+        expected_hardware_concurrency=8,
+        expect_webgl_available=True,
+        geo_source="geoip",
+    )
+    assert diag_wa["fingerprint_status"] == "aligned"
+    assert "window_screen_mismatch" not in diag_wa["mismatch_fields"]
 
 
 @pytest.mark.asyncio
@@ -751,6 +871,15 @@ async def test_chrome_start_launch_kwargs_reuse_and_close_teardown(
     monkeypatch.setattr(mgr, "_snapshot_chrome_pids", lambda *_a: set())
     monkeypatch.setattr(mgr, "_snapshot_udd_pids", lambda *_a: set())
 
+    async def _stub_start_strut(*, target_os: str, width: int, height: int):
+        return (0, 0, width, height)
+
+    async def _stub_stop_strut():
+        return None
+
+    monkeypatch.setattr(mgr, "_start_taskbar_strut", _stub_start_strut)
+    monkeypatch.setattr(mgr, "_stop_taskbar_strut", _stub_stop_strut)
+
     # 1. Cold start without exit_ip, chromeless=False
     st1 = await mgr.start_or_reset_session(
         geo_profile={"locale": "de-DE", "timezone": "Europe/Berlin"},
@@ -766,6 +895,9 @@ async def test_chrome_start_launch_kwargs_reuse_and_close_teardown(
     assert kw1["env"]["LANG"] == "de_DE.UTF-8"
     assert kw1["env"]["TZ"] == "Europe/Berlin"
     assert any(a.startswith("--user-agent=") for a in kw1["args"])
+    assert "--use-fake-device-for-media-stream" in kw1["args"]
+    assert "--use-fake-ui-for-media-stream" not in kw1["args"]
+    assert not any(a.startswith("--force-webrtc-ip-handling-policy") for a in kw1["args"])
 
     # 2. Reuse with chromeless=None must NOT kill the chromeless=False session
     st2 = await mgr.start_or_reset_session(
@@ -1307,3 +1439,206 @@ async def test_system_settings_rejects_uninstalled_default_browser_engine(tmp_pa
     for bad_ver in ("159..1", "159.", "bad;ver", "159.0.8154.112.9"):
         r_bad = client2.post("/api/system/chrome/install", json={"version": bad_ver})
         assert r_bad.status_code == 400, f"expected 400 for {bad_ver!r}, got {r_bad.status_code}"
+
+
+@pytest.mark.asyncio
+async def test_chrome_taskbar_strut_stops_on_launch_failure_and_close(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import types as _types
+
+    stopped_calls: list[bool] = []
+
+    class _FailChromium:
+        async def launch_persistent_context(self, _udd: str, **_kw):
+            raise RuntimeError("boom launch")
+
+    class _FakePwCm:
+        async def __aenter__(self):
+            return type("PW", (), {"chromium": _FailChromium()})()
+
+        async def __aexit__(self, *_a):
+            return False
+
+    fake_patchright = _types.ModuleType("patchright")
+    fake_patchright_async = _types.ModuleType("patchright.async_api")
+    setattr(fake_patchright_async, "async_playwright", lambda: _FakePwCm())
+    monkeypatch.setitem(sys.modules, "patchright", fake_patchright)
+    monkeypatch.setitem(sys.modules, "patchright.async_api", fake_patchright_async)
+    monkeypatch.setattr("sandbox.path_guard.SANDBOX_ROOT", tmp_path)
+    monkeypatch.setattr(
+        "sandbox.chrome_driver.get_chrome_runtime_info",
+        lambda: {"installed": True, "path": "/opt/chrome/chrome", "version": "159.0.8154.112"},
+    )
+    monkeypatch.setattr("sandbox.chrome_driver._prepare_chrome_fontconfig", lambda *_a, **_kw: ("", "system_fontconfig", []))
+    monkeypatch.setattr("sandbox.chrome_driver._query_display_resolution", lambda *_a, **_kw: (1440, 900))
+
+    disp = type("Disp", (), {"managed": False, "display_str": ":99", "display_num": 99, "vnc_port": 5900, "_screen_width": 1440, "_screen_height": 900})()
+
+    async def _ensure_started(**_kw):
+        return None
+
+    disp.ensure_started = _ensure_started
+
+    mgr = ChromeManager(session_id="strut_fail_test", display=disp)
+    monkeypatch.setattr(mgr, "_snapshot_chrome_pids", lambda *_a: set())
+
+    async def _fake_start_strut(*, target_os: str, width: int, height: int):
+        assert target_os == "windows"
+        return (0, 0, width, height - 40)
+
+    async def _fake_stop_strut():
+        stopped_calls.append(True)
+
+    monkeypatch.setattr(mgr, "_start_taskbar_strut", _fake_start_strut)
+    monkeypatch.setattr(mgr, "_stop_taskbar_strut", _fake_stop_strut)
+
+    with pytest.raises(RuntimeError, match="boom launch"):
+        await mgr.start_or_reset_session(fingerprint={"os": "windows"})
+    # Called both during _close_unlocked before launch and in launch failure rollback
+    assert len(stopped_calls) >= 2
+
+    # Post-launch failure (e.g. during _setup_browser_cdp_worker_overrides) also tears down strut cleanly
+    class _OkPage:
+        url = "about:blank"
+        def is_closed(self) -> bool:
+            return False
+        def on(self, *_a, **_kw) -> None:
+            pass
+        async def close(self) -> None:
+            pass
+
+    class _OkContext:
+        def __init__(self) -> None:
+            self.browser = type("B", (), {"version": "159.0.8154.112"})()
+            self.pages = [_OkPage()]
+            self.closed = False
+        def on(self, *_a, **_kw) -> None:
+            pass
+        async def close(self) -> None:
+            self.closed = True
+
+    ok_ctx = _OkContext()
+
+    class _OkChromium:
+        async def launch_persistent_context(self, _udd: str, **_kw):
+            return ok_ctx
+
+    class _OkPwCm:
+        async def __aenter__(self):
+            return type("PW", (), {"chromium": _OkChromium()})()
+        async def __aexit__(self, *_a):
+            return False
+
+    setattr(fake_patchright_async, "async_playwright", lambda: _OkPwCm())
+    stopped_before = len(stopped_calls)
+
+    async def _boom_post_launch():
+        raise RuntimeError("boom post-launch")
+
+    monkeypatch.setattr(mgr, "_setup_browser_cdp_worker_overrides", _boom_post_launch)
+    with pytest.raises(RuntimeError, match="boom post-launch"):
+        await mgr.start_or_reset_session(fingerprint={"os": "windows"})
+    assert ok_ctx.closed is True
+    assert len(stopped_calls) > stopped_before
+
+    # Explicit close() always stops strut
+    stopped_before_close = len(stopped_calls)
+    await mgr.close()
+    assert len(stopped_calls) > stopped_before_close
+
+
+@pytest.mark.asyncio
+async def test_browser_preview_propagates_engine_metadata(tmp_path: Path) -> None:
+    import base64
+    from host.agent_orchestrator import AgentOrchestrator
+    from host.state_db import HostStateStore
+
+    store = HostStateStore(tmp_path / "data")
+    events: list[tuple[str, dict]] = []
+
+    class _StubDocker:
+        async def health(self, **_kw):
+            return {
+                "online": True,
+                "sandbox_reachable": True,
+                "browser_sessions": {
+                    "run_eng::b1": {
+                        "running": True,
+                        "run_id": "run_eng",
+                        "browser_id": "b1",
+                        "engine": "chrome",
+                        "current_url": "https://pixelscan.net/fingerprint-check",
+                    }
+                },
+            }
+
+        async def sandbox_rpc(self, method: str, path: str, **_kw):
+            assert path == "browser/screenshot"
+            fake_jpeg = b"\xff\xd8\xff\xe0" + b"\x00" * 32 + b"\xff\xd9"
+            return {
+                "image_b64": base64.b64encode(fake_jpeg).decode("ascii"),
+                "url": "https://pixelscan.net/fingerprint-check",
+                "title": "Pixelscan",
+            }
+
+    orch = AgentOrchestrator(
+        store=store,
+        docker_mgr=_StubDocker(),
+        mail_gw=object(),
+        llm_gw=object(),
+        event_broadcaster=lambda kind, payload: events.append((kind, payload)),
+    )
+    orch.mark_browser_opened("run_eng", "b1", session_id="run_eng::b1", engine="chrome")
+    meta = await orch.refresh_browser_preview("run_eng", browser_id="b1")
+    assert meta is not None
+    assert meta["engine"] == "chrome"
+    assert orch.get_browser_preview_meta("run_eng", "b1")["engine"] == "chrome"
+    frame_events = [p for _, p in events if p.get("kind") == "browser_frame"]
+    assert frame_events and frame_events[-1]["engine"] == "chrome"
+
+    # Switching engine on the same browser_id must not be dropped by dedupe
+    fake_jpeg = b"\xff\xd8\xff\xe0" + b"\x00" * 32 + b"\xff\xd9"
+    meta_ff = orch._store_browser_frame(
+        "run_eng",
+        "b1",
+        raw_bytes=fake_jpeg,
+        url="https://pixelscan.net/fingerprint-check",
+        title="Pixelscan",
+        action="已刷新实时画面",
+        active=True,
+        dedupe=True,
+        engine="firefox",
+    )
+    assert meta_ff["engine"] == "firefox"
+    assert orch.get_browser_preview_meta("run_eng", "b1")["engine"] == "firefox"
+
+    # P1-3: get_browser_preview_meta prefers live _browser_engines over stale frame entry engine
+    orch.mark_browser_opened("run_eng", "b1", session_id="run_eng::b1", engine="chrome")
+    assert orch.get_browser_preview_meta("run_eng", "b1")["engine"] == "chrome"
+
+    # P1-4: closing via not-live-sid clears prev["engine"] so stale engine cannot resurrect
+    class _EmptyDocker:
+        async def health(self, **_kw):
+            return {"online": True, "sandbox_reachable": True, "browser_sessions": {}}
+
+    orch.docker_mgr = _EmptyDocker()
+    closed_meta = await orch.refresh_browser_preview("run_eng", browser_id="b1")
+    assert closed_meta is not None and closed_meta["active"] is False and closed_meta["engine"] == ""
+    reopened_no_eng = orch._store_browser_frame(
+        "run_eng",
+        "b1",
+        raw_bytes=fake_jpeg,
+        url="https://example.com",
+        title="Example",
+        action="opened",
+        active=True,
+    )
+    assert reopened_no_eng["engine"] == ""
+
+    # P2-1: full-run clear removes engine-only entries too
+    orch.mark_browser_opened("run_eng", "orphan_b2", engine="chrome")
+    assert ("run_eng", "orphan_b2") in orch._browser_engines
+    orch._clear_browser_frames("run_eng")
+    assert ("run_eng", "b1") not in orch._browser_engines
+    assert ("run_eng", "orphan_b2") not in orch._browser_engines

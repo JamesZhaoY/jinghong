@@ -9,6 +9,7 @@ import { emptySlice, type RunSlice } from "@/stores/events/types";
 import { useEvents } from "@/stores/events";
 import { useUi } from "@/stores/ui";
 import { resolveStagePendingGate, selectPendingGateTurn } from "@/stage/StageDrawer";
+import { extractEngineFromToolCall, inferBrowsersFromTools } from "@/chat/MiniBrowserCard";
 
 describe("Antigravity built-in browser frontend contracts & review regressions", () => {
   it("encodes embedded and view_only query flags in viewerUrl()", () => {
@@ -282,5 +283,168 @@ describe("Antigravity built-in browser frontend contracts & review regressions",
     expect(useUi.getState().stageOpen).toBe(false);
     expect(useUi.getState().stageRunId).toBe("");
     expect(useUi.getState().stageBrowserId).toBe("");
+  });
+
+  it("tracks browser engine across browser_frame events and setBrowserPreview updates", () => {
+    const s1 = applyLiveEvent(
+      emptySlice(),
+      {
+        kind: "browser_frame",
+        browser_id: "b1",
+        url: "https://pixelscan.net/fingerprint-check",
+        title: "Pixelscan",
+        action: "启动浏览器",
+        engine: "chrome",
+        seq: 1,
+        has_image: true,
+        active: true,
+        ts: 100,
+      },
+      { now: 100 },
+    ).next;
+    expect(s1.browserPreviews?.b1?.engine).toBe("chrome");
+
+    // Subsequent frame without explicit engine preserves active engine
+    const s2 = applyLiveEvent(
+      s1,
+      {
+        kind: "browser_frame",
+        browser_id: "b1",
+        url: "https://pixelscan.net/fingerprint-check",
+        action: "刷新",
+        seq: 2,
+        has_image: true,
+        active: true,
+        ts: 101,
+      },
+      { now: 101 },
+    ).next;
+    expect(s2.browserPreviews?.b1?.engine).toBe("chrome");
+
+    // Whitespace-only or unknown engine must NOT clobber tracked active engine
+    const s2b = applyLiveEvent(
+      s2,
+      {
+        kind: "browser_frame",
+        browser_id: "b1",
+        url: "https://pixelscan.net/fingerprint-check",
+        action: "刷新",
+        engine: "   ",
+        seq: 3,
+        has_image: true,
+        active: true,
+        ts: 102,
+      },
+      { now: 102 },
+    ).next;
+    expect(s2b.browserPreviews?.b1?.engine).toBe("chrome");
+
+    // Inactive frame drops engine
+    const sClosed = applyLiveEvent(
+      s2b,
+      {
+        kind: "browser_frame",
+        browser_id: "b1",
+        seq: 4,
+        has_image: false,
+        active: false,
+        ts: 103,
+      },
+      { now: 103 },
+    ).next;
+    expect(sClosed.browserPreviews?.b1?.engine).toBeUndefined();
+
+    // setBrowserPreview must not drop engine-only transitions
+    useEvents.setState({ byRun: { r_eng: s2 } });
+    useEvents.getState().setBrowserPreview("r_eng", {
+      browserId: "b1",
+      url: "https://pixelscan.net/fingerprint-check",
+      title: "Pixelscan",
+      action: "刷新",
+      engine: "firefox",
+      ts: 101,
+      seq: 2,
+      hasImage: true,
+      active: true,
+    });
+    expect(useEvents.getState().byRun.r_eng?.browserPreviews?.b1?.engine).toBe("firefox");
+  });
+
+  it("extractEngineFromToolCall and inferBrowsersFromTools isolate open sessions and reset on close/reset", () => {
+    // Non-open tool with nested `"engine": "chrome"` in truncated output must be ignored
+    expect(
+      extractEngineFromToolCall(
+        {
+          callId: "c_snap",
+          name: "browser_snapshot",
+          status: "ok",
+          args: { browser_id: "b1" },
+          result: '{"text_preview":"page mentions \\"engine\\": \\"chrome\\" truncated',
+        },
+        { browser_id: "b1" },
+      ),
+    ).toBe("");
+
+    // Top-level `"engine"` in truncated browser_open_session JSON is recognized
+    expect(
+      extractEngineFromToolCall(
+        {
+          callId: "c_open",
+          name: "browser_open_session",
+          status: "ok",
+          args: { browser_id: "b1" },
+          result: '{"engine": "chrome", "session_id": "r1::b1", "truncated...',
+        },
+        { browser_id: "b1" },
+      ),
+    ).toBe("chrome");
+
+    // Close -> reopen without explicit engine must NOT resurrect stale engine from closed session
+    const inferredAfterReopen = inferBrowsersFromTools([
+      {
+        callId: "c1",
+        name: "browser_open_session",
+        status: "ok",
+        args: { browser_id: "b1", browser_engine: "chrome" },
+        result: '{"engine":"chrome"}',
+        startedAt: 10,
+      },
+      {
+        callId: "c2",
+        name: "browser_close_session",
+        status: "ok",
+        args: { browser_id: "b1" },
+        startedAt: 20,
+      },
+      {
+        callId: "c3",
+        name: "browser_open_session",
+        status: "running",
+        args: { browser_id: "b1" },
+        startedAt: 30,
+      },
+    ]);
+    expect(inferredAfterReopen.get("b1")?.active).toBe(true);
+    expect(inferredAfterReopen.get("b1")?.engine).toBe("");
+
+    // reset: true without explicit engine must NOT inherit prior engine
+    const inferredAfterReset = inferBrowsersFromTools([
+      {
+        callId: "c1",
+        name: "browser_open_session",
+        status: "ok",
+        args: { browser_id: "b1", browser_engine: "chrome" },
+        result: '{"engine":"chrome"}',
+        startedAt: 10,
+      },
+      {
+        callId: "c2",
+        name: "browser_open_session",
+        status: "running",
+        args: { browser_id: "b1", reset: true },
+        startedAt: 20,
+      },
+    ]);
+    expect(inferredAfterReset.get("b1")?.engine).toBe("");
   });
 });

@@ -37,6 +37,7 @@ interface PreviewResp {
     url?: string;
     title?: string;
     action?: string;
+    engine?: string;
     ts?: number;
     seq?: number;
     has_image?: boolean;
@@ -44,29 +45,74 @@ interface PreviewResp {
   } | null;
 }
 
-type InferredBrowser = { browserId: string; url: string; action: string; ts: number; active: boolean };
+export type NormalizedBrowserEngine = "chrome" | "firefox" | "";
 
-function inferBrowsersFromTools(tools: ToolCall[]): Map<string, InferredBrowser> {
+export function normalizeBrowserEngine(raw: unknown): NormalizedBrowserEngine {
+  const s = typeof raw === "string" ? raw.trim().toLowerCase() : "";
+  if (s === "chrome" || s === "chromium" || s === "patchright") return "chrome";
+  if (s === "firefox" || s === "camoucat" || s === "camoufox") return "firefox";
+  return "";
+}
+
+function browserEngineLabel(raw: unknown): string {
+  const eng = normalizeBrowserEngine(raw);
+  if (eng === "chrome") return "Chrome";
+  if (eng === "firefox") return "Camoucat";
+  return tr("内置浏览器");
+}
+
+export function extractEngineFromToolCall(call: ToolCall, args: Record<string, unknown>): NormalizedBrowserEngine {
+  if (call.name !== "browser_open_session") return "";
+  if (typeof call.result === "string" && call.result.includes('"engine"')) {
+    try {
+      const parsed = JSON.parse(call.result) as { engine?: unknown };
+      const fromRes = normalizeBrowserEngine(parsed?.engine);
+      if (fromRes) return fromRes;
+    } catch {
+      const m = call.result.match(/^\s*\{\s*"engine"\s*:\s*"([^"]+)"/);
+      if (m) {
+        const fromRegex = normalizeBrowserEngine(m[1]);
+        if (fromRegex) return fromRegex;
+      }
+    }
+  }
+  return normalizeBrowserEngine(args.browser_engine);
+}
+
+export type InferredBrowser = {
+  browserId: string;
+  url: string;
+  action: string;
+  engine?: NormalizedBrowserEngine;
+  ts: number;
+  active: boolean;
+};
+
+export function inferBrowsersFromTools(tools: ToolCall[]): Map<string, InferredBrowser> {
   const byId = new Map<string, InferredBrowser>();
   for (const call of tools) {
     const args = (call.args && typeof call.args === "object" ? call.args : {}) as Record<string, unknown>;
     const bid = typeof args.browser_id === "string" && args.browser_id.trim() ? args.browser_id.trim() : "default";
     if (call.name === "browser_close_session") {
       const prev = byId.get(bid);
-      if (prev) byId.set(bid, { ...prev, active: false });
+      if (prev) byId.set(bid, { ...prev, url: "", engine: "", active: false });
       continue;
     }
     if (!BROWSER_OPEN_TOOLS.has(call.name)) continue;
     if (call.name === "browser_open_session" && (call.status === "fail" || call.status === "skipped")) continue;
     const prev = byId.get(bid);
+    const activePrev = prev?.active ? prev : undefined;
     const meta = toolMeta(call.name);
     const desc = describeTool(call.name, call.args);
     const argUrl = typeof args.url === "string" ? args.url : "";
+    const callEngine = extractEngineFromToolCall(call, args);
+    const isResetOpen = call.name === "browser_open_session" && args.reset === true;
     byId.set(bid, {
       browserId: bid,
-      url: argUrl || prev?.url || "",
+      url: argUrl || activePrev?.url || "",
       action: desc ? `${meta.label} · ${desc}` : meta.label,
-      ts: call.endedAt || call.startedAt || prev?.ts || 0,
+      engine: callEngine || (isResetOpen ? "" : activePrev?.engine) || "",
+      ts: call.endedAt || call.startedAt || activePrev?.ts || 0,
       active: true,
     });
   }
@@ -151,13 +197,15 @@ export const MiniBrowserCard = memo(function MiniBrowserCard({
       const inf = inferredMap.get(bid);
       if (server) {
         if (!server.active) continue;
-        list.push(server);
+        const mergedEngine = normalizeBrowserEngine(server.engine) || inf?.engine || "";
+        list.push(mergedEngine && server.engine !== mergedEngine ? { ...server, engine: mergedEngine } : server);
       } else if (inf && inf.active) {
         list.push({
           browserId: inf.browserId,
           url: inf.url,
           title: "",
           action: inf.action,
+          ...(inf.engine ? { engine: inf.engine } : {}),
           ts: inf.ts,
           seq: 0,
           hasImage: false,
@@ -237,11 +285,13 @@ export const MiniBrowserCard = memo(function MiniBrowserCard({
           // Do not overwrite a closed state or fresher WS frame that arrived while hydration was in flight.
           const existing = livePreviews?.[resolvedBid];
           if (existing && (!existing.active || existing.seq >= nextSeq)) return;
+          const hydratedEngine = normalizeBrowserEngine(p.engine) || normalizeBrowserEngine(existing?.engine) || "";
           setBrowserPreview(runId, {
             browserId: resolvedBid,
             url: String(p.url || ""),
             title: String(p.title || ""),
             action: String(p.action || ""),
+            ...(hydratedEngine ? { engine: hydratedEngine } : {}),
             ts: Number(p.ts || Date.now() / 1000),
             seq: nextSeq,
             hasImage: Boolean(p.has_image),
@@ -413,11 +463,14 @@ export const MiniBrowserCard = memo(function MiniBrowserCard({
           }
         }
         lastPollSeqRef.current = nextSeq;
+        const existingEngine = existing?.active ? normalizeBrowserEngine(existing.engine) : "";
+        const refreshedEngine = normalizeBrowserEngine(p.engine) || existingEngine || "";
         setBrowserPreview(runId, {
           browserId: resolvedBid,
           url: String(p.url || (sameBrowser ? cur.url : existing?.url || "")),
           title: String(p.title || (sameBrowser ? cur.title : existing?.title || "")),
           action: String(p.action || (sameBrowser ? cur.action : existing?.action || "")),
+          ...(refreshedEngine ? { engine: refreshedEngine } : {}),
           ts: Number(p.ts || Date.now() / 1000),
           seq: nextSeq,
           hasImage: Boolean(p.has_image),
@@ -515,6 +568,7 @@ export const MiniBrowserCard = memo(function MiniBrowserCard({
   if (!activePreview) return null;
 
   const liveAction = actionsMap?.[browserId];
+  const engineLabel = browserEngineLabel(activePreview.engine);
   const isAgentControlling = runStatus === "running";
   const takeoverBusy =
     takingOver ||
@@ -549,30 +603,40 @@ export const MiniBrowserCard = memo(function MiniBrowserCard({
               )}
             />
             {activeBrowsers.length > 1 ? (
-              <div className="flex shrink-0 items-center gap-1">
-                {activeBrowsers.map((item) => (
-                  <button
-                    key={item.browserId}
-                    type="button"
-                    onClick={() => {
-                      setSelectedBid(item.browserId);
-                      openStage(item.browserId, runId);
-                    }}
-                    className={cn(
-                      "rounded px-1.5 py-0.5 font-mono text-[10px] font-medium transition-colors",
-                      item.browserId === browserId
-                        ? "bg-accent/18 text-accent"
-                        : "bg-panel2 text-tx3 hover:text-tx2"
-                    )}
-                  >
-                    {item.browserId}
-                  </button>
-                ))}
+              <div className="flex min-w-0 max-w-[55%] items-center gap-1 overflow-x-auto">
+                {activeBrowsers.map((item) => {
+                  const itemEng = normalizeBrowserEngine(item.engine);
+                  const itemLabel = itemEng ? `${browserEngineLabel(itemEng)} · ${item.browserId}` : item.browserId;
+                  return (
+                    <button
+                      key={item.browserId}
+                      type="button"
+                      title={itemLabel}
+                      onClick={() => {
+                        setSelectedBid(item.browserId);
+                        openStage(item.browserId, runId);
+                      }}
+                      className={cn(
+                        "inline-flex shrink-0 items-center whitespace-nowrap rounded px-1.5 py-0.5 font-mono text-[10px] font-medium transition-colors",
+                        item.browserId === browserId
+                          ? "bg-accent/18 text-accent"
+                          : "bg-panel2 text-tx3 hover:text-tx2"
+                      )}
+                    >
+                      {itemLabel}
+                    </button>
+                  );
+                })}
               </div>
             ) : (
-              <span className="inline-flex shrink-0 items-center gap-1 font-mono text-[10px] font-medium text-accent">
-                <Globe size={11} strokeWidth={1.9} />
-                {browserId === "default" ? tr("内置浏览器") : browserId}
+              <span
+                title={browserId === "default" ? engineLabel : `${engineLabel} · ${browserId}`}
+                className="inline-flex max-w-[160px] shrink-0 items-center gap-1 whitespace-nowrap font-mono text-[10px] font-medium text-accent"
+              >
+                <Globe size={11} strokeWidth={1.9} className="shrink-0" />
+                <span className="truncate">
+                  {browserId === "default" ? engineLabel : `${engineLabel} · ${browserId}`}
+                </span>
               </span>
             )}
             <span className="min-w-0 truncate text-[11px] text-tx" title={displayAction}>
@@ -688,28 +752,38 @@ export const MiniBrowserCard = memo(function MiniBrowserCard({
         <div className="flex min-w-0 flex-col justify-between gap-2 px-3 py-2.5">
           <div className="flex min-w-0 flex-wrap items-center gap-1.5">
             {activeBrowsers.length > 1 ? (
-              <div className="flex flex-wrap items-center gap-1">
-                {activeBrowsers.map((item) => (
-                  <button
-                    key={item.browserId}
-                    type="button"
-                    onClick={() => setSelectedBid(item.browserId)}
-                    className={cn(
-                      "inline-flex items-center gap-1 rounded px-1.5 py-0.5 font-mono text-[10px] font-medium transition-colors",
-                      item.browserId === browserId
-                        ? "bg-accent/18 text-accent"
-                        : "bg-panel2 text-tx3 hover:text-tx2"
-                    )}
-                  >
-                    <MonitorPlay size={10} strokeWidth={1.8} />
-                    {item.browserId}
-                  </button>
-                ))}
+              <div className="flex max-w-full flex-wrap items-center gap-1">
+                {activeBrowsers.map((item) => {
+                  const itemEng = normalizeBrowserEngine(item.engine);
+                  const itemLabel = itemEng ? `${browserEngineLabel(itemEng)} · ${item.browserId}` : item.browserId;
+                  return (
+                    <button
+                      key={item.browserId}
+                      type="button"
+                      onClick={() => setSelectedBid(item.browserId)}
+                      title={itemLabel}
+                      className={cn(
+                        "inline-flex max-w-full items-center gap-1 whitespace-nowrap rounded px-1.5 py-0.5 font-mono text-[10px] font-medium transition-colors",
+                        item.browserId === browserId
+                          ? "bg-accent/18 text-accent"
+                          : "bg-panel2 text-tx3 hover:text-tx2"
+                      )}
+                    >
+                      <MonitorPlay size={10} strokeWidth={1.8} className="shrink-0" />
+                      <span className="truncate">{itemLabel}</span>
+                    </button>
+                  );
+                })}
               </div>
             ) : (
-              <span className="inline-flex items-center gap-1 rounded bg-accent/12 px-1.5 py-0.5 font-mono text-[10px] font-medium text-accent">
-                <Globe size={10.5} strokeWidth={1.9} />
-                Camoucat · {browserId}
+              <span
+                title={`${engineLabel} · ${browserId}`}
+                className="inline-flex max-w-full items-center gap-1 whitespace-nowrap rounded bg-accent/12 px-1.5 py-0.5 font-mono text-[10px] font-medium text-accent"
+              >
+                <Globe size={10.5} strokeWidth={1.9} className="shrink-0" />
+                <span className="truncate">
+                  {engineLabel} · {browserId}
+                </span>
               </span>
             )}
             {displayUrl && (

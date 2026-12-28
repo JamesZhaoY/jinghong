@@ -996,10 +996,15 @@ def test_agent_loop_failed_bank_card_proposal_never_persists_pan_or_cvv(tmp_path
                 return {
                     k: _strip_meta(v)
                     for k, v in obj.items()
-                    if k not in ("ts", "duration_ms", "created_at", "updated_at", "msg_id", "tool_call_id")
+                    if k not in ("ts", "duration_ms", "created_at", "updated_at", "fetched_at", "msg_id", "tool_call_id")
                 }
             if isinstance(obj, list):
                 return [_strip_meta(i) for i in obj]
+            if isinstance(obj, str) and '"fetched_at"' in obj:
+                try:
+                    return json.dumps(_strip_meta(json.loads(obj)), ensure_ascii=False)
+                except Exception:
+                    pass
             return obj
 
         raw_blob = json.dumps(_strip_meta({"messages": saved["messages"], "events": saved["events"]}), ensure_ascii=False)

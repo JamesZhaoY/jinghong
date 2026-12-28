@@ -79,6 +79,43 @@ RUN pip install --no-cache-dir -r /tmp/requirements-sandbox.txt \
     && (chmod -R a+rX /usr/local/lib/python3.12/site-packages/fpgen 2>/dev/null || true) \
     && (chmod -R a+rX /usr/local/lib/python3.12/site-packages/browserforge 2>/dev/null || true)
 
+# Standard Linux desktop font suite for Chrome Linux x86_64 fingerprint consistency
+# (Windows Chrome & Camoucat use isolated per-OS FONTCONFIG_FILE so these never leak cross-OS).
+RUN apt-get -o Acquire::Retries=5 update && apt-get -o Acquire::Retries=5 install -y --no-install-recommends \
+    fonts-liberation2 \
+    fonts-dejavu \
+    fonts-dejavu-extra \
+    fonts-freefont-ttf \
+    fonts-noto-mono \
+    fonts-noto-cjk \
+    fonts-droid-fallback \
+    fonts-cantarell \
+    fonts-opensymbol \
+    fonts-kacst \
+    fonts-kacst-one \
+    fonts-thai-tlwg \
+    fonts-sil-abyssinica \
+    fonts-sil-padauk \
+    fonts-tibetan-machine \
+    fonts-khmeros \
+    fonts-lao \
+    fonts-lklug-sinhala \
+    fonts-indic \
+    && fc-cache -f \
+    && rm -rf /var/lib/apt/lists/* /usr/share/doc/* /usr/share/man/* /usr/share/info/*
+
+# Complete Ubuntu/Linux desktop core font set (`Sarai` + Canonical `Ubuntu` family) for Linux fingerprint parity
+RUN set -e \
+    && trap 'rm -f /etc/apt/sources.list.d/non-free-tmp.sources' EXIT \
+    && printf 'Types: deb\nURIs: http://deb.debian.org/debian\nSuites: bookworm\nComponents: non-free\nSigned-By: /usr/share/keyrings/debian-archive-keyring.gpg\n' > /etc/apt/sources.list.d/non-free-tmp.sources \
+    && apt-get -o Acquire::Retries=5 update \
+    && apt-get -o Acquire::Retries=5 install -y --no-install-recommends \
+        fonts-sarai \
+        fonts-ubuntu \
+    && rm -f /etc/apt/sources.list.d/non-free-tmp.sources \
+    && fc-cache -f \
+    && rm -rf /var/lib/apt/lists/* /usr/share/doc/* /usr/share/man/* /usr/share/info/*
+
 COPY compose.yaml /tmp/_jh_fp/compose.yaml
 COPY docker /tmp/_jh_fp/docker
 RUN python3 /tmp/_jh_fp/docker/gen_fingerprint.py /tmp/_jh_fp /app/.docker-fingerprint.json \
