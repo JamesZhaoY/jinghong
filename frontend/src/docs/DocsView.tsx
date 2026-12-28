@@ -1,8 +1,8 @@
 import { tr } from "@/i18n";
-import { bilingual, getLocale } from "@/i18n/locale";
+import { bilingual, getLocale, useLocaleKey } from "@/i18n/locale";
 import { DocumentLifecycle, lifecycleOptions, StatusPill, type Lifecycle } from "@/knowledge/Lifecycle";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { AlertTriangle, Code2, Download, ExternalLink, FilePlus2, KeyRound, MessageSquarePlus, Pencil, RefreshCw, Search, Trash2, Upload } from "lucide-react";
+import { AlertTriangle, Code2, Download, ExternalLink, FilePlus2, FileText, KeyRound, MessageSquarePlus, Pencil, RefreshCw, Search, Trash2, Upload } from "lucide-react";
 import { ApiError, del, get, listOf, patch, post } from "@/lib/api";
 import { DocMarkdown } from "./DocMarkdown";
 import { DocEvidencePanel } from "./DocEvidencePanel";
@@ -12,7 +12,7 @@ import { toast } from "@/stores/toast";
 import { useUi } from "@/stores/ui";
 import { Button, EmptyState, IconButton, Input, Pill, Select, Textarea } from "@/components/ui/primitives";
 import { Dialog, useConfirm } from "@/components/ui/Dialog";
-import { siteInitial } from "@/vault/vaultMeta";
+import { useTopbarSlot } from "@/shell/topbarSlot";
 
 interface DocSite {
   site: string;
@@ -32,6 +32,14 @@ interface EditorState {
 
 const CONFIDENCE_LABEL: Record<string, string> = { get low() { return tr("低"); }, get medium() { return tr("中"); }, get high() { return tr("高"); } };
 const CONFIDENCE_TONE: Record<string, "idle" | "ok" | "warn"> = { low: "idle", medium: "warn", high: "ok" };
+const UNTAGGED_SITE = "__untagged__";
+
+function isAbortError(err: unknown): boolean {
+  return (
+    (err instanceof DOMException && err.name === "AbortError") ||
+    (err instanceof Error && err.name === "AbortError")
+  );
+}
 
 const emptyEditor = (): EditorState => ({
   id: "",
@@ -58,7 +66,6 @@ export function DocsView() {
   const [lifecycleError, setLifecycleError] = useState(false);
   const loadSeq = useRef(0);
   const [siteFilter, setSiteFilter] = useState("");
-  const [siteQuery, setSiteQuery] = useState("");
   const [editor, setEditor] = useState<EditorState | null>(() => {
     const draft = useUi.getState().archiveDraft;
     return draft ? { ...emptyEditor(), ...draft } : null;
@@ -73,9 +80,27 @@ export function DocsView() {
   const pendingSelectRef = useRef("");
   const reqSeq = useRef(0);
   const focusSeqRef = useRef(0);
+  const aliveRef = useRef(true);
+  const loadAbortRef = useRef<AbortController | null>(null);
+  const focusAbortRef = useRef<AbortController | null>(null);
+  const siteFilterRef = useRef(siteFilter);
+  siteFilterRef.current = siteFilter;
+  const localeKey = useLocaleKey();
   const { confirm, confirmNode } = useConfirm();
   const focusedDocId = useUi((s) => s.focusedDocId);
   const focusedSiteFilter = useUi((s) => s.focusedSiteFilter);
+
+  useEffect(() => {
+    aliveRef.current = true;
+    return () => {
+      aliveRef.current = false;
+      loadAbortRef.current?.abort();
+      focusAbortRef.current?.abort();
+      loadSeq.current += 1;
+      reqSeq.current += 1;
+      focusSeqRef.current += 1;
+    };
+  }, []);
 
   useEffect(() => {
     if (!focusedSiteFilter || focusedSiteFilter.view !== "docs") return;
@@ -91,13 +116,16 @@ export function DocsView() {
     const targetId = focusedDocId;
     useUi.getState().clearFocusedDoc();
     setStatusFilter("");
+    focusAbortRef.current?.abort();
+    const ac = new AbortController();
+    focusAbortRef.current = ac;
     const seq = ++focusSeqRef.current;
     pendingSelectRef.current = targetId;
     setSiteFilter("");
     setQuery("");
-    get<{ document?: DocEntry }>(`/api/documents/${encodeURIComponent(targetId)}`)
+    get<{ document?: DocEntry }>(`/api/documents/${encodeURIComponent(targetId)}`, ac.signal)
       .then((data) => {
-        if (seq !== focusSeqRef.current) return;
+        if (seq !== focusSeqRef.current || ac.signal.aborted || !aliveRef.current) return;
         const doc = data?.document;
         if (!doc) {
           pendingSelectRef.current = "";
@@ -109,7 +137,7 @@ export function DocsView() {
         setDetail(doc);
       })
       .catch((err) => {
-        if (seq !== focusSeqRef.current) return;
+        if (seq !== focusSeqRef.current || ac.signal.aborted || isAbortError(err) || !aliveRef.current) return;
         pendingSelectRef.current = "";
         if (err instanceof ApiError && err.status === 404) {
           toast(tr("该文档不存在或已被删除"), true);
@@ -120,41 +148,54 @@ export function DocsView() {
   }, [focusedDocId]);
 
   const load = useCallback(async () => {
+    loadAbortRef.current?.abort();
+    const ac = new AbortController();
+    loadAbortRef.current = ac;
+    const signal = ac.signal;
     const sequence = ++loadSeq.current;
     setLoading(true);
     setError("");
     try {
       const params = new URLSearchParams();
-      if (siteFilter) params.set("site", siteFilter);
+      if (siteFilter && siteFilter !== UNTAGGED_SITE) params.set("site", siteFilter);
       if (query.trim()) params.set("q", query.trim());
       const qs = params.toString();
       const [data, lifecycleData] = await Promise.all([
-        get<{ documents?: DocEntry[]; sites?: DocSite[] }>(`/api/documents${qs ? `?${qs}` : ""}`),
-        get<{ documents?: Lifecycle[] }>("/api/knowledge/documents").catch(() => null),
+        get<{ documents?: DocEntry[]; sites?: DocSite[] }>(`/api/documents${qs ? `?${qs}` : ""}`, signal),
+        get<{ documents?: Lifecycle[] }>("/api/knowledge/documents", signal).catch((err) => {
+          if (isAbortError(err)) throw err;
+          return null;
+        }),
       ]);
-      if (sequence !== loadSeq.current) return;
+      if (sequence !== loadSeq.current || signal.aborted || !aliveRef.current) return;
       setLifecycleError(!lifecycleData);
       setLifecycles(Object.fromEntries((lifecycleData?.documents ?? []).map((item) => [item.id, item])));
       const list = listOf<DocEntry>(data, ["documents", "items"]);
       setDocs(list);
       setSites(listOf<DocSite>(data, ["sites"]) || []);
+      const effectiveList = siteFilter === UNTAGGED_SITE ? list.filter((d) => !d.site) : list;
       const wanted = pendingSelectRef.current;
-      if (wanted && list.some((d) => d.id === wanted)) {
+      if (wanted && effectiveList.some((d) => d.id === wanted)) {
         pendingSelectRef.current = "";
         setSelectedId(wanted);
       } else {
-        setSelectedId((cur) => (cur && list.some((d) => d.id === cur) ? cur : list[0]?.id ?? ""));
+        setSelectedId((cur) => (cur && effectiveList.some((d) => d.id === cur) ? cur : effectiveList[0]?.id ?? ""));
       }
     } catch (err) {
-      if (sequence === loadSeq.current) setError(err instanceof ApiError ? err.detail : tr("文档列表读取失败"));
+      if (sequence !== loadSeq.current || signal.aborted || isAbortError(err) || !aliveRef.current) return;
+      setError(err instanceof ApiError ? err.detail : tr("文档列表读取失败"));
     } finally {
-      if (sequence === loadSeq.current) setLoading(false);
+      if (sequence === loadSeq.current && !signal.aborted && aliveRef.current) setLoading(false);
     }
   }, [query, siteFilter]);
 
   useEffect(() => {
-    const t = window.setTimeout(load, query ? 220 : 0);
-    return () => window.clearTimeout(t);
+    const t = window.setTimeout(() => void load(), query ? 220 : 0);
+    return () => {
+      window.clearTimeout(t);
+      loadAbortRef.current?.abort();
+      loadSeq.current += 1;
+    };
   }, [load, query]);
 
   useEffect(() => {
@@ -164,13 +205,14 @@ export function DocsView() {
       setDetailLoading(false);
       return;
     }
+    const ac = new AbortController();
     setDetailLoading(true);
-    get<{ document?: DocEntry }>(`/api/documents/${encodeURIComponent(selectedId)}`)
+    get<{ document?: DocEntry }>(`/api/documents/${encodeURIComponent(selectedId)}`, ac.signal)
       .then((data) => {
-        if (seq === reqSeq.current) setDetail(data?.document ?? null);
+        if (seq === reqSeq.current && !ac.signal.aborted && aliveRef.current) setDetail(data?.document ?? null);
       })
       .catch((err) => {
-        if (seq !== reqSeq.current) return;
+        if (seq !== reqSeq.current || ac.signal.aborted || isAbortError(err) || !aliveRef.current) return;
         setDetail(null);
         if (err instanceof ApiError && err.status === 404) {
           toast(tr("该文档不存在或已被删除"), true);
@@ -179,36 +221,49 @@ export function DocsView() {
         }
       })
       .finally(() => {
-        if (seq === reqSeq.current) setDetailLoading(false);
+        if (seq === reqSeq.current && !ac.signal.aborted && aliveRef.current) setDetailLoading(false);
       });
+    return () => {
+      ac.abort();
+      reqSeq.current += 1;
+    };
   }, [selectedId, detailRevision]);
 
   const visibleDocs = useMemo(() => docs.filter((doc) => {
+    if (siteFilter === UNTAGGED_SITE && doc.site) return false;
     const item = lifecycles[doc.id];
     return !statusFilter || (item?.tracked ? item.status : "unmanaged") === statusFilter;
-  }), [docs, lifecycles, statusFilter]);
+  }), [docs, lifecycles, statusFilter, siteFilter]);
 
   useEffect(() => {
-    if (!loading && statusFilter) {
+    if (!loading && (statusFilter || siteFilter === UNTAGGED_SITE)) {
       setSelectedId((current) => visibleDocs.some((doc) => doc.id === current) ? current : visibleDocs[0]?.id ?? "");
     }
-  }, [visibleDocs, loading, statusFilter]);
+  }, [visibleDocs, loading, statusFilter, siteFilter]);
 
-  const filteredSites = useMemo(() => {
-    const q = siteQuery.trim().toLowerCase();
-    return q ? sites.filter((s) => s.site.toLowerCase().includes(q)) : sites;
-  }, [sites, siteQuery]);
+  const docGroups = useMemo(() => {
+    const map = new Map<string, DocEntry[]>();
+    for (const doc of visibleDocs) {
+      const key = doc.site || "";
+      const list = map.get(key);
+      if (list) list.push(doc);
+      else map.set(key, [doc]);
+    }
+    return Array.from(map, ([site, items]) => ({ site, docs: items }));
+  }, [visibleDocs]);
 
-  const total = useMemo(() => sites.reduce((sum, s) => sum + (s.count ?? 0), 0), [sites]);
-
-  const createFromTemplate = async () => {
+  const createFromTemplate = useCallback(async () => {
+    const curSite = siteFilterRef.current;
+    const defaultSite = curSite === UNTAGGED_SITE ? "" : curSite;
     try {
       const data = await get<{ template?: string }>(`/api/documents/template?lang=${encodeURIComponent(getLocale())}`);
-      setEditor({ ...emptyEditor(), site: siteFilter, body_md: String(data?.template ?? "") });
+      if (!aliveRef.current) return;
+      setEditor({ ...emptyEditor(), site: defaultSite, body_md: String(data?.template ?? "") });
     } catch {
-      setEditor(emptyEditor());
+      if (!aliveRef.current) return;
+      setEditor({ ...emptyEditor(), site: defaultSite });
     }
-  };
+  }, []);
 
   const openEdit = () => {
     if (!detail) return;
@@ -392,224 +447,224 @@ export function DocsView() {
     URL.revokeObjectURL(url);
   };
 
+  const refreshDocs = useCallback(() => {
+    void load();
+    setDetailRevision((value) => value + 1);
+  }, [load]);
+
+  const openUpload = useCallback(() => {
+    setUploadError("");
+    setUploadOpen(true);
+  }, []);
+
+  const topbarActions = useMemo(
+    () => (
+      <>
+        <IconButton label={tr("刷新文档列表")} size="sm" onClick={refreshDocs}>
+          <RefreshCw size={13} strokeWidth={1.7} />
+        </IconButton>
+        <Button size="sm" aria-label={tr("导入")} title={tr("导入")} onClick={openUpload}>
+          <Upload size={13} strokeWidth={1.7} />
+          <span className="max-sm:hidden">{tr("导入")}</span>
+        </Button>
+        <Button size="sm" variant="primary" onClick={() => void createFromTemplate()}>
+          <FilePlus2 size={13} strokeWidth={1.7} />
+          {tr("新建")}
+        </Button>
+      </>
+    ),
+    [refreshDocs, openUpload, createFromTemplate, localeKey]
+  );
+
+  useTopbarSlot({
+    actions: topbarActions,
+  });
+
+  const hasActiveFilter = Boolean(query.trim() || siteFilter || statusFilter);
+
   return (
-    <div className="grid min-h-0 flex-1 grid-cols-[196px_minmax(0,1fr)] max-[980px]:grid-cols-1 max-[980px]:grid-rows-[auto_minmax(0,1fr)]">
+    <div className="grid min-h-0 flex-1 grid-cols-[280px_minmax(0,1fr)] grid-rows-[minmax(0,1fr)] bg-[var(--jh-canvas)] max-[980px]:grid-cols-1 max-[980px]:grid-rows-[minmax(0,36dvh)_minmax(0,1fr)]">
       <aside
-        className="flex min-h-0 flex-col gap-2 overflow-auto border-r border-line bg-panel p-2.5 max-[980px]:overflow-visible max-[980px]:border-r-0 max-[980px]:border-b"
+        className="flex min-h-0 min-w-0 flex-col border-r border-[var(--jh-line)] bg-[var(--jh-sidebar)] max-[980px]:border-r-0 max-[980px]:border-b"
         aria-label={tr("文档站点")}
       >
-        <label className="flex min-h-[28px] max-sm:h-9 w-full flex-none items-center gap-1.5 rounded-md border border-line bg-panel2 px-2 text-tx3 transition-[border-color,box-shadow] focus-within:border-accent/65 focus-within:shadow-[0_0_0_3px_var(--accent-soft)]">
-          <Search size={13} strokeWidth={1.7} className="shrink-0" />
-          <input
-            className="min-w-0 flex-1 bg-transparent text-[11.5px] text-tx outline-none placeholder:text-tx3"
-            placeholder={tr("搜索站点")}
-            value={siteQuery}
-            onChange={(e) => setSiteQuery(e.target.value)}
-            aria-label={tr("搜索文档站点")}
-          />
-        </label>
-        <div className="flex min-h-0 flex-col gap-1.5 max-[980px]:flex-row max-[980px]:items-center max-[980px]:overflow-x-auto max-[980px]:pb-0.5">
-          <button
-            type="button"
-            onClick={() => setSiteFilter("")}
-            className={`flex w-full flex-none items-center gap-2 rounded-md px-2 py-1.5 text-left transition-colors hover:bg-accent/8 max-[980px]:w-auto ${siteFilter ? "" : "bg-accent/13"}`}
-          >
-            <span className="grid h-[19px] w-[19px] flex-none place-items-center rounded-[5px] border border-line bg-elev text-[9px] text-tx2">{tr("全")}</span>
-            <span className="min-w-0 flex-1">
-              <b className="block truncate text-[11px] font-medium">{tr("全部文档")}</b>
-              <small className="text-[9.5px] text-tx3">{tr("{0} 篇", total || docs.length)}</small>
-            </span>
-          </button>
-          {filteredSites.map((s) => (
-            <button
-              key={s.site}
-              type="button"
-              onClick={() => setSiteFilter(s.site === siteFilter ? "" : s.site)}
-              className={`flex w-full flex-none items-center gap-2 rounded-md px-2 py-1.5 text-left transition-colors hover:bg-accent/8 max-[980px]:w-auto ${siteFilter === s.site ? "bg-accent/13" : ""}`}
-              title={s.site || tr("未标站点")}
-            >
-              <span className="grid h-[19px] w-[19px] flex-none place-items-center rounded-[5px] border border-line bg-elev text-[9px] text-tx2">
-                {siteInitial(s.site)}
-              </span>
-              <span className="min-w-0 flex-1">
-                <b className="block truncate text-[11px] font-medium">{s.site || tr("未标站点")}</b>
-                <small className="text-[9.5px] text-tx3">{tr("{0} 篇", s.count)}</small>
-              </span>
-            </button>
+        <div className="flex flex-none flex-col gap-1.5 border-b border-[var(--jh-line)] p-2.5">
+          <label className="flex h-[30px] w-full items-center gap-1.5 rounded-md border border-line bg-panel2 px-2 text-tx3 transition-[border-color,box-shadow] focus-within:border-accent/65 focus-within:shadow-[0_0_0_3px_var(--accent-soft)] max-sm:h-9">
+            <Search size={13} strokeWidth={1.7} className="shrink-0" />
+            <input
+              className="min-w-0 flex-1 bg-transparent text-[11.5px] text-tx outline-none placeholder:text-tx3"
+              placeholder={tr("搜索标题 / 摘要")}
+              value={query}
+              onChange={(e) => setQuery(e.target.value)}
+              aria-label={tr("搜索文档")}
+            />
+          </label>
+          <div className="flex min-w-0 items-center gap-1.5">
+            <Select
+              className="min-w-0 flex-1"
+              size="xs"
+              value={statusFilter}
+              onChange={setStatusFilter}
+              options={[{ value: "", label: bilingual("全部状态", "All statuses") }, ...lifecycleOptions()]}
+              ariaLabel={bilingual("筛选文档状态", "Filter document status")}
+            />
+            <Select
+              className="min-w-0 flex-1"
+              size="xs"
+              value={siteFilter}
+              onChange={setSiteFilter}
+              options={[
+                { value: "", label: tr("全部站点") },
+                ...sites.map((s) => ({
+                  value: s.site || UNTAGGED_SITE,
+                  label: `${s.site || tr("未标站点")} · ${s.count}`,
+                })),
+              ]}
+              ariaLabel={tr("筛选文档站点")}
+            />
+          </div>
+          {lifecycleError && <p className="text-[10px] text-amber">{bilingual("生命周期暂不可用", "Lifecycle unavailable")}</p>}
+        </div>
+        <div className="min-h-0 flex-1 overflow-auto p-2">
+          {loading && <p className="p-2 text-[11px] text-tx3">{tr("正在读取文档…")}</p>}
+          {!loading && !visibleDocs.length && hasActiveFilter && (
+            <p className="p-2 text-[11px] text-tx3">{bilingual("无匹配文档", "No matching documents")}</p>
+          )}
+          {!loading && !visibleDocs.length && !hasActiveFilter && (
+            <EmptyState compact icon={FileText} title={tr("还没有文档")} desc={tr("点击「新建」开始记录站点研究结论。")} />
+          )}
+          {docGroups.map((group) => (
+            <div key={group.site || "__none__"} className="mb-2 last:mb-0">
+              <div className="flex items-center justify-between gap-2 px-1 pb-1 pt-1 text-[9.5px] font-semibold uppercase tracking-[.08em] text-tx3">
+                <span className="min-w-0 truncate" title={group.site || tr("未标站点")}>
+                  {group.site || tr("未标站点")}
+                </span>
+                <span className="shrink-0 font-normal normal-case tabular-nums">({tr("{0} 篇", group.docs.length)})</span>
+              </div>
+              <div className="flex flex-col gap-1">
+                {group.docs.map((doc) => (
+                  <button
+                    key={doc.id}
+                    type="button"
+                    onClick={() => setSelectedId(doc.id)}
+                    className={`flex w-full min-w-0 flex-col gap-1 rounded-[9px] border px-2.5 py-2 text-left transition-colors ${
+                      selectedId === doc.id
+                        ? "border-[var(--jh-brand-line)] bg-[var(--jh-brand-soft)]"
+                        : "border-[var(--jh-line)] bg-[var(--jh-elevated)] hover:border-[var(--jh-line-strong)] hover:bg-[var(--jh-hover)]"
+                    }`}
+                  >
+                    <span className="flex min-w-0 items-center gap-1.5">
+                      <span className="min-w-0 flex-1 truncate text-[11.5px] font-medium text-tx" title={doc.title}>
+                        {doc.title}
+                      </span>
+                      <span className="shrink-0 rounded border border-line bg-panel2 px-1.5 py-px font-mono text-[9.5px] tabular-nums text-tx2">
+                        v{doc.version}
+                      </span>
+                    </span>
+                    <span className="flex min-w-0 items-center gap-1.5 text-[9.5px] text-tx3">
+                      <span className="min-w-0 flex-1 truncate">{doc.site || tr("未标站点")}</span>
+                      {lifecycles[doc.id]?.tracked && <StatusPill item={lifecycles[doc.id]} />}
+                      <span className="shrink-0 font-mono tabular-nums">{fmtDay(doc.updated_at)}</span>
+                    </span>
+                  </button>
+                ))}
+              </div>
+            </div>
           ))}
         </div>
       </aside>
 
-      <div className="flex min-h-0 flex-1 flex-col gap-3 overflow-hidden p-4 max-[980px]:overflow-y-auto max-[720px]:p-3">
-        <div className="flex flex-wrap items-end gap-2.5">
-          <div className="min-w-0">
-            <h2 className="text-[17px] font-semibold tracking-[-.01em]">{tr("文档管理")}</h2>
-            <p className="mt-0.5 text-[11px] text-tx3">{tr("站点研究结果统一为 Markdown，可引用保险库凭据。")}</p>
-          </div>
-          <span className="flex-1" />
-          <Button
-            size="sm"
-            onClick={() => {
-              setUploadError("");
-              setUploadOpen(true);
-            }}
-          >
-            <Upload size={13} strokeWidth={1.7} />
-            {tr("上传文档")}
-          </Button>
-          <Button size="sm" onClick={createFromTemplate}>
-            <FilePlus2 size={13} strokeWidth={1.7} />
-            {tr("从模板新建")}
-          </Button>
-          <IconButton label={tr("刷新文档列表")} onClick={() => { void load(); setDetailRevision((value) => value + 1); }}>
-            <RefreshCw size={14} strokeWidth={1.7} />
-          </IconButton>
-        </div>
-
-        {error && (
-          <div className="rounded-md border border-danger/30 bg-danger/10 px-3 py-2 text-[11px] text-danger">
-            {error}
-            <button type="button" className="ml-2 underline" onClick={load}>
-              {tr("重试")}
-            </button>
-          </div>
-        )}
-
-        <div className="grid min-h-0 flex-1 grid-cols-[280px_minmax(0,1fr)] gap-3 max-[980px]:flex max-[980px]:flex-none max-[980px]:flex-col">
-          <div className="flex min-h-0 flex-col overflow-hidden rounded-[9px] border border-line bg-panel max-[980px]:max-h-[220px]">
-            <div className="border-b border-line p-2">
-              <label className="flex min-h-[28px] max-sm:h-9 items-center gap-1.5 rounded-md border border-line bg-panel2 px-2 text-tx3 transition-[border-color,box-shadow] focus-within:border-accent/65 focus-within:shadow-[0_0_0_3px_var(--accent-soft)]">
-                <Search size={13} strokeWidth={1.7} className="shrink-0" />
-                <input
-                  className="min-w-0 flex-1 bg-transparent text-[11.5px] text-tx outline-none placeholder:text-tx3"
-                  placeholder={tr("搜索标题 / 摘要")}
-                  value={query}
-                  onChange={(e) => setQuery(e.target.value)}
-                  aria-label={tr("搜索文档")}
-                />
-              </label>
-              <Select className="mt-1.5 w-full" size="xs" value={statusFilter} onChange={setStatusFilter}
-                options={[{ value: "", label: bilingual("全部状态", "All statuses") }, ...lifecycleOptions()]}
-                ariaLabel={bilingual("筛选文档状态", "Filter document status")} />
-              {lifecycleError && <p className="mt-1 text-[10px] text-amber">{bilingual("生命周期暂不可用", "Lifecycle unavailable")}</p>}
+      <section className="min-h-0 min-w-0 overflow-y-auto">
+        <div className="mx-auto flex w-full max-w-[860px] flex-col gap-3 px-4 py-4 max-sm:px-3">
+          {error && (
+            <div className="rounded-md border border-danger/30 bg-danger/10 px-3 py-2 text-[11px] text-danger">
+              {error}
+              <button type="button" className="ml-2 underline" onClick={() => void load()}>
+                {tr("重试")}
+              </button>
             </div>
-            <div className="min-h-0 flex-1 overflow-auto">
-              {loading && <p className="p-3 text-[11px] text-tx3">{tr("正在读取文档…")}</p>}
-              {!loading && !visibleDocs.length && !!docs.length && <p className="p-3 text-[11px] text-tx3">{bilingual("无匹配文档", "No matching documents")}</p>}
-              {!loading && !docs.length && (
-                <EmptyState title={tr("还没有文档")} desc={tr("点击「从模板新建」开始记录站点研究结论。")} />
-              )}
-              {visibleDocs.map((doc) => (
-                <button
-                  key={doc.id}
-                  type="button"
-                  onClick={() => setSelectedId(doc.id)}
-                  className={`block w-full border-b border-line px-2.5 py-2 text-left transition-colors hover:bg-accent/8 ${selectedId === doc.id ? "bg-accent/13" : ""}`}
-                >
-                  <span className="block truncate text-[11.5px] font-medium text-tx" title={doc.title}>
-                    {doc.title}
-                  </span>
-                  <span className="mt-0.5 flex items-center gap-1.5 text-[9.5px] text-tx3">
-                    <span className="truncate">{doc.site || tr("未标站点")}</span>
-                    <span>·</span>
-                    <span>v{doc.version}</span>
-                    {lifecycles[doc.id]?.tracked && <StatusPill item={lifecycles[doc.id]} />}
-                    <span className="ml-auto font-mono">{fmtDay(doc.updated_at)}</span>
-                  </span>
-                </button>
-              ))}
+          )}
+          {!detail && !detailLoading && (
+            <div className="jh-surface rounded-[11px]">
+              <EmptyState icon={FileText} title={tr("选择左侧文档查看正文")} desc={tr("正文以本地安全渲染方式呈现，仅支持有限 Markdown 语法。")} />
             </div>
-          </div>
-
-          <div className="flex min-h-0 flex-col overflow-hidden rounded-[9px] border border-line bg-panel max-[980px]:min-h-[420px]">
-            {!detail && !detailLoading && (
-              <EmptyState title={tr("选择左侧文档查看正文")} desc={tr("正文以本地安全渲染方式呈现，仅支持有限 Markdown 语法。")} />
-            )}
-            {detailLoading && <p className="p-4 text-[11px] text-tx3">{tr("正在加载正文…")}</p>}
-            {detail && !detailLoading && (
-              <>
-                <div className="flex flex-wrap items-center gap-2 border-b border-line px-3 py-2">
-                  <h3 className="min-w-0 flex-1 truncate text-[12.5px] font-semibold" title={detail.title}>
+          )}
+          {detailLoading && <p className="p-2 text-[11px] text-tx3">{tr("正在加载正文…")}</p>}
+          {detail && !detailLoading && (
+            <>
+              <div className="flex flex-wrap items-start gap-x-3 gap-y-2">
+                <div className="flex min-w-0 flex-1 flex-wrap items-center gap-x-1.5 gap-y-1.5">
+                  <h2 className="min-w-0 max-w-full truncate text-[15px] font-semibold tracking-[-.01em] text-tx" title={detail.title}>
                     {detail.title}
-                  </h3>
+                  </h2>
                   <Pill tone="idle">v{detail.version}</Pill>
                   <Pill tone={CONFIDENCE_TONE[detail.confidence] ?? "idle"}>
                     {tr("置信度")} {CONFIDENCE_LABEL[detail.confidence] ?? detail.confidence}
                   </Pill>
-                  <IconButton label={tr("编辑文档")} onClick={openEdit}>
+                  <IconButton label={tr("编辑文档")} size="sm" onClick={openEdit}>
                     <Pencil size={13} strokeWidth={1.7} />
                   </IconButton>
-                  <IconButton label={tr("下载 Markdown")} onClick={download}>
+                  <IconButton label={tr("下载 Markdown")} size="sm" onClick={download}>
                     <Download size={13} strokeWidth={1.7} />
                   </IconButton>
-                  <IconButton label={tr("删除文档")} onClick={remove} className="hover:bg-danger/12 hover:text-danger">
+                  <IconButton label={tr("删除文档")} size="sm" onClick={remove} className="hover:bg-danger/12 hover:text-danger">
                     <Trash2 size={13} strokeWidth={1.7} />
                   </IconButton>
                 </div>
-                <div className="min-h-0 flex-1 overflow-auto">
-                  <div className="mx-auto w-full max-w-[780px] px-3 pt-3 sm:px-5">
-                    {lifecycles[detail.id] && <DocumentLifecycle item={lifecycles[detail.id]} document={detail}
-                      onSaved={(item) => setLifecycles((current) => ({ ...current, [item.id]: item }))} />}
-                    <DocEvidencePanel key={detail.id} docId={detail.id} />
-                  </div>
-                  <article className="mx-auto w-full max-w-[780px] px-3 py-4 text-[12.5px] leading-[1.75] text-tx sm:px-5">
-                    <div className="mb-3 flex flex-wrap items-center gap-x-2 gap-y-1.5 text-[10.5px] text-tx3">
-                      <span>
-                        {tr("站点")} <b className="text-tx2">{detail.site || tr("未标站点")}</b>
-                      </span>
-                      {detail.source_run_id ? (
-                        <button
-                          type="button"
-                          onClick={() => useUi.getState().openRun(detail.source_run_id!)}
-                          title={tr("跳转到来源会话")}
-                          className="inline-flex items-center gap-1 rounded border border-line bg-panel2/80 px-1.5 py-0.5 font-mono text-[10px] text-accent transition-colors hover:border-accent/40 hover:bg-accent/10"
-                        >
-                          <span>{tr("来源")} {detail.source_run_id}</span>
-                          <ExternalLink size={10} strokeWidth={1.8} />
-                        </button>
-                      ) : null}
-                      <span className="flex-1" />
-                      {detail.site ? (
-                        <>
-                          <button
-                            type="button"
-                            onClick={() => useUi.getState().openSiteIn("vault", detail.site)}
-                            className="inline-flex items-center gap-1 rounded border border-line bg-panel2/70 px-1.5 py-0.5 text-[10px] text-tx2 transition-colors hover:border-accent/35 hover:text-tx"
-                          >
-                            <KeyRound size={10} strokeWidth={1.7} />
-                            {tr("同站凭据")}
-                          </button>
-                          <button
-                            type="button"
-                            onClick={() => useUi.getState().openSiteIn("sources", detail.site)}
-                            className="inline-flex items-center gap-1 rounded border border-line bg-panel2/70 px-1.5 py-0.5 text-[10px] text-tx2 transition-colors hover:border-accent/35 hover:text-tx"
-                          >
-                            <Code2 size={10} strokeWidth={1.7} />
-                            {tr("同站源码")}
-                          </button>
-                        </>
-                      ) : null}
-                      <button
-                        type="button"
-                        onClick={() => {
-                          useUi.getState().startNewRunWithDraft(
-                            tr("请参考文档「{0}」（站点：{1}，文档 ID：{2}）继续处理：", detail.title, detail.site || tr("未标站点"), detail.id)
-                          );
-                        }}
-                        className="inline-flex items-center gap-1 rounded border border-line bg-panel2/70 px-1.5 py-0.5 text-[10px] text-tx2 transition-colors hover:border-accent/35 hover:text-tx"
-                      >
-                        <MessageSquarePlus size={10} strokeWidth={1.7} />
-                        {tr("引用到新对话")}
-                      </button>
-                    </div>
-                    <DocMarkdown text={detail.body_md || tr("_（正文为空）_")} />
-                  </article>
+                <div className="flex flex-wrap items-center gap-1.5">
+                  {detail.site ? (
+                    <>
+                      <Button size="sm" onClick={() => useUi.getState().openSiteIn("vault", detail.site)}>
+                        <KeyRound size={12} strokeWidth={1.7} />
+                        {tr("同站凭据")}
+                      </Button>
+                      <Button size="sm" onClick={() => useUi.getState().openSiteIn("sources", detail.site)}>
+                        <Code2 size={12} strokeWidth={1.7} />
+                        {tr("同站源码")}
+                      </Button>
+                    </>
+                  ) : null}
+                  <Button
+                    size="sm"
+                    onClick={() => {
+                      useUi.getState().startNewRunWithDraft(
+                        tr("请参考文档「{0}」（站点：{1}，文档 ID：{2}）继续处理：", detail.title, detail.site || tr("未标站点"), detail.id)
+                      );
+                    }}
+                  >
+                    <MessageSquarePlus size={12} strokeWidth={1.7} />
+                    {tr("引用到新对话")}
+                  </Button>
                 </div>
-              </>
-            )}
-          </div>
+              </div>
+              <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-[10.5px] text-tx3">
+                <span>
+                  {tr("站点")} <b className="font-medium text-tx2">{detail.site || tr("未标站点")}</b>
+                </span>
+                {detail.source_run_id ? (
+                  <button
+                    type="button"
+                    onClick={() => useUi.getState().openRun(detail.source_run_id!)}
+                    title={tr("跳转到来源会话")}
+                    className="inline-flex items-center gap-1 font-mono text-[10px] text-accent transition-colors hover:underline"
+                  >
+                    <span>{tr("来源")} {detail.source_run_id}</span>
+                    <ExternalLink size={10} strokeWidth={1.8} />
+                  </button>
+                ) : null}
+              </div>
+              {lifecycles[detail.id] && (
+                <DocumentLifecycle item={lifecycles[detail.id]} document={detail}
+                  onSaved={(item) => setLifecycles((current) => ({ ...current, [item.id]: item }))} />
+              )}
+              <DocEvidencePanel key={detail.id} docId={detail.id} />
+              <article className="jh-surface min-w-0 rounded-[11px] px-4 py-4 text-[12.5px] leading-[1.75] text-tx sm:px-6 sm:py-5">
+                <DocMarkdown text={detail.body_md || tr("_（正文为空）_")} />
+              </article>
+            </>
+          )}
         </div>
-
+      </section>
         <Dialog
           open={Boolean(editor)}
           onClose={() => (saving ? undefined : setEditor(null))}
@@ -747,7 +802,6 @@ export function DocsView() {
         </Dialog>
 
         {confirmNode}
-      </div>
     </div>
   );
 }

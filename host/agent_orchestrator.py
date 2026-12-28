@@ -2772,7 +2772,12 @@ class AgentOrchestrator(BrowserPreviewMixin, CaptchaMixin, SubagentMixin, Watchd
         run.skill_context = skill
         run.site_memory_digest_cache = ""
         run.site_memory_prompt_fingerprint = ""
-        run.usage_totals["task_policy"] = {"policy": run.policy, "permissions": run.permissions}
+        run.usage_totals["task_policy"] = {
+            "policy": run.policy,
+            "permissions": run.permissions,
+            "browser_engine": options.get("browser_engine") or "",
+            "chrome_os": options.get("chrome_os") or "",
+        }
         has_unfinished_plan = bool(
             isinstance(run.workflow_plan, dict)
             and any(
@@ -6737,6 +6742,15 @@ class AgentOrchestrator(BrowserPreviewMixin, CaptchaMixin, SubagentMixin, Watchd
 
         if name == "browser_open_session":
             reset = bool(args.get("reset", False))
+            raw_engine = str(args.get("browser_engine") or "").strip().lower()
+            if not raw_engine:
+                task_pol = (getattr(run, "usage_totals", {}) or {}).get("task_policy") or {}
+                raw_engine = str(task_pol.get("browser_engine") or "").strip().lower()
+            if raw_engine not in ("chrome", "firefox"):
+                raw_engine = str(self.store.get_settings().get("default_browser_engine") or "firefox").strip().lower()
+            if raw_engine not in ("chrome", "firefox"):
+                raw_engine = "firefox"
+
             req_profile_id = str(args.get("profile_id") or "").strip()
             loaded_profile: dict[str, Any] | None = None
             if req_profile_id:
@@ -6852,6 +6866,7 @@ class AgentOrchestrator(BrowserPreviewMixin, CaptchaMixin, SubagentMixin, Watchd
                 ),
                 "block_trackers": bool(block_trackers_val),
                 "reset": reset,
+                "browser_engine": raw_engine,
             }
             if use_proxy and bool(settings.get("proxy_direct_downloads", True)):
                 direct_egress_url = self._get_direct_egress_url()
@@ -6888,6 +6903,15 @@ class AgentOrchestrator(BrowserPreviewMixin, CaptchaMixin, SubagentMixin, Watchd
             merged_fp: dict[str, Any] = dict(pinned_fp)
             if isinstance(raw_fp, dict) and raw_fp:
                 merged_fp.update(raw_fp)
+            if raw_engine == "chrome" and not str(merged_fp.get("os") or "").strip():
+                task_pol = (getattr(run, "usage_totals", {}) or {}).get("task_policy") or {}
+                eff_chrome_os = (
+                    str(task_pol.get("chrome_os") or "").strip().lower()
+                    or str(settings.get("default_chrome_os") or "windows").strip().lower()
+                )
+                if eff_chrome_os not in ("windows", "linux", "macos"):
+                    eff_chrome_os = "windows"
+                merged_fp["os"] = eff_chrome_os
             if merged_fp:
                 start_body["fingerprint"] = merged_fp
             initial_url = str(args.get("initial_url") or "").strip()

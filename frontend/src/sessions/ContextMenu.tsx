@@ -79,7 +79,7 @@ export function ContextMenu({
       ref={ref}
       role="menu"
       style={{ left, top }}
-      className="fixed z-[60] min-w-[186px] rounded-[9px] border border-line-strong bg-elev p-1 shadow-[var(--shadow-overlay)]"
+      className="fixed z-[60] min-w-[186px] rounded-[9px] border border-line-strong bg-[var(--jh-popover)] p-1 shadow-[var(--shadow-overlay)]"
     >
       {actions.map((a, i) => (
         <div key={a.key}>

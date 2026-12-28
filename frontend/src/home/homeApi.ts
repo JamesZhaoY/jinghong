@@ -9,6 +9,9 @@ export interface RuntimeLights {
   sandbox: { ok: boolean; label: string };
   gateway: { ok: boolean; label: string };
   camoucat: { ok: boolean; label: string };
+  chrome: { ok: boolean; label: string };
+  browserOk: boolean;
+  defaultBrowserEngine: "chrome" | "firefox";
 }
 
 interface SystemStatus {
@@ -23,8 +26,15 @@ interface SystemStatus {
   runtimes?: {
     camoucat_installed?: boolean;
     camoucat_update_available?: boolean;
+    chrome_installed?: boolean;
+    chrome_version?: string;
+    chrome_update_available?: boolean;
+    default_browser_engine?: string;
     rea_installed?: boolean;
     rea_update_available?: boolean;
+    ready_count?: number;
+    total_count?: number;
+    updates_count?: number;
   };
   app?: { current_version?: string; runtime_mode?: string; update_available?: boolean };
   providers_count?: number;
@@ -72,6 +82,9 @@ export async function loadSystemStatus(force = false): Promise<{
     ? sandboxDetail
     : sandboxOk ? tr("运行正常") : tr("未连接");
   const cfInstalled = Boolean(status.runtimes?.camoucat_installed);
+  const chromeInstalled = Boolean(status.runtimes?.chrome_installed);
+  const defaultBrowserEngine = status.runtimes?.default_browser_engine === "chrome" ? "chrome" : "firefox";
+  const browserOk = defaultBrowserEngine === "chrome" ? chromeInstalled : cfInstalled;
   return {
     status,
     lights: {
@@ -85,6 +98,15 @@ export async function loadSystemStatus(force = false): Promise<{
           return status.runtimes?.camoucat_update_available ? tr("有可用更新") : tr("已就绪");
         },
       },
+      chrome: {
+        ok: chromeInstalled,
+        get label() {
+          if (!chromeInstalled) return tr("未安装");
+          return status.runtimes?.chrome_update_available ? tr("有可用更新") : tr("已就绪");
+        },
+      },
+      browserOk,
+      defaultBrowserEngine,
     },
   };
 }

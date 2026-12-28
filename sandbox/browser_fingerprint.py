@@ -515,7 +515,12 @@ FINGERPRINT_SELF_CHECK_JS = """async ({ checkWebrtc }) => {
         user_agent: String(navigator.userAgent || ''),
         platform: String(navigator.platform || ''),
         ua_data_platform: '',
+        ua_data_platform_version: '',
+        ua_data_architecture: '',
+        ua_data_bitness: '',
         ua_data_brands: [],
+        webgl_available: false,
+        webgl2_available: false,
         webgl_vendor: '',
         webgl_renderer: '',
         webrtc_leaked_ips: [],
@@ -532,11 +537,24 @@ FINGERPRINT_SELF_CHECK_JS = """async ({ checkWebrtc }) => {
                     version: String(b.version || ''),
                 }));
             }
+            if (typeof navigator.userAgentData.getHighEntropyValues === 'function') {
+                const he = await navigator.userAgentData.getHighEntropyValues([
+                    'architecture', 'bitness', 'platformVersion',
+                ]);
+                if (he && typeof he === 'object') {
+                    out.ua_data_architecture = String(he.architecture || '');
+                    out.ua_data_bitness = String(he.bitness || '');
+                    out.ua_data_platform_version = String(he.platformVersion || '');
+                }
+            }
         }
     } catch (e) {}
     try {
         const canvas = document.createElement('canvas');
         const gl = canvas.getContext('webgl') || canvas.getContext('experimental-webgl');
+        out.webgl_available = Boolean(gl);
+        const canvas2 = document.createElement('canvas');
+        out.webgl2_available = Boolean(canvas2.getContext('webgl2'));
         if (gl) {
             const dbg = gl.getExtension('WEBGL_debug_renderer_info');
             if (dbg) {
@@ -626,6 +644,7 @@ def evaluate_fingerprint_diagnostics(
     expected_timezone: str = "UTC",
     expected_hardware_concurrency: int | None = None,
     expected_webgl: tuple[str, str] | None = None,
+    expect_webgl_available: bool | None = None,
     has_proxy: bool = False,
     geo_source: str = "default_fallback",
     profile_id: str = "",
@@ -691,9 +710,20 @@ def evaluate_fingerprint_diagnostics(
     # 2. Timezone alignment
     obs_tz = str(obs.get("timezone") or "").strip()
     if obs_tz and expected_timezone and obs_tz != expected_timezone:
-        # Treat Etc/UTC and UTC as equivalent.
-        utc_aliases = {"UTC", "Etc/UTC", "Etc/GMT", "GMT"}
-        if not (obs_tz in utc_aliases and expected_timezone in utc_aliases):
+        # Treat UTC aliases and V8/CLDR legacy canonical zone links as equivalent
+        # (e.g. Chromium V8 reports Asia/Saigon for Asia/Ho_Chi_Minh, Asia/Calcutta for Asia/Kolkata).
+        tz_equiv_groups = (
+            {"UTC", "Etc/UTC", "Etc/GMT", "GMT"},
+            {"Asia/Ho_Chi_Minh", "Asia/Saigon"},
+            {"Asia/Kolkata", "Asia/Calcutta"},
+            {"Asia/Kathmandu", "Asia/Katmandu"},
+            {"Asia/Yangon", "Asia/Rangoon"},
+            {"Asia/Macau", "Asia/Macao"},
+            {"Europe/Kyiv", "Europe/Kiev"},
+            {"America/Argentina/Buenos_Aires", "America/Buenos_Aires"},
+            {"America/Nuuk", "America/Godthab"},
+        )
+        if not any(obs_tz in grp and expected_timezone in grp for grp in tz_equiv_groups):
             warnings.append(f"浏览器实际时区 {obs_tz!r} 与期望 timezone={expected_timezone!r} 不一致。")
             mismatches.append("timezone")
 
@@ -741,9 +771,12 @@ def evaluate_fingerprint_diagnostics(
         )
         mismatches.append("hardware_concurrency")
 
-    # 5. WebGL vendor/renderer (checked when explicitly configured)
+    # 5. WebGL availability & vendor/renderer
     obs_gl_v = str(obs.get("webgl_vendor") or "").strip()
     obs_gl_r = str(obs.get("webgl_renderer") or "").strip()
+    if expect_webgl_available is True and obs.get("webgl_available") is False:
+        warnings.append("浏览器当前 WebGL 上下文不可用（返回 null），可能影响页面渲染或被识别为异常环境。")
+        mismatches.append("webgl_unavailable")
     if expected_webgl is not None and (obs_gl_v or obs_gl_r):
         if expected_webgl[0].lower() not in obs_gl_v.lower() or expected_webgl[1].lower() not in obs_gl_r.lower():
             warnings.append(
@@ -755,6 +788,7 @@ def evaluate_fingerprint_diagnostics(
     obs_ua = str(obs.get("user_agent") or "").strip()
     obs_plat = str(obs.get("platform") or "").strip()
     obs_ch_plat = str(obs.get("ua_data_platform") or "").strip()
+    obs_ch_arch = str(obs.get("ua_data_architecture") or "").strip().lower()
     ua_markers, plat_markers, ch_markers = _expected_os_tokens(expected_os)
     if obs_ua and not any(tok in obs_ua.lower() for tok in ua_markers):
         warnings.append(f"UA 平台标识与目标 os={expected_os!r} 不一致（UA={obs_ua[:80]!r}）。")
@@ -765,6 +799,11 @@ def evaluate_fingerprint_diagnostics(
     if obs_ch_plat and not any(tok in obs_ch_plat.lower() for tok in ch_markers):
         warnings.append(f"Sec-CH-UA-Platform={obs_ch_plat!r} 与目标 os={expected_os!r} 不一致。")
         mismatches.append("client_hints_platform")
+    if obs_ch_arch and obs_ua:
+        ua_l = obs_ua.lower()
+        if ("x86_64" in ua_l or "win64" in ua_l) and obs_ch_arch not in ("x86", "x86_64"):
+            warnings.append(f"Client Hints 架构 ({obs_ch_arch!r}) 与 x86_64/Win64 UA 不一致。")
+            mismatches.append("client_hints_arch")
 
     ua_family, ua_major = _extract_ua_major_version(obs_ua)
     raw_brands = obs.get("ua_data_brands")

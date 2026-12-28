@@ -4,6 +4,7 @@ import tailwindcss from "@tailwindcss/vite";
 import fs from "node:fs";
 import { fileURLToPath } from "node:url";
 import path from "node:path";
+import { rewriteScalableFontSizes } from "./src/styles/scalableFontCss";
 
 const root = path.dirname(fileURLToPath(import.meta.url));
 const isDemo = process.env.VITE_DEMO === "1";
@@ -61,8 +62,29 @@ function cleanVendorWhitespacePlugin(): import("vite").Plugin {
   };
 }
 
+const SKIP_CSS_QUERY_RE = /[?&](?:raw|url|worker|sharedworker|commonjs-proxy)\b/;
+
+/**
+ * 项目大量使用 Tailwind 精确像素字号类（text-[10px] ~ text-[22px]）和 --text-* 变量。
+ * 作为普通插件运行在 `@tailwindcss/vite` (pre) 之后、`vite:css-post` 之前，使开发态与生产
+ * 构建都在压缩与内容哈希计算之前改写原始 CSS，保证无闪烁缩放且资产哈希准确。
+ */
+function scalableFontSizePlugin(): import("vite").Plugin {
+  return {
+    name: "jinghong-scalable-font-size",
+    transform(code, id) {
+      if (SKIP_CSS_QUERY_RE.test(id)) return null;
+      const cleanId = id.split("?", 1)[0];
+      if (!cleanId.endsWith(".css")) return null;
+      const next = rewriteScalableFontSizes(code);
+      if (next === code) return null;
+      return { code: next, map: null };
+    },
+  };
+}
+
 export default defineConfig({
-  plugins: [react(), tailwindcss(), cleanVendorWhitespacePlugin(), legacyEntryPlugin()],
+  plugins: [react(), tailwindcss(), scalableFontSizePlugin(), cleanVendorWhitespacePlugin(), legacyEntryPlugin()],
   base: baseOverride ?? (isDemo ? "./" : "/static/"),
   resolve: { alias: { "@": path.resolve(root, "src") } },
   build: {

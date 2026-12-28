@@ -104,14 +104,14 @@ export function Dialog({ open, onClose, title, description, children, footer, wi
         aria-modal="true"
         aria-label={title}
         style={{ width: `min(${width}px,100%)` }}
-        className="flex max-h-[calc(100dvh-1.5rem)] flex-col overflow-hidden rounded-xl border border-line-strong bg-elev shadow-[var(--shadow-overlay)] outline-none sm:max-h-[calc(100dvh-2.5rem)]"
+        className="jh-surface-raised flex max-h-[calc(100dvh-1.5rem)] flex-col overflow-hidden rounded-[14px] outline-none sm:max-h-[calc(100dvh-2.5rem)]"
       >
         <header className="shrink-0 px-4 pb-3 pt-4">
           <h3 className="text-[14px] font-semibold tracking-[-0.01em] [overflow-wrap:anywhere]">{title}</h3>
           {description && <p className="mt-1 text-[11.5px] leading-relaxed text-tx3 [overflow-wrap:anywhere]">{description}</p>}
         </header>
         {children != null && <div className="min-h-0 flex-1 overflow-y-auto px-4 pb-4">{children}</div>}
-        {footer && <div className="flex shrink-0 flex-wrap justify-end gap-2 border-t border-line bg-panel/35 px-4 py-3">{footer}</div>}
+        {footer && <div className="flex shrink-0 flex-wrap justify-end gap-2 border-t border-[var(--jh-line)] bg-[var(--jh-sidebar)]/65 px-4 py-3">{footer}</div>}
       </div>
     </div>,
     (typeof document !== "undefined" && (document.fullscreenElement as HTMLElement | null)) || document.body

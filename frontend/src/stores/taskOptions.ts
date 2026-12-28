@@ -12,6 +12,8 @@ export interface ValidationRule {
 
 export interface TaskOptions {
   inherited?: boolean;
+  browser_engine?: "chrome" | "firefox" | "";
+  chrome_os?: "windows" | "linux" | "macos" | "";
   policy?: "standard" | "readonly" | "custom";
   permissions?: string[];
   project_id?: string;

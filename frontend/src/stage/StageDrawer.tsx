@@ -954,7 +954,7 @@ export function StageDrawer({ mobile }: { mobile: boolean }) {
       aria-label={tr("Camoucat 内置浏览器")}
       data-antigravity-browser
       className={cn(
-        "isolate flex min-h-0 min-w-0 flex-col overflow-hidden bg-[#0a0b10] outline-none",
+        "isolate flex min-h-0 min-w-0 flex-col overflow-hidden bg-[var(--jh-canvas)] outline-none",
         mobile ? "fixed inset-0 z-50" : "relative h-full",
         !mobile && !fullscreen && "border-l border-line-strong",
       )}
@@ -1020,7 +1020,7 @@ export function StageDrawer({ mobile }: { mobile: boolean }) {
                       className={cn(
                         "group flex h-[26px] max-w-[196px] min-w-[84px] shrink-0 items-center gap-1 rounded-md border px-2 text-[11px] transition-colors",
                         tab.active
-                          ? "border-line-strong bg-panel text-tx shadow-[0_1px_2px_rgba(0,0,0,0.08)]"
+                          ? "border-line-strong bg-panel text-tx shadow-[var(--jh-sheen)]"
                           : "border-transparent bg-transparent text-tx3 hover:bg-panel/60 hover:text-tx2",
                       )}
                     >
@@ -1364,7 +1364,7 @@ export function StageDrawer({ mobile }: { mobile: boolean }) {
                       ref={menuPanelRef}
                       role="menu"
                       data-browser-overflow-menu
-                      className="absolute right-0 top-[calc(100%+6px)] z-40 max-h-[min(70dvh,calc(100dvh-110px))] w-[236px] overflow-y-auto rounded-xl border border-line-strong bg-elev p-2 shadow-[var(--shadow-overlay)]"
+                      className="absolute right-0 top-[calc(100%+6px)] z-40 max-h-[min(70dvh,calc(100dvh-110px))] w-[236px] overflow-y-auto rounded-xl border border-line-strong bg-[var(--jh-popover)] p-2 shadow-[var(--shadow-overlay)]"
                     >
                       <div className="px-1.5 py-1" role="group" aria-label={tr("画面清晰度")}>
                         <div className="mb-1.5 text-[10px] font-medium text-tx3">{tr("画面清晰度")}</div>
@@ -1590,7 +1590,7 @@ export function StageDrawer({ mobile }: { mobile: boolean }) {
       {/* Main Browser Viewport Canvas */}
       <div
         className={cn(
-          "relative min-h-0 flex-1 overflow-hidden bg-[#0f0f12]",
+          "relative min-h-0 flex-1 overflow-hidden bg-[var(--jh-canvas)]",
           mobile &&
             "pb-[env(safe-area-inset-bottom)] pl-[env(safe-area-inset-left)] pr-[env(safe-area-inset-right)]",
           mobile && !showDockedHeader && "pt-[env(safe-area-inset-top)]",
@@ -1621,8 +1621,8 @@ export function StageDrawer({ mobile }: { mobile: boolean }) {
                   className={cn(
                     "pointer-events-none absolute inset-0 z-10 transition-shadow duration-300",
                     isAgentControlling
-                      ? "ring-2 ring-inset ring-accent/75 shadow-[inset_0_0_26px_rgba(99,102,241,0.22)]"
-                      : "ring-2 ring-inset ring-amber/75 shadow-[inset_0_0_18px_rgba(245,158,11,0.18)]",
+                      ? "ring-2 ring-inset ring-accent/65 shadow-[inset_0_0_0_1px_var(--jh-brand-line)]"
+                      : "ring-2 ring-inset ring-amber/65 shadow-[inset_0_0_0_1px_var(--jh-amber-line)]",
                   )}
                 />
               )}
@@ -1631,18 +1631,18 @@ export function StageDrawer({ mobile }: { mobile: boolean }) {
               {isAgentControlling && (
                 <div
                   data-agent-browser-hud
-                  className="pointer-events-auto absolute bottom-3 left-1/2 z-20 flex max-w-[calc(100%-24px)] -translate-x-1/2 items-center gap-2 rounded-full border border-accent/45 bg-[#0b0d14]/88 px-3 py-1.5 text-[11px] text-white shadow-[0_8px_28px_rgba(0,0,0,0.45)] backdrop-blur-md"
+                  className="pointer-events-auto absolute bottom-3 left-1/2 z-20 flex max-w-[calc(100%-24px)] -translate-x-1/2 items-center gap-2 rounded-full border border-accent/45 bg-[var(--jh-elevated)]/92 px-3 py-1.5 text-[11px] text-tx shadow-[var(--shadow-overlay)] backdrop-blur-md"
                 >
                   <Sparkles size={12} strokeWidth={2} className="shrink-0 animate-pulse text-accent" aria-hidden="true" />
                   <span role="status" className="truncate font-medium" title={hudActionLabel}>
                     {hudActionLabel}
                   </span>
-                  <span className="h-3 w-px shrink-0 bg-white/18" aria-hidden="true" />
+                  <span className="h-3 w-px shrink-0 bg-[var(--jh-line-strong)]" aria-hidden="true" />
                   <button
                     type="button"
                     disabled={takeoverBusy}
                     onClick={handleRequestTakeover}
-                    className="inline-flex shrink-0 items-center gap-1 rounded-full bg-accent/28 px-2 py-0.5 text-[10.5px] font-semibold text-white transition-colors hover:bg-accent/45 disabled:opacity-55"
+                    className="inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded-full border border-transparent bg-[var(--jh-brand-soft)] px-2 py-0.5 text-[10.5px] font-semibold text-[var(--jh-brand)] transition-colors hover:border-[var(--jh-brand-line)] hover:bg-[var(--jh-brand-glow)] disabled:opacity-55"
                   >
                     <Hand size={11} strokeWidth={2} aria-hidden="true" />
                     <span>{takeoverBusy ? tr("暂停中…") : tr("接管")}</span>
@@ -1651,8 +1651,8 @@ export function StageDrawer({ mobile }: { mobile: boolean }) {
               )}
             </>
           ) : (
-            <div className="absolute inset-0 flex overflow-auto bg-[repeating-linear-gradient(45deg,#0c0d13_0_10px,#0e1017_10px_20px)] px-3 py-12">
-              <div className="m-auto flex w-full max-w-[310px] flex-col items-center gap-2 rounded-xl border border-line-strong bg-elev p-4 text-center">
+            <div className="absolute inset-0 flex overflow-auto bg-[repeating-linear-gradient(45deg,var(--jh-canvas)_0_10px,var(--jh-subtle)_10px_20px)] px-3 py-12">
+              <div className="m-auto flex w-full max-w-[310px] flex-col items-center gap-2 rounded-xl border border-line-strong bg-[var(--jh-popover)] p-4 text-center">
                 <div className="grid size-9 place-items-center rounded-xl border border-accent/30 bg-accent/12 text-accent">
                   <Globe size={18} strokeWidth={1.7} />
                 </div>

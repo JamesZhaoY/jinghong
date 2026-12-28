@@ -81,25 +81,229 @@ def _is_auth_socks_error(exc: Exception) -> bool:
     msg_low = str(exc).lower()
     return code == 407 or "407" in msg_low or "auth" in msg_low
 
-# Country code -> primary BCP-47 locale mapping for Camoucat alignment
+# Country code -> primary BCP-47 locale mapping for browser GeoIP alignment.
+# Covers major residential/datacenter exit countries so we never fabricate invalid tags like "en-VN".
 _COUNTRY_LOCALE_MAP: dict[str, str] = {
     "US": "en-US",
     "GB": "en-GB",
+    "UK": "en-GB",
     "CA": "en-CA",
     "AU": "en-AU",
+    "NZ": "en-NZ",
+    "IE": "en-IE",
     "SG": "en-SG",
+    "IN": "en-IN",
+    "PH": "en-PH",
+    "ZA": "en-ZA",
+    "NG": "en-NG",
+    "KE": "en-KE",
+    "GH": "en-GH",
+    "MT": "en-MT",
     "DE": "de-DE",
+    "AT": "de-AT",
+    "CH": "de-CH",
     "FR": "fr-FR",
+    "LU": "fr-LU",
+    "BE": "nl-BE",
+    "NL": "nl-NL",
+    "ES": "es-ES",
+    "MX": "es-MX",
+    "AR": "es-AR",
+    "CL": "es-CL",
+    "CO": "es-CO",
+    "PE": "es-PE",
+    "VE": "es-VE",
+    "EC": "es-EC",
+    "UY": "es-UY",
+    "CR": "es-CR",
+    "PA": "es-PA",
+    "IT": "it-IT",
+    "PT": "pt-PT",
+    "BR": "pt-BR",
     "JP": "ja-JP",
     "KR": "ko-KR",
     "TW": "zh-TW",
     "HK": "zh-HK",
+    "MO": "zh-MO",
     "CN": "zh-CN",
-    "NL": "nl-NL",
-    "ES": "es-ES",
-    "IT": "it-IT",
-    "BR": "pt-BR",
-    "IN": "en-IN",
+    "VN": "vi-VN",
+    "TH": "th-TH",
+    "ID": "id-ID",
+    "MY": "ms-MY",
+    "KH": "km-KH",
+    "LA": "lo-LA",
+    "MM": "my-MM",
+    "LK": "si-LK",
+    "NP": "ne-NP",
+    "BD": "bn-BD",
+    "PK": "ur-PK",
+    "AE": "ar-AE",
+    "SA": "ar-SA",
+    "EG": "ar-EG",
+    "QA": "ar-QA",
+    "KW": "ar-KW",
+    "BH": "ar-BH",
+    "OM": "ar-OM",
+    "JO": "ar-JO",
+    "MA": "ar-MA",
+    "TN": "ar-TN",
+    "DZ": "ar-DZ",
+    "IL": "he-IL",
+    "TR": "tr-TR",
+    "PL": "pl-PL",
+    "RU": "ru-RU",
+    "KZ": "ru-KZ",
+    "UA": "uk-UA",
+    "CZ": "cs-CZ",
+    "SK": "sk-SK",
+    "HU": "hu-HU",
+    "RO": "ro-RO",
+    "BG": "bg-BG",
+    "GR": "el-GR",
+    "CY": "el-CY",
+    "SE": "sv-SE",
+    "NO": "nb-NO",
+    "FI": "fi-FI",
+    "DK": "da-DK",
+    "IS": "is-IS",
+    "HR": "hr-HR",
+    "RS": "sr-RS",
+    "SI": "sl-SI",
+    "LT": "lt-LT",
+    "LV": "lv-LV",
+    "EE": "et-EE",
+}
+
+# Legacy/deprecated IANA timezone aliases -> modern canonical IANA IDs expected by MaxMind / BrowserScan.
+_TIMEZONE_ALIAS_MAP: dict[str, str] = {
+    "Asia/Saigon": "Asia/Ho_Chi_Minh",
+    "Asia/Calcutta": "Asia/Kolkata",
+    "Asia/Katmandu": "Asia/Kathmandu",
+    "Asia/Rangoon": "Asia/Yangon",
+    "Asia/Macao": "Asia/Macau",
+    "Asia/Chongqing": "Asia/Shanghai",
+    "Asia/Chungking": "Asia/Shanghai",
+    "Asia/Harbin": "Asia/Shanghai",
+    "Asia/Ujung_Pandang": "Asia/Makassar",
+    "Europe/Kiev": "Europe/Kyiv",
+    "Europe/Uzhgorod": "Europe/Kyiv",
+    "Europe/Zaporozhye": "Europe/Kyiv",
+    "America/Buenos_Aires": "America/Argentina/Buenos_Aires",
+    "America/Cordoba": "America/Argentina/Cordoba",
+    "America/Mendoza": "America/Argentina/Mendoza",
+    "America/Catamarca": "America/Argentina/Catamarca",
+    "America/Jujuy": "America/Argentina/Jujuy",
+    "America/Indianapolis": "America/Indiana/Indianapolis",
+    "America/Louisville": "America/Kentucky/Louisville",
+    "America/Montreal": "America/Toronto",
+    "America/Santa_Isabel": "America/Tijuana",
+    "America/Godthab": "America/Nuuk",
+    "Pacific/Enderbury": "Pacific/Kanton",
+    "US/Eastern": "America/New_York",
+    "US/Central": "America/Chicago",
+    "US/Mountain": "America/Denver",
+    "US/Pacific": "America/Los_Angeles",
+    "US/Alaska": "America/Anchorage",
+    "US/Hawaii": "Pacific/Honolulu",
+    "US/Arizona": "America/Phoenix",
+    "Canada/Eastern": "America/Toronto",
+    "Canada/Central": "America/Winnipeg",
+    "Canada/Mountain": "America/Edmonton",
+    "Canada/Pacific": "America/Vancouver",
+    "Canada/Atlantic": "America/Halifax",
+    "Canada/Newfoundland": "America/St_Johns",
+    "Brazil/East": "America/Sao_Paulo",
+    "Brazil/West": "America/Manaus",
+    "Brazil/Acre": "America/Rio_Branco",
+    "Brazil/DeNoronha": "America/Noronha",
+    "Mexico/General": "America/Mexico_City",
+    "Mexico/BajaNorte": "America/Tijuana",
+    "Mexico/BajaSur": "America/Mazatlan",
+    "Australia/NSW": "Australia/Sydney",
+    "Australia/Victoria": "Australia/Melbourne",
+    "Australia/Queensland": "Australia/Brisbane",
+    "Australia/Tasmania": "Australia/Hobart",
+    "Australia/West": "Australia/Perth",
+    "Australia/South": "Australia/Adelaide",
+    "Australia/North": "Australia/Darwin",
+}
+
+# Single-timezone countries where third-party GeoIP feeds (e.g. ipwho.is) sometimes emit a neighbor's
+# same-offset zone (most notoriously VN -> Asia/Bangkok instead of Asia/Ho_Chi_Minh).
+# Multi-timezone / multi-offset countries (US, CA, BR, RU, AU, MX, ID, KZ, ES, PT, EC, CL, UA, CN, etc.)
+# are intentionally excluded so distinct regional UTC offsets are preserved.
+_SINGLE_TZ_COUNTRY_MAP: dict[str, str] = {
+    "VN": "Asia/Ho_Chi_Minh",
+    "TH": "Asia/Bangkok",
+    "SG": "Asia/Singapore",
+    "MY": "Asia/Kuala_Lumpur",
+    "PH": "Asia/Manila",
+    "JP": "Asia/Tokyo",
+    "KR": "Asia/Seoul",
+    "TW": "Asia/Taipei",
+    "HK": "Asia/Hong_Kong",
+    "MO": "Asia/Macau",
+    "IN": "Asia/Kolkata",
+    "PK": "Asia/Karachi",
+    "BD": "Asia/Dhaka",
+    "LK": "Asia/Colombo",
+    "NP": "Asia/Kathmandu",
+    "KH": "Asia/Phnom_Penh",
+    "LA": "Asia/Vientiane",
+    "MM": "Asia/Yangon",
+    "AE": "Asia/Dubai",
+    "SA": "Asia/Riyadh",
+    "QA": "Asia/Qatar",
+    "KW": "Asia/Kuwait",
+    "BH": "Asia/Bahrain",
+    "OM": "Asia/Muscat",
+    "JO": "Asia/Amman",
+    "IL": "Asia/Jerusalem",
+    "EG": "Africa/Cairo",
+    "ZA": "Africa/Johannesburg",
+    "NG": "Africa/Lagos",
+    "KE": "Africa/Nairobi",
+    "GH": "Africa/Accra",
+    "MA": "Africa/Casablanca",
+    "DZ": "Africa/Algiers",
+    "TN": "Africa/Tunis",
+    "GB": "Europe/London",
+    "UK": "Europe/London",
+    "IE": "Europe/Dublin",
+    "DE": "Europe/Berlin",
+    "FR": "Europe/Paris",
+    "NL": "Europe/Amsterdam",
+    "BE": "Europe/Brussels",
+    "LU": "Europe/Luxembourg",
+    "CH": "Europe/Zurich",
+    "AT": "Europe/Vienna",
+    "IT": "Europe/Rome",
+    "MT": "Europe/Malta",
+    "PL": "Europe/Warsaw",
+    "CZ": "Europe/Prague",
+    "SK": "Europe/Bratislava",
+    "HU": "Europe/Budapest",
+    "RO": "Europe/Bucharest",
+    "BG": "Europe/Sofia",
+    "GR": "Europe/Athens",
+    "SE": "Europe/Stockholm",
+    "NO": "Europe/Oslo",
+    "FI": "Europe/Helsinki",
+    "DK": "Europe/Copenhagen",
+    "IS": "Atlantic/Reykjavik",
+    "HR": "Europe/Zagreb",
+    "RS": "Europe/Belgrade",
+    "SI": "Europe/Ljubljana",
+    "LT": "Europe/Vilnius",
+    "LV": "Europe/Riga",
+    "EE": "Europe/Tallinn",
+    "TR": "Europe/Istanbul",
+    "CO": "America/Bogota",
+    "PE": "America/Lima",
+    "VE": "America/Caracas",
+    "UY": "America/Montevideo",
+    "CR": "America/Costa_Rica",
+    "PA": "America/Panama",
 }
 
 _BLOCKED_HOSTNAMES = {
@@ -332,9 +536,25 @@ class DirectEgressStats:
     last_error: str = ""
 
 
-def _infer_locale(country_code: str) -> str:
-    cc = (country_code or "").upper().strip()
-    return _COUNTRY_LOCALE_MAP.get(cc, f"en-{cc}" if len(cc) == 2 else "en-US")
+def _infer_locale(country_code: Any) -> str:
+    cc = str(country_code or "").strip().upper()
+    return _COUNTRY_LOCALE_MAP.get(cc, "en-US")
+
+
+def _normalize_geo_timezone(country_code: Any, raw_tz: Any) -> str:
+    cc = str(country_code or "").strip().upper()
+    tz = str(raw_tz or "").strip()
+    if tz in _TIMEZONE_ALIAS_MAP:
+        tz = _TIMEZONE_ALIAS_MAP[tz]
+    if cc == "CN":
+        return tz if tz == "Asia/Urumqi" else "Asia/Shanghai"
+    canonical = _SINGLE_TZ_COUNTRY_MAP.get(cc)
+    if canonical:
+        # For single-timezone countries, always prefer the country's canonical IANA timezone
+        # (prevents ipwho.is returning neighbor zones like VN -> Asia/Bangkok).
+        return canonical
+    # Never fabricate "America/New_York" when a multi-TZ country's timezone is missing.
+    return tz
 
 
 @dataclass
@@ -841,7 +1061,7 @@ class LocalProxyPoolServer:
     @staticmethod
     def _normalize_geo_payload(kind: str, data: dict[str, Any], latency_ms: float) -> dict[str, Any]:
         if kind == "ipwhois" and data.get("success", True) is not False and data.get("ip"):
-            cc = str(data.get("country_code") or "US").upper()
+            cc = str(data.get("country_code") or "").strip().upper()
             tz = (data.get("timezone") or {}).get("id") if isinstance(data.get("timezone"), dict) else data.get("timezone")
             conn = data.get("connection") or {}
             return {
@@ -849,16 +1069,16 @@ class LocalProxyPoolServer:
                 "country": data.get("country", ""),
                 "country_code": cc,
                 "city": data.get("city", ""),
-                "timezone": tz or "America/New_York",
+                "timezone": _normalize_geo_timezone(cc, tz),
                 "latitude": float(data.get("latitude") or 37.7749),
                 "longitude": float(data.get("longitude") or -122.4194),
-                "locale": _infer_locale(cc),
+                "locale": _infer_locale(cc) if cc else "",
                 "isp": conn.get("isp") or conn.get("org") or "",
                 "latency_ms": latency_ms,
                 "source": "ipwho.is",
             }
         if kind == "ipinfo" and data.get("ip"):
-            cc = str(data.get("country") or "US").upper()
+            cc = str(data.get("country") or "").strip().upper()
             loc_parts = str(data.get("loc") or "37.7749,-122.4194").split(",")
             lat = float(loc_parts[0]) if len(loc_parts) == 2 else 37.7749
             lon = float(loc_parts[1]) if len(loc_parts) == 2 else -122.4194
@@ -867,10 +1087,10 @@ class LocalProxyPoolServer:
                 "country": cc,
                 "country_code": cc,
                 "city": data.get("city", ""),
-                "timezone": data.get("timezone") or "America/New_York",
+                "timezone": _normalize_geo_timezone(cc, data.get("timezone")),
                 "latitude": lat,
                 "longitude": lon,
-                "locale": _infer_locale(cc),
+                "locale": _infer_locale(cc) if cc else "",
                 "isp": data.get("org", ""),
                 "latency_ms": latency_ms,
                 "source": "ipinfo.io",

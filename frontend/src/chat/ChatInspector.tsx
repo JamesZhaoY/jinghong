@@ -310,8 +310,8 @@ export function ChatInspector({ sheet = false }: { sheet?: boolean }) {
   }, [tab, focusId, focusedInAnyTimeline, hasMoreHistory, loadingOlder, runId]);
 
   return (
-    <aside aria-label={tr("会话执行记录")} className="flex h-full min-h-0 min-w-0 flex-col border-l border-line bg-panel">
-      <div className="flex h-12 flex-none items-center gap-1 border-b border-line px-2.5">
+    <aside aria-label={tr("会话执行记录")} className="flex h-full min-h-0 min-w-0 flex-col border-l border-[var(--jh-line)] bg-[var(--jh-sidebar)]">
+      <div className="flex h-12 flex-none items-center gap-1 border-b border-[var(--jh-line)] px-2.5">
         <div
           role="tablist"
           aria-label={tr("执行检查器视图")}
@@ -327,8 +327,10 @@ export function ChatInspector({ sheet = false }: { sheet?: boolean }) {
                 aria-selected={tab === t.id}
                 onClick={() => setTab(t.id)}
                 className={cn(
-                  "inline-flex h-[25px] shrink-0 items-center gap-1 rounded-md px-1.5 text-[10px] transition-colors",
-                  tab === t.id ? "bg-accent/12 text-tx" : "text-tx3 hover:text-tx2"
+                  "inline-flex h-7 shrink-0 items-center gap-1 whitespace-nowrap rounded-[6px] px-1 text-[10px] font-medium transition-colors",
+                  tab === t.id
+                    ? "bg-[var(--jh-elevated)] text-[var(--jh-tx-1)] shadow-[inset_0_0_0_1px_var(--jh-line-strong),var(--jh-sheen)]"
+                    : "text-[var(--jh-tx-2)] hover:bg-[var(--jh-hover)] hover:text-[var(--jh-tx-1)]"
                 )}
               >
                 <Icon size={12} strokeWidth={1.7} />
@@ -362,7 +364,7 @@ export function ChatInspector({ sheet = false }: { sheet?: boolean }) {
 
       {tab === "exec" && (
         <>
-          <section aria-label={tr("执行记录概览")} className="shrink-0 border-b border-line bg-panel px-3 py-2">
+          <section aria-label={tr("执行记录概览")} className="shrink-0 border-b border-[var(--jh-line)] bg-[var(--jh-sidebar)] px-3 py-2">
             <div className="flex flex-wrap items-center justify-between gap-x-2 gap-y-1 text-[10.5px] text-tx2">
               <h3 className="font-medium">{tr("执行记录概览")} · {tr("{0} 次调用", timeline.length)}</h3>
               {runId && <RunElapsed runId={runId} />}
@@ -458,7 +460,7 @@ export function ChatInspector({ sheet = false }: { sheet?: boolean }) {
                   type="button"
                   disabled={loadingOlder}
                   onClick={() => void loadOlderHistory(runId, { loadAll: true })}
-                  className="shrink-0 rounded border border-line-strong bg-panel px-1.5 py-0.5 text-[10px] text-tx2 hover:border-accent/40 hover:text-tx disabled:opacity-50"
+                  className="shrink-0 whitespace-nowrap rounded border border-line-strong bg-panel px-1.5 py-0.5 text-[10px] text-tx2 hover:border-accent/40 hover:text-tx disabled:opacity-50"
                 >
                   {loadingOlder ? tr("加载中…") : tr("加载全部")}
                 </button>
@@ -478,7 +480,7 @@ export function ChatInspector({ sheet = false }: { sheet?: boolean }) {
                     setStatusFilter("");
                     setExecQuery("");
                   }}
-                  className="rounded border border-line bg-panel2 px-2 py-0.5 text-[10px] text-tx2 hover:border-accent/40 hover:text-tx"
+                  className="whitespace-nowrap rounded border border-line bg-panel2 px-2 py-0.5 text-[10px] text-tx2 hover:border-accent/40 hover:text-tx"
                 >
                   {tr("清除筛选")}
                 </button>

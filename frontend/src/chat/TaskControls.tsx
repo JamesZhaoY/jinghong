@@ -4,6 +4,7 @@ import { Dialog } from "@/components/ui/Dialog";
 import { Button, Input, Select } from "@/components/ui/primitives";
 import { bilingual as t } from "@/i18n/locale";
 import { get } from "@/lib/api";
+import { loadSystemSettings } from "../settings/settingsApi";
 import { TemplateLauncher } from "@/projects/TemplateLauncher";
 import { type TaskOptions, useTaskOptions } from "@/stores/taskOptions";
 import { RuleEditor } from "@/projects/RuleEditor";
@@ -14,12 +15,28 @@ function policyLabel(policy: TaskOptions["policy"]) {
   return policy === "readonly" ? t("只读分析", "Read only") : policy === "custom" ? t("自定义", "Custom") : t("标准执行", "Standard");
 }
 
+function chromeOsLabel(os: string | undefined) {
+  if (os === "linux") return "Linux x86_64";
+  if (os === "macos") return "macOS";
+  return "Windows";
+}
+
+function chromeOsShort(os: string | undefined) {
+  if (os === "linux") return "Linux";
+  if (os === "macos") return "macOS";
+  if (os === "windows") return "Win";
+  return "";
+}
+
 function Configure({ composerKey, close }: { composerKey: string; close: () => void }) {
   const [draft, setDraft] = useState<TaskOptions>(() => {
     const saved = useTaskOptions.getState().byKey[composerKey];
     return { ...saved, policy: saved?.policy ?? "standard", inherited: saved?.inherited ?? !saved?.policy };
   });
   const [skills, setSkills] = useState<Resource[]>([]);
+  const [chromeInstalled, setChromeInstalled] = useState<boolean | null>(null);
+  const [defaultEngine, setDefaultEngine] = useState<"chrome" | "firefox">("firefox");
+  const [defaultChromeOs, setDefaultChromeOs] = useState<"windows" | "linux" | "macos">("windows");
   const [failed, setFailed] = useState(false);
   const [invalid, setInvalid] = useState(false);
   const update = (patch: Partial<TaskOptions>) => setDraft((prev) => ({ ...prev, ...patch }));
@@ -27,6 +44,16 @@ function Configure({ composerKey, close }: { composerKey: string; close: () => v
     const controller = new AbortController();
     const fail = () => { if (!controller.signal.aborted) setFailed(true); };
     void get<{skills: Resource[]}>("/api/knowledge/skills?enabled=true", controller.signal).then((data) => setSkills(data.skills ?? [])).catch(fail);
+    void loadSystemSettings().then((s) => {
+      if (controller.signal.aborted) return;
+      setDefaultEngine(s.default_browser_engine === "chrome" ? "chrome" : "firefox");
+      if (s.default_chrome_os === "windows" || s.default_chrome_os === "linux" || s.default_chrome_os === "macos") {
+        setDefaultChromeOs(s.default_chrome_os);
+      }
+    }).catch(() => {});
+    void get<{ runtimes?: { chrome_installed?: boolean } }>("/api/system/status", controller.signal)
+      .then((d) => { if (!controller.signal.aborted) setChromeInstalled(Boolean(d.runtimes?.chrome_installed)); })
+      .catch(() => {});
     return () => controller.abort();
   }, []);
   const apply = () => {
@@ -51,6 +78,37 @@ function Configure({ composerKey, close }: { composerKey: string; close: () => v
             }} />
       </div>
       {failed && <p className="text-amber">{t("部分资源不可用，请重新打开设置重试。", "Some resources could not load. Reopen to retry.")}</p>}
+      <div className="space-y-1">
+        <span>{t("浏览器引擎", "Browser engine")}</span>
+        <Select className="w-full" ariaLabel={t("浏览器引擎", "Browser engine")}
+          value={draft.browser_engine || ""}
+          options={[
+            { value: "", label: t("跟随默认设置（当前：" + (defaultEngine === "chrome" ? "Chrome" : "Firefox") + "）", "Follow default (" + (defaultEngine === "chrome" ? "Chrome" : "Firefox") + ")") },
+            { value: "chrome", label: "Chrome（Chrome 159 + Patchright）" },
+            { value: "firefox", label: "Firefox（Camoucat）" },
+          ]}
+          onChange={(val) => update({
+            browser_engine: val as TaskOptions["browser_engine"],
+            ...(val === "firefox" ? { chrome_os: "" } : {}),
+          })} />
+        {draft.browser_engine === "chrome" && chromeInstalled === false && (
+          <p className="text-[11px] text-amber">{t("Chrome 运行时还未安装，请到「系统设置 → 运行环境」点击安装后再执行。", "Chrome runtime is not installed yet. Install it under Settings -> Runtimes first.")}</p>
+        )}
+      </div>
+      {(draft.browser_engine === "chrome" || (!draft.browser_engine && defaultEngine === "chrome")) && (
+        <div className="space-y-1">
+          <span>{t("Chrome 指纹系统", "Chrome OS fingerprint")}</span>
+          <Select className="w-full" ariaLabel={t("Chrome 指纹系统", "Chrome OS fingerprint")}
+            value={draft.chrome_os || ""}
+            options={[
+              { value: "", label: t("跟随默认设置（当前：" + chromeOsLabel(defaultChromeOs) + "）", "Follow default (" + chromeOsLabel(defaultChromeOs) + ")") },
+              { value: "windows", label: t("Windows（Win64 + 原生字体，默认推荐）", "Windows (Win64 + native fonts, recommended)") },
+              { value: "linux", label: t("Linux x86_64（原生最高一致性）", "Linux x86_64 (highest native consistency)") },
+              { value: "macos", label: t("macOS（MacIntel · UA/Client Hints）", "macOS (MacIntel · UA/Client Hints)") },
+            ]}
+            onChange={(val) => update({ chrome_os: val as TaskOptions["chrome_os"] })} />
+        </div>
+      )}
       <div className="space-y-2 rounded-lg border border-line bg-panel2/50 p-3">
         <div className="grid grid-cols-3 gap-1 rounded-lg border border-line bg-bg p-1">
           {(["readonly", "standard", "custom"] as const).map((policy) => <button key={policy} type="button" aria-pressed={draft.policy === policy}
@@ -80,11 +138,16 @@ function Configure({ composerKey, close }: { composerKey: string; close: () => v
 export function TaskControls({ composerKey, runId, disabled }: { composerKey:string; runId:string; disabled:boolean }) {
   const [open, setOpen] = useState(false);
   const options = useTaskOptions((state) => state.byKey[composerKey]);
-  const active = options && (options.policy === "readonly" || options.policy === "custom" || options.skill_id || options.rules?.length || options.max_steps || options.max_tokens || options.max_cost_usd);
+  const active = options && (options.policy === "readonly" || options.policy === "custom" || options.skill_id || options.rules?.length || options.max_steps || options.max_tokens || options.max_cost_usd || options.browser_engine || options.chrome_os);
+  const engineTag = options?.browser_engine
+    ? (options.browser_engine === "chrome"
+      ? ("Chrome" + (options.chrome_os ? "·" + chromeOsShort(options.chrome_os) : ""))
+      : "Firefox")
+    : (options?.chrome_os ? "Chrome·" + chromeOsShort(options.chrome_os) : "");
   return <>
     <button type="button" disabled={disabled} aria-label={t("任务设置", "Task settings")} title={t("任务设置", "Task settings") + " · " + policyLabel(options?.policy)} onClick={() => setOpen(true)}
       className={"inline-flex h-[26px] items-center gap-1 rounded-md px-1.5 text-[10.5px] hover:bg-panel2 hover:text-accent " + (active ? "bg-accent/10 text-accent" : "text-tx3")}>
-      <SlidersHorizontal size={14} strokeWidth={1.7} />{active && <span className="hidden @[580px]:inline">{policyLabel(options?.policy)}</span>}
+      <SlidersHorizontal size={14} strokeWidth={1.7} />{active && <span className="hidden @[580px]:inline">{engineTag ? engineTag + " · " : ""}{policyLabel(options?.policy)}</span>}
     </button>
     <TemplateLauncher runId={runId} compact />
     {open && <Configure composerKey={composerKey} close={() => setOpen(false)} />}

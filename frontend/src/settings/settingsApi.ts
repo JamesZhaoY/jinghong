@@ -159,7 +159,10 @@ export interface ChangelogPayload {
 
 export interface RuntimeStatus {
   phase: string;
+  mode?: string;
   progress: number;
+  installing?: boolean;
+  installing_version?: string;
   installed: boolean;
   version: string;
   latest_version: string;
@@ -200,6 +203,7 @@ export interface ReaToolsStatus {
 export interface AllUpdatesPayload {
   app: AppVersionPayload;
   camoucat: RuntimeStatus;
+  chrome?: RuntimeStatus;
   rea: RuntimeStatus;
 }
 
@@ -216,6 +220,8 @@ export interface SystemSettings {
   proxy_chain_mode?: "auto" | "always" | "off";
   proxy_chain_url?: string;
   block_heavy_media_default?: boolean;
+  default_browser_engine?: "chrome" | "firefox";
+  default_chrome_os?: "windows" | "linux" | "macos";
   proxy_direct_downloads?: boolean;
   proxy_direct_static_cdns?: boolean;
   proxy_direct_domains?: string[];
@@ -364,6 +370,17 @@ export function camoucatStatus() {
 export function camoucatAction(action: "install" | "repair", payload?: { version?: string; mode?: string }) {
   return post<{ started?: boolean; message?: string }>(
     `/api/system/camoucat/${action}`,
+    action === "install" && payload ? payload : undefined
+  );
+}
+
+export function chromeStatus() {
+  return get<RuntimeStatus>("/api/system/chrome/status");
+}
+
+export function chromeAction(action: "install" | "repair", payload?: { version?: string; mode?: string }) {
+  return post<{ started?: boolean; message?: string }>(
+    `/api/system/chrome/${action}`,
     action === "install" && payload ? payload : undefined
   );
 }
@@ -534,6 +551,7 @@ export function loadWatchdogLedger(params: {
   q?: string;
   limit?: number;
   offset?: number;
+  signal?: AbortSignal;
 }) {
   const qs = new URLSearchParams();
   if (params.direction) qs.set("direction", params.direction);
@@ -542,6 +560,6 @@ export function loadWatchdogLedger(params: {
   if (params.limit) qs.set("limit", String(params.limit));
   if (params.offset) qs.set("offset", String(params.offset));
   const suffix = qs.toString();
-  return get<WatchdogLedgerPayload>(`/api/system/watchdog/ledger${suffix ? `?${suffix}` : ""}`);
+  return get<WatchdogLedgerPayload>(`/api/system/watchdog/ledger${suffix ? `?${suffix}` : ""}`, params.signal);
 }
 

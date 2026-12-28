@@ -58,9 +58,9 @@ function StopReasonBanner({ info }: { info: StopReasonInfo }) {
     info.code === "validation_failed";
 
   const cardCls = isDanger
-    ? "border-danger/32 bg-[linear-gradient(180deg,rgba(232,102,115,.10),rgba(232,102,115,.03))]"
+    ? "border-[var(--jh-rose-line)] bg-[var(--jh-rose-soft)]"
     : isAmber
-      ? "border-amber/32 bg-[linear-gradient(180deg,rgba(227,165,74,.10),rgba(227,165,74,.03))]"
+      ? "border-[var(--jh-amber-line)] bg-[linear-gradient(180deg,var(--jh-amber-soft),transparent)]"
       : "border-line-strong bg-panel2/80";
   const headCls = isDanger ? "text-danger" : isAmber ? "text-amber" : "text-tx2";
 
@@ -469,7 +469,7 @@ export const Thread = memo(function Thread({ runId, findOpen, children }: { runI
   return (
     <div className="relative flex min-h-0 flex-1 flex-col">
       {findOpen && (
-        <div className="absolute right-2 top-2 z-10 flex max-w-[calc(100%-16px)] items-center gap-1 rounded-lg border border-line-strong bg-elev p-1 shadow-[var(--shadow-overlay)] transition-[border-color,box-shadow] focus-within:border-accent/65 focus-within:shadow-[0_0_0_3px_var(--accent-soft)]">
+        <div className="absolute right-2 top-2 z-10 flex max-w-[calc(100%-16px)] items-center gap-1 rounded-lg border border-line-strong bg-[var(--jh-popover)] p-1 shadow-[var(--shadow-overlay)] transition-[border-color,box-shadow] focus-within:border-accent/65 focus-within:shadow-[0_0_0_3px_var(--accent-soft)]">
           <Search size={13} className="ml-1 shrink-0 text-tx3" />
           <input
             ref={inputRef}
@@ -583,7 +583,7 @@ export const Thread = memo(function Thread({ runId, findOpen, children }: { runI
             const el = scroller.current;
             if (el) el.scrollTop = el.scrollHeight;
           }}
-          className="absolute bottom-2.5 right-3 z-[8] flex items-center gap-1 rounded-full border border-line-strong bg-elev px-2.5 py-1 text-[10.5px] text-tx2 shadow-[0_10px_24px_-12px_rgba(0,0,0,.6)] sm:bottom-2 sm:left-1/2 sm:right-auto sm:-translate-x-1/2"
+          className="absolute bottom-2.5 right-3 z-[8] flex items-center gap-1 whitespace-nowrap rounded-full border border-line-strong bg-[var(--jh-popover)] px-2.5 py-1 text-[10.5px] text-tx2 shadow-[var(--shadow-overlay)] sm:bottom-2 sm:left-1/2 sm:right-auto sm:-translate-x-1/2"
         >
           <ArrowDown size={12} strokeWidth={1.8} />
           {tr("回到底部")}

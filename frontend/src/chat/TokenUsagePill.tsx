@@ -187,7 +187,7 @@ export function TokenUsagePill({ runId }: { runId: string }) {
           role="dialog"
           aria-label={tr("Token 与上下文用量")}
           style={{ left: popoverStyle.left, bottom: popoverStyle.bottom, width: popoverStyle.width }}
-          className="fixed z-[80] max-h-[calc(100dvh-20px)] overflow-y-auto rounded-lg border border-line-strong bg-elev p-2.5 shadow-[var(--shadow-overlay)]"
+          className="fixed z-[80] max-h-[calc(100dvh-20px)] overflow-y-auto rounded-lg border border-line-strong bg-[var(--jh-popover)] p-2.5 shadow-[var(--shadow-overlay)]"
         >
             <div className="flex items-center justify-between gap-2 pb-1.5 text-[10.5px]">
               <span className="font-medium text-tx">{tr("Token 与上下文用量")}</span>

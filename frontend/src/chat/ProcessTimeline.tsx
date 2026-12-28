@@ -274,7 +274,7 @@ export const ProcessTimeline = memo(function ProcessTimeline({
       !hasFinalText;
 
     return (
-      <div className="my-2 overflow-hidden rounded-[12px] border border-accent/28 bg-[linear-gradient(180deg,rgba(126,139,240,.06),transparent)]">
+      <div className="my-2 overflow-hidden rounded-[12px] border border-[var(--jh-brand-line)] bg-[linear-gradient(180deg,var(--jh-brand-soft),transparent)]">
         {/* Muse Layer-1 live status bar: shows human-readable current action and folds on demand */}
         <button
           type="button"
@@ -358,7 +358,7 @@ export const ProcessTimeline = memo(function ProcessTimeline({
   const expandShortThoughts = stepCount <= 3;
 
   return (
-    <div className="my-2 overflow-hidden rounded-[12px] border border-line bg-panel2/50">
+    <div className="jh-surface my-2 overflow-hidden rounded-[11px]">
       <button
         type="button"
         aria-expanded={accordionOpen}
@@ -366,18 +366,18 @@ export const ProcessTimeline = memo(function ProcessTimeline({
         className="flex w-full items-center gap-2 px-3 py-2 text-left text-[11.5px] text-tx2 transition-colors hover:bg-accent/5 hover:text-tx"
       >
         <span className={cn("h-2 w-2 shrink-0 rounded-full", failCount > 0 ? "bg-amber" : "bg-teal")} />
-        <span className="font-medium text-tx/90">{tr("思考与执行过程")}</span>
+        <span className="whitespace-nowrap font-medium text-tx/90">{tr("思考与执行过程")}</span>
         {summaryParts.length > 0 && (
           <span className="min-w-0 truncate font-mono text-[10.5px] text-tx3">
             · {summaryParts.join(" · ")}
           </span>
         )}
         {failCount > 0 && (
-          <span className="shrink-0 rounded bg-danger/10 px-1.5 py-0.5 font-mono text-[9.5px] text-danger">
+          <span className="shrink-0 whitespace-nowrap rounded bg-danger/10 px-1.5 py-0.5 font-mono text-[9.5px] text-danger">
             {tr("{0} 异常", failCount)}
           </span>
         )}
-        <span className="ml-auto inline-flex shrink-0 items-center gap-1 rounded-full border border-line bg-panel px-2 py-0.5 text-[10px] text-tx3">
+        <span className="ml-auto inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded-full border border-line bg-panel px-2 py-0.5 text-[10px] text-tx3">
           {accordionOpen ? tr("收起") : tr("展开")}
           <ChevronRight
             size={11}

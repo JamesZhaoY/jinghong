@@ -25,6 +25,7 @@ class AppContext:
     rea_provisioner: Any
     rea_tools_provisioner: Any
     camoucat_provisioner: Any
+    chrome_provisioner: Any
     app_updater: Any
     auth: Any
     web_dir: Path

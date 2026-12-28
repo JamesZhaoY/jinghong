@@ -68,14 +68,19 @@ export function SkillsTab() {
     <p className="text-tx3">{bi("在工作台输入 $ 选择技能，或在任务设置中指定。仅对本轮生效。", "Type $ in chat or choose a skill in task settings. Applies to one turn only.")}</p>
     {error && <p role="alert" className="text-danger">{error}</p>}
     {skills.length > 0 && <Input type="search" placeholder={bi("搜索技能名称或描述", "Search names or descriptions")} value={query} onChange={event => setQuery(event.target.value)} />}
-    {!visible.length && !busy && !error && (skills.length ? <EmptyState title={bi("没有匹配的技能", "No matches")} /> :
-      <button className="grid justify-items-center gap-2 rounded-xl border border-dashed border-line bg-panel py-12 text-tx2 hover:border-accent/40" onClick={() => setImporting(true)}>
-        <FileArchive size={22} strokeWidth={1.7} className="text-accent" />
-        {bi("从 ZIP 或 GitHub 仓库添加第一个技能", "Add your first skill from a ZIP or GitHub repository")}
-      </button>)}
-    {visible.map(skill => <article key={skill.id} className="flex items-center gap-3 rounded-lg border border-line bg-panel p-3">
+    {!visible.length && !busy && !error && (skills.length ? <EmptyState icon={FileArchive} title={bi("没有匹配的技能", "No matches")} /> :
+      <div className="jh-surface rounded-[11px]">
+        <EmptyState
+          icon={FileArchive}
+          title={bi("还没有技能", "No skills yet")}
+          desc={bi("从 ZIP 或 GitHub 仓库添加第一个技能", "Add your first skill from a ZIP or GitHub repository")}
+        >
+          <Button size="sm" variant="primary" onClick={() => setImporting(true)}><Plus size={13} />{bi("导入技能", "Import skills")}</Button>
+        </EmptyState>
+      </div>)}
+    {visible.map(skill => <article key={skill.id} className="jh-surface flex items-center gap-3 rounded-[11px] p-3 transition-colors hover:border-[var(--jh-line-strong)]">
       <button className="grid min-w-0 flex-1 gap-1 text-left hover:text-accent" disabled={busy} onClick={() => void inspect(skill)}>
-        <span className="flex items-center gap-2"><strong className="truncate font-mono">${skill.name}</strong>{!skill.enabled && <Pill>{bi("停用", "Disabled")}</Pill>}</span>
+        <span className="flex items-center gap-2"><strong className="truncate whitespace-nowrap font-mono">${skill.name}</strong>{!skill.enabled && <Pill>{bi("停用", "Disabled")}</Pill>}</span>
         <span className="line-clamp-2 break-words text-tx2">{skill.description}</span>
         <span className="truncate text-[11px] text-tx3">{skill.source === "zip" ? "ZIP" : skill.source}</span>
       </button>

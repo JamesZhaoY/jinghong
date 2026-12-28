@@ -1,7 +1,7 @@
 import { tr } from "@/i18n";
-import { useLocale } from "@/i18n/locale";
+import { bilingual, useLocale } from "@/i18n/locale";
 import { useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
-import { Eye, EyeOff, Gauge, Pencil, Plus, RefreshCw, Scale, Star, Trash2, Zap } from "lucide-react";
+import { Activity, Eye, EyeOff, Gauge, KeyRound, Pencil, Plus, RefreshCw, Scale, Star, Trash2, Zap } from "lucide-react";
 import { Button, EmptyState, IconButton, Input, Panel, Pill, Segment, Select, Switch, Textarea } from "@/components/ui/primitives";
 import { Dialog, useConfirm } from "@/components/ui/Dialog";
 import { useChatProviders } from "@/stores/chatProviders";
@@ -124,7 +124,8 @@ export function ProvidersTab() {
   const modelRequest = useRef(0);
   const manualMaxTokens = useRef(false);
   const manualCtxWindow = useRef(false);
-  const [testingId, setTestingId] = useState("");
+  const [testingIds, setTestingIds] = useState<Record<string, boolean>>({});
+  const [latencies, setLatencies] = useState<Record<string, number>>({});
   const [routingBusy, setRoutingBusy] = useState<"" | "default" | "vision" | "utility" | "judge">("");
   const [ycSettings, setYcSettings] = useState<SystemSettings>({});
   const [ycBase, setYcBase] = useState("");
@@ -159,6 +160,16 @@ export function ProvidersTab() {
     try {
       const providers = await loadProviders();
       setRows(providers);
+      const validIds = new Set(providers.map((p) => p.id));
+      setLatencies((prev) => {
+        const keys = Object.keys(prev);
+        if (keys.every((id) => validIds.has(id))) return prev;
+        const next: Record<string, number> = {};
+        for (const id of keys) {
+          if (validIds.has(id)) next[id] = prev[id];
+        }
+        return next;
+      });
       useChatProviders.setState({ providers, loadedAt: Date.now() });
     } catch (err) {
       setError(err instanceof Error ? err.message : tr("供应商读取失败"));
@@ -362,6 +373,14 @@ export function ProvidersTab() {
         output_price_per_1m: Math.max(0, outVal),
       });
       const savedId = saved.provider?.id ?? form.id ?? "";
+      if (savedId) {
+        setLatencies((prev) => {
+          if (!(savedId in prev)) return prev;
+          const next = { ...prev };
+          delete next[savedId];
+          return next;
+        });
+      }
       let cleanupFailed = false;
       if (form.is_vision && savedId) {
         const staleVision = rows.filter((r) => Boolean(r.is_vision) && r.id !== savedId);
@@ -481,9 +500,13 @@ export function ProvidersTab() {
   }
 
   async function runTest(row: ProviderRow) {
-    setTestingId(row.id);
+    setTestingIds((prev) => ({ ...prev, [row.id]: true }));
     try {
       const res = await testProvider(row.id);
+      if (typeof res.latency_ms === "number" && res.latency_ms > 0) {
+        const latency = Math.round(res.latency_ms);
+        setLatencies((prev) => ({ ...prev, [row.id]: latency }));
+      }
       const latency = res.latency_ms ? ` · ${Math.round(res.latency_ms)}ms` : "";
       const backfilled =
         !(row.context_window && row.context_window > 0) && res.provider?.context_window && res.provider.context_window > 0
@@ -492,10 +515,21 @@ export function ProvidersTab() {
       toast(tr("{0} 连通正常{1}", row.name, `${latency}${backfilled}`));
       void load();
     } catch (err) {
+      setLatencies((prev) => {
+        if (!(row.id in prev)) return prev;
+        const next = { ...prev };
+        delete next[row.id];
+        return next;
+      });
       toast(err instanceof Error ? err.message : tr("连通性测试失败"), true);
       void load();
     } finally {
-      setTestingId("");
+      setTestingIds((prev) => {
+        if (!prev[row.id]) return prev;
+        const next = { ...prev };
+        delete next[row.id];
+        return next;
+      });
     }
   }
 
@@ -601,6 +635,12 @@ export function ProvidersTab() {
     if (!ok) return;
     try {
       await removeProvider(row.id);
+      setLatencies((prev) => {
+        if (!(row.id in prev)) return prev;
+        const next = { ...prev };
+        delete next[row.id];
+        return next;
+      });
       toast(tr("已删除"));
       await load();
     } catch (err) {
@@ -656,23 +696,110 @@ export function ProvidersTab() {
     [providerSelectOptions]
   );
   const isJudgeOnlyForm = isJudgeOnlyProtocol(form.protocol);
+  const configuredCount = rows.filter((r) => r.has_api_key).length;
 
   return (
     <div className="flex flex-col gap-2.5">
-      <Panel
-        title={tr("供应商")}
-        extra={
-          <span className="flex items-center gap-1.5">
-            <Button size="sm" onClick={() => void load()} disabled={loading}>
-              <RefreshCw size={12} strokeWidth={1.7} className={loading ? "animate-spin" : undefined} />
-              {tr("刷新")}
-            </Button>
-            <Button size="sm" variant="primary" onClick={openCreate}>
-              <Plus size={12} strokeWidth={1.7} />
-              {tr("新增供应商")}
-            </Button>
+      <div className="flex flex-wrap items-center gap-2 px-0.5">
+        <KeyRound size={14} strokeWidth={1.7} className="shrink-0 text-[var(--jh-brand)]" />
+        <span className="text-[12px] font-semibold">{tr("模型配置")}</span>
+        <Pill tone={rows.length > 0 && configuredCount === rows.length ? "ok" : configuredCount > 0 ? "accent" : "idle"}>
+          {bilingual(`${configuredCount}/${rows.length} 已配置密钥`, `${configuredCount}/${rows.length} keys configured`)}
+        </Pill>
+        <span className="flex-1" />
+        <Button size="sm" onClick={() => void load()} disabled={loading}>
+          <RefreshCw size={12} strokeWidth={1.7} className={loading ? "animate-spin" : undefined} />
+          {tr("刷新")}
+        </Button>
+        <Button size="sm" variant="primary" onClick={openCreate}>
+          <Plus size={12} strokeWidth={1.7} />
+          {tr("新增供应商")}
+        </Button>
+      </div>
+
+      <div className="grid gap-2.5 sm:grid-cols-2 xl:grid-cols-4">
+        <div className="jh-surface flex min-w-0 flex-col gap-2 rounded-[11px] p-3">
+          <span className="inline-flex items-center gap-1.5 whitespace-nowrap text-[11px] font-medium text-tx">
+            <Star size={12} strokeWidth={1.8} className="text-accent" aria-hidden="true" />
+            {tr("主模型")}
           </span>
-        }
+          <Select
+            value={defaultProviderId}
+            disabled={!chatRows.length || Boolean(routingBusy)}
+            options={chatProviderSelectOptions}
+            placeholder={chatRows.length ? tr("选择模型") : tr("请先新增供应商")}
+            ariaLabel={tr("主模型")}
+            onChange={(nextId) => {
+              if (!nextId || nextId === defaultProviderId) return;
+              const target = chatRows.find((r) => r.id === nextId);
+              if (target) void makeDefault(target);
+            }}
+          />
+        </div>
+
+        <div className="jh-surface flex min-w-0 flex-col gap-2 rounded-[11px] p-3">
+          <span className="inline-flex items-center gap-1.5 whitespace-nowrap text-[11px] font-medium text-tx">
+            <Eye size={12} strokeWidth={1.8} className="text-accent" aria-hidden="true" />
+            {tr("视觉辅助")}
+          </span>
+          <Select
+            value={activeVisionId}
+            disabled={!chatRows.length || Boolean(routingBusy)}
+            options={visionSelectOptions}
+            placeholder={chatRows.length ? tr("不启用") : tr("请先新增供应商")}
+            ariaLabel={tr("视觉辅助")}
+            onChange={(nextId) => {
+              if (nextId === activeVisionId && visionFlaggedRows.length <= 1) return;
+              void selectVision(nextId);
+            }}
+          />
+          {visionFlaggedRows.length > 1 && (
+            <p className="text-[9.5px] leading-relaxed text-amber">
+              {tr("检测到 {0} 个旧视觉标记，当前仅 {1} 生效；重新选择可自动清理。", visionFlaggedRows.length, activeVisionName)}
+            </p>
+          )}
+        </div>
+
+        <div className="jh-surface flex min-w-0 flex-col gap-2 rounded-[11px] p-3">
+          <span className="inline-flex items-center gap-1.5 whitespace-nowrap text-[11px] font-medium text-tx">
+            <Zap size={12} strokeWidth={1.8} className="text-teal" aria-hidden="true" />
+            {tr("轻量辅助")}
+          </span>
+          <Select
+            value={activeUtilityId}
+            disabled={!chatRows.length || Boolean(routingBusy)}
+            options={utilitySelectOptions}
+            placeholder={chatRows.length ? tr("不启用（跟随主模型）") : tr("请先新增供应商")}
+            ariaLabel={tr("轻量辅助")}
+            onChange={(nextId) => {
+              if (nextId === activeUtilityId) return;
+              void selectUtility(nextId);
+            }}
+          />
+        </div>
+
+        <div className="jh-surface flex min-w-0 flex-col gap-2 rounded-[11px] p-3">
+          <span className="inline-flex items-center gap-1.5 whitespace-nowrap text-[11px] font-medium text-tx">
+            <Scale size={12} strokeWidth={1.8} className="text-accent" aria-hidden="true" />
+            {tr("判断模型")}
+          </span>
+          <Select
+            value={activeJudgeId}
+            disabled={!rows.length || Boolean(routingBusy)}
+            options={judgeSelectOptions}
+            placeholder={rows.length ? tr("不启用") : tr("请先新增供应商")}
+            ariaLabel={tr("判断模型")}
+            onChange={(nextId) => {
+              if (nextId === activeJudgeId) return;
+              void selectJudge(nextId);
+            }}
+          />
+        </div>
+      </div>
+
+      <Panel
+        title={tr("供应商列表")}
+        extra={<span className="font-mono">OpenAI · Anthropic · Gemini · TypeSafe</span>}
         bodyClassName="p-0"
       >
         {error && (
@@ -680,22 +807,22 @@ export function ProvidersTab() {
             {error}
           </p>
         )}
-        <p className="px-2.5 py-1 text-[10px] text-tx3 min-[760px]:hidden">{tr("左右滑动查看模型和操作")}</p>
+        <p className="px-2.5 py-1 text-[10px] text-tx3 min-[1140px]:hidden">{tr("左右滑动查看模型和操作")}</p>
         <div className="overflow-x-auto">
-        <table className="w-full min-w-[760px] table-fixed border-collapse text-left">
+        <table className="w-full min-w-[940px] table-fixed border-collapse text-left">
           <thead>
-            <tr>
+            <tr className="whitespace-nowrap">
               {[
-                [tr("名称"), "28%"],
-                [tr("协议"), "13%"],
-                [tr("模型"), "25%"],
-                [tr("状态"), "14%"],
-                ["", "20%"],
+                [tr("供应商"), "25%"],
+                [tr("默认模型"), "21%"],
+                [tr("上下文 / 单价"), "17%"],
+                [tr("状态"), "15%"],
+                [tr("操作"), "22%"],
               ].map(([label, w]) => (
                 <th
                   key={label}
                   style={{ width: w }}
-                  className="h-8 border-b border-line bg-accent/5 px-2.5 text-[9.5px] font-semibold tracking-wide text-tx3"
+                  className="h-9 whitespace-nowrap border-b border-[var(--jh-line)] bg-[var(--jh-sidebar)] px-2.5 text-[10px] font-semibold tracking-wide text-tx3"
                 >
                   {label}
                 </th>
@@ -703,7 +830,28 @@ export function ProvidersTab() {
             </tr>
           </thead>
           <tbody>
-            {rows.map((row) => (
+            {rows.map((row) => {
+              const judgeOnly = isJudgeOnlyProtocol(row.protocol);
+              const effWin = judgeOnly
+                ? undefined
+                : row.context_window && row.context_window > 0
+                  ? row.context_window
+                  : row.resolved_context_window;
+              const isExplicit = Boolean(!judgeOnly && row.context_window && row.context_window > 0);
+              const winSuffix = !effWin
+                ? ""
+                : isExplicit
+                  ? ""
+                  : row.context_window_estimated
+                    ? ` (${tr("估算")})`
+                    : ` (${tr("自动")})`;
+              const efforts = row.reasoning_efforts ?? [];
+              const inPrice = Number(row.input_price_per_1m ?? 0);
+              const outPrice = Number(row.output_price_per_1m ?? 0);
+              const priceText = inPrice > 0 || outPrice > 0 ? `$${inPrice} / $${outPrice}` : "—";
+              const latency = latencies[row.id];
+              const isTesting = Boolean(testingIds[row.id]);
+              return (
               <tr key={row.id} className="border-b border-line last:border-0 hover:bg-accent/6">
                 <td className="px-2.5 py-2.5">
                   <div className="flex flex-wrap items-center gap-1.5">
@@ -734,95 +882,107 @@ export function ProvidersTab() {
                     {row.base_url}
                   </div>
                 </td>
-                <td className="overflow-hidden px-2.5 py-2.5">
-                  <Pill tone="idle" className="max-w-full truncate">
-                    {protocolLabel(row.protocol)}
-                  </Pill>
-                </td>
-                <td className="px-2.5 py-2.5 font-mono text-[10px] text-tx2" title={row.model}>
-                  <div className="truncate">{row.model}</div>
-                  {!isJudgeOnlyProtocol(row.protocol) && (() => {
-                    const effWin = row.context_window && row.context_window > 0 ? row.context_window : row.resolved_context_window;
-                    const efforts = row.reasoning_efforts ?? [];
-                    if (!effWin && !efforts.length) return null;
-                    const isExplicit = Boolean(row.context_window && row.context_window > 0);
-                    const suffix = isExplicit ? "" : row.context_window_estimated ? ` (${tr("估算")})` : ` (${tr("自动")})`;
-                    return (
-                      <div className="mt-0.5 flex flex-wrap items-center gap-1.5 text-[9.5px] text-tx3">
-                        {effWin ? <span>{tr("窗口")} {fmtWindowShort(effWin)}{suffix}</span> : null}
-                        {efforts.length > 0 ? (
-                          <span
-                            className="rounded border border-line bg-elev px-1 py-px text-[9px] text-tx2"
-                            title={efforts.join(" / ")}
-                          >
-                            {tr("{0} 档思考", efforts.length)}
-                          </span>
-                        ) : null}
-                      </div>
-                    );
-                  })()}
-                </td>
                 <td className="px-2.5 py-2.5">
-                  {(row.key_count ?? 0) > 1 ? (() => {
-                    const kc = row.key_count ?? 0;
-                    const health = row.key_pool_health;
-                    const cooling = health?.cooling ?? 0;
-                    const healthy = health?.healthy ?? kc;
-                    const tone = cooling <= 0 ? "ok" : healthy > 0 ? "warn" : "err";
-                    const label =
-                      cooling <= 0
-                        ? tr("{0} 个 Key 轮询", kc)
-                        : healthy > 0
-                          ? tr("{0}/{1} Key 可用", healthy, kc)
-                          : tr("0/{0} Key 冷却中", kc);
-                    const tip = [
-                      cooling > 0 ? tr("当前 {0} 个可用 · {1} 个冷却中", healthy, cooling) : "",
-                      row.masked_api_keys?.join("\n") || row.masked_api_key || "",
-                    ]
-                      .filter(Boolean)
-                      .join("\n");
-                    return (
-                      <span title={tip || undefined}>
-                        <Pill tone={tone}>{label}</Pill>
+                  <div className="truncate font-mono text-[10.5px] text-tx" title={row.model}>
+                    {row.model}
+                  </div>
+                  <div className="mt-0.5 flex flex-wrap items-center gap-1.5 text-[9.5px] text-tx3">
+                    <span className="truncate">{protocolLabel(row.protocol)}</span>
+                    {!judgeOnly && efforts.length > 0 && (
+                      <span
+                        className="rounded border border-line bg-elev px-1 py-px text-[9px] text-tx2"
+                        title={efforts.join(" / ")}
+                      >
+                        {tr("{0} 档思考", efforts.length)}
                       </span>
-                    );
-                  })() : (
-                    <Pill tone={row.has_api_key ? "ok" : "warn"}>{row.has_api_key ? tr("已配置密钥") : tr("缺少密钥")}</Pill>
-                  )}
+                    )}
+                  </div>
                 </td>
                 <td className="px-2.5 py-2.5">
-                  <div className="flex justify-end gap-0.5">
+                  <div className="whitespace-nowrap font-mono text-[10.5px] tabular-nums text-tx2">
+                    {effWin ? `${fmtWindowShort(effWin)}${winSuffix}` : "—"}
+                  </div>
+                  <div className="mt-0.5 whitespace-nowrap font-mono text-[9.5px] tabular-nums text-tx3">
+                    {priceText}
+                  </div>
+                </td>
+                <td className="overflow-hidden px-2.5 py-2.5">
+                  <div className="flex flex-wrap items-center gap-1">
+                    {(row.key_count ?? 0) > 1 ? (() => {
+                      const kc = row.key_count ?? 0;
+                      const health = row.key_pool_health;
+                      const cooling = health?.cooling ?? 0;
+                      const healthy = health?.healthy ?? kc;
+                      const tone = cooling <= 0 ? "ok" : healthy > 0 ? "warn" : "err";
+                      const label =
+                        cooling <= 0
+                          ? tr("{0} 个 Key 轮询", kc)
+                          : healthy > 0
+                            ? tr("{0}/{1} Key 可用", healthy, kc)
+                            : tr("0/{0} Key 冷却中", kc);
+                      const tip = [
+                        cooling > 0 ? tr("当前 {0} 个可用 · {1} 个冷却中", healthy, cooling) : "",
+                        row.masked_api_keys?.join("\n") || row.masked_api_key || "",
+                      ]
+                        .filter(Boolean)
+                        .join("\n");
+                      return (
+                        <span className="inline-flex max-w-full" title={tip || undefined}>
+                          <Pill tone={tone} className="max-w-full overflow-hidden">
+                            <span className="truncate">{label}</span>
+                          </Pill>
+                        </span>
+                      );
+                    })() : (
+                      <Pill tone={row.has_api_key ? "ok" : "warn"} className="max-w-full overflow-hidden">
+                        <span className="truncate">{row.has_api_key ? tr("已配置密钥") : tr("缺少密钥")}</span>
+                      </Pill>
+                    )}
+                    {latency ? (
+                      <Pill tone="ok" className="max-w-full overflow-hidden font-mono tabular-nums">
+                        <Activity size={10} strokeWidth={2} className="shrink-0" aria-hidden="true" />
+                        <span className="truncate">{latency}ms</span>
+                      </Pill>
+                    ) : null}
+                  </div>
+                </td>
+                <td className="px-2.5 py-2.5">
+                  <div className="flex items-center justify-end gap-0.5">
+                    <Button
+                      size="sm"
+                      onClick={() => void runTest(row)}
+                      disabled={isTesting}
+                      title={tr("测试连通性 {0}", row.name)}
+                      className="h-6 px-1.5 text-[10px]"
+                    >
+                      <Gauge
+                        size={12}
+                        strokeWidth={1.7}
+                        className={isTesting ? "animate-pulse" : undefined}
+                      />
+                      <span className="whitespace-nowrap">{isTesting ? tr("测试中…") : tr("测连通")}</span>
+                    </Button>
                     <IconButton
+                      size="sm"
                       label={
-                        isJudgeOnlyProtocol(row.protocol)
+                        judgeOnly
                           ? tr("{0} 仅支持作为判断模型", row.name)
                           : row.is_default
                             ? tr("{0} 是默认模型", row.name)
                             : tr("将 {0} 设为默认模型", row.name)
                       }
                       aria-pressed={Boolean(row.is_default)}
-                      disabled={Boolean(routingBusy) || Boolean(row.is_default) || isJudgeOnlyProtocol(row.protocol)}
+                      disabled={Boolean(routingBusy) || Boolean(row.is_default) || judgeOnly}
                       onClick={() => void makeDefault(row)}
                       className={row.is_default ? "text-accent" : undefined}
                     >
                       <Star size={13} strokeWidth={1.7} fill={row.is_default ? "currentColor" : "none"} />
                     </IconButton>
-                    <IconButton
-                      label={tr("测试连通性 {0}", row.name)}
-                      title={tr("测试连通性 {0}", row.name)}
-                      onClick={() => void runTest(row)}
-                      disabled={testingId === row.id}
-                    >
-                      <Gauge
-                        size={14}
-                        strokeWidth={1.7}
-                        className={testingId === row.id ? "animate-pulse" : undefined}
-                      />
-                    </IconButton>
-                    <IconButton label={tr("编辑 {0}", row.name)} onClick={() => openEdit(row)}>
+                    <IconButton size="sm" label={tr("编辑 {0}", row.name)} onClick={() => openEdit(row)}>
                       <Pencil size={13} strokeWidth={1.7} />
                     </IconButton>
                     <IconButton
+                      size="sm"
                       label={tr("删除 {0}", row.name)}
                       onClick={() => void doRemove(row)}
                       className="hover:bg-danger/12 hover:text-danger"
@@ -832,14 +992,15 @@ export function ProvidersTab() {
                   </div>
                 </td>
               </tr>
-            ))}
+              );
+            })}
             {!rows.length && (
               <tr>
                 <td colSpan={5}>
                   {loading ? (
                     <div className="py-8 text-center text-[11px] text-tx3">{tr("正在读取供应商…")}</div>
                   ) : (
-                    <EmptyState title={tr("还没有配置模型供应商")} desc={tr("添加一个 OpenAI 兼容或 Anthropic 端点后即可开始对话。")}>
+                    <EmptyState icon={Gauge} title={tr("还没有配置模型供应商")} desc={tr("添加一个 OpenAI 兼容或 Anthropic 端点后即可开始对话。")}>
                       <Button size="sm" onClick={openCreate}>
                         {tr("新增供应商")}
                       </Button>
@@ -852,100 +1013,78 @@ export function ProvidersTab() {
         </table>
         </div>
         <div className="border-t border-line px-2.5 py-2 text-[9.5px] text-tx3">
-          {tr("请求不携带 temperature；max_tokens 由每个供应商单独配置。默认、视觉辅助、轻量辅助与判断模型请在下方「模型路由」统一指定。")}
+          {tr("请求不携带 temperature；max_tokens 由每个供应商单独配置。模型路由可在上方角色卡中切换。")}
         </div>
       </Panel>
 
-      <Panel title={tr("模型路由")} extra={tr("按职责分配已配置的供应商")}>
-        <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
-          <div className="flex min-w-0 flex-col gap-1.5">
-            <span className="inline-flex items-center gap-1.5 text-[11px] font-medium text-tx">
-              <Star size={12} strokeWidth={1.8} className="text-accent" aria-hidden="true" />
-              {tr("默认主模型")}
-            </span>
-            <Select
-              value={defaultProviderId}
-              disabled={!chatRows.length || Boolean(routingBusy)}
-              options={chatProviderSelectOptions}
-              placeholder={chatRows.length ? tr("选择模型") : tr("请先新增供应商")}
-              ariaLabel={tr("默认主模型")}
-              onChange={(nextId) => {
-                if (!nextId || nextId === defaultProviderId) return;
-                const target = chatRows.find((r) => r.id === nextId);
-                if (target) void makeDefault(target);
-              }}
-            />
-            <p className="text-[10px] leading-relaxed text-tx3">{tr("对话执行与工具调用的主力模型。")}</p>
-          </div>
-
-          <div className="flex min-w-0 flex-col gap-1.5">
-            <span className="inline-flex items-center gap-1.5 text-[11px] font-medium text-tx">
-              <Eye size={12} strokeWidth={1.8} className="text-accent" aria-hidden="true" />
-              {tr("视觉辅助模型")}
-            </span>
-            <Select
-              value={activeVisionId}
-              disabled={!chatRows.length || Boolean(routingBusy)}
-              options={visionSelectOptions}
-              placeholder={chatRows.length ? tr("不启用") : tr("请先新增供应商")}
-              ariaLabel={tr("视觉辅助模型")}
-              onChange={(nextId) => {
-                if (nextId === activeVisionId && visionFlaggedRows.length <= 1) return;
-                void selectVision(nextId);
-              }}
-            />
-            <p className="text-[10px] leading-relaxed text-tx3">{tr("仅在验证码或 DOM 无法定位时调用。")}</p>
-            {visionFlaggedRows.length > 1 && (
-              <p className="text-[9.5px] leading-relaxed text-amber">
-                {tr("检测到 {0} 个旧视觉标记，当前仅 {1} 生效；重新选择可自动清理。", visionFlaggedRows.length, activeVisionName)}
-              </p>
+      <div className="grid items-start gap-2.5 lg:grid-cols-2">
+      <Panel
+        title={tr("预算保护")}
+        extra={
+          <div className="flex items-center gap-1.5">
+            {ycLoadError && (
+              <Button size="sm" onClick={() => void loadYesCaptcha()} disabled={ycLoading}>
+                {tr("重试")}
+              </Button>
             )}
+            <Button size="sm" variant="primary" onClick={() => void saveBudgetSettings()} disabled={!ycReady || budgetSaving}>
+              {budgetSaving ? tr("保存中…") : tr("保存")}
+            </Button>
           </div>
-
-          <div className="flex min-w-0 flex-col gap-1.5">
-            <span className="inline-flex items-center gap-1.5 text-[11px] font-medium text-tx">
-              <Zap size={12} strokeWidth={1.8} className="text-teal" aria-hidden="true" />
-              {tr("轻量辅助模型")}
-            </span>
-            <Select
-              value={activeUtilityId}
-              disabled={!chatRows.length || Boolean(routingBusy)}
-              options={utilitySelectOptions}
-              placeholder={chatRows.length ? tr("不启用（跟随主模型）") : tr("请先新增供应商")}
-              ariaLabel={tr("轻量辅助模型")}
-              onChange={(nextId) => {
-                if (nextId === activeUtilityId) return;
-                void selectUtility(nextId);
-              }}
-            />
-            <p className="text-[10px] leading-relaxed text-tx3">{tr("用于上下文压缩摘要与新任务自动起标题，节省主模型费用。")}</p>
-          </div>
-
-          <div className="flex min-w-0 flex-col gap-1.5">
-            <span className="inline-flex items-center gap-1.5 text-[11px] font-medium text-tx">
-              <Scale size={12} strokeWidth={1.8} className="text-accent" aria-hidden="true" />
-              {tr("判断模型")}
-            </span>
-            <Select
-              value={activeJudgeId}
-              disabled={!rows.length || Boolean(routingBusy)}
-              options={judgeSelectOptions}
-              placeholder={rows.length ? tr("不启用") : tr("请先新增供应商")}
-              ariaLabel={tr("判断模型")}
-              onChange={(nextId) => {
-                if (nextId === activeJudgeId) return;
-                void selectJudge(nextId);
-              }}
-            />
-            <p className="text-[10px] leading-relaxed text-tx3">
-              {tr("用于验证码的路径判断与宫格选块（如 TypeSafe System One / Jev），未配置时回退到视觉辅助模型。")}
-            </p>
+        }
+      >
+        <div className="flex flex-col gap-2">
+          {ycLoadError && (
+            <div className="rounded-md border border-danger/30 bg-danger/10 px-2.5 py-1.5 text-[10.5px] text-danger">
+              {tr("系统配置读取失败，预算配置已锁定，请点击重试。")}
+            </div>
+          )}
+          <p className="text-[10px] leading-relaxed text-tx3">
+            {tr("为每轮任务设置执行步数、累计 Token 与估算费用上限（0 表示不限制）。触及上限时将自动暂停，发送「继续」即可扩展预算续跑。")}
+          </p>
+          <div className="grid gap-2 sm:grid-cols-3">
+            <label className="flex min-w-0 flex-col gap-1 text-[10px] text-tx3">
+              {tr("最大执行步数")}
+              <Input
+                type="text"
+                inputMode="numeric"
+                disabled={!ycReady || budgetSaving}
+                value={budgetSteps}
+                onChange={(event) => setBudgetSteps(event.target.value.replace(/[^\d]/g, ""))}
+                placeholder="0"
+                className="font-mono"
+              />
+            </label>
+            <label className="flex min-w-0 flex-col gap-1 text-[10px] text-tx3">
+              {tr("最大累计 Token")}
+              <Input
+                type="text"
+                inputMode="numeric"
+                disabled={!ycReady || budgetSaving}
+                value={budgetTokens}
+                onChange={(event) => setBudgetTokens(event.target.value.replace(/[^\d]/g, ""))}
+                placeholder="0"
+                className="font-mono"
+              />
+            </label>
+            <label className="flex min-w-0 flex-col gap-1 text-[10px] text-tx3">
+              {tr("最大估算费用（USD）")}
+              <Input
+                type="text"
+                inputMode="decimal"
+                disabled={!ycReady || budgetSaving}
+                value={budgetCost}
+                onChange={(event) => setBudgetCost(event.target.value.replace(/[^\d.]/g, ""))}
+                placeholder="0"
+                className="font-mono"
+              />
+            </label>
           </div>
         </div>
       </Panel>
 
       <Panel
-        title="YesCaptcha"
+        title={tr("YesCaptcha 辅助")}
         extra={
           <span className="flex items-center gap-1.5">
             {ycLoadError ? (
@@ -1038,71 +1177,7 @@ export function ProvidersTab() {
           </div>
         </div>
       </Panel>
-
-      <Panel
-        title={tr("单任务预算保护")}
-        extra={
-          <div className="flex items-center gap-1.5">
-            {ycLoadError && (
-              <Button size="sm" onClick={() => void loadYesCaptcha()} disabled={ycLoading}>
-                {tr("重试")}
-              </Button>
-            )}
-            <Button size="sm" variant="primary" onClick={() => void saveBudgetSettings()} disabled={!ycReady || budgetSaving}>
-              {budgetSaving ? tr("保存中…") : tr("保存")}
-            </Button>
-          </div>
-        }
-      >
-        <div className="flex flex-col gap-2">
-          {ycLoadError && (
-            <div className="rounded-md border border-danger/30 bg-danger/10 px-2.5 py-1.5 text-[10.5px] text-danger">
-              {tr("系统配置读取失败，预算配置已锁定，请点击重试。")}
-            </div>
-          )}
-          <p className="text-[10px] leading-relaxed text-tx3">
-            {tr("为每轮任务设置执行步数、累计 Token 与估算费用上限（0 表示不限制）。触及上限时将自动暂停，发送「继续」即可扩展预算续跑。")}
-          </p>
-          <div className="grid gap-2 sm:grid-cols-3">
-            <label className="flex min-w-0 flex-col gap-1 text-[10px] text-tx3">
-              {tr("最大执行步数")}
-              <Input
-                type="text"
-                inputMode="numeric"
-                disabled={!ycReady || budgetSaving}
-                value={budgetSteps}
-                onChange={(event) => setBudgetSteps(event.target.value.replace(/[^\d]/g, ""))}
-                placeholder="0"
-                className="font-mono"
-              />
-            </label>
-            <label className="flex min-w-0 flex-col gap-1 text-[10px] text-tx3">
-              {tr("最大累计 Token")}
-              <Input
-                type="text"
-                inputMode="numeric"
-                disabled={!ycReady || budgetSaving}
-                value={budgetTokens}
-                onChange={(event) => setBudgetTokens(event.target.value.replace(/[^\d]/g, ""))}
-                placeholder="0"
-                className="font-mono"
-              />
-            </label>
-            <label className="flex min-w-0 flex-col gap-1 text-[10px] text-tx3">
-              {tr("最大估算费用（USD）")}
-              <Input
-                type="text"
-                inputMode="decimal"
-                disabled={!ycReady || budgetSaving}
-                value={budgetCost}
-                onChange={(event) => setBudgetCost(event.target.value.replace(/[^\d.]/g, ""))}
-                placeholder="0"
-                className="font-mono"
-              />
-            </label>
-          </div>
-        </div>
-      </Panel>
+      </div>
 
       <Dialog
         open={formOpen}

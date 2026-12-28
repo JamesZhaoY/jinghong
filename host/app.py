@@ -29,6 +29,7 @@ from .analysis_api import analysis_router
 from .app_updater import AppReleaseChecker, read_app_version
 from .auth import AuthManager
 from .camoucat_provisioner import CamoucatProvisioner
+from .chrome_provisioner import ChromeProvisioner
 from .docker_manager import DockerSandboxManager
 from .feishu_app import FeishuCallbackService, FeishuLongConnectionManager
 from .llm_gateway import UnifiedLLMGateway
@@ -456,6 +457,7 @@ def create_workbench_app(data_dir: Path | None = None) -> FastAPI:
         enabled_getter=lambda: bool(store.get_settings().get("rea_extended_tools")),
     )
     camoucat_provisioner = CamoucatProvisioner(store.data_dir, docker_mgr=docker_mgr)
+    chrome_provisioner = ChromeProvisioner(store.data_dir, docker_mgr=docker_mgr)
     app_updater = AppReleaseChecker(
         PROJECT_ROOT,
         data_dir=store.data_dir,
@@ -690,6 +692,7 @@ def create_workbench_app(data_dir: Path | None = None) -> FastAPI:
     app.state.rea_provisioner = rea_provisioner
     app.state.rea_tools_provisioner = rea_tools_provisioner
     app.state.camoucat_provisioner = camoucat_provisioner
+    app.state.chrome_provisioner = chrome_provisioner
     app.state.app_updater = app_updater
     bg_tasks: set[asyncio.Task[Any]] = set()
     app.state._bg_tasks = bg_tasks
@@ -720,6 +723,7 @@ def create_workbench_app(data_dir: Path | None = None) -> FastAPI:
         rea_provisioner=rea_provisioner,
         rea_tools_provisioner=rea_tools_provisioner,
         camoucat_provisioner=camoucat_provisioner,
+        chrome_provisioner=chrome_provisioner,
         app_updater=app_updater,
         auth=auth,
         web_dir=WEB_DIR,

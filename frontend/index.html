@@ -13,7 +13,22 @@
       (function () {
         try {
           var t = localStorage.getItem("awb.theme");
-          if (t === "light" || t === "dark") document.documentElement.dataset.theme = t;
+          var theme = (t === "light" || t === "dark") ? t : "dark";
+          document.documentElement.dataset.theme = theme;
+          var darkPresets = { "obsidian-celadon": 1, "midnight-emerald": 1, "graphite-amber": 1, "nordic-frost": 1 };
+          var lightPresets = { "alabaster-paper": 1, "cool-studio": 1 };
+          var p = localStorage.getItem("jh.theme_preset");
+          if (p && (theme === "light" ? lightPresets[p] : darkPresets[p]) === 1) {
+            document.documentElement.dataset.preset = p;
+          }
+          var rawFs = localStorage.getItem("jh.font_scale");
+          if (rawFs && rawFs.trim()) {
+            var fs = Number(rawFs.trim());
+            if (Number.isFinite(fs)) {
+              var clamped = Math.round(Math.min(1.25, Math.max(0.85, fs)) * 100) / 100;
+              document.documentElement.style.setProperty("--jh-font-scale", String(clamped));
+            }
+          }
         } catch (e) {}
       })();
     </script>

@@ -49,7 +49,11 @@ export const useSystemStatusStore = create<SystemStatusStore>((set) => ({
           status: {
             appOk: true,
             gatewayOk: readDockerHealth(docker).gateway,
-            browserOk: Boolean(runtimes.camoucat_installed),
+            browserOk: Boolean(
+              runtimes.default_browser_engine === "chrome"
+                ? runtimes.chrome_installed
+                : runtimes.camoucat_installed
+            ),
             version: String(app.current_version ?? ""),
             updateAvailable: Boolean(app.update_available),
             raw: data,

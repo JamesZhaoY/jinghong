@@ -54,6 +54,7 @@ def build_auth_system_router(ctx: AppContext) -> APIRouter:
     rea_provisioner = ctx.rea_provisioner
     rea_tools_provisioner = ctx.rea_tools_provisioner
     camoucat_provisioner = ctx.camoucat_provisioner
+    chrome_provisioner = ctx.chrome_provisioner
     app_updater = ctx.app_updater
     auth = ctx.auth
 
@@ -196,9 +197,10 @@ def build_auth_system_router(ctx: AppContext) -> APIRouter:
                 "settings": store.get_settings(),
             }
 
-        cf_st, rea_st, local_st = await asyncio.gather(
+        cf_st, rea_st, chrome_st, local_st = await asyncio.gather(
             camoucat_provisioner.status_async(docker_health=docker_st),
             rea_provisioner.status_async(),
+            chrome_provisioner.status_async(docker_health=docker_st),
             asyncio.to_thread(_collect_local_status),
         )
         mail_counts = local_st["mail_counts"]
@@ -214,11 +216,24 @@ def build_auth_system_router(ctx: AppContext) -> APIRouter:
             "runtimes": {
                 "camoucat_installed": bool(cf_st.get("installed")),
                 "camoucat_update_available": bool(cf_st.get("update_available")),
+                "chrome_installed": bool(chrome_st.get("installed")),
+                "chrome_version": str(chrome_st.get("version") or ""),
+                "chrome_update_available": bool(chrome_st.get("update_available")),
+                "default_browser_engine": str(local_st["settings"].get("default_browser_engine") or "firefox"),
+                "default_chrome_os": str(local_st["settings"].get("default_chrome_os") or "windows"),
                 "rea_installed": bool(rea_st.get("installed")),
                 "rea_update_available": bool(rea_st.get("update_available")),
-                "ready_count": int(bool(cf_st.get("installed"))) + int(bool(rea_st.get("installed"))),
-                "total_count": 2,
-                "updates_count": int(bool(cf_st.get("update_available"))) + int(bool(rea_st.get("update_available"))),
+                "ready_count": (
+                    int(bool(cf_st.get("installed")))
+                    + int(bool(chrome_st.get("installed")))
+                    + int(bool(rea_st.get("installed")))
+                ),
+                "total_count": 3,
+                "updates_count": (
+                    int(bool(cf_st.get("update_available")))
+                    + int(bool(chrome_st.get("update_available")))
+                    + int(bool(rea_st.get("update_available")))
+                ),
             },
             "settings": local_st["settings"],
         }
@@ -239,7 +254,34 @@ def build_auth_system_router(ctx: AppContext) -> APIRouter:
 
                 validate_config_patch(wd_keys, actor="host_api")
             if other_keys:
-                prev_rea_tools = bool(store.get_settings().get("rea_extended_tools", False))
+                cur_settings = store.get_settings()
+                prev_rea_tools = bool(cur_settings.get("rea_extended_tools", False))
+                if "default_browser_engine" in other_keys:
+                    req_eng = str(other_keys["default_browser_engine"] or "").strip().lower()
+                    cur_eng = str(cur_settings.get("default_browser_engine") or "firefox").strip().lower()
+                    if req_eng in ("chrome", "firefox") and req_eng != cur_eng:
+                        if req_eng == "chrome":
+                            ch_st = await chrome_provisioner.status_async()
+                            ch_first_installing = bool(ch_st.get("running")) and (
+                                not bool(ch_st.get("installed")) or str(ch_st.get("mode") or "") == "install"
+                            )
+                            if not bool(ch_st.get("installed")) or ch_first_installing:
+                                raise ValueError(
+                                    "Chrome 159 + Patchright 尚未安装完成，请等待安装并通过自检后再设为默认浏览器引擎"
+                                    if ch_first_installing
+                                    else "Chrome 159 + Patchright 尚未安装，请先在「系统设置 → 版本与环境」完成安装后再设为默认浏览器引擎"
+                                )
+                        else:
+                            cf_st = await camoucat_provisioner.status_async()
+                            cf_first_installing = bool(cf_st.get("running")) and (
+                                not bool(cf_st.get("installed")) or str(cf_st.get("mode") or "") == "install"
+                            )
+                            if not bool(cf_st.get("installed")) or cf_first_installing:
+                                raise ValueError(
+                                    "Camoucat (Firefox) 尚未安装完成，请等待安装完成后再设为默认浏览器引擎"
+                                    if cf_first_installing
+                                    else "Camoucat (Firefox) 尚未安装，请先在「系统设置 → 版本与环境」完成安装后再设为默认浏览器引擎"
+                                )
                 store.update_settings(other_keys)
                 if any(
                     k in other_keys
@@ -520,6 +562,23 @@ def build_auth_system_router(ctx: AppContext) -> APIRouter:
     async def camoucat_repair() -> dict[str, Any]:
         return await camoucat_provisioner.repair_async()
 
+    @router.get("/api/system/chrome/status")
+    async def chrome_status() -> dict[str, Any]:
+        return await chrome_provisioner.status_async()
+
+    @router.post("/api/system/chrome/install")
+    async def chrome_install(payload: RuntimeInstallPayload | None = None) -> dict[str, Any]:
+        ver = payload.version if payload else ""
+        mode = payload.mode if payload else "install"
+        try:
+            return chrome_provisioner.start_install(version_tag=ver, mode=mode)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @router.post("/api/system/chrome/repair")
+    async def chrome_repair() -> dict[str, Any]:
+        return await chrome_provisioner.repair_async()
+
     @router.get("/api/system/rea/status")
     async def rea_status() -> dict[str, Any]:
         return await rea_provisioner.status_async()
@@ -572,12 +631,13 @@ def build_auth_system_router(ctx: AppContext) -> APIRouter:
 
     @router.post("/api/system/runtimes/check-updates")
     async def runtimes_check_updates() -> dict[str, Any]:
-        app_st, cf, rea = await asyncio.gather(
+        app_st, cf, rea, chrome = await asyncio.gather(
             app_updater.check_update_async(),
             camoucat_provisioner.check_update_async(),
             rea_provisioner.check_update_async(),
+            chrome_provisioner.check_update_async(),
         )
-        return {"app": app_st, "camoucat": cf, "rea": rea}
+        return {"app": app_st, "camoucat": cf, "rea": rea, "chrome": chrome}
 
     @router.get("/api/system/rea/log")
     async def rea_log() -> dict[str, Any]:

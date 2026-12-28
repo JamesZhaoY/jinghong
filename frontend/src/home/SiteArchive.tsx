@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import { ChevronRight, Globe2, X } from "lucide-react";
+import { ChevronRight, Globe2, ShieldCheck, X } from "lucide-react";
 import { Dialog } from "@/components/ui/Dialog";
 import { Button, IconButton, Input } from "@/components/ui/primitives";
 import { bilingual as t } from "@/i18n/locale";
@@ -79,25 +79,82 @@ function SiteDialog({ item, close, onReference }: { item: Archive; close: () => 
   </Dialog>;
 }
 
-export function SiteArchive({ refreshed }: { refreshed: number }) {
-  const { sites, failed } = useArchive(refreshed, !!refreshed);
+function SiteCard({ item, onOpen }: { item: Archive; onOpen: () => void }) {
+  return (
+    <button
+      type="button"
+      onClick={onOpen}
+      className="group flex min-w-0 flex-col gap-1.5 rounded-lg border border-[var(--jh-line)] bg-[var(--jh-canvas)] p-3 text-left transition-[border-color,background] duration-150 hover:border-[var(--jh-brand-line)] hover:bg-[var(--jh-hover)]"
+    >
+      <span className="flex min-w-0 items-center gap-1.5">
+        <Globe2 size={13} strokeWidth={1.7} className="flex-none text-tx3 transition-colors group-hover:text-accent" />
+        <span className="min-w-0 flex-1 truncate font-mono text-[11.5px] font-medium text-tx" title={item.site}>
+          {item.site}
+        </span>
+        <ChevronRight size={12} strokeWidth={1.7} className="flex-none text-tx3 transition-colors group-hover:text-accent" />
+      </span>
+      <span className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[10px] text-tx3">
+        <span className="whitespace-nowrap tabular-nums">
+          {t("凭据", "credentials")} <b className="font-mono font-medium text-tx2">{item.vault}</b>
+        </span>
+        <span className="whitespace-nowrap tabular-nums">
+          {t("文档", "docs")} <b className="font-mono font-medium text-tx2">{item.docs}</b>
+        </span>
+        <span className="whitespace-nowrap tabular-nums">
+          {t("源码", "sources")} <b className="font-mono font-medium text-tx2">{item.sources}</b>
+        </span>
+        {item.updated_at > 0 && (
+          <span className="ml-auto whitespace-nowrap font-mono text-[9.5px] text-tx3">
+            {fmtRelative(item.updated_at)}
+          </span>
+        )}
+      </span>
+    </button>
+  );
+}
+
+export function SiteArchive({ refreshed, sandboxOk }: { refreshed: number; sandboxOk?: boolean }) {
+  const { sites, failed } = useArchive(refreshed, true);
   const [selected, setSelected] = useState<Archive>();
   const [filter, setFilter] = useState("");
   const rows = sites?.filter((item) => item.site.includes(filter.trim().toLowerCase()));
-  return <section className="min-w-0 rounded-xl border border-line bg-panel p-4">
-    <div className="mb-2 flex items-center justify-between gap-3">
-      <h3 className="shrink-0 text-[13px] font-medium">{t("站点资产", "Site archive")}</h3>
-      {!!sites?.length && <Input aria-label={t("搜索站点", "Search sites")} className="max-w-[180px]" value={filter} onChange={(event) => setFilter(event.target.value)} placeholder={t("搜索站点", "Search sites")} />}
+  return <section className="jh-surface min-w-0 rounded-[11px] p-3.5">
+    <div className="mb-2.5 flex flex-wrap items-center justify-between gap-2">
+      <h3 className="inline-flex shrink-0 items-center gap-1.5 text-[12.5px] font-medium text-tx">
+        <Globe2 size={14} strokeWidth={1.7} className="text-tx3" />
+        {t("站点资产", "Site archive")}
+        {!!sites?.length && (
+          <span className="rounded-full bg-[var(--jh-subtle)] px-1.5 py-0.5 font-mono text-[10px] tabular-nums text-tx2">
+            {sites.length}
+          </span>
+        )}
+      </h3>
+      <div className="flex min-w-0 flex-wrap items-center gap-2">
+        {sandboxOk === true && (
+          <span className="inline-flex items-center gap-1 whitespace-nowrap text-[10.5px] text-teal">
+            <ShieldCheck size={12} strokeWidth={1.7} />
+            {t("空气隔离正常", "Air-gap healthy")}
+          </span>
+        )}
+        {!!sites?.length && (
+          <Input
+            aria-label={t("搜索站点", "Search sites")}
+            className="h-[26px] max-w-[160px] text-[11px]"
+            value={filter}
+            onChange={(event) => setFilter(event.target.value)}
+            placeholder={t("搜索站点", "Search sites")}
+          />
+        )}
+      </div>
     </div>
-    <div className="max-h-80 overflow-y-auto text-xs text-tx3">
+    <div className="max-h-[280px] overflow-y-auto pr-0.5 text-xs text-tx3">
       {failed ? t("站点读取失败，请刷新重试。", "Could not load sites. Refresh to retry.") : !rows ? t("读取中…", "Loading…") : !rows.length ?
         <p className="py-3">{filter ? t("没有匹配站点", "No matching sites") : t("文档、源码和凭据归档后会按站点显示。", "Saved documents, sources and credentials appear here by site.")}</p> :
-        rows.map((item) => <button key={item.site} onClick={() => setSelected(item)} className="flex w-full items-center gap-3 border-b border-line py-3 text-left last:border-0 hover:text-accent">
-          <Globe2 size={15} strokeWidth={1.7} />
-          <span className="min-w-0 flex-1"><strong className="block truncate font-medium text-tx">{item.site}</strong>
-            <span className="mt-1 block text-[11px]">{counts(item)}</span></span>
-          <span className="shrink-0 text-[10px]">{fmtRelative(item.updated_at)}</span><ChevronRight size={13} />
-        </button>)}
+        <div className="grid gap-2 sm:grid-cols-2 lg:grid-cols-4">
+          {rows.map((item) => (
+            <SiteCard key={item.site} item={item} onOpen={() => setSelected(item)} />
+          ))}
+        </div>}
     </div>
     {selected && <SiteDialog item={selected} close={() => setSelected(undefined)} />}
   </section>;

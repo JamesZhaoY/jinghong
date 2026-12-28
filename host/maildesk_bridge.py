@@ -1152,6 +1152,53 @@ class MaildeskScopedGateway:
             headers["Authorization"] = f"Bearer {tok}"
         return headers
 
+    def _icloud_prime_local_pickup_stats(self) -> dict[str, dict[str, int]]:
+        """Count synced iCloud Prime aliases & fixed pickup URLs per prime_account_id in local storage."""
+        stats: dict[str, dict[str, int]] = {}
+        try:
+            with self.store._lock:
+                with self.store._connect() as conn:
+                    acc_rows = conn.execute(
+                        "SELECT email, master_email FROM mail_accounts WHERE kind = 'icloud_prime'"
+                    ).fetchall()
+                emails_by_acc: dict[str, list[str]] = {}
+                email_to_acc: dict[str, str] = {}
+                for row in acc_rows:
+                    addr = str(row["email"] or "").strip().lower()
+                    acc_id = str(row["master_email"] or "").strip()
+                    if not addr or not acc_id:
+                        continue
+                    emails_by_acc.setdefault(acc_id, []).append(addr)
+                    email_to_acc[addr] = acc_id
+                if not email_to_acc:
+                    return stats
+                for acc_id, addrs in emails_by_acc.items():
+                    stats[acc_id] = {"synced": len(addrs), "pickup": 0}
+                with self.store._connect_mail_vault() as vconn:
+                    vrows = vconn.execute(
+                        "SELECT email, cred_json FROM mail_credentials WHERE kind = 'icloud_prime'"
+                    ).fetchall()
+                for vrow in vrows:
+                    addr = str(vrow["email"] or "").strip().lower()
+                    if addr not in email_to_acc:
+                        continue
+                    try:
+                        cred = json.loads(vrow["cred_json"]) if vrow["cred_json"] else {}
+                    except Exception:
+                        continue
+                    if not isinstance(cred, dict):
+                        continue
+                    acc_id = str(cred.get("prime_account_id") or email_to_acc.get(addr) or "").strip()
+                    if not acc_id:
+                        continue
+                    bucket = stats.setdefault(acc_id, {"synced": 0, "pickup": 0})
+                    p_url = str(cred.get("pickup_url") or "").strip()
+                    if p_url.lower().startswith(("http://", "https://")):
+                        bucket["pickup"] += 1
+        except Exception:
+            pass
+        return stats
+
     async def list_icloud_prime_accounts(self) -> list[dict[str, Any]]:
         raw_base = self._raw_icloud_prime_url
         eff_url = self._docker_host_url(raw_base)
@@ -1161,6 +1208,7 @@ class MaildeskScopedGateway:
         payload = self._parse_json_dict(resp, context="连接 iCloud Prime 失败：")
         if resp.status_code != 200 or not payload.get("success"):
             raise RuntimeError(payload.get("message") or f"连接 iCloud Prime 失败 (HTTP {resp.status_code})")
+        local_stats = await asyncio.to_thread(self._icloud_prime_local_pickup_stats)
         out = []
         rows = payload.get("data")
         if not isinstance(rows, list):
@@ -1168,13 +1216,35 @@ class MaildeskScopedGateway:
         for row in rows:
             if not isinstance(row, dict):
                 continue
+            acc_id = str(row.get("id") or "").strip()
+            has_cookies = bool(row.get("has_cookies"))
+            has_app_password = bool(row.get("has_app_password"))
+            acc_stats = local_stats.get(acc_id) or {}
+            synced_aliases = int(acc_stats.get("synced") or 0)
+            local_pickup_aliases = int(acc_stats.get("pickup") or 0)
+            raw_remote_cnt = row.get("pickup_alias_count")
+            remote_pickup_aliases = (
+                raw_remote_cnt
+                if isinstance(raw_remote_cnt, int) and not isinstance(raw_remote_cnt, bool) and raw_remote_cnt > 0
+                else (int(raw_remote_cnt) if isinstance(raw_remote_cnt, str) and raw_remote_cnt.isdigit() else 0)
+            )
+            pickup_aliases = max(local_pickup_aliases, remote_pickup_aliases)
+            has_pickup_url = bool(pickup_aliases > 0 or row.get("has_pickup_url"))
+            can_pickup = bool(has_cookies or has_app_password or has_pickup_url)
+            pickup_only = bool((not has_cookies) and (has_pickup_url or has_app_password))
             out.append(
                 {
-                    "id": row.get("id", ""),
+                    "id": acc_id,
                     "name": row.get("name", ""),
                     "email": row.get("icloud_email") or row.get("real_email") or "",
-                    "has_cookies": bool(row.get("has_cookies")),
-                    "has_app_password": bool(row.get("has_app_password")),
+                    "has_cookies": has_cookies,
+                    "has_app_password": has_app_password,
+                    "synced_alias_count": synced_aliases,
+                    "pickup_alias_count": pickup_aliases,
+                    "has_pickup_url": has_pickup_url,
+                    "can_pickup": can_pickup,
+                    "can_manage_aliases": has_cookies,
+                    "pickup_only": pickup_only,
                 }
             )
         return out

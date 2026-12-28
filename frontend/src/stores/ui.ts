@@ -1,6 +1,15 @@
 import { create } from "zustand";
 import { useAttachments } from "./attachments";
 import { onRunRemoved } from "./runs";
+import {
+  DEFAULT_DARK_PRESET,
+  DEFAULT_FONT_SCALE,
+  DEFAULT_LIGHT_PRESET,
+  clampFontScale,
+  getThemePreset,
+  isValidThemePreset,
+  type ThemePresetId,
+} from "@/styles/themes";
 
 export type ViewName =
   | "home" | "chat" | "space" | "vault" | "docs" | "sources" | "review" | "mail" | "settings";
@@ -8,8 +17,22 @@ export type ViewName =
 export type InspectorTab = "exec" | "plan" | "usage" | "evidence" | "diagnostics";
 
 const THEME_KEY = "awb.theme";
+const THEME_PRESET_KEY = "jh.theme_preset";
+const THEME_PRESET_DARK_KEY = "jh.theme_preset.dark";
+const THEME_PRESET_LIGHT_KEY = "jh.theme_preset.light";
+const FONT_SCALE_KEY = "jh.font_scale";
 const MOTION_KEY = "jh.motion";
 const STAGE_RATIO_KEY = "jh.stage_ratio";
+const RAIL_KEY = "jh.rail";
+
+function readRailOpen(): boolean {
+  try {
+    if (typeof window === "undefined" || typeof window.localStorage === "undefined") return true;
+    return window.localStorage.getItem(RAIL_KEY) !== "0";
+  } catch {
+    return true;
+  }
+}
 
 const VALID_VIEWS = new Set<ViewName>([
   "home",
@@ -76,8 +99,11 @@ interface UiState {
   standalone: boolean;
   setStandalone: (standalone: boolean) => void;
   theme: "dark" | "light";
+  themePreset: ThemePresetId;
+  fontScale: number;
   motion: MotionMode;
   sidebarOpen: boolean;
+  railOpen: boolean;
   mobileSidebarOpen: boolean;
   mobileInspectorOpen: boolean;
   sidebarWidth: number;
@@ -121,11 +147,16 @@ interface UiState {
   clearFocusedDoc: () => void;
   clearFocusedSource: () => void;
   clearFocusedVault: () => void;
-  settingsTab: "providers" | "proxies" | "runtimes" | "notifications" | "watchdog" | "audit" | "account" | "skills";
+  settingsTab: "providers" | "proxies" | "runtimes" | "notifications" | "watchdog" | "audit" | "account" | "skills" | "tokens";
   setView: (v: ViewName) => void;
   toggleTheme: () => void;
+  setThemePreset: (preset: ThemePresetId) => void;
+  resetThemePreset: () => void;
+  setFontScale: (scale: number) => void;
+  resetFontScale: () => void;
   setMotion: (m: MotionMode) => void;
   toggleSidebar: () => void;
+  toggleRail: () => void;
   setMobileSidebarOpen: (open: boolean) => void;
   setMobileInspectorOpen: (open: boolean) => void;
   setSidebarWidth: (px: number) => void;
@@ -163,6 +194,54 @@ function readTheme(): "dark" | "light" {
   return "dark";
 }
 
+function readPresetForPolarity(polarity: "dark" | "light"): ThemePresetId {
+  const fallback = polarity === "light" ? DEFAULT_LIGHT_PRESET : DEFAULT_DARK_PRESET;
+  try {
+    if (typeof window === "undefined" || typeof window.localStorage === "undefined") return fallback;
+    const raw = window.localStorage.getItem(polarity === "light" ? THEME_PRESET_LIGHT_KEY : THEME_PRESET_DARK_KEY);
+    if (isValidThemePreset(raw) && getThemePreset(raw).polarity === polarity) return raw;
+  } catch {
+    /* ignore */
+  }
+  return fallback;
+}
+
+function readThemePreset(theme: "dark" | "light"): ThemePresetId {
+  try {
+    if (typeof window !== "undefined" && typeof window.localStorage !== "undefined") {
+      const raw = window.localStorage.getItem(THEME_PRESET_KEY);
+      if (isValidThemePreset(raw) && getThemePreset(raw).polarity === theme) return raw;
+    }
+  } catch {
+    /* ignore */
+  }
+  return readPresetForPolarity(theme);
+}
+
+function readFontScale(): number {
+  try {
+    if (typeof window === "undefined" || typeof window.localStorage === "undefined") return DEFAULT_FONT_SCALE;
+    return clampFontScale(window.localStorage.getItem(FONT_SCALE_KEY));
+  } catch {
+    return DEFAULT_FONT_SCALE;
+  }
+}
+
+function applyFontScale(scale: number): number {
+  const clamped = clampFontScale(scale);
+  if (typeof document !== "undefined") {
+    document.documentElement.style.setProperty("--jh-font-scale", String(clamped));
+  }
+  try {
+    if (typeof window !== "undefined" && typeof window.localStorage !== "undefined") {
+      window.localStorage.setItem(FONT_SCALE_KEY, String(clamped));
+    }
+  } catch {
+    /* ignore */
+  }
+  return clamped;
+}
+
 function readMotion(): MotionMode {
   try {
     if (typeof window === "undefined" || typeof window.localStorage === "undefined") return "auto";
@@ -172,17 +251,25 @@ function readMotion(): MotionMode {
   }
 }
 
-function applyTheme(theme: "dark" | "light") {
+function applyTheme(theme: "dark" | "light", preset?: ThemePresetId): ThemePresetId {
+  const resolvedPreset = preset ?? readPresetForPolarity(theme);
   if (typeof document !== "undefined") {
     document.documentElement.dataset.theme = theme;
+    document.documentElement.dataset.preset = resolvedPreset;
   }
   try {
     if (typeof window !== "undefined" && typeof window.localStorage !== "undefined") {
       window.localStorage.setItem(THEME_KEY, theme);
+      window.localStorage.setItem(THEME_PRESET_KEY, resolvedPreset);
+      window.localStorage.setItem(
+        theme === "light" ? THEME_PRESET_LIGHT_KEY : THEME_PRESET_DARK_KEY,
+        resolvedPreset,
+      );
     }
   } catch {
     /* ignore */
   }
+  return resolvedPreset;
 }
 
 function applyMotion(mode: MotionMode) {
@@ -219,7 +306,9 @@ function saveStageRatio(ratio: number) {
   }
 }
 
-applyTheme(readTheme());
+const initialTheme = readTheme();
+const initialThemePreset = applyTheme(initialTheme, readThemePreset(initialTheme));
+const initialFontScale = applyFontScale(readFontScale());
 applyMotion(readMotion());
 
 const initialUrlState = readInitialUrlState();
@@ -233,12 +322,15 @@ export const useUi = create<UiState>((set, get) => ({
   view: initialUrlState.view,
   standalone: initialUrlState.standalone,
   setStandalone: (standalone) => set({ standalone }),
-  theme: readTheme(),
+  theme: initialTheme,
+  themePreset: initialThemePreset,
+  fontScale: initialFontScale,
   motion: readMotion(),
   sidebarOpen: !initialUrlState.standalone,
+  railOpen: readRailOpen(),
   mobileSidebarOpen: false,
   mobileInspectorOpen: false,
-  sidebarWidth: 264,
+  sidebarWidth: 256,
   // Muse-style wide conversation canvas: right inspector stays collapsed by default and
   // slides open on demand when clicking any tool call, usage card, or topbar button.
   inspectorOpen: false,
@@ -427,14 +519,43 @@ export const useUi = create<UiState>((set, get) => ({
     })),
   toggleTheme: () => {
     const theme = get().theme === "dark" ? "light" : "dark";
-    applyTheme(theme);
-    set({ theme });
+    const themePreset = applyTheme(theme);
+    set({ theme, themePreset });
+  },
+  setThemePreset: (presetId) => {
+    const preset = getThemePreset(presetId);
+    const applied = applyTheme(preset.polarity, preset.id);
+    set({ theme: preset.polarity, themePreset: applied });
+  },
+  resetThemePreset: () => {
+    const theme = get().theme;
+    const defId = theme === "light" ? DEFAULT_LIGHT_PRESET : DEFAULT_DARK_PRESET;
+    const applied = applyTheme(theme, defId);
+    set({ theme, themePreset: applied });
+  },
+  setFontScale: (scale) => {
+    const applied = applyFontScale(scale);
+    set({ fontScale: applied });
+  },
+  resetFontScale: () => {
+    const applied = applyFontScale(DEFAULT_FONT_SCALE);
+    set({ fontScale: applied });
   },
   setMotion: (motion) => {
     applyMotion(motion);
     set({ motion });
   },
   toggleSidebar: () => set((s) => ({ sidebarOpen: !s.sidebarOpen })),
+  toggleRail: () =>
+    set((s) => {
+      const railOpen = !s.railOpen;
+      try {
+        window.localStorage.setItem(RAIL_KEY, railOpen ? "1" : "0");
+      } catch {
+        /* ignore */
+      }
+      return { railOpen };
+    }),
   setMobileSidebarOpen: (mobileSidebarOpen) => set({ mobileSidebarOpen }),
   setMobileInspectorOpen: (mobileInspectorOpen) =>
     set((state) => ({

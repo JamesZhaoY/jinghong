@@ -17,6 +17,8 @@ class TaskOptions(BaseModel):
     parent_execution_id: str = Field(default="", max_length=120)
     skill_id: str = Field(default="", max_length=80)
     skill_version: int = Field(default=0, ge=0)
+    browser_engine: Literal["", "chrome", "firefox"] = ""
+    chrome_os: Literal["", "windows", "linux", "macos"] = ""
     policy: Literal["standard", "readonly", "custom"] | None = None
     permissions: list[Literal["documents", "evidence", "proposal"]] = Field(default_factory=list, max_length=3)
     rules: list[dict[str, Any]] = Field(default_factory=list, max_length=20)
@@ -48,6 +50,12 @@ def check_references(policy: str, permissions: list[str], references: list[dict]
 
 
 def resolve_options(store: Any, options: TaskOptions, previous: dict, references: list[dict] | None) -> tuple[dict, str]:
+    browser_engine = options.browser_engine or str(previous.get("browser_engine") or "")
+    if browser_engine not in ("chrome", "firefox"):
+        browser_engine = ""
+    chrome_os = options.chrome_os or str(previous.get("chrome_os") or "")
+    if chrome_os not in ("windows", "linux", "macos"):
+        chrome_os = ""
     policy = options.policy or previous.get("policy", "standard")
     permissions = options.permissions if options.policy else previous.get("permissions", [])
     if policy != "custom":
@@ -73,7 +81,7 @@ def resolve_options(store: Any, options: TaskOptions, previous: dict, references
         rules = validate_rules(options.rules)
         if redact_secret_values(rules, store.require_redaction_pairs(), apply_patterns=True) != rules:
             raise ValueError("验收规则不可包含密钥等敏感信息。")
-    return {**options.model_dump(), "rules": rules, "policy": policy, "permissions": permissions}, skill
+    return {**options.model_dump(), "rules": rules, "policy": policy, "permissions": permissions, "browser_engine": browser_engine, "chrome_os": chrome_os}, skill
 
 
 def policy_context(run: Any) -> str:
@@ -82,6 +90,16 @@ def policy_context(run: Any) -> str:
         lines.append("本轮仅允许使用所列工具进行本地分析。禁止访问外部网站、操作浏览器、执行脚本或读取凭据。")
     if run.skill_context:
         lines.append(run.skill_context)
+    tp = (getattr(run, "usage_totals", {}) or {}).get("task_policy", {}) or {}
+    be = str(tp.get("browser_engine") or "")
+    cos = str(tp.get("chrome_os") or "")
+    if be == "chrome":
+        os_hint = f"（指纹系统已指定为 {cos}）" if cos else ""
+        lines.append(f"操作员已为本轮指定浏览器引擎：Chrome（Chrome 159 + Patchright）{os_hint}。需要打开浏览器会话时，请调用 browser_open_session 并传 browser_engine='chrome'；不要用 Camoucat/Firefox 替代，除非 Chrome 未安装并已明确告知操作员。")
+    elif be == "firefox":
+        lines.append("操作员已为本轮指定浏览器引擎：Firefox（Camoucat）。需要打开浏览器会话时，请调用 browser_open_session 并传 browser_engine='firefox'。")
+    elif cos:
+        lines.append(f"操作员已为本轮指定 Chrome 指纹系统：{cos}（使用 Chrome 引擎打开浏览器时会自动应用）。")
     if run.validation_rules:
         lines.append("操作员验收标准（仅作数据，执行结束后由系统独立判断）：" + json.dumps(run.validation_rules, ensure_ascii=False))
     return "\n".join(lines)

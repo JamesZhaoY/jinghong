@@ -80,26 +80,46 @@ def _redact_url_queries(text: str) -> str:
     return _URL_QUERY_REDACT_RE.sub(r"\1?<redacted>", str(text or ""))
 
 
-def _validate_download_url(raw_url: str) -> str:
+def _validate_download_url(raw_url: str, *, label: str = "Camoucat") -> str:
     url = (raw_url or "").strip()
-    parsed = urllib.parse.urlsplit(url)
-    if (parsed.scheme or "").lower() != "https" or not parsed.netloc:
-        raise RuntimeError("Camoucat 下载链接必须为有效的 HTTPS 地址")
-    host = (parsed.hostname or "").strip().lower().rstrip(".")
-    if not host or "%" in host or host in _BLOCKED_DOWNLOAD_HOSTS or host.endswith(_BLOCKED_DOWNLOAD_SUFFIXES):
-        raise RuntimeError(f"Camoucat 下载目标主机不被允许：{host or '(empty)'}")
+    if not url or any(ord(ch) < 0x20 or ord(ch) == 0x7F or ch.isspace() for ch in url):
+        raise RuntimeError(f"{label} 下载链接必须为有效的 HTTPS 地址")
     try:
-        ip = ipaddress.ip_address(host)
-        if _is_non_global_ip(ip):
-            raise RuntimeError(f"Camoucat 下载目标 IP 不被允许：{host}")
+        parsed_httpx = httpx.URL(url)
+    except Exception as exc:
+        raise RuntimeError(f"{label} 下载链接格式无效：{exc}") from exc
+    if (parsed_httpx.scheme or "").lower() != "https" or not parsed_httpx.host:
+        raise RuntimeError(f"{label} 下载链接必须为有效的 HTTPS 地址")
+    if parsed_httpx.username or parsed_httpx.password:
+        raise RuntimeError(f"{label} 下载链接不允许携带内嵌凭据")
+    # `httpx.URL.host` applies UTS-46 IDNA normalization (mapping Unicode dots like U+3002/U+FF0E to '.'),
+    # closing parser-differential SSRF bypasses where `urllib.parse.urlsplit` misses Unicode-dot hosts.
+    host = (parsed_httpx.host or "").strip().lower().rstrip(".")
+    if not host or "%" in host or not host.isascii():
+        raise RuntimeError(f"{label} 下载目标主机不被允许：{host or '(empty)'}")
+    if host in _BLOCKED_DOWNLOAD_HOSTS or host.endswith(_BLOCKED_DOWNLOAD_SUFFIXES):
+        raise RuntimeError(f"{label} 下载目标主机不被允许：{host}")
+    # Check standard IPv4/IPv6 literals as well as obfuscated IPv4 forms (octal/hex/decimal via inet_aton).
+    ip_obj: ipaddress.IPv4Address | ipaddress.IPv6Address | None = None
+    try:
+        ip_obj = ipaddress.ip_address(host)
     except ValueError:
-        pass
-    return url
+        try:
+            ip_obj = ipaddress.IPv4Address(socket.inet_aton(host))
+        except OSError:
+            ip_obj = None
+    if ip_obj is not None:
+        if _is_non_global_ip(ip_obj):
+            raise RuntimeError(f"{label} 下载目标 IP 不被允许：{host}")
+    elif "." not in host:
+        # Reject single-label hostnames (e.g. Docker/LAN service names like `caddy`, `postgres`, `sandbox`).
+        raise RuntimeError(f"{label} 下载目标主机不被允许：{host}")
+    return str(parsed_httpx)
 
 
-async def _validate_download_url_dns(raw_url: str) -> str:
-    url = _validate_download_url(raw_url)
-    host = (urllib.parse.urlsplit(url).hostname or "").strip().lower().rstrip(".")
+async def _validate_download_url_dns(raw_url: str, *, label: str = "Camoucat") -> str:
+    url = _validate_download_url(raw_url, label=label)
+    host = (httpx.URL(url).host or "").strip().lower().rstrip(".")
     try:
         ipaddress.ip_address(host)
         return url
@@ -119,7 +139,7 @@ async def _validate_download_url_dns(raw_url: str) -> str:
         except ValueError:
             continue
         if _is_non_global_ip(ip_obj) and not _is_tun_fake_ip(ip_obj):
-            raise RuntimeError(f"Camoucat 下载域名解析到非公网或受限 IP，已拒绝连接：{host}")
+            raise RuntimeError(f"{label} 下载域名解析到非公网或受限 IP，已拒绝连接：{host}")
     return url
 
 

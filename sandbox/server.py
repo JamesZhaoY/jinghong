@@ -21,7 +21,8 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 from starlette.background import BackgroundTask
 
-from .camoucat_driver import CamoucatSessionPool, get_camoucat_runtime_info, normalize_session_id, session_matches_scope
+from .camoucat_driver import get_camoucat_runtime_info, normalize_session_id, session_matches_scope
+from .chrome_driver import BrowserSessionPool, get_chrome_runtime_info, normalize_browser_engine
 from . import captcha_frame_driver, clipboard
 from .code_runner import abort_active_python_procs, run_python_script, source_exec_manager
 from .desktop import configure_browser_desktop
@@ -134,7 +135,7 @@ def _allowed_gateway_ips(*, force_refresh: bool = False) -> frozenset[str]:
 
 _SELF_IPS = _collect_self_ips()
 
-camoucat_pool = CamoucatSessionPool()
+camoucat_pool = BrowserSessionPool()
 protocol_pool = ProtocolHttpSessionPool()
 rea_client = ReaMcpClient()
 _active_action_tasks: dict[asyncio.Task[Any], tuple[str, str]] = {}
@@ -245,6 +246,7 @@ class BrowserStartRequest(BaseModel):
     camou_config: dict[str, Any] = Field(default_factory=dict)
     fingerprint: dict[str, Any] = Field(default_factory=dict)
     chromeless: bool | None = None
+    browser_engine: str = ""
 
 
 class BrowserNetworkSearchRequest(BaseModel):
@@ -516,6 +518,8 @@ async def health() -> dict[str, Any]:
         "browser_sessions": camoucat_pool.all_sessions_status(),
         "camoucat_installed": cf_info["installed"],
         "camoucat_pin": cf_info["pin"],
+        "chrome_installed": get_chrome_runtime_info()["installed"],
+        "chrome_version": get_chrome_runtime_info()["version"],
         "rea_evidence_count": len(rea_client.evidence_ledger),
         "rea_installed": rea_installed,
     }
@@ -730,7 +734,8 @@ async def browser_start(req: BrowserStartRequest) -> dict[str, Any]:
     task_id = normalize_session_id(req.run_id) if (req.run_id or "").strip() else parsed_run
     eff_browser = (req.browser_id or "").strip() or ("" if parsed_bid == "default" else parsed_bid)
     try:
-        mgr = await camoucat_pool.get_or_create(sid, run_id=task_id, browser_id=eff_browser)
+        engine = normalize_browser_engine(req.browser_engine)
+        mgr = await camoucat_pool.get_or_create(sid, run_id=task_id, browser_id=eff_browser, browser_engine=engine)
         return await _run_cancellable(
             mgr.start_or_reset_session(
                 proxy_url=req.proxy_url,

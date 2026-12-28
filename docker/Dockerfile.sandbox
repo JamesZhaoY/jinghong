@@ -56,13 +56,20 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     libgbm1 \
     libpango-1.0-0 \
     libcairo2 \
+    fontconfig \
+    fonts-liberation \
+    fonts-dejavu-core \
+    fonts-noto-core \
+    fonts-noto-color-emoji \
+    fonts-wqy-microhei \
+    && fc-cache -f \
     && rm -rf /var/lib/apt/lists/* /usr/share/doc/* /usr/share/man/* /usr/share/info/*
 
 # Create unprivileged sandbox user (uid=1000) and mount points
 RUN groupadd -g 1000 sandbox \
     && useradd -m -u 1000 -g 1000 -s /bin/bash sandbox \
-    && mkdir -p /sandbox /app /opt/camoucat-cache /opt/rea /opt/jinghong-runtime \
-    && chown -R sandbox:sandbox /sandbox /app /opt/camoucat-cache /opt/rea /opt/jinghong-runtime /home/sandbox
+    && mkdir -p /sandbox /app /opt/camoucat-cache /opt/chrome-cache /opt/rea /opt/jinghong-runtime \
+    && chown -R sandbox:sandbox /sandbox /app /opt/camoucat-cache /opt/chrome-cache /opt/rea /opt/jinghong-runtime /home/sandbox
 
 WORKDIR /app
 COPY docker/requirements-sandbox.txt /tmp/requirements-sandbox.txt

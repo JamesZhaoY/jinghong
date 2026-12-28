@@ -1,9 +1,11 @@
 import { tr } from "@/i18n";
 import { bilingual } from "@/i18n/locale";
+import type { LucideIcon } from "lucide-react";
 import * as React from "react";
 import { createPortal } from "react-dom";
 import { cn } from "./cn";
 import { BlinkingEye } from "./BlinkingEye";
+import { EmptyState as EmptyStateBase } from "./EmptyState";
 
 function CheckSvg({ size, strokeWidth, className }: { size: number; strokeWidth: number; className?: string }) {
   return (
@@ -34,11 +36,11 @@ type BtnVariant = "ghost" | "primary" | "danger" | "amber" | "outline";
 type BtnSize = "sm" | "md" | "icon";
 
 const variantCls: Record<BtnVariant, string> = {
-  ghost: "text-tx2 hover:bg-accent/10 hover:text-tx active:bg-accent/15",
-  primary: "border border-transparent bg-[image:var(--btn-primary-bg)] text-[color:var(--btn-primary-fg)] font-semibold shadow-[inset_0_1px_0_rgba(255,255,255,.14)] hover:brightness-105 active:brightness-95",
-  danger: "border border-transparent bg-danger text-white hover:brightness-105 active:brightness-95",
+  ghost: "text-tx2 hover:bg-[var(--jh-hover)] hover:text-tx active:bg-[var(--jh-brand-soft)]",
+  primary: "border border-[var(--jh-brand-line)] bg-[var(--jh-brand-soft)] text-[var(--jh-brand)] font-medium shadow-[var(--jh-sheen)] hover:border-[var(--jh-brand)] hover:bg-[var(--jh-brand-glow)] active:brightness-95",
+  danger: "border border-transparent bg-danger text-[color:var(--jh-rose-fg)] hover:brightness-105 active:brightness-95",
   amber: "border border-transparent bg-amber text-[color:var(--amber-fg)] font-semibold hover:brightness-105 active:brightness-95",
-  outline: "border border-line-strong bg-panel text-tx2 shadow-[0_1px_0_rgba(0,0,0,.06)] hover:border-accent/35 hover:bg-accent/8 hover:text-tx active:bg-accent/13",
+  outline: "border border-line-strong bg-panel text-tx2 shadow-[var(--jh-sheen)] hover:border-[var(--jh-brand-line)] hover:bg-[var(--jh-brand-soft)] hover:text-tx active:bg-accent/13",
 };
 
 const sizeCls: Record<BtnSize, string> = {
@@ -79,7 +81,7 @@ export function IconButton({
       aria-label={label}
       title={label}
       className={cn(
-        "grid shrink-0 place-items-center text-tx3 transition-[background,color,border-color] duration-150 hover:bg-accent/10 hover:text-tx active:bg-accent/15 disabled:pointer-events-none disabled:opacity-45",
+        "grid shrink-0 place-items-center text-tx3 transition-[background,color,border-color] duration-150 hover:bg-[var(--jh-hover)] hover:text-tx active:bg-[var(--jh-brand-soft)] disabled:pointer-events-none disabled:opacity-45",
         size === "sm" ? "h-[26px] w-[26px] rounded-md" : "h-[30px] w-[30px] rounded-[7px]",
         className
       )}
@@ -118,7 +120,7 @@ export function Input(props: React.InputHTMLAttributes<HTMLInputElement>) {
   return (
     <input
       className={cn(
-        "h-[30px] max-sm:h-9 w-full min-w-0 rounded-[7px] border border-line-strong bg-bg px-2.5 text-[12px] text-tx outline-none transition-[border-color,box-shadow] placeholder:text-tx3 hover:border-accent/35 focus:border-accent/65 focus:shadow-[0_0_0_3px_var(--accent-soft)] disabled:cursor-not-allowed disabled:opacity-50",
+        "h-[30px] max-sm:h-9 w-full min-w-0 rounded-[7px] border border-[var(--jh-line-strong)] bg-[var(--jh-canvas)] px-2.5 text-[12px] text-tx outline-none transition-[border-color,box-shadow] placeholder:text-tx3 hover:border-[var(--jh-brand-line)] focus:border-[var(--jh-brand-line)] focus:shadow-[0_0_0_3px_var(--jh-brand-soft)] disabled:cursor-not-allowed disabled:opacity-50",
         className
       )}
       {...rest}
@@ -131,7 +133,7 @@ export function Textarea(props: React.TextareaHTMLAttributes<HTMLTextAreaElement
   return (
     <textarea
       className={cn(
-        "w-full min-w-0 resize-none rounded-[7px] border border-line-strong bg-bg px-2.5 py-2 text-[12px] leading-relaxed text-tx outline-none transition-[border-color,box-shadow] placeholder:text-tx3 hover:border-accent/35 focus:border-accent/65 focus:shadow-[0_0_0_3px_var(--accent-soft)] disabled:cursor-not-allowed disabled:opacity-50",
+        "w-full min-w-0 resize-none rounded-[7px] border border-[var(--jh-line-strong)] bg-[var(--jh-canvas)] px-2.5 py-2 text-[12px] leading-relaxed text-tx outline-none transition-[border-color,box-shadow] placeholder:text-tx3 hover:border-[var(--jh-brand-line)] focus:border-[var(--jh-brand-line)] focus:shadow-[0_0_0_3px_var(--jh-brand-soft)] disabled:cursor-not-allowed disabled:opacity-50",
         className
       )}
       {...rest}
@@ -423,7 +425,7 @@ export function Select({
                 bottom: menuStyle.bottom,
                 maxHeight: menuStyle.maxHeight,
               }}
-              className="fixed z-[90] flex flex-col overflow-hidden rounded-lg border border-line-strong bg-elev shadow-[var(--shadow-overlay)]"
+              className="fixed z-[90] flex flex-col overflow-hidden rounded-lg border border-line-strong bg-[var(--jh-popover)] shadow-[var(--shadow-overlay)]"
             >
               {showSearch && (
                 <div className="flex shrink-0 items-center gap-1.5 border-b border-line px-2 py-1.5">
@@ -516,7 +518,7 @@ export function Checkbox({
 }) {
   const checkedCls =
     tone === "danger"
-      ? "border-danger bg-danger text-white"
+      ? "border-danger bg-danger text-[color:var(--jh-rose-fg)]"
       : "border-accent bg-accent text-[color:var(--btn-primary-fg)]";
   return (
     <button
@@ -569,7 +571,7 @@ export function Switch({
     >
       <span
         className={cn(
-          "absolute top-[2px] h-[13px] w-[13px] rounded-full bg-white transition-[left] duration-150",
+          "absolute top-[2px] h-[13px] w-[13px] rounded-full bg-[var(--jh-control-knob)] transition-[left] duration-150",
           on ? "left-[15px]" : "left-[2px]"
         )}
       />
@@ -643,10 +645,10 @@ export function Segment<T extends string>({
           onClick={() => onChange(o.value)}
           aria-pressed={value === o.value}
           className={cn(
-            "h-[26px] rounded-md border px-2.5 text-[11px] transition-colors",
+            "h-[26px] whitespace-nowrap rounded-md border px-2.5 text-[11px] transition-colors",
             value === o.value
-              ? "border-accent/35 bg-accent/13 text-tx"
-              : "border-transparent bg-panel2 text-tx3 hover:text-tx2"
+              ? "border-[var(--jh-brand-line)] bg-[var(--jh-brand-soft)] text-[var(--jh-brand)]"
+              : "border-transparent bg-transparent text-[var(--jh-tx-3)] hover:bg-[var(--jh-hover)] hover:text-[var(--jh-tx-1)]"
           )}
         >
           {o.label}
@@ -670,26 +672,46 @@ export function Panel({
   bodyClassName?: string;
 }) {
   return (
-    <section className={cn("overflow-hidden rounded-[10px] border border-line bg-panel shadow-[0_1px_2px_rgba(0,0,0,.06)]", className)}>
+    <section className={cn("jh-surface overflow-hidden rounded-[11px]", className)}>
       {title && (
-        <header className="flex min-h-[38px] flex-wrap items-center justify-between gap-1.5 border-b border-line px-3 py-2 text-[12px] font-semibold">
-          <span className="flex-none">{title}</span>
+        <header className="flex min-h-[42px] flex-wrap items-center justify-between gap-1.5 border-b border-[var(--jh-line)] bg-[var(--jh-sidebar)]/55 px-3.5 py-2 text-[12px] font-semibold">
+          <span
+            className="min-w-0 flex-1 truncate"
+            title={typeof title === "string" ? title : undefined}
+          >
+            {title}
+          </span>
           {extra && <span className="min-w-0 max-w-full text-[9.5px] font-normal text-tx3 [overflow-wrap:anywhere]">{extra}</span>}
         </header>
       )}
-      <div className={cn("p-3", bodyClassName)}>{children}</div>
+      <div className={cn("p-3.5", bodyClassName)}>{children}</div>
     </section>
   );
 }
 
-export function EmptyState({ title, desc, children }: { title: string; desc?: string; children?: React.ReactNode }) {
+export function EmptyState({
+  title,
+  desc,
+  children,
+  icon,
+  compact,
+  className,
+}: {
+  title: string;
+  desc?: string;
+  children?: React.ReactNode;
+  icon?: LucideIcon;
+  compact?: boolean;
+  className?: string;
+}) {
   return (
-    <div className="grid place-items-center py-10 text-center">
-      <div>
-        <div className="text-[12.5px] font-medium">{title}</div>
-        {desc && <p className="mt-1 max-w-[320px] text-[11px] leading-relaxed text-tx3">{desc}</p>}
-        {children && <div className="mt-3">{children}</div>}
-      </div>
-    </div>
+    <EmptyStateBase
+      icon={icon}
+      title={title}
+      description={desc}
+      action={children}
+      compact={compact}
+      className={className}
+    />
   );
 }

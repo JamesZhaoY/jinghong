@@ -356,7 +356,7 @@ export function AccountTab() {
             );
           })
         ) : (
-          <EmptyState title={loading ? tr("正在读取会话…") : tr("没有活跃会话")} desc={tr("登录后会在这里显示设备与到期时间。")} />
+          <EmptyState icon={ShieldCheck} title={loading ? tr("正在读取会话…") : tr("没有活跃会话")} desc={tr("登录后会在这里显示设备与到期时间。")} />
         )}
       </Panel>
 

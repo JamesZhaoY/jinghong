@@ -1,5 +1,5 @@
 import { tr } from "@/i18n";
-import { bilingual } from "@/i18n/locale";
+import { bilingual, useLocaleKey } from "@/i18n/locale";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   AppWindow,
@@ -33,6 +33,8 @@ import {
   Switch,
   Textarea,
 } from "@/components/ui/primitives";
+import { PaginationBar } from "@/components/ui/PaginationBar";
+import { useTopbarSlot } from "@/shell/topbarSlot";
 import { Dialog, useConfirm } from "@/components/ui/Dialog";
 import { toast } from "@/stores/toast";
 import { copyText, fmtDay, fmtRelative, fmtTime } from "@/lib/format";
@@ -277,6 +279,7 @@ function MessageCard({ msg }: { msg: MailMessage }) {
 }
 
 export function MailView() {
+  const localeKey = useLocaleKey();
   const [tab, setTab] = useState<MailTab>("accounts");
   const [source, setSource] = useState<SourceFilter>("all");
   const [statusFilter, setStatusFilter] = useState<StatusFilter>("all");
@@ -403,6 +406,8 @@ export function MailView() {
       }
     }
   }, [search, source, statusFilter, filterTagIds, offset]);
+  const loadRef = useRef(load);
+  loadRef.current = load;
 
   useEffect(() => {
     const timer = window.setTimeout(() => void load(!hasLoadedStaticRef.current), 200);
@@ -448,16 +453,15 @@ export function MailView() {
   const counts = payload?.counts ?? { total: 0, microsoft: 0, icloud: 0, domain: 0 };
   const domainCount = counts.domain ?? 0;
   const total = payload?.total ?? 0;
-  const pageEnd = offset + rows.length;
 
-  function openNewDomainProvider() {
+  const openNewDomainProvider = useCallback(() => {
     domainTestSeqRef.current += 1;
     setDomainTesting(false);
     setDomainForm({ ...EMPTY_DOMAIN_FORM });
     setDomainTestResult(null);
     setDomainTestError("");
     setDomainModalOpen(true);
-  }
+  }, []);
 
   function openEditDomainProvider(p: DomainMailProvider) {
     domainTestSeqRef.current += 1;
@@ -806,7 +810,7 @@ export function MailView() {
     try {
       const res = await syncPrime(id);
       toast(tr("已同步 {0} 个别名", res.synced ?? res.count ?? 0));
-      await load();
+      await Promise.all([load(), refreshPrime(false)]);
     } catch (err) {
       toast(err instanceof Error ? err.message : tr("同步失败"), true);
     }
@@ -816,7 +820,7 @@ export function MailView() {
     try {
       const res = await createPrimeAlias(id, "jinghong");
       toast(res.alias || res.email ? tr("已创建 {0}", res.alias ?? res.email) : tr("已创建别名"));
-      await load();
+      await Promise.all([load(), refreshPrime(false)]);
     } catch (err) {
       toast(err instanceof Error ? err.message : tr("创建失败"), true);
     }
@@ -885,37 +889,35 @@ export function MailView() {
       domainForm.random_subdomain_domains.includes(domainForm.default_domain || domainForm.domains[0] || "")
   );
 
-  return (
-    <div className="min-h-0 flex-1 overflow-auto [scrollbar-gutter:stable]">
-      <div className="mx-auto flex w-full max-w-[1180px] flex-col gap-3 px-3 py-4 sm:px-5">
-        <header className="flex flex-wrap items-end gap-3">
-          <div>
-            <h2 className="text-[17px] font-semibold tracking-tight">{tr("邮箱管理")}</h2>
-            <p className="mt-0.5 text-[11px] text-tx3">
-              {tr("Microsoft Graph、iCloud / Prime 与 Cloudflare 域名邮箱三引擎取件，验证码自动提取。")}
-            </p>
-          </div>
-          <span className="flex-1" />
-          <div className="flex flex-wrap items-center gap-1.5">
-            <Button size="sm" onClick={() => setImportOpen(true)}>
-              <Upload size={13} strokeWidth={1.7} />
-              {tr("导入账号")}
-            </Button>
-            <Button size="sm" onClick={openNewDomainProvider}>
-              <Globe size={13} strokeWidth={1.7} />
-              {tr("添加域名邮箱")}
-            </Button>
-            <Button size="sm" onClick={() => setMasterOpen(true)}>
-              <Server size={13} strokeWidth={1.7} />
-              {tr("添加 iCloud 主账号")}
-            </Button>
-            <Button size="sm" onClick={() => void load()} disabled={loading}>
-              <RefreshCw size={13} strokeWidth={1.7} className={loading ? "animate-spin" : undefined} />
-              {tr("刷新")}
-            </Button>
-          </div>
-        </header>
+  const topbarActions = useMemo(
+    () => (
+      <>
+        <Button size="sm" onClick={() => setImportOpen(true)} aria-label={tr("导入账号")} title={tr("导入账号")}>
+          <Upload size={13} strokeWidth={1.7} />
+          <span className="max-sm:hidden">{tr("导入账号")}</span>
+        </Button>
+        <Button size="sm" onClick={openNewDomainProvider} aria-label={tr("添加域名邮箱")} title={tr("添加域名邮箱")}>
+          <Globe size={13} strokeWidth={1.7} />
+          <span className="max-md:hidden">{tr("添加域名邮箱")}</span>
+        </Button>
+        <Button size="sm" onClick={() => setMasterOpen(true)} aria-label={tr("iCloud 主账号")} title={tr("iCloud 主账号")}>
+          <Server size={13} strokeWidth={1.7} />
+          <span className="max-md:hidden">{tr("iCloud 主账号")}</span>
+        </Button>
+        <Button size="sm" onClick={() => void loadRef.current()} disabled={loading} aria-label={tr("刷新")} title={tr("刷新")}>
+          <RefreshCw size={13} strokeWidth={1.7} className={loading ? "animate-spin" : undefined} />
+          <span className="max-sm:hidden">{tr("刷新")}</span>
+        </Button>
+      </>
+    ),
+    [openNewDomainProvider, loading, localeKey]
+  );
+  const topbarSlot = useMemo(() => ({ actions: topbarActions }), [topbarActions]);
+  useTopbarSlot(topbarSlot);
 
+  return (
+    <div className="min-h-0 flex-1 overflow-auto bg-[var(--jh-canvas)] [scrollbar-gutter:stable]">
+      <div className="mx-auto flex w-full max-w-[1120px] flex-col gap-3 px-3 py-4 sm:px-5">
         <div className="flex flex-wrap items-center gap-2">
           <Segment
             value={tab}
@@ -1028,12 +1030,12 @@ export function MailView() {
                   )}
 
                   <p className="text-[10px] text-tx3 min-[720px]:hidden">{tr("左右滑动查看邮箱状态和操作")}</p>
-                  <div className="overflow-hidden rounded-[9px] border border-line bg-panel">
+                  <div className="jh-surface overflow-hidden rounded-[11px]">
                     <div className="overflow-x-auto">
                     <table className="w-full min-w-[940px] table-fixed border-collapse text-left">
                       <thead>
                         <tr>
-                          <th style={{ width: "4%" }} className="h-8 border-b border-line bg-accent/5 px-2.5">
+                          <th style={{ width: "4%" }} className="h-9 border-b border-[var(--jh-line)] bg-[var(--jh-sidebar)] px-2.5">
                             <Checkbox
                               checked={allVisibleSelected}
                               onChange={(checked) => {
@@ -1058,7 +1060,7 @@ export function MailView() {
                             <th
                               key={label || "actions"}
                               style={{ width: w }}
-                              className="h-8 border-b border-line bg-accent/5 px-2.5 text-[9.5px] font-semibold tracking-wide text-tx3"
+                              className="h-9 whitespace-nowrap border-b border-[var(--jh-line)] bg-[var(--jh-sidebar)] px-2.5 text-[10px] font-semibold tracking-wide text-tx3"
                             >
                               {label}
                             </th>
@@ -1168,12 +1170,22 @@ export function MailView() {
                                 <div className="py-8 text-center text-[11px] text-tx3">{tr("正在读取账号池…")}</div>
                               ) : (
                                 <EmptyState
-                                  title={search || source !== "all" || filterTagIds.length > 0 ? tr("没有匹配的账号") : tr("账号池为空")}
+                                  icon={Inbox}
+                                  title={search || source !== "all" || statusFilter !== "all" || filterTagIds.length > 0 ? tr("没有匹配的账号") : tr("账号池为空")}
                                   desc={tr("导入 Microsoft / iCloud / 域名 JWT 账号，或配置 Cloudflare 域名邮箱服务后即可取件。")}
                                 >
                                   <div className="flex flex-wrap justify-center gap-1.5">
-                                    {filterTagIds.length > 0 && (
-                                      <Button size="sm" onClick={() => setFilterTagIds([])}>
+                                    {(search || source !== "all" || statusFilter !== "all" || filterTagIds.length > 0) && (
+                                      <Button
+                                        size="sm"
+                                        onClick={() => {
+                                          setSearch("");
+                                          setSource("all");
+                                          setStatusFilter("all");
+                                          setFilterTagIds([]);
+                                          setOffset(0);
+                                        }}
+                                      >
                                         {tr("清除筛选")}
                                       </Button>
                                     )}
@@ -1192,18 +1204,13 @@ export function MailView() {
                       </tbody>
                     </table>
                     </div>
-                    <div className="flex flex-wrap items-center gap-2 border-t border-line px-2.5 py-2 text-[9.5px] text-tx3">
-                      <span>
-                        {total ? tr("第 {0} / {1} 页 · {2}–{3} / {4}", Math.floor(offset / PAGE) + 1, Math.ceil(total / PAGE), offset + 1, pageEnd, total) : tr("共 0 条")}
-                      </span>
-                      <span className="flex-1" />
-                      <Button size="sm" disabled={offset === 0} onClick={() => setOffset(Math.max(0, offset - PAGE))}>
-                        {tr("上一页")}
-                      </Button>
-                      <Button size="sm" disabled={pageEnd >= total} onClick={() => setOffset(offset + PAGE)}>
-                        {tr("下一页")}
-                      </Button>
-                    </div>
+                    <PaginationBar
+                      page={Math.floor(offset / PAGE) + 1}
+                      pageSize={PAGE}
+                      total={total}
+                      disabled={loading}
+                      onPageChange={(nextPage) => setOffset(Math.max(0, nextPage - 1) * PAGE)}
+                    />
                   </div>
                 </>
               );
@@ -1312,6 +1319,7 @@ export function MailView() {
               </div>
             ) : (
               <EmptyState
+                icon={Globe}
                 title={tr("尚未配置域名邮箱服务")}
                 desc={tr(
                   "接入自建 dreamhunter2333/cloudflare_temp_email Worker 后，支持自动发现域名、按需生成新邮箱、同步地址池与 Catch-All 自动收件。无管理员密码时也可在「导入账号」中直接导入单地址 JWT。"
@@ -1353,7 +1361,7 @@ export function MailView() {
                     </div>
                   ))
                 ) : (
-                  <EmptyState title={tr("尚未配置主账号")} desc={tr("添加 Apple 应用专用密码后可读取其名下所有隐藏邮箱别名。")}>
+                  <EmptyState icon={Server} title={tr("尚未配置主账号")} desc={tr("添加 Apple 应用专用密码后可读取其名下所有隐藏邮箱别名。")}>
                     <Button size="sm" onClick={() => setMasterOpen(true)}>
                       <Plus size={13} strokeWidth={1.7} />
                       {tr("添加主账号")}
@@ -1423,21 +1431,53 @@ export function MailView() {
 
                 {prime.length ? (
                   <>
-                    {prime.map((p) => (
-                      <div key={p.id} className="flex flex-wrap items-center gap-2 border-b border-line py-1.5 last:border-0">
-                        <div className="min-w-0 flex-1">
-                          <div className="truncate text-[11px] text-tx">{p.name || p.email || p.id}</div>
-                          <div className="truncate font-mono text-[9.5px] text-tx3">{p.email}</div>
+                    {prime.map((p) => {
+                      const pickupCount = Number(p.pickup_alias_count ?? 0);
+                      const hasPickupOnly = Boolean(
+                        !p.has_cookies && (p.pickup_only || p.has_pickup_url || pickupCount > 0 || p.has_app_password)
+                      );
+                      const statusTone = p.has_cookies || hasPickupOnly ? "ok" : "warn";
+                      const statusLabel = p.has_cookies
+                        ? tr("已登录")
+                        : hasPickupOnly
+                          ? tr("可取件")
+                          : tr("无 Cookie");
+                      const statusNote = p.has_cookies
+                        ? pickupCount > 0
+                          ? tr("已同步 {0} 个固定取件链接", pickupCount)
+                          : ""
+                        : hasPickupOnly
+                          ? pickupCount > 0
+                            ? tr("已有 {0} 个固定取件链接，Cookie 失效仍可取件；仅同步/建别名需重新登录", pickupCount)
+                            : p.has_pickup_url
+                              ? tr("已绑定固定取件链接，Cookie 失效仍可取件；仅同步/建别名需重新登录")
+                              : tr("已配置专用密码，仍可正常取件；仅同步/建别名需重新登录")
+                          : tr("尚未登录且无已同步的固定取件链接，请在管理台完成 Apple ID 登录");
+                      return (
+                        <div key={p.id} className="flex flex-wrap items-center gap-2 border-b border-line py-1.5 last:border-0">
+                          <div className="min-w-0 flex-1">
+                            <div className="truncate text-[11px] text-tx">{p.name || p.email || p.id}</div>
+                            <div className="truncate font-mono text-[9.5px] text-tx3">{p.email}</div>
+                            {statusNote && (
+                              <div className="mt-0.5 text-[9.5px] leading-snug text-tx3" title={statusNote}>
+                                {statusNote}
+                              </div>
+                            )}
+                          </div>
+                          <Pill tone={statusTone}>{statusLabel}</Pill>
+                          <Button size="sm" onClick={() => void doSyncPrime(p.id)}>
+                            {tr("同步")}
+                          </Button>
+                          <Button
+                            size="sm"
+                            title={!p.has_cookies ? tr("新建隐藏邮箱别名需要先在管理台登录 Apple ID") : undefined}
+                            onClick={() => void doCreateAlias(p.id)}
+                          >
+                            {tr("建别名")}
+                          </Button>
                         </div>
-                        <Pill tone={p.has_cookies ? "ok" : "warn"}>{p.has_cookies ? tr("已登录") : tr("无 Cookie")}</Pill>
-                        <Button size="sm" onClick={() => void doSyncPrime(p.id)}>
-                          {tr("同步")}
-                        </Button>
-                        <Button size="sm" onClick={() => void doCreateAlias(p.id)}>
-                          {tr("建别名")}
-                        </Button>
-                      </div>
-                    ))}
+                      );
+                    })}
                     <p className="mt-2 text-[9.5px] text-tx3">{tr("同步会把别名写入账号池，可在「账号池」中取件。")}</p>
                   </>
                 ) : (
@@ -1531,7 +1571,7 @@ export function MailView() {
           ) : messages.length ? (
             messages.map((msg) => <MessageCard key={`${msg.folder}:${msg.id}`} msg={msg} />)
           ) : (
-            <EmptyState title={tr("没有读到邮件")} desc={tr("邮箱中暂无最近邮件。")} />
+            <EmptyState icon={Inbox} title={tr("没有读到邮件")} desc={tr("邮箱中暂无最近邮件。")} />
           )}
         </div>
       </Dialog>

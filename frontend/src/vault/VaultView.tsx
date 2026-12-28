@@ -1,13 +1,15 @@
 import { tr } from "@/i18n";
-import { bilingual } from "@/i18n/locale";
+import { useLocaleKey } from "@/i18n/locale";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { CreditCard, Eye, EyeOff, FileText, Lock, MessageSquarePlus, Pencil, Plus, RefreshCw, Search, Trash2 } from "lucide-react";
+import { CreditCard, Eye, EyeOff, FileText, Lock, MessageSquarePlus, Pencil, Plus, RefreshCw, Search, ShieldCheck, Trash2 } from "lucide-react";
 import { ApiError, del, get, listOf, patch, post } from "@/lib/api";
 import type { BankCardSecret, VaultEntry } from "@/lib/types";
 import { copyAsyncText, copyText, fmtDay } from "@/lib/format";
 import { toast } from "@/stores/toast";
 import { useUi } from "@/stores/ui";
 import { Button, Checkbox, EmptyState, IconButton, Input, Pill, Segment, Select, Textarea } from "@/components/ui/primitives";
+import { PaginationBar } from "@/components/ui/PaginationBar";
+import { useTopbarSlot } from "@/shell/topbarSlot";
 import { Dialog, useConfirm } from "@/components/ui/Dialog";
 import { SecretCell, useSecretReveal } from "@/components/SecretReveal";
 import { TotpCodeCell } from "@/components/TotpCodeCell";
@@ -115,6 +117,7 @@ function formatExpiryInput(next: string, prev: string): string {
 }
 
 export function VaultView() {
+  const localeKey = useLocaleKey();
   const [entries, setEntries] = useState<VaultEntry[]>([]);
   const [sites, setSites] = useState<SiteRow[]>([]);
   const [loading, setLoading] = useState(true);
@@ -126,6 +129,8 @@ export function VaultView() {
   const [batchBusy, setBatchBusy] = useState(false);
   const [query, setQuery] = useState("");
   const [siteQuery, setSiteQuery] = useState("");
+  const [page, setPage] = useState(1);
+  const [pageSize, setPageSize] = useState(8);
   const [form, setForm] = useState<FormState | null>(null);
   const [saving, setSaving] = useState(false);
   const [reviewId, setReviewId] = useState("");
@@ -140,6 +145,8 @@ export function VaultView() {
   const highlightTimerRef = useRef<number | null>(null);
   const focusSeqRef = useRef(0);
   const revealSeqRef = useRef(0);
+  const loadSeqRef = useRef(0);
+  const loadAbortRef = useRef<AbortController | null>(null);
   const hasLoadedSitesRef = useRef(false);
   const mountedRef = useRef(true);
   const tableRef = useRef<HTMLTableElement | null>(null);
@@ -194,12 +201,6 @@ export function VaultView() {
   }, [focusedVault]);
 
   useEffect(() => {
-    if (!highlightId || loading) return;
-    const row = tableRef.current?.querySelector<HTMLElement>(`[data-vault-row="${highlightId.replace(/"/g, '\\"')}"]`);
-    row?.scrollIntoView({ block: "nearest", behavior: "smooth" });
-  }, [highlightId, loading, entries]);
-
-  useEffect(() => {
     mountedRef.current = true;
     const onHideAll = () => {
       revealSeqRef.current += 1;
@@ -208,6 +209,9 @@ export function VaultView() {
     return () => {
       mountedRef.current = false;
       revealSeqRef.current += 1;
+      loadSeqRef.current += 1;
+      loadAbortRef.current?.abort();
+      loadAbortRef.current = null;
       window.removeEventListener("jh:hide-secrets", onHideAll);
       if (copiedTimerRef.current !== null) window.clearTimeout(copiedTimerRef.current);
       if (cardCopiedTimerRef.current !== null) window.clearTimeout(cardCopiedTimerRef.current);
@@ -216,6 +220,10 @@ export function VaultView() {
   }, []);
 
   const load = useCallback(async (includeSites = true) => {
+    const seq = ++loadSeqRef.current;
+    loadAbortRef.current?.abort();
+    const controller = new AbortController();
+    loadAbortRef.current = controller;
     setLoading(true);
     setError("");
     try {
@@ -227,9 +235,15 @@ export function VaultView() {
       const qs = params.toString();
       const shouldFetchSites = includeSites || !hasLoadedSitesRef.current;
       const [entriesData, sitesData] = await Promise.all([
-        get<unknown>(`/api/vault/entries${qs ? `?${qs}` : ""}`),
-        shouldFetchSites ? get<unknown>("/api/vault/sites").catch(() => ({ sites: [] })) : Promise.resolve(null),
+        get<unknown>(`/api/vault/entries${qs ? `?${qs}` : ""}`, controller.signal),
+        shouldFetchSites
+          ? get<unknown>("/api/vault/sites", controller.signal).catch((err) => {
+              if (controller.signal.aborted) throw err;
+              return { sites: [] };
+            })
+          : Promise.resolve(null),
       ]);
+      if (!mountedRef.current || seq !== loadSeqRef.current || controller.signal.aborted) return;
       const nextEntries = listOf<VaultEntry>(entriesData, ["entries", "items"]);
       const nextEntryIdSet = new Set(nextEntries.map((e) => e.id));
       setEntries(nextEntries);
@@ -239,10 +253,15 @@ export function VaultView() {
         setSites(listOf<SiteRow>(sitesData, ["sites", "items"]));
       }
     } catch (err) {
+      if (!mountedRef.current || seq !== loadSeqRef.current || controller.signal.aborted) return;
+      if (err instanceof DOMException && err.name === "AbortError") return;
       const message = err instanceof ApiError ? err.detail : tr("保险库读取失败");
       setError(message);
     } finally {
-      setLoading(false);
+      if (mountedRef.current && seq === loadSeqRef.current) {
+        if (loadAbortRef.current === controller) loadAbortRef.current = null;
+        setLoading(false);
+      }
     }
   }, [site, kind, statusFilter, query]);
 
@@ -260,6 +279,40 @@ export function VaultView() {
   }, [sites, siteQuery]);
 
   const totalCount = useMemo(() => sites.reduce((sum, s) => sum + s.count, 0), [sites]);
+  const totalPages = Math.max(1, Math.ceil(entries.length / pageSize));
+  const safePage = Math.min(page, totalPages);
+  const pagedEntries = useMemo(() => {
+    const start = (safePage - 1) * pageSize;
+    return entries.slice(start, start + pageSize);
+  }, [entries, pageSize, safePage]);
+
+  useEffect(() => {
+    setPage(1);
+  }, [site, kind, statusFilter, query]);
+
+  useEffect(() => {
+    if (page > totalPages) setPage(totalPages);
+  }, [page, totalPages]);
+
+  useEffect(() => {
+    const pageIds = new Set(pagedEntries.map((entry) => entry.id));
+    setSelectedIds((prev) => {
+      const next = prev.filter((id) => pageIds.has(id));
+      return next.length === prev.length ? prev : next;
+    });
+  }, [pagedEntries]);
+
+  useEffect(() => {
+    if (!highlightId || loading) return;
+    const index = entries.findIndex((entry) => entry.id === highlightId);
+    if (index >= 0) setPage(Math.floor(index / pageSize) + 1);
+  }, [entries, highlightId, loading, pageSize]);
+
+  useEffect(() => {
+    if (!highlightId || loading) return;
+    const row = tableRef.current?.querySelector<HTMLElement>(`[data-vault-row="${highlightId.replace(/"/g, '\\"')}"]`);
+    row?.scrollIntoView({ block: "nearest", behavior: "smooth" });
+  }, [highlightId, loading, pagedEntries]);
 
   const reveal = async (entry: VaultEntry) => {
     setReviewId(entry.id);
@@ -402,7 +455,8 @@ export function VaultView() {
     }
   };
 
-  const lock = async () => {
+  const { hideAll } = secret;
+  const lock = useCallback(async () => {
     const ok = await confirm({
       title: tr("立即锁定保险库？"),
       text: tr("锁定后所有已显示的密钥会立刻隐藏，再次查看需重新二次确认。"),
@@ -413,13 +467,13 @@ export function VaultView() {
     try {
       await post("/api/vault/lock");
       revealSeqRef.current += 1;
-      secret.hideAll();
+      hideAll();
       window.dispatchEvent(new Event("jh:hide-secrets"));
       toast(tr("保险库已锁定"));
     } catch {
       toast(tr("锁定失败，请重试"), true);
     }
-  };
+  }, [confirm, hideAll]);
 
   const remove = async (entry: VaultEntry) => {
     const ok = await confirm({
@@ -484,7 +538,7 @@ export function VaultView() {
     }
   };
 
-  const openEdit = (entry?: VaultEntry) => {
+  const openEdit = useCallback((entry?: VaultEntry) => {
     setShowCardNumInput(false);
     if (!entry) {
       setForm(emptyForm(site));
@@ -510,7 +564,7 @@ export function VaultView() {
         ? (entry.status as VaultStatus)
         : "active",
     });
-  };
+  }, [site]);
 
   const save = async () => {
     if (!form) return;
@@ -561,9 +615,27 @@ export function VaultView() {
     }
   };
 
+  const topbarActions = useMemo(
+    () => (
+      <>
+        <Button size="sm" onClick={() => void lock()}>
+          <Lock size={13} strokeWidth={1.7} />
+          {tr("立即锁定")}
+        </Button>
+        <Button size="sm" variant="primary" onClick={() => openEdit()}>
+          <Plus size={13} strokeWidth={1.7} />
+          {tr("新增凭据")}
+        </Button>
+      </>
+    ),
+    [lock, openEdit, localeKey]
+  );
+  const topbarSlot = useMemo(() => ({ actions: topbarActions }), [topbarActions]);
+  useTopbarSlot(topbarSlot);
+
   return (
-    <div className="grid min-h-0 flex-1 grid-cols-[196px_minmax(0,1fr)] grid-rows-[minmax(0,1fr)] max-[980px]:grid-cols-1 max-[980px]:grid-rows-[auto_minmax(0,1fr)]">
-      <aside className="flex min-h-0 flex-col gap-2 border-r border-line bg-panel p-2.5 max-[980px]:overflow-visible max-[980px]:border-r-0 max-[980px]:border-b" aria-label={tr("站点筛选")}>
+    <div className="grid min-h-0 flex-1 grid-cols-[228px_minmax(0,1fr)] grid-rows-[minmax(0,1fr)] bg-[var(--jh-canvas)] max-[980px]:grid-cols-1 max-[980px]:grid-rows-[auto_minmax(min-content,1fr)] max-[980px]:overflow-y-auto">
+      <aside className="flex min-h-0 flex-col gap-2 border-r border-line bg-[var(--jh-sidebar)] p-2.5 max-[980px]:overflow-visible max-[980px]:border-r-0 max-[980px]:border-b" aria-label={tr("站点筛选")}>
         <label className="flex min-h-[28px] max-sm:h-9 w-full flex-none items-center gap-1.5 rounded-md border border-line bg-panel2 px-2 text-tx3 transition-[border-color,box-shadow] focus-within:border-accent/65 focus-within:shadow-[0_0_0_3px_var(--accent-soft)]">
           <Search size={13} strokeWidth={1.7} className="shrink-0" />
           <input
@@ -574,62 +646,55 @@ export function VaultView() {
             aria-label={tr("搜索站点")}
           />
         </label>
-        <div className="flex min-h-0 flex-1 flex-col gap-1.5 overflow-y-auto max-[980px]:flex-none max-[980px]:flex-row max-[980px]:items-center max-[980px]:overflow-x-auto max-[980px]:overflow-y-visible max-[980px]:pb-0.5">
+        <div className="flex min-h-0 flex-1 flex-col gap-1 overflow-y-auto max-[980px]:flex-none max-[980px]:flex-row max-[980px]:items-center max-[980px]:overflow-x-auto max-[980px]:overflow-y-visible max-[980px]:pb-0.5">
           <button
             type="button"
             onClick={() => setSite("")}
-            className={`flex w-full flex-none items-center gap-2 rounded-md px-2 py-1.5 text-left transition-colors hover:bg-accent/8 max-[980px]:w-auto ${site ? "" : "bg-accent/13"}`}
+            className={`flex w-full flex-none items-center justify-between gap-2 rounded-[8px] border px-2.5 py-2 text-left transition-colors max-[980px]:w-auto ${
+              site
+                ? "border-transparent text-tx2 hover:bg-[var(--jh-hover)] hover:text-tx"
+                : "border-[var(--jh-line-strong)] bg-[var(--jh-elevated)] text-tx shadow-[var(--jh-sheen)]"
+            }`}
           >
-            <span className="grid h-[19px] w-[19px] flex-none place-items-center rounded-[5px] border border-line bg-elev text-[9px] text-tx2">{tr("全")}</span>
-            <span className="min-w-0 flex-1">
-              <b className="block truncate text-[11px] font-medium">{tr("全部站点")}</b>
-              <small className="text-[9.5px] text-tx3">{tr("{0} 条凭据", totalCount)}</small>
-            </span>
+            <span className="truncate text-[11.5px] font-medium">{tr("全部站点")}</span>
+            <span className="shrink-0 font-mono text-[10px] tabular-nums text-tx3">{totalCount}</span>
           </button>
           {filteredSites.map((s) => (
             <button
               key={s.site}
               type="button"
               onClick={() => setSite(s.site === site ? "" : s.site)}
-              className={`flex w-full flex-none items-center gap-2 rounded-md px-2 py-1.5 text-left transition-colors hover:bg-accent/8 max-[980px]:w-auto ${site === s.site ? "bg-accent/13" : ""}`}
-              title={s.site}
+              className={`flex w-full flex-none items-center gap-2 rounded-[8px] border px-2 py-1.5 text-left transition-colors max-[980px]:w-auto ${
+                site === s.site
+                  ? "border-[var(--jh-brand-line)] bg-[var(--jh-brand-soft)] text-tx"
+                  : "border-transparent text-tx2 hover:bg-[var(--jh-hover)] hover:text-tx"
+              }`}
+              title={`${s.site || tr("未标站点")} · ${tr("{0} 条", s.count)} · ${fmtDay(s.last_updated)}`}
             >
-              <span className="grid h-[19px] w-[19px] flex-none place-items-center rounded-[5px] border border-line bg-elev text-[9px] text-tx2">
+              <span className="grid h-[20px] w-[20px] flex-none place-items-center rounded-[5px] border border-[var(--jh-line)] bg-[var(--jh-elevated)] font-mono text-[9px] font-semibold uppercase text-tx2">
                 {siteInitial(s.site)}
               </span>
-              <span className="min-w-0 flex-1">
-                <b className="block truncate text-[11px] font-medium">{s.site || tr("未标站点")}</b>
-                <small className="text-[9.5px] text-tx3">
-                  {tr("{0} 条", s.count)} · {fmtDay(s.last_updated)}
-                </small>
-              </span>
+              <span className="min-w-0 flex-1 truncate font-mono text-[11px]">{s.site || tr("未标站点")}</span>
+              <span className="shrink-0 font-mono text-[10px] tabular-nums text-tx3">{s.count}</span>
             </button>
           ))}
           {!filteredSites.length && !loading && (
             <p className="px-2 py-1 text-[10px] text-tx3">{sites.length ? tr("没有匹配的站点") : tr("尚无站点记录")}</p>
           )}
         </div>
+        <div className="mt-auto flex flex-none items-center border-t border-[var(--jh-line)] px-1 pt-2.5 max-[980px]:hidden">
+          <span
+            title={tr("0600 加密 · 审计留痕")}
+            className="inline-flex max-w-full items-center gap-1 overflow-hidden whitespace-nowrap rounded-md border border-teal/30 bg-teal/10 px-2 py-1 text-[10px] font-medium text-teal"
+          >
+            <ShieldCheck size={11} strokeWidth={1.8} className="shrink-0" />
+            <span className="truncate">{tr("0600 加密 · 审计留痕")}</span>
+          </span>
+        </div>
       </aside>
 
-      <div className="min-h-0 min-w-0 overflow-y-auto [scrollbar-gutter:stable]">
-        <div className="mx-auto flex w-full max-w-[1180px] flex-col gap-3 p-5 max-[720px]:p-3">
-        <div className="flex flex-wrap items-end gap-2.5">
-          <div className="min-w-0">
-            <h2 className="text-[17px] font-semibold tracking-[-.01em]">{tr("保险库")}</h2>
-            <p className="mt-0.5 text-[11px] text-tx3">{tr("账号与密钥集中保管，明文默认隐藏，读取必留审计。")}</p>
-          </div>
-          <span className="flex-1" />
-          <Button size="sm" onClick={lock}>
-            <Lock size={13} strokeWidth={1.7} />
-            {tr("立即锁定")}
-          </Button>
-          <Button size="sm" variant="primary" onClick={() => openEdit()}>
-            <Plus size={13} strokeWidth={1.7} />
-            {tr("新增凭据")}
-          </Button>
-        </div>
-
-        <div className="flex flex-wrap items-center gap-2">
+      <div className="flex min-h-0 min-w-0 flex-col gap-3 p-4 max-[980px]:min-h-fit max-[720px]:p-3">
+        <div className="flex flex-none flex-wrap items-center gap-2">
           <Segment
             value={kind}
             onChange={(v) => setKind(v)}
@@ -713,26 +778,32 @@ export function VaultView() {
         )}
 
         <p className="text-[10px] text-tx3 min-[720px]:hidden">{tr("左右滑动查看凭据详情和操作")}</p>
-        <div className="min-w-0 shrink-0 overflow-hidden rounded-[9px] border border-line bg-panel">
-          <div className="overflow-x-auto [contain:paint]">
+        <div className="jh-surface flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden rounded-[11px] max-[980px]:flex-none max-[980px]:min-h-[280px]">
+          <div className="min-h-0 flex-1 overflow-auto [contain:paint]">
           <table ref={tableRef} className="w-full table-fixed border-collapse text-left" style={{ minWidth: 880 }}>
             <colgroup>
               <col style={{ width: 34 }} />
-              <col style={{ width: "22%" }} />
+              <col style={{ width: "24%" }} />
               <col style={{ width: 88 }} />
-              <col style={{ width: "16%" }} />
+              <col style={{ width: "14%" }} />
               <col style={{ width: 256 }} />
               <col style={{ width: 74 }} />
-              <col style={{ width: 64 }} />
               <col style={{ width: 92 }} />
             </colgroup>
             <thead>
-              <tr className="h-8 bg-accent/5 text-[9.5px] font-semibold tracking-[.04em] text-tx3">
+              <tr className="h-9 whitespace-nowrap bg-[var(--jh-sidebar)] text-[10px] font-semibold tracking-[.04em] text-tx3">
                 <th className="px-2">
                   <Checkbox
-                    checked={entries.length > 0 && entries.every((e) => selectedIdSet.has(e.id))}
-                    onChange={(checked) => setSelectedIds(checked ? entries.map((e) => e.id) : [])}
-                    label={tr("全选当前列表")}
+                    checked={pagedEntries.length > 0 && pagedEntries.every((e) => selectedIdSet.has(e.id))}
+                    onChange={(checked) =>
+                      setSelectedIds((prev) => {
+                        const pageIds = pagedEntries.map((e) => e.id);
+                        if (checked) return Array.from(new Set([...prev, ...pageIds]));
+                        const pageIdSet = new Set(pageIds);
+                        return prev.filter((id) => !pageIdSet.has(id));
+                      })
+                    }
+                    label={tr("全选当前页")}
                   />
                 </th>
                 <th className="px-2.5 font-semibold">{tr("站点 / 凭据")}</th>
@@ -740,7 +811,6 @@ export function VaultView() {
                 <th className="px-2.5 font-semibold">{tr("账号标识")}</th>
                 <th className="px-2.5 font-semibold">{tr("密钥值")}</th>
                 <th className="px-2.5 font-semibold">{tr("状态")}</th>
-                <th className="px-2.5 font-semibold">{bilingual("更新", "Updated")}</th>
                 <th className="px-2.5">
                   <span className="absolute h-px w-px overflow-hidden whitespace-nowrap">{tr("操作")}</span>
                 </th>
@@ -749,15 +819,16 @@ export function VaultView() {
             <tbody>
               {loading && (
                 <tr>
-                  <td colSpan={8} className="h-24 text-center text-[11px] text-tx3">
+                  <td colSpan={7} className="h-24 text-center text-[11px] text-tx3">
                     {tr("正在读取保险库…")}
                   </td>
                 </tr>
               )}
               {!loading && !entries.length && (
                 <tr>
-                  <td colSpan={8}>
+                  <td colSpan={7}>
                     <EmptyState
+                      icon={Lock}
                       title={site || kind !== "all" || statusFilter !== "all" || query ? tr("没有符合条件的凭据") : tr("保险库还是空的")}
                       desc={site || kind !== "all" || statusFilter !== "all" || query ? tr("可清除筛选后重试。") : tr("点击右上角「新增凭据」添加第一条记录。")}
                     />
@@ -765,7 +836,7 @@ export function VaultView() {
                 </tr>
               )}
               {!loading &&
-                entries.map((entry) => (
+                pagedEntries.map((entry) => (
                   <tr
                     key={entry.id}
                     data-vault-row={entry.id}
@@ -844,9 +915,11 @@ export function VaultView() {
                       )}
                     </td>
                     <td className="px-2.5">
-                      <Pill tone={STATUS_TONE[entry.status] ?? "idle"}>{STATUS_LABEL[entry.status] ?? entry.status}</Pill>
+                      <Pill tone={STATUS_TONE[entry.status] ?? "idle"}>
+                        <span aria-hidden className="h-1.5 w-1.5 rounded-full bg-current" />
+                        {STATUS_LABEL[entry.status] ?? entry.status}
+                      </Pill>
                     </td>
-                    <td className="px-2.5 font-mono text-[10px] text-tx3">{fmtDay(entry.updated_at)}</td>
                     <td className="px-2.5">
                       <div className="flex justify-end gap-0.5">
                         <IconButton label={tr("编辑 {0}", entry.label || tr("凭据"))} onClick={() => openEdit(entry)}>
@@ -866,17 +939,23 @@ export function VaultView() {
             </tbody>
           </table>
           </div>
-          <div className="flex min-h-8 flex-wrap items-center gap-2 border-t border-line px-2.5 py-1.5 text-[9.5px] text-tx3">
-            <span>{tr("显示 {0} 条", entries.length)}</span>
-            <span>·</span>
+          <div className="flex min-h-8 flex-wrap items-center gap-2 border-t border-[var(--jh-line)] px-2.5 py-1.5 text-[9.5px] text-tx3">
             <span>{tr("密钥值从不写入会话记录")}</span>
             {Object.keys(secret.shown).length > 0 && (
-              <span className="ml-auto inline-flex items-center gap-1 text-amber">
+              <span className="ml-auto inline-flex items-center gap-1 whitespace-nowrap text-amber">
                 <Eye size={12} strokeWidth={1.7} />
                 {tr("有 {0} 条正在显示明文", Object.keys(secret.shown).length)}
               </span>
             )}
           </div>
+          <PaginationBar
+            page={safePage}
+            pageSize={pageSize}
+            total={entries.length}
+            pageSizeOptions={[8, 12, 20, 50]}
+            onPageChange={setPage}
+            onPageSizeChange={setPageSize}
+          />
         </div>
 
         {reviewId && (() => {
@@ -1075,7 +1154,6 @@ export function VaultView() {
         </Dialog>
 
         {confirmNode}
-        </div>
       </div>
     </div>
   );

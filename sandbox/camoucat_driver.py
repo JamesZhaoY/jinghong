@@ -3821,6 +3821,9 @@ class CamoucatManager:
             "tabs": tabs,
         }
 
+    async def _on_new_managed_page(self, page: Page) -> None:
+        return None
+
     async def new_tab(
         self,
         url: str = "",
@@ -3839,6 +3842,7 @@ class CamoucatManager:
                 page = await self._context.new_page()
             finally:
                 self._in_managed_new_page = False
+            await self._on_new_managed_page(page)
             new_tid = self._register_tab(page, activate=switch)
             new_wid = await self._wait_for_new_x11_window(before_wids, timeout=0.8)
             if new_wid is not None:
@@ -4138,6 +4142,8 @@ class CamoucatManager:
                 return
             self._post_nav_fp_checked = True
             exp_hc = camou_cfg.get("navigator.hardwareConcurrency")
+            if exp_hc is None:
+                exp_hc = cfg.get("hardware_concurrency")
             exp_hc_int = int(exp_hc) if isinstance(exp_hc, int) and not isinstance(exp_hc, bool) and exp_hc > 0 else None
             raw_webgl = fp_cfg.get("webgl_config")
             exp_webgl = (
@@ -4145,6 +4151,7 @@ class CamoucatManager:
                 if isinstance(raw_webgl, (list, tuple)) and len(raw_webgl) == 2
                 else None
             )
+            expect_webgl_avail = (cfg.get("webgl_mode") != "disabled") if cfg.get("engine") == "chrome" else None
             diag = evaluate_fingerprint_diagnostics(
                 observed,
                 expected_os=str(cfg.get("os") or "windows"),
@@ -4155,6 +4162,7 @@ class CamoucatManager:
                 expected_timezone=str(cfg.get("timezone_id") or "UTC"),
                 expected_hardware_concurrency=exp_hc_int,
                 expected_webgl=exp_webgl,
+                expect_webgl_available=expect_webgl_avail,
                 has_proxy=bool(cfg.get("proxy_url")),
                 expected_exit_ip=str(cfg.get("exit_ip") or ""),
                 geo_source=str(cfg.get("geo_source") or ""),
