@@ -31,11 +31,11 @@
   <a href="CHANGELOG.md">Changelog</a>
 </p>
 
-`jinghong` is a self-hosted, three-container Docker AI workbench engineered for **protocol reverse engineering**, **end-to-end web/API automation**, and **isolated fingerprint browser execution**. It brings together the **Camoucat anti-detect fingerprint browser**, the **REA reverse-engineering runtime**, a **multi-protocol proxy pool & three-engine test mailbox suite**, **multi-protocol streaming LLM orchestration**, and a **System Watchdog + zero-plaintext credential vault** behind an air-gapped execution boundary:
+`jinghong` is a self-hosted, three-container Docker AI workbench engineered for **protocol reverse engineering**, **end-to-end web/API automation**, and **dual-engine isolated fingerprint browser execution**. It brings together **Camoucat (Firefox) + Chrome 159 (Patchright) anti-detect fingerprint browsers**, the **REA reverse-engineering runtime & on-demand extended analyzers**, a **multi-protocol proxy pool with traffic-saving direct egress**, a **three-engine test mailbox suite**, **multi-protocol streaming LLM orchestration (with subagent teams & judge models)**, and a **System Watchdog + zero-plaintext credential vault** behind an air-gapped execution boundary:
 
-> State a goal → Agent plans and decomposes steps → Run protocol-first traffic/JS reverse engineering or drive fingerprint browsers → Escalate CAPTCHAs to vision assist, live desktop takeover, or remote approval → Archive verified Markdown specs, parameterized runnable scripts, and vault credentials by site.
+> State a goal → Agent plans and decomposes steps (spawning parallel offline subagents for deep analysis when needed) → Run protocol-first traffic/JS reverse engineering or drive dual-engine fingerprint browsers → Escalate CAPTCHAs through judge models, vision assist, one-click borderless desktop takeover, or remote Feishu approval → Archive verified Markdown specs, parameterized runnable scripts, and vault credentials by site.
 
-On desktop, you can run **up to six conversations side by side**. The execution sandbox sits on an internal-only Docker network (`internal: true`) with no direct public route; all outbound proxy traffic, live noVNC frames, and file operations pass through token-authenticated gateway and path-containment boundaries. Ideal for testing systems you own, authorized reverse-engineering research, and auditable long-horizon automation.
+On desktop, you can run **up to six conversations side by side** in the refreshed **Obsidian Ink & Celadon** UI with built-in light/dark themes and global font scaling. The execution sandbox sits on an internal-only Docker network (`internal: true`) with no direct public route; all outbound proxy traffic, live noVNC frames, and file operations pass through token-authenticated gateway and path-containment boundaries. Ideal for testing systems you own, authorized reverse-engineering research, and auditable long-horizon automation.
 
 > [!TIP]
 > [Explore the static demo](https://jameszhaoy.github.io/jinghong/) with sample data and simulated events. It uses the same React source as the deployed console. You can try it without Docker or a model API key.
@@ -44,12 +44,12 @@ On desktop, you can run **up to six conversations side by side**. The execution 
 
 | Pillar | Capabilities |
 | :--- | :--- |
-| **Reverse Engineering (REA)** | On-demand REA runtime for JS bundle inspection, HAR traffic capture with redacted evidence paging, protocol-level HTTP replay, and sandboxed Python verification—turning findings into lifecycle-managed Markdown docs and runnable parameterized scripts. |
-| **Fingerprint Browser (Camoucat)** | Session-isolated Camoucat fingerprint browser instances with encrypted persistent browser profiles (cookies/StorageState), automatic exit-IP GeoIP/timezone fingerprint alignment, 1440×900 live noVNC preview, and bidirectional remote clipboard sync. |
-| **End-to-End Automation** | Unified streaming orchestration across OpenAI Chat, OpenAI Responses, Anthropic Messages, and Gemini Native (with reasoning-effort control), multi-turn plans, parameterized templates, permission/budget controls, 8 independent validation rules, delivery/replay/baseline comparison, and Markdown skill libraries. |
-| **CAPTCHA & Human-in-the-Loop** | Multi-tier fallback combining controlled iframe drivers, multimodal vision assistance, optional external solvers, live desktop takeover, and inline/mobile/Feishu interactive approval cards. |
-| **Proxy Pool & Test Mailboxes** | Multi-protocol proxy pool (`HTTP`/`HTTPS`/`SOCKS4`/`SOCKS4a`/`SOCKS5`/`SOCKS5h`) with health checks and 16 gateway slots; built-in Microsoft Graph, iCloud (IMAP / Hide My Email / iCloud Prime), and Cloudflare domain mailboxes with tag filters, per-site deduplication, and OTP/link extraction. |
-| **Isolation & Operations** | Air-gapped sandbox + System Watchdog (outbound secret redaction, inbound source isolation, opt-in action gate) + `0600` zero-plaintext vault (passwords, API keys, TOTP, bank cards) + encrypted backup/restore and zero-rebuild in-app hot updates. |
+| **Reverse Engineering (REA + Extended Analyzers)** | On-demand REA runtime plus architecture-aware extended toolchains (JDK, jadx-headless-mcp, Apktool; plus Ghidra & sandboxed Rizin on x64) for JS bundle & binary analysis, HAR traffic capture with redacted evidence paging, protocol-level HTTP replay, and sandboxed Python verification—turning findings into lifecycle-managed Markdown docs and runnable parameterized scripts. |
+| **Dual-Engine Fingerprint Browsers** | Session-isolated **Camoucat (Firefox)** and **Chrome 159 + Patchright** engines with global default switching and per-task overrides; Chrome defaults to Windows fingerprints (switchable to Linux/macOS) with dual browser-level CDP Worker UA/Client Hints alignment, isolated Win11 fonts, exit-IP-bound device seeds, and 88-country GeoIP normalization; borderless multi-tab noVNC stage with one-click takeover and bidirectional clipboard sync. |
+| **End-to-End Automation & Subagent Teams** | Unified streaming orchestration across OpenAI Chat, OpenAI Responses, Anthropic Messages, and Gemini Native (with per-turn composer reasoning-effort selector); built-in **Subagent Team Mode** for parallel offline analysis, staged tool mounting with Prompt Cache preservation, parameterized templates, permission/budget controls, 8 independent validation rules, delivery/replay/baseline comparison, and Markdown skill libraries. |
+| **CAPTCHA Decisioning & HITL** | Dedicated **TypeSafe System One (Jev)** and multimodal judge-model routing for CAPTCHA path selection and grid confidence scoring, paired with controlled iframe drivers, vision assistance, optional external solvers, one-click live takeover, and inline/mobile/Feishu approval cards. |
+| **Proxy Pool, Traffic Optimization & Mailboxes** | Multi-protocol proxy pool (`HTTP`/`HTTPS`/`SOCKS4`/`SOCKS4a`/`SOCKS5`/`SOCKS5h`) with Fake-IP chained forwarding and 16 gateway slots; built-in direct local egress for file downloads (with automatic proxy fallback on blocks), public CDN/custom domain split-tunneling, browser telemetry blocking, and live saved-traffic telemetry; Microsoft Graph, iCloud (IMAP / Hide My Email / iCloud Prime fixed pickup), and Cloudflare domain mailboxes with tag deduplication and OTP extraction. |
+| **Isolation, Themes & Operations** | Air-gapped sandbox + System Watchdog (outbound secret redaction, inbound source isolation, opt-in action gate) + `0600` zero-plaintext vault (passwords, API keys, TOTP, bank cards) + built-in light/dark themes & global font scaling + encrypted backup/restore and SSRF-hardened in-app hot updates. |
 
 ## Quick start
 
@@ -89,7 +89,7 @@ print("Administrator account created.")
 '
 ```
 
-In **Settings → Models → Add provider** (系统设置 → 模型配置 → 新增供应商), enter the base URL, API key, and model name. Choose the matching protocol and test the connection. The workbench supports OpenAI Chat, OpenAI Responses, Anthropic Messages, and Gemini Native. Both **Camoucat** (for browser tasks) and the **REA environment** (for JS bundle analysis, HAR inspection, and local environment reconstruction) can be installed on demand under **Settings → Version & environment** (系统设置 → 版本与环境); both are cached under `data/` so the runtime image stays slim without bundling a browser or Node.js.
+In **Settings → Models → Add provider** (系统设置 → 模型配置 → 新增供应商), enter the base URL, API key, and model name. Choose the matching protocol and test the connection. The workbench supports OpenAI Chat, OpenAI Responses, Anthropic Messages, Gemini Native, and the **TypeSafe (System One / Jev)** judge-model protocol for structured CAPTCHA decisioning. Both browser runtimes (**Camoucat (Firefox)** and **Chrome 159 + Patchright**) as well as the **REA runtime & extended reverse-engineering analyzers** can be installed on demand under **Settings → Version & environment** (系统设置 → 版本与环境); all are cached under `data/` so the runtime image stays slim without bundling browsers or heavy analysis toolchains.
 
 ### 3. Run your first task
 
@@ -113,12 +113,12 @@ Open **Review** (待审核) and check the title and body. Once you approve the p
 | Sources · 源码管理 | Browse archived source files and their run histories. |
 | Review · 待审核 | Inspect, edit, approve, or reject document and credential proposals. Approval checks the content hash. |
 | Mail · 邮箱管理 | Connect your own Microsoft Graph and iCloud test mailboxes and read verification notifications from inbox and junk folders. |
-| Settings · 系统设置 | Configure models and proxies, manage runtimes and updates, change your password, and review sign-in sessions. |
+| Settings · 系统设置 | Configure model routing (including judge models), proxy pools & traffic optimization, appearance themes & font scale, skills, dual browser & REA runtimes, Watchdog, audit logs, and account security. |
 
 ### From a goal to a reusable record
 
 1. Start in **Workbench**. Entering a known domain offers **View history → Choose reference**. The browser matches domains locally, without sending the draft as a search query. Save recurring requests as templates with placeholders such as {{version}}.
-2. **Task settings** controls permissions. Read-only analysis disables browser and network tools, scripts and vault access. The model still receives conversation context and selected content. Budget and validation settings are collapsed by default.
+2. Choose per-turn **reasoning effort** in the composer toolbar, and adjust policy, permissions, and per-task **browser engine / Chrome OS fingerprint** overrides in **Task settings**. Read-only analysis disables browser and network tools, scripts and vault access. The model still receives conversation context and selected content. Budget and validation settings are collapsed by default.
 3. After a turn, use **Archive & replay → Save as document**. Review the site, answer and steps and remove sensitive details before saving. Home groups documents, sources and credential counts by site, linking source tasks and titles mentioning the domain. Subdomains and ports remain distinct.
 4. **Step replay** plays retained events. **Reuse as draft** copies the original goal, step outline and recorded checks into a read-only draft. It does not copy tool arguments, permissions or browser state, or send anything automatically. **Advanced** contains local rechecks, comparisons and scheduled checks. File checks use current files. Review workspace files, artifacts and archive warnings before sharing a bundle.
 5. Managed documents are automatically suggested only while verified, current and not due for review.
@@ -189,7 +189,7 @@ flowchart LR
 | Setting or path | Purpose |
 | --- | --- |
 | `.env` | Bind address, console port, and internal service token. See [.env.example](.env.example) for additional settings. |
-| `data/` | Databases, encryption keys, persistent runtime caches (including `camoucat_cache` and `rea_env`, reused across image rebuilds), and task files. Before migrating, stop the services and back up this directory together with `.env`. Restrict access to the backup. |
+| `data/` | Databases, encryption keys, persistent runtime caches (including `camoucat_cache`, `chrome_cache`, and `rea_env`, reused across image rebuilds), and task files. Before migrating, stop the services and back up this directory together with `.env`. Restrict access to the backup. |
 | `data/sandbox_root/` | The workspace on the host, including `tmp`, `workspace`, and `artifacts`. |
 | `data/app_runtime/current` | Points to the active release after an in-app update. |
 
@@ -205,7 +205,7 @@ The quick start binds the console to `127.0.0.1:10000`. Running Compose directly
 | Start services again | `./start.sh` |
 | Check for updates, apply a release, or roll back | **Settings → Version & environment** (系统设置 → 版本与环境) |
 
-**Finish active tasks and resolve pending human interventions before updating.** The updater checks whether the release is compatible with the installed images, then reloads the sandbox, gateway, and console in sequence. If a rebuild is required (for example, when Docker dependencies or the Camoucat browser runtime change), check out the target release locally and run `docker compose up -d --build`. Existing local browser caches under `data/` are automatically migrated into `data/camoucat_cache` on startup; once verified ready, any leftover empty cache directory can be removed.
+**Finish active tasks and resolve pending human interventions before updating.** The updater checks whether the release is compatible with the installed images, then reloads the sandbox, gateway, and console in sequence. If a rebuild is required (for example, when `compose.yaml` or `docker/` dependencies change, such as `v1.9.0` adding Patchright, Windows fonts, and `chrome_cache` mounts), check out the target release locally and run `docker compose up -d --build`. Existing runtimes cached under `data/` (`camoucat_cache`, `chrome_cache`, and `rea_env`) are preserved and reused automatically.
 
 <details>
 <summary><strong>Why does the console still show the previous UI after a rebuild?</strong></summary>
@@ -234,12 +234,19 @@ python3 -m http.server 8000 --bind 127.0.0.1 --directory /tmp/jinghong-demo
 
 Open the [local demo](http://127.0.0.1:8000/). The [demo builder](tools/build_demo.py) clears the specified output directory, rebuilds the frontend with relative asset paths, and injects mock API responses and WebSocket events.
 
+Visual regression walks every view of the demo in headless Chromium across desktop/mobile viewports and light/dark themes, failing on console errors, 404s, blank pages, or horizontal overflow (install `playwright` and Chromium first):
+
+```bash
+python3 tools/ui_screenshot.py --out artifacts/ui-screenshots
+```
+
 The backend lives in [host/](host/), [gateway/](gateway/), and [sandbox/](sandbox/). In a Python virtual environment, run the same checks as [CI](.github/workflows/ci.yml).
 
 ```bash
-python -m pip install fastapi httpx pytest pytest-asyncio websockets ruff==0.8.4
+python -m pip install fastapi "httpx[socks]" pytest pytest-asyncio websockets "python-socks[asyncio]" ruff==0.8.4
 python -m pytest tests/ --ignore=tests/test_workbench_core.py -q
-ruff check host sandbox tests --select=F,E9
+ruff check host sandbox gateway tests --select=F,E9
+node --test tests/desktop-shortcuts.test.mjs
 ```
 
 [Issues](https://github.com/JamesZhaoY/jinghong/issues) and pull requests are welcome. For bug reports, include the application version, environment, steps to reproduce, and expected behavior. Remove credentials, account details, and session data from screenshots and logs before sharing them.
@@ -259,4 +266,4 @@ Join the **jinghong QQ Group** (`1109587710`) to share setup tips, feedback, and
 
 1. **Authorized and lawful use**: Use jinghong only on websites, APIs, and systems that you own or have explicit written authorization to test. You must comply with all applicable local and international laws, cybersecurity and privacy regulations, and target service terms (ToS). Unauthorized access, malicious scraping, bulk abuse, circumvention of security or anti-abuse controls, or any infringement of third-party rights is strictly prohibited.
 2. **No warranty and user responsibility**: This software is provided "AS IS", without warranty of any kind, express or implied, including but not limited to merchantability, fitness for a particular purpose, or non-infringement. AI-generated outputs and automated actions may make mistakes or cause unintended side effects; always review changes manually before approving external writes, credential actions, or production operations, and safeguard your `.env`, encryption keys, and `data/` directory. You assume sole responsibility for all actions and outcomes—the authors and contributors accept no liability for any direct or indirect damages, account restrictions, data loss, or legal consequences arising from the use or misuse of this project.
-3. **Open-source license and third-party components**: jinghong is released under the [MIT License](LICENSE). This project does not supply model API keys, proxy nodes, or email accounts; any integrated or on-demand third-party components (such as Camoucat and REA) remain subject to their respective licenses and terms.
+3. **Open-source license and third-party components**: jinghong is released under the [MIT License](LICENSE). This project does not supply model API keys, proxy nodes, or email accounts; any integrated or on-demand third-party components (such as Camoucat, Chrome for Testing / Patchright, and REA) remain subject to their respective licenses and terms.
