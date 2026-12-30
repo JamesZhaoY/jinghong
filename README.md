@@ -40,6 +40,16 @@
 > [!TIP]
 > 想先看看界面？[在线演示](https://jameszhaoy.github.io/jinghong/)使用与正式版相同的 React 源码，配有模拟数据和事件回放。浏览演示无需安装 Docker 或配置模型密钥。
 
+## 赞助支持
+
+<a href="https://proxylane.dev/go/jinghong" target="_blank" rel="noopener noreferrer">
+  <img src="assets/sponsors/proxylane.png" alt="ProxyLane · 98.7% 低风险住宅 IP，专享 7 折优惠码 JINGHONG30" width="100%" />
+</a>
+
+**[ProxyLane](https://proxylane.dev/go/jinghong)** · 优惠码：**`JINGHONG30`**（住宅 / 移动 / 原生 ISP 均享 7 折，每账号限用一次，不含试用包）
+
+ProxyLane · 98.7% 低风险住宅 IP（Scamalytics 评级），覆盖 195 国，支持按国家/城市/ISP 定位与最长 72 小时粘性会话，另有原生静态 ISP（不限流量）与 4G/5G 移动代理，HTTP(S) / SOCKS5 直连 jinghong 代理池。付费流量永不过期，中文界面，支持 USDT / 银行卡 / PayPal。使用优惠码 `JINGHONG30` 享 7 折。
+
 ## 核心能力
 
 | 模块 | 能力说明 |

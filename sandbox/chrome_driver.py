@@ -60,7 +60,7 @@ DEFAULT_CHROME_OS = "windows"
 CHROME_OS_VALUES = ("windows", "linux", "macos")
 _DESKTOP_HARDWARE_CONCURRENCY_POOL = (4, 8, 8, 12, 16)
 _CHROME_TMP_PREFIX = "jh-chrome-"
-_CHROME_ORPHAN_MARKERS = ("--user-data-dir=/tmp/jh-chrome-", "chrome-linux")
+_CHROME_ORPHAN_MARKERS = ("--user-data-dir=/tmp/jh-chrome-", "/google-chrome/chrome")
 _CLEAN_FONT_DIR_LOCK = threading.Lock()
 _FONT_EXTS = (".ttf", ".otf", ".ttc", ".otc")
 _INTERNAL_TARGET_URL_PREFIXES = ("chrome-extension://", "chrome://", "devtools://")
@@ -106,22 +106,22 @@ def get_chrome_runtime_info() -> dict[str, Any]:
             data = json.loads(active_file.read_text(encoding="utf-8"))
             binary_rel = str(data.get("binary_rel") or "").strip()
             candidate = (cache_root / binary_rel).resolve()
-            if binary_rel and str(candidate).startswith(str(cache_root.resolve()) + os.sep) and candidate.is_file():
-                folder = candidate.parent.name
-                if folder in ("chrome-linux-arm64", "chrome-linux64") and data.get("kernel") != "moltskin":
-                    resolved = str(candidate)
-                    version = str(data.get("version") or "")
+            if (
+                binary_rel
+                and str(candidate).startswith(str(cache_root.resolve()) + os.sep)
+                and candidate.is_file()
+                and candidate.parent.name == "google-chrome"
+            ):
+                resolved = str(candidate)
+                version = str(data.get("version") or "")
         except Exception:
             pass
     if not resolved and (cache_root / "chrome").is_dir():
-        candidates: list[Path] = []
-        for pattern in ("chrome-*/chrome-linux-arm64/chrome", "chrome-*/chrome-linux64/chrome"):
-            candidates.extend(sorted((cache_root / "chrome").glob(pattern), reverse=True))
-        for candidate in candidates:
+        for candidate in sorted((cache_root / "chrome").glob("*/google-chrome/chrome"), reverse=True):
             if candidate.is_file():
                 resolved = str(candidate.resolve())
-                m = re.match(r"^(?:chrome-)?(\d+\.\d+\.\d+\.\d+)", candidate.parent.parent.name)
-                version = m.group(1) if m else candidate.parent.parent.name
+                m = re.match(r"^(\d+\.\d+\.\d+\.\d+)", candidate.parent.parent.name)
+                version = m.group(1) if m else candidate.parent.parent.name.split("-")[0]
                 break
     return {
         "installed": bool(resolved),
@@ -129,6 +129,7 @@ def get_chrome_runtime_info() -> dict[str, Any]:
         "version": version,
         "engine": CHROME_ENGINE,
         "driver": "patchright",
+        "distribution": "google-chrome-stable",
     }
 
 
@@ -1577,7 +1578,7 @@ class ChromeManager(CamoucatManager):
                     launch_args.extend(["--disable-webgl", "--disable-webgl2"])
                 else:
                     # Chrome 137+ disables SwiftShader fallback by default; restore WebGL/WebGL2 in GPU-less sandbox.
-                    # On ARM64 official Chrome for Testing, ANGLE defaults to GLX/Vulkan probe that fails without
+                    # On ARM64 Linux Google Chrome, ANGLE defaults to GLX/Vulkan probe that fails without
                     # a libGL device; pinning ANGLE->SwiftShader Vulkan keeps WebGL1/2 available and consistent.
                     launch_args.extend(["--enable-unsafe-swiftshader", "--use-gl=angle", "--use-angle=swiftshader"])
                 block_webrtc = bool(fp.get("block_webrtc", bool(proxy_url)))
@@ -1632,12 +1633,11 @@ class ChromeManager(CamoucatManager):
                     "executable_path": rt["path"],
                     "headless": False,
                     "args": launch_args,
-                    # Keep native Finch field trials and native Blink AutomationControlled handling
-                    # (Patchright's overrides trigger DataDome cross-check rules such as `745869`).
+                    # Keep native Finch field trials while hiding automation banner; keep Patchright's
+                    # `--disable-blink-features=AutomationControlled` active so `navigator.webdriver === false`.
                     "ignore_default_args": [
                         "--enable-automation",
                         "--disable-field-trial-config",
-                        "--disable-blink-features=AutomationControlled",
                     ],
                     "timezone_id": timezone_id,
                     "ignore_https_errors": True,
@@ -1697,7 +1697,12 @@ class ChromeManager(CamoucatManager):
                 self._collector.attach(self._context)
 
                 eff_direct_egress = str(direct_egress_url or "").strip() if proxy_url else ""
-                if block_heavy_media or block_trackers or eff_direct_egress:
+                # Only register Playwright context.route (CDP Fetch.enable + Network.setCacheDisabled)
+                # when strictly necessary inside Chromium:
+                # - block_heavy_media needs resource_type inspection ("media"/"font").
+                # - When proxy_url is set, tracker domain blocking is enforced at proxy-gateway so
+                #   Chrome keeps its native HTTP cache and never injects Cache-Control/Pragma: no-cache.
+                if block_heavy_media or (block_trackers and not proxy_url):
                     await self._install_resource_filter(
                         self._context,
                         block_heavy_media=block_heavy_media,

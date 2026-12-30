@@ -82,6 +82,7 @@ class WatchdogContextMixin:
             if len(run.watchdog_runtime_secrets) > 256:
                 oldest = next(iter(run.watchdog_runtime_secrets))
                 run.watchdog_runtime_secrets.pop(oldest, None)
+        registered_any = bool(extracted)
         if tool_name == "mail_lease_address" and isinstance(result, dict):
             email = str(result.get("email") or "").strip()
             raw_sk = str(result.get("site_key") or targs.get("site_key") or "").strip()
@@ -97,20 +98,109 @@ class WatchdogContextMixin:
                     source="mail_lease",
                     bound_origin=bound_origin,
                 )
-        elif tool_name == "mail_wait_verification" and isinstance(result, dict):
+                registered_any = True
+        elif tool_name == "mail_list_accounts" and isinstance(result, dict):
+            raw_accounts = result.get("accounts")
+            if isinstance(raw_accounts, list):
+                for item in raw_accounts:
+                    if not isinstance(item, dict):
+                        continue
+                    email = str(item.get("email") or "").strip()
+                    if email and "@" in email:
+                        run.watchdog_scope.register_restorable(
+                            "EMAIL",
+                            email,
+                            kind="email",
+                            source_trust="trusted_operator",
+                            source="mail_list",
+                        )
+                        registered_any = True
+        elif tool_name == "mail_list_site_usages" and isinstance(result, dict):
+            raw_usages = result.get("usages")
+            if isinstance(raw_usages, list):
+                for item in raw_usages:
+                    if not isinstance(item, dict):
+                        continue
+                    email = str(item.get("email") or "").strip()
+                    if email and "@" in email:
+                        run.watchdog_scope.register_restorable(
+                            "EMAIL",
+                            email,
+                            kind="email",
+                            source_trust="trusted_operator",
+                            source="mail_list",
+                        )
+                        registered_any = True
+        elif tool_name in ("mail_wait_verification", "mail_read_messages") and isinstance(result, dict):
             target_email = str(result.get("email") or targs.get("email") or "").strip().lower()
             bound_origin = run.leased_email_sites.get(target_email, "")
-            for label, val in extracted:
-                if label == "mail_code":
-                    run.watchdog_scope.register_restorable(
-                        "OTP",
-                        val,
-                        kind="otp",
-                        source_trust="trusted_operator",
-                        source="mail_code",
-                        bound_origin=bound_origin,
+            if target_email and "@" in target_email:
+                run.watchdog_scope.register_restorable(
+                    "EMAIL",
+                    target_email,
+                    kind="email",
+                    source_trust="trusted_operator",
+                    source="mail_lease" if bound_origin else "mail_list",
+                    bound_origin=bound_origin,
+                )
+                registered_any = True
+            artifacts = self.watchdog.extract_mail_runtime_artifacts(tool_name, result)
+            for code in artifacts.get("codes") or []:
+                run.watchdog_scope.register_restorable(
+                    "OTP",
+                    code,
+                    kind="otp",
+                    source_trust="trusted_operator",
+                    source="mail_code",
+                    bound_origin=bound_origin,
+                )
+                registered_any = True
+            if artifacts.get("links"):
+                infra_vals = {
+                    val
+                    for lbl, val in self.watchdog.collect_known_secrets()
+                    if val
+                    and str(lbl or "").startswith(
+                        ("provider:", "proxy:", "notification:", "yescaptcha:", "icloud_prime:")
                     )
-        if extracted:
+                }
+                for link_info in artifacts["links"]:
+                    link_origin = str(link_info.get("origin") or "").strip()
+                    if not link_origin:
+                        continue
+                    for tok in link_info.get("tokens") or []:
+                        if tok in infra_vals:
+                            continue
+                        run.watchdog_scope.register_restorable(
+                            "TOKEN",
+                            tok,
+                            kind="mail_token",
+                            source_trust="trusted_operator",
+                            source="mail_token",
+                            bound_origin=link_origin,
+                        )
+                        registered_any = True
+                    for em in link_info.get("emails") or []:
+                        run.watchdog_scope.register_restorable(
+                            "EMAIL",
+                            em,
+                            kind="email",
+                            source_trust="trusted_operator",
+                            source="mail_link",
+                            bound_origin=link_origin,
+                        )
+                        registered_any = True
+                    for c_val in link_info.get("codes") or []:
+                        run.watchdog_scope.register_restorable(
+                            "OTP",
+                            c_val,
+                            kind="otp",
+                            source_trust="trusted_operator",
+                            source="mail_code",
+                            bound_origin=link_origin,
+                        )
+                        registered_any = True
+        if registered_any:
             self._prepare_watchdog_scope(run)
 
     def _update_watchdog_page_context(

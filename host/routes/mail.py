@@ -49,6 +49,10 @@ def build_mail_router(ctx: AppContext) -> APIRouter:
         tag_id: str = "",
         tag_ids: str = "",
         exclude_tag_ids: str = "",
+        site_key: str = "",
+        unused_for_site: str = "",
+        usage_status: str = "",
+        purpose: str = "",
     ) -> dict[str, Any]:
         inc_list = [x.strip() for x in f"{tag_id},{tag_ids}".split(",") if x.strip()]
         exc_list = [x.strip() for x in exclude_tag_ids.split(",") if x.strip()]
@@ -61,6 +65,10 @@ def build_mail_router(ctx: AppContext) -> APIRouter:
                 offset=offset,
                 tag_ids=inc_list or None,
                 exclude_tag_ids=exc_list or None,
+                site_key=site_key,
+                unused_for_site=unused_for_site,
+                usage_status=usage_status,
+                purpose=purpose,
             )
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc

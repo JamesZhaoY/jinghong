@@ -9,7 +9,7 @@ import time
 import urllib.parse
 from typing import Any
 
-from .detectors import InboundFinding, secret_digest
+from .detectors import InboundFinding, detect_secrets, secret_digest
 from .inbound import isolate_uploaded_attachment_text, normalize_and_isolate_external_content
 from .ledger import WatchdogLedger
 from .outbound import (
@@ -31,6 +31,24 @@ _PROXY_AUTH_RE = re.compile(r"//([^:/\s]+):([^@/\s]+)@")
 _SENSITIVE_COOKIE_NAME_RE = re.compile(
     r"(?i)(?:session|sess|sid|token|auth|jwt|csrf|xsrf|access|refresh|id_token)"
 )
+_MAIL_LINK_QUERY_KEYS = (
+    "token",
+    "code",
+    "oob",
+    "sig",
+    "signature",
+    "key",
+    "auth",
+    "secret",
+    "magic",
+    "ticket",
+    "verify",
+    "otp",
+    "nonce",
+    "hash",
+    "jwt",
+)
+_HTTP_URL_SCAN_RE = re.compile(r"https?://[^\s<>\"')\]]+", re.IGNORECASE)
 _NO_STAT_KEY = ()
 
 
@@ -310,26 +328,170 @@ class SystemWatchdog:
         return out
 
     @staticmethod
-    def extract_runtime_secrets_from_tool_result(tool_name: str, result: Any) -> list[tuple[str, str]]:
+    def _extract_mail_link_secrets(raw_url: str) -> tuple[str, list[str], list[str]]:
+        """Extract `(origin, token_values, email_values)` that Watchdog may redact in a mail link."""
+        clean = str(raw_url or "").strip()
+        if not clean or "://" not in clean:
+            return "", [], []
+        try:
+            parsed = urllib.parse.urlsplit(clean)
+        except ValueError:
+            return "", [], []
+        scheme = (parsed.scheme or "").lower()
+        if scheme not in ("http", "https") or not parsed.netloc:
+            return "", [], []
+        origin = f"{scheme}://{parsed.netloc.lower()}"
+
+        tokens: list[str] = []
+        emails: list[str] = []
+        seen_tok: set[str] = set()
+        seen_em: set[str] = set()
+
+        def _add_tok(val: str) -> None:
+            s = str(val or "").strip()
+            if len(s) >= 4 and s not in seen_tok:
+                seen_tok.add(s)
+                tokens.append(s)
+
+        def _add_em(val: str) -> None:
+            s = str(val or "").strip()
+            if s and s not in seen_em:
+                seen_em.add(s)
+                emails.append(s)
+
+        # 1. Capture every exact span that Watchdog's structural/PII detectors would redact from raw_url
+        #    (covers JWTs in path/query/fragment, query secrets, Firebase apiKey, embedded emails, etc.).
+        for finding in detect_secrets(clean, redact_pii=True):
+            val = str(finding.value or "").strip()
+            if not val:
+                continue
+            if finding.placeholder_prefix == "EMAIL":
+                _add_em(val)
+                for enc in (urllib.parse.quote(val, safe=""), urllib.parse.quote_plus(val)):
+                    if enc != val and enc in clean:
+                        _add_em(enc)
+            else:
+                _add_tok(val)
+
+        # 2. Capture both raw and URL-decoded query/fragment auth parameters (e.g. ?code=..., ?oobCode=...).
+        for seg in (parsed.query, parsed.fragment):
+            if not seg or "=" not in seg:
+                continue
+            for pair in seg.split("&"):
+                if "=" not in pair:
+                    continue
+                raw_k, raw_v = pair.split("=", 1)
+                low_k = urllib.parse.unquote_plus(raw_k).strip().lower()
+                dec_v = urllib.parse.unquote_plus(raw_v).strip()
+                raw_v_clean = raw_v.strip()
+                if "email" in low_k or ("@" in dec_v and "." in dec_v):
+                    if "@" in dec_v and "." in dec_v:
+                        _add_em(dec_v)
+                        if raw_v_clean and raw_v_clean != dec_v:
+                            _add_em(raw_v_clean)
+                elif any(t in low_k for t in _MAIL_LINK_QUERY_KEYS):
+                    if len(raw_v_clean) >= 6:
+                        _add_tok(raw_v_clean)
+                    if len(dec_v) >= 6:
+                        _add_tok(dec_v)
+
+        return origin, tokens, emails
+
+    @classmethod
+    def extract_mail_runtime_artifacts(cls, tool_name: str, result: Any) -> dict[str, Any]:
+        """Extract structured OTP codes and origin-bound verification/magic links from mail tool results."""
+        out: dict[str, Any] = {"codes": [], "links": []}
+        if tool_name not in ("mail_wait_verification", "mail_read_messages") or not isinstance(result, dict):
+            return out
+
+        msg_dicts: list[dict[str, Any]] = [result]
+        single_msg = result.get("message")
+        if isinstance(single_msg, dict):
+            msg_dicts.append(single_msg)
+        many_msgs = result.get("messages")
+        if isinstance(many_msgs, list):
+            for item in many_msgs:
+                if isinstance(item, dict):
+                    msg_dicts.append(item)
+
+        seen_codes: set[str] = set()
+        seen_urls: set[str] = set()
+        raw_urls: list[str] = []
+
+        def _add_code(raw_val: Any) -> None:
+            val = str(raw_val or "").strip()
+            if len(val) >= 4 and val not in seen_codes:
+                seen_codes.add(val)
+                out["codes"].append(val)
+
+        def _collect_url(raw_val: Any) -> None:
+            u = str(raw_val or "").strip()
+            if not u or u in seen_urls or "://" not in u:
+                return
+            seen_urls.add(u)
+            raw_urls.append(u)
+
+        for m in msg_dicts:
+            for k in ("primary_code", "code", "verification_code", "otp"):
+                _add_code(m.get(k))
+            raw_codes = m.get("otp_codes")
+            if isinstance(raw_codes, list):
+                for c in raw_codes:
+                    _add_code(c)
+            for k in ("primary_link", "link", "verification_link", "url"):
+                _collect_url(m.get(k))
+            raw_links = m.get("verification_links")
+            if isinstance(raw_links, list):
+                for lnk in raw_links:
+                    _collect_url(lnk)
+            for body_key in ("sanitized_body", "sanitized_preview"):
+                body_txt = m.get(body_key)
+                if isinstance(body_txt, str) and "://" in body_txt:
+                    for found_u in _HTTP_URL_SCAN_RE.findall(body_txt):
+                        _collect_url(found_u.rstrip(".,;:'\"!)"))
+
+        for u in raw_urls:
+            origin, tokens, emails = cls._extract_mail_link_secrets(u)
+            if not origin:
+                continue
+            matched_codes: list[str] = []
+            for c in out["codes"]:
+                if c in u or urllib.parse.quote(c, safe="") in u:
+                    matched_codes.append(c)
+            if tokens or emails or matched_codes:
+                out["links"].append(
+                    {
+                        "url": u,
+                        "origin": origin,
+                        "tokens": tokens,
+                        "emails": emails,
+                        "codes": matched_codes,
+                    }
+                )
+
+        return out
+
+    @classmethod
+    def extract_runtime_secrets_from_tool_result(cls, tool_name: str, result: Any) -> list[tuple[str, str]]:
         """Extract transient in-memory tokens/cookies/OTPs from tool outputs for exact matching."""
         found: list[tuple[str, str]] = []
         if not isinstance(result, dict):
             return found
 
-        if tool_name == "mail_wait_verification":
-            for k in ("code", "verification_code", "otp"):
-                val = str(result.get(k) or "").strip()
-                if len(val) >= 4:
-                    found.append(("mail_code", val))
-            for k in ("link", "verification_link", "url"):
-                raw = str(result.get(k) or "").strip()
-                if raw and "?" in raw:
-                    parsed = urllib.parse.urlsplit(raw)
-                    for qk, qvals in urllib.parse.parse_qs(parsed.query).items():
-                        if any(t in qk.lower() for t in ("token", "code", "oob", "sig", "key", "auth")):
-                            for qv in qvals:
-                                if len(qv) >= 6:
-                                    found.append(("mail_token", qv))
+        if tool_name in ("mail_wait_verification", "mail_read_messages"):
+            artifacts = cls.extract_mail_runtime_artifacts(tool_name, result)
+            seen_pairs: set[tuple[str, str]] = set()
+            for code in artifacts["codes"]:
+                pair = ("mail_code", code)
+                if pair not in seen_pairs:
+                    seen_pairs.add(pair)
+                    found.append(pair)
+            for link_info in artifacts["links"]:
+                for tok in link_info["tokens"]:
+                    pair = ("mail_token", tok)
+                    if pair not in seen_pairs:
+                        seen_pairs.add(pair)
+                        found.append(pair)
 
         elif tool_name in ("protocol_http_request", "browser_search_network"):
             headers = result.get("headers") or result.get("response_headers")

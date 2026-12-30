@@ -1,7 +1,7 @@
 import { tr } from "@/i18n";
 import { create } from "zustand";
 import { del, post } from "@/lib/api";
-import type { AttachmentRef } from "@/stores/attachments";
+import type { AttachmentRef, AttachmentRefKind } from "@/stores/attachments";
 import { useEvents, type RunSlice } from "@/stores/events";
 import { onRunRemoved, useRuns } from "@/stores/runs";
 import { toast } from "@/stores/toast";
@@ -15,7 +15,7 @@ export interface QueuedMessage {
   providerId: string;
   reasoningEffort?: string;
   folderId: string;
-  referenceTargets: Array<{ id: string; kind: "vault" | "document" }>;
+  referenceTargets: Array<{ id: string; kind: AttachmentRefKind }>;
   attachmentIds: string[];
   references?: AttachmentRef[];
   attachments?: ChatAttachment[];
@@ -45,19 +45,23 @@ function saveBusyMode(mode: BusySendMode) {
   }
 }
 
+function isRefKind(val: unknown): val is AttachmentRefKind {
+  return val === "vault" || val === "document" || val === "mail" || val === "mail_tag";
+}
+
 export function sanitizeQueuedMessage(raw: unknown): QueuedMessage | null {
   if (!raw || typeof raw !== "object") return null;
   const r = raw as Record<string, unknown>;
   const id = typeof r.id === "string" ? r.id.trim() : "";
   const prompt = typeof r.prompt === "string" ? r.prompt : "";
   if (!id) return null;
-  const referenceTargets: Array<{ id: string; kind: "vault" | "document" }> = [];
+  const referenceTargets: Array<{ id: string; kind: AttachmentRefKind }> = [];
   if (Array.isArray(r.referenceTargets)) {
     for (const item of r.referenceTargets) {
       if (!item || typeof item !== "object") continue;
       const obj = item as Record<string, unknown>;
       const refId = typeof obj.id === "string" ? obj.id.trim() : "";
-      const kind = obj.kind === "vault" || obj.kind === "document" ? obj.kind : null;
+      const kind = isRefKind(obj.kind) ? obj.kind : null;
       if (refId && kind) referenceTargets.push({ id: refId, kind });
     }
   }
@@ -74,7 +78,7 @@ export function sanitizeQueuedMessage(raw: unknown): QueuedMessage | null {
       if (!item || typeof item !== "object") continue;
       const obj = item as Record<string, unknown>;
       const refId = typeof obj.id === "string" ? obj.id.trim() : "";
-      const kind = obj.kind === "vault" || obj.kind === "document" ? obj.kind : null;
+      const kind = isRefKind(obj.kind) ? obj.kind : null;
       if (!refId || !kind) continue;
       references.push({
         id: refId,

@@ -1,4 +1,4 @@
-"""Docker Sandbox & Gateway Lifecycle Manager + GhostProxies Dynamic Session Coordinator."""
+"""Docker Sandbox and gateway lifecycle manager."""
 
 from __future__ import annotations
 
@@ -66,22 +66,6 @@ class _TimeoutBoundGatewayClient:
 
     def __getattr__(self, name: str) -> Any:
         return getattr(self._client, name)
-
-GHOSTPROXIES_GATEWAY_HOST = "gate.ghostproxies.net"
-GHOSTPROXIES_SOCKS_PORT = 1080
-GHOSTPROXIES_STATS_URL = "https://ghostproxies.net/api/stats"
-
-
-def build_ghostproxies_socks5h_url(gp_key: str, region: str = "any", session_id: str = "") -> str:
-    """Build sticky or rotating GhostProxies SOCKS5h URL (`socks5h://res-<region>[-sid-<id>]:<key>@gate.ghostproxies.net:1080`)."""
-    reg = (region or "any").strip().lower().replace("res-", "")
-    username = f"res-{reg}"
-    if session_id:
-        clean_sid = "".join(ch for ch in session_id if ch.isalnum())[:16]
-        if clean_sid:
-            username = f"{username}-sid-{clean_sid}"
-    return f"socks5h://{username}:{gp_key.strip()}@{GHOSTPROXIES_GATEWAY_HOST}:{GHOSTPROXIES_SOCKS_PORT}"
-
 
 class DockerSandboxManager:
     """Communicates with `proxy-gateway` (either `http://proxy-gateway:10001` in Docker or `127.0.0.1:10001`)."""
@@ -399,7 +383,7 @@ class DockerSandboxManager:
             timeout=timeout,
         )
 
-    # --- GhostProxies Verification & Slot Allocation ---
+    # --- Proxy verification and slot allocation ---
     async def check_proxy_entry(self, proxy_id: str, slot_id: int | None = None) -> dict[str, Any]:
         if slot_id is not None:
             return await self._check_on_slot(proxy_id, slot_id)
@@ -411,46 +395,19 @@ class DockerSandboxManager:
         finally:
             self._reserved_slots.discard(slots[0])
 
-    async def _fetch_ghostproxies_stats(self, secret: str) -> tuple[float | None, str]:
-        quota_gb: float | None = None
-        plan_name = ""
-        try:
-            async with self._acquire_external_http_client(12.0) as client:
-                r = await client.get(
-                    GHOSTPROXIES_STATS_URL,
-                    headers={"Authorization": f"Bearer {secret}", "X-API-Key": secret},
-                )
-                if r.status_code == 200:
-                    st = r.json()
-                    plan_name = str(st.get("plan") or st.get("tier") or "free")
-                    rem = st.get("remaining_gb") or st.get("remainingGb")
-                    if rem is None and st.get("limit_bytes") is not None:
-                        used = float(st.get("used_bytes") or 0)
-                        rem = max(0.0, (float(st["limit_bytes"]) - used) / (1024**3))
-                    if rem is not None:
-                        quota_gb = round(float(rem), 4)
-        except Exception:
-            pass
-        return quota_gb, plan_name
-
     async def _check_on_slot(self, proxy_id: str, slot_id: int) -> dict[str, Any]:
-        """Validate a GhostProxies `gp_*` key (`/api/stats` + `:1080` SOCKS5h exit IP) or custom proxy URL."""
+        """Validate a custom proxy URL through a temporary gateway slot."""
         entry, secret = self.store.get_proxy_secret(proxy_id)
         if not entry or not secret:
             raise KeyError(f"Proxy entry not found: {proxy_id}")
-
-        upstream_url = (
-            build_ghostproxies_socks5h_url(secret, region=entry["region_default"], session_id=uuid.uuid4().hex[:8])
-            if entry["kind"] == "ghostproxies_key"
-            else secret
-        )
+        upstream_url = secret
         # Convert host localhost proxy references (e.g. 127.0.0.1:7897 Clash) so container gateway can reach host
         upstream_for_container = to_container_proxy_url(upstream_url)
         settings = self.store.get_settings()
         via_mode = str(settings.get("proxy_chain_mode") or "auto")
         via_url = to_container_proxy_url(str(settings.get("proxy_chain_url") or ""))
         config_body = {
-            "mode": "ghostproxies" if entry["kind"] == "ghostproxies_key" else "custom_proxy",
+            "mode": "custom_proxy",
             "upstream_url": upstream_for_container,
             "via_proxy_mode": via_mode,
             "via_proxy_url": via_url,
@@ -502,26 +459,16 @@ class DockerSandboxManager:
                 with contextlib.suppress(Exception):
                     await self.gateway_request("POST", f"slots/{slot_id}/release", timeout=5.0)
 
-        # Run GhostProxies /api/stats concurrently with the gateway tunnel probe.
-        stats_task = (
-            asyncio.create_task(self._fetch_ghostproxies_stats(secret))
-            if entry["kind"] == "ghostproxies_key"
-            else None
-        )
-        quota_gb: float | None = None
-        plan_name = ""
         try:
             probe_res = await _probe_via_gateway()
-            if stats_task is not None:
-                quota_gb, plan_name = await stats_task
             geo = probe_res.get("geo_profile", {})
             slot_meta = probe_res.get("slot") or {}
             warning = "geo_unavailable" if geo.get("geo_available") is False else ""
             self.store.update_proxy_health(
                 proxy_id,
                 status="active",
-                quota_remaining_gb=quota_gb,
-                plan_name=plan_name,
+                quota_remaining_gb=None,
+                plan_name="",
                 last_exit_ip=geo.get("ip", ""),
                 last_country=geo.get("country_code", ""),
                 last_latency_ms=geo.get("latency_ms"),
@@ -530,17 +477,14 @@ class DockerSandboxManager:
             return {
                 "ok": True,
                 "geo_profile": geo,
-                "quota_remaining_gb": quota_gb,
-                "plan": plan_name,
+                "quota_remaining_gb": None,
+                "plan": "",
                 "warning": warning,
                 "latency_ms": geo.get("latency_ms"),
                 "chained": bool(slot_meta.get("chained")),
                 "masked_via_proxy": str(slot_meta.get("masked_via_proxy") or ""),
             }
         except (RuntimeError, httpx.HTTPError, TimeoutError) as exc:
-            if stats_task is not None:
-                with contextlib.suppress(Exception):
-                    quota_gb, plan_name = await stats_task
             code = str(exc).rsplit(": ", 1)[-1]
             allowed = {
                 "dns_failed", "timeout", "auth_required", "handshake_closed", "connection_refused",
@@ -552,14 +496,9 @@ class DockerSandboxManager:
                 code = "timeout"
             if code not in allowed:
                 code = "probe_failed"
-            self.store.update_proxy_health(proxy_id, status="error", quota_remaining_gb=quota_gb,
-                                           plan_name=plan_name, last_error=code)
-            return {"ok": False, "error": code, "quota_remaining_gb": quota_gb}
-        finally:
-            if stats_task is not None and not stats_task.done():
-                stats_task.cancel()
-                with contextlib.suppress(BaseException):
-                    await stats_task
+            self.store.update_proxy_health(proxy_id, status="error", quota_remaining_gb=None,
+                                           plan_name="", last_error=code)
+            return {"ok": False, "error": code, "quota_remaining_gb": None}
 
     async def allocate_working_slot(
         self,
@@ -588,12 +527,8 @@ class DockerSandboxManager:
             )
 
         if entry and secret:
-            mode = "ghostproxies" if entry["kind"] == "ghostproxies_key" else "custom_proxy"
-            raw_upstream = (
-                build_ghostproxies_socks5h_url(secret, region=reg, session_id=sid)
-                if mode == "ghostproxies"
-                else secret
-            )
+            mode = "custom_proxy"
+            raw_upstream = secret
             upstream_url = to_container_proxy_url(raw_upstream)
             via_mode = str(settings.get("proxy_chain_mode") or "auto")
             via_url = to_container_proxy_url(str(settings.get("proxy_chain_url") or ""))

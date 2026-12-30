@@ -71,7 +71,13 @@ from .cf_temp_email import (
     normalize_domain_name,
     parse_cf_timestamp,
 )
-from .mail_site_usage import MailSiteUsageConflictError, normalize_purpose, normalize_site_key, try_parse_legacy_scope_to_site_key
+from .mail_site_usage import (
+    MailSiteUsageConflictError,
+    normalize_purpose,
+    normalize_site_key,
+    normalize_usage_status,
+    try_parse_legacy_scope_to_site_key,
+)
 from .state_db import (
     DEFAULT_ICLOUD_PRIME_URL,
     HostStateStore,
@@ -1028,10 +1034,18 @@ class MaildeskScopedGateway:
         offset: int = 0,
         tag_ids: list[str] | None = None,
         exclude_tag_ids: list[str] | None = None,
+        site_key: str = "",
+        unused_for_site: str = "",
+        usage_status: str = "",
+        purpose: str = "",
     ) -> dict[str, Any]:
         q = search.strip().lower()
         src_filter = source.strip().lower()
         st_filter = status.strip().lower()
+        sk_filter = site_key.strip()
+        unused_sk_filter = unused_for_site.strip()
+        usage_st_filter = usage_status.strip().lower()
+        purpose_filter = purpose.strip().lower()
         clauses: list[str] = []
         params: list[Any] = []
         if q:
@@ -1052,6 +1066,38 @@ class MaildeskScopedGateway:
         elif st_filter:
             clauses.append("LOWER(a.status) = ?")
             params.append(st_filter)
+
+        if sk_filter or usage_st_filter:
+            sub_clauses: list[str] = ["mu.email = a.email"]
+            sub_params: list[Any] = []
+            if sk_filter:
+                try:
+                    sub_clauses.append("mu.site_key = ?")
+                    sub_params.append(normalize_site_key(sk_filter))
+                except ValueError:
+                    sub_clauses.append("mu.site_key LIKE ?")
+                    sub_params.append(f"%{sk_filter.lower()}%")
+            if purpose_filter and purpose_filter != "any":
+                sub_clauses.append("mu.purpose = ?")
+                sub_params.append(normalize_purpose(purpose_filter))
+            if usage_st_filter:
+                if usage_st_filter == "active":
+                    sub_clauses.append("mu.status IN ('reserved', 'registered', 'unknown')")
+                else:
+                    sub_clauses.append("mu.status = ?")
+                    sub_params.append(normalize_usage_status(usage_st_filter))
+            clauses.append(f"EXISTS (SELECT 1 FROM mail_site_usages mu WHERE {' AND '.join(sub_clauses)})")
+            params.extend(sub_params)
+
+        if unused_sk_filter:
+            norm_unused = normalize_site_key(unused_sk_filter)
+            sub_clauses = ["xu.email = a.email", "xu.site_key = ?", "xu.status IN ('reserved', 'registered', 'unknown')"]
+            sub_params = [norm_unused]
+            if purpose_filter != "any":
+                sub_clauses.append("xu.purpose = ?")
+                sub_params.append(normalize_purpose(purpose_filter or "register"))
+            clauses.append(f"NOT EXISTS (SELECT 1 FROM mail_site_usages xu WHERE {' AND '.join(sub_clauses)})")
+            params.extend(sub_params)
 
         with self.store._lock, self.store._connect() as conn:
             resolved_inc = self.store.resolve_mail_tag_ids(tag_ids, conn=conn) if tag_ids else []

@@ -94,6 +94,7 @@ from .orchestrator_prompt import (
 )
 from .orchestrator_tool_schema import (
     BROWSER_DETAIL_TOOL_NAMES,
+    MAIL_DETAIL_TOOL_NAMES,
     REA_DETAIL_TOOL_NAMES,
     VAULT_EXT_TOOL_NAMES,
     get_workbench_tools_schema,
@@ -158,6 +159,11 @@ _REA_STAGE_INTENT_RE = re.compile(
 _VAULT_EXT_INTENT_RE = re.compile(
     r"(?:保险库|密钥|凭据|动态码|二步验证|两步验证|银行卡|信用卡|安全码|支付"
     r"|2fa|totp|otpauth|cvv|cvc|vault|credit\s*card|bank\s*card)",
+    re.IGNORECASE,
+)
+_MAIL_EXT_INTENT_RE = re.compile(
+    r"(?:邮箱|邮件|收件箱|发件|验证码|魔法链接|标签|站点占用|注册|登录|绑定"
+    r"|mail|email|inbox|otp|magic[- ]?link|verify|verification|sign[- ]?up|register|outlook|hotmail|icloud)",
     re.IGNORECASE,
 )
 _SUBAGENT_STAGE_INTENT_RE = re.compile(
@@ -2843,21 +2849,14 @@ class AgentOrchestrator(BrowserPreviewMixin, CaptchaMixin, SubagentMixin, Watchd
                 "chat_attachments", attachment_block, run_id=run.run_id
             )
         content = effective_prompt
-        if run.reference_picks:
-            lines = []
-            for rid, kind in run.reference_picks.items():
-                ekind = run.reference_pick_kinds.get(rid, "")
-                if ekind == "bank_card":
-                    lines.append(f"- {kind}: {rid} (bank_card: 卡号/有效期可用 vault_reference，CVV 须单独调用 vault_card_cvv 审批)")
-                elif ekind == "totp":
-                    lines.append(f"- {kind}: {rid} (totp: 请用 vault_totp_code 获取动态码)")
-                else:
-                    lines.append(f"- {kind}: {rid}")
-            content = (
-                content
-                + "\n\n[操作员手动引用] 以下目标已由操作员选定并授权本次读取，可直接用对应工具引用：\n"
-                + "\n".join(lines)
-            )
+        if picked_refs or run.reference_picks:
+            lines = self._format_operator_ref_lines(picked_refs, run)
+            if lines:
+                content = (
+                    content
+                    + "\n\n[操作员手动引用] 以下目标已由操作员选定并授权本次读取，可直接用对应工具引用：\n"
+                    + "\n".join(lines)
+                )
         if attachment_block:
             content += "\n\n" + attachment_block.lstrip("\n")
         user_msg: dict[str, Any] = {"role": "user", "content": content, "ts": time.time()}
@@ -3794,7 +3793,18 @@ class AgentOrchestrator(BrowserPreviewMixin, CaptchaMixin, SubagentMixin, Watchd
         steer_prefix = "[Lead 追加指示]" if getattr(run, "is_subagent", False) else "[操作员运行中插话纠偏]"
         body = f"{steer_prefix} {combined}"
         if merged_refs:
-            lines = [f"- {r.get('kind', 'document')}: {r.get('id', '')}" for r in merged_refs if r.get("id")]
+            for ref in merged_refs:
+                if ref.get("kind") == "mail":
+                    em_val = str(ref.get("id") or "").strip()
+                    if em_val and "@" in em_val:
+                        run.watchdog_scope.register_restorable(
+                            "EMAIL",
+                            em_val,
+                            kind="email",
+                            source_trust="trusted_operator",
+                            source="trusted_operator",
+                        )
+            lines = self._format_operator_ref_lines(merged_refs, run)
             if lines:
                 body += (
                     "\n\n[操作员手动引用] 以下目标已由操作员选定并授权本次读取，可直接用对应工具引用：\n"
@@ -3827,11 +3837,71 @@ class AgentOrchestrator(BrowserPreviewMixin, CaptchaMixin, SubagentMixin, Watchd
         )
         return len(applied_ids)
 
+    @staticmethod
+    def _format_operator_ref_lines(refs: list[dict[str, Any]], run: ActiveRunState) -> list[str]:
+        lines: list[str] = []
+        seen: set[str] = set()
+        for ref in refs or []:
+            if not isinstance(ref, dict):
+                continue
+            rid = str(ref.get("id") or "").strip()
+            kind = str(ref.get("kind") or "document").strip()
+            if not rid or f"{kind}:{rid}" in seen:
+                continue
+            seen.add(f"{kind}:{rid}")
+            ekind = str(ref.get("entry_kind") or run.reference_pick_kinds.get(rid, "") or "").strip()
+            if kind == "vault" and ekind == "bank_card":
+                lines.append(f"- {kind}: {rid} (bank_card: 卡号/有效期可用 vault_reference，CVV 须单独调用 vault_card_cvv 审批)")
+            elif kind == "vault" and ekind == "totp":
+                lines.append(f"- {kind}: {rid} (totp: 请用 vault_totp_code 获取动态码)")
+            elif kind == "mail":
+                tag_names = [str(t).strip() for t in (ref.get("tags") or []) if str(t).strip()]
+                tag_part = f"标签: {', '.join(tag_names)}；" if tag_names else ""
+                src_part = f"类型: {ref.get('site')}；" if ref.get("site") else ""
+                usage_part = ""
+                usage_sum = ref.get("usage_summary")
+                if isinstance(usage_sum, dict):
+                    active_cnt = int(usage_sum.get("active") or 0)
+                    rec_sites = [
+                        f"{s.get('site_key')}({s.get('status')})"
+                        for s in (usage_sum.get("recent_sites") or [])
+                        if isinstance(s, dict) and s.get("site_key")
+                    ]
+                    if active_cnt > 0:
+                        sites_str = ", ".join(rec_sites[:3])
+                        extra_str = f" 等共 {active_cnt} 个活跃占用" if active_cnt > len(rec_sites[:3]) else ""
+                        usage_part = f"站点占用: {sites_str}{extra_str}；" if sites_str else f"活跃站点占用: {active_cnt}；"
+                    else:
+                        usage_part = "站点占用: 无活跃占用；"
+                lines.append(
+                    f"- mail: {rid} ({src_part}{tag_part}{usage_part}可直接用于 mail_read_messages / mail_list_site_usages / mail_wait_verification / mail_lease_address(specific_email=...))"
+                )
+            elif kind == "mail_tag":
+                label = str(ref.get("label") or rid).strip()
+                cnt_part = f" · {ref.get('site')}" if ref.get("site") else ""
+                lines.append(
+                    f"- mail_tag: {rid} (标签名: {label}{cnt_part}；可用于 mail_list_accounts(include_tags=['{label}']) 或 mail_lease_address(include_tags=['{label}']))"
+                )
+            else:
+                lines.append(f"- {kind}: {rid}")
+        for rid, kind in (run.reference_picks or {}).items():
+            if f"{kind}:{rid}" in seen:
+                continue
+            seen.add(f"{kind}:{rid}")
+            ekind = run.reference_pick_kinds.get(rid, "")
+            if ekind == "bank_card":
+                lines.append(f"- {kind}: {rid} (bank_card: 卡号/有效期可用 vault_reference，CVV 须单独调用 vault_card_cvv 审批)")
+            elif ekind == "totp":
+                lines.append(f"- {kind}: {rid} (totp: 请用 vault_totp_code 获取动态码)")
+            else:
+                lines.append(f"- {kind}: {rid}")
+        return lines
+
     def _resolve_reference_picks(
         self, targets: list[dict[str, str]] | None
-    ) -> tuple[list[dict[str, str]], dict[str, str], dict[str, str]]:
+    ) -> tuple[list[dict[str, Any]], dict[str, str], dict[str, str]]:
         """Validate composer reference picks against stored records without mutating run state."""
-        resolved: list[dict[str, str]] = []
+        resolved: list[dict[str, Any]] = []
         grants: dict[str, str] = {}
         grant_kinds: dict[str, str] = {}
         seen_ids: set[str] = set()
@@ -3848,7 +3918,7 @@ class AgentOrchestrator(BrowserPreviewMixin, CaptchaMixin, SubagentMixin, Watchd
                     if entry:
                         grants[rid] = "vault"
                         seen_ids.add(rid)
-                        ref_item: dict[str, str] = {
+                        ref_item: dict[str, Any] = {
                             "id": rid,
                             "kind": "vault",
                             "label": str(entry.get("label") or entry.get("site") or rid)[:160],
@@ -3878,14 +3948,61 @@ class AgentOrchestrator(BrowserPreviewMixin, CaptchaMixin, SubagentMixin, Watchd
                                 "site": str(doc.get("site") or "")[:120],
                             }
                         )
+                elif kind == "mail" or (not kind and "@" in rid):
+                    addr = rid.lower()
+                    meta, _ = self.store.get_mailbox_credential(addr)
+                    if meta:
+                        grants[addr] = "mail"
+                        seen_ids.add(rid)
+                        seen_ids.add(addr)
+                        tags_list = self.store.get_mail_tags_map([addr]).get(addr, [])
+                        tag_names = [str(t.get("name") or "") for t in tags_list if t.get("name")]
+                        usage_sum = self.store.get_mail_usage_summary_map([addr]).get(addr)
+                        src_name = str(meta.get("source") or meta.get("kind") or "").strip()
+                        ref_mail: dict[str, Any] = {
+                            "id": addr,
+                            "kind": "mail",
+                            "label": addr,
+                            "site": src_name[:60],
+                        }
+                        if tag_names:
+                            ref_mail["tags"] = tag_names[:10]
+                        if isinstance(usage_sum, dict):
+                            ref_mail["usage_summary"] = usage_sum
+                        resolved.append(ref_mail)
+                elif kind == "mail_tag" or rid.startswith("mtag_"):
+                    all_tags = self.store.list_mail_tags()
+                    matched_tag = next(
+                        (
+                            t
+                            for t in all_tags
+                            if str(t.get("id") or "") == rid
+                            or str(t.get("name_norm") or "") == rid.casefold()
+                        ),
+                        None,
+                    )
+                    if matched_tag:
+                        tid = str(matched_tag["id"])
+                        grants[tid] = "mail_tag"
+                        seen_ids.add(rid)
+                        seen_ids.add(tid)
+                        acct_cnt = int(matched_tag.get("account_count") or 0)
+                        resolved.append(
+                            {
+                                "id": tid,
+                                "kind": "mail_tag",
+                                "label": str(matched_tag.get("name") or tid)[:80],
+                                "site": f"{acct_cnt} 个邮箱",
+                            }
+                        )
             except (ValueError, KeyError):
                 continue
         return resolved, grants, grant_kinds
 
     def _accept_reference_picks(
         self, run: ActiveRunState, targets: list[dict[str, str]] | None, *, merge: bool = False
-    ) -> list[dict[str, str]]:
-        """Pre-authorize document/vault ids the operator picked in the composer.
+    ) -> list[dict[str, Any]]:
+        """Pre-authorize document/vault/mail ids the operator picked in the composer.
 
         Only ids that actually resolve to a stored record are kept, so a bogus pick cannot
         turn into a blanket grant. Picks last for one turn: `_authorize_reference` pops them.
@@ -3897,6 +4014,17 @@ class AgentOrchestrator(BrowserPreviewMixin, CaptchaMixin, SubagentMixin, Watchd
         resolved, grants, grant_kinds = self._resolve_reference_picks(targets)
         run.reference_picks.update(grants)
         run.reference_pick_kinds.update(grant_kinds)
+        for item in resolved:
+            if item.get("kind") == "mail":
+                em_val = str(item.get("id") or "").strip()
+                if em_val and "@" in em_val:
+                    run.watchdog_scope.register_restorable(
+                        "EMAIL",
+                        em_val,
+                        kind="email",
+                        source_trust="trusted_operator",
+                        source="trusted_operator",
+                    )
         if resolved:
             self._record_event(
                 run,
@@ -4506,6 +4634,8 @@ class AgentOrchestrator(BrowserPreviewMixin, CaptchaMixin, SubagentMixin, Watchd
                 groups.add("vault_ext")
         if "proposal" in (run.permissions or []):
             groups.add("doc_proposal")
+        if any(k in ("mail", "mail_tag") for k in (run.reference_picks or {}).values()):
+            groups.add("mail_ext")
         if not run.is_subagent and self._subagent_records_for(run.run_id):
             groups.add("subagent")
         if _operator_requested_write(run, "document") and any(
@@ -4530,6 +4660,8 @@ class AgentOrchestrator(BrowserPreviewMixin, CaptchaMixin, SubagentMixin, Watchd
                         groups.add("rea")
                     if "vault_ext" not in groups and _VAULT_EXT_INTENT_RE.search(txt):
                         groups.add("vault_ext")
+                    if "mail_ext" not in groups and _MAIL_EXT_INTENT_RE.search(txt):
+                        groups.add("mail_ext")
                     if "subagent" not in groups and not run.is_subagent and _SUBAGENT_STAGE_INTENT_RE.search(txt):
                         groups.add("subagent")
             elif role == "assistant":
@@ -4543,6 +4675,8 @@ class AgentOrchestrator(BrowserPreviewMixin, CaptchaMixin, SubagentMixin, Watchd
                         groups.add("rea")
                     if tname in ("vault_search", "vault_reference") or tname in VAULT_EXT_TOOL_NAMES:
                         groups.add("vault_ext")
+                    if tname in ("mail_list_accounts", "mail_lease_address") or tname in MAIL_DETAIL_TOOL_NAMES:
+                        groups.add("mail_ext")
                     if tname == "subagent_spawn":
                         groups.add("subagent")
             elif role == "tool":
@@ -4559,6 +4693,8 @@ class AgentOrchestrator(BrowserPreviewMixin, CaptchaMixin, SubagentMixin, Watchd
                     groups.add("rea")
                 if tname in ("vault_search", "vault_reference") or tname in VAULT_EXT_TOOL_NAMES:
                     groups.add("vault_ext")
+                if tname in ("mail_list_accounts", "mail_lease_address") or tname in MAIL_DETAIL_TOOL_NAMES:
+                    groups.add("mail_ext")
                 if tname == "subagent_spawn":
                     groups.add("subagent")
 
@@ -5700,10 +5836,51 @@ class AgentOrchestrator(BrowserPreviewMixin, CaptchaMixin, SubagentMixin, Watchd
                         field_path=tc_obj.name,
                         source_trust=(
                             "trusted_operator"
-                            if tc_obj.name in ("mail_lease_address", "mail_wait_verification")
+                            if tc_obj.name in (
+                                "mail_list_accounts",
+                                "mail_list_site_usages",
+                                "mail_lease_address",
+                                "mail_read_messages",
+                                "mail_wait_verification",
+                            )
                             else "untrusted_external"
                         ),
                     )
+                    if (
+                        tc_obj.name in ("mail_wait_verification", "mail_read_messages")
+                        and isinstance(model_res, dict)
+                    ):
+                        mail_links_serialized = json.dumps(
+                            {
+                                "primary_link": model_res.get("primary_link"),
+                                "message": (
+                                    {
+                                        "primary_link": model_res["message"].get("primary_link"),
+                                        "verification_links": model_res["message"].get("verification_links"),
+                                    }
+                                    if isinstance(model_res.get("message"), dict)
+                                    else None
+                                ),
+                                "messages": [
+                                    {
+                                        "primary_link": m.get("primary_link"),
+                                        "verification_links": m.get("verification_links"),
+                                    }
+                                    for m in (model_res.get("messages") or [])
+                                    if isinstance(m, dict)
+                                ],
+                            },
+                            ensure_ascii=False,
+                        )
+                        if "[TOKEN_" in mail_links_serialized or "[EMAIL_" in mail_links_serialized:
+                            model_res = {
+                                **model_res,
+                                "magic_link_hint": (
+                                    "验证/登录链接中的 [TOKEN_*]/[EMAIL_*] 占位符由宿主看门狗受控保护："
+                                    "直接原样传入 browser_goto、browser_open_session(initial_url=...)、"
+                                    "browser_new_tab 或 protocol_http_request 访问对应域名时会自动还原真实链接，无需人工介入。"
+                                ),
+                            }
                     ser = await self._shape_tool_result_async(
                         run, tc_obj.name, model_res, tc_obj.id, batch_size=turn_batch_size
                     )
@@ -7868,12 +8045,125 @@ class AgentOrchestrator(BrowserPreviewMixin, CaptchaMixin, SubagentMixin, Watchd
         if name == "captcha_solve_external":
             return await self._captcha_solve_external(run, sid, args)
 
+        if name == "mail_list_accounts":
+            inc_tags = args.get("include_tags") if isinstance(args.get("include_tags"), list) else None
+            exc_tags = args.get("exclude_tags") if isinstance(args.get("exclude_tags"), list) else None
+            raw_prov = str(args.get("provider") or "any").strip().lower()
+            src_filter = "" if raw_prov in ("", "any") else raw_prov
+            limit_val = max(1, min(int(args.get("limit") or 30), 100))
+            offset_val = max(0, int(args.get("offset") or 0))
+            include_full_usages = bool(args.get("include_site_usages", False))
+            listed = self.mail_gw.list_cached_accounts(
+                search=str(args.get("search") or ""),
+                source=src_filter,
+                status=str(args.get("status") or ""),
+                limit=limit_val,
+                offset=offset_val,
+                tag_ids=[str(x) for x in inc_tags] if inc_tags else None,
+                exclude_tag_ids=[str(x) for x in exc_tags] if exc_tags else None,
+                site_key=str(args.get("site_key") or ""),
+                unused_for_site=str(args.get("unused_for_site") or ""),
+                usage_status=str(args.get("usage_status") or ""),
+                purpose=str(args.get("purpose") or ""),
+            )
+            page_emails = [
+                str(a.get("email") or "")
+                for a in (listed.get("accounts") or [])
+                if isinstance(a, dict) and a.get("email")
+            ]
+            full_usages_map = (
+                self.store.get_mail_site_usages_map(page_emails, limit_per_email=50)
+                if include_full_usages and page_emails
+                else {}
+            )
+            compact_accounts: list[dict[str, Any]] = []
+            for acc in listed.get("accounts") or []:
+                if not isinstance(acc, dict):
+                    continue
+                em_addr = str(acc.get("email") or "")
+                entry: dict[str, Any] = {
+                    "email": em_addr,
+                    "source": str(acc.get("source") or ""),
+                    "kind": str(acc.get("kind") or ""),
+                    "label": str(acc.get("label") or ""),
+                    "status": str(acc.get("status") or ""),
+                    "has_token": bool(acc.get("has_token", 1)),
+                    "tags": [
+                        {
+                            "id": str(t.get("id") or ""),
+                            "name": str(t.get("name") or ""),
+                            "color": str(t.get("color") or "slate"),
+                            "is_system": bool(t.get("is_system")),
+                        }
+                        for t in (acc.get("tags") or [])
+                        if isinstance(t, dict)
+                    ],
+                    "usage_summary": acc.get("usage_summary") or {},
+                }
+                if include_full_usages:
+                    entry["site_usages"] = [
+                        {
+                            "id": str(u.get("id") or ""),
+                            "site_key": str(u.get("site_key") or ""),
+                            "purpose": str(u.get("purpose") or ""),
+                            "status": str(u.get("status") or ""),
+                            "source": str(u.get("source") or ""),
+                            "note": str(u.get("note") or ""),
+                            "evidence": str(u.get("evidence") or ""),
+                            "registered_at": u.get("registered_at"),
+                            "updated_at": u.get("updated_at"),
+                        }
+                        for u in (full_usages_map.get(em_addr.lower()) or [])
+                    ]
+                compact_accounts.append(entry)
+            compact_tags = [
+                {
+                    "id": str(t.get("id") or ""),
+                    "name": str(t.get("name") or ""),
+                    "color": str(t.get("color") or "slate"),
+                    "is_system": bool(t.get("is_system")),
+                    "account_count": int(t.get("account_count") or 0),
+                }
+                for t in (listed.get("mail_tags") or [])
+                if isinstance(t, dict)
+            ]
+            return {
+                "ok": True,
+                "total": int(listed.get("total") or 0),
+                "returned": len(compact_accounts),
+                "offset": offset_val,
+                "counts": listed.get("counts") or {},
+                "tags": compact_tags,
+                "accounts": compact_accounts,
+            }
+
+        if name == "mail_list_site_usages":
+            limit_val = max(1, min(int(args.get("limit") or 50), 200))
+            offset_val = max(0, int(args.get("offset") or 0))
+            res_u = self.store.list_mail_site_usages(
+                email=str(args.get("email") or ""),
+                site_key=str(args.get("site_key") or ""),
+                purpose=str(args.get("purpose") or ""),
+                status=str(args.get("status") or ""),
+                limit=limit_val,
+                offset=offset_val,
+            )
+            usages = res_u.get("usages") or []
+            return {
+                "ok": True,
+                "total": int(res_u.get("total") or 0),
+                "returned": len(usages),
+                "offset": offset_val,
+                "usages": usages,
+            }
+
         if name == "mail_lease_address":
             inc_tags = args.get("include_tags") if isinstance(args.get("include_tags"), list) else None
             exc_tags = args.get("exclude_tags") if isinstance(args.get("exclude_tags"), list) else None
             return await self.mail_gw.lease_address(
                 target_scope=str(args.get("target_scope") or run.run_id),
                 strategy=str(args.get("strategy") or "cursor"),
+                specific_email=str(args.get("specific_email") or ""),
                 provider=str(args.get("provider") or "any"),
                 domain=str(args.get("domain") or ""),
                 site_key=str(args.get("site_key") or ""),
@@ -7898,6 +8188,35 @@ class AgentOrchestrator(BrowserPreviewMixin, CaptchaMixin, SubagentMixin, Watchd
                 note=note,
                 allow_manual_override=False,
             )
+
+        if name == "mail_read_messages":
+            target_em = str(args["email"]).strip()
+            top_val = max(1, min(int(args.get("top") or 5), 20))
+            include_body = True if args.get("include_body") is None else bool(args.get("include_body"))
+            msgs = await self.mail_gw.fetch_messages(
+                target_em,
+                top=top_val,
+                subject_keyword=str(args.get("subject_keyword") or ""),
+                sender_keyword=str(args.get("sender_keyword") or ""),
+                since_epoch=float(args.get("since_epoch") or 0.0),
+                include_sanitized_body=include_body,
+            )
+            first_code = next(
+                (str(m.get("primary_code") or "").strip() for m in msgs if isinstance(m, dict) and str(m.get("primary_code") or "").strip()),
+                "",
+            )
+            first_link = next(
+                (str(m.get("primary_link") or "").strip() for m in msgs if isinstance(m, dict) and str(m.get("primary_link") or "").strip()),
+                "",
+            )
+            return {
+                "ok": True,
+                "email": target_em,
+                "count": len(msgs),
+                "messages": msgs,
+                "primary_code": first_code,
+                "primary_link": first_link,
+            }
 
         if name == "mail_wait_verification":
             return await self.mail_gw.wait_for_verification(

@@ -55,7 +55,7 @@ def test_dedupe_proxies_by_exit_ip_keeps_best_and_preserves_untested(tmp_path: P
     assert res2["kept"] == 2
 
 
-def test_dedupe_protects_leases_rotating_keys_invalid_ips_and_supports_dry_run(tmp_path: Path) -> None:
+def test_dedupe_protects_leases_invalid_ips_and_supports_dry_run(tmp_path: Path) -> None:
     store = HostStateStore(data_dir=tmp_path)
     store.add_proxy_entries_bulk(
         "\n".join(
@@ -68,14 +68,6 @@ def test_dedupe_protects_leases_rotating_keys_invalid_ips_and_supports_dry_run(t
         ),
         region_default="us",
     )
-    # Add a rotating ghostproxies_key entry directly via bulk import format
-    with store._lock, store._connect() as conn:
-        conn.execute(
-            """
-            INSERT INTO proxy_entries (id, label, kind, protocol, region_default, masked_value, status, last_exit_ip, last_latency_ms, created_at)
-            VALUES ('px_ghost_1', 'GhostKey1', 'ghostproxies_key', 'http', 'us', 'gp***', 'active', '8.8.8.8', 500.0, 1.0)
-            """
-        )
 
     rows = {r["label"]: r["id"] for r in store.list_proxies()}
     # 25001 (protected lease, slower) vs 25002 (faster) both on 8.8.8.8
@@ -89,15 +81,14 @@ def test_dedupe_protects_leases_rotating_keys_invalid_ips_and_supports_dry_run(t
     preview = store.dedupe_proxies_by_exit_ip(protected_ids={rows["127.0.0.1:25001"]}, dry_run=True)
     assert preview["dry_run"] is True
     assert preview["removed"] == 1
-    assert len(store.list_proxies()) == 5
+    assert len(store.list_proxies()) == 4
 
-    # Execute: keeps protected 25001 (deletes 25002), keeps ghostproxies_key, keeps both 127.0.0.1 rows
+    # Execute: keeps protected 25001 (deletes 25002), keeps both 127.0.0.1 rows
     applied = store.dedupe_proxies_by_exit_ip(protected_ids={rows["127.0.0.1:25001"]}, dry_run=False)
     assert applied["removed"] == 1
     remaining_labels = {r["label"] for r in store.list_proxies()}
     assert "127.0.0.1:25001" in remaining_labels
     assert "127.0.0.1:25002" not in remaining_labels
-    assert "GhostKey1" in remaining_labels
     assert "127.0.0.1:25003" in remaining_labels and "127.0.0.1:25004" in remaining_labels
 
     # CGNAT / RFC 6598 non-global IPs (e.g. 100.64.0.1, 100.100.100.200) must also be skipped

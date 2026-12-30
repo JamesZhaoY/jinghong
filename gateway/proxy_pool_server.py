@@ -609,7 +609,7 @@ class ProxySlot:
     slot_id: int
     port: int
     advertise_host: str = "proxy-gateway"
-    mode: str = "disabled"  # disabled | ghostproxies | custom_proxy | direct_egress
+    mode: str = "disabled"  # disabled | custom_proxy | direct_egress
     upstream_url: str = ""
     via_proxy_url: str = ""
     label: str = ""
@@ -1680,7 +1680,7 @@ class LocalProxyPoolServer:
                     return
                 t_conn = time.perf_counter()
                 bypassed = False
-                if slot.mode in ("custom_proxy", "ghostproxies") and self.should_bypass_to_direct(host):
+                if slot.mode == "custom_proxy" and self.should_bypass_to_direct(host):
                     if slot.quota_limit_bytes > 0 and (slot.bytes_up + slot.bytes_down) >= slot.quota_limit_bytes:
                         raise PermissionError("Proxy slot bandwidth quota exceeded")
                     try:
@@ -1732,7 +1732,7 @@ class LocalProxyPoolServer:
 
                 bypassed = False
                 bypass_reader: asyncio.StreamReader | None = None
-                if slot.mode in ("custom_proxy", "ghostproxies") and self.should_bypass_to_direct(host):
+                if slot.mode == "custom_proxy" and self.should_bypass_to_direct(host):
                     if slot.quota_limit_bytes > 0 and (slot.bytes_up + slot.bytes_down) >= slot.quota_limit_bytes:
                         raise PermissionError("Proxy slot bandwidth quota exceeded")
                     t_conn = time.perf_counter()

@@ -29,7 +29,10 @@ const META: Record<string, ToolMeta> = {
   judge_captcha: { glyph: "⚖", get label() { return tr("判断模型决策"); } },
   captcha_driver: { glyph: "⌘", get label() { return tr("验证码驱动"); } },
   captcha_solve_external: { glyph: "❖", get label() { return tr("外部验证码服务"); } },
+  mail_list_accounts: { glyph: "✉", get label() { return tr("列出本地邮箱"); } },
+  mail_list_site_usages: { glyph: "✉", get label() { return tr("查看站点占用"); } },
   mail_lease_address: { glyph: "✉", get label() { return tr("租用邮箱"); } },
+  mail_read_messages: { glyph: "✉", get label() { return tr("读取邮箱邮件"); } },
   mail_wait_verification: { glyph: "🔑", get label() { return tr("等待验证码"); } },
   mail_report_usage: { glyph: "✓", get label() { return tr("上报邮箱状态"); } },
   vault_propose_credential: { glyph: "⛁", get label() { return tr("提交凭据提案"); } },
@@ -171,8 +174,20 @@ export function describeTool(name: string, rawArgs: unknown): string {
     case "browser_wait_for_human":
       target = str(a.reason).slice(0, 36);
       break;
+    case "mail_list_accounts": {
+      const inc = Array.isArray(a.include_tags) ? a.include_tags.map((x) => `#${str(x)}`).join(" ") : "";
+      const sitePart = str(a.site_key) ? str(a.site_key) : (str(a.unused_for_site) ? tr("未占用 {0}", str(a.unused_for_site)) : "");
+      target = [inc, sitePart, str(a.usage_status), str(a.search), str(a.provider) !== "any" ? str(a.provider) : ""].filter(Boolean).join(" · ") || tr("全部邮箱与标签");
+      break;
+    }
+    case "mail_list_site_usages":
+      target = [str(a.site_key), str(a.email), str(a.status)].filter(Boolean).join(" · ") || tr("全部站点占用");
+      break;
     case "mail_lease_address":
-      target = str(a.site_key || a.target_scope) || tr("受管邮箱");
+      target = str(a.specific_email || a.site_key || a.target_scope) || tr("受管邮箱");
+      break;
+    case "mail_read_messages":
+      target = [str(a.email), str(a.subject_keyword)].filter(Boolean).join(" · ");
       break;
     case "mail_wait_verification":
       target = str(a.email);

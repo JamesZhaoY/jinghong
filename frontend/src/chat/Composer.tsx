@@ -12,11 +12,13 @@ import {
   KeyRound,
   ListOrdered,
   Loader2,
+  Mail,
   Paperclip,
   Pencil,
   Play,
   Plus,
   Square,
+  Tag,
   X,
 } from "lucide-react";
 import { del, post } from "@/lib/api";
@@ -384,7 +386,10 @@ export function Composer({ runId, draftKey, folderId, setText, onStart }: {
         const rawRefs = Array.isArray(res?.references) && res.references.length ? res.references : steer.references ?? [];
         for (const r of rawRefs) {
           const rid = String(r?.id ?? "").trim();
-          const kind = r?.kind === "vault" || r?.kind === "document" ? r.kind : null;
+          const kind =
+            r?.kind === "vault" || r?.kind === "document" || r?.kind === "mail" || r?.kind === "mail_tag"
+              ? r.kind
+              : null;
           if (rid && kind) {
             restoredRefs.push({
               id: rid,
@@ -849,11 +854,19 @@ export function Composer({ runId, draftKey, folderId, setText, onStart }: {
           <div className="flex flex-wrap items-center gap-1.5 px-2.5 pt-2">
             {picks.map((pick) => (
               <span
-                key={pick.id}
+                key={`${pick.kind}:${pick.id}`}
                 className="inline-flex h-[22px] max-w-[240px] items-center gap-1 rounded-md border border-line bg-elev px-1.5 text-[10.5px] text-tx2"
                 title={`${pick.label} · ${pick.detail}`}
               >
-                {pick.kind === "vault" ? <KeyRound size={11} className="flex-none text-amber" strokeWidth={1.7} /> : <FileText size={11} className="flex-none text-accent" strokeWidth={1.7} />}
+                {pick.kind === "vault" ? (
+                  <KeyRound size={11} className="flex-none text-amber" strokeWidth={1.7} />
+                ) : pick.kind === "mail" ? (
+                  <Mail size={11} className="flex-none text-accent" strokeWidth={1.7} />
+                ) : pick.kind === "mail_tag" ? (
+                  <Tag size={11} className="flex-none text-amber" strokeWidth={1.7} />
+                ) : (
+                  <FileText size={11} className="flex-none text-accent" strokeWidth={1.7} />
+                )}
                 <span className="truncate">{pick.label}</span>
                 <button
                   type="button"

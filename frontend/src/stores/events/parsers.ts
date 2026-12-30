@@ -609,7 +609,13 @@ export function normalizeOneChatReference(raw: unknown): ChatReference | null {
     .trim()
     .toLowerCase();
   const kind: ChatReference["kind"] =
-    rawKind === "vault" || (!rawKind && /^(?:vault_|cred_)/.test(id)) ? "vault" : "document";
+    rawKind === "vault" || (!rawKind && /^(?:vault_|cred_)/.test(id))
+      ? "vault"
+      : rawKind === "mail" || (!rawKind && id.includes("@"))
+        ? "mail"
+        : rawKind === "mail_tag" || (!rawKind && id.startsWith("mtag_"))
+          ? "mail_tag"
+          : "document";
   const label = (typeof item.label === "string" ? item.label.trim() : "") || id;
   const site = typeof item.site === "string" ? item.site.trim() : "";
   const entryKind =
@@ -625,6 +631,9 @@ export function normalizeOneChatReference(raw: unknown): ChatReference | null {
         ? item.accountMasked.trim()
         : "";
   const authorization = typeof item.authorization === "string" ? item.authorization.trim() : "";
+  const tags = Array.isArray(item.tags)
+    ? item.tags.map((t) => String(t ?? "").trim()).filter(Boolean)
+    : [];
   return {
     id,
     kind,
@@ -633,6 +642,7 @@ export function normalizeOneChatReference(raw: unknown): ChatReference | null {
     ...(entryKind ? { entryKind } : {}),
     ...(accountMasked ? { accountMasked } : {}),
     ...(authorization ? { authorization } : {}),
+    ...(tags.length ? { tags } : {}),
   };
 }
 
@@ -650,9 +660,17 @@ export function parseOperatorReferences(text: string): ChatReference[] {
   const block = text.slice(at);
   const refs: ChatReference[] = [];
   for (const line of block.split(/\r?\n/)) {
-    const match = /^\s*-\s*(document|vault)\s*:\s*([A-Za-z0-9_-]+)/i.exec(line);
+    const match = /^\s*-\s*(document|vault|mail_tag|mail)\s*:\s*([^\s(]+)/i.exec(line);
     if (!match) continue;
-    const kind = match[1].toLowerCase() === "vault" ? "vault" : "document";
+    const rawKind = match[1].toLowerCase();
+    const kind: ChatReference["kind"] =
+      rawKind === "vault"
+        ? "vault"
+        : rawKind === "mail"
+          ? "mail"
+          : rawKind === "mail_tag"
+            ? "mail_tag"
+            : "document";
     const id = match[2].trim();
     if (!id) continue;
     refs.push({ id, kind, label: id });
@@ -683,6 +701,7 @@ export function mergeChatReferences(
         entryKind: cur.entryKind || item.entryKind,
         accountMasked: cur.accountMasked || item.accountMasked,
         authorization: cur.authorization || item.authorization,
+        ...(cur.tags?.length || item.tags?.length ? { tags: cur.tags?.length ? cur.tags : item.tags } : {}),
       };
     }
   }

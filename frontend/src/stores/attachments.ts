@@ -1,9 +1,11 @@
 import { create } from "zustand";
 import { onRunRemoved } from "./runs";
 
+export type AttachmentRefKind = "document" | "vault" | "mail" | "mail_tag";
+
 export interface AttachmentRef {
   id: string;
-  kind: "document" | "vault";
+  kind: AttachmentRefKind;
   label: string;
   detail: string;
 }

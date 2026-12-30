@@ -2505,6 +2505,8 @@ class _SessionDisplay:
         refused to restart them, causing every default browser launch to fail with 'cannot open display'.
         """
         async with self._lock:
+            if shutil.which("Xvfb") is None:
+                return
             if await asyncio.to_thread(_query_display_resolution, self.display_str) is not None:
                 if self._wm_proc is not None and self._wm_proc.returncode is None:
                     return

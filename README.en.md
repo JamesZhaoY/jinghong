@@ -40,6 +40,16 @@ On desktop, you can run **up to six conversations side by side** in the refreshe
 > [!TIP]
 > [Explore the static demo](https://jameszhaoy.github.io/jinghong/) with sample data and simulated events. It uses the same React source as the deployed console. You can try it without Docker or a model API key.
 
+## Sponsored by ProxyLane
+
+<a href="https://proxylane.dev/go/jinghong" target="_blank" rel="noopener noreferrer">
+  <img src="assets/sponsors/proxylane.png" alt="ProxyLane · 98.7% low-risk residential IPs, 30% off with code JINGHONG30" width="100%" />
+</a>
+
+**[ProxyLane](https://proxylane.dev/go/jinghong)** · Promo code: **`JINGHONG30`** (30% off residential / mobile / native ISP plans; once per account, trial packs excluded).
+
+ProxyLane · 98.7% low-risk residential IPs (Scamalytics rated) across 195 countries, with country/city/ISP targeting and sticky sessions up to 72 hours, plus native static ISP (unmetered traffic) and 4G/5G mobile proxies. Connects directly to the jinghong proxy pool via HTTP(S) / SOCKS5. Paid traffic never expires, with a Chinese interface and support for USDT, bank cards, and PayPal. Use promo code `JINGHONG30` for 30% off.
+
 ## Core capabilities
 
 | Pillar | Capabilities |

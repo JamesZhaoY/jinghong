@@ -474,30 +474,7 @@ def parse_proxy_pool_line(raw_line: str, default_protocol: str = "socks5h") -> d
     if proto_def not in SUPPORTED_PROXY_PROTOCOLS:
         proto_def = "socks5h"
 
-    # Optional backward compatibility with GhostProxies ledger line or bare gp_* token
-    if "----" in line:
-        parts = [p.strip() for p in line.split("----") if p.strip()]
-        gp_match = next((p for p in parts if p.startswith("gp_")), "")
-        if gp_match:
-            lbl = remark or (parts[0] if "@" in parts[0] else f"GP-{gp_match[:10]}")
-            return {
-                "kind": "ghostproxies_key",
-                "protocol": "socks5h",
-                "label": lbl[:80],
-                "secret": gp_match,
-                "masked": mask_secret(gp_match),
-            }
-    if line.startswith("gp_") and "://" not in line and ":" not in line:
-        tok = line.split()[0]
-        return {
-            "kind": "ghostproxies_key",
-            "protocol": "socks5h",
-            "label": (remark or f"GP ({tok[:10]})")[:80],
-            "secret": tok,
-            "masked": mask_secret(tok),
-        }
-
-    # 1. Explicit protocol URI: http://, https://, socks5://, socks5h://, socks4://, socks4a://
+    # Explicit protocol URI: http://, https://, socks5://, socks5h://, socks4://, socks4a://
     if "://" in line:
         try:
             sp = urllib.parse.urlsplit(line)
