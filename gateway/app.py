@@ -186,6 +186,7 @@ class SlotTestRequest(BaseModel):
 class TrafficPolicyRequest(BaseModel):
     direct_static_cdns: bool | None = None
     direct_domains: list[str] | None = None
+    block_trackers: bool | None = None
     via_proxy_mode: str | None = None
     via_proxy_url: str | None = None
 
@@ -301,6 +302,7 @@ async def update_traffic_policy(req: TrafficPolicyRequest) -> dict[str, Any]:
     direct_egress = proxy_pool.configure_traffic_policy(
         direct_static_cdns=req.direct_static_cdns,
         direct_domains=req.direct_domains,
+        block_trackers=req.block_trackers,
         via_proxy_mode=req.via_proxy_mode,
         via_proxy_url=req.via_proxy_url,
     )

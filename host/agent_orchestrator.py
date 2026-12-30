@@ -6871,7 +6871,7 @@ class AgentOrchestrator(BrowserPreviewMixin, CaptchaMixin, SubagentMixin, Watchd
             block_trackers_val = (
                 args.get("block_trackers")
                 if args.get("block_trackers") is not None
-                else settings.get("proxy_block_trackers", True)
+                else settings.get("proxy_block_trackers", False)
             )
             start_body: dict[str, Any] = {
                 "session_id": sid,

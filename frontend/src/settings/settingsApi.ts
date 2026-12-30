@@ -60,6 +60,8 @@ export interface DirectEgressStats {
   proxy_url?: string;
   direct_static_cdns?: boolean;
   direct_domains?: string[];
+  block_trackers?: boolean;
+  blocked_tracker_requests?: number;
   total_requests?: number;
   direct_requests?: number;
   direct_bytes?: number;

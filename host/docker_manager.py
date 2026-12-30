@@ -241,13 +241,16 @@ class DockerSandboxManager:
         via_url = to_container_proxy_url(str(settings.get("proxy_chain_url") or ""))
         direct_cdns = bool(settings.get("proxy_direct_static_cdns", True))
         direct_domains = list(settings.get("proxy_direct_domains") or [])
+        block_trackers = bool(settings.get("proxy_block_trackers", False))
         body = {
             "direct_static_cdns": direct_cdns,
             "direct_domains": direct_domains,
+            "block_trackers": block_trackers,
             "via_proxy_mode": via_mode,
             "via_proxy_url": via_url,
             "proxy_direct_static_cdns": direct_cdns,
             "proxy_direct_domains": direct_domains,
+            "proxy_block_trackers": block_trackers,
             "proxy_chain_mode": via_mode,
             "proxy_chain_url": via_url,
         }

@@ -895,7 +895,11 @@ async def test_chrome_start_launch_kwargs_reuse_and_close_teardown(
     assert kw1["env"]["LANG"] == "de_DE.UTF-8"
     assert kw1["env"]["TZ"] == "Europe/Berlin"
     assert any(a.startswith("--user-agent=") for a in kw1["args"])
-    assert "--use-fake-device-for-media-stream" in kw1["args"]
+    assert "--use-fake-device-for-media-stream" not in kw1["args"]
+    assert not any(a.startswith("--accept-lang=") for a in kw1["args"])
+    assert "--lang=de" in kw1["args"]
+    for ignored in ("--enable-automation", "--disable-field-trial-config", "--disable-blink-features=AutomationControlled"):
+        assert ignored in kw1["ignore_default_args"]
     assert "--use-fake-ui-for-media-stream" not in kw1["args"]
     assert not any(a.startswith("--force-webrtc-ip-handling-policy") for a in kw1["args"])
 

@@ -855,7 +855,7 @@ class ProvidersMixin:
             "proxy_direct_downloads": True,
             "proxy_direct_static_cdns": True,
             "proxy_direct_domains": [],
-            "proxy_block_trackers": True,
+            "proxy_block_trackers": False,
             "rea_extended_tools": False,
             "yescaptcha_api_base": YESCAPTCHA_DEFAULT_API_BASE,
             "default_max_steps_per_run": 0,

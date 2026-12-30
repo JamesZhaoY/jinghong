@@ -305,7 +305,8 @@ class BrowserStartPayload(BaseModel):
     use_slot_id: int = 0
     use_proxy: bool = True
     capture_id: str = ""
-    block_heavy_media: bool = False
+    block_heavy_media: bool | None = None
+    block_trackers: bool | None = None
     reset: bool = False
     profile_id: str = ""
     firefox_user_prefs: dict[str, Any] = Field(default_factory=dict)

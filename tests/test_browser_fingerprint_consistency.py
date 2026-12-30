@@ -390,6 +390,10 @@ def test_camoucat_driver_screen_geo_proxy_authority_permissions_and_diagnostics(
     monkeypatch.setattr(cd, "AsyncCamoucat", _FakeCM)
     monkeypatch.setattr(cd, "get_camoucat_runtime_info", lambda: {"installed": True, "path": str(tmp_path), "version": "159"})
     monkeypatch.setattr(cd, "_snapshot_browser_pids", lambda display_str="": set())
+    async def _noop_ensure_shared(self, **_kw):
+        return None
+
+    monkeypatch.setattr(cd._SessionDisplay, "_ensure_shared_display_started", _noop_ensure_shared)
     monkeypatch.setattr(cd, "_snap_browser_window_to_display", lambda display_str: 0)
 
     mgr = cd.CamoucatManager("run_diag::default")

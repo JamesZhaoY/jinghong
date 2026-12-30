@@ -2425,6 +2425,7 @@ class _SessionDisplay:
     async def ensure_started(self, *, width: int = 0, height: int = 0) -> None:
         """Start Xvfb + Fluxbox for this session; x11vnc starts lazily via `ensure_vnc_started()`."""
         if not self.managed:
+            await self._ensure_shared_display_started(width=width, height=height)
             return
         async with self._lock:
             base_w, base_h, depth = _parse_screen_res(os.environ.get("SCREEN_RES", "1440x900x24"))
@@ -2496,10 +2497,153 @@ class _SessionDisplay:
                     break
                 await asyncio.sleep(0.03)
 
+    async def _ensure_shared_display_started(self, *, width: int = 0, height: int = 0) -> None:
+        """Self-heal the shared default display (e.g. :99) if its container Xvfb has died.
+
+        The entrypoint starts Xvfb + Fluxbox on `:99` as background shell jobs. If Xvfb crashes or
+        is killed, `/tmp/.X99-lock` and stale sockets remain while `managed=False` displays previously
+        refused to restart them, causing every default browser launch to fail with 'cannot open display'.
+        """
+        async with self._lock:
+            if await asyncio.to_thread(_query_display_resolution, self.display_str) is not None:
+                if self._wm_proc is not None and self._wm_proc.returncode is None:
+                    return
+                if await asyncio.to_thread(_has_ewmh_wm, self.display_str):
+                    return
+            base_w, base_h, depth = _parse_screen_res(os.environ.get("SCREEN_RES", "1440x900x24"))
+            want_w = int(width) if int(width or 0) > 0 else base_w
+            want_h = int(height) if int(height or 0) > 0 else base_h
+            screen_res = f"{want_w}x{want_h}x{depth}"
+            self._screen_width = want_w
+            self._screen_height = want_h
+            d_num = self.display_num
+            d_str = self.display_str
+            async with _XVFB_BOOT_LOCK:
+                if await asyncio.to_thread(_query_display_resolution, d_str) is not None:
+                    return
+                Path("/tmp/.X11-unix").mkdir(parents=True, exist_ok=True)
+                for p in (Path(f"/tmp/.X{d_num}-lock"), Path(f"/tmp/.X11-unix/X{d_num}")):
+                    try:
+                        p.unlink(missing_ok=True)
+                    except OSError:
+                        pass
+                self._xvfb_proc = await asyncio.create_subprocess_exec(
+                    "Xvfb",
+                    d_str,
+                    "-screen",
+                    "0",
+                    screen_res,
+                    "-dpi",
+                    "96",
+                    "-ac",
+                    "+extension",
+                    "GLX",
+                    "+render",
+                    "-noreset",
+                    stdout=asyncio.subprocess.DEVNULL,
+                    stderr=asyncio.subprocess.DEVNULL,
+                    start_new_session=True,
+                )
+                sock_path = Path(f"/tmp/.X11-unix/X{d_num}")
+                for _ in range(180):
+                    if sock_path.exists() and self._xvfb_proc.returncode is None:
+                        break
+                    if self._xvfb_proc.returncode is not None:
+                        raise RuntimeError(f"Xvfb failed to start on {d_str} (rc={self._xvfb_proc.returncode})")
+                    await asyncio.sleep(0.025)
+                if not sock_path.exists() or self._xvfb_proc.returncode is not None:
+                    if self._xvfb_proc.returncode is None:
+                        try:
+                            self._xvfb_proc.kill()
+                        except OSError:
+                            pass
+                    self._xvfb_proc = None
+                    raise RuntimeError(f"Timed out waiting for Xvfb socket on {d_str}")
+
+                wm_env = dict(os.environ)
+                wm_env["DISPLAY"] = d_str
+                self._wm_proc = await asyncio.create_subprocess_exec(
+                    "fluxbox",
+                    "-display",
+                    d_str,
+                    env=wm_env,
+                    stdout=asyncio.subprocess.DEVNULL,
+                    stderr=asyncio.subprocess.DEVNULL,
+                    start_new_session=True,
+                )
+            wm_deadline = time.monotonic() + 1.0
+            while time.monotonic() < wm_deadline:
+                if self._wm_proc.returncode is not None:
+                    break
+                if await asyncio.to_thread(_has_ewmh_wm, d_str):
+                    break
+                await asyncio.sleep(0.03)
+
     async def ensure_vnc_started(self) -> int:
         """Lazily spawn x11vnc on first /websockify connection so automated runs pay zero VNC CPU."""
         if not self.managed:
-            return self.vnc_port
+            await self.ensure_started()
+            if self._vnc_proc is not None and self._vnc_proc.returncode is None:
+                return self.vnc_port
+            async with self._lock:
+                if self._vnc_proc is not None and self._vnc_proc.returncode is None:
+                    return self.vnc_port
+                try:
+                    _, writer = await asyncio.wait_for(
+                        asyncio.open_connection("127.0.0.1", self.vnc_port), timeout=0.3
+                    )
+                    writer.close()
+                    try:
+                        await writer.wait_closed()
+                    except Exception:
+                        pass
+                    return self.vnc_port
+                except Exception:
+                    pass
+                d_str = self.display_str
+                wm_env = dict(os.environ)
+                wm_env["DISPLAY"] = d_str
+                self._vnc_proc = await asyncio.create_subprocess_exec(
+                    "x11vnc",
+                    "-display",
+                    d_str,
+                    "-forever",
+                    "-shared",
+                    "-nopw",
+                    "-rfbport",
+                    str(self.vnc_port),
+                    "-localhost",
+                    "-xkb",
+                    "-wait",
+                    "16",
+                    "-defer",
+                    "16",
+                    "-nobell",
+                    "-nodpms",
+                    "-noscr",
+                    "-nowf",
+                    "-nowcr",
+                    env=wm_env,
+                    stdout=asyncio.subprocess.DEVNULL,
+                    stderr=asyncio.subprocess.DEVNULL,
+                    start_new_session=True,
+                )
+                for _ in range(50):
+                    if self._vnc_proc.returncode is not None:
+                        break
+                    try:
+                        _, writer = await asyncio.wait_for(
+                            asyncio.open_connection("127.0.0.1", self.vnc_port), timeout=0.2
+                        )
+                        writer.close()
+                        try:
+                            await writer.wait_closed()
+                        except Exception:
+                            pass
+                        break
+                    except Exception:
+                        await asyncio.sleep(0.05)
+                return self.vnc_port
         async with self._lock:
             if self._xvfb_proc is None or self._xvfb_proc.returncode is not None:
                 return 0
@@ -2870,7 +3014,7 @@ class CamoucatManager:
         geo_profile: dict[str, Any] | None = None,
         capture_id: str = "",
         block_heavy_media: bool = False,
-        block_trackers: bool = True,
+        block_trackers: bool = False,
         direct_egress_url: str = "",
         task_id: str = "",
         browser_id: str = "",
@@ -3485,7 +3629,7 @@ class CamoucatManager:
         context: BrowserContext,
         *,
         block_heavy_media: bool = False,
-        block_trackers: bool = True,
+        block_trackers: bool = False,
         direct_egress_url: str = "",
     ) -> None:
         if not hasattr(context, "route"):
@@ -5557,6 +5701,10 @@ class CamoucatSessionPool:
                     if st.get("removed_captcha_tmp"):
                         totals["removed_captcha_tmp_dirs"] += 1
             finally:
+                try:
+                    await mgr.display.stop()
+                except Exception:
+                    pass
                 self._release_display(mgr.display)
             closed_keys.append(k)
         # Even if session was already evicted, sweep orphaned /tmp browser profiles if pool is empty.

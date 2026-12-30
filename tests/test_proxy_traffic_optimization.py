@@ -431,10 +431,102 @@ async def test_paid_slot_bypass_never_bypass_toggle_fallback_and_ssrf_no_fallbac
         assert b_off == b"PAID_UPSTREAM:CONNECT:VIA_PAID_NOW"
         assert paid_reqs == ["CONNECT fonts.gstatic.com:443 HTTP/1.1"]
 
-        # 6. release_slot_with_stats resets bytes_saved_direct & bypass_requests
+        # 6. release_slot_with_stats resets bytes_saved_direct, bypass_requests & blocked_tracker_requests
         released_slot, _ = pool.release_slot_with_stats(1)
         assert released_slot.bytes_saved_direct == 0
         assert released_slot.bypass_requests == 0
+        assert released_slot.blocked_tracker_requests == 0
+    finally:
+        await pool.stop()
+        origin_srv.close()
+        paid_srv.close()
+        await asyncio.gather(origin_srv.wait_closed(), paid_srv.wait_closed())
+
+
+@pytest.mark.asyncio
+async def test_gateway_tracker_blocking_on_slots_and_direct_port(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    origin_srv, origin_port, _ = await _start_origin_servers()
+    paid_srv, paid_port, paid_reqs = await _start_mock_http_proxy(tag=b"PAID_UPSTREAM")
+    pool = broker.LocalProxyPoolServer(
+        bind_host="127.0.0.1",
+        advertise_host="127.0.0.1",
+        base_port=0,
+        slot_count=1,
+        direct_port=0,
+    )
+
+    loop = asyncio.get_running_loop()
+    orig_getaddrinfo = loop.getaddrinfo
+    orig_open_conn = asyncio.open_connection
+    fake_public_ip = "93.184.216.99"
+
+    async def _fake_getaddrinfo(host: Any, port: Any, *args: Any, **kwargs: Any) -> Any:
+        if host in ("www.google-analytics.com", "challenges.cloudflare.com", "example.org"):
+            return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", (fake_public_ip, int(port)))]
+        return await orig_getaddrinfo(host, port, *args, **kwargs)
+
+    async def _fake_open_conn(host: Any = None, port: Any = None, *args: Any, **kwargs: Any) -> Any:
+        if host == fake_public_ip:
+            return await orig_open_conn("127.0.0.1", origin_port, *args, **kwargs)
+        return await orig_open_conn(host, port, *args, **kwargs)
+
+    monkeypatch.setattr(loop, "getaddrinfo", _fake_getaddrinfo)
+    monkeypatch.setattr(asyncio, "open_connection", _fake_open_conn)
+
+    await pool.start()
+    try:
+        slot = pool.configure_slot(
+            1,
+            mode="custom_proxy",
+            upstream_url=f"http://user:pass@127.0.0.1:{paid_port}",
+            reset_counters=True,
+        )
+        # Default: tracker blocking is OFF
+        assert pool.block_trackers_enabled is False
+        assert pool.should_block_tracker("www.google-analytics.com") is False
+
+        h_allow, b_allow = await _send_connect_via_proxy(slot.port, "www.google-analytics.com:443", b"ALLOWED")
+        assert h_allow.startswith(b"HTTP/1.1 200 ")
+        assert b_allow == b"PAID_UPSTREAM:CONNECT:ALLOWED"
+
+        # Enable gateway-layer tracker blocking
+        pol = pool.configure_traffic_policy(block_trackers=True)
+        assert pol["block_trackers"] is True
+        assert pool.should_block_tracker("www.google-analytics.com") is True
+        assert pool.should_block_tracker("pagead2.googlesyndication.com") is True
+        # Challenge/captcha/payment hosts are NEVER blocked
+        assert pool.should_block_tracker("challenges.cloudflare.com") is False
+        assert pool.should_block_tracker("geo.captcha-delivery.com") is False
+        assert pool.should_block_tracker("js.stripe.com") is False
+
+        paid_reqs.clear()
+        # 1. Proxy slot CONNECT + plain HTTP block tracker without hitting upstream or incrementing failed_connects
+        h_blk1, _ = await _send_connect_via_proxy(slot.port, "www.google-analytics.com:443", b"NOPE")
+        assert h_blk1.startswith(b"HTTP/1.1 403 Forbidden")
+        http_blk = await _send_http_via_proxy(slot.port, "http://www.google-analytics.com/g/collect")
+        assert http_blk.startswith(b"HTTP/1.1 403 Forbidden")
+        assert b"tracker_blocked" in http_blk
+        assert paid_reqs == []
+        assert slot.blocked_tracker_requests == 2
+        assert slot.failed_connects == 0
+
+        # 2. Direct egress port (19000) also blocks tracker CONNECT + HTTP without polluting last_error
+        h_dir_blk, _ = await _send_connect_via_proxy(pool.direct_port, "www.google-analytics.com:443", b"NOPE")
+        assert h_dir_blk.startswith(b"HTTP/1.1 403 Forbidden")
+        http_dir_blk = await _send_http_via_proxy(pool.direct_port, "http://www.google-analytics.com/collect")
+        assert http_dir_blk.startswith(b"HTTP/1.1 403 Forbidden")
+        assert pool.direct_egress_public_dict()["blocked_tracker_requests"] == 4
+        assert pool.direct_egress_public_dict()["last_error"] == ""
+
+        # 3. Non-tracker & challenge hosts still succeed normally
+        h_ok, b_ok = await _send_connect_via_proxy(slot.port, "challenges.cloudflare.com:443", b"CHALLENGE")
+        assert h_ok.startswith(b"HTTP/1.1 200 ")
+        assert b_ok == b"PAID_UPSTREAM:CONNECT:CHALLENGE"
+        h_dir_ok, b_dir_ok = await _send_connect_via_proxy(pool.direct_port, "example.org:443", b"NORMAL")
+        assert h_dir_ok.startswith(b"HTTP/1.1 200 ")
+        assert b_dir_ok == b"ORIGIN_TUNNEL_ACK:NORMAL"
     finally:
         await pool.stop()
         origin_srv.close()
@@ -510,6 +602,7 @@ async def test_compact_geoip_probe_and_gateway_endpoints(monkeypatch: pytest.Mon
             json={
                 "direct_static_cdns": False,
                 "direct_domains": ["cdn.myorg.com", "stripe.com", "localhost"],
+                "block_trackers": True,
                 "via_proxy_mode": "always",
                 "via_proxy_url": "http://host.docker.internal:7897",
             },
@@ -519,6 +612,7 @@ async def test_compact_geoip_probe_and_gateway_endpoints(monkeypatch: pytest.Mon
         assert body["ok"] is True
         assert body["direct_egress"]["direct_static_cdns"] is False
         assert body["direct_egress"]["direct_domains"] == ["cdn.myorg.com"]
+        assert body["direct_egress"]["block_trackers"] is True
         assert body["direct_egress"]["port"] == 19000
         assert body["direct_egress"]["proxy_url"] == "http://proxy-gateway:19000"
         assert pool.direct_via_mode == "always"

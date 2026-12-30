@@ -370,6 +370,52 @@ _NEVER_BYPASS_DIRECT_HOSTS: frozenset[str] = frozenset(
     }
 )
 
+# Challenge, captcha, payment, and IP-check hosts are NEVER blocked by tracker filtering.
+_NEVER_BLOCK_TRACKER_HOSTS: frozenset[str] = _NEVER_BYPASS_DIRECT_HOSTS | frozenset(
+    {
+        "arkoselabs.com",
+        "funcaptcha.com",
+        "geetest.com",
+        "captcha-delivery.com",
+        "datadome.co",
+    }
+)
+
+# Third-party analytics, ad-tracking, and browser telemetry domains blocked at the
+# proxy-gateway layer when `block_trackers` is enabled (avoids Chromium context.route
+# / CDP Network.setCacheDisabled side effects).
+DEFAULT_TRACKER_BLOCK_HOSTS: frozenset[str] = frozenset(
+    {
+        "google-analytics.com",
+        "googletagmanager.com",
+        "doubleclick.net",
+        "googlesyndication.com",
+        "googleadservices.com",
+        "adservice.google.com",
+        "hotjar.com",
+        "mixpanel.com",
+        "segment.io",
+        "clarity.ms",
+        "sentry.io",
+        "datadoghq.com",
+        "analytics.tiktok.com",
+        "bat.bing.com",
+        "snap.licdn.com",
+        "amplitude.com",
+        "fullstory.com",
+        "logrocket.com",
+        "nr-data.net",
+        "newrelic.com",
+        "bugsnag.com",
+        "incoming.telemetry.mozilla.org",
+        "firefox.settings.services.mozilla.com",
+        "detectportal.firefox.com",
+        "push.services.mozilla.com",
+        "aus5.mozilla.org",
+        "shavar.services.mozilla.com",
+    }
+)
+
 _VALID_DOMAIN_RE = re.compile(r"^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+$")
 _MAX_DIRECT_BYPASS_DOMAINS = 256
 
@@ -533,6 +579,7 @@ class DirectEgressStats:
     direct_bytes: int = 0
     bypass_requests: int = 0
     bypass_bytes_saved: int = 0
+    blocked_tracker_requests: int = 0
     last_error: str = ""
 
 
@@ -574,6 +621,7 @@ class ProxySlot:
     bytes_down: int = 0
     bytes_saved_direct: int = 0
     bypass_requests: int = 0
+    blocked_tracker_requests: int = 0
     total_requests: int = 0
     active_connections: int = 0
     failed_connects: int = 0
@@ -623,6 +671,7 @@ class ProxySlot:
             "bytes_total": self.bytes_up + self.bytes_down,
             "bytes_saved_direct": self.bytes_saved_direct,
             "bypass_requests": self.bypass_requests,
+            "blocked_tracker_requests": self.blocked_tracker_requests,
             "total_requests": self.total_requests,
             "active_connections": self.active_connections,
             "failed_connects": self.failed_connects,
@@ -667,6 +716,7 @@ class LocalProxyPoolServer:
         self._direct_writers: set[asyncio.StreamWriter] = set()
         self.direct_static_cdns_enabled: bool = True
         self.direct_bypass_domains: tuple[str, ...] = ()
+        self.block_trackers_enabled: bool = False
         self.direct_via_mode: str = "auto"
         self.direct_via_url: str = ""
         self._geo_ip_cache: OrderedDict[str, tuple[float, dict[str, Any]]] = OrderedDict()
@@ -747,6 +797,7 @@ class LocalProxyPoolServer:
         *,
         direct_static_cdns: bool | None = None,
         direct_domains: list[str] | tuple[str, ...] | None = None,
+        block_trackers: bool | None = None,
         via_proxy_mode: str | None = None,
         via_proxy_url: str | None = None,
     ) -> dict[str, Any]:
@@ -763,6 +814,8 @@ class LocalProxyPoolServer:
                     if len(normalized) >= _MAX_DIRECT_BYPASS_DOMAINS:
                         break
             self.direct_bypass_domains = tuple(normalized)
+        if block_trackers is not None:
+            self.block_trackers_enabled = bool(block_trackers)
         if via_proxy_mode is not None:
             mode_clean = str(via_proxy_mode or "").strip().lower()
             if mode_clean in ("auto", "always", "off"):
@@ -770,6 +823,16 @@ class LocalProxyPoolServer:
         if via_proxy_url is not None:
             self.direct_via_url = str(via_proxy_url or "").strip()
         return self.direct_egress_public_dict()
+
+    def should_block_tracker(self, dest_host: str) -> bool:
+        if not self.block_trackers_enabled:
+            return False
+        clean = (dest_host or "").strip().strip("[]").lower().rstrip(".")
+        if not clean:
+            return False
+        if _host_matches_any(clean, _NEVER_BLOCK_TRACKER_HOSTS):
+            return False
+        return _host_matches_any(clean, DEFAULT_TRACKER_BLOCK_HOSTS)
 
     def should_bypass_to_direct(self, dest_host: str) -> bool:
         clean = (dest_host or "").strip().strip("[]").lower().rstrip(".")
@@ -799,9 +862,11 @@ class LocalProxyPoolServer:
             "direct_bytes": stats.direct_bytes,
             "bypass_requests": stats.bypass_requests,
             "bypass_bytes_saved": stats.bypass_bytes_saved,
+            "blocked_tracker_requests": stats.blocked_tracker_requests,
             "saved_proxy_bytes": stats.direct_bytes + stats.bypass_bytes_saved,
             "direct_static_cdns": self.direct_static_cdns_enabled,
             "direct_domains": list(self.direct_bypass_domains),
+            "block_trackers": self.block_trackers_enabled,
             "last_error": stats.last_error,
         }
 
@@ -870,6 +935,7 @@ class LocalProxyPoolServer:
             slot.bytes_down = 0
             slot.bytes_saved_direct = 0
             slot.bypass_requests = 0
+            slot.blocked_tracker_requests = 0
             slot.total_requests = 0
             slot.failed_connects = 0
             slot.total_connect_ms = 0.0
@@ -898,6 +964,7 @@ class LocalProxyPoolServer:
         slot.geo_profile = {}
         slot.bytes_saved_direct = 0
         slot.bypass_requests = 0
+        slot.blocked_tracker_requests = 0
         slot.failed_connects = 0
         slot.total_connect_ms = 0.0
         slot.connect_samples = 0
@@ -1292,7 +1359,6 @@ class LocalProxyPoolServer:
 
             method, target, version = parts[0].upper(), parts[1], parts[2]
             self._direct_stats.total_requests += 1
-            self._direct_stats.direct_requests += 1
 
             if method == "CONNECT":
                 if ":" in target and not target.endswith("]"):
@@ -1301,6 +1367,14 @@ class LocalProxyPoolServer:
                 else:
                     host, port = target, 443
                 host = host.strip("[]")
+                if is_ssrf_blocked_host(host):
+                    raise PermissionError(f"SSRF Guard blocked target host: {host}")
+                if self.should_block_tracker(host):
+                    self._direct_stats.blocked_tracker_requests += 1
+                    client_writer.write(b"HTTP/1.1 403 Forbidden\r\nContent-Type: text/plain\r\n\r\ntracker_blocked\r\n")
+                    await client_writer.drain()
+                    return
+                self._direct_stats.direct_requests += 1
                 up_reader, upstream_writer = await self._open_host_direct(host, port)
                 self._direct_writers.add(upstream_writer)
                 client_writer.write(b"HTTP/1.1 200 Connection Established\r\n\r\n")
@@ -1314,6 +1388,14 @@ class LocalProxyPoolServer:
                     return
                 host = parsed_url.hostname
                 port = parsed_url.port or (443 if parsed_url.scheme == "https" else 80)
+                if is_ssrf_blocked_host(host):
+                    raise PermissionError(f"SSRF Guard blocked target host: {host}")
+                if self.should_block_tracker(host):
+                    self._direct_stats.blocked_tracker_requests += 1
+                    client_writer.write(b"HTTP/1.1 403 Forbidden\r\nContent-Type: text/plain\r\n\r\ntracker_blocked\r\n")
+                    await client_writer.drain()
+                    return
+                self._direct_stats.direct_requests += 1
                 rel_path = urllib.parse.urlunsplit(("", "", parsed_url.path or "/", parsed_url.query, ""))
                 up_reader, upstream_writer = await self._open_host_direct(host, port)
                 self._direct_writers.add(upstream_writer)
@@ -1586,6 +1668,16 @@ class LocalProxyPoolServer:
                 else:
                     host, port = target, 443
                 host = host.strip("[]")
+                if slot.mode == "disabled":
+                    raise PermissionError("Proxy slot is disabled")
+                if is_ssrf_blocked_host(host):
+                    raise PermissionError(f"SSRF Guard blocked target host: {host}")
+                if self.should_block_tracker(host):
+                    slot.blocked_tracker_requests += 1
+                    self._direct_stats.blocked_tracker_requests += 1
+                    client_writer.write(b"HTTP/1.1 403 Forbidden\r\nContent-Type: text/plain\r\n\r\ntracker_blocked\r\n")
+                    await client_writer.drain()
+                    return
                 t_conn = time.perf_counter()
                 bypassed = False
                 if slot.mode in ("custom_proxy", "ghostproxies") and self.should_bypass_to_direct(host):
@@ -1627,8 +1719,16 @@ class LocalProxyPoolServer:
                     return
                 host = parsed_url.hostname
                 port = parsed_url.port or (443 if parsed_url.scheme == "https" else 80)
+                if slot.mode == "disabled":
+                    raise PermissionError("Proxy slot is disabled")
                 if is_ssrf_blocked_host(host):
                     raise PermissionError(f"SSRF Guard blocked target host: {host}")
+                if self.should_block_tracker(host):
+                    slot.blocked_tracker_requests += 1
+                    self._direct_stats.blocked_tracker_requests += 1
+                    client_writer.write(b"HTTP/1.1 403 Forbidden\r\nContent-Type: text/plain\r\n\r\ntracker_blocked\r\n")
+                    await client_writer.drain()
+                    return
 
                 bypassed = False
                 bypass_reader: asyncio.StreamReader | None = None

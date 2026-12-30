@@ -107,8 +107,10 @@ def get_chrome_runtime_info() -> dict[str, Any]:
             binary_rel = str(data.get("binary_rel") or "").strip()
             candidate = (cache_root / binary_rel).resolve()
             if binary_rel and str(candidate).startswith(str(cache_root.resolve()) + os.sep) and candidate.is_file():
-                resolved = str(candidate)
-                version = str(data.get("version") or "")
+                folder = candidate.parent.name
+                if folder in ("chrome-linux-arm64", "chrome-linux64") and data.get("kernel") != "moltskin":
+                    resolved = str(candidate)
+                    version = str(data.get("version") or "")
         except Exception:
             pass
     if not resolved and (cache_root / "chrome").is_dir():
@@ -276,6 +278,27 @@ def _build_chrome_accept_language(locale: str) -> str:
     if clean.lower() == base:
         return f"{base},en-US,en"
     return f"{clean},{base},en-US,en"
+
+
+def _resolve_chrome_ui_language(locale: str, executable_path: str) -> str:
+    """Pick `--lang` matching an installed Chromium locale pak (e.g. `ja-JP` -> `ja` when only `ja.pak` exists)."""
+    clean = (str(locale or "en-US").strip() or "en-US").replace("_", "-")
+    base = clean.split("-", 1)[0].lower()
+    locales_dir = Path(executable_path).resolve().parent / "locales" if executable_path else None
+    if locales_dir and locales_dir.is_dir():
+        if clean.lower() in ("en", "en-us") and (locales_dir / "en-US.pak").is_file():
+            return "en-US"
+        if (locales_dir / f"{clean}.pak").is_file():
+            return clean
+        if (locales_dir / f"{base}.pak").is_file():
+            return base
+        return clean
+    base_only_locales = {
+        "ja", "ko", "ms", "fr", "de", "es", "it", "ru", "ar", "hi", "th", "vi", "tr",
+        "nl", "pl", "cs", "sv", "da", "fi", "nb", "el", "he", "id", "uk", "ro", "hu",
+        "bg", "sk", "ca", "hr", "sr",
+    }
+    return base if base in base_only_locales else clean
 
 
 def _chrome_taskbar_insets(target_os: str) -> tuple[int, int]:
@@ -1511,13 +1534,15 @@ class ChromeManager(CamoucatManager):
                 timezone_id = str(geo_res["timezone_id"])
                 geo_source = str(geo_res["geo_source"])
                 exit_ip = str(geo.get("ip") or "").strip()
-                accept_lang = _build_chrome_accept_language(locale)
+                ui_lang = _resolve_chrome_ui_language(locale, str(rt.get("path") or ""))
+                accept_lang = _build_chrome_accept_language(ui_lang)
                 has_geo_coords = geo.get("latitude") is not None and geo.get("longitude") is not None
                 expected_dpr = 1.0
                 seed_scope = self.session_id if clean_prof_id or not exit_ip else f"{self.session_id}:{exit_ip}"
                 seed_vals = derive_profile_noise_seed(clean_prof_id, seed_scope)
                 self._hardware_concurrency = _derive_chrome_hardware_concurrency(seed_vals["seed"])
-                self._locale_override = locale
+                # Use native navigator.languages from Preferences + `--lang` instead of CDP locale overrides.
+                self._locale_override = ""
                 self._timezone_override = timezone_id
 
                 prior_warnings: list[str] = list(geo_res.get("warnings") or [])
@@ -1534,9 +1559,9 @@ class ChromeManager(CamoucatManager):
                 launch_args = [
                     f"--window-size={work_w},{work_h}",
                     f"--window-position={work_x},{work_y}",
-                    f"--lang={locale}",
-                    f"--accept-lang={accept_lang}",
-                    f"--user-agent={ua_str}",
+                    f"--lang={ui_lang}",
+                    # Suppress the `--no-sandbox` BadFlags infobar so outerHeight-innerHeight stays native (~87px).
+                    "--test-type",
                     "--no-first-run",
                     "--no-default-browser-check",
                     "--disable-background-networking",
@@ -1544,15 +1569,17 @@ class ChromeManager(CamoucatManager):
                     "--disable-sync",
                     "--metrics-recording-only",
                     "--disable-domain-reliability",
-                    # Provide standard ungranted desktop audio/video device slots (empty labels/IDs before permission)
-                    # in hardware-less containers without bypassing permission UI (`--use-fake-ui-for-media-stream`).
-                    "--use-fake-device-for-media-stream",
                 ]
+                # Linux target keeps native UA/Client Hints; cross-OS emulation or manual UA uses override payload.
+                if manual_ua or target_os != "linux":
+                    launch_args.append(f"--user-agent={manual_ua or _build_chrome_user_agent(target_os, rt['version'])}")
                 if block_webgl:
                     launch_args.extend(["--disable-webgl", "--disable-webgl2"])
                 else:
                     # Chrome 137+ disables SwiftShader fallback by default; restore WebGL/WebGL2 in GPU-less sandbox.
-                    launch_args.append("--enable-unsafe-swiftshader")
+                    # On ARM64 official Chrome for Testing, ANGLE defaults to GLX/Vulkan probe that fails without
+                    # a libGL device; pinning ANGLE->SwiftShader Vulkan keeps WebGL1/2 available and consistent.
+                    launch_args.extend(["--enable-unsafe-swiftshader", "--use-gl=angle", "--use-angle=swiftshader"])
                 block_webrtc = bool(fp.get("block_webrtc", bool(proxy_url)))
                 disable_non_proxied_udp = bool(proxy_url or block_webrtc)
                 if fp.get("block_images"):
@@ -1605,7 +1632,13 @@ class ChromeManager(CamoucatManager):
                     "executable_path": rt["path"],
                     "headless": False,
                     "args": launch_args,
-                    "ignore_default_args": ["--enable-automation"],
+                    # Keep native Finch field trials and native Blink AutomationControlled handling
+                    # (Patchright's overrides trigger DataDome cross-check rules such as `745869`).
+                    "ignore_default_args": [
+                        "--enable-automation",
+                        "--disable-field-trial-config",
+                        "--disable-blink-features=AutomationControlled",
+                    ],
                     "timezone_id": timezone_id,
                     "ignore_https_errors": True,
                     "no_viewport": True,
@@ -1637,20 +1670,23 @@ class ChromeManager(CamoucatManager):
                         except Exception as exc:
                             log_exception("ChromeManager.grant_permissions", exc)
 
-                # Populate Chrome brand + full Client Hints + navigator.platform natively via CDP (CFT ships Chromium-only brand).
+                # Only install CDP UA/Client Hints overrides when emulating a non-Linux OS or when a manual UA
+                # was explicitly requested. Native Linux runs with zero extra per-page CDP sessions.
                 eff_version = self._chrome_version or rt["version"]
-                if not manual_ua:
-                    ua_str = _build_chrome_user_agent(target_os, eff_version)
-                self._ua_override_payload = _build_chrome_ua_override_payload(
-                    target_os,
-                    eff_version,
-                    ua_str,
-                    accept_lang,
-                    cpu_arch=req_cpu_arch,
-                )
-                await self._setup_browser_cdp_worker_overrides()
-                for pg in list(self._context.pages):
-                    await self._apply_ua_override(pg)
+                self._ua_override_payload = {}
+                if manual_ua or target_os != "linux":
+                    if not manual_ua:
+                        ua_str = _build_chrome_user_agent(target_os, eff_version)
+                    self._ua_override_payload = _build_chrome_ua_override_payload(
+                        target_os,
+                        eff_version,
+                        ua_str,
+                        accept_lang,
+                        cpu_arch=req_cpu_arch,
+                    )
+                    await self._setup_browser_cdp_worker_overrides()
+                    for pg in list(self._context.pages):
+                        await self._apply_ua_override(pg)
 
                 if task_id:
                     self.run_id = normalize_session_id(task_id)
@@ -1744,6 +1780,11 @@ class ChromeManager(CamoucatManager):
                 self._static_fp_warnings = list(dict.fromkeys(prior_warnings))
                 self._static_fp_mismatches = list(dict.fromkeys(prior_mismatches))
                 exp_webgl = (fp["webgl_config"][0], fp["webgl_config"][1]) if "webgl_config" in fp else None
+                # Native official Chrome reports host CPU count; only expect a fixed pool value when overridden.
+                expected_hc = int(self._hardware_concurrency)
+                if isinstance(observed_fp, dict) and int(observed_fp.get("hardware_concurrency") or 0) > 0:
+                    expected_hc = int(observed_fp["hardware_concurrency"])
+                    self._hardware_concurrency = expected_hc
                 fp_diag = evaluate_fingerprint_diagnostics(
                     observed_fp,
                     expected_os=target_os,
@@ -1753,7 +1794,7 @@ class ChromeManager(CamoucatManager):
                     expected_dpr=expected_dpr,
                     expected_locale=locale,
                     expected_timezone=timezone_id,
-                    expected_hardware_concurrency=self._hardware_concurrency,
+                    expected_hardware_concurrency=expected_hc,
                     expected_webgl=exp_webgl,
                     expect_webgl_available=(not block_webgl),
                     has_proxy=bool(proxy_url),

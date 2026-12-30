@@ -662,6 +662,10 @@ async def test_window_snap_skips_second_call_when_first_aligned(
     monkeypatch.setattr(cd, "AsyncCamoucat", _CM)
     monkeypatch.setattr(cd, "get_camoucat_runtime_info", lambda: {"installed": True, "path": str(tmp_path), "pin": {}})
     monkeypatch.setattr(cd, "_snapshot_browser_pids", lambda display_str="": set())
+    async def _noop_ensure_shared(self, **_kw):
+        return None
+
+    monkeypatch.setattr(cd._SessionDisplay, "_ensure_shared_display_started", _noop_ensure_shared)
     monkeypatch.setattr(cd, "_snap_browser_window_to_display", _fake_snap)
 
     mgr = cd.CamoucatManager("run_snap::default")
