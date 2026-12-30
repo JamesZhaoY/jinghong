@@ -5,7 +5,7 @@
 
 ## v1.9.2 · 2026-12-30
 
-**切回原生架构官方 Google Chrome Stable 内核并修复 Patchright 异常 `no-cache` 请求头，新增 Agent 本地邮箱列表/标签/站点占用读取与聊天 `@` 快速引用，修复看门狗脱敏邮件 Magic-Link 导致无法打开验证链接的问题。**
+**切回原生架构官方 Google Chrome Stable 内核并修复 Patchright 异常 `no-cache` 请求头，新增 Agent 本地邮箱列表/标签/站点占用读取与聊天 `@` 快速引用，修复看门狗脱敏邮件 Magic-Link 导致无法打开验证链接的问题，并强化 Agent 规划提示词的任务拆分与终态验收约束。**
 
 > 若从 `v1.9.1.beta` 升级，未变更 `docker/` 与 `compose.yaml`，可直接热更新；若从 `v1.9.0` 及更早版本升级（包含 `v1.9.1.beta` 新增的沙盒字体与 EWMH 桌面规则），请执行 `docker compose up -d --build` 重建镜像，并在「版本与环境」重新安装官方 Chrome Stable 运行时。
 
@@ -24,6 +24,9 @@
   - 同步补齐下划线命名验证码输入框（如 `verification_code` / `otp_code`）识别，并确保未绑定站点的本地邮箱 OTP 输入不被链接 `allowed_origins` 误收窄。
 - **代理供应商清理与文档同步（[host/state_providers.py](host/state_providers.py)、[gateway/proxy_pool_server.py](gateway/proxy_pool_server.py)、[frontend/src/settings/ProxiesTab.tsx](frontend/src/settings/ProxiesTab.tsx)、[README.md](README.md)、[README.en.md](README.en.md)）**：
   - 清理已下线代理供应商 `ghostproxies` 配置与展示残留，同步中英文 README 的 ProxyLane 赞助说明。
+- **Agent 结构化规划与反自由发挥约束（[host/orchestrator_prompt.py](host/orchestrator_prompt.py)、[tests/test_orchestrator_prompt_rules.py](tests/test_orchestrator_prompt_rules.py)）**：
+  - 多步骤任务先通过 `task_plan` 建立有依赖、成功标准和回退路径的工作清单；工具调用必须绑定步骤，禁止静默扩展目标、使用关键字段占位执行或绕过范围门禁。
+  - 并行任务、子代理委派、失败切换和网页/邮件提示注入均纳入计划约束；收尾前必须以真实 `evidence_tool_call_id` 完成 `task_validate` 与 `task_checkpoint`，存在阻塞步骤时不得宣称成功。
 
 ### 验证
 
