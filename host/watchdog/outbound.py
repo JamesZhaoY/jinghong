@@ -199,7 +199,7 @@ _EMAIL_TARGET_RE = re.compile(
     r"邮箱|邮件|账号|用户名|登录名)"
 )
 _OTP_TARGET_RE = re.compile(
-    r"(?i)(?:\b(?:otp|verification|verify|passcode|pin|2fa|mfa|totp|one[_-]?time)\b|\bcode\b|"
+    r"(?i)(?:(?<![A-Za-z0-9])(?:otp|verification(?:[_-]?code)?|verify(?:[_-]?code)?|passcode|pin|2fa|mfa|totp|one[_-]?time(?:[_-]?code)?|(?:otp|auth|email|sms|security)[_-]?code)(?![A-Za-z0-9])|\bcode\b|"
     r"验证码|动态码|校验码|安全码)"
 )
 _PHONE_TARGET_RE = re.compile(r"(?i)(?:\b(?:phone|tel|telephone|mobile|cell|sms)\b|手机|电话)")
@@ -272,6 +272,43 @@ def _url_matches_bound_origin(url: str, bound_origin: str) -> bool:
             return False
         return cur_host == bound_host or cur_host.endswith("." + bound_host)
     return False
+
+
+def _url_matches_meta_origins(
+    url: str,
+    meta: dict[str, Any],
+    *,
+    require_origin: bool = False,
+) -> bool:
+    primary = str(meta.get("bound_origin") or "").strip()
+    extra: list[str] = []
+    raw_extra = meta.get("allowed_origins")
+    if isinstance(raw_extra, (list, tuple, set)):
+        for item in raw_extra:
+            s = str(item or "").strip()
+            if s and s != primary and s not in extra:
+                extra.append(s)
+    if require_origin:
+        origins = ([primary] if primary else []) + extra
+        if not origins:
+            return False
+        return any(_url_matches_bound_origin(url, orig) for orig in origins)
+    # When require_origin is False (e.g. typing a mail_list email/OTP into an explicit credential field),
+    # an empty primary `bound_origin` remains unrestricted even if extra magic-link origins were recorded.
+    if not primary:
+        return True
+    return _url_matches_bound_origin(url, primary) or any(
+        _url_matches_bound_origin(url, orig) for orig in extra
+    )
+
+
+def _is_origin_bound_mail_token(prefix: str, source: str, bound_origin: str, source_trust: str) -> bool:
+    return (
+        str(prefix or "").upper() == "TOKEN"
+        and str(source or "") == "mail_token"
+        and bool(_normalize_bound_origin(bound_origin))
+        and source_trust != "untrusted_external"
+    )
 
 
 def _classify_target_field_kind(
@@ -572,17 +609,43 @@ class WatchdogScope:
         bound_origin: str = "",
         max_uses: int | None = None,
     ) -> str:
-        """Explicitly bind a trusted operator or leased mailbox value to a placeholder."""
+        """Explicitly bind a trusted operator, leased/listed mailbox, or mail magic-link value to a placeholder."""
+        clean_prefix = str(prefix or "SECRET").upper()
+        norm_origin = _normalize_bound_origin(bound_origin) if bound_origin else ""
+        can_restore = (
+            source_trust != "untrusted_external"
+            and (
+                clean_prefix in RESTORABLE_PLACEHOLDER_PREFIXES
+                or _is_origin_bound_mail_token(clean_prefix, source, norm_origin, source_trust)
+            )
+        )
+        with self._lock:
+            existing = self._value_to_placeholder.get(value)
+            if existing:
+                meta = self._placeholder_meta.get(existing)
+                # Never widen a non-restorable placeholder into a restorable one;
+                # only attach verified link origins onto an ALREADY-restorable placeholder.
+                if (
+                    meta is not None
+                    and meta.get("restorable")
+                    and source_trust == "trusted_operator"
+                    and norm_origin
+                ):
+                    allowed = list(meta.get("allowed_origins") or [])
+                    if norm_origin != meta.get("bound_origin") and norm_origin not in allowed:
+                        allowed.append(norm_origin)
+                        meta["allowed_origins"] = allowed
+                return existing
         return self.allocate_placeholder(
-            prefix,
+            clean_prefix,
             value,
             kind=kind,
-            rule_id=f"WD-BOUND-{prefix}",
-            restorable=(prefix in RESTORABLE_PLACEHOLDER_PREFIXES and source_trust != "untrusted_external"),
+            rule_id=f"WD-BOUND-{clean_prefix}",
+            restorable=can_restore,
             source_trust=source_trust,
             source=source,
             bound_target=bound_target,
-            bound_origin=bound_origin,
+            bound_origin=norm_origin,
             max_uses=max_uses,
         )
 
@@ -601,6 +664,7 @@ class WatchdogScope:
         max_uses: int | None = None,
     ) -> str:
         clean_prefix = str(prefix or "SECRET").upper()
+        norm_origin = _normalize_bound_origin(bound_origin) if bound_origin else ""
         with self._lock:
             existing = self._value_to_placeholder.get(value)
             if existing:
@@ -617,14 +681,18 @@ class WatchdogScope:
                 "rule_id": rule_id,
                 "restorable": bool(
                     restorable
-                    and clean_prefix in RESTORABLE_PLACEHOLDER_PREFIXES
                     and source_trust != "untrusted_external"
+                    and (
+                        clean_prefix in RESTORABLE_PLACEHOLDER_PREFIXES
+                        or _is_origin_bound_mail_token(clean_prefix, source, norm_origin, source_trust)
+                    )
                 ),
                 "source_trust": source_trust,
                 "source": source or source_trust,
                 "allowed_field_kind": _field_kind_for_prefix(clean_prefix),
                 "bound_target": str(bound_target or "").strip(),
-                "bound_origin": _normalize_bound_origin(bound_origin) if bound_origin else "",
+                "bound_origin": norm_origin,
+                "allowed_origins": [],
                 "remaining_uses": int(max_uses) if max_uses is not None else None,
             }
             return placeholder
@@ -656,6 +724,15 @@ class WatchdogScope:
         has_page_elements = isinstance(ctx.get("elements"), dict) and bool(ctx.get("elements"))
         raw_target = str(args.get("target") or "").strip()
         req_url = str(args.get("url") or "").strip() if clean_tool == "protocol_http_request" else ""
+        nav_url = (
+            str(args.get("initial_url") or "").strip()
+            if clean_tool == "browser_open_session"
+            else (
+                str(args.get("url") or "").strip()
+                if clean_tool in ("browser_goto", "browser_new_tab")
+                else ""
+            )
+        )
         target_field_kind = (
             _classify_target_field_kind(raw_target, elem_meta, has_page_elements=has_page_elements)
             if clean_tool == "browser_type"
@@ -752,8 +829,18 @@ class WatchdogScope:
                             }
                         )
                         continue
-                    if clean_tool == "mail_wait_verification":
-                        if meta.get("prefix") != "EMAIL" or meta.get("source") not in ("mail_lease", "trusted_operator"):
+                    if clean_tool in (
+                        "mail_wait_verification",
+                        "mail_read_messages",
+                        "mail_lease_address",
+                        "mail_list_site_usages",
+                    ):
+                        if meta.get("prefix") != "EMAIL" or meta.get("source") not in (
+                            "mail_lease",
+                            "mail_list",
+                            "mail_link",
+                            "trusted_operator",
+                        ):
                             events.append(
                                 {
                                     "action": "denied_restore_target",
@@ -764,14 +851,31 @@ class WatchdogScope:
                                 }
                             )
                             continue
-                    elif clean_tool == "protocol_http_request":
-                        # Strictly allow ONLY leased-mailbox EMAIL / mail OTP / mail token bound to the matching target site.
+                    elif clean_tool in ("browser_goto", "browser_open_session", "browser_new_tab"):
+                        # Allow restoring origin-bound email verification / magic-link tokens, OTPs, and emails
+                        # strictly when navigating to an http(s) URL matching a recorded link/site origin.
                         src = str(meta.get("source") or "")
-                        bound_origin = str(meta.get("bound_origin") or "")
                         if (
-                            src not in ("mail_lease", "mail_code", "mail_token")
-                            or not bound_origin
-                            or not _url_matches_bound_origin(req_url, bound_origin)
+                            not nav_url.lower().startswith(("http://", "https://"))
+                            or src not in ("mail_token", "mail_code", "mail_lease", "mail_link", "mail_list", "trusted_operator")
+                            or not _url_matches_meta_origins(nav_url, meta, require_origin=True)
+                        ):
+                            events.append(
+                                {
+                                    "action": "denied_restore",
+                                    "tool": clean_tool,
+                                    "field": key,
+                                    "data_type": meta.get("kind", ""),
+                                    "count": 1,
+                                }
+                            )
+                            continue
+                    elif clean_tool == "protocol_http_request":
+                        # Strictly allow ONLY leased-mailbox EMAIL / mail OTP / origin-bound mail link tokens.
+                        src = str(meta.get("source") or "")
+                        if (
+                            src not in ("mail_lease", "mail_code", "mail_token", "mail_link")
+                            or not _url_matches_meta_origins(req_url, meta, require_origin=True)
                         ):
                             events.append(
                                 {
@@ -786,11 +890,10 @@ class WatchdogScope:
                     elif clean_tool == "browser_type":
                         req_kind = str(meta.get("allowed_field_kind") or "")
                         bound_target = str(meta.get("bound_target") or "")
-                        bound_origin = str(meta.get("bound_origin") or "")
                         target_ok = bool(bound_target and bound_target == raw_target) or (
                             bool(req_kind) and target_field_kind == req_kind
                         )
-                        origin_ok = _url_matches_bound_origin(cur_url, bound_origin)
+                        origin_ok = _url_matches_meta_origins(cur_url, meta, require_origin=False)
                         if not target_ok or not origin_ok:
                             events.append(
                                 {

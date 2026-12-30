@@ -156,7 +156,6 @@ export function ProxiesTab() {
     const seenIps = new Set<string>();
     let duplicateIps = 0;
     for (const p of data.proxies) {
-      if (p.kind === "ghostproxies_key") continue;
       const ip = (p.last_exit_ip ?? "").trim().toLowerCase();
       if (!ip) continue;
       if (seenIps.has(ip)) duplicateIps += 1;

@@ -517,3 +517,213 @@ def test_mail_tags_and_usage_api_and_backup(tmp_path: Path, monkeypatch: pytest.
         assert any(t["name"] == "BatchA" for t in restore_store.list_mail_tags())
         # Ensure backup payload does NOT embed raw mailbox credentials.
         assert "refresh_token" not in json.dumps(exported)
+
+
+# ---------------------------------------------------------------------------
+# 6. Agent local mailbox/tag tools, placeholder restoration, and quick references
+# ---------------------------------------------------------------------------
+def test_agent_mail_list_read_and_quick_references(tmp_path: Path) -> None:
+    from unittest.mock import MagicMock
+    from host.agent_orchestrator import ActiveRunState, AgentOrchestrator
+    from host.llm_gateway import UnifiedLLMGateway
+    from host.orchestrator_tool_schema import get_workbench_tools_schema
+    from host.watchdog import SystemWatchdog
+
+    store = HostStateStore(data_dir=tmp_path)
+    _seed_mailboxes(store, ["vip1@outlook.com", "bulk2@domain.test"], label="测试邮箱")
+    with store._lock, store._connect() as conn:
+        conn.execute(
+            "UPDATE mail_accounts SET source='domain', kind='cf_worker', label='CF Bulk' WHERE email='bulk2@domain.test'"
+        )
+    t_vip = store.create_mail_tag(name="VIP", color="emerald")["id"]
+    t_gh = store.create_mail_tag(name="GitHub", color="blue")["id"]
+    store.batch_update_mail_account_tags(emails=["vip1@outlook.com"], add_tag_ids=[t_vip, t_gh])
+    store.batch_update_mail_account_tags(emails=["bulk2@domain.test"], add_tag_ids=[t_gh])
+
+    # 1) Tool schemas and Watchdog risk classification / action gate.
+    tool_names = {t.get("name") or (t.get("function") or {}).get("name") for t in get_workbench_tools_schema()}
+    assert "mail_list_accounts" in tool_names
+    assert "mail_read_messages" in tool_names
+    assert TOOL_RISK_CLASS["mail_list_accounts"] == "read_only"
+    assert TOOL_RISK_CLASS["mail_read_messages"] == "read_only"
+    for mode in ("protect", "strict"):
+        cfg = WatchdogConfig(mode=mode, action_gate=True)
+        assert evaluate_action_gate("mail_list_accounts", {}, config=cfg).decision == "allow"
+        assert evaluate_action_gate("mail_read_messages", {"email": "[EMAIL_A]"}, config=cfg).decision == "allow"
+
+    gw = MaildeskScopedGateway(store)
+    wd = SystemWatchdog(store=store)
+    orch = AgentOrchestrator(
+        store=store,
+        docker_mgr=MagicMock(),
+        mail_gw=gw,
+        llm_gw=UnifiedLLMGateway(watchdog=wd),
+        event_broadcaster=lambda *a, **kw: None,
+        watchdog=wd,
+    )
+    run = ActiveRunState(run_id="r_mail_tools", title="Mail Tools Test", provider_id="p_test")
+
+    # 2) mail_list_accounts returns local accounts + all tags + counts without leaking secrets.
+    listed = asyncio.run(orch._execute_tool(run, "mail_list_accounts", {"include_tags": [t_vip]}))
+    assert listed["ok"] is True
+    assert listed["total"] == 1
+    assert listed["accounts"][0]["email"] == "vip1@outlook.com"
+    assert {t["name"] for t in listed["accounts"][0]["tags"]} == {"VIP", "GitHub"}
+    assert {t["name"] for t in listed["tags"]} >= {"VIP", "GitHub"}
+    dumped = json.dumps(listed, ensure_ascii=False)
+    assert "refresh_token" not in dumped
+    assert "app_password" not in dumped
+    assert "jwt_enc" not in dumped
+
+    # 3) Watchdog redacts listed emails to [EMAIL_*] and restores them transparently into mail_read_messages & mail_lease_address.
+    orch._record_runtime_watchdog_secrets(run, "mail_list_accounts", listed, tool_args={})
+    scope = orch._prepare_watchdog_scope(run)
+    vis_listed, _ = orch.watchdog.inspect_outbound(
+        listed, scope=scope, target="tool_result:mail_list_accounts", source_trust="trusted_operator"
+    )
+    email_ph = vis_listed["accounts"][0]["email"]
+    assert email_ph.startswith("[EMAIL_")
+    assert "vip1@outlook.com" not in json.dumps(vis_listed, ensure_ascii=False)
+
+    fake_msgs = [
+        {"id": "m1", "subject": "Welcome", "primary_code": "", "primary_link": ""},
+        {
+            "id": "m2",
+            "subject": "Login Link",
+            "primary_code": "654321",
+            "primary_link": "https://github.com/login/magic?token=gh_magic_1234567890",
+        },
+    ]
+    with patch.object(gw, "fetch_messages", new=AsyncMock(return_value=fake_msgs)) as mock_fetch:
+        read_res = asyncio.run(
+            orch._execute_tool(run, "mail_read_messages", {"email": email_ph, "top": 5, "subject_keyword": "Login"})
+        )
+        assert read_res["ok"] is True
+        assert read_res["email"] == "vip1@outlook.com"
+        assert read_res["count"] == 2
+        assert read_res["primary_code"] == "654321"
+        assert read_res["primary_link"] == "https://github.com/login/magic?token=gh_magic_1234567890"
+        mock_fetch.assert_awaited_once()
+        assert mock_fetch.await_args.args[0] == "vip1@outlook.com"
+
+    lease_res = asyncio.run(
+        orch._execute_tool(
+            run,
+            "mail_lease_address",
+            {"specific_email": email_ph, "site_key": "github.com", "target_scope": "github"},
+        )
+    )
+    assert lease_res["email"] == "vip1@outlook.com"
+    assert lease_res["site_key"] == "github.com"
+
+    # 4) Operator quick references: mail & mail_tag resolution + pre-registration in WatchdogScope.
+    run2 = ActiveRunState(run_id="r_mail_refs", title="Quick Ref Test", provider_id="p_test")
+    picked = orch._accept_reference_picks(
+        run2,
+        [
+            {"id": "vip1@outlook.com", "kind": "mail"},
+            {"id": t_gh, "kind": "mail_tag"},
+        ],
+    )
+    assert len(picked) == 2
+    mail_ref = next(r for r in picked if r["kind"] == "mail")
+    tag_ref = next(r for r in picked if r["kind"] == "mail_tag")
+    assert mail_ref["id"] == "vip1@outlook.com"
+    assert set(mail_ref.get("tags") or []) == {"VIP", "GitHub"}
+    assert tag_ref["id"] == t_gh
+    assert tag_ref["label"] == "GitHub"
+
+    lines = orch._format_operator_ref_lines(picked, run2)
+    joined_lines = "\n".join(lines)
+    assert "vip1@outlook.com" in joined_lines
+    assert "mail_read_messages" in joined_lines
+    assert t_gh in joined_lines
+    assert "mail_list_accounts" in joined_lines
+
+    # Operator-picked mailbox is pre-registered in WatchdogScope so its placeholder immediately restores in mail_read_messages.
+    vis_prompt, _ = orch.watchdog.inspect_outbound(
+        {"content": joined_lines},
+        scope=orch._prepare_watchdog_scope(run2),
+        target="user_message",
+        source_trust="trusted_operator",
+    )
+    assert "vip1@outlook.com" not in vis_prompt["content"]
+    picked_ph = run2.watchdog_scope._value_to_placeholder["vip1@outlook.com"]
+    restored_read_args = orch.watchdog.restore_tool_args(
+        "mail_read_messages", {"email": picked_ph}, scope=run2.watchdog_scope, run_id=run2.run_id
+    )
+    assert restored_read_args["email"] == "vip1@outlook.com"
+
+    # 5) Site-occupancy queries & filters: mail_list_accounts(site_key / unused_for_site / usage_status / include_site_usages) + mail_list_site_usages!
+    assert "mail_list_site_usages" in tool_names
+    assert TOOL_RISK_CLASS["mail_list_site_usages"] == "read_only"
+    for mode in ("protect", "strict"):
+        assert evaluate_action_gate("mail_list_site_usages", {"site_key": "github.com"}, config=WatchdogConfig(mode=mode, action_gate=True)).decision == "allow"
+
+    # Seed 4 sites on vip1@outlook.com (more than recent_sites cap of 3) to test full site_usages retrieval.
+    for site_dom, st in (
+        ("openai.com", "registered"),
+        ("stripe.com", "registered"),
+        ("cloudflare.com", "unknown"),
+        ("linear.app", "failed"),
+    ):
+        a_u = store.acquire_mail_lease_atomic(
+            site_key=site_dom, specific_email="vip1@outlook.com", run_id=f"r_seed_{site_dom}"
+        )
+        if st == "registered":
+            store.report_mail_site_usage(usage_id=a_u["usage_id"], status="registered", run_id=f"r_seed_{site_dom}", actor="task")
+        elif st == "unknown":
+            store.mark_run_reserved_usages_unknown(f"r_seed_{site_dom}")
+        elif st == "failed":
+            store.report_mail_site_usage(
+                usage_id=a_u["usage_id"], status="failed", run_id=f"r_seed_{site_dom}", actor="task", evidence="422 rejected"
+            )
+
+    # Filter mailboxes occupied on github.com -> only vip1@outlook.com (from step 3 lease).
+    by_site = asyncio.run(orch._execute_tool(run, "mail_list_accounts", {"site_key": "https://www.github.com/"}))
+    assert by_site["total"] == 1
+    assert by_site["accounts"][0]["email"] == "vip1@outlook.com"
+
+    # Filter mailboxes UNUSED on github.com -> only bulk2@domain.test!
+    unused_gh = asyncio.run(orch._execute_tool(run, "mail_list_accounts", {"unused_for_site": "github.com"}))
+    assert unused_gh["total"] == 1
+    assert unused_gh["accounts"][0]["email"] == "bulk2@domain.test"
+
+    # Filter mailboxes UNUSED on linear.app -> BOTH (since vip1's linear.app row is `failed`, not active!).
+    unused_lin = asyncio.run(orch._execute_tool(run, "mail_list_accounts", {"unused_for_site": "linear.app"}))
+    assert unused_lin["total"] == 2
+
+    # include_site_usages=True returns ALL 5 site usage rows (not truncated to 3).
+    with_full = asyncio.run(
+        orch._execute_tool(run, "mail_list_accounts", {"search": "vip1", "include_site_usages": True})
+    )
+    assert len(with_full["accounts"][0]["site_usages"]) == 5
+
+    # mail_list_site_usages supports Watchdog [EMAIL_*] placeholder restoration AND status='active'.
+    active_usages = asyncio.run(
+        orch._execute_tool(run, "mail_list_site_usages", {"email": email_ph, "status": "active"})
+    )
+    assert active_usages["ok"] is True
+    assert active_usages["total"] == 4  # github(reserved) + openai(registered) + stripe(registered) + cloudflare(unknown)
+    assert all(u["status"] != "failed" for u in active_usages["usages"])
+
+    # Query by site_key returns the matching mailbox and registers it in WatchdogScope for follow-up tool calls.
+    by_openai = asyncio.run(orch._execute_tool(run2, "mail_list_site_usages", {"site_key": "openai.com"}))
+    assert by_openai["total"] == 1
+    assert by_openai["usages"][0]["email"] == "vip1@outlook.com"
+    orch._record_runtime_watchdog_secrets(run2, "mail_list_site_usages", by_openai, tool_args={"site_key": "openai.com"})
+    vis_openai, _ = orch.watchdog.inspect_outbound(
+        by_openai, scope=orch._prepare_watchdog_scope(run2), target="tool_result:mail_list_site_usages", source_trust="trusted_operator"
+    )
+    assert vis_openai["usages"][0]["email"].startswith("[EMAIL_")
+
+    # Operator quick reference for vip1@outlook.com now includes site-occupancy context immediately!
+    picked_with_usage = orch._accept_reference_picks(run2, [{"id": "vip1@outlook.com", "kind": "mail"}])
+    usage_ref_lines = "\n".join(orch._format_operator_ref_lines(picked_with_usage, run2))
+    assert "站点占用:" in usage_ref_lines
+    assert "共 4 个活跃占用" in usage_ref_lines
+
+    # Operator mail reference unlocks `mail_ext` stage tools automatically on turn 1.
+    all_schema = get_workbench_tools_schema()
+    turn_names = {t["name"] for t in orch._resolve_turn_tools_schema(run2, all_schema)}
+    assert {"mail_list_accounts", "mail_list_site_usages", "mail_read_messages", "mail_wait_verification", "mail_lease_address", "mail_report_usage"} <= turn_names

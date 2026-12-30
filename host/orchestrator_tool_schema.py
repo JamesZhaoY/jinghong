@@ -47,6 +47,14 @@ REA_DETAIL_TOOL_NAMES: frozenset[str] = frozenset(
 DOC_PROPOSAL_TOOL_NAMES: frozenset[str] = frozenset({"document_propose_archive"})
 SOURCE_PROPOSAL_TOOL_NAMES: frozenset[str] = frozenset({"source_propose_code"})
 VAULT_EXT_TOOL_NAMES: frozenset[str] = frozenset({"vault_totp_code", "vault_card_cvv"})
+MAIL_DETAIL_TOOL_NAMES: frozenset[str] = frozenset(
+    {
+        "mail_list_site_usages",
+        "mail_read_messages",
+        "mail_wait_verification",
+        "mail_report_usage",
+    }
+)
 
 # Teammate subagent control tools. `subagent_spawn` stays in CORE so the Lead can delegate at
 # any time; the follow-up controls mount once a subagent exists or the task asks for a team.
@@ -95,6 +103,7 @@ def select_stage_tools_schema(
     has_doc_prop = "doc_proposal" in unlocked_groups
     has_src_prop = "source_proposal" in unlocked_groups
     has_vault_ext = "vault_ext" in unlocked_groups
+    has_mail_ext = "mail_ext" in unlocked_groups
     has_subagent = "subagent" in unlocked_groups
 
     for tool in tools:
@@ -108,6 +117,8 @@ def select_stage_tools_schema(
         if name in SOURCE_PROPOSAL_TOOL_NAMES and not has_src_prop:
             continue
         if name in VAULT_EXT_TOOL_NAMES and not has_vault_ext:
+            continue
+        if name in MAIL_DETAIL_TOOL_NAMES and not has_mail_ext:
             continue
         if name in SUBAGENT_DETAIL_TOOL_NAMES and not has_subagent:
             continue
@@ -568,18 +579,59 @@ def get_workbench_tools_schema() -> list[dict[str, Any]]:
             },
         },
         {
-            "name": "mail_lease_address",
-            "description": "Lease one unused email address from the built-in Workbench Mailbox Manager (supports Microsoft Hotmail/Outlook, iCloud Mail/Hide-My-Email, and self-hosted Cloudflare Temp Email domain mailboxes with on-demand auto-creation). Pass structured `site_key` (bare hostname or origin) and `purpose` ('register', 'bind', etc.) to enforce cross-run deduplication.",
+            "name": "mail_list_accounts",
+            "description": "List local mailboxes, tags, provider counts, and site occupancy summaries (no credentials). Supports tag and site-occupancy filters; set `include_site_usages=true` for full per-account site lists.",
             "parameters": {
                 "type": "object",
                 "properties": {
-                    "target_scope": {"type": "string", "description": "Legacy target scope identifier for OTP lease isolation."},
-                    "site_key": {"type": "string", "description": "Canonical target hostname or bare origin (e.g. 'example.com' or 'https://example.com') for persistent cross-run deduplication."},
-                    "purpose": {"type": "string", "description": "Account flow purpose such as 'register' (default) or 'bind'."},
-                    "provider": {"type": "string", "enum": ["any", "microsoft", "icloud", "domain"], "description": "Optional mailbox type filter ('domain' uses self-hosted Cloudflare domain mailboxes)."},
-                    "domain": {"type": "string", "description": "Optional preferred domain suffix (e.g. 'example.com') when using domain mailboxes."},
-                    "include_tags": {"type": "array", "items": {"type": "string"}, "description": "Optional mailbox tag names or IDs that the leased address must carry."},
-                    "exclude_tags": {"type": "array", "items": {"type": "string"}, "description": "Optional mailbox tag names or IDs to exclude from selection."},
+                    "search": {"type": "string", "description": "Match email, label, or master email."},
+                    "provider": {"type": "string", "enum": ["any", "microsoft", "icloud", "domain"]},
+                    "status": {"type": "string", "enum": ["", "ready", "invalid", "missing_token"]},
+                    "include_tags": {"type": "array", "items": {"type": "string"}, "description": "Required tag names/IDs."},
+                    "exclude_tags": {"type": "array", "items": {"type": "string"}, "description": "Excluded tag names/IDs."},
+                    "site_key": {"type": "string", "description": "Filter accounts with usage on this site."},
+                    "unused_for_site": {"type": "string", "description": "Filter accounts with no active occupancy on this site."},
+                    "usage_status": {"type": "string", "enum": ["", "active", "reserved", "registered", "unknown", "failed"]},
+                    "purpose": {"type": "string", "description": "Purpose scope ('register', 'bind', or 'any')."},
+                    "include_site_usages": {"type": "boolean", "description": "Attach full `site_usages` per account (default false)."},
+                    "limit": {"type": "integer", "description": "Max rows (default 30, max 100)."},
+                    "offset": {"type": "integer"},
+                },
+            },
+        },
+        {
+            "name": "mail_list_site_usages",
+            "description": (
+                "Query detailed mailbox site-occupancy records (`mail_site_usages`) by mailbox email, site domain, purpose, or status "
+                "(`reserved` / `registered` / `unknown` / `failed` / `active`). Returns full per-site details including `usage_id`, "
+                "`site_key`, `purpose`, `status`, `note`, `evidence`, and timestamps. Accepts `[EMAIL_*]` placeholders directly in `email`."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "email": {"type": "string", "description": "Optional mailbox address (or `[EMAIL_*]` placeholder) to inspect all its site usages."},
+                    "site_key": {"type": "string", "description": "Optional site domain/URL or keyword (e.g. 'github.com') to find all mailboxes used on this site."},
+                    "purpose": {"type": "string", "description": "Optional purpose filter (e.g. 'register', 'login', or 'any')."},
+                    "status": {"type": "string", "enum": ["", "active", "reserved", "registered", "unknown", "failed"], "description": "Optional status filter ('active' matches reserved/registered/unknown)."},
+                    "limit": {"type": "integer", "description": "Max records to return (default 50, max 200)."},
+                    "offset": {"type": "integer", "description": "Pagination offset (default 0)."},
+                },
+            },
+        },
+        {
+            "name": "mail_lease_address",
+            "description": "Lease one unused local mailbox (Microsoft, iCloud, or Cloudflare domain with auto-create). Pass `site_key` + `purpose` for cross-run dedupe, or `specific_email` (supports `[EMAIL_*]` placeholders) to bind a specific mailbox.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "target_scope": {"type": "string", "description": "Legacy lease scope."},
+                    "site_key": {"type": "string", "description": "Canonical target hostname/origin for cross-run dedupe."},
+                    "purpose": {"type": "string", "description": "Flow purpose: 'register' (default), 'bind', etc."},
+                    "specific_email": {"type": "string", "description": "Exact mailbox (or `[EMAIL_*]` placeholder) to lease."},
+                    "provider": {"type": "string", "enum": ["any", "microsoft", "icloud", "domain"]},
+                    "domain": {"type": "string", "description": "Preferred domain suffix for domain mailboxes."},
+                    "include_tags": {"type": "array", "items": {"type": "string"}, "description": "Required tag names/IDs."},
+                    "exclude_tags": {"type": "array", "items": {"type": "string"}, "description": "Excluded tag names/IDs."},
                     "strategy": {"type": "string", "enum": ["cursor", "random"]},
                 },
             },
@@ -599,8 +651,35 @@ def get_workbench_tools_schema() -> list[dict[str, Any]]:
             },
         },
         {
+            "name": "mail_read_messages",
+            "description": (
+                "Immediately read recent messages (Inbox + JunkEmail) from a local mailbox without waiting/polling, "
+                "extracting OTP codes, verification/magic links, and sanitized previews/bodies. "
+                "Accepts a literal email or an `[EMAIL_*]` placeholder from `mail_list_accounts` / `mail_lease_address` / operator quick-reference. "
+                "Any `[TOKEN_*]` / `[EMAIL_*]` placeholders inside returned verification/magic links are automatically restored by the host "
+                "when passed directly to `browser_goto`, `browser_open_session(initial_url=...)`, `browser_new_tab`, or `protocol_http_request`."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "email": {"type": "string", "description": "Local mailbox email address (or `[EMAIL_*]` placeholder)."},
+                    "subject_keyword": {"type": "string", "description": "Optional case-insensitive subject filter."},
+                    "sender_keyword": {"type": "string", "description": "Optional case-insensitive sender filter."},
+                    "top": {"type": "integer", "description": "Max recent messages to return (default 5, max 20)."},
+                    "include_body": {"type": "boolean", "description": "Include sanitized body text (default true)."},
+                    "since_epoch": {"type": "number", "description": "Optional UTC epoch seconds lower bound."},
+                },
+                "required": ["email"],
+            },
+        },
+        {
             "name": "mail_wait_verification",
-            "description": "Natively poll Inbox + JunkEmail for a verification email (Microsoft Graph OAuth2, iCloud IMAP/Pickup, or Cloudflare Temp Email domain mailbox) and deterministically extract OTP codes and verification links.",
+            "description": (
+                "Natively poll Inbox + JunkEmail for a verification email (Microsoft Graph OAuth2, iCloud IMAP/Pickup, "
+                "or Cloudflare Temp Email domain mailbox) and deterministically extract OTP codes and verification/magic links. "
+                "Any `[TOKEN_*]` / `[EMAIL_*]` placeholders inside returned verification/magic links are automatically restored by the host "
+                "when passed directly to `browser_goto`, `browser_open_session(initial_url=...)`, `browser_new_tab`, or `protocol_http_request`."
+            ),
             "parameters": {
                 "type": "object",
                 "properties": {

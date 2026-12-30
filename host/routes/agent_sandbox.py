@@ -366,6 +366,17 @@ def build_agent_sandbox_router(ctx: AppContext) -> APIRouter:
                     geo_profile.setdefault("source", "profile")
             if eff_rid:
                 orchestrator.mark_browser_opened(eff_rid, eff_bid)
+            sys_settings = store.get_settings()
+            eff_block_heavy_media = (
+                bool(payload.block_heavy_media)
+                if payload.block_heavy_media is not None
+                else bool(sys_settings.get("block_heavy_media_default", False))
+            )
+            eff_block_trackers = (
+                bool(payload.block_trackers)
+                if payload.block_trackers is not None
+                else bool(sys_settings.get("proxy_block_trackers", False))
+            )
             start_body: dict[str, Any] = {
                 "session_id": sid,
                 "run_id": rid,
@@ -373,12 +384,12 @@ def build_agent_sandbox_router(ctx: AppContext) -> APIRouter:
                 "proxy_url": proxy_url,
                 "geo_profile": geo_profile,
                 "capture_id": payload.capture_id or (f"{rid}_{bid or 'default'}" if rid else sid),
-                "block_heavy_media": payload.block_heavy_media,
+                "block_heavy_media": eff_block_heavy_media,
+                "block_trackers": eff_block_trackers,
                 "reset": payload.reset,
             }
             if payload.chromeless is not None:
                 start_body["chromeless"] = payload.chromeless
-            sys_settings = store.get_settings()
             eff_engine = (
                 (payload.browser_engine or "").strip().lower()
                 or str(sys_settings.get("default_browser_engine") or "firefox").strip().lower()

@@ -82,7 +82,7 @@ def test_settings_defaults_and_boolean_validation(tmp_path: Path) -> None:
     assert st["proxy_direct_downloads"] is True
     assert st["proxy_direct_static_cdns"] is True
     assert st["proxy_direct_domains"] == []
-    assert st["proxy_block_trackers"] is True
+    assert st["proxy_block_trackers"] is False
     assert st["block_heavy_media_default"] is False
 
     # Valid bool & 0/1 updates
@@ -233,6 +233,7 @@ async def test_docker_manager_direct_egress_url_and_policy_sync(
         {
             "proxy_direct_static_cdns": False,
             "proxy_direct_domains": ["cdn.example.com"],
+            "proxy_block_trackers": True,
             "proxy_chain_mode": "always",
             "proxy_chain_url": "http://127.0.0.1:7897",
         }
@@ -247,6 +248,8 @@ async def test_docker_manager_direct_egress_url_and_policy_sync(
     body = kwargs["json_body"]
     assert body["direct_static_cdns"] is False
     assert body["direct_domains"] == ["cdn.example.com"]
+    assert body["block_trackers"] is True
+    assert body["proxy_block_trackers"] is True
     assert body["via_proxy_mode"] == "always"
     assert body["via_proxy_url"] == "http://host.docker.internal:7897"
 
@@ -295,6 +298,35 @@ def test_api_settings_sync_and_proxies_direct_egress_forwarding(tmp_path: Path) 
         assert resp.json()["settings"]["proxy_direct_static_cdns"] is False
         assert resp.json()["settings"]["proxy_direct_domains"] == ["cdn.test.org"]
         assert sync_mock.await_count == 2
+
+        # Updating proxy_block_trackers also triggers sync_gateway_traffic_policy
+        resp_bt = client.put("/api/system/settings", json={"proxy_block_trackers": True})
+        assert resp_bt.status_code == 200
+        assert resp_bt.json()["settings"]["proxy_block_trackers"] is True
+        assert sync_mock.await_count == 3
+
+        # POST /api/browser/start forwards block_trackers & block_heavy_media from settings and honors overrides
+        rpc_calls: list[tuple[str, dict[str, Any]]] = []
+
+        async def _fake_sandbox_rpc(_method: str, subpath: str, *, json_body: dict[str, Any], **_kw: Any) -> dict[str, Any]:
+            rpc_calls.append((subpath, dict(json_body)))
+            return {"ok": True, "running": True, "session_id": json_body.get("session_id") or "default::default"}
+
+        app.state.docker_mgr.sandbox_rpc = _fake_sandbox_rpc  # type: ignore[method-assign]
+        client.put("/api/system/settings", json={"proxy_block_trackers": False, "block_heavy_media_default": True})
+        r_start1 = client.post("/api/browser/start", json={"use_proxy": False})
+        assert r_start1.status_code == 200
+        assert rpc_calls[-1][0] == "browser/start"
+        assert rpc_calls[-1][1]["block_trackers"] is False
+        assert rpc_calls[-1][1]["block_heavy_media"] is True
+
+        r_start2 = client.post(
+            "/api/browser/start",
+            json={"use_proxy": False, "block_trackers": True, "block_heavy_media": False},
+        )
+        assert r_start2.status_code == 200
+        assert rpc_calls[-1][1]["block_trackers"] is True
+        assert rpc_calls[-1][1]["block_heavy_media"] is False
 
         # Invalid internal domain returns 400
         bad_resp = client.put("/api/system/settings", json={"proxy_direct_domains": ["localhost"]})
@@ -616,20 +648,20 @@ async def test_browser_open_session_lazy_geoip_probe_and_traffic_flags(tmp_path:
     assert len(start_bodies) == 1
     assert start_bodies[0]["geo_profile"]["ip"] == "203.0.113.55"
     assert start_bodies[0]["geo_profile"]["timezone"] == "Asia/Tokyo"
-    assert start_bodies[0]["block_trackers"] is True
+    assert start_bodies[0]["block_trackers"] is False
     assert start_bodies[0]["direct_egress_url"] == "http://proxy-gateway:19000"
 
     # Step 3: Calling browser_open_session again does NOT re-probe GeoIP because ip is now populated
-    await orch._execute_tool(run, "browser_open_session", {"block_trackers": False})
+    await orch._execute_tool(run, "browser_open_session", {"block_trackers": True})
     assert dm.gateway_request.await_count == 1
     start_bodies = [body for sub, body in rpc_calls if sub == "browser/start"]
-    assert start_bodies[-1]["block_trackers"] is False
+    assert start_bodies[-1]["block_trackers"] is True
 
-    # Step 4: Disabling proxy_direct_downloads & proxy_block_trackers in settings is reflected
-    store.update_settings({"proxy_direct_downloads": False, "proxy_block_trackers": False})
+    # Step 4: Disabling proxy_direct_downloads & enabling proxy_block_trackers in settings is reflected
+    store.update_settings({"proxy_direct_downloads": False, "proxy_block_trackers": True})
     await orch._execute_tool(run, "browser_open_session", {})
     start_bodies = [body for sub, body in rpc_calls if sub == "browser/start"]
-    assert start_bodies[-1]["block_trackers"] is False
+    assert start_bodies[-1]["block_trackers"] is True
     assert "direct_egress_url" not in start_bodies[-1]
 
 

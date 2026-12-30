@@ -285,7 +285,13 @@ def build_auth_system_router(ctx: AppContext) -> APIRouter:
                 store.update_settings(other_keys)
                 if any(
                     k in other_keys
-                    for k in ("proxy_direct_static_cdns", "proxy_direct_domains", "proxy_chain_mode", "proxy_chain_url")
+                    for k in (
+                        "proxy_direct_static_cdns",
+                        "proxy_direct_domains",
+                        "proxy_block_trackers",
+                        "proxy_chain_mode",
+                        "proxy_chain_url",
+                    )
                 ) and hasattr(docker_mgr, "sync_gateway_traffic_policy"):
                     await docker_mgr.sync_gateway_traffic_policy()
                 if "rea_extended_tools" in other_keys:

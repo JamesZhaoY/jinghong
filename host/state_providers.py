@@ -416,7 +416,7 @@ class ProvidersMixin:
         - `host:port`
         - `host:port:username:password`
         - `username:password@host:port`
-        - Optional `# remark` suffix & legacy `gp_*` tokens
+        - Optional `# remark` suffix
         """
         added = 0
         skipped = 0
@@ -478,7 +478,7 @@ class ProvidersMixin:
             d = dict(r)
             d["masked_value"] = re.sub(r"^([a-z0-9]+://).*@", r"\1***@", d.get("masked_value") or "")
             if not d.get("protocol"):
-                d["protocol"] = "socks5h" if d.get("kind") == "ghostproxies_key" else "http"
+                d["protocol"] = "http"
             out.append(d)
         return out
 
@@ -645,7 +645,6 @@ class ProvidersMixin:
     ) -> dict[str, Any]:
         """Atomically deduplicate tested static proxies sharing the same public `last_exit_ip`.
 
-        - Excludes rotating `ghostproxies_key` entries (whose sampled exit IP is transient).
         - Validates and normalizes IPs (skipping private/loopback/link-local/invalid values).
         - Never deletes proxies listed in `protected_ids` (e.g. active gateway slot leases).
         """
@@ -664,8 +663,7 @@ class ProvidersMixin:
                 """
                 SELECT id, kind, status, last_exit_ip, last_latency_ms, checked_at, created_at
                 FROM proxy_entries
-                WHERE kind != 'ghostproxies_key'
-                  AND TRIM(COALESCE(last_exit_ip, '')) != ''
+                WHERE TRIM(COALESCE(last_exit_ip, '')) != ''
                 """
             ).fetchall()
             groups: dict[str, list[dict[str, Any]]] = {}
@@ -855,7 +853,7 @@ class ProvidersMixin:
             "proxy_direct_downloads": True,
             "proxy_direct_static_cdns": True,
             "proxy_direct_domains": [],
-            "proxy_block_trackers": True,
+            "proxy_block_trackers": False,
             "rea_extended_tools": False,
             "yescaptcha_api_base": YESCAPTCHA_DEFAULT_API_BASE,
             "default_max_steps_per_run": 0,

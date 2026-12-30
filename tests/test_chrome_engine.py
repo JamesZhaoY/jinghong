@@ -895,7 +895,12 @@ async def test_chrome_start_launch_kwargs_reuse_and_close_teardown(
     assert kw1["env"]["LANG"] == "de_DE.UTF-8"
     assert kw1["env"]["TZ"] == "Europe/Berlin"
     assert any(a.startswith("--user-agent=") for a in kw1["args"])
-    assert "--use-fake-device-for-media-stream" in kw1["args"]
+    assert "--use-fake-device-for-media-stream" not in kw1["args"]
+    assert not any(a.startswith("--accept-lang=") for a in kw1["args"])
+    assert "--lang=de" in kw1["args"]
+    for ignored in ("--enable-automation", "--disable-field-trial-config"):
+        assert ignored in kw1["ignore_default_args"]
+    assert "--disable-blink-features=AutomationControlled" not in kw1["ignore_default_args"]
     assert "--use-fake-ui-for-media-stream" not in kw1["args"]
     assert not any(a.startswith("--force-webrtc-ip-handling-policy") for a in kw1["args"])
 
@@ -1131,47 +1136,79 @@ async def test_system_status_runtimes_counts_include_chrome(tmp_path: Path) -> N
     assert rt["updates_count"] == 1
 
 
+def _build_fake_chrome_deb(dest: Path, files: dict[str, bytes] | None = None) -> bytes:
+    """Create a minimal valid Debian `.deb` archive (`ar` + `data.tar.xz`)."""
+    import io
+    import tarfile
+
+    payload_files = files if files is not None else {"./opt/google/chrome/chrome": b"#!/bin/sh\necho chrome\n"}
+    tar_buf = io.BytesIO()
+    with tarfile.open(fileobj=tar_buf, mode="w:xz") as tf:
+        for name, content in payload_files.items():
+            info = tarfile.TarInfo(name=name)
+            info.size = len(content)
+            info.mode = 0o755 if name.endswith("/chrome") else 0o644
+            tf.addfile(info, io.BytesIO(content))
+    data_tar_xz = tar_buf.getvalue()
+
+    def _ar_entry(member_name: str, data: bytes) -> bytes:
+        hdr = f"{member_name:<16}0           0     0     100644  {len(data):<10}`\n".encode("ascii")
+        pad = b"\n" if (len(data) % 2) else b""
+        return hdr + data + pad
+
+    raw = b"!<arch>\n" + _ar_entry("debian-binary", b"2.0\n") + _ar_entry("data.tar.xz", data_tar_xz)
+    dest.write_bytes(raw)
+    return raw
+
+
 @pytest.mark.asyncio
 async def test_chrome_provisioner_install_status_consistency(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     import asyncio
+    import hashlib
     import json
-    import zipfile
 
     # --- Part A: Cold-start update preserves installed=True & existing version before first poll ---
     data_dir = tmp_path / "cold_update"
     cache_root = data_dir / "chrome_cache"
-    old_bin = cache_root / "chrome" / "159.0.8154.110-aaa111" / "chrome-linux64" / "chrome"
+    old_bin = cache_root / "chrome" / "159.0.8154.110-aaa111" / "google-chrome" / "chrome"
     old_bin.parent.mkdir(parents=True, exist_ok=True)
     old_bin.write_bytes(b"#!/bin/sh\necho old\n")
     (cache_root / "active.json").write_text(
         json.dumps(
             {
                 "version": "159.0.8154.110",
-                "binary_rel": "chrome/159.0.8154.110-aaa111/chrome-linux64/chrome",
-                "cft_platform": "linux64",
-                "folder_name": "chrome-linux64",
+                "binary_rel": "chrome/159.0.8154.110-aaa111/google-chrome/chrome",
+                "deb_arch": "amd64",
+                "channel": "stable",
+                "distribution": "google-chrome-stable",
+                "folder_name": "google-chrome",
             }
         ),
         encoding="utf-8",
     )
 
-    monkeypatch.setattr("host.chrome_provisioner._platform_spec", lambda: ("linux64", "chrome-linux64"))
+    monkeypatch.setattr("host.chrome_provisioner._platform_spec", lambda: ("amd64", "google-chrome"))
     dl_gate = asyncio.Event()
     dl_entered = asyncio.Event()
+    sample_deb_bytes = _build_fake_chrome_deb(tmp_path / "_sample_new.deb", {"./opt/google/chrome/chrome": b"#!/bin/sh\necho new\n"})
+    sample_sha256 = hashlib.sha256(sample_deb_bytes).hexdigest()
 
-    async def _fake_download_zip(_self, _url: str, part_dest: Path, **_kw) -> int:
+    async def _fake_resolve(_self, req_ver: str, deb_arch: str, *, explicit_version: bool = False):
+        return (req_ver, f"https://dl.google.com/linux/chrome/deb/pool/main/g/google-chrome-stable/google-chrome-stable_{req_ver}-1_{deb_arch}.deb", sample_sha256)
+
+    async def _fake_download_deb(_self, _url: str, part_dest: Path, **_kw) -> int:
         dl_entered.set()
         await dl_gate.wait()
-        with zipfile.ZipFile(part_dest, "w") as zf:
-            zf.writestr("chrome-linux64/chrome", b"#!/bin/sh\necho new\n")
-        return part_dest.stat().st_size
+        part_dest.write_bytes(sample_deb_bytes)
+        return len(sample_deb_bytes)
 
     async def _fake_probe_ok(_self, *, version: str = "", **_kw) -> tuple[bool, str]:
-        return True, f"Chrome {version} ok"
+        return True, f"Google Chrome {version} ok"
 
-    monkeypatch.setattr(ChromeProvisioner, "_download_archive", _fake_download_zip)
+    monkeypatch.setattr(ChromeProvisioner, "_resolve_download_target", _fake_resolve)
+    monkeypatch.setattr(ChromeProvisioner, "_download_archive", _fake_download_deb)
     monkeypatch.setattr(ChromeProvisioner, "_probe_launch", _fake_probe_ok)
 
     prov = ChromeProvisioner(data_dir)
@@ -1205,6 +1242,7 @@ async def test_chrome_provisioner_install_status_consistency(
     assert done["running"] is False
     assert done["installing"] is False
     assert done["phase"] == "ready"
+    assert done["distribution"] == "google-chrome-stable"
 
     # --- Part B: First-time install transitions installing -> verifying (installed=True) -> error preserved ---
     fresh_dir = tmp_path / "fresh_install"
@@ -1212,20 +1250,25 @@ async def test_chrome_provisioner_install_status_consistency(
     dl_entered2 = asyncio.Event()
     probe_gate = asyncio.Event()
     probe_entered = asyncio.Event()
+    fresh_deb_bytes = _build_fake_chrome_deb(tmp_path / "_sample_fresh.deb", {"./opt/google/chrome/chrome": b"#!/bin/sh\necho fresh\n"})
+    fresh_sha256 = hashlib.sha256(fresh_deb_bytes).hexdigest()
 
-    async def _fake_download_zip2(_self, _url: str, part_dest: Path, **_kw) -> int:
+    async def _fake_resolve2(_self, req_ver: str, deb_arch: str, *, explicit_version: bool = False):
+        return (req_ver, f"https://dl.google.com/linux/chrome/deb/pool/main/g/google-chrome-stable/google-chrome-stable_{req_ver}-1_{deb_arch}.deb", fresh_sha256)
+
+    async def _fake_download_deb2(_self, _url: str, part_dest: Path, **_kw) -> int:
         dl_entered2.set()
         await dl_gate2.wait()
-        with zipfile.ZipFile(part_dest, "w") as zf:
-            zf.writestr("chrome-linux64/chrome", b"#!/bin/sh\necho fresh\n")
-        return part_dest.stat().st_size
+        part_dest.write_bytes(fresh_deb_bytes)
+        return len(fresh_deb_bytes)
 
     async def _fake_probe_fail(_self, *, version: str = "", **_kw) -> tuple[bool, str]:
         probe_entered.set()
         await probe_gate.wait()
         return False, "probe failed"
 
-    monkeypatch.setattr(ChromeProvisioner, "_download_archive", _fake_download_zip2)
+    monkeypatch.setattr(ChromeProvisioner, "_resolve_download_target", _fake_resolve2)
+    monkeypatch.setattr(ChromeProvisioner, "_download_archive", _fake_download_deb2)
     monkeypatch.setattr(ChromeProvisioner, "_probe_launch", _fake_probe_fail)
 
     prov2 = ChromeProvisioner(fresh_dir)
@@ -1642,3 +1685,82 @@ async def test_browser_preview_propagates_engine_metadata(tmp_path: Path) -> Non
     orch._clear_browser_frames("run_eng")
     assert ("run_eng", "b1") not in orch._browser_engines
     assert ("run_eng", "orphan_b2") not in orch._browser_engines
+
+
+def test_official_google_chrome_deb_parsing_extraction_and_cft_rejection(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import json
+
+    from host.chrome_provisioner import _extract_chrome_deb_sync, _parse_deb_packages_index
+    from sandbox import chrome_driver as cd
+
+    sample_packages = """Package: google-chrome-beta
+Version: 161.0.8219.4-1
+Architecture: arm64
+Filename: pool/main/g/google-chrome-beta/google-chrome-beta_161.0.8219.4-1_arm64.deb
+Size: 143268048
+SHA256: 1a31735f6e6bcaaeb19b6bfd19ff13ce30a07afcc5fa94ffde073b7b90ac4cd0
+
+Package: google-chrome-stable
+Version: 159.0.8154.112-1
+Architecture: arm64
+Filename: pool/main/g/google-chrome-stable/google-chrome-stable_159.0.8154.112-1_arm64.deb
+Size: 141972020
+SHA256: 532edb79c34742f2c1a474581ac519c0bcb9fa0a9428e69aa581334e52646d5b
+"""
+    parsed = _parse_deb_packages_index(sample_packages, arch="arm64")
+    assert parsed is not None
+    assert parsed["version"] == "159.0.8154.112"
+    assert parsed["deb_version"] == "159.0.8154.112-1"
+    assert parsed["filename"].endswith("_arm64.deb")
+    assert parsed["sha256"] == "532edb79c34742f2c1a474581ac519c0bcb9fa0a9428e69aa581334e52646d5b"
+    assert _parse_deb_packages_index(sample_packages, arch="amd64") is None
+
+    # Valid .deb extraction only extracts opt/google/chrome/* and ignores /usr/*
+    good_deb = tmp_path / "good.deb"
+    _build_fake_chrome_deb(
+        good_deb,
+        {
+            "./opt/google/chrome/chrome": b"#!/bin/sh\necho real-chrome\n",
+            "./opt/google/chrome/locales/en-US.pak": b"pak",
+            "./usr/bin/google-chrome-stable": b"ignored",
+        },
+    )
+    out_dir = tmp_path / "extracted"
+    _extract_chrome_deb_sync(good_deb, out_dir)
+    assert (out_dir / "chrome").is_file()
+    assert (out_dir / "locales" / "en-US.pak").is_file()
+    assert not (out_dir / "usr").exists()
+
+    # Path traversal inside opt/google/chrome/* is rejected
+    bad_deb = tmp_path / "bad.deb"
+    _build_fake_chrome_deb(bad_deb, {"./opt/google/chrome/../../evil": b"bad"})
+    with pytest.raises(RuntimeError, match="非法路径"):
+        _extract_chrome_deb_sync(bad_deb, tmp_path / "bad_out")
+
+    # SHA-256 mismatch is rejected before extraction
+    prov = ChromeProvisioner(tmp_path / "sha_data")
+    with pytest.raises(RuntimeError, match="SHA-256"):
+        prov._install_extract_sync(good_deb, "159.0.8154.112", "google-chrome", "arm64", expected_sha256="0" * 64)
+
+    # Reject legacy Chrome for Testing (chrome-linux-arm64 / chrome-linux64) in both host & sandbox
+    cache_root = tmp_path / "cft_only" / "chrome_cache"
+    cft_bin = cache_root / "chrome" / "159.0.8154.112-old" / "chrome-linux-arm64" / "chrome"
+    cft_bin.parent.mkdir(parents=True, exist_ok=True)
+    cft_bin.write_bytes(b"#!/bin/sh\n")
+    (cache_root / "active.json").write_text(
+        json.dumps(
+            {
+                "version": "159.0.8154.112",
+                "binary_rel": "chrome/159.0.8154.112-old/chrome-linux-arm64/chrome",
+                "folder_name": "chrome-linux-arm64",
+            }
+        ),
+        encoding="utf-8",
+    )
+    prov_cft = ChromeProvisioner(tmp_path / "cft_only")
+    assert prov_cft._inspect_installed_sync()["installed"] is False
+    monkeypatch.setattr(cd, "SANDBOX_CHROME_CACHE", str(cache_root))
+    assert cd.get_chrome_runtime_info()["installed"] is False
+

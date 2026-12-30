@@ -1178,7 +1178,7 @@ class HostStateStore(ProvidersMixin, MailMixin, RunsMixin, VaultMixin, SourcesMi
             if isinstance(proxies, dict):
                 for pval in proxies.values():
                     s_val = str(pval or "").strip()
-                    if "@" in s_val or s_val.startswith("gp_"):
+                    if "@" in s_val:
                         _add(s_val)
         return pairs
 

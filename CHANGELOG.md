@@ -3,6 +3,32 @@
 本文件记录 `jinghong` 的版本变更。每次发布同时在 GitHub Releases 打标签，
 应用内的「版本与环境 → 版本更新日志」会读取本文件。
 
+## v1.9.2 · 2026-12-30
+
+**切回原生架构官方 Google Chrome Stable 内核并修复 Patchright 异常 `no-cache` 请求头，新增 Agent 本地邮箱列表/标签/站点占用读取与聊天 `@` 快速引用，修复看门狗脱敏邮件 Magic-Link 导致无法打开验证链接的问题。**
+
+> 若从 `v1.9.1.beta` 升级，未变更 `docker/` 与 `compose.yaml`，可直接热更新；若从 `v1.9.0` 及更早版本升级（包含 `v1.9.1.beta` 新增的沙盒字体与 EWMH 桌面规则），请执行 `docker compose up -d --build` 重建镜像，并在「版本与环境」重新安装官方 Chrome Stable 运行时。
+
+### 新增与优化
+
+- **官方 Google Chrome Stable 运行时与反检测/网络链路优化（[host/chrome_provisioner.py](host/chrome_provisioner.py)、[sandbox/chrome_driver.py](sandbox/chrome_driver.py)、[sandbox/camoucat_driver.py](sandbox/camoucat_driver.py)、[gateway/proxy_pool_server.py](gateway/proxy_pool_server.py)、[frontend/src/settings/NetworkPanel.tsx](frontend/src/settings/NetworkPanel.tsx)）**：
+  - 彻底移除第三方 Moltskin 与 Chrome for Testing 内核残留，改为直接从官方 Google APT 仓库按架构（`arm64` / `amd64`）拉取 `google-chrome-stable` `.deb`（带 SHA-256 校验与纯 Python 解包），原生保留 `Google Chrome` 品牌标识、Widevine 支持与存储配额。
+  - 修复 Patchright 注册 `context.route(...)` 时强制下发 CDP `Network.setCacheDisabled(true)` 导致所有请求附带异常 `Cache-Control: no-cache` / `Pragma: no-cache` 头的反风控暴露问题：仅在启用重媒体/追踪拦截时注册路由，并将代理追踪拦截收口至网关层执行。
+  - 启动层忽略 Patchright 默认注入的 `--disable-field-trial-config` 与 `--disable-blink-features=AutomationControlled`，补齐语言包自适应与 `Preferences` `accept_languages` 落盘、Linux 原生零额外 CDP UA 覆盖、ANGLE SwiftShader WebGL、共享 Xvfb 自愈（非 Xvfb 宿主安全降级）以及网关代理分流策略。
+- **Agent 本地邮箱列表、标签与站点占用读取及聊天 `@` 快速引用（[host/orchestrator_tool_schema.py](host/orchestrator_tool_schema.py)、[host/agent_orchestrator.py](host/agent_orchestrator.py)、[host/state_mail.py](host/state_mail.py)、[host/maildesk_bridge.py](host/maildesk_bridge.py)、[host/routes/mail.py](host/routes/mail.py)、[frontend/src/chat/ReferencePicker.tsx](frontend/src/chat/ReferencePicker.tsx)）**：
+  - 新增只读工具 `mail_list_accounts`（返回本地邮箱、全部标签及数量、渠道统计与站点占用摘要，支持按标签、`site_key`、`unused_for_site`、`usage_status`、`purpose` 筛选及 `include_site_usages=true` 返回完整站点列表）、`mail_list_site_usages`（按邮箱/站点/状态分页查询完整站点占用明细）与 `mail_read_messages`（直接读取收件箱与垃圾箱最新邮件，自动汇总验证码与验证链接）；`mail_lease_address` 新增 `specific_email` 指定本地邮箱绑定；并通过 `mail_ext` 渐进工具分组保持核心工具集精简。
+  - 聊天输入框 `@` 引用选择器新增「邮箱」标签页，支持按标签筛选、一键引用单个本地邮箱或 `#标签`，并直接展示各邮箱的 `未占用` / `占用 N` 状态与最近占用站点徽标；后端在操作员引用邮箱时自动附带标签与站点占用上下文，并预注册到当前运行 `WatchdogScope`。
+- **看门狗邮件 Magic-Link 同源受控还原与安全边界加固（[host/watchdog/service.py](host/watchdog/service.py)、[host/watchdog/outbound.py](host/watchdog/outbound.py)、[host/watchdog/policy.py](host/watchdog/policy.py)、[host/watchdog/inbound.py](host/watchdog/inbound.py)、[host/orchestrator_watchdog.py](host/orchestrator_watchdog.py)）**：
+  - 修复看门狗将邮件内 JWT、`?token=` / `?sig=` / `?oobCode=` / Firebase `apiKey` / URL 编码签名 / 路径验证码及内嵌邮箱脱敏为不可还原占位符导致无法打开验证链接的问题。
+  - 继续保证模型上下文零明文泄露（仅见 `[TOKEN_*]` / `[EMAIL_*]` / `[OTP_*]` 与使用提示），同时按验证链接自身源站绑定注册至当前运行内存作用域：当调用 `browser_goto` / `browser_open_session(initial_url=...)` / `browser_new_tab` / `protocol_http_request` 访问同源 `http(s)` URL 时，宿主在执行边界自动还原完整原始链接；对第三方域、`javascript:` 协议、`browser_type`、`sandbox_run_python` 与宿主机基础设施密钥仍严格拒绝还原。
+  - 同步补齐下划线命名验证码输入框（如 `verification_code` / `otp_code`）识别，并确保未绑定站点的本地邮箱 OTP 输入不被链接 `allowed_origins` 误收窄。
+- **代理供应商清理与文档同步（[host/state_providers.py](host/state_providers.py)、[gateway/proxy_pool_server.py](gateway/proxy_pool_server.py)、[frontend/src/settings/ProxiesTab.tsx](frontend/src/settings/ProxiesTab.tsx)、[README.md](README.md)、[README.en.md](README.en.md)）**：
+  - 清理已下线代理供应商 `ghostproxies` 配置与展示残留，同步中英文 README 的 ProxyLane 赞助说明。
+
+### 验证
+
+- 全量自动化回归合计 **1,355 项通过**：后端 CI `pytest` **1,225 passed**（1 skipped，0 failed，含 [tests/test_watchdog.py](tests/test_watchdog.py) Magic-Link `protect`/`strict` 同源还原与跨源防泄露测试、[tests/test_mail_tags_and_site_usage.py](tests/test_mail_tags_and_site_usage.py) 邮箱列表/站点占用/快速引用测试与 [tests/test_chrome_engine.py](tests/test_chrome_engine.py) 官方 Chrome Stable 校验）、前端 Vitest **97 passed**（18 files，含 [mailTagsAndUsage.test.ts](frontend/src/__tests__/mailTagsAndUsage.test.ts) 与全量 i18n 校验）、桌面快捷键测试 **33 passed**、TypeScript / Vite 生产构建、静态 Demo（63 files）构建与 Ruff（`F,E9`）0 错误；三容器重建与在线冒烟验证通过。
+
 ## v1.9.1.beta · 2026-12-28
 
 **Chrome 159 Linux/Windows 底层指纹深度加固（Pixelscan 全绿、Fingerprint.com 无 Bot/无篡改、BrowserScan 100%）、按 Profile 收敛 Linux 桌面字体隔离，以及内置浏览器预览卡片动态引擎识别。**

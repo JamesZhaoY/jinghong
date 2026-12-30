@@ -3159,7 +3159,7 @@
       const byIp = new Map();
       for (const p of demo.proxies) {
         const ip = String(p.last_exit_ip || "").trim().toLowerCase();
-        if (!ip || p.kind === "ghostproxies_key") continue;
+        if (!ip) continue;
         if (!byIp.has(ip)) byIp.set(ip, []);
         byIp.get(ip).push(p);
       }

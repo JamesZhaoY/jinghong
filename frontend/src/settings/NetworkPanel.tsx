@@ -88,7 +88,7 @@ export function NetworkPanel({
   const [savedChainUrl, setSavedChainUrl] = useState("");
   const [directDownloads, setDirectDownloads] = useState(true);
   const [directStaticCdns, setDirectStaticCdns] = useState(true);
-  const [blockTrackers, setBlockTrackers] = useState(true);
+  const [blockTrackers, setBlockTrackers] = useState(false);
   const [blockHeavyMedia, setBlockHeavyMedia] = useState(false);
   const [savedDomainsText, setSavedDomainsText] = useState("");
   const [domainsDraft, setDomainsDraft] = useState("");
@@ -242,7 +242,7 @@ export function NetworkPanel({
       key: "proxy_block_trackers",
       on: blockTrackers,
       label: bi("拦截第三方统计与广告脚本", "Block 3rd-party trackers & ads"),
-      hint: bi("Camoucat 自动拦截第三方埋点、广告追踪及视频自动播放", "Block third-party analytics, ad trackers & media autoplay"),
+      hint: bi("网关层拦截第三方统计与广告域名，避免触发浏览器请求拦截与缓存禁用", "Gateway blocks third-party analytics & ad domains without disabling browser HTTP cache"),
     },
     {
       key: "block_heavy_media_default",

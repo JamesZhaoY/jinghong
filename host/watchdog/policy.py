@@ -20,7 +20,13 @@ VALID_MODES: tuple[WatchdogMode, ...] = ("protect", "audit", "strict")
 # echoes secrets back to the model), so it may restore run-scoped placeholders into credential fields.
 RESTORATION_ALLOWED_ACTIONS: dict[str, frozenset[str]] = {
     "browser_type": frozenset({"text"}),
+    "browser_goto": frozenset({"url"}),
+    "browser_open_session": frozenset({"initial_url"}),
+    "browser_new_tab": frozenset({"url"}),
+    "mail_lease_address": frozenset({"specific_email"}),
+    "mail_list_site_usages": frozenset({"email"}),
     "mail_wait_verification": frozenset({"email"}),
+    "mail_read_messages": frozenset({"email"}),
     "protocol_http_request": frozenset({"url", "json_body", "body", "params"}),
     "vault_propose_credential": frozenset({"account", "secret", "card_number", "card_cvv"}),
 }
@@ -68,7 +74,10 @@ TOOL_RISK_CLASS: dict[str, str] = {
     "judge_captcha": "read_only",
     "captcha_driver": "read_only",
     "captcha_solve_external": "read_only",
+    "mail_list_accounts": "read_only",
+    "mail_list_site_usages": "read_only",
     "mail_lease_address": "read_only",
+    "mail_read_messages": "read_only",
     "mail_wait_verification": "read_only",
     "mail_report_usage": "state_change",
     "password_generate": "read_only",

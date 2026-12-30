@@ -237,7 +237,7 @@ class BrowserStartRequest(BaseModel):
     geo_profile: dict[str, Any] = Field(default_factory=dict)
     capture_id: str = ""
     block_heavy_media: bool = False
-    block_trackers: bool = True
+    block_trackers: bool = False
     direct_egress_url: str = ""
     reset: bool = False
     profile_id: str = ""
@@ -506,6 +506,7 @@ def _get_cached_health_runtime() -> tuple[dict[str, Any], bool]:
 @app.get("/health", dependencies=[Depends(verify_token)])
 async def health() -> dict[str, Any]:
     cf_info, rea_installed = _get_cached_health_runtime()
+    chrome_rt = get_chrome_runtime_info()
     rt = _sandbox_runtime_info()
     return {
         "status": "ok",
@@ -518,8 +519,9 @@ async def health() -> dict[str, Any]:
         "browser_sessions": camoucat_pool.all_sessions_status(),
         "camoucat_installed": cf_info["installed"],
         "camoucat_pin": cf_info["pin"],
-        "chrome_installed": get_chrome_runtime_info()["installed"],
-        "chrome_version": get_chrome_runtime_info()["version"],
+        "chrome_installed": chrome_rt["installed"],
+        "chrome_version": chrome_rt["version"],
+        "chrome_kernel": "google-chrome",
         "rea_evidence_count": len(rea_client.evidence_ledger),
         "rea_installed": rea_installed,
     }

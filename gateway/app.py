@@ -154,7 +154,7 @@ app = FastAPI(title="jinghong Proxy Gateway", lifespan=lifespan)
 
 
 class SlotConfigRequest(BaseModel):
-    mode: str  # disabled | ghostproxies | custom_proxy | direct_egress
+    mode: str  # disabled | custom_proxy | direct_egress
     upstream_url: str = ""
     via_proxy_mode: str = "auto"  # auto | always | off
     via_proxy_url: str = ""
@@ -168,7 +168,7 @@ class SlotConfigRequest(BaseModel):
 
 
 class SlotTestRequest(BaseModel):
-    mode: str = "custom_proxy"  # ghostproxies | custom_proxy | direct_egress
+    mode: str = "custom_proxy"  # custom_proxy | direct_egress
     upstream_url: str = ""
     proxy_url: str = ""
     via_proxy_mode: str = "auto"  # auto | always | off
@@ -186,6 +186,7 @@ class SlotTestRequest(BaseModel):
 class TrafficPolicyRequest(BaseModel):
     direct_static_cdns: bool | None = None
     direct_domains: list[str] | None = None
+    block_trackers: bool | None = None
     via_proxy_mode: str | None = None
     via_proxy_url: str | None = None
 
@@ -301,6 +302,7 @@ async def update_traffic_policy(req: TrafficPolicyRequest) -> dict[str, Any]:
     direct_egress = proxy_pool.configure_traffic_policy(
         direct_static_cdns=req.direct_static_cdns,
         direct_domains=req.direct_domains,
+        block_trackers=req.block_trackers,
         via_proxy_mode=req.via_proxy_mode,
         via_proxy_url=req.via_proxy_url,
     )
@@ -310,7 +312,7 @@ async def update_traffic_policy(req: TrafficPolicyRequest) -> dict[str, Any]:
 @app.post("/slots/{slot_id}/configure", dependencies=[Depends(verify_internal_token)])
 async def configure_slot(slot_id: int, req: SlotConfigRequest) -> dict[str, Any]:
     effective_via = ""
-    if req.mode in ("custom_proxy", "ghostproxies"):
+    if req.mode == "custom_proxy":
         effective_via = await resolve_chain_via_url(
             mode=req.via_proxy_mode,
             custom_url=req.via_proxy_url,
@@ -346,7 +348,7 @@ async def configure_slot(slot_id: int, req: SlotConfigRequest) -> dict[str, Any]
 async def test_slot(slot_id: int, req: SlotTestRequest) -> dict[str, Any]:
     upstream = (req.upstream_url or req.proxy_url or "").strip()
     effective_via = ""
-    if req.mode in ("custom_proxy", "ghostproxies"):
+    if req.mode == "custom_proxy":
         effective_via = await resolve_chain_via_url(
             mode=req.via_proxy_mode,
             custom_url=req.via_proxy_url,

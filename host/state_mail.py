@@ -917,6 +917,34 @@ class MailMixin:
                             )
         return out
 
+    def get_mail_site_usages_map(
+        self, emails: list[str], *, limit_per_email: int = 50
+    ) -> dict[str, list[dict[str, Any]]]:
+        addrs = [str(e or "").strip().lower() for e in emails if str(e or "").strip()]
+        if not addrs:
+            return {}
+        cap = max(1, min(int(limit_per_email or 50), 200))
+        out: dict[str, list[dict[str, Any]]] = {a: [] for a in addrs}
+        with self._lock, self._connect() as conn:
+            for idx in range(0, len(addrs), 400):
+                chunk = addrs[idx : idx + 400]
+                placeholders = ",".join("?" for _ in chunk)
+                rows = conn.execute(
+                    f"""
+                    SELECT *
+                    FROM mail_site_usages
+                    WHERE email IN ({placeholders})
+                    ORDER BY updated_at DESC, created_at DESC
+                    """,
+                    tuple(chunk),
+                ).fetchall()
+                for r in rows:
+                    em = str(r["email"])
+                    bucket = out.setdefault(em, [])
+                    if len(bucket) < cap:
+                        bucket.append(self._format_site_usage_row(r))
+        return out
+
     def count_mail_site_usages(self, email: str) -> dict[str, int]:
         addr = str(email or "").strip().lower()
         with self._lock, self._connect() as conn:
@@ -968,14 +996,24 @@ class MailMixin:
             clauses.append("email = ?")
             params.append(email.strip().lower())
         if site_key.strip():
-            clauses.append("site_key LIKE ?")
-            params.append(f"%{site_key.strip().lower()}%")
-        if purpose.strip():
+            raw_sk = site_key.strip()
+            try:
+                norm_sk = normalize_site_key(raw_sk)
+                clauses.append("site_key = ?")
+                params.append(norm_sk)
+            except ValueError:
+                clauses.append("site_key LIKE ?")
+                params.append(f"%{raw_sk.lower()}%")
+        if purpose.strip() and purpose.strip().lower() != "any":
             clauses.append("purpose = ?")
             params.append(normalize_purpose(purpose))
         if status.strip():
-            clauses.append("status = ?")
-            params.append(normalize_usage_status(status))
+            st_raw = status.strip().lower()
+            if st_raw == "active":
+                clauses.append("status IN ('reserved', 'registered', 'unknown')")
+            else:
+                clauses.append("status = ?")
+                params.append(normalize_usage_status(st_raw))
         if run_id.strip():
             clauses.append("run_id = ?")
             params.append(run_id.strip())
