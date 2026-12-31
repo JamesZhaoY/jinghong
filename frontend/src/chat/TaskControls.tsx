@@ -144,10 +144,12 @@ export function TaskControls({ composerKey, runId, disabled }: { composerKey:str
       ? ("Chrome" + (options.chrome_os ? "·" + chromeOsShort(options.chrome_os) : ""))
       : "Firefox")
     : (options?.chrome_os ? "Chrome·" + chromeOsShort(options.chrome_os) : "");
+  const skillTag = options?.skill_name ? `$${options.skill_name}` : options?.skill_id ? t("技能", "Skill") : "";
+  const activeTags = [skillTag, engineTag, policyLabel(options?.policy)].filter(Boolean).join(" · ");
   return <>
-    <button type="button" disabled={disabled} aria-label={t("任务设置", "Task settings")} title={t("任务设置", "Task settings") + " · " + policyLabel(options?.policy)} onClick={() => setOpen(true)}
+    <button type="button" disabled={disabled} aria-label={t("任务设置", "Task settings")} title={t("任务设置", "Task settings") + " · " + activeTags} onClick={() => setOpen(true)}
       className={"inline-flex h-[26px] items-center gap-1 rounded-md px-1.5 text-[10.5px] hover:bg-panel2 hover:text-accent " + (active ? "bg-accent/10 text-accent" : "text-tx3")}>
-      <SlidersHorizontal size={14} strokeWidth={1.7} />{active && <span className="hidden @[580px]:inline">{engineTag ? engineTag + " · " : ""}{policyLabel(options?.policy)}</span>}
+      <SlidersHorizontal size={14} strokeWidth={1.7} />{active && <span className="hidden max-w-[200px] truncate @[580px]:inline">{activeTags}</span>}
     </button>
     <TemplateLauncher runId={runId} compact />
     {open && <Configure composerKey={composerKey} close={() => setOpen(false)} />}

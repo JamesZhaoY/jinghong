@@ -498,6 +498,7 @@ class SourceExecutionRunner:
                     alloc = await self.docker_mgr.allocate_working_slot(
                         slot_id=slot_id,
                         region=eff_proxy_region,
+                        owner_exec_id=exec_id,
                     )
                 except Exception as exc:
                     raise RuntimeError(
@@ -917,6 +918,7 @@ class SourceExecutionRunner:
                 alloc = await self.docker_mgr.allocate_working_slot(
                     slot_id=slot_id,
                     region=req_region,
+                    owner_exec_id=sess.exec_id,
                 )
                 if sess.status != "running" or sess.exec_id not in self._active:
                     raise PermissionError("当前执行已结束，代理轮换已丢弃")

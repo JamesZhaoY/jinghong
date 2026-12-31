@@ -390,6 +390,7 @@ class LoginPayload(BaseModel):
 class SetupPayload(BaseModel):
     username: str = "admin"
     password: str = ""
+    setup_token: str = ""
 
 class PasswordChangePayload(BaseModel):
     old_password: str = ""
@@ -485,3 +486,9 @@ class VaultBatchStatusPayload(BaseModel):
 
 class MailAccountsBatchDeletePayload(BaseModel):
     emails: list[str] = Field(default_factory=list)
+
+
+class ResourceReclaimPayload(BaseModel):
+    targets: list[str] = Field(default_factory=lambda: ["all"])
+    dry_run: bool = False
+    preview_id: str = ""

@@ -1414,7 +1414,14 @@ class ChromeManager(CamoucatManager):
                 self._page_cdp_locks.pop(pid, None)
                 log_exception("ChromeManager._apply_ua_override", exc)
 
-    async def start_or_reset_session(
+    async def start_or_reset_session(self, **kwargs: Any) -> dict[str, Any]:
+        try:
+            return await self._start_or_reset_session_impl(**kwargs)
+        except BaseException as exc:
+            await self._mark_launch_failed(exc)
+            raise
+
+    async def _start_or_reset_session_impl(
         self,
         *,
         proxy_url: str = "",
@@ -1494,6 +1501,12 @@ class ChromeManager(CamoucatManager):
                 raise RuntimeError(
                     "Chrome 运行时尚未安装，请先在「系统设置 → 版本与环境」安装 Chrome 159（Chrome + Patchright）。"
                 )
+            self._lifecycle_state = "starting"
+            self._starting_since = time.time()
+            self._failed_at = 0.0
+            self._last_error = ""
+            self._generation += 1
+            self.touch()
             await self._close_unlocked()
 
             want_chromeless = True if chromeless is None else bool(chromeless)
@@ -1866,6 +1879,12 @@ class ChromeManager(CamoucatManager):
                 self._current_config["fingerprint"] = dict(fp)
             if warnings:
                 self._current_config["warnings"] = warnings
+            self._lifecycle_state = "running"
+            self._starting_since = 0.0
+            self._failed_at = 0.0
+            self._last_error = ""
+            self._generation += 1
+            self.touch()
             out = {**self.status(), "reused": False, "browser_version": self._chrome_version or rt["version"]}
             if warnings:
                 out["warnings"] = warnings
@@ -2013,6 +2032,29 @@ class BrowserSessionPool:
         self._used_displays: set[int] = set()
         self._session_engine: dict[str, str] = {}
         self._last_requested_engine: dict[str, str] = {}
+        self._in_flight_check: Any = None
+
+    def set_in_flight_check(self, check: Any) -> None:
+        self._in_flight_check = check
+        if hasattr(self._camou_pool, "set_in_flight_check"):
+            self._camou_pool.set_in_flight_check(check)
+
+    def _is_session_busy(self, sid: str, mgr: Any, in_flight_check: Any = None) -> bool:
+        if int(getattr(mgr, "_active_ops", 0) or 0) > 0:
+            return True
+        lock = getattr(mgr, "_lock", None)
+        op_lock = getattr(mgr, "_op_lock", None)
+        lock_locked = bool(lock is not None and lock.locked())
+        op_lock_locked = bool(op_lock is not None and op_lock.locked())
+        if lock_locked or op_lock_locked:
+            return True
+        lc = str(getattr(mgr, "_lifecycle_state", "") or "")
+        if lc == "closing" or (lc == "starting" and lock_locked):
+            return True
+        chk = in_flight_check if callable(in_flight_check) else self._in_flight_check
+        if callable(chk) and int(chk(sid) or 0) > 0:
+            return True
+        return False
 
     def _allocate_display_for(self, sid: str) -> _SessionDisplay:
         if sid in ("default", "default::default"):
@@ -2033,7 +2075,7 @@ class BrowserSessionPool:
         self._last_requested_engine[sid] = eng
         return eng
 
-    async def get_or_create(
+    async def _get_or_create_unlocked(
         self,
         session_key: str = "",
         *,
@@ -2045,45 +2087,128 @@ class BrowserSessionPool:
         raw_engine = browser_engine or self._last_requested_engine.get(sid) or self._session_engine.get(sid) or ""
         eng = normalize_browser_engine(raw_engine)
         self._last_requested_engine[sid] = eng
-        async with self._pool_lock:
-            existing = self.sessions.get(sid)
-            if existing is not None and self._session_engine.get(sid) == eng:
-                if run_id:
-                    existing.run_id = normalize_session_id(run_id)
-                if browser_id:
-                    existing.browser_id = normalize_browser_subdir(browser_id) or "default"
-                existing.touch()
-                return existing
-            if existing is not None:
-                # Engine switch on the same session_key: close old process, reuse its display.
-                self.sessions.pop(sid, None)
+        existing = self.sessions.get(sid)
+        if existing is not None and self._session_engine.get(sid) == eng:
+            if run_id:
+                existing.run_id = normalize_session_id(run_id)
+            if browser_id:
+                existing.browser_id = normalize_browser_subdir(browser_id) or "default"
+            existing.touch()
+            return existing
+        if existing is not None:
+            if self._is_session_busy(sid, existing):
+                raise RuntimeError("当前浏览器会话正在执行操作，无法在此时切换引擎，请稍后重试")
+            # Engine switch on the same session_key: close old process, reuse its display.
+            self.sessions.pop(sid, None)
+            try:
+                await existing.close(stop_display=False)
+            except Exception as exc:
+                log_exception("BrowserSessionPool: close engine before switch", exc)
+
+        if len(self.sessions) >= self.max_sessions:
+            evictable = [
+                k for k, m in self.sessions.items() if not self._is_session_busy(k, m)
+            ]
+            if not evictable:
+                raise RuntimeError(
+                    f"并发浏览器实例已达上限（{self.max_sessions} 个会话均处于活跃执行中，请稍后重试或关闭空闲会话）"
+                )
+            oldest_sid = min(evictable, key=lambda k: self.sessions[k].last_active_at)
+            victim = self.sessions.pop(oldest_sid, None)
+            self._session_engine.pop(oldest_sid, None)
+            if victim is not None:
                 try:
-                    await existing.close(stop_display=False)
-                except Exception as exc:
-                    log_exception("BrowserSessionPool: close engine before switch", exc)
+                    await victim.close(stop_display=True)
+                finally:
+                    self._release_display(victim.display)
 
-            if len(self.sessions) >= self.max_sessions:
-                oldest_sid = min(self.sessions.keys(), key=lambda k: self.sessions[k].last_active_at)
-                victim = self.sessions.pop(oldest_sid, None)
-                self._session_engine.pop(oldest_sid, None)
-                if victim is not None:
-                    try:
-                        await victim.close(stop_display=True)
-                    finally:
-                        self._release_display(victim.display)
+        if existing is not None and existing.display is not None:
+            disp = existing.display
+        else:
+            disp = self._allocate_display_for(sid)
+        mgr: Any
+        if eng == CHROME_ENGINE:
+            mgr = ChromeManager(session_id=sid, display=disp, run_id=run_id, browser_id=browser_id)
+        else:
+            mgr = CamoucatManager(session_id=sid, display=disp, run_id=run_id, browser_id=browser_id)
+        self.sessions[sid] = mgr
+        self._session_engine[sid] = eng
+        return mgr
 
-            if existing is not None and existing.display is not None:
-                disp = existing.display
-            else:
-                disp = self._allocate_display_for(sid)
-            mgr: Any
-            if eng == CHROME_ENGINE:
-                mgr = ChromeManager(session_id=sid, display=disp, run_id=run_id, browser_id=browser_id)
-            else:
-                mgr = CamoucatManager(session_id=sid, display=disp, run_id=run_id, browser_id=browser_id)
-            self.sessions[sid] = mgr
-            self._session_engine[sid] = eng
-            return mgr
+    async def get_or_create(
+        self,
+        session_key: str = "",
+        *,
+        run_id: str = "",
+        browser_id: str = "",
+        browser_engine: str = "",
+    ) -> Any:
+        async with self._pool_lock:
+            return await self._get_or_create_unlocked(
+                session_key,
+                run_id=run_id,
+                browser_id=browser_id,
+                browser_engine=browser_engine,
+            )
+
+    @asynccontextmanager
+    async def acquire_session(
+        self,
+        session_key: str = "",
+        *,
+        run_id: str = "",
+        browser_id: str = "",
+        browser_engine: str = "",
+        create: bool = True,
+        require_running: bool = False,
+    ):
+        """Atomically fetch/create a manager and hold an operation lease (`_active_ops`) under `_pool_lock`."""
+        sid = normalize_session_key(session_key)
+        mgr: Any = None
+        leased = False
+        if create and "get_or_create" in self.__dict__:
+            kw: dict[str, Any] = {}
+            if run_id:
+                kw["run_id"] = run_id
+            if browser_id:
+                kw["browser_id"] = browser_id
+            if browser_engine:
+                kw["browser_engine"] = browser_engine
+            mgr = await self.get_or_create(sid, **kw)
+            if mgr is not None and hasattr(mgr, "_active_ops"):
+                mgr._active_ops = int(getattr(mgr, "_active_ops", 0) or 0) + 1
+                leased = True
+        elif not create and "get_existing" in self.__dict__:
+            cand = self.get_existing(sid)
+            if cand is not None and (not require_running or bool(cand.status().get("running"))):
+                mgr = cand
+                if hasattr(mgr, "_active_ops"):
+                    mgr._active_ops = int(getattr(mgr, "_active_ops", 0) or 0) + 1
+                    leased = True
+        else:
+            async with self._pool_lock:
+                if create:
+                    mgr = await self._get_or_create_unlocked(
+                        sid,
+                        run_id=run_id,
+                        browser_id=browser_id,
+                        browser_engine=browser_engine,
+                    )
+                else:
+                    cand = self.sessions.get(sid)
+                    if cand is not None and (not require_running or bool(cand.status().get("running"))):
+                        mgr = cand
+                if mgr is not None:
+                    mgr._active_ops = int(getattr(mgr, "_active_ops", 0) or 0) + 1
+                    mgr.touch()
+                    leased = True
+        try:
+            yield mgr
+        finally:
+            if leased and mgr is not None:
+                mgr._active_ops = max(0, int(getattr(mgr, "_active_ops", 1) or 1) - 1)
+                if hasattr(mgr, "touch"):
+                    mgr.touch()
 
     def get_existing(self, session_key: str = "") -> Any | None:
         sid = normalize_session_key(session_key)
@@ -2195,9 +2320,14 @@ class BrowserSessionPool:
         run_id: str = "",
         include_children: bool = False,
         flush_artifacts: bool = True,
+        expected_instance_id: str | None = None,
+        expected_generation: int | None = None,
+        skip_if_busy: bool = False,
+        in_flight_check: Any = None,
     ) -> tuple[list[str], dict[str, Any]]:
         sid = normalize_session_key(session_key)
         target_run = normalize_session_id(run_id) if (run_id or "").strip() else parse_session_key(sid)[0]
+        skipped_state_changed: list[str] = []
         async with self._pool_lock:
             if include_children:
                 target_keys = [
@@ -2206,8 +2336,25 @@ class BrowserSessionPool:
                 ]
             else:
                 target_keys = [sid] if sid in self.sessions else []
-            mgrs = [(k, self.sessions.pop(k)) for k in target_keys]
-            for k, _ in mgrs:
+            mgrs = []
+            for k in target_keys:
+                cand = self.sessions.get(k)
+                if cand is None:
+                    continue
+                if expected_instance_id is not None and str(getattr(cand, "instance_id", "") or "") != str(expected_instance_id):
+                    skipped_state_changed.append(k)
+                    continue
+                if expected_generation is not None and int(getattr(cand, "_generation", 1)) != int(expected_generation):
+                    skipped_state_changed.append(k)
+                    continue
+                if skip_if_busy:
+                    if self._is_session_busy(k, cand, in_flight_check):
+                        skipped_state_changed.append(k)
+                        continue
+                elif callable(in_flight_check) and int(in_flight_check(k) or 0) > 0:
+                    skipped_state_changed.append(k)
+                    continue
+                mgrs.append((k, self.sessions.pop(k)))
                 self._session_engine.pop(k, None)
         closed_keys: list[str] = []
         totals: dict[str, Any] = {
@@ -2217,6 +2364,7 @@ class BrowserSessionPool:
             "freed_tmp_bytes": 0,
             "removed_empty_capture_dirs": 0,
             "removed_captcha_tmp_dirs": 0,
+            "skipped_state_changed": skipped_state_changed,
         }
         for k, mgr in mgrs:
             try:
@@ -2248,18 +2396,27 @@ class BrowserSessionPool:
             await asyncio.to_thread(gc.collect)
         return closed_keys, totals
 
-    async def reap_idle_sessions(self, idle_ttl_sec: float = 900.0) -> list[str]:
+    async def reap_idle_sessions(
+        self,
+        idle_ttl_sec: float = 900.0,
+        *,
+        in_flight_check: Any = None,
+    ) -> list[str]:
         if idle_ttl_sec <= 0:
             return []
         cutoff = time.time() - idle_ttl_sec
+        stale: list[tuple[str, Any]] = []
         async with self._pool_lock:
-            stale = [
-                (k, self.sessions.pop(k))
-                for k, mgr in list(self.sessions.items())
-                if mgr.last_active_at < cutoff
-            ]
-            for k, _ in stale:
+            for k, mgr in list(self.sessions.items()):
+                if mgr.last_active_at >= cutoff:
+                    continue
+                if self._is_session_busy(k, mgr, in_flight_check):
+                    mgr.touch()
+                    continue
+                popped = self.sessions.pop(k, None)
                 self._session_engine.pop(k, None)
+                if popped is not None:
+                    stale.append((k, popped))
         reaped: list[str] = []
         for k, mgr in stale:
             try:

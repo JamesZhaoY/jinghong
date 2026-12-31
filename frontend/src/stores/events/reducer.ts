@@ -20,6 +20,7 @@ import {
   currentAssistant,
   defaultStopReasonForStatus,
   ensureStepForEvent,
+  extractSkillReference,
   extractToolReference,
   isFresherCompaction,
   isFresherWorkflowPlan,
@@ -366,7 +367,7 @@ export function applyLiveEvent(
       const rawUserText = String(ev.content ?? ev.text ?? "");
       const cleanText = stripOperatorNote(rawUserText);
       const userRefs = mergeChatReferences(
-        normalizeChatReferences(ev.references),
+        mergeChatReferences(extractSkillReference(ev), normalizeChatReferences(ev.references)),
         parseOperatorReferences(rawUserText),
       );
       const userAtts = normalizeChatAttachments(ev.attachments);

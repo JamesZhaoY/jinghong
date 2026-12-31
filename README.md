@@ -99,6 +99,8 @@ print("Administrator account created.")
 '
 ```
 
+> `/api/auth/setup` 默认仅允许容器本机回环直连（如需远程初始化，请在 `.env` 配置一次性 `JINGHONG_SETUP_TOKEN` 并通过请求体 `setup_token` 或请求头 `X-Setup-Token` 传入，也可通过 `JINGHONG_ADMIN_PASSWORD` 预置）；管理员创建完成后该接口自动永久关闭。
+
 登录后，在 **系统设置 → 模型配置 → 新增供应商** 填写服务地址、API 密钥和模型名称，选择匹配的协议并测试连通性。工作台支持 OpenAI Chat、OpenAI Responses、Anthropic Messages、Gemini Native 以及用于验证码结构化决策的 **TypeSafe (System One / Jev)** 判断模型协议。浏览器任务所需的 **Camoucat (Firefox)** 与 **Chrome 159 + Patchright**，以及用于分析前端 JS 包、HAR 抓包与二进制逆向的 **REA 还原环境 / REA 扩展分析工具**，均可在 **系统设置 → 版本与环境** 按需安装（隔离存放于 `data/` 持久卷，运行镜像本身无需预装浏览器或重型逆向工具链）。
 
 ### 3. 运行第一个任务

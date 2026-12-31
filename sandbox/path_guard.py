@@ -2,10 +2,21 @@
 
 from __future__ import annotations
 
+import errno
 import os
 import re
+import secrets
 import shutil
+import stat
 from pathlib import Path
+from typing import Any, Sequence
+
+_NOFOLLOW_FLAGS = getattr(os, "O_NOFOLLOW", 0)
+_DIRECTORY_FLAGS = getattr(os, "O_DIRECTORY", 0)
+_CLOEXEC_FLAGS = getattr(os, "O_CLOEXEC", 0)
+_SYMLINK_ERRNOS = {errno.ELOOP}
+if hasattr(errno, "EMLINK"):
+    _SYMLINK_ERRNOS.add(errno.EMLINK)
 
 SANDBOX_ROOT = Path(os.environ.get("SANDBOX_ROOT", "/sandbox")).resolve()
 # Ephemeral Source Code Management runs live on container-local filesystem (never on host bind-mount
@@ -410,13 +421,268 @@ def resolve_artifact_target(raw_path: str, session_id: str, *, browser_id: str =
     return target
 
 
-def _purge_buckets(session_id: str, buckets: tuple[str, ...]) -> dict[str, int]:
-    """Delete ONLY this task's exact folder (`bucket/<scope>`) under `buckets`, never siblings or shared roots.
+def _target_rel_parts(target: Path, base_root: Path) -> list[str]:
+    """Compute validated relative path components of `target` beneath `base_root`."""
+    try:
+        rel = target.relative_to(base_root)
+    except ValueError:
+        try:
+            rel = target.relative_to(Path(os.path.realpath(base_root)))
+        except ValueError as exc:
+            raise SandboxBoundaryError(f"路径越界，禁止访问沙盒外部目录: {target}") from exc
+    parts = [p for p in rel.parts if p not in ("", ".")]
+    if any(p == ".." or "/" in p or "\x00" in p for p in parts):
+        raise SandboxBoundaryError("禁止上级目录越界访问 (..)")
+    return parts
 
-    Multi-browser sessions live under `bucket/<scope>/browsers/<browser_id>`, so deleting the
-    exact task directory cleans all browser instances belonging to this task without ever using
-    sibling name-prefix matching.
+
+def _is_symlink_at(dir_fd: int, name: str) -> bool:
+    try:
+        st = os.stat(name, dir_fd=dir_fd, follow_symlinks=False)
+        return stat.S_ISLNK(st.st_mode)
+    except OSError:
+        return False
+
+
+def open_sandbox_dir_nofollow(
+    rel_parts: Sequence[str], *, root: Path | None = None, create_missing: bool = False
+) -> int:
+    """Walk `rel_parts` under `SANDBOX_ROOT` strictly via `dir_fd + O_NOFOLLOW`."""
+    base = Path(os.path.realpath(root or SANDBOX_ROOT))
+    cur_fd = os.open(
+        str(base),
+        os.O_RDONLY | _DIRECTORY_FLAGS | _NOFOLLOW_FLAGS | _CLOEXEC_FLAGS,
+    )
+    try:
+        for seg in rel_parts:
+            if not seg or seg in (".", "..") or "/" in seg or "\x00" in seg:
+                raise SandboxBoundaryError(f"非法路径段: {seg!r}")
+            try:
+                next_fd = os.open(
+                    seg,
+                    os.O_RDONLY | _DIRECTORY_FLAGS | _NOFOLLOW_FLAGS | _CLOEXEC_FLAGS,
+                    dir_fd=cur_fd,
+                )
+            except FileNotFoundError:
+                if not create_missing:
+                    raise
+                try:
+                    os.mkdir(seg, 0o755, dir_fd=cur_fd)
+                except FileExistsError:
+                    pass
+                try:
+                    next_fd = os.open(
+                        seg,
+                        os.O_RDONLY | _DIRECTORY_FLAGS | _NOFOLLOW_FLAGS | _CLOEXEC_FLAGS,
+                        dir_fd=cur_fd,
+                    )
+                except OSError as exc:
+                    if exc.errno in _SYMLINK_ERRNOS or (
+                        exc.errno == errno.ENOTDIR and _is_symlink_at(cur_fd, seg)
+                    ):
+                        raise SandboxBoundaryError(f"禁止通过软链接访问: {seg}") from exc
+                    raise
+            except OSError as exc:
+                if exc.errno in _SYMLINK_ERRNOS or (
+                    exc.errno == errno.ENOTDIR and _is_symlink_at(cur_fd, seg)
+                ):
+                    raise SandboxBoundaryError(f"禁止通过软链接访问: {seg}") from exc
+                raise
+            os.close(cur_fd)
+            cur_fd = next_fd
+        return cur_fd
+    except BaseException:
+        os.close(cur_fd)
+        raise
+
+
+def safe_open_sandbox_read(
+    target: Path, *, root: Path | None = None
+) -> tuple[int, os.stat_result]:
+    """Open a regular file inside `SANDBOX_ROOT` via `dir_fd + O_NOFOLLOW`, eliminating TOCTOU."""
+    base = root or SANDBOX_ROOT
+    parts = _target_rel_parts(target, base)
+    if not parts:
+        raise SandboxBoundaryError("禁止将沙盒根目录作为文件读取")
+    parent_fd = open_sandbox_dir_nofollow(parts[:-1], root=base, create_missing=False)
+    leaf = parts[-1]
+    try:
+        try:
+            fd = os.open(leaf, os.O_RDONLY | _NOFOLLOW_FLAGS | _CLOEXEC_FLAGS, dir_fd=parent_fd)
+        except OSError as exc:
+            if exc.errno in _SYMLINK_ERRNOS:
+                raise SandboxBoundaryError(f"禁止通过软链接读取: {leaf}") from exc
+            raise
+    finally:
+        os.close(parent_fd)
+
+    try:
+        st = os.fstat(fd)
+        if stat.S_ISDIR(st.st_mode):
+            raise IsADirectoryError(leaf)
+        if not stat.S_ISREG(st.st_mode):
+            raise SandboxBoundaryError(f"仅允许读取常规文件: {leaf}")
+        return fd, st
+    except BaseException:
+        os.close(fd)
+        raise
+
+
+def safe_write_sandbox_bytes(
+    target: Path, data: bytes, *, append: bool = False, root: Path | None = None
+) -> tuple[int, int]:
+    """Write `data` to `target` inside `SANDBOX_ROOT` via `dir_fd + O_NOFOLLOW` (atomic on overwrite).
+
+    Returns `(bytes_written, total_bytes)`.
     """
+    base = root or SANDBOX_ROOT
+    parts = _target_rel_parts(target, base)
+    if not parts:
+        raise SandboxBoundaryError("禁止覆盖沙盒根目录")
+    parent_fd = open_sandbox_dir_nofollow(parts[:-1], root=base, create_missing=True)
+    leaf = parts[-1]
+    try:
+        if append:
+            try:
+                fd = os.open(
+                    leaf,
+                    os.O_WRONLY | os.O_CREAT | os.O_APPEND | _NOFOLLOW_FLAGS | _CLOEXEC_FLAGS,
+                    0o644,
+                    dir_fd=parent_fd,
+                )
+            except OSError as exc:
+                if exc.errno in _SYMLINK_ERRNOS:
+                    raise SandboxBoundaryError(f"禁止通过软链接写入: {leaf}") from exc
+                raise
+            try:
+                st = os.fstat(fd)
+                if not stat.S_ISREG(st.st_mode):
+                    raise SandboxBoundaryError(f"仅允许写入常规文件: {leaf}")
+                with os.fdopen(fd, "wb") as fh:
+                    fh.write(data)
+                    fh.flush()
+                    total = os.fstat(fh.fileno()).st_size
+                return len(data), total
+            except BaseException:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+                raise
+
+        # Overwrite mode: reject existing symlink or directory, then write sibling temp + os.replace via dir_fd.
+        try:
+            existing_st = os.stat(leaf, dir_fd=parent_fd, follow_symlinks=False)
+            if stat.S_ISLNK(existing_st.st_mode):
+                raise SandboxBoundaryError(f"禁止通过软链接写入: {leaf}")
+            if stat.S_ISDIR(existing_st.st_mode):
+                raise SandboxBoundaryError(f"目标路径为目录，不能作为文件写入: {leaf}")
+        except FileNotFoundError:
+            pass
+
+        tmp_name = f".jh_tmp_{secrets.token_hex(8)}"
+        tmp_fd = os.open(
+            tmp_name,
+            os.O_WRONLY | os.O_CREAT | os.O_EXCL | _NOFOLLOW_FLAGS | _CLOEXEC_FLAGS,
+            0o644,
+            dir_fd=parent_fd,
+        )
+        try:
+            with os.fdopen(tmp_fd, "wb") as fh:
+                fh.write(data)
+                fh.flush()
+            # Re-verify leaf was not swapped to a symlink before atomic replace.
+            try:
+                post_st = os.stat(leaf, dir_fd=parent_fd, follow_symlinks=False)
+                if stat.S_ISLNK(post_st.st_mode):
+                    raise SandboxBoundaryError(f"禁止通过软链接写入: {leaf}")
+                if stat.S_ISDIR(post_st.st_mode):
+                    raise SandboxBoundaryError(f"目标路径为目录，不能作为文件写入: {leaf}")
+            except FileNotFoundError:
+                pass
+            os.replace(tmp_name, leaf, src_dir_fd=parent_fd, dst_dir_fd=parent_fd)
+        except BaseException:
+            try:
+                os.unlink(tmp_name, dir_fd=parent_fd)
+            except OSError:
+                pass
+            raise
+        return len(data), len(data)
+    finally:
+        os.close(parent_fd)
+
+
+def safe_list_sandbox_dir(target: Path, *, root: Path | None = None) -> dict[str, Any]:
+    """List a directory (or single file) under `SANDBOX_ROOT` strictly via `dir_fd + O_NOFOLLOW`."""
+    base = root or SANDBOX_ROOT
+    parts = _target_rel_parts(target, base)
+    if parts:
+        pfd = open_sandbox_dir_nofollow(parts[:-1], root=base, create_missing=False)
+        try:
+            st = os.stat(parts[-1], dir_fd=pfd, follow_symlinks=False)
+            if stat.S_ISLNK(st.st_mode):
+                raise SandboxBoundaryError(f"禁止通过软链接访问: {parts[-1]}")
+        finally:
+            os.close(pfd)
+    else:
+        dfd = open_sandbox_dir_nofollow((), root=base, create_missing=False)
+        try:
+            st = os.fstat(dfd)
+        finally:
+            os.close(dfd)
+
+    if stat.S_ISREG(st.st_mode):
+        return {
+            "path": str(target),
+            "is_dir": False,
+            "entries": [{"name": parts[-1], "path": str(target), "is_dir": False, "size": st.st_size}],
+        }
+    if not stat.S_ISDIR(st.st_mode):
+        raise SandboxBoundaryError("不支持的文件类型")
+
+    dir_fd = open_sandbox_dir_nofollow(parts, root=base, create_missing=False)
+    raw_entries: list[tuple[bool, str, dict[str, Any]]] = []
+    rel_prefix = "/".join(parts)
+    try:
+        with os.scandir(dir_fd) as it:
+            for child in it:
+                try:
+                    if child.is_symlink():
+                        continue
+                    cst = child.stat(follow_symlinks=False)
+                    if stat.S_ISLNK(cst.st_mode):
+                        continue
+                    is_dir = stat.S_ISDIR(cst.st_mode)
+                    c_rel = f"{rel_prefix}/{child.name}" if rel_prefix else child.name
+                    raw_entries.append(
+                        (
+                            not is_dir,
+                            child.name.lower(),
+                            {
+                                "name": child.name,
+                                "path": str(base / c_rel),
+                                "rel_path": c_rel,
+                                "is_dir": is_dir,
+                                "size": cst.st_size,
+                                "mtime": cst.st_mtime,
+                            },
+                        )
+                    )
+                except OSError:
+                    continue
+    finally:
+        os.close(dir_fd)
+    raw_entries.sort(key=lambda item: (item[0], item[1]))
+    return {
+        "path": str(target),
+        "rel_path": rel_prefix,
+        "is_dir": True,
+        "entries": [item[2] for item in raw_entries],
+    }
+
+
+def _purge_buckets(session_id: str, buckets: tuple[str, ...]) -> dict[str, int]:
+    """Delete ONLY this task's exact folder (`bucket/<scope>`) under `buckets`, strictly via `dir_fd + O_NOFOLLOW`."""
     scope = run_scope_name(session_id)
     if scope in {".", "..", "run_", ""} or "/" in scope:
         raise SandboxBoundaryError("非法的清理目标")
@@ -425,27 +691,47 @@ def _purge_buckets(session_id: str, buckets: tuple[str, ...]) -> dict[str, int]:
     for name in buckets:
         if name not in _PURGEABLE_BUCKETS:
             raise SandboxBoundaryError(f"非法的清理目录: {name}")
-        bucket = SANDBOX_ROOT / name
-        target = bucket / scope
-        # The bucket itself must stay inside the sandbox and `target` must be its exact direct child,
-        # so a crafted id (e.g. `..`, or a symlinked bucket) can never widen the deletion.
-        if resolve_sandbox_path(bucket) != bucket or target.parent != bucket:
-            raise SandboxBoundaryError("清理目标越界")
-        if not target.is_dir() or target.is_symlink():
+        try:
+            bucket_fd = open_sandbox_dir_nofollow((name,), create_missing=False)
+        except FileNotFoundError:
             removed[name] = 0
             continue
-        count = 0
-        for child in list(target.iterdir()):
-            if child.is_symlink() or child.is_file():
-                child.unlink(missing_ok=True)
-            else:
-                shutil.rmtree(child, ignore_errors=True)
-            count += 1
         try:
-            target.rmdir()
-        except OSError:
-            pass
-        removed[name] = count
+            try:
+                target_fd = os.open(
+                    scope,
+                    os.O_RDONLY | _DIRECTORY_FLAGS | _NOFOLLOW_FLAGS | _CLOEXEC_FLAGS,
+                    dir_fd=bucket_fd,
+                )
+            except FileNotFoundError:
+                removed[name] = 0
+                continue
+            except OSError as exc:
+                if exc.errno in _SYMLINK_ERRNOS or exc.errno == errno.ENOTDIR:
+                    removed[name] = 0
+                    continue
+                raise
+            count = 0
+            try:
+                with os.scandir(target_fd) as it:
+                    for child in it:
+                        try:
+                            if child.is_dir(follow_symlinks=False):
+                                shutil.rmtree(child.name, dir_fd=target_fd, ignore_errors=True)
+                            else:
+                                os.unlink(child.name, dir_fd=target_fd)
+                            count += 1
+                        except OSError:
+                            continue
+            finally:
+                os.close(target_fd)
+            try:
+                os.rmdir(scope, dir_fd=bucket_fd)
+            except OSError:
+                pass
+            removed[name] = count
+        finally:
+            os.close(bucket_fd)
     return removed
 
 

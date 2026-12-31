@@ -7,6 +7,7 @@ import copy
 from dataclasses import dataclass
 import re
 import time
+import uuid
 import weakref
 from pathlib import Path
 from typing import Any
@@ -33,6 +34,7 @@ from .path_guard import (
     parse_session_key,
     resolve_artifact_target,
     resolve_sandbox_path,
+    safe_write_sandbox_bytes,
     session_matches_scope,
 )
 
@@ -152,6 +154,141 @@ class ProtocolHttpSessionPool:
                     await client.aclose()
             except Exception:
                 pass
+
+    @staticmethod
+    def _pool_entry_id(client: Any) -> str:
+        eid = getattr(client, "_jh_pool_entry_id", "")
+        if not eid:
+            eid = f"sandbox_protocol_pool:{uuid.uuid4().hex[:12]}"
+            try:
+                setattr(client, "_jh_pool_entry_id", eid)
+            except Exception:
+                eid = f"sandbox_protocol_pool:id{id(client)}"
+        return eid
+
+    def pool_stats(self, *, idle_sec: float = 600.0) -> dict[str, Any]:
+        """Return non-secret HTTP client pool counts for leak monitoring."""
+        now = time.monotonic()
+        total = 0
+        open_count = 0
+        in_use = 0
+        idle_stale = 0
+        pending_close = 0
+        max_idle = 0.0
+        reclaimable_entries: list[dict[str, Any]] = []
+        for loop_pool in list(self._clients.values()):
+            for entry in list(loop_pool.values()):
+                total += 1
+                if not entry.client.is_closed:
+                    open_count += 1
+                if entry.in_use > 0:
+                    in_use += 1
+                if entry.pending_close:
+                    pending_close += 1
+                last_used = float(entry.last_used or 0.0)
+                age = max(0.0, now - last_used)
+                if age > max_idle:
+                    max_idle = age
+                reason = ""
+                if entry.in_use <= 0 and entry.pending_close:
+                    reason = "pending_close"
+                elif entry.in_use <= 0 and not entry.client.is_closed and age >= idle_sec:
+                    idle_stale += 1
+                    reason = "idle_stale"
+                if reason:
+                    reclaimable_entries.append(
+                        {
+                            "entry_id": self._pool_entry_id(entry.client),
+                            "last_used": last_used,
+                            "reason": reason,
+                        }
+                    )
+        return {
+            "total": total,
+            "open": open_count,
+            "in_use": in_use,
+            "idle_stale": idle_stale,
+            "pending_close": pending_close,
+            "cookie_jars": len(self._jars),
+            "max_idle_sec": round(max_idle, 1),
+            "reclaimable_entries": reclaimable_entries,
+        }
+
+    async def reclaim_idle_clients(
+        self,
+        *,
+        max_idle_sec: float = 600.0,
+        target_entries: list[dict[str, Any]] | None = None,
+    ) -> dict[str, Any]:
+        """Close idle or already-closed HTTP clients without interrupting active requests."""
+        now = time.monotonic()
+        target_map: dict[str, dict[str, Any]] | None = (
+            {str(e["entry_id"]): e for e in target_entries if isinstance(e, dict) and e.get("entry_id")}
+            if target_entries is not None
+            else None
+        )
+        seen_targets: set[str] = set()
+        skipped_state_changed: list[str] = []
+        to_close: list[httpx.AsyncClient] = []
+        pruned_closed = 0
+        for loop_pool in list(self._clients.values()):
+            for ck, entry in list(loop_pool.items()):
+                eid = self._pool_entry_id(entry.client)
+                cur_last = float(entry.last_used or 0.0)
+                if target_map is not None:
+                    spec = target_map.get(eid)
+                    if spec is None:
+                        continue
+                    seen_targets.add(eid)
+                    if entry.client.is_closed:
+                        loop_pool.pop(ck, None)
+                        pruned_closed += 1
+                        continue
+                    exp_last = float(spec.get("last_used") or 0.0)
+                    still_idle = (
+                        entry.in_use <= 0
+                        and (
+                            entry.pending_close
+                            or (
+                                (exp_last <= 0.0 or cur_last <= exp_last + 1e-6)
+                                and (now - cur_last) >= max_idle_sec
+                            )
+                        )
+                    )
+                    if still_idle:
+                        loop_pool.pop(ck, None)
+                        to_close.append(entry.client)
+                    else:
+                        skipped_state_changed.append(eid)
+                    continue
+                if entry.client.is_closed:
+                    loop_pool.pop(ck, None)
+                    pruned_closed += 1
+                    continue
+                if entry.in_use <= 0 and (
+                    entry.pending_close or (now - cur_last) >= max_idle_sec
+                ):
+                    loop_pool.pop(ck, None)
+                    to_close.append(entry.client)
+        if target_map is not None:
+            for eid in target_map:
+                if eid not in seen_targets:
+                    skipped_state_changed.append(eid)
+        closed = 0
+        for client in to_close:
+            try:
+                if not client.is_closed:
+                    await client.aclose()
+                    closed += 1
+            except Exception:
+                pass
+        return {
+            "closed": closed,
+            "pruned": pruned_closed,
+            "closed_clients": closed,
+            "pruned_closed_entries": pruned_closed,
+            "skipped_state_changed": skipped_state_changed,
+        }
 
     def _get_jar(self, sid: str, *, reset: bool = False, owner_run_id: str = "") -> httpx.Cookies:
         if reset or sid not in self._jars:
@@ -360,11 +497,7 @@ class ProtocolHttpSessionPool:
         ctype = resp_headers.get("content-type", "")
         saved_path = ""
         if safe_save_target is not None:
-            def _write_saved() -> None:
-                safe_save_target.parent.mkdir(parents=True, exist_ok=True)
-                safe_save_target.write_bytes(raw_bytes)
-
-            await asyncio.to_thread(_write_saved)
+            await asyncio.to_thread(safe_write_sandbox_bytes, safe_save_target, raw_bytes)
             saved_path = str(safe_save_target)
 
         text_preview = raw_bytes[:12000].decode("utf-8", errors="replace")

@@ -24,7 +24,13 @@ from starlette.background import BackgroundTask
 from .camoucat_driver import get_camoucat_runtime_info, normalize_session_id, session_matches_scope
 from .chrome_driver import BrowserSessionPool, get_chrome_runtime_info, normalize_browser_engine
 from . import captcha_frame_driver, clipboard
-from .code_runner import abort_active_python_procs, run_python_script, source_exec_manager
+from .code_runner import (
+    abort_active_python_procs,
+    abort_overdue_python_procs,
+    list_active_python_subprocesses,
+    run_python_script,
+    source_exec_manager,
+)
 from .desktop import configure_browser_desktop
 from .log_utils import log_exception
 from .path_guard import (
@@ -38,6 +44,9 @@ from .path_guard import (
     resolve_output_path,
     resolve_sandbox_path,
     resolve_task_path,
+    safe_list_sandbox_dir,
+    safe_open_sandbox_read,
+    safe_write_sandbox_bytes,
 )
 from .protocol_client import ProtocolHttpSessionPool
 from .rea_client import ReaMcpClient, resolve_rea_bin
@@ -141,6 +150,18 @@ rea_client = ReaMcpClient()
 _active_action_tasks: dict[asyncio.Task[Any], tuple[str, str]] = {}
 
 
+def _live_in_flight_for_session(session_key: str) -> int:
+    norm = normalize_session_key(session_key)
+    count = 0
+    for task, (task_sid, _task_run) in list(_active_action_tasks.items()):
+        if not task.done() and task_sid == norm:
+            count += 1
+    return count
+
+
+camoucat_pool.set_in_flight_check(_live_in_flight_for_session)
+
+
 async def _run_cancellable(coro: Any, *, session_id: str = "", run_id: str = "") -> Any:
     """Track an in-flight sandbox action task tagged by `(session_key, exact_run_id)` for scoped cancellation."""
     norm_sid = normalize_session_key(session_id) if (session_id or "").strip() else ""
@@ -157,6 +178,44 @@ async def _run_cancellable(coro: Any, *, session_id: str = "", run_id: str = "")
         raise HTTPException(status_code=499, detail="Sandbox action aborted by user") from exc
     finally:
         _active_action_tasks.pop(task, None)
+
+
+async def _run_with_browser_session(
+    sid: str,
+    action: Any,
+    *,
+    run_id: str = "",
+    browser_id: str = "",
+    browser_engine: str = "",
+    create: bool = True,
+    require_running: bool = False,
+    missing_detail: str = "",
+    missing_result: Any = None,
+    missing_runtime_error: str = "",
+) -> Any:
+    """Register the action in `_active_action_tasks` BEFORE acquiring a leased session from `camoucat_pool`.
+
+    Closes the race window where resource reclamation or the idle reaper could detach/close a
+    manager between `get_or_create()` / `get_existing()` and `_run_cancellable()` registration.
+    """
+    async def _leased_body() -> Any:
+        async with camoucat_pool.acquire_session(
+            sid,
+            run_id=run_id,
+            browser_id=browser_id,
+            browser_engine=browser_engine,
+            create=create,
+            require_running=require_running,
+        ) as mgr:
+            if mgr is None:
+                if missing_detail:
+                    raise HTTPException(status_code=400, detail=missing_detail)
+                if missing_runtime_error:
+                    raise RuntimeError(missing_runtime_error)
+                return missing_result
+            return await action(mgr)
+
+    return await _run_cancellable(_leased_body(), session_id=sid, run_id=run_id)
 
 
 async def _allowed_gateway_ips_async(*, force_refresh: bool = False) -> frozenset[str]:
@@ -201,7 +260,10 @@ async def lifespan(_app: FastAPI):
         while True:
             await asyncio.sleep(60.0)
             try:
-                reaped = await camoucat_pool.reap_idle_sessions(idle_ttl_sec=idle_ttl)
+                reaped = await camoucat_pool.reap_idle_sessions(
+                    idle_ttl_sec=idle_ttl,
+                    in_flight_check=lambda sk: _count_in_flight_actions_by_session().get(sk, 0),
+                )
                 for sid in reaped:
                     protocol_pool.clear_session(sid)
             except asyncio.CancelledError:
@@ -508,6 +570,9 @@ async def health() -> dict[str, Any]:
     cf_info, rea_installed = _get_cached_health_runtime()
     chrome_rt = get_chrome_runtime_info()
     rt = _sandbox_runtime_info()
+    py_procs = list_active_python_subprocesses()
+    src_procs = source_exec_manager.list_running_subprocesses()
+    rea_procs = rea_client.subprocess_status()
     return {
         "status": "ok",
         "version": rt["version"],
@@ -517,6 +582,13 @@ async def health() -> dict[str, Any]:
         "sandbox_root": str(SANDBOX_ROOT),
         "browser": camoucat_pool.summary_status(),
         "browser_sessions": camoucat_pool.all_sessions_status(),
+        "subprocesses": {
+            "python_active": len(py_procs),
+            "source_exec_active": len(src_procs),
+            "rea_mcp_running": bool((rea_procs.get("mcp") or {}).get("running")),
+            "rea_env_active": len(rea_procs.get("env_procs") or []),
+        },
+        "http_pool": protocol_pool.pool_stats(),
         "camoucat_installed": cf_info["installed"],
         "camoucat_pin": cf_info["pin"],
         "chrome_installed": chrome_rt["installed"],
@@ -525,6 +597,187 @@ async def health() -> dict[str, Any]:
         "rea_evidence_count": len(rea_client.evidence_ledger),
         "rea_installed": rea_installed,
     }
+
+
+class SandboxBrowserCloseTarget(BaseModel):
+    session_key: str
+    expected_instance_id: str | None = None
+    expected_generation: int | None = None
+
+
+class SandboxSubprocessTarget(BaseModel):
+    kind: str
+    pid: int | None = None
+    exec_id: str = ""
+    started_at: float | None = None
+    last_activity_at: float | None = None
+    reason: str = ""
+
+
+class SandboxResourceReclaimRequest(BaseModel):
+    reclaim_subprocesses: bool = False
+    subprocess_targets: list[SandboxSubprocessTarget] | None = None
+    subprocess_max_age_sec: float = Field(default=900.0, ge=30.0, le=86400.0)
+    rea_idle_ttl_sec: float = Field(default=1800.0, ge=60.0, le=86400.0)
+    reclaim_http_pool: bool = False
+    http_pool_targets: list[dict[str, Any]] | None = None
+    http_idle_sec: float = Field(default=600.0, ge=30.0, le=86400.0)
+    close_browser_sessions: list[str] = Field(default_factory=list)
+    close_browser_targets: list[SandboxBrowserCloseTarget] = Field(default_factory=list)
+
+
+def _count_in_flight_actions_by_session() -> dict[str, int]:
+    counts: dict[str, int] = {}
+    for task, (task_sid, _task_run) in list(_active_action_tasks.items()):
+        if task.done() or not task_sid:
+            continue
+        counts[task_sid] = counts.get(task_sid, 0) + 1
+    return counts
+
+
+@app.get("/resources/inspect", dependencies=[Depends(verify_token)])
+async def inspect_sandbox_resources(http_idle_sec: float = 600.0) -> dict[str, Any]:
+    """Return a point-in-time inventory of sandbox subprocesses, browser sessions, and HTTP pools."""
+    now = time.time()
+    in_flight = _count_in_flight_actions_by_session()
+    sessions = camoucat_pool.all_sessions_status()
+    for sk, st in sessions.items():
+        if isinstance(st, dict):
+            st["in_flight_actions"] = in_flight.get(sk, 0)
+    return {
+        "ts": now,
+        "python_procs": list_active_python_subprocesses(now),
+        "source_exec_procs": source_exec_manager.list_running_subprocesses(now),
+        "rea": rea_client.subprocess_status(now),
+        "browser_sessions": sessions,
+        "http_pool": protocol_pool.pool_stats(idle_sec=max(30.0, float(http_idle_sec or 600.0))),
+        "active_action_tasks": len(_active_action_tasks),
+    }
+
+
+@app.post("/resources/reclaim", dependencies=[Depends(verify_token)])
+async def reclaim_sandbox_resources(req: SandboxResourceReclaimRequest) -> dict[str, Any]:
+    """Reclaim overdue sandbox subprocesses, idle protocol HTTP clients, and specified orphan browser sessions."""
+    result: dict[str, Any] = {
+        "ok": True,
+        "subprocesses": {},
+        "http_pool": {},
+        "browser_sessions": {"closed": [], "skipped_state_changed": [], "errors": []},
+    }
+    if req.subprocess_targets is not None:
+        py_targets: list[dict[str, Any]] = []
+        src_targets: list[dict[str, Any]] = []
+        rea_env_targets: list[dict[str, Any]] = []
+        rea_mcp_target: dict[str, Any] | None = None
+        for t in req.subprocess_targets[:256]:
+            spec = t.model_dump()
+            kind = str(t.kind or "").strip().lower()
+            if kind == "python":
+                py_targets.append(spec)
+            elif kind == "source_exec":
+                src_targets.append(spec)
+            elif kind == "rea_env":
+                rea_env_targets.append(spec)
+            elif kind == "rea_mcp":
+                rea_mcp_target = spec
+        py_res = (
+            await abort_overdue_python_procs(max_age_sec=req.subprocess_max_age_sec, targets=py_targets)
+            if py_targets
+            else {"killed": 0, "pruned": 0, "pids": [], "skipped_state_changed": []}
+        )
+        src_res = (
+            await source_exec_manager.stop_overdue(max_age_sec=req.subprocess_max_age_sec, targets=src_targets)
+            if src_targets
+            else {"stopped": 0, "exec_ids": [], "skipped_state_changed": []}
+        )
+        rea_res = (
+            await rea_client.reclaim_overdue(
+                max_age_sec=req.subprocess_max_age_sec,
+                idle_ttl_sec=req.rea_idle_ttl_sec,
+                env_targets=rea_env_targets,
+                mcp_target=rea_mcp_target,
+                exact_mode=True,
+            )
+            if (rea_env_targets or rea_mcp_target is not None)
+            else {
+                "killed_env_procs": 0,
+                "pruned_env_procs": 0,
+                "reset_mcp": False,
+                "mcp_reason": "",
+                "skipped_state_changed": [],
+            }
+        )
+        result["subprocesses"] = {
+            "python": py_res,
+            "source_exec": src_res,
+            "rea": rea_res,
+        }
+    elif req.reclaim_subprocesses:
+        py_res = await abort_overdue_python_procs(max_age_sec=req.subprocess_max_age_sec)
+        src_res = await source_exec_manager.stop_overdue(max_age_sec=req.subprocess_max_age_sec)
+        rea_res = await rea_client.reclaim_overdue(
+            max_age_sec=req.subprocess_max_age_sec,
+            idle_ttl_sec=req.rea_idle_ttl_sec,
+        )
+        result["subprocesses"] = {
+            "python": py_res,
+            "source_exec": src_res,
+            "rea": rea_res,
+        }
+    if req.http_pool_targets is not None:
+        result["http_pool"] = await protocol_pool.reclaim_idle_clients(
+            max_idle_sec=req.http_idle_sec,
+            target_entries=req.http_pool_targets,
+        )
+    elif req.reclaim_http_pool:
+        result["http_pool"] = await protocol_pool.reclaim_idle_clients(max_idle_sec=req.http_idle_sec)
+    browser_targets: list[tuple[str, str | None, int | None]] = []
+    seen_targets: set[str] = set()
+    for t in req.close_browser_targets[:64]:
+        sid = normalize_session_key(str(t.session_key or ""))
+        if sid and sid not in seen_targets:
+            seen_targets.add(sid)
+            browser_targets.append((sid, t.expected_instance_id, t.expected_generation))
+    for raw_sid in req.close_browser_sessions[:64]:
+        sid = normalize_session_key(str(raw_sid or ""))
+        if sid and sid not in seen_targets:
+            seen_targets.add(sid)
+            browser_targets.append((sid, None, None))
+    if browser_targets:
+        closed_all: list[str] = []
+        skipped_all: list[str] = []
+        errors: list[str] = []
+        # Check live in-flight actions atomically per session inside BrowserSessionPool._pool_lock
+        # so an action that starts while an earlier session is closing is never disrupted.
+        def _live_in_flight_for(session_key: str) -> int:
+            return _count_in_flight_actions_by_session().get(session_key, 0)
+
+        for sid, expected_inst, expected_gen in browser_targets:
+            try:
+                closed_keys, details = await camoucat_pool.close_session_detailed(
+                    sid,
+                    include_children=False,
+                    flush_artifacts=False,
+                    expected_instance_id=expected_inst,
+                    expected_generation=expected_gen,
+                    skip_if_busy=True,
+                    in_flight_check=_live_in_flight_for,
+                )
+                skipped = list((details or {}).get("skipped_state_changed") or [])
+                if skipped:
+                    skipped_all.extend(skipped)
+                    continue
+                if closed_keys:
+                    protocol_pool.clear_session(sid, include_children=False)
+                    closed_all.extend(closed_keys)
+            except Exception as exc:
+                errors.append(f"{sid}: {exc}")
+        result["browser_sessions"] = {
+            "closed": closed_all,
+            "skipped_state_changed": skipped_all,
+            "errors": errors,
+        }
+    return result
 
 
 @app.post("/internal/reload", dependencies=[Depends(verify_token)])
@@ -737,9 +990,9 @@ async def browser_start(req: BrowserStartRequest) -> dict[str, Any]:
     eff_browser = (req.browser_id or "").strip() or ("" if parsed_bid == "default" else parsed_bid)
     try:
         engine = normalize_browser_engine(req.browser_engine)
-        mgr = await camoucat_pool.get_or_create(sid, run_id=task_id, browser_id=eff_browser, browser_engine=engine)
-        return await _run_cancellable(
-            mgr.start_or_reset_session(
+        return await _run_with_browser_session(
+            sid,
+            lambda mgr: mgr.start_or_reset_session(
                 proxy_url=req.proxy_url,
                 geo_profile=req.geo_profile,
                 capture_id=req.capture_id,
@@ -756,8 +1009,10 @@ async def browser_start(req: BrowserStartRequest) -> dict[str, Any]:
                 fingerprint=req.fingerprint or None,
                 chromeless=req.chromeless,
             ),
-            session_id=sid,
             run_id=task_id,
+            browser_id=eff_browser,
+            browser_engine=engine,
+            create=True,
         )
     except HTTPException:
         raise
@@ -839,26 +1094,30 @@ async def browser_goto(req: BrowserGotoRequest) -> dict[str, Any]:
     run_id, _ = parse_session_key(sid)
     try:
         if req.require_running:
-            mgr = _require_running_browser_session(sid)
+            create = False
+            req_running = True
+            missing_detail = "浏览器会话未启动，请先启动浏览器"
         elif req.tab_id.strip() or req.new_tab:
-            mgr = camoucat_pool.get_existing(sid)
-            if mgr is None or not mgr.status().get("running"):
-                raise HTTPException(
-                    status_code=400,
-                    detail="当前浏览器未运行，请先调用 browser_open_session 启动浏览器后再操作标签页",
-                )
+            create = False
+            req_running = True
+            missing_detail = "当前浏览器未运行，请先调用 browser_open_session 启动浏览器后再操作标签页"
         else:
-            mgr = await camoucat_pool.get_or_create(sid)
-        return await _run_cancellable(
-            mgr.goto(
+            create = True
+            req_running = False
+            missing_detail = ""
+        return await _run_with_browser_session(
+            sid,
+            lambda mgr: mgr.goto(
                 req.url,
                 wait_until=req.wait_until,
                 new_tab=req.new_tab,
                 tab_id=req.tab_id,
                 lightweight=req.lightweight,
             ),
-            session_id=sid,
             run_id=run_id,
+            create=create,
+            require_running=req_running,
+            missing_detail=missing_detail,
         )
     except HTTPException:
         raise
@@ -874,8 +1133,14 @@ async def browser_back(req: BrowserSessionRequest | None = None) -> dict[str, An
     run_id, _ = parse_session_key(sid)
     lightweight = bool(req.lightweight) if req else False
     try:
-        mgr = _require_running_browser_session(sid)
-        return await _run_cancellable(mgr.go_back(lightweight=lightweight), session_id=sid, run_id=run_id)
+        return await _run_with_browser_session(
+            sid,
+            lambda mgr: mgr.go_back(lightweight=lightweight),
+            run_id=run_id,
+            create=False,
+            require_running=True,
+            missing_detail="浏览器会话未启动，请先启动浏览器",
+        )
     except HTTPException:
         raise
     except ValueError as exc:
@@ -890,8 +1155,14 @@ async def browser_forward(req: BrowserSessionRequest | None = None) -> dict[str,
     run_id, _ = parse_session_key(sid)
     lightweight = bool(req.lightweight) if req else False
     try:
-        mgr = _require_running_browser_session(sid)
-        return await _run_cancellable(mgr.go_forward(lightweight=lightweight), session_id=sid, run_id=run_id)
+        return await _run_with_browser_session(
+            sid,
+            lambda mgr: mgr.go_forward(lightweight=lightweight),
+            run_id=run_id,
+            create=False,
+            require_running=True,
+            missing_detail="浏览器会话未启动，请先启动浏览器",
+        )
     except HTTPException:
         raise
     except ValueError as exc:
@@ -907,9 +1178,13 @@ async def browser_reload(req: BrowserReloadRequest | None = None) -> dict[str, A
     wait_until = req.wait_until if req else "domcontentloaded"
     lightweight = bool(req.lightweight) if req else False
     try:
-        mgr = _require_running_browser_session(sid)
-        return await _run_cancellable(
-            mgr.reload(wait_until=wait_until, lightweight=lightweight), session_id=sid, run_id=run_id
+        return await _run_with_browser_session(
+            sid,
+            lambda mgr: mgr.reload(wait_until=wait_until, lightweight=lightweight),
+            run_id=run_id,
+            create=False,
+            require_running=True,
+            missing_detail="浏览器会话未启动，请先启动浏览器",
         )
     except HTTPException:
         raise
@@ -923,18 +1198,21 @@ async def browser_reload(req: BrowserReloadRequest | None = None) -> dict[str, A
 async def browser_list_tabs(session_id: str = "") -> dict[str, Any]:
     sid = normalize_session_key(session_id)
     run_id, _ = parse_session_key(sid)
-    mgr = camoucat_pool.get_existing(sid)
-    if mgr is None:
-        return {
-            "session_id": sid,
-            "display": "",
-            "running": False,
-            "active_tab_id": "",
-            "tab_count": 0,
-            "tabs": [],
-        }
     try:
-        return await _run_cancellable(mgr.list_tabs(), session_id=sid, run_id=run_id)
+        return await _run_with_browser_session(
+            sid,
+            lambda mgr: mgr.list_tabs(),
+            run_id=run_id,
+            create=False,
+            missing_result={
+                "session_id": sid,
+                "display": "",
+                "running": False,
+                "active_tab_id": "",
+                "tab_count": 0,
+                "tabs": [],
+            },
+        )
     except HTTPException:
         raise
     except Exception as exc:
@@ -945,17 +1223,16 @@ async def browser_list_tabs(session_id: str = "") -> dict[str, Any]:
 async def browser_new_tab(req: BrowserTabNewRequest) -> dict[str, Any]:
     sid = normalize_session_key(req.session_id)
     run_id, _ = parse_session_key(sid)
-    mgr = camoucat_pool.get_existing(sid)
-    if mgr is None or not mgr.status().get("running"):
-        raise HTTPException(
-            status_code=400,
-            detail="当前浏览器未运行，请先调用 browser_open_session 启动浏览器后再新建标签页",
-        )
     try:
-        return await _run_cancellable(
-            mgr.new_tab(req.url, wait_until=req.wait_until, switch=req.switch, lightweight=req.lightweight),
-            session_id=sid,
+        return await _run_with_browser_session(
+            sid,
+            lambda mgr: mgr.new_tab(
+                req.url, wait_until=req.wait_until, switch=req.switch, lightweight=req.lightweight
+            ),
             run_id=run_id,
+            create=False,
+            require_running=True,
+            missing_detail="当前浏览器未运行，请先调用 browser_open_session 启动浏览器后再新建标签页",
         )
     except HTTPException:
         raise
@@ -969,12 +1246,13 @@ async def browser_new_tab(req: BrowserTabNewRequest) -> dict[str, Any]:
 async def browser_switch_tab(req: BrowserTabSwitchRequest) -> dict[str, Any]:
     sid = normalize_session_key(req.session_id)
     run_id, _ = parse_session_key(sid)
-    mgr = camoucat_pool.get_existing(sid)
-    if mgr is None:
-        raise HTTPException(status_code=400, detail="当前浏览器未运行，无法切换标签页")
     try:
-        return await _run_cancellable(
-            mgr.switch_tab(req.tab_id, lightweight=req.lightweight), session_id=sid, run_id=run_id
+        return await _run_with_browser_session(
+            sid,
+            lambda mgr: mgr.switch_tab(req.tab_id, lightweight=req.lightweight),
+            run_id=run_id,
+            create=False,
+            missing_detail="当前浏览器未运行，无法切换标签页",
         )
     except HTTPException:
         raise
@@ -988,19 +1266,20 @@ async def browser_switch_tab(req: BrowserTabSwitchRequest) -> dict[str, Any]:
 async def browser_close_tab(req: BrowserTabCloseRequest) -> dict[str, Any]:
     sid = normalize_session_key(req.session_id)
     run_id, _ = parse_session_key(sid)
-    mgr = camoucat_pool.get_existing(sid)
-    if mgr is None:
-        return {
-            "session_id": sid,
-            "closed": False,
-            "message": "当前没有运行中的浏览器实例",
-            "active_tab_id": "",
-            "tab_count": 0,
-            "tabs": [],
-        }
     try:
-        return await _run_cancellable(
-            mgr.close_tab(req.tab_id, lightweight=req.lightweight), session_id=sid, run_id=run_id
+        return await _run_with_browser_session(
+            sid,
+            lambda mgr: mgr.close_tab(req.tab_id, lightweight=req.lightweight),
+            run_id=run_id,
+            create=False,
+            missing_result={
+                "session_id": sid,
+                "closed": False,
+                "message": "当前没有运行中的浏览器实例",
+                "active_tab_id": "",
+                "tab_count": 0,
+                "tabs": [],
+            },
         )
     except HTTPException:
         raise
@@ -1015,8 +1294,12 @@ async def browser_snapshot(session_id: str = "") -> dict[str, Any]:
     sid = normalize_session_key(session_id)
     run_id, _ = parse_session_key(sid)
     try:
-        mgr = await camoucat_pool.get_or_create(sid)
-        return await _run_cancellable(mgr.snapshot(), session_id=sid, run_id=run_id)
+        return await _run_with_browser_session(
+            sid,
+            lambda mgr: mgr.snapshot(),
+            run_id=run_id,
+            create=True,
+        )
     except HTTPException:
         raise
     except Exception as exc:
@@ -1031,11 +1314,11 @@ async def browser_screenshot(
     run_id, _ = parse_session_key(sid)
     safe_max_side = max(120, min(int(max_side), 4096))
     try:
-        mgr = await camoucat_pool.get_or_create(sid)
-        return await _run_cancellable(
-            mgr.screenshot(full_page=full_page, quality=quality, max_side=safe_max_side),
-            session_id=sid,
+        return await _run_with_browser_session(
+            sid,
+            lambda mgr: mgr.screenshot(full_page=full_page, quality=quality, max_side=safe_max_side),
             run_id=run_id,
+            create=True,
         )
     except HTTPException:
         raise
@@ -1056,11 +1339,11 @@ async def browser_screenshot_raw(
     run_id, _ = parse_session_key(sid)
     safe_max_side = max(120, min(int(max_side), 4096))
     try:
-        mgr = await camoucat_pool.get_or_create(sid)
-        shot = await _run_cancellable(
-            mgr.screenshot_raw(full_page=full_page, quality=quality, max_side=safe_max_side),
-            session_id=sid,
+        shot = await _run_with_browser_session(
+            sid,
+            lambda mgr: mgr.screenshot_raw(full_page=full_page, quality=quality, max_side=safe_max_side),
             run_id=run_id,
+            create=True,
         )
     except HTTPException:
         raise
@@ -1109,9 +1392,7 @@ async def _dispatch_captcha_driver(
         if clean_action not in ("probe", "apply"):
             raise HTTPException(status_code=400, detail=f"未知动作: {clean_action}")
 
-        mgr = await camoucat_pool.get_or_create(sid)
-
-        async def _run_locked() -> dict[str, Any]:
+        async def _run_locked(mgr: Any) -> dict[str, Any]:
             async with mgr._op_lock:
                 page = await mgr._require_page()
                 if clean_action == "probe":
@@ -1133,7 +1414,7 @@ async def _dispatch_captcha_driver(
                     force_shot=bool(force_shot),
                 )
 
-        return await _run_cancellable(_run_locked(), session_id=sid, run_id=run_id)
+        return await _run_with_browser_session(sid, _run_locked, run_id=run_id, create=True)
     except HTTPException:
         raise
     except captcha_frame_driver.CaptchaDriverError as exc:
@@ -1190,8 +1471,12 @@ async def browser_click(req: BrowserClickRequest) -> dict[str, Any]:
     sid = normalize_session_key(req.session_id)
     run_id, _ = parse_session_key(sid)
     try:
-        mgr = await camoucat_pool.get_or_create(sid)
-        return await _run_cancellable(mgr.click(req.target), session_id=sid, run_id=run_id)
+        return await _run_with_browser_session(
+            sid,
+            lambda mgr: mgr.click(req.target),
+            run_id=run_id,
+            create=True,
+        )
     except HTTPException:
         raise
     except Exception as exc:
@@ -1203,9 +1488,9 @@ async def browser_drag(req: BrowserDragRequest) -> dict[str, Any]:
     sid = normalize_session_key(req.session_id)
     run_id, _ = parse_session_key(sid)
     try:
-        mgr = await camoucat_pool.get_or_create(sid)
-        return await _run_cancellable(
-            mgr.drag(
+        return await _run_with_browser_session(
+            sid,
+            lambda mgr: mgr.drag(
                 target=req.target,
                 end_target=req.end_target,
                 start_x=req.start_x,
@@ -1217,8 +1502,8 @@ async def browser_drag(req: BrowserDragRequest) -> dict[str, Any]:
                 duration_ms=req.duration_ms,
                 steps=req.steps,
             ),
-            session_id=sid,
             run_id=run_id,
+            create=True,
         )
     except HTTPException:
         raise
@@ -1233,9 +1518,9 @@ async def browser_type(req: BrowserTypeRequest) -> dict[str, Any]:
     sid = normalize_session_key(req.session_id)
     run_id, _ = parse_session_key(sid)
     try:
-        mgr = await camoucat_pool.get_or_create(sid)
-        return await _run_cancellable(
-            mgr.type_text(
+        return await _run_with_browser_session(
+            sid,
+            lambda mgr: mgr.type_text(
                 req.target,
                 req.text,
                 clear=req.clear,
@@ -1243,8 +1528,8 @@ async def browser_type(req: BrowserTypeRequest) -> dict[str, Any]:
                 press_enter=req.press_enter,
                 skip_overlay=req.skip_overlay,
             ),
-            session_id=sid,
             run_id=run_id,
+            create=True,
         )
     except HTTPException:
         raise
@@ -1259,12 +1544,14 @@ async def browser_act_batch(req: BrowserActBatchRequest) -> dict[str, Any]:
     sid = normalize_session_key(req.session_id)
     run_id, _ = parse_session_key(sid)
     try:
-        mgr = _require_running_browser_session(sid)
         skip_set = {int(i) for i in (req.skip_overlay_steps or [])}
-        return await _run_cancellable(
-            mgr.act_batch(req.steps, skip_overlay_steps=skip_set),
-            session_id=sid,
+        return await _run_with_browser_session(
+            sid,
+            lambda mgr: mgr.act_batch(req.steps, skip_overlay_steps=skip_set),
             run_id=run_id,
+            create=False,
+            require_running=True,
+            missing_detail="浏览器会话未启动，请先启动浏览器",
         )
     except HTTPException:
         raise
@@ -1279,8 +1566,12 @@ async def browser_press(req: BrowserKeyRequest) -> dict[str, Any]:
     sid = normalize_session_key(req.session_id)
     run_id, _ = parse_session_key(sid)
     try:
-        mgr = await camoucat_pool.get_or_create(sid)
-        return await _run_cancellable(mgr.press_key(req.key), session_id=sid, run_id=run_id)
+        return await _run_with_browser_session(
+            sid,
+            lambda mgr: mgr.press_key(req.key),
+            run_id=run_id,
+            create=True,
+        )
     except HTTPException:
         raise
     except Exception as exc:
@@ -1292,8 +1583,12 @@ async def browser_scroll(req: BrowserScrollRequest) -> dict[str, Any]:
     sid = normalize_session_key(req.session_id)
     run_id, _ = parse_session_key(sid)
     try:
-        mgr = await camoucat_pool.get_or_create(sid)
-        return await _run_cancellable(mgr.scroll(req.delta_y), session_id=sid, run_id=run_id)
+        return await _run_with_browser_session(
+            sid,
+            lambda mgr: mgr.scroll(req.delta_y),
+            run_id=run_id,
+            create=True,
+        )
     except HTTPException:
         raise
     except Exception as exc:
@@ -1305,10 +1600,13 @@ async def browser_export_artifacts(req: BrowserSessionRequest | None = None, ses
     sid = normalize_session_key((req.session_id if req and req.session_id else session_id))
     run_id, _ = parse_session_key(sid)
     try:
-        mgr = camoucat_pool.get_existing(sid)
-        if mgr is None:
-            raise RuntimeError(f"No active Camoucat collector session for '{sid}'")
-        return await _run_cancellable(mgr.export_artifacts(), session_id=sid, run_id=run_id)
+        return await _run_with_browser_session(
+            sid,
+            lambda mgr: mgr.export_artifacts(),
+            run_id=run_id,
+            create=False,
+            missing_runtime_error=f"No active Camoucat collector session for '{sid}'",
+        )
     except HTTPException:
         raise
     except Exception as exc:
@@ -1320,10 +1618,13 @@ async def browser_storage_state(req: BrowserSessionRequest | None = None, sessio
     sid = normalize_session_key((req.session_id if req and req.session_id else session_id))
     run_id, _ = parse_session_key(sid)
     try:
-        mgr = camoucat_pool.get_existing(sid)
-        if mgr is None:
-            raise RuntimeError(f"当前没有运行的浏览器实例 ({sid})")
-        return await _run_cancellable(mgr.export_storage_state(), session_id=sid, run_id=run_id)
+        return await _run_with_browser_session(
+            sid,
+            lambda mgr: mgr.export_storage_state(),
+            run_id=run_id,
+            create=False,
+            missing_runtime_error=f"当前没有运行的浏览器实例 ({sid})",
+        )
     except HTTPException:
         raise
     except Exception as exc:
@@ -1334,18 +1635,18 @@ async def browser_storage_state(req: BrowserSessionRequest | None = None, sessio
 async def browser_network_search(req: BrowserNetworkSearchRequest) -> dict[str, Any]:
     sid = normalize_session_key(req.session_id)
     try:
-        mgr = camoucat_pool.get_existing(sid)
-        if mgr is None:
-            raise RuntimeError(f"当前没有运行的浏览器抓包实例 ({sid})")
-        return mgr.search_network(
-            url_keyword=req.url_keyword,
-            method=req.method,
-            status_code=req.status_code,
-            body_keyword=req.body_keyword,
-            skip_static=req.skip_static,
-            limit=req.limit,
-            entry_index=req.entry_index,
-        )
+        async with camoucat_pool.acquire_session(sid, create=False) as mgr:
+            if mgr is None:
+                raise RuntimeError(f"当前没有运行的浏览器抓包实例 ({sid})")
+            return mgr.search_network(
+                url_keyword=req.url_keyword,
+                method=req.method,
+                status_code=req.status_code,
+                body_keyword=req.body_keyword,
+                skip_static=req.skip_static,
+                limit=req.limit,
+                entry_index=req.entry_index,
+            )
     except HTTPException:
         raise
     except Exception as exc:
@@ -1403,34 +1704,11 @@ async def rea_restart() -> dict[str, Any]:
 async def fs_list(path: str = "") -> dict[str, Any]:
     try:
         target = resolve_sandbox_path(path or SANDBOX_ROOT)
+        return await asyncio.to_thread(safe_list_sandbox_dir, target)
     except SandboxBoundaryError as exc:
         raise HTTPException(status_code=403, detail=str(exc)) from exc
-    if not target.exists():
-        raise HTTPException(status_code=404, detail=f"Path not found: {path}")
-    if target.is_file():
-        st = target.stat()
-        return {
-            "path": str(target),
-            "is_dir": False,
-            "entries": [{"name": target.name, "path": str(target), "is_dir": False, "size": st.st_size}],
-        }
-    entries = []
-    for child in sorted(target.iterdir(), key=lambda p: (not p.is_dir(), p.name.lower())):
-        try:
-            st = child.stat()
-            entries.append(
-                {
-                    "name": child.name,
-                    "path": str(child),
-                    "rel_path": str(child.relative_to(SANDBOX_ROOT)),
-                    "is_dir": child.is_dir(),
-                    "size": st.st_size,
-                    "mtime": st.st_mtime,
-                }
-            )
-        except OSError:
-            continue
-    return {"path": str(target), "rel_path": str(target.relative_to(SANDBOX_ROOT)), "is_dir": True, "entries": entries}
+    except (FileNotFoundError, NotADirectoryError) as exc:
+        raise HTTPException(status_code=404, detail=f"Path not found: {path}") from exc
 
 
 @app.get("/fs/read", dependencies=[Depends(verify_token)])
@@ -1448,19 +1726,27 @@ async def fs_read(
         )
     except SandboxBoundaryError as exc:
         raise HTTPException(status_code=403, detail=str(exc)) from exc
-    if not target.is_file():
-        raise HTTPException(status_code=404, detail=f"File not found: {path}")
     capped_bytes = min(max(int(max_bytes or 131072), 1), 2 * 1024 * 1024)
-    total_size = target.stat().st_size
-    with target.open("rb") as fh:
-        raw = fh.read(capped_bytes + 1)
-    truncated = len(raw) > capped_bytes or total_size > capped_bytes
-    return {
-        "path": str(target),
-        "size": total_size,
-        "truncated": truncated,
-        "content": raw[:capped_bytes].decode("utf-8", errors="replace"),
-    }
+
+    def _read_pinned() -> dict[str, Any]:
+        fd, st = safe_open_sandbox_read(target)
+        with os.fdopen(fd, "rb") as fh:
+            raw = fh.read(capped_bytes + 1)
+        total_size = st.st_size
+        truncated = len(raw) > capped_bytes or total_size > capped_bytes
+        return {
+            "path": str(target),
+            "size": total_size,
+            "truncated": truncated,
+            "content": raw[:capped_bytes].decode("utf-8", errors="replace"),
+        }
+
+    try:
+        return await asyncio.to_thread(_read_pinned)
+    except SandboxBoundaryError as exc:
+        raise HTTPException(status_code=403, detail=str(exc)) from exc
+    except (FileNotFoundError, IsADirectoryError, NotADirectoryError) as exc:
+        raise HTTPException(status_code=404, detail=f"File not found: {path}") from exc
 
 
 class TaskPurgeRequest(BaseModel):
@@ -1498,23 +1784,19 @@ async def fs_write(req: FsWriteRequest) -> dict[str, Any]:
     eff_browser = (req.browser_id or "").strip() or ("" if parsed_bid in {"", "default"} else parsed_bid)
     try:
         target = resolve_output_path(req.path, task_id, persist=req.persist, browser_id=eff_browser)
-        target.parent.mkdir(parents=True, exist_ok=True)
+        data = req.content.encode("utf-8")
+        written, total_bytes = await asyncio.to_thread(
+            safe_write_sandbox_bytes, target, data, append=bool(req.append)
+        )
     except SandboxBoundaryError as exc:
         raise HTTPException(status_code=403, detail=str(exc)) from exc
 
-    if req.append and target.is_file():
-        with target.open("a", encoding="utf-8") as fh:
-            fh.write(req.content)
-        total_bytes = target.stat().st_size
-        return {
-            "path": str(target),
-            "bytes_written": len(req.content.encode("utf-8")),
-            "total_bytes": total_bytes,
-            "appended": True,
-        }
-    target.write_text(req.content, encoding="utf-8")
-    written = len(req.content.encode("utf-8"))
-    return {"path": str(target), "bytes_written": written, "total_bytes": written, "appended": False}
+    return {
+        "path": str(target),
+        "bytes_written": written,
+        "total_bytes": total_bytes,
+        "appended": bool(req.append),
+    }
 
 
 @app.post("/exec/python", dependencies=[Depends(verify_token)])

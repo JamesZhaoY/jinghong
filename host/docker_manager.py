@@ -33,11 +33,12 @@ class _NoOpCookieJar(http.cookiejar.CookieJar):
 
 
 class _PooledGatewayClient:
-    __slots__ = ("client", "in_use", "pending_close")
+    __slots__ = ("client", "in_use", "last_used", "pending_close")
 
     def __init__(self, client: httpx.AsyncClient) -> None:
         self.client = client
         self.in_use = 0
+        self.last_used = time.monotonic()
         self.pending_close = False
 
 
@@ -84,12 +85,226 @@ class DockerSandboxManager:
         self._http_clients: weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, _PooledGatewayClient] = weakref.WeakKeyDictionary()
         self._http_pool_locks: weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, asyncio.Lock] = weakref.WeakKeyDictionary()
         self._external_http_clients: weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, httpx.AsyncClient] = weakref.WeakKeyDictionary()
+        self._external_http_last_used: weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, float] = weakref.WeakKeyDictionary()
         self._slot_test_rpc_supported: bool | None = None
         self._health_cache: tuple[float, dict[str, Any]] | None = None
         self._health_cache_gen: int = 0
         self._health_inflight: weakref.WeakKeyDictionary[
             asyncio.AbstractEventLoop, asyncio.Task[dict[str, Any]]
         ] = weakref.WeakKeyDictionary()
+
+    def http_pool_stats(self, *, idle_sec: float = 600.0) -> dict[str, Any]:
+        """Inspect gateway and external HTTP client pools for idle or leaked handles."""
+        now_mono = time.monotonic()
+        threshold = max(30.0, float(idle_sec))
+        total = 0
+        open_count = 0
+        in_use = 0
+        idle_stale = 0
+        pending_close = 0
+        closed_loop_leaks = 0
+        reclaimable_entries: list[dict[str, Any]] = []
+
+        def _entry_id(client: Any) -> str:
+            eid = getattr(client, "_jh_pool_entry_id", "")
+            if not eid:
+                eid = f"docker_manager:{uuid.uuid4().hex[:12]}"
+                try:
+                    setattr(client, "_jh_pool_entry_id", eid)
+                except Exception:
+                    eid = f"docker_manager:id{id(client)}"
+            return eid
+
+        for loop, entry in list(self._http_clients.items()):
+            total += 1
+            is_open = not entry.client.is_closed
+            if is_open:
+                open_count += 1
+            if entry.in_use > 0:
+                in_use += 1
+            if entry.pending_close:
+                pending_close += 1
+            reason = ""
+            if loop.is_closed() and is_open:
+                closed_loop_leaks += 1
+                reason = "closed_loop_leak"
+            elif entry.pending_close and entry.in_use <= 0:
+                reason = "pending_close"
+            elif is_open and entry.in_use <= 0 and (now_mono - entry.last_used) >= threshold:
+                idle_stale += 1
+                reason = "idle_stale"
+            if reason:
+                reclaimable_entries.append(
+                    {
+                        "entry_id": _entry_id(entry.client),
+                        "last_used": float(entry.last_used),
+                        "reason": reason,
+                    }
+                )
+        ext_map = getattr(self, "_external_http_clients", {})
+        ext_used = getattr(self, "_external_http_last_used", {})
+        for loop, client in list(ext_map.items()):
+            total += 1
+            is_open = not client.is_closed
+            if is_open:
+                open_count += 1
+            last_used = float(ext_used.get(loop, now_mono))
+            reason = ""
+            if loop.is_closed() and is_open:
+                closed_loop_leaks += 1
+                reason = "closed_loop_leak"
+            elif is_open and (now_mono - last_used) >= threshold:
+                idle_stale += 1
+                reason = "idle_stale"
+            if reason:
+                reclaimable_entries.append(
+                    {
+                        "entry_id": _entry_id(client),
+                        "last_used": last_used,
+                        "reason": reason,
+                    }
+                )
+        return {
+            "pool": "docker_manager",
+            "total": total,
+            "open": open_count,
+            "in_use": in_use,
+            "idle_stale": idle_stale,
+            "pending_close": pending_close,
+            "closed_loop_leaks": closed_loop_leaks,
+            "reclaimable_entries": reclaimable_entries,
+        }
+
+    async def reclaim_idle_clients(
+        self,
+        *,
+        max_idle_sec: float = 600.0,
+        target_entries: list[dict[str, Any]] | None = None,
+    ) -> dict[str, Any]:
+        """Close idle gateway/external HTTP clients without breaking in-flight RPCs."""
+        now_mono = time.monotonic()
+        threshold = max(30.0, float(max_idle_sec))
+        target_map: dict[str, dict[str, Any]] | None = (
+            {str(e["entry_id"]): e for e in target_entries if isinstance(e, dict) and e.get("entry_id")}
+            if target_entries is not None
+            else None
+        )
+        seen_targets: set[str] = set()
+        skipped_state_changed: list[str] = []
+        to_close: list[httpx.AsyncClient] = []
+        pruned = 0
+
+        def _entry_id(client: Any) -> str:
+            eid = getattr(client, "_jh_pool_entry_id", "")
+            if not eid:
+                eid = f"docker_manager:{uuid.uuid4().hex[:12]}"
+                try:
+                    setattr(client, "_jh_pool_entry_id", eid)
+                except Exception:
+                    eid = f"docker_manager:id{id(client)}"
+            return eid
+
+        try:
+            running = asyncio.get_running_loop()
+        except RuntimeError:
+            running = None
+        for loop, entry in list(self._http_clients.items()):
+            eid = _entry_id(entry.client)
+            if loop.is_closed():
+                if target_map is not None:
+                    if eid not in target_map:
+                        continue
+                    seen_targets.add(eid)
+                if not entry.client.is_closed:
+                    to_close.append(entry.client)
+                self._http_clients.pop(loop, None)
+                self._http_pool_locks.pop(loop, None)
+                pruned += 1
+                continue
+            lock = self._http_pool_locks.get(loop)
+            if running is loop and lock is not None:
+                async with lock:
+                    if target_map is not None:
+                        spec = target_map.get(eid)
+                        if spec is None:
+                            continue
+                        seen_targets.add(eid)
+                        if entry.client.is_closed:
+                            self._http_clients.pop(loop, None)
+                            pruned += 1
+                            continue
+                        exp_last = float(spec.get("last_used") or 0.0)
+                        still_idle = (
+                            entry.in_use <= 0
+                            and (
+                                entry.pending_close
+                                or (
+                                    (exp_last <= 0.0 or entry.last_used <= exp_last + 1e-6)
+                                    and (now_mono - entry.last_used) >= threshold
+                                )
+                            )
+                        )
+                        if still_idle:
+                            self._http_clients.pop(loop, None)
+                            to_close.append(entry.client)
+                        else:
+                            skipped_state_changed.append(eid)
+                        continue
+                    if entry.client.is_closed:
+                        self._http_clients.pop(loop, None)
+                        pruned += 1
+                    elif entry.in_use <= 0 and (entry.pending_close or (now_mono - entry.last_used) >= threshold):
+                        self._http_clients.pop(loop, None)
+                        to_close.append(entry.client)
+        ext_map = getattr(self, "_external_http_clients", None)
+        ext_used = getattr(self, "_external_http_last_used", None)
+        if ext_map is not None:
+            for loop, client in list(ext_map.items()):
+                eid = _entry_id(client)
+                last_used = float(ext_used.get(loop, 0.0)) if ext_used is not None else 0.0
+                if target_map is not None:
+                    spec = target_map.get(eid)
+                    if spec is None:
+                        continue
+                    seen_targets.add(eid)
+                    exp_last = float(spec.get("last_used") or 0.0)
+                    still_idle = (
+                        loop.is_closed()
+                        or client.is_closed
+                        or (
+                            (exp_last <= 0.0 or last_used <= exp_last + 1e-6)
+                            and (now_mono - last_used) >= threshold
+                        )
+                    )
+                    if not still_idle:
+                        skipped_state_changed.append(eid)
+                        continue
+                elif not (loop.is_closed() or client.is_closed or (now_mono - last_used) >= threshold):
+                    continue
+                ext_map.pop(loop, None)
+                if ext_used is not None:
+                    ext_used.pop(loop, None)
+                if not client.is_closed:
+                    to_close.append(client)
+                else:
+                    pruned += 1
+        if target_map is not None:
+            for eid in target_map:
+                if eid not in seen_targets:
+                    skipped_state_changed.append(eid)
+        closed = 0
+        for client in to_close:
+            try:
+                if not client.is_closed:
+                    await client.aclose()
+                    closed += 1
+            except Exception:
+                pass
+        return {
+            "closed": closed,
+            "pruned": pruned,
+            "skipped_state_changed": skipped_state_changed,
+        }
 
     async def aclose(self) -> None:
         entries = list(self._http_clients.values())
@@ -98,6 +313,8 @@ class DockerSandboxManager:
         self._http_pool_locks.clear()
         if hasattr(self, "_external_http_clients"):
             self._external_http_clients.clear()
+        if hasattr(self, "_external_http_last_used"):
+            self._external_http_last_used.clear()
         for entry in entries:
             if entry.in_use > 0:
                 entry.pending_close = True
@@ -123,6 +340,8 @@ class DockerSandboxManager:
         loop = asyncio.get_running_loop()
         if not hasattr(self, "_external_http_clients"):
             self._external_http_clients = weakref.WeakKeyDictionary()
+        if not hasattr(self, "_external_http_last_used"):
+            self._external_http_last_used = weakref.WeakKeyDictionary()
         client = self._external_http_clients.get(loop)
         if client is None or client.is_closed:
             client = httpx.AsyncClient(
@@ -131,7 +350,11 @@ class DockerSandboxManager:
                 limits=httpx.Limits(max_connections=32, max_keepalive_connections=16, keepalive_expiry=60.0),
             )
             self._external_http_clients[loop] = client
-        yield _TimeoutBoundGatewayClient(client, timeout)
+        self._external_http_last_used[loop] = time.monotonic()
+        try:
+            yield _TimeoutBoundGatewayClient(client, timeout)
+        finally:
+            self._external_http_last_used[loop] = time.monotonic()
 
     @contextlib.asynccontextmanager
     async def _acquire_http_client(self, timeout: float):
@@ -156,12 +379,14 @@ class DockerSandboxManager:
                 entry = _PooledGatewayClient(client)
                 self._http_clients[loop] = entry
             entry.in_use += 1
+            entry.last_used = time.monotonic()
         try:
             yield _TimeoutBoundGatewayClient(entry.client, timeout)
         finally:
             should_close = False
             async with pool_lock:
                 entry.in_use = max(0, entry.in_use - 1)
+                entry.last_used = time.monotonic()
                 if entry.pending_close and entry.in_use == 0 and not entry.client.is_closed:
                     should_close = True
             if should_close:
@@ -510,11 +735,16 @@ class DockerSandboxManager:
         allow_direct_fallback: bool | None = None,
         target_site: str = "",
         probe_geoip: bool = True,
+        owner_run_id: str = "",
+        owner_exec_id: str = "",
+        session_key: str = "",
     ) -> dict[str, Any]:
         """Configure a gateway proxy slot, optionally probe its exit GeoIP, and return aligned Camoucat parameters."""
         settings = self.store.get_settings()
         reg = region or settings.get("default_proxy_region") or "any"
-        sid = sticky_session or uuid.uuid4().hex[:10]
+        clean_owner_run = str(owner_run_id or "").strip()
+        clean_owner_exec = str(owner_exec_id or "").strip()
+        sid = str(sticky_session or session_key or "").strip() or uuid.uuid4().hex[:10]
 
         if proxy_id:
             entry, secret = self.store.get_proxy_secret(proxy_id)
@@ -543,6 +773,8 @@ class DockerSandboxManager:
                     "label": entry["label"],
                     "region": reg,
                     "session_id": sid,
+                    "owner_run_id": clean_owner_run,
+                    "owner_exec_id": clean_owner_exec,
                     "key_id": entry["id"],
                     "reset_counters": True,
                     "probe_geoip": bool(probe_geoip),
@@ -576,6 +808,8 @@ class DockerSandboxManager:
                     "label": "Direct Egress (SSRF-Filtered Testing)",
                     "region": "direct",
                     "session_id": sid,
+                    "owner_run_id": clean_owner_run,
+                    "owner_exec_id": clean_owner_exec,
                     "reset_counters": True,
                     "probe_geoip": bool(probe_geoip),
                 },

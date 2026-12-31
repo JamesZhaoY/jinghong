@@ -2073,8 +2073,9 @@ class AgentOrchestrator(BrowserPreviewMixin, CaptchaMixin, SubagentMixin, Watchd
             }
             if defer_commit:
                 run.event_seq += 1
+                now_ev = time.time()
                 comp_ev = {
-                    "ts": time.time(),
+                    "ts": now_ev,
                     "run_id": run.run_id,
                     "kind": "context_compacted",
                     "seq": run.event_seq,
@@ -2082,6 +2083,7 @@ class AgentOrchestrator(BrowserPreviewMixin, CaptchaMixin, SubagentMixin, Watchd
                     **dict(record),
                 }
                 run.events.append(comp_ev)
+                run.last_event_at = now_ev
                 return {
                     "ok": True,
                     "compacted": True,
@@ -2533,7 +2535,9 @@ class AgentOrchestrator(BrowserPreviewMixin, CaptchaMixin, SubagentMixin, Watchd
         if run.event_seq < len(run.events):
             run.event_seq = self._next_event_seq_seed(run.events)
         run.event_seq += 1
-        entry = {"ts": time.time(), "run_id": run.run_id, "kind": kind, **payload, "event_seq": run.event_seq}
+        now_ev = time.time()
+        entry = {"ts": now_ev, "run_id": run.run_id, "kind": kind, **payload, "event_seq": run.event_seq}
+        run.last_event_at = now_ev
         if run.execution_id:
             entry["execution_id"] = run.execution_id
             if kind in _EXECUTION_EVENT_KINDS:
@@ -2710,6 +2714,7 @@ class AgentOrchestrator(BrowserPreviewMixin, CaptchaMixin, SubagentMixin, Watchd
             run.stop_requested = False
             run.stop_emitted = False
             run.status = "running"
+            run.last_event_at = time.time()
         else:
             saved = stored
             if saved is not None:
@@ -2839,6 +2844,16 @@ class AgentOrchestrator(BrowserPreviewMixin, CaptchaMixin, SubagentMixin, Watchd
             h: grant for h, grant in run.vault_handles.items() if grant.scope == "session"
         }
         picked_refs = self._accept_reference_picks(run, reference_targets)
+        display_refs: list[dict[str, Any]] = list(picked_refs)
+        if options.get("skill_id"):
+            skill_ver = int(options.get("skill_version") or 0)
+            skill_ref: dict[str, Any] = {
+                "id": str(options["skill_id"]),
+                "kind": "skill",
+                "label": str(options.get("skill_name") or options["skill_id"]),
+                **({"site": f"v{skill_ver}"} if skill_ver > 0 else {}),
+            }
+            display_refs = [skill_ref, *display_refs]
         bound_attachments, attachment_block = bind_and_prepare_chat_attachments(
             self.store.sandbox_root,
             attachment_ids,
@@ -2860,8 +2875,8 @@ class AgentOrchestrator(BrowserPreviewMixin, CaptchaMixin, SubagentMixin, Watchd
         if attachment_block:
             content += "\n\n" + attachment_block.lstrip("\n")
         user_msg: dict[str, Any] = {"role": "user", "content": content, "ts": time.time()}
-        if picked_refs:
-            user_msg["references"] = picked_refs
+        if display_refs:
+            user_msg["references"] = display_refs
         if bound_attachments:
             user_msg["attachments"] = bound_attachments
         run.messages.append(user_msg)
@@ -2950,8 +2965,8 @@ class AgentOrchestrator(BrowserPreviewMixin, CaptchaMixin, SubagentMixin, Watchd
             "max_cost_usd": run.budget_limits.max_cost_usd,
         }
         user_event: dict[str, Any] = {"content": effective_prompt, **options}
-        if picked_refs:
-            user_event["references"] = picked_refs
+        if display_refs:
+            user_event["references"] = display_refs
         if bound_attachments:
             user_event["attachments"] = bound_attachments
         self._record_event(run, "user_message", user_event)
@@ -3271,6 +3286,7 @@ class AgentOrchestrator(BrowserPreviewMixin, CaptchaMixin, SubagentMixin, Watchd
         }
         run.pending_hitl_secret = False
         run.status = "running"
+        run.last_event_at = time.time()
         run.human_resume_event.set()
         ev_payload: dict[str, Any] = {
             "note": "***" if (is_secret and clean_note) else clean_note,
@@ -4173,6 +4189,7 @@ class AgentOrchestrator(BrowserPreviewMixin, CaptchaMixin, SubagentMixin, Watchd
                 run.pending_reference["resolved"] = True
                 run.pending_reference = {}
                 run.status = "running"
+                run.last_event_at = time.time()
                 self._record_event(
                     run,
                     "reference_timeout",
@@ -4195,6 +4212,7 @@ class AgentOrchestrator(BrowserPreviewMixin, CaptchaMixin, SubagentMixin, Watchd
                 not always_prompt and (key in run.reference_grants or (tool, "*") in run.reference_grants)
             )
             run.status = "running"
+            run.last_event_at = time.time()
             resolved_scope = "once" if always_prompt else str(outcome.get("scope") or "once")
             return (True, resolved_scope) if accepted else (False, "denied")
 
@@ -6686,14 +6704,18 @@ class AgentOrchestrator(BrowserPreviewMixin, CaptchaMixin, SubagentMixin, Watchd
         **extra: Any,
     ) -> dict[str, Any]:
         alloc_fn = self.docker_mgr.allocate_working_slot
-        kw: dict[str, Any] = {"slot_id": slot_id, **extra}
+        kw: dict[str, Any] = {"slot_id": slot_id}
         try:
             sig = inspect.signature(alloc_fn)
             params = sig.parameters
             accepts_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+            for k, v in extra.items():
+                if accepts_kw or k in params:
+                    kw[k] = v
             if accepts_kw or "probe_geoip" in params:
                 kw["probe_geoip"] = bool(probe_geoip)
         except (TypeError, ValueError):
+            kw.update(extra)
             kw["probe_geoip"] = bool(probe_geoip)
         return await alloc_fn(**kw)
 
@@ -6745,6 +6767,8 @@ class AgentOrchestrator(BrowserPreviewMixin, CaptchaMixin, SubagentMixin, Watchd
                 slot_id=slot_id,
                 region=str(args.get("region") or ""),
                 sticky_session=str(args.get("sticky_session") or ""),
+                owner_run_id=run.run_id,
+                session_key=sid,
             )
             slot_info = res.get("slot") or {}
             run.proxy_slots[sid] = slot_info
@@ -6816,7 +6840,12 @@ class AgentOrchestrator(BrowserPreviewMixin, CaptchaMixin, SubagentMixin, Watchd
                 if slot and sid not in run.proxy_slots:
                     run.proxy_slots[sid] = dict(slot)
                 if not slot:
-                    slot_res = await self._allocate_slot_compat(slot_id=slot_id, probe_geoip=False)
+                    slot_res = await self._allocate_slot_compat(
+                        slot_id=slot_id,
+                        probe_geoip=False,
+                        owner_run_id=run.run_id,
+                        session_key=sid,
+                    )
                     slot = slot_res.get("slot") or {}
                     run.proxy_slots[sid] = slot
                     if slot and ((run.run_id, bid) in self._browser_active_sids or sid in run.browser_slots):
@@ -6987,7 +7016,11 @@ class AgentOrchestrator(BrowserPreviewMixin, CaptchaMixin, SubagentMixin, Watchd
                     self._session_slot_info[sid] = dict(cur_slot)
                 if not cur_slot:
                     prof_reg = str((loaded_profile or {}).get("proxy_region") or "").strip()
-                    alloc_kw: dict[str, Any] = {"slot_id": slot_id}
+                    alloc_kw: dict[str, Any] = {
+                        "slot_id": slot_id,
+                        "owner_run_id": run.run_id,
+                        "session_key": sid,
+                    }
                     if prof_reg and prof_reg != "any":
                         alloc_kw["region"] = prof_reg
                     slot_res = await self.docker_mgr.allocate_working_slot(**alloc_kw)
@@ -8400,7 +8433,11 @@ class AgentOrchestrator(BrowserPreviewMixin, CaptchaMixin, SubagentMixin, Watchd
                                 probe_slot_id = cur_slot["slot_id"]
                             cand_geo = {}
                         else:
-                            alloc_res = await self.docker_mgr.allocate_working_slot(slot_id=slot_id)
+                            alloc_res = await self.docker_mgr.allocate_working_slot(
+                                slot_id=slot_id,
+                                owner_run_id=run.run_id,
+                                session_key=sid,
+                            )
                             probed_slot = alloc_res.get("slot") if isinstance(alloc_res, dict) else None
                             if isinstance(probed_slot, dict):
                                 run.proxy_slots[sid] = probed_slot

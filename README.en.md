@@ -99,6 +99,8 @@ print("Administrator account created.")
 '
 ```
 
+> `/api/auth/setup` accepts direct loopback connections only by default (for remote bootstrap, set a one-time `JINGHONG_SETUP_TOKEN` in `.env` and pass it via `setup_token` or `X-Setup-Token`, or pre-seed `JINGHONG_ADMIN_PASSWORD`). Once initialized, the setup route is permanently closed.
+
 In **Settings → Models → Add provider** (系统设置 → 模型配置 → 新增供应商), enter the base URL, API key, and model name. Choose the matching protocol and test the connection. The workbench supports OpenAI Chat, OpenAI Responses, Anthropic Messages, Gemini Native, and the **TypeSafe (System One / Jev)** judge-model protocol for structured CAPTCHA decisioning. Both browser runtimes (**Camoucat (Firefox)** and **Chrome 159 + Patchright**) as well as the **REA runtime & extended reverse-engineering analyzers** can be installed on demand under **Settings → Version & environment** (系统设置 → 版本与环境); all are cached under `data/` so the runtime image stays slim without bundling browsers or heavy analysis toolchains.
 
 ### 3. Run your first task

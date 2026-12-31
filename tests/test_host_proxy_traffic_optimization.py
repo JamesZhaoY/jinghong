@@ -449,7 +449,12 @@ async def test_protocol_http_request_auto_fallback_and_explicit_overrides(tmp_pa
     assert len(rpc_calls) == 2
     assert rpc_calls[0]["proxy_url"] == "http://proxy-gateway:19000"
     assert rpc_calls[1]["proxy_url"] == "http://proxy-gateway:19001"
-    dm.allocate_working_slot.assert_awaited_once_with(slot_id=1, probe_geoip=False)
+    dm.allocate_working_slot.assert_awaited_once_with(
+        slot_id=1,
+        probe_geoip=False,
+        owner_run_id="run_fb_1",
+        session_key="run_fb_1::default",
+    )
 
     # 2. Explicit use_active_proxy=True + save_to_path -> skips direct and uses paid proxy immediately
     rpc_calls.clear()
@@ -510,7 +515,12 @@ async def test_protocol_http_request_direct_rpc_exception_falls_back_to_proxy(tm
     assert len(rpc_calls) == 2
     assert rpc_calls[0]["proxy_url"] == "http://proxy-gateway:19000"
     assert rpc_calls[1]["proxy_url"] == "http://proxy-gateway:19001"
-    dm.allocate_working_slot.assert_awaited_once_with(slot_id=1, probe_geoip=False)
+    dm.allocate_working_slot.assert_awaited_once_with(
+        slot_id=1,
+        probe_geoip=False,
+        owner_run_id="run_fb_exc",
+        session_key="run_fb_exc::default",
+    )
 
 
 @pytest.mark.asyncio
@@ -533,7 +543,12 @@ async def test_protocol_http_request_normal_api_post_uses_proxy(tmp_path: Path) 
     assert res["egress"] == "proxy"
     assert len(rpc_calls) == 1
     assert rpc_calls[0]["proxy_url"] == "http://proxy-gateway:19001"
-    dm.allocate_working_slot.assert_awaited_once_with(slot_id=1, probe_geoip=False)
+    dm.allocate_working_slot.assert_awaited_once_with(
+        slot_id=1,
+        probe_geoip=False,
+        owner_run_id="run_api_1",
+        session_key="run_api_1::default",
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -636,7 +651,12 @@ async def test_browser_open_session_lazy_geoip_probe_and_traffic_flags(tmp_path:
         "protocol_http_request",
         {"method": "POST", "url": "https://api.site.com/v1/bootstrap", "json_body": {}},
     )
-    dm.allocate_working_slot.assert_awaited_once_with(slot_id=1, probe_geoip=False)
+    dm.allocate_working_slot.assert_awaited_once_with(
+        slot_id=1,
+        probe_geoip=False,
+        owner_run_id="run_br_lazy",
+        session_key="run_br_lazy::default",
+    )
     assert dm.gateway_request.await_count == 0
 
     # Step 2: browser_open_session reuses slot 1, sees missing geo_profile.ip, and probes slots/1/probe ONCE!

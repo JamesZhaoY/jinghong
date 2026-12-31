@@ -72,16 +72,28 @@ def resolve_options(store: Any, options: TaskOptions, previous: dict, references
             ).fetchone():
                 raise ValueError("分支来源已失效。")
     skill = ""
+    skill_name = ""
     if options.skill_id:
-        from .skill_library import resolve_skill
-        skill = resolve_skill(store, options.skill_id, options.skill_version)
+        from .skill_library import resolve_skill_with_meta
+        skill, skill_meta = resolve_skill_with_meta(store, options.skill_id, options.skill_version)
+        skill_name = str(skill_meta.get("name") or "")
     rules = []
     if options.rules:
         from .executions import validate_rules
         rules = validate_rules(options.rules)
         if redact_secret_values(rules, store.require_redaction_pairs(), apply_patterns=True) != rules:
             raise ValueError("验收规则不可包含密钥等敏感信息。")
-    return {**options.model_dump(), "rules": rules, "policy": policy, "permissions": permissions, "browser_engine": browser_engine, "chrome_os": chrome_os}, skill
+    resolved = {
+        **options.model_dump(),
+        "rules": rules,
+        "policy": policy,
+        "permissions": permissions,
+        "browser_engine": browser_engine,
+        "chrome_os": chrome_os,
+    }
+    if skill_name:
+        resolved["skill_name"] = skill_name
+    return resolved, skill
 
 
 def policy_context(run: Any) -> str:

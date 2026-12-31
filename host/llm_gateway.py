@@ -641,6 +641,165 @@ class UnifiedLLMGateway:
         task.add_done_callback(self._closing_clients.discard)
         await asyncio.shield(task)
 
+    @staticmethod
+    def _pool_entry_id(client: Any) -> str:
+        eid = getattr(client, "_jh_pool_entry_id", "")
+        if not eid:
+            eid = f"llm_gateway:{uuid.uuid4().hex[:12]}"
+            try:
+                setattr(client, "_jh_pool_entry_id", eid)
+            except Exception:
+                eid = f"llm_gateway:id{id(client)}"
+        return eid
+
+    def http_pool_stats(self, *, idle_sec: float = 600.0) -> dict[str, Any]:
+        """Inspect pooled LLM `httpx.AsyncClient` instances for idle/leaked connections."""
+        now_mono = time.monotonic()
+        threshold = max(30.0, float(idle_sec))
+        total = 0
+        open_count = 0
+        in_use = 0
+        idle_stale = 0
+        pending_close = 0
+        closed_loop_leaks = 0
+        reclaimable_entries: list[dict[str, Any]] = []
+        for loop, pool in list(self._http_clients.items()):
+            loop_closed = loop.is_closed()
+            for entry in list(pool.values()):
+                total += 1
+                is_open = not entry.client.is_closed
+                if is_open:
+                    open_count += 1
+                if entry.in_use > 0:
+                    in_use += 1
+                if entry.pending_close:
+                    pending_close += 1
+                reason = ""
+                if loop_closed and is_open:
+                    closed_loop_leaks += 1
+                    reason = "closed_loop_leak"
+                elif entry.pending_close and entry.in_use <= 0:
+                    reason = "pending_close"
+                elif is_open and entry.in_use <= 0 and (now_mono - entry.last_used) >= threshold:
+                    idle_stale += 1
+                    reason = "idle_stale"
+                if reason:
+                    reclaimable_entries.append(
+                        {
+                            "entry_id": self._pool_entry_id(entry.client),
+                            "last_used": float(entry.last_used),
+                            "reason": reason,
+                        }
+                    )
+        return {
+            "pool": "llm_gateway",
+            "total": total,
+            "open": open_count,
+            "in_use": in_use,
+            "idle_stale": idle_stale,
+            "pending_close": pending_close,
+            "closed_loop_leaks": closed_loop_leaks,
+            "closing_tasks": len(self._closing_clients),
+            "reclaimable_entries": reclaimable_entries,
+        }
+
+    async def reclaim_idle_clients(
+        self,
+        *,
+        max_idle_sec: float = 600.0,
+        target_entries: list[dict[str, Any]] | None = None,
+    ) -> dict[str, Any]:
+        """Close idle/pending-close LLM HTTP clients without disturbing in-flight requests.
+
+        When ``target_entries`` is provided (preview snapshot mode), ONLY those exact entry IDs
+        are eligible, and each entry's live ``in_use`` / ``last_used`` state is re-verified.
+        """
+        now_mono = time.monotonic()
+        threshold = max(30.0, float(max_idle_sec))
+        target_map: dict[str, dict[str, Any]] | None = (
+            {str(e["entry_id"]): e for e in target_entries if isinstance(e, dict) and e.get("entry_id")}
+            if target_entries is not None
+            else None
+        )
+        seen_targets: set[str] = set()
+        skipped_state_changed: list[str] = []
+        to_close: list[httpx.AsyncClient] = []
+        pruned = 0
+        try:
+            running = asyncio.get_running_loop()
+        except RuntimeError:
+            running = None
+        for loop, pool in list(self._http_clients.items()):
+            if loop.is_closed():
+                for key, entry in list(pool.items()):
+                    eid = self._pool_entry_id(entry.client)
+                    if target_map is not None:
+                        if eid not in target_map:
+                            continue
+                        seen_targets.add(eid)
+                    pool.pop(key, None)
+                    if not entry.client.is_closed:
+                        to_close.append(entry.client)
+                    pruned += 1
+                if not pool:
+                    self._http_clients.pop(loop, None)
+                    self._http_pool_locks.pop(loop, None)
+                continue
+            lock = self._http_pool_locks.get(loop)
+            if running is loop and lock is not None:
+                async with lock:
+                    for key, entry in list(pool.items()):
+                        eid = self._pool_entry_id(entry.client)
+                        if target_map is not None:
+                            spec = target_map.get(eid)
+                            if spec is None:
+                                continue
+                            seen_targets.add(eid)
+                            if entry.client.is_closed:
+                                pool.pop(key, None)
+                                pruned += 1
+                                continue
+                            exp_last = float(spec.get("last_used") or 0.0)
+                            still_idle = (
+                                entry.in_use <= 0
+                                and (
+                                    entry.pending_close
+                                    or (
+                                        (exp_last <= 0.0 or entry.last_used <= exp_last + 1e-6)
+                                        and (now_mono - entry.last_used) >= threshold
+                                    )
+                                )
+                            )
+                            if still_idle:
+                                pool.pop(key, None)
+                                to_close.append(entry.client)
+                            else:
+                                skipped_state_changed.append(eid)
+                            continue
+                        if entry.client.is_closed:
+                            pool.pop(key, None)
+                            pruned += 1
+                        elif entry.in_use <= 0 and (entry.pending_close or (now_mono - entry.last_used) >= threshold):
+                            pool.pop(key, None)
+                            to_close.append(entry.client)
+        if target_map is not None:
+            for eid in target_map:
+                if eid not in seen_targets:
+                    skipped_state_changed.append(eid)
+        closed = 0
+        for client in to_close:
+            try:
+                if not client.is_closed:
+                    await client.aclose()
+                    closed += 1
+            except Exception:
+                pass
+        return {
+            "closed": closed,
+            "pruned": pruned,
+            "skipped_state_changed": skipped_state_changed,
+        }
+
     async def aclose(self) -> None:
         entries: list[_PooledHttpEntry] = []
         for loop, pool in list(self._http_clients.items()):

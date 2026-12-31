@@ -122,6 +122,146 @@ class RemoteApprovalManager:
     def bind_orchestrator(self, orchestrator: Any) -> None:
         self._orchestrator = orchestrator
 
+    def inspect_records(self, *, now: float | None = None) -> dict[str, Any]:
+        """Return a read-only summary of active, expired, consumed approval tokens and stale rate-limit windows."""
+        ts = time.time() if now is None else float(now)
+        with self._lock:
+            total = len(self._records)
+            active = 0
+            expired = 0
+            consumed = 0
+            oldest_expired_age = 0.0
+            samples: list[dict[str, Any]] = []
+            for rec in self._records.values():
+                if rec.consumed:
+                    consumed += 1
+                    if len(samples) < 10:
+                        samples.append(
+                            {
+                                "token_prefix": rec.token_id[:8],
+                                "run_id": rec.run_id,
+                                "event": rec.event,
+                                "reason": "consumed",
+                                "age_sec": round(max(0.0, ts - rec.created_at), 1),
+                            }
+                        )
+                elif rec.expires_at <= ts:
+                    expired += 1
+                    exp_age = max(0.0, ts - rec.expires_at)
+                    if exp_age > oldest_expired_age:
+                        oldest_expired_age = exp_age
+                    if len(samples) < 10:
+                        samples.append(
+                            {
+                                "token_prefix": rec.token_id[:8],
+                                "run_id": rec.run_id,
+                                "event": rec.event,
+                                "reason": "expired",
+                                "expired_sec": round(exp_age, 1),
+                            }
+                        )
+                else:
+                    active += 1
+            rate_keys = len(self._fail_window)
+            stale_rate_keys = sum(
+                1 for vals in self._fail_window.values() if not vals or (ts - vals[-1]) >= 60.0
+            )
+        return {
+            "total": total,
+            "active": active,
+            "expired": expired,
+            "consumed": consumed,
+            "reclaimable": expired + consumed + stale_rate_keys,
+            "oldest_expired_age_sec": round(oldest_expired_age, 1),
+            "rate_limit_keys": rate_keys,
+            "stale_rate_limit_keys": stale_rate_keys,
+            "samples": samples,
+        }
+
+    def snapshot_reclaimable_targets(self, *, now: float | None = None) -> dict[str, list[str]]:
+        """Return exact IDs of currently expired/consumed tokens and stale rate-limit keys for preview snapshots."""
+        ts = time.time() if now is None else float(now)
+        with self._lock:
+            token_ids = [
+                tid
+                for tid, rec in self._records.items()
+                if rec.consumed or rec.expires_at <= ts
+            ]
+            rate_limit_keys = [
+                k
+                for k, vals in self._fail_window.items()
+                if not vals or (ts - vals[-1]) >= 60.0
+            ]
+        return {
+            "token_ids": token_ids,
+            "rate_limit_keys": rate_limit_keys,
+        }
+
+    def prune_expired(
+        self,
+        *,
+        now: float | None = None,
+        target_token_ids: set[str] | list[str] | None = None,
+        target_rate_limit_keys: set[str] | list[str] | None = None,
+    ) -> dict[str, Any]:
+        """Reclaim expired/consumed approval records and stale rate-limit windows.
+
+        When ``target_token_ids`` or ``target_rate_limit_keys`` is provided (exact preview snapshot mode),
+        ONLY those explicitly snapshotted records/keys are eligible; newly expired records added after
+        the preview are never deleted.
+        """
+        ts = time.time() if now is None else float(now)
+        exact = target_token_ids is not None or target_rate_limit_keys is not None
+        skipped_state_changed: list[str] = []
+        with self._lock:
+            pruned_consumed = 0
+            pruned_expired = 0
+            pruned_rl = 0
+            if exact:
+                for tid in list(target_token_ids or ()):
+                    rec = self._records.get(tid)
+                    if rec is None:
+                        skipped_state_changed.append(f"token:{tid[:8]}")
+                        continue
+                    if rec.consumed:
+                        self._records.pop(tid, None)
+                        pruned_consumed += 1
+                    elif rec.expires_at <= ts:
+                        self._records.pop(tid, None)
+                        pruned_expired += 1
+                    else:
+                        skipped_state_changed.append(f"token:{tid[:8]}")
+                for k in list(target_rate_limit_keys or ()):
+                    vals = self._fail_window.get(k)
+                    if vals is None:
+                        skipped_state_changed.append(f"rate_limit:{k[:24]}")
+                        continue
+                    if not vals or (ts - vals[-1]) >= 60.0:
+                        self._fail_window.pop(k, None)
+                        pruned_rl += 1
+                    else:
+                        skipped_state_changed.append(f"rate_limit:{k[:24]}")
+            else:
+                for tid, rec in list(self._records.items()):
+                    if rec.consumed:
+                        self._records.pop(tid, None)
+                        pruned_consumed += 1
+                    elif rec.expires_at <= ts:
+                        self._records.pop(tid, None)
+                        pruned_expired += 1
+                before_rl = len(self._fail_window)
+                self._prune_fail_window_unlocked(ts)
+                pruned_rl = max(0, before_rl - len(self._fail_window))
+            remaining = len(self._records)
+        return {
+            "pruned_records": pruned_consumed + pruned_expired,
+            "pruned_consumed": pruned_consumed,
+            "pruned_expired": pruned_expired,
+            "pruned_rate_limit_keys": pruned_rl,
+            "remaining_active": remaining,
+            "skipped_state_changed": skipped_state_changed,
+        }
+
     def _compute_mac(
         self,
         token_id: str,

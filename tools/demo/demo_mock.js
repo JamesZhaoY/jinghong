@@ -2374,6 +2374,65 @@
     if (route === "/api/system/runtimes/check-updates") {
       return jsonResponse({ app: clone(rtState.app), camoucat: clone(rtState.camoucat), rea: clone(rtState.rea) });
     }
+    if (route === "/api/system/resources/leaks") {
+      const now = Date.now() / 1000;
+      const emptyCat = () => ({ status: "ok", available: true, leaked_count: 0, total_count: 0, items: [] });
+      return jsonResponse({
+        status: "healthy",
+        checked_at: now,
+        trigger: "demo",
+        total_leaks: 0,
+        unavailable_probes: [],
+        thresholds: {
+          subprocess_max_age_sec: 900,
+          orphan_browser_grace_sec: 30,
+          slot_idle_sec: 1800,
+          http_idle_sec: 600,
+          stalled_run_sec: 900,
+        },
+        last_reclaim_at: 0,
+        categories: {
+          subprocesses: emptyCat(),
+          browser_sessions: emptyCat(),
+          proxy_slots: emptyCat(),
+          http_pools: { ...emptyCat(), total_count: 2 },
+          remote_approvals: emptyCat(),
+          stalled_runs: emptyCat(),
+        },
+      });
+    }
+    if (route === "/api/system/resources/reclaim") {
+      const now = Date.now() / 1000;
+      const emptyCat = () => ({ status: "ok", available: true, leaked_count: 0, total_count: 0, items: [] });
+      const targets = Array.isArray(body.targets) && body.targets.length ? body.targets : ["all"];
+      return jsonResponse({
+        ok: true,
+        dry_run: Boolean(body.dry_run),
+        preview_id: body.dry_run ? "prev_demo_snapshot" : String(body.preview_id || ""),
+        expires_at: body.dry_run ? now + 120 : undefined,
+        targets,
+        reclaimed: {},
+        skipped_state_changed: {},
+        errors: [],
+        report: {
+          status: "healthy",
+          checked_at: now,
+          trigger: "demo",
+          total_leaks: 0,
+          unavailable_probes: [],
+          thresholds: {},
+          last_reclaim_at: body.dry_run ? 0 : now,
+          categories: {
+            subprocesses: emptyCat(),
+            browser_sessions: emptyCat(),
+            proxy_slots: emptyCat(),
+            http_pools: { ...emptyCat(), total_count: 2 },
+            remote_approvals: emptyCat(),
+            stalled_runs: emptyCat(),
+          },
+        },
+      });
+    }
     if (route === "/api/system/settings") {
       const DEFAULT_YC_BASE = "https://api.yescaptcha.com";
       const normalizeYcBase = (raw) => {

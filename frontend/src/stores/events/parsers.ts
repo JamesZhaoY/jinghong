@@ -609,13 +609,15 @@ export function normalizeOneChatReference(raw: unknown): ChatReference | null {
     .trim()
     .toLowerCase();
   const kind: ChatReference["kind"] =
-    rawKind === "vault" || (!rawKind && /^(?:vault_|cred_)/.test(id))
-      ? "vault"
-      : rawKind === "mail" || (!rawKind && id.includes("@"))
-        ? "mail"
-        : rawKind === "mail_tag" || (!rawKind && id.startsWith("mtag_"))
-          ? "mail_tag"
-          : "document";
+    rawKind === "skill"
+      ? "skill"
+      : rawKind === "vault" || (!rawKind && /^(?:vault_|cred_)/.test(id))
+        ? "vault"
+        : rawKind === "mail" || (!rawKind && id.includes("@"))
+          ? "mail"
+          : rawKind === "mail_tag" || (!rawKind && id.startsWith("mtag_"))
+            ? "mail_tag"
+            : "document";
   const label = (typeof item.label === "string" ? item.label.trim() : "") || id;
   const site = typeof item.site === "string" ? item.site.trim() : "";
   const entryKind =
@@ -652,6 +654,22 @@ export function normalizeChatReferences(raw: unknown): ChatReference[] {
     undefined,
     raw.map(normalizeOneChatReference).filter((x): x is ChatReference => x !== null),
   );
+}
+
+export function extractSkillReference(ev: Record<string, any> | null | undefined): ChatReference[] {
+  if (!ev || typeof ev !== "object") return [];
+  const id = typeof ev.skill_id === "string" ? ev.skill_id.trim() : "";
+  if (!id) return [];
+  const name = typeof ev.skill_name === "string" ? ev.skill_name.trim() : "";
+  const ver = Number(ev.skill_version ?? 0);
+  return [
+    {
+      id,
+      kind: "skill",
+      label: name || id,
+      ...(Number.isFinite(ver) && ver > 0 ? { site: `v${Math.trunc(ver)}` } : {}),
+    },
+  ];
 }
 
 export function parseOperatorReferences(text: string): ChatReference[] {

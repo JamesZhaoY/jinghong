@@ -3,6 +3,39 @@
 本文件记录 `jinghong` 的版本变更。每次发布同时在 GitHub Releases 打标签，
 应用内的「版本与环境 → 版本更新日志」会读取本文件。
 
+## v1.9.4 · 2026-12-31
+
+**全面加固鉴权/初始化/WebSocket/代理校验与沙盒文件系统安全边界，新增六类资源泄漏后台巡检与精确快照回收体系，修复浏览器并发租约与代理槽位误回收隐患，并优化聊天技能引用显示与运行态插话工具栏。**
+
+> 本版本更新了 `compose.yaml`（补齐 `JINGHONG_ADMIN_USERNAME`、`JINGHONG_ADMIN_PASSWORD`、`JINGHONG_SETUP_TOKEN`、`JINGHONG_TRUSTED_PROXIES`、`WORKBENCH_ENV` 与 `JINGHONG_AUTH_DISABLED=0` 透传），建议在升级至 `v1.9.4` 时同步最新 `compose.yaml` 并执行 `docker compose up -d --build` 重建全部容器。
+
+### 安全加固
+
+- **首次管理员初始化防抢注与鉴权护栏（[host/auth.py](host/auth.py)、[host/routes/auth_system.py](host/routes/auth_system.py)、[host/app.py](host/app.py)、[host/routes/realtime.py](host/routes/realtime.py)、[compose.yaml](compose.yaml)、[README.md](README.md)、[README.en.md](README.en.md)）**：
+  - 保留 `0.0.0.0` 默认监听，同时将 `/api/auth/setup` 限制为仅允许直连本机回环地址（拒绝转发头伪造）或校验一次性 `JINGHONG_SETUP_TOKEN`（首次启动生成）；通过文件锁保证并发注册原子性，初始化完成后永久关闭 setup 路由；Compose 透传并校验预置管理员环境变量 `JINGHONG_ADMIN_USERNAME` / `JINGHONG_ADMIN_PASSWORD`。
+  - `JINGHONG_AUTH_DISABLED=1` 收敛为显式开发/测试模式双门禁（需同时满足 `WORKBENCH_ENV=development|test` 且非生产容器环境），生产模式开启直接拒绝启动。
+  - WebSocket Origin 校验改为严格比对规范化后的 `scheme + host + port`，仅在显式配置 `JINGHONG_TRUSTED_PROXIES` 时信任 `X-Forwarded-Proto`/`Host` 代理头，杜绝 HTTP/HTTPS 跨协议 CSWSH 绕过。
+- **网关槽位输入校验与沙盒文件系统 `dir_fd + O_NOFOLLOW` 抗 TOCTOU 加固（[gateway/app.py](gateway/app.py)、[gateway/proxy_pool_server.py](gateway/proxy_pool_server.py)、[host/sandbox_fs.py](host/sandbox_fs.py)、[host/routes/agent_sandbox.py](host/routes/agent_sandbox.py)、[sandbox/path_guard.py](sandbox/path_guard.py)、[sandbox/server.py](sandbox/server.py)）**：
+  - 网关槽位配置 `mode` 收敛为 `Literal["disabled", "custom_proxy", "direct_egress"]`，并在修改槽位内存状态前统一完成代理 URL 与协议校验，校验失败保持原槽位零污染。
+  - 宿主机与沙盒文件读写、下载、目录列表、大小统计与 ZIP 打包统一迁移至 `dir_fd + O_NOFOLLOW` 相对打开机制；文件下载改用 RFC 5987 `filename*=UTF-8''...` 编码修复中文文件名 500 与文件描述符泄漏；目录遍历与 ZIP 导出改为按需打开子目录的惰性 DFS（限制并发 FD 数量），将受限目录写入 `ARCHIVE_MANIFEST_WARNINGS.txt` 并为深层目录大小统计显式输出 `size_complete` / `size_truncated`。
+
+### 新增与稳定性修复
+
+- **六类资源泄漏后台巡检、健康报告、审计留痕与精确快照回收（[host/resource_monitor.py](host/resource_monitor.py)、[host/routes/auth_system.py](host/routes/auth_system.py)、[host/api_models.py](host/api_models.py)、[host/llm_gateway.py](host/llm_gateway.py)、[host/docker_manager.py](host/docker_manager.py)、[host/maildesk_bridge.py](host/maildesk_bridge.py)、[host/cf_temp_email.py](host/cf_temp_email.py)、[host/yescaptcha.py](host/yescaptcha.py)、[host/remote_approval.py](host/remote_approval.py)、[sandbox/code_runner.py](sandbox/code_runner.py)、[sandbox/rea_client.py](sandbox/rea_client.py)、[sandbox/protocol_client.py](sandbox/protocol_client.py)、[frontend/src/settings/RuntimesTab.tsx](frontend/src/settings/RuntimesTab.tsx)）**：
+  - 新增后台每 5 分钟自动巡检，覆盖 **超时子进程（Python / SourceExec / REA）、已结束任务孤立浏览器 / VNC、未释放代理槽位、空闲/泄漏 HTTP 连接池、过期远程审批记录、无事件卡死运行任务** 六大类别；巡检结果同步写入 `/api/health`、`/api/system/status`、`/api/system/resources/leaks` 与去重审计日志，并在「版本与环境」提供可视化监控卡片与回收预览确认弹窗。
+  - 全 6 类资源均支持基于一次性、限时有效 `preview_id` 快照的精确回收（含 `snapshot_mode` 标注与过期 `409` 自动刷新预览）：子进程按 `(kind, pid/exec_id, started_at)`、浏览器按 `(instance_id, generation)` 且严禁异常降级到无保护 `/browser/close`、代理槽位按 `(generation, owner_run_id, owner_exec_id, activity_seq, require_idle)` 条件释放并在恢复连接时返回 `409` 保活、HTTP 连接池按稳定 `entry_id + last_used`、远程审批按精确 `token_id` 与 `rate_limit_key`、卡死任务在停止前复核 `execution_id` 与最新事件时间；期间状态恢复项自动跳过并计入 `skipped_state_changed`。
+  - 修复代理槽位归属误判（显式传递 `owner_run_id`/`owner_exec_id`、兼容含 `__` 的旧版任务 ID、按 `max(last_activity_at, updated_at)` 计算空闲时长）及 `default::default` 手动浏览器、`created`/`starting`/`failed` 完整生命周期判定。
+- **浏览器操作原子租约与后台空闲回收/淘汰忙碌保护（[sandbox/camoucat_driver.py](sandbox/camoucat_driver.py)、[sandbox/chrome_driver.py](sandbox/chrome_driver.py)、[sandbox/server.py](sandbox/server.py)）**：
+  - 为浏览器会话管理器新增 `_active_ops` 操作租约与池级 `acquire_session()` 原子获取机制，并在 `_run_with_browser_session()` 中将动作登记提前至会话获取之前，闭合查找管理器与开始执行动作之间的回收竞态窗口。
+  - 后台 `reap_idle_sessions()`、最大会话数 oldest-session 淘汰及同会话引擎切换均接入统一的 `_is_session_busy()` 忙碌保护（检查 `_active_ops`、`_lock`/`_op_lock`、生命周期状态及 `_active_action_tasks`），避免在长动作执行期间误关活跃浏览器。
+- **技能引用可见性与运行态输入框工具栏优化（[frontend/src/chat/Composer.tsx](frontend/src/chat/Composer.tsx)、[frontend/src/chat/ReferencePicker.tsx](frontend/src/chat/ReferencePicker.tsx)、[frontend/src/chat/SkillPicker.tsx](frontend/src/chat/SkillPicker.tsx)、[frontend/src/chat/TurnCard.tsx](frontend/src/chat/TurnCard.tsx)、[frontend/src/stores/events/parsers.ts](frontend/src/stores/events/parsers.ts)、[frontend/src/stores/events/replay.ts](frontend/src/stores/events/replay.ts)、[host/routes/agent_sandbox.py](host/routes/agent_sandbox.py)）**：
+  - 聊天输入框支持通过 `$` 或 `@`「技能」标签页引用已启用技能并在顶栏持久展示引用胶囊；发送后在实时消息流与历史回放气泡中均清晰展示已引用技能名称与版本徽标（不泄露技能正文）。
+  - 修复任务运行中底部输入工具栏同时渲染两个「插话」按钮/徽标的问题，统一保留明确的「排队 / 插话 / 停止」主操作区。
+
+### 验证
+
+- 全量自动化回归合计 **1,396 项通过**：后端 CI `pytest` **1,263 passed**（1 skipped，0 failed，含 [tests/test_security_review_hardening.py](tests/test_security_review_hardening.py)、[tests/test_resource_leak_monitor.py](tests/test_resource_leak_monitor.py)、[tests/test_v194_stability_fixes.py](tests/test_v194_stability_fixes.py)、[tests/test_v194_round2_fixes.py](tests/test_v194_round2_fixes.py) 与 [tests/test_v194_round3_fixes.py](tests/test_v194_round3_fixes.py) 共 30 项新增专项回归测试）、前端 Vitest **100 passed**（19 files，含 [events.parity.test.ts](frontend/src/__tests__/events.parity.test.ts) 与全量 i18n 校验）、桌面快捷键测试 **33 passed**、Python `compileall`、Ruff（`F,E9`）、TypeScript / Vite 生产构建与静态 Demo 构建全部通过；三容器 Docker 重建与在线冒烟验证通过。
+
 ## v1.9.3 · 2026-12-31
 
 **新增单供应商多模型可视化选择（上下文长度按模型独立绑定）、单账号多 Key 可视化密钥池管理，以及源码库多文件 / ZIP / JSON 批量导入与冲突预检能力。**

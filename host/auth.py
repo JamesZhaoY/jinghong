@@ -11,17 +11,22 @@ hashes in SQLite, so reading the DB does not hand out live cookies.
 
 from __future__ import annotations
 
+import fcntl
 import hashlib
 import hmac
 import ipaddress
+import logging
 import os
 import re
 import secrets
 import threading
 import time
 from collections import deque
+from pathlib import Path
 from typing import Any, Iterable
 from urllib.parse import urlparse
+
+_AUTH_LOG = logging.getLogger("jinghong.auth")
 
 COOKIE_NAME = "jh_sid"
 SESSION_TTL = 7 * 24 * 3600
@@ -36,11 +41,12 @@ MAX_PASSWORD_LEN = 256
 MAX_USERNAME_LEN = 64
 
 # Paths reachable without a session. Everything else needs one.
+# `/api/auth/setup` is intentionally excluded from static PUBLIC_EXACT and is only
+# exposed transiently by `AuthManager.is_public()` while no admin account exists.
 PUBLIC_EXACT = {
     "/login",
     "/api/auth/session",
     "/api/auth/login",
-    "/api/auth/setup",
     # Caddy's on-demand TLS hook. It must be reachable without a session (no cookie
     # exists yet at that point) and it only answers a boolean, never any data.
     "/api/tls/allow",
@@ -49,12 +55,53 @@ PUBLIC_EXACT = {
 }
 PUBLIC_PREFIXES = ("/static/",)
 
-# Legacy API that predates auth; kept public only when explicitly asked for.
+# Legacy API that predates auth; restricted strictly to explicit non-Docker development/test mode.
 _DISABLED_ENV = "JINGHONG_AUTH_DISABLED"
+_WORKBENCH_ENV = "WORKBENCH_ENV"
+_IN_DOCKER_ENV = "WORKBENCH_IN_DOCKER"
+_SETUP_TOKEN_ENV = "JINGHONG_SETUP_TOKEN"
+_AUTH_DISABLED_ALLOWED_ENVS = frozenset({"development", "dev", "test"})
+
+
+class AccountAlreadyExistsError(RuntimeError):
+    """Raised when attempting to initialize an administrator account that already exists."""
+
+
+def _truthy_env(name: str) -> bool:
+    return os.environ.get(name, "").strip().lower() in {"1", "true", "yes", "on"}
+
+
+def workbench_env() -> str:
+    return os.environ.get(_WORKBENCH_ENV, "").strip().lower()
 
 
 def auth_disabled() -> bool:
-    return os.environ.get(_DISABLED_ENV, "").strip().lower() in {"1", "true", "yes", "on"}
+    if not _truthy_env(_DISABLED_ENV):
+        return False
+    if _truthy_env(_IN_DOCKER_ENV):
+        return False
+    return workbench_env() in _AUTH_DISABLED_ALLOWED_ENVS
+
+
+def validate_auth_runtime_config() -> None:
+    """Fail-fast on startup if JINGHONG_AUTH_DISABLED is set outside explicit dev/test mode."""
+    if not _truthy_env(_DISABLED_ENV):
+        return
+    if _truthy_env(_IN_DOCKER_ENV):
+        raise RuntimeError(
+            "安全拒绝启动：容器生产环境（WORKBENCH_IN_DOCKER=1）禁止启用 JINGHONG_AUTH_DISABLED。"
+        )
+    env_name = workbench_env()
+    if env_name not in _AUTH_DISABLED_ALLOWED_ENVS:
+        raise RuntimeError(
+            "安全拒绝启动：生产模式禁止启用 JINGHONG_AUTH_DISABLED；"
+            "仅在显式开发/测试模式（WORKBENCH_ENV=development 或 test）下允许使用。"
+        )
+    _AUTH_LOG.warning(
+        "SECURITY WARNING: JINGHONG_AUTH_DISABLED is active in WORKBENCH_ENV=%s mode; "
+        "all session authentication checks are bypassed!",
+        env_name,
+    )
 
 
 def _now() -> float:
@@ -162,6 +209,7 @@ class AuthManager:
         self._session_cache_lock = threading.Lock()
         self._session_cache: dict[str, tuple[float, float]] = {}
         self._session_cache_gen = 0
+        self._setup_token_consumed = False
         self._ensure_secret()
 
     def invalidate_session_cache(self, sid: str | None = None) -> None:
@@ -189,6 +237,9 @@ class AuthManager:
         boot_pw = os.environ.get("JINGHONG_ADMIN_PASSWORD", "").strip()
         if boot_pw and not sec.get("auth"):
             user = os.environ.get("JINGHONG_ADMIN_USERNAME", "").strip() or "admin"
+            if len(user) > MAX_USERNAME_LEN:
+                raise ValueError("JINGHONG_ADMIN_USERNAME 过长")
+            self._validate_password(boot_pw)
             sec["auth"] = {"username": user, **hash_password(boot_pw), "updated_at": _now()}
             changed = True
         if changed:
@@ -212,10 +263,66 @@ class AuthManager:
         if len(username) > MAX_USERNAME_LEN:
             raise ValueError("用户名过长")
         self._validate_password(password)
-        sec = self._secrets()
-        sec["auth"] = {"username": username, **hash_password(password), "updated_at": _now()}
-        self._write(sec)
+        with self.store._lock:
+            sec = self._secrets()
+            sec["auth"] = {"username": username, **hash_password(password), "updated_at": _now()}
+            self._write(sec)
         self.store.log_audit("auth", "account_set", {"username": username})
+
+    def authorize_setup_request(self, request: Any, provided_token: str = "") -> None:
+        """Enforce loopback-only or one-time bootstrap token guard before initial admin setup."""
+        if self.has_account():
+            raise AccountAlreadyExistsError("管理员账号已存在")
+        key = f"setup:{client_key(request)}"
+        wait = self.throttle.locked_for(key)
+        if wait > 0:
+            raise PermissionError(f"初始化尝试次数过多，请 {int(wait // 60) + 1} 分钟后再试")
+
+        expected_token = "" if self._setup_token_consumed else os.environ.get(_SETUP_TOKEN_ENV, "").strip()
+        if expected_token:
+            header_tok = ""
+            try:
+                header_tok = (request.headers.get("x-setup-token", "") or "").strip()
+            except Exception:
+                header_tok = ""
+            candidate = (provided_token or header_tok).strip()
+            if not candidate or not hmac.compare_digest(candidate, expected_token):
+                self.throttle.record_failure(key)
+                self.store.log_audit("auth", "setup_denied", {"reason": "invalid_token", "ip": request_ip(request)})
+                raise PermissionError("初始化口令无效或缺失，请提供正确的 JINGHONG_SETUP_TOKEN")
+            return
+
+        if not is_loopback_direct_request(request):
+            self.throttle.record_failure(key)
+            self.store.log_audit("auth", "setup_denied", {"reason": "non_loopback", "ip": request_ip(request)})
+            raise PermissionError(
+                "首次初始化仅允许本机回环直连（127.0.0.1 / ::1），或通过环境变量配置一次性 JINGHONG_SETUP_TOKEN"
+            )
+
+    def setup_account_once(self, username: str, password: str) -> None:
+        """Atomically create the initial administrator account under thread + file lock."""
+        username = (username or "").strip() or "admin"
+        if len(username) > MAX_USERNAME_LEN:
+            raise ValueError("用户名过长")
+        self._validate_password(password)
+        lock_path = Path(self.store.data_dir) / ".auth_setup.lock"
+        lock_path.parent.mkdir(parents=True, exist_ok=True)
+        with self.store._lock:
+            fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX)
+                try:
+                    sec = self._secrets()
+                    if (sec.get("auth") or {}).get("hash"):
+                        raise AccountAlreadyExistsError("管理员账号已存在")
+                    sec["auth"] = {"username": username, **hash_password(password), "updated_at": _now()}
+                    self._write(sec)
+                    self._setup_token_consumed = True
+                finally:
+                    fcntl.flock(fd, fcntl.LOCK_UN)
+            finally:
+                os.close(fd)
+        self.store.log_audit("auth", "account_setup", {"username": username})
 
     def change_password(self, old_password: str, new_password: str) -> None:
         auth = self._secrets().get("auth") or {}
@@ -364,10 +471,11 @@ class AuthManager:
 
     # --- Request gate --------------------------------------------------------
 
-    @staticmethod
-    def is_public(path: str) -> bool:
+    def is_public(self, path: str) -> bool:
         if auth_disabled():
             return True
+        if path == "/api/auth/setup":
+            return not self.has_account()
         if path in PUBLIC_EXACT:
             return True
         return any(path.startswith(p) for p in PUBLIC_PREFIXES)
@@ -401,10 +509,14 @@ class AuthManager:
         return "; ".join(bits)
 
     @staticmethod
-    def is_secure_request(scheme: str, forwarded_proto: str) -> bool:
-        if (forwarded_proto or "").strip().lower() == "https":
+    def is_secure_request(scheme: str, forwarded_proto: str = "", *, peer: str = "") -> bool:
+        if (scheme or "").strip().lower() in {"https", "wss"}:
             return True
-        return (scheme or "").lower() == "https"
+        if forwarded_proto and (not peer or _is_trusted_proxy_host(peer)):
+            first_proto = forwarded_proto.split(",", 1)[0].strip().lower()
+            if first_proto == "https":
+                return True
+        return False
 
     @staticmethod
     def safe_next(target: str, fallback: str = "/") -> str:
@@ -478,8 +590,49 @@ def _normalize_host_header(raw: str, *, default_port: int | None = None) -> tupl
     return host, port
 
 
-def is_allowed_ws_origin(origin: str, host: str, forwarded_host: str = "", forwarded_proto: str = "") -> bool:
-    """Validate browser WebSocket `Origin` against request `Host` / `X-Forwarded-Host` to block CSWSH."""
+def is_loopback_direct_request(request: Any) -> bool:
+    """Return True only when the peer is loopback AND no reverse-proxy forwarding headers are present."""
+    try:
+        headers = request.headers
+        for hdr in ("x-forwarded-for", "x-real-ip", "forwarded"):
+            if (headers.get(hdr, "") or "").strip():
+                return False
+    except Exception:
+        return False
+    peer = ""
+    try:
+        peer = (request.client.host if request.client else "") or ""
+    except Exception:
+        peer = ""
+    clean = peer.strip()
+    if not clean:
+        return False
+    if clean in {"localhost", "testclient"}:
+        return True
+    try:
+        addr = ipaddress.ip_address(clean)
+    except ValueError:
+        return False
+    if isinstance(addr, ipaddress.IPv6Address) and addr.ipv4_mapped is not None:
+        addr = addr.ipv4_mapped
+    return bool(addr.is_loopback)
+
+
+def is_allowed_ws_origin(
+    origin: str,
+    host: str,
+    forwarded_host: str = "",
+    forwarded_proto: str = "",
+    *,
+    scheme: str = "",
+    peer: str = "",
+) -> bool:
+    """Validate browser WebSocket `Origin` by strict normalized (scheme, host, port) to block CSWSH.
+
+    Forwarded headers (`X-Forwarded-Host`, `X-Forwarded-Proto`) are honored only when `peer` is a
+    trusted reverse proxy (or omitted in direct helper tests). Cross-protocol http<->https matches
+    are strictly rejected.
+    """
     clean_origin = (origin or "").strip()
     if not clean_origin:
         return True
@@ -487,25 +640,31 @@ def is_allowed_ws_origin(origin: str, host: str, forwarded_host: str = "", forwa
         parsed = urlparse(clean_origin)
         if parsed.scheme not in {"http", "https"} or not parsed.hostname:
             return False
+        orig_scheme = parsed.scheme.lower()
         orig_host = parsed.hostname.lower()
-        orig_port = parsed.port or (443 if parsed.scheme == "https" else 80)
+        orig_port = parsed.port or (443 if orig_scheme == "https" else 80)
     except ValueError:
         return False
-    default_port = 443 if (forwarded_proto or "").strip().lower() == "https" else 80
-    candidates = []
-    for hdr in (forwarded_host, host):
-        h, p = _normalize_host_header(hdr, default_port=default_port)
-        if h:
-            candidates.append((h, p))
-    if not candidates:
+
+    trusted_proxy = (not peer) or _is_trusted_proxy_host(peer)
+    raw_scheme = (scheme or "").strip().lower()
+    expected_scheme = "https" if raw_scheme in {"https", "wss"} else "http"
+    if trusted_proxy and forwarded_proto:
+        fp = forwarded_proto.split(",", 1)[0].strip().lower()
+        if fp in {"http", "https"}:
+            expected_scheme = fp
+
+    if orig_scheme != expected_scheme:
         return False
-    for cand_host, cand_port in candidates:
-        if orig_host == cand_host and (cand_port is None or orig_port == cand_port):
-            return True
-        # Behind TLS-terminating proxy where Host omits external port or differs on scheme default port
-        if orig_host == cand_host and orig_port in {80, 443} and cand_port in {80, 443}:
-            return True
-    return False
+
+    default_port = 443 if expected_scheme == "https" else 80
+    effective_host_hdr = (
+        forwarded_host if (trusted_proxy and (forwarded_host or "").strip()) else host
+    )
+    cand_host, cand_port = _normalize_host_header(effective_host_hdr, default_port=default_port)
+    if not cand_host:
+        return False
+    return orig_host == cand_host and orig_port == cand_port
 
 
 def client_key(request: Any) -> str:
