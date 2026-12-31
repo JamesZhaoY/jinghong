@@ -27,7 +27,7 @@ import { toast } from "@/stores/toast";
 import { useDrafts } from "@/stores/drafts";
 import { useEvents, useRunSlice } from "@/stores/events";
 import { resolveEffectiveEffort, useChatProviders, useSelectedProvider } from "@/stores/chatProviders";
-import { filterChatProviders } from "@/stores/providersApi";
+import { expandProviderModelOptions, filterChatProviders } from "@/stores/providersApi";
 import { useAttachments, type AttachmentRef } from "@/stores/attachments";
 import { useUi } from "@/stores/ui";
 import { normalizeServerAttachment, useChatUploads, type PendingChatUpload } from "@/stores/uploads";
@@ -121,6 +121,34 @@ export function Composer({ runId, draftKey, folderId, setText, onStart }: {
   const [dragActive, setDragActive] = useState(false);
   const allProviders = useChatProviders((state) => state.providers);
   const providers = useMemo(() => filterChatProviders(allProviders), [allProviders]);
+  const modelOptions = useMemo(() => expandProviderModelOptions(providers), [providers]);
+  const groupedModelOptions = useMemo(() => {
+    const groups: Array<{
+      providerId: string;
+      providerName: string;
+      isDefault: boolean;
+      multiModel: boolean;
+      items: Array<{ option: (typeof modelOptions)[number]; flatIndex: number }>;
+    }> = [];
+    const byProvider = new Map<string, (typeof groups)[number]>();
+    modelOptions.forEach((option, flatIndex) => {
+      let grp = byProvider.get(option.providerId);
+      if (!grp) {
+        grp = {
+          providerId: option.providerId,
+          providerName: option.providerName,
+          isDefault: option.isDefaultProvider,
+          multiModel: false,
+          items: [],
+        };
+        byProvider.set(option.providerId, grp);
+        groups.push(grp);
+      }
+      grp.items.push({ option, flatIndex });
+      grp.multiModel = grp.items.length > 1;
+    });
+    return groups;
+  }, [modelOptions]);
   const effortByProvider = useChatProviders((state) => state.effortByProvider);
   const [providerId, setProviderId] = useState("");
   const [providerOpen, setProviderOpen] = useState(false);
@@ -162,7 +190,7 @@ export function Composer({ runId, draftKey, folderId, setText, onStart }: {
   const activeRun = useRuns((s) => s.runs.find((run) => run.id === runId));
 
   const selectedProvider = useSelectedProvider(providerId || activeRun?.provider_id);
-  const effectiveProviderId = selectedProvider?.id ?? activeRun?.provider_id ?? "";
+  const effectiveProviderId = selectedProvider?.selection_id ?? selectedProvider?.id ?? activeRun?.provider_id ?? "";
   const effortOptions = selectedProvider?.reasoning_efforts ?? [];
   const effectiveEffort = resolveEffectiveEffort(selectedProvider, effortByProvider);
 
@@ -502,9 +530,9 @@ export function Composer({ runId, draftKey, folderId, setText, onStart }: {
     }
     if (providerOpen && providerWrapperRef.current) {
       const rect = providerWrapperRef.current.getBoundingClientRect();
-      const width = Math.min(320, vw - margin * 2);
+      const width = Math.min(340, vw - margin * 2);
       const left = Math.max(margin, Math.min(rect.left, vw - width - margin));
-      const maxHeight = Math.max(120, Math.min(256, rect.top - 16));
+      const maxHeight = Math.max(140, Math.min(340, rect.top - 16));
       setProviderPos({ left, bottom: Math.max(margin, vh - rect.top + 8), width, maxHeight });
     }
     if (effortOpen && effortWrapperRef.current) {
@@ -523,13 +551,13 @@ export function Composer({ runId, draftKey, folderId, setText, onStart }: {
     if (!pickerOpen && !providerOpen && !effortOpen) return;
     updatePopoverPositions();
     if (providerOpen) {
-      const idx = providers.findIndex((p) => p.id === effectiveProviderId);
-      setProviderHighlightIdx(idx >= 0 ? idx : providers.length > 0 ? 0 : -1);
+      const idx = modelOptions.findIndex((opt) => opt.selectionId === effectiveProviderId);
+      setProviderHighlightIdx(idx >= 0 ? idx : modelOptions.length > 0 ? 0 : -1);
     }
     if (effortOpen) {
       setEffortDraft(effectiveEffort);
     }
-  }, [pickerOpen, providerOpen, effortOpen, updatePopoverPositions, providers, effectiveProviderId, effectiveEffort]);
+  }, [pickerOpen, providerOpen, effortOpen, updatePopoverPositions, modelOptions, effectiveProviderId, effectiveEffort]);
 
   // Close popovers on outside click or Escape, and keep portaled positions synced.
   useEffect(() => {
@@ -591,16 +619,16 @@ export function Composer({ runId, draftKey, folderId, setText, onStart }: {
         }
         return;
       }
-      if (providerOpen && providers.length > 0) {
+      if (providerOpen && modelOptions.length > 0) {
         if (event.key === "ArrowDown") {
           event.preventDefault();
-          setProviderHighlightIdx((idx) => (idx + 1 + providers.length) % providers.length);
+          setProviderHighlightIdx((idx) => (idx + 1 + modelOptions.length) % modelOptions.length);
         } else if (event.key === "ArrowUp") {
           event.preventDefault();
-          setProviderHighlightIdx((idx) => (idx - 1 + providers.length) % providers.length);
-        } else if (event.key === "Enter" && providerHighlightIdx >= 0 && providers[providerHighlightIdx]) {
+          setProviderHighlightIdx((idx) => (idx - 1 + modelOptions.length) % modelOptions.length);
+        } else if (event.key === "Enter" && providerHighlightIdx >= 0 && modelOptions[providerHighlightIdx]) {
           event.preventDefault();
-          selectProvider(providers[providerHighlightIdx].id);
+          selectProvider(modelOptions[providerHighlightIdx].selectionId);
           providerTriggerRef.current?.focus();
         }
       }
@@ -619,7 +647,7 @@ export function Composer({ runId, draftKey, folderId, setText, onStart }: {
       window.visualViewport?.removeEventListener("resize", onResizeOrScroll);
       window.visualViewport?.removeEventListener("scroll", onResizeOrScroll);
     };
-  }, [pickerOpen, providerOpen, effortOpen, providers, providerHighlightIdx, updatePopoverPositions]);
+  }, [pickerOpen, providerOpen, effortOpen, modelOptions, providerHighlightIdx, updatePopoverPositions]);
 
   return (
     <div className="@container relative z-20 flex-none px-2.5 pb-2.5 pt-1.5 @[520px]:px-5 @[520px]:pb-3.5">
@@ -1032,37 +1060,79 @@ export function Composer({ runId, draftKey, folderId, setText, onStart }: {
                 style={{ left: providerPos.left, bottom: providerPos.bottom, width: providerPos.width, maxHeight: providerPos.maxHeight }}
                 className="fixed z-[85] overflow-auto overscroll-contain rounded-lg border border-line-strong bg-[var(--jh-popover)] p-1.5 shadow-[var(--shadow-overlay)]"
               >
-                {providers.map((provider, idx) => {
-                  const isSelected = provider.id === effectiveProviderId;
-                  const isActive = idx === providerHighlightIdx;
-                  return (
-                    <button
-                      key={provider.id}
-                      type="button"
-                      role="option"
-                      aria-selected={isSelected}
-                      onMouseEnter={() => setProviderHighlightIdx(idx)}
-                      onClick={() => {
-                        selectProvider(provider.id);
-                        providerTriggerRef.current?.focus();
-                      }}
-                      className={`flex w-full items-center gap-2 rounded-md px-2 py-2 text-left transition-colors ${
-                        isSelected
-                          ? "bg-accent/14"
-                          : isActive
-                            ? "bg-accent/9"
-                            : "hover:bg-accent/8"
-                      }`}
-                    >
-                      <span className="min-w-0 flex-1">
-                        <span className="block truncate text-[11px] font-medium text-tx">{provider.name}{provider.is_default ? tr(" · 默认") : ""}</span>
-                        <span className="block truncate font-mono text-[9.5px] text-tx3">{provider.model}</span>
-                      </span>
-                      {isSelected && <Check size={13} className="flex-none text-accent" />}
-                    </button>
-                  );
-                })}
-                {!providers.length && (
+                {groupedModelOptions.map((group) => (
+                  <div key={group.providerId} className="mb-1 last:mb-0">
+                    {group.multiModel && (
+                      <div className="flex items-center justify-between px-2 pb-0.5 pt-1 text-[9.5px] font-semibold uppercase tracking-wide text-tx3">
+                        <span className="truncate">
+                          {group.providerName}
+                          {group.isDefault ? tr(" · 默认") : ""}
+                        </span>
+                        <span className="font-mono text-[9px] text-tx3/80">
+                          {tr("{0} 个模型", group.items.length)}
+                        </span>
+                      </div>
+                    )}
+                    {group.items.map(({ option, flatIndex }) => {
+                      const isSelected = option.selectionId === effectiveProviderId;
+                      const isActive = flatIndex === providerHighlightIdx;
+                      return (
+                        <button
+                          key={option.selectionId}
+                          type="button"
+                          role="option"
+                          aria-selected={isSelected}
+                          onMouseEnter={() => setProviderHighlightIdx(flatIndex)}
+                          onClick={() => {
+                            selectProvider(option.selectionId);
+                            providerTriggerRef.current?.focus();
+                          }}
+                          className={`flex w-full items-center gap-2 rounded-md px-2 ${
+                            group.multiModel ? "py-1.5" : "py-2"
+                          } text-left transition-colors ${
+                            isSelected
+                              ? "bg-accent/14"
+                              : isActive
+                                ? "bg-accent/9"
+                                : "hover:bg-accent/8"
+                          }`}
+                        >
+                          <span className="min-w-0 flex-1">
+                            {group.multiModel ? (
+                              <span className="flex items-center gap-1.5">
+                                <span className="truncate font-mono text-[10.5px] font-medium text-tx">
+                                  {option.label !== option.model ? option.label : option.model}
+                                </span>
+                                {option.isPrimaryModel && (
+                                  <span className="shrink-0 rounded bg-accent/15 px-1 py-px text-[8.5px] text-accent">
+                                    {tr("主")}
+                                  </span>
+                                )}
+                              </span>
+                            ) : (
+                              <>
+                                <span className="block truncate text-[11px] font-medium text-tx">
+                                  {option.providerName}
+                                  {option.isDefaultProvider ? tr(" · 默认") : ""}
+                                </span>
+                                <span className="block truncate font-mono text-[9.5px] text-tx3">
+                                  {option.model}
+                                </span>
+                              </>
+                            )}
+                            {group.multiModel && option.label !== option.model && (
+                              <span className="block truncate font-mono text-[9px] text-tx3">
+                                {option.model}
+                              </span>
+                            )}
+                          </span>
+                          {isSelected && <Check size={13} className="flex-none text-accent" />}
+                        </button>
+                      );
+                    })}
+                  </div>
+                ))}
+                {!modelOptions.length && (
                   <div className="flex flex-col items-start gap-1.5 px-2 py-2.5">
                     <p className="text-[10.5px] text-tx3">{tr("请先在系统设置中配置模型供应商。")}</p>
                     <button

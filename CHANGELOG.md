@@ -3,6 +3,29 @@
 本文件记录 `jinghong` 的版本变更。每次发布同时在 GitHub Releases 打标签，
 应用内的「版本与环境 → 版本更新日志」会读取本文件。
 
+## v1.9.3 · 2026-12-31
+
+**新增单供应商多模型可视化选择（上下文长度按模型独立绑定）、单账号多 Key 可视化密钥池管理，以及源码库多文件 / ZIP / JSON 批量导入与冲突预检能力。**
+
+> 本版本未变更 `docker/` 与 `compose.yaml`，已部署实例可直接在「版本与环境」内热更新至 `v1.9.3`，或执行 `docker compose up -d --build workbench` 重建工作台镜像。
+
+### 新增与优化
+
+- **单供应商多模型选择与按模型独立上下文长度绑定（[host/state_schema.py](host/state_schema.py)、[host/state_db.py](host/state_db.py)、[host/state_providers.py](host/state_providers.py)、[host/routes/providers_proxies.py](host/routes/providers_proxies.py)、[host/agent_orchestrator.py](host/agent_orchestrator.py)、[host/backup_manager.py](host/backup_manager.py)、[frontend/src/settings/ProviderModelPicker.tsx](frontend/src/settings/ProviderModelPicker.tsx)、[frontend/src/settings/ProvidersTab.tsx](frontend/src/settings/ProvidersTab.tsx)、[frontend/src/chat/Composer.tsx](frontend/src/chat/Composer.tsx)）**：
+  - 数据库 `ai_providers` 幂等扩展 `models_json`、`model_configs_json`、`vision_model`、`utility_model`、`judge_model` 字段，通过 `provider_id::model_id` 复合标识支持同一供应商下多模型共享密钥池并独立解析各自的 `context_window`、`max_tokens` 与思考强度档位；主模型、视觉辅助、轻量辅助与判断模型均可独立指向同一供应商下的不同模型；加密备份/恢复完整保留并重映射复合引用。
+  - 上下文长度彻底改为按模型独立绑定（不再作为供应商公共参数）：新增按厂商分组的多模型胶囊选择器（支持 `免费`/窗口徽标、星标默认模型、`显示其余 N 个` 折叠、`*glm*` 通配符与 `re:...` 正则筛选、手动添加模型 ID 及重新拉取自动回填），点击胶囊上下文徽标或在下方「模型上下文长度」区可为每个已选模型单独配置 `128k`/`200k`/`256k`/`1M`/`自动` 或精确 Token 数；切换默认模型与 `test_provider` 自动回填均严格隔离到对应模型。
+  - 对话输入框模型切换器按供应商分组展示全部已启用模型，支持键盘上下选择与按模型独立记忆思考强度。
+- **单账号多 Key 可视化密钥池管理（[host/llm_key_pool.py](host/llm_key_pool.py)、[host/llm_gateway.py](host/llm_gateway.py)、[host/state_providers.py](host/state_providers.py)、[host/routes/providers_proxies.py](host/routes/providers_proxies.py)、[frontend/src/settings/ProviderKeyManager.tsx](frontend/src/settings/ProviderKeyManager.tsx)）**：
+  - 新增 `GET/POST /api/providers/{id}/keys`、`PATCH/DELETE /api/providers/{id}/keys/{key_id}`、`POST .../reset-cooldown` 与 `POST .../test` 等可视化密钥管理接口；明文密钥仍仅加密保存在本机 `secrets.json`，所有只读接口仅返回脱敏值与单向哈希 ID（`key_<sha256[:12]>`）。
+  - 支持行内备注编辑、单条启用/停用、首选置顶（`is_primary` 优先调度）、按模型范围限定（`allowed_models`）、并发上限/余额备注/消费上限标注、单条替换密钥、单条连通性测试、冷却倒计时与手动重置冷却、折叠展示与单条/多行批量追加密钥；编辑既有供应商修改 Base URL 或协议时保留重填密钥防外泄校验。
+- **源码库多文件 / ZIP / JSON 批量导入（[host/state_sources.py](host/state_sources.py)、[host/api_models.py](host/api_models.py)、[host/routes/assets.py](host/routes/assets.py)、[frontend/src/sources/SourceImportDialog.tsx](frontend/src/sources/SourceImportDialog.tsx)、[frontend/src/sources/SourcesView.tsx](frontend/src/sources/SourcesView.tsx)）**：
+  - 新增 `POST /api/sources/import`，支持多文件上传、JSON 源码导出包解包及 `.zip` 压缩包安全解压（8MB 压缩 / 16MB 解压 / 100 文件上限，自动过滤 `__MACOSX`、`.git`、`node_modules`、符号链接、`..` 路径穿越、二进制与超 512KB 文件），导入自动静态解析 CLI 参数并支持 `dry_run` 预检与三种同名冲突策略（`rename` 自动加序号、`overwrite` 覆盖并保留历史版本快照、`skip` 跳过）。
+  - 源码管理顶栏与空态新增「导入源码」弹窗，支持拖拽/多选文件与粘贴源码/JSON，实时展示参数识别与冲突预检表。
+
+### 验证
+
+- 全量自动化回归合计 **1,365 项通过**：后端 CI `pytest` **1,233 passed**（1 skipped，0 failed，含 [tests/test_provider_multimodel_and_source_import.py](tests/test_provider_multimodel_and_source_import.py) 多模型与按模型上下文隔离、可视化密钥池与脱敏防泄露、加密备份恢复往返与源码批量/ZIP/JSON 导入测试）、前端 Vitest **99 passed**（19 files，含 [multiModelAndImport.test.ts](frontend/src/__tests__/multiModelAndImport.test.ts) 与全量 i18n 校验）、桌面快捷键测试 **33 passed**、TypeScript / Vite 生产构建、静态 Demo 构建与 Ruff（`F,E9`）0 错误；工作台镜像重建与在线接口/数据库迁移冒烟验证通过。
+
 ## v1.9.2 · 2026-12-30
 
 **切回原生架构官方 Google Chrome Stable 内核并修复 Patchright 异常 `no-cache` 请求头，新增 Agent 本地邮箱列表/标签/站点占用读取与聊天 `@` 快速引用，修复看门狗脱敏邮件 Magic-Link 导致无法打开验证链接的问题，并强化 Agent 规划提示词的任务拆分与终态验收约束。**

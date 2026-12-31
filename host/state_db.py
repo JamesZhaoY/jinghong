@@ -1330,8 +1330,11 @@ class HostStateStore(ProvidersMixin, MailMixin, RunsMixin, VaultMixin, SourcesMi
         protocol: str,
         base_url: str,
         model: str,
+        models: list[str] | None = None,
+        model_configs: dict[str, dict[str, Any]] | None = None,
         api_key: str = "",
         api_keys: list[str] | None = None,
+        key_meta: dict[str, dict[str, Any]] | None = None,
         extra_headers: dict[str, str] | None = None,
         proxy_url: str = "",
         max_tokens: int = 0,
@@ -1340,15 +1343,21 @@ class HostStateStore(ProvidersMixin, MailMixin, RunsMixin, VaultMixin, SourcesMi
         output_price_per_1m: float = 0.0,
         is_default: bool = False,
         is_vision: bool = False,
+        vision_model: str | None = None,
         is_utility: bool | None = None,
+        utility_model: str | None = None,
         is_judge: bool | None = None,
+        judge_model: str | None = None,
         reasoning_effort: str = "",
         reasoning_efforts: list[str] | None = None,
         provider_id: str = "",
     ) -> dict[str, Any]:
         from .judge_client import is_judge_only_protocol
+        from .llm_key_pool import provider_key_id
+        from .state_providers import normalize_provider_key_meta, normalize_provider_models, split_provider_model_ref
 
-        pid = provider_id or f"prov_{uuid.uuid4().hex[:10]}"
+        base_pid, _ = split_provider_model_ref(provider_id)
+        pid = base_pid or f"prov_{uuid.uuid4().hex[:10]}"
         now = time.time()
         clean_proto = protocol.strip()
         judge_only = is_judge_only_protocol(clean_proto)
@@ -1363,15 +1372,44 @@ class HostStateStore(ProvidersMixin, MailMixin, RunsMixin, VaultMixin, SourcesMi
             )
         efforts_json = json.dumps(clean_efforts, ensure_ascii=False)
 
+        existing = self.get_provider(pid) if base_pid else None
+        in_models = (
+            models
+            if models is not None
+            else (
+                existing.get("models")
+                if (existing and existing.get("model") == model.strip() and existing.get("models"))
+                else []
+            )
+        )
+        in_mcfg = (
+            model_configs
+            if model_configs is not None
+            else (existing.get("model_configs") if existing else {})
+        )
+        clean_primary_model, norm_models, norm_mcfg = normalize_provider_models(model, in_models, in_mcfg)
+        if not clean_primary_model:
+            raise ValueError("模型不能为空")
+
+        clean_ctx = 0 if judge_only else self._clean_nonneg_int(context_window, cap=10_000_000)
+        if not judge_only:
+            primary_cfg = norm_mcfg.get(clean_primary_model)
+            if isinstance(primary_cfg, dict) and int(primary_cfg.get("context_window") or 0) > 0:
+                # Per-model config is the source of truth; keep legacy column mirrored to primary model.
+                clean_ctx = int(primary_cfg["context_window"])
+            elif clean_ctx > 0:
+                # Legacy API caller provided top-level context_window: bind it to the primary model.
+                norm_mcfg.setdefault(clean_primary_model, {})["context_window"] = clean_ctx
+        models_json = json.dumps(norm_models, ensure_ascii=False)
+        mcfg_json = json.dumps(norm_mcfg, ensure_ascii=False)
+
         # 0 means "not specified": preserve the existing budget when editing the same model.
         requested_max = int(max_tokens or 0)
         if requested_max <= 0:
-            existing = self.get_provider(pid) if provider_id else None
-            if existing and existing["model"] == model.strip():
+            if existing and existing["model"] == clean_primary_model:
                 requested_max = int(existing.get("max_tokens") or 0)
             requested_max = requested_max if requested_max > 0 else DEFAULT_MAX_TOKENS
         requested_max = resolve_max_tokens({"max_tokens": requested_max})
-        clean_ctx = self._clean_nonneg_int(context_window, cap=10_000_000)
         clean_in_price = self._clean_nonneg_float(input_price_per_1m, cap=10_000.0)
         clean_out_price = self._clean_nonneg_float(output_price_per_1m, cap=10_000.0)
         merged_keys = validate_provider_api_keys(parse_api_keys([*(api_keys or []), api_key]))
@@ -1408,11 +1446,42 @@ class HostStateStore(ProvidersMixin, MailMixin, RunsMixin, VaultMixin, SourcesMi
                         raise ValueError(
                             "已修改 Base URL、协议类型、代理地址或自定义请求头，请重新输入 API Key 后再保存，以防密钥发送至新地址。"
                         )
+            effective_keys = merged_keys if merged_keys else existing_saved_keys
             if merged_keys:
                 secrets["providers"][pid] = self.encrypt_secret("\n".join(merged_keys))
             elif pid not in secrets["providers"]:
                 secrets["providers"][pid] = ""
             self._write_secrets(secrets)
+
+            valid_kids = {provider_key_id(k) for k in effective_keys if k}
+            base_kmeta = (
+                key_meta
+                if key_meta is not None
+                else (existing.get("key_meta") if isinstance(existing, dict) else {})
+            )
+            norm_kmeta = normalize_provider_key_meta(base_kmeta, valid_key_ids=valid_kids)
+            kmeta_json = json.dumps(norm_kmeta, ensure_ascii=False)
+
+            def _resolve_role_model(raw_rm: str | None, existing_rm: str, enabled: bool) -> str:
+                if not enabled:
+                    return ""
+                cand = (existing_rm if raw_rm is None else str(raw_rm or "")).strip()
+                if cand and cand in norm_models:
+                    return cand
+                return ""
+
+            eff_vision_on = False if judge_only else bool(is_vision)
+            eff_util_on = False if judge_only else (bool(existing.get("is_utility")) if (is_utility is None and existing) else bool(is_utility))
+            eff_judge_on = bool(existing.get("is_judge")) if (is_judge is None and existing) else bool(is_judge)
+            clean_vision_model = _resolve_role_model(
+                vision_model, str((existing or {}).get("vision_model") or ""), eff_vision_on
+            )
+            clean_utility_model = _resolve_role_model(
+                utility_model, str((existing or {}).get("utility_model") or ""), eff_util_on
+            )
+            clean_judge_model = _resolve_role_model(
+                judge_model, str((existing or {}).get("judge_model") or ""), eff_judge_on
+            )
 
             with self._connect() as conn:
                 non_judge_count = conn.execute(
@@ -1422,9 +1491,9 @@ class HostStateStore(ProvidersMixin, MailMixin, RunsMixin, VaultMixin, SourcesMi
                 if make_def:
                     conn.execute("UPDATE ai_providers SET is_default = 0")
                 if is_utility is True:
-                    conn.execute("UPDATE ai_providers SET is_utility = 0 WHERE id != ?", (pid,))
+                    conn.execute("UPDATE ai_providers SET is_utility = 0, utility_model = '' WHERE id != ?", (pid,))
                 if is_judge is True:
-                    conn.execute("UPDATE ai_providers SET is_judge = 0 WHERE id != ?", (pid,))
+                    conn.execute("UPDATE ai_providers SET is_judge = 0, judge_model = '' WHERE id != ?", (pid,))
                 insert_util = 0 if judge_only else (1 if is_utility else 0)
                 update_util_arg = 0 if judge_only else (None if is_utility is None else (1 if is_utility else 0))
                 insert_judge = 1 if is_judge else 0
@@ -1432,16 +1501,20 @@ class HostStateStore(ProvidersMixin, MailMixin, RunsMixin, VaultMixin, SourcesMi
                 conn.execute(
                     """
                     INSERT INTO ai_providers (
-                        id, name, protocol, base_url, model, extra_headers_json,
-                        proxy_url, temperature, max_tokens, context_window,
+                        id, name, protocol, base_url, model, models_json, model_configs_json, key_meta_json,
+                        extra_headers_json, proxy_url, temperature, max_tokens, context_window,
                         input_price_per_1m, output_price_per_1m,
-                        is_vision, is_utility, is_judge, is_default, reasoning_effort, reasoning_efforts_json, created_at
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        is_vision, vision_model, is_utility, utility_model, is_judge, judge_model,
+                        is_default, reasoning_effort, reasoning_efforts_json, created_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     ON CONFLICT(id) DO UPDATE SET
                         name=excluded.name,
                         protocol=excluded.protocol,
                         base_url=excluded.base_url,
                         model=excluded.model,
+                        models_json=excluded.models_json,
+                        model_configs_json=excluded.model_configs_json,
+                        key_meta_json=excluded.key_meta_json,
                         extra_headers_json=excluded.extra_headers_json,
                         proxy_url=excluded.proxy_url,
                         temperature=excluded.temperature,
@@ -1450,8 +1523,11 @@ class HostStateStore(ProvidersMixin, MailMixin, RunsMixin, VaultMixin, SourcesMi
                         input_price_per_1m=excluded.input_price_per_1m,
                         output_price_per_1m=excluded.output_price_per_1m,
                         is_vision=excluded.is_vision,
+                        vision_model=excluded.vision_model,
                         is_utility=CASE WHEN ? IS NULL THEN ai_providers.is_utility ELSE ? END,
+                        utility_model=excluded.utility_model,
                         is_judge=CASE WHEN ? IS NULL THEN ai_providers.is_judge ELSE ? END,
+                        judge_model=excluded.judge_model,
                         is_default=CASE
                             WHEN LOWER(excluded.protocol) = 'typesafe_systemone' THEN 0
                             WHEN excluded.is_default=1 THEN 1
@@ -1465,7 +1541,10 @@ class HostStateStore(ProvidersMixin, MailMixin, RunsMixin, VaultMixin, SourcesMi
                         name.strip(),
                         clean_proto,
                         base_url.strip().rstrip("/"),
-                        model.strip(),
+                        clean_primary_model,
+                        models_json,
+                        mcfg_json,
+                        kmeta_json,
                         headers_json,
                         proxy_url.strip(),
                         0.0,
@@ -1473,9 +1552,12 @@ class HostStateStore(ProvidersMixin, MailMixin, RunsMixin, VaultMixin, SourcesMi
                         clean_ctx,
                         clean_in_price,
                         clean_out_price,
-                        0 if judge_only else (1 if is_vision else 0),
+                        1 if eff_vision_on else 0,
+                        clean_vision_model,
                         insert_util,
+                        clean_utility_model,
                         insert_judge,
+                        clean_judge_model,
                         make_def,
                         clean_effort,
                         efforts_json,
@@ -1486,7 +1568,11 @@ class HostStateStore(ProvidersMixin, MailMixin, RunsMixin, VaultMixin, SourcesMi
                         update_judge_arg,
                     ),
                 )
-        self.log_audit("ai_provider", "upsert", {"provider_id": pid, "name": name, "protocol": protocol, "model": model})
+        self.log_audit(
+            "ai_provider",
+            "upsert",
+            {"provider_id": pid, "name": name, "protocol": protocol, "model": clean_primary_model, "models_count": len(norm_models)},
+        )
         return self.get_provider(pid, include_secret=False)  # type: ignore[return-value]
 
     # --- Vault / Document / Proposal Constants & Overview ---

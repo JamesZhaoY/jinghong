@@ -1,13 +1,21 @@
 import { tr } from "@/i18n";
 import { bilingual, useLocale } from "@/i18n/locale";
-import { useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
-import { Activity, Eye, EyeOff, Gauge, KeyRound, Pencil, Plus, RefreshCw, Scale, Star, Trash2, Zap } from "lucide-react";
-import { Button, EmptyState, IconButton, Input, Panel, Pill, Segment, Select, Switch, Textarea } from "@/components/ui/primitives";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { Activity, Eye, Gauge, KeyRound, Pencil, Plus, RefreshCw, Scale, Star, Trash2, Zap } from "lucide-react";
+import { Button, EmptyState, IconButton, Input, Panel, Pill, Segment, Select, Switch } from "@/components/ui/primitives";
 import { Dialog, useConfirm } from "@/components/ui/Dialog";
 import { useChatProviders } from "@/stores/chatProviders";
-import { filterChatProviders, isJudgeOnlyProtocol } from "@/stores/providersApi";
+import {
+  expandProviderModelOptions,
+  filterChatProviders,
+  isJudgeOnlyProtocol,
+  makeProviderSelectionId,
+  providerEnabledModels,
+  splitProviderSelection,
+} from "@/stores/providersApi";
 import { toast } from "@/stores/toast";
 import {
+  addProviderKeys,
   fetchModels,
   loadProviders,
   loadSystemSettings,
@@ -22,6 +30,8 @@ import {
   type ProviderRow,
   type SystemSettings,
 } from "./settingsApi";
+import { ProviderModelPicker } from "./ProviderModelPicker";
+import { ProviderKeyManager, type DraftKeyItem } from "./ProviderKeyManager";
 
 const PROTOCOLS = [
   { value: "openai_chat", label: "OpenAI Chat" },
@@ -36,14 +46,19 @@ const EMPTY_FORM: ProviderInput = {
   protocol: "anthropic_messages",
   base_url: "",
   model: "",
+  models: [],
+  model_configs: {},
   api_key: "",
   max_tokens: 0,
   context_window: 0,
   input_price_per_1m: 0,
   output_price_per_1m: 0,
   is_vision: false,
+  vision_model: "",
   is_utility: false,
+  utility_model: "",
   is_judge: false,
+  judge_model: "",
   reasoning_effort: "",
   reasoning_efforts: [],
 };
@@ -84,17 +99,29 @@ function pickEffectiveVisionId(rows: ProviderRow[]): string {
 
 function buildRolePatch(
   row: ProviderRow,
-  patch: { is_vision: boolean; is_utility: boolean; is_judge?: boolean }
+  patch: {
+    is_vision: boolean;
+    vision_model?: string;
+    is_utility: boolean;
+    utility_model?: string;
+    is_judge?: boolean;
+    judge_model?: string;
+  }
 ): ProviderInput {
   return {
     id: row.id,
     name: row.name,
     protocol: row.protocol,
     base_url: row.base_url,
-    model: row.model,
+    model: row.default_model || row.model,
+    models: providerEnabledModels(row),
+    model_configs: row.model_configs ?? {},
     is_vision: patch.is_vision,
+    vision_model: patch.vision_model !== undefined ? patch.vision_model : (patch.is_vision ? (row.vision_model ?? "") : ""),
     is_utility: patch.is_utility,
+    utility_model: patch.utility_model !== undefined ? patch.utility_model : (patch.is_utility ? (row.utility_model ?? "") : ""),
     is_judge: patch.is_judge ?? Boolean(row.is_judge),
+    judge_model: patch.judge_model !== undefined ? patch.judge_model : ((patch.is_judge ?? Boolean(row.is_judge)) ? (row.judge_model ?? "") : ""),
     reasoning_effort: row.reasoning_effort ?? "",
     reasoning_efforts: row.reasoning_efforts ?? [],
     max_tokens: row.max_tokens ?? 0,
@@ -108,7 +135,6 @@ function buildRolePatch(
 
 export function ProvidersTab() {
   useLocale();
-  const apiKeyFieldId = useId();
   const [rows, setRows] = useState<ProviderRow[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState("");
@@ -117,13 +143,12 @@ export function ProvidersTab() {
   const formModelRef = useRef(form.model);
   formModelRef.current = form.model;
   const [editing, setEditing] = useState<ProviderRow | null>(null);
-  const [showApiKeys, setShowApiKeys] = useState(false);
+  const [draftKeys, setDraftKeys] = useState<DraftKeyItem[]>([]);
   const [saving, setSaving] = useState(false);
   const [models, setModels] = useState<ProviderModel[]>([]);
   const [fetchingModels, setFetchingModels] = useState(false);
   const modelRequest = useRef(0);
   const manualMaxTokens = useRef(false);
-  const manualCtxWindow = useRef(false);
   const [testingIds, setTestingIds] = useState<Record<string, boolean>>({});
   const [latencies, setLatencies] = useState<Record<string, number>>({});
   const [routingBusy, setRoutingBusy] = useState<"" | "default" | "vision" | "utility" | "judge">("");
@@ -138,7 +163,6 @@ export function ProvidersTab() {
   const [budgetTokens, setBudgetTokens] = useState("0");
   const [budgetCost, setBudgetCost] = useState("0");
   const [budgetSaving, setBudgetSaving] = useState(false);
-  const [ctxWindowDraft, setCtxWindowDraft] = useState("");
   const [inPriceDraft, setInPriceDraft] = useState("");
   const [outPriceDraft, setOutPriceDraft] = useState("");
   const ycBaseDirty = useRef(false);
@@ -291,88 +315,118 @@ export function ProvidersTab() {
 
   function openCreate() {
     manualMaxTokens.current = false;
-    manualCtxWindow.current = false;
     setEditing(null);
+    setDraftKeys([]);
     setForm(EMPTY_FORM);
-    setCtxWindowDraft("");
     setInPriceDraft("");
     setOutPriceDraft("");
-    setShowApiKeys(false);
     resetModels();
     setFormOpen(true);
   }
 
   function openEdit(row: ProviderRow) {
     manualMaxTokens.current = false;
-    manualCtxWindow.current = Boolean(row.context_window && row.context_window > 0);
     setEditing(row);
+    setDraftKeys([]);
+    const primaryModel = row.default_model || row.model;
+    const hydratedConfigs = row.model_configs ? { ...row.model_configs } : {};
+    if (
+      primaryModel &&
+      row.context_window &&
+      row.context_window > 0 &&
+      !(hydratedConfigs[primaryModel]?.context_window && hydratedConfigs[primaryModel]!.context_window! > 0)
+    ) {
+      hydratedConfigs[primaryModel] = {
+        ...(hydratedConfigs[primaryModel] ?? {}),
+        context_window: row.context_window,
+      };
+    }
     setForm({
       id: row.id,
       name: row.name,
       protocol: row.protocol,
       base_url: row.base_url,
-      model: row.model,
+      model: primaryModel,
+      models: providerEnabledModels(row),
+      model_configs: hydratedConfigs,
       api_key: "",
       max_tokens: row.max_tokens ?? 0,
-      context_window: row.context_window ?? 0,
+      context_window: Number(hydratedConfigs[primaryModel]?.context_window ?? 0),
       input_price_per_1m: row.input_price_per_1m ?? 0,
       output_price_per_1m: row.output_price_per_1m ?? 0,
       is_vision: Boolean(row.is_vision),
+      vision_model: row.vision_model ?? "",
       is_utility: Boolean(row.is_utility),
+      utility_model: row.utility_model ?? "",
       is_judge: Boolean(row.is_judge),
+      judge_model: row.judge_model ?? "",
       reasoning_effort: String(row.reasoning_effort ?? ""),
       reasoning_efforts: Array.isArray(row.reasoning_efforts) ? row.reasoning_efforts : [],
       is_default: Boolean(row.is_default),
       proxy_url: row.proxy_url ?? "",
       extra_headers: row.extra_headers,
     });
-    setCtxWindowDraft(row.context_window ? String(row.context_window) : "");
     setInPriceDraft(row.input_price_per_1m ? String(row.input_price_per_1m) : "");
     setOutPriceDraft(row.output_price_per_1m ? String(row.output_price_per_1m) : "");
-    setShowApiKeys(false);
     resetModels();
     setFormOpen(true);
   }
 
   async function submit() {
-    if (!form.name.trim() || !form.base_url.trim() || !form.model.trim()) {
-      toast(tr("名称、Base URL 与模型为必填"), true);
+    const enabledModels = Array.from(
+      new Set([form.model.trim(), ...(form.models ?? []).map((m) => m.trim())].filter(Boolean))
+    );
+    const primaryModel = form.model.trim() || enabledModels[0] || "";
+    if (!form.name.trim() || !form.base_url.trim() || !primaryModel) {
+      toast(tr("名称、Base URL 与至少一个模型为必填"), true);
       return;
     }
-    const ctxVal = ctxWindowDraft.trim() === "" ? 0 : Number(ctxWindowDraft);
     const inVal = inPriceDraft.trim() === "" ? 0 : Number(inPriceDraft);
     const outVal = outPriceDraft.trim() === "" ? 0 : Number(outPriceDraft);
-    if (!Number.isFinite(ctxVal) || ctxVal < 0 || !Number.isFinite(inVal) || inVal < 0 || !Number.isFinite(outVal) || outVal < 0) {
-      toast(tr("上下文窗口与单价必须为非负数字"), true);
+    if (!Number.isFinite(inVal) || inVal < 0 || !Number.isFinite(outVal) || outVal < 0) {
+      toast(tr("单价必须为非负数字"), true);
       return;
     }
-    const parsedKeys = parseApiKeyLines(form.api_key ?? "");
-    const existingCount = editing?.key_count ?? (editing?.has_api_key ? 1 : 0);
-    if (editing && existingCount > 1 && parsedKeys.length > 0 && parsedKeys.length < existingCount) {
-      const ok = await confirm({
-        title: tr("确认替换现有 {0} 个 Key？", existingCount),
-        text: tr("当前已保存 {0} 个 Key，保存后将被新输入的 {1} 个 Key 完整替换。", existingCount, parsedKeys.length),
-        okText: tr("确认替换"),
-        tone: "danger",
-      });
-      if (!ok) return;
+    const draftRawKeys = editing ? parseApiKeyLines(form.api_key ?? "") : draftKeys.map((d) => d.api_key);
+    if (endpointChangedOnEdit && draftRawKeys.length === 0) {
+      toast(tr("已修改 Base URL 或协议类型，请重新输入 API Key 后再保存"), true);
+      return;
     }
     setSaving(true);
     try {
       const judgeOnly = isJudgeOnlyProtocol(form.protocol);
+      const primaryCtx = Number(form.model_configs?.[primaryModel]?.context_window ?? 0);
       const saved = await saveProvider({
         ...form,
+        model: primaryModel,
+        models: judgeOnly ? [primaryModel] : enabledModels,
+        model_configs: judgeOnly ? {} : (form.model_configs ?? {}),
         is_default: judgeOnly ? false : form.is_default,
         is_vision: judgeOnly ? false : form.is_vision,
         is_utility: judgeOnly ? false : form.is_utility,
         reasoning_effort: "",
-        api_key: parsedKeys[0] ?? "",
-        api_keys: parsedKeys,
-        context_window: judgeOnly ? 0 : Math.max(0, Math.floor(ctxVal)),
+        api_key: editing ? (draftRawKeys[0] ?? "") : "",
+        api_keys: editing ? draftRawKeys : [],
+        context_window: judgeOnly ? 0 : Math.max(0, Math.floor(primaryCtx)),
         input_price_per_1m: Math.max(0, inVal),
         output_price_per_1m: Math.max(0, outVal),
       });
       const savedId = saved.provider?.id ?? form.id ?? "";
+      // For newly created providers, append visual draft keys with all per-key notes/scopes/limits intact.
+      if (!editing && savedId && draftKeys.length > 0) {
+        await addProviderKeys(savedId, {
+          keys: draftKeys.map((d) => ({
+            api_key: d.api_key,
+            note: d.note,
+            enabled: d.enabled,
+            is_primary: d.is_primary,
+            allowed_models: d.allowed_models,
+            max_concurrency: d.max_concurrency,
+            balance_note: d.balance_note,
+            spend_limit: d.spend_limit,
+          })),
+        });
+      }
       if (savedId) {
         setLatencies((prev) => {
           if (!(savedId in prev)) return prev;
@@ -406,20 +460,27 @@ export function ProvidersTab() {
     }
   }
 
-  async function selectVision(targetId: string) {
+  async function selectVision(selectionRef: string) {
     if (routingBusy) return;
     setRoutingBusy("vision");
     try {
+      const { providerId: targetId, model: targetModel } = splitProviderSelection(selectionRef);
       const prevVision = rows.filter((r) => Boolean(r.is_vision) && r.id !== targetId);
       if (targetId) {
         const target = rows.find((r) => r.id === targetId);
         if (!target) return;
-        await saveProvider(buildRolePatch(target, { is_vision: true, is_utility: Boolean(target.is_utility) }));
+        await saveProvider(
+          buildRolePatch(target, {
+            is_vision: true,
+            vision_model: targetModel,
+            is_utility: Boolean(target.is_utility),
+          })
+        );
         for (const old of prevVision) {
           await saveProvider(buildRolePatch(old, { is_vision: false, is_utility: Boolean(old.is_utility) }));
         }
         await load();
-        toast(tr("{0} 已设为视觉辅助模型", target.name));
+        toast(tr("{0} 已设为视觉辅助模型", targetModel ? `${target.name} · ${targetModel}` : target.name));
       } else {
         for (const old of prevVision) {
           await saveProvider(buildRolePatch(old, { is_vision: false, is_utility: Boolean(old.is_utility) }));
@@ -435,16 +496,23 @@ export function ProvidersTab() {
     }
   }
 
-  async function selectUtility(targetId: string) {
+  async function selectUtility(selectionRef: string) {
     if (routingBusy) return;
     setRoutingBusy("utility");
     try {
+      const { providerId: targetId, model: targetModel } = splitProviderSelection(selectionRef);
       if (targetId) {
         const target = rows.find((r) => r.id === targetId);
         if (!target) return;
-        await saveProvider(buildRolePatch(target, { is_vision: Boolean(target.is_vision), is_utility: true }));
+        await saveProvider(
+          buildRolePatch(target, {
+            is_vision: Boolean(target.is_vision),
+            is_utility: true,
+            utility_model: targetModel,
+          })
+        );
         await load();
-        toast(tr("{0} 已设为轻量辅助模型（承接压缩与摘要）", target.name));
+        toast(tr("{0} 已设为轻量辅助模型（承接压缩与摘要）", targetModel ? `${target.name} · ${targetModel}` : target.name));
       } else {
         const activeUtils = rows.filter((r) => Boolean(r.is_utility));
         for (const old of activeUtils) {
@@ -461,10 +529,11 @@ export function ProvidersTab() {
     }
   }
 
-  async function selectJudge(targetId: string) {
+  async function selectJudge(selectionRef: string) {
     if (routingBusy) return;
     setRoutingBusy("judge");
     try {
+      const { providerId: targetId, model: targetModel } = splitProviderSelection(selectionRef);
       if (targetId) {
         const target = rows.find((r) => r.id === targetId);
         if (!target) return;
@@ -473,10 +542,11 @@ export function ProvidersTab() {
             is_vision: Boolean(target.is_vision),
             is_utility: Boolean(target.is_utility),
             is_judge: true,
+            judge_model: targetModel,
           })
         );
         await load();
-        toast(tr("{0} 已设为判断模型（验证码决策）", target.name));
+        toast(tr("{0} 已设为判断模型（验证码决策）", targetModel ? `${target.name} · ${targetModel}` : target.name));
       } else {
         const activeJudges = rows.filter((r) => Boolean(r.is_judge));
         for (const old of activeJudges) {
@@ -533,14 +603,14 @@ export function ProvidersTab() {
     }
   }
 
-  async function makeDefault(row: ProviderRow) {
+  async function makeDefault(row: ProviderRow, model?: string) {
     if (routingBusy) return;
     setRoutingBusy("default");
     try {
-      await setDefaultProvider(row.id);
+      await setDefaultProvider(row.id, model);
       useChatProviders.getState().select("");
       await load();
-      toast(tr("已将 {0} 设为默认模型", row.name));
+      toast(tr("已将 {0} 设为默认模型", model ? `${row.name} · ${model}` : row.name));
     } catch (err) {
       toast(err instanceof Error ? err.message : tr("设置失败"), true);
     } finally {
@@ -554,23 +624,15 @@ export function ProvidersTab() {
       return;
     }
     manualMaxTokens.current = false;
-    manualCtxWindow.current = false;
     const found = models.find((item) => item.id === model.trim());
     const limit = found?.max_output_tokens;
-    const ctxWin = found?.context_window;
     const efforts = found?.reasoning_efforts ?? [];
-    if (ctxWin && ctxWin > 0) {
-      setCtxWindowDraft(String(ctxWin));
-    } else {
-      setCtxWindowDraft("");
-    }
     const currentEffort = String(form.reasoning_effort ?? "").trim().toLowerCase();
     const nextEffort = efforts.includes(currentEffort) ? currentEffort : "";
     setForm({
       ...form,
       model,
       max_tokens: limit ?? 0,
-      context_window: ctxWin ?? 0,
       reasoning_efforts: efforts,
       reasoning_effort: nextEffort,
     });
@@ -580,7 +642,9 @@ export function ProvidersTab() {
     if (!form.base_url.trim()) return;
     const request = ++modelRequest.current;
     setFetchingModels(true);
-    const parsedKeys = parseApiKeyLines(form.api_key ?? "");
+    const parsedKeys = editing
+      ? parseApiKeyLines(form.api_key ?? "")
+      : draftKeys.map((d) => d.api_key).filter(Boolean);
     try {
       const res = await fetchModels({
         id: form.id,
@@ -592,30 +656,52 @@ export function ProvidersTab() {
       if (request !== modelRequest.current) return;
       const catalog = res.models ?? [];
       setModels(catalog);
-      const matched = catalog.find((model) => model.id === formModelRef.current.trim());
-      if (matched) {
-        if (!manualMaxTokens.current && matched.max_output_tokens) {
-          setForm((current) => ({ ...current, max_tokens: matched.max_output_tokens! }));
+      const byId = new Map(catalog.map((m) => [m.id, m]));
+      setForm((current) => {
+        const nextConfigs = { ...(current.model_configs ?? {}) };
+        const activeModels = Array.from(
+          new Set([current.model.trim(), ...(current.models ?? []).map((m) => m.trim())].filter(Boolean))
+        );
+        for (const mid of activeModels) {
+          const cat = byId.get(mid);
+          if (!cat) continue;
+          const prevCfg = { ...(nextConfigs[mid] ?? {}) };
+          if (!(prevCfg.context_window && prevCfg.context_window > 0) && cat.context_window && cat.context_window > 0) {
+            prevCfg.context_window = cat.context_window;
+          }
+          if (!(prevCfg.max_output_tokens && prevCfg.max_output_tokens > 0) && cat.max_output_tokens) {
+            prevCfg.max_output_tokens = cat.max_output_tokens;
+          }
+          if ((!prevCfg.reasoning_efforts || !prevCfg.reasoning_efforts.length) && cat.reasoning_efforts?.length) {
+            prevCfg.reasoning_efforts = cat.reasoning_efforts;
+          }
+          if (!prevCfg.label && cat.label && cat.label !== mid) {
+            prevCfg.label = cat.label;
+          }
+          if (Object.keys(prevCfg).length > 0) {
+            nextConfigs[mid] = prevCfg;
+          }
         }
-        if (!manualCtxWindow.current && matched.context_window && matched.context_window > 0) {
-          setCtxWindowDraft(String(matched.context_window));
-          setForm((current) => ({ ...current, context_window: matched.context_window! }));
-        }
-        const efforts = matched.reasoning_efforts ?? [];
-        setForm((current) => {
-          const currentEffort = String(current.reasoning_effort ?? "").trim().toLowerCase();
-          return {
-            ...current,
-            reasoning_efforts: efforts,
-            reasoning_effort:
-              efforts.length === 0
+        const matched = byId.get(formModelRef.current.trim());
+        const efforts = matched?.reasoning_efforts ?? current.reasoning_efforts ?? [];
+        const currentEffort = String(current.reasoning_effort ?? "").trim().toLowerCase();
+        return {
+          ...current,
+          model_configs: nextConfigs,
+          max_tokens:
+            !manualMaxTokens.current && matched?.max_output_tokens
+              ? matched.max_output_tokens
+              : current.max_tokens,
+          context_window: Number(nextConfigs[current.model.trim()]?.context_window ?? 0),
+          reasoning_efforts: efforts,
+          reasoning_effort:
+            efforts.length === 0
+              ? currentEffort
+              : efforts.includes(currentEffort)
                 ? currentEffort
-                : efforts.includes(currentEffort)
-                  ? currentEffort
-                  : "",
-          };
-        });
-      }
+                : "",
+        };
+      });
       toast(tr("拉到 {0} 个模型", catalog.length));
     } catch (err) {
       if (request !== modelRequest.current) return;
@@ -649,37 +735,62 @@ export function ProvidersTab() {
   }
 
   const chatRows = useMemo(() => filterChatProviders(rows), [rows]);
-  const defaultProviderId = useMemo(
-    () => chatRows.find((r) => Boolean(r.is_default))?.id ?? "",
-    [chatRows]
+  const defaultProviderRow = useMemo(() => chatRows.find((r) => Boolean(r.is_default)), [chatRows]);
+  const defaultProviderSelection = useMemo(
+    () => (defaultProviderRow ? defaultProviderRow.id : ""),
+    [defaultProviderRow]
   );
   const visionFlaggedRows = useMemo(() => chatRows.filter((r) => Boolean(r.is_vision)), [chatRows]);
   const activeVisionId = useMemo(() => pickEffectiveVisionId(chatRows), [chatRows]);
-  const activeVisionName = useMemo(
-    () => chatRows.find((r) => r.id === activeVisionId)?.name ?? "",
+  const activeVisionRow = useMemo(
+    () => chatRows.find((r) => r.id === activeVisionId),
     [chatRows, activeVisionId]
   );
-  const activeUtilityId = useMemo(
-    () => chatRows.find((r) => Boolean(r.is_utility))?.id ?? "",
+  const activeVisionName = activeVisionRow?.name ?? "";
+  const activeVisionSelection = useMemo(
+    () =>
+      activeVisionRow
+        ? makeProviderSelectionId(activeVisionRow.id, activeVisionRow.vision_model, activeVisionRow.default_model || activeVisionRow.model)
+        : "",
+    [activeVisionRow]
+  );
+  const activeUtilityRow = useMemo(
+    () => chatRows.find((r) => Boolean(r.is_utility)),
     [chatRows]
   );
-  const activeJudgeId = useMemo(
-    () => rows.find((r) => Boolean(r.is_judge))?.id ?? "",
+  const activeUtilityId = activeUtilityRow?.id ?? "";
+  const activeUtilitySelection = useMemo(
+    () =>
+      activeUtilityRow
+        ? makeProviderSelectionId(activeUtilityRow.id, activeUtilityRow.utility_model, activeUtilityRow.default_model || activeUtilityRow.model)
+        : "",
+    [activeUtilityRow]
+  );
+  const activeJudgeRow = useMemo(
+    () => rows.find((r) => Boolean(r.is_judge)),
     [rows]
+  );
+  const activeJudgeId = activeJudgeRow?.id ?? "";
+  const activeJudgeSelection = useMemo(
+    () =>
+      activeJudgeRow
+        ? makeProviderSelectionId(activeJudgeRow.id, activeJudgeRow.judge_model, activeJudgeRow.default_model || activeJudgeRow.model)
+        : "",
+    [activeJudgeRow]
   );
   const chatProviderSelectOptions = useMemo(
     () =>
-      chatRows.map((r) => ({
-        value: r.id,
-        label: r.has_api_key ? `${r.name} · ${r.model}` : `${r.name} · ${r.model} (${tr("缺少密钥")})`,
+      expandProviderModelOptions(chatRows).map((opt) => ({
+        value: opt.selectionId,
+        label: opt.hasApiKey ? `${opt.providerName} · ${opt.model}` : `${opt.providerName} · ${opt.model} (${tr("缺少密钥")})`,
       })),
     [chatRows]
   );
   const providerSelectOptions = useMemo(
     () =>
-      rows.map((r) => ({
-        value: r.id,
-        label: r.has_api_key ? `${r.name} · ${r.model}` : `${r.name} · ${r.model} (${tr("缺少密钥")})`,
+      expandProviderModelOptions(rows).map((opt) => ({
+        value: opt.selectionId,
+        label: opt.hasApiKey ? `${opt.providerName} · ${opt.model}` : `${opt.providerName} · ${opt.model} (${tr("缺少密钥")})`,
       })),
     [rows]
   );
@@ -696,6 +807,12 @@ export function ProvidersTab() {
     [providerSelectOptions]
   );
   const isJudgeOnlyForm = isJudgeOnlyProtocol(form.protocol);
+  const endpointChangedOnEdit = Boolean(
+    editing &&
+      (editing.has_api_key || (editing.key_count ?? 0) > 0) &&
+      (form.base_url.trim().replace(/\/+$/, "") !== editing.base_url.trim().replace(/\/+$/, "") ||
+        form.protocol !== editing.protocol)
+  );
   const configuredCount = rows.filter((r) => r.has_api_key).length;
 
   return (
@@ -724,15 +841,17 @@ export function ProvidersTab() {
             {tr("主模型")}
           </span>
           <Select
-            value={defaultProviderId}
+            value={defaultProviderSelection}
             disabled={!chatRows.length || Boolean(routingBusy)}
             options={chatProviderSelectOptions}
             placeholder={chatRows.length ? tr("选择模型") : tr("请先新增供应商")}
             ariaLabel={tr("主模型")}
-            onChange={(nextId) => {
-              if (!nextId || nextId === defaultProviderId) return;
-              const target = chatRows.find((r) => r.id === nextId);
-              if (target) void makeDefault(target);
+            searchable
+            onChange={(nextRef) => {
+              if (!nextRef || nextRef === defaultProviderSelection) return;
+              const { providerId: pid, model: m } = splitProviderSelection(nextRef);
+              const target = chatRows.find((r) => r.id === pid);
+              if (target) void makeDefault(target, m);
             }}
           />
         </div>
@@ -743,14 +862,15 @@ export function ProvidersTab() {
             {tr("视觉辅助")}
           </span>
           <Select
-            value={activeVisionId}
+            value={activeVisionSelection}
             disabled={!chatRows.length || Boolean(routingBusy)}
             options={visionSelectOptions}
             placeholder={chatRows.length ? tr("不启用") : tr("请先新增供应商")}
             ariaLabel={tr("视觉辅助")}
-            onChange={(nextId) => {
-              if (nextId === activeVisionId && visionFlaggedRows.length <= 1) return;
-              void selectVision(nextId);
+            searchable
+            onChange={(nextRef) => {
+              if (nextRef === activeVisionSelection && visionFlaggedRows.length <= 1) return;
+              void selectVision(nextRef);
             }}
           />
           {visionFlaggedRows.length > 1 && (
@@ -766,14 +886,15 @@ export function ProvidersTab() {
             {tr("轻量辅助")}
           </span>
           <Select
-            value={activeUtilityId}
+            value={activeUtilitySelection}
             disabled={!chatRows.length || Boolean(routingBusy)}
             options={utilitySelectOptions}
             placeholder={chatRows.length ? tr("不启用（跟随主模型）") : tr("请先新增供应商")}
             ariaLabel={tr("轻量辅助")}
-            onChange={(nextId) => {
-              if (nextId === activeUtilityId) return;
-              void selectUtility(nextId);
+            searchable
+            onChange={(nextRef) => {
+              if (nextRef === activeUtilitySelection) return;
+              void selectUtility(nextRef);
             }}
           />
         </div>
@@ -784,14 +905,15 @@ export function ProvidersTab() {
             {tr("判断模型")}
           </span>
           <Select
-            value={activeJudgeId}
+            value={activeJudgeSelection}
             disabled={!rows.length || Boolean(routingBusy)}
             options={judgeSelectOptions}
             placeholder={rows.length ? tr("不启用") : tr("请先新增供应商")}
             ariaLabel={tr("判断模型")}
-            onChange={(nextId) => {
-              if (nextId === activeJudgeId) return;
-              void selectJudge(nextId);
+            searchable
+            onChange={(nextRef) => {
+              if (nextRef === activeJudgeSelection) return;
+              void selectJudge(nextRef);
             }}
           />
         </div>
@@ -883,8 +1005,18 @@ export function ProvidersTab() {
                   </div>
                 </td>
                 <td className="px-2.5 py-2.5">
-                  <div className="truncate font-mono text-[10.5px] text-tx" title={row.model}>
-                    {row.model}
+                  <div className="flex items-center gap-1.5">
+                    <span className="min-w-0 truncate font-mono text-[10.5px] text-tx" title={row.model}>
+                      {row.model}
+                    </span>
+                    {providerEnabledModels(row).length > 1 && (
+                      <span
+                        className="shrink-0 rounded-full border border-accent/40 bg-accent/12 px-1.5 py-px font-mono text-[9px] text-accent"
+                        title={providerEnabledModels(row).join("\n")}
+                      >
+                        +{providerEnabledModels(row).length - 1}
+                      </span>
+                    )}
                   </div>
                   <div className="mt-0.5 flex flex-wrap items-center gap-1.5 text-[9.5px] text-tx3">
                     <span className="truncate">{protocolLabel(row.protocol)}</span>
@@ -899,9 +1031,28 @@ export function ProvidersTab() {
                   </div>
                 </td>
                 <td className="px-2.5 py-2.5">
-                  <div className="whitespace-nowrap font-mono text-[10.5px] tabular-nums text-tx2">
-                    {effWin ? `${fmtWindowShort(effWin)}${winSuffix}` : "—"}
-                  </div>
+                  {(() => {
+                    const enabledList = providerEnabledModels(row);
+                    const multiCtxTip =
+                      !judgeOnly && enabledList.length > 1
+                        ? enabledList
+                            .map((mid) => {
+                              const mc = row.model_configs?.[mid]?.context_window;
+                              const fallback = mid === (row.default_model || row.model) ? effWin : 0;
+                              const w = mc && mc > 0 ? fmtWindowShort(mc) : fallback ? `${fmtWindowShort(fallback)} (${tr("自动")})` : tr("自动");
+                              return `${mid}: ${w}`;
+                            })
+                            .join("\n")
+                        : undefined;
+                    return (
+                      <div className="whitespace-nowrap font-mono text-[10.5px] tabular-nums text-tx2" title={multiCtxTip}>
+                        {effWin ? `${fmtWindowShort(effWin)}${winSuffix}` : "—"}
+                        {!judgeOnly && enabledList.length > 1 && (
+                          <span className="ml-1 font-sans text-[9px] text-tx3">{tr("按模型")}</span>
+                        )}
+                      </div>
+                    );
+                  })()}
                   <div className="mt-0.5 whitespace-nowrap font-mono text-[9.5px] tabular-nums text-tx3">
                     {priceText}
                   </div>
@@ -927,16 +1078,23 @@ export function ProvidersTab() {
                         .filter(Boolean)
                         .join("\n");
                       return (
-                        <span className="inline-flex max-w-full" title={tip || undefined}>
-                          <Pill tone={tone} className="max-w-full overflow-hidden">
+                        <button
+                          type="button"
+                          onClick={() => openEdit(row)}
+                          className="inline-flex max-w-full text-left"
+                          title={tip || tr("点击可视化管理密钥池")}
+                        >
+                          <Pill tone={tone} className="max-w-full overflow-hidden hover:brightness-110">
                             <span className="truncate">{label}</span>
                           </Pill>
-                        </span>
+                        </button>
                       );
                     })() : (
-                      <Pill tone={row.has_api_key ? "ok" : "warn"} className="max-w-full overflow-hidden">
-                        <span className="truncate">{row.has_api_key ? tr("已配置密钥") : tr("缺少密钥")}</span>
-                      </Pill>
+                      <button type="button" onClick={() => openEdit(row)} className="inline-flex max-w-full text-left">
+                        <Pill tone={row.has_api_key ? "ok" : "warn"} className="max-w-full overflow-hidden hover:brightness-110">
+                          <span className="truncate">{row.has_api_key ? tr("已配置密钥") : tr("缺少密钥")}</span>
+                        </Pill>
+                      </button>
                     )}
                     {latency ? (
                       <Pill tone="ok" className="max-w-full overflow-hidden font-mono tabular-nums">
@@ -1183,8 +1341,8 @@ export function ProvidersTab() {
         open={formOpen}
         onClose={closeForm}
         title={editing ? tr("编辑 {0}", editing.name) : tr("新增供应商")}
-        description={tr("密钥只保存在本机密文中；编辑时留空表示不修改。")}
-        width={480}
+        description={tr("密钥只保存在本机密文中；支持单供应商多模型与可视化多 Key 池管理。")}
+        width={680}
         footer={
           <>
             <Button size="sm" onClick={closeForm}>
@@ -1196,11 +1354,25 @@ export function ProvidersTab() {
           </>
         }
       >
-        <div className="mt-3 flex flex-col gap-2">
-          <label className="flex flex-col gap-1 text-[10px] text-tx3">
-            {tr("显示名称")}
-            <Input value={form.name} onChange={(e) => setForm({ ...form, name: e.target.value })} placeholder="anthropic" />
-          </label>
+        <div className="mt-3 flex flex-col gap-2.5">
+          <div className="grid gap-2 sm:grid-cols-2">
+            <label className="flex flex-col gap-1 text-[10px] text-tx3">
+              {tr("显示名称")}
+              <Input value={form.name} onChange={(e) => setForm({ ...form, name: e.target.value })} placeholder="anthropic" />
+            </label>
+            <label className="flex flex-col gap-1 text-[10px] text-tx3">
+              Base URL
+              <Input
+                value={form.base_url}
+                onChange={(event) => {
+                  resetModels();
+                  setForm({ ...form, base_url: event.target.value, reasoning_efforts: [], reasoning_effort: "" });
+                }}
+                placeholder={isJudgeOnlyForm ? "https://api.typesafe.ai" : "https://api.openai.com/v1"}
+                className="font-mono"
+              />
+            </label>
+          </div>
           <div className="flex flex-col gap-1 text-[10px] text-tx3">
             {tr("协议")}
             <Segment
@@ -1214,6 +1386,7 @@ export function ProvidersTab() {
                     protocol,
                     base_url: form.base_url.trim() ? form.base_url : "https://api.typesafe.ai",
                     model: form.model.trim() ? form.model : "jev-latest",
+                    models: [form.model.trim() || "jev-latest"],
                     is_default: false,
                     is_vision: false,
                     is_utility: false,
@@ -1229,147 +1402,89 @@ export function ProvidersTab() {
               className="flex-wrap"
             />
           </div>
-          {isJudgeOnlyForm && (
-            <p className="rounded-md border border-line bg-bg/40 px-2.5 py-1.5 text-[10px] leading-relaxed text-tx3">
-              {tr("TypeSafe 仅支持作为判断模型，默认端点为 https://api.typesafe.ai，模型 ID 默认为 jev-latest。")}
-            </p>
-          )}
-          <label className="flex flex-col gap-1 text-[10px] text-tx3">
-            Base URL
-            <Input
-              value={form.base_url}
-              onChange={(event) => {
-                resetModels();
-                setForm({ ...form, base_url: event.target.value, reasoning_efforts: [], reasoning_effort: "" });
-              }}
-              placeholder={isJudgeOnlyForm ? "https://api.typesafe.ai" : undefined}
-              className="font-mono"
-            />
-          </label>
-          <div className="flex items-end gap-2">
-            <label className="flex min-w-0 flex-1 flex-col gap-1 text-[10px] text-tx3">
-              {tr("模型")}
-              <Input
-                value={form.model}
-                onChange={(event) => changeModel(event.target.value)}
-                placeholder={isJudgeOnlyForm ? "jev-latest" : tr("输入模型 ID")}
-                className="font-mono"
-                autoComplete="off"
-              />
-            </label>
-            {!isJudgeOnlyForm && (
-              <Button className="max-sm:h-9 shrink-0" onClick={() => void doFetchModels()} disabled={fetchingModels || !form.base_url.trim()}>
-                {fetchingModels ? tr("拉取中…") : tr("拉取模型")}
-              </Button>
-            )}
-          </div>
-          {!!models.length && (
-            <div className="flex min-w-0 flex-col gap-1 text-[10px] text-tx3">
-              <span>{tr("从拉取结果选择模型")}</span>
-              <Select
-                value={models.some((model) => model.id === form.model) ? form.model : ""}
-                onChange={(nextModel) => changeModel(nextModel)}
-                options={models.map((model) => {
-                  const baseLbl = model.label || model.id;
-                  const winLbl = model.context_window ? ` · ${fmtWindowShort(model.context_window)} ctx` : "";
-                  return { value: model.id, label: `${baseLbl}${winLbl}` };
-                })}
-                placeholder={tr("选择模型")}
-                ariaLabel={tr("从拉取结果选择模型")}
-                searchable
-                mono
-              />
-            </div>
-          )}
-          {(() => {
-            const draftKeys = parseApiKeyLines(form.api_key ?? "");
-            const existingCount = editing?.key_count ?? (editing?.has_api_key ? 1 : 0);
-            const maskedList = editing?.masked_api_keys ?? (editing?.masked_api_key ? [editing.masked_api_key] : []);
-            return (
-              <div className="flex flex-col gap-1">
-                <div className="flex items-center justify-between gap-2 text-[10px] text-tx3">
-                  <label htmlFor={apiKeyFieldId} className="cursor-pointer">
-                    API Key{" "}
-                    {editing && <span className="text-tx3">{tr("（留空表示不修改）")}</span>}
-                  </label>
-                  <div className="flex items-center gap-2">
-                    {draftKeys.length > 1 ? (
-                      <span className="font-mono text-accent">{tr("将写入 {0} 个 Key 轮询", draftKeys.length)}</span>
-                    ) : draftKeys.length === 1 ? (
-                      <span className="font-mono text-tx2">{tr("将写入 1 个 Key")}</span>
-                    ) : existingCount > 1 ? (
-                      <span className="font-mono text-teal">{tr("当前已保存 {0} 个 Key", existingCount)}</span>
-                    ) : null}
-                    <button
-                      type="button"
-                      onClick={() => setShowApiKeys((v) => !v)}
-                      aria-label={showApiKeys ? tr("隐藏密钥") : tr("显示密钥")}
-                      className="inline-flex items-center gap-1 rounded border border-line bg-panel2 px-1.5 py-0.5 text-[9.5px] text-tx3 hover:text-tx"
-                    >
-                      {showApiKeys ? <EyeOff size={10} /> : <Eye size={10} />}
-                      {showApiKeys ? tr("隐藏") : tr("显示")}
-                    </button>
-                  </div>
-                </div>
-                <Textarea
-                  id={apiKeyFieldId}
-                  aria-label="API Key"
-                  rows={3}
-                  spellCheck={false}
+          {isJudgeOnlyForm ? (
+            <>
+              <p className="rounded-md border border-line bg-bg/40 px-2.5 py-1.5 text-[10px] leading-relaxed text-tx3">
+                {tr("TypeSafe 仅支持作为判断模型，默认端点为 https://api.typesafe.ai，模型 ID 默认为 jev-latest。")}
+              </p>
+              <label className="flex min-w-0 flex-1 flex-col gap-1 text-[10px] text-tx3">
+                {tr("模型")}
+                <Input
+                  value={form.model}
+                  onChange={(event) => changeModel(event.target.value)}
+                  placeholder="jev-latest"
+                  className="font-mono"
                   autoComplete="off"
-                  value={form.api_key ?? ""}
-                  onChange={(event) => {
-                    resetModels();
-                    setForm({ ...form, api_key: event.target.value });
-                  }}
-                  style={
-                    !showApiKeys && (form.api_key ?? "").length > 0
-                      ? ({ WebkitTextSecurity: "disc" } as React.CSSProperties)
-                      : undefined
-                  }
-                  placeholder={
-                    editing?.has_api_key
-                      ? tr("留空保持现有密钥；填写新密钥将替换原池（每行一个，支持多 Key 轮询）")
-                      : tr("每行一个 API Key（或逗号分隔），填写多个时自动轮询并在 401/402/403/429 时故障切换")
-                  }
-                  className="min-h-[68px] resize-y font-mono text-[11px] placeholder:font-sans placeholder:text-tx3/80"
                 />
-                {editing && maskedList.length > 0 && draftKeys.length === 0 && (
-                  <div className="flex flex-wrap items-center gap-1 pt-0.5">
-                    {maskedList.slice(0, 6).map((masked, idx) => (
-                      <span
-                        key={`${masked}-${idx}`}
-                        className="rounded border border-line bg-panel2 px-1.5 py-0.5 font-mono text-[9.5px] text-tx3"
-                      >
-                        {masked}
-                      </span>
-                    ))}
-                    {existingCount > 6 && (
-                      <span className="font-mono text-[9.5px] text-tx3">
-                        +{existingCount - 6}
-                      </span>
-                    )}
-                  </div>
-                )}
-              </div>
-            );
-          })()}
-          <div className="grid grid-cols-2 gap-2 sm:grid-cols-4">
-            <label className="flex min-w-0 flex-col gap-1 text-[10px] text-tx3">
-              {tr("上下文窗口")}
+              </label>
+            </>
+          ) : (
+            <ProviderModelPicker
+              primaryModel={form.model}
+              selectedModels={form.models ?? []}
+              modelConfigs={form.model_configs ?? {}}
+              fetchedModels={models}
+              fetching={fetchingModels}
+              canFetch={Boolean(form.base_url.trim())}
+              onFetch={() => void doFetchModels()}
+              onChange={({ primaryModel, models: nextModels, modelConfigs }) => {
+                const prevPrimary = form.model.trim();
+                const cfg = modelConfigs[primaryModel];
+                if (primaryModel !== prevPrimary) {
+                  manualMaxTokens.current = false;
+                }
+                setForm((cur) => ({
+                  ...cur,
+                  model: primaryModel,
+                  models: nextModels,
+                  model_configs: modelConfigs,
+                  context_window: Number(cfg?.context_window ?? 0),
+                  ...(primaryModel !== prevPrimary && cfg?.max_output_tokens
+                    ? { max_tokens: cfg.max_output_tokens }
+                    : {}),
+                  ...(cfg?.reasoning_efforts?.length
+                    ? { reasoning_efforts: cfg.reasoning_efforts }
+                    : {}),
+                }));
+              }}
+            />
+          )}
+
+          <ProviderKeyManager
+            providerId={editing?.id}
+            availableModels={Array.from(
+              new Set([form.model.trim(), ...(form.models ?? []).map((m) => m.trim())].filter(Boolean))
+            )}
+            savedItems={editing?.key_items ?? []}
+            draftItems={draftKeys}
+            onDraftChange={setDraftKeys}
+            onSavedProviderUpdated={(updated) => {
+              if (updated) {
+                setEditing(updated);
+                setRows((prev) => prev.map((r) => (r.id === updated.id ? updated : r)));
+                useChatProviders.setState((st) => ({
+                  providers: st.providers.map((r) => (r.id === updated.id ? updated : r)),
+                  loadedAt: Date.now(),
+                }));
+              } else {
+                void load();
+              }
+            }}
+          />
+          {endpointChangedOnEdit && (
+            <label className="flex flex-col gap-1 rounded-md border border-amber/40 bg-amber/8 p-2 text-[10px] text-amber">
+              <span>{tr("已修改 Base URL 或协议类型：出于安全保护，请重新输入 API Key 以确认保存（支持每行一个）")}</span>
               <Input
-                type="text"
-                inputMode="numeric"
-                value={ctxWindowDraft}
-                onChange={(event) => {
-                  const cleaned = event.target.value.replace(/[^\d]/g, "");
-                  manualCtxWindow.current = cleaned !== "";
-                  setCtxWindowDraft(cleaned);
-                }}
-                placeholder="0 = auto"
-                className="font-mono"
+                type="password"
+                autoComplete="new-password"
+                value={form.api_key ?? ""}
+                onChange={(e) => setForm({ ...form, api_key: e.target.value })}
+                placeholder={tr("重新输入 API Key（逗号或换行分隔可填多个）")}
+                className="font-mono text-tx"
               />
             </label>
+          )}
+          <div className="grid grid-cols-1 gap-2 sm:grid-cols-3">
             <label className="flex min-w-0 flex-col gap-1 text-[10px] text-tx3">
               max_tokens
               <Input

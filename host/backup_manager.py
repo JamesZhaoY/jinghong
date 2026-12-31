@@ -471,7 +471,10 @@ def export_encrypted_backup(store: HostStateStore, *, password: str) -> dict[str
                         "protocol": full_p["protocol"],
                         "base_url": full_p["base_url"],
                         "model": full_p["model"],
+                        "models": list(full_p.get("models") or []),
+                        "model_configs": dict(full_p.get("model_configs") or {}),
                         "api_keys": list(full_p.get("api_keys") or []),
+                        "key_meta": dict(full_p.get("key_meta") or {}),
                         "extra_headers": dict(full_p.get("extra_headers") or {}),
                         "proxy_url": full_p.get("proxy_url") or "",
                         "max_tokens": int(full_p.get("max_tokens") or 0),
@@ -480,8 +483,11 @@ def export_encrypted_backup(store: HostStateStore, *, password: str) -> dict[str
                         "output_price_per_1m": float(full_p.get("output_price_per_1m") or 0.0),
                         "is_default": bool(full_p.get("is_default")),
                         "is_vision": bool(full_p.get("is_vision")),
+                        "vision_model": str(full_p.get("vision_model") or ""),
                         "is_utility": bool(full_p.get("is_utility")),
+                        "utility_model": str(full_p.get("utility_model") or ""),
                         "is_judge": bool(full_p.get("is_judge")),
+                        "judge_model": str(full_p.get("judge_model") or ""),
                         "reasoning_effort": str(full_p.get("reasoning_effort") or ""),
                         "reasoning_efforts": list(full_p.get("reasoning_efforts") or []),
                         "created_at": float(full_p.get("created_at") or 0.0),
@@ -764,6 +770,20 @@ def _replace_vault_placeholders(text: str, vault_map: dict[str, str]) -> tuple[s
     return out, changed
 
 
+def _remap_provider_ref(value: str, prov_map: dict[str, str]) -> str | None:
+    if not value or not prov_map:
+        return None
+    direct = prov_map.get(value)
+    if direct is not None:
+        return direct
+    if "::" in value:
+        base_id, sep, model = value.partition("::")
+        mapped_base = prov_map.get(base_id)
+        if mapped_base is not None:
+            return f"{mapped_base}{sep}{model}"
+    return None
+
+
 def _remap_structured_node(
     value: Any,
     *,
@@ -818,7 +838,7 @@ def _remap_structured_node(
                 elif k == "source_id":
                     mapped = src_map.get(v)
                 elif k == "provider_id":
-                    mapped = prov_map.get(v)
+                    mapped = _remap_provider_ref(v, prov_map)
                 elif k == "target_id":
                     if node_kind == "document":
                         mapped = doc_map.get(v)
@@ -940,7 +960,7 @@ def _sync_associated_references_in_conn(
     for r in run_rows:
         rid = str(r["id"])
         cur_prov = str(r["provider_id"] or "")
-        next_prov = prov_dangling.get(cur_prov, cur_prov)
+        next_prov = _remap_provider_ref(cur_prov, prov_dangling) or cur_prov
         raw_msgs = str(r["messages_json"] or "[]")
         raw_evs = str(r["events_json"] or "[]")
         msgs_changed = False
@@ -1474,6 +1494,24 @@ def import_encrypted_backup(
                     if make_judge:
                         has_judge_prov = True
                     p_created = _safe_float(p.get("created_at"), "provider.created_at", now) or now
+                    from .llm_key_pool import provider_key_id
+                    from .state_providers import normalize_provider_key_meta, normalize_provider_models
+
+                    p_primary_m, p_models_norm, p_mcfg_norm = normalize_provider_models(
+                        p_model, p.get("models"), p.get("model_configs")
+                    )
+                    p_kmeta_norm = normalize_provider_key_meta(
+                        p.get("key_meta"), valid_key_ids={provider_key_id(k) for k in keys if k}
+                    )
+                    p_vision_m = str(p.get("vision_model") or "").strip() if want_vision else ""
+                    if p_vision_m and p_vision_m not in p_models_norm:
+                        p_vision_m = ""
+                    p_util_m = str(p.get("utility_model") or "").strip() if make_util else ""
+                    if p_util_m and p_util_m not in p_models_norm:
+                        p_util_m = ""
+                    p_judge_m = str(p.get("judge_model") or "").strip() if make_judge else ""
+                    if p_judge_m and p_judge_m not in p_models_norm:
+                        p_judge_m = ""
 
                     staged_secrets.setdefault("providers", {})[target_pid] = (
                         store.encrypt_secret("\n".join(keys)) if keys else ""
@@ -1481,19 +1519,22 @@ def import_encrypted_backup(
                     stage_conn.execute(
                         """
                         INSERT INTO ai_providers (
-                            id, name, protocol, base_url, model, extra_headers_json,
-                            proxy_url, temperature, max_tokens, context_window,
+                            id, name, protocol, base_url, model, models_json, model_configs_json, key_meta_json,
+                            extra_headers_json, proxy_url, temperature, max_tokens, context_window,
                             input_price_per_1m, output_price_per_1m,
-                            is_vision, is_utility, is_judge, is_default, reasoning_effort,
-                            reasoning_efforts_json, created_at
-                        ) VALUES (?, ?, ?, ?, ?, ?, ?, 0.0, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                            is_vision, vision_model, is_utility, utility_model, is_judge, judge_model,
+                            is_default, reasoning_effort, reasoning_efforts_json, created_at
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0.0, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                         """,
                         (
                             target_pid,
                             p_name,
                             p_proto,
                             p_base,
-                            p_model,
+                            p_primary_m,
+                            json.dumps(p_models_norm, ensure_ascii=False),
+                            json.dumps(p_mcfg_norm, ensure_ascii=False),
+                            json.dumps(p_kmeta_norm, ensure_ascii=False),
                             json.dumps(ehdrs, ensure_ascii=False),
                             p_proxy,
                             resolved_max,
@@ -1501,8 +1542,11 @@ def import_encrypted_backup(
                             clean_in_p,
                             clean_out_p,
                             1 if want_vision else 0,
+                            p_vision_m,
                             make_util,
+                            p_util_m,
                             make_judge,
+                            p_judge_m,
                             make_def,
                             p_effort,
                             json.dumps(p_efforts, ensure_ascii=False),
