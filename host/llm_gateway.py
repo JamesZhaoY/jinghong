@@ -1370,6 +1370,7 @@ class UnifiedLLMGateway:
                         "base_delay": base_delay,
                     }
                     attempt_prov = {**prov, "api_key": key}
+                    self.key_pool.acquire_slot(prov, key)
                     try:
                         if protocol == "openai_chat":
                             res = await self._call_openai_chat(
@@ -1431,6 +1432,8 @@ class UnifiedLLMGateway:
                                 )
                                 continue
                         raise safe_exc from None
+                    finally:
+                        self.key_pool.release_slot(prov, key)
             assert last_exc is not None
             raise last_exc
         finally:
@@ -1528,6 +1531,7 @@ class UnifiedLLMGateway:
 
                     text_cb = _wrap_text if (can_rotate and on_text_delta) else on_text_delta
                     reason_cb = _wrap_reasoning if (can_rotate and on_reasoning_delta) else on_reasoning_delta
+                    self.key_pool.acquire_slot(prov, key)
                     try:
                         if protocol == "openai_chat":
                             res = await self._stream_openai_chat(
@@ -1591,6 +1595,8 @@ class UnifiedLLMGateway:
                                 )
                                 continue
                         raise safe_exc from None
+                    finally:
+                        self.key_pool.release_slot(prov, key)
             assert last_exc is not None
             raise last_exc
         finally:

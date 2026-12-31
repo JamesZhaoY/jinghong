@@ -17,13 +17,19 @@ def init_host_state_db(conn: sqlite3.Connection) -> None:
             protocol TEXT NOT NULL,
             base_url TEXT NOT NULL,
             model TEXT NOT NULL,
+            models_json TEXT NOT NULL DEFAULT '[]',
+            model_configs_json TEXT NOT NULL DEFAULT '{}',
+            key_meta_json TEXT NOT NULL DEFAULT '{}',
             extra_headers_json TEXT NOT NULL DEFAULT '{}',
             proxy_url TEXT NOT NULL DEFAULT '',
             temperature REAL NOT NULL DEFAULT 0.2,
             max_tokens INTEGER NOT NULL DEFAULT 8192,
             is_vision INTEGER NOT NULL DEFAULT 0,
+            vision_model TEXT NOT NULL DEFAULT '',
             is_utility INTEGER NOT NULL DEFAULT 0,
+            utility_model TEXT NOT NULL DEFAULT '',
             is_judge INTEGER NOT NULL DEFAULT 0,
+            judge_model TEXT NOT NULL DEFAULT '',
             is_default INTEGER NOT NULL DEFAULT 0,
             reasoning_effort TEXT NOT NULL DEFAULT '',
             reasoning_efforts_json TEXT NOT NULL DEFAULT '[]',
@@ -456,6 +462,18 @@ def init_host_state_db(conn: sqlite3.Connection) -> None:
         conn.execute("ALTER TABLE ai_providers ADD COLUMN reasoning_effort TEXT NOT NULL DEFAULT ''")
     if "reasoning_efforts_json" not in prov_cols:
         conn.execute("ALTER TABLE ai_providers ADD COLUMN reasoning_efforts_json TEXT NOT NULL DEFAULT '[]'")
+    if "models_json" not in prov_cols:
+        conn.execute("ALTER TABLE ai_providers ADD COLUMN models_json TEXT NOT NULL DEFAULT '[]'")
+    if "model_configs_json" not in prov_cols:
+        conn.execute("ALTER TABLE ai_providers ADD COLUMN model_configs_json TEXT NOT NULL DEFAULT '{}'")
+    if "key_meta_json" not in prov_cols:
+        conn.execute("ALTER TABLE ai_providers ADD COLUMN key_meta_json TEXT NOT NULL DEFAULT '{}'")
+    if "vision_model" not in prov_cols:
+        conn.execute("ALTER TABLE ai_providers ADD COLUMN vision_model TEXT NOT NULL DEFAULT ''")
+    if "utility_model" not in prov_cols:
+        conn.execute("ALTER TABLE ai_providers ADD COLUMN utility_model TEXT NOT NULL DEFAULT ''")
+    if "judge_model" not in prov_cols:
+        conn.execute("ALTER TABLE ai_providers ADD COLUMN judge_model TEXT NOT NULL DEFAULT ''")
     conn.execute("CREATE INDEX IF NOT EXISTS idx_audit_logs_ts ON audit_logs(ts DESC, id DESC)")
     conn.execute("CREATE INDEX IF NOT EXISTS idx_audit_logs_cat_ts ON audit_logs(category, ts DESC, id DESC)")
 

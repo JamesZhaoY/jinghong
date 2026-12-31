@@ -1,7 +1,12 @@
-import { del, get, post, put } from "@/lib/api";
-import { loadProviders, type ProviderRow } from "@/stores/providersApi";
+import { del, get, patch, post, put } from "@/lib/api";
+import {
+  loadProviders,
+  type ProviderKeyItem,
+  type ProviderModelConfig,
+  type ProviderRow,
+} from "@/stores/providersApi";
 
-export { loadProviders, type ProviderRow };
+export { loadProviders, type ProviderKeyItem, type ProviderModelConfig, type ProviderRow };
 
 export interface ProviderInput {
   id?: string;
@@ -9,15 +14,21 @@ export interface ProviderInput {
   protocol: string;
   base_url: string;
   model: string;
+  models?: string[];
+  model_configs?: Record<string, ProviderModelConfig>;
   api_key?: string;
   api_keys?: string[];
+  key_meta?: Record<string, Partial<ProviderKeyItem>>;
   max_tokens?: number;
   context_window?: number;
   input_price_per_1m?: number;
   output_price_per_1m?: number;
   is_vision?: boolean;
+  vision_model?: string;
   is_utility?: boolean;
+  utility_model?: string;
   is_judge?: boolean;
+  judge_model?: string;
   reasoning_effort?: string;
   reasoning_efforts?: string[];
   is_default?: boolean;
@@ -257,13 +268,87 @@ export function removeProvider(id: string) {
   return del<{ deleted: boolean }>(`/api/providers/${encodeURIComponent(id)}`);
 }
 
-export function setDefaultProvider(id: string) {
-  return post<{ ok: boolean }>(`/api/providers/${encodeURIComponent(id)}/default`);
+export function setDefaultProvider(id: string, model?: string) {
+  return post<{ ok: boolean }>(
+    `/api/providers/${encodeURIComponent(id)}/default`,
+    model ? { model } : {}
+  );
 }
 
-export function testProvider(id: string) {
+export function testProvider(id: string, model?: string) {
   return post<{ ok?: boolean; latency_ms?: number; model?: string; reply?: string; provider?: ProviderRow }>(
-    `/api/providers/${encodeURIComponent(id)}/test`
+    `/api/providers/${encodeURIComponent(id)}/test`,
+    model ? { model } : {}
+  );
+}
+
+export function listProviderKeys(providerId: string) {
+  return get<{
+    provider_id: string;
+    keys: ProviderKeyItem[];
+    health: { total: number; healthy: number; cooling: number };
+  }>(`/api/providers/${encodeURIComponent(providerId)}/keys`);
+}
+
+export function addProviderKeys(
+  providerId: string,
+  payload: {
+    raw_keys?: string;
+    keys?: Array<{
+      api_key: string;
+      note?: string;
+      enabled?: boolean;
+      is_primary?: boolean;
+      allowed_models?: string[];
+      max_concurrency?: number;
+      balance_note?: string;
+      spend_limit?: number;
+    }>;
+  }
+) {
+  return post<{ added: number; skipped: number; provider?: ProviderRow }>(
+    `/api/providers/${encodeURIComponent(providerId)}/keys`,
+    payload
+  );
+}
+
+export function updateProviderKey(
+  providerId: string,
+  keyId: string,
+  payload: {
+    api_key?: string;
+    note?: string;
+    enabled?: boolean;
+    is_primary?: boolean;
+    allowed_models?: string[];
+    max_concurrency?: number;
+    balance_note?: string;
+    spend_limit?: number;
+  }
+) {
+  return patch<{ key_id: string; provider?: ProviderRow }>(
+    `/api/providers/${encodeURIComponent(providerId)}/keys/${encodeURIComponent(keyId)}`,
+    payload
+  );
+}
+
+export function deleteProviderKey(providerId: string, keyId: string) {
+  return del<{ deleted: boolean; key_id: string; provider?: ProviderRow }>(
+    `/api/providers/${encodeURIComponent(providerId)}/keys/${encodeURIComponent(keyId)}`
+  );
+}
+
+export function resetProviderKeyCooldown(providerId: string, keyId: string) {
+  return post<{ ok: boolean; provider?: ProviderRow }>(
+    `/api/providers/${encodeURIComponent(providerId)}/keys/${encodeURIComponent(keyId)}/reset-cooldown`,
+    {}
+  );
+}
+
+export function testProviderKey(providerId: string, keyId: string, model?: string) {
+  return post<{ ok?: boolean; latency_ms?: number; key_id?: string; provider?: ProviderRow }>(
+    `/api/providers/${encodeURIComponent(providerId)}/keys/${encodeURIComponent(keyId)}/test`,
+    model ? { model } : {}
   );
 }
 

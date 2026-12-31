@@ -2,17 +2,37 @@
 
 from __future__ import annotations
 
+import base64
+import io
 import json
+import posixpath
 import sqlite3
 import time
 import uuid
+import zipfile
+from pathlib import Path
 from typing import Any
 from .document_parser import normalize_document_site
 from .source_params import (
+    MAX_SOURCE_CODE_BYTES,
     infer_language_from_filename,
     inspect_source_parameters,
     normalize_source_filename,
     validate_source_fields,
+)
+
+_MAX_SOURCE_IMPORT_FILES = 100
+_MAX_SOURCE_ZIP_RAW_BYTES = 8 * 1024 * 1024
+_MAX_SOURCE_ZIP_UNCOMPRESSED_BYTES = 16 * 1024 * 1024
+_ZIP_SKIP_DIR_PARTS = frozenset(
+    {"__macosx", ".git", ".svn", ".hg", "node_modules", ".venv", "venv", "__pycache__", ".idea", ".vscode"}
+)
+_IMPORT_ALLOWED_EXTS = frozenset(
+    {
+        ".py", ".sh", ".bash", ".zsh", ".js", ".mjs", ".cjs", ".jsx",
+        ".ts", ".mts", ".cts", ".tsx", ".json", ".yaml", ".yml", ".toml",
+        ".txt", ".md", ".sql", ".rb", ".go", ".rs", ".php", ".lua",
+    }
 )
 
 
@@ -238,6 +258,346 @@ class SourcesMixin:
         created = self.get_source_script(src_id)
         assert created is not None
         return created
+
+    @staticmethod
+    def _unpack_json_source_bundle(text: str) -> list[dict[str, Any]] | None:
+        """If `text` is a JSON source-export bundle (`{"sources": [...]}` or `[{"code": ...}]`), return its items."""
+        stripped = (text or "").lstrip()
+        if not stripped.startswith(("{", "[")):
+            return None
+        try:
+            parsed = json.loads(stripped)
+        except Exception:
+            return None
+        raw_list: Any = None
+        if isinstance(parsed, dict) and isinstance(parsed.get("sources"), list):
+            raw_list = parsed["sources"]
+        elif isinstance(parsed, list) and parsed and all(
+            isinstance(x, dict) and isinstance(x.get("code"), str) and (x.get("title") or x.get("filename"))
+            for x in parsed
+        ):
+            raw_list = parsed
+        if not isinstance(raw_list, list):
+            return None
+        out: list[dict[str, Any]] = []
+        for entry in raw_list:
+            if isinstance(entry, dict) and isinstance(entry.get("code"), str):
+                out.append(entry)
+        return out if out else None
+
+    @classmethod
+    def _extract_source_items_from_zip(cls, zip_b64: str) -> tuple[list[dict[str, Any]], list[dict[str, str]]]:
+        """Safely extract UTF-8 code files (or JSON source bundles) from a base64 `.zip` archive."""
+        raw_b64 = str(zip_b64 or "").strip()
+        if raw_b64.startswith("data:") and "," in raw_b64:
+            raw_b64 = raw_b64.split(",", 1)[1]
+        try:
+            archive_bytes = base64.b64decode(raw_b64, validate=True)
+        except Exception as exc:
+            raise ValueError("ZIP 压缩包 base64 解码失败") from exc
+        if len(archive_bytes) > _MAX_SOURCE_ZIP_RAW_BYTES:
+            raise ValueError("ZIP 压缩包体积超出 8MB 上限")
+
+        extracted: list[dict[str, Any]] = []
+        warnings_list: list[dict[str, str]] = []
+        total_uncompressed = 0
+        try:
+            zf_ctx = zipfile.ZipFile(io.BytesIO(archive_bytes), "r")
+        except zipfile.BadZipFile as exc:
+            raise ValueError("无效的 ZIP 压缩包文件") from exc
+
+        with zf_ctx as zf:
+            for info in zf.infolist():
+                if info.is_dir():
+                    continue
+                # Reject Unix symlinks inside zip archives.
+                if (info.external_attr >> 16) & 0o170000 == 0o120000:
+                    warnings_list.append({"filename": info.filename, "error": "已跳过符号链接"})
+                    continue
+                raw_name = info.filename.replace("\\", "/")
+                norm_path = posixpath.normpath(raw_name).lstrip("/")
+                parts = [p for p in norm_path.split("/") if p and p != "."]
+                if not parts or any(p == ".." for p in parts):
+                    warnings_list.append({"filename": info.filename, "error": "已跳过非法路径"})
+                    continue
+                if any(p.lower() in _ZIP_SKIP_DIR_PARTS for p in parts[:-1]):
+                    continue
+                base_name = parts[-1]
+                if base_name.startswith(".") or base_name.startswith("._"):
+                    continue
+                ext = Path(base_name).suffix.lower()
+                if ext not in _IMPORT_ALLOWED_EXTS:
+                    warnings_list.append({"filename": base_name, "error": f"不支持的文件类型：{ext or '无后缀'}"})
+                    continue
+                if info.file_size > MAX_SOURCE_CODE_BYTES:
+                    warnings_list.append({"filename": base_name, "error": "单文件体积超出 512KB 上限"})
+                    continue
+                total_uncompressed += int(info.file_size or 0)
+                if total_uncompressed > _MAX_SOURCE_ZIP_UNCOMPRESSED_BYTES:
+                    raise ValueError("ZIP 解压后总体积超出 16MB 上限")
+                data = zf.read(info)
+                if len(data) > MAX_SOURCE_CODE_BYTES:
+                    warnings_list.append({"filename": base_name, "error": "单文件体积超出 512KB 上限"})
+                    continue
+                if b"\x00" in data:
+                    warnings_list.append({"filename": base_name, "error": "已跳过二进制文件"})
+                    continue
+                try:
+                    text = data.decode("utf-8")
+                except UnicodeDecodeError:
+                    try:
+                        text = data.decode("utf-8-sig")
+                    except UnicodeDecodeError:
+                        warnings_list.append({"filename": base_name, "error": "非 UTF-8 文本文件，已跳过"})
+                        continue
+                if ext == ".json":
+                    bundled = cls._unpack_json_source_bundle(text)
+                    if bundled:
+                        for b_item in bundled:
+                            if len(extracted) >= _MAX_SOURCE_IMPORT_FILES:
+                                break
+                            extracted.append(b_item)
+                        continue
+                if len(extracted) >= _MAX_SOURCE_IMPORT_FILES:
+                    warnings_list.append({"filename": base_name, "error": f"单次最多导入 {_MAX_SOURCE_IMPORT_FILES} 个文件"})
+                    break
+                extracted.append({"filename": base_name, "code": text})
+        return extracted, warnings_list
+
+    def import_source_scripts(
+        self,
+        *,
+        items: list[dict[str, Any]] | None = None,
+        zip_b64: str = "",
+        default_site: str = "",
+        default_tags: list[str] | None = None,
+        default_use_proxy: bool = True,
+        default_use_mail: bool = True,
+        conflict_mode: str = "rename",
+        dry_run: bool = False,
+    ) -> dict[str, Any]:
+        """Batch-import source scripts from uploaded files, JSON bundles, or a `.zip` archive."""
+        mode = str(conflict_mode or "rename").strip().lower()
+        if mode not in ("rename", "overwrite", "skip"):
+            raise ValueError("conflict_mode 仅支持 rename / overwrite / skip")
+
+        candidates: list[dict[str, Any]] = []
+        errors: list[dict[str, str]] = []
+
+        for raw_item in items or []:
+            if not isinstance(raw_item, dict):
+                continue
+            raw_fname = str(raw_item.get("filename") or "").strip()
+            raw_code = str(raw_item.get("code") or "")
+            if raw_fname.lower().endswith(".json") and not str(raw_item.get("title") or "").strip():
+                bundled = self._unpack_json_source_bundle(raw_code)
+                if bundled:
+                    for b in bundled:
+                        if len(candidates) >= _MAX_SOURCE_IMPORT_FILES:
+                            errors.append({"filename": str(b.get("filename") or raw_fname), "error": f"单次最多导入 {_MAX_SOURCE_IMPORT_FILES} 个文件"})
+                            break
+                        candidates.append(b)
+                    continue
+            if len(candidates) >= _MAX_SOURCE_IMPORT_FILES:
+                errors.append({"filename": raw_fname or "script", "error": f"单次最多导入 {_MAX_SOURCE_IMPORT_FILES} 个文件"})
+                break
+            candidates.append(raw_item)
+
+        if str(zip_b64 or "").strip():
+            zip_items, zip_errs = self._extract_source_items_from_zip(zip_b64)
+            errors.extend(zip_errs)
+            for zi in zip_items:
+                if len(candidates) >= _MAX_SOURCE_IMPORT_FILES:
+                    errors.append({"filename": str(zi.get("filename") or "script"), "error": f"单次最多导入 {_MAX_SOURCE_IMPORT_FILES} 个文件"})
+                    break
+                candidates.append(zi)
+
+        if not candidates and not errors:
+            raise ValueError("请至少提供一个可导入的源码文件、JSON 或 ZIP 压缩包")
+
+        raw_def_site = (default_site or "").strip()
+        norm_def_site = (normalize_document_site(raw_def_site) or raw_def_site[:120]) if raw_def_site else ""
+        norm_def_tags = self._normalize_tags(default_tags)
+
+        # Snapshot existing `(site_lower, filename_lower) -> id` for conflict resolution.
+        existing_map: dict[tuple[str, str], str] = {}
+        with self._lock, self._connect() as conn:
+            for r in conn.execute("SELECT id, site, filename FROM source_scripts").fetchall():
+                existing_map[(str(r["site"] or "").strip().lower(), str(r["filename"] or "").strip().lower())] = str(r["id"])
+
+        used_keys = set(existing_map.keys())
+        preview: list[dict[str, Any]] = []
+        created: list[dict[str, Any]] = []
+        updated: list[dict[str, Any]] = []
+        skipped: list[dict[str, Any]] = []
+
+        def _make_unique_filename(site_low: str, fname: str) -> str:
+            stem = Path(fname).stem or "script"
+            suffix = Path(fname).suffix
+            for n in range(2, 500):
+                cand = f"{stem}_{n}{suffix}"
+                if (site_low, cand.lower()) not in used_keys:
+                    return cand
+            return f"{stem}_{uuid.uuid4().hex[:6]}{suffix}"
+
+        for raw in candidates:
+            raw_site = str(raw.get("site") or "").strip()
+            eff_site = (normalize_document_site(raw_site) or raw_site[:120]) if raw_site else norm_def_site
+            raw_fname = str(raw.get("filename") or "").strip()
+            raw_title = str(raw.get("title") or "").strip()
+            if not raw_title:
+                raw_title = Path(raw_fname).stem if raw_fname else "imported_script"
+            explicit_lang = str(raw.get("language") or "").strip().lower()
+            lang_val = infer_language_from_filename(raw_fname, explicit=explicit_lang)
+            fname_val = normalize_source_filename(raw_fname, language=lang_val, title=raw_title)
+            desc_val = str(raw.get("description") or "").strip()
+            code_val = str(raw.get("code") or "")
+            item_tags = self._normalize_tags([*(norm_def_tags or []), *(raw.get("tags") or [])])
+            use_proxy = default_use_proxy if raw.get("default_use_proxy") is None else bool(raw.get("default_use_proxy"))
+            use_mail = default_use_mail if raw.get("default_use_mail") is None else bool(raw.get("default_use_mail"))
+            proxy_region = str(raw.get("default_proxy_region") or "any").strip().lower() or "any"
+            mail_provider = str(raw.get("default_mail_provider") or "any").strip().lower() or "any"
+            mail_domain = str(raw.get("default_mail_domain") or "").strip().lower()
+
+            v_errs = validate_source_fields(
+                title=raw_title,
+                filename=fname_val,
+                language=lang_val,
+                description=desc_val,
+                code=code_val,
+                tags=item_tags,
+            )
+            if v_errs:
+                msg = "；".join(v_errs)
+                errors.append({"filename": fname_val or raw_fname or raw_title, "error": msg})
+                preview.append(
+                    {
+                        "title": raw_title,
+                        "filename": fname_val or raw_fname,
+                        "language": lang_val,
+                        "site": eff_site,
+                        "code_lines": len(code_val.splitlines()),
+                        "code_bytes": len(code_val.encode("utf-8")),
+                        "params_count": 0,
+                        "conflict": False,
+                        "existing_id": "",
+                        "action": "error",
+                        "error": msg,
+                    }
+                )
+                continue
+
+            key = (eff_site.lower(), fname_val.lower())
+            existing_id = existing_map.get(key, "")
+            has_conflict = bool(existing_id) or (key in used_keys)
+            final_fname = fname_val
+            action = "create"
+            if has_conflict:
+                if mode == "skip":
+                    action = "skip"
+                elif mode == "overwrite" and existing_id:
+                    action = "overwrite"
+                else:
+                    final_fname = _make_unique_filename(eff_site.lower(), fname_val)
+                    action = "rename"
+
+            schema = inspect_source_parameters(code_val, language=lang_val)
+            preview_row = {
+                "title": raw_title,
+                "filename": final_fname,
+                "original_filename": fname_val,
+                "language": lang_val,
+                "site": eff_site,
+                "description": desc_val,
+                "tags": item_tags,
+                "code_lines": len(code_val.splitlines()),
+                "code_bytes": len(code_val.encode("utf-8")),
+                "params_count": len(schema.get("params") or []),
+                "conflict": has_conflict,
+                "existing_id": existing_id,
+                "action": action,
+                "error": "",
+            }
+            preview.append(preview_row)
+
+            if dry_run:
+                if action in ("create", "rename"):
+                    used_keys.add((eff_site.lower(), final_fname.lower()))
+                continue
+
+            if action == "skip":
+                skipped.append({"filename": fname_val, "site": eff_site, "existing_id": existing_id, "reason": "exists"})
+                continue
+
+            if action == "overwrite" and existing_id:
+                upd = self.update_source_script(
+                    existing_id,
+                    {
+                        "site": eff_site,
+                        "title": raw_title,
+                        "filename": fname_val,
+                        "language": lang_val,
+                        "description": desc_val,
+                        "code": code_val,
+                        "tags": item_tags,
+                        "default_use_proxy": use_proxy,
+                        "default_proxy_region": proxy_region,
+                        "default_use_mail": use_mail,
+                        "default_mail_provider": mail_provider,
+                        "default_mail_domain": mail_domain,
+                    },
+                )
+                if upd:
+                    updated.append(upd)
+                continue
+
+            try:
+                rec = self.create_source_script(
+                    site=eff_site,
+                    title=raw_title,
+                    filename=final_fname,
+                    language=lang_val,
+                    description=desc_val,
+                    code=code_val,
+                    tags=item_tags,
+                    default_use_proxy=use_proxy,
+                    default_proxy_region=proxy_region,
+                    default_use_mail=use_mail,
+                    default_mail_provider=mail_provider,
+                    default_mail_domain=mail_domain,
+                )
+                created.append(rec)
+                used_keys.add((eff_site.lower(), final_fname.lower()))
+                existing_map[(eff_site.lower(), final_fname.lower())] = str(rec["id"])
+            except ValueError as exc:
+                errors.append({"filename": final_fname, "error": str(exc)})
+
+        if not dry_run and (created or updated):
+            self.log_audit(
+                "source",
+                "import",
+                {
+                    "created": len(created),
+                    "updated": len(updated),
+                    "skipped": len(skipped),
+                    "errors": len(errors),
+                    "conflict_mode": mode,
+                },
+            )
+
+        return {
+            "ok": True,
+            "dry_run": bool(dry_run),
+            "created_count": len(created),
+            "updated_count": len(updated),
+            "skipped_count": len(skipped),
+            "error_count": len(errors),
+            "created": created,
+            "updated": updated,
+            "skipped": skipped,
+            "errors": errors,
+            "preview": preview,
+        }
 
     def get_source_script(self, source_id: str) -> dict[str, Any] | None:
         with self._lock, self._connect() as conn:

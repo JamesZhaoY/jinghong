@@ -1,5 +1,10 @@
 import { create } from "zustand";
-import { filterChatProviders, loadProviders, type ProviderRow } from "./providersApi";
+import {
+  filterChatProviders,
+  loadProviders,
+  resolveProviderOption,
+  type ProviderRow,
+} from "./providersApi";
 
 const PROVIDER_KEY = "jh.chat.provider";
 const EFFORT_KEY = "jh.chat.reasoning_effort";
@@ -45,7 +50,8 @@ export function resolveEffectiveEffort(
   effortByProvider: Record<string, string>,
 ): string {
   if (!provider?.id) return "";
-  const raw = String(effortByProvider[provider.id] ?? "").trim().toLowerCase();
+  const selKey = String(provider.selection_id || provider.id);
+  const raw = String(effortByProvider[selKey] ?? effortByProvider[provider.id] ?? "").trim().toLowerCase();
   const options = Array.isArray(provider.reasoning_efforts) ? provider.reasoning_efforts : [];
   if (options.length > 0) {
     return options.includes(raw) ? raw : "";
@@ -116,13 +122,8 @@ export const useChatProviders = create<ChatProviders>((set, get) => ({
 }));
 
 export function useSelectedProvider(id?: string) {
-  return useChatProviders(({ providers, preferred }) => {
-    const chatProviders = filterChatProviders(providers);
-    return (
-      chatProviders.find((provider) => provider.id === id)
-      ?? chatProviders.find((provider) => provider.id === preferred)
-      ?? chatProviders.find((provider) => provider.is_default)
-      ?? chatProviders[0]
-    );
-  });
+  const providers = useChatProviders((s) => s.providers);
+  const preferred = useChatProviders((s) => s.preferred);
+  const chatProviders = filterChatProviders(providers);
+  return resolveProviderOption(chatProviders, id || preferred);
 }

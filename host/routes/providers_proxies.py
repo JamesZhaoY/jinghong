@@ -15,11 +15,16 @@ from ..state_db import parse_api_keys
 
 from ..api_models import (
     ProviderPayload,
+    ProviderDefaultPayload,
+    ProviderTestPayload,
+    ProviderKeysAddPayload,
+    ProviderKeyPatchPayload,
     ProviderFetchModelsPayload,
     ProxyImportPayload,
     ProxyClearPayload,
     ProxyAllocatePayload,
 )
+from ..state_providers import PROVIDER_MODEL_SEP, build_provider_key_items
 
 # Hot updates run the app from an overlay code root (`JINGHONG_CODE_ROOT`, exported by
 # run-service.sh). Static assets must follow that root too, otherwise the Python side comes
@@ -33,14 +38,22 @@ def build_providers_proxies_router(ctx: AppContext) -> APIRouter:
     docker_mgr = ctx.docker_mgr
     llm_gw = ctx.llm_gw
 
+    def _attach_live_key_state(item: dict[str, Any], raw_keys: list[str]) -> dict[str, Any]:
+        pid = str(item.get("id") or "")
+        kmeta = item.get("key_meta") if isinstance(item.get("key_meta"), dict) else {}
+        statuses = llm_gw.key_pool.key_statuses(pid, raw_keys) if raw_keys else {}
+        item["key_items"] = build_provider_key_items(raw_keys, kmeta, pool_statuses=statuses)
+        if len(raw_keys) > 0:
+            item["key_pool_health"] = llm_gw.key_pool.pool_health(pid, raw_keys, key_meta=kmeta)
+        return item
+
     # --- Custom AI Providers ---
     @router.get("/api/providers")
     async def list_providers() -> dict[str, Any]:
         items = store.list_providers(include_key_list=True)
         for item in items:
             keys = item.pop("_keys_internal", [])
-            if len(keys) > 1:
-                item["key_pool_health"] = llm_gw.key_pool.pool_health(str(item.get("id") or ""), keys)
+            _attach_live_key_state(item, keys)
         return {"providers": items}
 
     @router.post("/api/providers")
@@ -52,8 +65,11 @@ def build_providers_proxies_router(ctx: AppContext) -> APIRouter:
                 protocol=payload.protocol,
                 base_url=payload.base_url,
                 model=payload.model,
+                models=payload.models,
+                model_configs=payload.model_configs,
                 api_key=payload.api_key,
                 api_keys=payload.api_keys,
+                key_meta=payload.key_meta,
                 extra_headers=payload.extra_headers,
                 proxy_url=payload.proxy_url,
                 max_tokens=payload.max_tokens,
@@ -62,8 +78,11 @@ def build_providers_proxies_router(ctx: AppContext) -> APIRouter:
                 output_price_per_1m=payload.output_price_per_1m,
                 is_default=payload.is_default,
                 is_vision=payload.is_vision,
+                vision_model=payload.vision_model,
                 is_utility=payload.is_utility,
+                utility_model=payload.utility_model,
                 is_judge=payload.is_judge,
+                judge_model=payload.judge_model,
                 reasoning_effort=payload.reasoning_effort,
                 reasoning_efforts=payload.reasoning_efforts,
             )
@@ -71,6 +90,11 @@ def build_providers_proxies_router(ctx: AppContext) -> APIRouter:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
         if parse_api_keys([*(payload.api_keys or []), payload.api_key]):
             llm_gw.key_pool.clear_provider(str(item.get("id") or ""))
+        try:
+            _, raw_keys = store.list_provider_keys(str(item.get("id") or ""))
+            _attach_live_key_state(item, raw_keys)
+        except Exception:
+            pass
         return {"provider": item}
 
     @router.post("/api/providers/fetch-models")
@@ -79,6 +103,7 @@ def build_providers_proxies_router(ctx: AppContext) -> APIRouter:
         using_draft = bool(draft_keys)
         resolved_keys = list(draft_keys)
         resolved_key = resolved_keys[0] if resolved_keys else ""
+        resolved_key_meta: dict[str, Any] = {}
         effective_proxy = (payload.proxy_url or "").strip()
         effective_headers = dict(payload.extra_headers or {})
         if not using_draft and payload.id:
@@ -99,6 +124,7 @@ def build_providers_proxies_router(ctx: AppContext) -> APIRouter:
                     )
                 resolved_key = str(saved.get("api_key") or "")
                 resolved_keys = list(saved.get("api_keys") or [])
+                resolved_key_meta = dict(saved.get("key_meta") or {})
                 effective_proxy = saved_proxy
                 effective_headers = saved_headers
         try:
@@ -109,6 +135,7 @@ def build_providers_proxies_router(ctx: AppContext) -> APIRouter:
                     "base_url": payload.base_url,
                     "api_key": resolved_key,
                     "api_keys": resolved_keys,
+                    "key_meta": resolved_key_meta,
                     "extra_headers": effective_headers,
                     "proxy_url": effective_proxy,
                 },
@@ -120,8 +147,10 @@ def build_providers_proxies_router(ctx: AppContext) -> APIRouter:
             raise HTTPException(status_code=502, detail=safe_detail) from exc
 
     @router.post("/api/providers/{provider_id}/test")
-    async def test_provider(provider_id: str) -> dict[str, Any]:
-        prov = store.get_provider(provider_id, include_secret=True)
+    async def test_provider(provider_id: str, payload: ProviderTestPayload | None = None) -> dict[str, Any]:
+        req_model = str(payload.model or "").strip() if payload else ""
+        ref = f"{provider_id}{PROVIDER_MODEL_SEP}{req_model}" if req_model else provider_id
+        prov = store.get_provider(ref, include_secret=True)
         if not prov:
             raise HTTPException(status_code=404, detail="Provider not found")
         try:
@@ -141,22 +170,134 @@ def build_providers_proxies_router(ctx: AppContext) -> APIRouter:
                 matched_m = next((m for m in catalog if m.get("id") == target_mid), None)
                 if matched_m and int(matched_m.get("context_window") or 0) >= 1024:
                     store.update_provider_context_window(
-                        provider_id, int(matched_m["context_window"]), only_if_unset=True
+                        str(prov["id"]),
+                        int(matched_m["context_window"]),
+                        model=target_mid,
+                        only_if_unset=True,
                     )
             except Exception:
                 pass
-        updated_prov = store.get_provider(provider_id, include_secret=False)
+        updated_prov = store.get_provider(str(prov["id"]), include_secret=False)
+        if updated_prov:
+            try:
+                _, raw_keys = store.list_provider_keys(str(prov["id"]))
+                _attach_live_key_state(updated_prov, raw_keys)
+            except Exception:
+                pass
         return {**res, "provider": updated_prov}
 
     @router.post("/api/providers/{provider_id}/default")
-    async def set_default_provider(provider_id: str) -> dict[str, Any]:
+    async def set_default_provider(provider_id: str, payload: ProviderDefaultPayload | None = None) -> dict[str, Any]:
         try:
-            ok = store.set_default_provider(provider_id)
+            ok = store.set_default_provider(provider_id, model=(payload.model if payload else ""))
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
         if not ok:
             raise HTTPException(status_code=404, detail="Provider not found")
         return {"ok": True}
+
+    @router.get("/api/providers/{provider_id}/keys")
+    async def list_provider_keys(provider_id: str) -> dict[str, Any]:
+        try:
+            items, raw_keys = store.list_provider_keys(provider_id)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        prov = store.get_provider(provider_id, include_secret=False) or {}
+        kmeta = prov.get("key_meta") if isinstance(prov.get("key_meta"), dict) else {}
+        statuses = llm_gw.key_pool.key_statuses(str(prov.get("id") or provider_id), raw_keys)
+        enriched = build_provider_key_items(raw_keys, kmeta, pool_statuses=statuses)
+        return {
+            "provider_id": str(prov.get("id") or provider_id),
+            "keys": enriched,
+            "health": llm_gw.key_pool.pool_health(str(prov.get("id") or provider_id), raw_keys, key_meta=kmeta),
+        }
+
+    @router.post("/api/providers/{provider_id}/keys")
+    async def add_provider_keys(provider_id: str, payload: ProviderKeysAddPayload) -> dict[str, Any]:
+        try:
+            res = store.add_provider_keys(
+                provider_id,
+                entries=[k.model_dump() for k in payload.keys],
+                raw_keys=payload.raw_keys,
+            )
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        prov = res.get("provider")
+        if isinstance(prov, dict):
+            _, raw_keys = store.list_provider_keys(str(prov["id"]))
+            _attach_live_key_state(prov, raw_keys)
+        return res
+
+    @router.patch("/api/providers/{provider_id}/keys/{key_id}")
+    async def update_provider_key(
+        provider_id: str, key_id: str, payload: ProviderKeyPatchPayload
+    ) -> dict[str, Any]:
+        patch_dict = payload.model_dump(exclude_unset=True)
+        try:
+            res = store.update_provider_key(provider_id, key_id, patch_dict)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        if patch_dict.get("api_key"):
+            llm_gw.key_pool.reset_key_cooldown(provider_id, key_id)
+        prov = res.get("provider")
+        if isinstance(prov, dict):
+            _, raw_keys = store.list_provider_keys(str(prov["id"]))
+            _attach_live_key_state(prov, raw_keys)
+        return res
+
+    @router.delete("/api/providers/{provider_id}/keys/{key_id}")
+    async def delete_provider_key(provider_id: str, key_id: str) -> dict[str, Any]:
+        try:
+            res = store.delete_provider_key(provider_id, key_id)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        llm_gw.key_pool.reset_key_cooldown(provider_id, key_id)
+        prov = res.get("provider")
+        if isinstance(prov, dict):
+            _, raw_keys = store.list_provider_keys(str(prov["id"]))
+            _attach_live_key_state(prov, raw_keys)
+        return res
+
+    @router.post("/api/providers/{provider_id}/keys/{key_id}/reset-cooldown")
+    async def reset_provider_key_cooldown(provider_id: str, key_id: str) -> dict[str, Any]:
+        llm_gw.key_pool.reset_key_cooldown(provider_id, key_id)
+        prov = store.get_provider(provider_id, include_secret=False)
+        if prov:
+            _, raw_keys = store.list_provider_keys(str(prov["id"]))
+            _attach_live_key_state(prov, raw_keys)
+        return {"ok": True, "provider": prov}
+
+    @router.post("/api/providers/{provider_id}/keys/{key_id}/test")
+    async def test_provider_single_key(
+        provider_id: str, key_id: str, payload: ProviderTestPayload | None = None
+    ) -> dict[str, Any]:
+        req_model = str(payload.model or "").strip() if payload else ""
+        try:
+            scoped = store.get_provider_for_single_key(provider_id, key_id, model=req_model)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        if not scoped:
+            raise HTTPException(status_code=404, detail="Provider not found")
+        single_key = str(scoped.get("api_key") or "")
+        try:
+            res = await llm_gw.test_provider(scoped)
+            llm_gw.key_pool.mark_success(scoped, single_key, mutate_pool=True)
+        except Exception as exc:
+            safe_detail = scrub_judge_text(
+                str(exc),
+                [single_key],
+                proxy_url=str(scoped.get("proxy_url") or ""),
+            )
+            raise HTTPException(status_code=502, detail=safe_detail) from exc
+        prov = store.get_provider(str(scoped["id"]), include_secret=False)
+        if prov:
+            _, raw_keys = store.list_provider_keys(str(scoped["id"]))
+            _attach_live_key_state(prov, raw_keys)
+        return {**res, "key_id": key_id, "provider": prov}
 
     @router.delete("/api/providers/{provider_id}")
     async def remove_provider(provider_id: str) -> dict[str, Any]:

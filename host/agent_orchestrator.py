@@ -2706,7 +2706,7 @@ class AgentOrchestrator(BrowserPreviewMixin, CaptchaMixin, SubagentMixin, Watchd
             if run.task and not run.task.done():
                 raise RuntimeError("该会话正在执行中，请等待当前步骤完成或先点击停止。")
             should_resume_checkpoint = run.status in ("stopped", "error", "validation_failed")
-            run.provider_id = provider["id"]
+            run.provider_id = str(provider.get("selection_id") or provider["id"])
             run.stop_requested = False
             run.stop_emitted = False
             run.status = "running"
@@ -2728,7 +2728,7 @@ class AgentOrchestrator(BrowserPreviewMixin, CaptchaMixin, SubagentMixin, Watchd
             run = ActiveRunState(
                 run_id=rid,
                 title=initial_title,
-                provider_id=provider["id"],
+                provider_id=str(provider.get("selection_id") or provider["id"]),
                 status="running",
                 folder_id=str(saved.get("folder_id") or "") if saved else (folder_id or "").strip(),
                 messages=saved["messages"] if saved else [],

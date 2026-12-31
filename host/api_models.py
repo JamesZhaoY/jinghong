@@ -14,8 +14,11 @@ class ProviderPayload(BaseModel):
     protocol: str  # openai_chat | openai_responses | anthropic_messages | gemini_native | typesafe_systemone
     base_url: str
     model: str
+    models: list[str] | None = None
+    model_configs: dict[str, dict[str, Any]] | None = None
     api_key: str = ""
     api_keys: list[str] = Field(default_factory=list)
+    key_meta: dict[str, dict[str, Any]] | None = None
     extra_headers: dict[str, str] = Field(default_factory=dict)
     proxy_url: str = ""
     # 0 = 未指定：编辑同一模型时保留原配置，否则使用默认值。
@@ -25,10 +28,48 @@ class ProviderPayload(BaseModel):
     output_price_per_1m: float = Field(default=0.0, ge=0.0, allow_inf_nan=False)
     is_default: bool = False
     is_vision: bool = False
+    vision_model: str | None = None
     is_utility: bool | None = None
+    utility_model: str | None = None
     is_judge: bool | None = None
+    judge_model: str | None = None
     reasoning_effort: str = ""
     reasoning_efforts: list[str] = Field(default_factory=list)
+
+
+class ProviderDefaultPayload(BaseModel):
+    model: str = ""
+
+
+class ProviderTestPayload(BaseModel):
+    model: str = ""
+
+
+class ProviderKeyEntryInput(BaseModel):
+    api_key: str
+    note: str = ""
+    enabled: bool = True
+    is_primary: bool = False
+    allowed_models: list[str] = Field(default_factory=list)
+    max_concurrency: int = Field(default=0, ge=0, le=1000)
+    balance_note: str = ""
+    spend_limit: float = Field(default=0.0, ge=0.0, allow_inf_nan=False)
+
+
+class ProviderKeysAddPayload(BaseModel):
+    raw_keys: str = ""
+    keys: list[ProviderKeyEntryInput] = Field(default_factory=list)
+
+
+class ProviderKeyPatchPayload(BaseModel):
+    api_key: str | None = None
+    note: str | None = None
+    enabled: bool | None = None
+    is_primary: bool | None = None
+    allowed_models: list[str] | None = None
+    max_concurrency: int | None = Field(default=None, ge=0, le=1000)
+    balance_note: str | None = None
+    spend_limit: float | None = Field(default=None, ge=0.0, allow_inf_nan=False)
 
 class ProviderFetchModelsPayload(BaseModel):
     id: str = ""
@@ -371,6 +412,32 @@ class SourceScriptPayload(BaseModel):
     default_mail_provider: str = "any"
     default_mail_domain: str = ""
     source_run_id: str = ""
+
+
+class SourceImportItemPayload(BaseModel):
+    site: str = ""
+    title: str = ""
+    filename: str = ""
+    language: str = ""
+    description: str = ""
+    code: str = ""
+    tags: list[str] = Field(default_factory=list)
+    default_use_proxy: bool | None = None
+    default_proxy_region: str = ""
+    default_use_mail: bool | None = None
+    default_mail_provider: str = ""
+    default_mail_domain: str = ""
+
+
+class SourceImportPayload(BaseModel):
+    items: list[SourceImportItemPayload] = Field(default_factory=list)
+    zip_b64: str = ""
+    default_site: str = ""
+    default_tags: list[str] = Field(default_factory=list)
+    default_use_proxy: bool = True
+    default_use_mail: bool = True
+    conflict_mode: Literal["rename", "overwrite", "skip"] = "rename"
+    dry_run: bool = False
 
 class SourceScriptPatchPayload(BaseModel):
     site: str | None = None

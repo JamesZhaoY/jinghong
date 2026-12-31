@@ -47,6 +47,7 @@ from .feishu_app import (
     validate_feishu_receive_id,
 )
 from .llm_gateway import normalize_reasoning_efforts
+from .llm_key_pool import provider_key_id
 from .notifications import (
     DEFAULT_NOTIFICATION_CHANNEL,
     DEFAULT_NOTIFICATION_EVENTS,
@@ -62,6 +63,192 @@ from .notifications import (
 from .yescaptcha import DEFAULT_API_BASE as YESCAPTCHA_DEFAULT_API_BASE, normalize_api_base as normalize_yescaptcha_api_base
 
 MAX_PROXY_DIRECT_DOMAINS = 64
+PROVIDER_MODEL_SEP = "::"
+MAX_PROVIDER_MODELS = 100
+MAX_KEY_NOTE_CHARS = 80
+MAX_KEY_BALANCE_NOTE_CHARS = 48
+
+
+def split_provider_model_ref(provider_ref: str) -> tuple[str, str]:
+    """Split a composite `provider_id::model_id` selection into `(provider_id, model_override)`."""
+    raw = str(provider_ref or "").strip()
+    if not raw:
+        return "", ""
+    if PROVIDER_MODEL_SEP in raw:
+        pid, model = raw.split(PROVIDER_MODEL_SEP, 1)
+        return pid.strip(), model.strip()
+    return raw, ""
+
+
+def normalize_provider_models(
+    primary_model: str,
+    models: Any = None,
+    model_configs: Any = None,
+) -> tuple[str, list[str], dict[str, dict[str, Any]]]:
+    """Normalize a provider's enabled model list and per-model config map.
+
+    Guarantees `primary_model` is included first (or promoted from `models[0]` when omitted),
+    deduplicates up to `MAX_PROVIDER_MODELS`, and sanitizes per-model metadata.
+    """
+    clean_primary = str(primary_model or "").strip()
+    ordered: list[str] = []
+    seen: set[str] = set()
+
+    def _push(raw_mid: Any) -> None:
+        mid = str(raw_mid or "").strip()
+        if not mid or mid in seen or len(ordered) >= MAX_PROVIDER_MODELS:
+            return
+        seen.add(mid)
+        ordered.append(mid)
+
+    if isinstance(models, (list, tuple)):
+        for item in models:
+            if isinstance(item, dict):
+                _push(item.get("id") or item.get("model"))
+            else:
+                _push(item)
+
+    if clean_primary:
+        if clean_primary not in seen:
+            ordered.insert(0, clean_primary)
+            seen.add(clean_primary)
+            if len(ordered) > MAX_PROVIDER_MODELS:
+                ordered = ordered[:MAX_PROVIDER_MODELS]
+                seen = set(ordered)
+    elif ordered:
+        clean_primary = ordered[0]
+
+    raw_cfg = model_configs if isinstance(model_configs, dict) else {}
+    clean_cfg: dict[str, dict[str, Any]] = {}
+    for mid in ordered:
+        entry = raw_cfg.get(mid)
+        if not isinstance(entry, dict):
+            continue
+        item_cfg: dict[str, Any] = {}
+        lbl = str(entry.get("label") or "").strip()[:160]
+        if lbl and lbl != mid:
+            item_cfg["label"] = lbl
+        try:
+            ctx = int(entry.get("context_window") or 0)
+            if ctx > 0:
+                item_cfg["context_window"] = min(ctx, 10_000_000)
+        except (TypeError, ValueError):
+            pass
+        try:
+            mot = int(entry.get("max_output_tokens") or entry.get("max_tokens") or 0)
+            if mot > 0:
+                item_cfg["max_output_tokens"] = min(mot, 1_000_000)
+        except (TypeError, ValueError):
+            pass
+        try:
+            efforts = normalize_reasoning_efforts(entry.get("reasoning_efforts") or [])
+            if efforts:
+                item_cfg["reasoning_efforts"] = efforts
+        except (TypeError, ValueError):
+            pass
+        for price_key in ("input_price_per_1m", "output_price_per_1m"):
+            try:
+                pv = float(entry.get(price_key)) if entry.get(price_key) is not None else -1.0
+                if math.isfinite(pv) and pv >= 0.0:
+                    item_cfg[price_key] = min(round(pv, 6), 10_000.0)
+            except (TypeError, ValueError):
+                pass
+        if entry.get("free") is True:
+            item_cfg["free"] = True
+        if item_cfg:
+            clean_cfg[mid] = item_cfg
+    return clean_primary, ordered, clean_cfg
+
+
+def normalize_provider_key_meta(
+    raw_meta: Any,
+    *,
+    valid_key_ids: set[str] | None = None,
+) -> dict[str, dict[str, Any]]:
+    """Sanitize non-secret per-key metadata keyed by deterministic `key_<hex>` IDs."""
+    if not isinstance(raw_meta, dict):
+        return {}
+    out: dict[str, dict[str, Any]] = {}
+    primary_seen = False
+    for raw_kid, raw_entry in raw_meta.items():
+        kid = str(raw_kid or "").strip()
+        if not kid or not isinstance(raw_entry, dict):
+            continue
+        if valid_key_ids is not None and kid not in valid_key_ids:
+            continue
+        enabled = True if raw_entry.get("enabled") is None else bool(raw_entry.get("enabled"))
+        is_primary = bool(raw_entry.get("is_primary", False)) and not primary_seen
+        if is_primary:
+            primary_seen = True
+        note = str(raw_entry.get("note") or "").strip()[:MAX_KEY_NOTE_CHARS]
+        bal = str(raw_entry.get("balance_note") or "").strip()[:MAX_KEY_BALANCE_NOTE_CHARS]
+        allowed_raw = raw_entry.get("allowed_models")
+        allowed_models: list[str] = []
+        if isinstance(allowed_raw, (list, tuple)):
+            seen_m: set[str] = set()
+            for m in allowed_raw:
+                ms = str(m or "").strip()
+                if ms and ms not in seen_m:
+                    seen_m.add(ms)
+                    allowed_models.append(ms)
+        try:
+            max_conc = max(0, min(int(raw_entry.get("max_concurrency") or 0), 1000))
+        except (TypeError, ValueError):
+            max_conc = 0
+        try:
+            spend_lim = float(raw_entry.get("spend_limit") or 0.0)
+            spend_lim = min(round(spend_lim, 4), 1_000_000.0) if (math.isfinite(spend_lim) and spend_lim > 0) else 0.0
+        except (TypeError, ValueError):
+            spend_lim = 0.0
+        out[kid] = {
+            "id": kid,
+            "note": note,
+            "enabled": enabled,
+            "is_primary": is_primary,
+            "allowed_models": allowed_models,
+            "max_concurrency": max_conc,
+            "balance_note": bal,
+            "spend_limit": spend_lim,
+        }
+    return out
+
+
+def build_provider_key_items(
+    keys: list[str],
+    key_meta: dict[str, dict[str, Any]],
+    *,
+    pool_statuses: dict[str, dict[str, Any]] | None = None,
+) -> list[dict[str, Any]]:
+    """Build non-secret visual key rows combining masked keys, stored metadata, and live pool statuses."""
+    statuses = pool_statuses if isinstance(pool_statuses, dict) else {}
+    items: list[dict[str, Any]] = []
+    for idx, raw_k in enumerate(keys):
+        kid = provider_key_id(raw_k)
+        if not kid:
+            continue
+        meta = key_meta.get(kid) if isinstance(key_meta.get(kid), dict) else {}
+        st = statuses.get(kid) if isinstance(statuses.get(kid), dict) else {}
+        items.append(
+            {
+                "id": kid,
+                "index": idx,
+                "masked": mask_secret(raw_k),
+                "note": str(meta.get("note") or ""),
+                "enabled": True if meta.get("enabled") is None else bool(meta.get("enabled")),
+                "is_primary": bool(meta.get("is_primary", False)),
+                "allowed_models": list(meta.get("allowed_models") or []),
+                "max_concurrency": int(meta.get("max_concurrency") or 0),
+                "balance_note": str(meta.get("balance_note") or ""),
+                "spend_limit": float(meta.get("spend_limit") or 0.0),
+                "cooling_sec": int(st.get("cooling_sec") or 0),
+                "is_hard_failed": bool(st.get("is_hard_failed", False)),
+                "last_error": str(st.get("last_error") or ""),
+                "success_count": int(st.get("success_count") or 0),
+                "fail_count": int(st.get("fail_count") or 0),
+                "in_flight": int(st.get("in_flight") or 0),
+            }
+        )
+    return items
 _PROXY_DIRECT_DOMAIN_RE = re.compile(
     r"^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+$"
 )
@@ -178,21 +365,159 @@ def normalize_proxy_direct_domains(raw: Any) -> list[str]:
 
 
 class ProvidersMixin:
-    def set_default_provider(self, provider_id: str) -> bool:
+    def _hydrate_provider_row(
+        self,
+        row: Any,
+        *,
+        secrets_map: dict[str, Any],
+        model_override: str = "",
+        include_secret: bool = False,
+        include_key_list: bool = False,
+    ) -> dict[str, Any]:
+        item = dict(row)
+        item.pop("temperature", None)
+        item["is_default"] = bool(item["is_default"])
+        item["is_vision"] = bool(item.get("is_vision", 0))
+        item["is_utility"] = bool(item.get("is_utility", 0))
+        item["is_judge"] = bool(item.get("is_judge", 0))
+        item["vision_model"] = str(item.get("vision_model") or "").strip()
+        item["utility_model"] = str(item.get("utility_model") or "").strip()
+        item["judge_model"] = str(item.get("judge_model") or "").strip()
+        item["extra_headers"] = json.loads(item.pop("extra_headers_json", "{}") or "{}")
+        try:
+            base_efforts = normalize_reasoning_efforts(
+                json.loads(item.pop("reasoning_efforts_json", "[]") or "[]")
+            )
+        except (TypeError, ValueError):
+            base_efforts = []
+        raw_models_val = item.pop("models_json", "[]")
+        raw_mcfg_val = item.pop("model_configs_json", "{}")
+        raw_kmeta_val = item.pop("key_meta_json", "{}")
+        try:
+            parsed_models = json.loads(raw_models_val or "[]")
+        except (TypeError, ValueError):
+            parsed_models = []
+        try:
+            parsed_mcfg = json.loads(raw_mcfg_val or "{}")
+        except (TypeError, ValueError):
+            parsed_mcfg = {}
+        try:
+            parsed_kmeta = json.loads(raw_kmeta_val or "{}")
+        except (TypeError, ValueError):
+            parsed_kmeta = {}
+
+        primary_model, enabled_models, model_configs = normalize_provider_models(
+            str(item.get("model") or ""),
+            parsed_models,
+            parsed_mcfg,
+        )
+        item["default_model"] = primary_model
+        item["models"] = enabled_models
+        item["model_configs"] = model_configs
+
+        # Apply optional `provider_id::model_id` selection cleanly while preserving the shared provider `id`.
+        eff_model = primary_model
+        clean_override = str(model_override or "").strip()
+        if clean_override and (clean_override == primary_model or clean_override in enabled_models):
+            eff_model = clean_override
+        item["model"] = eff_model
+        item["selection_id"] = f"{item['id']}{PROVIDER_MODEL_SEP}{eff_model}" if clean_override else str(item["id"])
+
+        per_mcfg = model_configs.get(eff_model) if isinstance(model_configs.get(eff_model), dict) else {}
+        eff_explicit_ctx = int(per_mcfg.get("context_window") or 0) or (
+            int(item.get("context_window") or 0) if eff_model == primary_model else 0
+        )
+        res_win, res_est = resolve_context_window(eff_model, eff_explicit_ctx)
+        item["context_window"] = eff_explicit_ctx
+        item["resolved_context_window"] = res_win
+        item["context_window_estimated"] = res_est
+        if int(per_mcfg.get("max_output_tokens") or 0) > 0:
+            item["max_tokens"] = int(per_mcfg["max_output_tokens"])
+        if per_mcfg.get("reasoning_efforts"):
+            item["reasoning_efforts"] = list(per_mcfg["reasoning_efforts"])
+        else:
+            item["reasoning_efforts"] = base_efforts if eff_model == primary_model else []
+        if "input_price_per_1m" in per_mcfg:
+            item["input_price_per_1m"] = float(per_mcfg["input_price_per_1m"])
+        if "output_price_per_1m" in per_mcfg:
+            item["output_price_per_1m"] = float(per_mcfg["output_price_per_1m"])
+
+        keys = self._decrypt_provider_keys(secrets_map.get(item["id"], ""))
+        valid_kids = {provider_key_id(k) for k in keys if k}
+        key_meta = normalize_provider_key_meta(parsed_kmeta, valid_key_ids=valid_kids)
+        key_items = build_provider_key_items(keys, key_meta)
+        enabled_key_count = sum(1 for ki in key_items if ki["enabled"])
+
+        item["has_api_key"] = bool(keys)
+        item["key_count"] = len(keys)
+        item["enabled_key_count"] = enabled_key_count
+        item["key_meta"] = key_meta
+        item["key_items"] = key_items
+        item["masked_api_keys"] = [mask_secret(k) for k in keys[:10]]
+        item["masked_api_key"] = (
+            f"{mask_secret(keys[0])} ({len(keys)} keys)"
+            if len(keys) > 1
+            else (mask_secret(keys[0]) if keys else "")
+        )
+        if include_secret:
+            item["api_key"] = keys[0] if keys else ""
+            item["api_keys"] = keys
+        if include_key_list:
+            item["_keys_internal"] = keys
+        return item
+
+    def set_default_provider(self, provider_id: str, *, model: str = "") -> bool:
         from .judge_client import is_judge_only_protocol
 
+        base_pid, ref_model = split_provider_model_ref(provider_id)
+        target_model = (model or ref_model).strip()
         with self._lock, self._connect() as conn:
             conn.execute("BEGIN IMMEDIATE")
-            row = conn.execute("SELECT protocol FROM ai_providers WHERE id = ?", (provider_id,)).fetchone()
+            row = conn.execute(
+                "SELECT protocol, model, context_window, models_json, model_configs_json FROM ai_providers WHERE id = ?",
+                (base_pid,),
+            ).fetchone()
             if row is None:
                 return False
             if is_judge_only_protocol(row["protocol"]):
                 raise ValueError("TypeSafe System One 仅支持作为判断模型，不能设为默认主模型。")
             conn.execute(
                 "UPDATE ai_providers SET is_default = (id = ?) WHERE is_default = 1 OR id = ?",
-                (provider_id, provider_id),
+                (base_pid, base_pid),
             )
-        self.log_audit("ai_provider", "set_default", {"provider_id": provider_id})
+            if target_model:
+                try:
+                    cur_models = json.loads(row["models_json"] or "[]")
+                except (TypeError, ValueError):
+                    cur_models = []
+                try:
+                    cur_mcfg = json.loads(row["model_configs_json"] or "{}")
+                except (TypeError, ValueError):
+                    cur_mcfg = {}
+                cur_primary = str(row["model"] or "").strip()
+                legacy_ctx = int(row["context_window"] or 0)
+                if cur_primary and legacy_ctx > 0:
+                    cur_primary_cfg = cur_mcfg.get(cur_primary)
+                    if not isinstance(cur_primary_cfg, dict) or int(cur_primary_cfg.get("context_window") or 0) <= 0:
+                        cur_mcfg.setdefault(cur_primary, {})["context_window"] = legacy_ctx
+                merged_models = list(cur_models) if isinstance(cur_models, list) else []
+                if cur_primary and cur_primary not in merged_models:
+                    merged_models.insert(0, cur_primary)
+                new_primary, norm_models, norm_mcfg = normalize_provider_models(
+                    target_model, merged_models, cur_mcfg
+                )
+                next_primary_ctx = int((norm_mcfg.get(new_primary) or {}).get("context_window") or 0)
+                conn.execute(
+                    "UPDATE ai_providers SET model = ?, context_window = ?, models_json = ?, model_configs_json = ? WHERE id = ?",
+                    (
+                        new_primary,
+                        next_primary_ctx,
+                        json.dumps(norm_models, ensure_ascii=False),
+                        json.dumps(norm_mcfg, ensure_ascii=False),
+                        base_pid,
+                    ),
+                )
+        self.log_audit("ai_provider", "set_default", {"provider_id": base_pid, "model": target_model})
         return True
 
     def _decrypt_provider_keys(self, raw_stored: Any) -> list[str]:
@@ -247,22 +572,56 @@ class ProvidersMixin:
         return pairs
 
     def update_provider_context_window(
-        self, provider_id: str, context_window: int, *, only_if_unset: bool = True
+        self, provider_id: str, context_window: int, *, model: str = "", only_if_unset: bool = True
     ) -> bool:
         clean_ctx = self._clean_nonneg_int(context_window, cap=10_000_000)
         if clean_ctx < 1024:
             return False
+        base_pid, ref_model = split_provider_model_ref(provider_id)
         with self._lock, self._connect() as conn:
-            if only_if_unset:
-                cur = conn.execute(
-                    "UPDATE ai_providers SET context_window = ? WHERE id = ? AND COALESCE(context_window, 0) <= 0",
-                    (clean_ctx, provider_id),
-                )
-            else:
-                cur = conn.execute(
-                    "UPDATE ai_providers SET context_window = ? WHERE id = ?",
-                    (clean_ctx, provider_id),
-                )
+            row = conn.execute(
+                "SELECT model, context_window, models_json, model_configs_json FROM ai_providers WHERE id = ?",
+                (base_pid,),
+            ).fetchone()
+            if not row:
+                return False
+            cur_primary = str(row["model"] or "").strip()
+            target_model = (model or ref_model or cur_primary).strip()
+            if not target_model:
+                return False
+            try:
+                cur_models = json.loads(row["models_json"] or "[]")
+            except (TypeError, ValueError):
+                cur_models = []
+            try:
+                cur_mcfg = json.loads(row["model_configs_json"] or "{}")
+            except (TypeError, ValueError):
+                cur_mcfg = {}
+            if not isinstance(cur_mcfg, dict):
+                cur_mcfg = {}
+            existing_per_model = int((cur_mcfg.get(target_model) or {}).get("context_window") or 0)
+            existing_eff = existing_per_model or (
+                int(row["context_window"] or 0) if target_model == cur_primary else 0
+            )
+            if only_if_unset and existing_eff > 0:
+                return False
+            entry = dict(cur_mcfg.get(target_model) or {})
+            entry["context_window"] = clean_ctx
+            cur_mcfg[target_model] = entry
+            merged_models = list(cur_models) if isinstance(cur_models, list) else []
+            if target_model not in merged_models:
+                merged_models.append(target_model)
+            _, norm_models, norm_mcfg = normalize_provider_models(cur_primary, merged_models, cur_mcfg)
+            next_primary_ctx = int((norm_mcfg.get(cur_primary) or {}).get("context_window") or 0)
+            cur = conn.execute(
+                "UPDATE ai_providers SET context_window = ?, models_json = ?, model_configs_json = ? WHERE id = ?",
+                (
+                    next_primary_ctx,
+                    json.dumps(norm_models, ensure_ascii=False),
+                    json.dumps(norm_mcfg, ensure_ascii=False),
+                    base_pid,
+                ),
+            )
             return cur.rowcount > 0
 
     def count_providers(self) -> int:
@@ -271,47 +630,19 @@ class ProvidersMixin:
             return int(row[0]) if row else 0
 
     def list_providers(self, *, include_key_list: bool = False) -> list[dict[str, Any]]:
-        secrets = self._read_secrets().get("providers", {})
+        secrets_map = self._read_secrets().get("providers", {})
         with self._lock, self._connect() as conn:
             rows = conn.execute("SELECT * FROM ai_providers ORDER BY is_default DESC, created_at ASC").fetchall()
-        result = []
-        for r in rows:
-            item = dict(r)
-            item.pop("temperature", None)
-            item["is_default"] = bool(item["is_default"])
-            item["is_vision"] = bool(item.get("is_vision", 0))
-            item["is_utility"] = bool(item.get("is_utility", 0))
-            item["is_judge"] = bool(item.get("is_judge", 0))
-            res_win, res_est = resolve_context_window(
-                str(item.get("model") or ""), int(item.get("context_window") or 0)
-            )
-            item["resolved_context_window"] = res_win
-            item["context_window_estimated"] = res_est
-            item["extra_headers"] = json.loads(item.pop("extra_headers_json", "{}") or "{}")
-            try:
-                item["reasoning_efforts"] = normalize_reasoning_efforts(
-                    json.loads(item.pop("reasoning_efforts_json", "[]") or "[]")
-                )
-            except (TypeError, ValueError):
-                item["reasoning_efforts"] = []
-            keys = self._decrypt_provider_keys(secrets.get(item["id"], ""))
-            item["has_api_key"] = bool(keys)
-            item["key_count"] = len(keys)
-            item["masked_api_keys"] = [mask_secret(k) for k in keys[:10]]
-            item["masked_api_key"] = (
-                f"{mask_secret(keys[0])} ({len(keys)} keys)"
-                if len(keys) > 1
-                else (mask_secret(keys[0]) if keys else "")
-            )
-            if include_key_list:
-                item["_keys_internal"] = keys
-            result.append(item)
-        return result
+        return [
+            self._hydrate_provider_row(r, secrets_map=secrets_map, include_key_list=include_key_list)
+            for r in rows
+        ]
 
     def get_provider(self, provider_id: str = "", *, include_secret: bool = False) -> dict[str, Any] | None:
+        base_pid, model_override = split_provider_model_ref(provider_id)
         with self._lock, self._connect() as conn:
-            if provider_id:
-                row = conn.execute("SELECT * FROM ai_providers WHERE id = ?", (provider_id,)).fetchone()
+            if base_pid:
+                row = conn.execute("SELECT * FROM ai_providers WHERE id = ?", (base_pid,)).fetchone()
             else:
                 row = conn.execute(
                     "SELECT * FROM ai_providers WHERE LOWER(protocol) != 'typesafe_systemone' "
@@ -319,56 +650,36 @@ class ProvidersMixin:
                 ).fetchone()
         if not row:
             return None
-        item = dict(row)
-        item.pop("temperature", None)
-        item["is_default"] = bool(item["is_default"])
-        item["is_vision"] = bool(item.get("is_vision", 0))
-        item["is_utility"] = bool(item.get("is_utility", 0))
-        item["is_judge"] = bool(item.get("is_judge", 0))
-        res_win, res_est = resolve_context_window(
-            str(item.get("model") or ""), int(item.get("context_window") or 0)
+        secrets_map = self._read_secrets().get("providers", {})
+        return self._hydrate_provider_row(
+            row,
+            secrets_map=secrets_map,
+            model_override=model_override,
+            include_secret=include_secret,
         )
-        item["resolved_context_window"] = res_win
-        item["context_window_estimated"] = res_est
-        item["extra_headers"] = json.loads(item.pop("extra_headers_json", "{}") or "{}")
-        try:
-            item["reasoning_efforts"] = normalize_reasoning_efforts(
-                json.loads(item.pop("reasoning_efforts_json", "[]") or "[]")
-            )
-        except (TypeError, ValueError):
-            item["reasoning_efforts"] = []
-        keys = self._decrypt_provider_keys(self._read_secrets().get("providers", {}).get(item["id"], ""))
-        item["has_api_key"] = bool(keys)
-        item["key_count"] = len(keys)
-        item["masked_api_keys"] = [mask_secret(k) for k in keys[:10]]
-        item["masked_api_key"] = (
-            f"{mask_secret(keys[0])} ({len(keys)} keys)"
-            if len(keys) > 1
-            else (mask_secret(keys[0]) if keys else "")
-        )
-        if include_secret:
-            item["api_key"] = keys[0] if keys else ""
-            item["api_keys"] = keys
-        return item
 
     def get_vision_provider(self, *, include_secret: bool = True) -> dict[str, Any] | None:
         """Return the designated auxiliary vision provider, or None when the operator has not set one."""
         with self._lock, self._connect() as conn:
             row = conn.execute(
-                "SELECT id FROM ai_providers WHERE is_vision = 1 ORDER BY created_at ASC LIMIT 1"
+                "SELECT id, vision_model FROM ai_providers WHERE is_vision = 1 ORDER BY created_at ASC LIMIT 1"
             ).fetchone()
         if not row:
             return None
-        return self.get_provider(str(row["id"]), include_secret=include_secret)
+        vm = str(row["vision_model"] or "").strip()
+        ref = f"{row['id']}{PROVIDER_MODEL_SEP}{vm}" if vm else str(row["id"])
+        return self.get_provider(ref, include_secret=include_secret)
 
     def get_utility_provider(self, *, include_secret: bool = True) -> dict[str, Any] | None:
         """Return the designated lightweight utility provider (used for context compaction & summaries)."""
         with self._lock, self._connect() as conn:
             rows = conn.execute(
-                "SELECT id FROM ai_providers WHERE is_utility = 1 ORDER BY created_at ASC"
+                "SELECT id, utility_model FROM ai_providers WHERE is_utility = 1 ORDER BY created_at ASC"
             ).fetchall()
         for row in rows:
-            prov = self.get_provider(str(row["id"]), include_secret=include_secret)
+            um = str(row["utility_model"] or "").strip()
+            ref = f"{row['id']}{PROVIDER_MODEL_SEP}{um}" if um else str(row["id"])
+            prov = self.get_provider(ref, include_secret=include_secret)
             if prov and prov.get("has_api_key"):
                 return prov
         return None
@@ -377,13 +688,250 @@ class ProvidersMixin:
         """Return the designated decision/judge model provider (e.g. Jev / TypeSafe System One)."""
         with self._lock, self._connect() as conn:
             rows = conn.execute(
-                "SELECT id FROM ai_providers WHERE is_judge = 1 ORDER BY created_at ASC"
+                "SELECT id, judge_model FROM ai_providers WHERE is_judge = 1 ORDER BY created_at ASC"
             ).fetchall()
         for row in rows:
-            prov = self.get_provider(str(row["id"]), include_secret=include_secret)
+            jm = str(row["judge_model"] or "").strip()
+            ref = f"{row['id']}{PROVIDER_MODEL_SEP}{jm}" if jm else str(row["id"])
+            prov = self.get_provider(ref, include_secret=include_secret)
             if prov and prov.get("has_api_key"):
                 return prov
         return None
+
+    def list_provider_keys(self, provider_id: str) -> tuple[list[dict[str, Any]], list[str]]:
+        """Return `(non_secret_key_items, raw_keys)` for a single provider."""
+        base_pid, _ = split_provider_model_ref(provider_id)
+        with self._lock, self._connect() as conn:
+            row = conn.execute("SELECT key_meta_json FROM ai_providers WHERE id = ?", (base_pid,)).fetchone()
+        if not row:
+            raise KeyError(f"供应商不存在：{base_pid}")
+        keys = self._decrypt_provider_keys(self._read_secrets().get("providers", {}).get(base_pid, ""))
+        try:
+            raw_meta = json.loads(row["key_meta_json"] or "{}")
+        except (TypeError, ValueError):
+            raw_meta = {}
+        key_meta = normalize_provider_key_meta(raw_meta, valid_key_ids={provider_key_id(k) for k in keys if k})
+        return build_provider_key_items(keys, key_meta), keys
+
+    def add_provider_keys(
+        self,
+        provider_id: str,
+        *,
+        entries: list[dict[str, Any]] | None = None,
+        raw_keys: str = "",
+    ) -> dict[str, Any]:
+        """Append one or more API keys (with optional per-key metadata) to an existing provider."""
+        from .state_common import validate_provider_api_keys
+
+        base_pid, _ = split_provider_model_ref(provider_id)
+        incoming: list[tuple[str, dict[str, Any]]] = []
+        for item in entries or []:
+            if not isinstance(item, dict):
+                continue
+            parsed = parse_api_keys(item.get("api_key") or "")
+            for k in parsed:
+                incoming.append((k, item))
+        if raw_keys.strip():
+            for k in parse_api_keys(raw_keys):
+                incoming.append((k, {}))
+        if not incoming:
+            raise ValueError("请至少填写一个有效 API Key")
+        validate_provider_api_keys([k for k, _ in incoming])
+
+        with self._lock:
+            with self._connect() as conn:
+                row = conn.execute("SELECT key_meta_json FROM ai_providers WHERE id = ?", (base_pid,)).fetchone()
+                if not row:
+                    raise KeyError(f"供应商不存在：{base_pid}")
+                try:
+                    cur_meta = json.loads(row["key_meta_json"] or "{}")
+                except (TypeError, ValueError):
+                    cur_meta = {}
+            secrets = self._read_secrets()
+            existing_keys = self._decrypt_provider_keys(secrets.get("providers", {}).get(base_pid, ""))
+            existing_set = set(existing_keys)
+            merged_keys = list(existing_keys)
+            added = 0
+            skipped = 0
+            next_meta = dict(cur_meta) if isinstance(cur_meta, dict) else {}
+            for raw_k, meta_in in incoming:
+                kid = provider_key_id(raw_k)
+                if raw_k in existing_set:
+                    skipped += 1
+                    continue
+                existing_set.add(raw_k)
+                merged_keys.append(raw_k)
+                added += 1
+                if meta_in:
+                    if meta_in.get("is_primary"):
+                        for ex_m in next_meta.values():
+                            if isinstance(ex_m, dict):
+                                ex_m["is_primary"] = False
+                    next_meta[kid] = {
+                        "id": kid,
+                        "note": str(meta_in.get("note") or "").strip()[:MAX_KEY_NOTE_CHARS],
+                        "enabled": True if meta_in.get("enabled") is None else bool(meta_in.get("enabled")),
+                        "is_primary": bool(meta_in.get("is_primary", False)),
+                        "allowed_models": list(meta_in.get("allowed_models") or []),
+                        "max_concurrency": int(meta_in.get("max_concurrency") or 0),
+                        "balance_note": str(meta_in.get("balance_note") or "").strip()[:MAX_KEY_BALANCE_NOTE_CHARS],
+                        "spend_limit": float(meta_in.get("spend_limit") or 0.0),
+                    }
+            validate_provider_api_keys(merged_keys)
+            norm_meta = normalize_provider_key_meta(
+                next_meta, valid_key_ids={provider_key_id(k) for k in merged_keys if k}
+            )
+            secrets.setdefault("providers", {})[base_pid] = self.encrypt_secret("\n".join(merged_keys))
+            self._write_secrets(secrets)
+            with self._connect() as conn:
+                conn.execute(
+                    "UPDATE ai_providers SET key_meta_json = ? WHERE id = ?",
+                    (json.dumps(norm_meta, ensure_ascii=False), base_pid),
+                )
+        self.log_audit("ai_provider", "add_keys", {"provider_id": base_pid, "added": added, "skipped": skipped})
+        return {
+            "added": added,
+            "skipped": skipped,
+            "provider": self.get_provider(base_pid, include_secret=False),
+        }
+
+    def update_provider_key(self, provider_id: str, key_id: str, patch: dict[str, Any]) -> dict[str, Any]:
+        """Update per-key metadata (note, enabled, is_primary, allowed_models, concurrency, balance, spend) or rotate key secret."""
+        from .state_common import validate_provider_api_keys
+
+        base_pid, _ = split_provider_model_ref(provider_id)
+        target_kid = str(key_id or "").strip()
+        with self._lock:
+            with self._connect() as conn:
+                row = conn.execute("SELECT key_meta_json FROM ai_providers WHERE id = ?", (base_pid,)).fetchone()
+                if not row:
+                    raise KeyError(f"供应商不存在：{base_pid}")
+                try:
+                    cur_meta = json.loads(row["key_meta_json"] or "{}")
+                except (TypeError, ValueError):
+                    cur_meta = {}
+            secrets = self._read_secrets()
+            keys = self._decrypt_provider_keys(secrets.get("providers", {}).get(base_pid, ""))
+            idx = next((i for i, k in enumerate(keys) if provider_key_id(k) == target_kid), -1)
+            if idx < 0:
+                raise KeyError(f"密钥不存在：{target_kid}")
+
+            next_meta = dict(cur_meta) if isinstance(cur_meta, dict) else {}
+            cur_entry = dict(next_meta.get(target_kid) or {"id": target_kid, "enabled": True})
+            active_kid = target_kid
+
+            new_raw_key = str(patch.get("api_key") or "").strip()
+            if new_raw_key:
+                parsed_new = validate_provider_api_keys(parse_api_keys(new_raw_key))
+                if len(parsed_new) != 1:
+                    raise ValueError("单条编辑仅支持替换为 1 个 API Key")
+                replacement = parsed_new[0]
+                if replacement != keys[idx]:
+                    if replacement in keys:
+                        raise ValueError("该 API Key 已存在于当前供应商密钥池中")
+                    keys[idx] = replacement
+                    active_kid = provider_key_id(replacement)
+                    next_meta.pop(target_kid, None)
+                    cur_entry["id"] = active_kid
+                    secrets.setdefault("providers", {})[base_pid] = self.encrypt_secret("\n".join(keys))
+                    self._write_secrets(secrets)
+
+            if "note" in patch and patch["note"] is not None:
+                cur_entry["note"] = str(patch["note"]).strip()[:MAX_KEY_NOTE_CHARS]
+            if "enabled" in patch and patch["enabled"] is not None:
+                cur_entry["enabled"] = bool(patch["enabled"])
+            if "is_primary" in patch and patch["is_primary"] is not None:
+                want_primary = bool(patch["is_primary"])
+                if want_primary:
+                    for ex_k, ex_m in next_meta.items():
+                        if isinstance(ex_m, dict):
+                            ex_m["is_primary"] = False
+                cur_entry["is_primary"] = want_primary
+            if "allowed_models" in patch and patch["allowed_models"] is not None:
+                cur_entry["allowed_models"] = [
+                    str(m).strip() for m in (patch["allowed_models"] or []) if str(m).strip()
+                ]
+            if "max_concurrency" in patch and patch["max_concurrency"] is not None:
+                cur_entry["max_concurrency"] = max(0, min(int(patch["max_concurrency"]), 1000))
+            if "balance_note" in patch and patch["balance_note"] is not None:
+                cur_entry["balance_note"] = str(patch["balance_note"]).strip()[:MAX_KEY_BALANCE_NOTE_CHARS]
+            if "spend_limit" in patch and patch["spend_limit"] is not None:
+                val = float(patch["spend_limit"])
+                cur_entry["spend_limit"] = min(round(val, 4), 1_000_000.0) if (math.isfinite(val) and val > 0) else 0.0
+
+            next_meta[active_kid] = cur_entry
+            norm_meta = normalize_provider_key_meta(
+                next_meta, valid_key_ids={provider_key_id(k) for k in keys if k}
+            )
+            with self._connect() as conn:
+                conn.execute(
+                    "UPDATE ai_providers SET key_meta_json = ? WHERE id = ?",
+                    (json.dumps(norm_meta, ensure_ascii=False), base_pid),
+                )
+        self.log_audit("ai_provider", "update_key", {"provider_id": base_pid, "key_id": active_kid})
+        return {
+            "key_id": active_kid,
+            "provider": self.get_provider(base_pid, include_secret=False),
+        }
+
+    def delete_provider_key(self, provider_id: str, key_id: str) -> dict[str, Any]:
+        """Remove a single API key and its metadata from a provider."""
+        base_pid, _ = split_provider_model_ref(provider_id)
+        target_kid = str(key_id or "").strip()
+        with self._lock:
+            with self._connect() as conn:
+                row = conn.execute("SELECT key_meta_json FROM ai_providers WHERE id = ?", (base_pid,)).fetchone()
+                if not row:
+                    raise KeyError(f"供应商不存在：{base_pid}")
+                try:
+                    cur_meta = json.loads(row["key_meta_json"] or "{}")
+                except (TypeError, ValueError):
+                    cur_meta = {}
+            secrets = self._read_secrets()
+            keys = self._decrypt_provider_keys(secrets.get("providers", {}).get(base_pid, ""))
+            remaining = [k for k in keys if provider_key_id(k) != target_kid]
+            if len(remaining) == len(keys):
+                raise KeyError(f"密钥不存在：{target_kid}")
+            next_meta = dict(cur_meta) if isinstance(cur_meta, dict) else {}
+            next_meta.pop(target_kid, None)
+            norm_meta = normalize_provider_key_meta(
+                next_meta, valid_key_ids={provider_key_id(k) for k in remaining if k}
+            )
+            secrets.setdefault("providers", {})[base_pid] = (
+                self.encrypt_secret("\n".join(remaining)) if remaining else ""
+            )
+            self._write_secrets(secrets)
+            with self._connect() as conn:
+                conn.execute(
+                    "UPDATE ai_providers SET key_meta_json = ? WHERE id = ?",
+                    (json.dumps(norm_meta, ensure_ascii=False), base_pid),
+                )
+        self.log_audit("ai_provider", "delete_key", {"provider_id": base_pid, "key_id": target_kid})
+        return {
+            "deleted": True,
+            "key_id": target_kid,
+            "provider": self.get_provider(base_pid, include_secret=False),
+        }
+
+    def get_provider_for_single_key(
+        self, provider_id: str, key_id: str, *, model: str = ""
+    ) -> dict[str, Any] | None:
+        """Return a provider dict restricted strictly to one specific stored key for connectivity testing."""
+        base_pid, ref_model = split_provider_model_ref(provider_id)
+        eff_ref = f"{base_pid}{PROVIDER_MODEL_SEP}{(model or ref_model).strip()}" if (model or ref_model).strip() else base_pid
+        prov = self.get_provider(eff_ref, include_secret=True)
+        if not prov:
+            return None
+        target_kid = str(key_id or "").strip()
+        matched_key = next((k for k in (prov.get("api_keys") or []) if provider_key_id(k) == target_kid), "")
+        if not matched_key:
+            raise KeyError(f"密钥不存在：{target_kid}")
+        return {
+            **prov,
+            "api_key": matched_key,
+            "api_keys": [matched_key],
+            "key_meta": {},
+        }
 
     def delete_provider(self, provider_id: str) -> bool:
         with self._lock:

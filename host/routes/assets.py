@@ -28,6 +28,7 @@ from ..api_models import (
     ProposalApprovePayload,
     ProposalRejectPayload,
     SourceScriptPayload,
+    SourceImportPayload,
     SourceScriptPatchPayload,
     SourceInspectPayload,
     SourceRunPayload,
@@ -370,6 +371,22 @@ def build_assets_router(ctx: AppContext) -> APIRouter:
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
         return {"source": src}
+
+    @router.post("/api/sources/import")
+    async def sources_import(payload: SourceImportPayload) -> dict[str, Any]:
+        try:
+            return store.import_source_scripts(
+                items=[item.model_dump() for item in payload.items],
+                zip_b64=payload.zip_b64,
+                default_site=payload.default_site,
+                default_tags=payload.default_tags,
+                default_use_proxy=payload.default_use_proxy,
+                default_use_mail=payload.default_use_mail,
+                conflict_mode=payload.conflict_mode,
+                dry_run=payload.dry_run,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     @router.post("/api/sources/inspect-params")
     async def sources_inspect_params(payload: SourceInspectPayload) -> dict[str, Any]:

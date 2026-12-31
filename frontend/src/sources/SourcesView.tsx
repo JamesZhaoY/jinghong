@@ -30,6 +30,7 @@ import {
   Square,
   Terminal,
   Trash2,
+  Upload,
 } from "lucide-react";
 import { ApiError, del, get, listOf, patch, post } from "@/lib/api";
 import { events } from "@/lib/ws";
@@ -49,6 +50,7 @@ import { Button, EmptyState, IconButton, Input, Pill, Select, Switch, Textarea }
 import { Dialog, useConfirm } from "@/components/ui/Dialog";
 import { cn } from "@/components/ui/cn";
 import { useTopbarSlot } from "@/shell/topbarSlot";
+import { SourceImportDialog } from "./SourceImportDialog";
 
 const CodeBlock = lazy(() => import("@/chat/CodeBlock"));
 
@@ -533,8 +535,9 @@ export function SourcesView() {
   const [pinnedBottom, setPinnedBottom] = useState(true);
   const [copiedCode, setCopiedCode] = useState(false);
 
-  // Create / Edit modal state
+  // Create / Edit / Import modal state
   const [editor, setEditor] = useState<EditorState | null>(null);
+  const [importOpen, setImportOpen] = useState(false);
   const [saving, setSaving] = useState(false);
   const [editorSchema, setEditorSchema] = useState<SourceParamsSchema | null>(null);
 
@@ -1587,6 +1590,10 @@ export function SourcesView() {
         <IconButton label={tr("刷新源码列表")} size="sm" onClick={() => void loadList()}>
           <RefreshCw size={13} strokeWidth={1.7} />
         </IconButton>
+        <Button size="sm" onClick={() => setImportOpen(true)}>
+          <Upload size={13} strokeWidth={1.8} />
+          {tr("导入源码")}
+        </Button>
         <Button size="sm" variant="primary" onClick={openNewSource}>
           <FilePlus2 size={13} strokeWidth={1.8} />
           {tr("新建源码")}
@@ -1665,10 +1672,16 @@ export function SourcesView() {
                 desc={scheduledOnly ? tr("点击任意脚本右上角的「定时」即可配置自动周期执行。") : tr("可点击右上角「新建源码」，或在对话中明确要求 AI 将完整脚本交付到源码管理。")}
               >
                 {!scheduledOnly && (
-                  <Button size="sm" variant="primary" onClick={() => setEditor(emptyEditor())}>
-                    <FilePlus2 size={12} />
-                    {tr("新建源码")}
-                  </Button>
+                  <div className="flex flex-wrap items-center justify-center gap-1.5">
+                    <Button size="sm" onClick={() => setImportOpen(true)}>
+                      <Upload size={12} />
+                      {tr("导入源码")}
+                    </Button>
+                    <Button size="sm" variant="primary" onClick={() => setEditor(emptyEditor())}>
+                      <FilePlus2 size={12} />
+                      {tr("新建源码")}
+                    </Button>
+                  </div>
                 )}
               </EmptyState>
             )}
@@ -2787,6 +2800,23 @@ export function SourcesView() {
           </div>
         </div>
       </Dialog>
+
+      <SourceImportDialog
+        open={importOpen}
+        defaultSite={siteFilter}
+        onClose={() => setImportOpen(false)}
+        onImported={(firstId) => {
+          if (firstId) pendingSelectRef.current = firstId;
+          void loadList().then((nextSel) => {
+            if (firstId && nextSel !== firstId && (siteFilter || query.trim())) {
+              pendingSelectRef.current = firstId;
+              listReqSeq.current += 1;
+              setSiteFilter("");
+              setQuery("");
+            }
+          });
+        }}
+      />
 
       {confirmNode}
     </div>
