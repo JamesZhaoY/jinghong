@@ -11,7 +11,14 @@ from fastapi import APIRouter, Header, HTTPException, Request, Response
 from fastapi.responses import JSONResponse
 
 from ..app_updater import read_app_version
-from ..auth import AuthManager, FAILURE_DELAY, auth_disabled, client_key, request_ip
+from ..auth import (
+    AccountAlreadyExistsError,
+    AuthManager,
+    FAILURE_DELAY,
+    auth_disabled,
+    client_key,
+    request_ip,
+)
 from ..backup_manager import BackupRestoreError, export_encrypted_backup, import_encrypted_backup
 from ..changelog import read_changelog
 from ..notifications import NotificationError
@@ -31,6 +38,7 @@ from ..api_models import (
     SetupPayload,
     PasswordChangePayload,
     SessionRevokePayload,
+    ResourceReclaimPayload,
 )
 
 # Hot updates run the app from an overlay code root (`JINGHONG_CODE_ROOT`, exported by
@@ -56,12 +64,16 @@ def build_auth_system_router(ctx: AppContext) -> APIRouter:
     camoucat_provisioner = ctx.camoucat_provisioner
     chrome_provisioner = ctx.chrome_provisioner
     app_updater = ctx.app_updater
+    resource_monitor = getattr(ctx, "resource_monitor", None)
     auth = ctx.auth
 
     # --- Authentication (session cookie issued by /api/auth/login) ---
     def _secure(request: Request) -> bool:
+        peer = (request.client.host if request.client else "") or "unknown"
         return AuthManager.is_secure_request(
-            request.url.scheme, request.headers.get("x-forwarded-proto", "")
+            request.url.scheme,
+            request.headers.get("x-forwarded-proto", ""),
+            peer=peer,
         )
 
     def _set_session_cookie(response: Response, sid: str, remember: bool, secure: bool) -> None:
@@ -84,10 +96,14 @@ def build_auth_system_router(ctx: AppContext) -> APIRouter:
 
     @router.post("/api/auth/setup")
     async def auth_setup(payload: SetupPayload, request: Request) -> dict[str, Any]:
-        if auth.has_account():
-            raise HTTPException(status_code=409, detail="管理员账号已存在")
         try:
-            auth.set_account(payload.username, payload.password)
+            auth.authorize_setup_request(request, provided_token=payload.setup_token)
+            await asyncio.to_thread(auth.setup_account_once, payload.username, payload.password)
+        except AccountAlreadyExistsError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        except PermissionError as exc:
+            status = 429 if "次数过多" in str(exc) else 403
+            raise HTTPException(status_code=status, detail=str(exc)) from exc
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
         sid = auth.create_session(ua=request.headers.get("user-agent", ""), ip=request_ip(request))
@@ -235,8 +251,70 @@ def build_auth_system_router(ctx: AppContext) -> APIRouter:
                     + int(bool(rea_st.get("update_available")))
                 ),
             },
+            "resources": resource_monitor.summary() if resource_monitor is not None else None,
             "settings": local_st["settings"],
         }
+
+    @router.get("/api/health")
+    async def health(refresh: bool = False) -> dict[str, Any]:
+        try:
+            docker_st = await docker_mgr.health(max_age=0.0 if refresh else 2.0)
+        except TypeError:
+            docker_st = await docker_mgr.health()
+        db_metrics = await asyncio.to_thread(store.get_db_metrics)
+        res_summary: dict[str, Any] | None = None
+        if resource_monitor is not None:
+            if refresh or float(resource_monitor.last_report().get("checked_at") or 0.0) <= 0.0:
+                await resource_monitor.inspect(
+                    trigger="health_refresh" if refresh else "health",
+                    write_audit=bool(refresh),
+                )
+            res_summary = resource_monitor.summary()
+        docker_online = bool(docker_st.get("online"))
+        sandbox_ok = bool(docker_st.get("sandbox_reachable"))
+        res_status = str((res_summary or {}).get("status") or "healthy")
+        if not docker_online or not sandbox_ok or res_status == "degraded":
+            overall = "degraded"
+        elif res_status == "warning":
+            overall = "warning"
+        else:
+            overall = "ok"
+        return {
+            "status": overall,
+            "workbench": "jinghong",
+            "version": read_app_version(),
+            "docker": {
+                "online": docker_online,
+                "sandbox_reachable": sandbox_ok,
+                "active_slots": int(docker_st.get("active_slots") or 0),
+                "http_clients": docker_st.get("http_clients") or {},
+            },
+            "db": db_metrics,
+            "resources": res_summary,
+        }
+
+    @router.get("/api/system/resources/leaks")
+    async def system_resource_leaks(refresh: bool = False) -> dict[str, Any]:
+        if resource_monitor is None:
+            raise HTTPException(status_code=503, detail="资源巡检服务尚未初始化")
+        if refresh or float(resource_monitor.last_report().get("checked_at") or 0.0) <= 0.0:
+            return await resource_monitor.inspect(trigger="manual", write_audit=True)
+        return resource_monitor.last_report()
+
+    @router.post("/api/system/resources/reclaim")
+    async def system_resource_reclaim(payload: ResourceReclaimPayload) -> dict[str, Any]:
+        if resource_monitor is None:
+            raise HTTPException(status_code=503, detail="资源巡检服务尚未初始化")
+        try:
+            return await resource_monitor.reclaim(
+                targets=payload.targets,
+                dry_run=payload.dry_run,
+                preview_id=payload.preview_id,
+            )
+        except LookupError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     @router.get("/api/system/diagnostics/summary")
     async def system_diagnostics_summary(days: int = 7) -> dict[str, Any]:

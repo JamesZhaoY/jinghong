@@ -94,6 +94,12 @@ services:
       - ./data:/app/data:rw
     environment:
       WORKBENCH_IN_DOCKER: "1"
+      WORKBENCH_ENV: "${WORKBENCH_ENV:-production}"
+      JINGHONG_AUTH_DISABLED: "0"
+      JINGHONG_ADMIN_USERNAME: "${JINGHONG_ADMIN_USERNAME:-admin}"
+      JINGHONG_ADMIN_PASSWORD: "${JINGHONG_ADMIN_PASSWORD:-}"
+      JINGHONG_SETUP_TOKEN: "${JINGHONG_SETUP_TOKEN:-}"
+      JINGHONG_TRUSTED_PROXIES: "${JINGHONG_TRUSTED_PROXIES:-}"
       WORKBENCH_DATA_DIR: "/app/data"
       JINGHONG_RUNTIME_DIR: "/app/data/app_runtime"
       WORKBENCH_GATEWAY_URL: "http://proxy-gateway:10001"

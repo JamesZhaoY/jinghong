@@ -183,10 +183,21 @@ export function Composer({ runId, draftKey, folderId, setText, onStart }: {
   const pendingReference = useEvents((state) => Boolean(lastReference(state.byRun[runId]?.turns)));
   const loadRuns = useRuns((s) => s.load);
   const running = status === "running";
-  const skillPicker = useSkillPicker(composerKey, text, !running && status !== "waiting_for_human" && !pendingReference && !sending && !pickerOpen, () => {
-    setText("");
-    ref.current?.focus();
-  });
+  const skillPicker = useSkillPicker(
+    composerKey,
+    text,
+    !running && status !== "waiting_for_human" && !pendingReference && !sending && !pickerOpen,
+    (nextText, caret) => {
+      setText(nextText);
+      requestAnimationFrame(() => {
+        const el = ref.current;
+        if (!el) return;
+        el.focus();
+        el.setSelectionRange(caret, caret);
+      });
+    },
+    !running && status !== "waiting_for_human" && !sending,
+  );
   const activeRun = useRuns((s) => s.runs.find((run) => run.id === runId));
 
   const selectedProvider = useSelectedProvider(providerId || activeRun?.provider_id);
@@ -866,6 +877,23 @@ export function Composer({ runId, draftKey, folderId, setText, onStart }: {
           >
             <ReferencePicker
               onPick={addPick}
+              allowSkill={!running && status !== "waiting_for_human"}
+              onPickSkill={(skill) => {
+                skillPicker.selectSkill(skill, false);
+                if (mention) {
+                  const cleaned = `${text.slice(0, mention.start)}${text.slice(mention.start + 1 + mention.query.length)}`;
+                  setText(cleaned.replace(/[ \t]+$/, ""));
+                  const caret = mention.start;
+                  setMention(null);
+                  requestAnimationFrame(() => {
+                    const el = ref.current;
+                    if (!el) return;
+                    el.focus();
+                    el.setSelectionRange(caret, caret);
+                  });
+                }
+                setPickerOpen(false);
+              }}
               site={referenceSite?.site}
               initialTab={referenceSite?.vault ? "vault" : "document"}
               initialQuery={mention?.query ?? ""}
@@ -878,8 +906,9 @@ export function Composer({ runId, draftKey, folderId, setText, onStart }: {
           </div>,
           document.body
         )}
-        {(picks.length > 0 || uploads.length > 0) && (
+        {(picks.length > 0 || uploads.length > 0 || Boolean(skillPicker.chip)) && (
           <div className="flex flex-wrap items-center gap-1.5 px-2.5 pt-2">
+            {skillPicker.chip}
             {picks.map((pick) => (
               <span
                 key={`${pick.kind}:${pick.id}`}
@@ -961,7 +990,7 @@ export function Composer({ runId, draftKey, folderId, setText, onStart }: {
           setReferenceSite({ site, vault });
           setPickerOpen(true);
         }} />}
-        {skillPicker.panel}
+        {skillPicker.dropdown}
         <textarea
           ref={ref}
           data-composer
@@ -983,8 +1012,9 @@ export function Composer({ runId, draftKey, folderId, setText, onStart }: {
           onChange={(e) => {
             setText(e.target.value);
             if (!composing.current && !(e.nativeEvent as InputEvent).isComposing) {
-              skillPicker.change(e.target.value);
-              detectMention(e.target.value, e.target.selectionStart ?? e.target.value.length);
+              const caret = e.target.selectionStart ?? e.target.value.length;
+              skillPicker.change(e.target.value, caret);
+              detectMention(e.target.value, caret);
             }
           }}
           onCompositionStart={() => {
@@ -1034,7 +1064,14 @@ export function Composer({ runId, draftKey, folderId, setText, onStart }: {
           className="max-h-[170px] min-h-[50px] w-full resize-none bg-transparent px-3 pb-0.5 pt-2.5 text-[13px] leading-relaxed text-tx outline-none"
         />
         <div className="flex flex-wrap items-center gap-1 @[460px]:gap-1.5 px-2 pb-1.5 pt-1">
-          <div ref={providerWrapperRef} className="relative min-w-0 flex-1 max-w-[260px] @[480px]:flex-initial @[480px]:max-w-[280px]">
+          <div
+            ref={providerWrapperRef}
+            className={`relative min-w-0 flex-1 @[480px]:flex-initial ${
+              running
+                ? "max-w-[200px] @[640px]:max-w-[240px]"
+                : "max-w-[260px] @[480px]:max-w-[280px]"
+            }`}
+          >
             <button
               ref={providerTriggerRef}
               type="button"
@@ -1294,82 +1331,91 @@ export function Composer({ runId, draftKey, folderId, setText, onStart }: {
               <span className="hidden @[470px]:inline">{tr("引用")}</span>
             </button>
           </div>
-          <span className="hidden @[480px]:block flex-1" />
-          <TokenUsagePill runId={runId} />
-          {pendingReference && (
-            <span className="text-[10px] text-amber">{tr("请在上方授权卡片选择是否允许引用")}</span>
-          )}
-          <span className="hidden @[540px]:inline-flex rounded border border-line-strong px-1.5 py-0.5 font-mono text-[10px] text-tx3">
-            {running ? (busyMode === "queue" ? tr("⏎ 排队") : tr("⏎ 插话")) : tr("⏎ 发送")}
-          </span>
-          {running ? (
-            <div className="ml-auto flex shrink-0 items-center gap-1 @[480px]:ml-0">
+          <div className="ml-auto flex shrink-0 items-center gap-1 @[460px]:gap-1.5">
+            <TokenUsagePill runId={runId} />
+            {pendingReference && (
+              <span className="text-[10px] text-amber">{tr("请在上方授权卡片选择是否允许引用")}</span>
+            )}
+            {!running && (
+              <span className="hidden @[540px]:inline-flex rounded border border-line-strong px-1.5 py-0.5 font-mono text-[10px] text-tx3">
+                {tr("⏎ 发送")}
+              </span>
+            )}
+            {running ? (
+              <div className="flex shrink-0 items-center gap-1">
+                <button
+                  type="button"
+                  aria-label={tr("排队发送")}
+                  title={
+                    busyMode === "queue"
+                      ? tr("排队发送（⏎ 默认）：当前任务完成后自动按序发送；Ctrl+⏎ 可直接插话")
+                      : tr("排队发送：当前任务完成后自动按序发送（点击后设为 ⏎ 默认）")
+                  }
+                  disabled={sending || uploadingCount > 0 || resuming || pendingReference || queueDispatching || (!text.trim() && readyUploads.length === 0)}
+                  onClick={() => {
+                    setBusyMode("queue");
+                    void send(undefined, "queue");
+                  }}
+                  className={
+                    busyMode === "queue"
+                      ? "inline-flex h-[27px] items-center gap-1 whitespace-nowrap rounded-[7px] border border-accent/55 bg-accent/18 px-1.5 @[420px]:px-2 text-[10.5px] font-semibold text-accent transition-colors hover:bg-accent/26 disabled:opacity-40"
+                      : "inline-flex h-[27px] items-center gap-1 whitespace-nowrap rounded-[7px] border border-line-strong bg-panel px-1.5 @[420px]:px-2 text-[10.5px] font-medium text-tx2 transition-colors hover:border-accent/40 hover:text-tx disabled:opacity-40"
+                  }
+                >
+                  <ListOrdered size={12} strokeWidth={1.9} />
+                  <span className="hidden @[420px]:inline">{tr("排队")}</span>
+                  {busyMode === "queue" && (
+                    <span className="hidden @[540px]:inline font-mono text-[9.5px] opacity-75">⏎</span>
+                  )}
+                </button>
+                <button
+                  type="button"
+                  aria-label={tr("插话发送")}
+                  title={
+                    busyMode === "steer"
+                      ? tr("插话纠偏（⏎ 默认）：不中断任务，下一步生效；Ctrl+⏎ 可改为排队")
+                      : tr("插话纠偏：不中断任务，下一步生效（点击后设为 ⏎ 默认）")
+                  }
+                  disabled={sending || uploadingCount > 0 || resuming || pendingReference || queueDispatching || (!text.trim() && readyUploads.length === 0)}
+                  onClick={() => {
+                    setBusyMode("steer");
+                    void send(undefined, "steer");
+                  }}
+                  className={
+                    busyMode === "steer"
+                      ? "inline-flex h-[27px] items-center gap-1 whitespace-nowrap rounded-[7px] border border-amber/60 bg-amber/20 px-1.5 @[420px]:px-2 text-[10.5px] font-semibold text-amber transition-colors hover:bg-amber/28 disabled:opacity-40"
+                      : "inline-flex h-[27px] items-center gap-1 whitespace-nowrap rounded-[7px] border border-line-strong bg-panel px-1.5 @[420px]:px-2 text-[10.5px] font-medium text-tx2 transition-colors hover:border-amber/45 hover:text-amber disabled:opacity-40"
+                  }
+                >
+                  <CornerDownRight size={12} strokeWidth={1.9} />
+                  <span className="hidden @[420px]:inline">{tr("插话")}</span>
+                  {busyMode === "steer" && (
+                    <span className="hidden @[540px]:inline font-mono text-[9.5px] opacity-75">⏎</span>
+                  )}
+                </button>
+                <button
+                  type="button"
+                  aria-label={tr("停止任务")}
+                  title={tr("停止任务")}
+                  onClick={() => void stop()}
+                  className="grid h-[27px] w-[27px] place-items-center rounded-[7px] border border-danger/30 bg-danger/12 text-danger hover:bg-danger/20"
+                >
+                  <Square size={12} strokeWidth={1.8} />
+                </button>
+              </div>
+            ) : (
               <button
                 type="button"
-                aria-label={tr("排队发送")}
-                title={
-                  busyMode === "queue"
-                    ? tr("排队发送（⏎ 默认）：当前任务完成后自动按序发送；Ctrl+⏎ 可直接插话")
-                    : tr("排队发送：当前任务完成后自动按序发送（点击后设为 ⏎ 默认）")
-                }
-                disabled={sending || uploadingCount > 0 || resuming || pendingReference || queueDispatching || (!text.trim() && readyUploads.length === 0)}
-                onClick={() => {
-                  setBusyMode("queue");
-                  void send(undefined, "queue");
-                }}
-                className={
-                  busyMode === "queue"
-                    ? "inline-flex h-[27px] items-center gap-1 whitespace-nowrap rounded-[7px] border border-accent/55 bg-accent/18 px-1.5 @[420px]:px-2 text-[10.5px] font-semibold text-accent transition-colors hover:bg-accent/26 disabled:opacity-40"
-                    : "inline-flex h-[27px] items-center gap-1 whitespace-nowrap rounded-[7px] border border-line-strong bg-panel px-1.5 @[420px]:px-2 text-[10.5px] font-medium text-tx2 transition-colors hover:border-accent/40 hover:text-tx disabled:opacity-40"
-                }
+                aria-label={tr("发送")}
+                title={tr("发送")}
+                disabled={skillPicker.open || sending || uploadingCount > 0 || resuming || pendingReference || queueDispatching || (!text.trim() && readyUploads.length === 0)}
+                onClick={() => void send()}
+                className="grid h-7 w-7 shrink-0 place-items-center rounded-[8px] bg-[var(--jh-brand)] text-[color:var(--jh-brand-fg)] shadow-[0_2px_12px_var(--jh-brand-glow)] transition-all duration-150 hover:brightness-110 disabled:opacity-40"
               >
-                <ListOrdered size={12} strokeWidth={1.9} />
-                <span className="hidden @[420px]:inline">{tr("排队")}</span>
+                <ArrowUp size={14} strokeWidth={1.9} />
               </button>
-              <button
-                type="button"
-                aria-label={tr("插话发送")}
-                title={
-                  busyMode === "steer"
-                    ? tr("插话纠偏（⏎ 默认）：不中断任务，下一步生效；Ctrl+⏎ 可改为排队")
-                    : tr("插话纠偏：不中断任务，下一步生效（点击后设为 ⏎ 默认）")
-                }
-                disabled={sending || uploadingCount > 0 || resuming || pendingReference || queueDispatching || (!text.trim() && readyUploads.length === 0)}
-                onClick={() => {
-                  setBusyMode("steer");
-                  void send(undefined, "steer");
-                }}
-                className={
-                  busyMode === "steer"
-                    ? "inline-flex h-[27px] items-center gap-1 whitespace-nowrap rounded-[7px] border border-amber/60 bg-amber/20 px-1.5 @[420px]:px-2 text-[10.5px] font-semibold text-amber transition-colors hover:bg-amber/28 disabled:opacity-40"
-                    : "inline-flex h-[27px] items-center gap-1 whitespace-nowrap rounded-[7px] border border-line-strong bg-panel px-1.5 @[420px]:px-2 text-[10.5px] font-medium text-tx2 transition-colors hover:border-amber/45 hover:text-amber disabled:opacity-40"
-                }
-              >
-                <CornerDownRight size={12} strokeWidth={1.9} />
-                <span className="hidden @[420px]:inline">{tr("插话")}</span>
-              </button>
-              <button
-                type="button"
-                aria-label={tr("停止任务")}
-                title={tr("停止任务")}
-                onClick={() => void stop()}
-                className="grid h-[27px] w-[27px] place-items-center rounded-[7px] border border-danger/30 bg-danger/12 text-danger hover:bg-danger/20"
-              >
-                <Square size={12} strokeWidth={1.8} />
-              </button>
-            </div>
-          ) : (
-            <button
-              type="button"
-              aria-label={tr("发送")}
-              title={tr("发送")}
-              disabled={skillPicker.open || sending || uploadingCount > 0 || resuming || pendingReference || queueDispatching || (!text.trim() && readyUploads.length === 0)}
-              onClick={() => void send()}
-              className="ml-auto grid h-7 w-7 shrink-0 place-items-center rounded-[8px] bg-[var(--jh-brand)] text-[color:var(--jh-brand-fg)] shadow-[0_2px_12px_var(--jh-brand-glow)] transition-all duration-150 hover:brightness-110 disabled:opacity-40 @[480px]:ml-0"
-            >
-              <ArrowUp size={14} strokeWidth={1.9} />
-            </button>
-          )}
+            )}
+          </div>
         </div>
         </div>
       </div>

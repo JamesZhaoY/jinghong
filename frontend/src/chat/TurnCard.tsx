@@ -2,7 +2,7 @@ import { tr } from "@/i18n";
 import { useLocale } from "@/i18n/locale";
 import { memo, useEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
-import { Check, Copy, Download, FileText, KeyRound, Mail, Tag, X } from "lucide-react";
+import { Check, Copy, Download, FileText, KeyRound, Mail, Sparkles, Tag, X } from "lucide-react";
 import { copyText, fmtTime } from "@/lib/format";
 import { toast } from "@/stores/toast";
 import { Markdown } from "./markdown";
@@ -199,16 +199,23 @@ function ReferenceChip({ item }: { item: ChatReference }) {
   const openDocument = useUi((s) => s.openDocument);
   const openVaultEntry = useUi((s) => s.openVaultEntry);
   const setView = useUi((s) => s.setView);
+  const setSettingsTab = useUi((s) => s.setSettingsTab);
+  const isSkill = item.kind === "skill";
   const isVault = item.kind === "vault";
   const isMail = item.kind === "mail";
   const isMailTag = item.kind === "mail_tag";
   const tagText = item.tags?.length ? item.tags.map((t) => `#${t}`).join(" ") : "";
+  const displayLabel = isSkill
+    ? `$${(item.label || item.id).replace(/^\$/, "")}`
+    : isMailTag && !item.label.startsWith("#")
+      ? `#${item.label}`
+      : (item.label || item.id);
   const subtitle = [item.site, item.accountMasked, tagText].filter(Boolean).join(" · ");
   const titleParts = [
-    tr(isVault ? "引用密钥" : isMail ? "引用邮箱" : isMailTag ? "引用邮箱标签" : "引用文档"),
-    item.label || item.id,
+    tr(isSkill ? "引用技能" : isVault ? "引用密钥" : isMail ? "引用邮箱" : isMailTag ? "引用邮箱标签" : "引用文档"),
+    displayLabel,
     subtitle,
-    item.id,
+    isSkill ? "" : item.id,
   ].filter(Boolean);
 
   return (
@@ -218,7 +225,10 @@ function ReferenceChip({ item }: { item: ChatReference }) {
       data-ref-kind={item.kind}
       title={titleParts.join(" · ")}
       onClick={() => {
-        if (isVault) {
+        if (isSkill) {
+          setSettingsTab("skills");
+          setView("settings");
+        } else if (isVault) {
           openVaultEntry({ id: item.id, site: item.site, label: item.label });
         } else if (isMail || isMailTag) {
           setView("mail");
@@ -227,12 +237,16 @@ function ReferenceChip({ item }: { item: ChatReference }) {
         }
       }}
       className={
-        isVault || isMailTag
-          ? "inline-flex h-[24px] max-w-[280px] items-center gap-1.5 rounded-md border border-amber/30 bg-amber/8 px-2 text-[11px] text-tx transition-colors hover:border-amber/55 hover:bg-amber/14"
-          : "inline-flex h-[24px] max-w-[280px] items-center gap-1.5 rounded-md border border-accent/30 bg-accent/8 px-2 text-[11px] text-tx transition-colors hover:border-accent/55 hover:bg-accent/14"
+        isSkill
+          ? "inline-flex h-[24px] max-w-[280px] items-center gap-1.5 rounded-md border border-teal/35 bg-teal/10 px-2 text-[11px] text-tx transition-colors hover:border-teal/60 hover:bg-teal/16"
+          : isVault || isMailTag
+            ? "inline-flex h-[24px] max-w-[280px] items-center gap-1.5 rounded-md border border-amber/30 bg-amber/8 px-2 text-[11px] text-tx transition-colors hover:border-amber/55 hover:bg-amber/14"
+            : "inline-flex h-[24px] max-w-[280px] items-center gap-1.5 rounded-md border border-accent/30 bg-accent/8 px-2 text-[11px] text-tx transition-colors hover:border-accent/55 hover:bg-accent/14"
       }
     >
-      {isVault ? (
+      {isSkill ? (
+        <Sparkles size={11} className="flex-none text-teal" strokeWidth={1.8} />
+      ) : isVault ? (
         <KeyRound size={11} className="flex-none text-amber" strokeWidth={1.8} />
       ) : isMail ? (
         <Mail size={11} className="flex-none text-accent" strokeWidth={1.8} />
@@ -241,7 +255,7 @@ function ReferenceChip({ item }: { item: ChatReference }) {
       ) : (
         <FileText size={11} className="flex-none text-accent" strokeWidth={1.8} />
       )}
-      <span className="truncate font-medium">{isMailTag && !item.label.startsWith("#") ? `#${item.label}` : (item.label || item.id)}</span>
+      <span className={isSkill ? "truncate font-mono font-medium text-teal" : "truncate font-medium"}>{displayLabel}</span>
       {item.site && item.site !== item.label && (
         <span className="max-w-[110px] truncate font-mono text-[10px] text-tx3">{item.site}</span>
       )}

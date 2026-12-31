@@ -653,6 +653,8 @@ class ActiveRunState:
     active_tools: dict[str, dict[str, Any]] = field(default_factory=dict)
     task: asyncio.Task[Any] | None = None
     title_task: asyncio.Task[Any] | None = None
+    started_at: float = field(default_factory=time.time)
+    last_event_at: float = field(default_factory=time.time)
     last_persisted_at: float = 0.0
     # Set once per run after a finish_reason=length turn has been retried with a chunked-write
     # instruction. Without it the retry could itself truncate and loop forever.

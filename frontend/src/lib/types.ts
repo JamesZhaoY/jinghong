@@ -157,7 +157,7 @@ export interface TurnStep {
 
 export interface ChatReference {
   id: string;
-  kind: "document" | "vault" | "mail" | "mail_tag";
+  kind: "document" | "vault" | "mail" | "mail_tag" | "skill";
   label: string;
   site?: string;
   entryKind?: string;

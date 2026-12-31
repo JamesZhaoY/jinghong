@@ -1,11 +1,12 @@
 import { tr } from "@/i18n";
 import { useEffect, useMemo, useRef, useState } from "react";
-import { FileText, KeyRound, Mail, Search, Tag } from "lucide-react";
+import { FileText, KeyRound, Mail, Search, Sparkles, Tag } from "lucide-react";
 import { get } from "@/lib/api";
 import type { AttachmentRef } from "@/stores/attachments";
 import type { DocEntry, VaultEntry } from "@/lib/types";
+import type { Skill } from "@/knowledge/SkillsTab";
 
-type Tab = "document" | "vault" | "mail";
+type Tab = "document" | "vault" | "mail" | "skill";
 
 interface MailTagRow {
   id: string;
@@ -41,22 +42,34 @@ interface MailAccountRow {
 
 interface PickerRow extends AttachmentRef {
   usageSummary?: MailAccountRow["usage_summary"];
+  skillMeta?: Pick<Skill, "id" | "name" | "version">;
 }
 
-export function ReferencePicker({ onPick, onClose, initialQuery = "", site = "", initialTab = "document" }: {
+export function ReferencePicker({
+  onPick,
+  onPickSkill,
+  onClose,
+  initialQuery = "",
+  site = "",
+  initialTab = "document",
+  allowSkill = false,
+}: {
   onPick: (ref: AttachmentRef) => void;
+  onPickSkill?: (skill: Pick<Skill, "id" | "name" | "version">) => void;
   onClose: () => void;
   initialQuery?: string;
   site?: string;
   initialTab?: Tab;
+  allowSkill?: boolean;
 }) {
-  const [tab, setTab] = useState<Tab>(initialTab);
+  const [tab, setTab] = useState<Tab>(initialTab === "skill" && !allowSkill ? "document" : initialTab);
   const [query, setQuery] = useState(initialQuery);
   const [selectedMailTag, setSelectedMailTag] = useState("");
   const [docs, setDocs] = useState<DocEntry[]>([]);
   const [vault, setVault] = useState<VaultEntry[]>([]);
   const [mailAccounts, setMailAccounts] = useState<MailAccountRow[]>([]);
   const [mailTags, setMailTags] = useState<MailTagRow[]>([]);
+  const [skills, setSkills] = useState<Skill[]>([]);
   const [loading, setLoading] = useState(false);
   const [active, setActive] = useState(0);
   const seq = useRef(0);
@@ -77,6 +90,8 @@ export function ReferencePicker({ onPick, onClose, initialQuery = "", site = "",
       } else if (tab === "vault") {
         path = `/api/vault/entries?q=${encodeURIComponent(query.trim())}`;
         if (site) path += `&domain=${encodeURIComponent(site)}`;
+      } else if (tab === "skill") {
+        path = "/api/knowledge/skills?enabled=true";
       } else {
         const params = new URLSearchParams({ limit: "25" });
         if (query.trim()) params.set("search", query.trim());
@@ -88,6 +103,7 @@ export function ReferencePicker({ onPick, onClose, initialQuery = "", site = "",
           if (current !== seq.current) return;
           if (tab === "document") setDocs(data?.documents ?? []);
           else if (tab === "vault") setVault(data?.entries ?? []);
+          else if (tab === "skill") setSkills(Array.isArray(data?.skills) ? data.skills : []);
           else {
             setMailAccounts(Array.isArray(data?.accounts) ? data.accounts : []);
             setMailTags(Array.isArray(data?.mail_tags) ? data.mail_tags : []);
@@ -97,6 +113,7 @@ export function ReferencePicker({ onPick, onClose, initialQuery = "", site = "",
           if (current === seq.current) {
             if (tab === "document") setDocs([]);
             else if (tab === "vault") setVault([]);
+            else if (tab === "skill") setSkills([]);
             else {
               setMailAccounts([]);
               setMailTags([]);
@@ -133,6 +150,19 @@ export function ReferencePicker({ onPick, onClose, initialQuery = "", site = "",
             : entry.site || entry.id,
       }));
     }
+    if (tab === "skill") {
+      const qLower = query.trim().toLowerCase();
+      return skills
+        .filter((sk) => !qLower || sk.name.toLowerCase().includes(qLower) || sk.description.toLowerCase().includes(qLower))
+        .slice(0, 25)
+        .map((sk) => ({
+          id: sk.id,
+          kind: "document",
+          label: `$${sk.name}`,
+          detail: `${sk.description} · v${sk.version}`,
+          skillMeta: { id: sk.id, name: sk.name, version: sk.version },
+        }));
+    }
     const qLower = query.trim().toLowerCase();
     const tagRows: PickerRow[] = !selectedMailTag
       ? mailTags
@@ -158,7 +188,7 @@ export function ReferencePicker({ onPick, onClose, initialQuery = "", site = "",
       };
     });
     return [...tagRows, ...acctRows];
-  }, [tab, docs, vault, mailAccounts, mailTags, query, selectedMailTag]);
+  }, [tab, docs, vault, mailAccounts, mailTags, skills, query, selectedMailTag]);
 
   useEffect(() => {
     setActive(0);
@@ -187,22 +217,29 @@ export function ReferencePicker({ onPick, onClose, initialQuery = "", site = "",
     if (event.key === "Enter" && !event.nativeEvent.isComposing && rows[active]) {
       event.preventDefault();
       const chosen = rows[active];
-      onPick({ id: chosen.id, kind: chosen.kind, label: chosen.label, detail: chosen.detail });
+      if (chosen.skillMeta) {
+        onPickSkill?.(chosen.skillMeta);
+      } else {
+        onPick({ id: chosen.id, kind: chosen.kind, label: chosen.label, detail: chosen.detail });
+      }
     }
   };
 
-  const renderIcon = (kind: AttachmentRef["kind"]) => {
-    if (kind === "vault") return <KeyRound size={12} className="flex-none text-amber" strokeWidth={1.7} />;
-    if (kind === "mail") return <Mail size={12} className="flex-none text-accent" strokeWidth={1.7} />;
-    if (kind === "mail_tag") return <Tag size={12} className="flex-none text-amber" strokeWidth={1.7} />;
+  const renderIcon = (row: PickerRow) => {
+    if (row.skillMeta) return <Sparkles size={12} className="flex-none text-teal" strokeWidth={1.8} />;
+    if (row.kind === "vault") return <KeyRound size={12} className="flex-none text-amber" strokeWidth={1.7} />;
+    if (row.kind === "mail") return <Mail size={12} className="flex-none text-accent" strokeWidth={1.7} />;
+    if (row.kind === "mail_tag") return <Tag size={12} className="flex-none text-amber" strokeWidth={1.7} />;
     return <FileText size={12} className="flex-none text-accent" strokeWidth={1.7} />;
   };
+
+  const tabs: Tab[] = allowSkill ? ["document", "vault", "mail", "skill"] : ["document", "vault", "mail"];
 
   return (
     <div data-picker className="w-full overflow-hidden rounded-lg border border-line-strong bg-[var(--jh-popover)] shadow-[var(--shadow-overlay)]">
       <div className="flex items-center gap-1 border-b border-line px-1.5 py-1.5">
         {site && <span className="min-w-0 flex-1 truncate px-2 text-xs text-accent">{site}</span>}
-        {(["document", "vault", "mail"] as const).map((key) => (
+        {tabs.map((key) => (
           <button
             key={key}
             type="button"
@@ -215,10 +252,12 @@ export function ReferencePicker({ onPick, onClose, initialQuery = "", site = "",
               <FileText size={11} strokeWidth={1.7} />
             ) : key === "vault" ? (
               <KeyRound size={11} strokeWidth={1.7} />
+            ) : key === "skill" ? (
+              <Sparkles size={11} strokeWidth={1.7} />
             ) : (
               <Mail size={11} strokeWidth={1.7} />
             )}
-            {tr(key === "document" ? "文档" : key === "vault" ? "密钥" : "邮箱")}
+            {tr(key === "document" ? "文档" : key === "vault" ? "密钥" : key === "skill" ? "技能" : "邮箱")}
           </button>
         ))}
       </div>
@@ -234,7 +273,9 @@ export function ReferencePicker({ onPick, onClose, initialQuery = "", site = "",
               ? "搜索归档文档…"
               : tab === "vault"
                 ? "搜索保险库条目…"
-                : "搜索本地邮箱或标签…",
+                : tab === "skill"
+                  ? "搜索已启用技能…"
+                  : "搜索本地邮箱或标签…",
           )}
           className="min-h-6 max-sm:min-h-8 min-w-0 flex-1 bg-transparent text-[11.5px] text-tx outline-none placeholder:text-tx3"
         />
@@ -272,16 +313,22 @@ export function ReferencePicker({ onPick, onClose, initialQuery = "", site = "",
           const extraSites = Math.max(0, activeUsage - recentSites.length);
           return (
             <button
-              key={`${row.kind}:${row.id}`}
+              key={`${row.skillMeta ? "skill" : row.kind}:${row.id}`}
               type="button"
               data-row={index}
-              onClick={() => onPick({ id: row.id, kind: row.kind, label: row.label, detail: row.detail })}
+              onClick={() => {
+                if (row.skillMeta) {
+                  onPickSkill?.(row.skillMeta);
+                } else {
+                  onPick({ id: row.id, kind: row.kind, label: row.label, detail: row.detail });
+                }
+              }}
               onMouseEnter={() => setActive(index)}
               className={`flex w-full items-start gap-2 rounded-md px-2 py-1.5 text-left ${
                 index === active ? "bg-accent/10" : "hover:bg-accent/8"
               }`}
             >
-              <span className="mt-0.5">{renderIcon(row.kind)}</span>
+              <span className="mt-0.5">{renderIcon(row)}</span>
               <span className="min-w-0 flex-1">
                 <span className="flex items-center gap-1.5">
                   <span className="min-w-0 flex-1 truncate text-[11px] text-tx">{row.label}</span>
@@ -336,7 +383,9 @@ export function ReferencePicker({ onPick, onClose, initialQuery = "", site = "",
                 ? "没有匹配的文档"
                 : tab === "vault"
                   ? "没有匹配的条目"
-                  : "没有匹配的本地邮箱或标签",
+                  : tab === "skill"
+                    ? "没有匹配的技能"
+                    : "没有匹配的本地邮箱或标签",
             )}
           </p>
         )}
@@ -345,7 +394,9 @@ export function ReferencePicker({ onPick, onClose, initialQuery = "", site = "",
         {tr(
           tab === "mail"
             ? "可直接点选邮箱或 #标签快速引用，jinghong 将优先读取或筛选对应邮箱。"
-            : "手动选择即授权本次引用；jinghong 自行调用时仍会向你申请批准。",
+            : tab === "skill"
+              ? "选择技能仅对本轮生效，将在发送的消息中显示技能标记。"
+              : "手动选择即授权本次引用；jinghong 自行调用时仍会向你申请批准。",
         )}
       </p>
     </div>

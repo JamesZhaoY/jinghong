@@ -314,7 +314,7 @@ async def run_parameterized_batch(
                             reserved_slot = int(await reserve_fn() or 0)
                             if reserved_slot > 0:
                                 allocated_slot_ids.add(reserved_slot)
-                        alloc_kw: dict[str, Any] = {}
+                        alloc_kw: dict[str, Any] = {"owner_run_id": run.run_id}
                         if reserved_slot > 0:
                             alloc_kw["slot_id"] = reserved_slot
                         if proxy_region and proxy_region != "any":

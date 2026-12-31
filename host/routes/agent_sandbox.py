@@ -10,15 +10,15 @@ import json
 import mimetypes
 import os
 import re
-import shutil
 import sqlite3
 import time
 from pathlib import Path
 from typing import Any
-from urllib.parse import unquote, urlsplit
+from urllib.parse import quote, unquote, urlsplit
 
 from fastapi import APIRouter, HTTPException, Request, Response
 from fastapi.responses import FileResponse, StreamingResponse
+from starlette.background import BackgroundTask
 from pydantic import BaseModel
 
 from ..agent_orchestrator import (
@@ -38,6 +38,14 @@ from ..chat_uploads import (
     save_chat_upload,
 )
 from ..state_db import redact_secret_values
+from ..sandbox_fs import (
+    SandboxPathError,
+    parse_sandbox_rel_parts,
+    safe_delete_nofollow,
+    safe_list_sandbox,
+    safe_open_read_fd,
+    safe_stat_nofollow,
+)
 
 
 from ..api_models import (
@@ -334,7 +342,12 @@ def build_agent_sandbox_router(ctx: AppContext) -> APIRouter:
                     None,
                 )
                 if not slot or slot["mode"] == "disabled":
-                    alloc_kw: dict[str, Any] = {"slot_id": slot_id}
+                    target_sid = sid or make_browser_session_key(eff_rid or "default", eff_bid)
+                    alloc_kw: dict[str, Any] = {
+                        "slot_id": slot_id,
+                        "owner_run_id": eff_rid,
+                        "session_key": target_sid,
+                    }
                     if loaded_prof and loaded_prof.get("proxy_region") and loaded_prof["proxy_region"] != "any":
                         alloc_kw["region"] = loaded_prof["proxy_region"]
                     alloc = await docker_mgr.allocate_working_slot(**alloc_kw)
@@ -771,116 +784,45 @@ def build_agent_sandbox_router(ctx: AppContext) -> APIRouter:
     @router.get("/api/sandbox/fs/list")
     async def sandbox_fs_list(path: str = "") -> dict[str, Any]:
         try:
-            target, rel_path = _resolve_sandbox_host_path(store, path, allow_root=True)
-        except ValueError as exc:
+            parts = parse_sandbox_rel_parts(path, allow_root=True)
+            return await asyncio.to_thread(safe_list_sandbox, store.sandbox_root, parts)
+        except SandboxPathError as exc:
             raise HTTPException(status_code=403, detail=str(exc)) from exc
-        if not target.exists():
-            raise HTTPException(status_code=404, detail=f"目录不存在: {path}")
-        if target.is_file():
-            st = target.stat()
-            sb_path = f"/sandbox/{rel_path}"
-            return {
-                "path": sb_path,
-                "rel_path": rel_path,
-                "parent_rel_path": "/".join(rel_path.split("/")[:-1]),
-                "is_dir": False,
-                "entries": [
-                    {
-                        "name": target.name,
-                        "path": sb_path,
-                        "rel_path": rel_path,
-                        "is_dir": False,
-                        "size": st.st_size,
-                        "mtime": st.st_mtime,
-                    }
-                ],
-            }
-
-        def directory_size(directory: Path) -> int:
-            total = 0
-            stack = [directory]
-            while stack:
-                current = stack.pop()
-                try:
-                    children = list(os.scandir(current))
-                except OSError:
-                    continue
-                for child in children:
-                    try:
-                        if child.is_symlink():
-                            continue
-                        if child.is_dir(follow_symlinks=False):
-                            stack.append(Path(child.path))
-                        elif child.is_file(follow_symlinks=False):
-                            total += child.stat(follow_symlinks=False).st_size
-                    except OSError:
-                        continue
-            return total
-
-        def _scan_dir() -> list[dict[str, Any]]:
-            result: list[dict[str, Any]] = []
-            for child in sorted(target.iterdir(), key=lambda p: (not p.is_dir(), p.name.lower())):
-                if child.name == ".DS_Store" or child.is_symlink():
-                    continue
-                try:
-                    st = child.stat()
-                    c_rel = f"{rel_path}/{child.name}" if rel_path else child.name
-                    result.append(
-                        {
-                            "name": child.name,
-                            "path": f"/sandbox/{c_rel}",
-                            "rel_path": c_rel,
-                            "is_dir": child.is_dir(),
-                            "size": directory_size(child) if child.is_dir() else st.st_size,
-                            "mtime": st.st_mtime,
-                        }
-                    )
-                except OSError:
-                    continue
-            return result
-
-        entries = await asyncio.to_thread(_scan_dir)
-
-        parent_rel = None if not rel_path else ("/".join(rel_path.split("/")[:-1]) if "/" in rel_path else "")
-        return {
-            "path": f"/sandbox/{rel_path}" if rel_path else "/sandbox",
-            "rel_path": rel_path,
-            "parent_rel_path": parent_rel,
-            "is_dir": True,
-            "entries": entries,
-        }
+        except (FileNotFoundError, NotADirectoryError) as exc:
+            raise HTTPException(status_code=404, detail=f"目录不存在: {path}") from exc
 
     @router.get("/api/sandbox/fs/read")
     async def sandbox_fs_read(path: str, max_bytes: int = 262144) -> dict[str, Any]:
         try:
-            target, rel_path = _resolve_sandbox_host_path(store, path, allow_root=False)
-        except ValueError as exc:
+            parts = parse_sandbox_rel_parts(path, allow_root=False)
+        except SandboxPathError as exc:
             raise HTTPException(status_code=403, detail=str(exc)) from exc
-        if not target.is_file():
-            raise HTTPException(status_code=404, detail=f"文件不存在: {path}")
+        rel_path = "/".join(parts)
+        name = parts[-1]
+        ext = Path(name).suffix.lower()
 
         def _read_target() -> dict[str, Any]:
-            size = target.stat().st_size
-            ext = target.suffix.lower()
-            sb_path = f"/sandbox/{rel_path}"
+            fd, st = safe_open_read_fd(store.sandbox_root, parts)
+            with os.fdopen(fd, "rb") as f:
+                size = st.st_size
+                sb_path = f"/sandbox/{rel_path}"
 
-            if ext in _IMAGE_EXTS and size <= 8 * 1024 * 1024:
-                mime = mimetypes.guess_type(target.name)[0] or "image/png"
-                b64 = base64.b64encode(target.read_bytes()).decode("ascii")
-                return {
-                    "kind": "image",
-                    "path": sb_path,
-                    "rel_path": rel_path,
-                    "name": target.name,
-                    "ext": ext,
-                    "size": size,
-                    "truncated": False,
-                    "mime_type": mime,
-                    "data_url": f"data:{mime};base64,{b64}",
-                    "content": "",
-                }
+                if ext in _IMAGE_EXTS and size <= 8 * 1024 * 1024:
+                    mime = mimetypes.guess_type(name)[0] or "image/png"
+                    b64 = base64.b64encode(f.read()).decode("ascii")
+                    return {
+                        "kind": "image",
+                        "path": sb_path,
+                        "rel_path": rel_path,
+                        "name": name,
+                        "ext": ext,
+                        "size": size,
+                        "truncated": False,
+                        "mime_type": mime,
+                        "data_url": f"data:{mime};base64,{b64}",
+                        "content": "",
+                    }
 
-            with target.open("rb") as f:
                 chunk = f.read(max(1024, min(max_bytes, 1048576)))
 
             if b"\x00" in chunk[:4096]:
@@ -888,7 +830,7 @@ def build_agent_sandbox_router(ctx: AppContext) -> APIRouter:
                     "kind": "binary",
                     "path": sb_path,
                     "rel_path": rel_path,
-                    "name": target.name,
+                    "name": name,
                     "ext": ext,
                     "size": size,
                     "truncated": size > 1024,
@@ -899,42 +841,85 @@ def build_agent_sandbox_router(ctx: AppContext) -> APIRouter:
                 "kind": "text",
                 "path": sb_path,
                 "rel_path": rel_path,
-                "name": target.name,
+                "name": name,
                 "ext": ext,
                 "size": size,
                 "truncated": size > len(chunk),
                 "content": chunk.decode("utf-8", errors="replace"),
             }
 
-        return await asyncio.to_thread(_read_target)
+        try:
+            return await asyncio.to_thread(_read_target)
+        except SandboxPathError as exc:
+            raise HTTPException(status_code=403, detail=str(exc)) from exc
+        except (FileNotFoundError, IsADirectoryError, NotADirectoryError) as exc:
+            raise HTTPException(status_code=404, detail=f"文件不存在: {path}") from exc
 
     @router.get("/api/sandbox/fs/download")
-    async def sandbox_fs_download(path: str) -> FileResponse:
-        """Stream a file inside `/sandbox` as an attachment download (strictly sandboxed)."""
+    async def sandbox_fs_download(path: str) -> StreamingResponse:
+        """Stream a file inside `/sandbox` via an O_NOFOLLOW-pinned fd (eliminating TOCTOU)."""
         try:
-            target, _ = _resolve_sandbox_host_path(store, path, allow_root=False)
-        except ValueError as exc:
+            parts = parse_sandbox_rel_parts(path, allow_root=False)
+            fd, st = await asyncio.to_thread(safe_open_read_fd, store.sandbox_root, parts)
+        except SandboxPathError as exc:
             raise HTTPException(status_code=403, detail=str(exc)) from exc
-        if not target.is_file():
-            raise HTTPException(status_code=404, detail=f"文件不存在: {path}")
-        mime = mimetypes.guess_type(target.name)[0] or "application/octet-stream"
-        return FileResponse(path=str(target), filename=target.name, media_type=mime)
+        except (FileNotFoundError, IsADirectoryError, NotADirectoryError) as exc:
+            raise HTTPException(status_code=404, detail=f"文件不存在: {path}") from exc
+        name = parts[-1]
+        mime = mimetypes.guess_type(name)[0] or "application/octet-stream"
+        clean_name = re.sub(r"[\x00-\x1f\x7f]+", "_", name).replace("\\", "_").replace('"', "_").strip() or "download"
+        stem, dot, ext = clean_name.rpartition(".")
+        if dot and stem:
+            ascii_stem = re.sub(r"[^A-Za-z0-9._-]+", "_", stem).strip("._-") or "download"
+            ascii_ext = re.sub(r"[^A-Za-z0-9]+", "", ext)[:16]
+            ascii_fallback = f"{ascii_stem}.{ascii_ext}" if ascii_ext else ascii_stem
+        else:
+            ascii_fallback = re.sub(r"[^A-Za-z0-9._-]+", "_", clean_name).strip("._-") or "download"
+        encoded_name = quote(clean_name, safe="")
+        disposition = f"attachment; filename=\"{ascii_fallback}\"; filename*=UTF-8''{encoded_name}"
+
+        fh = os.fdopen(fd, "rb")
+        try:
+            def _iter_fh():
+                try:
+                    while True:
+                        block = fh.read(65536)
+                        if not block:
+                            break
+                        yield block
+                finally:
+                    fh.close()
+
+            return StreamingResponse(
+                _iter_fh(),
+                media_type=mime,
+                headers={
+                    "Content-Length": str(st.st_size),
+                    "Content-Disposition": disposition,
+                },
+                background=BackgroundTask(fh.close),
+            )
+        except BaseException:
+            fh.close()
+            raise
 
     @router.get("/api/sandbox/fs/archive")
     async def sandbox_fs_archive(path: str) -> StreamingResponse:
-        """Package a sandbox folder or file into a bounded ZIP download (symlink-safe)."""
+        """Package a sandbox folder or file into a bounded ZIP download (dir_fd + O_NOFOLLOW)."""
         try:
-            target, rel_path = _resolve_sandbox_host_path(store, path, allow_root=False)
-        except ValueError as exc:
+            parts = parse_sandbox_rel_parts(path, allow_root=False)
+            await asyncio.to_thread(safe_stat_nofollow, store.sandbox_root, parts)
+        except SandboxPathError as exc:
             raise HTTPException(status_code=403, detail=str(exc)) from exc
-        if not target.exists():
-            raise HTTPException(status_code=404, detail=f"路径不存在: {path}")
+        except (FileNotFoundError, NotADirectoryError) as exc:
+            raise HTTPException(status_code=404, detail=f"路径不存在: {path}") from exc
+        target = store.sandbox_root.joinpath(*parts)
         zip_bytes, archive_meta = await asyncio.to_thread(
             _build_zip_archive_bytes,
             store.sandbox_root,
-            [(target, target.name)],
+            [(target, parts[-1])],
         )
-        fname = f"{_safe_archive_filename(target.name, 'sandbox')}.zip"
+        fname = f"{_safe_archive_filename(parts[-1], 'sandbox')}.zip"
         return StreamingResponse(
             io.BytesIO(zip_bytes),
             media_type="application/zip",
@@ -1036,21 +1021,20 @@ def build_agent_sandbox_router(ctx: AppContext) -> APIRouter:
 
     @router.delete("/api/sandbox/fs/delete")
     async def sandbox_fs_delete(path: str) -> dict[str, Any]:
-        """Delete a file or non-root subdirectory inside `/sandbox` (strictly sandboxed)."""
+        """Delete a file or non-root subdirectory inside `/sandbox` strictly via `dir_fd + O_NOFOLLOW`."""
         try:
-            target, rel_path = _resolve_sandbox_host_path(store, path, allow_root=False)
-        except ValueError as exc:
+            parts = parse_sandbox_rel_parts(path, allow_root=False)
+        except SandboxPathError as exc:
             raise HTTPException(status_code=403, detail=str(exc)) from exc
+        rel_path = "/".join(parts)
         if rel_path in ("", ".", "workspace", "tmp", "artifacts"):
             raise HTTPException(status_code=400, detail="不允许删除沙盒核心根目录")
-        if not target.exists() and not target.is_symlink():
-            raise HTTPException(status_code=404, detail=f"路径不存在: {path}")
-
-        is_dir = target.is_dir() and not target.is_symlink()
-        if is_dir:
-            shutil.rmtree(target)
-        else:
-            target.unlink()
+        try:
+            is_dir = await asyncio.to_thread(safe_delete_nofollow, store.sandbox_root, parts)
+        except SandboxPathError as exc:
+            raise HTTPException(status_code=403, detail=str(exc)) from exc
+        except (FileNotFoundError, NotADirectoryError) as exc:
+            raise HTTPException(status_code=404, detail=f"路径不存在: {path}") from exc
 
         sb_path = f"/sandbox/{rel_path}"
         store.log_audit("sandbox_fs", "delete", {"path": sb_path, "was_dir": is_dir})

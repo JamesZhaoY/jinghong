@@ -119,7 +119,13 @@ async def test_restricted_tools_and_reviewed_skill(workbench, monkeypatch):
         assert any(event.get("error_kind") == "policy_denied" for event in run.events)
         assert (await engine._execute_tool(run, "vault_reference", {}))["error_kind"] == "policy_denied"
         assert not run.skill_context
-        assert "Compare totals" not in json.dumps(store.get_agent_run(run.run_id))
+        saved_run = store.get_agent_run(run.run_id)
+        assert "Compare totals" not in json.dumps(saved_run)
+        user_ev = next(ev for ev in run.events if ev.get("kind") == "user_message")
+        assert user_ev.get("skill_name") == "review"
+        assert {"id": skill["id"], "kind": "skill", "label": "review", "site": "v1"} in (user_ev.get("references") or [])
+        saved_user_msg = next(m for m in saved_run["messages"] if m.get("role") == "user")
+        assert {"id": skill["id"], "kind": "skill", "label": "review", "site": "v1"} in (saved_user_msg.get("references") or [])
 
 
 @pytest.mark.asyncio

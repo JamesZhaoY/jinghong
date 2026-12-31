@@ -37,3 +37,4 @@ class AppContext:
     clear_workspace: Callable[..., int]
     build_zip_archive_bytes: Callable[..., tuple[bytes, dict[str, Any]]]
     safe_archive_filename: Callable[..., str]
+    resource_monitor: Any = None

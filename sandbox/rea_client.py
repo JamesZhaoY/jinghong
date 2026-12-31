@@ -137,7 +137,11 @@ class ReaMcpClient:
         self._req_id = 0
         self._busy_rpc = False
         self._busy_rpc_run_id = ""
+        self._started_at: float = 0.0
+        self._last_activity_at: float = 0.0
+        self._busy_rpc_started_at: float = 0.0
         self._active_env_procs: dict[asyncio.subprocess.Process, str] = {}
+        self._active_env_started: dict[asyncio.subprocess.Process, float] = {}
         self._tools_cache: dict[str, dict[str, Any]] = {}
         self.evidence_ledger: list[dict[str, Any]] = []
         self._stderr_lines: deque[str] = deque(maxlen=200)
@@ -188,6 +192,9 @@ class ReaMcpClient:
             limit=32 * 1024 * 1024,  # 32 MiB line buffer for large REA JSON responses
         )
         self._stderr_task = asyncio.create_task(self._drain_stderr(self._proc))
+        now = time.time()
+        self._started_at = now
+        self._last_activity_at = now
         try:
             init_res = await self._rpc_raw(
                 "initialize",
@@ -230,6 +237,9 @@ class ReaMcpClient:
         self._proc = None
         self._busy_rpc = False
         self._busy_rpc_run_id = ""
+        self._started_at = 0.0
+        self._last_activity_at = 0.0
+        self._busy_rpc_started_at = 0.0
 
     async def restart(self) -> None:
         """Stop the persistent MCP subprocess under `_io_lock` and clear cached tool schemas."""
@@ -263,6 +273,7 @@ class ReaMcpClient:
             except Exception as exc:
                 log_exception("ReaMcpClient.abort_active: reap env proc", exc)
             self._active_env_procs.pop(proc, None)
+            self._active_env_started.pop(proc, None)
 
         reset_mcp = False
         if self._busy_rpc and (not scope or self._busy_rpc_run_id == scope):
@@ -288,6 +299,8 @@ class ReaMcpClient:
 
         self._busy_rpc = True
         self._busy_rpc_run_id = (run_id or "").strip()
+        self._busy_rpc_started_at = time.time()
+        self._last_activity_at = self._busy_rpc_started_at
         try:
             while True:
                 line = await asyncio.wait_for(self._proc.stdout.readline(), timeout=timeout)
@@ -311,6 +324,8 @@ class ReaMcpClient:
         finally:
             self._busy_rpc = False
             self._busy_rpc_run_id = ""
+            self._busy_rpc_started_at = 0.0
+            self._last_activity_at = time.time()
 
     @classmethod
     def _sanitize_value(cls, value: Any, *, key: str = "") -> Any:
@@ -463,6 +478,7 @@ class ReaMcpClient:
             start_new_session=True,
         )
         self._active_env_procs[proc] = (run_id or "").strip()
+        self._active_env_started[proc] = time.time()
         try:
             stdout, stderr = await asyncio.wait_for(proc.communicate(), timeout=120.0)
         except (asyncio.CancelledError, asyncio.TimeoutError):
@@ -482,6 +498,7 @@ class ReaMcpClient:
             raise
         finally:
             self._active_env_procs.pop(proc, None)
+            self._active_env_started.pop(proc, None)
         out_txt = stdout.decode("utf-8", errors="replace").strip()
         err_txt = stderr.decode("utf-8", errors="replace").strip()
         parsed: Any = out_txt
@@ -495,4 +512,208 @@ class ReaMcpClient:
             "output_dir": str(safe_out),
             "result": parsed,
             "stderr": err_txt[:4000],
+        }
+
+    def subprocess_status(self, now: float | None = None) -> dict[str, Any]:
+        """Return runtime status for the persistent REA MCP child and any active `environment-build` procs."""
+        ts = time.time() if now is None else float(now)
+        mcp_running = bool(self._proc is not None and self._proc.returncode is None)
+        mcp_age = round(max(0.0, ts - self._started_at), 1) if (mcp_running and self._started_at > 0) else 0.0
+        mcp_idle = round(max(0.0, ts - self._last_activity_at), 1) if (mcp_running and self._last_activity_at > 0) else 0.0
+        busy_age = (
+            round(max(0.0, ts - self._busy_rpc_started_at), 1)
+            if (self._busy_rpc and self._busy_rpc_started_at > 0)
+            else 0.0
+        )
+        env_items: list[dict[str, Any]] = []
+        for proc, owner in list(self._active_env_procs.items()):
+            started_at = float(self._active_env_started.get(proc) or 0.0)
+            age_sec = round(max(0.0, ts - started_at), 1) if started_at > 0 else 0.0
+            env_items.append(
+                {
+                    "kind": "rea_env",
+                    "pid": proc.pid,
+                    "run_id": owner,
+                    "started_at": started_at,
+                    "age_sec": age_sec,
+                    "timeout_sec": 120.0,
+                    "alive": proc.returncode is None,
+                    "returncode": proc.returncode,
+                }
+            )
+        return {
+            "mcp": {
+                "kind": "rea_mcp",
+                "running": mcp_running,
+                "pid": self._proc.pid if self._proc is not None else None,
+                "started_at": self._started_at,
+                "last_activity_at": self._last_activity_at,
+                "age_sec": mcp_age,
+                "idle_sec": mcp_idle,
+                "busy_rpc": bool(self._busy_rpc),
+                "busy_rpc_run_id": self._busy_rpc_run_id,
+                "busy_rpc_age_sec": busy_age,
+            },
+            "env_procs": env_items,
+        }
+
+    async def reclaim_overdue(
+        self,
+        max_age_sec: float = 900.0,
+        *,
+        idle_ttl_sec: float = 1800.0,
+        now: float | None = None,
+        env_targets: list[dict[str, Any]] | None = None,
+        mcp_target: dict[str, Any] | None = None,
+        exact_mode: bool = False,
+    ) -> dict[str, Any]:
+        """Reap overdue `rea environment-build` procs and stop stuck or long-idle `rea --mcp` subprocesses.
+
+        When ``exact_mode=True`` (preview snapshot confirmation), ONLY the explicitly provided
+        ``env_targets`` and ``mcp_target`` are eligible, and live state/activity is re-verified.
+        """
+        ts = time.time() if now is None else float(now)
+        floor_age = max(30.0, float(max_age_sec))
+        env_limit = max(180.0, floor_age)
+        killed_env = 0
+        pruned_env = 0
+        skipped_state_changed: list[str] = []
+        selected_env: list[tuple[asyncio.subprocess.Process, bool]] = []
+
+        if exact_mode:
+            matched_env: set[asyncio.subprocess.Process] = set()
+            for spec in (env_targets or []):
+                if not isinstance(spec, dict):
+                    continue
+                raw_pid = spec.get("pid")
+                exp_pid = int(raw_pid) if raw_pid is not None else None
+                exp_started = float(spec.get("started_at") or 0.0)
+                found: asyncio.subprocess.Process | None = None
+                for proc in list(self._active_env_procs.keys()):
+                    if proc in matched_env:
+                        continue
+                    if exp_pid is not None and proc.pid != exp_pid:
+                        continue
+                    cur_started = float(self._active_env_started.get(proc) or 0.0)
+                    if exp_started > 0.0 and cur_started > 0.0 and abs(cur_started - exp_started) > 0.1:
+                        continue
+                    found = proc
+                    break
+                if found is None:
+                    skipped_state_changed.append(f"rea_env:{exp_pid}")
+                    continue
+                matched_env.add(found)
+                if found.returncode is not None:
+                    selected_env.append((found, False))
+                    continue
+                started_at = float(self._active_env_started.get(found) or 0.0)
+                age_sec = (ts - started_at) if started_at > 0 else env_limit
+                if age_sec >= env_limit:
+                    selected_env.append((found, True))
+                else:
+                    skipped_state_changed.append(f"rea_env:{exp_pid}")
+        else:
+            for proc in list(self._active_env_procs.keys()):
+                if proc.returncode is not None:
+                    selected_env.append((proc, False))
+                    continue
+                started_at = float(self._active_env_started.get(proc) or 0.0)
+                age_sec = (ts - started_at) if started_at > 0 else env_limit
+                if age_sec >= env_limit:
+                    selected_env.append((proc, True))
+
+        for proc, should_kill in selected_env:
+            if should_kill and proc.returncode is None:
+                try:
+                    os.killpg(proc.pid, signal.SIGKILL)
+                except Exception as exc:
+                    log_exception("ReaMcpClient.reclaim_overdue: killpg", exc)
+                    try:
+                        proc.kill()
+                    except Exception as exc2:
+                        log_exception("ReaMcpClient.reclaim_overdue: kill fallback", exc2)
+                killed_env += 1
+            else:
+                pruned_env += 1
+        for proc, should_kill in selected_env:
+            if should_kill:
+                try:
+                    await asyncio.wait_for(proc.wait(), timeout=2.0)
+                except Exception as exc:
+                    log_exception("ReaMcpClient.reclaim_overdue: reap env proc", exc)
+            self._active_env_procs.pop(proc, None)
+            self._active_env_started.pop(proc, None)
+
+        reset_mcp = False
+        mcp_reason = ""
+        mcp_running = bool(self._proc is not None and self._proc.returncode is None)
+        if exact_mode:
+            if mcp_target is not None:
+                exp_pid = mcp_target.get("pid")
+                exp_started = float(mcp_target.get("started_at") or 0.0)
+                exp_last_act = float(mcp_target.get("last_activity_at") or 0.0)
+                pid_ok = (
+                    mcp_running
+                    and self._proc is not None
+                    and (exp_pid is None or self._proc.pid == int(exp_pid))
+                    and (exp_started <= 0.0 or self._started_at <= 0.0 or abs(self._started_at - exp_started) <= 0.1)
+                )
+                if not pid_ok:
+                    skipped_state_changed.append(f"rea_mcp:{exp_pid}")
+                elif self._busy_rpc and self._busy_rpc_started_at > 0 and (ts - self._busy_rpc_started_at) >= floor_age:
+                    await self.stop()
+                    reset_mcp = True
+                    mcp_reason = "stuck_busy_rpc"
+                elif (
+                    not self._busy_rpc
+                    and idle_ttl_sec > 0
+                    and self._last_activity_at > 0
+                    and (exp_last_act <= 0.0 or self._last_activity_at <= exp_last_act + 1e-6)
+                    and (ts - self._last_activity_at) >= float(idle_ttl_sec)
+                ):
+                    async with self._io_lock:
+                        if (
+                            self._proc is not None
+                            and self._proc.returncode is None
+                            and (exp_pid is None or self._proc.pid == int(exp_pid))
+                            and not self._busy_rpc
+                            and self._last_activity_at > 0
+                            and (exp_last_act <= 0.0 or self._last_activity_at <= exp_last_act + 1e-6)
+                            and (ts - self._last_activity_at) >= float(idle_ttl_sec)
+                        ):
+                            await self.stop()
+                            reset_mcp = True
+                            mcp_reason = "idle_ttl_exceeded"
+                        else:
+                            skipped_state_changed.append(f"rea_mcp:{exp_pid}")
+                else:
+                    skipped_state_changed.append(f"rea_mcp:{exp_pid}")
+        elif mcp_running:
+            if self._busy_rpc and self._busy_rpc_started_at > 0 and (ts - self._busy_rpc_started_at) >= floor_age:
+                await self.stop()
+                reset_mcp = True
+                mcp_reason = "stuck_busy_rpc"
+            elif (
+                not self._busy_rpc
+                and idle_ttl_sec > 0
+                and self._last_activity_at > 0
+                and (ts - self._last_activity_at) >= float(idle_ttl_sec)
+            ):
+                async with self._io_lock:
+                    if (
+                        self._proc is not None
+                        and self._proc.returncode is None
+                        and not self._busy_rpc
+                        and self._last_activity_at > 0
+                        and (ts - self._last_activity_at) >= float(idle_ttl_sec)
+                    ):
+                        await self.stop()
+                        reset_mcp = True
+                        mcp_reason = "idle_ttl_exceeded"
+        return {
+            "killed_env_procs": killed_env,
+            "pruned_env_procs": pruned_env,
+            "reset_mcp": reset_mcp,
+            "mcp_reason": mcp_reason,
+            "skipped_state_changed": skipped_state_changed,
         }

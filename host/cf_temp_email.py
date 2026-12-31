@@ -20,6 +20,8 @@ import os
 import re
 import secrets
 import socket
+import time
+import uuid
 import weakref
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
@@ -465,6 +467,9 @@ class CfTempEmailClient:
         self._pooled_clients: weakref.WeakKeyDictionary[
             asyncio.AbstractEventLoop, dict[bool, httpx.AsyncClient]
         ] = weakref.WeakKeyDictionary()
+        self._pool_last_used: weakref.WeakKeyDictionary[
+            asyncio.AbstractEventLoop, dict[bool, float]
+        ] = weakref.WeakKeyDictionary()
         self._pool_locks: weakref.WeakKeyDictionary[
             asyncio.AbstractEventLoop, asyncio.Lock
         ] = weakref.WeakKeyDictionary()
@@ -517,13 +522,168 @@ class CfTempEmailClient:
             if client is None or client.is_closed:
                 client = self._build_client(use_env_proxy=use_env_proxy)
                 loop_map[use_env_proxy] = client
-        yield client
+            used_map = self._pool_last_used.get(loop)
+            if used_map is None:
+                used_map = {}
+                self._pool_last_used[loop] = used_map
+            used_map[use_env_proxy] = time.monotonic()
+        try:
+            yield client
+        finally:
+            used_map = self._pool_last_used.get(loop)
+            if used_map is not None:
+                used_map[use_env_proxy] = time.monotonic()
+
+    @staticmethod
+    def _pool_entry_id(client: Any) -> str:
+        eid = getattr(client, "_jh_pool_entry_id", "")
+        if not eid:
+            eid = f"cf_temp_email:{uuid.uuid4().hex[:12]}"
+            try:
+                setattr(client, "_jh_pool_entry_id", eid)
+            except Exception:
+                eid = f"cf_temp_email:id{id(client)}"
+        return eid
+
+    def http_pool_stats(self, *, idle_sec: float = 600.0) -> dict[str, Any]:
+        """Inspect pooled Cloudflare temp-email HTTP clients."""
+        now_mono = time.monotonic()
+        threshold = max(30.0, float(idle_sec))
+        total = 0
+        open_count = 0
+        idle_stale = 0
+        closed_loop_leaks = 0
+        reclaimable_entries: list[dict[str, Any]] = []
+        for loop, loop_map in list(self._pooled_clients.items()):
+            used_map = self._pool_last_used.get(loop) or {}
+            loop_closed = loop.is_closed()
+            for key, client in list(loop_map.items()):
+                total += 1
+                is_open = not client.is_closed
+                if is_open:
+                    open_count += 1
+                last_used = float(used_map.get(key, now_mono))
+                reason = ""
+                if loop_closed and is_open:
+                    closed_loop_leaks += 1
+                    reason = "closed_loop_leak"
+                elif is_open and (now_mono - last_used) >= threshold:
+                    idle_stale += 1
+                    reason = "idle_stale"
+                if reason:
+                    reclaimable_entries.append(
+                        {
+                            "entry_id": self._pool_entry_id(client),
+                            "last_used": last_used,
+                            "reason": reason,
+                        }
+                    )
+        return {
+            "pool": "cf_temp_email",
+            "total": total,
+            "open": open_count,
+            "idle_stale": idle_stale,
+            "closed_loop_leaks": closed_loop_leaks,
+            "reclaimable_entries": reclaimable_entries,
+        }
+
+    async def reclaim_idle_clients(
+        self,
+        *,
+        max_idle_sec: float = 600.0,
+        target_entries: list[dict[str, Any]] | None = None,
+    ) -> dict[str, Any]:
+        """Close idle pooled Cloudflare temp-email HTTP clients."""
+        now_mono = time.monotonic()
+        threshold = max(30.0, float(max_idle_sec))
+        target_map: dict[str, dict[str, Any]] | None = (
+            {str(e["entry_id"]): e for e in target_entries if isinstance(e, dict) and e.get("entry_id")}
+            if target_entries is not None
+            else None
+        )
+        seen_targets: set[str] = set()
+        skipped_state_changed: list[str] = []
+        to_close: list[httpx.AsyncClient] = []
+        pruned = 0
+        try:
+            running = asyncio.get_running_loop()
+        except RuntimeError:
+            running = None
+        for loop, loop_map in list(self._pooled_clients.items()):
+            used_map = self._pool_last_used.get(loop) or {}
+            if loop.is_closed():
+                for key, client in list(loop_map.items()):
+                    eid = self._pool_entry_id(client)
+                    if target_map is not None:
+                        if eid not in target_map:
+                            continue
+                        seen_targets.add(eid)
+                    loop_map.pop(key, None)
+                    used_map.pop(key, None)
+                    if not client.is_closed:
+                        to_close.append(client)
+                    pruned += 1
+                if not loop_map:
+                    self._pooled_clients.pop(loop, None)
+                    self._pool_last_used.pop(loop, None)
+                    self._pool_locks.pop(loop, None)
+                continue
+            lock = self._pool_locks.get(loop)
+            if running is loop and lock is not None:
+                async with lock:
+                    for key, client in list(loop_map.items()):
+                        eid = self._pool_entry_id(client)
+                        cur_last = float(used_map.get(key, 0.0))
+                        if target_map is not None:
+                            spec = target_map.get(eid)
+                            if spec is None:
+                                continue
+                            seen_targets.add(eid)
+                            if client.is_closed:
+                                loop_map.pop(key, None)
+                                used_map.pop(key, None)
+                                pruned += 1
+                                continue
+                            exp_last = float(spec.get("last_used") or 0.0)
+                            if (exp_last <= 0.0 or cur_last <= exp_last + 1e-6) and (now_mono - cur_last) >= threshold:
+                                loop_map.pop(key, None)
+                                used_map.pop(key, None)
+                                to_close.append(client)
+                            else:
+                                skipped_state_changed.append(eid)
+                            continue
+                        if client.is_closed:
+                            loop_map.pop(key, None)
+                            used_map.pop(key, None)
+                            pruned += 1
+                        elif (now_mono - cur_last) >= threshold:
+                            loop_map.pop(key, None)
+                            used_map.pop(key, None)
+                            to_close.append(client)
+        if target_map is not None:
+            for eid in target_map:
+                if eid not in seen_targets:
+                    skipped_state_changed.append(eid)
+        closed = 0
+        for client in to_close:
+            try:
+                if not client.is_closed:
+                    await client.aclose()
+                    closed += 1
+            except Exception:
+                pass
+        return {
+            "closed": closed,
+            "pruned": pruned,
+            "skipped_state_changed": skipped_state_changed,
+        }
 
     async def aclose(self) -> None:
         clients: list[httpx.AsyncClient] = []
         for loop_map in list(self._pooled_clients.values()):
             clients.extend(loop_map.values())
         self._pooled_clients.clear()
+        self._pool_last_used.clear()
         self._pool_locks.clear()
         for client in clients:
             try:

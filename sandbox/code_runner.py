@@ -31,12 +31,14 @@ from .path_guard import (
     python_exec_dir,
     resolve_output_path,
     resolve_sandbox_path,
+    safe_open_sandbox_read,
     session_matches_scope,
     session_tmp_dir,
     source_exec_dir,
 )
 
 ACTIVE_PYTHON_PROCS: dict[asyncio.subprocess.Process, tuple[str, str]] = {}
+ACTIVE_PYTHON_PROC_META: dict[asyncio.subprocess.Process, dict[str, Any]] = {}
 _LANDLOCK_WRITE_CACHE: dict[int, bool] = {}
 _STAGE_MAX_FILE_BYTES = 64 * 1024 * 1024
 _STAGE_MAX_TOTAL_BYTES = 256 * 1024 * 1024
@@ -101,7 +103,124 @@ async def abort_active_python_procs(session_id: str = "", *, run_id: str = "") -
             # be tracked, but it can hold CPU.
             log_exception("abort_active_python_procs: reap", exc)
         ACTIVE_PYTHON_PROCS.pop(proc, None)
+        ACTIVE_PYTHON_PROC_META.pop(proc, None)
     return killed
+
+
+def list_active_python_subprocesses(now: float | None = None) -> list[dict[str, Any]]:
+    """Return metadata snapshots for tracked Python script subprocesses."""
+    ts = time.time() if now is None else float(now)
+    items: list[dict[str, Any]] = []
+    for proc, (proc_sid, proc_run) in list(ACTIVE_PYTHON_PROCS.items()):
+        meta = ACTIVE_PYTHON_PROC_META.get(proc) or {}
+        started_at = float(meta.get("started_at") or 0.0)
+        timeout_sec = float(meta.get("timeout_sec") or 300.0)
+        age_sec = round(max(0.0, ts - started_at), 1) if started_at > 0 else 0.0
+        items.append(
+            {
+                "kind": "python",
+                "pid": proc.pid,
+                "session_id": proc_sid,
+                "run_id": proc_run,
+                "script_path": str(meta.get("script_path") or ""),
+                "started_at": started_at,
+                "age_sec": age_sec,
+                "timeout_sec": timeout_sec,
+                "alive": proc.returncode is None,
+                "returncode": proc.returncode,
+            }
+        )
+    return items
+
+
+async def abort_overdue_python_procs(
+    max_age_sec: float = 900.0,
+    *,
+    now: float | None = None,
+    targets: list[dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    """Terminate tracked Python subprocesses running past their timeout/max-age bound and prune dead entries.
+
+    When ``targets`` is provided (exact preview snapshot mode), ONLY the specifically snapshotted
+    ``(pid, started_at)`` subprocesses are eligible; newly spawned subprocesses are never touched.
+    """
+    ts = time.time() if now is None else float(now)
+    floor_age = max(30.0, float(max_age_sec))
+    selected_procs: list[tuple[asyncio.subprocess.Process, bool]] = []
+    skipped_state_changed: list[str] = []
+
+    if targets is not None:
+        matched_procs: set[asyncio.subprocess.Process] = set()
+        for spec in targets:
+            if not isinstance(spec, dict):
+                continue
+            raw_pid = spec.get("pid")
+            exp_pid = int(raw_pid) if raw_pid is not None else None
+            exp_started = float(spec.get("started_at") or 0.0)
+            found: asyncio.subprocess.Process | None = None
+            for proc in list(ACTIVE_PYTHON_PROCS.keys()):
+                if proc in matched_procs:
+                    continue
+                if exp_pid is not None and proc.pid != exp_pid:
+                    continue
+                meta = ACTIVE_PYTHON_PROC_META.get(proc) or {}
+                cur_started = float(meta.get("started_at") or 0.0)
+                if exp_started > 0.0 and cur_started > 0.0 and abs(cur_started - exp_started) > 0.1:
+                    continue
+                found = proc
+                break
+            if found is None:
+                skipped_state_changed.append(f"python:{exp_pid}")
+                continue
+            matched_procs.add(found)
+            if found.returncode is not None:
+                selected_procs.append((found, False))
+                continue
+            meta = ACTIVE_PYTHON_PROC_META.get(found) or {}
+            started_at = float(meta.get("started_at") or 0.0)
+            timeout_sec = float(meta.get("timeout_sec") or 300.0)
+            age_sec = (ts - started_at) if started_at > 0 else floor_age
+            if age_sec >= max(timeout_sec + 60.0, floor_age):
+                selected_procs.append((found, True))
+            else:
+                skipped_state_changed.append(f"python:{exp_pid}")
+    else:
+        for proc in list(ACTIVE_PYTHON_PROCS.keys()):
+            meta = ACTIVE_PYTHON_PROC_META.get(proc) or {}
+            if proc.returncode is not None:
+                selected_procs.append((proc, False))
+                continue
+            started_at = float(meta.get("started_at") or 0.0)
+            timeout_sec = float(meta.get("timeout_sec") or 300.0)
+            age_sec = (ts - started_at) if started_at > 0 else floor_age
+            if age_sec >= max(timeout_sec + 60.0, floor_age):
+                selected_procs.append((proc, True))
+
+    killed = 0
+    pruned = 0
+    pids: list[int] = []
+    for proc, should_kill in selected_procs:
+        if should_kill and proc.returncode is None:
+            _kill_process_group(proc)
+            killed += 1
+            if proc.pid is not None:
+                pids.append(int(proc.pid))
+        else:
+            pruned += 1
+    for proc, should_kill in selected_procs:
+        if should_kill:
+            try:
+                await asyncio.wait_for(proc.wait(), timeout=2.0)
+            except Exception as exc:
+                log_exception("abort_overdue_python_procs: reap", exc)
+        ACTIVE_PYTHON_PROCS.pop(proc, None)
+        ACTIVE_PYTHON_PROC_META.pop(proc, None)
+    return {
+        "killed": killed,
+        "pruned": pruned,
+        "pids": pids,
+        "skipped_state_changed": skipped_state_changed,
+    }
 
 
 def _file_signature(path: Path, st: os.stat_result) -> tuple[int, int, str]:
@@ -387,8 +506,11 @@ async def run_python_script(
 
     if script_path:
         target_file = resolve_output_path(script_path, fs_task, browser_id=eff_browser)
-        if not target_file.is_file():
-            raise FileNotFoundError(f"Script not found in sandbox: {target_file}")
+        try:
+            fd, _ = safe_open_sandbox_read(target_file)
+            os.close(fd)
+        except (FileNotFoundError, IsADirectoryError, NotADirectoryError) as exc:
+            raise FileNotFoundError(f"Script not found in sandbox: {target_file}") from exc
     else:
         with tempfile.NamedTemporaryFile(
             mode="w", encoding="utf-8", dir=work_dir, prefix="_adhoc_", suffix=".py", delete=False
@@ -460,9 +582,18 @@ async def run_python_script(
             stderr=asyncio.subprocess.PIPE,
             start_new_session=True,
         )
+        effective_timeout = min(max(timeout_sec, 1.0), 300.0)
         ACTIVE_PYTHON_PROCS[proc] = (norm_sid, fs_task)
+        ACTIVE_PYTHON_PROC_META[proc] = {
+            "pid": proc.pid,
+            "session_id": norm_sid,
+            "run_id": fs_task,
+            "script_path": str(target_file),
+            "started_at": time.time(),
+            "timeout_sec": effective_timeout,
+        }
         try:
-            stdout, stderr = await asyncio.wait_for(proc.communicate(), timeout=min(max(timeout_sec, 1.0), 300.0))
+            stdout, stderr = await asyncio.wait_for(proc.communicate(), timeout=effective_timeout)
         except asyncio.TimeoutError:
             timed_out = True
             _kill_process_group(proc)
@@ -477,6 +608,7 @@ async def run_python_script(
     finally:
         if proc is not None:
             ACTIVE_PYTHON_PROCS.pop(proc, None)
+            ACTIVE_PYTHON_PROC_META.pop(proc, None)
             try:
                 os.killpg(proc.pid, signal.SIGKILL)
             except ProcessLookupError:
@@ -975,6 +1107,102 @@ class SourceExecManager:
             "started_at": sess.started_at,
             "ended_at": sess.ended_at,
             "truncated": sess.truncated,
+        }
+
+    def list_running_subprocesses(self, now: float | None = None) -> list[dict[str, Any]]:
+        """Return metadata snapshots for active or lingering source-exec subprocesses."""
+        ts = time.time() if now is None else float(now)
+        items: list[dict[str, Any]] = []
+        for sess in list(self._sessions.values()):
+            alive = sess.proc.returncode is None
+            if sess.status != "running" and not alive:
+                continue
+            age_sec = round(max(0.0, ts - sess.started_at), 1) if sess.started_at > 0 else 0.0
+            items.append(
+                {
+                    "kind": "source_exec",
+                    "exec_id": sess.exec_id,
+                    "pid": sess.proc.pid,
+                    "language": sess.language,
+                    "script_path": str(sess.script_path),
+                    "status": sess.status,
+                    "started_at": sess.started_at,
+                    "age_sec": age_sec,
+                    "timeout_sec": sess.timeout_sec,
+                    "alive": alive,
+                    "returncode": sess.proc.returncode,
+                }
+            )
+        return items
+
+    async def stop_overdue(
+        self,
+        max_age_sec: float = 900.0,
+        *,
+        now: float | None = None,
+        targets: list[dict[str, Any]] | None = None,
+    ) -> dict[str, Any]:
+        """Stop source-exec sessions that outlived their timeout/max-age bound and prune finished workdirs.
+
+        When ``targets`` is provided (exact preview snapshot mode), ONLY the snapshotted
+        ``exec_id`` / ``(pid, started_at)`` sessions are eligible.
+        """
+        if targets is None:
+            self._prune_finished()
+        ts = time.time() if now is None else float(now)
+        floor_age = max(30.0, float(max_age_sec))
+        stopped_ids: list[str] = []
+        skipped_state_changed: list[str] = []
+
+        if targets is not None:
+            for spec in targets:
+                if not isinstance(spec, dict):
+                    continue
+                raw_eid = str(spec.get("exec_id") or "").strip()
+                eid = normalize_session_id(raw_eid) if raw_eid else ""
+                sess = self._sessions.get(eid) if eid else None
+                if sess is None:
+                    skipped_state_changed.append(f"source_exec:{raw_eid or spec.get('pid')}")
+                    continue
+                raw_pid = spec.get("pid")
+                if raw_pid is not None and sess.proc.pid is not None and int(sess.proc.pid) != int(raw_pid):
+                    skipped_state_changed.append(f"source_exec:{eid}")
+                    continue
+                exp_started = float(spec.get("started_at") or 0.0)
+                if exp_started > 0.0 and sess.started_at > 0.0 and abs(sess.started_at - exp_started) > 0.1:
+                    skipped_state_changed.append(f"source_exec:{eid}")
+                    continue
+                alive = sess.proc.returncode is None
+                age_sec = max(0.0, ts - sess.started_at) if sess.started_at > 0 else floor_age
+                overdue = age_sec >= max(sess.timeout_sec + 60.0, floor_age)
+                if (sess.status == "running" and (overdue or not alive)) or (alive and overdue):
+                    try:
+                        await self.stop(eid)
+                        stopped_ids.append(eid)
+                    except Exception as exc:
+                        log_exception(f"SourceExecManager.stop_overdue({eid})", exc)
+                else:
+                    skipped_state_changed.append(f"source_exec:{eid}")
+            return {
+                "stopped": len(stopped_ids),
+                "exec_ids": stopped_ids,
+                "skipped_state_changed": skipped_state_changed,
+            }
+
+        for eid, sess in list(self._sessions.items()):
+            alive = sess.proc.returncode is None
+            age_sec = max(0.0, ts - sess.started_at) if sess.started_at > 0 else floor_age
+            overdue = age_sec >= max(sess.timeout_sec + 60.0, floor_age)
+            if (sess.status == "running" and (overdue or not alive)) or (alive and overdue):
+                try:
+                    await self.stop(eid)
+                    stopped_ids.append(eid)
+                except Exception as exc:
+                    log_exception(f"SourceExecManager.stop_overdue({eid})", exc)
+        return {
+            "stopped": len(stopped_ids),
+            "exec_ids": stopped_ids,
+            "skipped_state_changed": skipped_state_changed,
         }
 
     async def stop_all(self) -> None:

@@ -14,6 +14,7 @@ import {
   appendToolPlanBatch,
   currentAssistant,
   defaultStopReasonForStatus,
+  extractSkillReference,
   extractToolReference,
   lastAssistant,
   mergeBatchProgressEvent,
@@ -191,7 +192,10 @@ export function buildReplaySlice(input: ReplayInput): RunSlice {
       const ts = Number(ev.ts) || 0;
       const rawUserText = String(ev.content ?? ev.text ?? "");
       const evRefs = mergeChatReferences(
-        mergeChatReferences(pendingPickedRefs, normalizeChatReferences(ev.references)),
+        mergeChatReferences(
+          mergeChatReferences(extractSkillReference(ev), pendingPickedRefs),
+          normalizeChatReferences(ev.references),
+        ),
         parseOperatorReferences(rawUserText),
       );
       pendingPickedRefs = [];
@@ -838,7 +842,10 @@ export function buildPrependedHistory(input: PrependHistoryInput): RunSlice {
       const ts = Number(ev.ts) || 0;
       const rawUserText = String(ev.content ?? ev.text ?? "");
       const evRefs = mergeChatReferences(
-        mergeChatReferences(pendingPickedRefs, normalizeChatReferences(ev.references)),
+        mergeChatReferences(
+          mergeChatReferences(extractSkillReference(ev), pendingPickedRefs),
+          normalizeChatReferences(ev.references),
+        ),
         parseOperatorReferences(rawUserText),
       );
       pendingPickedRefs = [];

@@ -567,4 +567,65 @@ describe("events live vs replay parity", () => {
     });
     expect(prepended.siteMemories.map((d) => d.id)).toEqual(["doc_0", "doc_1", "doc_2", "doc_3"]);
   });
+
+  it("displays referenced skill chips identically in live stream and history replay", () => {
+    const events = [
+      {
+        kind: "user_message",
+        content: "用技能检查配置",
+        skill_id: "sk_demo_1",
+        skill_name: "audit-skill",
+        skill_version: 2,
+        references: [
+          { id: "sk_demo_1", kind: "skill", label: "audit-skill", site: "v2" },
+          { id: "doc_1", kind: "document", label: "配置说明", site: "example.com" },
+        ],
+        ts: 100,
+        event_seq: 1,
+      },
+      { kind: "assistant_message", content: "已完成检查。", ts: 110, event_seq: 2 },
+    ];
+    const messages = [
+      {
+        role: "user",
+        content: "用技能检查配置",
+        references: [
+          { id: "sk_demo_1", kind: "skill", label: "audit-skill", site: "v2" },
+          { id: "doc_1", kind: "document", label: "配置说明", site: "example.com" },
+        ],
+        ts: 100,
+      },
+      { role: "assistant", content: "已完成检查。", ts: 110 },
+    ];
+
+    let live = emptySlice();
+    for (const ev of events) {
+      live = applyLiveEvent(live, ev).next;
+    }
+    const replayed = buildReplaySlice({
+      runId: "run_skill_ref",
+      status: "completed",
+      messages,
+      events,
+    });
+
+    expect(live.turns[0].references).toEqual([
+      { id: "sk_demo_1", kind: "skill", label: "audit-skill", site: "v2" },
+      { id: "doc_1", kind: "document", label: "配置说明", site: "example.com" },
+    ]);
+    expect(replayed.turns[0].references).toEqual(live.turns[0].references);
+
+    // Legacy events carrying only skill_id/skill_version (without references array) still surface a skill chip
+    const legacy = buildReplaySlice({
+      runId: "run_skill_legacy",
+      status: "completed",
+      messages: [{ role: "user", content: "旧版技能任务", ts: 200 }],
+      events: [
+        { kind: "user_message", content: "旧版技能任务", skill_id: "sk_legacy", skill_version: 1, ts: 200, event_seq: 1 },
+      ],
+    });
+    expect(legacy.turns[0].references).toEqual([
+      { id: "sk_legacy", kind: "skill", label: "sk_legacy", site: "v1" },
+    ]);
+  });
 });

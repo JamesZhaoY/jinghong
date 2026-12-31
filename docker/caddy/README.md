@@ -52,8 +52,9 @@ Caddy 会自动申请 Let's Encrypt 证书，浏览器零警告，不用装任�
 ## 配置项
 
 ```ini
-JINGHONG_HTTPS_PORT=443    # HTTPS 端口
-JINGHONG_HTTP_PORT=80      # HTTP 端口（用于跳转和证书下载）
+JINGHONG_HTTPS_PORT=443             # HTTPS 端口
+JINGHONG_HTTP_PORT=80               # HTTP 端口（用于跳转和证书下载）
+JINGHONG_TRUSTED_PROXIES=172.16.0.0/12  # 信任 Caddy 所在的 Docker 桥接网段，使 X-Forwarded-Proto/Host 生效于 WebSocket Origin 与 Secure Cookie 校验
 ```
 
 ## 安全注意

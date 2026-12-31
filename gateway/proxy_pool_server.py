@@ -44,6 +44,10 @@ class SlotBusyError(RuntimeError):
     """Raised when an exclusive slot operation (e.g. `test_slot`) targets a busy/assigned slot."""
 
 
+class SlotStateChangedError(RuntimeError):
+    """Raised when conditional slot release fails because the slot generation or owner changed."""
+
+
 class _StreamReaderWriterAdapter:
     """Expose asyncio (StreamReader, StreamWriter) as a python_socks AsyncSocketStream."""
 
@@ -510,26 +514,37 @@ class _ParsedProxySpec:
     rdns: bool
 
 
+_VALID_SLOT_MODES = frozenset({"disabled", "custom_proxy", "direct_egress"})
+_VALID_VIA_MODES = frozenset({"auto", "always", "off"})
+_VALID_PROXY_SCHEMES = frozenset({"http", "https", "socks4", "socks4a", "socks5", "socks5h"})
+
+
 def _parse_proxy_spec(raw_url: str) -> _ParsedProxySpec | None:
     clean = str(raw_url or "").strip()
     if not clean:
         return None
-    parsed = urllib.parse.urlsplit(clean)
-    scheme = (parsed.scheme or "").lower()
-    host = parsed.hostname or ""
-    if not scheme or not host:
+    try:
+        parsed = urllib.parse.urlsplit(clean)
+        scheme = (parsed.scheme or "").lower()
+        host = parsed.hostname or ""
+        raw_port = parsed.port
+    except ValueError:
+        return None
+    if scheme not in _VALID_PROXY_SCHEMES or not host:
         return None
     is_socks = scheme in ("socks5", "socks5h", "socks4", "socks4a")
     use_tls = scheme == "https"
+    if raw_port is not None and not (1 <= raw_port <= 65535):
+        return None
     if is_socks:
-        port = parsed.port or 1080
+        port = raw_port or 1080
         ptype: ProxyType | None = ProxyType.SOCKS5 if scheme.startswith("socks5") else ProxyType.SOCKS4
         rdns = scheme in ("socks5h", "socks4a")
         user = urllib.parse.unquote(parsed.username) if parsed.username is not None else None
         pwd = urllib.parse.unquote(parsed.password or "") if parsed.username is not None else None
         basic_hdr = ""
     else:
-        port = parsed.port or (443 if use_tls else 80)
+        port = raw_port or (443 if use_tls else 80)
         ptype = None
         rdns = False
         if parsed.username is not None or parsed.password is not None:
@@ -554,6 +569,22 @@ def _parse_proxy_spec(raw_url: str) -> _ParsedProxySpec | None:
         proxy_type=ptype,
         rdns=rdns,
     )
+
+
+def validate_proxy_url(
+    raw_url: str, *, field_name: str = "upstream_url", required: bool = False
+) -> _ParsedProxySpec | None:
+    clean = str(raw_url or "").strip()
+    if not clean:
+        if required:
+            raise ValueError(f"{field_name} is required")
+        return None
+    spec = _parse_proxy_spec(clean)
+    if spec is None:
+        raise ValueError(
+            f"Invalid {field_name}: must use http/https/socks4/socks4a/socks5/socks5h with valid host and port"
+        )
+    return spec
 
 
 _GEO_IP_CACHE_TTL_SEC = 86400.0
@@ -615,6 +646,8 @@ class ProxySlot:
     label: str = ""
     region: str = "any"
     session_id: str = ""
+    owner_run_id: str = ""
+    owner_exec_id: str = ""
     key_id: str = ""
     quota_limit_bytes: int = 0  # 0 = unlimited
     bytes_up: int = 0
@@ -631,6 +664,8 @@ class ProxySlot:
     last_error: str = ""
     recent_errors: deque[dict[str, Any]] = field(default_factory=lambda: deque(maxlen=10))
     updated_at: float = field(default_factory=time.time)
+    last_activity_at: float = field(default_factory=time.time)
+    activity_seq: int = 0
     geo_profile: dict[str, Any] = field(default_factory=dict)
     _parsed_upstream: _ParsedProxySpec | None = field(default=None, repr=False, compare=False)
     _parsed_via: _ParsedProxySpec | None = field(default=None, repr=False, compare=False)
@@ -664,6 +699,9 @@ class ProxySlot:
             "label": self.label,
             "region": self.region,
             "session_id": self.session_id,
+            "owner_run_id": self.owner_run_id,
+            "owner_exec_id": self.owner_exec_id,
+            "generation": self.generation,
             "key_id": self.key_id,
             "quota_limit_bytes": self.quota_limit_bytes,
             "bytes_up": self.bytes_up,
@@ -679,6 +717,8 @@ class ProxySlot:
             "last_error": self.last_error,
             "recent_errors": list(self.recent_errors),
             "updated_at": self.updated_at,
+            "last_activity_at": self.last_activity_at,
+            "activity_seq": self.activity_seq,
             "geo_profile": self.geo_profile,
         }
 
@@ -801,6 +841,20 @@ class LocalProxyPoolServer:
         via_proxy_mode: str | None = None,
         via_proxy_url: str | None = None,
     ) -> dict[str, Any]:
+        # Validate all fields before mutating policy state.
+        next_via_mode: str | None = None
+        if via_proxy_mode is not None:
+            mode_clean = str(via_proxy_mode or "").strip().lower()
+            if mode_clean not in _VALID_VIA_MODES:
+                raise ValueError(f"Invalid via_proxy_mode: {via_proxy_mode!r}")
+            next_via_mode = mode_clean
+        next_via_url: str | None = None
+        if via_proxy_url is not None:
+            clean_via = str(via_proxy_url or "").strip()
+            if clean_via:
+                validate_proxy_url(clean_via, field_name="via_proxy_url", required=True)
+            next_via_url = clean_via
+
         if direct_static_cdns is not None:
             self.direct_static_cdns_enabled = bool(direct_static_cdns)
         if direct_domains is not None:
@@ -816,12 +870,10 @@ class LocalProxyPoolServer:
             self.direct_bypass_domains = tuple(normalized)
         if block_trackers is not None:
             self.block_trackers_enabled = bool(block_trackers)
-        if via_proxy_mode is not None:
-            mode_clean = str(via_proxy_mode or "").strip().lower()
-            if mode_clean in ("auto", "always", "off"):
-                self.direct_via_mode = mode_clean
-        if via_proxy_url is not None:
-            self.direct_via_url = str(via_proxy_url or "").strip()
+        if next_via_mode is not None:
+            self.direct_via_mode = next_via_mode
+        if next_via_url is not None:
+            self.direct_via_url = next_via_url
         return self.direct_egress_public_dict()
 
     def should_block_tracker(self, dest_host: str) -> bool:
@@ -898,37 +950,63 @@ class LocalProxyPoolServer:
         label: str = "",
         region: str = "any",
         session_id: str = "",
+        owner_run_id: str = "",
+        owner_exec_id: str = "",
         key_id: str = "",
         quota_limit_bytes: int = 0,
         reset_counters: bool = False,
     ) -> ProxySlot:
         if slot_id not in self.slots:
             raise KeyError(f"Invalid slot_id {slot_id}")
-        slot = self.slots[slot_id]
-        next_upstream = upstream_url.strip()
-        next_via = "" if mode in ("disabled", "direct_egress") else via_proxy_url.strip()
+        clean_mode = str(mode or "").strip()
+        if clean_mode not in _VALID_SLOT_MODES:
+            raise ValueError(
+                f"Invalid slot mode {mode!r}; expected one of: disabled, custom_proxy, direct_egress"
+            )
+
+        # Validate upstream_url and via_proxy_url completely before mutating slot state or closing connections.
+        next_upstream = "" if clean_mode in ("disabled", "direct_egress") else str(upstream_url or "").strip()
+        next_via = "" if clean_mode in ("disabled", "direct_egress") else str(via_proxy_url or "").strip()
+        parsed_upstream = validate_proxy_url(
+            next_upstream, field_name="upstream_url", required=(clean_mode == "custom_proxy")
+        )
+        parsed_via = validate_proxy_url(next_via, field_name="via_proxy_url", required=False)
         if next_via and should_skip_via_proxy(next_upstream, next_via):
             next_via = ""
+            parsed_via = None
+
+        clean_session = str(session_id or "").strip()
+        clean_owner_run = str(owner_run_id or "").strip()
+        clean_owner_exec = str(owner_exec_id or "").strip()
+        slot = self.slots[slot_id]
         if (
-            slot.mode != mode
+            slot.mode != clean_mode
             or slot.upstream_url != next_upstream
             or slot.via_proxy_url != next_via
-            or mode == "disabled"
+            or slot.session_id != clean_session
+            or slot.owner_run_id != clean_owner_run
+            or slot.owner_exec_id != clean_owner_exec
+            or clean_mode == "disabled"
         ):
             slot.generation += 1
             self._close_slot_connections(slot_id)
-        slot.mode = mode
+        slot.mode = clean_mode
         slot.upstream_url = next_upstream
         slot.via_proxy_url = next_via
-        slot._parsed_upstream = _parse_proxy_spec(next_upstream) if next_upstream else None
-        slot._parsed_via = _parse_proxy_spec(next_via) if next_via else None
+        slot._parsed_upstream = parsed_upstream
+        slot._parsed_via = parsed_via
         slot.label = label
         slot.region = region
-        slot.session_id = session_id
+        slot.session_id = clean_session
+        slot.owner_run_id = clean_owner_run
+        slot.owner_exec_id = clean_owner_exec
         slot.key_id = key_id
         slot.quota_limit_bytes = max(0, int(quota_limit_bytes))
         slot.last_error = ""
-        slot.updated_at = time.time()
+        now_ts = time.time()
+        slot.updated_at = now_ts
+        slot.last_activity_at = now_ts
+        slot.activity_seq += 1
         slot.geo_profile = {}
         if reset_counters:
             slot.bytes_up = 0
@@ -947,10 +1025,44 @@ class LocalProxyPoolServer:
         slot, _ = self.release_slot_with_stats(slot_id)
         return slot
 
-    def release_slot_with_stats(self, slot_id: int) -> tuple[ProxySlot, int]:
+    def release_slot_with_stats(
+        self,
+        slot_id: int,
+        *,
+        expected_generation: int | None = None,
+        expected_session_id: str | None = None,
+        expected_owner_run_id: str | None = None,
+        expected_owner_exec_id: str | None = None,
+        expected_activity_seq: int | None = None,
+        require_idle: bool = False,
+    ) -> tuple[ProxySlot, int]:
         if slot_id not in self.slots:
             raise KeyError(f"Invalid slot_id {slot_id}")
         slot = self.slots[slot_id]
+        if expected_generation is not None and slot.generation != int(expected_generation):
+            raise SlotStateChangedError(
+                f"Slot {slot_id} generation changed ({expected_generation} -> {slot.generation})"
+            )
+        if expected_session_id is not None and slot.session_id != str(expected_session_id):
+            raise SlotStateChangedError(
+                f"Slot {slot_id} session_id changed ({expected_session_id!r} -> {slot.session_id!r})"
+            )
+        if expected_owner_run_id is not None and slot.owner_run_id != str(expected_owner_run_id):
+            raise SlotStateChangedError(
+                f"Slot {slot_id} owner_run_id changed ({expected_owner_run_id!r} -> {slot.owner_run_id!r})"
+            )
+        if expected_owner_exec_id is not None and slot.owner_exec_id != str(expected_owner_exec_id):
+            raise SlotStateChangedError(
+                f"Slot {slot_id} owner_exec_id changed ({expected_owner_exec_id!r} -> {slot.owner_exec_id!r})"
+            )
+        if expected_activity_seq is not None and slot.activity_seq != int(expected_activity_seq):
+            raise SlotStateChangedError(
+                f"Slot {slot_id} activity_seq changed ({expected_activity_seq} -> {slot.activity_seq})"
+            )
+        if require_idle and (slot.active_connections > 0 or bool(self._slot_writers.get(slot_id))):
+            raise SlotStateChangedError(
+                f"Slot {slot_id} is currently active (connections={slot.active_connections})"
+            )
         slot.generation += 1
         slot.mode = "disabled"
         slot.upstream_url = ""
@@ -959,6 +1071,8 @@ class LocalProxyPoolServer:
         slot._parsed_via = None
         slot.label = ""
         slot.session_id = ""
+        slot.owner_run_id = ""
+        slot.owner_exec_id = ""
         slot.key_id = ""
         slot.last_error = ""
         slot.geo_profile = {}
@@ -969,7 +1083,10 @@ class LocalProxyPoolServer:
         slot.total_connect_ms = 0.0
         slot.connect_samples = 0
         slot.recent_errors.clear()
-        slot.updated_at = time.time()
+        now_ts = time.time()
+        slot.updated_at = now_ts
+        slot.last_activity_at = now_ts
+        slot.activity_seq += 1
         closed_conns = self._close_slot_connections(slot_id)
         return slot, closed_conns
 
@@ -1642,6 +1759,8 @@ class LocalProxyPoolServer:
         slot_writers = self._slot_writers[slot_id]
         slot_writers.add(client_writer)
         slot.active_connections += 1
+        slot.last_activity_at = time.time()
+        slot.activity_seq += 1
         _set_tcp_nodelay(client_writer)
         try:
             raw_head = await asyncio.wait_for(client_reader.readuntil(b"\r\n\r\n"), timeout=15.0)
@@ -1865,6 +1984,8 @@ class LocalProxyPoolServer:
                 pass
         finally:
             slot.active_connections = max(0, slot.active_connections - 1)
+            slot.last_activity_at = time.time()
+            slot.activity_seq += 1
             slot_writers.discard(client_writer)
             if upstream_writer is not None:
                 slot_writers.discard(upstream_writer)

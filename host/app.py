@@ -27,7 +27,8 @@ from .agent_orchestrator import (
 )
 from .analysis_api import analysis_router
 from .app_updater import AppReleaseChecker, read_app_version
-from .auth import AuthManager
+from .auth import AuthManager, validate_auth_runtime_config
+from .sandbox_fs import walk_zip_entries_nofollow
 from .camoucat_provisioner import CamoucatProvisioner
 from .chrome_provisioner import ChromeProvisioner
 from .docker_manager import DockerSandboxManager
@@ -39,6 +40,7 @@ from .watchdog import SystemWatchdog
 from .rea_provisioner import ReaProvisioner
 from .rea_tools_provisioner import ReaToolsProvisioner
 from .remote_approval import RemoteApprovalManager
+from .resource_monitor import ResourceLeakMonitor
 from .source_runner import SourceExecutionRunner
 from .state_db import PROJECT_ROOT, HostStateStore, RedactionUnavailable
 
@@ -415,6 +417,7 @@ def _clear_workspace(store: HostStateStore, scope: str) -> int:
 
 
 def create_workbench_app(data_dir: Path | None = None) -> FastAPI:
+    validate_auth_runtime_config()
     store = HostStateStore(data_dir=data_dir)
     cleanup_lock = asyncio.Lock()
     hub = EventHub()
@@ -492,57 +495,33 @@ def create_workbench_app(data_dir: Path | None = None) -> FastAPI:
 
         with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
             for base_path, arc_prefix in entries:
-                if not base_path.exists() or base_path.is_symlink():
-                    continue
-                if base_path.is_file():
-                    resolved = base_path.resolve()
+                try:
+                    rel_parts = list(base_path.relative_to(root_dir).parts)
+                except ValueError:
                     try:
-                        resolved.relative_to(root_resolved)
+                        rel_parts = list(base_path.relative_to(root_resolved).parts)
                     except ValueError:
                         continue
-                    arcname = arc_prefix or resolved.name
-                    sz = resolved.stat().st_size
+                if not rel_parts or any(p in ("", ".", "..") for p in rel_parts):
+                    continue
+                for arcname, fd, sz in walk_zip_entries_nofollow(
+                    root_dir, rel_parts, arc_prefix, on_error=_record_skip
+                ):
                     if total_files + 1 > max_files:
+                        os.close(fd)
                         _record_skip(arcname, "max_files", sz)
                         continue
                     if total_bytes + sz > max_bytes:
+                        os.close(fd)
                         _record_skip(arcname, "max_bytes", sz)
                         continue
-                    zf.write(resolved, arcname=arcname)
-                    total_files += 1
-                    total_bytes += sz
-                    continue
-                base_resolved = base_path.resolve()
-                try:
-                    base_resolved.relative_to(root_resolved)
-                except ValueError:
-                    continue
-                for dirpath, dirnames, filenames in os.walk(base_path, followlinks=False):
-                    dirnames.sort()
-                    filenames.sort()
-                    dirnames[:] = [d for d in dirnames if not (Path(dirpath) / d).is_symlink()]
-                    for fn in filenames:
-                        fp = Path(dirpath) / fn
-                        if fp.is_symlink() or not fp.is_file():
-                            continue
-                        resolved = fp.resolve()
-                        try:
-                            resolved.relative_to(root_resolved)
-                            resolved.relative_to(base_resolved)
-                        except ValueError:
-                            continue
-                        rel = fp.relative_to(base_path).as_posix()
-                        arcname = f"{arc_prefix}/{rel}" if arc_prefix else rel
-                        sz = resolved.stat().st_size
-                        if total_files >= max_files:
-                            _record_skip(arcname, "max_files", sz)
-                            continue
-                        if total_bytes + sz > max_bytes:
-                            _record_skip(arcname, "max_bytes", sz)
-                            continue
-                        zf.write(resolved, arcname=arcname)
+                    try:
+                        with os.fdopen(fd, "rb") as fin, zf.open(arcname, "w") as zout:
+                            shutil.copyfileobj(fin, zout, 65536)
                         total_files += 1
                         total_bytes += sz
+                    except OSError:
+                        _record_skip(arcname, "read_error", sz)
             for fname, payload_obj in (extra_json or {}).items():
                 if fname in ("README.md", "report.md") and isinstance(payload_obj, str):
                     encoded = payload_obj.encode("utf-8")
@@ -592,6 +571,17 @@ def create_workbench_app(data_dir: Path | None = None) -> FastAPI:
         lambda rid: hub.emit("diagnostics_updated", {"run_id": rid, "ts": time.time()})
     )
 
+    resource_monitor = ResourceLeakMonitor(
+        store=store,
+        docker_mgr=docker_mgr,
+        orchestrator=orchestrator,
+        llm_gw=llm_gw,
+        mail_gw=mail_gw,
+        remote_approval=remote_approval,
+        source_runner=source_runner,
+        get_novnc_http_client=lambda: novnc_http_client,
+    )
+
     @asynccontextmanager
     async def lifespan(_app: FastAPI):
         nonlocal novnc_http_client
@@ -619,6 +609,17 @@ def create_workbench_app(data_dir: Path | None = None) -> FastAPI:
         maintenance_stop = asyncio.Event()
 
         async def _maintenance_loop() -> None:
+            # Perform an initial baseline patrol shortly after startup without blocking lifespan startup.
+            try:
+                await asyncio.wait_for(maintenance_stop.wait(), timeout=15.0)
+                return
+            except asyncio.TimeoutError:
+                pass
+            try:
+                await resource_monitor.inspect(trigger="startup", write_audit=True)
+            except Exception as exc:
+                log_exception("startup resource leak inspect", exc)
+
             while not maintenance_stop.is_set():
                 try:
                     await asyncio.wait_for(maintenance_stop.wait(), timeout=300.0)
@@ -633,6 +634,10 @@ def create_workbench_app(data_dir: Path | None = None) -> FastAPI:
                     await asyncio.to_thread(check_due, store)
                 except Exception as exc:
                     log_exception("scheduled regression checks", exc)
+                try:
+                    await resource_monitor.inspect(trigger="periodic", write_audit=True)
+                except Exception as exc:
+                    log_exception("periodic resource leak inspect", exc)
                 try:
                     await asyncio.to_thread(orchestrator.evidence_center.purge_expired)
                     if hasattr(store, "run_maintenance"):
@@ -704,6 +709,7 @@ def create_workbench_app(data_dir: Path | None = None) -> FastAPI:
         return t
     app.state.auth = auth
     app.state.remote_approval = remote_approval
+    app.state.resource_monitor = resource_monitor
     app.state.feishu_callback = feishu_callback
     app.state.feishu_ws = feishu_ws
 
@@ -735,6 +741,7 @@ def create_workbench_app(data_dir: Path | None = None) -> FastAPI:
         clear_workspace=_clear_workspace,
         build_zip_archive_bytes=_build_zip_archive_bytes,
         safe_archive_filename=_safe_archive_filename,
+        resource_monitor=resource_monitor,
     )
     for builder in (
         build_auth_system_router,

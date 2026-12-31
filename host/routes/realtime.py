@@ -33,11 +33,14 @@ def build_realtime_router(ctx: AppContext) -> APIRouter:
     auth = ctx.auth
 
     def _ws_origin_ok(ws: WebSocket) -> bool:
+        peer = (ws.client.host if ws.client else "") or "unknown"
         return is_allowed_ws_origin(
             ws.headers.get("origin", ""),
             ws.headers.get("host", ""),
             ws.headers.get("x-forwarded-host", ""),
             ws.headers.get("x-forwarded-proto", ""),
+            scheme=ws.url.scheme,
+            peer=peer,
         )
 
     def _ws_session_ok(ws: WebSocket) -> bool:

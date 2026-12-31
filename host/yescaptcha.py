@@ -20,6 +20,7 @@ import ipaddress
 import math
 import re
 import time
+import uuid
 import weakref
 from typing import Any
 from urllib.parse import urlsplit
@@ -44,12 +45,130 @@ _ORIG_HTTPX_ASYNC_CLIENT = httpx.AsyncClient
 _LOOP_HTTP_CLIENTS: weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, httpx.AsyncClient] = (
     weakref.WeakKeyDictionary()
 )
+_LOOP_HTTP_LAST_USED: weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, float] = (
+    weakref.WeakKeyDictionary()
+)
+
+
+def _pool_entry_id(client: Any) -> str:
+    eid = getattr(client, "_jh_pool_entry_id", "")
+    if not eid:
+        eid = f"yescaptcha:{uuid.uuid4().hex[:12]}"
+        try:
+            setattr(client, "_jh_pool_entry_id", eid)
+        except Exception:
+            eid = f"yescaptcha:id{id(client)}"
+    return eid
+
+
+def http_pool_stats(*, idle_sec: float = 600.0) -> dict[str, Any]:
+    """Inspect loop-scoped pooled YesCaptcha HTTP clients."""
+    now_mono = time.monotonic()
+    threshold = max(30.0, float(idle_sec))
+    total = 0
+    open_count = 0
+    idle_stale = 0
+    closed_loop_leaks = 0
+    reclaimable_entries: list[dict[str, Any]] = []
+    for loop, client in list(_LOOP_HTTP_CLIENTS.items()):
+        total += 1
+        is_open = not client.is_closed
+        if is_open:
+            open_count += 1
+        last_used = float(_LOOP_HTTP_LAST_USED.get(loop, now_mono))
+        reason = ""
+        if loop.is_closed() and is_open:
+            closed_loop_leaks += 1
+            reason = "closed_loop_leak"
+        elif is_open and (now_mono - last_used) >= threshold:
+            idle_stale += 1
+            reason = "idle_stale"
+        if reason:
+            reclaimable_entries.append(
+                {
+                    "entry_id": _pool_entry_id(client),
+                    "last_used": last_used,
+                    "reason": reason,
+                }
+            )
+    return {
+        "pool": "yescaptcha",
+        "total": total,
+        "open": open_count,
+        "in_use": 0,
+        "idle_stale": idle_stale,
+        "pending_close": 0,
+        "closed_loop_leaks": closed_loop_leaks,
+        "reclaimable_entries": reclaimable_entries,
+    }
+
+
+async def reclaim_idle_clients(
+    *,
+    max_idle_sec: float = 600.0,
+    target_entries: list[dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    """Close idle YesCaptcha pooled HTTP clients."""
+    now_mono = time.monotonic()
+    threshold = max(30.0, float(max_idle_sec))
+    target_map: dict[str, dict[str, Any]] | None = (
+        {str(e["entry_id"]): e for e in target_entries if isinstance(e, dict) and e.get("entry_id")}
+        if target_entries is not None
+        else None
+    )
+    seen_targets: set[str] = set()
+    skipped_state_changed: list[str] = []
+    to_close: list[httpx.AsyncClient] = []
+    pruned = 0
+    for loop, client in list(_LOOP_HTTP_CLIENTS.items()):
+        eid = _pool_entry_id(client)
+        last_used = float(_LOOP_HTTP_LAST_USED.get(loop, 0.0))
+        if target_map is not None:
+            spec = target_map.get(eid)
+            if spec is None:
+                continue
+            seen_targets.add(eid)
+            exp_last = float(spec.get("last_used") or 0.0)
+            still_idle = (
+                loop.is_closed()
+                or client.is_closed
+                or ((exp_last <= 0.0 or last_used <= exp_last + 1e-6) and (now_mono - last_used) >= threshold)
+            )
+            if not still_idle:
+                skipped_state_changed.append(eid)
+                continue
+        elif not (loop.is_closed() or client.is_closed or (now_mono - last_used) >= threshold):
+            continue
+        _LOOP_HTTP_CLIENTS.pop(loop, None)
+        _LOOP_HTTP_LAST_USED.pop(loop, None)
+        if not client.is_closed:
+            to_close.append(client)
+        else:
+            pruned += 1
+    if target_map is not None:
+        for eid in target_map:
+            if eid not in seen_targets:
+                skipped_state_changed.append(eid)
+    closed = 0
+    for client in to_close:
+        try:
+            if not client.is_closed:
+                await client.aclose()
+                closed += 1
+        except Exception:
+            pass
+    return {
+        "closed": closed,
+        "pruned": pruned,
+        "skipped_state_changed": skipped_state_changed,
+    }
 
 
 async def aclose_pooled_clients() -> None:
     """Close any loop-scoped pooled YesCaptcha HTTP clients (e.g. during shutdown)."""
     clients = list(_LOOP_HTTP_CLIENTS.values())
     _LOOP_HTTP_CLIENTS.clear()
+    _LOOP_HTTP_LAST_USED.clear()
     for client in clients:
         try:
             if not client.is_closed:
@@ -203,6 +322,7 @@ class YesCaptchaClient:
             return httpx.AsyncClient(), True
         pooled = _LOOP_HTTP_CLIENTS.get(loop)
         if pooled is not None and not pooled.is_closed:
+            _LOOP_HTTP_LAST_USED[loop] = time.monotonic()
             return pooled, False
         pooled = httpx.AsyncClient(
             cookies=_NoOpCookieJar(),
@@ -210,6 +330,7 @@ class YesCaptchaClient:
             timeout=30.0,
         )
         _LOOP_HTTP_CLIENTS[loop] = pooled
+        _LOOP_HTTP_LAST_USED[loop] = time.monotonic()
         return pooled, False
 
     @property

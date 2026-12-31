@@ -12,7 +12,7 @@ import socket
 import time
 from contextlib import asynccontextmanager
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 from urllib.parse import quote, urlsplit
 
 import httpx
@@ -22,7 +22,7 @@ from fastapi.responses import StreamingResponse
 from pydantic import BaseModel
 from starlette.background import BackgroundTask
 
-from .proxy_pool_server import LocalProxyPoolServer, SlotBusyError
+from .proxy_pool_server import LocalProxyPoolServer, SlotBusyError, SlotStateChangedError, validate_proxy_url
 from .network_health import NetworkFailure, error_code, network_health, resolve_chain_via_url
 
 INTERNAL_TOKEN = os.environ.get("WORKBENCH_INTERNAL_TOKEN", "autowb-local-dev-token")
@@ -154,24 +154,35 @@ app = FastAPI(title="jinghong Proxy Gateway", lifespan=lifespan)
 
 
 class SlotConfigRequest(BaseModel):
-    mode: str  # disabled | custom_proxy | direct_egress
+    mode: Literal["disabled", "custom_proxy", "direct_egress"]
     upstream_url: str = ""
-    via_proxy_mode: str = "auto"  # auto | always | off
+    via_proxy_mode: Literal["auto", "always", "off"] = "auto"
     via_proxy_url: str = ""
     label: str = ""
     region: str = "any"
     session_id: str = ""
+    owner_run_id: str = ""
+    owner_exec_id: str = ""
     key_id: str = ""
     quota_limit_bytes: int = 0
     reset_counters: bool = False
     probe_geoip: bool = False
 
 
+class SlotReleaseRequest(BaseModel):
+    expected_generation: int | None = None
+    expected_session_id: str | None = None
+    expected_owner_run_id: str | None = None
+    expected_owner_exec_id: str | None = None
+    expected_activity_seq: int | None = None
+    require_idle: bool = False
+
+
 class SlotTestRequest(BaseModel):
-    mode: str = "custom_proxy"  # custom_proxy | direct_egress
+    mode: Literal["custom_proxy", "direct_egress"] = "custom_proxy"
     upstream_url: str = ""
     proxy_url: str = ""
-    via_proxy_mode: str = "auto"  # auto | always | off
+    via_proxy_mode: Literal["auto", "always", "off"] = "auto"
     via_proxy_url: str = ""
     label: str = ""
     region: str = "any"
@@ -187,7 +198,7 @@ class TrafficPolicyRequest(BaseModel):
     direct_static_cdns: bool | None = None
     direct_domains: list[str] | None = None
     block_trackers: bool | None = None
-    via_proxy_mode: str | None = None
+    via_proxy_mode: Literal["auto", "always", "off"] | None = None
     via_proxy_url: str | None = None
 
 
@@ -258,6 +269,11 @@ async def health() -> dict[str, Any]:
         "slot_count": proxy_pool.slot_count,
         "active_slots": sum(1 for s in proxy_pool.slots.values() if s.mode != "disabled"),
         "direct_egress_url": proxy_pool.direct_egress_public_dict()["proxy_url"],
+        "http_clients": {
+            "novnc_open": bool(_novnc_http_client is not None and not _novnc_http_client.is_closed),
+            "rpc_open": bool(_rpc_http_client is not None and not _rpc_http_client.is_closed),
+            "bridge_open": bool(_bridge_http_client is not None and not _bridge_http_client.is_closed),
+        },
         "sandbox_reachable": sandbox_ok,
         "sandbox": sandbox_detail,
     }
@@ -299,18 +315,28 @@ async def list_slots() -> dict[str, Any]:
 
 @app.post("/traffic-policy", dependencies=[Depends(verify_internal_token)])
 async def update_traffic_policy(req: TrafficPolicyRequest) -> dict[str, Any]:
-    direct_egress = proxy_pool.configure_traffic_policy(
-        direct_static_cdns=req.direct_static_cdns,
-        direct_domains=req.direct_domains,
-        block_trackers=req.block_trackers,
-        via_proxy_mode=req.via_proxy_mode,
-        via_proxy_url=req.via_proxy_url,
-    )
+    try:
+        direct_egress = proxy_pool.configure_traffic_policy(
+            direct_static_cdns=req.direct_static_cdns,
+            direct_domains=req.direct_domains,
+            block_trackers=req.block_trackers,
+            via_proxy_mode=req.via_proxy_mode,
+            via_proxy_url=req.via_proxy_url,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
     return {"ok": True, "direct_egress": direct_egress}
 
 
 @app.post("/slots/{slot_id}/configure", dependencies=[Depends(verify_internal_token)])
 async def configure_slot(slot_id: int, req: SlotConfigRequest) -> dict[str, Any]:
+    try:
+        if req.mode == "custom_proxy":
+            validate_proxy_url(req.upstream_url, field_name="upstream_url", required=True)
+            if req.via_proxy_url.strip():
+                validate_proxy_url(req.via_proxy_url, field_name="via_proxy_url", required=True)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
     effective_via = ""
     if req.mode == "custom_proxy":
         effective_via = await resolve_chain_via_url(
@@ -327,12 +353,16 @@ async def configure_slot(slot_id: int, req: SlotConfigRequest) -> dict[str, Any]
             label=req.label,
             region=req.region,
             session_id=req.session_id,
+            owner_run_id=req.owner_run_id,
+            owner_exec_id=req.owner_exec_id,
             key_id=req.key_id,
             quota_limit_bytes=req.quota_limit_bytes,
             reset_counters=req.reset_counters,
         )
     except KeyError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     geo_error = ""
     if req.probe_geoip and req.mode != "disabled":
@@ -347,6 +377,13 @@ async def configure_slot(slot_id: int, req: SlotConfigRequest) -> dict[str, Any]
 @app.post("/slots/{slot_id}/test", dependencies=[Depends(verify_internal_token)])
 async def test_slot(slot_id: int, req: SlotTestRequest) -> dict[str, Any]:
     upstream = (req.upstream_url or req.proxy_url or "").strip()
+    try:
+        if req.mode == "custom_proxy":
+            validate_proxy_url(upstream, field_name="upstream_url", required=True)
+            if req.via_proxy_url.strip():
+                validate_proxy_url(req.via_proxy_url, field_name="via_proxy_url", required=True)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
     effective_via = ""
     if req.mode == "custom_proxy":
         effective_via = await resolve_chain_via_url(
@@ -393,12 +430,22 @@ async def probe_slot(slot_id: int) -> dict[str, Any]:
 
 
 @app.post("/slots/{slot_id}/release", dependencies=[Depends(verify_internal_token)])
-async def release_slot(slot_id: int) -> dict[str, Any]:
+async def release_slot(slot_id: int, req: SlotReleaseRequest | None = None) -> dict[str, Any]:
     try:
-        slot, closed_connections = proxy_pool.release_slot_with_stats(slot_id)
+        slot, closed_connections = proxy_pool.release_slot_with_stats(
+            slot_id,
+            expected_generation=req.expected_generation if req else None,
+            expected_session_id=req.expected_session_id if req else None,
+            expected_owner_run_id=req.expected_owner_run_id if req else None,
+            expected_owner_exec_id=req.expected_owner_exec_id if req else None,
+            expected_activity_seq=req.expected_activity_seq if req else None,
+            require_idle=bool(req.require_idle) if req else False,
+        )
         return {"slot": slot.to_public_dict(), "closed_connections": closed_connections}
     except KeyError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except SlotStateChangedError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
 
 
 @app.api_route(

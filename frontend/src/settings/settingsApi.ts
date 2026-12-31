@@ -650,3 +650,55 @@ export function loadWatchdogLedger(params: {
   return get<WatchdogLedgerPayload>(`/api/system/watchdog/ledger${suffix ? `?${suffix}` : ""}`, params.signal);
 }
 
+export type ResourceLeakCategoryKey =
+  | "subprocesses"
+  | "browser_sessions"
+  | "proxy_slots"
+  | "http_pools"
+  | "remote_approvals"
+  | "stalled_runs";
+
+export interface ResourceLeakCategoryReport {
+  status: string;
+  available: boolean;
+  error?: string;
+  leaked_count: number;
+  total_count: number;
+  items: Array<Record<string, unknown>>;
+}
+
+export interface ResourceLeakReport {
+  status: string;
+  checked_at: number;
+  trigger: string;
+  total_leaks: number;
+  unavailable_probes: string[];
+  thresholds: Record<string, number>;
+  last_reclaim_at: number;
+  categories: Record<ResourceLeakCategoryKey, ResourceLeakCategoryReport>;
+}
+
+export interface ResourceReclaimResult {
+  ok: boolean;
+  dry_run: boolean;
+  preview_id?: string;
+  expires_at?: number;
+  targets: string[];
+  reclaimed: Record<string, unknown>;
+  skipped_state_changed?: Record<string, unknown[]>;
+  errors: string[];
+  report: ResourceLeakReport;
+}
+
+export function loadResourceLeaks(refresh = false) {
+  return get<ResourceLeakReport>(`/api/system/resources/leaks${refresh ? "?refresh=1" : ""}`);
+}
+
+export function reclaimResources(targets: string[] = ["all"], dryRun = false, previewId = "") {
+  return post<ResourceReclaimResult>("/api/system/resources/reclaim", {
+    targets,
+    dry_run: dryRun,
+    ...(previewId ? { preview_id: previewId } : {}),
+  });
+}
+
