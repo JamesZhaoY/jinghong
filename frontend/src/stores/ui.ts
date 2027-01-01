@@ -235,6 +235,7 @@ interface UiState {
   setPaneRun: (id: string, runId: string) => void;
   setSettingsTab: (tab: UiState["settingsTab"]) => void;
   openResourcesCenter: (opts?: { autoPreview?: boolean }) => void;
+  consumeResourceAutoPreview: (seq: number) => void;
 }
 
 function readTheme(): "dark" | "light" {
@@ -936,8 +937,19 @@ export const useUi = create<UiState>((set, get) => ({
       settingsTab: "resources",
       mobileSidebarOpen: false,
       mobileInspectorOpen: false,
-      resourceAutoPreviewSeq: opts?.autoPreview ? state.resourceAutoPreviewSeq + 1 : state.resourceAutoPreviewSeq,
+      stageOpen: false,
+      stageRunId: "",
+      stageBrowserId: "",
+      findPane: "",
+      ...(state.mobileInspectorOpen && !state.inspectorOpen
+        ? { inspectorRunId: "", inspectorTabRequest: null, focusedTool: null }
+        : {}),
+      resourceAutoPreviewSeq: opts?.autoPreview ? requestSeq() : state.resourceAutoPreviewSeq,
     })),
+  consumeResourceAutoPreview: (seq) => {
+    if (get().resourceAutoPreviewSeq !== seq) return;
+    set({ resourceAutoPreviewSeq: 0 });
+  },
 }));
 
 if (typeof document !== "undefined") {

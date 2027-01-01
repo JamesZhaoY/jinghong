@@ -1721,6 +1721,16 @@ class ResourceLeakMonitor:
             }
 
 
+def _count_int_or_len(val: Any) -> int:
+    if isinstance(val, bool) or val is None:
+        return 0
+    if isinstance(val, (int, float)):
+        return max(0, int(val))
+    if isinstance(val, list):
+        return len(val)
+    return 0
+
+
 def _extract_category_reclaimed_count(category: str, payload: Any) -> int:
     if not isinstance(payload, dict) or payload.get("skipped_empty_preview"):
         return 0
@@ -1731,46 +1741,74 @@ def _extract_category_reclaimed_count(category: str, payload: Any) -> int:
     if category == "stalled_runs":
         return max(0, int(payload.get("stopped_count") or len(payload.get("stopped") or [])))
     if category == "remote_approvals":
-        return max(0, int(payload.get("pruned_records") or 0)) + max(0, int(payload.get("pruned_rate_limits") or 0))
+        records = _count_int_or_len(payload.get("pruned_records"))
+        rate_keys = _count_int_or_len(
+            payload.get("pruned_rate_limit_keys")
+            if "pruned_rate_limit_keys" in payload
+            else payload.get("pruned_rate_limits")
+        )
+        return records + rate_keys
     if category == "subprocesses":
         total = 0
         matched_sub = False
-        for key in ("python", "source_exec", "rea"):
-            sub = payload.get(key)
-            if isinstance(sub, dict):
-                matched_sub = True
-                if "reclaimed_count" in sub:
-                    total += max(0, int(sub.get("reclaimed_count") or 0))
-                elif "killed_count" in sub:
-                    total += max(0, int(sub.get("killed_count") or 0))
-                elif "closed_count" in sub:
-                    total += max(0, int(sub.get("closed_count") or 0))
-                elif isinstance(sub.get("killed"), list):
-                    total += len(sub["killed"])
-                elif isinstance(sub.get("reclaimed"), list):
-                    total += len(sub["reclaimed"])
+        py_sub = payload.get("python")
+        if isinstance(py_sub, dict):
+            matched_sub = True
+            if "killed" in py_sub or "pruned" in py_sub:
+                total += _count_int_or_len(py_sub.get("killed")) + _count_int_or_len(py_sub.get("pruned"))
+            else:
+                total += _count_int_or_len(
+                    py_sub.get("reclaimed_count")
+                    or py_sub.get("killed_count")
+                    or py_sub.get("closed_count")
+                    or py_sub.get("reclaimed")
+                )
+        src_sub = payload.get("source_exec")
+        if isinstance(src_sub, dict):
+            matched_sub = True
+            if "stopped" in src_sub:
+                total += _count_int_or_len(src_sub.get("stopped"))
+            else:
+                total += _count_int_or_len(
+                    src_sub.get("reclaimed_count")
+                    or src_sub.get("killed_count")
+                    or src_sub.get("killed")
+                    or src_sub.get("reclaimed")
+                )
+        rea_sub = payload.get("rea")
+        if isinstance(rea_sub, dict):
+            matched_sub = True
+            if any(k in rea_sub for k in ("killed_env_procs", "pruned_env_procs", "reset_mcp")):
+                total += (
+                    _count_int_or_len(rea_sub.get("killed_env_procs"))
+                    + _count_int_or_len(rea_sub.get("pruned_env_procs"))
+                    + (1 if rea_sub.get("reset_mcp") is True else 0)
+                )
+            else:
+                total += _count_int_or_len(
+                    rea_sub.get("reclaimed_count")
+                    or rea_sub.get("killed_count")
+                    or rea_sub.get("closed_count")
+                    or rea_sub.get("reclaimed")
+                )
         if not matched_sub:
-            total += max(
-                0,
-                int(
-                    payload.get("reclaimed_count")
-                    or payload.get("killed_count")
-                    or len(payload.get("killed") or [])
-                ),
+            total += _count_int_or_len(
+                payload.get("reclaimed_count")
+                or payload.get("killed_count")
+                or payload.get("killed")
+                or payload.get("stopped")
             )
         return total
     if category == "http_pools":
         total = 0
         for val in payload.values():
             if isinstance(val, dict):
-                if "closed_count" in val:
-                    total += max(0, int(val.get("closed_count") or 0))
-                elif "closed" in val and isinstance(val["closed"], (int, float)):
-                    total += max(0, int(val["closed"]))
-                elif "reclaimed" in val and isinstance(val["reclaimed"], (int, float)):
-                    total += max(0, int(val["reclaimed"]))
-                elif isinstance(val.get("closed"), list):
-                    total += len(val["closed"])
+                if "closed" in val or "pruned" in val:
+                    total += _count_int_or_len(val.get("closed")) + _count_int_or_len(val.get("pruned"))
+                elif "closed_count" in val:
+                    total += _count_int_or_len(val.get("closed_count"))
+                elif "reclaimed" in val:
+                    total += _count_int_or_len(val.get("reclaimed"))
         return total
     return 0
 

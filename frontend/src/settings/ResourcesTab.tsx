@@ -1,6 +1,6 @@
 import { tr } from "@/i18n";
 import { bilingual } from "@/i18n/locale";
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useState } from "react";
 import {
   Activity,
   ChevronRight,
@@ -199,7 +199,7 @@ export function ResourcesTab() {
     receivedAtMs: number;
   } | null>(null);
   const autoPreviewSeq = useUi((s) => s.resourceAutoPreviewSeq);
-  const handledAutoPreviewRef = useRef(0);
+  const consumeResourceAutoPreview = useUi((s) => s.consumeResourceAutoPreview);
 
   const loadHistory = useCallback(async () => {
     setHistoryLoading(true);
@@ -243,11 +243,11 @@ export function ResourcesTab() {
   );
 
   useEffect(() => {
-    if (autoPreviewSeq > 0 && autoPreviewSeq !== handledAutoPreviewRef.current) {
-      handledAutoPreviewRef.current = autoPreviewSeq;
+    if (autoPreviewSeq > 0) {
+      consumeResourceAutoPreview(autoPreviewSeq);
       void doOpenReclaimPreview("all", tr("全部资源"));
     }
-  }, [autoPreviewSeq, doOpenReclaimPreview]);
+  }, [autoPreviewSeq, consumeResourceAutoPreview, doOpenReclaimPreview]);
 
   async function doRefreshResources() {
     setResourceBusy("inspect");

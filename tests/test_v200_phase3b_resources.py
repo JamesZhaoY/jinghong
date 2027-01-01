@@ -113,7 +113,8 @@ async def test_reclaim_history_reads_audit_logs_with_allowlist_and_redaction(res
         assert secret_val not in str(item)
 
 
-def test_summarize_reclaim_audit_entry_handles_all_categories():
+def test_summarize_reclaim_audit_entry_handles_real_runtime_contracts():
+    """Verify P2-01 alignment with real sandbox/server.py, code_runner.py, and remote_approval.py payloads."""
     summary = summarize_reclaim_audit_entry(
         {
             "id": 9,
@@ -122,10 +123,30 @@ def test_summarize_reclaim_audit_entry_handles_all_categories():
                 "targets": ["all"],
                 "preview_id": "p1",
                 "reclaimed": {
-                    "subprocesses": {"python": {"killed_count": 1}, "rea": {"reclaimed_count": 2}},
-                    "http_pools": {"llm_gateway": {"closed_count": 3}, "yescaptcha": {"closed": 1}},
-                    "remote_approvals": {"pruned_records": 4, "pruned_rate_limits": 1},
-                    "stalled_runs": {"stopped_count": 1},
+                    "subprocesses": {
+                        "python": {"killed": 2, "pruned": 0, "pids": [101, 102], "skipped_state_changed": []},
+                        "source_exec": {"stopped": 1, "exec_ids": ["ex_1"], "skipped_state_changed": []},
+                        "rea": {
+                            "killed_env_procs": 0,
+                            "pruned_env_procs": 0,
+                            "reset_mcp": True,
+                            "mcp_reason": "idle",
+                            "skipped_state_changed": [],
+                        },
+                    },
+                    "http_pools": {
+                        "llm_gateway": {"closed": 2, "pruned": 1, "skipped_state_changed": []},
+                        "yescaptcha": {"closed": 1, "pruned": 0, "skipped_state_changed": []},
+                        "sandbox_protocol_pool": {"closed": 1, "pruned": 1, "closed_clients": 1, "pruned_closed_entries": 1},
+                    },
+                    "remote_approvals": {
+                        "pruned_records": 4,
+                        "pruned_consumed": 2,
+                        "pruned_expired": 2,
+                        "pruned_rate_limit_keys": 3,
+                        "remaining_active": 1,
+                    },
+                    "stalled_runs": {"stopped_count": 1, "stopped": ["run_stuck"]},
                 },
                 "skipped_state_changed": {},
                 "errors": [],
@@ -134,10 +155,10 @@ def test_summarize_reclaim_audit_entry_handles_all_categories():
         }
     )
     assert summary["reclaimed_counts"] == {
-        "subprocesses": 3,
-        "http_pools": 4,
-        "remote_approvals": 5,
+        "subprocesses": 4,
+        "http_pools": 6,
+        "remote_approvals": 7,
         "stalled_runs": 1,
     }
-    assert summary["reclaimed_total"] == 13
+    assert summary["reclaimed_total"] == 18
     assert summary["ok"] is True

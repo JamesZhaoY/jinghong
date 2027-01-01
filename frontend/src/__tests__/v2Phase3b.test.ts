@@ -51,12 +51,26 @@ describe("v2.0 Phase 3B — Resource Monitor center, 3-state badge, and countdow
     expect(computePreviewRemainingSec(expiresAt, serverNow, receivedAtMs + 180_000, receivedAtMs)).toBe(0);
   });
 
-  it("navigates directly to the standalone resources tab and triggers autoPreview seq", () => {
-    const beforeSeq = useUi.getState().resourceAutoPreviewSeq;
+  it("P2-05: closes Stage when navigating to Resources and consumes autoPreview one-shot", () => {
+    useUi.setState({
+      view: "chat",
+      stageOpen: true,
+      stageRunId: "run_live",
+      stageBrowserId: "default",
+      resourceAutoPreviewSeq: 0,
+    });
+
     useUi.getState().openResourcesCenter({ autoPreview: true });
     const next = useUi.getState();
     expect(next.view).toBe("settings");
     expect(next.settingsTab).toBe("resources");
-    expect(next.resourceAutoPreviewSeq).toBe(beforeSeq + 1);
+    expect(next.stageOpen).toBe(false);
+    expect(next.stageRunId).toBe("");
+    expect(next.stageBrowserId).toBe("");
+    expect(next.resourceAutoPreviewSeq).toBeGreaterThan(0);
+
+    const seq = next.resourceAutoPreviewSeq;
+    useUi.getState().consumeResourceAutoPreview(seq);
+    expect(useUi.getState().resourceAutoPreviewSeq).toBe(0);
   });
 });
