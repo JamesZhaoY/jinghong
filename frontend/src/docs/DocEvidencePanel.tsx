@@ -20,9 +20,10 @@ export function DocEvidencePanel({ docId }: { docId: string }) {
   const [items, setItems] = useState<DocEvidenceLink[]>([]);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState("");
-  const [expanded, setExpanded] = useState(true);
+  const [expanded, setExpanded] = useState(false);
   const [refreshTick, setRefreshTick] = useState(0);
   const seqRef = useRef(0);
+  const manualToggleRef = useRef(false);
 
   const refresh = useCallback(() => setRefreshTick((tick) => tick + 1), []);
 
@@ -44,21 +45,22 @@ export function DocEvidencePanel({ docId }: { docId: string }) {
       .then((data) => {
         if (seq !== seqRef.current) return;
         const parsed = Array.isArray(data?.items) ? data.items : listOf<DocEvidenceLink>(data, ["items"]);
-        setItems(
-          parsed
-            .map((raw) => ({
-              run_id: String((raw as any)?.run_id ?? "").trim(),
-              evidence_id: String((raw as any)?.evidence_id ?? "").trim(),
-              tool: String((raw as any)?.tool ?? "").trim(),
-              created_at: Number((raw as any)?.created_at ?? 0) || 0,
-            }))
-            .filter((item) => item.run_id && item.evidence_id),
-        );
+        const cleaned = parsed
+          .map((raw) => ({
+            run_id: String((raw as any)?.run_id ?? "").trim(),
+            evidence_id: String((raw as any)?.evidence_id ?? "").trim(),
+            tool: String((raw as any)?.tool ?? "").trim(),
+            created_at: Number((raw as any)?.created_at ?? 0) || 0,
+          }))
+          .filter((item) => item.run_id && item.evidence_id);
+        setItems(cleaned);
+        if (!manualToggleRef.current) setExpanded(cleaned.length > 0);
       })
       .catch((err) => {
         if (controller.signal.aborted || seq !== seqRef.current) return;
         setError(err instanceof ApiError ? err.detail : tr("关联证据读取失败"));
         setItems([]);
+        if (!manualToggleRef.current) setExpanded(true);
       })
       .finally(() => {
         if (seq === seqRef.current) setLoading(false);
@@ -67,7 +69,8 @@ export function DocEvidencePanel({ docId }: { docId: string }) {
   }, [docId, refreshTick]);
 
   useEffect(() => {
-    setExpanded(true);
+    manualToggleRef.current = false;
+    setExpanded(false);
   }, [docId]);
 
   return (
@@ -81,7 +84,10 @@ export function DocEvidencePanel({ docId }: { docId: string }) {
         <button
           type="button"
           aria-expanded={expanded}
-          onClick={() => setExpanded((value) => !value)}
+          onClick={() => {
+            manualToggleRef.current = true;
+            setExpanded((value) => !value);
+          }}
           className="flex min-w-0 flex-1 items-center gap-1.5 text-left"
         >
           {expanded ? (

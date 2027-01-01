@@ -10,6 +10,11 @@ import {
   Download,
   Eraser,
   File as FileIcon,
+  FileArchive,
+  FileCode2,
+  FileImage,
+  FileJson,
+  FileText,
   Folder,
   FolderOpen,
   RefreshCw,
@@ -114,6 +119,26 @@ const fetchDirApi = (path: string, signal?: AbortSignal) =>
 
 const readFileApi = (path: string, signal?: AbortSignal) =>
   get<FsContent>(`/api/sandbox/fs/read?path=${encodeURIComponent(path)}`, signal);
+
+function FileTypeIcon({ name, size = 14 }: { name: string; size?: number }) {
+  const lower = (name || "").toLowerCase();
+  if (/\.(json|ya?ml|toml|har)$/.test(lower)) {
+    return <FileJson size={size} strokeWidth={1.7} className="flex-none text-amber" />;
+  }
+  if (/\.(py|js|mjs|cjs|ts|tsx|jsx|sh|bash|html|css|sql|go|rs|java|c|cpp)$/.test(lower)) {
+    return <FileCode2 size={size} strokeWidth={1.7} className="flex-none text-teal" />;
+  }
+  if (/\.(md|markdown|txt|log|csv)$/.test(lower)) {
+    return <FileText size={size} strokeWidth={1.7} className="flex-none text-accent" />;
+  }
+  if (/\.(png|jpe?g|webp|gif|svg|ico|bmp)$/.test(lower)) {
+    return <FileImage size={size} strokeWidth={1.7} className="flex-none text-[var(--tag-violet)]" />;
+  }
+  if (/\.(zip|tar|gz|tgz|7z|rar)$/.test(lower)) {
+    return <FileArchive size={size} strokeWidth={1.7} className="flex-none text-tx2" />;
+  }
+  return <FileIcon size={size} strokeWidth={1.7} className="flex-none text-tx3" />;
+}
 
 function langOf(file: FsContent): string {
   if (file.kind === "binary") return "text";
@@ -830,7 +855,7 @@ export function SpaceView() {
                         <Folder size={13} strokeWidth={1.7} className="flex-none text-tx3" />
                       )
                     ) : (
-                      <FileIcon size={13} strokeWidth={1.7} className="flex-none text-tx3" />
+                      <FileTypeIcon name={entry.name} size={13} />
                     )}
                     <span className={`min-w-0 flex-1 truncate ${isActive ? "font-medium" : ""}`}>{entry.name}</span>
                     {isDir ? (
@@ -1036,7 +1061,7 @@ export function SpaceView() {
                               {entry.is_dir ? (
                                 <Folder size={14} strokeWidth={1.7} className="flex-none text-accent" />
                               ) : (
-                                <FileIcon size={14} strokeWidth={1.7} className="flex-none text-tx3" />
+                                <FileTypeIcon name={entry.name} size={14} />
                               )}
                               <span className="truncate text-[11.5px] text-tx" title={entry.name}>
                                 {entry.name}

@@ -65,18 +65,18 @@ export function EmptyState({ fill }: { fill: (value: string) => void }) {
   };
 
   return (
-    <div className="@container relative flex min-h-0 flex-1 flex-col items-center justify-center-safe overflow-auto px-6 py-8">
+    <div className="@container relative flex min-h-0 flex-1 flex-col items-center justify-center-safe overflow-auto px-6 py-8 max-sm:px-4 max-sm:py-5">
       <div className="jh-dot-grid pointer-events-none absolute inset-0 opacity-35 [mask-image:radial-gradient(ellipse_62%_56%_at_50%_42%,#000_25%,transparent_100%)]" />
       <div
         className="pointer-events-none absolute inset-x-0 top-0 h-72"
         style={{ background: "radial-gradient(ellipse 48% 68% at 50% 0%, var(--jh-brand-glow), transparent 100%)" }}
       />
       <div className="relative z-10 flex w-full max-w-[820px] flex-none flex-col items-center">
-        <div className="flex h-12 w-12 items-center justify-center rounded-[14px] border border-[var(--jh-line-strong)] bg-[var(--jh-elevated)] p-1.5 shadow-[var(--jh-shadow-card)]">
+        <div className="flex h-12 w-12 items-center justify-center rounded-[14px] border border-[var(--jh-line-strong)] bg-[var(--jh-elevated)] p-1.5 shadow-[var(--jh-shadow-card)] max-sm:h-10 max-sm:w-10 max-sm:rounded-[12px]">
           <img src={import.meta.env.BASE_URL + "logo.svg"} alt="" width={36} height={36} className="rounded-[10px]" />
         </div>
-        <h1 className="mt-4 text-[22px] font-semibold tracking-tight text-[var(--jh-tx-1)]">{t("翩若惊鸿，落地无声", "Silent as a swan's landing")}</h1>
-        <p className="mt-1.5 flex flex-wrap items-center justify-center gap-1 text-center text-[12.5px] text-[var(--jh-tx-2)]">
+        <h1 className="mt-4 text-[22px] font-semibold tracking-tight text-[var(--jh-tx-1)] max-sm:mt-3 max-sm:text-[18px]">{t("翩若惊鸿，落地无声", "Silent as a swan's landing")}</h1>
+        <p className="mt-1.5 flex flex-wrap items-center justify-center gap-1 text-center text-[12.5px] text-[var(--jh-tx-2)] max-sm:text-[11.5px]">
           <span>{t("协议优先逆向 ·", "Protocol-first reverse engineering ·")}</span>
           <code className="rounded-[5px] border border-[var(--jh-line)] bg-[var(--jh-subtle)] px-1.5 py-0.5 font-mono text-[11px] text-[var(--jh-tx-1)]">/sandbox</code>
           <span>{t("隔离执行", "isolated execution")}</span>
@@ -100,14 +100,14 @@ export function EmptyState({ fill }: { fill: (value: string) => void }) {
             </button>
           </div>
         )}
-        <div className="mt-8 grid w-full grid-cols-1 gap-3 @[600px]:grid-cols-3">
+        <div className="mt-7 grid w-full grid-cols-1 gap-3 max-sm:mt-4 max-sm:gap-2 @[600px]:grid-cols-3">
           {cards.map((card) => (
             <button
               key={card.title}
               type="button"
               onMouseMove={onMove}
               onClick={() => fill(card.prompt)}
-              className="group relative flex flex-col justify-between overflow-hidden rounded-[12px] border border-[var(--jh-line)] bg-[var(--jh-elevated)] p-4 text-left shadow-[var(--jh-sheen)] transition-all duration-200 hover:-translate-y-px hover:border-[var(--jh-line-strong)]"
+              className="jh-surface group relative flex flex-col justify-between overflow-hidden rounded-[12px] p-4 text-left transition-all duration-200 hover:-translate-y-px hover:border-[var(--jh-line-strong)] max-sm:p-3"
             >
               <span
                 className="pointer-events-none absolute -inset-px rounded-[12px] opacity-0 transition-opacity duration-200 group-hover:opacity-100"

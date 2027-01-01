@@ -935,16 +935,16 @@ export function ProvidersTab() {
           <thead>
             <tr className="whitespace-nowrap">
               {[
-                [tr("供应商"), "25%"],
-                [tr("默认模型"), "21%"],
-                [tr("上下文 / 单价"), "17%"],
-                [tr("状态"), "15%"],
-                [tr("操作"), "22%"],
-              ].map(([label, w]) => (
+                [tr("供应商"), "25%", "text-left"],
+                [tr("默认模型"), "21%", "text-left"],
+                [tr("上下文 / 单价"), "17%", "text-left"],
+                [tr("状态"), "15%", "text-left"],
+                [tr("操作"), "22%", "text-right"],
+              ].map(([label, w, align]) => (
                 <th
                   key={label}
                   style={{ width: w }}
-                  className="h-9 whitespace-nowrap border-b border-[var(--jh-line)] bg-[var(--jh-sidebar)] px-2.5 text-[10px] font-semibold tracking-wide text-tx3"
+                  className={`h-9 whitespace-nowrap border-b border-[var(--jh-line)] bg-[var(--jh-sidebar)] px-2.5 text-[10px] font-semibold tracking-wide text-tx3 ${align}`}
                 >
                   {label}
                 </th>
@@ -1045,17 +1045,21 @@ export function ProvidersTab() {
                             .join("\n")
                         : undefined;
                     return (
-                      <div className="whitespace-nowrap font-mono text-[10.5px] tabular-nums text-tx2" title={multiCtxTip}>
-                        {effWin ? `${fmtWindowShort(effWin)}${winSuffix}` : "—"}
-                        {!judgeOnly && enabledList.length > 1 && (
-                          <span className="ml-1 font-sans text-[9px] text-tx3">{tr("按模型")}</span>
+                      <>
+                        <div className="whitespace-nowrap font-mono text-[10.5px] tabular-nums text-tx2" title={multiCtxTip}>
+                          {effWin ? `${fmtWindowShort(effWin)}${winSuffix}` : priceText !== "—" ? "—" : <span className="text-tx3/60">—</span>}
+                          {!judgeOnly && enabledList.length > 1 && (
+                            <span className="ml-1 font-sans text-[9px] text-tx3">{tr("按模型")}</span>
+                          )}
+                        </div>
+                        {((effWin ?? 0) > 0 || priceText !== "—") && (
+                          <div className="mt-0.5 whitespace-nowrap font-mono text-[9.5px] tabular-nums text-tx3">
+                            {priceText}
+                          </div>
                         )}
-                      </div>
+                      </>
                     );
                   })()}
-                  <div className="mt-0.5 whitespace-nowrap font-mono text-[9.5px] tabular-nums text-tx3">
-                    {priceText}
-                  </div>
                 </td>
                 <td className="overflow-hidden px-2.5 py-2.5">
                   <div className="flex flex-wrap items-center gap-1">
@@ -1175,8 +1179,10 @@ export function ProvidersTab() {
         </div>
       </Panel>
 
-      <div className="grid items-start gap-2.5 lg:grid-cols-2">
+      <div className="grid items-stretch gap-2.5 lg:grid-cols-2">
       <Panel
+        className="flex h-full flex-col"
+        bodyClassName="flex-1"
         title={tr("预算保护")}
         extra={
           <div className="flex items-center gap-1.5">
@@ -1242,7 +1248,26 @@ export function ProvidersTab() {
       </Panel>
 
       <Panel
-        title={tr("YesCaptcha 辅助")}
+        className="flex h-full flex-col"
+        bodyClassName="flex-1"
+        title={
+          <span className="inline-flex items-center gap-2">
+            <span>{tr("YesCaptcha 辅助")}</span>
+            {ycLoading ? (
+              <Pill tone="idle">{tr("正在读取配置…")}</Pill>
+            ) : ycLoadError ? (
+              <Pill tone="err">{tr("读取配置失败，请重试")}</Pill>
+            ) : ycUnreadable ? (
+              <Pill tone="err">{tr("已保存但无法解密")}</Pill>
+            ) : ycMismatch ? (
+              <Pill tone="warn">{tr("密钥与当前地址不匹配")}</Pill>
+            ) : (
+              <Pill tone={ycSettings.has_yescaptcha_key ? "ok" : "warn"}>
+                {ycSettings.has_yescaptcha_key ? tr("已配置密钥") : tr("缺少密钥")}
+              </Pill>
+            )}
+          </span>
+        }
         extra={
           <span className="flex items-center gap-1.5">
             {ycLoadError ? (
@@ -1251,6 +1276,17 @@ export function ProvidersTab() {
               </Button>
             ) : (
               <>
+                {ycReady && (ycSettings.has_yescaptcha_key || ycUnreadable || ycMismatch) && (
+                  <IconButton
+                    size="sm"
+                    label={tr("清除密钥")}
+                    onClick={() => void saveYesCaptcha(true)}
+                    disabled={ycSaving}
+                    className="hover:bg-danger/12 hover:text-danger"
+                  >
+                    <Trash2 size={12} strokeWidth={1.7} />
+                  </IconButton>
+                )}
                 <Button
                   size="sm"
                   onClick={() => void runYesCaptchaTest()}
@@ -1307,32 +1343,11 @@ export function ProvidersTab() {
               />
             </label>
           </div>
-          <div className="flex flex-wrap items-center gap-2">
-            {ycLoading ? (
-              <Pill tone="idle">{tr("正在读取配置…")}</Pill>
-            ) : ycLoadError ? (
-              <Pill tone="err">{tr("读取配置失败，请重试")}</Pill>
-            ) : ycUnreadable ? (
-              <Pill tone="err">{tr("已保存但无法解密")}</Pill>
-            ) : ycMismatch ? (
-              <Pill tone="warn">{tr("密钥与当前地址不匹配")}</Pill>
-            ) : (
-              <Pill tone={ycSettings.has_yescaptcha_key ? "ok" : "warn"}>
-                {ycSettings.has_yescaptcha_key ? tr("已配置密钥") : tr("缺少密钥")}
-              </Pill>
-            )}
-            {ycReady && (ycSettings.has_yescaptcha_key || ycUnreadable || ycMismatch) && (
-              <Button size="sm" onClick={() => void saveYesCaptcha(true)} disabled={ycSaving}>
-                <Trash2 size={12} strokeWidth={1.7} />
-                {tr("清除密钥")}
-              </Button>
-            )}
-            {ycReady && ycMismatch && ycSettings.yescaptcha_key_bound_base && (
-              <span className="text-[10px] text-tx3">
-                {tr("原密钥绑定于 {0}，请恢复原地址、重新填写密钥或清除", ycSettings.yescaptcha_key_bound_base)}
-              </span>
-            )}
-          </div>
+          {ycReady && ycMismatch && ycSettings.yescaptcha_key_bound_base && (
+            <div className="text-[10px] text-amber">
+              {tr("原密钥绑定于 {0}，请恢复原地址、重新填写密钥或清除", ycSettings.yescaptcha_key_bound_base)}
+            </div>
+          )}
         </div>
       </Panel>
       </div>

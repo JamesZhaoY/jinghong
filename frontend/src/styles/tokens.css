@@ -34,6 +34,7 @@
   --jh-line: rgba(255, 255, 255, 0.085);
   --jh-line-strong: rgba(255, 255, 255, 0.155);
   --jh-sheen: inset 0 1px 0 rgba(255, 255, 255, 0.055);
+  --jh-surface-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.055), 0 1px 2px rgba(0, 0, 0, 0.24);
   --jh-shadow-card: 0 1px 0 rgba(255, 255, 255, 0.04) inset, 0 12px 32px rgba(0, 0, 0, 0.48);
   --jh-btn-shadow: 0 1px 2px rgba(0, 0, 0, 0.32);
 
@@ -119,16 +120,17 @@
   --jh-subtle: #eeeeea;
   --jh-hover: #e5e6e1;
 
-  --jh-line: rgba(20, 24, 31, 0.085);
-  --jh-line-strong: rgba(20, 24, 31, 0.15);
+  --jh-line: rgba(20, 24, 31, 0.095);
+  --jh-line-strong: rgba(20, 24, 31, 0.16);
   --jh-sheen: inset 0 1px 0 rgba(255, 255, 255, 0.95);
-  --jh-shadow-card: 0 1px 2px rgba(15, 20, 28, 0.05), 0 8px 24px rgba(15, 20, 28, 0.06);
+  --jh-surface-shadow: 0 1px 2px rgba(15, 20, 28, 0.05), inset 0 1px 0 rgba(255, 255, 255, 0.95);
+  --jh-shadow-card: 0 1px 2px rgba(15, 20, 28, 0.06), 0 8px 24px rgba(15, 20, 28, 0.07);
   --jh-btn-shadow: 0 1px 2px rgba(15, 20, 28, 0.14);
 
   --jh-brand: #1f6feb;
-  --jh-brand-soft: rgba(31, 111, 235, 0.1);
-  --jh-brand-line: rgba(31, 111, 235, 0.3);
-  --jh-brand-glow: rgba(31, 111, 235, 0.12);
+  --jh-brand-soft: rgba(31, 111, 235, 0.11);
+  --jh-brand-line: rgba(31, 111, 235, 0.36);
+  --jh-brand-glow: rgba(31, 111, 235, 0.17);
   --jh-brand-fg: #ffffff;
 
   --jh-emerald: #0e9364;
@@ -344,7 +346,7 @@
   .jh-surface {
     background-color: var(--jh-elevated);
     border: 1px solid var(--jh-line);
-    box-shadow: var(--jh-sheen);
+    box-shadow: var(--jh-surface-shadow, var(--jh-sheen));
   }
 
   .jh-surface-raised {
@@ -393,6 +395,7 @@
 @media (max-width: 639px) {
   input:not([type="checkbox"]):not([type="radio"]):not([type="range"]),
   select, textarea { font-size: max(16px, calc(14px * var(--jh-font-scale, 1))) !important; }
+  input::placeholder, textarea::placeholder { font-size: 13px !important; }
 }
 ::selection { background: color-mix(in srgb, var(--jh-brand) 28%, transparent); }
 ::highlight(conversation) { background-color: color-mix(in srgb, var(--jh-amber) 28%, transparent); }

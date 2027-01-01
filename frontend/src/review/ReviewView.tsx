@@ -1919,27 +1919,36 @@ export function ReviewView() {
                 />
               </div>
 
-              <div className="flex justify-end gap-2">
-                <Button
-                  size="sm"
-                  onClick={reject}
-                  disabled={busy || !note.trim()}
-                  className="border-[var(--jh-rose-line)] text-[color:var(--jh-rose)] hover:border-[var(--jh-rose-line)] hover:bg-[var(--jh-rose-soft)] hover:text-[color:var(--jh-rose)]"
-                >
-                  <X size={13} strokeWidth={1.7} />
-                  {tr("驳回")}
-                </Button>
-                <Button
-                  size="sm"
-                  variant="outline"
-                  onClick={approve}
-                  disabled={busy || isDirty}
-                  title={isDirty ? tr("请先保存载荷或放弃未保存修改后再批准") : undefined}
-                  className="border-transparent bg-[var(--jh-emerald)] font-semibold text-[color:var(--jh-emerald-fg)] shadow-[var(--jh-btn-shadow)] hover:border-transparent hover:bg-[var(--jh-emerald)] hover:text-[color:var(--jh-emerald-fg)] hover:brightness-105 active:bg-[var(--jh-emerald)]"
-                >
-                  <Check size={13} strokeWidth={1.7} />
-                  {tr("批准写入")}
-                </Button>
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <span className="hidden items-center gap-1.5 text-[10px] text-tx3 md:inline-flex">
+                  <kbd className="rounded border border-[var(--jh-line)] bg-[var(--jh-subtle)] px-1 py-0.5 font-mono text-[9px] text-tx2">J</kbd>
+                  <kbd className="rounded border border-[var(--jh-line)] bg-[var(--jh-subtle)] px-1 py-0.5 font-mono text-[9px] text-tx2">K</kbd>
+                  <span>{bilingual("切换提案", "Navigate")}</span>
+                </span>
+                <div className="ml-auto flex items-center gap-2">
+                  <Button
+                    size="sm"
+                    onClick={reject}
+                    disabled={busy || !note.trim()}
+                    className="border-[var(--jh-rose-line)] text-[color:var(--jh-rose)] hover:border-[var(--jh-rose-line)] hover:bg-[var(--jh-rose-soft)] hover:text-[color:var(--jh-rose)] disabled:border-line-strong disabled:text-tx3 disabled:opacity-65"
+                  >
+                    <X size={13} strokeWidth={1.7} />
+                    <span>{tr("驳回")}</span>
+                    <kbd className="hidden rounded border border-current/25 px-1 font-mono text-[9px] opacity-75 md:inline">R</kbd>
+                  </Button>
+                  <Button
+                    size="sm"
+                    variant="outline"
+                    onClick={approve}
+                    disabled={busy || isDirty}
+                    title={isDirty ? tr("请先保存载荷或放弃未保存修改后再批准") : undefined}
+                    className="border-transparent bg-[var(--jh-emerald)] font-semibold text-[color:var(--jh-emerald-fg)] shadow-[var(--jh-btn-shadow)] hover:border-transparent hover:bg-[var(--jh-emerald)] hover:text-[color:var(--jh-emerald-fg)] hover:brightness-105 active:bg-[var(--jh-emerald)]"
+                  >
+                    <Check size={13} strokeWidth={1.7} />
+                    <span>{tr("批准写入")}</span>
+                    <kbd className="hidden rounded bg-black/15 px-1 font-mono text-[9px] opacity-80 md:inline">A</kbd>
+                  </Button>
+                </div>
               </div>
 
               <div className="mt-2.5 flex items-start gap-2 rounded-md border border-line px-2.5 py-2 text-[9.5px] leading-relaxed text-tx3">

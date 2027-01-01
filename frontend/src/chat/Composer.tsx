@@ -1325,7 +1325,7 @@ export function Composer({ runId, draftKey, folderId, setText, onStart }: {
               <span className="text-[10px] text-amber">{tr("请在上方授权卡片选择是否允许引用")}</span>
             )}
             {!running && (
-              <span className="hidden @[540px]:inline-flex rounded border border-line-strong px-1.5 py-0.5 font-mono text-[10px] text-tx3">
+              <span className="hidden @[560px]:inline select-none pr-1 font-mono text-[10px] text-tx3/65">
                 {tr("⏎ 发送")}
               </span>
             )}

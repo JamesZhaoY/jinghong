@@ -5,14 +5,17 @@ import { bilingual as t, useLocaleKey } from "@/i18n/locale";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   ArrowRight,
+  ArrowUpRight,
   Plus,
   CheckCircle2,
+  ChevronRight,
   Clock,
   Gauge,
   KeyRound,
   RefreshCw,
   FileText,
   Code2,
+  Terminal,
 } from "lucide-react";
 import { Button, EmptyState, Panel, Pill } from "@/components/ui/primitives";
 import { get, listOf } from "@/lib/api";
@@ -122,6 +125,8 @@ function StatCard({
   note,
   icon: Icon,
   iconClass,
+  iconBg,
+  highlight,
   onClick,
 }: {
   label: string;
@@ -129,22 +134,38 @@ function StatCard({
   note: string;
   icon: typeof KeyRound;
   iconClass?: string;
+  iconBg?: string;
+  highlight?: boolean;
   onClick?: () => void;
 }) {
   return (
     <button
       type="button"
       onClick={onClick}
-      className="jh-surface group rounded-[11px] p-3.5 text-left transition-[border-color,transform] duration-150 hover:-translate-y-px hover:border-[var(--jh-line-strong)]"
+      className={`jh-surface group relative overflow-hidden rounded-[11px] p-3.5 text-left transition-[border-color,transform,box-shadow] duration-150 hover:-translate-y-px hover:border-[var(--jh-line-strong)] ${
+        highlight ? "border-[var(--jh-amber-line)]" : ""
+      }`}
     >
+      {highlight && (
+        <span aria-hidden className="pointer-events-none absolute inset-x-0 top-0 h-[2px] bg-[var(--jh-amber)]/75" />
+      )}
       <div className="flex items-center justify-between gap-2">
-        <span className="whitespace-nowrap text-[10.5px] text-tx3">{label}</span>
-        <Icon size={15} strokeWidth={1.7} className={iconClass ?? "text-tx3"} />
+        <span className="whitespace-nowrap text-[11px] font-medium text-tx2">{label}</span>
+        <span className={`grid h-6 w-6 shrink-0 place-items-center rounded-[7px] ${iconBg ?? "bg-[var(--jh-subtle)]"}`}>
+          <Icon size={13.5} strokeWidth={1.8} className={iconClass ?? "text-tx3"} />
+        </span>
       </div>
-      <div className="mt-1.5 font-mono text-[22px] leading-none font-semibold tracking-tight tabular-nums text-tx">
+      <div className="mt-2 font-mono text-[24px] leading-none font-semibold tracking-tight tabular-nums text-tx">
         {value === undefined ? "—" : value}
       </div>
-      <div className="mt-2 text-[10px] leading-snug text-tx3">{note}</div>
+      <div className="mt-2 flex items-center justify-between gap-2 text-[10px] leading-snug text-tx3">
+        <span className="truncate">{note}</span>
+        <ArrowUpRight
+          size={12}
+          strokeWidth={1.8}
+          className="shrink-0 opacity-0 transition-all duration-150 group-hover:translate-x-0.5 group-hover:-translate-y-0.5 group-hover:text-accent group-hover:opacity-100"
+        />
+      </div>
     </button>
   );
 }
@@ -204,72 +225,105 @@ function HomeQuickLauncher({ disabled }: { disabled?: boolean }) {
     setPrompt("");
   };
 
+  const hasPrompt = Boolean(prompt.trim());
+
   return (
-    <div data-home-quick-launch className="jh-surface rounded-[11px] p-3">
-      <div className="flex flex-wrap items-center gap-2">
-        <input
-          type="text"
-          value={prompt}
-          disabled={disabled}
-          onChange={(e) => setPrompt(e.target.value)}
-          onKeyDown={(e) => {
-            if (e.key === "Enter" && !e.nativeEvent.isComposing) {
-              e.preventDefault();
-              launch();
-            }
-          }}
-          placeholder={t(
-            "快捷发起任务：输入目标后回车，自动带入工作台（支持继续补充 $技能、@引用 或附件）…",
-            "Quick start: describe a goal and press Enter to open in Workbench…",
+    <div
+      data-home-quick-launch
+      className="jh-surface-raised relative overflow-hidden rounded-[12px] p-3.5"
+    >
+      <div
+        aria-hidden
+        className="pointer-events-none absolute inset-x-0 top-0 h-24 opacity-80"
+        style={{ background: "radial-gradient(ellipse 52% 90% at 32% 0%, var(--jh-brand-glow), transparent 100%)" }}
+      />
+      <div className="relative z-10 flex flex-wrap items-center gap-2">
+        <div className="flex h-9 min-w-[200px] flex-1 items-center gap-2 rounded-[8px] border border-[var(--jh-line-strong)] bg-[var(--jh-canvas)] px-2.5 transition-[border-color,box-shadow] focus-within:border-[var(--jh-brand-line)] focus-within:shadow-[0_0_0_3px_var(--jh-brand-soft)]">
+          <Terminal size={13.5} strokeWidth={1.8} className="shrink-0 text-[var(--jh-brand)]" aria-hidden="true" />
+          <input
+            type="text"
+            value={prompt}
+            disabled={disabled}
+            onChange={(e) => setPrompt(e.target.value)}
+            onKeyDown={(e) => {
+              if (e.key === "Enter" && !e.nativeEvent.isComposing) {
+                e.preventDefault();
+                launch();
+              }
+            }}
+            placeholder={t(
+              "输入任务目标后回车，带入工作台执行…",
+              "Describe a goal and press Enter…",
+            )}
+            aria-label={t("快捷发起任务", "Quick start task")}
+            className="h-full min-w-0 flex-1 bg-transparent text-[12.5px] text-tx outline-none placeholder:text-tx3"
+          />
+          {hasPrompt && (
+            <kbd className="hidden shrink-0 rounded border border-[var(--jh-line)] bg-[var(--jh-subtle)] px-1.5 py-0.5 font-mono text-[9.5px] text-tx3 sm:inline">
+              ↵
+            </kbd>
           )}
-          aria-label={t("快捷发起任务", "Quick start task")}
-          className="h-8 min-w-[200px] flex-1 rounded-[7px] border border-[var(--jh-line-strong)] bg-[var(--jh-canvas)] px-2.5 text-[12px] text-tx outline-none placeholder:text-tx3 focus:border-[var(--jh-brand-line)]"
-        />
-        <div
-          role="group"
-          aria-label={t("浏览器引擎", "Browser engine")}
-          className="inline-flex h-8 flex-none items-center rounded-[7px] border border-[var(--jh-line)] bg-[var(--jh-sidebar)] p-0.5 text-[10.5px]"
-        >
-          {(
-            [
-              ["", t("默认引擎", "Default")],
-              ["chrome", "Chrome"],
-              ["firefox", "Firefox"],
-            ] as const
-          ).map(([val, label]) => (
+        </div>
+        <div className="flex flex-wrap items-center gap-2 max-sm:w-full max-sm:justify-between">
+          <div
+            role="group"
+            aria-label={t("浏览器引擎", "Browser engine")}
+            className="inline-flex h-9 flex-none items-center rounded-[8px] border border-[var(--jh-line)] bg-[var(--jh-sidebar)] p-0.5 text-[11px]"
+          >
+            {(
+              [
+                ["", t("默认引擎", "Default")],
+                ["chrome", "Chrome"],
+                ["firefox", "Firefox"],
+              ] as const
+            ).map(([val, label]) => (
+              <button
+                key={val || "default"}
+                type="button"
+                onClick={() => setEngine(val)}
+                aria-pressed={engine === val}
+                className={`h-full rounded-[6px] px-2.5 transition-colors ${
+                  engine === val
+                    ? "bg-[var(--jh-elevated)] font-medium text-[var(--jh-brand)] shadow-[var(--jh-sheen)]"
+                    : "text-tx3 hover:text-tx"
+                }`}
+              >
+                {label}
+              </button>
+            ))}
+          </div>
+          <Button
+            size="md"
+            variant="outline"
+            disabled={disabled || !hasPrompt}
+            onClick={() => launch()}
+            className={`h-9 rounded-[8px] px-3.5 ${
+              hasPrompt
+                ? "border-transparent bg-[var(--jh-brand)] font-semibold text-[color:var(--jh-brand-fg)] shadow-[0_2px_12px_var(--jh-brand-glow)] hover:border-transparent hover:bg-[var(--jh-brand)] hover:text-[color:var(--jh-brand-fg)] hover:brightness-110"
+                : "bg-[var(--jh-subtle)]/70 text-tx3 disabled:opacity-65"
+            }`}
+          >
+            <span>{t("去工作台执行", "Open in Workbench")}</span>
+            <ArrowRight size={13} strokeWidth={1.9} />
+          </Button>
+        </div>
+      </div>
+      <div className="relative z-10 mt-2.5 flex flex-col gap-1.5 sm:flex-row sm:flex-wrap sm:items-center">
+        <span className="shrink-0 text-[10px] font-medium tracking-wide text-tx3">{t("常用场景", "Presets")}</span>
+        <div className="flex flex-wrap items-center gap-1.5 text-[10.5px]">
+          {presets.map((item) => (
             <button
-              key={val || "default"}
+              key={item}
               type="button"
-              onClick={() => setEngine(val)}
-              aria-pressed={engine === val}
-              className={`h-full rounded-[5px] px-2 transition-colors ${
-                engine === val
-                  ? "bg-[var(--jh-brand-soft)] font-medium text-[var(--jh-brand)]"
-                  : "text-tx3 hover:text-tx"
-              }`}
+              disabled={disabled}
+              onClick={() => setPrompt(item)}
+              className="group inline-flex items-center justify-between gap-2 rounded-md border border-[var(--jh-line)] bg-[var(--jh-canvas)]/80 px-2.5 py-1 text-left text-tx2 transition-[border-color,background-color,color] hover:border-[var(--jh-brand-line)] hover:bg-[var(--jh-brand-soft)] hover:text-tx max-sm:w-full"
             >
-              {label}
+              <span className="min-w-0 truncate">{item}</span>
+              <ArrowUpRight size={11} strokeWidth={1.8} className="shrink-0 text-tx3/70 transition-colors group-hover:text-accent sm:hidden" />
             </button>
           ))}
         </div>
-        <Button size="md" variant="primary" disabled={disabled || !prompt.trim()} onClick={() => launch()}>
-          <span>{t("去工作台执行", "Open in Workbench")}</span>
-          <ArrowRight size={13} strokeWidth={1.8} />
-        </Button>
-      </div>
-      <div className="mt-2 flex flex-wrap items-center gap-1.5 text-[10.5px]">
-        <span className="text-tx3">{t("常用场景：", "Presets:")}</span>
-        {presets.map((item) => (
-          <button
-            key={item}
-            type="button"
-            disabled={disabled}
-            onClick={() => setPrompt(item)}
-            className="rounded-md border border-[var(--jh-line)] bg-[var(--jh-canvas)] px-2 py-0.5 text-tx2 transition-colors hover:border-[var(--jh-brand-line)] hover:text-tx"
-          >
-            {item}
-          </button>
-        ))}
       </div>
     </div>
   );
@@ -467,6 +521,7 @@ export function HomeView() {
             note={tr("0600 加密")}
             icon={KeyRound}
             iconClass="text-accent"
+            iconBg="bg-[var(--jh-brand-soft)]"
             onClick={() => setView("vault")}
           />
           <StatCard
@@ -475,6 +530,7 @@ export function HomeView() {
             note="Markdown"
             icon={FileText}
             iconClass="text-tx2"
+            iconBg="bg-[var(--jh-subtle)]"
             onClick={() => setView("docs")}
           />
           <StatCard
@@ -483,6 +539,7 @@ export function HomeView() {
             note={tr("代理 / 邮箱池")}
             icon={Code2}
             iconClass="text-teal"
+            iconBg="bg-[var(--jh-emerald-soft)]"
             onClick={() => setView("sources")}
           />
           <StatCard
@@ -491,12 +548,16 @@ export function HomeView() {
             note={tr("待复核")}
             icon={CheckCircle2}
             iconClass="text-amber"
+            iconBg="bg-[var(--jh-amber-soft)]"
+            highlight={Boolean(counts?.pending_approvals && counts.pending_approvals > 0)}
             onClick={() => openReview("")}
           />
         </div>
-        <div className="grid items-start gap-3 lg:grid-cols-2">
+        <div className="grid items-stretch gap-3 lg:grid-cols-2">
             {showPending && (
             <Panel
+              className="flex h-full flex-col"
+              bodyClassName="flex-1"
               title={
                 <span className="inline-flex items-center gap-1.5">
                   {tr("待审核")}
@@ -535,7 +596,8 @@ export function HomeView() {
             </Panel>
             )}
             <Panel
-              className={showPending ? undefined : "lg:col-span-2"}
+              className={showPending ? "flex h-full flex-col" : "flex h-full flex-col lg:col-span-2"}
+              bodyClassName="flex-1"
               title={
                 <span className="inline-flex items-center gap-1.5">
                   {tr("近期任务")}
@@ -646,9 +708,17 @@ export function HomeView() {
             }
           }}
         >
-          <summary className="cursor-pointer text-[12px] font-medium text-tx2">
-            {t("系统状态与统计", "System and usage")}
-            <span className={`ml-3 inline-block whitespace-nowrap ${allHealthy ? "text-teal" : "text-amber"}`}>{lights ? (allHealthy ? tr("核心服务正常") : tr("部分服务需要留意")) : tr("状态未知")}</span>
+          <summary className="flex cursor-pointer list-none items-center gap-2 text-[12px] font-medium text-tx2 select-none [&::-webkit-details-marker]:hidden">
+            <ChevronRight
+              size={14}
+              strokeWidth={1.8}
+              className="shrink-0 text-tx3 transition-transform duration-150 group-open:rotate-90"
+            />
+            <span>{t("系统状态与统计", "System and usage")}</span>
+            <Pill tone={lights ? (allHealthy ? "ok" : "warn") : "idle"} className="ml-1">
+              <span className={`h-1.5 w-1.5 rounded-full ${lights ? (allHealthy ? "bg-teal" : "bg-amber") : "bg-tx3"}`} />
+              {lights ? (allHealthy ? tr("核心服务正常") : tr("部分服务需要留意")) : tr("状态未知")}
+            </Pill>
           </summary>
           <div className="mt-3 space-y-3">
         <div className="grid grid-cols-2 gap-2 lg:grid-cols-4">
