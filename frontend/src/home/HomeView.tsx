@@ -4,6 +4,7 @@ import { SiteArchive } from "./SiteArchive";
 import { bilingual as t, useLocaleKey } from "@/i18n/locale";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
+  ArrowRight,
   Plus,
   CheckCircle2,
   Clock,
@@ -16,6 +17,7 @@ import {
 import { Button, EmptyState, Panel, Pill } from "@/components/ui/primitives";
 import { get, listOf } from "@/lib/api";
 import { useRuns } from "@/stores/runs";
+import { prepareTask } from "@/stores/taskOptions";
 import { useUi } from "@/stores/ui";
 import { useTopbarSlot } from "@/shell/topbarSlot";
 import { fmtRelative } from "@/lib/format";
@@ -179,6 +181,97 @@ function PendingRow({ item, onOpen }: { item: Prompt; onOpen: () => void }) {
       </span>
       <span aria-hidden="true" className="flex-none text-[11px] text-tx3 transition-colors group-hover:text-accent">→</span>
     </button>
+  );
+}
+
+function HomeQuickLauncher({ disabled }: { disabled?: boolean }) {
+  const [prompt, setPrompt] = useState("");
+  const [engine, setEngine] = useState<"" | "chrome" | "firefox">("");
+
+  const presets = [
+    t("逆向目标站登录接口签名并完成 10 组重算验证", "Reverse target login signature and verify 10 samples"),
+    t("使用未占用本地邮箱完成注册与邮件验证链路", "Run registration and mail verification with an unused local mailbox"),
+    t("巡检代理槽位连通性与出口指纹一致性", "Probe proxy slot connectivity and browser fingerprint consistency"),
+  ];
+
+  const launch = (text?: string) => {
+    const clean = (text ?? prompt).trim();
+    if (!clean) return;
+    prepareTask({
+      prompt: clean,
+      ...(engine ? { browser_engine: engine } : {}),
+    });
+    setPrompt("");
+  };
+
+  return (
+    <div data-home-quick-launch className="jh-surface rounded-[11px] p-3">
+      <div className="flex flex-wrap items-center gap-2">
+        <input
+          type="text"
+          value={prompt}
+          disabled={disabled}
+          onChange={(e) => setPrompt(e.target.value)}
+          onKeyDown={(e) => {
+            if (e.key === "Enter" && !e.nativeEvent.isComposing) {
+              e.preventDefault();
+              launch();
+            }
+          }}
+          placeholder={t(
+            "快捷发起任务：输入目标后回车，自动带入工作台（支持继续补充 $技能、@引用 或附件）…",
+            "Quick start: describe a goal and press Enter to open in Workbench…",
+          )}
+          aria-label={t("快捷发起任务", "Quick start task")}
+          className="h-8 min-w-[200px] flex-1 rounded-[7px] border border-[var(--jh-line-strong)] bg-[var(--jh-canvas)] px-2.5 text-[12px] text-tx outline-none placeholder:text-tx3 focus:border-[var(--jh-brand-line)]"
+        />
+        <div
+          role="group"
+          aria-label={t("浏览器引擎", "Browser engine")}
+          className="inline-flex h-8 flex-none items-center rounded-[7px] border border-[var(--jh-line)] bg-[var(--jh-sidebar)] p-0.5 text-[10.5px]"
+        >
+          {(
+            [
+              ["", t("默认引擎", "Default")],
+              ["chrome", "Chrome"],
+              ["firefox", "Firefox"],
+            ] as const
+          ).map(([val, label]) => (
+            <button
+              key={val || "default"}
+              type="button"
+              onClick={() => setEngine(val)}
+              aria-pressed={engine === val}
+              className={`h-full rounded-[5px] px-2 transition-colors ${
+                engine === val
+                  ? "bg-[var(--jh-brand-soft)] font-medium text-[var(--jh-brand)]"
+                  : "text-tx3 hover:text-tx"
+              }`}
+            >
+              {label}
+            </button>
+          ))}
+        </div>
+        <Button size="md" variant="primary" disabled={disabled || !prompt.trim()} onClick={() => launch()}>
+          <span>{t("去工作台执行", "Open in Workbench")}</span>
+          <ArrowRight size={13} strokeWidth={1.8} />
+        </Button>
+      </div>
+      <div className="mt-2 flex flex-wrap items-center gap-1.5 text-[10.5px]">
+        <span className="text-tx3">{t("常用场景：", "Presets:")}</span>
+        {presets.map((item) => (
+          <button
+            key={item}
+            type="button"
+            disabled={disabled}
+            onClick={() => setPrompt(item)}
+            className="rounded-md border border-[var(--jh-line)] bg-[var(--jh-canvas)] px-2 py-0.5 text-tx2 transition-colors hover:border-[var(--jh-brand-line)] hover:text-tx"
+          >
+            {item}
+          </button>
+        ))}
+      </div>
+    </div>
   );
 }
 
@@ -365,6 +458,7 @@ export function HomeView() {
           </div>
         )}
 
+        <HomeQuickLauncher disabled={!loading && Boolean(data.lights) && data.providers === 0} />
         <Attention refreshed={manualRefreshTick} />
         <div className="grid grid-cols-2 gap-3 lg:grid-cols-4">
           <StatCard

@@ -7,6 +7,8 @@ export interface FsEntry {
   is_dir: boolean;
   size: number;
   mtime: number;
+  size_complete?: boolean;
+  size_truncated?: boolean;
 }
 
 export interface FsListing {

@@ -1,6 +1,7 @@
 import { tr } from "@/i18n";
 import { useLocale } from "@/i18n/locale";
 import { Component, type ReactNode, Suspense, useEffect } from "react";
+import { MotionConfig } from "motion/react";
 import { lazyRetry } from "@/lib/lazyRetry";
 import { useGlobalHotkeys, useMediaQuery } from "@/shell/useHotkeys";
 import { usePendingProposals, useSystemStatus } from "@/shell/useSystemStatus";
@@ -9,6 +10,7 @@ import { SessionSidebar } from "@/shell/SessionSidebar";
 import { Topbar } from "@/shell/Topbar";
 import { Toast } from "@/components/Toast";
 import { Button } from "@/components/ui/primitives";
+import { TooltipProvider } from "@/components/ui/Tooltip";
 import { toast } from "@/stores/toast";
 import { useUi } from "@/stores/ui";
 import { useUpdate } from "@/stores/update";
@@ -81,8 +83,10 @@ export function App() {
 
   const view = useUi((s) => s.view);
   const standalone = useUi((s) => s.standalone);
+  const motion = useUi((s) => s.motion);
   const sidebarOpen = useUi((s) => s.sidebarOpen);
   const railOpen = useUi((s) => s.railOpen);
+  const railExpanded = useUi((s) => s.railExpanded);
   const mobileSidebarOpen = useUi((s) => s.mobileSidebarOpen);
   const setMobileSidebarOpen = useUi((s) => s.setMobileSidebarOpen);
   const mobileInspectorOpen = useUi((s) => s.mobileInspectorOpen);
@@ -106,24 +110,26 @@ export function App() {
   const showRail = !narrow && !standalone && railOpen;
   const showSidebar = view === "chat" && sidebarOpen && !stageOpen && !narrow;
   const showInspector = view === "chat" && inspectorOpen && !stageOpen && !compact;
-  const railOffset = showRail ? 54 : 0;
+  const railOffset = showRail ? (railExpanded ? 184 : 54) : 0;
   const stageColumnWidth = `clamp(340px, ${(stageWidthRatio * 100).toFixed(1)}vw, max(340px, calc(100vw - ${railOffset}px - 440px)))`;
 
   return (
-    <div
-      data-app-shell
-      className="grid h-dvh overflow-hidden"
-      style={{
-        ["--sidebar-w" as string]: `${sidebarWidth}px`,
-        ["--stage-w" as string]: stageColumnWidth,
-        gridTemplateColumns: narrow
-          ? "minmax(0,1fr)"
-          : [showRail ? "54px" : null, showSidebar ? "var(--sidebar-w)" : null, "minmax(0,1fr)", showInspector ? "316px" : null, stageOpen ? "var(--stage-w)" : null]
-              .filter(Boolean)
-              .join(" "),
-        gridTemplateRows: narrow ? "minmax(0,1fr) calc(58px + env(safe-area-inset-bottom))" : "minmax(0,1fr)",
-      }}
-    >
+    <MotionConfig reducedMotion={motion === "reduced" ? "always" : "user"}>
+      <TooltipProvider delayDuration={180} skipDelayDuration={120}>
+        <div
+          data-app-shell
+          className="grid h-dvh overflow-hidden"
+          style={{
+            ["--sidebar-w" as string]: `${sidebarWidth}px`,
+            ["--stage-w" as string]: stageColumnWidth,
+            gridTemplateColumns: narrow
+              ? "minmax(0,1fr)"
+              : [showRail ? `${railOffset}px` : null, showSidebar ? "var(--sidebar-w)" : null, "minmax(0,1fr)", showInspector ? "316px" : null, stageOpen ? "var(--stage-w)" : null]
+                  .filter(Boolean)
+                  .join(" "),
+            gridTemplateRows: narrow ? "minmax(0,1fr) calc(58px + env(safe-area-inset-bottom))" : "minmax(0,1fr)",
+          }}
+        >
       {showRail && <Rail />}
       {showSidebar && <SessionSidebar />}
       {narrow && view === "chat" && mobileSidebarOpen && (
@@ -194,7 +200,9 @@ export function App() {
           </Suspense>
         </LazyErrorBoundary>
       )}
-      {narrow && <Rail />}
-    </div>
+          {narrow && <Rail />}
+        </div>
+      </TooltipProvider>
+    </MotionConfig>
   );
 }

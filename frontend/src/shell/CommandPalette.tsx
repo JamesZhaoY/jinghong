@@ -12,7 +12,9 @@ import {
   MessagesSquare,
   Minimize2,
   Languages,
+  Palette,
   PanelLeft,
+  PanelLeftOpen,
   PanelRight,
   Settings,
   SunMoon,
@@ -23,6 +25,7 @@ import {
 } from "lucide-react";
 import { useUi } from "@/stores/ui";
 import { useEvents } from "@/stores/events";
+import { THEME_PRESETS } from "@/styles/themes";
 import { viewNames, views } from "./navigation";
 import { get } from "@/lib/api";
 import { toast } from "@/stores/toast";
@@ -200,6 +203,25 @@ export function CommandPalette() {
           useUi.getState().toggleRail();
         },
       },
+      {
+        id: "toggle-rail-expanded",
+        icon: PanelLeftOpen,
+        label: bilingual("展开/收起导航栏文字", "Expand/collapse rail labels"),
+        keywords: "rail expand labels sidebar 导航栏 展开 文字 菜单",
+        onSelect: () => {
+          useUi.getState().toggleRailExpanded();
+        },
+      },
+      ...THEME_PRESETS.map((preset) => ({
+        id: `theme-preset-${preset.id}`,
+        icon: Palette,
+        label: `${bilingual("切换配色", "Theme")} · ${locale === "en" ? preset.nameEn : preset.nameZh}`,
+        hint: preset.polarity === "dark" ? bilingual("深色", "Dark") : bilingual("浅色", "Light"),
+        keywords: `theme preset color appearance ${preset.id} ${preset.nameZh} ${preset.nameEn.toLowerCase()} 主题 配色`,
+        onSelect: () => {
+          useUi.getState().setThemePreset(preset.id);
+        },
+      })),
       {
         id: "toggle-inspector",
         icon: PanelRight,

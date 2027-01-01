@@ -1,7 +1,8 @@
 import { tr } from "@/i18n";
-import { useLocaleKey } from "@/i18n/locale";
+import { bilingual, useLocaleKey } from "@/i18n/locale";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
+  AlertTriangle,
   Archive,
   ChevronLeft,
   ChevronRight,
@@ -18,6 +19,7 @@ import {
   X,
 } from "lucide-react";
 import { Button, EmptyState, IconButton, Input } from "@/components/ui/primitives";
+import { Tooltip } from "@/components/ui/Tooltip";
 import { useConfirm } from "@/components/ui/Dialog";
 import { toast } from "@/stores/toast";
 import { get } from "@/lib/api";
@@ -44,6 +46,20 @@ const ROOTS: Array<{ label: string; path: string }> = [
   { label: "tmp", path: "/sandbox/tmp" },
 ];
 const PROTECTED_PATHS = new Set<string>([ROOT_PATH, ...ROOTS.map((root) => root.path)]);
+
+export const DIR_SIZE_TRUNCATED_MSG =
+  "目录大小统计不完整，部分内容因层级过深或无法读取而未计入，实际大小可能更大。";
+
+export function isEntrySizeTruncated(entry: Pick<FsEntry, "is_dir" | "size_truncated" | "size_complete">): boolean {
+  return Boolean(entry.is_dir && (entry.size_truncated || entry.size_complete === false));
+}
+
+export function formatEntrySize(entry: Pick<FsEntry, "is_dir" | "size" | "size_truncated" | "size_complete">): string {
+  if (!entry.is_dir) return fmtBytes(entry.size);
+  const truncated = isEntrySizeTruncated(entry);
+  if (truncated) return `≥ ${fmtBytes(entry.size)}`;
+  return entry.size > 0 ? fmtBytes(entry.size) : "—";
+}
 
 function parentDirOf(path: string): string | null {
   if (!path.startsWith(`${ROOT_PATH}/`)) return null;
@@ -997,7 +1013,7 @@ export function SpaceView() {
                         <th className="h-9 whitespace-nowrap border-b border-[var(--jh-line)] bg-[var(--jh-sidebar)] px-3 text-[10px] font-semibold tracking-wide text-tx3">
                           {tr("名称")}
                         </th>
-                        <th className="h-9 w-[88px] whitespace-nowrap border-b border-[var(--jh-line)] bg-[var(--jh-sidebar)] px-3 text-[10px] font-semibold tracking-wide text-tx3">
+                        <th className="h-9 w-[116px] whitespace-nowrap border-b border-[var(--jh-line)] bg-[var(--jh-sidebar)] px-3 text-[10px] font-semibold tracking-wide text-tx3">
                           {tr("大小")}
                         </th>
                         <th className="h-9 w-[118px] whitespace-nowrap border-b border-[var(--jh-line)] bg-[var(--jh-sidebar)] px-3 text-[10px] font-semibold tracking-wide text-tx3">
@@ -1028,7 +1044,25 @@ export function SpaceView() {
                             </span>
                           </td>
                           <td className="whitespace-nowrap px-3 py-2 font-mono text-[10px] tabular-nums text-tx3">
-                            {entry.is_dir ? "—" : fmtBytes(entry.size)}
+                            {isEntrySizeTruncated(entry) ? (
+                              <Tooltip
+                                content={bilingual(
+                                  DIR_SIZE_TRUNCATED_MSG,
+                                  "Directory size is incomplete: some contents were skipped due to nesting depth or read errors; actual size may be larger.",
+                                )}
+                                side="top"
+                              >
+                                <span
+                                  data-dir-size-truncated={entry.path}
+                                  className="inline-flex items-center gap-1 text-amber"
+                                >
+                                  <AlertTriangle size={11} strokeWidth={1.9} className="shrink-0" />
+                                  <span>{formatEntrySize(entry)}</span>
+                                </span>
+                              </Tooltip>
+                            ) : (
+                              formatEntrySize(entry)
+                            )}
                           </td>
                           <td className="whitespace-nowrap px-3 py-2 font-mono text-[10px] tabular-nums text-tx3">
                             {fmtDay(entry.mtime)} {fmtTime(entry.mtime)}
