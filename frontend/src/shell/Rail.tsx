@@ -6,6 +6,7 @@ import { Tooltip } from "@/components/ui/Tooltip";
 import { useState } from "react";
 import { motion } from "motion/react";
 import {
+  Activity,
   Check,
   Command,
   Ellipsis,
@@ -17,7 +18,7 @@ import {
   Sun,
 } from "lucide-react";
 import { useUi, type ViewName } from "@/stores/ui";
-import { useSystemStatusStore } from "@/stores/systemStatus";
+import { getResourceRailBadgeState, useSystemStatusStore } from "@/stores/systemStatus";
 import { clearAllPersistedDrafts } from "@/stores/drafts";
 import { post } from "@/lib/api";
 import { THEME_PRESETS } from "@/styles/themes";
@@ -49,10 +50,12 @@ const RAIL_GROUPS: ViewName[][] = [0, 1, 2].map((group) =>
 export function Rail() {
   const locale = useLocaleKey();
   const view = useUi((s) => s.view);
+  const settingsTab = useUi((s) => s.settingsTab);
   const theme = useUi((s) => s.theme);
   const themePreset = useUi((s) => s.themePreset);
   const railExpanded = useUi((s) => s.railExpanded);
   const setView = useUi((s) => s.setView);
+  const openResourcesCenter = useUi((s) => s.openResourcesCenter);
   const toggleTheme = useUi((s) => s.toggleTheme);
   const setThemePreset = useUi((s) => s.setThemePreset);
   const setPaletteOpen = useUi((s) => s.setPaletteOpen);
@@ -61,8 +64,11 @@ export function Rail() {
   const [moreOpen, setMoreOpen] = useState(false);
   const [themeOpen, setThemeOpen] = useState(false);
   const pending = useSystemStatusStore((s) => s.pendingProposals);
+  const sysStatus = useSystemStatusStore((s) => s.status);
+  const resourceBadge = getResourceRailBadgeState(sysStatus);
   const compact = useMediaQuery("(max-width: 980px)");
   const updateAvailable = useUpdate((s) => s.available);
+  const resourcesActive = view === "settings" && settingsTab === "resources";
 
   const logout = async () => {
     clearAllPersistedDrafts();
@@ -112,8 +118,12 @@ export function Rail() {
               {pending > 99 ? "99+" : pending}
             </span>
           )}
-          {updateAvailable && pending <= 0 && (
-            <span className="absolute right-2 top-2 h-[6px] w-[6px] rounded-full bg-danger ring-2 ring-panel" />
+          {(updateAvailable || resourceBadge.state !== "healthy") && pending <= 0 && (
+            <span
+              className={`absolute right-2 top-2 h-[6px] w-[6px] rounded-full ring-2 ring-panel ${
+                resourceBadge.state === "leaks" && !updateAvailable ? "bg-amber" : "bg-danger"
+              }`}
+            />
           )}
         </button>
         {moreOpen && (
@@ -129,8 +139,9 @@ export function Rail() {
                 <NavButton
                   key={name}
                   name={name}
-                  active={view === name}
+                  active={name === "settings" ? view === "settings" && !resourcesActive : view === name}
                   onClick={() => {
+                    if (name === "settings" && resourcesActive) useUi.getState().setSettingsTab("providers");
                     setView(name);
                     setMoreOpen(false);
                   }}
@@ -139,6 +150,30 @@ export function Rail() {
                   wide
                 />
               ))}
+              <button
+                type="button"
+                aria-current={resourcesActive ? "page" : undefined}
+                className={`relative flex h-11 items-center gap-2 rounded-lg px-3 text-left text-[12px] ${
+                  resourcesActive
+                    ? "bg-[var(--jh-brand-soft)] font-medium text-[var(--jh-brand)]"
+                    : "text-tx2 hover:bg-accent/8 hover:text-tx"
+                }`}
+                onClick={() => {
+                  openResourcesCenter();
+                  setMoreOpen(false);
+                }}
+              >
+                <Activity size={16} strokeWidth={1.7} />
+                <span className="min-w-0 flex-1 truncate">{bilingual("资源监控", "Resources")}</span>
+                {resourceBadge.state === "error" && (
+                  <span className="h-2 w-2 rounded-full bg-[var(--jh-rose)]" aria-label={bilingual("资源巡检异常", "Resource probe error")} />
+                )}
+                {resourceBadge.state === "leaks" && (
+                  <span className="grid h-4 min-w-4 place-items-center rounded-full bg-[var(--jh-amber)] px-1 font-mono text-[9.5px] font-bold text-[color:var(--jh-amber-fg)]">
+                    {resourceBadge.count > 99 ? "99+" : resourceBadge.count}
+                  </span>
+                )}
+              </button>
               <button
                 type="button"
                 className="flex h-11 items-center gap-2 rounded-lg px-3 text-left text-[12px] text-tx3 hover:bg-accent/8 hover:text-tx"
@@ -238,13 +273,24 @@ export function Rail() {
               <NavButton
                 key={name}
                 name={name}
-                active={view === name}
-                onClick={() => setView(name)}
+                active={name === "settings" ? view === "settings" && !resourcesActive : view === name}
+                onClick={() => {
+                  if (name === "settings" && resourcesActive) useUi.getState().setSettingsTab("providers");
+                  setView(name);
+                }}
                 badge={name === "review" ? pending : 0}
                 dot={name === "settings" && updateAvailable}
                 expanded={railExpanded}
               />
             ))}
+            {groupIndex === 2 && (
+              <ResourcesRailButton
+                active={resourcesActive}
+                expanded={railExpanded}
+                badge={resourceBadge}
+                onClick={() => openResourcesCenter()}
+              />
+            )}
           </div>
         ))}
       </div>
@@ -504,6 +550,90 @@ function NavButton({
   if (showDesktopTooltip) {
     return (
       <Tooltip content={label} side="right">
+        {btn}
+      </Tooltip>
+    );
+  }
+  return btn;
+}
+
+function ResourcesRailButton({
+  active,
+  expanded,
+  badge,
+  onClick,
+}: {
+  active: boolean;
+  expanded: boolean;
+  badge: ReturnType<typeof getResourceRailBadgeState>;
+  onClick: () => void;
+}) {
+  const label = bilingual("资源监控", "Resources");
+  const tooltipText =
+    badge.state === "error"
+      ? bilingual("资源监控 · 探针异常", "Resources · Probe error")
+      : badge.state === "leaks"
+        ? bilingual(`资源监控 · 发现 ${badge.count} 项泄漏`, `Resources · ${badge.count} leaks`)
+        : label;
+  const btn = (
+    <button
+      type="button"
+      data-rail-resources
+      data-resource-badge-state={badge.state}
+      aria-label={tooltipText}
+      aria-current={active ? "page" : undefined}
+      onClick={onClick}
+      className={`relative shrink-0 whitespace-nowrap ${
+        expanded
+          ? "flex h-[34px] w-full items-center justify-start gap-2.5 px-2.5 text-[12px]"
+          : "grid h-9 w-9 place-items-center"
+      } rounded-[9px] transition-colors ${
+        active
+          ? "text-[var(--jh-brand)]"
+          : "text-[var(--jh-tx-2)] hover:bg-[var(--jh-hover)] hover:text-[var(--jh-tx-1)]"
+      }`}
+    >
+      {active && (
+        <motion.span
+          layoutId="jh-rail-active"
+          transition={{ duration: 0.22, ease: [0.22, 1, 0.36, 1] }}
+          className="pointer-events-none absolute inset-0 rounded-[9px] bg-[var(--jh-brand-soft)] shadow-[inset_0_0_0_1px_var(--jh-brand-line)]"
+        />
+      )}
+      {active && (
+        <span
+          className={`pointer-events-none absolute z-10 rounded-sm bg-[var(--jh-brand)] ${
+            expanded ? "left-0 top-2 h-4 w-[2.5px]" : "-left-[9px] top-2.5 h-4 w-[2.5px]"
+          }`}
+        />
+      )}
+      <Activity size={17} strokeWidth={1.7} className="relative z-10 shrink-0" />
+      {expanded && (
+        <span className="relative z-10 min-w-0 flex-1 truncate text-left font-medium">{label}</span>
+      )}
+      {badge.state === "error" && (
+        <span
+          aria-label={bilingual("资源巡检异常", "Resource probe error")}
+          className={`z-10 h-[7px] w-[7px] rounded-full bg-[var(--jh-rose)] ring-2 ring-[var(--jh-rail)] ${
+            expanded ? "relative shrink-0" : "absolute right-1 top-1"
+          }`}
+        />
+      )}
+      {badge.state === "leaks" && (
+        <span
+          aria-label={bilingual(`发现 ${badge.count} 项资源泄漏`, `${badge.count} resource leaks`)}
+          className={`z-10 grid h-4 min-w-4 place-items-center rounded-full bg-[var(--jh-amber)] px-1 font-mono text-[9.5px] font-bold tabular-nums text-[color:var(--jh-amber-fg)] shadow-sm ${
+            expanded ? "relative shrink-0" : "absolute -right-0.5 -top-0.5"
+          }`}
+        >
+          {badge.count > 99 ? "99+" : badge.count}
+        </span>
+      )}
+    </button>
+  );
+  if (!expanded) {
+    return (
+      <Tooltip content={tooltipText} side="right">
         {btn}
       </Tooltip>
     );

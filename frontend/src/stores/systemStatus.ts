@@ -2,14 +2,36 @@ import { create } from "zustand";
 import { get } from "@/lib/api";
 import { readDockerHealth } from "@/lib/health";
 
+export type ResourceHealthStatus = "healthy" | "warning" | "degraded" | "unknown";
+
 export interface SystemStatusSnapshot {
   appOk: boolean;
   gatewayOk: boolean;
   browserOk: boolean;
   version: string;
   updateAvailable: boolean;
+  resourceStatus: ResourceHealthStatus;
+  resourceLeaks: number;
+  resourceUnavailableProbes: string[];
   raw: Record<string, unknown> | null;
   fetchedAt: number;
+}
+
+export type ResourceRailBadge =
+  | { state: "healthy"; count: 0 }
+  | { state: "leaks"; count: number }
+  | { state: "error"; count: number };
+
+export function getResourceRailBadgeState(
+  snap: Pick<SystemStatusSnapshot, "resourceStatus" | "resourceLeaks" | "resourceUnavailableProbes">,
+): ResourceRailBadge {
+  if (snap.resourceUnavailableProbes.length > 0 || snap.resourceStatus === "degraded") {
+    return { state: "error", count: Math.max(0, snap.resourceLeaks) };
+  }
+  if (snap.resourceLeaks > 0) {
+    return { state: "leaks", count: snap.resourceLeaks };
+  }
+  return { state: "healthy", count: 0 };
 }
 
 interface SystemStatusStore {
@@ -27,6 +49,9 @@ const initialStatus: SystemStatusSnapshot = {
   browserOk: false,
   version: "",
   updateAvailable: false,
+  resourceStatus: "unknown",
+  resourceLeaks: 0,
+  resourceUnavailableProbes: [],
   raw: null,
   fetchedAt: 0,
 };
@@ -45,6 +70,16 @@ export const useSystemStatusStore = create<SystemStatusStore>((set) => ({
         const docker = (data.docker ?? {}) as Record<string, unknown>;
         const runtimes = (data.runtimes ?? {}) as Record<string, unknown>;
         const app = (data.app ?? {}) as Record<string, unknown>;
+        const resources = (data.resources ?? null) as Record<string, unknown> | null;
+        const rawResStatus = String(resources?.status ?? "unknown");
+        const resourceStatus: ResourceHealthStatus =
+          rawResStatus === "healthy" || rawResStatus === "warning" || rawResStatus === "degraded"
+            ? rawResStatus
+            : "unknown";
+        const resourceLeaks = Math.max(0, Number(resources?.total_leaks ?? 0) || 0);
+        const resourceUnavailableProbes = Array.isArray(resources?.unavailable_probes)
+          ? resources.unavailable_probes.map((x) => String(x)).filter(Boolean)
+          : [];
         set({
           status: {
             appOk: true,
@@ -56,6 +91,9 @@ export const useSystemStatusStore = create<SystemStatusStore>((set) => ({
             ),
             version: String(app.current_version ?? ""),
             updateAvailable: Boolean(app.update_available),
+            resourceStatus,
+            resourceLeaks,
+            resourceUnavailableProbes,
             raw: data,
             fetchedAt: Date.now(),
           },

@@ -1321,6 +1321,7 @@ class ResourceLeakMonitor:
                     "ok": True,
                     "dry_run": True,
                     "preview_id": pid,
+                    "server_now": now_start,
                     "expires_at": expires_at,
                     "targets": selected,
                     "reclaimed": reclaimed,
@@ -1718,3 +1719,106 @@ class ResourceLeakMonitor:
                 "errors": errors,
                 "report": post_report,
             }
+
+
+def _extract_category_reclaimed_count(category: str, payload: Any) -> int:
+    if not isinstance(payload, dict) or payload.get("skipped_empty_preview"):
+        return 0
+    if category == "browser_sessions":
+        return max(0, int(payload.get("closed_count") or len(payload.get("closed") or [])))
+    if category == "proxy_slots":
+        return max(0, int(payload.get("released_count") or len(payload.get("released") or [])))
+    if category == "stalled_runs":
+        return max(0, int(payload.get("stopped_count") or len(payload.get("stopped") or [])))
+    if category == "remote_approvals":
+        return max(0, int(payload.get("pruned_records") or 0)) + max(0, int(payload.get("pruned_rate_limits") or 0))
+    if category == "subprocesses":
+        total = 0
+        matched_sub = False
+        for key in ("python", "source_exec", "rea"):
+            sub = payload.get(key)
+            if isinstance(sub, dict):
+                matched_sub = True
+                if "reclaimed_count" in sub:
+                    total += max(0, int(sub.get("reclaimed_count") or 0))
+                elif "killed_count" in sub:
+                    total += max(0, int(sub.get("killed_count") or 0))
+                elif "closed_count" in sub:
+                    total += max(0, int(sub.get("closed_count") or 0))
+                elif isinstance(sub.get("killed"), list):
+                    total += len(sub["killed"])
+                elif isinstance(sub.get("reclaimed"), list):
+                    total += len(sub["reclaimed"])
+        if not matched_sub:
+            total += max(
+                0,
+                int(
+                    payload.get("reclaimed_count")
+                    or payload.get("killed_count")
+                    or len(payload.get("killed") or [])
+                ),
+            )
+        return total
+    if category == "http_pools":
+        total = 0
+        for val in payload.values():
+            if isinstance(val, dict):
+                if "closed_count" in val:
+                    total += max(0, int(val.get("closed_count") or 0))
+                elif "closed" in val and isinstance(val["closed"], (int, float)):
+                    total += max(0, int(val["closed"]))
+                elif "reclaimed" in val and isinstance(val["reclaimed"], (int, float)):
+                    total += max(0, int(val["reclaimed"]))
+                elif isinstance(val.get("closed"), list):
+                    total += len(val["closed"])
+        return total
+    return 0
+
+
+def summarize_reclaim_audit_entry(row: dict[str, Any]) -> dict[str, Any]:
+    """Allowlist-extract a safe reclaim history summary from a redacted audit_logs row."""
+    detail = row.get("detail") if isinstance(row.get("detail"), dict) else {}
+    raw_targets = detail.get("targets") if isinstance(detail.get("targets"), list) else []
+    valid_targets = [
+        str(t) for t in raw_targets if str(t) in RESOURCE_CATEGORIES or str(t) == "all"
+    ]
+    raw_reclaimed = detail.get("reclaimed") if isinstance(detail.get("reclaimed"), dict) else {}
+    reclaimed_counts: dict[str, int] = {}
+    reclaimed_total = 0
+    for cat in RESOURCE_CATEGORIES:
+        if cat in raw_reclaimed:
+            cnt = _extract_category_reclaimed_count(cat, raw_reclaimed.get(cat))
+            reclaimed_counts[cat] = cnt
+            reclaimed_total += cnt
+
+    raw_skipped = (
+        detail.get("skipped_state_changed")
+        if isinstance(detail.get("skipped_state_changed"), dict)
+        else {}
+    )
+    skipped_counts: dict[str, int] = {}
+    skipped_total = 0
+    for cat in RESOURCE_CATEGORIES:
+        vals = raw_skipped.get(cat)
+        if isinstance(vals, list) and vals:
+            skipped_counts[cat] = len(vals)
+            skipped_total += len(vals)
+
+    raw_errors = detail.get("errors") if isinstance(detail.get("errors"), list) else []
+    safe_errors = [str(e)[:200] for e in raw_errors[:5] if str(e).strip()]
+    raw_preview_id = str(detail.get("preview_id") or "").strip()[:48]
+    remaining = max(0, int(detail.get("remaining_leaks") or 0))
+    return {
+        "id": int(row.get("id") or 0),
+        "ts": float(row.get("ts") or 0.0),
+        "targets": valid_targets,
+        "preview_id": raw_preview_id,
+        "reclaimed_counts": reclaimed_counts,
+        "reclaimed_total": reclaimed_total,
+        "skipped_counts": skipped_counts,
+        "skipped_total": skipped_total,
+        "remaining_leaks": remaining,
+        "error_count": len(raw_errors),
+        "errors": safe_errors,
+        "ok": len(raw_errors) == 0,
+    }

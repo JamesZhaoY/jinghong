@@ -5,6 +5,7 @@ import { createPortal } from "react-dom";
 import { Command } from "cmdk";
 import {
   type LucideIcon,
+  Activity,
   Code2,
   FileText,
   KeyRound,
@@ -279,6 +280,20 @@ export function CommandPalette() {
         label: `${tr("系统设置")} · ${tr("运行环境")}`,
         keywords: "settings runtimes camoucat chrome rea update 版本 环境 更新",
         onSelect: () => { useUi.getState().setSettingsTab("runtimes"); setView("settings"); },
+      },
+      {
+        id: "settings-resources",
+        icon: Activity,
+        label: bilingual("打开资源监控", "Open Resource Monitor"),
+        keywords: "settings resources leaks monitor vnc browser proxy 内存 泄漏 资源 监控 回收",
+        onSelect: () => { useUi.getState().openResourcesCenter(); },
+      },
+      {
+        id: "resources-reclaim-preview",
+        icon: Activity,
+        label: bilingual("资源监控：生成回收预览", "Resources: Generate Reclaim Preview"),
+        keywords: "resources reclaim preview cleanup dry run 资源 回收 预览 清理",
+        onSelect: () => { useUi.getState().openResourcesCenter({ autoPreview: true }); },
       },
       {
         id: "settings-account",

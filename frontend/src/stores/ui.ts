@@ -207,7 +207,8 @@ interface UiState {
   clearFocusedDoc: () => void;
   clearFocusedSource: () => void;
   clearFocusedVault: () => void;
-  settingsTab: "providers" | "proxies" | "runtimes" | "notifications" | "watchdog" | "audit" | "account" | "skills" | "tokens";
+  settingsTab: "providers" | "proxies" | "runtimes" | "resources" | "notifications" | "watchdog" | "audit" | "account" | "skills" | "tokens";
+  resourceAutoPreviewSeq: number;
   setView: (v: ViewName) => void;
   toggleTheme: () => void;
   setThemePreset: (preset: ThemePresetId) => void;
@@ -246,6 +247,7 @@ interface UiState {
   closePane: (id: string) => void;
   setPaneRun: (id: string, runId: string) => void;
   setSettingsTab: (tab: UiState["settingsTab"]) => void;
+  openResourcesCenter: (opts?: { autoPreview?: boolean }) => void;
 }
 
 function readTheme(): "dark" | "light" {
@@ -580,6 +582,7 @@ export const useUi = create<UiState>((set, get) => ({
   clearFocusedSource: () => set({ focusedSourceId: "" }),
   clearFocusedVault: () => set({ focusedVault: null }),
   settingsTab: "providers",
+  resourceAutoPreviewSeq: 0,
   setView: (view) =>
     set((state) => ({
       view,
@@ -960,6 +963,14 @@ export const useUi = create<UiState>((set, get) => ({
     });
   },
   setSettingsTab: (settingsTab) => set({ settingsTab }),
+  openResourcesCenter: (opts) =>
+    set((state) => ({
+      view: "settings",
+      settingsTab: "resources",
+      mobileSidebarOpen: false,
+      mobileInspectorOpen: false,
+      resourceAutoPreviewSeq: opts?.autoPreview ? state.resourceAutoPreviewSeq + 1 : state.resourceAutoPreviewSeq,
+    })),
 }));
 
 if (typeof document !== "undefined") {
