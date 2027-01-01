@@ -38,6 +38,7 @@ from .path_guard import (
     SESSION_KEY_SEP,
     SandboxBoundaryError,
     cleanup_intermediate_dirs,
+    cleanup_stale_artifact_dirs,
     normalize_session_key,
     parse_session_key,
     purge_task_dirs,
@@ -254,24 +255,49 @@ async def lifespan(_app: FastAPI):
     for sub in ("workspace", "tmp", "artifacts"):
         (SANDBOX_ROOT / sub).mkdir(parents=True, exist_ok=True)
     idle_ttl = float(os.environ.get("SANDBOX_BROWSER_IDLE_TTL_SEC", "1800") or 1800)
+    artifacts_ttl = float(os.environ.get("SANDBOX_ARTIFACTS_TTL_SEC", "86400") or 86400)
     reaper_task: asyncio.Task[Any] | None = None
 
+    async def _reap_stale_artifacts() -> None:
+        if artifacts_ttl <= 0:
+            return
+        active_rids = {
+            str(getattr(mgr, "run_id", "") or "").strip()
+            for mgr in list(camoucat_pool.sessions.values())
+            if str(getattr(mgr, "run_id", "") or "").strip()
+        }
+        await asyncio.to_thread(
+            cleanup_stale_artifact_dirs,
+            max_age_sec=artifacts_ttl,
+            active_run_ids=active_rids,
+        )
+
     async def _idle_reaper() -> None:
+        ticks = 0
+        if artifacts_ttl > 0:
+            try:
+                await _reap_stale_artifacts()
+            except Exception as exc:
+                log_exception("sandbox._idle_reaper: startup artifacts cleanup", exc)
         while True:
             await asyncio.sleep(60.0)
+            ticks += 1
             try:
-                reaped = await camoucat_pool.reap_idle_sessions(
-                    idle_ttl_sec=idle_ttl,
-                    in_flight_check=lambda sk: _count_in_flight_actions_by_session().get(sk, 0),
-                )
-                for sid in reaped:
-                    protocol_pool.clear_session(sid)
+                if idle_ttl > 0:
+                    reaped = await camoucat_pool.reap_idle_sessions(
+                        idle_ttl_sec=idle_ttl,
+                        in_flight_check=lambda sk: _count_in_flight_actions_by_session().get(sk, 0),
+                    )
+                    for sid in reaped:
+                        protocol_pool.clear_session(sid)
+                if artifacts_ttl > 0 and ticks % 10 == 0:
+                    await _reap_stale_artifacts()
             except asyncio.CancelledError:
                 raise
             except Exception as exc:
                 log_exception("sandbox._idle_reaper", exc)
 
-    if idle_ttl > 0:
+    if idle_ttl > 0 or artifacts_ttl > 0:
         reaper_task = asyncio.create_task(_idle_reaper())
     try:
         yield

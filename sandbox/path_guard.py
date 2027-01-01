@@ -8,6 +8,7 @@ import re
 import secrets
 import shutil
 import stat
+import time
 from pathlib import Path
 from typing import Any, Sequence
 
@@ -746,3 +747,93 @@ def cleanup_intermediate_dirs(session_id: str) -> dict[str, int]:
 def purge_task_dirs(session_id: str) -> dict[str, int]:
     """Delete ALL folders (`tmp`, `workspace`, `artifacts`) for a deleted conversation, never shared roots."""
     return _purge_buckets(session_id, _PURGEABLE_BUCKETS)
+
+
+def _subtree_newest_mtime_nofollow(parent_fd: int, name: str, *, max_depth: int = 2) -> float:
+    """Return newest mtime inside `<parent_fd>/<name>` up to `max_depth` without following symlinks."""
+    try:
+        st = os.stat(name, dir_fd=parent_fd, follow_symlinks=False)
+    except OSError:
+        return 0.0
+    if stat.S_ISLNK(st.st_mode):
+        return 0.0
+    newest = float(st.st_mtime)
+    if not stat.S_ISDIR(st.st_mode) or max_depth <= 0:
+        return newest
+    try:
+        sub_fd = os.open(
+            name,
+            os.O_RDONLY | _DIRECTORY_FLAGS | _NOFOLLOW_FLAGS | _CLOEXEC_FLAGS,
+            dir_fd=parent_fd,
+        )
+    except OSError:
+        return newest
+    try:
+        with os.scandir(sub_fd) as it:
+            for child in it:
+                try:
+                    if child.is_symlink():
+                        continue
+                    cst = child.stat(follow_symlinks=False)
+                    if stat.S_ISLNK(cst.st_mode):
+                        continue
+                    if cst.st_mtime > newest:
+                        newest = float(cst.st_mtime)
+                    if stat.S_ISDIR(cst.st_mode) and max_depth > 1:
+                        child_newest = _subtree_newest_mtime_nofollow(sub_fd, child.name, max_depth=max_depth - 1)
+                        if child_newest > newest:
+                            newest = child_newest
+                except OSError:
+                    continue
+    finally:
+        os.close(sub_fd)
+    return newest
+
+
+def cleanup_stale_artifact_dirs(
+    *,
+    max_age_sec: float = 86400.0,
+    active_run_ids: set[str] | None = None,
+    now: float | None = None,
+) -> int:
+    """Remove stale entries under `/sandbox/artifacts` older than `max_age_sec`, skipping active runs and symlinks."""
+    if max_age_sec <= 0:
+        return 0
+    cutoff = (time.time() if now is None else float(now)) - float(max_age_sec)
+    protected_scopes: set[str] = set()
+    for raw_rid in active_run_ids or ():
+        try:
+            sc = run_scope_name(raw_rid)
+            if sc:
+                protected_scopes.add(sc)
+        except Exception:
+            continue
+
+    try:
+        bucket_fd = open_sandbox_dir_nofollow(("artifacts",), create_missing=False)
+    except (FileNotFoundError, SandboxBoundaryError):
+        return 0
+
+    removed = 0
+    try:
+        with os.scandir(bucket_fd) as it:
+            for child in it:
+                try:
+                    if child.is_symlink() or child.name in protected_scopes:
+                        continue
+                    cst = child.stat(follow_symlinks=False)
+                    if stat.S_ISLNK(cst.st_mode):
+                        continue
+                    newest = _subtree_newest_mtime_nofollow(bucket_fd, child.name, max_depth=2)
+                    if newest >= cutoff:
+                        continue
+                    if stat.S_ISDIR(cst.st_mode):
+                        shutil.rmtree(child.name, dir_fd=bucket_fd, ignore_errors=True)
+                    else:
+                        os.unlink(child.name, dir_fd=bucket_fd)
+                    removed += 1
+                except OSError:
+                    continue
+    finally:
+        os.close(bucket_fd)
+    return removed

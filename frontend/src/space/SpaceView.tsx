@@ -42,7 +42,7 @@ import {
   type FsListing,
 } from "./spaceApi";
 
-type CleanScope = "tmp" | "workspace" | "both";
+type CleanScope = "tmp" | "artifacts" | "workspace" | "all";
 
 const ROOT_PATH = "/sandbox";
 const ROOTS: Array<{ label: string; path: string }> = [
@@ -581,18 +581,28 @@ export function SpaceView() {
     }
   }
 
-  const runCleanup = useCallback(async () => {
+  const runCleanup = useCallback(async (overrideScope?: CleanScope) => {
     userInteractedRef.current = true;
-    const label = cleanScope === "both" ? tr("tmp 与 workspace") : cleanScope;
+    const scope = overrideScope ?? cleanScope;
+    const label =
+      scope === "all"
+        ? bilingual("tmp、artifacts 与 workspace", "tmp, artifacts & workspace")
+        : scope;
     const ok = await confirm({
       title: tr("清理 {0}？", label),
-      text: tr("清理会删除目录内的临时文件；有任务正在运行或等待人工处理时后端会拒绝执行。"),
+      text:
+        scope === "artifacts"
+          ? bilingual(
+              "清理会删除 /sandbox/artifacts 内已归档的抓包（HAR / 网页包 / 截图）等中间产物；有任务正在运行或等待人工处理时后端会拒绝执行。",
+              "Clears captured HARs, bundles, and screenshots inside /sandbox/artifacts; blocked while any task is running or waiting for human input.",
+            )
+          : tr("清理会删除目录内的临时文件；有任务正在运行或等待人工处理时后端会拒绝执行。"),
       okText: tr("开始清理"),
       tone: "danger",
     });
     if (!ok || !aliveRef.current) return;
     try {
-      const res = await cleanup(cleanScope);
+      const res = await cleanup(scope);
       if (!aliveRef.current) return;
       toast(tr("已清理 {0} 项", res.removed));
       await refresh();
@@ -640,7 +650,7 @@ export function SpaceView() {
   const activeProtected = PROTECTED_PATHS.has(activePath);
   const activeRoot = ROOTS.find((root) => activePath === root.path || activePath.startsWith(`${root.path}/`))?.path ?? null;
 
-  const cleanLabel = cleanScope === "both" ? tr("全部") : cleanScope;
+  const cleanLabel = cleanScope === "all" ? tr("全部") : cleanScope;
 
   const topbarStatus = useMemo(
     () => (
@@ -670,8 +680,9 @@ export function SpaceView() {
           className="hidden h-[26px] flex-none rounded-[7px] border border-[var(--jh-line-strong)] bg-[var(--jh-elevated)] px-1.5 text-[10.5px] text-tx2 outline-none hover:border-[var(--jh-brand-line)] sm:block"
         >
           <option value="tmp">tmp</option>
+          <option value="artifacts">artifacts</option>
           <option value="workspace">workspace</option>
-          <option value="both">{tr("全部")}</option>
+          <option value="all">{tr("全部")}</option>
         </select>
         <Button
           size="sm"
@@ -774,8 +785,9 @@ export function SpaceView() {
                 className="h-8 min-w-0 flex-1 rounded-[7px] border border-[var(--jh-line-strong)] bg-[var(--jh-elevated)] px-2 text-[11px] text-tx2 outline-none focus:border-[var(--jh-brand-line)]"
               >
                 <option value="tmp">tmp</option>
+                <option value="artifacts">artifacts</option>
                 <option value="workspace">workspace</option>
-                <option value="both">{tr("全部")}</option>
+                <option value="all">{tr("全部")}</option>
               </select>
             </div>
           </div>
@@ -1117,7 +1129,15 @@ export function SpaceView() {
                               >
                                 <Copy size={13} strokeWidth={1.7} />
                               </IconButton>
-                              {!PROTECTED_PATHS.has(entry.path) && (
+                              {PROTECTED_PATHS.has(entry.path) && (entry.name === "tmp" || entry.name === "artifacts" || entry.name === "workspace") ? (
+                                <IconButton
+                                  label={bilingual(`清空 ${entry.name}`, `Clear ${entry.name}`)}
+                                  className="hover:bg-danger/12 hover:text-danger"
+                                  onClick={() => void runCleanup(entry.name as CleanScope)}
+                                >
+                                  <Eraser size={13} strokeWidth={1.7} />
+                                </IconButton>
+                              ) : !PROTECTED_PATHS.has(entry.path) ? (
                                 <IconButton
                                   label={tr("删除 {0}", entry.name)}
                                   className="hover:bg-danger/12 hover:text-danger"
@@ -1125,7 +1145,7 @@ export function SpaceView() {
                                 >
                                   <Trash2 size={13} strokeWidth={1.7} />
                                 </IconButton>
-                              )}
+                              ) : null}
                             </div>
                           </td>
                         </tr>

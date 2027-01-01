@@ -195,7 +195,7 @@ class DomainMailSyncPayload(BaseModel):
     max_count: int = 200
 
 class WorkspaceCleanupPayload(BaseModel):
-    scope: Literal["tmp", "workspace", "both"]
+    scope: Literal["tmp", "artifacts", "workspace", "both", "all"]
     confirm: Literal[True]
 
 class VaultEntryPayload(BaseModel):

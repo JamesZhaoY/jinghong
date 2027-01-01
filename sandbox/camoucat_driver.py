@@ -5945,13 +5945,14 @@ class CamoucatSessionPool:
         for k, mgr in stale:
             try:
                 has_sibling_for_run = any(m.run_id == mgr.run_id for m in self.sessions.values())
-                if not has_sibling_for_run:
+                try:
+                    await mgr.close(
+                        stop_display=True,
+                        flush_artifacts=False,
+                        clean_run_captcha_tmp=not has_sibling_for_run,
+                    )
+                except TypeError:
                     await mgr.close(stop_display=True)
-                else:
-                    try:
-                        await mgr.close(stop_display=True, clean_run_captcha_tmp=False)
-                    except TypeError:
-                        await mgr.close(stop_display=True)
             except Exception as exc:
                 log_exception("CamoucatSessionPool.reap_idle_sessions: mgr.close", exc)
             finally:
@@ -5965,7 +5966,10 @@ class CamoucatSessionPool:
             self.sessions.clear()
         for mgr in mgrs:
             try:
-                await mgr.close(stop_display=True)
+                try:
+                    await mgr.close(stop_display=True, flush_artifacts=False)
+                except TypeError:
+                    await mgr.close(stop_display=True)
             except Exception as exc:
                 # One stuck browser must not block closing the rest of the pool.
                 log_exception("CamoucatSessionPool.close_all: mgr.close", exc)

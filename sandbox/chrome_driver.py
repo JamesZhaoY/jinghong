@@ -2421,7 +2421,14 @@ class BrowserSessionPool:
         for k, mgr in stale:
             try:
                 has_sibling = any(m.run_id == mgr.run_id for m in self.sessions.values())
-                await mgr.close(stop_display=True, clean_run_captcha_tmp=not has_sibling)
+                try:
+                    await mgr.close(
+                        stop_display=True,
+                        flush_artifacts=False,
+                        clean_run_captcha_tmp=not has_sibling,
+                    )
+                except TypeError:
+                    await mgr.close(stop_display=True)
             except Exception as exc:
                 log_exception("BrowserSessionPool.reap_idle_sessions", exc)
             finally:
@@ -2436,7 +2443,10 @@ class BrowserSessionPool:
             self._session_engine.clear()
         for mgr in mgrs:
             try:
-                await mgr.close(stop_display=True)
+                try:
+                    await mgr.close(stop_display=True, flush_artifacts=False)
+                except TypeError:
+                    await mgr.close(stop_display=True)
             except Exception as exc:
                 log_exception("BrowserSessionPool.close_all", exc)
             finally:
