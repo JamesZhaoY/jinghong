@@ -1855,7 +1855,27 @@ class ResourceLeakMonitor:
                 rec["status"] = "running"
                 continue
 
-            if not found or op_status in ("completed", "cancelled", "failed", "not_found"):
+            # If a status GET returned `not_found`, NEVER release the lease blindly because a delayed
+            # commit may still be in flight on the network; plant a cancel tombstone first (R6 P1-01).
+            if (not found or op_status == "not_found") and not cancel_if_running:
+                try:
+                    status_res = await self.docker_mgr.sandbox_rpc(
+                        "POST",
+                        f"fs/stale_artifacts/operations/{op_id}/cancel",
+                        timeout=8.0,
+                    )
+                except Exception as exc:
+                    rec["last_error"] = str(exc)
+                    continue
+                if not isinstance(status_res, dict):
+                    continue
+                op_status = str(status_res.get("status") or "").strip().lower()
+                found = status_res.get("found", True)
+                if op_status == "running":
+                    rec["status"] = "running"
+                    continue
+
+            if found and op_status in ("completed", "cancelled", "failed"):
                 self._pending_cleanup_ops.pop(op_id, None)
                 acquired_leases = rec.get("acquired_leases") or {}
                 if acquired_leases and callable(release_fn):

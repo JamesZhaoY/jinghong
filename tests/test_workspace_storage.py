@@ -893,3 +893,103 @@ def test_r5_p1_01_timed_out_commit_keeps_lease_reconciles_and_cancels_background
             store.reset_connections()
 
     asyncio.run(_run())
+
+
+def test_r6_p1_01_cancel_before_late_commit_plants_tombstone_and_blocks_deletion(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Round 6 P1-01: if Host times out and calls `/cancel` BEFORE a delayed Phase 2 `commit`
+    arrives at Sandbox, Sandbox MUST plant a TTL cancel tombstone and return `cancelled`. Once
+    Host releases the lease and the user resumes the run, the late `commit` hitting the tombstone
+    MUST immediately return `cancelled` without deleting the resumed task's artifacts."""
+    import asyncio
+    import os
+    from types import SimpleNamespace
+
+    from host.agent_orchestrator import AgentOrchestrator
+    from host.resource_monitor import ResourceLeakMonitor
+    from host.state_db import HostStateStore
+    from tests.test_v194_round3_fixes import _import_sandbox_modules
+
+    _cam_mod, _chr_mod, srv_mod = _import_sandbox_modules(monkeypatch, tmp_path)
+    root = tmp_path.resolve()
+    monkeypatch.setattr(path_guard, "SANDBOX_ROOT", root)
+    monkeypatch.setattr(srv_mod, "SANDBOX_ROOT", root)
+
+    artifacts = root / "artifacts"
+    old_ts = 1_700_000_000.0
+    p_late = artifacts / "run_late_commit" / "network.har"
+    p_late.parent.mkdir(parents=True, exist_ok=True)
+    p_late.write_text("must-survive", encoding="utf-8")
+    os.utime(p_late, (old_ts, old_ts))
+    os.utime(p_late.parent, (old_ts, old_ts))
+
+    async def _run() -> None:
+        store = HostStateStore(data_dir=tmp_path / "host_data")
+        try:
+            orch = AgentOrchestrator(
+                store=store,
+                docker_mgr=SimpleNamespace(),
+                mail_gw=SimpleNamespace(),
+                llm_gw=SimpleNamespace(),
+                event_broadcaster=lambda *_a, **_kw: None,
+            )
+            delayed_commit_payload: dict = {}
+
+            async def _delayed_commit_rpc(method: str, path: str, *, json_body=None, timeout=15.0):
+                if path == "fs/stale_artifacts/preview":
+                    req = srv_mod.StaleArtifactsPreviewRequest(**(json_body or {}))
+                    return await srv_mod.fs_stale_artifacts_preview(req)
+                if path == "fs/stale_artifacts/commit":
+                    # Capture commit payload without delivering to Sandbox yet — simulate network delay
+                    # causing Host to time out BEFORE Sandbox even receives the commit!
+                    delayed_commit_payload.update(dict(json_body or {}))
+                    raise TimeoutError("commit delayed in transit")
+                if path.startswith("fs/stale_artifacts/operations/") and path.endswith("/cancel"):
+                    op_id = path.split("/")[3]
+                    return await srv_mod.fs_stale_artifacts_operation_cancel(op_id)
+                if path.startswith("fs/stale_artifacts/operations/"):
+                    op_id = path.split("/")[3]
+                    return await srv_mod.fs_stale_artifacts_operation_status(op_id)
+                raise AssertionError(f"Unexpected RPC: {method} {path}")
+
+            mon = ResourceLeakMonitor(
+                store=store,
+                docker_mgr=SimpleNamespace(sandbox_rpc=_delayed_commit_rpc),
+                orchestrator=orch,
+                llm_gw=None,
+                mail_gw=None,
+                remote_approval=None,
+            )
+
+            # 1. Host times out on Phase 2 commit, calls `/cancel` on Sandbox BEFORE commit arrives ->
+            #    Sandbox plants a cancel tombstone and returns `status == "cancelled"`.
+            res = await mon.cleanup_stale_sandbox_artifacts(max_age_sec=86400.0)
+            op_id = res["operation_id"]
+            assert op_id == delayed_commit_payload["operation_id"]
+            assert res["outcome_unknown"] is False
+            assert res["removed"] == 0
+            assert "run_late_commit" not in orch._artifact_reclaim_leases
+
+            # Verify tombstone is present on Sandbox
+            st = await srv_mod.fs_stale_artifacts_operation_status(op_id)
+            assert st["found"] is True
+            assert st["status"] == "cancelled"
+            assert st["tombstone"] is True
+
+            # 2. User resumes `run_late_commit` into `running`
+            orch.active_runs["run_late_commit"] = SimpleNamespace(status="running", task=None)
+
+            # 3. Now the delayed Phase 2 commit FINALLY arrives at Sandbox with the stale active_run_ids!
+            late_res = await srv_mod.fs_stale_artifacts_commit(
+                srv_mod.StaleArtifactsCommitRequest(**delayed_commit_payload)
+            )
+            assert late_res["status"] == "cancelled"
+            assert late_res["tombstone"] is True
+            assert late_res["removed"] == 0
+            assert "run_late_commit" in late_res["skipped_scopes"]
+            assert p_late.exists(), "Late commit hitting cancel tombstone MUST NOT delete active task artifacts!"
+        finally:
+            store.reset_connections()
+
+    asyncio.run(_run())

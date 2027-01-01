@@ -2016,20 +2016,38 @@ async def fs_stale_artifacts_preview(req: StaleArtifactsPreviewRequest) -> dict[
 
 
 _STALE_CLEANUP_OPS_MAX = 128
+_STALE_CLEANUP_TOMBSTONE_TTL_SEC = 3600.0
+_STALE_CLEANUP_TOMBSTONES_MAX = 1024
 _stale_cleanup_ops_lock = threading.Lock()
 _stale_cleanup_ops: OrderedDict[str, dict[str, Any]] = OrderedDict()
 
 
-def _prune_stale_cleanup_ops_locked() -> None:
-    while len(_stale_cleanup_ops) > _STALE_CLEANUP_OPS_MAX:
-        evicted = False
-        for k, rec in list(_stale_cleanup_ops.items()):
-            if rec.get("status") != "running":
-                _stale_cleanup_ops.pop(k, None)
-                evicted = True
-                break
-        if not evicted:
+def _prune_stale_cleanup_ops_locked(now: float | None = None) -> None:
+    cur_now = time.time() if now is None else float(now)
+    # 1. Remove expired cancel tombstones first.
+    for k, rec in list(_stale_cleanup_ops.items()):
+        if rec.get("tombstone") and cur_now >= float(rec.get("tombstone_expires_at") or 0.0):
+            _stale_cleanup_ops.pop(k, None)
+
+    # 2. Enforce cap on completed non-tombstone records without evicting running ops or unexpired tombstones.
+    non_tombstone_keys = [k for k, rec in _stale_cleanup_ops.items() if not rec.get("tombstone")]
+    overflow = len(non_tombstone_keys) - _STALE_CLEANUP_OPS_MAX
+    for k in non_tombstone_keys:
+        if overflow <= 0:
             break
+        rec = _stale_cleanup_ops.get(k)
+        if rec is not None and rec.get("status") != "running":
+            _stale_cleanup_ops.pop(k, None)
+            overflow -= 1
+
+    # 3. Bound active tombstones against pathological memory growth.
+    tombstone_keys = [k for k, rec in _stale_cleanup_ops.items() if rec.get("tombstone")]
+    tomb_overflow = len(tombstone_keys) - _STALE_CLEANUP_TOMBSTONES_MAX
+    for k in tombstone_keys:
+        if tomb_overflow <= 0:
+            break
+        _stale_cleanup_ops.pop(k, None)
+        tomb_overflow -= 1
 
 
 def _format_stale_cleanup_op(op: dict[str, Any]) -> dict[str, Any]:
@@ -2039,6 +2057,7 @@ def _format_stale_cleanup_op(op: dict[str, Any]) -> dict[str, Any]:
         "operation_id": str(op["operation_id"]),
         "status": str(op["status"]),
         "cancel_requested": bool(op["cancel_event"].is_set()),
+        "tombstone": bool(op.get("tombstone", False)),
         "dry_run": False,
         "removed": int(op["removed"]),
         "removed_scopes": list(op["removed_scopes"]),
@@ -2054,7 +2073,7 @@ def _format_stale_cleanup_op(op: dict[str, Any]) -> dict[str, Any]:
 
 @app.post("/fs/stale_artifacts/commit", dependencies=[Depends(verify_token)])
 async def fs_stale_artifacts_commit(req: StaleArtifactsCommitRequest) -> dict[str, Any]:
-    """Idempotent Phase 2 explicit-scope commit with operation status tracking & cooperative cancellation."""
+    """Idempotent Phase 2 explicit-scope commit with operation status tracking, cancel tombstones & cooperative cancellation."""
     clean_active = {str(rid).strip() for rid in (req.active_run_ids or []) if str(rid).strip()}
     clean_targets = {str(sc).strip() for sc in (req.target_scopes or []) if str(sc).strip()}
     clean_mtimes = {
@@ -2065,10 +2084,14 @@ async def fs_stale_artifacts_commit(req: StaleArtifactsCommitRequest) -> dict[st
     op_id = str(req.operation_id or "").strip() or ("artop_" + uuid.uuid4().hex)
 
     with _stale_cleanup_ops_lock:
+        _prune_stale_cleanup_ops_locked()
         existing = _stale_cleanup_ops.get(op_id)
         if existing is not None:
             existing_done = existing["done_event"]
             is_running = existing["status"] == "running"
+            if existing.get("tombstone") and clean_targets:
+                # Record which targets the late commit was prevented from touching.
+                existing["skipped_scopes"] = sorted(set(existing.get("skipped_scopes") or []) | clean_targets)
             existing_snap = _format_stale_cleanup_op(existing) if not is_running else None
         else:
             existing_done = None
@@ -2079,6 +2102,7 @@ async def fs_stale_artifacts_commit(req: StaleArtifactsCommitRequest) -> dict[st
                 "status": "running",
                 "cancel_event": threading.Event(),
                 "done_event": threading.Event(),
+                "tombstone": False,
                 "target_scopes": sorted(clean_targets),
                 "removed": 0,
                 "removed_scopes": [],
@@ -2163,6 +2187,7 @@ async def fs_stale_artifacts_operation_status(operation_id: str) -> dict[str, An
     """Query execution state and final outcome of a stale-artifact commit operation (R5 P1-01)."""
     op_id = str(operation_id or "").strip()
     with _stale_cleanup_ops_lock:
+        _prune_stale_cleanup_ops_locked()
         op = _stale_cleanup_ops.get(op_id)
         if op is None:
             return {
@@ -2176,17 +2201,41 @@ async def fs_stale_artifacts_operation_status(operation_id: str) -> dict[str, An
 
 @app.post("/fs/stale_artifacts/operations/{operation_id}/cancel", dependencies=[Depends(verify_token)])
 async def fs_stale_artifacts_operation_cancel(operation_id: str) -> dict[str, Any]:
-    """Request cooperative cancellation for an in-flight stale-artifact commit operation (R5 P1-01)."""
+    """Request cooperative cancellation or plant a TTL cancel tombstone for an unknown/late commit (R6 P1-01)."""
     op_id = str(operation_id or "").strip()
+    if not op_id:
+        raise HTTPException(status_code=400, detail="operation_id is required")
+    now_ts = time.time()
     with _stale_cleanup_ops_lock:
+        _prune_stale_cleanup_ops_locked(now_ts)
         op = _stale_cleanup_ops.get(op_id)
         if op is None:
-            return {
-                "found": False,
-                "protocol": "two_phase_v1",
+            cancel_ev = threading.Event()
+            cancel_ev.set()
+            done_ev = threading.Event()
+            done_ev.set()
+            op = {
                 "operation_id": op_id,
-                "status": "not_found",
+                "status": "cancelled",
+                "cancel_event": cancel_ev,
+                "done_event": done_ev,
+                "tombstone": True,
+                "tombstone_expires_at": now_ts + _STALE_CLEANUP_TOMBSTONE_TTL_SEC,
+                "target_scopes": [],
+                "removed": 0,
+                "removed_scopes": [],
+                "skipped_scopes": [],
+                "protected_count": 0,
+                "deferred_unscoped_activity": False,
+                "max_age_sec": 0.0,
+                "started_at": now_ts,
+                "finished_at": now_ts,
+                "error": "",
+                "boundary_error": None,
             }
+            _stale_cleanup_ops[op_id] = op
+            _prune_stale_cleanup_ops_locked(now_ts)
+            return _format_stale_cleanup_op(op)
         op["cancel_event"].set()
         return _format_stale_cleanup_op(op)
 
