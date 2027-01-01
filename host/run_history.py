@@ -3,9 +3,35 @@
 from __future__ import annotations
 
 import bisect
+import copy
 import json
 import re
 from typing import Any
+
+
+class ForkConflictError(ValueError):
+    """Raised when a run cannot be safely forked at the requested round (maps to HTTP 409)."""
+
+
+_FORK_STRIP_EVENT_KINDS = frozenset(
+    {
+        "waiting_for_human",
+        "human_input_requested",
+        "hitl_request",
+        "hitl_resumed",
+        "reference_requested",
+        "reference_approval_requested",
+        "reference_decision",
+        "browser_action",
+        "browser_preview",
+        "status_change",
+        "task_checkpoint",
+        "workflow_plan",
+        "workflow_stall",
+        "context_compacted",
+        "context_compacting",
+    }
+)
 
 _INTERNAL_USER_MSG_RE = re.compile(r"^\[(?:熔断|恢复信息|系统|内部|提示|人工接管)")
 _STEER_MSG_PREFIX = "[操作员运行中插话纠偏]"
@@ -26,6 +52,110 @@ def _is_visible_round_start(msg: Any) -> bool:
     if not text or _INTERNAL_USER_MSG_RE.match(text):
         return False
     return True
+
+
+def validate_tool_call_pairing(messages: list[Any]) -> None:
+    """Validate that every assistant tool_call in `messages` has a matching tool result and vice versa."""
+    pending_call_ids: list[str] = []
+    pending_set: set[str] = set()
+    for msg in messages:
+        if not isinstance(msg, dict):
+            continue
+        role = str(msg.get("role") or "")
+        if role == "assistant":
+            if pending_call_ids:
+                raise ForkConflictError("选定轮次内存在未闭合的工具调用，暂无法分支。")
+            raw_tcs = msg.get("tool_calls")
+            if isinstance(raw_tcs, list) and raw_tcs:
+                for tc in raw_tcs:
+                    if not isinstance(tc, dict):
+                        raise ForkConflictError("选定轮次内存在损坏的工具调用记录，暂无法分支。")
+                    cid = str(tc.get("id") or "").strip()
+                    if not cid:
+                        raise ForkConflictError("选定轮次内存在缺少编号的工具调用，暂无法分支。")
+                    if cid in pending_set:
+                        raise ForkConflictError("选定轮次内存在重复的工具调用编号，暂无法分支。")
+                    pending_call_ids.append(cid)
+                    pending_set.add(cid)
+        elif role == "tool":
+            cid = str(msg.get("tool_call_id") or "").strip()
+            if not cid or cid not in pending_set:
+                raise ForkConflictError("选定轮次内存在孤立的工具返回消息，暂无法分支。")
+            pending_set.remove(cid)
+            pending_call_ids.remove(cid)
+        elif role == "user":
+            if pending_call_ids:
+                raise ForkConflictError("选定轮次内工具调用缺少对应结果，暂无法分支。")
+    if pending_call_ids:
+        raise ForkConflictError("选定轮次末尾仍有未完成的工具调用，请等待该轮结束后再分支。")
+
+
+def slice_run_for_fork(
+    messages: list[Any],
+    events: list[Any],
+    *,
+    round_index: int,
+    is_active_turn_open: bool = False,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]], dict[str, Any]]:
+    """Slice complete `messages` (and best-effort `events`) through 1-based `round_index` for forking."""
+    visible_starts = [idx for idx, m in enumerate(messages) if _is_visible_round_start(m)]
+    total_rounds = len(visible_starts)
+    if total_rounds == 0:
+        raise ForkConflictError("该任务暂无可分支的对话轮次。")
+    if round_index < 1 or round_index > total_rounds:
+        raise ValueError(f"指定的分支轮次超出范围（有效范围 1..{total_rounds}）。")
+    if is_active_turn_open and round_index == total_rounds:
+        raise ForkConflictError("当前轮次尚未结束，请等待完成或选择更早的已完成轮次进行分支。")
+
+    round_start_msg_idx = visible_starts[round_index - 1]
+    cut_end = visible_starts[round_index] if round_index < total_rounds else len(messages)
+    round_slice = messages[round_start_msg_idx:cut_end]
+    if not any(isinstance(m, dict) and m.get("role") == "assistant" for m in round_slice):
+        raise ForkConflictError("所选轮次尚未产出完整助手回复，暂无法分支。")
+
+    fork_messages = [
+        copy.deepcopy(m) for m in messages[:cut_end] if isinstance(m, dict)
+    ]
+    validate_tool_call_pairing(fork_messages)
+
+    # Events are auxiliary display data (may already be truncated to last 300/400 entries).
+    slice_call_ids, slice_msg_ids = _collect_msg_refs(fork_messages)
+    user_ev_idxs = [
+        i for i, ev in enumerate(events) if isinstance(ev, dict) and ev.get("kind") == "user_message"
+    ]
+    ev_offset = total_rounds - len(user_ev_idxs)
+    ev_round_end = round_index - ev_offset
+
+    ev_hi = 0
+    if user_ev_idxs and ev_round_end > 0:
+        ev_hi = user_ev_idxs[ev_round_end] if ev_round_end < len(user_ev_idxs) else len(events)
+        if (
+            ev_round_end < len(user_ev_idxs)
+            and ev_hi > 0
+            and isinstance(events[ev_hi - 1], dict)
+            and events[ev_hi - 1].get("kind") == "reference_picked"
+        ):
+            ev_hi -= 1
+
+    fork_events: list[dict[str, Any]] = []
+    for idx, ev in enumerate(events):
+        if not isinstance(ev, dict):
+            continue
+        kind = str(ev.get("kind") or "")
+        if kind in _FORK_STRIP_EVENT_KINDS:
+            continue
+        mid = str(ev.get("msg_id") or "").strip()
+        in_range = idx < ev_hi
+        if in_range or _event_matches_call_ids(ev, slice_call_ids) or (mid and mid in slice_msg_ids):
+            fork_events.append(copy.deepcopy(ev))
+
+    meta = {
+        "round_index": round_index,
+        "total_rounds": total_rounds,
+        "messages_count": len(fork_messages),
+        "events_count": len(fork_events),
+    }
+    return fork_messages, fork_events, meta
 
 
 def _collect_msg_refs(msgs: list[Any]) -> tuple[set[str], set[str]]:

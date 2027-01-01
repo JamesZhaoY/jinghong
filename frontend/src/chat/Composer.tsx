@@ -10,6 +10,7 @@ import {
   ChevronUp,
   CornerDownRight,
   FileText,
+  FolderGit2,
   KeyRound,
   ListOrdered,
   Loader2,
@@ -34,7 +35,7 @@ import { useUi } from "@/stores/ui";
 import { normalizeServerAttachment, useChatUploads, type PendingChatUpload } from "@/stores/uploads";
 import { useMessageQueue, type QueuedMessage } from "@/stores/messageQueue";
 import { FollowUpChips } from "@/chat/FollowUpChips";
-import { ReferencePicker } from "@/chat/ReferencePicker";
+import { ReferencePicker, type ReferencePickerTab } from "@/chat/ReferencePicker";
 import { appendEvidenceMarker } from "@/chat/evidenceModel";
 import { TokenUsagePill } from "@/chat/TokenUsagePill";
 import { TaskControls } from "./TaskControls";
@@ -161,8 +162,28 @@ export function Composer({ runId, draftKey, folderId, setText, onStart }: {
   const [effortOpen, setEffortOpen] = useState(false);
   const [effortDraft, setEffortDraft] = useState("");
   const [pickerOpen, setPickerOpen] = useState(false);
+  const [pickerInitialTab, setPickerInitialTab] = useState<ReferencePickerTab>("document");
   const [referenceSite, setReferenceSite] = useState<{site: string; vault: boolean}>();
-  useEffect(() => { if (!pickerOpen) setReferenceSite(undefined); }, [pickerOpen]);
+  useEffect(() => {
+    if (!pickerOpen) {
+      setReferenceSite(undefined);
+      setPickerInitialTab("document");
+    }
+  }, [pickerOpen]);
+  const hasForkSource = useEvents((state) => Boolean(runId && state.byRun[runId]?.forkedFrom?.run_id));
+  useEffect(() => {
+    if (!runId) return;
+    const onOpenSourceFiles = (ev: Event) => {
+      const detail = (ev as CustomEvent<{ runId?: string }>).detail;
+      if (detail?.runId && detail.runId !== runId) return;
+      setMention(null);
+      setReferenceSite(undefined);
+      setPickerInitialTab("run_file");
+      setPickerOpen(true);
+    };
+    window.addEventListener("jh:open-source-files-picker", onOpenSourceFiles);
+    return () => window.removeEventListener("jh:open-source-files-picker", onOpenSourceFiles);
+  }, [runId]);
   const [pickerPos, setPickerPos] = useState<{ left: number; bottom: number; width: number } | null>(null);
   const [mention, setMention] = useState<{ start: number; query: string } | null>(null);
   const composerKey = runId || draftKey;
@@ -424,7 +445,7 @@ export function Composer({ runId, draftKey, folderId, setText, onStart }: {
         for (const r of rawRefs) {
           const rid = String(r?.id ?? "").trim();
           const kind =
-            r?.kind === "vault" || r?.kind === "document" || r?.kind === "mail" || r?.kind === "mail_tag"
+            r?.kind === "vault" || r?.kind === "document" || r?.kind === "mail" || r?.kind === "mail_tag" || r?.kind === "run_file"
               ? r.kind
               : null;
           if (rid && kind) {
@@ -831,6 +852,8 @@ export function Composer({ runId, draftKey, folderId, setText, onStart }: {
             <ReferencePicker
               onPick={addPick}
               allowSkill={!running && status !== "waiting_for_human"}
+              allowSourceFiles={hasForkSource}
+              runId={runId}
               onPickSkill={(skill) => {
                 skillPicker.selectSkill(skill, false);
                 if (mention) {
@@ -848,7 +871,7 @@ export function Composer({ runId, draftKey, folderId, setText, onStart }: {
                 setPickerOpen(false);
               }}
               site={referenceSite?.site}
-              initialTab={referenceSite?.vault ? "vault" : "document"}
+              initialTab={referenceSite?.vault ? "vault" : pickerInitialTab}
               initialQuery={mention?.query ?? ""}
               onClose={() => {
                 setPickerOpen(false);
@@ -874,6 +897,8 @@ export function Composer({ runId, draftKey, folderId, setText, onStart }: {
                   <Mail size={11} className="flex-none text-accent" strokeWidth={1.7} />
                 ) : pick.kind === "mail_tag" ? (
                   <Tag size={11} className="flex-none text-amber" strokeWidth={1.7} />
+                ) : pick.kind === "run_file" ? (
+                  <FolderGit2 size={11} className="flex-none text-teal" strokeWidth={1.8} />
                 ) : (
                   <FileText size={11} className="flex-none text-accent" strokeWidth={1.7} />
                 )}

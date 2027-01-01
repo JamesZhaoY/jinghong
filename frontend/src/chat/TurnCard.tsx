@@ -1,10 +1,12 @@
 import { tr } from "@/i18n";
-import { useLocale } from "@/i18n/locale";
+import { bilingual, useLocale } from "@/i18n/locale";
 import { memo, useEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
-import { Check, Copy, Download, FileText, KeyRound, Mail, Sparkles, Tag, X } from "lucide-react";
+import { AlertTriangle, Check, Copy, Download, FileText, FolderGit2, GitBranch, KeyRound, Loader2, Mail, Sparkles, Tag, X } from "lucide-react";
+import { post } from "@/lib/api";
 import { copyText, fmtTime } from "@/lib/format";
 import { toast } from "@/stores/toast";
+import { useRuns } from "@/stores/runs";
 import { Markdown } from "./markdown";
 import { HitlCard } from "./HitlCard";
 import { MiniBrowserCard } from "./MiniBrowserCard";
@@ -82,6 +84,50 @@ function CopyMessageButton({
   );
 }
 
+function ForkFromTurnButton({ runId, roundIndex }: { runId: string; roundIndex: number }) {
+  const [forking, setForking] = useState(false);
+
+  async function onFork() {
+    if (!runId || roundIndex < 1 || forking) return;
+    setForking(true);
+    try {
+      const res = await post<{ ok?: boolean; run?: { id?: string; title?: string } }>(
+        `/api/agent/runs/${encodeURIComponent(runId)}/fork`,
+        { round_index: roundIndex },
+      );
+      const newId = String(res?.run?.id ?? "").trim();
+      if (newId) {
+        void useRuns.getState().load({ force: true });
+        useUi.getState().openRun(newId);
+        toast(bilingual(`已从第 ${roundIndex} 轮创建分支会话`, `Branched from turn ${roundIndex}`));
+      }
+    } catch (err) {
+      toast(err instanceof Error ? err.message : bilingual("分支创建失败", "Could not fork run"), true);
+    } finally {
+      setForking(false);
+    }
+  }
+
+  return (
+    <button
+      type="button"
+      data-fork-turn={roundIndex}
+      disabled={forking}
+      aria-label={bilingual(`从第 ${roundIndex} 轮分支`, `Fork from turn ${roundIndex}`)}
+      title={bilingual(`从第 ${roundIndex} 轮创建新分支会话`, `Branch a new conversation from turn ${roundIndex}`)}
+      onClick={() => void onFork()}
+      className="inline-flex h-6 items-center gap-1 rounded-md border border-transparent px-1.5 text-[10.5px] text-tx3 transition-[color,background-color,border-color] hover:border-line hover:bg-panel2 hover:text-tx disabled:opacity-60"
+    >
+      {forking ? (
+        <Loader2 size={11.5} strokeWidth={1.8} className="animate-spin text-accent" />
+      ) : (
+        <GitBranch size={11.5} strokeWidth={1.7} />
+      )}
+      <span>{bilingual("从此轮分支", "Fork here")}</span>
+    </button>
+  );
+}
+
 function AttachmentStrip({ items }: { items: ChatAttachment[] }) {
   const [lightbox, setLightbox] = useState<ChatAttachment | null>(null);
   useEffect(() => {
@@ -95,10 +141,29 @@ function AttachmentStrip({ items }: { items: ChatAttachment[] }) {
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
   }, [lightbox]);
-  const images = items.filter((item) => item.kind === "image");
-  const files = items.filter((item) => item.kind !== "image");
+  const unavailableItems = items.filter((item) => Boolean(item.unavailable));
+  const images = items.filter((item) => !item.unavailable && item.kind === "image");
+  const files = items.filter((item) => !item.unavailable && item.kind !== "image");
   return (
     <div className="mb-2 flex flex-col gap-1.5 border-b border-line/80 pb-2" data-user-attachments>
+      {unavailableItems.length > 0 && (
+        <div className="flex flex-wrap gap-1.5">
+          {unavailableItems.map((att) => (
+            <span
+              key={att.id}
+              data-attachment-unavailable={att.id}
+              title={bilingual("原任务已删除或附件已被清理，仅保留名称记录", "Original task was deleted or upload was removed")}
+              className="inline-flex h-[26px] max-w-[280px] items-center gap-1.5 rounded-md border border-amber/30 bg-amber/8 px-2 text-[10.5px] text-tx3"
+            >
+              <AlertTriangle size={11} className="flex-none text-amber" strokeWidth={1.8} />
+              <span className="truncate line-through">{att.name}</span>
+              <span className="flex-none text-[9.5px] text-amber">
+                {bilingual("附件已失效", "Unavailable")}
+              </span>
+            </span>
+          ))}
+        </div>
+      )}
       {images.length > 0 && (
         <div className="flex flex-wrap gap-1.5">
           {images.map((img) => (
@@ -201,6 +266,7 @@ function ReferenceChip({ item }: { item: ChatReference }) {
   const setView = useUi((s) => s.setView);
   const setSettingsTab = useUi((s) => s.setSettingsTab);
   const isSkill = item.kind === "skill";
+  const isRunFile = item.kind === "run_file";
   const isVault = item.kind === "vault";
   const isMail = item.kind === "mail";
   const isMailTag = item.kind === "mail_tag";
@@ -212,7 +278,9 @@ function ReferenceChip({ item }: { item: ChatReference }) {
       : (item.label || item.id);
   const subtitle = [item.site, item.accountMasked, tagText].filter(Boolean).join(" · ");
   const titleParts = [
-    tr(isSkill ? "引用技能" : isVault ? "引用密钥" : isMail ? "引用邮箱" : isMailTag ? "引用邮箱标签" : "引用文档"),
+    isRunFile
+      ? bilingual("引用来源任务文件", "Source task file")
+      : tr(isSkill ? "引用技能" : isVault ? "引用密钥" : isMail ? "引用邮箱" : isMailTag ? "引用邮箱标签" : "引用文档"),
     displayLabel,
     subtitle,
     isSkill ? "" : item.id,
@@ -228,6 +296,8 @@ function ReferenceChip({ item }: { item: ChatReference }) {
         if (isSkill) {
           setSettingsTab("skills");
           setView("settings");
+        } else if (isRunFile) {
+          setView("space");
         } else if (isVault) {
           openVaultEntry({ id: item.id, site: item.site, label: item.label });
         } else if (isMail || isMailTag) {
@@ -237,7 +307,7 @@ function ReferenceChip({ item }: { item: ChatReference }) {
         }
       }}
       className={
-        isSkill
+        isSkill || isRunFile
           ? "inline-flex h-[24px] max-w-[280px] items-center gap-1.5 rounded-md border border-teal/35 bg-teal/10 px-2 text-[11px] text-tx transition-colors hover:border-teal/60 hover:bg-teal/16"
           : isVault || isMailTag
             ? "inline-flex h-[24px] max-w-[280px] items-center gap-1.5 rounded-md border border-amber/30 bg-amber/8 px-2 text-[11px] text-tx transition-colors hover:border-amber/55 hover:bg-amber/14"
@@ -246,6 +316,8 @@ function ReferenceChip({ item }: { item: ChatReference }) {
     >
       {isSkill ? (
         <Sparkles size={11} className="flex-none text-teal" strokeWidth={1.8} />
+      ) : isRunFile ? (
+        <FolderGit2 size={11} className="flex-none text-teal" strokeWidth={1.8} />
       ) : isVault ? (
         <KeyRound size={11} className="flex-none text-amber" strokeWidth={1.8} />
       ) : isMail ? (
@@ -270,6 +342,8 @@ export const TurnCard = memo(function TurnCard({
   waiting = false,
   isLatestAssistant = false,
   allRunTools,
+  roundIndex = 0,
+  canFork = false,
 }: {
   turn: TurnView;
   runId: string;
@@ -277,6 +351,8 @@ export const TurnCard = memo(function TurnCard({
   waiting?: boolean;
   isLatestAssistant?: boolean;
   allRunTools?: TurnView["tools"];
+  roundIndex?: number;
+  canFork?: boolean;
 }) {
   useLocale();
   const resuming = useEvents((state) =>
@@ -421,10 +497,17 @@ export const TurnCard = memo(function TurnCard({
               <Markdown text={finalText} streaming={Boolean(activity)} />
             </div>
             {!activity && (
-              <div className="mt-1.5 flex items-center gap-1">
+              <div className="mt-1.5 flex flex-wrap items-center gap-1">
                 <CopyMessageButton text={finalText} label={tr("复制消息")} />
+                {!waiting && canFork && roundIndex > 0 && (
+                  <ForkFromTurnButton runId={runId} roundIndex={roundIndex} />
+                )}
               </div>
             )}
+          </div>
+        ) : !isLive && canFork && roundIndex > 0 ? (
+          <div className="mt-1.5 flex items-center gap-1">
+            <ForkFromTurnButton runId={runId} roundIndex={roundIndex} />
           </div>
         ) : null}
 

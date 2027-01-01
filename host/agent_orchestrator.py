@@ -101,6 +101,8 @@ from .orchestrator_tool_schema import (
     select_stage_tools_schema,
 )
 from .state_common import _protect_hitl_history
+from .run_history import ForkConflictError, slice_run_for_fork
+from .sandbox_fs import SandboxPathError, safe_list_run_source_files, safe_read_run_source_file
 from .workflow_batch import run_parameterized_batch
 from .task_policy import TaskOptions, check_references, permits, policy_context, resolve_options
 from .orchestrator_models import (
@@ -2177,6 +2179,8 @@ class AgentOrchestrator(BrowserPreviewMixin, CaptchaMixin, SubagentMixin, Watchd
                 if saved_usage:
                     if isinstance(saved_usage.get("task_policy"), dict):
                         temp_run.usage_totals["task_policy"] = dict(saved_usage["task_policy"])
+                    if isinstance(saved_usage.get("forked_from"), dict):
+                        temp_run.usage_totals["forked_from"] = copy.deepcopy(saved_usage["forked_from"])
                     for uk in ("prompt_tokens", "completion_tokens", "cached_tokens", "calls", "last_turn_prompt_tokens"):
                         if isinstance(saved_usage.get(uk), (int, float)) and not isinstance(saved_usage.get(uk), bool):
                             temp_run.usage_totals[uk] = int(saved_usage[uk])
@@ -2744,6 +2748,8 @@ class AgentOrchestrator(BrowserPreviewMixin, CaptchaMixin, SubagentMixin, Watchd
                 event_seq=self._next_event_seq_seed(saved_events),
             )
             if saved_usage:
+                if isinstance(saved_usage.get("forked_from"), dict):
+                    run.usage_totals["forked_from"] = copy.deepcopy(saved_usage["forked_from"])
                 for uk in ("prompt_tokens", "completion_tokens", "cached_tokens", "calls", "last_turn_prompt_tokens"):
                     if isinstance(saved_usage.get(uk), (int, float)) and not isinstance(saved_usage.get(uk), bool):
                         run.usage_totals[uk] = int(saved_usage[uk])
@@ -2885,6 +2891,8 @@ class AgentOrchestrator(BrowserPreviewMixin, CaptchaMixin, SubagentMixin, Watchd
             attachment_block, _ = self.watchdog.isolate_attachment(
                 "chat_attachments", attachment_block, run_id=run.run_id
             )
+        run_file_blocks = list(getattr(run, "_turn_run_file_blocks", []) or [])
+        setattr(run, "_turn_run_file_blocks", [])
         content = effective_prompt
         if picked_refs or run.reference_picks:
             lines = self._format_operator_ref_lines(picked_refs, run)
@@ -2894,6 +2902,11 @@ class AgentOrchestrator(BrowserPreviewMixin, CaptchaMixin, SubagentMixin, Watchd
                     + "\n\n[操作员手动引用] 以下目标已由操作员选定并授权本次读取，可直接用对应工具引用：\n"
                     + "\n".join(lines)
                 )
+        if run_file_blocks:
+            content += (
+                "\n\n[来源任务文件引用] 以下内容来自操作员显式选定的来源任务文件（只读参考，已脱敏隔离）：\n"
+                + "\n".join(run_file_blocks)
+            )
         if attachment_block:
             content += "\n\n" + attachment_block.lstrip("\n")
         user_msg: dict[str, Any] = {"role": "user", "content": content, "ts": time.time()}
@@ -3703,7 +3716,9 @@ class AgentOrchestrator(BrowserPreviewMixin, CaptchaMixin, SubagentMixin, Watchd
         if len(run.steer_queue) >= MAX_STEER_QUEUE_SIZE:
             raise ValueError(f"插话队列已满（最多排队 {MAX_STEER_QUEUE_SIZE} 条），请等待当前步骤消化后再发送。")
         check_references(run.policy, run.permissions, reference_targets)
-        picked_refs, ref_grants, ref_grant_kinds = self._resolve_reference_picks(reference_targets)
+        picked_refs, ref_grants, ref_grant_kinds, run_file_blocks = self._resolve_reference_picks(
+            reference_targets, run=run
+        )
         bound_attachments, attachment_block = bind_and_prepare_chat_attachments(
             self.store.sandbox_root,
             attachment_ids,
@@ -3714,6 +3729,12 @@ class AgentOrchestrator(BrowserPreviewMixin, CaptchaMixin, SubagentMixin, Watchd
                 "steer_attachments", attachment_block, run_id=run.run_id
             )
             attachment_block = "\n\n" + attachment_block.lstrip("\n")
+        if run_file_blocks:
+            rf_block = (
+                "\n\n[来源任务文件引用] 以下内容来自操作员显式选定的来源任务文件（只读参考，已脱敏隔离）：\n"
+                + "\n".join(run_file_blocks)
+            )
+            attachment_block = f"{rf_block}{attachment_block}" if attachment_block else rf_block
         steer_id = f"steer_{uuid.uuid4().hex[:8]}"
         ts = time.time()
         item: dict[str, Any] = {
@@ -3920,6 +3941,12 @@ class AgentOrchestrator(BrowserPreviewMixin, CaptchaMixin, SubagentMixin, Watchd
                 lines.append(
                     f"- mail_tag: {rid} (标签名: {label}{cnt_part}；可用于 mail_list_accounts(include_tags=['{label}']) 或 mail_lease_address(include_tags=['{label}']))"
                 )
+            elif kind == "run_file":
+                label = str(ref.get("label") or rid).strip()
+                site_part = f" · {ref.get('site')}" if ref.get("site") else ""
+                lines.append(
+                    f"- run_file: {rid} (来源任务文件: {label}{site_part}；如需完整内容可用 sandbox_fs 或 sandbox_run_python 只读访问该路径)"
+                )
             else:
                 lines.append(f"- {kind}: {rid}")
         for rid, kind in (run.reference_picks or {}).items():
@@ -3935,13 +3962,230 @@ class AgentOrchestrator(BrowserPreviewMixin, CaptchaMixin, SubagentMixin, Watchd
                 lines.append(f"- {kind}: {rid}")
         return lines
 
+    def _run_exists(self, run_id: str) -> bool:
+        rid = str(run_id or "").strip()
+        if not rid:
+            return False
+        active = self.active_runs.get(rid)
+        if active is not None:
+            return not bool(active.deleted)
+        return self.store.get_agent_run_meta(rid) is not None
+
+    def list_fork_source_files(self, run_id: str) -> dict[str, Any]:
+        """List safe regular files of a forked run's source task (graceful when source was deleted)."""
+        rid = str(run_id or "").strip()
+        active = self.active_runs.get(rid)
+        usage: dict[str, Any] | None = None
+        if active is not None and not active.deleted:
+            usage = dict(active.usage_totals)
+        else:
+            saved = self.store.get_agent_run(rid, include_messages=False)
+            if not saved:
+                raise KeyError(f"Run not found: {rid}")
+            usage = saved.get("usage") if isinstance(saved.get("usage"), dict) else {}
+        ff = usage.get("forked_from") if isinstance(usage, dict) else None
+        if not isinstance(ff, dict) or not str(ff.get("run_id") or "").strip():
+            return {
+                "has_source": False,
+                "source_run_id": "",
+                "source_title": "",
+                "round_index": 0,
+                "source_deleted": False,
+                "files": [],
+            }
+        src_id = str(ff.get("run_id") or "").strip()
+        src_title = str(ff.get("title") or "").strip()
+        round_idx = int(ff.get("round_index") or 0)
+        exists = self._run_exists(src_id)
+        if not exists:
+            return {
+                "has_source": True,
+                "source_run_id": src_id,
+                "source_title": src_title,
+                "round_index": round_idx,
+                "source_deleted": True,
+                "files": [],
+            }
+        try:
+            files = safe_list_run_source_files(self.store.sandbox_root, src_id)
+        except SandboxPathError:
+            files = []
+        return {
+            "has_source": True,
+            "source_run_id": src_id,
+            "source_title": src_title,
+            "round_index": round_idx,
+            "source_deleted": False,
+            "files": files,
+        }
+
+    async def fork_run(
+        self,
+        source_run_id: str,
+        *,
+        round_index: int,
+        title: str = "",
+    ) -> dict[str, Any]:
+        """Create a cleanly isolated new run branched from `source_run_id` through 1-based `round_index`."""
+        rid = str(source_run_id or "").strip()
+        if not rid:
+            raise KeyError("Run not found")
+        lock = self._manual_compact_locks.setdefault(rid, asyncio.Lock())
+        async with lock:
+            # Capture a consistent snapshot before slicing (guarding against concurrent resume/compaction/delete).
+            snap_messages: list[Any]
+            snap_events: list[Any]
+            snap_usage: dict[str, Any]
+            snap_title: str
+            snap_provider_id: str
+            snap_folder_id: str
+            is_open: bool
+
+            active = self.active_runs.get(rid)
+            if active is not None:
+                if active.deleted:
+                    raise KeyError(f"Run not found: {rid}")
+                if getattr(active, "compacting", False):
+                    raise ForkConflictError("源任务正在压缩上下文，请稍后再分支。")
+                is_open = active.status in ("running", "waiting_for_human") or bool(
+                    active.task is not None and not active.task.done()
+                )
+                snap_messages = copy.deepcopy(active.messages)
+                snap_events = copy.deepcopy(active.events)
+                snap_usage = copy.deepcopy(active.usage_totals)
+                snap_title = str(active.title or "")
+                snap_provider_id = str(active.provider_id or "")
+                snap_folder_id = str(active.folder_id or "")
+            else:
+                saved = await asyncio.to_thread(self.store.get_agent_run, rid, include_messages=True)
+                if not saved:
+                    raise KeyError(f"Run not found: {rid}")
+                # Re-verify source run didn't become active or get deleted while loading from SQLite.
+                live_after = self.active_runs.get(rid)
+                if live_after is not None:
+                    if live_after.deleted:
+                        raise KeyError(f"Run not found: {rid}")
+                    if getattr(live_after, "compacting", False):
+                        raise ForkConflictError("源任务正在压缩上下文，请稍后再分支。")
+                    is_open = live_after.status in ("running", "waiting_for_human") or bool(
+                        live_after.task is not None and not live_after.task.done()
+                    )
+                    snap_messages = copy.deepcopy(live_after.messages)
+                    snap_events = copy.deepcopy(live_after.events)
+                    snap_usage = copy.deepcopy(live_after.usage_totals)
+                    snap_title = str(live_after.title or "")
+                    snap_provider_id = str(live_after.provider_id or "")
+                    snap_folder_id = str(live_after.folder_id or "")
+                else:
+                    is_open = str(saved.get("status") or "") in ("running", "waiting_for_human")
+                    snap_messages = list(saved.get("messages") or [])
+                    snap_events = list(saved.get("events") or [])
+                    snap_usage = dict(saved.get("usage") or {}) if isinstance(saved.get("usage"), dict) else {}
+                    snap_title = str(saved.get("title") or "")
+                    snap_provider_id = str(saved.get("provider_id") or "")
+                    snap_folder_id = str(saved.get("folder_id") or "")
+
+            fork_messages, fork_events, slice_meta = slice_run_for_fork(
+                snap_messages,
+                snap_events,
+                round_index=int(round_index),
+                is_active_turn_open=is_open,
+            )
+
+            # Build strictly isolated usage_totals: reset counters, clear runtime state, preserve safe policy & lineage.
+            forked_from = {
+                "run_id": rid,
+                "title": snap_title[:160],
+                "round_index": int(slice_meta["round_index"]),
+                "total_rounds": int(slice_meta["total_rounds"]),
+                "forked_at": time.time(),
+            }
+            fork_usage: dict[str, Any] = {
+                "prompt_tokens": 0,
+                "completion_tokens": 0,
+                "cached_tokens": 0,
+                "calls": 0,
+                "last_turn_prompt_tokens": 0,
+                "estimated_cost_usd": 0.0,
+                "forked_from": forked_from,
+            }
+            src_tp = snap_usage.get("task_policy")
+            if isinstance(src_tp, dict):
+                fork_usage["task_policy"] = {
+                    "policy": str(src_tp.get("policy") or "standard"),
+                    "permissions": list(src_tp.get("permissions") or []),
+                    "browser_engine": str(src_tp.get("browser_engine") or ""),
+                    "chrome_os": str(src_tp.get("chrome_os") or ""),
+                }
+            if isinstance(snap_usage.get("budget_limits"), dict):
+                fork_usage["budget_limits"] = copy.deepcopy(snap_usage["budget_limits"])
+            if snap_usage.get("budget_limits_custom"):
+                fork_usage["budget_limits_custom"] = True
+            if snap_usage.get("reasoning_effort_override"):
+                fork_usage["reasoning_effort_override"] = True
+                fork_usage["reasoning_effort"] = str(snap_usage.get("reasoning_effort") or "").strip().lower()
+
+            new_run_id = "run_" + uuid.uuid4().hex[:10]
+            clean_title = (title or "").strip()[:160]
+            if not clean_title:
+                base_title = snap_title.strip()[:120] or rid
+                clean_title = f"{base_title} (分支 R{slice_meta['round_index']})"
+
+            def _persist_fork() -> dict[str, Any]:
+                self.store.save_agent_run(
+                    new_run_id,
+                    title=clean_title,
+                    provider_id=snap_provider_id,
+                    status="stopped",
+                    messages=fork_messages,
+                    events=fork_events,
+                    folder_id=snap_folder_id,
+                    usage=fork_usage,
+                    checkpoint={},
+                    workflow_plan={},
+                    compaction={},
+                    skip_execution_capture=True,
+                )
+                self.store.log_audit(
+                    "agent_run",
+                    "fork",
+                    {
+                        "source_run_id": rid,
+                        "new_run_id": new_run_id,
+                        "round_index": slice_meta["round_index"],
+                        "messages_count": slice_meta["messages_count"],
+                    },
+                )
+                secret_pairs = self.store.require_redaction_pairs()
+                redacted_summary = redact_secret_values(
+                    {
+                        "id": new_run_id,
+                        "title": clean_title,
+                        "status": "stopped",
+                        "folder_id": snap_folder_id,
+                        "provider_id": snap_provider_id,
+                        "forked_from": {**forked_from, "source_exists": True},
+                        "messages_count": slice_meta["messages_count"],
+                        "events_count": slice_meta["events_count"],
+                    },
+                    secret_pairs,
+                )
+                return {"ok": True, "run": redacted_summary}
+
+            return await asyncio.to_thread(_persist_fork)
+
     def _resolve_reference_picks(
-        self, targets: list[dict[str, str]] | None
-    ) -> tuple[list[dict[str, Any]], dict[str, str], dict[str, str]]:
+        self,
+        targets: list[dict[str, str]] | None,
+        *,
+        run: ActiveRunState | None = None,
+    ) -> tuple[list[dict[str, Any]], dict[str, str], dict[str, str], list[str]]:
         """Validate composer reference picks against stored records without mutating run state."""
         resolved: list[dict[str, Any]] = []
         grants: dict[str, str] = {}
         grant_kinds: dict[str, str] = {}
+        run_file_blocks: list[str] = []
+        total_rf_chars = 0
         seen_ids: set[str] = set()
         for item in (targets or [])[:20]:
             if not isinstance(item, dict):
@@ -3949,6 +4193,56 @@ class AgentOrchestrator(BrowserPreviewMixin, CaptchaMixin, SubagentMixin, Watchd
             rid = str(item.get("id") or "").strip()
             kind = str(item.get("kind") or "").strip()
             if not rid or rid in seen_ids:
+                continue
+            if kind == "run_file":
+                ff = (getattr(run, "usage_totals", None) or {}).get("forked_from") if run is not None else None
+                src_run_id = str(ff.get("run_id") or "").strip() if isinstance(ff, dict) else ""
+                if not src_run_id:
+                    raise ValueError("当前任务未关联来源任务，无法引用来源任务文件。")
+                if not self._run_exists(src_run_id):
+                    raise ValueError("原任务已被删除，无法引用其沙盒文件，请移除该引用后重试。")
+                try:
+                    rf = safe_read_run_source_file(
+                        self.store.sandbox_root,
+                        src_run_id,
+                        rid,
+                        max_text_chars=max(1000, min(12_000, 24_000 - total_rf_chars)),
+                    )
+                except FileNotFoundError as exc:
+                    raise ValueError(f"来源任务文件不存在或已被清理：{rid}") from exc
+                except (SandboxPathError, IsADirectoryError, PermissionError, OSError) as exc:
+                    raise ValueError(f"来源任务文件无法读取：{exc}") from exc
+                canon_path = rf["path"]
+                if canon_path in seen_ids:
+                    continue
+                seen_ids.add(rid)
+                seen_ids.add(canon_path)
+                grants[canon_path] = "run_file"
+                resolved.append(
+                    {
+                        "id": canon_path,
+                        "kind": "run_file",
+                        "label": str(rf["name"])[:120],
+                        "site": f"{rf['scope']} · {src_run_id}"[:120],
+                    }
+                )
+                if rf["is_text"] and rf["content"] and total_rf_chars < 24_000:
+                    secret_pairs = self.store.require_redaction_pairs()
+                    redacted = redact_secret_values(rf["content"], secret_pairs, apply_patterns=True)
+                    isolated, _ = self.watchdog.isolate_attachment(
+                        "source_run_file",
+                        redacted,
+                        run_id=run.run_id if run is not None else "",
+                    )
+                    total_rf_chars += len(isolated)
+                    trunc_note = "\n...(内容已截断)" if rf["truncated"] else ""
+                    run_file_blocks.append(
+                        f'<SOURCE_RUN_FILE path="{canon_path}" size="{rf["size"]}">\n{isolated}{trunc_note}\n</SOURCE_RUN_FILE>'
+                    )
+                else:
+                    run_file_blocks.append(
+                        f'- [二进制或空文件] `{canon_path}` ({rf["size"]} bytes；请用 sandbox_run_python / sandbox_fs 读取)'
+                    )
                 continue
             try:
                 if kind == "vault" or rid.startswith(("vault_", "cred_")):
@@ -4035,12 +4329,12 @@ class AgentOrchestrator(BrowserPreviewMixin, CaptchaMixin, SubagentMixin, Watchd
                         )
             except (ValueError, KeyError):
                 continue
-        return resolved, grants, grant_kinds
+        return resolved, grants, grant_kinds, run_file_blocks
 
     def _accept_reference_picks(
         self, run: ActiveRunState, targets: list[dict[str, str]] | None, *, merge: bool = False
     ) -> list[dict[str, Any]]:
-        """Pre-authorize document/vault/mail ids the operator picked in the composer.
+        """Pre-authorize document/vault/mail/source-file ids the operator picked in the composer.
 
         Only ids that actually resolve to a stored record are kept, so a bogus pick cannot
         turn into a blanket grant. Picks last for one turn: `_authorize_reference` pops them.
@@ -4049,7 +4343,12 @@ class AgentOrchestrator(BrowserPreviewMixin, CaptchaMixin, SubagentMixin, Watchd
         if not merge:
             run.reference_picks = {}
             run.reference_pick_kinds = {}
-        resolved, grants, grant_kinds = self._resolve_reference_picks(targets)
+            setattr(run, "_turn_run_file_blocks", [])
+        resolved, grants, grant_kinds, run_file_blocks = self._resolve_reference_picks(targets, run=run)
+        if run_file_blocks:
+            cur_blocks = list(getattr(run, "_turn_run_file_blocks", []) or [])
+            cur_blocks.extend(run_file_blocks)
+            setattr(run, "_turn_run_file_blocks", cur_blocks)
         run.reference_picks.update(grants)
         run.reference_pick_kinds.update(grant_kinds)
         for item in resolved:

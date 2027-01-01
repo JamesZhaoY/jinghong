@@ -2,6 +2,7 @@ import type {
   BudgetLimits,
   ChatAttachment,
   ChatReference,
+  ForkedFromInfo,
   HitlResumePayload,
   Prompt,
   RunStatus,
@@ -111,6 +112,7 @@ export interface RunUsageState {
   context_window_estimated: boolean;
   estimated_cost_usd: number | null;
   budget_limits?: BudgetLimits;
+  forked_from?: ForkedFromInfo;
 }
 
 export interface BrowserPreviewState {
@@ -175,6 +177,7 @@ export interface RunSlice {
   checkpoint: TaskCheckpoint | null;
   workflowPlan: WorkflowPlan | null;
   compaction: ContextCompactionInfo | null;
+  forkedFrom?: ForkedFromInfo | null;
   siteMemories: SiteMemoryDoc[];
   compacting?: boolean;
   planActionBusy: { stepId: string; action: "focus" | "skip" | "retry" } | null;

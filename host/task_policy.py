@@ -52,8 +52,12 @@ def check_references(policy: str, permissions: list[str], references: list[dict]
     if policy == "standard":
         return
     for ref in references or []:
-        if ref.get("kind") != "document" or "documents" not in permissions:
-            raise ValueError("当前任务策略不允许此引用，请移除引用或调整执行策略。")
+        kind = str(ref.get("kind") or "")
+        if kind == "document" and "documents" in permissions:
+            continue
+        if kind == "run_file" and ("documents" in permissions or "evidence" in permissions):
+            continue
+        raise ValueError("当前任务策略不允许此引用，请移除引用或调整执行策略。")
 
 
 def resolve_options(store: Any, options: TaskOptions, previous: dict, references: list[dict] | None) -> tuple[dict, str]:

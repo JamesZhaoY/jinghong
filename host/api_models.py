@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from typing import Any, Literal
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field
 from .task_policy import TaskOptions
 
 
@@ -319,6 +319,12 @@ class AgentRunBudgetPayload(BaseModel):
     max_steps: int = Field(default=0, ge=0)
     max_tokens: int = Field(default=0, ge=0)
     max_cost_usd: float = Field(default=0.0, ge=0.0, allow_inf_nan=False)
+
+
+class AgentRunForkPayload(BaseModel):
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
+    round_index: int = Field(..., ge=1)
+    title: str = Field(default="", max_length=160)
 
 class AgentFolderPayload(BaseModel):
     name: str

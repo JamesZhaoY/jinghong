@@ -720,6 +720,19 @@ export function buildReplaySlice(input: ReplayInput): RunSlice {
     }
   }
 
+  const rawForkedFrom = usage?.forked_from;
+  const forkedFrom =
+    rawForkedFrom && typeof rawForkedFrom === "object" && String(rawForkedFrom.run_id ?? "").trim()
+      ? {
+          run_id: String(rawForkedFrom.run_id).trim(),
+          title: String(rawForkedFrom.title ?? "").trim(),
+          round_index: Number(rawForkedFrom.round_index ?? 0) || 1,
+          ...(rawForkedFrom.total_rounds != null ? { total_rounds: Number(rawForkedFrom.total_rounds) || 0 } : {}),
+          ...(rawForkedFrom.forked_at != null ? { forked_at: Number(rawForkedFrom.forked_at) || 0 } : {}),
+          ...(rawForkedFrom.source_exists !== undefined ? { source_exists: Boolean(rawForkedFrom.source_exists) } : {}),
+        }
+      : base.forkedFrom ?? null;
+
   return {
     ...base,
     turns,
@@ -739,6 +752,7 @@ export function buildReplaySlice(input: ReplayInput): RunSlice {
     checkpoint: checkpoint && checkpoint.savedAt >= latestRequestAt ? checkpoint : null,
     workflowPlan: control.workflowPlan,
     compaction: control.compaction,
+    forkedFrom,
     siteMemories: mergeSiteMemories(base.siteMemories ?? [], control.siteMemories),
     toolPlans: control.toolPlans,
     validationReport: control.validationReport,
@@ -765,6 +779,7 @@ export function buildReplaySlice(input: ReplayInput): RunSlice {
           ? usage.estimated_cost_usd
           : null,
       budget_limits: usage?.budget_limits,
+      ...(forkedFrom ? { forked_from: forkedFrom } : {}),
     },
   };
 }

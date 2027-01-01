@@ -403,7 +403,7 @@ export function readReferenceRequest(ev: Record<string, unknown>): ReferenceRef 
 
 export function stripOperatorNote(text: string) {
   let cut = text.length;
-  for (const marker of ["\n\n[操作员手动引用]", "\n\n[用户上传附件]"]) {
+  for (const marker of ["\n\n[操作员手动引用]", "\n\n[来源任务文件引用]", "\n\n[用户上传附件]"]) {
     const at = text.indexOf(marker);
     if (at >= 0 && at < cut) cut = at;
   }
@@ -437,6 +437,7 @@ export function normalizeOneChatAttachment(raw: unknown): ChatAttachment | null 
     ...(item.isText !== undefined || item.is_text !== undefined
       ? { isText: Boolean(item.isText ?? item.is_text) }
       : {}),
+    ...(item.unavailable !== undefined ? { unavailable: Boolean(item.unavailable) } : {}),
   };
 }
 
@@ -611,13 +612,15 @@ export function normalizeOneChatReference(raw: unknown): ChatReference | null {
   const kind: ChatReference["kind"] =
     rawKind === "skill"
       ? "skill"
-      : rawKind === "vault" || (!rawKind && /^(?:vault_|cred_)/.test(id))
-        ? "vault"
-        : rawKind === "mail" || (!rawKind && id.includes("@"))
-          ? "mail"
-          : rawKind === "mail_tag" || (!rawKind && id.startsWith("mtag_"))
-            ? "mail_tag"
-            : "document";
+      : rawKind === "run_file"
+        ? "run_file"
+        : rawKind === "vault" || (!rawKind && /^(?:vault_|cred_)/.test(id))
+          ? "vault"
+          : rawKind === "mail" || (!rawKind && id.includes("@"))
+            ? "mail"
+            : rawKind === "mail_tag" || (!rawKind && id.startsWith("mtag_"))
+              ? "mail_tag"
+              : "document";
   const label = (typeof item.label === "string" ? item.label.trim() : "") || id;
   const site = typeof item.site === "string" ? item.site.trim() : "";
   const entryKind =
@@ -694,7 +697,7 @@ export function parseOperatorReferences(text: string): ChatReference[] {
   const block = text.slice(at);
   const refs: ChatReference[] = [];
   for (const line of block.split(/\r?\n/)) {
-    const match = /^\s*-\s*(document|vault|mail_tag|mail)\s*:\s*([^\s(]+)/i.exec(line);
+    const match = /^\s*-\s*(document|vault|mail_tag|mail|run_file)\s*:\s*([^\s(]+)/i.exec(line);
     if (!match) continue;
     const rawKind = match[1].toLowerCase();
     const kind: ChatReference["kind"] =
@@ -704,10 +707,13 @@ export function parseOperatorReferences(text: string): ChatReference[] {
           ? "mail"
           : rawKind === "mail_tag"
             ? "mail_tag"
-            : "document";
+            : rawKind === "run_file"
+              ? "run_file"
+              : "document";
     const id = match[2].trim();
     if (!id) continue;
-    refs.push({ id, kind, label: id });
+    const label = kind === "run_file" ? id.split("/").pop() || id : id;
+    refs.push({ id, kind, label });
   }
   return mergeChatReferences(undefined, refs);
 }
