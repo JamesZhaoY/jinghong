@@ -7,6 +7,7 @@ import {
   parseOperatorReferences,
   stripOperatorNote,
 } from "@/stores/events/parsers";
+import { sanitizeQueuedMessage } from "@/stores/messageQueue";
 
 describe("v2.0 Phase 3C — Fork-from-Turn lineage & source-file references", () => {
   it("hydrates forkedFrom from usage and preserves it across follow-up live events", () => {
@@ -82,5 +83,28 @@ describe("v2.0 Phase 3C — Fork-from-Turn lineage & source-file references", ()
       unavailable: true,
     });
     expect(unavailAtt?.unavailable).toBe(true);
+
+    // P2-03: queued messages carrying run_file references must survive persistence sanitization
+    const sanitized = sanitizeQueuedMessage({
+      id: "q_runfile_1",
+      prompt: "基于原文件继续",
+      providerId: "p1",
+      folderId: "",
+      referenceTargets: [{ id: "/sandbox/workspace/run_src_1/report.md", kind: "run_file" }],
+      references: [
+        {
+          id: "/sandbox/workspace/run_src_1/report.md",
+          kind: "run_file",
+          label: "report.md",
+          detail: "workspace/report.md",
+        },
+      ],
+      attachmentIds: [],
+      createdAt: 1000,
+    });
+    expect(sanitized?.referenceTargets).toEqual([
+      { id: "/sandbox/workspace/run_src_1/report.md", kind: "run_file" },
+    ]);
+    expect(sanitized?.references?.[0]?.kind).toBe("run_file");
   });
 });

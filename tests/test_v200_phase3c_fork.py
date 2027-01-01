@@ -240,8 +240,12 @@ async def test_fork_source_file_reference_security_and_deleted_source_handling(f
         paths = [f["path"] for f in listing["files"]]
         assert paths == [f"/sandbox/workspace/{src_id}/report.md"]
 
-        # 2) Explicit reference to symlink or sibling run file MUST be rejected
+        # 2) Explicit reference to missing/symlink/sibling file MUST fail with 400 and NEVER pollute run state (P1-03)
+        saved_before = store.get_agent_run(new_id, include_messages=True)
+        assert saved_before["status"] == "stopped"
+        orig_msg_count = len(saved_before["messages"])
         for bad_path in (
+            f"/sandbox/workspace/{src_id}/missing_file.txt",
             f"/sandbox/workspace/{src_id}/escape_link.txt",
             f"/sandbox/workspace/{other_id}/private.txt",
             f"/sandbox/workspace/{src_id}/../{other_id}/private.txt",
@@ -255,6 +259,11 @@ async def test_fork_source_file_reference_security_and_deleted_source_handling(f
                 },
             )
             assert r_bad.status_code == 400
+            # Verify memory, DB status, and message count are completely unpolluted
+            assert new_id not in engine.active_runs
+            saved_check = store.get_agent_run(new_id, include_messages=True)
+            assert saved_check["status"] == "stopped"
+            assert len(saved_check["messages"]) == orig_msg_count
 
         # 3) Explicit reference to legitimate source file succeeds and redacts secrets
         r_ok = await client.post(
@@ -269,9 +278,24 @@ async def test_fork_source_file_reference_security_and_deleted_source_handling(f
         assert r_ok.status_code == 200, r_ok.text
         run = engine.active_runs[new_id]
         await run.task
+        assert run.status == "completed"
         wire_content = engine.llm_gw.stream_complete.await_args_list[-1].kwargs["messages"][-1]["content"]
         assert "Summary=OK" in wire_content
         assert secret_val not in wire_content
+
+        # Also verify failing run_file on an ALREADY-in-memory completed run preserves its status & messages
+        in_mem_msgs_before = len(run.messages)
+        r_bad_mem = await client.post(
+            "agent/start",
+            json={
+                "run_id": new_id,
+                "prompt": "bad on in-mem run",
+                "reference_targets": [{"kind": "run_file", "id": f"/sandbox/workspace/{src_id}/does_not_exist.md"}],
+            },
+        )
+        assert r_bad_mem.status_code == 400
+        assert engine.active_runs[new_id].status == "completed"
+        assert len(engine.active_runs[new_id].messages) == in_mem_msgs_before
 
         # 4) Delete source run -> graceful degradation on GET run, GET source-files, and run_file pick
         await engine.delete_run(src_id)
