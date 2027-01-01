@@ -1,4 +1,5 @@
 import { tr } from "@/i18n";
+import { bilingual } from "@/i18n/locale";
 import { Fragment, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { ChevronDown, ChevronRight, RefreshCw, Search, X } from "lucide-react";
 import { ApiError, get } from "@/lib/api";
@@ -28,6 +29,10 @@ const KNOWN_CATEGORIES = [
   "agent_run",
   "run_folder",
   "watchdog",
+  "resource_monitor",
+  "browser_profile",
+  "knowledge",
+  "execution",
 ] as const;
 
 export interface AuditLogRow {
@@ -94,6 +99,14 @@ function categoryLabel(category: string): string {
       return tr("系统更新");
     case "watchdog":
       return tr("系统看门狗");
+    case "resource_monitor":
+      return bilingual("资源监控", "Resources");
+    case "browser_profile":
+      return bilingual("浏览器配置", "Browser Profile");
+    case "knowledge":
+      return bilingual("知识与技能", "Knowledge");
+    case "execution":
+      return bilingual("执行签收", "Execution");
     default:
       return category;
   }
@@ -104,6 +117,7 @@ function categoryTone(category: string): "ok" | "warn" | "err" | "idle" | "accen
     case "auth":
     case "system_update":
     case "watchdog":
+    case "resource_monitor":
       return "accent";
     case "vault":
       return "warn";
@@ -214,6 +228,38 @@ function actionLabel(action: string): string {
       return tr("失败");
     case "config_update":
       return tr("策略变更");
+    case "leak_detected":
+      return bilingual("检测到泄漏", "Leak detected");
+    case "leaks_cleared":
+      return bilingual("泄漏已消除", "Leaks cleared");
+    case "reclaim":
+      return bilingual("资源回收", "Reclaimed");
+    case "fork":
+      return bilingual("创建分支", "Forked");
+    case "skill_import":
+      return bilingual("导入技能", "Import skill");
+    case "skill_toggle":
+      return bilingual("切换技能", "Toggle skill");
+    case "skill_delete":
+      return bilingual("删除技能", "Delete skill");
+    case "lifecycle":
+      return bilingual("生命周期变更", "Lifecycle");
+    case "signoff":
+      return bilingual("执行签收", "Sign off");
+    case "add_keys":
+      return bilingual("添加密钥", "Add keys");
+    case "update_key":
+      return bilingual("更新密钥", "Update key");
+    case "delete_key":
+      return bilingual("删除密钥", "Delete key");
+    case "batch_delete":
+      return bilingual("批量删除", "Batch delete");
+    case "batch_status":
+      return bilingual("批量改状态", "Batch status");
+    case "account_setup":
+      return bilingual("初始化管理员", "Admin setup");
+    case "setup_denied":
+      return bilingual("拒绝初始化", "Setup denied");
     default:
       return action;
   }
@@ -226,17 +272,26 @@ function actionClass(action: string): string {
     case "cleanup_failed":
     case "reject":
     case "delete":
+    case "delete_key":
+    case "batch_delete":
+    case "skill_delete":
+    case "setup_denied":
       return "text-danger";
     case "reveal":
     case "copy":
     case "totp_code":
     case "card_cvv":
     case "lock":
+    case "leak_detected":
       return "text-amber";
     case "approve":
     case "sent":
     case "login":
     case "login_ok":
+    case "reclaim":
+    case "leaks_cleared":
+    case "signoff":
+    case "account_setup":
       return "text-teal";
     default:
       return "text-tx";
@@ -482,12 +537,12 @@ export function AuditTab() {
         )}
 
         <div className="overflow-x-auto">
-          <table className="w-full min-w-[660px] table-fixed border-collapse text-left">
+          <table className="w-full min-w-[700px] table-fixed border-collapse text-left">
             <colgroup>
               <col style={{ width: 28 }} />
               <col style={{ width: 148 }} />
-              <col style={{ width: 92 }} />
               <col style={{ width: 112 }} />
+              <col style={{ width: 128 }} />
               <col />
             </colgroup>
             <thead>
@@ -560,12 +615,14 @@ export function AuditTab() {
                       <td className="whitespace-nowrap px-2 py-1.5 align-middle font-mono text-[10px] text-tx3">
                         {fmtTimestamp(row.ts)}
                       </td>
-                      <td className="px-2 py-1.5 align-middle" title={row.category}>
-                        <Pill tone={categoryTone(row.category)}>{categoryLabel(row.category)}</Pill>
+                      <td className="overflow-hidden px-2 py-1.5 align-middle" title={row.category}>
+                        <Pill tone={categoryTone(row.category)} className="max-w-full overflow-hidden">
+                          <span className="truncate">{categoryLabel(row.category)}</span>
+                        </Pill>
                       </td>
-                      <td className="truncate px-2 py-1.5 align-middle">
+                      <td className="overflow-hidden px-2 py-1.5 align-middle">
                         <span
-                          className={`text-[11px] font-medium ${actionClass(row.action)}`}
+                          className={`block truncate text-[11px] font-medium ${actionClass(row.action)}`}
                           title={row.action}
                         >
                           {actionLabel(row.action)}
