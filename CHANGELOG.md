@@ -3,6 +3,40 @@
 本文件记录 `jinghong` 的版本变更。每次发布同时在 GitHub Releases 打标签，
 应用内的「版本与环境 → 版本更新日志」会读取本文件。
 
+## v1.9.5 · 2027-01-01
+
+**新增双引擎浏览器拟人化输入体系（贝塞尔曲线轨迹与随机按键/滚轮时序），全面升级工作台交互体验（双屏联动工作坞、首页启动台、Radix 弹层与视觉打磨），推出多技能组合、历史轮次分支（Fork）与跨任务文件引用、独立资源监控与沙盒产物两阶段安全治理，以及应用级审核撤销栈与邮箱多格式文件安全导入。**
+
+> 本版本未变更 `docker/` 与 `compose.yaml`，已部署实例可直接在「版本与环境」内热更新至 `v1.9.5`，或执行 `docker compose up -d --build workbench sandbox` 重建工作台与沙盒镜像。
+
+### 新增与体验升级
+
+- **双引擎浏览器拟人化输入（[sandbox/human_input.py](sandbox/human_input.py)、[sandbox/camoucat_driver.py](sandbox/camoucat_driver.py)、[sandbox/chrome_driver.py](sandbox/chrome_driver.py)、[sandbox/captcha_frame_driver.py](sandbox/captcha_frame_driver.py)、[sandbox/server.py](sandbox/server.py)、[host/api_models.py](host/api_models.py)、[host/orchestrator_tool_schema.py](host/orchestrator_tool_schema.py)、[host/routes/agent_sandbox.py](host/routes/agent_sandbox.py)、[host/agent_orchestrator.py](host/agent_orchestrator.py)）**：
+  - 点击、键入、滚轮与验证码控件操作默认启用 `balanced` 拟人化策略：通过二次贝塞尔曲线与随机抖动模拟真人鼠标轨迹、Fitts 定律动态计算移动耗时与安全内缩落点、二元组差异化击键节奏与词间停顿、以及非均匀分段滚轮触发。
+  - 支持 `off`（高速直达）、`balanced`（默认均衡）与 `strict`（强风控慢速）三档配置，按「单次请求 > 浏览器 Profile 指纹 > 系统默认」优先级生效；验证码驱动默认继承当前会话档位，并对非法 `humanize` 参数返回 HTTP 422。
+- **工作台交互与 UI 全面打磨（[frontend/src/components/ui/](frontend/src/components/ui/)、[frontend/src/shell/](frontend/src/shell/)、[frontend/src/home/HomeView.tsx](frontend/src/home/HomeView.tsx)、[frontend/src/chat/](frontend/src/chat/)、[frontend/src/stores/ui.ts](frontend/src/stores/ui.ts)、[frontend/src/settings/AuditTab.tsx](frontend/src/settings/AuditTab.tsx)）**：
+  - 新增「实时浏览器 + 审查器」双屏联动工作坞模式，全面打通 `⌘K` 命令面板、快捷键、证据跳转与浏览器自动弹出入口，双屏切换保持实时浏览器连接不中断。
+  - 统一引入 Radix UI（Popover / Tooltip / Switch）与 Motion 原语体系（支持系统减弱动效），精简左侧导航轨并新增首页快捷启动台；系统优化深浅色主题对比度、移动端布局、顶栏按钮去重以及安全审计日志分类列防溢出与多语言标签。
+- **多技能组合与轮次分支 Fork（[host/skill_library.py](host/skill_library.py)、[host/agent_orchestrator.py](host/agent_orchestrator.py)、[host/state_runs.py](host/state_runs.py)、[host/routes/agent_sandbox.py](host/routes/agent_sandbox.py)、[frontend/src/chat/SkillPicker.tsx](frontend/src/chat/SkillPicker.tsx)、[frontend/src/chat/TurnCard.tsx](frontend/src/chat/TurnCard.tsx)、[frontend/src/chat/ReferencePicker.tsx](frontend/src/chat/ReferencePicker.tsx)）**：
+  - 单轮对话支持同时组合引用最多 6 个技能（组合正文上限 24,000 字符，向下兼容旧单技能 32,000 字符上限），支持同版本保序去重与同 ID 跨版本 422 拦截，实时消息与历史回放均展示完整技能版本徽标。
+  - 支持从任意历史轮次创建分支会话（Fork）：基于完整 `messages` 切分并校验工具调用配对，使用 SQLite `IMMEDIATE` 事务原子写入新会话与审计日志，默认零文件复制并保留来源横幅；同时支持在 `@` 引用选择器中跨任务显式引用来源任务沙盒文件（`run_file`）且在待发队列刷新后持久保留。
+- **独立资源监控面板与沙盒产物磁盘治理（[host/resource_monitor.py](host/resource_monitor.py)、[sandbox/path_guard.py](sandbox/path_guard.py)、[sandbox/server.py](sandbox/server.py)、[frontend/src/settings/ResourcesTab.tsx](frontend/src/settings/ResourcesTab.tsx)、[frontend/src/space/SpaceView.tsx](frontend/src/space/SpaceView.tsx)）**：
+  - 资源泄漏巡检升级为系统设置独立「资源监控」Tab，侧边导航栏新增三态角标直达（正常隐藏 / 泄漏琥珀 / 巡检异常红标），提供预览倒计时与按真实协议字段统计的回收历史。
+  - 新增工作空间产物目录清理与后台过期产物自动治理，采用全深度 `dir_fd + O_NOFOLLOW` 安全遍历计算真实最新修改时间（保护深层刚更新产物与非托管目录），并统一修正目录大小截断原因提示。
+- **应用级审批撤销队列与邮箱多格式文件导入（[frontend/src/stores/reviewUndoQueue.ts](frontend/src/stores/reviewUndoQueue.ts)、[frontend/src/stores/reviewDrafts.ts](frontend/src/stores/reviewDrafts.ts)、[frontend/src/review/ReviewView.tsx](frontend/src/review/ReviewView.tsx)、[host/state_mail.py](host/state_mail.py)、[host/routes/mail.py](host/routes/mail.py)、[frontend/src/mail/MailView.tsx](frontend/src/mail/MailView.tsx)）**：
+  - 审核队列的批准/驳回撤销升级为应用级 Zustand 队列：切换页面不中断倒计时、连续审核每条独立倒计时与撤销入口、提交开始即原子转入 `inflight` 阻止虚假撤销、跨视图保留未提交载荷草稿与驳回备注、增加请求序号防乱序回写及键盘 `ev.repeat` 防连击保护。
+  - 邮箱管理精简顶栏重复入口并新增多文件导入（支持 CSV / TSV / JSON / TXT 混合批量上传、UTF-8 BOM、单文件故障隔离及部分失败保留弹窗与异常行号定位）。
+
+### 稳定性与数据一致性加固
+
+- **两阶段沙盒产物清理与取消墓碑机制**：Host 与 Sandbox 引入能力协商、任务级恢复互斥租约、超时操作状态对账轮询及带 1 小时 TTL 的取消墓碑（Cancel Tombstone），彻底消除 RPC 超时后延迟 `commit` 误删已恢复活跃任务产物的竞态窗口。
+- **任务启动原子回滚与并发删除串行化**：任务启动前完成来源文件校验、多附件两阶段批量校验/绑定回滚、策略与预算准备，并延迟中间事件广播与异步持久化至正式提交；按 `run_id` 串行化并发 `DELETE` 并校验创建代次（`_run_create_gen`），防止旧删除误删新建同 ID 会话。
+- **邮箱解析与凭据完整性防覆盖保护**：严格区分有效表头 / 数据行 / 重复规范化表头 / 未知表头，拦截多余列、未闭合引号、超长字段及默认跨类型账号覆盖冲突；JSON 解析改用 `object_pairs_hook` 拒绝重复键，且对所有已识别凭据字段强制要求非空字符串（拒绝 `null`、空串、布尔与数字覆盖已有账号）。
+
+### 验证
+
+- 全量自动化回归合计 **1,495 项通过**：后端 `pytest` **1,334 passed**（1 skipped，0 failed，含 [tests/test_human_input.py](tests/test_human_input.py)、[tests/test_mail_import_formats.py](tests/test_mail_import_formats.py)、[tests/test_workspace_storage.py](tests/test_workspace_storage.py)、[tests/test_v200_r2_fixes.py](tests/test_v200_r2_fixes.py) 等全量回归）、前端 Vitest **128 passed**（25 files）、桌面快捷键 **33 passed**、Ruff（`F,E9`）、TypeScript / Vite 生产构建与 `web/` 产物零差异比对、静态 Demo 构建、36 场景 Playwright UI 截图巡检及容器内 Chrome / Camoucat 双引擎拟人化输入端到端实测全部通过。
+
 ## v1.9.4 · 2026-12-31
 
 **全面加固鉴权/初始化/WebSocket/代理校验与沙盒文件系统安全边界，新增六类资源泄漏后台巡检与精确快照回收体系，修复浏览器并发租约与代理槽位误回收隐患，并优化聊天技能引用显示与运行态插话工具栏。**
