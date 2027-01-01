@@ -41,6 +41,14 @@ import { Dialog, useConfirm } from "@/components/ui/Dialog";
 import { toast } from "@/stores/toast";
 import { copyText, fmtBytes, fmtDay, fmtRelative, fmtTime } from "@/lib/format";
 import {
+  canSubmitMailImport,
+  LARGE_TEXTAREA_THRESHOLD,
+  MAX_MAIL_IMPORT_FILE_BYTES,
+  resolveClearImportFile,
+  resolveImportTextChange,
+  type ImportFileState,
+} from "./mailImportState";
+import {
   batchDeleteAccounts,
   createDomainAddress,
   createPrimeAlias,
@@ -320,15 +328,11 @@ export function MailView() {
   const [importKind, setImportKind] = useState("auto");
   const [importMaster, setImportMaster] = useState("");
   const [importing, setImporting] = useState(false);
+  const [importReading, setImportReading] = useState(false);
   const [importDragOver, setImportDragOver] = useState(false);
-  const [importFileState, setImportFileState] = useState<{
-    names: string[];
-    bytes: number;
-    lines: number;
-    largePayload: string | null;
-    preview: string;
-  } | null>(null);
+  const [importFileState, setImportFileState] = useState<ImportFileState | null>(null);
   const importFileRef = useRef<HTMLInputElement>(null);
+  const importReadSeqRef = useRef(0);
 
   const [masterOpen, setMasterOpen] = useState(false);
   const [masterForm, setMasterForm] = useState({ email: "", app_password: "", imap_host: "imap.mail.me.com", imap_port: 993 });
@@ -514,35 +518,61 @@ export function MailView() {
     }
   }
 
-  const MAX_MAIL_IMPORT_FILE_BYTES = 25 * 1024 * 1024;
-  const LARGE_TEXTAREA_THRESHOLD = 200_000;
+  function resetImportFilesState(options?: { forceClearText?: boolean }) {
+    importReadSeqRef.current += 1;
+    setImportReading(false);
+    if (importFileRef.current) importFileRef.current.value = "";
+    const cleared = resolveClearImportFile(importFileState, importText, options);
+    setImportFileState(cleared.nextFileState);
+    setImportText(cleared.nextText);
+    if (cleared.keptManualEdits) {
+      toast(
+        bilingual(
+          "已清除文件关联，保留当前手动编辑内容",
+          "Cleared file selection; kept your manual edits",
+        ),
+      );
+    }
+  }
 
   function clearImportFiles() {
-    setImportFileState(null);
-    if (importFileRef.current) importFileRef.current.value = "";
+    if (importing) return;
+    resetImportFilesState();
   }
 
   function closeImportDialog() {
     if (importing) return;
+    importReadSeqRef.current += 1;
+    setImportReading(false);
+    if (importFileRef.current) importFileRef.current.value = "";
     setImportOpen(false);
     setImportDragOver(false);
   }
 
   async function loadImportFiles(fileList: FileList | File[]) {
+    if (importing) return;
     const files = Array.from(fileList).filter(Boolean);
+    if (importFileRef.current) importFileRef.current.value = "";
     if (!files.length) return;
     let totalBytes = 0;
     for (const f of files) totalBytes += f.size;
     if (totalBytes === 0) {
+      importReadSeqRef.current += 1;
+      setImportReading(false);
       toast(bilingual("所选文件为空", "Selected file is empty"), true);
       return;
     }
     if (totalBytes > MAX_MAIL_IMPORT_FILE_BYTES) {
+      importReadSeqRef.current += 1;
+      setImportReading(false);
       toast(bilingual("单次导入文件总大小不能超过 25 MB", "Total import file size cannot exceed 25 MB"), true);
       return;
     }
+    const seq = ++importReadSeqRef.current;
+    setImportReading(true);
     try {
       const texts = await Promise.all(files.map((f) => f.text().then((s) => s.replace(/^\uFEFF/, ""))));
+      if (seq !== importReadSeqRef.current) return;
       const nonEmpty = texts.map((t) => t.trim()).filter(Boolean);
       if (!nonEmpty.length) {
         toast(bilingual("文件内容为空", "File content is empty"), true);
@@ -585,6 +615,8 @@ export function MailView() {
           lines: lineCount,
           largePayload: combined,
           preview: previewLines.slice(0, 1600),
+          loadedText: "",
+          manuallyEdited: false,
         });
         setImportText("");
       } else {
@@ -594,6 +626,8 @@ export function MailView() {
           lines: lineCount,
           largePayload: null,
           preview: "",
+          loadedText: combined,
+          manuallyEdited: false,
         });
         setImportText(combined);
       }
@@ -604,26 +638,30 @@ export function MailView() {
         ),
       );
     } catch {
+      if (seq !== importReadSeqRef.current) return;
       toast(bilingual("文件读取失败，请确认是 UTF-8 文本或 JSON 文件", "Failed to read file; expected UTF-8 text or JSON"), true);
     } finally {
-      if (importFileRef.current) importFileRef.current.value = "";
+      if (seq === importReadSeqRef.current) {
+        setImportReading(false);
+      }
     }
   }
 
   async function doImport() {
+    if (importing || importReading) return;
     const rawPayload = (importFileState?.largePayload ?? importText).trim();
     if (!rawPayload) {
       toast(bilingual("请先选择导入文件或粘贴要导入的账号", "Choose a file or paste accounts to import"), true);
       return;
     }
     setImporting(true);
+    setImportDragOver(false);
     try {
       const res = await importAccounts(rawPayload, importKind, importMaster);
       const invalid = res.invalid_lines?.length ?? 0;
       toast(tr("已导入 {0} 个账号{1}", res.imported ?? 0, invalid ? tr("，{0} 行无法识别", invalid) : ""));
       setImportOpen(false);
-      setImportText("");
-      clearImportFiles();
+      resetImportFilesState({ forceClearText: true });
       setOffset(0);
       await load();
     } catch (err) {
@@ -1750,9 +1788,13 @@ export function MailView() {
               size="sm"
               variant="primary"
               onClick={() => void doImport()}
-              disabled={importing || (!importText.trim() && !importFileState?.largePayload)}
+              disabled={!canSubmitMailImport({ importing, importReading, importText, importFileState })}
             >
-              {importing ? tr("导入中…") : tr("开始导入")}
+              {importing
+                ? tr("导入中…")
+                : importReading
+                  ? bilingual("读取文件中…", "Reading file…")
+                  : tr("开始导入")}
             </Button>
           </>
         }
@@ -1761,6 +1803,11 @@ export function MailView() {
           className="mt-3 flex flex-col gap-2.5"
           onDragOver={(e) => {
             e.preventDefault();
+            if (importing) {
+              if (e.dataTransfer) e.dataTransfer.dropEffect = "none";
+              if (importDragOver) setImportDragOver(false);
+              return;
+            }
             if (!importDragOver) setImportDragOver(true);
           }}
           onDragLeave={(e) => {
@@ -1770,6 +1817,7 @@ export function MailView() {
           onDrop={(e) => {
             e.preventDefault();
             setImportDragOver(false);
+            if (importing) return;
             if (e.dataTransfer?.files?.length) {
               void loadImportFiles(e.dataTransfer.files);
             }
@@ -1779,9 +1827,14 @@ export function MailView() {
             ref={importFileRef}
             type="file"
             multiple
+            disabled={importing}
             accept=".txt,.json,.csv,.tsv,.log,text/plain,application/json,text/csv"
             className="hidden"
             onChange={(e) => {
+              if (importing) {
+                e.currentTarget.value = "";
+                return;
+              }
               if (e.target.files?.length) {
                 void loadImportFiles(e.target.files);
               }
@@ -1789,47 +1842,53 @@ export function MailView() {
           />
           <div
             className={`flex flex-wrap items-center justify-between gap-2 rounded-[9px] border border-dashed px-3 py-2.5 transition-colors ${
-              importDragOver
-                ? "border-[var(--jh-brand)] bg-[var(--jh-brand-soft)]"
-                : "border-[var(--jh-line-strong)] bg-[var(--jh-sidebar)]/60 hover:border-[var(--jh-brand-line)]"
+              importing
+                ? "border-[var(--jh-line)] bg-[var(--jh-sidebar)]/40 opacity-70"
+                : importDragOver
+                  ? "border-[var(--jh-brand)] bg-[var(--jh-brand-soft)]"
+                  : "border-[var(--jh-line-strong)] bg-[var(--jh-sidebar)]/60 hover:border-[var(--jh-brand-line)]"
             }`}
           >
             <div className="flex min-w-0 flex-1 items-center gap-2">
               <FileUp size={15} strokeWidth={1.7} className="shrink-0 text-[var(--jh-brand)]" />
               <div className="min-w-0 flex-1">
                 <div className="truncate text-[11.5px] font-medium text-tx">
-                  {importFileState
-                    ? importFileState.names.length === 1
-                      ? importFileState.names[0]
-                      : bilingual(`已选择 ${importFileState.names.length} 个文件`, `${importFileState.names.length} files selected`)
-                    : bilingual("从本地文件导入（支持 .txt / .json / .csv）", "Import from local file (.txt / .json / .csv)")}
+                  {importReading
+                    ? bilingual("正在读取所选文件…", "Reading selected file(s)…")
+                    : importFileState
+                      ? importFileState.names.length === 1
+                        ? importFileState.names[0]
+                        : bilingual(`已选择 ${importFileState.names.length} 个文件`, `${importFileState.names.length} files selected`)
+                      : bilingual("从本地文件导入（支持 .txt / .json / .csv）", "Import from local file (.txt / .json / .csv)")}
                 </div>
                 <div className="truncate text-[10px] text-tx3">
-                  {importFileState
-                    ? bilingual(
-                        `${importFileState.lines} 条记录 · ${fmtBytes(importFileState.bytes)}${importFileState.largePayload ? " · 大文件直传模式" : ""}`,
-                        `${importFileState.lines} entries · ${fmtBytes(importFileState.bytes)}${importFileState.largePayload ? " · Large file direct mode" : ""}`,
-                      )
-                    : bilingual("点击选择文件，或直接将文件拖拽到此窗口中", "Click to pick file(s) or drag and drop onto this dialog")}
+                  {importReading
+                    ? bilingual("读取完成前将暂缓提交，可点击右侧清除取消", "Submit is paused while reading; clear to cancel")
+                    : importFileState
+                      ? bilingual(
+                          `${importFileState.lines} 条记录 · ${fmtBytes(importFileState.bytes)}${importFileState.largePayload ? " · 大文件直传模式" : importFileState.manuallyEdited ? " · 已手动编辑（清除文件将保留编辑内容）" : ""}`,
+                          `${importFileState.lines} entries · ${fmtBytes(importFileState.bytes)}${importFileState.largePayload ? " · Large file direct mode" : importFileState.manuallyEdited ? " · Edited (clearing file keeps edits)" : ""}`,
+                        )
+                      : bilingual("点击选择文件，或直接将文件拖拽到此窗口中", "Click to pick file(s) or drag and drop onto this dialog")}
                 </div>
               </div>
             </div>
             <div className="flex shrink-0 items-center gap-1.5">
-              {importFileState && (
+              {(importFileState || importReading) && (
                 <IconButton
                   size="sm"
                   label={bilingual("清除已选文件", "Clear selected file")}
-                  onClick={() => {
-                    if (importFileState.largePayload) setImportText("");
-                    clearImportFiles();
-                  }}
+                  disabled={importing}
+                  onClick={() => clearImportFiles()}
                 >
                   <X size={13} strokeWidth={1.8} />
                 </IconButton>
               )}
               <Button
                 size="sm"
-                onClick={() => importFileRef.current?.click()}
+                onClick={() => {
+                  if (!importing) importFileRef.current?.click();
+                }}
                 disabled={importing}
               >
                 <Upload size={12} strokeWidth={1.7} />
@@ -1851,10 +1910,18 @@ export function MailView() {
           ) : (
             <Textarea
               rows={8}
+              disabled={importing || importReading}
               value={importText}
               onChange={(e) => {
-                setImportText(e.target.value);
-                if (importFileState && !e.target.value.trim()) clearImportFiles();
+                const nextVal = e.target.value;
+                setImportText(nextVal);
+                if (importFileState) {
+                  const nextFs = resolveImportTextChange(importFileState, nextVal);
+                  setImportFileState(nextFs);
+                  if (!nextFs && importFileRef.current) {
+                    importFileRef.current.value = "";
+                  }
+                }
               }}
               placeholder={
                 "email----password----client_id----refresh_token\n" +
@@ -1889,6 +1956,16 @@ export function MailView() {
                   ...masters.map((m) => ({ value: m.email, label: m.email })),
                 ]}
               />
+            )}
+            {!importFileState?.largePayload && importText.length > 0 && (
+              <Button
+                size="sm"
+                className="ml-auto"
+                disabled={importing || importReading}
+                onClick={() => resetImportFilesState({ forceClearText: true })}
+              >
+                {bilingual("清空文本", "Clear text")}
+              </Button>
             )}
           </div>
         </div>
