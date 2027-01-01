@@ -23,8 +23,55 @@ const THEME_PRESET_LIGHT_KEY = "jh.theme_preset.light";
 const FONT_SCALE_KEY = "jh.font_scale";
 const MOTION_KEY = "jh.motion";
 const STAGE_RATIO_KEY = "jh.stage_ratio";
+const STAGE_DOCK_MODE_KEY = "jh.stage_dock_mode";
+const STAGE_DUAL_RATIO_KEY = "jh.stage_dual_ratio";
 const RAIL_KEY = "jh.rail";
 const RAIL_EXPANDED_KEY = "jh.rail_expanded";
+
+export type StageDockMode = "browser" | "dual";
+export const DEFAULT_DUAL_SPLIT_RATIO = 56;
+export const MIN_DUAL_SPLIT_RATIO = 30;
+export const MAX_DUAL_SPLIT_RATIO = 76;
+
+function readStageDockMode(): StageDockMode {
+  try {
+    if (typeof window === "undefined" || typeof window.localStorage === "undefined") return "browser";
+    return window.localStorage.getItem(STAGE_DOCK_MODE_KEY) === "dual" ? "dual" : "browser";
+  } catch {
+    return "browser";
+  }
+}
+
+function saveStageDockMode(mode: StageDockMode) {
+  try {
+    if (typeof window !== "undefined" && typeof window.localStorage !== "undefined") {
+      window.localStorage.setItem(STAGE_DOCK_MODE_KEY, mode);
+    }
+  } catch {
+    /* ignore */
+  }
+}
+
+function readStageDualSplitRatio(): number {
+  try {
+    if (typeof window === "undefined" || typeof window.localStorage === "undefined") return DEFAULT_DUAL_SPLIT_RATIO;
+    const raw = Number(window.localStorage.getItem(STAGE_DUAL_RATIO_KEY));
+    if (Number.isFinite(raw) && raw >= MIN_DUAL_SPLIT_RATIO && raw <= MAX_DUAL_SPLIT_RATIO) return raw;
+  } catch {
+    /* ignore */
+  }
+  return DEFAULT_DUAL_SPLIT_RATIO;
+}
+
+function saveStageDualSplitRatio(ratio: number) {
+  try {
+    if (typeof window !== "undefined" && typeof window.localStorage !== "undefined") {
+      window.localStorage.setItem(STAGE_DUAL_RATIO_KEY, ratio.toFixed(2));
+    }
+  } catch {
+    /* ignore */
+  }
+}
 
 function readRailOpen(): boolean {
   try {
@@ -124,6 +171,8 @@ interface UiState {
   focusedEvidence: { runId: string; evidenceId: string; seq: number } | null;
   evidenceQuoteRequest: { runId: string; evidenceId: string; seq: number } | null;
   stageOpen: boolean;
+  stageDockMode: StageDockMode;
+  stageDualSplitRatio: number;
   stageWidthRatio: number;
   stageRunId: string;
   stageBrowserId: string;
@@ -181,6 +230,9 @@ interface UiState {
   quoteEvidence: (runId: string, evidenceId: string) => void;
   consumeEvidenceQuote: (seq: number) => void;
   setStageOpen: (open: boolean, opts?: { dismiss?: boolean }) => void;
+  setStageDockMode: (mode: StageDockMode) => void;
+  toggleStageDualMode: () => void;
+  setStageDualSplitRatio: (ratio: number, persist?: boolean) => void;
   setStageBrowserId: (browserId: string) => void;
   setStageWidthRatio: (ratio: number, persist?: boolean) => void;
   resetStageWidthRatio: () => void;
@@ -353,6 +405,8 @@ export const useUi = create<UiState>((set, get) => ({
   focusedEvidence: null,
   evidenceQuoteRequest: null,
   stageOpen: false,
+  stageDockMode: readStageDockMode(),
+  stageDualSplitRatio: readStageDualSplitRatio(),
   stageWidthRatio: readStageRatio(),
   stageRunId: "",
   stageBrowserId: "",
@@ -373,13 +427,16 @@ export const useUi = create<UiState>((set, get) => ({
     const isCompact = typeof window !== "undefined" && window.matchMedia("(max-width: 1180px)").matches;
     set((state) => {
       const targetRunId = runId || state.activeRunId;
+      const keepStageDual = !isCompact && state.stageOpen;
+      if (keepStageDual) saveStageDockMode("dual");
       return {
         inspectorRunId: targetRunId,
         inspectorTabRequest: null,
         view: "chat",
-        stageOpen: false,
-        stageRunId: "",
-        stageBrowserId: "",
+        stageOpen: keepStageDual ? true : false,
+        stageDockMode: keepStageDual ? "dual" : state.stageDockMode,
+        stageRunId: keepStageDual ? targetRunId : "",
+        stageBrowserId: keepStageDual ? state.stageBrowserId : "",
         inspectorOpen: isCompact ? state.inspectorOpen : true,
         mobileInspectorOpen: isCompact ? true : state.mobileInspectorOpen,
         focusedTool: { runId: targetRunId, callId, seq: requestSeq() },
@@ -393,21 +450,26 @@ export const useUi = create<UiState>((set, get) => ({
     const eid = (evidenceId || "").trim();
     if (!rid || !eid) return;
     const isCompact = typeof window !== "undefined" && window.matchMedia("(max-width: 1180px)").matches;
-    set((state) => ({
-      view: "chat",
-      activeRunId: rid,
-      inspectorRunId: rid,
-      inspectorTabRequest: { tab: "evidence", runId: rid, seq: requestSeq() },
-      focusedEvidence: { runId: rid, evidenceId: eid, seq: requestSeq() },
-      focusedTool: null,
-      mobileSidebarOpen: false,
-      mobileInspectorOpen: isCompact ? true : state.mobileInspectorOpen,
-      inspectorOpen: isCompact ? state.inspectorOpen : true,
-      stageOpen: false,
-      stageRunId: "",
-      stageBrowserId: "",
-      findPane: "",
-    }));
+    set((state) => {
+      const keepStageDual = !isCompact && state.stageOpen;
+      if (keepStageDual) saveStageDockMode("dual");
+      return {
+        view: "chat",
+        activeRunId: rid,
+        inspectorRunId: rid,
+        inspectorTabRequest: { tab: "evidence", runId: rid, seq: requestSeq() },
+        focusedEvidence: { runId: rid, evidenceId: eid, seq: requestSeq() },
+        focusedTool: null,
+        mobileSidebarOpen: false,
+        mobileInspectorOpen: isCompact ? true : state.mobileInspectorOpen,
+        inspectorOpen: isCompact ? state.inspectorOpen : true,
+        stageOpen: keepStageDual ? true : false,
+        stageDockMode: keepStageDual ? "dual" : state.stageDockMode,
+        stageRunId: keepStageDual ? rid : "",
+        stageBrowserId: keepStageDual ? state.stageBrowserId : "",
+        findPane: "",
+      };
+    });
   },
   clearFocusedEvidence: () => set({ focusedEvidence: null }),
   quoteEvidence: (runId, evidenceId) => {
@@ -617,12 +679,27 @@ export const useUi = create<UiState>((set, get) => ({
             : { inspectorRunId: "", inspectorTabRequest: null, focusedTool: null, focusedEvidence: null }),
         };
       }
-      const nextOpen = !s.inspectorOpen || s.stageOpen;
+      // When StageDrawer is open on desktop (> 1180px), toggle docked Inspector in dual mode
+      // WITHOUT closing StageDrawer or dropping the active VNC connection!
+      if (s.stageOpen) {
+        const nextDock: StageDockMode = s.stageDockMode === "dual" ? "browser" : "dual";
+        saveStageDockMode(nextDock);
+        const boundRun = s.stageRunId || s.activeRunId;
+        return {
+          stageDockMode: nextDock,
+          inspectorOpen: nextDock === "dual",
+          inspectorRunId: nextDock === "dual" ? boundRun : "",
+          ...(nextDock === "browser"
+            ? { inspectorTabRequest: null, focusedTool: null, focusedEvidence: null }
+            : {}),
+        };
+      }
+      const nextOpen = !s.inspectorOpen;
       return {
         inspectorOpen: nextOpen,
-        ...(nextOpen
-          ? { stageOpen: false, stageRunId: "", stageBrowserId: "" }
-          : { inspectorRunId: "", inspectorTabRequest: null, focusedTool: null, focusedEvidence: null }),
+        ...(!nextOpen
+          ? { inspectorRunId: "", inspectorTabRequest: null, focusedTool: null, focusedEvidence: null }
+          : {}),
       };
     });
   },
@@ -630,14 +707,17 @@ export const useUi = create<UiState>((set, get) => ({
     const isCompact = typeof window !== "undefined" && window.matchMedia("(max-width: 1180px)").matches;
     set((state) => {
       const targetRunId = runId || state.activeRunId;
+      const keepStageDual = !isCompact && state.stageOpen;
+      if (keepStageDual) saveStageDockMode("dual");
       return {
         inspectorRunId: targetRunId,
         inspectorTabRequest: { tab, runId: targetRunId, seq: requestSeq() },
         focusedTool: null,
         view: "chat",
-        stageOpen: false,
-        stageRunId: "",
-        stageBrowserId: "",
+        stageOpen: keepStageDual ? true : false,
+        stageDockMode: keepStageDual ? "dual" : state.stageDockMode,
+        stageRunId: keepStageDual ? targetRunId : "",
+        stageBrowserId: keepStageDual ? state.stageBrowserId : "",
         inspectorOpen: isCompact ? state.inspectorOpen : true,
         mobileInspectorOpen: isCompact ? true : state.mobileInspectorOpen,
       };
@@ -660,6 +740,7 @@ export const useUi = create<UiState>((set, get) => ({
         stageRunId: "",
         dismissedStageByRun,
         ...(stageOpen ? { view: "chat" as const } : {}),
+        ...(stageOpen && state.stageDockMode === "dual" ? { inspectorRunId: targetRunId } : {}),
         mobileInspectorOpen: false,
         ...(state.mobileInspectorOpen && !state.inspectorOpen
           ? { inspectorRunId: "", inspectorTabRequest: null, focusedTool: null }
@@ -668,6 +749,51 @@ export const useUi = create<UiState>((set, get) => ({
         findPane: "",
       };
     }),
+  setStageDockMode: (mode) => {
+    saveStageDockMode(mode);
+    const isCompact = typeof window !== "undefined" && window.matchMedia("(max-width: 1180px)").matches;
+    set((state) => {
+      const boundRun = (state.stageRunId || state.activeRunId || "").trim();
+      return {
+        stageDockMode: mode,
+        ...(mode === "dual" && !isCompact
+          ? {
+              view: "chat" as const,
+              stageOpen: true,
+              inspectorOpen: true,
+              inspectorRunId: boundRun,
+              mobileInspectorOpen: false,
+            }
+          : {}),
+      };
+    });
+  },
+  toggleStageDualMode: () => {
+    const isCompact = typeof window !== "undefined" && window.matchMedia("(max-width: 1180px)").matches;
+    if (isCompact) return;
+    set((state) => {
+      const isDualActive = state.stageOpen && state.stageDockMode === "dual";
+      const nextMode: StageDockMode = isDualActive ? "browser" : "dual";
+      saveStageDockMode(nextMode);
+      const boundRun = (state.stageRunId || state.activeRunId || "").trim();
+      return {
+        view: "chat",
+        stageOpen: true,
+        stageDockMode: nextMode,
+        inspectorOpen: nextMode === "dual" ? true : state.inspectorOpen,
+        inspectorRunId: nextMode === "dual" ? boundRun : state.inspectorRunId,
+        mobileInspectorOpen: false,
+        mobileSidebarOpen: false,
+        findPane: "",
+      };
+    });
+  },
+  setStageDualSplitRatio: (ratio, persist = true) => {
+    if (!Number.isFinite(ratio)) return;
+    const clamped = Math.min(MAX_DUAL_SPLIT_RATIO, Math.max(MIN_DUAL_SPLIT_RATIO, ratio));
+    if (persist) saveStageDualSplitRatio(clamped);
+    set({ stageDualSplitRatio: clamped });
+  },
   setStageBrowserId: (browserId) => set({ stageBrowserId: (browserId || "").trim() }),
   setStageWidthRatio: (ratio, persist = true) => {
     if (!Number.isFinite(ratio)) return;
@@ -695,6 +821,7 @@ export const useUi = create<UiState>((set, get) => ({
       stageRequestSeq: state.stageRequestSeq + 1,
       dismissedStageByRun,
       view: "chat",
+      ...(state.stageDockMode === "dual" ? { inspectorRunId: effectiveRun } : {}),
       mobileInspectorOpen: false,
       ...(state.mobileInspectorOpen && !state.inspectorOpen
         ? { inspectorRunId: "", inspectorTabRequest: null, focusedTool: null }

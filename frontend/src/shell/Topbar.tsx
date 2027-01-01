@@ -1,7 +1,8 @@
 import { tr } from "@/i18n";
+import { bilingual } from "@/i18n/locale";
 import { views } from "./navigation";
 import { useEffect, useMemo } from "react";
-import { MonitorPlay, PanelLeft, PanelRight, Columns2, Command, PanelLeftOpen, Folder } from "lucide-react";
+import { MonitorPlay, PanelLeft, PanelRight, Columns2, Command, PanelLeftOpen, Folder, Rows2 } from "lucide-react";
 import { useUi, MAX_PANES } from "@/stores/ui";
 import { useRuns } from "@/stores/runs";
 import { useEvents } from "@/stores/events";
@@ -52,16 +53,20 @@ export function Topbar() {
   const addPane = useUi((s) => s.addPane);
   const setStageOpen = useUi((s) => s.setStageOpen);
   const stageOpen = useUi((s) => s.stageOpen);
-  const toggleInspector = useUi((s) => s.toggleInspector);
+  const stageDockMode = useUi((s) => s.stageDockMode);
+  const toggleStageDualMode = useUi((s) => s.toggleStageDualMode);
+  const toggleInspectorAdaptive = useUi((s) => s.toggleInspectorAdaptive);
   const compact = useMediaQuery("(max-width: 1180px)");
-  const inspectorOpen = useUi((state) => compact ? state.mobileInspectorOpen : state.inspectorOpen && !state.stageOpen);
+  const dualActive = !compact && stageOpen && stageDockMode === "dual";
+  const inspectorOpen = useUi((state) =>
+    compact ? state.mobileInspectorOpen : dualActive || (state.inspectorOpen && !state.stageOpen),
+  );
   const sidebarOpen = useUi((s) => s.sidebarOpen);
   const toggleSidebar = useUi((s) => s.toggleSidebar);
   const standalone = useUi((s) => s.standalone);
   const railOpen = useUi((s) => s.railOpen);
   const toggleRail = useUi((s) => s.toggleRail);
   const setMobileSidebarOpen = useUi((s) => s.setMobileSidebarOpen);
-  const setMobileInspectorOpen = useUi((s) => s.setMobileInspectorOpen);
   const setPaletteOpen = useUi((s) => s.setPaletteOpen);
   const runs = useRuns((s) => s.runs);
   const runStatus = useEvents((s) => s.byRun[activeRunId]?.status);
@@ -221,6 +226,21 @@ export function Topbar() {
             >
               <MonitorPlay size={14} strokeWidth={1.7} />
             </button>
+            {!compact && (
+              <button
+                type="button"
+                aria-label={bilingual("双屏联动（浏览器 + 检查器）", "Dual dock (Browser + Inspector)")}
+                title={bilingual("双屏联动（浏览器 + 检查器）", "Dual dock (Browser + Inspector)")}
+                onClick={toggleStageDualMode}
+                data-dual-dock-btn
+                data-active={dualActive || undefined}
+                className={`grid h-[26px] w-[26px] shrink-0 place-items-center rounded-md hover:bg-accent/10 ${
+                  dualActive ? "bg-accent/12 text-accent" : "text-tx3 hover:text-tx"
+                }`}
+              >
+                <Rows2 size={14} strokeWidth={1.7} />
+              </button>
+            )}
             {!narrow && <button
               type="button"
               aria-label={tr("新分窗")}
@@ -234,11 +254,7 @@ export function Topbar() {
               type="button"
               aria-label={narrow ? tr("执行记录") : tr("执行记录面板")}
               title={narrow ? tr("执行记录") : tr("执行记录面板")}
-              onClick={() => {
-                if (stageOpen) setStageOpen(false);
-                if (compact) setMobileInspectorOpen(true);
-                else if (!stageOpen || !useUi.getState().inspectorOpen) toggleInspector();
-              }}
+              onClick={() => toggleInspectorAdaptive()}
               data-active={inspectorOpen || undefined}
               className={`grid h-[26px] w-[26px] shrink-0 place-items-center rounded-md hover:bg-accent/10 ${
                 inspectorOpen ? "text-accent" : "text-tx3 hover:text-tx"

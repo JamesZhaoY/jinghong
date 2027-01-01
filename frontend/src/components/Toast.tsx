@@ -4,13 +4,13 @@ import { useToast } from "@/stores/toast";
 import { useUi } from "@/stores/ui";
 
 export function Toast() {
-  const { message, error, seq } = useToast();
+  const { message, error, action, seq, clear } = useToast();
   const banner = useUi((s) => s.banner);
   if (typeof document === "undefined") return null;
 
   // Keep the live-region wrappers permanently mounted so assistive technologies (VoiceOver / NVDA)
   // reliably announce incoming status/alert updates, and keep `pointer-events-none` on all
-  // non-interactive notification pills so Topbar controls underneath remain clickable.
+  // non-interactive containers so Topbar controls underneath remain clickable.
   return createPortal(
     <div
       data-notification-stack
@@ -31,11 +31,27 @@ export function Toast() {
           <div
             key={seq}
             data-system-toast
-            className="flex max-w-[min(520px,100%)] items-center gap-2 rounded-lg border border-line-strong bg-[var(--jh-popover)]/95 px-3 py-2 text-[11.5px] text-tx shadow-[var(--shadow-overlay)] backdrop-blur-md"
+            className={`flex max-w-[min(540px,100%)] items-center gap-2.5 rounded-lg border border-line-strong bg-[var(--jh-popover)]/95 px-3 py-2 text-[11.5px] text-tx shadow-[var(--shadow-overlay)] backdrop-blur-md ${
+              action ? "pointer-events-auto" : ""
+            }`}
             style={{ animation: "toast-in 180ms ease-out" }}
           >
             <CheckCircle2 size={13} strokeWidth={1.9} className="shrink-0 text-accent" aria-hidden="true" />
             <span className="min-w-0 break-words">{message}</span>
+            {action && (
+              <button
+                type="button"
+                data-toast-action
+                onClick={() => {
+                  const fn = action.onClick;
+                  clear();
+                  fn();
+                }}
+                className="ml-1 shrink-0 rounded-md border border-[var(--jh-brand-line)] bg-[var(--jh-brand-soft)] px-2 py-0.5 text-[11px] font-medium text-[var(--jh-brand)] transition-colors hover:border-[var(--jh-brand)]"
+              >
+                {action.label}
+              </button>
+            )}
           </div>
         )}
       </div>
@@ -44,11 +60,27 @@ export function Toast() {
           <div
             key={seq}
             data-system-toast
-            className="flex max-w-[min(520px,100%)] items-center gap-2 rounded-lg border border-danger/40 bg-[var(--jh-popover)]/95 px-3 py-2 text-[11.5px] text-danger shadow-[var(--shadow-overlay)] backdrop-blur-md"
+            className={`flex max-w-[min(540px,100%)] items-center gap-2.5 rounded-lg border border-danger/40 bg-[var(--jh-popover)]/95 px-3 py-2 text-[11.5px] text-danger shadow-[var(--shadow-overlay)] backdrop-blur-md ${
+              action ? "pointer-events-auto" : ""
+            }`}
             style={{ animation: "toast-in 180ms ease-out" }}
           >
             <AlertCircle size={13} strokeWidth={1.9} className="shrink-0 text-danger" aria-hidden="true" />
             <span className="min-w-0 break-words">{message}</span>
+            {action && (
+              <button
+                type="button"
+                data-toast-action
+                onClick={() => {
+                  const fn = action.onClick;
+                  clear();
+                  fn();
+                }}
+                className="ml-1 shrink-0 rounded-md border border-danger/40 bg-danger/10 px-2 py-0.5 text-[11px] font-medium text-danger hover:bg-danger/20"
+              >
+                {action.label}
+              </button>
+            )}
           </div>
         )}
       </div>

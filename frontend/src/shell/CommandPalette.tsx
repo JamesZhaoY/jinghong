@@ -16,6 +16,7 @@ import {
   PanelLeft,
   PanelLeftOpen,
   PanelRight,
+  Rows2,
   Settings,
   SunMoon,
   Search,
@@ -234,6 +235,16 @@ export function CommandPalette() {
         },
       },
       { id: "stage", icon: MonitorPlay, label: tr("打开内置浏览器"), keywords: "实时画面 内置浏览器 browser live stage", onSelect: () => setStageOpen(true) },
+      {
+        id: "stage-dual-dock",
+        icon: Rows2,
+        label: bilingual("切换工作台双屏联动（浏览器 + 检查器）", "Toggle dual dock (Browser + Inspector)"),
+        keywords: "dual dock split browser inspector 双屏 联动 浏览器 检查器",
+        onSelect: () => {
+          setView("chat");
+          useUi.getState().toggleStageDualMode();
+        },
+      },
       {
         id: "settings-providers",
         icon: Settings,

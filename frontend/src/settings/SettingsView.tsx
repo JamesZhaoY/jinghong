@@ -1,6 +1,7 @@
 import { tr } from "@/i18n";
 import { bilingual } from "@/i18n/locale";
 import { Suspense, useEffect, useMemo } from "react";
+import { motion } from "motion/react";
 import { Bell, BookOpenCheck, KeyRound, Network, Package, Palette, ScrollText, Shield, ShieldCheck } from "lucide-react";
 import { lazyRetry } from "@/lib/lazyRetry";
 import { useUi } from "@/stores/ui";
@@ -62,15 +63,22 @@ export function SettingsView() {
               aria-current={tab === value ? "page" : undefined}
               className={`relative flex min-w-0 items-center gap-2 whitespace-nowrap rounded-[8px] px-2.5 py-2 text-left text-[11.5px] transition-colors ${
                 tab === value
-                  ? "bg-[var(--jh-brand-soft)] font-medium text-[var(--jh-brand)] shadow-[inset_0_0_0_1px_var(--jh-brand-line)]"
+                  ? "font-medium text-[var(--jh-brand)]"
                   : "text-tx2 hover:bg-[var(--jh-hover)] hover:text-tx"
               }`}
             >
               {tab === value && (
-                <span aria-hidden className="absolute left-0 top-2 h-4 w-[2px] rounded-r bg-[var(--jh-brand)]" />
+                <motion.span
+                  layoutId="jh-settings-tab-active"
+                  transition={{ duration: 0.2, ease: [0.22, 1, 0.36, 1] }}
+                  className="pointer-events-none absolute inset-0 rounded-[8px] bg-[var(--jh-brand-soft)] shadow-[inset_0_0_0_1px_var(--jh-brand-line)]"
+                />
               )}
-              <Icon size={14} strokeWidth={1.7} className="shrink-0" />
-              <span className="truncate">{label}</span>
+              {tab === value && (
+                <span aria-hidden className="pointer-events-none absolute left-0 top-2 z-10 h-4 w-[2px] rounded-r bg-[var(--jh-brand)]" />
+              )}
+              <Icon size={14} strokeWidth={1.7} className="relative z-10 shrink-0" />
+              <span className="relative z-10 truncate">{label}</span>
             </button>
           ))}
           <span aria-hidden className="col-span-full my-1.5 hidden h-px bg-[var(--jh-line)] min-[981px]:block" />
@@ -80,15 +88,22 @@ export function SettingsView() {
             aria-current={tab === "tokens" ? "page" : undefined}
             className={`relative flex min-w-0 items-center gap-2 whitespace-nowrap rounded-[8px] px-2.5 py-2 text-left text-[11.5px] transition-colors ${
               tab === "tokens"
-                ? "bg-[var(--jh-brand-soft)] font-medium text-[var(--jh-brand)] shadow-[inset_0_0_0_1px_var(--jh-brand-line)]"
+                ? "font-medium text-[var(--jh-brand)]"
                 : "text-tx2 hover:bg-[var(--jh-hover)] hover:text-tx"
             }`}
           >
             {tab === "tokens" && (
-              <span aria-hidden className="absolute left-0 top-2 h-4 w-[2px] rounded-r bg-[var(--jh-brand)]" />
+              <motion.span
+                layoutId="jh-settings-tab-active"
+                transition={{ duration: 0.2, ease: [0.22, 1, 0.36, 1] }}
+                className="pointer-events-none absolute inset-0 rounded-[8px] bg-[var(--jh-brand-soft)] shadow-[inset_0_0_0_1px_var(--jh-brand-line)]"
+              />
             )}
-            <Palette size={14} strokeWidth={1.7} className="shrink-0" />
-            <span className="truncate">{bilingual("外观主题", "Appearance")}</span>
+            {tab === "tokens" && (
+              <span aria-hidden className="pointer-events-none absolute left-0 top-2 z-10 h-4 w-[2px] rounded-r bg-[var(--jh-brand)]" />
+            )}
+            <Palette size={14} strokeWidth={1.7} className="relative z-10 shrink-0" />
+            <span className="relative z-10 truncate">{bilingual("外观主题", "Appearance")}</span>
           </button>
         </nav>
       </aside>

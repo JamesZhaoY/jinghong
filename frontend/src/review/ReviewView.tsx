@@ -22,6 +22,7 @@ import type { BankCardSecret, Prompt } from "@/lib/types";
 import { fmtRelative } from "@/lib/format";
 import { toast } from "@/stores/toast";
 import { useEvents } from "@/stores/events";
+import { useReviewUndoQueue } from "@/stores/reviewUndoQueue";
 import { useUi } from "@/stores/ui";
 import { Button, Checkbox, EmptyState, IconButton, Input, Pill, Segment, Select, Switch, Textarea } from "@/components/ui/primitives";
 import { Dialog } from "@/components/ui/Dialog";
@@ -278,6 +279,7 @@ export function ReviewView() {
   const [batchApproveOpen, setBatchApproveOpen] = useState(false);
   const [batchRejectOpen, setBatchRejectOpen] = useState(false);
   const [batchRejectNote, setBatchRejectNote] = useState("");
+  const pendingUndo = useReviewUndoQueue((s) => s.pending);
   const focusedProposalId = useUi((s) => s.focusedProposalId);
   const clearFocusedProposal = useUi((s) => s.clearFocusedProposal);
   const selectedIdRef = useRef("");
@@ -334,6 +336,19 @@ export function ReviewView() {
   }, [load]);
 
   useEffect(() => {
+    const onReconcile = (ev: Event) => {
+      const detail = (ev as CustomEvent<{ proposalId?: string; conflict?: string }> | undefined)?.detail;
+      void load().then(() => {
+        if (detail?.proposalId && detail?.conflict) {
+          setConflictById((prev) => ({ ...prev, [detail.proposalId!]: detail.conflict! }));
+        }
+      });
+    };
+    window.addEventListener("jh:proposals-reconcile", onReconcile);
+    return () => window.removeEventListener("jh:proposals-reconcile", onReconcile);
+  }, [load]);
+
+  useEffect(() => {
     if (!focusedProposalId) {
       focusHandledRef.current = "";
       return;
@@ -360,11 +375,22 @@ export function ReviewView() {
 
   const filteredItems = useMemo(() => {
     return items.filter((p) => {
+      if (pendingUndo[p.id]) return false;
       if (kindFilter !== "all" && p.kind !== kindFilter) return false;
       if (siteFilter !== "all" && p.site.trim() !== siteFilter) return false;
       return true;
     });
-  }, [items, kindFilter, siteFilter]);
+  }, [items, pendingUndo, kindFilter, siteFilter]);
+
+  useEffect(() => {
+    if (!filteredItems.length) {
+      if (selectedId && pendingUndo[selectedId]) setSelectedId("");
+      return;
+    }
+    if (!selectedId || pendingUndo[selectedId] || !filteredItems.some((p) => p.id === selectedId)) {
+      setSelectedId(filteredItems[0].id);
+    }
+  }, [filteredItems, pendingUndo, selectedId]);
 
   useEffect(() => {
     const visibleIds = new Set(filteredItems.map((p) => p.id));
@@ -669,32 +695,22 @@ export function ReviewView() {
       toast(tr("存在未保存的编辑修改，请先保存载荷或放弃修改后再批准"), true);
       return;
     }
-    setBusy(true);
+    const target = selected;
+    const targetNote = note;
+    const queued = useReviewUndoQueue.getState().enqueue({
+      proposalId: target.id,
+      action: "approve",
+      expectedHash: target.content_hash,
+      note: targetNote,
+      kind: target.kind,
+      runId: target.run_id || undefined,
+      title: target.title || target.site || target.id,
+    });
+    if (!queued) return;
     setConflict("");
-    try {
-      await post(`/api/proposals/${encodeURIComponent(selected.id)}/approve`, {
-        expected_hash: selected.content_hash,
-        note,
-      });
-      toast(
-        selected.kind === "credential"
-          ? tr("已批准并写入保险库")
-          : selected.kind === "source_code"
-          ? tr("已批准并存入源码管理")
-          : tr("已批准并归档为文档")
-      );
-      clearProposalDraft(selected.id);
-      secret.hide(selected.id);
-      useEvents.getState().markProposalResolved(selected.id, selected.run_id || undefined);
-      await load();
-      window.dispatchEvent(new Event("jh:proposals-changed"));
-    } catch (err) {
-      const message = err instanceof ApiError ? err.detail : tr("批准失败");
-      if (err instanceof ApiError && err.status === 409) setConflict(message);
-      toast(message, true);
-    } finally {
-      setBusy(false);
-    }
+    clearProposalDraft(target.id);
+    secret.hide(target.id);
+    setNote("");
   };
 
   const reject = async () => {
@@ -703,27 +719,69 @@ export function ReviewView() {
       toast(tr("驳回需要填写原因"), true);
       return;
     }
-    setBusy(true);
+    const target = selected;
+    const reason = note.trim();
+    const queued = useReviewUndoQueue.getState().enqueue({
+      proposalId: target.id,
+      action: "reject",
+      expectedHash: target.content_hash,
+      note: reason,
+      kind: target.kind,
+      runId: target.run_id || undefined,
+      title: target.title || target.site || target.id,
+    });
+    if (!queued) return;
     setConflict("");
-    try {
-      await post(`/api/proposals/${encodeURIComponent(selected.id)}/reject`, {
-        note: note.trim(),
-        expected_hash: selected.content_hash,
-      });
-      toast(tr("已驳回， jinghong 会收到原因"));
-      clearProposalDraft(selected.id);
-      secret.hide(selected.id);
-      useEvents.getState().markProposalResolved(selected.id, selected.run_id || undefined);
-      await load();
-      window.dispatchEvent(new Event("jh:proposals-changed"));
-    } catch (err) {
-      const message = err instanceof ApiError ? err.detail : tr("驳回失败");
-      if (err instanceof ApiError && err.status === 409) setConflict(message);
-      toast(message, true);
-    } finally {
-      setBusy(false);
-    }
+    clearProposalDraft(target.id);
+    secret.hide(target.id);
+    setNote("");
   };
+
+  const approveRef = useRef(approve);
+  approveRef.current = approve;
+  const rejectRef = useRef(reject);
+  rejectRef.current = reject;
+
+  // Keyboard triage flow: J/K (or ArrowDown/ArrowUp) navigate, A approves, R rejects.
+  useEffect(() => {
+    const onKeyDown = (ev: KeyboardEvent) => {
+      if (ev.isComposing || ev.metaKey || ev.ctrlKey || ev.altKey) return;
+      if (batchApproveOpen || batchRejectOpen || previewModalOpen || busy || batchBusy || editing) return;
+      const el = document.activeElement as HTMLElement | null;
+      if (
+        el &&
+        (el.tagName === "INPUT" ||
+          el.tagName === "TEXTAREA" ||
+          el.tagName === "SELECT" ||
+          el.isContentEditable)
+      ) {
+        return;
+      }
+      if (!filteredItems.length) return;
+      const key = ev.key.toLowerCase();
+      if (key === "j" || ev.key === "ArrowDown") {
+        ev.preventDefault();
+        const curIdx = filteredItems.findIndex((p) => p.id === selectedIdRef.current);
+        const nextIdx = curIdx < 0 ? 0 : Math.min(filteredItems.length - 1, curIdx + 1);
+        setSelectedId(filteredItems[nextIdx].id);
+        setNote("");
+      } else if (key === "k" || ev.key === "ArrowUp") {
+        ev.preventDefault();
+        const curIdx = filteredItems.findIndex((p) => p.id === selectedIdRef.current);
+        const prevIdx = curIdx <= 0 ? 0 : curIdx - 1;
+        setSelectedId(filteredItems[prevIdx].id);
+        setNote("");
+      } else if (key === "a") {
+        ev.preventDefault();
+        void approveRef.current();
+      } else if (key === "r") {
+        ev.preventDefault();
+        void rejectRef.current();
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [filteredItems, batchApproveOpen, batchRejectOpen, previewModalOpen, busy, batchBusy, editing]);
 
   const runBatchApprove = async () => {
     if (batchBusy || !checkedVisibleItems.length) return;
