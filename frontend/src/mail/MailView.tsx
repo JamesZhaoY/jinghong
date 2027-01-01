@@ -41,8 +41,10 @@ import { Dialog, useConfirm } from "@/components/ui/Dialog";
 import { toast } from "@/stores/toast";
 import { copyText, fmtBytes, fmtDay, fmtRelative, fmtTime } from "@/lib/format";
 import {
+  buildImportFileState,
+  buildImportRequestPayload,
   canSubmitMailImport,
-  LARGE_TEXTAREA_THRESHOLD,
+  inspectImportFile,
   MAX_MAIL_IMPORT_FILE_BYTES,
   resolveClearImportFile,
   resolveImportTextChange,
@@ -73,6 +75,7 @@ import {
   type DomainProviderTestResult,
   type ICloudMaster,
   type MailAccountRow,
+  type MailImportResponse,
   type MailMessage,
   type MailTag,
   type PrimeAccount,
@@ -331,6 +334,7 @@ export function MailView() {
   const [importReading, setImportReading] = useState(false);
   const [importDragOver, setImportDragOver] = useState(false);
   const [importFileState, setImportFileState] = useState<ImportFileState | null>(null);
+  const [importFeedback, setImportFeedback] = useState<MailImportResponse | null>(null);
   const importFileRef = useRef<HTMLInputElement>(null);
   const importReadSeqRef = useRef(0);
 
@@ -518,9 +522,10 @@ export function MailView() {
     }
   }
 
-  function resetImportFilesState(options?: { forceClearText?: boolean }) {
+  function resetImportFilesState(options?: { forceClearText?: boolean; keepFeedback?: boolean }) {
     importReadSeqRef.current += 1;
     setImportReading(false);
+    if (!options?.keepFeedback) setImportFeedback(null);
     if (importFileRef.current) importFileRef.current.value = "";
     const cleared = resolveClearImportFile(importFileState, importText, options);
     setImportFileState(cleared.nextFileState);
@@ -544,6 +549,7 @@ export function MailView() {
     if (importing) return;
     importReadSeqRef.current += 1;
     setImportReading(false);
+    setImportFeedback(null);
     if (importFileRef.current) importFileRef.current.value = "";
     setImportOpen(false);
     setImportDragOver(false);
@@ -570,76 +576,40 @@ export function MailView() {
     }
     const seq = ++importReadSeqRef.current;
     setImportReading(true);
+    setImportFeedback(null);
     try {
-      const texts = await Promise.all(files.map((f) => f.text().then((s) => s.replace(/^\uFEFF/, ""))));
+      const prepared = await Promise.all(
+        files.map(async (f) => {
+          const text = await f.text();
+          return inspectImportFile(f.name, text, f.size);
+        }),
+      );
       if (seq !== importReadSeqRef.current) return;
-      const nonEmpty = texts.map((t) => t.trim()).filter(Boolean);
-      if (!nonEmpty.length) {
+      if (prepared.every((p) => !p.content.trim())) {
         toast(bilingual("文件内容为空", "File content is empty"), true);
         return;
       }
-      let combined = "";
-      if (nonEmpty.length > 1 && nonEmpty.every((t) => t.startsWith("["))) {
-        try {
-          const merged: unknown[] = [];
-          for (const t of nonEmpty) {
-            const parsed = JSON.parse(t);
-            if (!Array.isArray(parsed)) throw new Error("not-array");
-            merged.push(...parsed);
-          }
-          combined = JSON.stringify(merged);
-        } catch {
-          combined = nonEmpty.join("\n");
-        }
-      } else {
-        combined = nonEmpty.join("\n");
-      }
 
-      const lineCount = combined.startsWith("[")
-        ? (() => {
-            try {
-              const arr = JSON.parse(combined);
-              return Array.isArray(arr) ? arr.length : 1;
-            } catch {
-              return combined.split(/\r?\n/).filter((l) => l.trim()).length;
-            }
-          })()
-        : combined.split(/\r?\n/).filter((l) => l.trim() && !l.trim().startsWith("#")).length;
+      const { fileState, textareaText } = buildImportFileState(prepared);
+      setImportFileState(fileState);
+      setImportText(textareaText);
 
-      const names = files.map((f) => f.name);
-      if (combined.length > LARGE_TEXTAREA_THRESHOLD) {
-        const previewLines = combined.split(/\r?\n/).slice(0, 12).join("\n");
-        setImportFileState({
-          names,
-          bytes: totalBytes,
-          lines: lineCount,
-          largePayload: combined,
-          preview: previewLines.slice(0, 1600),
-          loadedText: "",
-          manuallyEdited: false,
-        });
-        setImportText("");
-      } else {
-        setImportFileState({
-          names,
-          bytes: totalBytes,
-          lines: lineCount,
-          largePayload: null,
-          preview: "",
-          loadedText: combined,
-          manuallyEdited: false,
-        });
-        setImportText(combined);
-      }
+      const warningCount = prepared.filter((p) => p.warning).length;
       toast(
         bilingual(
-          `已载入 ${names.length === 1 ? names[0] : `${names.length} 个文件`}（${lineCount} 条 · ${fmtBytes(totalBytes)}）`,
-          `Loaded ${names.length === 1 ? names[0] : `${names.length} files`} (${lineCount} entries · ${fmtBytes(totalBytes)})`,
+          `已载入 ${fileState.names.length === 1 ? fileState.names[0] : `${fileState.names.length} 个文件`}（约 ${fileState.lines} 条 · ${fmtBytes(totalBytes)}${warningCount ? ` · ${warningCount} 个文件存在格式提示` : ""}）`,
+          `Loaded ${fileState.names.length === 1 ? fileState.names[0] : `${fileState.names.length} files`} (~${fileState.lines} entries · ${fmtBytes(totalBytes)}${warningCount ? ` · ${warningCount} file warning(s)` : ""})`,
         ),
       );
     } catch {
       if (seq !== importReadSeqRef.current) return;
-      toast(bilingual("文件读取失败，请确认是 UTF-8 文本或 JSON 文件", "Failed to read file; expected UTF-8 text or JSON"), true);
+      toast(
+        bilingual(
+          "文件读取失败，请确认是 UTF-8 编码的 TXT / CSV / TSV / JSON 文件",
+          "Failed to read file; expected UTF-8 TXT / CSV / TSV / JSON",
+        ),
+        true,
+      );
     } finally {
       if (seq === importReadSeqRef.current) {
         setImportReading(false);
@@ -649,21 +619,53 @@ export function MailView() {
 
   async function doImport() {
     if (importing || importReading) return;
-    const rawPayload = (importFileState?.largePayload ?? importText).trim();
-    if (!rawPayload) {
+    const reqPayload = buildImportRequestPayload(importText, importFileState);
+    if (!reqPayload.rawText && (!reqPayload.files || reqPayload.files.length === 0)) {
       toast(bilingual("请先选择导入文件或粘贴要导入的账号", "Choose a file or paste accounts to import"), true);
       return;
     }
     setImporting(true);
     setImportDragOver(false);
+    setImportFeedback(null);
     try {
-      const res = await importAccounts(rawPayload, importKind, importMaster);
-      const invalid = res.invalid_lines?.length ?? 0;
-      toast(tr("已导入 {0} 个账号{1}", res.imported ?? 0, invalid ? tr("，{0} 行无法识别", invalid) : ""));
+      const res = await importAccounts(reqPayload.rawText, importKind, importMaster, reqPayload.files);
+      const imported = res.imported ?? 0;
+      const invalidCount = res.invalid_count ?? (res.invalid_lines?.length ?? 0);
+      const failedFiles = res.failed_files ?? [];
+      const topError = res.error ?? "";
+
+      if (imported > 0) {
+        setOffset(0);
+        await load();
+      }
+
+      if (failedFiles.length > 0 || topError || imported === 0) {
+        setImportFeedback(res);
+        if (imported > 0) {
+          resetImportFilesState({ forceClearText: true, keepFeedback: true });
+          toast(
+            bilingual(
+              `已导入 ${imported} 个账号；${failedFiles.length} 个文件解析失败${invalidCount ? `，共 ${invalidCount} 条异常` : ""}`,
+              `Imported ${imported} account(s); ${failedFiles.length} file(s) failed${invalidCount ? `, ${invalidCount} invalid` : ""}`,
+            ),
+            true,
+          );
+        } else {
+          toast(
+            topError ||
+              bilingual(
+                `未导入任何账号${failedFiles.length ? `（${failedFiles.join(", ")} 解析失败）` : invalidCount ? `（${invalidCount} 条记录无法识别）` : ""}`,
+                `No accounts imported${failedFiles.length ? ` (${failedFiles.join(", ")} failed)` : invalidCount ? ` (${invalidCount} invalid)` : ""}`,
+              ),
+            true,
+          );
+        }
+        return;
+      }
+
+      toast(tr("已导入 {0} 个账号{1}", imported, invalidCount ? tr("，{0} 行无法识别", invalidCount) : ""));
       setImportOpen(false);
       resetImportFilesState({ forceClearText: true });
-      setOffset(0);
-      await load();
     } catch (err) {
       toast(err instanceof Error ? err.message : tr("导入失败"), true);
     } finally {
@@ -1775,10 +1777,11 @@ export function MailView() {
         open={importOpen}
         onClose={closeImportDialog}
         title={tr("导入邮箱账号")}
-        description={tr(
-          "每行一条。支持 Microsoft 4/3 段、iCloud Pickup/IMAP、域名邮箱 JWT（邮箱----https://Worker地址----JWT[----站点密码]），以及 Maildesk JSON 数组。"
+        description={bilingual(
+          "支持 ---- 文本（Microsoft 4/3 段、iCloud Pickup/IMAP、域名邮箱 JWT）、Maildesk JSON 数组，以及 CSV/TSV（表头如 email,password,client_id,refresh_token 或 pickup_url / base_url,jwt）。多文件将按各自格式独立解析。",
+          "Supports ---- text (Microsoft 4/3-part, iCloud Pickup/IMAP, Domain JWT), Maildesk JSON arrays, and CSV/TSV (headers e.g. email,password,client_id,refresh_token or pickup_url / base_url,jwt). Multiple files are parsed independently by format.",
         )}
-        width={560}
+        width={580}
         footer={
           <>
             <Button size="sm" onClick={closeImportDialog} disabled={importing}>
@@ -1828,7 +1831,7 @@ export function MailView() {
             type="file"
             multiple
             disabled={importing}
-            accept=".txt,.json,.csv,.tsv,.log,text/plain,application/json,text/csv"
+            accept=".txt,.json,.csv,.tsv,text/plain,application/json,text/csv,text/tab-separated-values"
             className="hidden"
             onChange={(e) => {
               if (importing) {
@@ -1859,17 +1862,17 @@ export function MailView() {
                       ? importFileState.names.length === 1
                         ? importFileState.names[0]
                         : bilingual(`已选择 ${importFileState.names.length} 个文件`, `${importFileState.names.length} files selected`)
-                      : bilingual("从本地文件导入（支持 .txt / .json / .csv）", "Import from local file (.txt / .json / .csv)")}
+                      : bilingual("从本地文件导入（支持 .txt / .json / .csv / .tsv）", "Import from local file (.txt / .json / .csv / .tsv)")}
                 </div>
                 <div className="truncate text-[10px] text-tx3">
                   {importReading
                     ? bilingual("读取完成前将暂缓提交，可点击右侧清除取消", "Submit is paused while reading; clear to cancel")
                     : importFileState
                       ? bilingual(
-                          `${importFileState.lines} 条记录 · ${fmtBytes(importFileState.bytes)}${importFileState.largePayload ? " · 大文件直传模式" : importFileState.manuallyEdited ? " · 已手动编辑（清除文件将保留编辑内容）" : ""}`,
-                          `${importFileState.lines} entries · ${fmtBytes(importFileState.bytes)}${importFileState.largePayload ? " · Large file direct mode" : importFileState.manuallyEdited ? " · Edited (clearing file keeps edits)" : ""}`,
+                          `约 ${importFileState.lines} 条记录 · ${fmtBytes(importFileState.bytes)}${importFileState.files.length > 1 ? " · 按文件独立解析" : importFileState.largePayload ? " · 大文件直传模式" : importFileState.manuallyEdited ? " · 已手动编辑（清除文件将保留编辑内容）" : ""}`,
+                          `~${importFileState.lines} entries · ${fmtBytes(importFileState.bytes)}${importFileState.files.length > 1 ? " · Parsed per file" : importFileState.largePayload ? " · Large file direct mode" : importFileState.manuallyEdited ? " · Edited (clearing file keeps edits)" : ""}`,
                         )
-                      : bilingual("点击选择文件，或直接将文件拖拽到此窗口中", "Click to pick file(s) or drag and drop onto this dialog")}
+                      : bilingual("点击选择文件，或直接将文件拖拽到此窗口中（支持混合格式多选）", "Click to pick file(s) or drag & drop here (mixed formats supported)")}
                 </div>
               </div>
             </div>
@@ -1897,15 +1900,108 @@ export function MailView() {
             </div>
           </div>
 
-          {importFileState?.largePayload ? (
-            <div className="flex flex-col gap-1.5 rounded-[8px] border border-[var(--jh-line)] bg-[var(--jh-canvas)] p-2.5">
-              <div className="flex items-center justify-between text-[10px] text-tx3">
-                <span>{bilingual("文件前 12 行预览（大文件模式，点击「开始导入」将上传全部内容）", "First 12 lines preview (full file will be uploaded on import)")}</span>
-                <span className="font-mono tabular-nums">{importFileState.lines}</span>
+          {importFeedback && (
+            <div className="flex flex-col gap-1.5 rounded-[8px] border border-[var(--jh-warn)]/40 bg-[var(--jh-warn-bg)]/50 p-2.5 text-[10.5px]">
+              <div className="flex items-center justify-between gap-2 font-medium text-tx">
+                <span>
+                  {bilingual(
+                    `导入结果：成功 ${importFeedback.imported ?? 0} 条${(importFeedback.invalid_count ?? 0) > 0 ? ` · 异常 ${importFeedback.invalid_count} 条` : ""}${(importFeedback.failed_files?.length ?? 0) > 0 ? ` · ${importFeedback.failed_files?.length} 个文件失败` : ""}`,
+                    `Import summary: ${importFeedback.imported ?? 0} imported${(importFeedback.invalid_count ?? 0) > 0 ? ` · ${importFeedback.invalid_count} invalid` : ""}${(importFeedback.failed_files?.length ?? 0) > 0 ? ` · ${importFeedback.failed_files?.length} failed file(s)` : ""}`,
+                  )}
+                </span>
+                <IconButton
+                  size="sm"
+                  label={bilingual("关闭提示", "Dismiss summary")}
+                  onClick={() => setImportFeedback(null)}
+                >
+                  <X size={12} strokeWidth={1.8} />
+                </IconButton>
               </div>
-              <pre className="max-h-40 overflow-auto whitespace-pre-wrap break-all font-mono text-[10.5px] leading-relaxed text-tx2">
-                {importFileState.preview}
-              </pre>
+              {importFeedback.error && (
+                <div className="text-[10px] text-[var(--jh-danger)]">{importFeedback.error}</div>
+              )}
+              {importFeedback.file_results && importFeedback.file_results.length > 0 && (
+                <div className="flex max-h-28 flex-col gap-1 overflow-auto">
+                  {importFeedback.file_results.map((fr, idx) => (
+                    <div
+                      key={`${fr.filename}-${idx}`}
+                      className="flex flex-wrap items-center justify-between gap-1.5 rounded-[6px] bg-[var(--jh-canvas)]/70 px-2 py-1 text-[10px]"
+                    >
+                      <span className="flex min-w-0 items-center gap-1.5 font-mono text-tx">
+                        <span className="rounded bg-[var(--jh-line)] px-1 py-0.5 text-[9px] uppercase text-tx2">
+                          {fr.format}
+                        </span>
+                        <span className="truncate">{fr.filename}</span>
+                      </span>
+                      <span className={fr.error ? "text-[var(--jh-danger)]" : "text-tx2"}>
+                        {fr.error
+                          ? fr.error
+                          : bilingual(
+                              `成功 ${fr.imported}${fr.invalid_count ? ` · 跳过 ${fr.invalid_count}` : ""}`,
+                              `${fr.imported} imported${fr.invalid_count ? ` · ${fr.invalid_count} skipped` : ""}`,
+                            )}
+                      </span>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+          )}
+
+          {importFileState?.directFilesMode ? (
+            <div className="flex flex-col gap-2 rounded-[8px] border border-[var(--jh-line)] bg-[var(--jh-canvas)] p-2.5">
+              {importFileState.files.length > 1 ? (
+                <>
+                  <div className="flex items-center justify-between text-[10px] text-tx3">
+                    <span>
+                      {bilingual(
+                        "多文件清单（提交时将逐个按实际格式解析，不混拼内容）",
+                        "Selected files (parsed individually by format on import)",
+                      )}
+                    </span>
+                    <span className="font-mono tabular-nums">{importFileState.files.length}</span>
+                  </div>
+                  <div className="flex max-h-40 flex-col gap-1 overflow-auto">
+                    {importFileState.files.map((f, idx) => (
+                      <div
+                        key={`${f.filename}-${idx}`}
+                        className="flex flex-wrap items-center justify-between gap-1.5 rounded-[6px] border border-[var(--jh-line)] bg-[var(--jh-sidebar)]/50 px-2 py-1.5 text-[10.5px]"
+                      >
+                        <div className="flex min-w-0 items-center gap-1.5">
+                          <span className="rounded bg-[var(--jh-brand-soft)] px-1.5 py-0.5 font-mono text-[9px] uppercase text-[var(--jh-brand)]">
+                            {f.format}
+                          </span>
+                          <span className="truncate font-mono text-tx">{f.filename}</span>
+                        </div>
+                        <div className="flex items-center gap-2 text-[10px] text-tx3">
+                          {f.warning ? (
+                            <span className="text-[var(--jh-danger)]">{f.warning}</span>
+                          ) : (
+                            <span className="font-mono tabular-nums">
+                              {bilingual(`约 ${f.entries} 条`, `~${f.entries}`)} · {fmtBytes(f.bytes)}
+                            </span>
+                          )}
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                </>
+              ) : (
+                <>
+                  <div className="flex items-center justify-between text-[10px] text-tx3">
+                    <span>
+                      {bilingual(
+                        "文件前 10 行预览（大文件模式，点击「开始导入」将上传全部内容）",
+                        "First 10 lines preview (full file will be uploaded on import)",
+                      )}
+                    </span>
+                    <span className="font-mono tabular-nums">{importFileState.lines}</span>
+                  </div>
+                  <pre className="max-h-40 overflow-auto whitespace-pre-wrap break-all font-mono text-[10.5px] leading-relaxed text-tx2">
+                    {importFileState.preview}
+                  </pre>
+                </>
+              )}
             </div>
           ) : (
             <Textarea
@@ -1915,6 +2011,7 @@ export function MailView() {
               onChange={(e) => {
                 const nextVal = e.target.value;
                 setImportText(nextVal);
+                setImportFeedback(null);
                 if (importFileState) {
                   const nextFs = resolveImportTextChange(importFileState, nextVal);
                   setImportFileState(nextFs);
@@ -1925,6 +2022,7 @@ export function MailView() {
               }}
               placeholder={
                 "email----password----client_id----refresh_token\n" +
+                "email,password,client_id,refresh_token\n" +
                 "alias@icloud.com----https://.../api/pickup/<64hex>\n" +
                 "user@example.com----https://mail-api.example.com----eyJhbGci..."
               }
@@ -1957,7 +2055,7 @@ export function MailView() {
                 ]}
               />
             )}
-            {!importFileState?.largePayload && importText.length > 0 && (
+            {!importFileState?.directFilesMode && importText.length > 0 && (
               <Button
                 size="sm"
                 className="ml-auto"

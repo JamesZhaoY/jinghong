@@ -278,12 +278,45 @@ export function reportSiteUsageStatus(
   );
 }
 
-export function importAccounts(rawText: string, defaultKind: string, icloudMasterEmail: string) {
-  return post<{ imported?: number; invalid_lines?: (string | number)[] }>("/api/mail/import", {
-    raw_text: rawText,
+export interface MailImportFileItem {
+  filename: string;
+  content: string;
+}
+
+export interface MailImportFileResult {
+  filename: string;
+  format: string;
+  imported: number;
+  invalid_count: number;
+  invalid_lines: number[];
+  error?: string;
+}
+
+export interface MailImportResponse {
+  imported?: number;
+  invalid_lines?: (string | number)[];
+  invalid_count?: number;
+  format?: string;
+  error?: string;
+  file_results?: MailImportFileResult[];
+  failed_files?: string[];
+}
+
+export function importAccounts(
+  rawText: string,
+  defaultKind: string,
+  icloudMasterEmail: string,
+  files?: MailImportFileItem[],
+) {
+  const payload: Record<string, unknown> = {
+    raw_text: files && files.length > 0 ? "" : rawText,
     default_kind: defaultKind,
     icloud_master_email: icloudMasterEmail,
-  });
+  };
+  if (files && files.length > 0) {
+    payload.files = files;
+  }
+  return post<MailImportResponse>("/api/mail/import", payload);
 }
 
 export function deleteAccount(email: string, deleteRemote = false) {

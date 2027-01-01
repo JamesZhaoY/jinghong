@@ -2,17 +2,23 @@ import { describe, expect, it } from "vitest";
 import fs from "node:fs";
 import path from "node:path";
 import {
+  buildImportFileState,
+  buildImportRequestPayload,
   canSubmitMailImport,
+  inspectImportFile,
   resolveClearImportFile,
   resolveImportTextChange,
   type ImportFileState,
 } from "@/mail/mailImportState";
 
 function makeSmallFileState(text: string, overrides?: Partial<ImportFileState>): ImportFileState {
+  const prepared = inspectImportFile("accounts.txt", text);
   return {
     names: ["accounts.txt"],
-    bytes: text.length,
-    lines: 1,
+    bytes: prepared.bytes,
+    lines: prepared.entries,
+    files: [prepared],
+    directFilesMode: false,
     largePayload: null,
     preview: "",
     loadedText: text,
@@ -51,17 +57,12 @@ describe("Mail import file clear & async read guards (R3 P2-01, P2-02)", () => {
     ).toBe(false);
   });
 
-  it("clears large-file payload and preview completely when clearing a large file", () => {
-    const fileState: ImportFileState = {
-      names: ["bulk.txt"],
-      bytes: 500_000,
-      lines: 5000,
-      largePayload: "a@outlook.com----pass----cid----rtok\n".repeat(100),
-      preview: "a@outlook.com----pass----cid----rtok",
-      loadedText: "",
-      manuallyEdited: false,
-    };
+  it("clears large-file and multi-file payload and preview completely when clearing", () => {
+    const preparedA = inspectImportFile("a.json", JSON.stringify([{ email: "a@outlook.com", client: "c", refreshToken: "r" }]));
+    const preparedB = inspectImportFile("b.csv", "email,password,client_id,refresh_token\nb@outlook.com,p,c,r\n");
+    const { fileState } = buildImportFileState([preparedA, preparedB]);
 
+    expect(fileState.directFilesMode).toBe(true);
     const cleared = resolveClearImportFile(fileState, "");
     expect(cleared).toEqual({
       nextFileState: null,
@@ -132,5 +133,88 @@ describe("Mail import file clear & async read guards (R3 P2-01, P2-02)", () => {
     expect(src).toContain("disabled={importing}");
     expect(src).toContain("if (importing) return;");
     expect(src).toContain("canSubmitMailImport");
+  });
+});
+
+describe("Mail import format inspection & multi-file separation (R3 P2-03)", () => {
+  it("strips UTF-8 BOM and detects CSV, TSV, JSON array/object, corrupt JSON, and text accurately", () => {
+    const csvFile = inspectImportFile(
+      "accounts.csv",
+      "\uFEFFemail,password,client_id,refresh_token\na@outlook.com,p,cid,rt\nb@outlook.com,p2,cid,rt2\n",
+    );
+    expect(csvFile.format).toBe("csv");
+    expect(csvFile.entries).toBe(2);
+    expect(csvFile.content.startsWith("\uFEFF")).toBe(false);
+    expect(csvFile.warning).toBeUndefined();
+
+    const tsvFile = inspectImportFile(
+      "domain.tsv",
+      "\uFEFFemail\tbase_url\tjwt\nu@dom.com\thttps://mail.dom.com\tjwt1\n",
+    );
+    expect(tsvFile.format).toBe("tsv");
+    expect(tsvFile.entries).toBe(1);
+
+    const jsonArr = inspectImportFile(
+      "maildesk.json",
+      '\uFEFF[{"email":"a@outlook.com","client":"c","refreshToken":"r"}]',
+    );
+    expect(jsonArr.format).toBe("json");
+    expect(jsonArr.entries).toBe(1);
+    expect(jsonArr.warning).toBeUndefined();
+
+    const badJson = inspectImportFile("corrupt.json", "[{\"email\":");
+    expect(badJson.format).toBe("json");
+    expect(badJson.entries).toBe(0);
+    expect(badJson.warning).toBeTruthy();
+  });
+
+  it("keeps mixed multi-file selections separated and sends per-file payloads instead of concatenating", () => {
+    const fJson = inspectImportFile(
+      "a.json",
+      JSON.stringify([{ email: "a@outlook.com", client: "c1", refreshToken: "r1" }]),
+    );
+    const fCsv = inspectImportFile(
+      "b.csv",
+      "email,password,client_id,refresh_token\nb@outlook.com,pw,c2,r2\n",
+    );
+    const fTxt = inspectImportFile("c.txt", "c@outlook.com----pw----c3----r3\n");
+
+    const { fileState, textareaText } = buildImportFileState([fJson, fCsv, fTxt]);
+    expect(fileState.directFilesMode).toBe(true);
+    expect(textareaText).toBe("");
+    expect(fileState.files).toHaveLength(3);
+    expect(fileState.lines).toBe(3);
+
+    const req = buildImportRequestPayload(textareaText, fileState);
+    expect(req.rawText).toBe("");
+    expect(req.files).toHaveLength(3);
+    expect(req.files?.map((f) => f.filename)).toEqual(["a.json", "b.csv", "c.txt"]);
+  });
+
+  it("sends single unmodified file via files[] to preserve extension hint, and switches to rawText after manual edit", () => {
+    const csvText = "email,password,client_id,refresh_token\na@outlook.com,pw,c1,r1\n";
+    const fCsv = inspectImportFile("list.csv", csvText);
+    const { fileState, textareaText } = buildImportFileState([fCsv]);
+
+    expect(fileState.directFilesMode).toBe(false);
+    expect(textareaText).toBe(csvText);
+
+    const untouchedReq = buildImportRequestPayload(textareaText, fileState);
+    expect(untouchedReq.files).toEqual([{ filename: "list.csv", content: csvText }]);
+    expect(untouchedReq.rawText).toBe("");
+
+    const editedText = `${csvText}b@outlook.com,pw2,c2,r2\n`;
+    const editedState = resolveImportTextChange(fileState, editedText);
+    const editedReq = buildImportRequestPayload(editedText, editedState);
+    expect(editedReq.files).toBeUndefined();
+    expect(editedReq.rawText).toBe(editedText.trim());
+  });
+
+  it("aligns MailView file input accept list with supported formats (.txt/.json/.csv/.tsv)", () => {
+    const viewPath = path.resolve(__dirname, "..", "mail/MailView.tsx");
+    const src = fs.readFileSync(viewPath, "utf8");
+
+    expect(src).toContain('accept=".txt,.json,.csv,.tsv,text/plain,application/json,text/csv,text/tab-separated-values"');
+    expect(src).not.toContain(".log");
   });
 });

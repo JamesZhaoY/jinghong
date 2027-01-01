@@ -95,8 +95,14 @@ class ProxyAllocatePayload(BaseModel):
     sticky_session: str = ""
     allow_direct_fallback: bool | None = None
 
+class MailImportFileItem(BaseModel):
+    filename: str = ""
+    content: str = ""
+
+
 class MailImportPayload(BaseModel):
-    raw_text: str
+    raw_text: str = ""
+    files: list[MailImportFileItem] | None = None
     default_kind: str = "auto"
     icloud_master_email: str = ""
 

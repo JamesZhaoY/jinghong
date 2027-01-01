@@ -223,11 +223,20 @@ def build_mail_router(ctx: AppContext) -> APIRouter:
 
     @router.post("/api/mail/import")
     async def mail_import_accounts(payload: MailImportPayload) -> dict[str, Any]:
-        return store.import_mailboxes_bulk(
-            payload.raw_text,
-            default_kind=payload.default_kind,
-            icloud_master_email=payload.icloud_master_email,
-        )
+        try:
+            if payload.files is not None and len(payload.files) > 0:
+                return store.import_mailboxes_files(
+                    [{"filename": item.filename, "content": item.content} for item in payload.files],
+                    default_kind=payload.default_kind,
+                    icloud_master_email=payload.icloud_master_email,
+                )
+            return store.import_mailboxes_bulk(
+                payload.raw_text,
+                default_kind=payload.default_kind,
+                icloud_master_email=payload.icloud_master_email,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     @router.delete("/api/mail/accounts/{email:path}")
     async def mail_delete_account(email: str, delete_remote: bool = False) -> dict[str, Any]:
