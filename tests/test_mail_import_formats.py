@@ -322,3 +322,100 @@ def test_r4_p1_02_ambiguous_csv_header_and_cross_type_conflict_preserve_existing
     meta_mig, cred_mig = store.get_mailbox_credential("victim@outlook.com")
     assert meta_mig is not None and meta_mig["kind"] == "icloud_pickup"
     assert cred_mig["kind"] == "icloud_pickup"
+
+
+def test_r4_p2_02_malformed_unclosed_quote_and_oversized_csv_isolated_per_file(
+    tmp_path: Path,
+) -> None:
+    """Round 4 P2-02: unclosed quotes must not swallow subsequent rows, oversized fields (>131072 chars)
+    must not trigger HTTP 500, partial staged rows/masters from failed files must be discarded, and
+    sibling valid files in the same upload must still import cleanly."""
+    store = HostStateStore(tmp_path / "data")
+    client = _build_mail_test_app(store)
+
+    # 1. Valid sibling file
+    good_csv = (
+        "email,password,client_id,refresh_token\n"
+        f"good_sibling@outlook.com,pw,{_CID_1},rt_good_sibling\n"
+    )
+    # 2. Malformed CSV with a valid row (and an iCloud master!) BEFORE an unclosed quote on line 4
+    unclosed_csv = (
+        "email,master_email,app_password\n"
+        "staged_before_fail@icloud.com,staged_master@icloud.com,abcd-efgh-ijkl-mnop\n"
+        f"a@outlook.com,pw,{_CID_1}\n"
+        'unclosed@outlook.com,staged_master@icloud.com,"unterminated_secret\n'
+        "swallowed@icloud.com,staged_master@icloud.com,abcd-efgh-ijkl-mnop\n"
+    )
+    # 3. Oversized CSV exceeding Python's default 131,072 csv.field_size_limit!
+    oversized_csv = (
+        "email,password,client_id,refresh_token\n"
+        f"huge@outlook.com,pw,{_CID_2}," + ("A" * 150_000) + "\n"
+    )
+    # 4. Field exceeding our explicit 16,384-char limit (even though < 131,072)
+    medium_oversized_csv = (
+        "email,password,client_id,refresh_token\n"
+        f"medhuge@outlook.com,pw,{_CID_2}," + ("B" * 20_000) + "\n"
+    )
+
+    resp = client.post(
+        "/api/mail/import",
+        json={
+            "files": [
+                {"filename": "good.csv", "content": good_csv},
+                {"filename": "unclosed.csv", "content": unclosed_csv},
+                {"filename": "oversized.csv", "content": oversized_csv},
+                {"filename": "med_oversized.csv", "content": medium_oversized_csv},
+            ]
+        },
+    )
+    assert resp.status_code == 200, resp.text
+    body = resp.json()
+
+    assert body["imported"] == 1
+    assert set(body["failed_files"]) == {"unclosed.csv", "oversized.csv", "med_oversized.csv"}
+
+    by_name = {r["filename"]: r for r in body["file_results"]}
+    assert by_name["good.csv"]["imported"] == 1
+    assert by_name["good.csv"]["error"] == ""
+
+    assert by_name["unclosed.csv"]["imported"] == 0
+    assert by_name["unclosed.csv"]["invalid_lines"] == [4]
+    assert "引号未闭合" in by_name["unclosed.csv"]["error"]
+
+    assert by_name["oversized.csv"]["imported"] == 0
+    assert by_name["oversized.csv"]["invalid_lines"] == [2]
+    assert "超长字段" in by_name["oversized.csv"]["error"]
+
+    assert by_name["med_oversized.csv"]["imported"] == 0
+    assert by_name["med_oversized.csv"]["invalid_lines"] == [2]
+    assert "超长字段" in by_name["med_oversized.csv"]["error"]
+
+    # Sibling valid file imported cleanly
+    meta_ok, cred_ok = store.get_mailbox_credential("good_sibling@outlook.com")
+    assert meta_ok is not None and cred_ok["refresh_token"] == "rt_good_sibling"
+
+    # Partial staged account AND staged iCloud master from `unclosed.csv` were completely discarded!
+    meta_discarded, _ = store.get_mailbox_credential("staged_before_fail@icloud.com")
+    assert meta_discarded is None
+    assert store.list_icloud_masters() == []
+
+    # Also test single pasted raw_text with unclosed quote and oversized field (never HTTP 500)
+    r_single_unclosed = client.post(
+        "/api/mail/import",
+        json={
+            "raw_text": (
+                "email,password,client_id,refresh_token\n"
+                f'u1@outlook.com,pw,{_CID_1},"rt_unclosed\n'
+                f"u2@outlook.com,pw,{_CID_2},rt_next\n"
+            )
+        },
+    )
+    assert r_single_unclosed.status_code == 200
+    assert r_single_unclosed.json()["imported"] == 0
+    assert r_single_unclosed.json()["invalid_lines"] == [2]
+    assert "引号未闭合" in r_single_unclosed.json()["error"]
+
+    r_single_huge = client.post("/api/mail/import", json={"raw_text": oversized_csv})
+    assert r_single_huge.status_code == 200
+    assert r_single_huge.json()["imported"] == 0
+    assert "超长字段" in r_single_huge.json()["error"]

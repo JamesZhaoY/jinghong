@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import csv
-import io
 import json
 import re
 import sqlite3
@@ -43,6 +42,7 @@ from .mail_site_usage import (
 
 _MAX_MAIL_IMPORT_FILES = 50
 _MAX_MAIL_IMPORT_TOTAL_BYTES = 30 * 1024 * 1024
+_MAX_CSV_FIELD_CHARS = 16_384
 
 _MAIL_IMPORT_HEADER_ALIASES: dict[str, str] = {
     # Email / address
@@ -171,6 +171,58 @@ def _classify_csv_header(cells: list[str]) -> tuple[str, list[str] | None]:
         return "ambiguous_header", None
 
     return "data_row", None
+
+
+class _CsvRowParseError(ValueError):
+    def __init__(self, line_num: int, message: str) -> None:
+        super().__init__(message)
+        self.line_num = line_num
+        self.message = message
+
+
+def _parse_strict_csv_line(
+    raw_line: str,
+    delimiter: str,
+    line_num: int,
+    *,
+    fmt_label: str = "CSV",
+    max_field_chars: int = _MAX_CSV_FIELD_CHARS,
+) -> list[str]:
+    """Parse a single physical CSV/TSV line in strict mode with explicit per-field length limits.
+
+    Parsing line-by-line with `strict=True` guarantees an unclosed quote immediately raises on the
+    offending line instead of silently swallowing subsequent account records, and enforces a clear
+    per-field character ceiling so oversized cells never trigger HTTP 500.
+    """
+    try:
+        rows = list(csv.reader([raw_line], delimiter=delimiter, strict=True))
+    except csv.Error as exc:
+        detail = str(exc).lower()
+        if "field larger than field limit" in detail:
+            raise _CsvRowParseError(
+                line_num,
+                f"{fmt_label} 第 {line_num} 行存在超长字段（单字段上限 {max_field_chars} 字符）",
+            ) from exc
+        if "unexpected end of data" in detail:
+            raise _CsvRowParseError(
+                line_num,
+                f"{fmt_label} 第 {line_num} 行引号未闭合（已中止解析该文件以防吞并后续记录）",
+            ) from exc
+        raise _CsvRowParseError(
+            line_num,
+            f"{fmt_label} 第 {line_num} 行格式错误: {exc}",
+        ) from exc
+
+    if not rows:
+        return []
+    row = rows[0]
+    for cell in row:
+        if len(cell) > max_field_chars:
+            raise _CsvRowParseError(
+                line_num,
+                f"{fmt_label} 第 {line_num} 行存在超长字段（单字段上限 {max_field_chars} 字符）",
+            )
+    return [(c or "").lstrip("\ufeff").strip() for c in row]
 
 
 def _are_mailbox_kinds_compatible(existing_kind: str, incoming_kind: str) -> bool:
@@ -676,10 +728,12 @@ class MailMixin:
 
         # 2. Detect CSV / TSV (explicit extension or recognized/ambiguous CSV/TSV header)
         first_non_empty = ""
-        for raw_ln in cleaned_raw.splitlines():
+        first_non_empty_line_num = 1
+        for ln_idx, raw_ln in enumerate(cleaned_raw.splitlines(), start=1):
             s = raw_ln.strip()
             if s and not s.startswith("#"):
-                first_non_empty = s
+                first_non_empty = raw_ln
+                first_non_empty_line_num = ln_idx
                 break
 
         table_delimiter: str | None = None
@@ -695,8 +749,13 @@ class MailMixin:
                 if cand_delim not in first_non_empty:
                     continue
                 try:
-                    probe = next(csv.reader([first_non_empty], delimiter=cand_delim))
-                except Exception:
+                    probe = _parse_strict_csv_line(
+                        first_non_empty,
+                        cand_delim,
+                        first_non_empty_line_num,
+                        fmt_label=cand_fmt.upper(),
+                    )
+                except _CsvRowParseError:
                     continue
                 hdr_state, _ = _classify_csv_header(probe)
                 if hdr_state == "valid_header" or (
@@ -708,66 +767,80 @@ class MailMixin:
                     break
 
         if table_delimiter is not None:
-            reader = csv.reader(io.StringIO(cleaned_raw, newline=""), delimiter=table_delimiter)
             header_map: list[str] | None = None
             header_set: set[str] = set()
             seen_first_row = False
+            fmt_label = table_fmt.upper()
 
-            for row in reader:
-                line_num = reader.line_num
-                cleaned_cells = [(c or "").lstrip("\ufeff").strip() for c in row]
-                if not any(cleaned_cells):
-                    continue
-                if cleaned_cells[0].startswith("#") and (not seen_first_row or len(cleaned_cells) == 1):
-                    continue
-
-                if not seen_first_row:
-                    seen_first_row = True
-                    hdr_state, detected = _classify_csv_header(cleaned_cells)
-                    if hdr_state == "valid_header" and detected is not None:
-                        header_map = detected
-                        header_set = {h for h in detected if h}
+            try:
+                for line_num, raw_line in enumerate(cleaned_raw.splitlines(), start=1):
+                    if not raw_line.strip():
                         continue
-                    if hdr_state == "ambiguous_header":
-                        preview_cols = ", ".join(c for c in cleaned_cells[:6] if c)
-                        return _fail_file(
-                            table_fmt,
-                            (
-                                f"无法识别的 {table_fmt.upper()} 表头或缺少有效凭据列（{preview_cols}）；"
-                                "表头需包含 email 及受支持的凭据列（如 client_id+refresh_token、pickup_url、base_url+jwt 或 app_password）"
-                            ),
-                            [line_num],
-                            1,
+                    stripped_ln = raw_line.lstrip("\ufeff").strip()
+                    if stripped_ln.startswith("#") and not seen_first_row:
+                        continue
+
+                    cleaned_cells = _parse_strict_csv_line(
+                        raw_line,
+                        table_delimiter,
+                        line_num,
+                        fmt_label=fmt_label,
+                    )
+                    if not any(cleaned_cells):
+                        continue
+                    if cleaned_cells[0].startswith("#") and len(cleaned_cells) == 1:
+                        continue
+
+                    if not seen_first_row:
+                        seen_first_row = True
+                        hdr_state, detected = _classify_csv_header(cleaned_cells)
+                        if hdr_state == "valid_header" and detected is not None:
+                            header_map = detected
+                            header_set = {h for h in detected if h}
+                            continue
+                        if hdr_state == "ambiguous_header":
+                            preview_cols = ", ".join(c for c in cleaned_cells[:6] if c)
+                            return _fail_file(
+                                table_fmt,
+                                (
+                                    f"无法识别的 {fmt_label} 表头或缺少有效凭据列（{preview_cols}）；"
+                                    "表头需包含 email 及受支持的凭据列（如 client_id+refresh_token、pickup_url、base_url+jwt 或 app_password）"
+                                ),
+                                [line_num],
+                                1,
+                            )
+
+                    if header_map is not None:
+                        mapped_row: dict[str, str] = {}
+                        for col_idx, cell_val in enumerate(cleaned_cells):
+                            if col_idx >= len(header_map):
+                                break
+                            canon = header_map[col_idx]
+                            if canon and cell_val and not mapped_row.get(canon):
+                                mapped_row[canon] = cell_val
+                        norm = self._normalize_mapped_import_record(
+                            mapped_row,
+                            masters=staged_masters,
+                            default_kind=default_kind,
+                            master_default=master_default,
+                            now=now,
+                            allow_non_uuid_client=True,
+                            source_headers=header_set,
+                        )
+                    else:
+                        norm = self._normalize_positional_import_parts(
+                            cleaned_cells,
+                            delimiter=table_delimiter,
+                            masters=staged_masters,
+                            default_kind=default_kind,
+                            master_default=master_default,
+                            now=now,
                         )
 
-                if header_map is not None:
-                    mapped_row: dict[str, str] = {}
-                    for col_idx, cell_val in enumerate(cleaned_cells):
-                        if col_idx >= len(header_map):
-                            break
-                        canon = header_map[col_idx]
-                        if canon and cell_val and not mapped_row.get(canon):
-                            mapped_row[canon] = cell_val
-                    norm = self._normalize_mapped_import_record(
-                        mapped_row,
-                        masters=staged_masters,
-                        default_kind=default_kind,
-                        master_default=master_default,
-                        now=now,
-                        allow_non_uuid_client=True,
-                        source_headers=header_set,
-                    )
-                else:
-                    norm = self._normalize_positional_import_parts(
-                        cleaned_cells,
-                        delimiter=table_delimiter,
-                        masters=staged_masters,
-                        default_kind=default_kind,
-                        master_default=master_default,
-                        now=now,
-                    )
-
-                _accept_record(norm, line_num)
+                    _accept_record(norm, line_num)
+            except _CsvRowParseError as exc:
+                # Discard all staged partial rows/masters from this malformed file so sibling valid files remain isolated.
+                return _fail_file(table_fmt, exc.message, [exc.line_num], 1)
 
             return {
                 "filename": filename,
@@ -792,19 +865,27 @@ class MailMixin:
             if "----" in line:
                 parts = [p.strip() for p in line.split("----")]
                 delim = "----"
+                if any(len(p) > _MAX_CSV_FIELD_CHARS for p in parts):
+                    invalid_lines.append(idx)
+                    continue
             elif "\t" in line:
                 try:
-                    parts = [c.strip() for c in next(csv.reader([line], delimiter="\t"))]
-                except Exception:
-                    parts = [p.strip() for p in line.split("\t")]
+                    parts = _parse_strict_csv_line(raw_line, "\t", idx, fmt_label="TSV")
+                except _CsvRowParseError:
+                    invalid_lines.append(idx)
+                    continue
                 delim = "\t"
             elif "," in line:
                 try:
-                    parts = [c.strip() for c in next(csv.reader([line], delimiter=","))]
-                except Exception:
-                    parts = [p.strip() for p in line.split(",")]
+                    parts = _parse_strict_csv_line(raw_line, ",", idx, fmt_label="CSV")
+                except _CsvRowParseError:
+                    invalid_lines.append(idx)
+                    continue
                 delim = ","
             else:
+                if len(line) > _MAX_CSV_FIELD_CHARS:
+                    invalid_lines.append(idx)
+                    continue
                 parts = [line]
                 delim = ""
 
