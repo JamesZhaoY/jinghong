@@ -111,6 +111,10 @@ _MAIL_IMPORT_HEADER_ALIASES: dict[str, str] = {
 _NON_ALIAS_TABLE_HEADERS = frozenset(
     {"client_id", "refresh_token", "pickup_url", "base_url", "jwt", "app_password"}
 )
+_ICLOUD_APP_PWD_RE = re.compile(r"^[A-Za-z0-9]{4}(?:-[A-Za-z0-9]{4}){3}$")
+_ICLOUD_DOMAINS = ("@icloud.com", "@me.com", "@mac.com")
+_NON_ICLOUD_DOMAINS = ("@outlook.com", "@hotmail.com", "@live.com", "@msn.com", "@gmail.com")
+_HEADER_TOKEN_RE = re.compile(r"^[A-Za-z][A-Za-z0-9_\s\-]{0,48}$")
 
 
 def _canonical_import_header(raw_col: str) -> str:
@@ -118,25 +122,65 @@ def _canonical_import_header(raw_col: str) -> str:
     return _MAIL_IMPORT_HEADER_ALIASES.get(norm, "")
 
 
-def _detect_csv_header(cells: list[str]) -> list[str] | None:
+def _classify_csv_header(cells: list[str]) -> tuple[str, list[str] | None]:
+    """Classify the first non-empty CSV/TSV row into one of three explicit states:
+    - `("data_row", None)`: clearly data (contains an email address, URL, UUID, or `----`).
+    - `("valid_header", canonical_cols)`: recognized header with `email` and a supported column schema.
+    - `("ambiguous_header", None)`: header-like row (e.g. `email,unrecognized_field` or unknown headers)
+      that MUST fail closed instead of falling back to positional parsing.
+    """
     if not cells:
-        return None
+        return "data_row", None
     stripped_cells = [(c or "").lstrip("\ufeff").strip() for c in cells]
-    for cell in stripped_cells:
+    non_empty = [c for c in stripped_cells if c]
+    if not non_empty:
+        return "data_row", None
+
+    for cell in non_empty:
         low = cell.lower()
-        if not low:
-            continue
-        if _EMAIL_BASIC_RE.match(low) or low.startswith(("http://", "https://")) or "----" in low:
-            return None
+        if (
+            _EMAIL_BASIC_RE.match(low)
+            or low.startswith(("http://", "https://"))
+            or _UUID_CLIENT_RE.match(low)
+            or "----" in low
+        ):
+            return "data_row", None
+
     canonical = [_canonical_import_header(c) for c in stripped_cells]
-    if "email" not in canonical:
-        return None
-    recognized_count = sum(1 for name in canonical if name)
-    if len(stripped_cells) == 1:
-        return canonical if recognized_count == 1 else None
-    if recognized_count >= 2:
-        return canonical
-    return None
+    canon_set = {name for name in canonical if name}
+    unrecognized_non_empty = [
+        raw for raw, canon in zip(stripped_cells, canonical) if raw and not canon
+    ]
+
+    if "email" in canon_set:
+        has_supported_schema = (
+            len(non_empty) == 1
+            or ("client_id" in canon_set and "refresh_token" in canon_set)
+            or ("base_url" in canon_set and "jwt" in canon_set)
+            or ("pickup_url" in canon_set)
+            or ("base_url" in canon_set)
+            or ("app_password" in canon_set)
+            or ("master_email" in canon_set)
+            or ("label" in canon_set and len(unrecognized_non_empty) == 0)
+        )
+        if has_supported_schema:
+            return "valid_header", canonical
+        return "ambiguous_header", None
+
+    if canon_set or all(_HEADER_TOKEN_RE.match(c) for c in non_empty):
+        return "ambiguous_header", None
+
+    return "data_row", None
+
+
+def _are_mailbox_kinds_compatible(existing_kind: str, incoming_kind: str) -> bool:
+    ex = str(existing_kind or "").strip().lower()
+    inc = str(incoming_kind or "").strip().lower()
+    if not ex or not inc or ex == inc:
+        return True
+    if {ex, inc} <= {"cf_temp_email", "cf_temp_email_jwt"}:
+        return True
+    return False
 
 
 class MailMixin:
@@ -202,7 +246,7 @@ class MailMixin:
         now: float,
         allow_non_uuid_client: bool,
         source_headers: set[str] | None = None,
-    ) -> tuple[tuple[str, dict[str, Any]], tuple[str, str, str, str, str, int, float], bool] | None:
+    ) -> tuple[tuple[str, dict[str, Any]], tuple[str, str, str, str, str, int, float], dict[str, str] | None] | None:
         email_addr = (record.get("email") or "").strip().lower()
         if not _EMAIL_BASIC_RE.match(email_addr) or len(email_addr) > 254:
             return None
@@ -232,7 +276,7 @@ class MailMixin:
             return (
                 (email_addr, ms_cred),
                 (email_addr, "hotmail", "microsoft", "", label, 1, now),
-                False,
+                None,
             )
 
         # 2. Cloudflare Temp Email JWT
@@ -259,7 +303,7 @@ class MailMixin:
                     1,
                     now,
                 ),
-                False,
+                None,
             )
 
         # 3. iCloud Pickup URL
@@ -275,37 +319,23 @@ class MailMixin:
             return (
                 (email_addr, {"kind": "icloud_pickup", "pickup_url": eff_pickup}),
                 (email_addr, "icloud", "icloud_pickup", "", label or "固定取件链接", 1, now),
-                False,
+                None,
             )
 
         # 4. iCloud Alias + Master + App Password
         if master_email and _EMAIL_BASIC_RE.match(master_email) and app_pwd:
-            masters[master_email] = {
-                "email": master_email,
-                "app_password": app_pwd,
-                "imap_host": masters.get(master_email, {}).get("imap_host", "imap.mail.me.com"),
-                "imap_port": int(masters.get(master_email, {}).get("imap_port", 993)),
-                "updated_at": now,
-            }
             return (
                 (email_addr, {"kind": "icloud_imap", "master_email": master_email}),
                 (email_addr, "icloud", "icloud_imap", master_email, label or "iCloud 隐藏邮箱", 1, now),
-                True,
+                {"email": master_email, "app_password": app_pwd},
             )
 
         # 5. iCloud Master + App Password
         if app_pwd and (not master_email or master_email == email_addr):
-            masters[email_addr] = {
-                "email": email_addr,
-                "app_password": app_pwd,
-                "imap_host": masters.get(email_addr, {}).get("imap_host", "imap.mail.me.com"),
-                "imap_port": int(masters.get(email_addr, {}).get("imap_port", 993)),
-                "updated_at": now,
-            }
             return (
                 (email_addr, {"kind": "icloud_imap", "master_email": email_addr}),
                 (email_addr, "icloud", "icloud_imap", email_addr, label or "iCloud 邮箱", 1, now),
-                True,
+                {"email": email_addr, "app_password": app_pwd},
             )
 
         # 6. iCloud Alias bound to an existing saved master
@@ -324,7 +354,7 @@ class MailMixin:
                 return (
                     (email_addr, {"kind": "icloud_imap", "master_email": chosen_master}),
                     (email_addr, "icloud", "icloud_imap", chosen_master, label or "iCloud 隐藏邮箱", 1, now),
-                    False,
+                    None,
                 )
 
         return None
@@ -338,7 +368,7 @@ class MailMixin:
         default_kind: str,
         master_default: str,
         now: float,
-    ) -> tuple[tuple[str, dict[str, Any]], tuple[str, str, str, str, str, int, float], bool] | None:
+    ) -> tuple[tuple[str, dict[str, Any]], tuple[str, str, str, str, str, int, float], dict[str, str] | None] | None:
         if not parts:
             return None
         email_addr = parts[0].strip().lower()
@@ -360,7 +390,7 @@ class MailMixin:
                         },
                     ),
                     (email_addr, "hotmail", "microsoft", "", "", 1, now),
-                    False,
+                    None,
                 )
 
         # Case B: Microsoft 3-part (email----client_id----refresh_token)
@@ -375,7 +405,7 @@ class MailMixin:
                     },
                 ),
                 (email_addr, "hotmail", "microsoft", "", "", 1, now),
-                False,
+                None,
             )
 
         # Case C: iCloud Pickup URL (alias----http(s)://.../api/pickup/...)
@@ -389,7 +419,7 @@ class MailMixin:
                     },
                 ),
                 (email_addr, "icloud", "icloud_pickup", "", "固定取件链接", 1, now),
-                False,
+                None,
             )
 
         # Case C2: Cloudflare Temp Email Single-Address JWT
@@ -417,40 +447,44 @@ class MailMixin:
                     1,
                     now,
                 ),
-                False,
+                None,
             )
 
         # Case D: iCloud Alias + Master + App Password (alias----master@icloud.com----xxxx-xxxx-xxxx-xxxx)
         if len(parts) == 3 and _EMAIL_BASIC_RE.match(parts[1].lower()) and parts[2]:
             m_addr = parts[1].lower()
             app_pwd = parts[2]
-            masters[m_addr] = {
-                "email": m_addr,
-                "app_password": app_pwd,
-                "imap_host": masters.get(m_addr, {}).get("imap_host", "imap.mail.me.com"),
-                "imap_port": int(masters.get(m_addr, {}).get("imap_port", 993)),
-                "updated_at": now,
-            }
+            if delimiter in (",", "\t") and not (
+                _ICLOUD_APP_PWD_RE.match(app_pwd)
+                or default_kind == "icloud"
+                or m_addr.endswith(_ICLOUD_DOMAINS)
+            ):
+                return None
             return (
                 (email_addr, {"kind": "icloud_imap", "master_email": m_addr}),
                 (email_addr, "icloud", "icloud_imap", m_addr, "iCloud 隐藏邮箱", 1, now),
-                True,
+                {"email": m_addr, "app_password": app_pwd},
             )
 
         # Case E: iCloud Master + App Password (master@icloud.com----xxxx-xxxx-xxxx-xxxx)
         if len(parts) == 2 and parts[1] and not _UUID_CLIENT_RE.match(parts[1]):
             app_pwd = parts[1]
-            masters[email_addr] = {
-                "email": email_addr,
-                "app_password": app_pwd,
-                "imap_host": masters.get(email_addr, {}).get("imap_host", "imap.mail.me.com"),
-                "imap_port": int(masters.get(email_addr, {}).get("imap_port", 993)),
-                "updated_at": now,
-            }
+            is_strict_app_pwd = bool(_ICLOUD_APP_PWD_RE.match(app_pwd))
+            if delimiter in (",", "\t"):
+                allow_two_col_icloud = is_strict_app_pwd or (
+                    default_kind == "icloud"
+                    and not email_addr.endswith(_NON_ICLOUD_DOMAINS)
+                    and len(app_pwd) >= 8
+                    and " " not in app_pwd
+                )
+                if not allow_two_col_icloud:
+                    return None
+            elif email_addr.endswith(_NON_ICLOUD_DOMAINS) and not is_strict_app_pwd and default_kind != "icloud":
+                return None
             return (
                 (email_addr, {"kind": "icloud_imap", "master_email": email_addr}),
                 (email_addr, "icloud", "icloud_imap", email_addr, "iCloud 邮箱", 1, now),
-                True,
+                {"email": email_addr, "app_password": app_pwd},
             )
 
         # Case F: Single email address (bind to selected iCloud master if available)
@@ -462,12 +496,21 @@ class MailMixin:
                 return (
                     (email_addr, {"kind": "icloud_imap", "master_email": chosen_master}),
                     (email_addr, "icloud", "icloud_imap", chosen_master, "iCloud 隐藏邮箱", 1, now),
-                    False,
+                    None,
                 )
             if default_kind == "icloud":
                 return None
 
         return None
+
+    def _load_existing_mailbox_kinds_locked(self) -> dict[str, str]:
+        with self._connect() as conn:
+            rows = conn.execute("SELECT email, kind FROM mail_accounts").fetchall()
+        return {
+            str(r["email"] or "").strip().lower(): str(r["kind"] or "").strip().lower()
+            for r in rows
+            if str(r["email"] or "").strip()
+        }
 
     def _parse_single_import_payload(
         self,
@@ -475,9 +518,11 @@ class MailMixin:
         *,
         filename: str,
         masters: dict[str, Any],
+        existing_kinds: dict[str, str],
         default_kind: str,
         master_default: str,
         now: float,
+        allow_kind_overwrite: bool = False,
     ) -> dict[str, Any]:
         cleaned_raw = (raw_text or "").lstrip("\ufeff")
         stripped = cleaned_raw.strip()
@@ -485,19 +530,85 @@ class MailMixin:
         cred_items: list[tuple[str, dict[str, Any]]] = []
         db_rows: list[tuple[str, str, str, str, str, int, float]] = []
         invalid_lines: list[int] = []
+        conflicts: list[dict[str, Any]] = []
+        staged_masters: dict[str, dict[str, Any]] = {
+            k: dict(v) for k, v in masters.items() if isinstance(v, dict)
+        }
+        staged_kinds = dict(existing_kinds)
         masters_dirty = False
+
+        def _accept_record(
+            norm: tuple[tuple[str, dict[str, Any]], tuple[str, str, str, str, str, int, float], dict[str, str] | None] | None,
+            line_num: int,
+        ) -> None:
+            nonlocal masters_dirty
+            if norm is None:
+                invalid_lines.append(line_num)
+                return
+            cred_item, db_row, master_upd = norm
+            email_addr = db_row[0]
+            incoming_kind = db_row[2]
+            existing_kind = staged_kinds.get(email_addr, "")
+            if (
+                not allow_kind_overwrite
+                and existing_kind
+                and not _are_mailbox_kinds_compatible(existing_kind, incoming_kind)
+            ):
+                invalid_lines.append(line_num)
+                conflicts.append(
+                    {
+                        "email": email_addr,
+                        "existing_kind": existing_kind,
+                        "incoming_kind": incoming_kind,
+                        "line": line_num,
+                        **({"filename": filename} if filename else {}),
+                    }
+                )
+                return
+            if master_upd is not None:
+                m_addr = master_upd["email"]
+                staged_masters[m_addr] = {
+                    "email": m_addr,
+                    "app_password": master_upd["app_password"],
+                    "imap_host": staged_masters.get(m_addr, {}).get("imap_host", "imap.mail.me.com"),
+                    "imap_port": int(staged_masters.get(m_addr, {}).get("imap_port", 993)),
+                    "updated_at": now,
+                }
+                masters_dirty = True
+            staged_kinds[email_addr] = incoming_kind
+            cred_items.append(cred_item)
+            db_rows.append(db_row)
+
+        def _fail_file(fmt_name: str, err_msg: str, err_lines: list[int] | None = None, inv_cnt: int | None = None) -> dict[str, Any]:
+            lines_out = list(err_lines or [])
+            cnt_out = inv_cnt if inv_cnt is not None else max(1, len(lines_out))
+            return {
+                "filename": filename,
+                "format": fmt_name,
+                "cred_items": [],
+                "db_rows": [],
+                "staged_masters": None,
+                "masters_dirty": False,
+                "imported": 0,
+                "invalid_lines": lines_out,
+                "invalid_count": cnt_out,
+                "conflicts": [],
+                "error": err_msg,
+            }
 
         if not stripped:
             fmt = ext if ext in ("json", "csv", "tsv") else "text"
             return {
                 "filename": filename,
                 "format": fmt,
-                "cred_items": cred_items,
-                "db_rows": db_rows,
+                "cred_items": [],
+                "db_rows": [],
+                "staged_masters": None,
                 "masters_dirty": False,
                 "imported": 0,
                 "invalid_lines": [],
                 "invalid_count": 0,
+                "conflicts": [],
                 "error": "文件内容为空" if filename else "",
             }
 
@@ -509,17 +620,7 @@ class MailMixin:
                 msg = getattr(exc, "msg", str(exc))
                 lineno = getattr(exc, "lineno", None)
                 err_text = f"JSON 解析失败: {msg}" + (f" (第 {lineno} 行)" if lineno else "")
-                return {
-                    "filename": filename,
-                    "format": "json",
-                    "cred_items": [],
-                    "db_rows": [],
-                    "masters_dirty": False,
-                    "imported": 0,
-                    "invalid_lines": [int(lineno)] if lineno else [],
-                    "invalid_count": 1,
-                    "error": err_text,
-                }
+                return _fail_file("json", err_text, [int(lineno)] if lineno else [], 1)
 
             records: list[Any] | None = None
             if isinstance(parsed, list):
@@ -533,29 +634,9 @@ class MailMixin:
                     records = [parsed]
 
             if records is None:
-                return {
-                    "filename": filename,
-                    "format": "json",
-                    "cred_items": [],
-                    "db_rows": [],
-                    "masters_dirty": False,
-                    "imported": 0,
-                    "invalid_lines": [],
-                    "invalid_count": 1,
-                    "error": "JSON 结构不支持：需为账号数组或包含 accounts/items 数组的对象",
-                }
+                return _fail_file("json", "JSON 结构不支持：需为账号数组或包含 accounts/items 数组的对象", [], 1)
             if not records:
-                return {
-                    "filename": filename,
-                    "format": "json",
-                    "cred_items": [],
-                    "db_rows": [],
-                    "masters_dirty": False,
-                    "imported": 0,
-                    "invalid_lines": [],
-                    "invalid_count": 0,
-                    "error": "JSON 数组中没有账号记录",
-                }
+                return _fail_file("json", "JSON 数组中没有账号记录", [], 0)
 
             for idx, item in enumerate(records, start=1):
                 if not isinstance(item, dict):
@@ -571,34 +652,29 @@ class MailMixin:
                         mapped[canon] = val_str
                 norm = self._normalize_mapped_import_record(
                     mapped,
-                    masters=masters,
+                    masters=staged_masters,
                     default_kind=default_kind,
                     master_default=master_default,
                     now=now,
                     allow_non_uuid_client=True,
                 )
-                if norm is None:
-                    invalid_lines.append(idx)
-                    continue
-                cred_item, db_row, dirty = norm
-                cred_items.append(cred_item)
-                db_rows.append(db_row)
-                if dirty:
-                    masters_dirty = True
+                _accept_record(norm, idx)
 
             return {
                 "filename": filename,
                 "format": "json",
                 "cred_items": cred_items,
                 "db_rows": db_rows,
+                "staged_masters": staged_masters if masters_dirty else None,
                 "masters_dirty": masters_dirty,
                 "imported": len(db_rows),
                 "invalid_lines": invalid_lines,
                 "invalid_count": len(invalid_lines),
+                "conflicts": conflicts,
                 "error": "",
             }
 
-        # 2. Detect CSV / TSV (explicit extension or recognized CSV/TSV header)
+        # 2. Detect CSV / TSV (explicit extension or recognized/ambiguous CSV/TSV header)
         first_non_empty = ""
         for raw_ln in cleaned_raw.splitlines():
             s = raw_ln.strip()
@@ -615,29 +691,27 @@ class MailMixin:
             table_delimiter = ","
             table_fmt = "csv"
         elif first_non_empty and "----" not in first_non_empty:
-            if "\t" in first_non_empty:
+            for cand_delim, cand_fmt in (("\t", "tsv"), (",", "csv")):
+                if cand_delim not in first_non_empty:
+                    continue
                 try:
-                    probe = next(csv.reader([first_non_empty], delimiter="\t"))
-                    if _detect_csv_header(probe):
-                        table_delimiter = "\t"
-                        table_fmt = "tsv"
+                    probe = next(csv.reader([first_non_empty], delimiter=cand_delim))
                 except Exception:
-                    pass
-            if table_delimiter is None and "," in first_non_empty:
-                try:
-                    probe = next(csv.reader([first_non_empty], delimiter=","))
-                    if _detect_csv_header(probe):
-                        table_delimiter = ","
-                        table_fmt = "csv"
-                except Exception:
-                    pass
+                    continue
+                hdr_state, _ = _classify_csv_header(probe)
+                if hdr_state == "valid_header" or (
+                    hdr_state == "ambiguous_header"
+                    and any(_canonical_import_header(c) == "email" for c in probe)
+                ):
+                    table_delimiter = cand_delim
+                    table_fmt = cand_fmt
+                    break
 
         if table_delimiter is not None:
             reader = csv.reader(io.StringIO(cleaned_raw, newline=""), delimiter=table_delimiter)
             header_map: list[str] | None = None
             header_set: set[str] = set()
             seen_first_row = False
-            first_row_cells: list[str] = []
 
             for row in reader:
                 line_num = reader.line_num
@@ -649,12 +723,22 @@ class MailMixin:
 
                 if not seen_first_row:
                     seen_first_row = True
-                    first_row_cells = cleaned_cells
-                    detected = _detect_csv_header(cleaned_cells)
-                    if detected is not None:
+                    hdr_state, detected = _classify_csv_header(cleaned_cells)
+                    if hdr_state == "valid_header" and detected is not None:
                         header_map = detected
                         header_set = {h for h in detected if h}
                         continue
+                    if hdr_state == "ambiguous_header":
+                        preview_cols = ", ".join(c for c in cleaned_cells[:6] if c)
+                        return _fail_file(
+                            table_fmt,
+                            (
+                                f"无法识别的 {table_fmt.upper()} 表头或缺少有效凭据列（{preview_cols}）；"
+                                "表头需包含 email 及受支持的凭据列（如 client_id+refresh_token、pickup_url、base_url+jwt 或 app_password）"
+                            ),
+                            [line_num],
+                            1,
+                        )
 
                 if header_map is not None:
                     mapped_row: dict[str, str] = {}
@@ -666,7 +750,7 @@ class MailMixin:
                             mapped_row[canon] = cell_val
                     norm = self._normalize_mapped_import_record(
                         mapped_row,
-                        masters=masters,
+                        masters=staged_masters,
                         default_kind=default_kind,
                         master_default=master_default,
                         now=now,
@@ -677,40 +761,26 @@ class MailMixin:
                     norm = self._normalize_positional_import_parts(
                         cleaned_cells,
                         delimiter=table_delimiter,
-                        masters=masters,
+                        masters=staged_masters,
                         default_kind=default_kind,
                         master_default=master_default,
                         now=now,
                     )
 
-                if norm is None:
-                    invalid_lines.append(line_num)
-                    continue
-                cred_item, db_row, dirty = norm
-                cred_items.append(cred_item)
-                db_rows.append(db_row)
-                if dirty:
-                    masters_dirty = True
-
-            table_error = ""
-            if len(db_rows) == 0 and header_map is None and invalid_lines:
-                first_has_email = any(_EMAIL_BASIC_RE.match(c.lower()) for c in first_row_cells if c)
-                if not first_has_email:
-                    table_error = (
-                        f"未识别到受支持的 {table_fmt.upper()} 表头或账号记录"
-                        "（表头需包含 email 及对应凭据列，如 client_id/refresh_token、pickup_url、base_url/jwt 等）"
-                    )
+                _accept_record(norm, line_num)
 
             return {
                 "filename": filename,
                 "format": table_fmt,
                 "cred_items": cred_items,
                 "db_rows": db_rows,
+                "staged_masters": staged_masters if masters_dirty else None,
                 "masters_dirty": masters_dirty,
                 "imported": len(db_rows),
                 "invalid_lines": invalid_lines,
                 "invalid_count": len(invalid_lines),
-                "error": table_error,
+                "conflicts": conflicts,
+                "error": "",
             }
 
         # 3. Delimited text (`----`, or headerless tab/comma lines in plain text)
@@ -741,29 +811,24 @@ class MailMixin:
             norm = self._normalize_positional_import_parts(
                 parts,
                 delimiter=delim,
-                masters=masters,
+                masters=staged_masters,
                 default_kind=default_kind,
                 master_default=master_default,
                 now=now,
             )
-            if norm is None:
-                invalid_lines.append(idx)
-                continue
-            cred_item, db_row, dirty = norm
-            cred_items.append(cred_item)
-            db_rows.append(db_row)
-            if dirty:
-                masters_dirty = True
+            _accept_record(norm, idx)
 
         return {
             "filename": filename,
             "format": "text",
             "cred_items": cred_items,
             "db_rows": db_rows,
+            "staged_masters": staged_masters if masters_dirty else None,
             "masters_dirty": masters_dirty,
             "imported": len(db_rows),
             "invalid_lines": invalid_lines,
             "invalid_count": len(invalid_lines),
+            "conflicts": conflicts,
             "error": "",
         }
 
@@ -806,6 +871,7 @@ class MailMixin:
         *,
         default_kind: str = "auto",
         icloud_master_email: str = "",
+        allow_kind_overwrite: bool = False,
     ) -> dict[str, Any]:
         """Import Microsoft Graph OAuth2, Cloudflare Temp Email JWT, and iCloud mailboxes from text, JSON, CSV, or TSV:
         - Maildesk JSON array / object (`[{"email", "client", "refreshToken"}, ...]` or `{"accounts": [...]}`)
@@ -822,17 +888,24 @@ class MailMixin:
         with self._lock:
             secrets = self._read_secrets()
             masters = secrets["icloud_masters"]
+            existing_kinds = self._load_existing_mailbox_kinds_locked()
             parsed = self._parse_single_import_payload(
                 raw_text or "",
                 filename="",
                 masters=masters,
+                existing_kinds=existing_kinds,
                 default_kind=default_kind,
                 master_default=master_default,
                 now=now,
+                allow_kind_overwrite=allow_kind_overwrite,
             )
+            masters_dirty = False
+            if not parsed["error"] and parsed["masters_dirty"] and parsed.get("staged_masters") is not None:
+                secrets["icloud_masters"] = parsed["staged_masters"]
+                masters_dirty = True
             self._commit_mail_import_locked(
                 secrets=secrets,
-                masters_dirty=bool(parsed["masters_dirty"]),
+                masters_dirty=masters_dirty,
                 cred_items=parsed["cred_items"],
                 db_rows=parsed["db_rows"],
             )
@@ -840,18 +913,26 @@ class MailMixin:
         imported = int(parsed["imported"])
         invalid_lines: list[int] = list(parsed["invalid_lines"])
         invalid_count = int(parsed["invalid_count"])
+        conflicts: list[dict[str, Any]] = list(parsed.get("conflicts") or [])
         file_error = str(parsed["error"] or "")
         fmt = str(parsed["format"] or "text")
 
         self.log_audit(
             "mail_vault",
             "import",
-            {"count": imported, "invalid": invalid_count, "format": fmt},
+            {
+                "count": imported,
+                "invalid": invalid_count,
+                "conflicts": len(conflicts),
+                "format": fmt,
+            },
         )
         return {
             "imported": imported,
             "invalid_lines": invalid_lines[:30],
             "invalid_count": invalid_count,
+            "conflicts": conflicts[:30],
+            "conflict_count": len(conflicts),
             "format": fmt,
             "error": file_error,
         }
@@ -862,6 +943,7 @@ class MailMixin:
         *,
         default_kind: str = "auto",
         icloud_master_email: str = "",
+        allow_kind_overwrite: bool = False,
     ) -> dict[str, Any]:
         """Parse and import multiple mailbox files independently, normalizing all supported formats."""
         if not files:
@@ -879,6 +961,7 @@ class MailMixin:
         file_results: list[dict[str, Any]] = []
         failed_files: list[str] = []
         combined_invalid_lines: list[str | int] = []
+        all_conflicts: list[dict[str, Any]] = []
         total_imported = 0
         total_invalid = 0
         any_masters_dirty = False
@@ -886,6 +969,7 @@ class MailMixin:
         with self._lock:
             secrets = self._read_secrets()
             masters = secrets["icloud_masters"]
+            existing_kinds = self._load_existing_mailbox_kinds_locked()
 
             for idx, item in enumerate(files, start=1):
                 fname = str(item.get("filename") or f"file_{idx}.txt").strip() or f"file_{idx}.txt"
@@ -894,21 +978,30 @@ class MailMixin:
                     content,
                     filename=fname,
                     masters=masters,
+                    existing_kinds=existing_kinds,
                     default_kind=default_kind,
                     master_default=master_default,
                     now=now,
+                    allow_kind_overwrite=allow_kind_overwrite,
                 )
-                all_creds.extend(parsed["cred_items"])
-                all_rows.extend(parsed["db_rows"])
-                if parsed["masters_dirty"]:
-                    any_masters_dirty = True
+                f_error = str(parsed["error"] or "")
+                if not f_error:
+                    all_creds.extend(parsed["cred_items"])
+                    all_rows.extend(parsed["db_rows"])
+                    for row in parsed["db_rows"]:
+                        existing_kinds[row[0]] = row[2]
+                    if parsed["masters_dirty"] and parsed.get("staged_masters") is not None:
+                        masters = parsed["staged_masters"]
+                        secrets["icloud_masters"] = masters
+                        any_masters_dirty = True
 
-                f_imported = int(parsed["imported"])
+                f_imported = int(parsed["imported"]) if not f_error else 0
                 f_invalid_lines: list[int] = list(parsed["invalid_lines"])
                 f_invalid_count = int(parsed["invalid_count"])
-                f_error = str(parsed["error"] or "")
+                f_conflicts: list[dict[str, Any]] = list(parsed.get("conflicts") or [])
                 total_imported += f_imported
                 total_invalid += f_invalid_count
+                all_conflicts.extend(f_conflicts)
                 if f_error:
                     failed_files.append(fname)
 
@@ -919,6 +1012,8 @@ class MailMixin:
                         "imported": f_imported,
                         "invalid_count": f_invalid_count,
                         "invalid_lines": f_invalid_lines[:20],
+                        "conflicts": f_conflicts[:20],
+                        "conflict_count": len(f_conflicts),
                         "error": f_error,
                     }
                 )
@@ -945,6 +1040,7 @@ class MailMixin:
             {
                 "count": total_imported,
                 "invalid": total_invalid,
+                "conflicts": len(all_conflicts),
                 "files": len(file_results),
                 "failed_files": len(failed_files),
             },
@@ -953,6 +1049,8 @@ class MailMixin:
             "imported": total_imported,
             "invalid_lines": combined_invalid_lines[:30],
             "invalid_count": total_invalid,
+            "conflicts": all_conflicts[:30],
+            "conflict_count": len(all_conflicts),
             "file_results": file_results,
             "failed_files": failed_files,
         }

@@ -229,11 +229,13 @@ def build_mail_router(ctx: AppContext) -> APIRouter:
                     [{"filename": item.filename, "content": item.content} for item in payload.files],
                     default_kind=payload.default_kind,
                     icloud_master_email=payload.icloud_master_email,
+                    allow_kind_overwrite=bool(payload.allow_kind_overwrite),
                 )
             return store.import_mailboxes_bulk(
                 payload.raw_text,
                 default_kind=payload.default_kind,
                 icloud_master_email=payload.icloud_master_email,
+                allow_kind_overwrite=bool(payload.allow_kind_overwrite),
             )
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc

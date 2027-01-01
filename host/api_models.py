@@ -105,6 +105,7 @@ class MailImportPayload(BaseModel):
     files: list[MailImportFileItem] | None = None
     default_kind: str = "auto"
     icloud_master_email: str = ""
+    allow_kind_overwrite: bool = False
 
 class ICloudMasterPayload(BaseModel):
     email: str

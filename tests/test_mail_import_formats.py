@@ -115,13 +115,13 @@ def test_tsv_and_headerless_csv_and_unrecognized_header_error(tmp_path: Path) ->
     assert res_hl["failed_files"] == []
     assert res_hl["file_results"][0]["format"] == "csv"
 
-    # Unrecognized CSV header produces explicit error
+    # Unrecognized CSV header fails immediately as ambiguous_header (line 1) without positional fallback
     bogus_csv = "foo,bar\n1,2\n"
     res_bogus = store.import_mailboxes_files([{"filename": "bogus.csv", "content": bogus_csv}])
     assert res_bogus["imported"] == 0
     assert res_bogus["failed_files"] == ["bogus.csv"]
     assert res_bogus["file_results"][0]["error"]
-    assert res_bogus["file_results"][0]["invalid_lines"] == [1, 2]
+    assert res_bogus["file_results"][0]["invalid_lines"] == [1]
 
 
 def test_multi_json_and_mixed_format_files_via_api_with_partial_failure_feedback(tmp_path: Path) -> None:
@@ -221,3 +221,104 @@ def test_import_files_validation_limits_return_400(tmp_path: Path) -> None:
     too_many = [{"filename": f"f{i}.txt", "content": "a"} for i in range(51)]
     resp = client.post("/api/mail/import", json={"files": too_many})
     assert resp.status_code == 400
+
+
+def test_r4_p1_02_ambiguous_csv_header_and_cross_type_conflict_preserve_existing_account(
+    tmp_path: Path,
+) -> None:
+    """Round 4 P1-02: ambiguous CSV headers (e.g. `email,unrecognized_field`), headerless 2-col notes,
+    and cross-type updates must NEVER corrupt an existing Microsoft account into iCloud."""
+    store = HostStateStore(tmp_path / "data")
+    client = _build_mail_test_app(store)
+
+    # Seed an existing Microsoft account with explicit metadata and credentials
+    seed_csv = (
+        "email,password,client_id,refresh_token,label\n"
+        f"victim@outlook.com,Pass123,{_CID_1},rt_original_secret,Original VIP\n"
+    )
+    seed_res = store.import_mailboxes_bulk(seed_csv)
+    assert seed_res["imported"] == 1
+
+    def _assert_victim_intact() -> None:
+        meta, cred = store.get_mailbox_credential("victim@outlook.com")
+        assert meta is not None
+        assert meta["kind"] == "microsoft"
+        assert meta["source"] == "hotmail"
+        assert meta["label"] == "Original VIP"
+        assert cred["kind"] == "microsoft"
+        assert cred["client_id"] == _CID_1
+        assert cred["refresh_token"] == "rt_original_secret"
+        assert store.list_icloud_masters() == []
+
+    _assert_victim_intact()
+
+    # 1. Ambiguous header `email,unrecognized_field` uploaded as CSV file
+    ambiguous_csv = "email,unrecognized_field\nvictim@outlook.com,ordinary_remark\n"
+    r1 = client.post(
+        "/api/mail/import",
+        json={"files": [{"filename": "bad_hdr.csv", "content": ambiguous_csv}]},
+    )
+    assert r1.status_code == 200
+    b1 = r1.json()
+    assert b1["imported"] == 0
+    assert b1["failed_files"] == ["bad_hdr.csv"]
+    assert "表头" in b1["file_results"][0]["error"]
+    _assert_victim_intact()
+
+    # 2. Same ambiguous header pasted directly into raw_text (without filename)
+    r2 = client.post("/api/mail/import", json={"raw_text": ambiguous_csv})
+    assert r2.status_code == 200
+    b2 = r2.json()
+    assert b2["imported"] == 0
+    assert "表头" in b2["error"]
+    _assert_victim_intact()
+
+    # 3. Headerless 2-column CSV with ordinary note must NOT be misparsed as iCloud master+app_password
+    r3 = client.post(
+        "/api/mail/import",
+        json={"files": [{"filename": "two_col.csv", "content": "victim@outlook.com,ordinary_remark\n"}]},
+    )
+    assert r3.status_code == 200
+    assert r3.json()["imported"] == 0
+    _assert_victim_intact()
+
+    # 4. Explicit cross-type update (valid iCloud pickup URL for existing Microsoft email) is blocked by default
+    cross_csv = "email,pickup_url\nvictim@outlook.com,https://pickup.example.com/api/pickup/deadbeef\n"
+    r4 = client.post(
+        "/api/mail/import",
+        json={"files": [{"filename": "cross.csv", "content": cross_csv}]},
+    )
+    assert r4.status_code == 200
+    b4 = r4.json()
+    assert b4["imported"] == 0
+    assert b4["conflict_count"] == 1
+    assert b4["conflicts"][0]["email"] == "victim@outlook.com"
+    assert b4["conflicts"][0]["existing_kind"] == "microsoft"
+    assert b4["conflicts"][0]["incoming_kind"] == "icloud_pickup"
+    assert b4["file_results"][0]["conflict_count"] == 1
+    _assert_victim_intact()
+
+    # 5. Same-type Microsoft refresh-token rotation still succeeds cleanly
+    refresh_csv = (
+        "email,password,client_id,refresh_token\n"
+        f"victim@outlook.com,Pass123,{_CID_1},rt_rotated_ok\n"
+    )
+    r5 = client.post("/api/mail/import", json={"raw_text": refresh_csv})
+    assert r5.status_code == 200
+    assert r5.json()["imported"] == 1
+    assert r5.json()["conflict_count"] == 0
+    meta_after, cred_after = store.get_mailbox_credential("victim@outlook.com")
+    assert meta_after is not None and meta_after["label"] == "Original VIP"
+    assert cred_after["refresh_token"] == "rt_rotated_ok"
+
+    # 6. Explicit allow_kind_overwrite=True permits intentional migration
+    r6 = client.post(
+        "/api/mail/import",
+        json={"raw_text": cross_csv, "allow_kind_overwrite": True},
+    )
+    assert r6.status_code == 200
+    assert r6.json()["imported"] == 1
+    assert r6.json()["conflict_count"] == 0
+    meta_mig, cred_mig = store.get_mailbox_credential("victim@outlook.com")
+    assert meta_mig is not None and meta_mig["kind"] == "icloud_pickup"
+    assert cred_mig["kind"] == "icloud_pickup"
