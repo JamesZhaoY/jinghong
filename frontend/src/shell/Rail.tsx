@@ -19,6 +19,7 @@ import {
 import { useUi, type ViewName } from "@/stores/ui";
 import { getResourceRailBadgeState, useSystemStatusStore } from "@/stores/systemStatus";
 import { clearAllPersistedDrafts } from "@/stores/drafts";
+import { useReviewDrafts } from "@/stores/reviewDrafts";
 import { post } from "@/lib/api";
 import { THEME_PRESETS } from "@/styles/themes";
 import { useMediaQuery } from "./useHotkeysBridge";
@@ -64,6 +65,7 @@ export function Rail() {
 
   const logout = async () => {
     clearAllPersistedDrafts();
+    useReviewDrafts.getState().reset();
     try {
       window.sessionStorage?.removeItem("jh.msgqueue.v1");
     } catch {

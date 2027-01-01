@@ -2,6 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { computeAppLayout } from "@/App";
 import { useUi } from "@/stores/ui";
 import { useToast } from "@/stores/toast";
+import { useReviewDrafts } from "@/stores/reviewDrafts";
 import { useReviewUndoQueue } from "@/stores/reviewUndoQueue";
 import { shouldIgnoreReviewHotkey } from "@/review/ReviewView";
 import * as api from "@/lib/api";
@@ -38,6 +39,7 @@ describe("v2.0 Phase 2: Dual Dock layout breakpoints, state machine, and Review 
     store.clear();
     mockViewport(1440);
     useReviewUndoQueue.getState().resetForTest();
+    useReviewDrafts.getState().reset();
     useToast.getState().clear();
     useUi.setState({
       view: "chat",
@@ -59,6 +61,7 @@ describe("v2.0 Phase 2: Dual Dock layout breakpoints, state machine, and Review 
     vi.restoreAllMocks();
     vi.useRealTimers();
     useReviewUndoQueue.getState().resetForTest();
+    useReviewDrafts.getState().reset();
     (globalThis as Record<string, unknown>).window = origWindow;
   });
 
@@ -356,5 +359,63 @@ describe("v2.0 Phase 2: Dual Dock layout breakpoints, state machine, and Review 
     useUi.getState().toggleSidebarAdaptive();
     expect(useUi.getState().sidebarOpen).toBe(false);
     expect(useUi.getState().mobileSidebarOpen).toBe(false);
+  });
+
+  it("P2-03: preserves per-proposal edit drafts and reject notes in memory across view switches and Undo, clearing on commit", async () => {
+    const postSpy = vi.spyOn(api, "post").mockResolvedValue({ ok: true });
+    store.clear();
+
+    // User edits proposal p_edit and types a reject note; nothing is written to localStorage.
+    useReviewDrafts.getState().setSelectedProposalId("p_edit");
+    useReviewDrafts.getState().setEditing("p_edit", true);
+    useReviewDrafts.getState().updateDraft("p_edit", () => ({
+      base: { label: "Old", account: "a@b.com" },
+      edits: { label: "Edited Secret Label" },
+      resolutions: {},
+    }));
+    useReviewDrafts.getState().setNote("p_edit", "needs manual verification");
+    expect(store.size).toBe(0);
+
+    // Enqueue reject, switch to home (simulating ReviewView unmount), then undo before 5s
+    expect(
+      useReviewUndoQueue.getState().enqueue({
+        proposalId: "p_edit",
+        action: "reject",
+        expectedHash: "h_edit",
+        note: "needs manual verification",
+        kind: "credential",
+        title: "Cred",
+      }),
+    ).toBe(true);
+    useUi.getState().setView("home");
+    vi.advanceTimersByTime(1500);
+
+    // Undo restores selection, keeps both edit draft and reject note intact
+    expect(useReviewUndoQueue.getState().cancel("p_edit")).toBe(true);
+    expect(useReviewDrafts.getState().selectedProposalId).toBe("p_edit");
+    expect(useReviewDrafts.getState().notesById["p_edit"]).toBe("needs manual verification");
+    expect(useReviewDrafts.getState().draftsById["p_edit"]?.edits.label).toBe("Edited Secret Label");
+    expect(useReviewDrafts.getState().editingById["p_edit"]).toBe(true);
+    expect(store.size).toBe(0);
+
+    // Re-enqueue and allow server commit -> clears draft, editing flag, and note even while off-view
+    expect(
+      useReviewUndoQueue.getState().enqueue({
+        proposalId: "p_edit",
+        action: "reject",
+        expectedHash: "h_edit",
+        note: "needs manual verification",
+        kind: "credential",
+        title: "Cred",
+      }),
+    ).toBe(true);
+    await vi.advanceTimersByTimeAsync(5000);
+    expect(postSpy).toHaveBeenCalledWith("/api/proposals/p_edit/reject", {
+      expected_hash: "h_edit",
+      note: "needs manual verification",
+    });
+    expect(useReviewDrafts.getState().draftsById["p_edit"]).toBeUndefined();
+    expect(useReviewDrafts.getState().editingById["p_edit"]).toBeUndefined();
+    expect(useReviewDrafts.getState().notesById["p_edit"]).toBeUndefined();
   });
 });

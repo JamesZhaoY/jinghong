@@ -4,6 +4,7 @@ import { bilingual } from "@/i18n/locale";
 import { tr } from "@/i18n";
 import { toast } from "@/stores/toast";
 import { useEvents } from "@/stores/events";
+import { useReviewDrafts } from "@/stores/reviewDrafts";
 import { useSystemStatusStore } from "@/stores/systemStatus";
 
 export const REVIEW_UNDO_DELAY_MS = 5000;
@@ -141,6 +142,7 @@ export const useReviewUndoQueue = create<ReviewUndoQueueState>((set, get) => ({
     });
     const curCount = useSystemStatusStore.getState().pendingProposals;
     useSystemStatusStore.getState().setPendingProposals(curCount + 1);
+    useReviewDrafts.getState().restoreAfterUndo(id, existing.note);
     toast(bilingual("已撤销审核操作", "Review action undone"));
     dispatchReconcile({
       proposalId: id,
@@ -186,6 +188,7 @@ export const useReviewUndoQueue = create<ReviewUndoQueueState>((set, get) => ({
         return { inflight: nextInflight };
       });
       useEvents.getState().markProposalResolved(id, item.runId || undefined);
+      useReviewDrafts.getState().clearAllForProposal(id);
       toast(successMessage(item));
       dispatchChanged();
       dispatchReconcile({ proposalId: id, committed: true, action: item.action });
@@ -202,6 +205,9 @@ export const useReviewUndoQueue = create<ReviewUndoQueueState>((set, get) => ({
           : item.action === "approve"
             ? tr("批准失败")
             : tr("驳回失败");
+      if (isConflict) {
+        useReviewDrafts.getState().setConflict(id, detail);
+      }
       toast(detail, true);
       // On 409 conflict or failure, reconcile against server truth instead of resurrecting stale state.
       void useSystemStatusStore.getState().refreshProposals();

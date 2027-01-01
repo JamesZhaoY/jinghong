@@ -23,6 +23,7 @@ import type { BankCardSecret, Prompt } from "@/lib/types";
 import { fmtRelative } from "@/lib/format";
 import { toast } from "@/stores/toast";
 import { useEvents } from "@/stores/events";
+import { useReviewDrafts, type ProposalDraftSession } from "@/stores/reviewDrafts";
 import { useReviewUndoQueue, type ProposalReconcileDetail } from "@/stores/reviewUndoQueue";
 
 export interface ReviewHotkeyGuardFlags {
@@ -199,15 +200,6 @@ function parseProposal(p: Prompt | ProposalRow): ProposalRow {
   };
 }
 
-interface ProposalDraftSession {
-  /** Field snapshot when editing began (three-way merge base). */
-  base: Record<string, string>;
-  /** Only fields explicitly edited by this window. */
-  edits: Record<string, string>;
-  /** Explicit operator choice for same-field conflicts (`"server"` or `"local"`). */
-  resolutions: Record<string, "server" | "local">;
-}
-
 interface MergedDraftState {
   effective: Record<string, string>;
   isDirty: boolean;
@@ -298,19 +290,19 @@ function computeThreeWayDraft(
 export function ReviewView() {
   const localeKey = useLocaleKey();
   const [items, setItems] = useState<ProposalRow[]>([]);
-  const [selectedId, setSelectedId] = useState("");
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState("");
-  const [conflictById, setConflictById] = useState<Record<string, string>>({});
-  const [note, setNote] = useState("");
   const [busy, setBusy] = useState(false);
   const [askingSecret, setAskingSecret] = useState(false);
-  // Three-way draft session per proposal ID: tracks merge base, only locally edited fields,
-  // and explicit same-field conflict resolutions so refreshing after a 409 conflict auto-merges
-  // non-overlapping edits from other windows without clobbering them.
-  const [draftsById, setDraftsById] = useState<Record<string, ProposalDraftSession>>({});
-  const [editingById, setEditingById] = useState<Record<string, boolean>>({});
-  const [showDiffById, setShowDiffById] = useState<Record<string, boolean>>({});
+  // App-level in-memory draft/note/conflict state survives view switches during the 5s Undo window
+  // without ever touching browser persistent storage (P2-03).
+  const selectedId = useReviewDrafts((s) => s.selectedProposalId);
+  const setSelectedId = useReviewDrafts((s) => s.setSelectedProposalId);
+  const draftsById = useReviewDrafts((s) => s.draftsById);
+  const editingById = useReviewDrafts((s) => s.editingById);
+  const notesById = useReviewDrafts((s) => s.notesById);
+  const showDiffById = useReviewDrafts((s) => s.showDiffById);
+  const conflictById = useReviewDrafts((s) => s.conflictById);
   const [docTab, setDocTab] = useState<"preview" | "diff" | "fields">("preview");
   const [baselineState, setBaselineState] = useState<{ proposalId: string; data: ProposalBaseline } | null>(null);
   const [previewModalOpen, setPreviewModalOpen] = useState(false);
@@ -328,14 +320,21 @@ export function ReviewView() {
   const clearFocusedProposal = useUi((s) => s.clearFocusedProposal);
   const selectedIdRef = useRef("");
   const focusHandledRef = useRef(focusedProposalId);
+  const loadSeqRef = useRef(0);
+  const loadAbortRef = useRef<AbortController | null>(null);
   const secret = useSecretReveal();
   selectedIdRef.current = selectedId;
 
   const load = useCallback(async () => {
+    loadAbortRef.current?.abort();
+    const controller = new AbortController();
+    loadAbortRef.current = controller;
+    const seq = ++loadSeqRef.current;
     setLoading(true);
     setError("");
     try {
-      const data = await get<{ proposals?: Prompt[] }>("/api/proposals?status=pending");
+      const data = await get<{ proposals?: Prompt[] }>("/api/proposals?status=pending", controller.signal);
+      if (seq !== loadSeqRef.current || controller.signal.aborted) return;
       const list = listOf<Prompt>(data, ["proposals", "items"]).map(parseProposal);
       const validIds = new Set(list.map((p) => p.id));
       setItems(list);
@@ -343,7 +342,6 @@ export function ReviewView() {
       if (wantedId) {
         if (validIds.has(wantedId)) {
           setSelectedId(wantedId);
-          setNote("");
           clearFocusedProposal();
         } else {
           if (selectedIdRef.current !== wantedId) {
@@ -355,57 +353,50 @@ export function ReviewView() {
       } else {
         setSelectedId((cur) => (cur && validIds.has(cur) ? cur : list[0]?.id ?? ""));
       }
-      // Drop cached state only for proposals that are no longer pending; preserve drafts for active ones.
-      const prune = <T,>(prev: Record<string, T>) => {
-        const next: Record<string, T> = {};
-        for (const [id, val] of Object.entries(prev)) {
-          if (validIds.has(id)) next[id] = val;
-        }
-        return next;
-      };
-      setDraftsById(prune);
-      setEditingById(prune);
-      setConflictById(prune);
-      setShowDiffById(prune);
+      // Drop cached state only for proposals that are neither pending nor awaiting Undo commit.
+      const undoState = useReviewUndoQueue.getState();
+      const keepIds = new Set<string>([
+        ...Object.keys(undoState.pending),
+        ...Object.keys(undoState.inflight),
+      ]);
+      useReviewDrafts.getState().prune(validIds, keepIds);
       setCheckedIds((prev) => prev.filter((id) => validIds.has(id)));
     } catch (err) {
+      if (
+        seq !== loadSeqRef.current ||
+        controller.signal.aborted ||
+        (err instanceof DOMException && err.name === "AbortError") ||
+        (err instanceof Error && err.name === "AbortError")
+      ) {
+        return;
+      }
       setError(err instanceof ApiError ? err.detail : tr("提案列表读取失败"));
     } finally {
-      setLoading(false);
+      if (seq === loadSeqRef.current) setLoading(false);
     }
-  }, [clearFocusedProposal]);
+  }, [clearFocusedProposal, setSelectedId]);
 
   useEffect(() => {
     void load();
+    return () => {
+      loadSeqRef.current += 1;
+      loadAbortRef.current?.abort();
+    };
   }, [load]);
 
   useEffect(() => {
     const onReconcile = (ev: Event) => {
       const detail = (ev as CustomEvent<ProposalReconcileDetail> | undefined)?.detail;
       if (detail?.committed && detail.proposalId) {
-        setDraftsById((prev) => {
-          if (!prev[detail.proposalId!]) return prev;
-          const next = { ...prev };
-          delete next[detail.proposalId!];
-          return next;
-        });
-        setEditingById((prev) => {
-          if (!prev[detail.proposalId!]) return prev;
-          const next = { ...prev };
-          delete next[detail.proposalId!];
-          return next;
-        });
+        useReviewDrafts.getState().clearAllForProposal(detail.proposalId);
       }
       if (detail?.undone && detail.proposalId) {
-        setSelectedId(detail.proposalId);
-        if (detail.action === "reject" && detail.note) {
-          setNote(detail.note);
-        }
+        useReviewDrafts.getState().restoreAfterUndo(detail.proposalId, detail.note);
         return;
       }
       void load().then(() => {
         if (detail?.proposalId && detail?.conflict) {
-          setConflictById((prev) => ({ ...prev, [detail.proposalId!]: detail.conflict! }));
+          useReviewDrafts.getState().setConflict(detail.proposalId, detail.conflict);
         }
       });
     };
@@ -510,6 +501,7 @@ export function ReviewView() {
   );
   const payloadDraft = merged.effective;
   const editing = selected ? Boolean(editingById[selected.id]) : false;
+  const note = selected ? notesById[selected.id] ?? "" : "";
   const conflict = selected ? conflictById[selected.id] ?? "" : "";
   const showDiff = selected ? Boolean(showDiffById[selected.id]) : false;
   const isDirty = merged.isDirty;
@@ -518,27 +510,24 @@ export function ReviewView() {
   const unresolvedConflicts = merged.unresolvedConflicts;
   const changedFields = merged.localDiffFields;
 
+  const setNote = (next: string) => {
+    if (!selected) return;
+    useReviewDrafts.getState().setNote(selected.id, next);
+  };
+
   const setEditing = (next: boolean) => {
     if (!selected) return;
-    setEditingById((prev) => ({ ...prev, [selected.id]: next }));
+    useReviewDrafts.getState().setEditing(selected.id, next);
   };
 
   const setConflict = (msg: string) => {
     if (!selected) return;
-    setConflictById((prev) => {
-      if (!msg) {
-        const next = { ...prev };
-        delete next[selected.id];
-        return next;
-      }
-      return { ...prev, [selected.id]: msg };
-    });
+    useReviewDrafts.getState().setConflict(selected.id, msg);
   };
 
   const updateDraftField = (key: string, value: string) => {
     if (!selected) return;
-    setDraftsById((prev) => {
-      const existing = prev[selected.id];
+    useReviewDrafts.getState().updateDraft(selected.id, (existing) => {
       const base = existing ? existing.base : savedDraft;
       const nextEdits = { ...(existing?.edits ?? {}) };
       const nextResolutions = { ...(existing?.resolutions ?? {}) };
@@ -552,57 +541,26 @@ export function ReviewView() {
           nextResolutions[key] = "local";
         }
       }
-      return {
-        ...prev,
-        [selected.id]: { base, edits: nextEdits, resolutions: nextResolutions },
-      };
+      return { base, edits: nextEdits, resolutions: nextResolutions };
     });
   };
 
   const resolveFieldConflict = (key: string, choice: "server" | "local") => {
     if (!selected) return;
-    setDraftsById((prev) => {
-      const existing = prev[selected.id];
-      if (!existing) return prev;
+    useReviewDrafts.getState().updateDraft(selected.id, (existing) => {
+      if (!existing) return existing;
       return {
-        ...prev,
-        [selected.id]: {
-          ...existing,
-          resolutions: { ...existing.resolutions, [key]: choice },
-        },
+        ...existing,
+        resolutions: { ...existing.resolutions, [key]: choice },
       };
     });
   };
 
   const clearProposalDraft = (proposalId: string) => {
-    setDraftsById((prev) => {
-      if (!(proposalId in prev)) return prev;
-      const next = { ...prev };
-      delete next[proposalId];
-      return next;
-    });
-    setEditingById((prev) => {
-      if (!(proposalId in prev)) return prev;
-      const next = { ...prev };
-      delete next[proposalId];
-      return next;
-    });
-    setConflictById((prev) => {
-      if (!(proposalId in prev)) return prev;
-      const next = { ...prev };
-      delete next[proposalId];
-      return next;
-    });
-    setShowDiffById((prev) => {
-      if (!(proposalId in prev)) return prev;
-      const next = { ...prev };
-      delete next[proposalId];
-      return next;
-    });
+    useReviewDrafts.getState().clearDraft(proposalId);
   };
 
   useEffect(() => {
-    setNote("");
     setAskingSecret(false);
     setDocTab("preview");
     setBaselineState(null);
@@ -653,14 +611,9 @@ export function ReviewView() {
     const hadSession = Boolean(pid && draftsById[pid]);
     await load();
     if (pid) {
-      setConflictById((prev) => {
-        if (!(pid in prev)) return prev;
-        const next = { ...prev };
-        delete next[pid];
-        return next;
-      });
+      useReviewDrafts.getState().setConflict(pid, "");
       if (hadSession) {
-        setShowDiffById((prev) => ({ ...prev, [pid]: true }));
+        useReviewDrafts.getState().setShowDiff(pid, true);
         toast(tr("已刷新服务端最新提案，非冲突字段已自动合并，请核对差异后再保存"));
       }
     }
@@ -694,7 +647,7 @@ export function ReviewView() {
   const savePayload = async () => {
     if (!selected) return;
     if (unresolvedConflicts.length > 0) {
-      setShowDiffById((prev) => ({ ...prev, [selected.id]: true }));
+      useReviewDrafts.getState().setShowDiff(selected.id, true);
       toast(tr("仍有 {0} 个同字段冲突未选择保留版本，请先逐项确认后再保存", unresolvedConflicts.length), true);
       return;
     }
@@ -751,7 +704,7 @@ export function ReviewView() {
       const message = err instanceof ApiError ? err.detail : tr("更新失败");
       if (err instanceof ApiError && err.status === 409) {
         setConflict(message);
-        setShowDiffById((prev) => ({ ...prev, [selected.id]: true }));
+        useReviewDrafts.getState().setShowDiff(selected.id, true);
       }
       toast(message, true);
     } finally {
@@ -778,9 +731,8 @@ export function ReviewView() {
     });
     if (!queued) return;
     setConflict("");
-    // Defer clearing any draft until server confirms commit so Undo / commit failure never loses edits.
+    // Keep per-proposal draft & note in app-level RAM store until server confirms commit.
     secret.hide(target.id);
-    setNote("");
   };
 
   const reject = async () => {
@@ -802,9 +754,8 @@ export function ReviewView() {
     });
     if (!queued) return;
     setConflict("");
-    // Keep unsaved edit drafts intact until server confirms commit (P2-06).
+    // Keep unsaved edit drafts and reject note intact until server confirms commit (P2-03/P2-06).
     secret.hide(target.id);
-    setNote("");
   };
 
   const approveRef = useRef(approve);
@@ -845,13 +796,11 @@ export function ReviewView() {
         const curIdx = filteredItems.findIndex((p) => p.id === selectedIdRef.current);
         const nextIdx = curIdx < 0 ? 0 : Math.min(filteredItems.length - 1, curIdx + 1);
         setSelectedId(filteredItems[nextIdx].id);
-        setNote("");
       } else if (key === "k" || ev.key === "ArrowUp") {
         ev.preventDefault();
         const curIdx = filteredItems.findIndex((p) => p.id === selectedIdRef.current);
         const prevIdx = curIdx <= 0 ? 0 : curIdx - 1;
         setSelectedId(filteredItems[prevIdx].id);
-        setNote("");
       } else if (key === "a") {
         ev.preventDefault();
         void approveRef.current();
@@ -894,7 +843,7 @@ export function ReviewView() {
       const failedItems = allResults.filter((r) => !r.ok);
       for (const r of succeeded) {
         const match = targets.find((p) => p.id === r.proposal_id);
-        clearProposalDraft(r.proposal_id);
+        useReviewDrafts.getState().clearAllForProposal(r.proposal_id);
         secret.hide(r.proposal_id);
         useEvents.getState().markProposalResolved(r.proposal_id, match?.run_id || r.proposal?.run_id || undefined);
       }
@@ -951,7 +900,7 @@ export function ReviewView() {
       const failedItems = allResults.filter((r) => !r.ok);
       for (const r of succeeded) {
         const match = targets.find((p) => p.id === r.proposal_id);
-        clearProposalDraft(r.proposal_id);
+        useReviewDrafts.getState().clearAllForProposal(r.proposal_id);
         secret.hide(r.proposal_id);
         useEvents.getState().markProposalResolved(r.proposal_id, match?.run_id || r.proposal?.run_id || undefined);
       }
@@ -1777,7 +1726,7 @@ export function ReviewView() {
                     </span>
                     <Button
                       size="sm"
-                      onClick={() => setShowDiffById((prev) => ({ ...prev, [selected.id]: !prev[selected.id] }))}
+                      onClick={() => useReviewDrafts.getState().setShowDiff(selected.id, (cur) => !cur)}
                       disabled={busy}
                     >
                       {showDiff ? tr("收起对比") : tr("对比服务端最新")}
