@@ -4181,31 +4181,28 @@ class AgentOrchestrator(BrowserPreviewMixin, CaptchaMixin, SubagentMixin, Watchd
                 clean_title = f"{base_title} (分支 R{slice_meta['round_index']})"
 
             def _persist_fork() -> dict[str, Any]:
-                self.store.save_agent_run(
-                    new_run_id,
+                # Check source wasn't deleted concurrently in active_runs before committing.
+                live_check = self.active_runs.get(rid)
+                if live_check is not None and live_check.deleted:
+                    raise KeyError(f"Run not found: {rid}")
+                require_src_row = live_check is None or self.store.get_agent_run_meta(rid) is not None
+                secret_pairs = self.store.create_forked_agent_run(
+                    source_run_id=rid,
+                    new_run_id=new_run_id,
                     title=clean_title,
                     provider_id=snap_provider_id,
-                    status="stopped",
                     messages=fork_messages,
                     events=fork_events,
                     folder_id=snap_folder_id,
                     usage=fork_usage,
-                    checkpoint={},
-                    workflow_plan={},
-                    compaction={},
-                    skip_execution_capture=True,
-                )
-                self.store.log_audit(
-                    "agent_run",
-                    "fork",
-                    {
+                    audit_detail={
                         "source_run_id": rid,
                         "new_run_id": new_run_id,
                         "round_index": slice_meta["round_index"],
                         "messages_count": slice_meta["messages_count"],
                     },
+                    require_source_exists=require_src_row,
                 )
-                secret_pairs = self.store.require_redaction_pairs()
                 redacted_summary = redact_secret_values(
                     {
                         "id": new_run_id,

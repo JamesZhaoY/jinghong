@@ -13,6 +13,33 @@ class ForkConflictError(ValueError):
     """Raised when a run cannot be safely forked at the requested round (maps to HTTP 409)."""
 
 
+_FORK_STRIP_EVENT_FIELDS = frozenset(
+    {
+        "execution_id",
+        "slot_id",
+        "session_key",
+        "browser_session_key",
+        "run_id",
+    }
+)
+_RECOVERY_USER_PREFIX = "[恢复信息]"
+
+
+def _is_internal_user_msg(msg: Any) -> bool:
+    if not isinstance(msg, dict) or msg.get("role") != "user":
+        return False
+    raw = str(msg.get("content") or "")
+    at = raw.find(_OPERATOR_REF_MARKER)
+    stripped = (raw[:at] if at >= 0 else raw).strip()
+    return bool(stripped and _INTERNAL_USER_MSG_RE.match(stripped))
+
+
+def _is_recovery_user_msg(msg: Any) -> bool:
+    if not isinstance(msg, dict) or msg.get("role") != "user":
+        return False
+    return str(msg.get("content") or "").lstrip().startswith(_RECOVERY_USER_PREFIX)
+
+
 _FORK_STRIP_EVENT_KINDS = frozenset(
     {
         "waiting_for_human",
@@ -109,12 +136,20 @@ def slice_run_for_fork(
 
     round_start_msg_idx = visible_starts[round_index - 1]
     cut_end = visible_starts[round_index] if round_index < total_rounds else len(messages)
+    # Trim trailing internal user messages (e.g. `[恢复信息]` prepended for the NEXT round)
+    # sitting after the final assistant message of `round_index` (P2-02).
+    while cut_end > round_start_msg_idx + 1 and _is_internal_user_msg(messages[cut_end - 1]):
+        cut_end -= 1
+
     round_slice = messages[round_start_msg_idx:cut_end]
     if not any(isinstance(m, dict) and m.get("role") == "assistant" for m in round_slice):
         raise ForkConflictError("所选轮次尚未产出完整助手回复，暂无法分支。")
 
+    # Drop any stale `[恢复信息]` recovery notices whose checkpoints/plans are cleared on fork.
     fork_messages = [
-        copy.deepcopy(m) for m in messages[:cut_end] if isinstance(m, dict)
+        copy.deepcopy(m)
+        for m in messages[:cut_end]
+        if isinstance(m, dict) and not _is_recovery_user_msg(m)
     ]
     validate_tool_call_pairing(fork_messages)
 
@@ -147,7 +182,10 @@ def slice_run_for_fork(
         mid = str(ev.get("msg_id") or "").strip()
         in_range = idx < ev_hi
         if in_range or _event_matches_call_ids(ev, slice_call_ids) or (mid and mid in slice_msg_ids):
-            fork_events.append(copy.deepcopy(ev))
+            cleaned_ev = copy.deepcopy(ev)
+            for stale_field in _FORK_STRIP_EVENT_FIELDS:
+                cleaned_ev.pop(stale_field, None)
+            fork_events.append(cleaned_ev)
 
     meta = {
         "round_index": round_index,

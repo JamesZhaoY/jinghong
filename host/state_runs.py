@@ -328,6 +328,72 @@ class RunsMixin:
             )
             return "ok"
 
+    def create_forked_agent_run(
+        self,
+        *,
+        source_run_id: str,
+        new_run_id: str,
+        title: str,
+        provider_id: str,
+        messages: list[dict[str, Any]],
+        events: list[dict[str, Any]],
+        folder_id: str = "",
+        usage: dict[str, Any] | None = None,
+        audit_detail: dict[str, Any] | None = None,
+        require_source_exists: bool = True,
+    ) -> list[tuple[str, str]]:
+        """Atomically persist a forked run + its audit entry inside a single IMMEDIATE transaction.
+
+        Prepares redaction pairs BEFORE opening the write transaction so redaction failures never
+        leave orphan rows, and rolls back automatically if source was concurrently deleted or
+        audit insertion fails (P1-04).
+        """
+        secret_pairs = self.require_redaction_pairs()
+        now = time.time()
+        clean_folder = (folder_id or "").strip()
+        msg_json = json.dumps(_protect_hitl_history(messages), ensure_ascii=False)
+        ev_json = json.dumps(events[-300:], ensure_ascii=False)
+        usage_json = json.dumps(usage or {}, ensure_ascii=False)
+        detail = dict(audit_detail or {})
+        detail.setdefault("source_run_id", source_run_id)
+        detail.setdefault("new_run_id", new_run_id)
+
+        with self._lock, self._connect(immediate=True) as conn:
+            if require_source_exists:
+                src_exists = conn.execute(
+                    "SELECT 1 FROM agent_runs WHERE id = ?",
+                    (source_run_id,),
+                ).fetchone()
+                if not src_exists:
+                    raise KeyError(f"Source run not found: {source_run_id}")
+            if clean_folder:
+                exists = conn.execute("SELECT 1 FROM run_folders WHERE id = ?", (clean_folder,)).fetchone()
+                if not exists:
+                    clean_folder = ""
+            conn.execute(
+                """
+                INSERT INTO agent_runs (
+                    id, title, provider_id, status, created_at, updated_at,
+                    folder_id, messages_json, events_json, usage_json,
+                    checkpoint_json, plan_json, compaction_json
+                )
+                VALUES (?, ?, ?, 'stopped', ?, ?, ?, ?, ?, ?, '{}', '{}', '{}')
+                """,
+                (
+                    new_run_id,
+                    title[:120],
+                    provider_id,
+                    now,
+                    now,
+                    clean_folder,
+                    msg_json,
+                    ev_json,
+                    usage_json,
+                ),
+            )
+            self._insert_audit_in_conn(conn, "agent_run", "fork", detail)
+        return secret_pairs
+
     def update_agent_run_checkpoint(self, run_id: str, checkpoint: dict[str, Any]) -> bool:
         with self._lock, self._connect() as conn:
             cur = conn.execute(

@@ -322,3 +322,101 @@ async def test_fork_source_file_reference_security_and_deleted_source_handling(f
         )
         assert r_ref_deleted.status_code == 400
         assert "原任务已被删除" in r_ref_deleted.json()["detail"]
+
+
+def test_p2_02_fork_excludes_next_round_recovery_message_and_stale_event_ids():
+    messages = [
+        {"role": "user", "content": "第一轮用户问题", "ts": 10},
+        {"role": "assistant", "content": "第一轮助手回答", "ts": 11},
+        {
+            "role": "user",
+            "content": '[恢复信息] 最近检查点仅代表上次确认的安全边界\n{"next_action": "do_round_2"}',
+            "ts": 19,
+        },
+        {"role": "user", "content": "第二轮用户问题", "ts": 20},
+        {"role": "assistant", "content": "第二轮助手回答", "ts": 21},
+    ]
+    events = [
+        {
+            "kind": "user_message",
+            "content": "第一轮用户问题",
+            "execution_id": "exec_old_1",
+            "slot_id": 7,
+            "session_key": "run_src::default",
+            "run_id": "run_src",
+            "ts": 10,
+        },
+        {
+            "kind": "assistant_message",
+            "content": "第一轮助手回答",
+            "execution_id": "exec_old_1",
+            "run_id": "run_src",
+            "ts": 11,
+        },
+        {"kind": "user_message", "content": "第二轮用户问题", "ts": 20},
+        {"kind": "assistant_message", "content": "第二轮助手回答", "ts": 21},
+    ]
+    f_msgs, f_evs, meta = slice_run_for_fork(messages, events, round_index=1)
+    assert meta["round_index"] == 1
+    assert len(f_msgs) == 2
+    assert all("[恢复信息]" not in str(m.get("content") or "") for m in f_msgs)
+    assert f_msgs[-1]["content"] == "第一轮助手回答"
+    assert len(f_evs) == 2
+    for ev in f_evs:
+        for stale_key in ("execution_id", "slot_id", "session_key", "browser_session_key", "run_id"):
+            assert stale_key not in ev
+
+
+@pytest.mark.asyncio
+async def test_p1_04_fork_persistence_is_atomic_on_audit_redaction_and_delete_failures(fork_workbench, monkeypatch):
+    app, engine, store = fork_workbench
+    src_id = "run_atomic_src"
+    store.save_agent_run(
+        src_id,
+        title="原子事务测试原任务",
+        provider_id=store.list_providers()[0]["id"],
+        status="completed",
+        messages=[
+            {"role": "user", "content": "R1", "ts": 10},
+            {"role": "assistant", "content": "A1", "ts": 11},
+        ],
+        events=[],
+        usage={},
+    )
+
+    def _run_count() -> int:
+        return len(store.list_agent_runs(archived=False)) + len(store.list_agent_runs(archived=True))
+
+    before_count = _run_count()
+
+    # 1) Audit insert failure MUST roll back the entire IMMEDIATE transaction (no orphan forked run!)
+    orig_insert_audit = store._insert_audit_in_conn
+
+    def _boom_audit(*args, **kwargs):
+        raise RuntimeError("simulated audit disk failure")
+
+    monkeypatch.setattr(store, "_insert_audit_in_conn", _boom_audit)
+    with pytest.raises(RuntimeError, match="simulated audit disk failure"):
+        await engine.fork_run(src_id, round_index=1)
+    assert _run_count() == before_count
+    monkeypatch.setattr(store, "_insert_audit_in_conn", orig_insert_audit)
+
+    # 2) Redaction preparation failure MUST abort before writing any row
+    orig_redact = store.require_redaction_pairs
+    monkeypatch.setattr(store, "require_redaction_pairs", lambda: (_ for _ in ()).throw(RuntimeError("redaction unavailable")))
+    with pytest.raises(RuntimeError, match="redaction unavailable"):
+        await engine.fork_run(src_id, round_index=1)
+    assert _run_count() == before_count
+    monkeypatch.setattr(store, "require_redaction_pairs", orig_redact)
+
+    # 3) Concurrent deletion of source run before IMMEDIATE transaction commits MUST fail with KeyError & zero orphan run
+    orig_create_fork = store.create_forked_agent_run
+
+    def _delete_then_create(**kwargs):
+        store.delete_agent_run(src_id)
+        return orig_create_fork(**kwargs)
+
+    monkeypatch.setattr(store, "create_forked_agent_run", _delete_then_create)
+    with pytest.raises(KeyError):
+        await engine.fork_run(src_id, round_index=1)
+    assert _run_count() == before_count - 1
