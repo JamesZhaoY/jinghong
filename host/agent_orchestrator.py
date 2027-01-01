@@ -35,6 +35,7 @@ from .chat_uploads import (
     bind_and_prepare_chat_attachments,
     load_image_attachment_b64,
     purge_run_chat_uploads,
+    unbind_chat_attachments,
 )
 from .ai_diagnostics import Diagnostics, classify_error
 from .executions import _EVENT_KINDS as _EXECUTION_EVENT_KINDS
@@ -2807,15 +2808,21 @@ class AgentOrchestrator(BrowserPreviewMixin, CaptchaMixin, SubagentMixin, Watchd
             current_estimated=ctx_est,
         )
 
+        newly_bound_attachments: list[str] = []
         bound_attachments, attachment_block = bind_and_prepare_chat_attachments(
             self.store.sandbox_root,
             attachment_ids,
             run_id=planned_rid,
+            newly_bound_out=newly_bound_attachments,
         )
         if attachment_block:
-            attachment_block, _ = self.watchdog.isolate_attachment(
-                "chat_attachments", attachment_block, run_id=planned_rid
-            )
+            try:
+                attachment_block, _ = self.watchdog.isolate_attachment(
+                    "chat_attachments", attachment_block, run_id=planned_rid
+                )
+            except BaseException:
+                unbind_chat_attachments(self.store.sandbox_root, newly_bound_attachments, run_id=planned_rid)
+                raise
 
         was_existing_active = existing_active is not None
         rollback_snap: dict[str, Any] | None = None
@@ -2940,6 +2947,8 @@ class AgentOrchestrator(BrowserPreviewMixin, CaptchaMixin, SubagentMixin, Watchd
             self.active_runs[rid] = run
 
         def _rollback_run_state() -> None:
+            if newly_bound_attachments:
+                unbind_chat_attachments(self.store.sandbox_root, newly_bound_attachments, run_id=planned_rid)
             if was_existing_active and rollback_snap is not None:
                 run.provider_id = rollback_snap["provider_id"]
                 run.stop_requested = rollback_snap["stop_requested"]

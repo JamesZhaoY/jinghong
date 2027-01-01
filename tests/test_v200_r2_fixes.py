@@ -156,3 +156,91 @@ async def test_p1_01_failed_startup_never_escalates_readonly_policy_on_settings_
         assert run.policy == "readonly"
         assert run.permissions == snap_permissions
         assert run.usage_totals["task_policy"]["policy"] == "readonly"
+
+
+@pytest.mark.asyncio
+async def test_p2_01_batch_attachment_validation_and_rollback_allows_retry_on_new_run(
+    r2_workbench, monkeypatch
+):
+    from host.chat_uploads import (
+        bind_and_prepare_chat_attachments,
+        load_chat_upload,
+        save_chat_upload,
+    )
+    import host.chat_uploads as chat_uploads_mod
+
+    app, engine, store = r2_workbench
+    up_a = save_chat_upload(
+        store.sandbox_root,
+        b"valid content A",
+        filename="report.txt",
+        content_type_hint="text/plain",
+    )
+    up_b = save_chat_upload(
+        store.sandbox_root,
+        b"valid content B",
+        filename="second.txt",
+        content_type_hint="text/plain",
+    )
+
+    # 1. Valid A + missing B via real HTTP /api/agent/start -> HTTP 400 and A stays unbound!
+    async with _client(app) as client:
+        r_bad = await client.post(
+            "agent/start",
+            json={
+                "prompt": "Analyze both",
+                "attachment_ids": [up_a["id"], "up_0000000000000000"],
+            },
+        )
+        assert r_bad.status_code == 400
+        loaded_a = load_chat_upload(store.sandbox_root, up_a["id"])
+        assert loaded_a is not None
+        assert not loaded_a[0].get("bound_run_id")
+
+        # 2. Simulate partial write failure while binding A then B -> A must roll back to unbound!
+        orig_write = chat_uploads_mod._write_upload_meta_atomic
+        calls = {"n": 0}
+
+        def fail_second_write(meta_dir, meta):
+            calls["n"] += 1
+            if calls["n"] == 2:
+                raise OSError("disk full on second attachment")
+            return orig_write(meta_dir, meta)
+
+        monkeypatch.setattr(chat_uploads_mod, "_write_upload_meta_atomic", fail_second_write)
+        with pytest.raises(OSError, match="disk full"):
+            bind_and_prepare_chat_attachments(
+                store.sandbox_root,
+                [up_a["id"], up_b["id"]],
+                run_id="run_failwrite01",
+            )
+        monkeypatch.setattr(chat_uploads_mod, "_write_upload_meta_atomic", orig_write)
+        assert not load_chat_upload(store.sandbox_root, up_a["id"])[0].get("bound_run_id")
+        assert not load_chat_upload(store.sandbox_root, up_b["id"])[0].get("bound_run_id")
+
+        # 3. Simulate failure AFTER binding attachments inside start_or_continue_run -> A must roll back!
+        orig_record = engine._record_event
+
+        def boom_record(run_obj, kind, payload):
+            if kind == "user_message":
+                raise RuntimeError("startup crashed after bind")
+            return orig_record(run_obj, kind, payload)
+
+        monkeypatch.setattr(engine, "_record_event", boom_record)
+        r_crash = await client.post(
+            "agent/start",
+            json={"prompt": "Will crash mid-start", "attachment_ids": [up_a["id"]]},
+        )
+        assert r_crash.status_code == 400
+        monkeypatch.setattr(engine, "_record_event", orig_record)
+        assert not load_chat_upload(store.sandbox_root, up_a["id"])[0].get("bound_run_id")
+
+        # 4. Retry on a fresh new run with only valid attachment A -> succeeds cleanly!
+        r_retry = await client.post(
+            "agent/start",
+            json={"prompt": "Retry with valid attachment", "attachment_ids": [up_a["id"]], "max_steps": 2},
+        )
+        assert r_retry.status_code == 200, r_retry.text
+        new_rid = r_retry.json()["run_id"]
+        await engine.active_runs[new_rid].task
+        assert load_chat_upload(store.sandbox_root, up_a["id"])[0].get("bound_run_id") == new_rid
