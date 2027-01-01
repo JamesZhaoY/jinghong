@@ -713,13 +713,31 @@ class MailMixin:
                     invalid_lines.append(idx)
                     continue
                 mapped: dict[str, str] = {}
+                present_headers: set[str] = set()
+                item_conflict = False
                 for raw_k, raw_v in item.items():
                     canon = _canonical_import_header(str(raw_k))
-                    if not canon or raw_v is None:
+                    if not canon:
                         continue
+                    # Preserve field presence even when the value is None or empty string so
+                    # JSON and CSV/TSV share identical account-type rules (R5 P2-02).
+                    present_headers.add(canon)
+                    if raw_v is None:
+                        continue
+                    if isinstance(raw_v, (dict, list)):
+                        item_conflict = True
+                        break
                     val_str = str(raw_v).strip()
-                    if val_str and not mapped.get(canon):
-                        mapped[canon] = val_str
+                    if not val_str:
+                        continue
+                    prev_val = mapped.get(canon)
+                    if prev_val and prev_val != val_str:
+                        item_conflict = True
+                        break
+                    mapped[canon] = val_str
+                if item_conflict:
+                    invalid_lines.append(idx)
+                    continue
                 norm = self._normalize_mapped_import_record(
                     mapped,
                     masters=staged_masters,
@@ -727,6 +745,7 @@ class MailMixin:
                     master_default=master_default,
                     now=now,
                     allow_non_uuid_client=True,
+                    source_headers=present_headers,
                 )
                 _accept_record(norm, idx)
 

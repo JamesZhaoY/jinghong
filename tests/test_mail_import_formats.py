@@ -497,3 +497,80 @@ def test_r5_p2_01_csv_extra_columns_and_duplicate_canonical_headers_preserve_exi
     assert r_hl5.status_code == 200
     assert r_hl5.json()["imported"] == 0
     _assert_original()
+
+
+def test_r5_p2_02_json_preserves_empty_and_null_field_presence_matching_csv_parity(
+    tmp_path: Path,
+) -> None:
+    """Round 5 P2-02: JSON objects containing empty/null `jwt` (or `refresh_token`) MUST be rejected
+    identically to CSV/TSV instead of falling back to `icloud_pickup` or bare iCloud alias binding;
+    conflicting JSON alias keys must also be rejected."""
+    store = HostStateStore(tmp_path / "data")
+    store.upsert_icloud_master(email="master@icloud.com", app_password="abcd-efgh-ijkl-mnop")
+    client = _build_mail_test_app(store)
+
+    # 1. Domain mail with `base_url` + empty/null `jwt`: CSV, TSV, and JSON must ALL reject!
+    csv_missing_jwt = "email,base_url,jwt\ncsv_nojwt@dom.example,https://mail.dom.example,\n"
+    tsv_missing_jwt = "email\tbase_url\tjwt\ntsv_nojwt@dom.example\thttps://mail.dom.example\t\n"
+    json_missing_jwt = json.dumps(
+        [
+            {"email": "json_empty_jwt@dom.example", "base_url": "https://mail.dom.example", "jwt": ""},
+            {"email": "json_null_jwt@dom.example", "base_url": "https://mail.dom.example", "jwt": None},
+        ]
+    )
+
+    for label, payload in (
+        ("csv", {"raw_text": csv_missing_jwt}),
+        ("tsv", {"raw_text": tsv_missing_jwt}),
+        ("json", {"raw_text": json_missing_jwt}),
+    ):
+        resp = client.post("/api/mail/import", json=payload)
+        assert resp.status_code == 200, f"{label}: {resp.text}"
+        body = resp.json()
+        assert body["imported"] == 0, f"{label} should reject missing JWT: {body}"
+        assert body["invalid_count"] >= 1
+
+    for addr in ("csv_nojwt@dom.example", "tsv_nojwt@dom.example", "json_empty_jwt@dom.example", "json_null_jwt@dom.example"):
+        meta, _ = store.get_mailbox_credential(addr)
+        assert meta is None, f"{addr} must NOT be misclassified as icloud_pickup"
+
+    # 2. JSON Microsoft record with empty/null `refresh_token` must NOT bind as iCloud alias
+    json_missing_rt = json.dumps(
+        [
+            {"email": "ms_empty_rt@outlook.com", "client_id": "", "refresh_token": ""},
+            {"email": "ms_null_rt@outlook.com", "client_id": None, "refresh_token": None},
+        ]
+    )
+    r_ms = client.post("/api/mail/import", json={"raw_text": json_missing_rt})
+    assert r_ms.status_code == 200
+    assert r_ms.json()["imported"] == 0
+    assert r_ms.json()["invalid_lines"] == [1, 2]
+    assert store.get_mailbox_credential("ms_empty_rt@outlook.com")[0] is None
+    assert store.get_mailbox_credential("ms_null_rt@outlook.com")[0] is None
+
+    # 3. JSON pickup record WITHOUT any `jwt` key still imports as `icloud_pickup` (same as CSV `email,base_url`)
+    json_pickup = json.dumps(
+        [{"email": "valid_pick@icloud.com", "base_url": "https://pickup.example.com/api/pickup/abc123"}]
+    )
+    r_pick = client.post("/api/mail/import", json={"raw_text": json_pickup})
+    assert r_pick.status_code == 200
+    assert r_pick.json()["imported"] == 1
+    meta_p, cred_p = store.get_mailbox_credential("valid_pick@icloud.com")
+    assert meta_p is not None and cred_p["kind"] == "icloud_pickup"
+
+    # 4. JSON record with conflicting aliases (`refresh_token` vs `refreshToken`) is rejected
+    json_conflict_alias = json.dumps(
+        [
+            {
+                "email": "alias_conflict@outlook.com",
+                "client_id": _CID_1,
+                "refresh_token": "rt_a",
+                "refreshToken": "rt_b",
+            }
+        ]
+    )
+    r_conf = client.post("/api/mail/import", json={"raw_text": json_conflict_alias})
+    assert r_conf.status_code == 200
+    assert r_conf.json()["imported"] == 0
+    assert r_conf.json()["invalid_lines"] == [1]
+    assert store.get_mailbox_credential("alias_conflict@outlook.com")[0] is None
