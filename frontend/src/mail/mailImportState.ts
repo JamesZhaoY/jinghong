@@ -1,4 +1,4 @@
-import type { MailImportFileItem } from "./mailApi";
+import type { MailImportFileItem, MailImportResponse } from "./mailApi";
 
 export const MAX_MAIL_IMPORT_FILE_BYTES = 25 * 1024 * 1024;
 export const LARGE_TEXTAREA_THRESHOLD = 200_000;
@@ -363,4 +363,32 @@ export function canSubmitMailImport(state: {
     state.importText.trim() ||
       (state.importFileState && (state.importFileState.files.length > 0 || state.importFileState.largePayload)),
   );
+}
+
+/**
+ * Determine whether an import response contains any failure, invalid row, kind conflict,
+ * or zero-imported outcome that should keep the import dialog open with detailed feedback (R4 P2-03).
+ */
+export function hasPartialImportFailure(res: MailImportResponse): boolean {
+  const imported = res.imported ?? 0;
+  const invalidCount = res.invalid_count ?? (res.invalid_lines?.length ?? 0);
+  const failedFilesCount = res.failed_files?.length ?? 0;
+  const conflictCount = res.conflict_count ?? (res.conflicts?.length ?? 0);
+  const hasTopError = Boolean(res.error && res.error.trim());
+  const hasFileInvalid = Boolean(
+    res.file_results?.some(
+      (fr) => Boolean(fr.error) || fr.invalid_count > 0 || (fr.invalid_lines?.length ?? 0) > 0 || (fr.conflict_count ?? 0) > 0,
+    ),
+  );
+  return failedFilesCount > 0 || invalidCount > 0 || conflictCount > 0 || hasTopError || hasFileInvalid || imported === 0;
+}
+
+/**
+ * Format a compact list of 1-based invalid line numbers / tokens for inline diagnostic display.
+ */
+export function formatInvalidLineList(lines: readonly (string | number)[] | undefined, maxShow = 8): string {
+  if (!lines || lines.length === 0) return "";
+  const shown = lines.slice(0, maxShow).map((item) => String(item));
+  const suffix = lines.length > maxShow ? ` … (+${lines.length - maxShow})` : "";
+  return `${shown.join(", ")}${suffix}`;
 }

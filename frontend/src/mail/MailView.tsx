@@ -44,6 +44,8 @@ import {
   buildImportFileState,
   buildImportRequestPayload,
   canSubmitMailImport,
+  formatInvalidLineList,
+  hasPartialImportFailure,
   inspectImportFile,
   MAX_MAIL_IMPORT_FILE_BYTES,
   resolveClearImportFile,
@@ -632,6 +634,7 @@ export function MailView() {
       const imported = res.imported ?? 0;
       const invalidCount = res.invalid_count ?? (res.invalid_lines?.length ?? 0);
       const failedFiles = res.failed_files ?? [];
+      const conflictCount = res.conflict_count ?? (res.conflicts?.length ?? 0);
       const topError = res.error ?? "";
 
       if (imported > 0) {
@@ -639,14 +642,28 @@ export function MailView() {
         await load();
       }
 
-      if (failedFiles.length > 0 || topError || imported === 0) {
+      if (hasPartialImportFailure(res)) {
         setImportFeedback(res);
         if (imported > 0) {
           resetImportFilesState({ forceClearText: true, keepFeedback: true });
+          const partsZh: string[] = [];
+          const partsEn: string[] = [];
+          if (failedFiles.length > 0) {
+            partsZh.push(`${failedFiles.length} 个文件解析失败`);
+            partsEn.push(`${failedFiles.length} file(s) failed`);
+          }
+          if (conflictCount > 0) {
+            partsZh.push(`${conflictCount} 条类型冲突已跳过`);
+            partsEn.push(`${conflictCount} kind conflict(s) skipped`);
+          }
+          if (invalidCount > 0) {
+            partsZh.push(`共 ${invalidCount} 条异常`);
+            partsEn.push(`${invalidCount} invalid`);
+          }
           toast(
             bilingual(
-              `已导入 ${imported} 个账号；${failedFiles.length} 个文件解析失败${invalidCount ? `，共 ${invalidCount} 条异常` : ""}`,
-              `Imported ${imported} account(s); ${failedFiles.length} file(s) failed${invalidCount ? `, ${invalidCount} invalid` : ""}`,
+              `已导入 ${imported} 个账号；${partsZh.join("，") || "存在异常记录"}`,
+              `Imported ${imported} account(s); ${partsEn.join(", ") || "some entries failed"}`,
             ),
             true,
           );
@@ -654,8 +671,8 @@ export function MailView() {
           toast(
             topError ||
               bilingual(
-                `未导入任何账号${failedFiles.length ? `（${failedFiles.join(", ")} 解析失败）` : invalidCount ? `（${invalidCount} 条记录无法识别）` : ""}`,
-                `No accounts imported${failedFiles.length ? ` (${failedFiles.join(", ")} failed)` : invalidCount ? ` (${invalidCount} invalid)` : ""}`,
+                `未导入任何账号${failedFiles.length ? `（${failedFiles.join(", ")} 解析失败）` : conflictCount ? `（${conflictCount} 条已有账号类型冲突）` : invalidCount ? `（${invalidCount} 条记录无法识别）` : ""}`,
+                `No accounts imported${failedFiles.length ? ` (${failedFiles.join(", ")} failed)` : conflictCount ? ` (${conflictCount} kind conflict(s))` : invalidCount ? ` (${invalidCount} invalid)` : ""}`,
               ),
             true,
           );
@@ -663,7 +680,7 @@ export function MailView() {
         return;
       }
 
-      toast(tr("已导入 {0} 个账号{1}", imported, invalidCount ? tr("，{0} 行无法识别", invalidCount) : ""));
+      toast(tr("已导入 {0} 个账号{1}", imported, ""));
       setImportOpen(false);
       resetImportFilesState({ forceClearText: true });
     } catch (err) {
@@ -1905,8 +1922,8 @@ export function MailView() {
               <div className="flex items-center justify-between gap-2 font-medium text-tx">
                 <span>
                   {bilingual(
-                    `导入结果：成功 ${importFeedback.imported ?? 0} 条${(importFeedback.invalid_count ?? 0) > 0 ? ` · 异常 ${importFeedback.invalid_count} 条` : ""}${(importFeedback.failed_files?.length ?? 0) > 0 ? ` · ${importFeedback.failed_files?.length} 个文件失败` : ""}`,
-                    `Import summary: ${importFeedback.imported ?? 0} imported${(importFeedback.invalid_count ?? 0) > 0 ? ` · ${importFeedback.invalid_count} invalid` : ""}${(importFeedback.failed_files?.length ?? 0) > 0 ? ` · ${importFeedback.failed_files?.length} failed file(s)` : ""}`,
+                    `导入结果：成功 ${importFeedback.imported ?? 0} 条${(importFeedback.invalid_count ?? importFeedback.invalid_lines?.length ?? 0) > 0 ? ` · 异常 ${importFeedback.invalid_count ?? importFeedback.invalid_lines?.length ?? 0} 条` : ""}${(importFeedback.conflict_count ?? 0) > 0 ? ` · 冲突 ${importFeedback.conflict_count} 条` : ""}${(importFeedback.failed_files?.length ?? 0) > 0 ? ` · ${importFeedback.failed_files?.length} 个文件失败` : ""}`,
+                    `Import summary: ${importFeedback.imported ?? 0} imported${(importFeedback.invalid_count ?? importFeedback.invalid_lines?.length ?? 0) > 0 ? ` · ${importFeedback.invalid_count ?? importFeedback.invalid_lines?.length ?? 0} invalid` : ""}${(importFeedback.conflict_count ?? 0) > 0 ? ` · ${importFeedback.conflict_count} conflict(s)` : ""}${(importFeedback.failed_files?.length ?? 0) > 0 ? ` · ${importFeedback.failed_files?.length} failed file(s)` : ""}`,
                   )}
                 </span>
                 <IconButton
@@ -1920,27 +1937,60 @@ export function MailView() {
               {importFeedback.error && (
                 <div className="text-[10px] text-[var(--jh-danger)]">{importFeedback.error}</div>
               )}
-              {importFeedback.file_results && importFeedback.file_results.length > 0 && (
-                <div className="flex max-h-28 flex-col gap-1 overflow-auto">
-                  {importFeedback.file_results.map((fr, idx) => (
-                    <div
-                      key={`${fr.filename}-${idx}`}
-                      className="flex flex-wrap items-center justify-between gap-1.5 rounded-[6px] bg-[var(--jh-canvas)]/70 px-2 py-1 text-[10px]"
-                    >
-                      <span className="flex min-w-0 items-center gap-1.5 font-mono text-tx">
-                        <span className="rounded bg-[var(--jh-line)] px-1 py-0.5 text-[9px] uppercase text-tx2">
-                          {fr.format}
-                        </span>
-                        <span className="truncate">{fr.filename}</span>
-                      </span>
-                      <span className={fr.error ? "text-[var(--jh-danger)]" : "text-tx2"}>
-                        {fr.error
-                          ? fr.error
-                          : bilingual(
-                              `成功 ${fr.imported}${fr.invalid_count ? ` · 跳过 ${fr.invalid_count}` : ""}`,
-                              `${fr.imported} imported${fr.invalid_count ? ` · ${fr.invalid_count} skipped` : ""}`,
-                            )}
-                      </span>
+              {importFeedback.file_results && importFeedback.file_results.length > 0 ? (
+                <div className="flex max-h-36 flex-col gap-1 overflow-auto">
+                  {importFeedback.file_results.map((fr, idx) => {
+                    const lineList = formatInvalidLineList(fr.invalid_lines);
+                    const hasIssue = Boolean(fr.error) || fr.invalid_count > 0 || (fr.conflict_count ?? 0) > 0;
+                    return (
+                      <div
+                        key={`${fr.filename}-${idx}`}
+                        className="flex flex-col gap-0.5 rounded-[6px] bg-[var(--jh-canvas)]/70 px-2 py-1 text-[10px]"
+                      >
+                        <div className="flex flex-wrap items-center justify-between gap-1.5">
+                          <span className="flex min-w-0 items-center gap-1.5 font-mono text-tx">
+                            <span className="rounded bg-[var(--jh-line)] px-1 py-0.5 text-[9px] uppercase text-tx2">
+                              {fr.format}
+                            </span>
+                            <span className="truncate">{fr.filename}</span>
+                          </span>
+                          <span className={hasIssue ? "text-[var(--jh-danger)]" : "text-tx2"}>
+                            {fr.error
+                              ? fr.error
+                              : bilingual(
+                                  `成功 ${fr.imported}${fr.invalid_count ? ` · 异常 ${fr.invalid_count}` : ""}${fr.conflict_count ? `（含 ${fr.conflict_count} 条类型冲突）` : ""}`,
+                                  `${fr.imported} imported${fr.invalid_count ? ` · ${fr.invalid_count} invalid` : ""}${fr.conflict_count ? ` (${fr.conflict_count} conflict)` : ""}`,
+                                )}
+                          </span>
+                        </div>
+                        {!fr.error && lineList && (
+                          <div className="font-mono text-[9.5px] text-tx3">
+                            {bilingual(`异常行号：第 ${lineList} 行`, `Invalid lines: ${lineList}`)}
+                          </div>
+                        )}
+                      </div>
+                    );
+                  })}
+                </div>
+              ) : (
+                importFeedback.invalid_lines &&
+                importFeedback.invalid_lines.length > 0 && (
+                  <div className="font-mono text-[10px] text-tx2">
+                    {bilingual(
+                      `异常行号：第 ${formatInvalidLineList(importFeedback.invalid_lines)} 行`,
+                      `Invalid lines: ${formatInvalidLineList(importFeedback.invalid_lines)}`,
+                    )}
+                  </div>
+                )
+              )}
+              {importFeedback.conflicts && importFeedback.conflicts.length > 0 && (
+                <div className="flex max-h-20 flex-col gap-0.5 overflow-auto rounded-[6px] bg-[var(--jh-canvas)]/70 px-2 py-1 text-[9.5px] text-tx2">
+                  {importFeedback.conflicts.slice(0, 6).map((c, idx) => (
+                    <div key={`${c.email}-${c.line}-${idx}`} className="truncate font-mono">
+                      {bilingual(
+                        `类型冲突已保护：${c.email}（原 ${c.existing_kind} ≠ 新 ${c.incoming_kind}，第 ${c.line} 行）`,
+                        `Kind conflict protected: ${c.email} (${c.existing_kind} vs ${c.incoming_kind}, line ${c.line})`,
+                      )}
                     </div>
                   ))}
                 </div>

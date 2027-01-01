@@ -283,12 +283,22 @@ export interface MailImportFileItem {
   content: string;
 }
 
+export interface MailImportConflictItem {
+  email: string;
+  existing_kind: string;
+  incoming_kind: string;
+  line: number;
+  filename?: string;
+}
+
 export interface MailImportFileResult {
   filename: string;
   format: string;
   imported: number;
   invalid_count: number;
   invalid_lines: number[];
+  conflicts?: MailImportConflictItem[];
+  conflict_count?: number;
   error?: string;
 }
 
@@ -296,6 +306,8 @@ export interface MailImportResponse {
   imported?: number;
   invalid_lines?: (string | number)[];
   invalid_count?: number;
+  conflicts?: MailImportConflictItem[];
+  conflict_count?: number;
   format?: string;
   error?: string;
   file_results?: MailImportFileResult[];

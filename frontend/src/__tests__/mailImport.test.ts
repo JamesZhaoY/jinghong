@@ -5,6 +5,8 @@ import {
   buildImportFileState,
   buildImportRequestPayload,
   canSubmitMailImport,
+  formatInvalidLineList,
+  hasPartialImportFailure,
   inspectImportFile,
   resolveClearImportFile,
   resolveImportTextChange,
@@ -216,5 +218,49 @@ describe("Mail import format inspection & multi-file separation (R3 P2-03)", () 
 
     expect(src).toContain('accept=".txt,.json,.csv,.tsv,text/plain,application/json,text/csv,text/tab-separated-values"');
     expect(src).not.toContain(".log");
+  });
+});
+
+describe("Mail import partial failure feedback retention (R4 P2-03)", () => {
+  it("retains dialog feedback whenever invalid rows, conflicts, file errors, or zero imports occur", () => {
+    expect(hasPartialImportFailure({ imported: 2, invalid_count: 0, invalid_lines: [], failed_files: [] })).toBe(false);
+
+    // Partial invalid rows with empty failed_files MUST stay open with row-level feedback!
+    expect(
+      hasPartialImportFailure({
+        imported: 1,
+        invalid_count: 1,
+        invalid_lines: ["bad.csv:2"],
+        failed_files: [],
+        file_results: [
+          { filename: "good.csv", format: "csv", imported: 1, invalid_count: 0, invalid_lines: [] },
+          { filename: "bad.csv", format: "csv", imported: 0, invalid_count: 1, invalid_lines: [2] },
+        ],
+      }),
+    ).toBe(true);
+
+    // Cross-type kind conflict retains feedback
+    expect(
+      hasPartialImportFailure({
+        imported: 1,
+        invalid_count: 0,
+        conflict_count: 1,
+        failed_files: [],
+      }),
+    ).toBe(true);
+
+    // Zero imported retains feedback
+    expect(hasPartialImportFailure({ imported: 0, invalid_count: 0, failed_files: [] })).toBe(true);
+  });
+
+  it("formats invalid line numbers compactly and wires per-file invalid_lines display in MailView", () => {
+    expect(formatInvalidLineList([])).toBe("");
+    expect(formatInvalidLineList([2, 5, 9])).toBe("2, 5, 9");
+    expect(formatInvalidLineList([1, 2, 3, 4, 5], 3)).toBe("1, 2, 3 … (+2)");
+
+    const viewPath = path.resolve(__dirname, "..", "mail/MailView.tsx");
+    const src = fs.readFileSync(viewPath, "utf8");
+    expect(src).toContain("hasPartialImportFailure(res)");
+    expect(src).toContain("formatInvalidLineList(fr.invalid_lines)");
   });
 });
