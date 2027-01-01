@@ -6,6 +6,7 @@ import {
   Check,
   Copy,
   ExternalLink,
+  FileUp,
   Globe,
   Inbox,
   KeyRound,
@@ -19,6 +20,7 @@ import {
   Tag,
   Trash2,
   Upload,
+  X,
 } from "lucide-react";
 import {
   Button,
@@ -37,7 +39,7 @@ import { PaginationBar } from "@/components/ui/PaginationBar";
 import { useTopbarSlot } from "@/shell/topbarSlot";
 import { Dialog, useConfirm } from "@/components/ui/Dialog";
 import { toast } from "@/stores/toast";
-import { copyText, fmtDay, fmtRelative, fmtTime } from "@/lib/format";
+import { copyText, fmtBytes, fmtDay, fmtRelative, fmtTime } from "@/lib/format";
 import {
   batchDeleteAccounts,
   createDomainAddress,
@@ -318,6 +320,15 @@ export function MailView() {
   const [importKind, setImportKind] = useState("auto");
   const [importMaster, setImportMaster] = useState("");
   const [importing, setImporting] = useState(false);
+  const [importDragOver, setImportDragOver] = useState(false);
+  const [importFileState, setImportFileState] = useState<{
+    names: string[];
+    bytes: number;
+    lines: number;
+    largePayload: string | null;
+    preview: string;
+  } | null>(null);
+  const importFileRef = useRef<HTMLInputElement>(null);
 
   const [masterOpen, setMasterOpen] = useState(false);
   const [masterForm, setMasterForm] = useState({ email: "", app_password: "", imap_host: "imap.mail.me.com", imap_port: 993 });
@@ -503,18 +514,116 @@ export function MailView() {
     }
   }
 
+  const MAX_MAIL_IMPORT_FILE_BYTES = 25 * 1024 * 1024;
+  const LARGE_TEXTAREA_THRESHOLD = 200_000;
+
+  function clearImportFiles() {
+    setImportFileState(null);
+    if (importFileRef.current) importFileRef.current.value = "";
+  }
+
+  function closeImportDialog() {
+    if (importing) return;
+    setImportOpen(false);
+    setImportDragOver(false);
+  }
+
+  async function loadImportFiles(fileList: FileList | File[]) {
+    const files = Array.from(fileList).filter(Boolean);
+    if (!files.length) return;
+    let totalBytes = 0;
+    for (const f of files) totalBytes += f.size;
+    if (totalBytes === 0) {
+      toast(bilingual("所选文件为空", "Selected file is empty"), true);
+      return;
+    }
+    if (totalBytes > MAX_MAIL_IMPORT_FILE_BYTES) {
+      toast(bilingual("单次导入文件总大小不能超过 25 MB", "Total import file size cannot exceed 25 MB"), true);
+      return;
+    }
+    try {
+      const texts = await Promise.all(files.map((f) => f.text().then((s) => s.replace(/^\uFEFF/, ""))));
+      const nonEmpty = texts.map((t) => t.trim()).filter(Boolean);
+      if (!nonEmpty.length) {
+        toast(bilingual("文件内容为空", "File content is empty"), true);
+        return;
+      }
+      let combined = "";
+      if (nonEmpty.length > 1 && nonEmpty.every((t) => t.startsWith("["))) {
+        try {
+          const merged: unknown[] = [];
+          for (const t of nonEmpty) {
+            const parsed = JSON.parse(t);
+            if (!Array.isArray(parsed)) throw new Error("not-array");
+            merged.push(...parsed);
+          }
+          combined = JSON.stringify(merged);
+        } catch {
+          combined = nonEmpty.join("\n");
+        }
+      } else {
+        combined = nonEmpty.join("\n");
+      }
+
+      const lineCount = combined.startsWith("[")
+        ? (() => {
+            try {
+              const arr = JSON.parse(combined);
+              return Array.isArray(arr) ? arr.length : 1;
+            } catch {
+              return combined.split(/\r?\n/).filter((l) => l.trim()).length;
+            }
+          })()
+        : combined.split(/\r?\n/).filter((l) => l.trim() && !l.trim().startsWith("#")).length;
+
+      const names = files.map((f) => f.name);
+      if (combined.length > LARGE_TEXTAREA_THRESHOLD) {
+        const previewLines = combined.split(/\r?\n/).slice(0, 12).join("\n");
+        setImportFileState({
+          names,
+          bytes: totalBytes,
+          lines: lineCount,
+          largePayload: combined,
+          preview: previewLines.slice(0, 1600),
+        });
+        setImportText("");
+      } else {
+        setImportFileState({
+          names,
+          bytes: totalBytes,
+          lines: lineCount,
+          largePayload: null,
+          preview: "",
+        });
+        setImportText(combined);
+      }
+      toast(
+        bilingual(
+          `已载入 ${names.length === 1 ? names[0] : `${names.length} 个文件`}（${lineCount} 条 · ${fmtBytes(totalBytes)}）`,
+          `Loaded ${names.length === 1 ? names[0] : `${names.length} files`} (${lineCount} entries · ${fmtBytes(totalBytes)})`,
+        ),
+      );
+    } catch {
+      toast(bilingual("文件读取失败，请确认是 UTF-8 文本或 JSON 文件", "Failed to read file; expected UTF-8 text or JSON"), true);
+    } finally {
+      if (importFileRef.current) importFileRef.current.value = "";
+    }
+  }
+
   async function doImport() {
-    if (!importText.trim()) {
-      toast(tr("先粘贴要导入的账号"), true);
+    const rawPayload = (importFileState?.largePayload ?? importText).trim();
+    if (!rawPayload) {
+      toast(bilingual("请先选择导入文件或粘贴要导入的账号", "Choose a file or paste accounts to import"), true);
       return;
     }
     setImporting(true);
     try {
-      const res = await importAccounts(importText, importKind, importMaster);
+      const res = await importAccounts(rawPayload, importKind, importMaster);
       const invalid = res.invalid_lines?.length ?? 0;
       toast(tr("已导入 {0} 个账号{1}", res.imported ?? 0, invalid ? tr("，{0} 行无法识别", invalid) : ""));
       setImportOpen(false);
       setImportText("");
+      clearImportFiles();
       setOffset(0);
       await load();
     } catch (err) {
@@ -892,17 +1001,9 @@ export function MailView() {
   const topbarActions = useMemo(
     () => (
       <>
-        <Button size="sm" onClick={() => setImportOpen(true)} aria-label={tr("导入账号")} title={tr("导入账号")}>
+        <Button size="sm" variant="primary" onClick={() => setImportOpen(true)} aria-label={tr("导入账号")} title={tr("导入账号")}>
           <Upload size={13} strokeWidth={1.7} />
           <span className="max-sm:hidden">{tr("导入账号")}</span>
-        </Button>
-        <Button size="sm" onClick={openNewDomainProvider} aria-label={tr("添加域名邮箱")} title={tr("添加域名邮箱")}>
-          <Globe size={13} strokeWidth={1.7} />
-          <span className="max-md:hidden">{tr("添加域名邮箱")}</span>
-        </Button>
-        <Button size="sm" onClick={() => setMasterOpen(true)} aria-label={tr("iCloud 主账号")} title={tr("iCloud 主账号")}>
-          <Server size={13} strokeWidth={1.7} />
-          <span className="max-md:hidden">{tr("iCloud 主账号")}</span>
         </Button>
         <Button size="sm" onClick={() => void loadRef.current()} disabled={loading} aria-label={tr("刷新")} title={tr("刷新")}>
           <RefreshCw size={13} strokeWidth={1.7} className={loading ? "animate-spin" : undefined} />
@@ -910,7 +1011,7 @@ export function MailView() {
         </Button>
       </>
     ),
-    [openNewDomainProvider, loading, localeKey]
+    [loading, localeKey]
   );
   const topbarSlot = useMemo(() => ({ actions: topbarActions }), [topbarActions]);
   useTopbarSlot(topbarSlot);
@@ -1221,7 +1322,15 @@ export function MailView() {
         {tab === "domain" && (
           <Panel
             title={tr("Cloudflare 域名邮箱服务（cloudflare_temp_email）")}
-            extra={tr("{0} 个", domainProviders.length)}
+            extra={
+              <span className="inline-flex items-center gap-2">
+                <span>{tr("{0} 个", domainProviders.length)}</span>
+                <Button size="sm" variant="primary" onClick={openNewDomainProvider}>
+                  <Plus size={12} strokeWidth={1.8} />
+                  {tr("添加域名邮箱")}
+                </Button>
+              </span>
+            }
           >
             {domainProviders.length ? (
               <div className="flex flex-col divide-y divide-line">
@@ -1337,7 +1446,18 @@ export function MailView() {
         {tab === "icloud" && (
           <div className="flex flex-col gap-2.5">
             <div className="grid items-start gap-2.5 lg:grid-cols-2">
-              <Panel title={tr("iCloud 主账号")} extra={tr("{0} 个", masters.length)}>
+              <Panel
+                title={tr("iCloud 主账号")}
+                extra={
+                  <span className="inline-flex items-center gap-2">
+                    <span>{tr("{0} 个", masters.length)}</span>
+                    <Button size="sm" variant="primary" onClick={() => setMasterOpen(true)}>
+                      <Plus size={12} strokeWidth={1.8} />
+                      {tr("添加主账号")}
+                    </Button>
+                  </span>
+                }
+              >
                 {masters.length ? (
                   masters.map((m) => (
                     <div key={m.email} className="flex items-center gap-2 border-b border-line py-1.5 last:border-0">
@@ -1615,36 +1735,136 @@ export function MailView() {
       {/* 导入账号弹窗 */}
       <Dialog
         open={importOpen}
-        onClose={() => setImportOpen(false)}
+        onClose={closeImportDialog}
         title={tr("导入邮箱账号")}
         description={tr(
           "每行一条。支持 Microsoft 4/3 段、iCloud Pickup/IMAP、域名邮箱 JWT（邮箱----https://Worker地址----JWT[----站点密码]），以及 Maildesk JSON 数组。"
         )}
-        width={540}
+        width={560}
         footer={
           <>
-            <Button size="sm" onClick={() => setImportOpen(false)}>
+            <Button size="sm" onClick={closeImportDialog} disabled={importing}>
               {tr("取消")}
             </Button>
-            <Button size="sm" variant="primary" onClick={() => void doImport()} disabled={importing}>
+            <Button
+              size="sm"
+              variant="primary"
+              onClick={() => void doImport()}
+              disabled={importing || (!importText.trim() && !importFileState?.largePayload)}
+            >
               {importing ? tr("导入中…") : tr("开始导入")}
             </Button>
           </>
         }
       >
-        <div className="mt-3 flex flex-col gap-2">
-          <Textarea
-            rows={8}
-            value={importText}
-            onChange={(e) => setImportText(e.target.value)}
-            placeholder={
-              "email----password----client_id----refresh_token\n" +
-              "alias@icloud.com----https://.../api/pickup/<64hex>\n" +
-              "user@example.com----https://mail-api.example.com----eyJhbGci..."
+        <div
+          className="mt-3 flex flex-col gap-2.5"
+          onDragOver={(e) => {
+            e.preventDefault();
+            if (!importDragOver) setImportDragOver(true);
+          }}
+          onDragLeave={(e) => {
+            if (e.currentTarget.contains(e.relatedTarget as Node | null)) return;
+            setImportDragOver(false);
+          }}
+          onDrop={(e) => {
+            e.preventDefault();
+            setImportDragOver(false);
+            if (e.dataTransfer?.files?.length) {
+              void loadImportFiles(e.dataTransfer.files);
             }
-            className="font-mono text-[10.5px]"
-            aria-label={tr("导入内容")}
+          }}
+        >
+          <input
+            ref={importFileRef}
+            type="file"
+            multiple
+            accept=".txt,.json,.csv,.tsv,.log,text/plain,application/json,text/csv"
+            className="hidden"
+            onChange={(e) => {
+              if (e.target.files?.length) {
+                void loadImportFiles(e.target.files);
+              }
+            }}
           />
+          <div
+            className={`flex flex-wrap items-center justify-between gap-2 rounded-[9px] border border-dashed px-3 py-2.5 transition-colors ${
+              importDragOver
+                ? "border-[var(--jh-brand)] bg-[var(--jh-brand-soft)]"
+                : "border-[var(--jh-line-strong)] bg-[var(--jh-sidebar)]/60 hover:border-[var(--jh-brand-line)]"
+            }`}
+          >
+            <div className="flex min-w-0 flex-1 items-center gap-2">
+              <FileUp size={15} strokeWidth={1.7} className="shrink-0 text-[var(--jh-brand)]" />
+              <div className="min-w-0 flex-1">
+                <div className="truncate text-[11.5px] font-medium text-tx">
+                  {importFileState
+                    ? importFileState.names.length === 1
+                      ? importFileState.names[0]
+                      : bilingual(`已选择 ${importFileState.names.length} 个文件`, `${importFileState.names.length} files selected`)
+                    : bilingual("从本地文件导入（支持 .txt / .json / .csv）", "Import from local file (.txt / .json / .csv)")}
+                </div>
+                <div className="truncate text-[10px] text-tx3">
+                  {importFileState
+                    ? bilingual(
+                        `${importFileState.lines} 条记录 · ${fmtBytes(importFileState.bytes)}${importFileState.largePayload ? " · 大文件直传模式" : ""}`,
+                        `${importFileState.lines} entries · ${fmtBytes(importFileState.bytes)}${importFileState.largePayload ? " · Large file direct mode" : ""}`,
+                      )
+                    : bilingual("点击选择文件，或直接将文件拖拽到此窗口中", "Click to pick file(s) or drag and drop onto this dialog")}
+                </div>
+              </div>
+            </div>
+            <div className="flex shrink-0 items-center gap-1.5">
+              {importFileState && (
+                <IconButton
+                  size="sm"
+                  label={bilingual("清除已选文件", "Clear selected file")}
+                  onClick={() => {
+                    if (importFileState.largePayload) setImportText("");
+                    clearImportFiles();
+                  }}
+                >
+                  <X size={13} strokeWidth={1.8} />
+                </IconButton>
+              )}
+              <Button
+                size="sm"
+                onClick={() => importFileRef.current?.click()}
+                disabled={importing}
+              >
+                <Upload size={12} strokeWidth={1.7} />
+                {bilingual("选择文件", "Choose file")}
+              </Button>
+            </div>
+          </div>
+
+          {importFileState?.largePayload ? (
+            <div className="flex flex-col gap-1.5 rounded-[8px] border border-[var(--jh-line)] bg-[var(--jh-canvas)] p-2.5">
+              <div className="flex items-center justify-between text-[10px] text-tx3">
+                <span>{bilingual("文件前 12 行预览（大文件模式，点击「开始导入」将上传全部内容）", "First 12 lines preview (full file will be uploaded on import)")}</span>
+                <span className="font-mono tabular-nums">{importFileState.lines}</span>
+              </div>
+              <pre className="max-h-40 overflow-auto whitespace-pre-wrap break-all font-mono text-[10.5px] leading-relaxed text-tx2">
+                {importFileState.preview}
+              </pre>
+            </div>
+          ) : (
+            <Textarea
+              rows={8}
+              value={importText}
+              onChange={(e) => {
+                setImportText(e.target.value);
+                if (importFileState && !e.target.value.trim()) clearImportFiles();
+              }}
+              placeholder={
+                "email----password----client_id----refresh_token\n" +
+                "alias@icloud.com----https://.../api/pickup/<64hex>\n" +
+                "user@example.com----https://mail-api.example.com----eyJhbGci..."
+              }
+              className="font-mono text-[10.5px]"
+              aria-label={tr("导入内容")}
+            />
+          )}
           <div className="flex flex-wrap items-center gap-2">
             <span className="text-[10px] text-tx3">{tr("默认类型")}</span>
             <Segment

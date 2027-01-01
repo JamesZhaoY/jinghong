@@ -106,7 +106,8 @@ class MailMixin:
         - iCloud Standalone IMAP: `alias@icloud.com----master@icloud.com----app_password` or `master@icloud.com----app_password`
         - iCloud Alias bound to saved master: `alias@icloud.com` (with `icloud_master_email` selected)
         """
-        stripped = (raw_text or "").strip()
+        cleaned_raw = (raw_text or "").lstrip("\ufeff")
+        stripped = cleaned_raw.strip()
         if stripped.startswith("["):
             try:
                 parsed = json.loads(stripped)
@@ -128,7 +129,7 @@ class MailMixin:
             cred_items: list[tuple[str, dict[str, Any]]] = []
             db_rows: list[tuple[str, str, str, str, str, int, float]] = []
 
-            for idx, raw_line in enumerate((raw_text or "").splitlines(), start=1):
+            for idx, raw_line in enumerate(cleaned_raw.splitlines(), start=1):
                 line = raw_line.strip()
                 if not line or line.startswith("#"):
                     continue
