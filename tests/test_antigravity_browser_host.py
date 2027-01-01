@@ -430,6 +430,33 @@ def test_operator_browser_routes_url_validation_taint_and_takeover_api(tmp_path:
             assert r_st2.status_code == 200
             assert rpc_calls[-1][3]["chromeless"] is False
 
+            # /api/browser/start forwards humanize: explicit request wins, omitted -> no key
+            # (sandbox keeps its session default), so a stale value is never silently reused.
+            r_hz_off = client.post(
+                "/api/browser/start",
+                json={"session_id": "run_nav::default", "use_proxy": False, "humanize": "off"},
+            )
+            assert r_hz_off.status_code == 200
+            assert rpc_calls[-1][3]["humanize"] == "off"
+
+            r_hz_strict = client.post(
+                "/api/browser/start",
+                json={"session_id": "run_nav::default", "use_proxy": False, "humanize": "strict"},
+            )
+            assert r_hz_strict.status_code == 200
+            assert rpc_calls[-1][3]["humanize"] == "strict"
+
+            r_hz_none = client.post("/api/browser/start", json={"session_id": "run_nav::default", "use_proxy": False})
+            assert r_hz_none.status_code == 200
+            assert "humanize" not in rpc_calls[-1][3]
+
+            # Invalid enum is rejected by pydantic instead of being silently dropped
+            r_hz_bad = client.post(
+                "/api/browser/start",
+                json={"session_id": "run_nav::default", "use_proxy": False, "humanize": "turbo"},
+            )
+            assert r_hz_bad.status_code == 422
+
             # GET /api/browser/tabs
             r_tabs = client.get("/api/browser/tabs", params={"session_id": "run_nav::default"})
             assert r_tabs.status_code == 200

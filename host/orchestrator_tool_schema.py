@@ -190,6 +190,11 @@ def get_workbench_tools_schema() -> list[dict[str, Any]]:
                     "use_active_proxy": {"type": "boolean", "description": "Bind to active proxy slot (default true)."},
                     "block_heavy_media": {"type": "boolean", "description": "Block heavy media/fonts/analytics."},
                     "block_trackers": {"type": "boolean", "description": "Block 3rd-party trackers/ads & autoplay (default true)."},
+                    "humanize": {
+                        "type": "string",
+                        "enum": ["off", "balanced", "strict"],
+                        "description": "Input humanization: 'balanced' (default) curved paths + varied timing; strict slower; off fast.",
+                    },
                     "capture_id": {"type": "string", "description": "Sub-folder under `/sandbox/artifacts/run_<id>/`."},
                     "reset": {"type": "boolean", "description": "Force fresh browser process (default false)."},
                     "initial_url": {"type": "string", "description": "Navigate immediately and return live snapshot."},

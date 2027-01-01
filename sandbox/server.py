@@ -35,6 +35,7 @@ from .code_runner import (
     source_exec_manager,
 )
 from .desktop import configure_browser_desktop
+from .human_input import normalize_humanize_level
 from .log_utils import log_exception
 from .path_guard import (
     SANDBOX_ROOT,
@@ -516,6 +517,7 @@ class BrowserStartRequest(BaseModel):
     fingerprint: dict[str, Any] = Field(default_factory=dict)
     chromeless: bool | None = None
     browser_engine: str = ""
+    humanize: Literal["off", "balanced", "strict", ""] = ""
 
 
 class BrowserNetworkSearchRequest(BaseModel):
@@ -602,6 +604,9 @@ class BrowserCaptchaDriverRequest(BaseModel):
     action: str = "probe"  # probe | apply | read_commands
     commands: list[dict[str, Any]] = Field(default_factory=list)
     level: int = 1
+    # Pointer humanization for captcha clicks. `level` above is the challenge round
+    # (screenshot numbering), NOT the humanization level. None = session default.
+    humanize: Literal["off", "balanced", "strict", ""] = ""
     allow_token_injection: bool = False
     include_shot: bool = True
     force_shot: bool = False
@@ -610,6 +615,7 @@ class BrowserCaptchaDriverRequest(BaseModel):
 class CaptchaProbeRequest(BaseModel):
     session_id: str = ""
     level: int = 1
+    humanize: Literal["off", "balanced", "strict", ""] = ""
     include_shot: bool = True
     force_shot: bool = False
 
@@ -618,6 +624,7 @@ class CaptchaApplyRequest(BaseModel):
     session_id: str = ""
     commands: list[dict[str, Any]] = Field(default_factory=list)
     level: int = 1
+    humanize: Literal["off", "balanced", "strict", ""] = ""
     allow_token_injection: bool = False
     include_shot: bool = True
     force_shot: bool = False
@@ -1218,6 +1225,7 @@ async def browser_start(req: BrowserStartRequest) -> dict[str, Any]:
                 camou_config=req.camou_config or None,
                 fingerprint=req.fingerprint or None,
                 chromeless=req.chromeless,
+                humanize=req.humanize or None,
             ),
             run_id=task_id,
             browser_id=eff_browser,
@@ -1588,6 +1596,7 @@ async def _dispatch_captcha_driver(
     action: str,
     commands: list[dict[str, Any]] | None = None,
     level: int = 1,
+    humanize: str = "",
     allow_token_injection: bool = False,
     include_shot: bool = True,
     force_shot: bool = False,
@@ -1595,6 +1604,14 @@ async def _dispatch_captcha_driver(
     sid = normalize_session_key(session_id)
     run_id, _ = parse_session_key(sid)
     clean_action = (action or "probe").strip().lower()
+    # Explicit request wins; otherwise the captcha driver inherits the live session's
+    # humanization level (so a session launched with humanize="off" stays off here).
+    explicit_hlevel: int | None = None
+    raw_humanize = str(humanize or "").strip().lower()
+    if raw_humanize:
+        if raw_humanize not in ("off", "balanced", "strict"):
+            raise HTTPException(status_code=422, detail="humanize 必须是 off / balanced / strict")
+        explicit_hlevel = normalize_humanize_level(raw_humanize, default=1)
     try:
         if clean_action == "read_commands":
             cmds = await captcha_frame_driver.read_commands(sid)
@@ -1605,6 +1622,9 @@ async def _dispatch_captcha_driver(
         async def _run_locked(mgr: Any) -> dict[str, Any]:
             async with mgr._op_lock:
                 page = await mgr._require_page()
+                hlevel = explicit_hlevel
+                if hlevel is None:
+                    hlevel = normalize_humanize_level(getattr(mgr, "_humanize_level", 1), default=1)
                 if clean_action == "probe":
                     return await captcha_frame_driver.probe(
                         page,
@@ -1619,6 +1639,7 @@ async def _dispatch_captcha_driver(
                     sid,
                     resolved_cmds,
                     level=max(1, level),
+                    humanize=hlevel,
                     internal_token_injection=bool(allow_token_injection),
                     include_shot=bool(include_shot),
                     force_shot=bool(force_shot),
@@ -1646,6 +1667,7 @@ async def browser_captcha_driver(req: BrowserCaptchaDriverRequest) -> dict[str, 
         action=req.action,
         commands=req.commands,
         level=req.level,
+        humanize=req.humanize,
         allow_token_injection=req.allow_token_injection,
         include_shot=req.include_shot,
         force_shot=req.force_shot,
@@ -1658,6 +1680,7 @@ async def captcha_probe(req: CaptchaProbeRequest) -> dict[str, Any]:
         session_id=req.session_id,
         action="probe",
         level=req.level,
+        humanize=req.humanize,
         include_shot=req.include_shot,
         force_shot=req.force_shot,
     )
@@ -1670,6 +1693,7 @@ async def captcha_apply(req: CaptchaApplyRequest) -> dict[str, Any]:
         action="apply",
         commands=req.commands,
         level=req.level,
+        humanize=req.humanize,
         allow_token_injection=req.allow_token_injection,
         include_shot=req.include_shot,
         force_shot=req.force_shot,

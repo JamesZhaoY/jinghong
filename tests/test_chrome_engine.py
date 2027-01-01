@@ -920,6 +920,28 @@ async def test_chrome_start_launch_kwargs_reuse_and_close_teardown(
     assert st3["reused"] is False
     assert len(launch_calls) == 2
 
+    # 3b. humanize: Chrome start accepts the kwarg; same level reuses, a different
+    # level must restart instead of silently keeping the old pointer profile.
+    launches_before = len(launch_calls)
+    st_same = await mgr.start_or_reset_session(
+        geo_profile={"ip": "1.2.3.4", "locale": "de-DE", "timezone": "Europe/Berlin"},
+        chromeless=None,
+        humanize="balanced",
+    )
+    assert st_same["reused"] is True
+    assert len(launch_calls) == launches_before
+    assert mgr._humanize_level == 1
+    assert mgr._current_config["humanize"] == 1
+    st_off = await mgr.start_or_reset_session(
+        geo_profile={"ip": "1.2.3.4", "locale": "de-DE", "timezone": "Europe/Berlin"},
+        chromeless=None,
+        humanize="off",
+    )
+    assert st_off["reused"] is False
+    assert len(launch_calls) == launches_before + 1
+    assert mgr._humanize_level == 0
+    assert mgr._current_config["humanize"] == 0
+
     # 4. Close cancels in-flight CDP tasks, clears pending acks, and detaches browser/page CDP sessions
     stuck = mgr._schedule_cdp_task(asyncio.sleep(30))
     pending_ack = asyncio.get_running_loop().create_future()

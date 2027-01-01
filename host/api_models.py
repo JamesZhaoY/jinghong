@@ -366,6 +366,7 @@ class BrowserStartPayload(BaseModel):
     firefox_user_prefs: dict[str, Any] = Field(default_factory=dict)
     camou_config: dict[str, Any] = Field(default_factory=dict)
     fingerprint: dict[str, Any] = Field(default_factory=dict)
+    humanize: Literal["off", "balanced", "strict"] | None = None
 
 class BrowserProfileUpsertPayload(BaseModel):
     id: str = ""

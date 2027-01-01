@@ -18,6 +18,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import json
+import random
 import re
 import time
 from pathlib import Path
@@ -27,7 +28,17 @@ from urllib.parse import parse_qs, urlsplit
 from playwright.async_api import Locator, Page
 
 from .camoucat_driver import _CLEAR_OVERLAY_JS, _jpeg_size
+from .human_input import (
+    HumanizeProfile,
+    human_click,
+    human_move,
+    human_press_key,
+    human_type,
+    humanize_profile,
+)
 from .path_guard import parse_session_key, resolve_output_path
+
+DEFAULT_HUMANIZE_LEVEL: int = 1
 
 ANCHOR_SELECTOR = "iframe[src*='recaptcha/api2/anchor']"
 BFRAME_SELECTOR = "iframe[src*='recaptcha/api2/bframe']"
@@ -806,14 +817,51 @@ def _validate(commands: list[dict[str, Any]], *, allow_token_injection: bool = F
     return clean
 
 
-async def _click_tile(page: Page, index: int) -> None:
+async def _click_tile(page: Page, index: int, *, level: int | None = None) -> None:
     bframe = await _frame_locator(page, BFRAME_SELECTOR)
     if bframe is None:
         raise CaptchaDriverError("当前页面没有可操作的 reCAPTCHA 挑战 iframe")
     locator = bframe.locator(".rc-imageselect-tile").nth(index)
     if not await locator.count():
         raise CaptchaDriverError(f"图块 {index} 不存在")
-    await locator.click(timeout=4000)
+    await _human_click_locator(page, locator, timeout=4000, level=level)
+
+
+def _human_profile(level: int | None = None) -> tuple[HumanizeProfile, random.Random] | None:
+    profile = humanize_profile(DEFAULT_HUMANIZE_LEVEL if level is None else level)
+    return (profile, random.Random()) if profile else None
+
+
+async def _human_click_locator(page: Page, locator: Any, *, timeout: int = 4000, level: int | None = None) -> None:
+    """Click ``locator`` via a curved pointer path; fall back to a plain click if no box is available."""
+    human = _human_profile(level)
+    box = None
+    if human is not None:
+        try:
+            box = await locator.bounding_box(timeout=timeout)
+        except Exception:
+            box = None
+    if box:
+        await human_click(page, box, profile=human[0], rng=human[1])
+        return
+    await locator.click(timeout=timeout)
+
+
+async def _human_click_frame_point(page: Page, box: dict[str, Any], x: float, y: float, *, level: int | None = None) -> None:
+    """Click an iframe-relative point via a curved pointer path (fallback: direct click)."""
+    human = _human_profile(level)
+    mouse = getattr(page, "mouse", None)
+    if human is None or not all(hasattr(mouse, m) for m in ("move", "down", "up")):
+        await page.mouse.click(box["x"] + x, box["y"] + y)
+        return
+    target = (box["x"] + x, box["y"] + y)
+    await human_move(page, None, target, profile=human[0], rng=human[1])
+    profile, rng = human
+    await asyncio.sleep(rng.uniform(profile.dwell_min_ms, profile.dwell_max_ms) / 1000.0)
+    await page.mouse.down()
+    await asyncio.sleep(rng.uniform(profile.press_min_ms, profile.press_max_ms) / 1000.0)
+    await page.mouse.up()
+    await asyncio.sleep(rng.uniform(profile.after_click_min_ms, profile.after_click_max_ms) / 1000.0)
 
 
 _POINT_FRAME_SELECTORS = (
@@ -824,7 +872,7 @@ _POINT_FRAME_SELECTORS = (
 )
 
 
-async def _click_point(page: Page, x: float, y: float) -> None:
+async def _click_point(page: Page, x: float, y: float, *, level: int | None = None) -> None:
     """Coordinate click strictly inside a known verification iframe/widget box."""
     for selector in _POINT_FRAME_SELECTORS:
         handle = await _frame_handle(page, selector)
@@ -835,7 +883,7 @@ async def _click_point(page: Page, x: float, y: float) -> None:
             continue
         if not (0 <= x <= box["width"] and 0 <= y <= box["height"]):
             raise CaptchaDriverError(f"坐标超出验证 iframe 范围（尺寸 {round(box['width'])}x{round(box['height'])}）")
-        await page.mouse.click(box["x"] + x, box["y"] + y)
+        await _human_click_frame_point(page, box, x, y, level=level)
         return
     # Managed-challenge / non-iframe Turnstile overlay: allow clicking near the top-left
     # widget area only when a Turnstile container or token input is present on the page.
@@ -844,14 +892,16 @@ async def _click_point(page: Page, x: float, y: float) -> None:
         if await widget.count():
             box = await widget.bounding_box()
             if box and 0 <= x <= box["width"] and 0 <= y <= box["height"]:
-                await page.mouse.click(box["x"] + x, box["y"] + y)
+                await _human_click_frame_point(page, box, x, y, level=level)
                 return
     except Exception:
         pass
     raise CaptchaDriverError("页面上没有可定位的验证控件，拒绝在未知位置坐标点击")
 
 
-async def _click_widget(page: Page, selectors: tuple[str, ...], *, position: dict[str, int] | None = None) -> None:
+async def _click_widget(
+    page: Page, selectors: tuple[str, ...], *, position: dict[str, int] | None = None, level: int | None = None
+) -> None:
     handle = None
     for sel in selectors:
         handle = await _frame_handle(page, sel)
@@ -864,10 +914,15 @@ async def _click_widget(page: Page, selectors: tuple[str, ...], *, position: dic
         pos_x = min(28, max(1, (box or {}).get("width", 30) - 4))
         pos_y = min(32, max(1, (box or {}).get("height", 65) / 2))
         position = {"x": int(pos_x), "y": int(pos_y)}
+    if box:
+        await _human_click_frame_point(page, box, float(position["x"]), float(position["y"]), level=level)
+        return
     await handle.click(position=position, timeout=4000)
 
 
-async def _click_in_frame(page: Page, selector: str, *, frame_selector: str, text: str = "") -> bool:
+async def _click_in_frame(
+    page: Page, selector: str, *, frame_selector: str, text: str = "", level: int | None = None
+) -> bool:
     frame = await _frame_locator(page, frame_selector)
     if frame is None:
         return False
@@ -875,7 +930,7 @@ async def _click_in_frame(page: Page, selector: str, *, frame_selector: str, tex
     try:
         if not await target.count():
             return False
-        await target.click(timeout=4000)
+        await _human_click_locator(page, target, timeout=4000, level=level)
         return True
     except Exception:
         return False
@@ -1120,6 +1175,7 @@ async def apply(
     commands: list[dict[str, Any]],
     *,
     level: int = 1,
+    humanize: int | None = None,
     internal_token_injection: bool = False,
     include_shot: bool = True,
     force_shot: bool = False,
@@ -1128,27 +1184,34 @@ async def apply(
     directory = _session_dir(session_id)
     executed: list[dict[str, Any]] = []
     prev_action = ""
+    hlevel = DEFAULT_HUMANIZE_LEVEL if humanize is None else int(humanize)
     for cmd in _validate(commands, allow_token_injection=internal_token_injection):
         action = cmd["action"]
         try:
             if action == "click_tile":
-                await _click_tile(page, int(cmd["index"]))
+                await _click_tile(page, int(cmd["index"]), level=hlevel)
             elif action == "click_point":
-                await _click_point(page, float(cmd["x"]), float(cmd["y"]))
+                await _click_point(page, float(cmd["x"]), float(cmd["y"]), level=hlevel)
             elif action == "click_anchor":
-                await _click_widget(page, (ANCHOR_SELECTOR,))
+                await _click_widget(page, (ANCHOR_SELECTOR,), level=hlevel)
             elif action == "click_turnstile":
-                await _click_widget(page, (TURNSTILE_SELECTOR,))
+                await _click_widget(page, (TURNSTILE_SELECTOR,), level=hlevel)
             elif action == "click_hcaptcha":
-                await _click_widget(page, (HCAPTCHA_SELECTOR,))
+                await _click_widget(page, (HCAPTCHA_SELECTOR,), level=hlevel)
             elif action == "click_submit":
-                if not await _click_in_frame(page, "#recaptcha-verify-button", frame_selector=BFRAME_SELECTOR):
+                if not await _click_in_frame(
+                    page, "#recaptcha-verify-button", frame_selector=BFRAME_SELECTOR, level=hlevel
+                ):
                     raise CaptchaDriverError("找不到挑战的提交按钮")
             elif action == "click_reload":
-                if not await _click_in_frame(page, "#recaptcha-reload-button", frame_selector=BFRAME_SELECTOR):
+                if not await _click_in_frame(
+                    page, "#recaptcha-reload-button", frame_selector=BFRAME_SELECTOR, level=hlevel
+                ):
                     raise CaptchaDriverError("找不到重新加载按钮")
             elif action == "click_audio":
-                if not await _click_in_frame(page, "#recaptcha-audio-button", frame_selector=BFRAME_SELECTOR):
+                if not await _click_in_frame(
+                    page, "#recaptcha-audio-button", frame_selector=BFRAME_SELECTOR, level=hlevel
+                ):
                     raise CaptchaDriverError("该挑战没有语音验证入口")
             elif action == "type_text":
                 frame = await _frame_locator(page, BFRAME_SELECTOR)
@@ -1157,9 +1220,21 @@ async def apply(
                 target = frame.locator("#audio-response, input[type='text']").first
                 if not await target.count():
                     raise CaptchaDriverError("挑战 iframe 内没有文本输入框")
-                await target.fill(cmd["text"], timeout=4000)
+                type_human = _human_profile(hlevel)
+                if type_human is not None:
+                    # Preserve fill()'s overwrite semantics: clear first, then type char-by-char
+                    # so the keystroke timing stays human without appending to stale content.
+                    await target.fill("", timeout=4000)
+                    await target.click(timeout=4000)
+                    await human_type(target, str(cmd["text"]), profile=type_human[0], rng=type_human[1])
+                else:
+                    await target.fill(str(cmd["text"]), timeout=4000)
             elif action == "press_key":
-                await page.keyboard.press(cmd["key"])
+                key_human = _human_profile(hlevel)
+                if key_human is not None:
+                    await human_press_key(page, str(cmd["key"]), profile=key_human[0], rng=key_human[1])
+                else:
+                    await page.keyboard.press(cmd["key"])
             elif action == "wait":
                 await _smart_wait(page, int(cmd["ms"]), prev_action=prev_action)
                 executed.append({"action": action, "ok": True})

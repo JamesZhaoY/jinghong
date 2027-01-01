@@ -45,6 +45,7 @@ from .camoucat_driver import (
     _query_display_workarea,
     _snap_browser_window_to_display,
     normalize_browser_launch_overrides,
+    normalize_humanize_level,
     normalize_session_id,
     normalize_browser_subdir,
     normalize_session_key,
@@ -1439,8 +1440,10 @@ class ChromeManager(CamoucatManager):
         camou_config: dict[str, Any] | None = None,
         fingerprint: dict[str, Any] | None = None,
         chromeless: bool | None = None,
+        humanize: Any = None,
         _reuse_any_running: bool = False,
     ) -> dict[str, Any]:
+        self._humanize_level = normalize_humanize_level(humanize, default=self._humanize_level)
         clean_camou = dict(camou_config or {})
         ua_only_camou = (
             {"navigator.userAgent": str(clean_camou["navigator.userAgent"]).strip()}
@@ -1471,6 +1474,9 @@ class ChromeManager(CamoucatManager):
                 )
                 os_compatible = (not want_os) or (want_os == str(cur_cfg.get("os") or ""))
                 chromeless_compatible = chromeless is None or bool(chromeless) == bool(cur_cfg.get("chromeless", True))
+                humanize_compatible = humanize is None or normalize_humanize_level(humanize) == int(
+                    cur_cfg.get("humanize", 1)
+                )
                 cur_locale = str(cur_cfg.get("locale") or "").strip()
                 config_compatible = _reuse_any_running or (
                     overrides_compatible
@@ -1480,6 +1486,7 @@ class ChromeManager(CamoucatManager):
                     and (not want_locale or want_locale.lower() == cur_locale.lower())
                     and (not want_tz or want_tz == str(cur_cfg.get("timezone_id") or "").strip())
                     and chromeless_compatible
+                    and humanize_compatible
                     and ((not clean_prof_id and not storage_state) or (bool(clean_prof_id) and clean_prof_id == str(cur_cfg.get("profile_id") or "")))
                 )
                 if config_compatible:
@@ -1872,6 +1879,7 @@ class ChromeManager(CamoucatManager):
                 "fingerprint_status": fp_diag["fingerprint_status"],
                 "mismatch_fields": fp_diag["mismatch_fields"],
                 "fingerprint_diagnostics": fp_diag,
+                "humanize": self._humanize_level,
             }
             if granted_geo_origins:
                 self._current_config["geolocation_origins"] = granted_geo_origins

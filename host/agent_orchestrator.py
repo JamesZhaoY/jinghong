@@ -7944,6 +7944,22 @@ class AgentOrchestrator(BrowserPreviewMixin, CaptchaMixin, SubagentMixin, Watchd
                 merged_fp["os"] = eff_chrome_os
             if merged_fp:
                 start_body["fingerprint"] = merged_fp
+            humanize_val = args.get("humanize")
+            if humanize_val is None:
+                merged_humanize = merged_fp.get("humanize") if isinstance(merged_fp, dict) else None
+                if isinstance(merged_humanize, str) and merged_humanize.strip().lower() in ("off", "balanced", "strict"):
+                    humanize_val = merged_humanize.strip().lower()
+                elif isinstance(merged_humanize, bool):
+                    humanize_val = "balanced" if merged_humanize else "off"
+                else:
+                    humanize_val = str(settings.get("humanize_default") or "").strip().lower() or None
+            # Never forward an unrecognised value: the sandbox validates the enum strictly.
+            if isinstance(humanize_val, str):
+                humanize_val = humanize_val.strip().lower()
+                if humanize_val not in ("off", "balanced", "strict"):
+                    humanize_val = None
+            if humanize_val is not None:
+                start_body["humanize"] = humanize_val
             initial_url = str(args.get("initial_url") or "").strip()
             open_label = "正在打开页面" if initial_url else "正在启动浏览器"
             self._emit_browser_action(run, bid, "browser_open_session", open_label, active=True, url=initial_url)

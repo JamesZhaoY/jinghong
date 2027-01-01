@@ -434,6 +434,21 @@ def build_agent_sandbox_router(ctx: AppContext) -> APIRouter:
                 merged_fp["os"] = eff_chrome_os if eff_chrome_os in ("windows", "linux", "macos") else "windows"
             if merged_fp:
                 start_body["fingerprint"] = merged_fp
+            # Explicit request > browser profile fingerprint.humanize > system default.
+            # Profile-pinned values may be bool/str, so normalise before comparing.
+            eff_humanize = payload.humanize
+            if eff_humanize is None:
+                prof_humanize = merged_fp.get("humanize")
+                if isinstance(prof_humanize, str) and prof_humanize.strip().lower() in ("off", "balanced", "strict"):
+                    eff_humanize = prof_humanize.strip().lower()
+                elif isinstance(prof_humanize, bool):
+                    eff_humanize = "balanced" if prof_humanize else "off"
+                else:
+                    eff_humanize = str(sys_settings.get("humanize_default") or "").strip().lower() or None
+                    if eff_humanize not in ("off", "balanced", "strict"):
+                        eff_humanize = None
+            if eff_humanize is not None:
+                start_body["humanize"] = eff_humanize
             res = await docker_mgr.sandbox_rpc(
                 "POST",
                 "browser/start",
