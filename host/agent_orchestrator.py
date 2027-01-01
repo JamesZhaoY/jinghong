@@ -347,6 +347,17 @@ def _subagent_evidence_id_visible(run: ActiveRunState, evidence_id: str) -> bool
     return False
 
 
+class RunDeletedError(KeyError):
+    """Raised when an existing conversation was deleted before or while waiting to resume (HTTP 404)."""
+
+    def __str__(self) -> str:
+        return str(self.args[0]) if self.args else "会话不存在或已被删除"
+
+
+class RunLifecycleConflictError(RuntimeError):
+    """Raised when a conversation is concurrently being deleted or undergoing conflicting lifecycle change (HTTP 409)."""
+
+
 class AgentOrchestrator(BrowserPreviewMixin, CaptchaMixin, SubagentMixin, WatchdogContextMixin):
     """Drives multi-step AI workflows across Camoucat, Multi-Protocol Proxy Pool, Built-in Mailboxes, REA, and Sandbox."""
 
@@ -384,6 +395,7 @@ class AgentOrchestrator(BrowserPreviewMixin, CaptchaMixin, SubagentMixin, Watchd
         self._browser_close_gen: dict[tuple[str, str], int] = {}
         self._browser_open_gen: dict[tuple[str, str], int] = {}
         self._run_delete_gen: dict[str, int] = {}
+        self._deleting_run_ids: set[str] = set()
         self._browser_clear_all_gen: int = 0
         self._browser_taint_gen: dict[tuple[str, str], int] = {}
         self._browser_preview_inflight: dict[tuple[str, str], int] = {}
@@ -2772,42 +2784,20 @@ class AgentOrchestrator(BrowserPreviewMixin, CaptchaMixin, SubagentMixin, Watchd
         effective_prompt = raw_prompt or "请查看并分析我上传的附件。"
 
         raw_run_id = (run_id or "").strip()
-        prior = self.active_runs.get(raw_run_id)
-        stored = self.store.get_agent_run(raw_run_id) if raw_run_id and not prior else None
-        prior_usage = prior.usage_totals if prior else (stored or {}).get("usage") or {}
-        previous = prior_usage.get("task_policy") if isinstance(prior_usage, dict) else None
-        options, skill = resolve_options(self.store, task_options or TaskOptions(), previous or {}, reference_targets)
-        try:
-            max_concurrent = int(os.environ.get("JINGHONG_MAX_CONCURRENT_RUNS", "8") or "8")
-        except ValueError:
-            max_concurrent = 8
-        if max_concurrent > 0:
-            live_count = sum(
-                1
-                for r_id, r_obj in self.active_runs.items()
-                if r_id != raw_run_id and r_obj.task is not None and not r_obj.task.done()
-            )
-            if live_count >= max_concurrent:
-                raise RuntimeError(f"当前并行运行任务已达上限（{max_concurrent} 个），请等待部分任务完成或停止后再启动。")
+        if raw_run_id and raw_run_id in self._deleting_run_ids:
+            raise RunLifecycleConflictError("该会话正在删除中，无法继续对话。")
 
-        # Separate existing-session resumption (including legacy IDs that may contain `__`)
-        # from new-session ID validation so resuming a historical session never silently mints
-        # a brand-new run behind the operator's back.
-        if raw_run_id:
-            compact_lock = self._manual_compact_locks.get(raw_run_id)
-            if compact_lock is not None and compact_lock.locked():
-                raise RuntimeError("该会话正在执行上下文压缩，请稍候片刻再发送。")
+        # Determine whether the caller is resuming an existing run vs minting a new run BEFORE
+        # any async lease wait, without retaining stale SQLite snapshots across the wait (R5 P1-02).
+        pre_active = self.active_runs.get(raw_run_id) if raw_run_id else None
+        if pre_active is not None and pre_active.deleted:
+            raise RunDeletedError("该会话已被删除，无法继续对话。")
+        pre_meta = self.store.get_agent_run_meta(raw_run_id) if (raw_run_id and pre_active is None) else None
+        existed_before_wait = bool(raw_run_id and (pre_active is not None or pre_meta is not None))
 
-        # Pre-validate run ID, lifecycle locks, references (including fork source files), and
-        # attachments BEFORE mutating any run status / active_runs / turn_seq / messages (P1-03).
-        existing_active = self.active_runs.get(raw_run_id) if raw_run_id else None
-        if existing_active is not None:
-            if existing_active.compaction_lock.locked():
-                raise RuntimeError("该会话正在执行上下文压缩，请稍候片刻再发送。")
-            if existing_active.task and not existing_active.task.done():
-                raise RuntimeError("该会话正在执行中，请等待当前步骤完成或先点击停止。")
+        if pre_active is not None:
             planned_rid = raw_run_id
-        elif stored is not None:
+        elif pre_meta is not None:
             planned_rid = raw_run_id
         elif raw_run_id:
             if not re.fullmatch(r"run_[A-Za-z0-9_-]{4,40}", raw_run_id) or "__" in raw_run_id:
@@ -2816,17 +2806,63 @@ class AgentOrchestrator(BrowserPreviewMixin, CaptchaMixin, SubagentMixin, Watchd
         else:
             planned_rid = f"run_{uuid.uuid4().hex[:10]}"
 
-        # Acquire per-scope artifact protection BEFORE mutating state or awaiting DB/IO so background
-        # stale-artifact cleanup can never race with a resuming run (R4 P1-01).
+        delete_gen_before = self._run_delete_gen.get(planned_rid, 0)
+
+        # Acquire per-scope artifact protection BEFORE reading authoritative state or mutating
+        # anything so background stale-artifact cleanup and concurrent deletions coordinate cleanly.
         protected_artifact_scope = await self._acquire_run_artifact_protection(planned_rid)
         try:
-            # Re-read live run state after any wait on an in-flight cleanup lease.
+            if planned_rid in self._deleting_run_ids:
+                raise RunLifecycleConflictError("该会话正在删除中，无法继续对话。")
+            if self._run_delete_gen.get(planned_rid, 0) != delete_gen_before:
+                raise RunDeletedError("该会话已被删除，无法继续对话。")
+
+            # Re-read authoritative RAM + SQLite state AFTER waiting on any reclaim lease (R5 P1-02).
             existing_active = self.active_runs.get(planned_rid) if raw_run_id else None
+            if existing_active is not None and existing_active.deleted:
+                raise RunDeletedError("该会话已被删除，无法继续对话。")
+            stored = self.store.get_agent_run(planned_rid) if (raw_run_id and existing_active is None) else None
+            if existed_before_wait and existing_active is None and stored is None:
+                raise RunDeletedError("该会话已被删除，无法继续对话。")
+
+            if raw_run_id:
+                compact_lock = self._manual_compact_locks.get(planned_rid)
+                if compact_lock is not None and compact_lock.locked():
+                    raise RuntimeError("该会话正在执行上下文压缩，请稍候片刻再发送。")
             if existing_active is not None:
                 if existing_active.compaction_lock.locked():
                     raise RuntimeError("该会话正在执行上下文压缩，请稍候片刻再发送。")
                 if existing_active.task and not existing_active.task.done():
                     raise RuntimeError("该会话正在执行中，请等待当前步骤完成或先点击停止。")
+
+            try:
+                max_concurrent = int(os.environ.get("JINGHONG_MAX_CONCURRENT_RUNS", "8") or "8")
+            except ValueError:
+                max_concurrent = 8
+            if max_concurrent > 0:
+                live_count = sum(
+                    1
+                    for r_id, r_obj in self.active_runs.items()
+                    if r_id != planned_rid and r_obj.task is not None and not r_obj.task.done()
+                )
+                if live_count >= max_concurrent:
+                    raise RuntimeError(
+                        f"当前并行运行任务已达上限（{max_concurrent} 个），请等待部分任务完成或停止后再启动。"
+                    )
+
+            prior_usage = (
+                existing_active.usage_totals
+                if existing_active is not None
+                else ((stored or {}).get("usage") or {})
+            )
+            previous = prior_usage.get("task_policy") if isinstance(prior_usage, dict) else None
+            options, skill = resolve_options(
+                self.store,
+                task_options or TaskOptions(),
+                previous or {},
+                reference_targets,
+            )
+
             return await self._start_or_continue_run_protected(
                 raw_run_id=raw_run_id,
                 planned_rid=planned_rid,
@@ -2835,12 +2871,8 @@ class AgentOrchestrator(BrowserPreviewMixin, CaptchaMixin, SubagentMixin, Watchd
                 options=options,
                 skill=skill,
                 prior=existing_active,
-                stored=stored if existing_active is None else None,
-                prior_usage=(
-                    existing_active.usage_totals
-                    if existing_active is not None
-                    else ((stored or {}).get("usage") or {})
-                ),
+                stored=stored,
+                prior_usage=prior_usage,
                 folder_id=folder_id,
                 explicit_effort=explicit_effort,
                 allowed_efforts=allowed_efforts,
@@ -4377,8 +4409,15 @@ class AgentOrchestrator(BrowserPreviewMixin, CaptchaMixin, SubagentMixin, Watchd
         rid = str(source_run_id or "").strip()
         if not rid:
             raise KeyError("Run not found")
+        if rid in self._deleting_run_ids:
+            raise ForkConflictError("源会话正在删除中，无法创建分支。")
+        delete_gen_before = self._run_delete_gen.get(rid, 0)
         protected_scope = await self._acquire_run_artifact_protection(rid)
         try:
+            if rid in self._deleting_run_ids:
+                raise ForkConflictError("源会话正在删除中，无法创建分支。")
+            if self._run_delete_gen.get(rid, 0) != delete_gen_before:
+                raise KeyError(f"Run not found: {rid}")
             return await self._fork_run_protected(rid, round_index=round_index, title=title)
         finally:
             self._release_run_artifact_protection(protected_scope)
@@ -5189,6 +5228,14 @@ class AgentOrchestrator(BrowserPreviewMixin, CaptchaMixin, SubagentMixin, Watchd
         return updated
 
     async def delete_run(self, run_id: str) -> bool:
+        self._run_delete_gen[run_id] = self._run_delete_gen.get(run_id, 0) + 1
+        self._deleting_run_ids.add(run_id)
+        try:
+            return await self._delete_run_inner(run_id)
+        finally:
+            self._deleting_run_ids.discard(run_id)
+
+    async def _delete_run_inner(self, run_id: str) -> bool:
         run = self.active_runs.pop(run_id, None)
         was_running = False
         if run:

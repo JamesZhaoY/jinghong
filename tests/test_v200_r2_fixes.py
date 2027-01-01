@@ -427,3 +427,79 @@ async def test_r4_p2_01_long_session_600_event_boundary_startup_rollback_and_rep
         assert len(db_seqs) == len(set(db_seqs)), f"Duplicate event_seq in SQLite: {db_seqs[-10:]}"
         assert db_seqs == sorted(db_seqs)
         assert sum(1 for ev in saved_after["events"] if ev.get("kind") == "reference_picked") == 1
+
+
+@pytest.mark.asyncio
+async def test_r5_p1_02_deleting_run_while_waiting_on_reclaim_lease_returns_404_and_never_resurrects(
+    r2_workbench,
+):
+    """Round 5 P1-02: if an existing session is deleted while a continuation request (or fork) is
+    waiting for an artifact reclaim lease, releasing the lease MUST reject with 404 and MUST NEVER
+    resurrect the deleted conversation or its message history in SQLite or active_runs."""
+    import asyncio
+
+    app, engine, store = r2_workbench
+    async with _client(app) as client:
+        # 1. Create a completed session with historical messages and evict from active_runs
+        #    so continuation exercises the SQLite `stored` reload path (Codex exact repro).
+        r1 = await client.post(
+            "agent/start",
+            json={
+                "prompt": "Secret historical turn that must stay deleted",
+                "task_options": {"policy": "readonly"},
+            },
+        )
+        assert r1.status_code == 200
+        rid = r1.json()["run_id"]
+        run = engine.active_runs[rid]
+        await run.task
+        await engine._flush_persist(run)
+        engine.active_runs.pop(rid, None)
+
+        saved_before = store.get_agent_run(rid, include_messages=True)
+        assert saved_before is not None
+        assert any("Secret historical turn" in str(m.get("content") or "") for m in saved_before["messages"])
+
+        # 2. Acquire an artifact reclaim lease on this run's scope (simulating in-flight Phase 2 commit)
+        approved, skipped, acquired = engine.try_acquire_artifact_reclaim_leases([rid])
+        assert approved == [rid] and skipped == []
+
+        # 3. Start continuation & fork requests — both block waiting on the reclaim lease
+        cont_task = asyncio.create_task(
+            client.post(
+                "agent/start",
+                json={"run_id": rid, "prompt": "Continue after lease"},
+            )
+        )
+        fork_task = asyncio.create_task(
+            client.post(
+                f"agent/runs/{rid}/fork",
+                json={"round_index": 1},
+            )
+        )
+        await asyncio.sleep(0.05)
+        assert not cont_task.done(), "Continuation must still be waiting on reclaim lease"
+
+        # 4. Delete the session via real API while continuation is waiting
+        r_del = await client.delete(f"agent/runs/{rid}")
+        assert r_del.status_code == 200
+        assert store.get_agent_run(rid) is None
+
+        # 5. Release the reclaim lease and verify neither continuation nor fork resurrects the deleted run!
+        engine.release_artifact_reclaim_leases(acquired)
+        r_cont = await asyncio.wait_for(cont_task, timeout=5.0)
+        r_fork = await asyncio.wait_for(fork_task, timeout=5.0)
+
+        assert r_cont.status_code == 404, f"Expected 404 after deletion during wait, got {r_cont.status_code}: {r_cont.text}"
+        assert r_fork.status_code == 404, f"Expected 404 on fork after deletion during wait, got {r_fork.status_code}: {r_fork.text}"
+        assert store.get_agent_run(rid) is None, "Deleted run MUST NOT reappear in SQLite!"
+        assert rid not in engine.active_runs, "Deleted run MUST NOT reappear in active_runs!"
+
+        # 6. Verify a fresh brand-new client-specified run ID (never previously existing) still works normally!
+        r_new = await client.post(
+            "agent/start",
+            json={"run_id": "run_fresh1234", "prompt": "Brand new explicit run"},
+        )
+        assert r_new.status_code == 200
+        assert r_new.json()["run_id"] == "run_fresh1234"
+        await engine.active_runs["run_fresh1234"].task

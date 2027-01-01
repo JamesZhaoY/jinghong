@@ -22,6 +22,8 @@ from starlette.background import BackgroundTask
 from pydantic import BaseModel
 
 from ..agent_orchestrator import (
+    RunDeletedError,
+    RunLifecycleConflictError,
     make_browser_session_key,
     normalize_browser_id,
     parse_browser_session_key,
@@ -1428,6 +1430,10 @@ def build_agent_sandbox_router(ctx: AppContext) -> APIRouter:
             )
         except SkillValidationError as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
+        except RunDeletedError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except RunLifecycleConflictError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
         except Exception as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
