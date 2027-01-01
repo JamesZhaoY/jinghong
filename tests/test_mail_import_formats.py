@@ -574,3 +574,87 @@ def test_r5_p2_02_json_preserves_empty_and_null_field_presence_matching_csv_pari
     assert r_conf.json()["imported"] == 0
     assert r_conf.json()["invalid_lines"] == [1]
     assert store.get_mailbox_credential("alias_conflict@outlook.com")[0] is None
+
+
+def test_r6_p2_json_duplicate_keys_and_non_string_credentials_rejected_preserving_existing(
+    tmp_path: Path,
+) -> None:
+    """Round 6 P2: duplicate identical JSON keys (via object_pairs_hook) and non-string credential
+    values (`false`, `0`, `123`, `true`) MUST be rejected and NEVER overwrite existing accounts,
+    while harmless unrecognized numeric/bool metadata fields (e.g. `id`, `active`) remain allowed."""
+    store = HostStateStore(tmp_path / "data")
+    client = _build_mail_test_app(store)
+
+    # Seed existing Microsoft account
+    assert (
+        store.import_mailboxes_bulk(
+            f"safe@outlook.com----pw----{_CID_1}----rt_original_intact\n"
+        )["imported"]
+        == 1
+    )
+
+    def _assert_safe_intact() -> None:
+        meta, cred = store.get_mailbox_credential("safe@outlook.com")
+        assert meta is not None
+        assert cred["client_id"] == _CID_1
+        assert cred["refresh_token"] == "rt_original_intact"
+
+    # 1. Duplicate identical JSON key (`refresh_token` repeated twice in raw JSON text)
+    dup_key_raw = (
+        '[{"email": "safe@outlook.com", "client_id": "'
+        + _CID_1
+        + '", "refresh_token": "rt_first", "refresh_token": "rt_overwritten"}]'
+    )
+    r_dup = client.post("/api/mail/import", json={"raw_text": dup_key_raw})
+    assert r_dup.status_code == 200
+    assert r_dup.json()["imported"] == 0
+    assert r_dup.json()["invalid_lines"] == [1]
+    _assert_safe_intact()
+
+    # 2. Non-string / empty / null credentials (`false`, `0`, `123`, `true`, `null`, `""`, `"   "`)
+    # must NOT be coerced with str() or overwrite existing accounts
+    bad_types_raw = json.dumps(
+        [
+            {"email": "safe@outlook.com", "client_id": _CID_1, "refresh_token": False},
+            {"email": "safe@outlook.com", "client_id": _CID_1, "refresh_token": 0},
+            {"email": "safe@outlook.com", "client_id": 12345, "refresh_token": "rt_num_cid"},
+            {"email": "safe@outlook.com", "client_id": _CID_1, "refresh_token": True},
+            {"email": "safe@outlook.com", "client_id": _CID_1, "refresh_token": None},
+            {"email": "safe@outlook.com", "client_id": _CID_1, "refresh_token": ""},
+            {"email": "safe@outlook.com", "client_id": _CID_1, "refresh_token": "   "},
+        ]
+    )
+    r_types = client.post("/api/mail/import", json={"raw_text": bad_types_raw})
+    assert r_types.status_code == 200
+    assert r_types.json()["imported"] == 0
+    assert r_types.json()["invalid_lines"] == [1, 2, 3, 4, 5, 6, 7]
+    _assert_safe_intact()
+
+    # 3. Duplicate root container key fails cleanly at file level
+    dup_root_raw = '{"accounts": [], "accounts": [{"email": "x@outlook.com", "client": "c", "refreshToken": "r"}]}'
+    r_root = client.post(
+        "/api/mail/import",
+        json={"files": [{"filename": "dup_root.json", "content": dup_root_raw}]},
+    )
+    assert r_root.status_code == 200
+    assert r_root.json()["imported"] == 0
+    assert r_root.json()["failed_files"] == ["dup_root.json"]
+    assert "重复键" in r_root.json()["file_results"][0]["error"]
+
+    # 4. Valid Maildesk JSON with harmless extra non-credential metadata (`id`, `active`) still imports cleanly
+    valid_meta_raw = json.dumps(
+        [
+            {
+                "id": 42,
+                "active": True,
+                "email": "meta_ok@outlook.com",
+                "client": _CID_2,
+                "refreshToken": "rt_meta_ok",
+            }
+        ]
+    )
+    r_ok = client.post("/api/mail/import", json={"raw_text": valid_meta_raw})
+    assert r_ok.status_code == 200
+    assert r_ok.json()["imported"] == 1
+    assert r_ok.json()["invalid_count"] == 0
+    assert store.get_mailbox_credential("meta_ok@outlook.com")[1]["refresh_token"] == "rt_meta_ok"

@@ -43,6 +43,20 @@ from .mail_site_usage import (
 _MAX_MAIL_IMPORT_FILES = 50
 _MAX_MAIL_IMPORT_TOTAL_BYTES = 30 * 1024 * 1024
 _MAX_CSV_FIELD_CHARS = 16_384
+_JSON_DUP_KEYS_SENTINEL: Any = object()
+
+
+def _json_pairs_capture_duplicates(pairs: list[tuple[str, Any]]) -> dict[Any, Any]:
+    """`json.loads(..., object_pairs_hook=...)` hook that preserves duplicate key detection."""
+    obj: dict[Any, Any] = {}
+    dup_keys: list[str] = []
+    for k, v in pairs:
+        if k in obj and k not in dup_keys:
+            dup_keys.append(str(k))
+        obj[k] = v
+    if dup_keys:
+        obj[_JSON_DUP_KEYS_SENTINEL] = dup_keys
+    return obj
 
 _MAIL_IMPORT_HEADER_ALIASES: dict[str, str] = {
     # Email / address
@@ -263,9 +277,15 @@ class MailMixin:
             if not isinstance(row, dict):
                 skipped += 1
                 continue
-            email_addr = str(row.get("email") or "").strip().lower()
-            client_id = str(row.get("client") or row.get("client_id") or "").strip().lower()
-            refresh_tok = str(row.get("refreshToken") or row.get("refresh_token") or "").strip()
+            raw_email = row.get("email")
+            raw_client = row.get("client") if "client" in row else row.get("client_id")
+            raw_rt = row.get("refreshToken") if "refreshToken" in row else row.get("refresh_token")
+            if not (isinstance(raw_email, str) and isinstance(raw_client, str) and isinstance(raw_rt, str)):
+                skipped += 1
+                continue
+            email_addr = raw_email.strip().lower()
+            client_id = raw_client.strip().lower()
+            refresh_tok = raw_rt.strip()
             if not _EMAIL_BASIC_RE.match(email_addr) or not client_id or not refresh_tok:
                 skipped += 1
                 continue
@@ -274,7 +294,8 @@ class MailMixin:
                 "client_id": client_id,
                 "refresh_token": refresh_tok,
             }
-            raw_scope = str(row.get("scope") or row.get("oauth_scope") or "").strip()
+            raw_scope_val = row.get("scope") if "scope" in row else row.get("oauth_scope")
+            raw_scope = raw_scope_val.strip() if isinstance(raw_scope_val, str) else ""
             if raw_scope:
                 ms_cred["oauth_scope"] = raw_scope[:400]
             cred_items.append((email_addr, ms_cred))
@@ -411,7 +432,11 @@ class MailMixin:
             (password, client_id, refresh_tok, pickup_url, base_url, jwt_tok, site_pwd, app_pwd)
         )
         headers_expect_non_alias = bool(
-            source_headers and (source_headers & _NON_ALIAS_TABLE_HEADERS) and not master_email
+            source_headers
+            and (
+                (source_headers & (_NON_ALIAS_TABLE_HEADERS - {"app_password"}))
+                or ("app_password" in source_headers and not master_email)
+            )
         )
         kind_blocks_alias = kind_hint in ("microsoft", "hotmail", "outlook", "domain", "cf_temp_email")
         if not has_other_creds and not headers_expect_non_alias and not kind_blocks_alias:
@@ -685,7 +710,7 @@ class MailMixin:
         # 1. JSON format (.json file or text starting with '[' / '{')
         if ext == "json" or stripped.startswith("[") or stripped.startswith("{"):
             try:
-                parsed = json.loads(stripped)
+                parsed = json.loads(stripped, object_pairs_hook=_json_pairs_capture_duplicates)
             except Exception as exc:
                 msg = getattr(exc, "msg", str(exc))
                 lineno = getattr(exc, "lineno", None)
@@ -696,11 +721,16 @@ class MailMixin:
             if isinstance(parsed, list):
                 records = parsed
             elif isinstance(parsed, dict):
-                if isinstance(parsed.get("accounts"), list):
-                    records = parsed["accounts"]
-                elif isinstance(parsed.get("items"), list):
-                    records = parsed["items"]
-                elif any(_canonical_import_header(str(k)) == "email" for k in parsed.keys()):
+                has_container = isinstance(parsed.get("accounts"), list) or isinstance(parsed.get("items"), list)
+                if has_container:
+                    if _JSON_DUP_KEYS_SENTINEL in parsed:
+                        dups = ", ".join(parsed[_JSON_DUP_KEYS_SENTINEL])
+                        return _fail_file("json", f"JSON 根节点存在重复键（{dups}）", [1], 1)
+                    records = parsed["accounts"] if isinstance(parsed.get("accounts"), list) else parsed["items"]
+                elif any(
+                    isinstance(k, str) and _canonical_import_header(k) == "email"
+                    for k in parsed.keys()
+                ):
                     records = [parsed]
 
             if records is None:
@@ -709,33 +739,40 @@ class MailMixin:
                 return _fail_file("json", "JSON 数组中没有账号记录", [], 0)
 
             for idx, item in enumerate(records, start=1):
-                if not isinstance(item, dict):
+                if not isinstance(item, dict) or _JSON_DUP_KEYS_SENTINEL in item:
                     invalid_lines.append(idx)
                     continue
                 mapped: dict[str, str] = {}
                 present_headers: set[str] = set()
-                item_conflict = False
+                item_invalid = False
                 for raw_k, raw_v in item.items():
-                    canon = _canonical_import_header(str(raw_k))
+                    if not isinstance(raw_k, str):
+                        continue
+                    canon = _canonical_import_header(raw_k)
                     if not canon:
                         continue
+                    # Reject duplicate canonical aliases within the same JSON object (matches CSV).
+                    if canon in present_headers:
+                        item_invalid = True
+                        break
                     # Preserve field presence even when the value is None or empty string so
                     # JSON and CSV/TSV share identical account-type rules (R5 P2-02).
                     present_headers.add(canon)
                     if raw_v is None:
                         continue
-                    if isinstance(raw_v, (dict, list)):
-                        item_conflict = True
+                    # Strictly require string type for recognized credential/account fields;
+                    # booleans (false/true), numbers (0), arrays, and objects are invalid (R6 P2).
+                    if not isinstance(raw_v, str):
+                        item_invalid = True
                         break
-                    val_str = str(raw_v).strip()
+                    val_str = raw_v.strip()
                     if not val_str:
                         continue
-                    prev_val = mapped.get(canon)
-                    if prev_val and prev_val != val_str:
-                        item_conflict = True
+                    if len(val_str) > _MAX_CSV_FIELD_CHARS:
+                        item_invalid = True
                         break
                     mapped[canon] = val_str
-                if item_conflict:
+                if item_invalid:
                     invalid_lines.append(idx)
                     continue
                 norm = self._normalize_mapped_import_record(
