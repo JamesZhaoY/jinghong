@@ -330,3 +330,100 @@ async def test_p2_01_batch_attachment_validation_and_rollback_allows_retry_on_ne
         new_rid = r_retry.json()["run_id"]
         await engine.active_runs[new_rid].task
         assert load_chat_upload(store.sandbox_root, up_a["id"])[0].get("bound_run_id") == new_rid
+
+
+@pytest.mark.asyncio
+async def test_r4_p2_01_long_session_600_event_boundary_startup_rollback_and_replay(
+    r2_workbench, monkeypatch
+):
+    """Round 4 P2-01: When an existing run already has 600 events and a failed startup records
+    `reference_picked` (601st event), rollback must restore all 600 original events with zero
+    uncommitted events left behind and zero duplicate event_seq on subsequent successful turns."""
+    app, engine, store = r2_workbench
+    doc = store.create_document(site="example.com", title="Long Session Ref", body_md="reference body")
+
+    async with _client(app) as client:
+        r1 = await client.post(
+            "agent/start",
+            json={
+                "prompt": "Initial turn",
+                "task_options": {"policy": "standard"},
+            },
+        )
+        assert r1.status_code == 200
+        rid = r1.json()["run_id"]
+        run = engine.active_runs[rid]
+        await run.task
+        await engine._flush_persist(run)
+
+        # Populate exactly 600 historical events (event_seq 1..600) and cache entries
+        base_ts = 1_700_000_000.0
+        run.events[:] = [
+            {"ts": base_ts + i, "run_id": rid, "kind": "step", "step": i, "event_seq": i}
+            for i in range(1, 601)
+        ]
+        run.event_seq = 600
+        run.ev_persist_json_cache[600] = '{"event_seq":600}'
+        engine._persist_run(run)
+        await engine._flush_persist(run)
+
+        # Trigger startup with a valid reference (records 601st event `reference_picked`), then fail at `user_message`
+        orig_record_event = engine._record_event
+        recorded_before_fail: list[tuple[str, int]] = []
+
+        def _fail_on_user_message(r, kind, payload, *args, **kwargs):
+            if kind == "user_message":
+                raise RuntimeError("injected failure at user_message")
+            ev = orig_record_event(r, kind, payload, *args, **kwargs)
+            if ev is not None:
+                recorded_before_fail.append((kind, int(ev["event_seq"])))
+            return ev
+
+        monkeypatch.setattr(engine, "_record_event", _fail_on_user_message)
+        r_fail = await client.post(
+            "agent/start",
+            json={
+                "run_id": rid,
+                "prompt": "Should fail after 601st event",
+                "reference_targets": [{"id": doc["id"], "kind": "doc"}],
+            },
+        )
+        assert r_fail.status_code == 400
+        assert recorded_before_fail == [("reference_picked", 601)]
+        monkeypatch.setattr(engine, "_record_event", orig_record_event)
+        await engine._flush_persist(run)
+
+        # All 600 original events must be restored intact, with NO uncommitted reference_picked or trim loss!
+        assert len(run.events) == 600
+        assert run.event_seq == 600
+        assert run.events[0]["event_seq"] == 1
+        assert run.events[-1]["event_seq"] == 600
+        assert not any(ev.get("kind") == "reference_picked" for ev in run.events)
+        assert 600 in run.ev_persist_json_cache
+        assert not any(k > 600 for k in run.ev_persist_json_cache)
+
+        # Now execute a successful follow-up with the same doc reference and verify unique monotonic sequences
+        r_ok = await client.post(
+            "agent/start",
+            json={
+                "run_id": rid,
+                "prompt": "Follow-up succeeds cleanly",
+                "reference_targets": [{"id": doc["id"], "kind": "doc"}],
+            },
+        )
+        assert r_ok.status_code == 200
+        await run.task
+        await engine._flush_persist(run)
+
+        # Committed trim reduced 602+ events cleanly to 400 in RAM; no duplicate event_seq in RAM or SQLite!
+        ram_seqs = [ev["event_seq"] for ev in run.events]
+        assert len(ram_seqs) == len(set(ram_seqs)), f"Duplicate event_seq in RAM: {ram_seqs[-10:]}"
+        assert ram_seqs == sorted(ram_seqs)
+        assert sum(1 for ev in run.events if ev.get("kind") == "reference_picked") == 1
+
+        saved_after = store.get_agent_run(rid)
+        assert saved_after is not None
+        db_seqs = [ev["event_seq"] for ev in saved_after["events"]]
+        assert len(db_seqs) == len(set(db_seqs)), f"Duplicate event_seq in SQLite: {db_seqs[-10:]}"
+        assert db_seqs == sorted(db_seqs)
+        assert sum(1 for ev in saved_after["events"] if ev.get("kind") == "reference_picked") == 1

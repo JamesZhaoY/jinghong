@@ -2637,10 +2637,12 @@ class AgentOrchestrator(BrowserPreviewMixin, CaptchaMixin, SubagentMixin, Watchd
             if run.validation_rules and kind in {"user_message", "tool_end", "assistant_message"}:
                 run.execution_events.append(entry)
         run.events.append(entry)
-        if len(run.events) > 600:
+        if len(run.events) > 600 and not getattr(run, "defer_event_io", False):
             # Trim in place: a worker thread may be iterating this list to persist a
             # snapshot, and rebinding the attribute would leave it walking a list the
             # loop no longer owns. `del` on a live list is atomic under the GIL.
+            # Defer trimming while `defer_event_io` is active so mid-startup rollback
+            # never observes a prematurely truncated event list (R4 P2-01).
             del run.events[: len(run.events) - 400]
         if (
             kind in {"proposal", "document_proposal_created", "source_proposal_created", "vault_proposal_created", "proposal_created"}
@@ -3002,11 +3004,12 @@ class AgentOrchestrator(BrowserPreviewMixin, CaptchaMixin, SubagentMixin, Watchd
                 "turn_run_file_blocks": list(getattr(run, "_turn_run_file_blocks", []) or []),
                 "messages_len": len(run.messages),
                 "messages_revision": run.messages_revision,
-                "events_len": len(run.events),
+                "events": list(run.events),
                 "event_seq": run.event_seq,
                 "exec_event_seq": run.exec_event_seq,
                 "last_persisted_at": run.last_persisted_at,
                 "persist_dirty": run.persist_dirty,
+                "ev_persist_json_cache": dict(run.ev_persist_json_cache),
                 "validation_attempted": run.validation_attempted,
                 "validation_passed": run.validation_passed,
                 "pre_completion_gate_retried": run.pre_completion_gate_retried,
@@ -3129,13 +3132,13 @@ class AgentOrchestrator(BrowserPreviewMixin, CaptchaMixin, SubagentMixin, Watchd
                 del run.messages[rollback_snap["messages_len"] :]
                 run.messages_revision = rollback_snap["messages_revision"]
                 prev_ev_seq = int(rollback_snap["event_seq"])
-                del run.events[rollback_snap["events_len"] :]
+                run.events[:] = rollback_snap["events"]
                 run.event_seq = prev_ev_seq
                 run.exec_event_seq = rollback_snap["exec_event_seq"]
                 run.last_persisted_at = rollback_snap["last_persisted_at"]
                 run.persist_dirty = rollback_snap["persist_dirty"]
-                for cached_seq in [k for k in run.ev_persist_json_cache if k > prev_ev_seq]:
-                    run.ev_persist_json_cache.pop(cached_seq, None)
+                run.ev_persist_json_cache.clear()
+                run.ev_persist_json_cache.update(rollback_snap["ev_persist_json_cache"])
                 run.validation_attempted = rollback_snap["validation_attempted"]
                 run.validation_passed = rollback_snap["validation_passed"]
                 run.pre_completion_gate_retried = rollback_snap["pre_completion_gate_retried"]
@@ -3336,6 +3339,8 @@ class AgentOrchestrator(BrowserPreviewMixin, CaptchaMixin, SubagentMixin, Watchd
             run.deferred_broadcasts.clear()
             run.defer_event_io = False
             if committed:
+                if len(run.events) > 600:
+                    del run.events[: len(run.events) - 400]
                 for em_val in deferred_mail_restorables:
                     run.watchdog_scope.register_restorable(
                         "EMAIL",
