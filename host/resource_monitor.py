@@ -1816,7 +1816,9 @@ class ResourceLeakMonitor:
             if self._cleanup_lock is not None and self._cleanup_lock.locked():
                 return {"skipped": True, "reason": "manual_cleanup_in_progress", "removed": 0}
 
-            # --- Phase 1: Read-only candidate discovery ---
+            # --- Phase 1: Strictly read-only candidate discovery on dedicated preview route ---
+            # Never probe the legacy mutating `fs/cleanup_stale_artifacts` route with `dry_run=True`,
+            # because an older sandbox ignores unknown fields and immediately deletes directories (R5 P1-03).
             try:
                 initial_rids, _, _, _ = await self._collect_host_active_artifact_runs()
             except Exception as exc:
@@ -1826,11 +1828,10 @@ class ResourceLeakMonitor:
             try:
                 scan_res = await self.docker_mgr.sandbox_rpc(
                     "POST",
-                    "fs/cleanup_stale_artifacts",
+                    "fs/stale_artifacts/preview",
                     json_body={
                         "max_age_sec": float(max_age_sec),
                         "active_run_ids": sorted(initial_rids),
-                        "dry_run": True,
                     },
                     timeout=15.0,
                 )
@@ -1838,22 +1839,15 @@ class ResourceLeakMonitor:
                 msg = str(exc)
                 if "(404)" in msg or "(405)" in msg:
                     return {"skipped": True, "removed": 0, "unsupported": True}
-                log_exception("ResourceLeakMonitor.cleanup_stale_sandbox_artifacts: phase1 scan", exc)
+                log_exception("ResourceLeakMonitor.cleanup_stale_sandbox_artifacts: phase1 preview", exc)
                 return {"skipped": True, "removed": 0, "error": msg}
 
-            if not isinstance(scan_res, dict):
-                return {"removed": 0}
-
-            # Compatibility with older sandbox containers that do not recognize `dry_run=True`
-            if not scan_res.get("dry_run") and "candidates" not in scan_res:
-                removed_legacy = int(scan_res.get("removed") or 0)
-                if removed_legacy > 0:
-                    await self._audit_stale_artifact_cleanup(
-                        removed=removed_legacy,
-                        max_age_sec=float(max_age_sec),
-                        protected_runs=len(initial_rids),
-                    )
-                return dict(scan_res)
+            if (
+                not isinstance(scan_res, dict)
+                or scan_res.get("dry_run") is not True
+                or not isinstance(scan_res.get("candidates"), list)
+            ):
+                return {"skipped": True, "removed": 0, "unsupported": True}
 
             if scan_res.get("deferred_unscoped_activity"):
                 return {
@@ -1925,11 +1919,10 @@ class ResourceLeakMonitor:
                 approved_mtimes = {sc: cand_mtimes[sc] for sc in approved_scopes if sc in cand_mtimes}
                 commit_res = await self.docker_mgr.sandbox_rpc(
                     "POST",
-                    "fs/cleanup_stale_artifacts",
+                    "fs/stale_artifacts/commit",
                     json_body={
                         "max_age_sec": float(max_age_sec),
                         "active_run_ids": sorted(fresh_rids),
-                        "dry_run": False,
                         "target_scopes": approved_scopes,
                         "expected_mtimes": approved_mtimes,
                     },

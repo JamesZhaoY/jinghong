@@ -795,6 +795,9 @@ async def health() -> dict[str, Any]:
         "chrome_kernel": "google-chrome",
         "rea_evidence_count": len(rea_client.evidence_ledger),
         "rea_installed": rea_installed,
+        "capabilities": {
+            "stale_artifacts_two_phase": True,
+        },
     }
 
 
@@ -1956,12 +1959,100 @@ class IntermediateCleanupRequest(BaseModel):
     session_id: str
 
 
+class StaleArtifactsPreviewRequest(BaseModel):
+    max_age_sec: float = 86400.0
+    active_run_ids: list[str] = Field(default_factory=list)
+
+
+class StaleArtifactsCommitRequest(BaseModel):
+    operation_id: str = ""
+    max_age_sec: float = 86400.0
+    active_run_ids: list[str] = Field(default_factory=list)
+    target_scopes: list[str] = Field(default_factory=list)
+    expected_mtimes: dict[str, float] = Field(default_factory=dict)
+
+
 class StaleArtifactsCleanupRequest(BaseModel):
     max_age_sec: float = 86400.0
     active_run_ids: list[str] = Field(default_factory=list)
     dry_run: bool = False
     target_scopes: list[str] | None = None
     expected_mtimes: dict[str, float] | None = None
+
+
+@app.post("/fs/stale_artifacts/preview", dependencies=[Depends(verify_token)])
+async def fs_stale_artifacts_preview(req: StaleArtifactsPreviewRequest) -> dict[str, Any]:
+    """Strictly read-only Phase 1 scan of stale `/sandbox/artifacts/run_*` candidates.
+
+    Separated onto its own route so an older sandbox container returns 404 instead of ignoring
+    an unknown `dry_run` field on a mutating cleanup route (R5 P1-03).
+    """
+    clean_active = {str(rid).strip() for rid in (req.active_run_ids or []) if str(rid).strip()}
+    try:
+        candidates, protected_count, deferred = await asyncio.to_thread(
+            _scan_stale_artifacts_sync,
+            max_age_sec=float(req.max_age_sec),
+            active_run_ids=clean_active,
+        )
+    except SandboxBoundaryError as exc:
+        raise HTTPException(status_code=403, detail=str(exc)) from exc
+    return {
+        "protocol": "two_phase_v1",
+        "dry_run": True,
+        "removed": 0,
+        "candidates": candidates,
+        "protected_count": protected_count,
+        "deferred_unscoped_activity": deferred,
+        "max_age_sec": float(req.max_age_sec),
+    }
+
+
+@app.post("/fs/stale_artifacts/commit", dependencies=[Depends(verify_token)])
+async def fs_stale_artifacts_commit(req: StaleArtifactsCommitRequest) -> dict[str, Any]:
+    """Phase 2 explicit-scope commit for stale `/sandbox/artifacts/run_*` reclamation."""
+    clean_active = {str(rid).strip() for rid in (req.active_run_ids or []) if str(rid).strip()}
+    clean_targets = {str(sc).strip() for sc in (req.target_scopes or []) if str(sc).strip()}
+    clean_mtimes = {
+        str(k).strip(): float(v)
+        for k, v in (req.expected_mtimes or {}).items()
+        if str(k).strip()
+    }
+    op_id = str(req.operation_id or "").strip()
+    if not clean_targets:
+        return {
+            "protocol": "two_phase_v1",
+            "operation_id": op_id,
+            "status": "completed",
+            "dry_run": False,
+            "removed": 0,
+            "removed_scopes": [],
+            "skipped_scopes": [],
+            "protected_count": len(clean_active),
+            "deferred_unscoped_activity": False,
+            "max_age_sec": float(req.max_age_sec),
+        }
+    try:
+        detail = await asyncio.to_thread(
+            _cleanup_stale_artifacts_detailed_sync,
+            max_age_sec=float(req.max_age_sec),
+            active_run_ids=clean_active,
+            target_scopes=clean_targets,
+            expected_mtimes=clean_mtimes,
+        )
+    except SandboxBoundaryError as exc:
+        raise HTTPException(status_code=403, detail=str(exc)) from exc
+    return {
+        "protocol": "two_phase_v1",
+        "operation_id": op_id,
+        "status": "completed",
+        "dry_run": False,
+        "removed": detail["removed"],
+        "removed_scopes": detail["removed_scopes"],
+        "skipped_scopes": detail["skipped_scopes"],
+        "protected_count": detail["protected_count"],
+        "deferred_unscoped_activity": detail["deferred"],
+        "max_age_sec": float(req.max_age_sec),
+    }
 
 
 @app.post("/fs/cleanup_stale_artifacts", dependencies=[Depends(verify_token)])

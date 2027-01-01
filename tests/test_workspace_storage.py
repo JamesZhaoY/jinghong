@@ -333,7 +333,27 @@ def test_r3_p1_03_stale_artifact_reclamation_protects_all_sandbox_and_host_activ
                 events=[],
                 usage={},
             )
-            docker_mgr = SimpleNamespace(sandbox_rpc=AsyncMock(return_value={"removed": 1}))
+            docker_mgr = SimpleNamespace(
+                sandbox_rpc=AsyncMock(
+                    side_effect=[
+                        {
+                            "protocol": "two_phase_v1",
+                            "dry_run": True,
+                            "removed": 0,
+                            "candidates": [{"scope": "run_db_done", "newest_mtime": old_ts}],
+                            "protected_count": 2,
+                        },
+                        {
+                            "protocol": "two_phase_v1",
+                            "status": "completed",
+                            "removed": 1,
+                            "removed_scopes": ["run_db_done"],
+                            "skipped_scopes": [],
+                            "protected_count": 2,
+                        },
+                    ]
+                )
+            )
             orch = SimpleNamespace(
                 active_runs={
                     "run_ram_running": SimpleNamespace(status="running", task=None),
@@ -350,9 +370,14 @@ def test_r3_p1_03_stale_artifact_reclamation_protects_all_sandbox_and_host_activ
             )
             res = await mon.cleanup_stale_sandbox_artifacts(max_age_sec=86400.0)
             assert res["removed"] == 1
-            docker_mgr.sandbox_rpc.assert_awaited_once()
-            sent_body = docker_mgr.sandbox_rpc.await_args.kwargs["json_body"]
+            assert docker_mgr.sandbox_rpc.await_count == 2
+            preview_call = docker_mgr.sandbox_rpc.await_args_list[0]
+            assert preview_call.args == ("POST", "fs/stale_artifacts/preview")
+            sent_body = preview_call.kwargs["json_body"]
             assert set(sent_body["active_run_ids"]) == {"run_db_hitl", "run_ram_running"}
+            commit_call = docker_mgr.sandbox_rpc.await_args_list[1]
+            assert commit_call.args == ("POST", "fs/stale_artifacts/commit")
+            assert commit_call.kwargs["json_body"]["target_scopes"] == ["run_db_done"]
 
             # Fail closed on DB error: sandbox_rpc MUST NOT be called!
             docker_mgr.sandbox_rpc.reset_mock()
@@ -456,10 +481,11 @@ def test_r4_p1_01_two_phase_artifact_cleanup_coordinates_with_run_resumption(
             commit_started = asyncio.Event()
 
             async def _fake_sandbox_rpc(method: str, path: str, *, json_body=None, timeout=15.0):
-                assert method == "POST" and path == "fs/cleanup_stale_artifacts"
+                assert method == "POST"
+                assert path in ("fs/stale_artifacts/preview", "fs/stale_artifacts/commit")
                 body = dict(json_body or {})
-                rpc_calls.append(body)
-                if body.get("dry_run"):
+                rpc_calls.append({"path": path, **body})
+                if path == "fs/stale_artifacts/preview":
                     # T0: Phase 1 scan happens while `run_resumed` is STILL completed!
                     cands, prot, deferred = srv_mod._scan_stale_artifacts_sync(
                         max_age_sec=86400.0,
@@ -481,10 +507,9 @@ def test_r4_p1_01_two_phase_artifact_cleanup_coordinates_with_run_resumption(
                     # Also simulate `run_touched` getting a brand-new write after Phase 1 scan!
                     touched_file = artifacts / "run_touched" / "new_shot.png"
                     touched_file.write_text("fresh", encoding="utf-8")
-                    os.utime(touched_file, (now - 100_000.0 + 5000.0, now - 100_000.0 + 5000.0))
-                    # Make sure newest_mtime is still < cutoff so ONLY expected_mtimes catches it too:
                     os.utime(touched_file, (old_ts + 5.0, old_ts + 5.0))
                     return {
+                        "protocol": "two_phase_v1",
                         "dry_run": True,
                         "removed": 0,
                         "candidates": cands,
@@ -504,6 +529,8 @@ def test_r4_p1_01_two_phase_artifact_cleanup_coordinates_with_run_resumption(
                     expected_mtimes=dict(body.get("expected_mtimes") or {}),
                 )
                 return {
+                    "protocol": "two_phase_v1",
+                    "status": "completed",
                     "dry_run": False,
                     "removed": detail["removed"],
                     "removed_scopes": detail["removed_scopes"],
@@ -548,8 +575,8 @@ def test_r4_p1_01_two_phase_artifact_cleanup_coordinates_with_run_resumption(
 
             # Assertions: ONLY run_stale was deleted! run_resumed, run_touched, run_waiting, run_deep, other all survive!
             assert len(rpc_calls) == 2
-            assert rpc_calls[0]["dry_run"] is True
-            assert rpc_calls[1]["dry_run"] is False
+            assert rpc_calls[0]["path"] == "fs/stale_artifacts/preview"
+            assert rpc_calls[1]["path"] == "fs/stale_artifacts/commit"
             assert "run_resumed" not in rpc_calls[1]["target_scopes"]
             assert "run_stale" in rpc_calls[1]["target_scopes"]
             assert res["removed"] == 1
@@ -564,14 +591,18 @@ def test_r4_p1_01_two_phase_artifact_cleanup_coordinates_with_run_resumption(
             assert (artifacts / "run_deep" / "browsers" / "secondary" / "capture1" / "network.har").exists()
             assert (artifacts / "other" / "notes.txt").exists()
 
-            # Verify leases are always released even if Phase 2 RPC fails/times out
+            # Verify leases are always released when Phase 2 RPC fails deterministically (HTTP 403/400)
             _seed_stale("run_timeout_case")
 
             async def _failing_phase2_rpc(method: str, path: str, *, json_body=None, timeout=15.0):
-                body = dict(json_body or {})
-                if body.get("dry_run"):
-                    return {"dry_run": True, "removed": 0, "candidates": [{"scope": "run_timeout_case", "newest_mtime": old_ts}]}
-                raise TimeoutError("sandbox rpc timed out")
+                if path == "fs/stale_artifacts/preview":
+                    return {
+                        "protocol": "two_phase_v1",
+                        "dry_run": True,
+                        "removed": 0,
+                        "candidates": [{"scope": "run_timeout_case", "newest_mtime": old_ts}],
+                    }
+                raise RuntimeError("Sandbox error (403): forbidden")
 
             mon_err = ResourceLeakMonitor(
                 store=store,
@@ -589,3 +620,76 @@ def test_r4_p1_01_two_phase_artifact_cleanup_coordinates_with_run_resumption(
             store.reset_connections()
 
     asyncio.run(_run_scenario())
+
+
+def test_r5_p1_03_older_sandbox_without_two_phase_preview_route_never_deletes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Round 5 P1-03: an older Sandbox container that only exposes legacy `POST /fs/cleanup_stale_artifacts`
+    (ignoring extra `dry_run` fields) must NEVER be probed via that mutating endpoint; Host calls read-only
+    `POST /fs/stale_artifacts/preview`, receives 404, and skips safely with zero deletions."""
+    import asyncio
+    import os
+    from types import SimpleNamespace
+
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+    from pydantic import BaseModel, Field
+
+    from host.resource_monitor import ResourceLeakMonitor
+    from host.state_db import HostStateStore
+
+    root = tmp_path.resolve()
+    monkeypatch.setattr(path_guard, "SANDBOX_ROOT", root)
+    stale_file = root / "artifacts" / "run_legacy_keep" / "network.har"
+    stale_file.parent.mkdir(parents=True, exist_ok=True)
+    stale_file.write_text("keep-me", encoding="utf-8")
+    old_ts = 1_700_000_000.0
+    os.utime(stale_file, (old_ts, old_ts))
+    os.utime(stale_file.parent, (old_ts, old_ts))
+
+    legacy_app = FastAPI()
+    legacy_calls: list[dict] = []
+
+    class _LegacyCleanupReq(BaseModel):
+        max_age_sec: float = 86400.0
+        active_run_ids: list[str] = Field(default_factory=list)
+
+    @legacy_app.post("/fs/cleanup_stale_artifacts")
+    async def _legacy_cleanup(req: _LegacyCleanupReq) -> dict:
+        legacy_calls.append(req.model_dump())
+        removed = path_guard.cleanup_stale_artifact_dirs(
+            max_age_sec=req.max_age_sec,
+            active_run_ids=set(req.active_run_ids),
+        )
+        return {"removed": removed}
+
+    legacy_client = TestClient(legacy_app)
+
+    async def _legacy_rpc(method: str, path: str, *, json_body=None, timeout=15.0):
+        resp = legacy_client.request(method, f"/{path.lstrip('/')}", json=json_body)
+        if resp.status_code >= 400:
+            raise RuntimeError(f"Sandbox error ({resp.status_code}): {resp.text}")
+        return resp.json()
+
+    async def _run() -> None:
+        store = HostStateStore(data_dir=tmp_path / "host_data")
+        try:
+            mon = ResourceLeakMonitor(
+                store=store,
+                docker_mgr=SimpleNamespace(sandbox_rpc=_legacy_rpc),
+                orchestrator=SimpleNamespace(active_runs={}),
+                llm_gw=None,
+                mail_gw=None,
+                remote_approval=None,
+            )
+            res = await mon.cleanup_stale_sandbox_artifacts(max_age_sec=86400.0)
+            assert res.get("skipped") is True
+            assert res.get("unsupported") is True
+            assert res.get("removed") == 0
+            assert legacy_calls == [], f"Legacy mutating endpoint must never be called: {legacy_calls}"
+            assert stale_file.exists(), "Older sandbox must never delete artifacts during capability probe!"
+        finally:
+            store.reset_connections()
+
+    asyncio.run(_run())
