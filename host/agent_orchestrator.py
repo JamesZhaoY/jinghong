@@ -2732,6 +2732,81 @@ class AgentOrchestrator(BrowserPreviewMixin, CaptchaMixin, SubagentMixin, Watchd
             forked_from=prior_forked_from if isinstance(prior_forked_from, dict) else None,
             run_id_for_watchdog=planned_rid,
         )
+
+        # Pre-compute all fallible configuration, budget, and context-window parameters BEFORE
+        # mutating any existing run state or binding attachments so startup failures never leak
+        # elevated policy/permissions into active runs (P1-01).
+        is_new_run_planned = existing_active is None and stored is None
+        settings_getter = getattr(self.store, "get_settings", None)
+        sys_settings = settings_getter() if callable(settings_getter) else {}
+        if not isinstance(sys_settings, dict):
+            sys_settings = {}
+        has_custom_budget = bool(
+            not is_new_run_planned
+            and isinstance(prior_usage, dict)
+            and prior_usage.get("budget_limits_custom")
+        )
+        custom_bl = (
+            prior_usage.get("budget_limits")
+            if has_custom_budget and isinstance(prior_usage, dict) and isinstance(prior_usage.get("budget_limits"), dict)
+            else {}
+        )
+        eff_steps = (
+            int(max_steps or 0)
+            if int(max_steps or 0) > 0
+            else (
+                int(custom_bl.get("max_steps") or 0)
+                if has_custom_budget
+                else int(sys_settings.get("default_max_steps_per_run") or 0)
+            )
+        )
+        eff_tokens = (
+            int(max_tokens or 0)
+            if int(max_tokens or 0) > 0
+            else (
+                int(custom_bl.get("max_tokens") or 0)
+                if has_custom_budget
+                else int(sys_settings.get("default_max_tokens_per_run") or 0)
+            )
+        )
+        try:
+            req_cost = float(max_cost_usd or 0.0)
+        except (TypeError, ValueError):
+            req_cost = 0.0
+        eff_cost = (
+            req_cost
+            if (math.isfinite(req_cost) and req_cost > 0)
+            else (
+                float(custom_bl.get("max_cost_usd") or 0.0)
+                if has_custom_budget
+                else float(sys_settings.get("default_max_cost_usd_per_run") or 0.0)
+            )
+        )
+        resolved_budget_limits = normalize_budget_limits(
+            max_steps=eff_steps, max_tokens=eff_tokens, max_cost_usd=eff_cost
+        )
+        cur_model_id = str(provider.get("model") or "")
+        prior_obs_model = (
+            str(existing_active.observed_model_id or "")
+            if existing_active is not None
+            else str((prior_usage.get("observed_model_id") if isinstance(prior_usage, dict) else "") or "")
+        )
+        prior_obs_peak = max(
+            int(existing_active.observed_max_prompt_tokens) if existing_active is not None else 0,
+            int((prior_usage.get("observed_max_prompt_tokens") if isinstance(prior_usage, dict) else 0) or 0),
+        )
+        reset_obs_peak = bool(cur_model_id and prior_obs_model and prior_obs_model != cur_model_id)
+        peak_obs = 0 if reset_obs_peak else prior_obs_peak
+        ctx_win, ctx_est = resolve_context_window(
+            cur_model_id, int(provider.get("context_window") or 0)
+        )
+        ctx_win, ctx_est = calibrate_observed_context_window(
+            peak_obs,
+            ctx_win,
+            explicit_window=int(provider.get("context_window") or 0),
+            current_estimated=ctx_est,
+        )
+
         bound_attachments, attachment_block = bind_and_prepare_chat_attachments(
             self.store.sandbox_root,
             attachment_ids,
@@ -2753,8 +2828,44 @@ class AgentOrchestrator(BrowserPreviewMixin, CaptchaMixin, SubagentMixin, Watchd
                 "status": run.status,
                 "last_event_at": run.last_event_at,
                 "turn_seq": run.turn_seq,
+                "execution_id": run.execution_id,
+                "reasoning_effort": run.reasoning_effort,
+                "reasoning_effort_override": run.reasoning_effort_override,
+                "policy": run.policy,
+                "permissions": list(run.permissions),
+                "validation_rules": copy.deepcopy(run.validation_rules),
+                "execution_events": list(run.execution_events),
+                "skill_context": run.skill_context,
+                "site_memory_digest_cache": run.site_memory_digest_cache,
+                "site_memory_prompt_fingerprint": run.site_memory_prompt_fingerprint,
+                "usage_totals": copy.deepcopy(run.usage_totals),
+                "vault_handles": dict(run.vault_handles),
+                "reference_picks": copy.deepcopy(run.reference_picks),
+                "reference_pick_kinds": copy.deepcopy(run.reference_pick_kinds),
+                "turn_run_file_blocks": list(getattr(run, "_turn_run_file_blocks", []) or []),
                 "messages_len": len(run.messages),
+                "messages_revision": run.messages_revision,
                 "events_len": len(run.events),
+                "event_seq": run.event_seq,
+                "validation_attempted": run.validation_attempted,
+                "validation_passed": run.validation_passed,
+                "pre_completion_gate_retried": run.pre_completion_gate_retried,
+                "tools_executed": run.tools_executed,
+                "truncation_retried": run.truncation_retried,
+                "steer_queue": list(run.steer_queue),
+                "manual_takeover_requested": run.manual_takeover_requested,
+                "manual_takeover_browser_id": run.manual_takeover_browser_id,
+                "manual_takeover_reason": run.manual_takeover_reason,
+                "finishing": run.finishing,
+                "budget_limits": copy.deepcopy(run.budget_limits),
+                "budget_token_baseline": run.budget_token_baseline,
+                "budget_cost_baseline": run.budget_cost_baseline,
+                "turn_cost_usd": run.turn_cost_usd,
+                "turn_cost_priced": run.turn_cost_priced,
+                "observed_max_prompt_tokens": run.observed_max_prompt_tokens,
+                "observed_model_id": run.observed_model_id,
+                "workflow_governor": copy.deepcopy(run.workflow_governor),
+                "failure_guard": copy.deepcopy(run.failure_guard),
             }
             should_resume_checkpoint = run.status in ("stopped", "error", "validation_failed")
             run.provider_id = str(provider.get("selection_id") or provider["id"])
@@ -2836,8 +2947,44 @@ class AgentOrchestrator(BrowserPreviewMixin, CaptchaMixin, SubagentMixin, Watchd
                 run.status = rollback_snap["status"]
                 run.last_event_at = rollback_snap["last_event_at"]
                 run.turn_seq = rollback_snap["turn_seq"]
+                run.execution_id = rollback_snap["execution_id"]
+                run.reasoning_effort = rollback_snap["reasoning_effort"]
+                run.reasoning_effort_override = rollback_snap["reasoning_effort_override"]
+                run.policy = rollback_snap["policy"]
+                run.permissions = rollback_snap["permissions"]
+                run.validation_rules = rollback_snap["validation_rules"]
+                run.execution_events[:] = rollback_snap["execution_events"]
+                run.skill_context = rollback_snap["skill_context"]
+                run.site_memory_digest_cache = rollback_snap["site_memory_digest_cache"]
+                run.site_memory_prompt_fingerprint = rollback_snap["site_memory_prompt_fingerprint"]
+                run.usage_totals = rollback_snap["usage_totals"]
+                run.vault_handles = rollback_snap["vault_handles"]
+                run.reference_picks = rollback_snap["reference_picks"]
+                run.reference_pick_kinds = rollback_snap["reference_pick_kinds"]
+                setattr(run, "_turn_run_file_blocks", rollback_snap["turn_run_file_blocks"])
                 del run.messages[rollback_snap["messages_len"] :]
+                run.messages_revision = rollback_snap["messages_revision"]
                 del run.events[rollback_snap["events_len"] :]
+                run.event_seq = rollback_snap["event_seq"]
+                run.validation_attempted = rollback_snap["validation_attempted"]
+                run.validation_passed = rollback_snap["validation_passed"]
+                run.pre_completion_gate_retried = rollback_snap["pre_completion_gate_retried"]
+                run.tools_executed = rollback_snap["tools_executed"]
+                run.truncation_retried = rollback_snap["truncation_retried"]
+                run.steer_queue[:] = rollback_snap["steer_queue"]
+                run.manual_takeover_requested = rollback_snap["manual_takeover_requested"]
+                run.manual_takeover_browser_id = rollback_snap["manual_takeover_browser_id"]
+                run.manual_takeover_reason = rollback_snap["manual_takeover_reason"]
+                run.finishing = rollback_snap["finishing"]
+                run.budget_limits = rollback_snap["budget_limits"]
+                run.budget_token_baseline = rollback_snap["budget_token_baseline"]
+                run.budget_cost_baseline = rollback_snap["budget_cost_baseline"]
+                run.turn_cost_usd = rollback_snap["turn_cost_usd"]
+                run.turn_cost_priced = rollback_snap["turn_cost_priced"]
+                run.observed_max_prompt_tokens = rollback_snap["observed_max_prompt_tokens"]
+                run.observed_model_id = rollback_snap["observed_model_id"]
+                run.workflow_governor = rollback_snap["workflow_governor"]
+                run.failure_guard = rollback_snap["failure_guard"]
             else:
                 if self.active_runs.get(run.run_id) is run:
                     self.active_runs.pop(run.run_id, None)
@@ -2975,68 +3122,19 @@ class AgentOrchestrator(BrowserPreviewMixin, CaptchaMixin, SubagentMixin, Watchd
             run.manual_takeover_browser_id = "default"
             run.manual_takeover_reason = ""
             run.finishing = False
-            settings_getter = getattr(self.store, "get_settings", None)
-            sys_settings = settings_getter() if callable(settings_getter) else {}
-            has_custom_budget = bool(not is_new_run and run.usage_totals.get("budget_limits_custom"))
-            custom_bl = run.usage_totals.get("budget_limits") if has_custom_budget and isinstance(run.usage_totals.get("budget_limits"), dict) else {}
-            eff_steps = (
-                int(max_steps or 0)
-                if int(max_steps or 0) > 0
-                else (
-                    int(custom_bl.get("max_steps") or 0)
-                    if has_custom_budget
-                    else int(sys_settings.get("default_max_steps_per_run") or 0)
-                )
-            )
-            eff_tokens = (
-                int(max_tokens or 0)
-                if int(max_tokens or 0) > 0
-                else (
-                    int(custom_bl.get("max_tokens") or 0)
-                    if has_custom_budget
-                    else int(sys_settings.get("default_max_tokens_per_run") or 0)
-                )
-            )
-            try:
-                req_cost = float(max_cost_usd or 0.0)
-            except (TypeError, ValueError):
-                req_cost = 0.0
-            eff_cost = (
-                req_cost
-                if (math.isfinite(req_cost) and req_cost > 0)
-                else (
-                    float(custom_bl.get("max_cost_usd") or 0.0)
-                    if has_custom_budget
-                    else float(sys_settings.get("default_max_cost_usd_per_run") or 0.0)
-                )
-            )
-            run.budget_limits = normalize_budget_limits(
-                max_steps=eff_steps, max_tokens=eff_tokens, max_cost_usd=eff_cost
-            )
+            run.budget_limits = resolved_budget_limits
             run.budget_token_baseline = int(run.usage_totals.get("prompt_tokens") or 0) + int(
                 run.usage_totals.get("completion_tokens") or 0
             )
             run.budget_cost_baseline = float(run.usage_totals.get("estimated_cost_usd") or 0.0)
             run.turn_cost_usd = 0.0
             run.turn_cost_priced = False
-            cur_model_id = str(provider.get("model") or "")
-            if cur_model_id and run.observed_model_id and run.observed_model_id != cur_model_id:
+            if reset_obs_peak:
                 run.observed_max_prompt_tokens = 0
                 run.usage_totals.pop("observed_max_prompt_tokens", None)
             if cur_model_id:
                 run.observed_model_id = cur_model_id
                 run.usage_totals["observed_model_id"] = cur_model_id
-            ctx_win, ctx_est = resolve_context_window(
-                cur_model_id, int(provider.get("context_window") or 0)
-            )
-            persisted_obs = int(run.usage_totals.get("observed_max_prompt_tokens") or 0)
-            peak_obs = max(run.observed_max_prompt_tokens, persisted_obs)
-            ctx_win, ctx_est = calibrate_observed_context_window(
-                peak_obs,
-                ctx_win,
-                explicit_window=int(provider.get("context_window") or 0),
-                current_estimated=ctx_est,
-            )
             run.observed_max_prompt_tokens = peak_obs
             run.usage_totals["context_window"] = ctx_win
             run.usage_totals["context_window_estimated"] = ctx_est

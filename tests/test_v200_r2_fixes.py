@@ -1,0 +1,158 @@
+"""Codex Round 2 regression tests: atomic run startup policy rollback (P1-01) and batch attachment binding (P2-01)."""
+
+from __future__ import annotations
+
+import copy
+from unittest.mock import AsyncMock
+
+import httpx
+import pytest
+
+from host.app import create_workbench_app
+from host.llm_gateway import NormalizedLLMResponse
+
+
+@pytest.fixture
+def r2_workbench(tmp_path, monkeypatch):
+    monkeypatch.setenv("WORKBENCH_ENV", "development")
+    monkeypatch.setenv("JINGHONG_AUTH_DISABLED", "1")
+    app = create_workbench_app(data_dir=tmp_path)
+    store = app.state.store
+    store.upsert_provider(
+        name="Mock",
+        model="offline",
+        base_url="https://unit.invalid/v1",
+        protocol="openai_chat",
+    )
+    engine = app.state.orchestrator
+    monkeypatch.setattr(engine, "_auto_title_new_run", AsyncMock())
+    monkeypatch.setattr(engine, "_cleanup_intermediate_files", AsyncMock())
+    monkeypatch.setattr(
+        engine.llm_gw,
+        "stream_complete",
+        AsyncMock(return_value=NormalizedLLMResponse(content="Done.", tool_calls=[])),
+    )
+    monkeypatch.setattr(
+        engine.docker_mgr,
+        "sandbox_rpc",
+        AsyncMock(return_value={"ok": True}),
+    )
+    yield app, engine, store
+    store.reset_connections()
+
+
+def _client(app) -> httpx.AsyncClient:
+    return httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app),
+        base_url="http://testserver/api/",
+        headers={"X-Requested-With": "jinghong"},
+    )
+
+
+@pytest.mark.asyncio
+async def test_p1_01_failed_startup_never_escalates_readonly_policy_on_settings_or_mid_try_error(
+    r2_workbench, monkeypatch
+):
+    app, engine, store = r2_workbench
+    doc = store.create_document(site="example.com", title="Notes", body_md="hello")
+
+    async with _client(app) as client:
+        # 1. Run completes under strict readonly policy.
+        r1 = await client.post(
+            "agent/start",
+            json={
+                "prompt": "Inspect site safely",
+                "task_options": {"policy": "readonly"},
+                "max_steps": 2,
+            },
+        )
+        assert r1.status_code == 200, r1.text
+        rid = r1.json()["run_id"]
+        run = engine.active_runs[rid]
+        await run.task
+        assert run.policy == "readonly"
+        assert run.usage_totals["task_policy"]["policy"] == "readonly"
+
+        snap_permissions = list(run.permissions)
+        snap_exec_id = run.execution_id
+        snap_rules = copy.deepcopy(run.validation_rules)
+        snap_skill = run.skill_context
+        snap_effort = run.reasoning_effort
+        snap_picks = copy.deepcopy(run.reference_picks)
+        snap_msgs = len(run.messages)
+
+        # 2. Fault-inject get_settings() during a follow-up requesting elevated standard policy.
+        orig_get_settings = store.get_settings
+
+        def boom_settings():
+            raise RuntimeError("settings database busy")
+
+        monkeypatch.setattr(store, "get_settings", boom_settings)
+        r_fail_settings = await client.post(
+            "agent/start",
+            json={
+                "run_id": rid,
+                "prompt": "Try elevated standard mode",
+                "reasoning_effort": "high",
+                "task_options": {"policy": "standard"},
+                "reference_targets": [{"kind": "doc", "id": doc["id"]}],
+            },
+        )
+        assert r_fail_settings.status_code == 400
+        monkeypatch.setattr(store, "get_settings", orig_get_settings)
+
+        # Verify zero policy/permission/context leakage in memory or DB.
+        assert run.policy == "readonly"
+        assert run.permissions == snap_permissions
+        assert run.usage_totals["task_policy"]["policy"] == "readonly"
+        assert run.execution_id == snap_exec_id
+        assert run.validation_rules == snap_rules
+        assert run.skill_context == snap_skill
+        assert run.reasoning_effort == snap_effort
+        assert run.reference_picks == snap_picks
+        assert len(run.messages) == snap_msgs
+        db_row = store.get_agent_run(rid, include_messages=True)
+        assert db_row["usage"]["task_policy"]["policy"] == "readonly"
+
+        # 3. Fault-inject inside the try-block AFTER policy/permissions/reference_picks were mutated.
+        orig_record_event = engine._record_event
+
+        def boom_on_user_msg(r_obj, kind, payload):
+            if kind == "user_message":
+                raise RuntimeError("synthetic event store failure")
+            return orig_record_event(r_obj, kind, payload)
+
+        monkeypatch.setattr(engine, "_record_event", boom_on_user_msg)
+        r_fail_mid = await client.post(
+            "agent/start",
+            json={
+                "run_id": rid,
+                "prompt": "Try mid-startup failure under standard",
+                "reasoning_effort": "high",
+                "task_options": {"policy": "standard"},
+                "reference_targets": [{"kind": "doc", "id": doc["id"]}],
+            },
+        )
+        assert r_fail_mid.status_code == 400
+        monkeypatch.setattr(engine, "_record_event", orig_record_event)
+
+        assert run.policy == "readonly"
+        assert run.permissions == snap_permissions
+        assert run.usage_totals["task_policy"]["policy"] == "readonly"
+        assert run.execution_id == snap_exec_id
+        assert run.validation_rules == snap_rules
+        assert run.skill_context == snap_skill
+        assert run.reasoning_effort == snap_effort
+        assert run.reference_picks == snap_picks
+        assert len(run.messages) == snap_msgs
+
+        # 4. Subsequent normal send with no explicit policy MUST inherit readonly!
+        r_next = await client.post(
+            "agent/start",
+            json={"run_id": rid, "prompt": "Continue with inherited policy", "max_steps": 2},
+        )
+        assert r_next.status_code == 200, r_next.text
+        await run.task
+        assert run.policy == "readonly"
+        assert run.permissions == snap_permissions
+        assert run.usage_totals["task_policy"]["policy"] == "readonly"
