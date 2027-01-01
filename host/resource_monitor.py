@@ -1720,6 +1720,92 @@ class ResourceLeakMonitor:
                 "report": post_report,
             }
 
+    async def cleanup_stale_sandbox_artifacts(
+        self,
+        *,
+        max_age_sec: float | None = None,
+    ) -> dict[str, Any]:
+        """Ask sandbox to reclaim stale `/sandbox/artifacts/run_*` dirs with the full Host active-run set.
+
+        Fails closed if Host cannot reliably enumerate active DB runs so a running or
+        `waiting_for_human` task can never lose its artifacts.
+        """
+        if max_age_sec is None:
+            try:
+                max_age_sec = float(os.environ.get("SANDBOX_ARTIFACTS_TTL_SEC", "86400") or 86400)
+            except (TypeError, ValueError):
+                max_age_sec = 86400.0
+        if max_age_sec <= 0:
+            return {"skipped": True, "removed": 0}
+
+        active_rids: set[str] = set()
+        # 1. All Host in-memory active/waiting runs (including non-browser tasks & tasks between tool calls)
+        if self.orchestrator is not None:
+            for rid, run in list(getattr(self.orchestrator, "active_runs", {}).items()):
+                status = str(getattr(run, "status", "") or "")
+                task = getattr(run, "task", None)
+                if status in {"running", "waiting_for_human"} or (task is not None and not task.done()):
+                    clean_rid = str(rid or "").strip()
+                    if clean_rid:
+                        active_rids.add(clean_rid)
+        # 2. Authoritative SQLite running / waiting_for_human runs (fail closed on DB errors!)
+        list_active_fn = getattr(self.store, "list_active_agent_run_ids", None)
+        if callable(list_active_fn):
+            try:
+                db_active = await asyncio.to_thread(list_active_fn)
+                for rid in db_active or ():
+                    clean_rid = str(rid or "").strip()
+                    if clean_rid:
+                        active_rids.add(clean_rid)
+            except Exception as exc:
+                log_exception("ResourceLeakMonitor.cleanup_stale_sandbox_artifacts: list_active_agent_run_ids", exc)
+                return {"skipped": True, "removed": 0, "error": str(exc)}
+        # 3. Active source-code runner tasks (if tracked)
+        if self.source_runner is not None:
+            for eid, rec in list(getattr(self.source_runner, "_active", {}).items()):
+                clean_eid = str(eid or "").strip()
+                if clean_eid:
+                    active_rids.add(clean_eid)
+                owner_rid = str(getattr(rec, "run_id", "") or (rec.get("run_id") if isinstance(rec, dict) else "") or "").strip()
+                if owner_rid:
+                    active_rids.add(owner_rid)
+
+        try:
+            res = await self.docker_mgr.sandbox_rpc(
+                "POST",
+                "fs/cleanup_stale_artifacts",
+                json_body={
+                    "max_age_sec": float(max_age_sec),
+                    "active_run_ids": sorted(active_rids),
+                },
+                timeout=15.0,
+            )
+        except Exception as exc:
+            msg = str(exc)
+            if "(404)" in msg or "(405)" in msg:
+                return {"skipped": True, "removed": 0, "unsupported": True}
+            log_exception("ResourceLeakMonitor.cleanup_stale_sandbox_artifacts", exc)
+            return {"skipped": True, "removed": 0, "error": msg}
+
+        removed = int((res or {}).get("removed") or 0) if isinstance(res, dict) else 0
+        if removed > 0:
+            log_fn = getattr(self.store, "log_audit", None)
+            if callable(log_fn):
+                try:
+                    await asyncio.to_thread(
+                        log_fn,
+                        "sandbox_fs",
+                        "auto_cleanup_stale_artifacts",
+                        {
+                            "removed_dirs": removed,
+                            "max_age_sec": float(max_age_sec),
+                            "protected_runs": len(active_rids),
+                        },
+                    )
+                except Exception as exc:
+                    log_exception("ResourceLeakMonitor.cleanup_stale_sandbox_artifacts: log_audit", exc)
+        return dict(res) if isinstance(res, dict) else {"removed": removed}
+
 
 def _count_int_or_len(val: Any) -> int:
     if isinstance(val, bool) or val is None:

@@ -624,6 +624,10 @@ def create_workbench_app(data_dir: Path | None = None) -> FastAPI:
                 await resource_monitor.inspect(trigger="startup", write_audit=True)
             except Exception as exc:
                 log_exception("startup resource leak inspect", exc)
+            try:
+                await resource_monitor.cleanup_stale_sandbox_artifacts()
+            except Exception as exc:
+                log_exception("startup stale artifacts cleanup", exc)
 
             while not maintenance_stop.is_set():
                 try:
@@ -643,6 +647,10 @@ def create_workbench_app(data_dir: Path | None = None) -> FastAPI:
                     await resource_monitor.inspect(trigger="periodic", write_audit=True)
                 except Exception as exc:
                     log_exception("periodic resource leak inspect", exc)
+                try:
+                    await resource_monitor.cleanup_stale_sandbox_artifacts()
+                except Exception as exc:
+                    log_exception("periodic stale artifacts cleanup", exc)
                 try:
                     await asyncio.to_thread(orchestrator.evidence_center.purge_expired)
                     if hasattr(store, "run_maintenance"):

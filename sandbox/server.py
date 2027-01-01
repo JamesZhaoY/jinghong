@@ -45,6 +45,7 @@ from .path_guard import (
     resolve_output_path,
     resolve_sandbox_path,
     resolve_task_path,
+    run_scope_name,
     safe_list_sandbox_dir,
     safe_open_sandbox_read,
     safe_write_sandbox_bytes,
@@ -249,55 +250,139 @@ async def verify_token(request: Request, x_workbench_token: str = Header(default
         raise HTTPException(status_code=401, detail="Unauthorized sandbox RPC call")
 
 
+def _collect_sandbox_active_run_ids() -> tuple[set[str], bool]:
+    """Collect every run ID currently active inside the sandbox runtime.
+
+    Returns `(active_run_ids, has_unscoped_activity)`. When `has_unscoped_activity` is True
+    (e.g. an unscoped REA RPC or unscoped in-flight action), callers must fail closed and
+    skip automatic artifact reclamation.
+    """
+    active_rids: set[str] = set()
+    has_unscoped = False
+
+    def _add_run(raw_rid: str | None, raw_sid: str | None = None) -> bool:
+        added = False
+        rid = str(raw_rid or "").strip()
+        if rid:
+            active_rids.add(rid)
+            added = True
+        sid = str(raw_sid or "").strip()
+        if sid:
+            parsed_run, _ = parse_session_key(sid)
+            if parsed_run:
+                active_rids.add(parsed_run)
+                added = True
+        return added
+
+    # 1. Live browser sessions
+    for sk, mgr in list(camoucat_pool.sessions.items()):
+        _add_run(getattr(mgr, "run_id", ""), sk)
+
+    # 2. In-flight cancellable sandbox action tasks (browser, protocol, python, rea, etc.)
+    for task, (task_sid, task_run) in list(_active_action_tasks.items()):
+        if task.done():
+            continue
+        if not _add_run(task_run, task_sid):
+            has_unscoped = True
+
+    # 3. Active Python script subprocesses
+    for item in list_active_python_subprocesses():
+        if not item.get("alive", True):
+            continue
+        if not _add_run(item.get("run_id"), item.get("session_id")):
+            has_unscoped = True
+
+    # 4. Active source-code runner subprocesses
+    for item in source_exec_manager.list_running_subprocesses():
+        if not item.get("alive", True) and item.get("status") != "running":
+            continue
+        _add_run(item.get("run_id") or item.get("exec_id"))
+
+    # 5. Active REA MCP call and environment-build subprocesses
+    rea_stat = rea_client.subprocess_status()
+    mcp_stat = rea_stat.get("mcp") if isinstance(rea_stat, dict) else None
+    if isinstance(mcp_stat, dict) and mcp_stat.get("busy_rpc"):
+        if not _add_run(mcp_stat.get("busy_rpc_run_id")):
+            has_unscoped = True
+    for env_item in (rea_stat.get("env_procs") or []) if isinstance(rea_stat, dict) else []:
+        if not env_item.get("alive", True):
+            continue
+        if not _add_run(env_item.get("run_id")):
+            has_unscoped = True
+
+    return active_rids, has_unscoped
+
+
+def _cleanup_stale_artifacts_sync(
+    *,
+    max_age_sec: float = 86400.0,
+    active_run_ids: set[str] | None = None,
+    now: float | None = None,
+) -> tuple[int, int, bool]:
+    """Run fail-closed stale artifact reclamation protecting caller + live sandbox active runs."""
+    if max_age_sec <= 0:
+        return 0, 0, False
+    caller_scopes: set[str] = set()
+    for raw_rid in active_run_ids or ():
+        try:
+            sc = run_scope_name(str(raw_rid))
+            if sc:
+                caller_scopes.add(sc)
+        except Exception:
+            continue
+
+    initial_sb_rids, initial_unscoped = _collect_sandbox_active_run_ids()
+    if initial_unscoped:
+        return 0, len(caller_scopes | initial_sb_rids), True
+
+    def _is_active_scope(scope_name: str) -> bool:
+        if scope_name in caller_scopes:
+            return True
+        live_rids, live_unscoped = _collect_sandbox_active_run_ids()
+        if live_unscoped:
+            return True
+        for rid in live_rids:
+            try:
+                if run_scope_name(rid) == scope_name:
+                    return True
+            except Exception:
+                continue
+        return False
+
+    combined_rids = set(active_run_ids or ()) | initial_sb_rids
+    removed = cleanup_stale_artifact_dirs(
+        max_age_sec=max_age_sec,
+        active_run_ids=combined_rids,
+        is_active_scope=_is_active_scope,
+        now=now,
+    )
+    return removed, len(combined_rids), False
+
+
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
     configure_browser_desktop()
     for sub in ("workspace", "tmp", "artifacts"):
         (SANDBOX_ROOT / sub).mkdir(parents=True, exist_ok=True)
     idle_ttl = float(os.environ.get("SANDBOX_BROWSER_IDLE_TTL_SEC", "1800") or 1800)
-    artifacts_ttl = float(os.environ.get("SANDBOX_ARTIFACTS_TTL_SEC", "86400") or 86400)
     reaper_task: asyncio.Task[Any] | None = None
 
-    async def _reap_stale_artifacts() -> None:
-        if artifacts_ttl <= 0:
-            return
-        active_rids = {
-            str(getattr(mgr, "run_id", "") or "").strip()
-            for mgr in list(camoucat_pool.sessions.values())
-            if str(getattr(mgr, "run_id", "") or "").strip()
-        }
-        await asyncio.to_thread(
-            cleanup_stale_artifact_dirs,
-            max_age_sec=artifacts_ttl,
-            active_run_ids=active_rids,
-        )
-
     async def _idle_reaper() -> None:
-        ticks = 0
-        if artifacts_ttl > 0:
-            try:
-                await _reap_stale_artifacts()
-            except Exception as exc:
-                log_exception("sandbox._idle_reaper: startup artifacts cleanup", exc)
         while True:
             await asyncio.sleep(60.0)
-            ticks += 1
             try:
-                if idle_ttl > 0:
-                    reaped = await camoucat_pool.reap_idle_sessions(
-                        idle_ttl_sec=idle_ttl,
-                        in_flight_check=lambda sk: _count_in_flight_actions_by_session().get(sk, 0),
-                    )
-                    for sid in reaped:
-                        protocol_pool.clear_session(sid)
-                if artifacts_ttl > 0 and ticks % 10 == 0:
-                    await _reap_stale_artifacts()
+                reaped = await camoucat_pool.reap_idle_sessions(
+                    idle_ttl_sec=idle_ttl,
+                    in_flight_check=lambda sk: _count_in_flight_actions_by_session().get(sk, 0),
+                )
+                for sid in reaped:
+                    protocol_pool.clear_session(sid)
             except asyncio.CancelledError:
                 raise
             except Exception as exc:
                 log_exception("sandbox._idle_reaper", exc)
 
-    if idle_ttl > 0 or artifacts_ttl > 0:
+    if idle_ttl > 0:
         reaper_task = asyncio.create_task(_idle_reaper())
     try:
         yield
@@ -1781,6 +1866,30 @@ class TaskPurgeRequest(BaseModel):
 
 class IntermediateCleanupRequest(BaseModel):
     session_id: str
+
+
+class StaleArtifactsCleanupRequest(BaseModel):
+    max_age_sec: float = 86400.0
+    active_run_ids: list[str] = Field(default_factory=list)
+
+
+@app.post("/fs/cleanup_stale_artifacts", dependencies=[Depends(verify_token)])
+async def fs_cleanup_stale_artifacts(req: StaleArtifactsCleanupRequest) -> dict[str, Any]:
+    """Reclaim stale managed `/sandbox/artifacts/run_*` dirs while protecting Host + Sandbox active runs."""
+    try:
+        removed, protected_count, deferred = await asyncio.to_thread(
+            _cleanup_stale_artifacts_sync,
+            max_age_sec=float(req.max_age_sec),
+            active_run_ids={str(rid).strip() for rid in (req.active_run_ids or []) if str(rid).strip()},
+        )
+    except SandboxBoundaryError as exc:
+        raise HTTPException(status_code=403, detail=str(exc)) from exc
+    return {
+        "removed": removed,
+        "protected_count": protected_count,
+        "deferred_unscoped_activity": deferred,
+        "max_age_sec": float(req.max_age_sec),
+    }
 
 
 @app.post("/fs/cleanup_intermediate", dependencies=[Depends(verify_token)])

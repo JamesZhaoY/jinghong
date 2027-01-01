@@ -457,6 +457,14 @@ class RunsMixin:
             ).fetchall()
         return [self._format_run_row(r) for r in rows]
 
+    def list_active_agent_run_ids(self) -> list[str]:
+        """Return IDs of all agent runs currently `running` or `waiting_for_human` in SQLite."""
+        with self._lock, self._connect() as conn:
+            rows = conn.execute(
+                "SELECT id FROM agent_runs WHERE status IN ('running', 'waiting_for_human')"
+            ).fetchall()
+        return [str(r["id"]) for r in rows if r["id"]]
+
     def count_agent_runs(self) -> dict[str, int]:
         with self._lock, self._connect() as conn:
             row = conn.execute(

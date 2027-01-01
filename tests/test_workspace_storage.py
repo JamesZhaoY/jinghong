@@ -219,3 +219,148 @@ def test_cleanup_stale_artifact_dirs_and_reaper_skips_flush(tmp_path: Path, monk
         assert fake_mgr.close.await_args.kwargs.get("flush_artifacts") is False
 
     asyncio.run(_check_reaper())
+
+
+def test_r3_p1_03_stale_artifact_reclamation_protects_all_sandbox_and_host_active_runs(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import asyncio
+    import os
+    import time
+    from unittest.mock import AsyncMock
+
+    from host.resource_monitor import ResourceLeakMonitor
+    from host.state_db import HostStateStore
+    from tests.test_v194_round3_fixes import _import_sandbox_modules
+
+    _cam_mod, _chr_mod, srv_mod = _import_sandbox_modules(monkeypatch, tmp_path)
+    root = tmp_path.resolve()
+    monkeypatch.setattr(path_guard, "SANDBOX_ROOT", root)
+    monkeypatch.setattr(srv_mod, "SANDBOX_ROOT", root)
+    artifacts = root / "artifacts"
+    artifacts.mkdir(parents=True, exist_ok=True)
+
+    now = time.time()
+    old_ts = now - 90000.0
+
+    def _make_stale_run(name: str) -> Path:
+        d = artifacts / name
+        d.mkdir(parents=True, exist_ok=True)
+        f = d / "network.har"
+        f.write_text("{}", encoding="utf-8")
+        os.utime(f, (old_ts, old_ts))
+        os.utime(d, (old_ts, old_ts))
+        return d
+
+    d_cancellable = _make_stale_run("run_live_action")
+    d_python = _make_stale_run("run_py_job")
+    d_rea = _make_stale_run("run_rea_job")
+    d_host_hitl = _make_stale_run("run_host_hitl")
+    d_expired = _make_stale_run("run_truly_dead")
+
+    async def _run_checks():
+        # 1. Active `_run_cancellable` task (with 0 browser sessions!), Python proc, REA env proc,
+        #    AND caller-supplied Host `waiting_for_human` run MUST all be protected!
+        gate = asyncio.Event()
+        action_task = asyncio.create_task(srv_mod._run_cancellable(gate.wait(), run_id="run_live_action"))
+        await asyncio.sleep(0)  # allow task to register in _active_action_tasks
+
+        monkeypatch.setattr(
+            srv_mod,
+            "list_active_python_subprocesses",
+            lambda *a, **kw: [{"kind": "python", "run_id": "run_py_job", "session_id": "", "alive": True}],
+        )
+        monkeypatch.setattr(
+            srv_mod.rea_client,
+            "subprocess_status",
+            lambda *a, **kw: {
+                "mcp": {"running": True, "busy_rpc": True, "busy_rpc_run_id": "run_rea_job"},
+                "env_procs": [],
+            },
+        )
+        try:
+            removed, protected_count, deferred = srv_mod._cleanup_stale_artifacts_sync(
+                max_age_sec=86400.0,
+                active_run_ids={"run_host_hitl"},
+                now=now,
+            )
+            assert deferred is False
+            assert removed == 1
+            assert protected_count >= 4
+            assert d_cancellable.exists()
+            assert d_python.exists()
+            assert d_rea.exists()
+            assert d_host_hitl.exists()
+            assert not d_expired.exists()
+
+            # 2. Unscoped busy REA RPC must fail closed and delete NOTHING!
+            d_expired2 = _make_stale_run("run_dead_during_unscoped")
+            monkeypatch.setattr(
+                srv_mod.rea_client,
+                "subprocess_status",
+                lambda *a, **kw: {
+                    "mcp": {"running": True, "busy_rpc": True, "busy_rpc_run_id": ""},
+                    "env_procs": [],
+                },
+            )
+            rem2, _, deferred2 = srv_mod._cleanup_stale_artifacts_sync(max_age_sec=86400.0, now=now)
+            assert deferred2 is True
+            assert rem2 == 0
+            assert d_expired2.exists()
+        finally:
+            gate.set()
+            await action_task
+
+        # 3. Host ResourceLeakMonitor.cleanup_stale_sandbox_artifacts unions RAM + DB active runs
+        #    and fails closed if SQLite enumeration errors.
+        store = HostStateStore(data_dir=tmp_path / "host_data")
+        try:
+            store.save_agent_run(
+                "run_db_hitl",
+                title="Waiting in DB",
+                provider_id="p1",
+                status="waiting_for_human",
+                messages=[],
+                events=[],
+                usage={},
+            )
+            store.save_agent_run(
+                "run_db_done",
+                title="Completed in DB",
+                provider_id="p1",
+                status="completed",
+                messages=[],
+                events=[],
+                usage={},
+            )
+            docker_mgr = SimpleNamespace(sandbox_rpc=AsyncMock(return_value={"removed": 1}))
+            orch = SimpleNamespace(
+                active_runs={
+                    "run_ram_running": SimpleNamespace(status="running", task=None),
+                    "run_ram_stopped": SimpleNamespace(status="stopped", task=None),
+                }
+            )
+            mon = ResourceLeakMonitor(
+                store=store,
+                docker_mgr=docker_mgr,
+                orchestrator=orch,
+                llm_gw=None,
+                mail_gw=None,
+                remote_approval=None,
+            )
+            res = await mon.cleanup_stale_sandbox_artifacts(max_age_sec=86400.0)
+            assert res["removed"] == 1
+            docker_mgr.sandbox_rpc.assert_awaited_once()
+            sent_body = docker_mgr.sandbox_rpc.await_args.kwargs["json_body"]
+            assert set(sent_body["active_run_ids"]) == {"run_db_hitl", "run_ram_running"}
+
+            # Fail closed on DB error: sandbox_rpc MUST NOT be called!
+            docker_mgr.sandbox_rpc.reset_mock()
+            monkeypatch.setattr(store, "list_active_agent_run_ids", lambda: (_ for _ in ()).throw(RuntimeError("db locked")))
+            res_fail = await mon.cleanup_stale_sandbox_artifacts(max_age_sec=86400.0)
+            assert res_fail.get("skipped") is True
+            docker_mgr.sandbox_rpc.assert_not_awaited()
+        finally:
+            store.reset_connections()
+
+    asyncio.run(_run_checks())
