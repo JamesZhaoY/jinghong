@@ -278,8 +278,15 @@ describe("Antigravity built-in browser frontend contracts & review regressions",
     useUi.getState().setStageBrowserId("case3");
     expect(useUi.getState().stageBrowserId).toBe("case3");
 
-    // toggleInspectorAdaptive clears stale stageRunId/stageBrowserId
+    // In v2.0 desktop mode (> 1180px), toggleInspectorAdaptive upgrades an open Stage into
+    // dual dock without dropping the live browser session, binding Inspector to the same run.
     useUi.getState().toggleInspectorAdaptive();
+    expect(useUi.getState().stageOpen).toBe(true);
+    expect(useUi.getState().stageDockMode).toBe("dual");
+    expect(useUi.getState().inspectorRunId).toBe("run_dismiss_test");
+
+    // Explicit Stage close clears stageRunId/stageBrowserId cleanly
+    useUi.getState().setStageOpen(false, { dismiss: false });
     expect(useUi.getState().stageOpen).toBe(false);
     expect(useUi.getState().stageRunId).toBe("");
     expect(useUi.getState().stageBrowserId).toBe("");

@@ -1,4 +1,5 @@
 import { tr } from "@/i18n";
+import { bilingual } from "@/i18n/locale";
 import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import {
   AlertOctagon,
@@ -9,6 +10,9 @@ import {
   ChevronDown,
   ChevronUp,
   CircleStop,
+  ExternalLink,
+  FolderGit2,
+  GitBranch,
   Loader2,
   Minimize2,
   PauseCircle,
@@ -17,7 +21,7 @@ import {
 } from "lucide-react";
 import { useUi } from "@/stores/ui";
 import { useRunSlice, type ContextCompactionInfo, type SiteMemoryDoc } from "@/stores/events";
-import type { StopReasonInfo } from "@/lib/types";
+import type { ForkedFromInfo, StopReasonInfo } from "@/lib/types";
 import { useTurnViews } from "./eventsView";
 import { loadOlderHistory } from "./runHistory";
 import { TurnCard } from "./TurnCard";
@@ -161,6 +165,56 @@ function ContextCompactionBanner({ info }: { info: ContextCompactionInfo }) {
       {open && hasSummary && (
         <div className="max-h-56 overflow-auto border-t border-accent/18 px-3 py-2 text-[11px] leading-relaxed text-tx2 whitespace-pre-wrap [overflow-wrap:anywhere]">
           {info.summary}
+        </div>
+      )}
+    </div>
+  );
+}
+
+function ForkOriginBanner({ runId, info }: { runId: string; info: ForkedFromInfo }) {
+  const openRun = useUi((s) => s.openRun);
+  const sourceDeleted = info.source_exists === false;
+  const labelTitle = info.title || info.run_id;
+  return (
+    <div
+      data-fork-origin-banner
+      data-source-deleted={sourceDeleted ? "1" : "0"}
+      className="flex min-w-0 flex-wrap items-center justify-between gap-2 rounded-xl border border-accent/25 bg-accent/[0.06] px-3 py-2 text-[11px] text-tx2"
+    >
+      <div className="flex min-w-0 items-center gap-1.5">
+        <GitBranch size={12.5} strokeWidth={1.8} className="shrink-0 text-accent" aria-hidden="true" />
+        <span className="truncate">
+          {bilingual("分支自「", "Branched from \"")}
+          <strong className="font-medium text-tx">{labelTitle}</strong>
+          {bilingual(`」第 ${info.round_index} 轮`, `\" · Turn ${info.round_index}`)}
+        </span>
+      </div>
+      {sourceDeleted ? (
+        <span className="inline-flex shrink-0 items-center gap-1 rounded-md border border-amber/30 bg-amber/10 px-2 py-0.5 text-[10px] text-amber">
+          <AlertTriangle size={10.5} strokeWidth={1.8} />
+          {bilingual("原任务已删除 · 仅保留已分支记录", "Source task deleted")}
+        </span>
+      ) : (
+        <div className="flex shrink-0 flex-wrap items-center gap-1.5">
+          <button
+            type="button"
+            onClick={() => openRun(info.run_id)}
+            className="inline-flex items-center gap-1 rounded-md border border-line-strong bg-panel/80 px-2 py-0.5 text-[10.5px] text-tx2 transition-colors hover:border-accent/45 hover:text-tx"
+          >
+            <ExternalLink size={10.5} strokeWidth={1.8} />
+            {bilingual("查看原任务", "View source")}
+          </button>
+          <button
+            type="button"
+            data-open-source-files
+            onClick={() => {
+              window.dispatchEvent(new CustomEvent("jh:open-source-files-picker", { detail: { runId } }));
+            }}
+            className="inline-flex items-center gap-1 rounded-md border border-teal/35 bg-teal/10 px-2 py-0.5 text-[10.5px] text-teal transition-colors hover:border-teal/60 hover:bg-teal/15"
+          >
+            <FolderGit2 size={10.5} strokeWidth={1.8} />
+            {bilingual("引用来源文件", "Reference source files")}
+          </button>
         </div>
       )}
     </div>
@@ -453,18 +507,27 @@ export const Thread = memo(function Thread({ runId, findOpen, children }: { runI
   turnsRef.current = turns;
   // Recompute `allRunTools` only when tool calls or turn count change — never on every text delta —
   // so `memo(TurnCard)` and `MiniBrowserCard` avoid 60fps re-renders while streaming.
-  const { lastAssistantId, allRunTools } = useMemo(() => {
+  const { lastAssistantId, allRunTools, roundByTurnId, totalRounds } = useMemo(() => {
     const list = turnsRef.current;
     let lastId = "";
     const tools: (typeof list)[number]["tools"] = [];
+    const roundMap = new Map<string, number>();
+    let curRound = slice?.historyWindow?.roundStart ?? 0;
     for (let i = 0; i < list.length; i += 1) {
-      if (list[i].role === "assistant") {
-        lastId = list[i].id;
-        if (list[i].tools.length) tools.push(...list[i].tools);
+      const t = list[i];
+      if (t.role === "user" && !t.steered) {
+        curRound += 1;
+        roundMap.set(t.id, curRound);
+      } else if (t.role === "assistant") {
+        lastId = t.id;
+        if (curRound > 0) roundMap.set(t.id, curRound);
+        if (t.tools.length) tools.push(...t.tools);
       }
     }
-    return { lastAssistantId: lastId, allRunTools: tools };
-  }, [runId, turns.length, toolsRevision]);
+    const tot = Math.max(curRound, slice?.historyWindow?.totalRounds ?? 0);
+    return { lastAssistantId: lastId, allRunTools: tools, roundByTurnId: roundMap, totalRounds: tot };
+  }, [runId, turns.length, toolsRevision, slice?.historyWindow?.roundStart, slice?.historyWindow?.totalRounds]);
+  const runIsOpen = slice?.status === "running" || slice?.status === "waiting_for_human";
 
   return (
     <div className="relative flex min-h-0 flex-1 flex-col">
@@ -532,6 +595,7 @@ export const Thread = memo(function Thread({ runId, findOpen, children }: { runI
                 {tr("显示更早的 {0} 轮", hidden)}
               </button>
             )}
+            {slice?.forkedFrom && <ForkOriginBanner runId={runId} info={slice.forkedFrom} />}
             {slice?.compaction && <ContextCompactionBanner info={slice.compaction} />}
             {slice?.siteMemories && slice.siteMemories.length > 0 && (
               <SiteMemoryBanner docs={slice.siteMemories} />
@@ -540,6 +604,11 @@ export const Thread = memo(function Thread({ runId, findOpen, children }: { runI
               const isLastTurn = idx === visible.length - 1;
               const isLatestAsst = turn.role === "assistant" && turn.id === lastAssistantId;
               const deferPaint = !findOpen && !isLastTurn && !isLatestAsst;
+              const turnRound = roundByTurnId.get(turn.id) ?? 0;
+              const canForkTurn =
+                turn.role === "assistant" &&
+                turnRound > 0 &&
+                !(runIsOpen && turnRound >= totalRounds);
               return (
                 <div
                   key={turn.id}
@@ -552,6 +621,8 @@ export const Thread = memo(function Thread({ runId, findOpen, children }: { runI
                     waiting={turn === turns.at(-1) && slice?.status === "waiting_for_human"}
                     isLatestAssistant={isLatestAsst}
                     allRunTools={isLatestAsst ? allRunTools : undefined}
+                    roundIndex={turnRound}
+                    canFork={canForkTurn}
                   />
                 </div>
               );

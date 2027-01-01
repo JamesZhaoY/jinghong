@@ -14,7 +14,7 @@ function isEditableFocused(): boolean {
 }
 
 export function useGlobalHotkeys() {
-  const toggleSidebar = useUi((s) => s.toggleSidebar);
+  const toggleSidebarAdaptive = useUi((s) => s.toggleSidebarAdaptive);
   const toggleTheme = useUi((s) => s.toggleTheme);
   const setPaletteOpen = useUi((s) => s.setPaletteOpen);
 
@@ -31,6 +31,8 @@ export function useGlobalHotkeys() {
       const ui = useUi.getState();
       if (e.key === "Escape") {
         if (ui.paletteOpen) ui.setPaletteOpen(false);
+        else if (ui.mobileSidebarOpen) ui.setMobileSidebarOpen(false);
+        else if (ui.mobileInspectorOpen) ui.setMobileInspectorOpen(false);
         else if (ui.findPane) ui.setFindPane("");
         else if (ui.stageOpen && document.fullscreenElement) void document.exitFullscreen();
         else if (ui.stageOpen) ui.setStageOpen(false);
@@ -51,7 +53,7 @@ export function useGlobalHotkeys() {
       } else if (key === "b" && !e.shiftKey && !e.altKey) {
         if (isEditableFocused()) return;
         e.preventDefault();
-        toggleSidebar();
+        toggleSidebarAdaptive();
       } else if (key === "." && !e.shiftKey && !e.altKey) {
         if (ui.view !== "chat" || ui.paletteOpen) return;
         e.preventDefault();
@@ -72,7 +74,7 @@ export function useGlobalHotkeys() {
       document.removeEventListener("keydown", onKey);
       window.removeEventListener("jh:find", find);
     };
-  }, [toggleSidebar, toggleTheme, setPaletteOpen]);
+  }, [toggleSidebarAdaptive, toggleTheme, setPaletteOpen]);
 }
 
 export function useMediaQuery(query: string) {

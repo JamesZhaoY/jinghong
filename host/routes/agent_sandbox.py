@@ -22,6 +22,8 @@ from starlette.background import BackgroundTask
 from pydantic import BaseModel
 
 from ..agent_orchestrator import (
+    RunDeletedError,
+    RunLifecycleConflictError,
     make_browser_session_key,
     normalize_browser_id,
     parse_browser_session_key,
@@ -38,6 +40,7 @@ from ..chat_uploads import (
     save_chat_upload,
 )
 from ..state_db import redact_secret_values
+from ..skill_library import SkillValidationError
 from ..sandbox_fs import (
     SandboxPathError,
     parse_sandbox_rel_parts,
@@ -58,12 +61,14 @@ from ..api_models import (
     AgentPlanActionPayload,
     AgentAutoTitlePayload,
     AgentRunBudgetPayload,
+    AgentRunForkPayload,
     AgentFolderPayload,
     BrowserStartPayload,
     BrowserProfileUpsertPayload,
     BrowserSessionPayload,
 )
 from ..run_history import (
+    ForkConflictError,
     _slice_run_history,
 )
 
@@ -429,6 +434,21 @@ def build_agent_sandbox_router(ctx: AppContext) -> APIRouter:
                 merged_fp["os"] = eff_chrome_os if eff_chrome_os in ("windows", "linux", "macos") else "windows"
             if merged_fp:
                 start_body["fingerprint"] = merged_fp
+            # Explicit request > browser profile fingerprint.humanize > system default.
+            # Profile-pinned values may be bool/str, so normalise before comparing.
+            eff_humanize = payload.humanize
+            if eff_humanize is None:
+                prof_humanize = merged_fp.get("humanize")
+                if isinstance(prof_humanize, str) and prof_humanize.strip().lower() in ("off", "balanced", "strict"):
+                    eff_humanize = prof_humanize.strip().lower()
+                elif isinstance(prof_humanize, bool):
+                    eff_humanize = "balanced" if prof_humanize else "off"
+                else:
+                    eff_humanize = str(sys_settings.get("humanize_default") or "").strip().lower() or None
+                    if eff_humanize not in ("off", "balanced", "strict"):
+                        eff_humanize = None
+            if eff_humanize is not None:
+                start_body["humanize"] = eff_humanize
             res = await docker_mgr.sandbox_rpc(
                 "POST",
                 "browser/start",
@@ -1003,11 +1023,24 @@ def build_agent_sandbox_router(ctx: AppContext) -> APIRouter:
         if cleanup_lock.locked():
             raise HTTPException(status_code=409, detail="工作空间正在清理中")
         async with cleanup_lock:
-            if any(
+            has_ram_active = any(
                 run.status in {"running", "waiting_for_human"} or (run.task and not run.task.done())
                 for run in orchestrator.active_runs.values()
-            ):
+            )
+            protected_scopes = getattr(orchestrator, "list_protected_artifact_scopes", lambda: set())()
+            reclaim_leases = getattr(orchestrator, "_artifact_reclaim_leases", {})
+            if has_ram_active or protected_scopes:
                 raise HTTPException(status_code=409, detail="仍有任务在执行或等待人工处理，请结束任务后再清理")
+            if reclaim_leases:
+                raise HTTPException(status_code=409, detail="后台产物回收正在进行中，请稍候重试")
+            list_db_active = getattr(store, "list_active_agent_run_ids", None)
+            if callable(list_db_active):
+                try:
+                    db_active = await asyncio.to_thread(list_db_active)
+                except Exception as exc:
+                    raise HTTPException(status_code=500, detail="无法核验活跃任务状态，已暂停清理") from exc
+                if db_active:
+                    raise HTTPException(status_code=409, detail="仍有任务在执行或等待人工处理，请结束任务后再清理")
             try:
                 removed = await asyncio.to_thread(_clear_workspace, store, payload.scope)
             except ValueError as exc:
@@ -1081,6 +1114,54 @@ def build_agent_sandbox_router(ctx: AppContext) -> APIRouter:
 
         return await asyncio.to_thread(_load_runs)
 
+    def _enrich_fork_and_attachments(
+        usage_obj: dict[str, Any] | None,
+        msgs: list[Any],
+        evs: list[Any],
+    ) -> tuple[dict[str, Any], list[Any], list[Any]]:
+        usage_out = dict(usage_obj) if isinstance(usage_obj, dict) else {}
+        ff = usage_out.get("forked_from")
+        if isinstance(ff, dict) and str(ff.get("run_id") or "").strip():
+            src_id = str(ff["run_id"]).strip()
+            ff_copy = dict(ff)
+            ff_copy["source_exists"] = orchestrator._run_exists(src_id)
+            usage_out["forked_from"] = ff_copy
+
+        upload_ok_cache: dict[str, bool] = {}
+
+        def _annotate_list(items: list[Any]) -> list[Any]:
+            out: list[Any] = []
+            for entry in items:
+                if not isinstance(entry, dict) or not isinstance(entry.get("attachments"), list):
+                    out.append(entry)
+                    continue
+                new_atts: list[Any] = []
+                changed = False
+                for att in entry["attachments"]:
+                    if not isinstance(att, dict):
+                        new_atts.append(att)
+                        continue
+                    uid = str(att.get("id") or "").strip()
+                    if uid:
+                        if uid not in upload_ok_cache:
+                            upload_ok_cache[uid] = load_chat_upload(store.sandbox_root, uid) is not None
+                        if not upload_ok_cache[uid]:
+                            att_copy = dict(att)
+                            att_copy["unavailable"] = True
+                            new_atts.append(att_copy)
+                            changed = True
+                            continue
+                    new_atts.append(att)
+                if changed:
+                    entry_copy = dict(entry)
+                    entry_copy["attachments"] = new_atts
+                    out.append(entry_copy)
+                else:
+                    out.append(entry)
+            return out
+
+        return usage_out, _annotate_list(msgs), _annotate_list(evs)
+
     @router.get("/api/agent/runs/{run_id}")
     async def agent_get_run(
         run_id: str,
@@ -1118,13 +1199,16 @@ def build_agent_sandbox_router(ctx: AppContext) -> APIRouter:
                     before_msg_index=before_msg_index if include_messages else None,
                     limit_rounds=limit_rounds,
                 )
+                usage_out, ann_msgs, ann_evs = _enrich_fork_and_attachments(
+                    active_snap["usage"], sliced_msgs, sliced_evs
+                )
                 bundle = redact_secret_values(
                     {
-                        "events": sliced_evs,
+                        "events": ann_evs,
                         "checkpoint": active_snap["checkpoint"],
                         "workflow_plan": active_snap["workflow_plan"],
                         "compaction": active_snap["compaction"],
-                        "messages": sliced_msgs if include_messages else [],
+                        "messages": ann_msgs if include_messages else [],
                     },
                     secret_pairs,
                 )
@@ -1137,7 +1221,7 @@ def build_agent_sandbox_router(ctx: AppContext) -> APIRouter:
                     "is_archived": bool(saved_meta.get("is_archived", False)) if saved_meta else False,
                     "folder_id": str(saved_meta.get("folder_id") or active_snap["folder_id"]) if saved_meta else active_snap["folder_id"],
                     "events": bundle["events"],
-                    "usage": active_snap["usage"],
+                    "usage": usage_out,
                     "checkpoint": bundle["checkpoint"],
                     "workflow_plan": bundle["workflow_plan"],
                     "compaction": bundle["compaction"],
@@ -1163,16 +1247,22 @@ def build_agent_sandbox_router(ctx: AppContext) -> APIRouter:
                 before_msg_index=before_msg_index if include_messages else None,
                 limit_rounds=limit_rounds,
             )
+            usage_out, ann_msgs, ann_evs = _enrich_fork_and_attachments(
+                saved.get("usage") if isinstance(saved.get("usage"), dict) else {},
+                sliced_msgs,
+                sliced_evs,
+            )
             bundle = redact_secret_values(
                 {
-                    "events": sliced_evs,
+                    "events": ann_evs,
                     "checkpoint": saved.get("checkpoint") or {},
                     "workflow_plan": saved.get("workflow_plan") or {},
                     "compaction": saved.get("compaction") or {},
-                    "messages": sliced_msgs if include_messages else [],
+                    "messages": ann_msgs if include_messages else [],
                 },
                 secret_pairs,
             )
+            saved["usage"] = usage_out
             saved["events"] = bundle["events"]
             saved["checkpoint"] = bundle["checkpoint"]
             saved["workflow_plan"] = bundle["workflow_plan"]
@@ -1186,6 +1276,30 @@ def build_agent_sandbox_router(ctx: AppContext) -> APIRouter:
         if not saved_res:
             raise HTTPException(status_code=404, detail="Run not found")
         return saved_res
+
+    @router.post("/api/agent/runs/{run_id}/fork")
+    async def agent_fork_run(run_id: str, payload: AgentRunForkPayload) -> dict[str, Any]:
+        if cleanup_lock.locked():
+            raise HTTPException(status_code=409, detail="工作空间正在清理中，请稍后重试")
+        try:
+            return await orchestrator.fork_run(
+                run_id,
+                round_index=payload.round_index,
+                title=payload.title,
+            )
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail="Run not found") from exc
+        except ForkConflictError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @router.get("/api/agent/runs/{run_id}/source-files")
+    async def agent_run_source_files(run_id: str) -> dict[str, Any]:
+        try:
+            return await asyncio.to_thread(orchestrator.list_fork_source_files, run_id)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail="Run not found") from exc
 
     @router.patch("/api/agent/runs/{run_id}")
     async def agent_patch_run(run_id: str, payload: AgentRunPatchPayload) -> dict[str, Any]:
@@ -1329,6 +1443,12 @@ def build_agent_sandbox_router(ctx: AppContext) -> APIRouter:
                 reference_targets=payload.reference_targets,
                 attachment_ids=payload.attachment_ids,
             )
+        except SkillValidationError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+        except RunDeletedError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except RunLifecycleConflictError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
         except Exception as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 

@@ -55,7 +55,7 @@ ProxyLane · 98.7% 低风险住宅 IP（Scamalytics 评级），覆盖 195 国�
 | 模块 | 能力说明 |
 | :--- | :--- |
 | **逆向分析（REA + 扩展工具链）** | 按需加载 REA 逆向还原环境与架构自适应扩展分析工具（JDK、jadx-headless-mcp、Apktool，x64 另含 Ghidra 与沙盒化 Rizin），支持前端 JS/Bundle 与二进制剖析、HAR 抓包与脱敏检索、协议级 HTTP 复现及沙盒 Python 验证，成果一键沉淀为带生命周期管理的 Markdown 文档与参数化源码脚本。 |
-| **双引擎指纹浏览器** | 同时支持 **Camoucat (Firefox)** 与 **Chrome 159 + Patchright** 双引擎按会话隔离并发、默认引擎全局切换与单任务覆盖；Chrome 通道默认 Windows 指纹（可切 Linux/macOS），内置双 CDP 跨 Worker UA/Client Hints 同步、Win11 字体隔离、按出口 IP 绑定的设备身份种子与 88 国 GeoIP 规范化；提供无边框多标签实时 noVNC 舞台、一键接管与双向剪贴板同步。 |
+| **双引擎指纹浏览器** | 同时支持 **Camoucat (Firefox)** 与 **Chrome 159 + Patchright** 双引擎按会话隔离并发、默认引擎全局切换与单任务覆盖；Chrome 通道默认 Windows 指纹（可切 Linux/macOS），内置双 CDP 跨 Worker UA/Client Hints 同步、Win11 字体隔离、按出口 IP 绑定的设备身份种子与 88 国 GeoIP 规范化；点击 / 输入 / 滚动 / 验证码点选默认走贝塞尔曲线轨迹与随机化按键时序（`humanize` 可选 `off / balanced / strict`）；提供无边框多标签实时 noVNC 舞台、一键接管与双向剪贴板同步。 |
 | **端到端自动化与子代理团队** | 统一接入 OpenAI Chat / OpenAI Responses / Anthropic Messages / Gemini Native 流式协议与聊天框按次思考强度调节；内置 **子代理团队模式** 并行离线分析、按阶段工具挂载与 Prompt Cache 保护、任务模板、权限与预算控制、8 种独立验收规则、交付复盘（时间轴/局部验收/基线对比/定时复核）及 Markdown 技能库。 |
 | **验证码决策与人机协同** | 新增 **TypeSafe System One (Jev)** 及通用多模态判断模型协议，提供验证码路径路由与宫格置信度决策，结合 iframe 受控驱动、视觉辅助读题、外部求解器、实时画面一键接管与桌面/移动端/飞书交互卡片审批的多级降级。 |
 | **代理池、省流分流与测试邮箱** | 支持 HTTP / HTTPS / SOCKS4 / SOCKS4a / SOCKS5 / SOCKS5h 批量测活、Fake-IP 链式转发与 16 路网关槽位；内置常驻本机出口省流通道（文件下载直连并遇风控自动回退、公共静态 CDN 与自定义域名分流、浏览器遥测拦截及实时省流统计）；集成 Microsoft Graph、iCloud（IMAP / 隐藏邮箱 / iCloud Prime 固定取件）与 Cloudflare 域名邮箱，支持标签防重与验证码自动提取。 |

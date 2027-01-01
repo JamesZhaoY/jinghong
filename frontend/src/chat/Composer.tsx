@@ -1,6 +1,7 @@
 import { tr } from "@/i18n";
 import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
+import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/Popover";
 import {
   ArrowUp,
   Bot,
@@ -9,6 +10,7 @@ import {
   ChevronUp,
   CornerDownRight,
   FileText,
+  FolderGit2,
   KeyRound,
   ListOrdered,
   Loader2,
@@ -33,14 +35,18 @@ import { useUi } from "@/stores/ui";
 import { normalizeServerAttachment, useChatUploads, type PendingChatUpload } from "@/stores/uploads";
 import { useMessageQueue, type QueuedMessage } from "@/stores/messageQueue";
 import { FollowUpChips } from "@/chat/FollowUpChips";
-import { ReferencePicker } from "@/chat/ReferencePicker";
+import { ReferencePicker, type ReferencePickerTab } from "@/chat/ReferencePicker";
 import { appendEvidenceMarker } from "@/chat/evidenceModel";
 import { TokenUsagePill } from "@/chat/TokenUsagePill";
 import { TaskControls } from "./TaskControls";
 import { useSkillPicker } from "./SkillPicker";
 import { bilingual } from "@/i18n/locale";
 import { SiteHint } from "@/home/SiteArchive";
-import { useTaskOptions, type TaskOptions } from "@/stores/taskOptions";
+import {
+  serializeTaskOptionsPayload,
+  useTaskOptions,
+  type TaskOptions,
+} from "@/stores/taskOptions";
 import type { ChatAttachment, ChatReference, ReferenceRef, Turn } from "@/lib/types";
 
 // Stable empty arrays: zustand v5 compares selector output by reference, and a fresh
@@ -153,13 +159,31 @@ export function Composer({ runId, draftKey, folderId, setText, onStart }: {
   const [providerId, setProviderId] = useState("");
   const [providerOpen, setProviderOpen] = useState(false);
   const [providerHighlightIdx, setProviderHighlightIdx] = useState(-1);
-  const [providerPos, setProviderPos] = useState<{ left: number; bottom: number; width: number; maxHeight: number } | null>(null);
   const [effortOpen, setEffortOpen] = useState(false);
   const [effortDraft, setEffortDraft] = useState("");
-  const [effortPos, setEffortPos] = useState<{ left: number; bottom: number; width: number; maxHeight: number } | null>(null);
   const [pickerOpen, setPickerOpen] = useState(false);
+  const [pickerInitialTab, setPickerInitialTab] = useState<ReferencePickerTab>("document");
   const [referenceSite, setReferenceSite] = useState<{site: string; vault: boolean}>();
-  useEffect(() => { if (!pickerOpen) setReferenceSite(undefined); }, [pickerOpen]);
+  useEffect(() => {
+    if (!pickerOpen) {
+      setReferenceSite(undefined);
+      setPickerInitialTab("document");
+    }
+  }, [pickerOpen]);
+  const hasForkSource = useEvents((state) => Boolean(runId && state.byRun[runId]?.forkedFrom?.run_id));
+  useEffect(() => {
+    if (!runId) return;
+    const onOpenSourceFiles = (ev: Event) => {
+      const detail = (ev as CustomEvent<{ runId?: string }>).detail;
+      if (detail?.runId && detail.runId !== runId) return;
+      setMention(null);
+      setReferenceSite(undefined);
+      setPickerInitialTab("run_file");
+      setPickerOpen(true);
+    };
+    window.addEventListener("jh:open-source-files-picker", onOpenSourceFiles);
+    return () => window.removeEventListener("jh:open-source-files-picker", onOpenSourceFiles);
+  }, [runId]);
   const [pickerPos, setPickerPos] = useState<{ left: number; bottom: number; width: number } | null>(null);
   const [mention, setMention] = useState<{ start: number; query: string } | null>(null);
   const composerKey = runId || draftKey;
@@ -355,12 +379,7 @@ export function Composer({ runId, draftKey, folderId, setText, onStart }: {
         return;
       }
       const options = useTaskOptions.getState().byKey[composerKey];
-      const { max_steps, max_tokens, max_cost_usd, inherited, ...task_options } = options ?? {};
-      delete task_options.skill_name;
-      if (inherited) {
-        delete task_options.policy;
-        delete task_options.permissions;
-      }
+      const { max_steps, max_tokens, max_cost_usd, task_options } = serializeTaskOptionsPayload(options);
       const res = await post<{ run_id: string; task_policy?: Pick<TaskOptions, "policy" | "permissions"> }>("/api/agent/start", {
         max_steps, max_tokens, max_cost_usd, task_options,
         prompt,
@@ -426,7 +445,7 @@ export function Composer({ runId, draftKey, folderId, setText, onStart }: {
         for (const r of rawRefs) {
           const rid = String(r?.id ?? "").trim();
           const kind =
-            r?.kind === "vault" || r?.kind === "document" || r?.kind === "mail" || r?.kind === "mail_tag"
+            r?.kind === "vault" || r?.kind === "document" || r?.kind === "mail" || r?.kind === "mail_tag" || r?.kind === "run_file"
               ? r.kind
               : null;
           if (rid && kind) {
@@ -539,28 +558,11 @@ export function Composer({ runId, draftKey, folderId, setText, onStart }: {
       const left = Math.max(margin, Math.min(rect.left, vw - width - margin));
       setPickerPos({ left, bottom: Math.max(margin, vh - rect.top + 8), width });
     }
-    if (providerOpen && providerWrapperRef.current) {
-      const rect = providerWrapperRef.current.getBoundingClientRect();
-      const width = Math.min(340, vw - margin * 2);
-      const left = Math.max(margin, Math.min(rect.left, vw - width - margin));
-      const maxHeight = Math.max(140, Math.min(340, rect.top - 16));
-      setProviderPos({ left, bottom: Math.max(margin, vh - rect.top + 8), width, maxHeight });
-    }
-    if (effortOpen && effortWrapperRef.current) {
-      const rect = effortWrapperRef.current.getBoundingClientRect();
-      const width = Math.min(256, vw - margin * 2);
-      const left = Math.max(margin, Math.min(rect.left, vw - width - margin));
-      const maxHeight = Math.max(140, Math.min(280, rect.top - 16));
-      setEffortPos({ left, bottom: Math.max(margin, vh - rect.top + 8), width, maxHeight });
-    }
-  }, [pickerOpen, providerOpen, effortOpen]);
+  }, [pickerOpen]);
 
   useLayoutEffect(() => {
     if (!pickerOpen) setPickerPos(null);
-    if (!providerOpen) setProviderPos(null);
-    if (!effortOpen) setEffortPos(null);
-    if (!pickerOpen && !providerOpen && !effortOpen) return;
-    updatePopoverPositions();
+    if (pickerOpen) updatePopoverPositions();
     if (providerOpen) {
       const idx = modelOptions.findIndex((opt) => opt.selectionId === effectiveProviderId);
       setProviderHighlightIdx(idx >= 0 ? idx : modelOptions.length > 0 ? 0 : -1);
@@ -570,16 +572,12 @@ export function Composer({ runId, draftKey, folderId, setText, onStart }: {
     }
   }, [pickerOpen, providerOpen, effortOpen, updatePopoverPositions, modelOptions, effectiveProviderId, effectiveEffort]);
 
-  // Close popovers on outside click or Escape, and keep portaled positions synced.
+  // Keep @ reference picker positioned and support keyboard navigation in provider listbox.
   useEffect(() => {
-    if (!pickerOpen && !providerOpen && !effortOpen) return;
+    if (!pickerOpen && !providerOpen) return;
     const onResizeOrScroll = (event?: Event) => {
-      if (
-        event?.target instanceof Node &&
-        (providerMenuRef.current?.contains(event.target) ||
-          pickerPanelRef.current?.contains(event.target) ||
-          effortMenuRef.current?.contains(event.target))
-      ) {
+      if (!pickerOpen) return;
+      if (event?.target instanceof Node && pickerPanelRef.current?.contains(event.target)) {
         return;
       }
       updatePopoverPositions();
@@ -595,39 +593,15 @@ export function Composer({ runId, draftKey, folderId, setText, onStart }: {
         setPickerOpen(false);
         setMention(null);
       }
-      if (
-        providerOpen &&
-        !providerWrapperRef.current?.contains(target) &&
-        !providerMenuRef.current?.contains(target)
-      ) {
-        setProviderOpen(false);
-      }
-      if (
-        effortOpen &&
-        !effortWrapperRef.current?.contains(target) &&
-        !effortMenuRef.current?.contains(target)
-      ) {
-        setEffortOpen(false);
-      }
     };
     const onKeyDown = (event: KeyboardEvent) => {
       if (event.isComposing || event.keyCode === 229) return;
-      if (event.key === "Escape") {
+      if (event.key === "Escape" && pickerOpen) {
         event.preventDefault();
         event.stopPropagation();
-        if (effortOpen) {
-          setEffortOpen(false);
-          effortTriggerRef.current?.focus();
-        }
-        if (providerOpen) {
-          setProviderOpen(false);
-          providerTriggerRef.current?.focus();
-        }
-        if (pickerOpen) {
-          setPickerOpen(false);
-          setMention(null);
-          requestAnimationFrame(() => ref.current?.focus());
-        }
+        setPickerOpen(false);
+        setMention(null);
+        requestAnimationFrame(() => ref.current?.focus());
         return;
       }
       if (providerOpen && modelOptions.length > 0) {
@@ -658,7 +632,7 @@ export function Composer({ runId, draftKey, folderId, setText, onStart }: {
       window.visualViewport?.removeEventListener("resize", onResizeOrScroll);
       window.visualViewport?.removeEventListener("scroll", onResizeOrScroll);
     };
-  }, [pickerOpen, providerOpen, effortOpen, modelOptions, providerHighlightIdx, updatePopoverPositions]);
+  }, [pickerOpen, providerOpen, modelOptions, providerHighlightIdx, updatePopoverPositions]);
 
   return (
     <div className="@container relative z-20 flex-none px-2.5 pb-2.5 pt-1.5 @[520px]:px-5 @[520px]:pb-3.5">
@@ -878,6 +852,8 @@ export function Composer({ runId, draftKey, folderId, setText, onStart }: {
             <ReferencePicker
               onPick={addPick}
               allowSkill={!running && status !== "waiting_for_human"}
+              allowSourceFiles={hasForkSource}
+              runId={runId}
               onPickSkill={(skill) => {
                 skillPicker.selectSkill(skill, false);
                 if (mention) {
@@ -895,7 +871,7 @@ export function Composer({ runId, draftKey, folderId, setText, onStart }: {
                 setPickerOpen(false);
               }}
               site={referenceSite?.site}
-              initialTab={referenceSite?.vault ? "vault" : "document"}
+              initialTab={referenceSite?.vault ? "vault" : pickerInitialTab}
               initialQuery={mention?.query ?? ""}
               onClose={() => {
                 setPickerOpen(false);
@@ -921,6 +897,8 @@ export function Composer({ runId, draftKey, folderId, setText, onStart }: {
                   <Mail size={11} className="flex-none text-accent" strokeWidth={1.7} />
                 ) : pick.kind === "mail_tag" ? (
                   <Tag size={11} className="flex-none text-amber" strokeWidth={1.7} />
+                ) : pick.kind === "run_file" ? (
+                  <FolderGit2 size={11} className="flex-none text-teal" strokeWidth={1.8} />
                 ) : (
                   <FileText size={11} className="flex-none text-accent" strokeWidth={1.7} />
                 )}
@@ -1072,30 +1050,36 @@ export function Composer({ runId, draftKey, folderId, setText, onStart }: {
                 : "max-w-[260px] @[480px]:max-w-[280px]"
             }`}
           >
-            <button
-              ref={providerTriggerRef}
-              type="button"
-              role="combobox"
-              aria-haspopup="listbox"
-              aria-expanded={providerOpen}
-              className="inline-flex h-[24px] max-sm:h-7 w-full max-w-[280px] items-center gap-1 whitespace-nowrap rounded-md border border-line bg-panel2 px-2 text-[10.5px] text-tx2 hover:border-accent/35 hover:text-tx"
-              title={selectedProvider ? `${selectedProvider.name} · ${selectedProvider.model}` : tr("切换模型供应商")}
-              onClick={() => {
-                setEffortOpen(false);
-                setProviderOpen((open) => !open);
+            <Popover
+              open={providerOpen}
+              onOpenChange={(open) => {
+                if (open) setEffortOpen(false);
+                setProviderOpen(open);
               }}
             >
-              <Bot size={12} className="flex-none" strokeWidth={1.7} />
-              <span className="truncate">{selectedProvider ? selectedProvider.model : tr("配置模型")}</span>
-              <ChevronUp size={11} className={`flex-none transition-transform ${providerOpen ? "" : "rotate-180"}`} />
-            </button>
-            {providerOpen && providerPos && typeof document !== "undefined" && createPortal(
-              <div
+              <PopoverTrigger asChild>
+                <button
+                  ref={providerTriggerRef}
+                  type="button"
+                  role="combobox"
+                  aria-haspopup="listbox"
+                  aria-expanded={providerOpen}
+                  className="inline-flex h-[24px] max-sm:h-7 w-full max-w-[280px] items-center gap-1 whitespace-nowrap rounded-md border border-line bg-panel2 px-2 text-[10.5px] text-tx2 hover:border-accent/35 hover:text-tx"
+                  title={selectedProvider ? `${selectedProvider.name} · ${selectedProvider.model}` : tr("切换模型供应商")}
+                >
+                  <Bot size={12} className="flex-none" strokeWidth={1.7} />
+                  <span className="truncate">{selectedProvider ? selectedProvider.model : tr("配置模型")}</span>
+                  <ChevronUp size={11} className={`flex-none transition-transform ${providerOpen ? "" : "rotate-180"}`} />
+                </button>
+              </PopoverTrigger>
+              <PopoverContent
                 ref={providerMenuRef}
                 role="listbox"
                 aria-label={tr("切换模型供应商")}
-                style={{ left: providerPos.left, bottom: providerPos.bottom, width: providerPos.width, maxHeight: providerPos.maxHeight }}
-                className="fixed z-[85] overflow-auto overscroll-contain rounded-lg border border-line-strong bg-[var(--jh-popover)] p-1.5 shadow-[var(--shadow-overlay)]"
+                side="top"
+                align="start"
+                sideOffset={8}
+                className="z-[85] max-h-[340px] w-[min(340px,calc(100vw-16px))] overflow-auto overscroll-contain p-1.5"
               >
                 {groupedModelOptions.map((group) => (
                   <div key={group.providerId} className="mb-1 last:mb-0">
@@ -1185,42 +1169,47 @@ export function Composer({ runId, draftKey, folderId, setText, onStart }: {
                     </button>
                   </div>
                 )}
-              </div>,
-              document.body
-            )}
+              </PopoverContent>
+            </Popover>
           </div>
           {selectedProvider && (
             <div ref={effortWrapperRef} className="relative shrink-0">
-              <button
-                ref={effortTriggerRef}
-                type="button"
-                role="combobox"
-                aria-haspopup="listbox"
-                aria-expanded={effortOpen}
-                aria-label={tr("切换思考强度")}
-                title={effectiveEffort ? tr("思考强度：{0}", effectiveEffort) : tr("思考强度：默认（不携带参数）")}
-                onClick={() => {
-                  setProviderOpen(false);
-                  setEffortOpen((open) => !open);
+              <Popover
+                open={effortOpen}
+                onOpenChange={(open) => {
+                  if (open) setProviderOpen(false);
+                  setEffortOpen(open);
                 }}
-                className={`inline-flex h-[24px] max-sm:h-7 items-center gap-1 rounded-md border px-2 text-[10.5px] transition-colors ${
-                  effectiveEffort
-                    ? "border-accent/45 bg-accent/10 font-medium text-accent hover:bg-accent/16"
-                    : "border-line bg-panel2 text-tx2 hover:border-accent/35 hover:text-tx"
-                }`}
               >
-                <Brain size={12} className="flex-none" strokeWidth={1.7} />
-                <span className="hidden @[440px]:inline text-tx3">{tr("思考")}</span>
-                <span className="max-w-[72px] truncate font-mono">{effectiveEffort || tr("默认")}</span>
-                <ChevronUp size={11} className={`flex-none transition-transform ${effortOpen ? "" : "rotate-180"}`} />
-              </button>
-              {effortOpen && effortPos && typeof document !== "undefined" && createPortal(
-                <div
+                <PopoverTrigger asChild>
+                  <button
+                    ref={effortTriggerRef}
+                    type="button"
+                    role="combobox"
+                    aria-haspopup="listbox"
+                    aria-expanded={effortOpen}
+                    aria-label={tr("切换思考强度")}
+                    title={effectiveEffort ? tr("思考强度：{0}", effectiveEffort) : tr("思考强度：默认（不携带参数）")}
+                    className={`inline-flex h-[24px] max-sm:h-7 items-center gap-1 rounded-md border px-2 text-[10.5px] transition-colors ${
+                      effectiveEffort
+                        ? "border-accent/45 bg-accent/10 font-medium text-accent hover:bg-accent/16"
+                        : "border-line bg-panel2 text-tx2 hover:border-accent/35 hover:text-tx"
+                    }`}
+                  >
+                    <Brain size={12} className="flex-none" strokeWidth={1.7} />
+                    <span className="hidden @[440px]:inline text-tx3">{tr("思考")}</span>
+                    <span className="max-w-[72px] truncate font-mono">{effectiveEffort || tr("默认")}</span>
+                    <ChevronUp size={11} className={`flex-none transition-transform ${effortOpen ? "" : "rotate-180"}`} />
+                  </button>
+                </PopoverTrigger>
+                <PopoverContent
                   ref={effortMenuRef}
                   role="listbox"
                   aria-label={tr("切换思考强度")}
-                  style={{ left: effortPos.left, bottom: effortPos.bottom, width: effortPos.width, maxHeight: effortPos.maxHeight }}
-                  className="fixed z-[85] overflow-auto overscroll-contain rounded-lg border border-line-strong bg-[var(--jh-popover)] p-1.5 shadow-[var(--shadow-overlay)]"
+                  side="top"
+                  align="start"
+                  sideOffset={8}
+                  className="z-[85] max-h-[280px] w-[min(256px,calc(100vw-16px))] overflow-auto overscroll-contain p-1.5"
                 >
                   <div className="mb-1 px-2 pt-0.5">
                     <div className="text-[10.5px] font-medium text-tx">{tr("思考强度")}</div>
@@ -1300,9 +1289,8 @@ export function Composer({ runId, draftKey, folderId, setText, onStart }: {
                       </p>
                     </div>
                   )}
-                </div>,
-                document.body
-              )}
+                </PopoverContent>
+              </Popover>
             </div>
           )}
           <div className="flex shrink-0 items-center gap-1">
@@ -1337,7 +1325,7 @@ export function Composer({ runId, draftKey, folderId, setText, onStart }: {
               <span className="text-[10px] text-amber">{tr("请在上方授权卡片选择是否允许引用")}</span>
             )}
             {!running && (
-              <span className="hidden @[540px]:inline-flex rounded border border-line-strong px-1.5 py-0.5 font-mono text-[10px] text-tx3">
+              <span className="hidden @[560px]:inline select-none pr-1 font-mono text-[10px] text-tx3/65">
                 {tr("⏎ 发送")}
               </span>
             )}

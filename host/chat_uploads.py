@@ -362,13 +362,55 @@ def purge_stale_unbound_chat_uploads(sandbox_root: Path, *, max_age_sec: float =
     return removed
 
 
+def _write_upload_meta_atomic(meta_dir: Path, meta: dict[str, Any]) -> None:
+    meta_path = meta_dir / _META_FILENAME
+    meta_tmp = meta_dir / f"{_META_FILENAME}.tmp"
+    meta_tmp.write_text(json.dumps(meta, ensure_ascii=False, indent=2), encoding="utf-8")
+    meta_tmp.replace(meta_path)
+
+
+def unbind_chat_attachments(
+    sandbox_root: Path,
+    upload_ids: list[str] | None,
+    *,
+    run_id: str,
+) -> int:
+    """Best-effort rollback: clear `bound_run_id` for uploads currently bound to `run_id`."""
+    if not upload_ids or not run_id:
+        return 0
+    reverted = 0
+    for raw_id in upload_ids:
+        uid = str(raw_id or "").strip()
+        if not uid or not is_valid_upload_id(uid):
+            continue
+        loaded = load_chat_upload(sandbox_root, uid)
+        if loaded is None:
+            continue
+        meta, fpath = loaded
+        if str(meta.get("bound_run_id") or "").strip() != run_id:
+            continue
+        meta["bound_run_id"] = ""
+        try:
+            _write_upload_meta_atomic(fpath.parent, meta)
+            reverted += 1
+        except OSError:
+            continue
+    return reverted
+
+
 def bind_and_prepare_chat_attachments(
     sandbox_root: Path,
     attachment_ids: list[str] | None,
     *,
     run_id: str,
+    newly_bound_out: list[str] | None = None,
 ) -> tuple[list[dict[str, Any]], str]:
-    """Validate & bind attachment IDs to `run_id`; return `(public_attachments, prompt_context_block)`."""
+    """Two-phase validate & bind attachment IDs to `run_id`.
+
+    Phase 1 validates every attachment's format, existence, and ownership before writing
+    any `meta.json` on disk. Phase 2 persists new `bound_run_id` values and rolls back
+    all newly-written bindings if any write fails midway.
+    """
     if not attachment_ids:
         return [], ""
     clean_ids: list[str] = []
@@ -385,10 +427,8 @@ def bind_and_prepare_chat_attachments(
     if not clean_ids:
         return [], ""
 
-    public_list: list[dict[str, Any]] = []
-    context_lines: list[str] = []
-    total_text_chars = 0
-
+    # Phase 1: Validate every attachment in the batch before mutating ANY metadata.
+    validated: list[tuple[str, dict[str, Any], Path, bool]] = []
     for uid in clean_ids:
         loaded = load_chat_upload(sandbox_root, uid)
         if loaded is None:
@@ -397,14 +437,15 @@ def bind_and_prepare_chat_attachments(
         bound = str(meta.get("bound_run_id") or "").strip()
         if bound and bound != run_id:
             raise ValueError(f"附件 {meta.get('name') or uid} 已绑定其他会话，无法跨会话引用")
-        if not bound and run_id:
-            meta["bound_run_id"] = run_id
-            meta_path = fpath.parent / _META_FILENAME
-            meta_tmp = fpath.parent / f"{_META_FILENAME}.tmp"
-            meta_tmp.write_text(json.dumps(meta, ensure_ascii=False, indent=2), encoding="utf-8")
-            meta_tmp.replace(meta_path)
+        validated.append((uid, meta, fpath, not bound and bool(run_id)))
 
-        pub = _public_attachment_meta(meta)
+    # Build context lines before persisting bindings so file-read errors never leave partial binds.
+    public_list: list[dict[str, Any]] = []
+    context_lines: list[str] = []
+    total_text_chars = 0
+    for uid, meta, fpath, needs_bind in validated:
+        effective_meta = {**meta, "bound_run_id": run_id} if needs_bind else meta
+        pub = _public_attachment_meta(effective_meta)
         public_list.append(pub)
         sb_path = pub["sandbox_path"]
         if pub["kind"] == "image":
@@ -440,6 +481,27 @@ def bind_and_prepare_chat_attachments(
                     total_text_chars += len(raw_text)
                     suffix = "\n...(内容已截断，完整内容请通过 sandbox_fs 或 sandbox_run_python 读取上述沙盒路径)" if truncated else ""
                     context_lines.append(f"  <UPLOADED_FILE_CONTENT name=\"{pub['name']}\">\n{raw_text}{suffix}\n  </UPLOADED_FILE_CONTENT>")
+
+    # Phase 2: Commit bindings atomically; roll back partial writes on error.
+    bound_now: list[tuple[str, dict[str, Any], Path]] = []
+    try:
+        for uid, meta, fpath, needs_bind in validated:
+            if not needs_bind:
+                continue
+            meta["bound_run_id"] = run_id
+            _write_upload_meta_atomic(fpath.parent, meta)
+            bound_now.append((uid, meta, fpath))
+    except BaseException:
+        for _uid, meta, fpath in reversed(bound_now):
+            meta["bound_run_id"] = ""
+            try:
+                _write_upload_meta_atomic(fpath.parent, meta)
+            except OSError:
+                pass
+        raise
+
+    if newly_bound_out is not None and bound_now:
+        newly_bound_out.extend(uid for uid, _meta, _fpath in bound_now)
 
     block = (
         "\n\n[用户上传附件] 以下文件/图片由用户本次上传，已同步保存在沙盒工作空间中（可直接用 sandbox_fs / sandbox_run_python 读取，图片同时作为视觉输入提供）：\n"

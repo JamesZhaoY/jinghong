@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from typing import Any, Literal
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field
 from .task_policy import TaskOptions
 
 
@@ -95,10 +95,17 @@ class ProxyAllocatePayload(BaseModel):
     sticky_session: str = ""
     allow_direct_fallback: bool | None = None
 
+class MailImportFileItem(BaseModel):
+    filename: str = ""
+    content: str = ""
+
+
 class MailImportPayload(BaseModel):
-    raw_text: str
+    raw_text: str = ""
+    files: list[MailImportFileItem] | None = None
     default_kind: str = "auto"
     icloud_master_email: str = ""
+    allow_kind_overwrite: bool = False
 
 class ICloudMasterPayload(BaseModel):
     email: str
@@ -195,7 +202,7 @@ class DomainMailSyncPayload(BaseModel):
     max_count: int = 200
 
 class WorkspaceCleanupPayload(BaseModel):
-    scope: Literal["tmp", "workspace", "both"]
+    scope: Literal["tmp", "artifacts", "workspace", "both", "all"]
     confirm: Literal[True]
 
 class VaultEntryPayload(BaseModel):
@@ -320,6 +327,12 @@ class AgentRunBudgetPayload(BaseModel):
     max_tokens: int = Field(default=0, ge=0)
     max_cost_usd: float = Field(default=0.0, ge=0.0, allow_inf_nan=False)
 
+
+class AgentRunForkPayload(BaseModel):
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
+    round_index: int = Field(..., ge=1)
+    title: str = Field(default="", max_length=160)
+
 class AgentFolderPayload(BaseModel):
     name: str
 
@@ -353,6 +366,7 @@ class BrowserStartPayload(BaseModel):
     firefox_user_prefs: dict[str, Any] = Field(default_factory=dict)
     camou_config: dict[str, Any] = Field(default_factory=dict)
     fingerprint: dict[str, Any] = Field(default_factory=dict)
+    humanize: Literal["off", "balanced", "strict"] | None = None
 
 class BrowserProfileUpsertPayload(BaseModel):
     id: str = ""

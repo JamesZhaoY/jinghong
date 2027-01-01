@@ -21,7 +21,7 @@ export function SessionSidebar() {
   const draftFolderId = useUi((s) => s.draftFolderId);
   const openRun = useUi((s) => s.openRun);
   const addPane = useUi((s) => s.addPane);
-  const toggleSidebar = useUi((s) => s.toggleSidebar);
+  const toggleSidebarAdaptive = useUi((s) => s.toggleSidebarAdaptive);
   const sidebarWidth = useUi((s) => s.sidebarWidth);
   const setSidebarWidth = useUi((s) => s.setSidebarWidth);
   const mobileSidebarOpen = useUi((s) => s.mobileSidebarOpen);
@@ -522,7 +522,7 @@ export function SessionSidebar() {
             >
               <FolderPlus size={14} strokeWidth={1.7} />
             </button>
-            <IconButton label={tr("收起侧栏 ⌘B")} onClick={() => mobileSidebarOpen ? setMobileSidebarOpen(false) : toggleSidebar()}>
+            <IconButton label={tr("收起侧栏 ⌘B")} onClick={() => mobileSidebarOpen ? setMobileSidebarOpen(false) : toggleSidebarAdaptive()}>
               <PanelLeftClose size={14} strokeWidth={1.7} />
             </IconButton>
           </div>

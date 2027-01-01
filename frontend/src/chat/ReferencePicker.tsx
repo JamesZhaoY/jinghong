@@ -1,12 +1,29 @@
 import { tr } from "@/i18n";
+import { bilingual } from "@/i18n/locale";
 import { useEffect, useMemo, useRef, useState } from "react";
-import { FileText, KeyRound, Mail, Search, Sparkles, Tag } from "lucide-react";
+import { AlertTriangle, FileText, FolderGit2, KeyRound, Mail, Search, Sparkles, Tag } from "lucide-react";
 import { get } from "@/lib/api";
 import type { AttachmentRef } from "@/stores/attachments";
 import type { DocEntry, VaultEntry } from "@/lib/types";
 import type { Skill } from "@/knowledge/SkillsTab";
 
-type Tab = "document" | "vault" | "mail" | "skill";
+export type ReferencePickerTab = "document" | "vault" | "mail" | "skill" | "run_file";
+type Tab = ReferencePickerTab;
+
+interface SourceFileRow {
+  path: string;
+  rel_path: string;
+  scope: string;
+  name: string;
+  size: number;
+  mtime: number;
+}
+
+function fmtFileBytes(bytes: number): string {
+  if (!bytes || bytes < 1024) return `${Math.max(0, bytes)}B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(bytes < 10 * 1024 ? 1 : 0)}KB`;
+  return `${(bytes / (1024 * 1024)).toFixed(1)}MB`;
+}
 
 interface MailTagRow {
   id: string;
@@ -53,6 +70,8 @@ export function ReferencePicker({
   site = "",
   initialTab = "document",
   allowSkill = false,
+  allowSourceFiles = false,
+  runId = "",
 }: {
   onPick: (ref: AttachmentRef) => void;
   onPickSkill?: (skill: Pick<Skill, "id" | "name" | "version">) => void;
@@ -61,8 +80,15 @@ export function ReferencePicker({
   site?: string;
   initialTab?: Tab;
   allowSkill?: boolean;
+  allowSourceFiles?: boolean;
+  runId?: string;
 }) {
-  const [tab, setTab] = useState<Tab>(initialTab === "skill" && !allowSkill ? "document" : initialTab);
+  const resolveTab = (t: Tab): Tab => {
+    if (t === "skill" && !allowSkill) return "document";
+    if (t === "run_file" && (!allowSourceFiles || !runId)) return "document";
+    return t;
+  };
+  const [tab, setTab] = useState<Tab>(() => resolveTab(initialTab));
   const [query, setQuery] = useState(initialQuery);
   const [selectedMailTag, setSelectedMailTag] = useState("");
   const [docs, setDocs] = useState<DocEntry[]>([]);
@@ -70,10 +96,17 @@ export function ReferencePicker({
   const [mailAccounts, setMailAccounts] = useState<MailAccountRow[]>([]);
   const [mailTags, setMailTags] = useState<MailTagRow[]>([]);
   const [skills, setSkills] = useState<Skill[]>([]);
+  const [sourceFiles, setSourceFiles] = useState<SourceFileRow[]>([]);
+  const [sourceDeleted, setSourceDeleted] = useState(false);
+  const [sourceTitle, setSourceTitle] = useState("");
   const [loading, setLoading] = useState(false);
   const [active, setActive] = useState(0);
   const seq = useRef(0);
   const listRef = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    setTab(resolveTab(initialTab));
+  }, [initialTab, allowSkill, allowSourceFiles, runId]);
 
   useEffect(() => {
     setQuery(initialQuery);
@@ -92,6 +125,8 @@ export function ReferencePicker({
         if (site) path += `&domain=${encodeURIComponent(site)}`;
       } else if (tab === "skill") {
         path = "/api/knowledge/skills?enabled=true";
+      } else if (tab === "run_file") {
+        path = `/api/agent/runs/${encodeURIComponent(runId)}/source-files`;
       } else {
         const params = new URLSearchParams({ limit: "25" });
         if (query.trim()) params.set("search", query.trim());
@@ -104,7 +139,11 @@ export function ReferencePicker({
           if (tab === "document") setDocs(data?.documents ?? []);
           else if (tab === "vault") setVault(data?.entries ?? []);
           else if (tab === "skill") setSkills(Array.isArray(data?.skills) ? data.skills : []);
-          else {
+          else if (tab === "run_file") {
+            setSourceDeleted(Boolean(data?.source_deleted));
+            setSourceTitle(String(data?.source_title ?? data?.source_run_id ?? ""));
+            setSourceFiles(Array.isArray(data?.files) ? data.files : []);
+          } else {
             setMailAccounts(Array.isArray(data?.accounts) ? data.accounts : []);
             setMailTags(Array.isArray(data?.mail_tags) ? data.mail_tags : []);
           }
@@ -114,7 +153,10 @@ export function ReferencePicker({
             if (tab === "document") setDocs([]);
             else if (tab === "vault") setVault([]);
             else if (tab === "skill") setSkills([]);
-            else {
+            else if (tab === "run_file") {
+              setSourceFiles([]);
+              setSourceDeleted(false);
+            } else {
               setMailAccounts([]);
               setMailTags([]);
             }
@@ -128,7 +170,7 @@ export function ReferencePicker({
       seq.current++;
       window.clearTimeout(handle);
     };
-  }, [tab, query, site, selectedMailTag]);
+  }, [tab, query, site, selectedMailTag, runId]);
 
   const rows = useMemo<PickerRow[]>(() => {
     if (tab === "document") {
@@ -163,6 +205,18 @@ export function ReferencePicker({
           skillMeta: { id: sk.id, name: sk.name, version: sk.version },
         }));
     }
+    if (tab === "run_file") {
+      const qLower = query.trim().toLowerCase();
+      return sourceFiles
+        .filter((f) => !qLower || f.name.toLowerCase().includes(qLower) || f.rel_path.toLowerCase().includes(qLower))
+        .slice(0, 40)
+        .map((f) => ({
+          id: f.path,
+          kind: "run_file",
+          label: f.name,
+          detail: `${f.scope}/${f.rel_path} · ${fmtFileBytes(f.size)}`,
+        }));
+    }
     const qLower = query.trim().toLowerCase();
     const tagRows: PickerRow[] = !selectedMailTag
       ? mailTags
@@ -188,7 +242,7 @@ export function ReferencePicker({
       };
     });
     return [...tagRows, ...acctRows];
-  }, [tab, docs, vault, mailAccounts, mailTags, skills, query, selectedMailTag]);
+  }, [tab, docs, vault, mailAccounts, mailTags, skills, sourceFiles, query, selectedMailTag]);
 
   useEffect(() => {
     setActive(0);
@@ -227,17 +281,24 @@ export function ReferencePicker({
 
   const renderIcon = (row: PickerRow) => {
     if (row.skillMeta) return <Sparkles size={12} className="flex-none text-teal" strokeWidth={1.8} />;
+    if (row.kind === "run_file") return <FolderGit2 size={12} className="flex-none text-teal" strokeWidth={1.8} />;
     if (row.kind === "vault") return <KeyRound size={12} className="flex-none text-amber" strokeWidth={1.7} />;
     if (row.kind === "mail") return <Mail size={12} className="flex-none text-accent" strokeWidth={1.7} />;
     if (row.kind === "mail_tag") return <Tag size={12} className="flex-none text-amber" strokeWidth={1.7} />;
     return <FileText size={12} className="flex-none text-accent" strokeWidth={1.7} />;
   };
 
-  const tabs: Tab[] = allowSkill ? ["document", "vault", "mail", "skill"] : ["document", "vault", "mail"];
+  const tabs: Tab[] = [
+    "document",
+    "vault",
+    "mail",
+    ...(allowSkill ? (["skill"] as const) : []),
+    ...(allowSourceFiles && runId ? (["run_file"] as const) : []),
+  ];
 
   return (
     <div data-picker className="w-full overflow-hidden rounded-lg border border-line-strong bg-[var(--jh-popover)] shadow-[var(--shadow-overlay)]">
-      <div className="flex items-center gap-1 border-b border-line px-1.5 py-1.5">
+      <div className="flex flex-wrap items-center gap-1 border-b border-line px-1.5 py-1.5">
         {site && <span className="min-w-0 flex-1 truncate px-2 text-xs text-accent">{site}</span>}
         {tabs.map((key) => (
           <button
@@ -254,10 +315,14 @@ export function ReferencePicker({
               <KeyRound size={11} strokeWidth={1.7} />
             ) : key === "skill" ? (
               <Sparkles size={11} strokeWidth={1.7} />
+            ) : key === "run_file" ? (
+              <FolderGit2 size={11} strokeWidth={1.7} />
             ) : (
               <Mail size={11} strokeWidth={1.7} />
             )}
-            {tr(key === "document" ? "文档" : key === "vault" ? "密钥" : key === "skill" ? "技能" : "邮箱")}
+            {key === "run_file"
+              ? bilingual("来源文件", "Source files")
+              : tr(key === "document" ? "文档" : key === "vault" ? "密钥" : key === "skill" ? "技能" : "邮箱")}
           </button>
         ))}
       </div>
@@ -268,15 +333,19 @@ export function ReferencePicker({
           value={query}
           onChange={(event) => setQuery(event.target.value)}
           onKeyDown={onKeyDown}
-          placeholder={tr(
-            tab === "document"
-              ? "搜索归档文档…"
-              : tab === "vault"
-                ? "搜索保险库条目…"
-                : tab === "skill"
-                  ? "搜索已启用技能…"
-                  : "搜索本地邮箱或标签…",
-          )}
+          placeholder={
+            tab === "run_file"
+              ? bilingual("搜索来源任务的沙盒文件…", "Search files from source task…")
+              : tr(
+                  tab === "document"
+                    ? "搜索归档文档…"
+                    : tab === "vault"
+                      ? "搜索保险库条目…"
+                      : tab === "skill"
+                        ? "搜索已启用技能…"
+                        : "搜索本地邮箱或标签…",
+                )
+          }
           className="min-h-6 max-sm:min-h-8 min-w-0 flex-1 bg-transparent text-[11.5px] text-tx outline-none placeholder:text-tx3"
         />
       </div>
@@ -377,27 +446,46 @@ export function ReferencePicker({
           );
         })}
         {!loading && !rows.length && (
-          <p className="px-2 py-4 text-center text-[10.5px] text-tx3">
-            {tr(
-              tab === "document"
-                ? "没有匹配的文档"
-                : tab === "vault"
-                  ? "没有匹配的条目"
-                  : tab === "skill"
-                    ? "没有匹配的技能"
-                    : "没有匹配的本地邮箱或标签",
-            )}
-          </p>
+          tab === "run_file" && sourceDeleted ? (
+            <div className="flex flex-col items-center gap-1 px-3 py-4 text-center text-[10.5px] text-amber">
+              <AlertTriangle size={14} strokeWidth={1.8} />
+              <span>
+                {bilingual(
+                  `原任务${sourceTitle ? `「${sourceTitle}」` : ""}已被删除，其沙盒文件已不可用。`,
+                  `Source task${sourceTitle ? ` "${sourceTitle}"` : ""} was deleted; its sandbox files are no longer available.`,
+                )}
+              </span>
+            </div>
+          ) : (
+            <p className="px-2 py-4 text-center text-[10.5px] text-tx3">
+              {tab === "run_file"
+                ? bilingual("来源任务暂无可引用的沙盒文件", "No sandbox files found in source task")
+                : tr(
+                    tab === "document"
+                      ? "没有匹配的文档"
+                      : tab === "vault"
+                        ? "没有匹配的条目"
+                        : tab === "skill"
+                          ? "没有匹配的技能"
+                          : "没有匹配的本地邮箱或标签",
+                  )}
+            </p>
+          )
         )}
       </div>
       <p className="border-t border-line px-2.5 py-1.5 text-[9.5px] leading-relaxed text-tx3">
-        {tr(
-          tab === "mail"
-            ? "可直接点选邮箱或 #标签快速引用，jinghong 将优先读取或筛选对应邮箱。"
-            : tab === "skill"
-              ? "选择技能仅对本轮生效，将在发送的消息中显示技能标记。"
-              : "手动选择即授权本次引用；jinghong 自行调用时仍会向你申请批准。",
-        )}
+        {tab === "run_file"
+          ? bilingual(
+              "仅列出原任务 workspace/artifacts 目录内的常规文件，选中后将安全脱敏并按需提供给本轮任务。",
+              "Lists regular files inside the source task's workspace/artifacts; selected files are safely redacted for this turn.",
+            )
+          : tr(
+              tab === "mail"
+                ? "可直接点选邮箱或 #标签快速引用，jinghong 将优先读取或筛选对应邮箱。"
+                : tab === "skill"
+                  ? "选择技能仅对本轮生效，将在发送的消息中显示技能标记。"
+                  : "手动选择即授权本次引用；jinghong 自行调用时仍会向你申请批准。",
+            )}
       </p>
     </div>
   );

@@ -10,10 +10,13 @@ import os
 import signal
 import socket
 import sys
+import threading
 import time
+import uuid
+from collections import OrderedDict
 from contextlib import asynccontextmanager
 from pathlib import Path
-from typing import Any, Literal
+from typing import Any, Callable, Literal
 
 from fastapi import Depends, FastAPI, Header, HTTPException, Request, Response, WebSocket
 from fastapi.responses import StreamingResponse
@@ -32,21 +35,25 @@ from .code_runner import (
     source_exec_manager,
 )
 from .desktop import configure_browser_desktop
+from .human_input import normalize_humanize_level
 from .log_utils import log_exception
 from .path_guard import (
     SANDBOX_ROOT,
     SESSION_KEY_SEP,
     SandboxBoundaryError,
     cleanup_intermediate_dirs,
+    cleanup_stale_artifact_dirs_detailed,
     normalize_session_key,
     parse_session_key,
     purge_task_dirs,
     resolve_output_path,
     resolve_sandbox_path,
     resolve_task_path,
+    run_scope_name,
     safe_list_sandbox_dir,
     safe_open_sandbox_read,
     safe_write_sandbox_bytes,
+    scan_stale_artifact_candidates,
 )
 from .protocol_client import ProtocolHttpSessionPool
 from .rea_client import ReaMcpClient, resolve_rea_bin
@@ -248,6 +255,207 @@ async def verify_token(request: Request, x_workbench_token: str = Header(default
         raise HTTPException(status_code=401, detail="Unauthorized sandbox RPC call")
 
 
+def _collect_sandbox_active_run_ids() -> tuple[set[str], bool]:
+    """Collect every run ID currently active inside the sandbox runtime.
+
+    Returns `(active_run_ids, has_unscoped_activity)`. When `has_unscoped_activity` is True
+    (e.g. an unscoped REA RPC or unscoped in-flight action), callers must fail closed and
+    skip automatic artifact reclamation.
+    """
+    active_rids: set[str] = set()
+    has_unscoped = False
+
+    def _add_run(raw_rid: str | None, raw_sid: str | None = None) -> bool:
+        added = False
+        rid = str(raw_rid or "").strip()
+        if rid:
+            active_rids.add(rid)
+            added = True
+        sid = str(raw_sid or "").strip()
+        if sid:
+            parsed_run, _ = parse_session_key(sid)
+            if parsed_run:
+                active_rids.add(parsed_run)
+                added = True
+        return added
+
+    # 1. Live browser sessions
+    for sk, mgr in list(camoucat_pool.sessions.items()):
+        _add_run(getattr(mgr, "run_id", ""), sk)
+
+    # 2. In-flight cancellable sandbox action tasks (browser, protocol, python, rea, etc.)
+    for task, (task_sid, task_run) in list(_active_action_tasks.items()):
+        if task.done():
+            continue
+        if not _add_run(task_run, task_sid):
+            has_unscoped = True
+
+    # 3. Active Python script subprocesses
+    for item in list_active_python_subprocesses():
+        if not item.get("alive", True):
+            continue
+        if not _add_run(item.get("run_id"), item.get("session_id")):
+            has_unscoped = True
+
+    # 4. Active source-code runner subprocesses
+    for item in source_exec_manager.list_running_subprocesses():
+        if not item.get("alive", True) and item.get("status") != "running":
+            continue
+        _add_run(item.get("run_id") or item.get("exec_id"))
+
+    # 5. Active REA MCP call and environment-build subprocesses
+    rea_stat = rea_client.subprocess_status()
+    mcp_stat = rea_stat.get("mcp") if isinstance(rea_stat, dict) else None
+    if isinstance(mcp_stat, dict) and mcp_stat.get("busy_rpc"):
+        if not _add_run(mcp_stat.get("busy_rpc_run_id")):
+            has_unscoped = True
+    for env_item in (rea_stat.get("env_procs") or []) if isinstance(rea_stat, dict) else []:
+        if not env_item.get("alive", True):
+            continue
+        if not _add_run(env_item.get("run_id")):
+            has_unscoped = True
+
+    return active_rids, has_unscoped
+
+
+def _scan_stale_artifacts_sync(
+    *,
+    max_age_sec: float = 86400.0,
+    active_run_ids: set[str] | None = None,
+    now: float | None = None,
+) -> tuple[list[dict[str, Any]], int, bool]:
+    """Read-only Phase 1 scan returning stale managed artifact candidates without deleting."""
+    if max_age_sec <= 0:
+        return [], 0, False
+    caller_scopes: set[str] = set()
+    for raw_rid in active_run_ids or ():
+        try:
+            sc = run_scope_name(str(raw_rid))
+            if sc:
+                caller_scopes.add(sc)
+        except Exception:
+            continue
+
+    initial_sb_rids, initial_unscoped = _collect_sandbox_active_run_ids()
+    if initial_unscoped:
+        return [], len(caller_scopes | initial_sb_rids), True
+
+    def _is_active_scope(scope_name: str) -> bool:
+        if scope_name in caller_scopes:
+            return True
+        live_rids, live_unscoped = _collect_sandbox_active_run_ids()
+        if live_unscoped:
+            return True
+        for rid in live_rids:
+            try:
+                if run_scope_name(rid) == scope_name:
+                    return True
+            except Exception:
+                continue
+        return False
+
+    combined_rids = set(active_run_ids or ()) | initial_sb_rids
+    candidates = scan_stale_artifact_candidates(
+        max_age_sec=max_age_sec,
+        active_run_ids=combined_rids,
+        is_active_scope=_is_active_scope,
+        now=now,
+    )
+    return candidates, len(combined_rids), False
+
+
+def _cleanup_stale_artifacts_detailed_sync(
+    *,
+    max_age_sec: float = 86400.0,
+    active_run_ids: set[str] | None = None,
+    now: float | None = None,
+    target_scopes: set[str] | None = None,
+    expected_mtimes: dict[str, float] | None = None,
+    cancel_check: Callable[[], bool] | None = None,
+) -> dict[str, Any]:
+    """Run fail-closed stale artifact reclamation protecting caller + live sandbox active runs."""
+    if max_age_sec <= 0:
+        return {
+            "removed": 0,
+            "removed_scopes": [],
+            "skipped_scopes": [],
+            "protected_count": 0,
+            "deferred": False,
+            "cancelled": False,
+        }
+    caller_scopes: set[str] = set()
+    for raw_rid in active_run_ids or ():
+        try:
+            sc = run_scope_name(str(raw_rid))
+            if sc:
+                caller_scopes.add(sc)
+        except Exception:
+            continue
+
+    initial_sb_rids, initial_unscoped = _collect_sandbox_active_run_ids()
+    if initial_unscoped:
+        return {
+            "removed": 0,
+            "removed_scopes": [],
+            "skipped_scopes": sorted(target_scopes) if target_scopes else [],
+            "protected_count": len(caller_scopes | initial_sb_rids),
+            "deferred": True,
+            "cancelled": False,
+        }
+
+    def _is_active_scope(scope_name: str) -> bool:
+        if scope_name in caller_scopes:
+            return True
+        live_rids, live_unscoped = _collect_sandbox_active_run_ids()
+        if live_unscoped:
+            return True
+        for rid in live_rids:
+            try:
+                if run_scope_name(rid) == scope_name:
+                    return True
+            except Exception:
+                continue
+        return False
+
+    combined_rids = set(active_run_ids or ()) | initial_sb_rids
+    detail = cleanup_stale_artifact_dirs_detailed(
+        max_age_sec=max_age_sec,
+        active_run_ids=combined_rids,
+        is_active_scope=_is_active_scope,
+        now=now,
+        target_scopes=target_scopes,
+        expected_mtimes=expected_mtimes,
+        cancel_check=cancel_check,
+    )
+    return {
+        "removed": int(detail["removed"]),
+        "removed_scopes": list(detail["removed_scopes"]),
+        "skipped_scopes": list(detail["skipped_scopes"]),
+        "protected_count": len(combined_rids),
+        "deferred": False,
+        "cancelled": bool(detail.get("cancelled", False)),
+    }
+
+
+def _cleanup_stale_artifacts_sync(
+    *,
+    max_age_sec: float = 86400.0,
+    active_run_ids: set[str] | None = None,
+    now: float | None = None,
+    target_scopes: set[str] | None = None,
+    expected_mtimes: dict[str, float] | None = None,
+) -> tuple[int, int, bool]:
+    """Backwards-compatible wrapper returning `(removed, protected_count, deferred)`."""
+    detail = _cleanup_stale_artifacts_detailed_sync(
+        max_age_sec=max_age_sec,
+        active_run_ids=active_run_ids,
+        now=now,
+        target_scopes=target_scopes,
+        expected_mtimes=expected_mtimes,
+    )
+    return int(detail["removed"]), int(detail["protected_count"]), bool(detail["deferred"])
+
+
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
     configure_browser_desktop()
@@ -309,6 +517,7 @@ class BrowserStartRequest(BaseModel):
     fingerprint: dict[str, Any] = Field(default_factory=dict)
     chromeless: bool | None = None
     browser_engine: str = ""
+    humanize: Literal["off", "balanced", "strict", ""] = ""
 
 
 class BrowserNetworkSearchRequest(BaseModel):
@@ -395,6 +604,9 @@ class BrowserCaptchaDriverRequest(BaseModel):
     action: str = "probe"  # probe | apply | read_commands
     commands: list[dict[str, Any]] = Field(default_factory=list)
     level: int = 1
+    # Pointer humanization for captcha clicks. `level` above is the challenge round
+    # (screenshot numbering), NOT the humanization level. None = session default.
+    humanize: Literal["off", "balanced", "strict", ""] = ""
     allow_token_injection: bool = False
     include_shot: bool = True
     force_shot: bool = False
@@ -403,6 +615,7 @@ class BrowserCaptchaDriverRequest(BaseModel):
 class CaptchaProbeRequest(BaseModel):
     session_id: str = ""
     level: int = 1
+    humanize: Literal["off", "balanced", "strict", ""] = ""
     include_shot: bool = True
     force_shot: bool = False
 
@@ -411,6 +624,7 @@ class CaptchaApplyRequest(BaseModel):
     session_id: str = ""
     commands: list[dict[str, Any]] = Field(default_factory=list)
     level: int = 1
+    humanize: Literal["off", "balanced", "strict", ""] = ""
     allow_token_injection: bool = False
     include_shot: bool = True
     force_shot: bool = False
@@ -596,6 +810,9 @@ async def health() -> dict[str, Any]:
         "chrome_kernel": "google-chrome",
         "rea_evidence_count": len(rea_client.evidence_ledger),
         "rea_installed": rea_installed,
+        "capabilities": {
+            "stale_artifacts_two_phase": True,
+        },
     }
 
 
@@ -1008,6 +1225,7 @@ async def browser_start(req: BrowserStartRequest) -> dict[str, Any]:
                 camou_config=req.camou_config or None,
                 fingerprint=req.fingerprint or None,
                 chromeless=req.chromeless,
+                humanize=req.humanize or None,
             ),
             run_id=task_id,
             browser_id=eff_browser,
@@ -1378,6 +1596,7 @@ async def _dispatch_captcha_driver(
     action: str,
     commands: list[dict[str, Any]] | None = None,
     level: int = 1,
+    humanize: str = "",
     allow_token_injection: bool = False,
     include_shot: bool = True,
     force_shot: bool = False,
@@ -1385,6 +1604,14 @@ async def _dispatch_captcha_driver(
     sid = normalize_session_key(session_id)
     run_id, _ = parse_session_key(sid)
     clean_action = (action or "probe").strip().lower()
+    # Explicit request wins; otherwise the captcha driver inherits the live session's
+    # humanization level (so a session launched with humanize="off" stays off here).
+    explicit_hlevel: int | None = None
+    raw_humanize = str(humanize or "").strip().lower()
+    if raw_humanize:
+        if raw_humanize not in ("off", "balanced", "strict"):
+            raise HTTPException(status_code=422, detail="humanize 必须是 off / balanced / strict")
+        explicit_hlevel = normalize_humanize_level(raw_humanize, default=1)
     try:
         if clean_action == "read_commands":
             cmds = await captcha_frame_driver.read_commands(sid)
@@ -1395,6 +1622,9 @@ async def _dispatch_captcha_driver(
         async def _run_locked(mgr: Any) -> dict[str, Any]:
             async with mgr._op_lock:
                 page = await mgr._require_page()
+                hlevel = explicit_hlevel
+                if hlevel is None:
+                    hlevel = normalize_humanize_level(getattr(mgr, "_humanize_level", 1), default=1)
                 if clean_action == "probe":
                     return await captcha_frame_driver.probe(
                         page,
@@ -1409,6 +1639,7 @@ async def _dispatch_captcha_driver(
                     sid,
                     resolved_cmds,
                     level=max(1, level),
+                    humanize=hlevel,
                     internal_token_injection=bool(allow_token_injection),
                     include_shot=bool(include_shot),
                     force_shot=bool(force_shot),
@@ -1436,6 +1667,7 @@ async def browser_captcha_driver(req: BrowserCaptchaDriverRequest) -> dict[str, 
         action=req.action,
         commands=req.commands,
         level=req.level,
+        humanize=req.humanize,
         allow_token_injection=req.allow_token_injection,
         include_shot=req.include_shot,
         force_shot=req.force_shot,
@@ -1448,6 +1680,7 @@ async def captcha_probe(req: CaptchaProbeRequest) -> dict[str, Any]:
         session_id=req.session_id,
         action="probe",
         level=req.level,
+        humanize=req.humanize,
         include_shot=req.include_shot,
         force_shot=req.force_shot,
     )
@@ -1460,6 +1693,7 @@ async def captcha_apply(req: CaptchaApplyRequest) -> dict[str, Any]:
         action="apply",
         commands=req.commands,
         level=req.level,
+        humanize=req.humanize,
         allow_token_injection=req.allow_token_injection,
         include_shot=req.include_shot,
         force_shot=req.force_shot,
@@ -1755,6 +1989,328 @@ class TaskPurgeRequest(BaseModel):
 
 class IntermediateCleanupRequest(BaseModel):
     session_id: str
+
+
+class StaleArtifactsPreviewRequest(BaseModel):
+    max_age_sec: float = 86400.0
+    active_run_ids: list[str] = Field(default_factory=list)
+
+
+class StaleArtifactsCommitRequest(BaseModel):
+    operation_id: str = ""
+    max_age_sec: float = 86400.0
+    active_run_ids: list[str] = Field(default_factory=list)
+    target_scopes: list[str] = Field(default_factory=list)
+    expected_mtimes: dict[str, float] = Field(default_factory=dict)
+
+
+class StaleArtifactsCleanupRequest(BaseModel):
+    max_age_sec: float = 86400.0
+    active_run_ids: list[str] = Field(default_factory=list)
+    dry_run: bool = False
+    target_scopes: list[str] | None = None
+    expected_mtimes: dict[str, float] | None = None
+
+
+@app.post("/fs/stale_artifacts/preview", dependencies=[Depends(verify_token)])
+async def fs_stale_artifacts_preview(req: StaleArtifactsPreviewRequest) -> dict[str, Any]:
+    """Strictly read-only Phase 1 scan of stale `/sandbox/artifacts/run_*` candidates.
+
+    Separated onto its own route so an older sandbox container returns 404 instead of ignoring
+    an unknown `dry_run` field on a mutating cleanup route (R5 P1-03).
+    """
+    clean_active = {str(rid).strip() for rid in (req.active_run_ids or []) if str(rid).strip()}
+    try:
+        candidates, protected_count, deferred = await asyncio.to_thread(
+            _scan_stale_artifacts_sync,
+            max_age_sec=float(req.max_age_sec),
+            active_run_ids=clean_active,
+        )
+    except SandboxBoundaryError as exc:
+        raise HTTPException(status_code=403, detail=str(exc)) from exc
+    return {
+        "protocol": "two_phase_v1",
+        "dry_run": True,
+        "removed": 0,
+        "candidates": candidates,
+        "protected_count": protected_count,
+        "deferred_unscoped_activity": deferred,
+        "max_age_sec": float(req.max_age_sec),
+    }
+
+
+_STALE_CLEANUP_OPS_MAX = 128
+_STALE_CLEANUP_TOMBSTONE_TTL_SEC = 3600.0
+_STALE_CLEANUP_TOMBSTONES_MAX = 1024
+_stale_cleanup_ops_lock = threading.Lock()
+_stale_cleanup_ops: OrderedDict[str, dict[str, Any]] = OrderedDict()
+
+
+def _prune_stale_cleanup_ops_locked(now: float | None = None) -> None:
+    cur_now = time.time() if now is None else float(now)
+    # 1. Remove expired cancel tombstones first.
+    for k, rec in list(_stale_cleanup_ops.items()):
+        if rec.get("tombstone") and cur_now >= float(rec.get("tombstone_expires_at") or 0.0):
+            _stale_cleanup_ops.pop(k, None)
+
+    # 2. Enforce cap on completed non-tombstone records without evicting running ops or unexpired tombstones.
+    non_tombstone_keys = [k for k, rec in _stale_cleanup_ops.items() if not rec.get("tombstone")]
+    overflow = len(non_tombstone_keys) - _STALE_CLEANUP_OPS_MAX
+    for k in non_tombstone_keys:
+        if overflow <= 0:
+            break
+        rec = _stale_cleanup_ops.get(k)
+        if rec is not None and rec.get("status") != "running":
+            _stale_cleanup_ops.pop(k, None)
+            overflow -= 1
+
+    # 3. Bound active tombstones against pathological memory growth.
+    tombstone_keys = [k for k, rec in _stale_cleanup_ops.items() if rec.get("tombstone")]
+    tomb_overflow = len(tombstone_keys) - _STALE_CLEANUP_TOMBSTONES_MAX
+    for k in tombstone_keys:
+        if tomb_overflow <= 0:
+            break
+        _stale_cleanup_ops.pop(k, None)
+        tomb_overflow -= 1
+
+
+def _format_stale_cleanup_op(op: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "found": True,
+        "protocol": "two_phase_v1",
+        "operation_id": str(op["operation_id"]),
+        "status": str(op["status"]),
+        "cancel_requested": bool(op["cancel_event"].is_set()),
+        "tombstone": bool(op.get("tombstone", False)),
+        "dry_run": False,
+        "removed": int(op["removed"]),
+        "removed_scopes": list(op["removed_scopes"]),
+        "skipped_scopes": list(op["skipped_scopes"]),
+        "protected_count": int(op["protected_count"]),
+        "deferred_unscoped_activity": bool(op["deferred_unscoped_activity"]),
+        "max_age_sec": float(op["max_age_sec"]),
+        "started_at": float(op["started_at"]),
+        "finished_at": op.get("finished_at"),
+        "error": str(op.get("error") or ""),
+    }
+
+
+@app.post("/fs/stale_artifacts/commit", dependencies=[Depends(verify_token)])
+async def fs_stale_artifacts_commit(req: StaleArtifactsCommitRequest) -> dict[str, Any]:
+    """Idempotent Phase 2 explicit-scope commit with operation status tracking, cancel tombstones & cooperative cancellation."""
+    clean_active = {str(rid).strip() for rid in (req.active_run_ids or []) if str(rid).strip()}
+    clean_targets = {str(sc).strip() for sc in (req.target_scopes or []) if str(sc).strip()}
+    clean_mtimes = {
+        str(k).strip(): float(v)
+        for k, v in (req.expected_mtimes or {}).items()
+        if str(k).strip()
+    }
+    op_id = str(req.operation_id or "").strip() or ("artop_" + uuid.uuid4().hex)
+
+    with _stale_cleanup_ops_lock:
+        _prune_stale_cleanup_ops_locked()
+        existing = _stale_cleanup_ops.get(op_id)
+        if existing is not None:
+            existing_done = existing["done_event"]
+            is_running = existing["status"] == "running"
+            if existing.get("tombstone") and clean_targets:
+                # Record which targets the late commit was prevented from touching.
+                existing["skipped_scopes"] = sorted(set(existing.get("skipped_scopes") or []) | clean_targets)
+            existing_snap = _format_stale_cleanup_op(existing) if not is_running else None
+        else:
+            existing_done = None
+            is_running = False
+            existing_snap = None
+            op_rec: dict[str, Any] = {
+                "operation_id": op_id,
+                "status": "running",
+                "cancel_event": threading.Event(),
+                "done_event": threading.Event(),
+                "tombstone": False,
+                "target_scopes": sorted(clean_targets),
+                "removed": 0,
+                "removed_scopes": [],
+                "skipped_scopes": [],
+                "protected_count": len(clean_active),
+                "deferred_unscoped_activity": False,
+                "max_age_sec": float(req.max_age_sec),
+                "started_at": time.time(),
+                "finished_at": None,
+                "error": "",
+                "boundary_error": None,
+            }
+            _stale_cleanup_ops[op_id] = op_rec
+            _prune_stale_cleanup_ops_locked()
+
+    if existing is not None:
+        if is_running and existing_done is not None:
+            await asyncio.to_thread(existing_done.wait)
+            with _stale_cleanup_ops_lock:
+                existing_snap = _format_stale_cleanup_op(existing)
+        assert existing_snap is not None
+        return existing_snap
+
+    if not clean_targets:
+        with _stale_cleanup_ops_lock:
+            op_rec["status"] = "completed"
+            op_rec["finished_at"] = time.time()
+            op_rec["done_event"].set()
+            return _format_stale_cleanup_op(op_rec)
+
+    cancel_ev: threading.Event = op_rec["cancel_event"]
+
+    def _run_commit_worker() -> None:
+        try:
+            detail = _cleanup_stale_artifacts_detailed_sync(
+                max_age_sec=float(req.max_age_sec),
+                active_run_ids=clean_active,
+                target_scopes=clean_targets,
+                expected_mtimes=clean_mtimes,
+                cancel_check=cancel_ev.is_set,
+            )
+            with _stale_cleanup_ops_lock:
+                op_rec["removed"] = int(detail["removed"])
+                op_rec["removed_scopes"] = list(detail["removed_scopes"])
+                op_rec["skipped_scopes"] = list(detail["skipped_scopes"])
+                op_rec["protected_count"] = int(detail["protected_count"])
+                op_rec["deferred_unscoped_activity"] = bool(detail["deferred"])
+                op_rec["status"] = (
+                    "cancelled"
+                    if (detail.get("cancelled") or cancel_ev.is_set())
+                    else "completed"
+                )
+                op_rec["finished_at"] = time.time()
+        except SandboxBoundaryError as exc:
+            with _stale_cleanup_ops_lock:
+                op_rec["error"] = str(exc)
+                op_rec["boundary_error"] = exc
+                op_rec["status"] = "failed"
+                op_rec["finished_at"] = time.time()
+        except Exception as exc:
+            with _stale_cleanup_ops_lock:
+                op_rec["error"] = str(exc)
+                op_rec["status"] = "failed"
+                op_rec["finished_at"] = time.time()
+        finally:
+            op_rec["done_event"].set()
+            with _stale_cleanup_ops_lock:
+                _prune_stale_cleanup_ops_locked()
+
+    await asyncio.to_thread(_run_commit_worker)
+
+    with _stale_cleanup_ops_lock:
+        b_err = op_rec.get("boundary_error")
+        snap = _format_stale_cleanup_op(op_rec)
+    if b_err is not None:
+        raise HTTPException(status_code=403, detail=str(b_err)) from b_err
+    return snap
+
+
+@app.get("/fs/stale_artifacts/operations/{operation_id}", dependencies=[Depends(verify_token)])
+async def fs_stale_artifacts_operation_status(operation_id: str) -> dict[str, Any]:
+    """Query execution state and final outcome of a stale-artifact commit operation (R5 P1-01)."""
+    op_id = str(operation_id or "").strip()
+    with _stale_cleanup_ops_lock:
+        _prune_stale_cleanup_ops_locked()
+        op = _stale_cleanup_ops.get(op_id)
+        if op is None:
+            return {
+                "found": False,
+                "protocol": "two_phase_v1",
+                "operation_id": op_id,
+                "status": "not_found",
+            }
+        return _format_stale_cleanup_op(op)
+
+
+@app.post("/fs/stale_artifacts/operations/{operation_id}/cancel", dependencies=[Depends(verify_token)])
+async def fs_stale_artifacts_operation_cancel(operation_id: str) -> dict[str, Any]:
+    """Request cooperative cancellation or plant a TTL cancel tombstone for an unknown/late commit (R6 P1-01)."""
+    op_id = str(operation_id or "").strip()
+    if not op_id:
+        raise HTTPException(status_code=400, detail="operation_id is required")
+    now_ts = time.time()
+    with _stale_cleanup_ops_lock:
+        _prune_stale_cleanup_ops_locked(now_ts)
+        op = _stale_cleanup_ops.get(op_id)
+        if op is None:
+            cancel_ev = threading.Event()
+            cancel_ev.set()
+            done_ev = threading.Event()
+            done_ev.set()
+            op = {
+                "operation_id": op_id,
+                "status": "cancelled",
+                "cancel_event": cancel_ev,
+                "done_event": done_ev,
+                "tombstone": True,
+                "tombstone_expires_at": now_ts + _STALE_CLEANUP_TOMBSTONE_TTL_SEC,
+                "target_scopes": [],
+                "removed": 0,
+                "removed_scopes": [],
+                "skipped_scopes": [],
+                "protected_count": 0,
+                "deferred_unscoped_activity": False,
+                "max_age_sec": 0.0,
+                "started_at": now_ts,
+                "finished_at": now_ts,
+                "error": "",
+                "boundary_error": None,
+            }
+            _stale_cleanup_ops[op_id] = op
+            _prune_stale_cleanup_ops_locked(now_ts)
+            return _format_stale_cleanup_op(op)
+        op["cancel_event"].set()
+        return _format_stale_cleanup_op(op)
+
+
+@app.post("/fs/cleanup_stale_artifacts", dependencies=[Depends(verify_token)])
+async def fs_cleanup_stale_artifacts(req: StaleArtifactsCleanupRequest) -> dict[str, Any]:
+    """Two-phase stale `/sandbox/artifacts/run_*` reclamation protecting Host + Sandbox active runs."""
+    clean_active = {str(rid).strip() for rid in (req.active_run_ids or []) if str(rid).strip()}
+    try:
+        if req.dry_run:
+            candidates, protected_count, deferred = await asyncio.to_thread(
+                _scan_stale_artifacts_sync,
+                max_age_sec=float(req.max_age_sec),
+                active_run_ids=clean_active,
+            )
+            return {
+                "dry_run": True,
+                "removed": 0,
+                "candidates": candidates,
+                "protected_count": protected_count,
+                "deferred_unscoped_activity": deferred,
+                "max_age_sec": float(req.max_age_sec),
+            }
+        clean_targets = (
+            {str(sc).strip() for sc in req.target_scopes if str(sc).strip()}
+            if req.target_scopes is not None
+            else None
+        )
+        clean_mtimes = (
+            {str(k).strip(): float(v) for k, v in req.expected_mtimes.items() if str(k).strip()}
+            if req.expected_mtimes is not None
+            else None
+        )
+        detail = await asyncio.to_thread(
+            _cleanup_stale_artifacts_detailed_sync,
+            max_age_sec=float(req.max_age_sec),
+            active_run_ids=clean_active,
+            target_scopes=clean_targets,
+            expected_mtimes=clean_mtimes,
+        )
+    except SandboxBoundaryError as exc:
+        raise HTTPException(status_code=403, detail=str(exc)) from exc
+    return {
+        "dry_run": False,
+        "removed": detail["removed"],
+        "removed_scopes": detail["removed_scopes"],
+        "skipped_scopes": detail["skipped_scopes"],
+        "protected_count": detail["protected_count"],
+        "deferred_unscoped_activity": detail["deferred"],
+        "max_age_sec": float(req.max_age_sec),
+    }
 
 
 @app.post("/fs/cleanup_intermediate", dependencies=[Depends(verify_token)])

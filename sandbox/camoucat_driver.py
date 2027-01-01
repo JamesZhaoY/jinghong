@@ -49,6 +49,17 @@ from .browser_fingerprint import (
     normalize_geolocation_origins,
     resolve_locale_and_timezone,
 )
+from .human_input import (
+    HumanizeProfile,
+    bezier_path,
+    click_offset_in_box,
+    human_move,
+    human_press_key,
+    human_scroll,
+    human_type,
+    humanize_profile,
+    normalize_humanize_level,
+)
 from .log_utils import log_exception
 
 
@@ -2793,6 +2804,7 @@ class CamoucatManager:
         self._element_refs: dict[str, str] = {}
         self._sensitive_refs: set[str] = set()
         self._current_config: dict[str, Any] = {}
+        self._humanize_level: int = 1
         self._last_title: str = ""
         self._tracked_pids: set[int] = set()
         self.instance_id: str = uuid.uuid4().hex
@@ -2892,6 +2904,9 @@ class CamoucatManager:
                 self._sensitive_refs.clear()
             self._active_tab_id = tid
             self._page = page
+            if getattr(self, "_humanize_level", 1):
+                task = asyncio.ensure_future(self._install_pointer_tracker(page))
+                task.add_done_callback(lambda t: t.exception() if not t.cancelled() else None)
         return tid
 
     def _sync_tabs(self) -> list[tuple[str, Page]]:
@@ -3093,8 +3108,10 @@ class CamoucatManager:
         camou_config: dict[str, Any] | None = None,
         fingerprint: dict[str, Any] | None = None,
         chromeless: bool | None = None,
+        humanize: Any = None,
         _reuse_any_running: bool = False,
     ) -> dict[str, Any]:
+        self._humanize_level = normalize_humanize_level(humanize, default=self._humanize_level)
         overrides = normalize_browser_launch_overrides(
             firefox_user_prefs=firefox_user_prefs,
             camou_config=camou_config,
@@ -3548,6 +3565,7 @@ class CamoucatManager:
                 "fingerprint_status": fp_diag["fingerprint_status"],
                 "mismatch_fields": fp_diag["mismatch_fields"],
                 "fingerprint_diagnostics": fp_diag,
+                "humanize": self._humanize_level,
             }
             if granted_geo_origins:
                 self._current_config["geolocation_origins"] = granted_geo_origins
@@ -5015,18 +5033,88 @@ class CamoucatManager:
         except Exception:
             await loc.scroll_into_view_if_needed(timeout=10000)
 
+    def _humanize(self) -> tuple[HumanizeProfile, random.Random] | None:
+        """Return ``(profile, rng)`` when humanization is on, else ``None``."""
+        profile = humanize_profile(getattr(self, "_humanize_level", 1))
+        return (profile, random.Random()) if profile else None
+
+    async def _viewport_size(self, page: Page) -> tuple[float, float] | None:
+        try:
+            inner = await asyncio.wait_for(page.evaluate("() => [window.innerWidth, window.innerHeight]"), timeout=0.3)
+            if isinstance(inner, (list, tuple)) and len(inner) >= 2 and inner[0] and inner[1]:
+                return float(inner[0]), float(inner[1])
+        except Exception:
+            pass
+        viewport = getattr(page, "viewport_size", None)
+        if viewport and viewport.get("width") and viewport.get("height"):
+            return float(viewport["width"]), float(viewport["height"])
+        return None
+
+    @staticmethod
+    async def _install_pointer_tracker(page: Page) -> None:
+        """Record the last real pointer position so curved moves start from where the cursor is."""
+        script = (
+            "(() => { if (window.__jhPointerTracker) return; window.__jhPointerTracker = 1; "
+            "window.addEventListener('mousemove', (e) => { window.__jhLastPointer = {x: e.clientX, y: e.clientY}; }, "
+            "{passive: true, capture: true}); })()"
+        )
+        for attempt in range(3):
+            try:
+                await asyncio.wait_for(page.evaluate(script), timeout=0.5)
+                return
+            except Exception:
+                await asyncio.sleep(0.1)
+
     async def _click_unlocked(self, page: Page, target: str, *, skip_overlay: bool = False) -> None:
         selector = self._resolve_selector(target)
         loc = page.locator(selector).first
         await self._scroll_to_center(loc)
+        overlay_ok = False
         if skip_overlay or self._is_sensitive_target(target, selector):
             await self._clear_action_overlay(page)
         else:
             flashed = await self._flash_action_overlay(page, label="点击", locator=loc, check_sensitive=True)
+            overlay_ok = bool(flashed)
             if not flashed:
                 await self._clear_action_overlay(page)
-        await loc.click(timeout=15000)
-        await asyncio.sleep(0.25)
+        human = self._humanize()
+        clicked = False
+        # Curved pointer paths need a bounding box; only take that path when the overlay
+        # positively confirmed the element. Sensitive / fail-closed clicks stay on the
+        # plain locator click so the no-bounding_box-on-overlay-failure contract holds.
+        if human is not None and overlay_ok:
+            profile, rng = human
+            box = None
+            try:
+                box = await loc.bounding_box(timeout=5000)
+            except Exception:
+                box = None
+            if box:
+                viewport = await self._viewport_size(page)
+                target_x, target_y = click_offset_in_box(box, aim_sigma=profile.aim_sigma, rng=rng)
+                if viewport is not None:
+                    target_x = max(0.0, min(viewport[0] - 1.0, target_x))
+                    target_y = max(0.0, min(viewport[1] - 1.0, target_y))
+                # Move the real pointer along a curved path first, then let the locator
+                # dispatch the click at that exact position so navigation/close/popup
+                # semantics of locator.click() are preserved.
+                await human_move(page, None, (target_x, target_y), profile=profile, rng=rng, viewport=viewport)
+                await asyncio.sleep(rng.uniform(profile.dwell_min_ms, profile.dwell_max_ms) / 1000.0)
+                try:
+                    await loc.click(
+                        timeout=15000,
+                        position={"x": max(0.0, target_x - float(box["x"])), "y": max(0.0, target_y - float(box["y"]))},
+                    )
+                except TypeError:
+                    await loc.click(timeout=15000)
+                clicked = True
+        if not clicked:
+            await loc.click(timeout=15000)
+            if human is not None:
+                profile, rng = human
+                await asyncio.sleep(rng.uniform(profile.after_click_min_ms, profile.after_click_max_ms) / 1000.0)
+            else:
+                await asyncio.sleep(0.25)
 
     async def _type_text_unlocked(
         self,
@@ -5066,7 +5154,11 @@ class CamoucatManager:
             if clear:
                 await loc.fill("")
             if sequential:
-                await loc.press_sequentially(text, delay=30)
+                human = self._humanize()
+                if human is not None:
+                    await human_type(loc, text, profile=human[0], rng=human[1])
+                else:
+                    await loc.press_sequentially(text, delay=30)
             else:
                 await loc.fill(text)
 
@@ -5075,7 +5167,11 @@ class CamoucatManager:
                 current_val = await loc.input_value(timeout=2000)
                 if clear and current_val != text:
                     await loc.fill("")
-                    await loc.press_sequentially(text, delay=45)
+                    human = self._humanize()
+                    if human is not None:
+                        await human_type(loc, text, profile=human[0], rng=human[1])
+                    else:
+                        await loc.press_sequentially(text, delay=45)
             except Exception:
                 # Best-effort readback for React controlled inputs; the fill above already
                 # happened, and a failed verify must not fail the type action.
@@ -5085,7 +5181,10 @@ class CamoucatManager:
                 await loc.press("Enter")
                 await asyncio.sleep(0.25)
         except Exception as exc:
-            rebuilt = _build_scrubbed_exception(exc, [text])
+            # Humanized typing goes char-by-char, so a mid-way failure may echo a single
+            # character; scrub those too (the scrubber is single-char safe).
+            secrets = [text] + ([ch for ch in text if ch.strip()] if self._humanize() else [])
+            rebuilt = _build_scrubbed_exception(exc, secrets)
             if rebuilt is not exc:
                 raise rebuilt from None
             raise
@@ -5099,20 +5198,34 @@ class CamoucatManager:
             if not flashed:
                 await self._clear_action_overlay(page)
         try:
-            await page.keyboard.press(key)
+            human = self._humanize()
+            if human is not None:
+                await human_press_key(page, key, profile=human[0], rng=human[1])
+            else:
+                await page.keyboard.press(key)
         except Exception as exc:
             if not is_special:
                 rebuilt = _build_scrubbed_exception(exc, [key])
                 if rebuilt is not exc:
                     raise rebuilt from None
             raise
-        await asyncio.sleep(0.15)
+        human = self._humanize()
+        if human is not None:
+            await asyncio.sleep(human[1].uniform(120, 260) / 1000.0)
+        else:
+            await asyncio.sleep(0.15)
 
     async def _scroll_unlocked(self, page: Page, delta_y: int = 500, *, skip_overlay: bool = False) -> None:
         if not skip_overlay:
             await self._flash_action_overlay(page, label="滚动", delta_y=delta_y)
-        await page.mouse.wheel(0, delta_y)
-        await asyncio.sleep(0.12)
+        human = self._humanize()
+        scrolled = False
+        if human is not None:
+            scrolled = await human_scroll(page, delta_y, profile=human[0], rng=human[1])
+        if not scrolled:
+            await page.mouse.wheel(0, delta_y)
+            if human is None:
+                await asyncio.sleep(0.12)
 
     async def click(self, target: str) -> dict[str, Any]:
         async with self._op_lock:
@@ -5494,16 +5607,28 @@ class CamoucatManager:
                 try:
                     await asyncio.sleep(0.06)
 
+                    profile = humanize_profile(getattr(self, "_humanize_level", 1))
                     amplitude = min(6.0, math.hypot(ex - sx, ey - sy) * 0.02)
                     phase = rng.uniform(0, math.pi)
                     step_sleep_s = max(4, int(per_step_ms)) / 1000.0
-                    for i in range(1, steps + 1):
-                        t = i / steps
-                        # Ease-in-out cubic curve, plus tiny decaying lateral jitter (zero at both ends).
-                        eased = 4 * t * t * t if t < 0.5 else 1 - ((-2 * t + 2) ** 3) / 2
-                        jitter = math.sin(math.pi * t) * amplitude * math.sin(2 * math.pi * t + phase) * 0.35
-                        x = sx + (ex - sx) * eased
-                        y = sy + (ey - sy) * eased + jitter
+                    if profile is not None:
+                        path = bezier_path(
+                            (sx, sy),
+                            (ex, ey),
+                            steps=steps,
+                            curvature=profile.curvature,
+                            jitter_px=max(profile.jitter_px, amplitude * 0.35),
+                            rng=rng,
+                        )
+                    else:
+                        path = []
+                        for i in range(1, steps + 1):
+                            t = i / steps
+                            # Ease-in-out cubic curve, plus tiny decaying lateral jitter (zero at both ends).
+                            eased = 4 * t * t * t if t < 0.5 else 1 - ((-2 * t + 2) ** 3) / 2
+                            jitter = math.sin(math.pi * t) * amplitude * math.sin(2 * math.pi * t + phase) * 0.35
+                            path.append((sx + (ex - sx) * eased, sy + (ey - sy) * eased + jitter))
+                    for x, y in path:
                         cx, cy = _clamp(x, y)
                         await page.mouse.move(round(cx, 1), round(cy, 1))
                         await asyncio.sleep(step_sleep_s)
@@ -5945,13 +6070,14 @@ class CamoucatSessionPool:
         for k, mgr in stale:
             try:
                 has_sibling_for_run = any(m.run_id == mgr.run_id for m in self.sessions.values())
-                if not has_sibling_for_run:
+                try:
+                    await mgr.close(
+                        stop_display=True,
+                        flush_artifacts=False,
+                        clean_run_captcha_tmp=not has_sibling_for_run,
+                    )
+                except TypeError:
                     await mgr.close(stop_display=True)
-                else:
-                    try:
-                        await mgr.close(stop_display=True, clean_run_captcha_tmp=False)
-                    except TypeError:
-                        await mgr.close(stop_display=True)
             except Exception as exc:
                 log_exception("CamoucatSessionPool.reap_idle_sessions: mgr.close", exc)
             finally:
@@ -5965,7 +6091,10 @@ class CamoucatSessionPool:
             self.sessions.clear()
         for mgr in mgrs:
             try:
-                await mgr.close(stop_display=True)
+                try:
+                    await mgr.close(stop_display=True, flush_artifacts=False)
+                except TypeError:
+                    await mgr.close(stop_display=True)
             except Exception as exc:
                 # One stuck browser must not block closing the rest of the pool.
                 log_exception("CamoucatSessionPool.close_all: mgr.close", exc)

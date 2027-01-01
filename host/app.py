@@ -392,10 +392,15 @@ def _format_hex_preview(data: bytes, max_len: int = 1024) -> str:
 
 
 def _clear_workspace(store: HostStateStore, scope: str) -> int:
-    names = ("tmp", "workspace") if scope == "both" else (scope,)
+    if scope == "all":
+        names: tuple[str, ...] = ("tmp", "artifacts", "workspace")
+    elif scope == "both":
+        names = ("tmp", "workspace")
+    else:
+        names = (scope,)
     roots = []
     for name in names:
-        if name not in {"tmp", "workspace"}:
+        if name not in {"tmp", "artifacts", "workspace"}:
             raise ValueError("无效的清理范围")
         root, _ = _resolve_sandbox_host_path(store, name, allow_root=False)
         root.mkdir(exist_ok=True)
@@ -580,6 +585,7 @@ def create_workbench_app(data_dir: Path | None = None) -> FastAPI:
         remote_approval=remote_approval,
         source_runner=source_runner,
         get_novnc_http_client=lambda: novnc_http_client,
+        cleanup_lock=cleanup_lock,
     )
 
     @asynccontextmanager
@@ -619,6 +625,10 @@ def create_workbench_app(data_dir: Path | None = None) -> FastAPI:
                 await resource_monitor.inspect(trigger="startup", write_audit=True)
             except Exception as exc:
                 log_exception("startup resource leak inspect", exc)
+            try:
+                await resource_monitor.cleanup_stale_sandbox_artifacts()
+            except Exception as exc:
+                log_exception("startup stale artifacts cleanup", exc)
 
             while not maintenance_stop.is_set():
                 try:
@@ -638,6 +648,10 @@ def create_workbench_app(data_dir: Path | None = None) -> FastAPI:
                     await resource_monitor.inspect(trigger="periodic", write_audit=True)
                 except Exception as exc:
                     log_exception("periodic resource leak inspect", exc)
+                try:
+                    await resource_monitor.cleanup_stale_sandbox_artifacts()
+                except Exception as exc:
+                    log_exception("periodic stale artifacts cleanup", exc)
                 try:
                     await asyncio.to_thread(orchestrator.evidence_center.purge_expired)
                     if hasattr(store, "run_maintenance"):

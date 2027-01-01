@@ -731,6 +731,8 @@ class ActiveRunState:
     last_persist_ok: bool = True
     last_persist_error: str = ""
     persist_retry_task: asyncio.Task[Any] | None = None
+    defer_event_io: bool = False
+    deferred_broadcasts: list[dict[str, Any]] = field(default_factory=list, repr=False)
     checkpoint: dict[str, Any] = field(default_factory=dict)
     workflow_plan: dict[str, Any] = field(default_factory=dict)
     context_compaction: dict[str, Any] = field(default_factory=dict)

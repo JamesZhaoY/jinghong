@@ -40,6 +40,7 @@ export function normalizeServerAttachment(raw: Record<string, unknown>): ChatAtt
     ...(kind === "image" && raw.width ? { width: Number(raw.width) || 0 } : {}),
     ...(kind === "image" && raw.height ? { height: Number(raw.height) || 0 } : {}),
     ...(raw.is_text !== undefined ? { isText: Boolean(raw.is_text) } : {}),
+    ...(raw.unavailable !== undefined ? { unavailable: Boolean(raw.unavailable) } : {}),
   };
 }
 

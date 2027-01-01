@@ -106,6 +106,15 @@ export interface BudgetLimits {
   max_cost_usd?: number;
 }
 
+export interface ForkedFromInfo {
+  run_id: string;
+  title: string;
+  round_index: number;
+  total_rounds?: number;
+  forked_at?: number;
+  source_exists?: boolean;
+}
+
 export interface Usage {
   prompt_tokens?: number;
   completion_tokens?: number;
@@ -117,6 +126,7 @@ export interface Usage {
   context_window_estimated?: boolean;
   estimated_cost_usd?: number | null;
   budget_limits?: BudgetLimits;
+  forked_from?: ForkedFromInfo;
 }
 
 export interface Folder {
@@ -157,7 +167,7 @@ export interface TurnStep {
 
 export interface ChatReference {
   id: string;
-  kind: "document" | "vault" | "mail" | "mail_tag" | "skill";
+  kind: "document" | "vault" | "mail" | "mail_tag" | "skill" | "run_file";
   label: string;
   site?: string;
   entryKind?: string;
@@ -177,6 +187,7 @@ export interface ChatAttachment {
   width?: number;
   height?: number;
   isText?: boolean;
+  unavailable?: boolean;
 }
 
 export type HitlKind = "choice" | "multi_choice" | "confirm" | "input" | "otp" | "browser";

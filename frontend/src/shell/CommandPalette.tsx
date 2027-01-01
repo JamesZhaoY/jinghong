@@ -5,6 +5,7 @@ import { createPortal } from "react-dom";
 import { Command } from "cmdk";
 import {
   type LucideIcon,
+  Activity,
   Code2,
   FileText,
   KeyRound,
@@ -12,8 +13,10 @@ import {
   MessagesSquare,
   Minimize2,
   Languages,
+  Palette,
   PanelLeft,
   PanelRight,
+  Rows2,
   Settings,
   SunMoon,
   Search,
@@ -23,6 +26,7 @@ import {
 } from "lucide-react";
 import { useUi } from "@/stores/ui";
 import { useEvents } from "@/stores/events";
+import { THEME_PRESETS } from "@/styles/themes";
 import { viewNames, views } from "./navigation";
 import { get } from "@/lib/api";
 import { toast } from "@/stores/toast";
@@ -200,6 +204,16 @@ export function CommandPalette() {
           useUi.getState().toggleRail();
         },
       },
+      ...THEME_PRESETS.map((preset) => ({
+        id: `theme-preset-${preset.id}`,
+        icon: Palette,
+        label: `${bilingual("切换配色", "Theme")} · ${locale === "en" ? preset.nameEn : preset.nameZh}`,
+        hint: preset.polarity === "dark" ? bilingual("深色", "Dark") : bilingual("浅色", "Light"),
+        keywords: `theme preset color appearance ${preset.id} ${preset.nameZh} ${preset.nameEn.toLowerCase()} 主题 配色`,
+        onSelect: () => {
+          useUi.getState().setThemePreset(preset.id);
+        },
+      })),
       {
         id: "toggle-inspector",
         icon: PanelRight,
@@ -207,11 +221,19 @@ export function CommandPalette() {
         hint: "⌘.",
         keywords: "inspector panel evidence diagnostics 检查器 执行记录",
         onSelect: () => {
-          setView("chat");
           useUi.getState().toggleInspectorAdaptive();
         },
       },
       { id: "stage", icon: MonitorPlay, label: tr("打开内置浏览器"), keywords: "实时画面 内置浏览器 browser live stage", onSelect: () => setStageOpen(true) },
+      {
+        id: "stage-dual-dock",
+        icon: Rows2,
+        label: bilingual("切换工作台双屏联动（浏览器 + 检查器）", "Toggle dual dock (Browser + Inspector)"),
+        keywords: "dual dock split browser inspector 双屏 联动 浏览器 检查器",
+        onSelect: () => {
+          useUi.getState().toggleStageDualMode();
+        },
+      },
       {
         id: "settings-providers",
         icon: Settings,
@@ -246,6 +268,20 @@ export function CommandPalette() {
         label: `${tr("系统设置")} · ${tr("运行环境")}`,
         keywords: "settings runtimes camoucat chrome rea update 版本 环境 更新",
         onSelect: () => { useUi.getState().setSettingsTab("runtimes"); setView("settings"); },
+      },
+      {
+        id: "settings-resources",
+        icon: Activity,
+        label: bilingual("打开资源监控", "Open Resource Monitor"),
+        keywords: "settings resources leaks monitor vnc browser proxy 内存 泄漏 资源 监控 回收",
+        onSelect: () => { useUi.getState().openResourcesCenter(); },
+      },
+      {
+        id: "resources-reclaim-preview",
+        icon: Activity,
+        label: bilingual("资源监控：生成回收预览", "Resources: Generate Reclaim Preview"),
+        keywords: "resources reclaim preview cleanup dry run 资源 回收 预览 清理",
+        onSelect: () => { useUi.getState().openResourcesCenter({ autoPreview: true }); },
       },
       {
         id: "settings-account",

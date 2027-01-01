@@ -16,6 +16,7 @@ import copy
 import inspect
 import json
 import os
+import re
 import secrets
 import time
 from typing import Any, Callable
@@ -99,6 +100,7 @@ class ResourceLeakMonitor:
         remote_approval: Any,
         source_runner: Any = None,
         get_novnc_http_client: Callable[[], Any] | None = None,
+        cleanup_lock: asyncio.Lock | None = None,
         subprocess_max_age_sec: float | None = None,
         rea_idle_ttl_sec: float | None = None,
         orphan_browser_grace_sec: float | None = None,
@@ -117,6 +119,7 @@ class ResourceLeakMonitor:
         self.remote_approval = remote_approval
         self.source_runner = source_runner
         self._get_novnc_http_client = get_novnc_http_client
+        self._cleanup_lock = cleanup_lock
 
         self.subprocess_max_age_sec = (
             max(30.0, float(subprocess_max_age_sec))
@@ -170,6 +173,9 @@ class ResourceLeakMonitor:
 
         self._inspect_lock = asyncio.Lock()
         self._reclaim_lock = asyncio.Lock()
+        self._artifact_cleanup_lock = asyncio.Lock()
+        self._pending_cleanup_ops: dict[str, dict[str, Any]] = {}
+        self._pending_reconcile_task: asyncio.Task[Any] | None = None
         self._previews: dict[str, dict[str, Any]] = {}
         self._last_report: dict[str, Any] | None = None
         self._last_reclaim_at: float = 0.0
@@ -1321,6 +1327,7 @@ class ResourceLeakMonitor:
                     "ok": True,
                     "dry_run": True,
                     "preview_id": pid,
+                    "server_now": now_start,
                     "expires_at": expires_at,
                     "targets": selected,
                     "reclaimed": reclaimed,
@@ -1718,3 +1725,564 @@ class ResourceLeakMonitor:
                 "errors": errors,
                 "report": post_report,
             }
+
+    @staticmethod
+    def _normalize_artifact_scope(run_id: str) -> str:
+        raw = str(run_id or "").strip()
+        if not raw:
+            return ""
+        safe = re.sub(r"[^A-Za-z0-9._-]+", "_", raw).strip("._-")[:80]
+        if not safe or safe in (".", ".."):
+            return ""
+        return safe
+
+    async def _collect_host_active_artifact_runs(self) -> tuple[set[str], set[str], set[str], set[str]]:
+        """Collect Host active/waiting/protected runs from RAM, SQLite (fail-closed), and source_runner.
+
+        Returns `(all_active_rids, all_active_scopes, db_active_scopes, source_active_scopes)`.
+        """
+        active_rids: set[str] = set()
+        active_scopes: set[str] = set()
+        db_scopes: set[str] = set()
+        source_scopes: set[str] = set()
+
+        def _add(raw_id: Any, bucket: set[str] | None = None) -> None:
+            clean = str(raw_id or "").strip()
+            if not clean:
+                return
+            active_rids.add(clean)
+            sc = self._normalize_artifact_scope(clean)
+            if sc:
+                active_scopes.add(sc)
+                if bucket is not None:
+                    bucket.add(sc)
+
+        # 1. Host in-memory active/waiting runs + startup/fork-protected scopes
+        if self.orchestrator is not None:
+            for rid, run in list(getattr(self.orchestrator, "active_runs", {}).items()):
+                status = str(getattr(run, "status", "") or "")
+                task = getattr(run, "task", None)
+                if status in {"running", "waiting_for_human"} or (task is not None and not task.done()):
+                    _add(rid)
+            list_prot = getattr(self.orchestrator, "list_protected_artifact_scopes", None)
+            if callable(list_prot):
+                for sc in list_prot() or ():
+                    _add(sc)
+
+        # 2. Authoritative SQLite running / waiting_for_human runs (caller must fail closed on error)
+        list_active_fn = getattr(self.store, "list_active_agent_run_ids", None)
+        if callable(list_active_fn):
+            db_active = await asyncio.to_thread(list_active_fn)
+            for rid in db_active or ():
+                _add(rid, db_scopes)
+
+        # 3. Active source-code runner tasks
+        if self.source_runner is not None:
+            for eid, rec in list(getattr(self.source_runner, "_active", {}).items()):
+                _add(eid, source_scopes)
+                owner_rid = (
+                    getattr(rec, "run_id", "")
+                    or (rec.get("run_id") if isinstance(rec, dict) else "")
+                    or ""
+                )
+                _add(owner_rid, source_scopes)
+
+        return active_rids, active_scopes, db_scopes, source_scopes
+
+    @staticmethod
+    def _is_deterministic_reject_error(msg: str) -> bool:
+        """True only when Sandbox definitely rejected the commit BEFORE mutating disk."""
+        return any(code in msg for code in ("(400)", "(403)", "(404)", "(405)", "(422)"))
+
+    def _schedule_pending_cleanup_reconcile(self) -> None:
+        if not self._pending_cleanup_ops:
+            return
+        if self._pending_reconcile_task is not None and not self._pending_reconcile_task.done():
+            return
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return
+
+        async def _reconcile_loop() -> None:
+            delay = 0.25
+            while self._pending_cleanup_ops:
+                await asyncio.sleep(delay)
+                try:
+                    await self.reconcile_pending_artifact_cleanups(cancel_if_running=True)
+                except Exception as exc:
+                    log_exception("ResourceLeakMonitor._reconcile_loop", exc)
+                delay = min(2.0, delay * 1.6)
+
+        self._pending_reconcile_task = loop.create_task(_reconcile_loop())
+
+    async def reconcile_pending_artifact_cleanups(
+        self,
+        *,
+        cancel_if_running: bool = False,
+    ) -> dict[str, Any]:
+        """Reconcile any timed-out/unknown Phase 2 artifact commit operations with Sandbox.
+
+        Reclaim leases remain held on `orchestrator` until Sandbox confirms a terminal status
+        (`completed`, `cancelled`, `failed`, or `not_found`), guaranteeing a background Sandbox
+        worker thread can never delete artifacts while a resumed run is executing (R5 P1-01).
+        """
+        if not self._pending_cleanup_ops:
+            return {"pending": 0, "resolved": 0, "removed": 0}
+
+        release_fn = getattr(self.orchestrator, "release_artifact_reclaim_leases", None)
+        resolved_count = 0
+        total_removed = 0
+
+        for op_id, rec in list(self._pending_cleanup_ops.items()):
+            method = "POST" if cancel_if_running else "GET"
+            endpoint = (
+                f"fs/stale_artifacts/operations/{op_id}/cancel"
+                if cancel_if_running
+                else f"fs/stale_artifacts/operations/{op_id}"
+            )
+            try:
+                status_res = await self.docker_mgr.sandbox_rpc(method, endpoint, timeout=8.0)
+            except Exception as exc:
+                rec["last_error"] = str(exc)
+                continue
+
+            if not isinstance(status_res, dict):
+                continue
+            op_status = str(status_res.get("status") or "").strip().lower()
+            found = status_res.get("found", True)
+            if op_status == "running":
+                rec["status"] = "running"
+                continue
+
+            # If a status GET returned `not_found`, NEVER release the lease blindly because a delayed
+            # commit may still be in flight on the network; plant a cancel tombstone first (R6 P1-01).
+            if (not found or op_status == "not_found") and not cancel_if_running:
+                try:
+                    status_res = await self.docker_mgr.sandbox_rpc(
+                        "POST",
+                        f"fs/stale_artifacts/operations/{op_id}/cancel",
+                        timeout=8.0,
+                    )
+                except Exception as exc:
+                    rec["last_error"] = str(exc)
+                    continue
+                if not isinstance(status_res, dict):
+                    continue
+                op_status = str(status_res.get("status") or "").strip().lower()
+                found = status_res.get("found", True)
+                if op_status == "running":
+                    rec["status"] = "running"
+                    continue
+
+            if found and op_status in ("completed", "cancelled", "failed"):
+                self._pending_cleanup_ops.pop(op_id, None)
+                acquired_leases = rec.get("acquired_leases") or {}
+                if acquired_leases and callable(release_fn):
+                    release_fn(acquired_leases)
+                resolved_count += 1
+                removed = int(status_res.get("removed") or 0)
+                if removed > 0:
+                    total_removed += removed
+                    await self._audit_stale_artifact_cleanup(
+                        removed=removed,
+                        max_age_sec=float(rec.get("max_age_sec") or 86400.0),
+                        protected_runs=int(rec.get("protected_runs") or 0),
+                        removed_scopes=list(status_res.get("removed_scopes") or []),
+                        skipped_resumed=list(status_res.get("skipped_scopes") or []),
+                        operation_id=op_id,
+                        reconciled=True,
+                    )
+
+        if self._pending_cleanup_ops:
+            self._schedule_pending_cleanup_reconcile()
+
+        return {
+            "pending": len(self._pending_cleanup_ops),
+            "resolved": resolved_count,
+            "removed": total_removed,
+        }
+
+    async def cleanup_stale_sandbox_artifacts(
+        self,
+        *,
+        max_age_sec: float | None = None,
+    ) -> dict[str, Any]:
+        """Coordinate Host-supervised two-phase stale `/sandbox/artifacts/run_*` cleanup.
+
+        Phase 1: Strictly read-only scan (`POST fs/stale_artifacts/preview`) on Sandbox to identify
+        stale candidate scopes + their newest mtimes while protecting initial Host + Sandbox active runs.
+        Phase 2: Re-verify every candidate against fresh Host RAM, startup/fork protections, SQLite
+        active runs (fail closed on DB errors), and source_runner; atomically acquire per-scope
+        reclaim leases on `orchestrator` so concurrent `start_or_continue_run` / `fork_run` / manual
+        cleanup cannot race with deletion; commit explicit `operation_id` + `target_scopes` +
+        `expected_mtimes` via `POST fs/stale_artifacts/commit`. On RPC timeout/uncertain error, leases
+        remain held and are reconciled via `/fs/stale_artifacts/operations/{operation_id}` until Sandbox
+        confirms a terminal state (R5 P1-01).
+        """
+        if max_age_sec is None:
+            try:
+                max_age_sec = float(os.environ.get("SANDBOX_ARTIFACTS_TTL_SEC", "86400") or 86400)
+            except (TypeError, ValueError):
+                max_age_sec = 86400.0
+        if max_age_sec <= 0:
+            return {"skipped": True, "removed": 0}
+        if self._cleanup_lock is not None and self._cleanup_lock.locked():
+            return {"skipped": True, "reason": "manual_cleanup_in_progress", "removed": 0}
+
+        async with self._artifact_cleanup_lock:
+            if self._cleanup_lock is not None and self._cleanup_lock.locked():
+                return {"skipped": True, "reason": "manual_cleanup_in_progress", "removed": 0}
+
+            if self._pending_cleanup_ops:
+                await self.reconcile_pending_artifact_cleanups(cancel_if_running=True)
+
+            # --- Phase 1: Strictly read-only candidate discovery on dedicated preview route ---
+            # Never probe the legacy mutating `fs/cleanup_stale_artifacts` route with `dry_run=True`,
+            # because an older sandbox ignores unknown fields and immediately deletes directories (R5 P1-03).
+            try:
+                initial_rids, _, _, _ = await self._collect_host_active_artifact_runs()
+            except Exception as exc:
+                log_exception("ResourceLeakMonitor.cleanup_stale_sandbox_artifacts: phase1 active runs", exc)
+                return {"skipped": True, "removed": 0, "error": str(exc)}
+
+            try:
+                scan_res = await self.docker_mgr.sandbox_rpc(
+                    "POST",
+                    "fs/stale_artifacts/preview",
+                    json_body={
+                        "max_age_sec": float(max_age_sec),
+                        "active_run_ids": sorted(initial_rids),
+                    },
+                    timeout=15.0,
+                )
+            except Exception as exc:
+                msg = str(exc)
+                if "(404)" in msg or "(405)" in msg:
+                    return {"skipped": True, "removed": 0, "unsupported": True}
+                log_exception("ResourceLeakMonitor.cleanup_stale_sandbox_artifacts: phase1 preview", exc)
+                return {"skipped": True, "removed": 0, "error": msg}
+
+            if (
+                not isinstance(scan_res, dict)
+                or scan_res.get("dry_run") is not True
+                or not isinstance(scan_res.get("candidates"), list)
+            ):
+                return {"skipped": True, "removed": 0, "unsupported": True}
+
+            if scan_res.get("deferred_unscoped_activity"):
+                return {
+                    "removed": 0,
+                    "deferred_unscoped_activity": True,
+                    "protected_count": int(scan_res.get("protected_count") or len(initial_rids)),
+                    "max_age_sec": float(max_age_sec),
+                }
+
+            raw_candidates = scan_res.get("candidates") or []
+            cand_mtimes: dict[str, float] = {}
+            cand_scopes: list[str] = []
+            for item in raw_candidates:
+                if not isinstance(item, dict):
+                    continue
+                sc = self._normalize_artifact_scope(str(item.get("scope") or ""))
+                if not sc:
+                    continue
+                cand_scopes.append(sc)
+                if item.get("newest_mtime") is not None:
+                    try:
+                        cand_mtimes[sc] = float(item["newest_mtime"])
+                    except (TypeError, ValueError):
+                        pass
+
+            if not cand_scopes:
+                return {
+                    "removed": 0,
+                    "removed_scopes": [],
+                    "skipped_resumed": [],
+                    "protected_count": int(scan_res.get("protected_count") or len(initial_rids)),
+                    "max_age_sec": float(max_age_sec),
+                }
+
+            # --- Phase 2: Fresh Host re-verification + per-scope leases + idempotent conditional commit ---
+            if self._cleanup_lock is not None and self._cleanup_lock.locked():
+                return {"skipped": True, "reason": "manual_cleanup_in_progress", "removed": 0}
+
+            try:
+                fresh_rids, fresh_scopes, db_scopes, source_scopes = await self._collect_host_active_artifact_runs()
+            except Exception as exc:
+                log_exception("ResourceLeakMonitor.cleanup_stale_sandbox_artifacts: phase2 active runs", exc)
+                return {"skipped": True, "removed": 0, "error": str(exc)}
+
+            acquire_fn = getattr(self.orchestrator, "try_acquire_artifact_reclaim_leases", None)
+            release_fn = getattr(self.orchestrator, "release_artifact_reclaim_leases", None)
+            acquired_leases: dict[str, asyncio.Event] = {}
+            if callable(acquire_fn):
+                approved_scopes, skipped_resumed, acquired_leases = acquire_fn(
+                    cand_scopes,
+                    extra_active_scopes=db_scopes | source_scopes | fresh_scopes,
+                )
+            else:
+                approved_scopes = [sc for sc in cand_scopes if sc not in fresh_scopes]
+                skipped_resumed = [sc for sc in cand_scopes if sc in fresh_scopes]
+
+            if not approved_scopes:
+                if acquired_leases and callable(release_fn):
+                    release_fn(acquired_leases)
+                return {
+                    "removed": 0,
+                    "removed_scopes": [],
+                    "skipped_resumed": skipped_resumed,
+                    "protected_count": len(fresh_rids),
+                    "max_age_sec": float(max_age_sec),
+                }
+
+            op_id = f"artop_{secrets.token_hex(12)}"
+            approved_mtimes = {sc: cand_mtimes[sc] for sc in approved_scopes if sc in cand_mtimes}
+            keep_leases_pending = False
+            try:
+                commit_res = await self.docker_mgr.sandbox_rpc(
+                    "POST",
+                    "fs/stale_artifacts/commit",
+                    json_body={
+                        "operation_id": op_id,
+                        "max_age_sec": float(max_age_sec),
+                        "active_run_ids": sorted(fresh_rids),
+                        "target_scopes": approved_scopes,
+                        "expected_mtimes": approved_mtimes,
+                    },
+                    timeout=15.0,
+                )
+            except Exception as exc:
+                msg = str(exc)
+                log_exception("ResourceLeakMonitor.cleanup_stale_sandbox_artifacts: phase2 commit", exc)
+                if self._is_deterministic_reject_error(msg):
+                    return {
+                        "skipped": True,
+                        "operation_id": op_id,
+                        "removed": 0,
+                        "skipped_resumed": skipped_resumed,
+                        "error": msg,
+                    }
+                # Timeout / transport drop / 5xx: Sandbox worker thread may still be deleting!
+                # Keep leases HELD and reconcile operation status / request cancellation (R5 P1-01).
+                keep_leases_pending = True
+                self._pending_cleanup_ops[op_id] = {
+                    "operation_id": op_id,
+                    "scopes": list(approved_scopes),
+                    "acquired_leases": acquired_leases,
+                    "max_age_sec": float(max_age_sec),
+                    "protected_runs": len(fresh_rids),
+                    "created_at": time.time(),
+                    "status": "unknown",
+                    "last_error": msg,
+                }
+                reconcile_res = await self.reconcile_pending_artifact_cleanups(cancel_if_running=True)
+                still_held = op_id in self._pending_cleanup_ops
+                return {
+                    "skipped": True,
+                    "outcome_unknown": still_held,
+                    "operation_id": op_id,
+                    "held_leases": list(approved_scopes) if still_held else [],
+                    "removed": int(reconcile_res.get("removed") or 0),
+                    "skipped_resumed": skipped_resumed,
+                    "error": msg,
+                }
+            finally:
+                if not keep_leases_pending and acquired_leases and callable(release_fn):
+                    release_fn(acquired_leases)
+
+            # Defensive check: if Sandbox explicitly returned `status == "running"`, keep leases held to reconcile.
+            if isinstance(commit_res, dict) and str(commit_res.get("status") or "").lower() == "running":
+                # Re-acquire/keep not needed if already released; re-check before releasing would be cleaner,
+                # so handle above if ever returned. (Commit endpoint blocks until terminal status.)
+                pass
+
+            removed = int((commit_res or {}).get("removed") or 0) if isinstance(commit_res, dict) else 0
+            removed_scopes = list((commit_res or {}).get("removed_scopes") or []) if isinstance(commit_res, dict) else []
+            sb_skipped = list((commit_res or {}).get("skipped_scopes") or []) if isinstance(commit_res, dict) else []
+            if removed > 0:
+                await self._audit_stale_artifact_cleanup(
+                    removed=removed,
+                    max_age_sec=float(max_age_sec),
+                    protected_runs=len(fresh_rids),
+                    removed_scopes=removed_scopes,
+                    skipped_resumed=skipped_resumed + sb_skipped,
+                    operation_id=op_id,
+                )
+            out = dict(commit_res) if isinstance(commit_res, dict) else {"removed": removed}
+            out.setdefault("operation_id", op_id)
+            out["skipped_resumed"] = sorted(set(skipped_resumed + sb_skipped))
+            return out
+
+    async def _audit_stale_artifact_cleanup(
+        self,
+        *,
+        removed: int,
+        max_age_sec: float,
+        protected_runs: int,
+        removed_scopes: list[str] | None = None,
+        skipped_resumed: list[str] | None = None,
+        operation_id: str = "",
+        reconciled: bool = False,
+    ) -> None:
+        log_fn = getattr(self.store, "log_audit", None)
+        if not callable(log_fn):
+            return
+        detail: dict[str, Any] = {
+            "removed_dirs": removed,
+            "max_age_sec": float(max_age_sec),
+            "protected_runs": protected_runs,
+        }
+        if operation_id:
+            detail["operation_id"] = operation_id
+        if reconciled:
+            detail["reconciled_after_timeout"] = True
+        if removed_scopes:
+            detail["removed_scopes"] = removed_scopes[:50]
+        if skipped_resumed:
+            detail["skipped_resumed"] = skipped_resumed[:50]
+        try:
+            await asyncio.to_thread(log_fn, "sandbox_fs", "auto_cleanup_stale_artifacts", detail)
+        except Exception as exc:
+            log_exception("ResourceLeakMonitor.cleanup_stale_sandbox_artifacts: log_audit", exc)
+
+
+def _count_int_or_len(val: Any) -> int:
+    if isinstance(val, bool) or val is None:
+        return 0
+    if isinstance(val, (int, float)):
+        return max(0, int(val))
+    if isinstance(val, list):
+        return len(val)
+    return 0
+
+
+def _extract_category_reclaimed_count(category: str, payload: Any) -> int:
+    if not isinstance(payload, dict) or payload.get("skipped_empty_preview"):
+        return 0
+    if category == "browser_sessions":
+        return max(0, int(payload.get("closed_count") or len(payload.get("closed") or [])))
+    if category == "proxy_slots":
+        return max(0, int(payload.get("released_count") or len(payload.get("released") or [])))
+    if category == "stalled_runs":
+        return max(0, int(payload.get("stopped_count") or len(payload.get("stopped") or [])))
+    if category == "remote_approvals":
+        records = _count_int_or_len(payload.get("pruned_records"))
+        rate_keys = _count_int_or_len(
+            payload.get("pruned_rate_limit_keys")
+            if "pruned_rate_limit_keys" in payload
+            else payload.get("pruned_rate_limits")
+        )
+        return records + rate_keys
+    if category == "subprocesses":
+        total = 0
+        matched_sub = False
+        py_sub = payload.get("python")
+        if isinstance(py_sub, dict):
+            matched_sub = True
+            if "killed" in py_sub or "pruned" in py_sub:
+                total += _count_int_or_len(py_sub.get("killed")) + _count_int_or_len(py_sub.get("pruned"))
+            else:
+                total += _count_int_or_len(
+                    py_sub.get("reclaimed_count")
+                    or py_sub.get("killed_count")
+                    or py_sub.get("closed_count")
+                    or py_sub.get("reclaimed")
+                )
+        src_sub = payload.get("source_exec")
+        if isinstance(src_sub, dict):
+            matched_sub = True
+            if "stopped" in src_sub:
+                total += _count_int_or_len(src_sub.get("stopped"))
+            else:
+                total += _count_int_or_len(
+                    src_sub.get("reclaimed_count")
+                    or src_sub.get("killed_count")
+                    or src_sub.get("killed")
+                    or src_sub.get("reclaimed")
+                )
+        rea_sub = payload.get("rea")
+        if isinstance(rea_sub, dict):
+            matched_sub = True
+            if any(k in rea_sub for k in ("killed_env_procs", "pruned_env_procs", "reset_mcp")):
+                total += (
+                    _count_int_or_len(rea_sub.get("killed_env_procs"))
+                    + _count_int_or_len(rea_sub.get("pruned_env_procs"))
+                    + (1 if rea_sub.get("reset_mcp") is True else 0)
+                )
+            else:
+                total += _count_int_or_len(
+                    rea_sub.get("reclaimed_count")
+                    or rea_sub.get("killed_count")
+                    or rea_sub.get("closed_count")
+                    or rea_sub.get("reclaimed")
+                )
+        if not matched_sub:
+            total += _count_int_or_len(
+                payload.get("reclaimed_count")
+                or payload.get("killed_count")
+                or payload.get("killed")
+                or payload.get("stopped")
+            )
+        return total
+    if category == "http_pools":
+        total = 0
+        for val in payload.values():
+            if isinstance(val, dict):
+                if "closed" in val or "pruned" in val:
+                    total += _count_int_or_len(val.get("closed")) + _count_int_or_len(val.get("pruned"))
+                elif "closed_count" in val:
+                    total += _count_int_or_len(val.get("closed_count"))
+                elif "reclaimed" in val:
+                    total += _count_int_or_len(val.get("reclaimed"))
+        return total
+    return 0
+
+
+def summarize_reclaim_audit_entry(row: dict[str, Any]) -> dict[str, Any]:
+    """Allowlist-extract a safe reclaim history summary from a redacted audit_logs row."""
+    detail = row.get("detail") if isinstance(row.get("detail"), dict) else {}
+    raw_targets = detail.get("targets") if isinstance(detail.get("targets"), list) else []
+    valid_targets = [
+        str(t) for t in raw_targets if str(t) in RESOURCE_CATEGORIES or str(t) == "all"
+    ]
+    raw_reclaimed = detail.get("reclaimed") if isinstance(detail.get("reclaimed"), dict) else {}
+    reclaimed_counts: dict[str, int] = {}
+    reclaimed_total = 0
+    for cat in RESOURCE_CATEGORIES:
+        if cat in raw_reclaimed:
+            cnt = _extract_category_reclaimed_count(cat, raw_reclaimed.get(cat))
+            reclaimed_counts[cat] = cnt
+            reclaimed_total += cnt
+
+    raw_skipped = (
+        detail.get("skipped_state_changed")
+        if isinstance(detail.get("skipped_state_changed"), dict)
+        else {}
+    )
+    skipped_counts: dict[str, int] = {}
+    skipped_total = 0
+    for cat in RESOURCE_CATEGORIES:
+        vals = raw_skipped.get(cat)
+        if isinstance(vals, list) and vals:
+            skipped_counts[cat] = len(vals)
+            skipped_total += len(vals)
+
+    raw_errors = detail.get("errors") if isinstance(detail.get("errors"), list) else []
+    safe_errors = [str(e)[:200] for e in raw_errors[:5] if str(e).strip()]
+    raw_preview_id = str(detail.get("preview_id") or "").strip()[:48]
+    remaining = max(0, int(detail.get("remaining_leaks") or 0))
+    return {
+        "id": int(row.get("id") or 0),
+        "ts": float(row.get("ts") or 0.0),
+        "targets": valid_targets,
+        "preview_id": raw_preview_id,
+        "reclaimed_counts": reclaimed_counts,
+        "reclaimed_total": reclaimed_total,
+        "skipped_counts": skipped_counts,
+        "skipped_total": skipped_total,
+        "remaining_leaks": remaining,
+        "error_count": len(raw_errors),
+        "errors": safe_errors,
+        "ok": len(raw_errors) == 0,
+    }

@@ -7,6 +7,8 @@ export interface FsEntry {
   is_dir: boolean;
   size: number;
   mtime: number;
+  size_complete?: boolean;
+  size_truncated?: boolean;
 }
 
 export interface FsListing {
@@ -54,7 +56,9 @@ export const downloadArchive = async (path: string): Promise<ArchiveDownloadResu
   return { blob, truncated, includedCount, skippedCount };
 };
 
-export const cleanup = (scope: "tmp" | "workspace" | "both") =>
+export type WorkspaceCleanScope = "tmp" | "artifacts" | "workspace" | "both" | "all";
+
+export const cleanup = (scope: WorkspaceCleanScope) =>
   post<{ scope: string; removed: number }>("/api/sandbox/fs/cleanup", { scope, confirm: true });
 
 export const removePath = (path: string) =>

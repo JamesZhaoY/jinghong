@@ -46,7 +46,7 @@ function saveBusyMode(mode: BusySendMode) {
 }
 
 function isRefKind(val: unknown): val is AttachmentRefKind {
-  return val === "vault" || val === "document" || val === "mail" || val === "mail_tag";
+  return val === "vault" || val === "document" || val === "mail" || val === "mail_tag" || val === "run_file";
 }
 
 export function sanitizeQueuedMessage(raw: unknown): QueuedMessage | null {

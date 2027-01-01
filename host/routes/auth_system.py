@@ -316,6 +316,25 @@ def build_auth_system_router(ctx: AppContext) -> APIRouter:
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
+    @router.get("/api/system/resources/history")
+    async def system_resource_history(limit: int = 20) -> dict[str, Any]:
+        from ..resource_monitor import summarize_reclaim_audit_entry
+
+        safe_limit = max(1, min(int(limit or 20), 100))
+        res = await asyncio.to_thread(
+            store.list_audit_logs,
+            category="resource_monitor",
+            action="reclaim",
+            limit=safe_limit,
+            offset=0,
+        )
+        rows = res.get("logs") if isinstance(res, dict) else []
+        items = [summarize_reclaim_audit_entry(r) for r in rows if isinstance(r, dict)]
+        return {
+            "items": items,
+            "total": int((res or {}).get("total") or len(items)),
+        }
+
     @router.get("/api/system/diagnostics/summary")
     async def system_diagnostics_summary(days: int = 7) -> dict[str, Any]:
         return await asyncio.to_thread(orchestrator.diagnostics.global_summary, days=days)

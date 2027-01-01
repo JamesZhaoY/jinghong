@@ -6,6 +6,7 @@ import { createPortal } from "react-dom";
 import { cn } from "./cn";
 import { BlinkingEye } from "./BlinkingEye";
 import { EmptyState as EmptyStateBase } from "./EmptyState";
+import { Switch as RadixSwitch } from "./Switch";
 
 function CheckSvg({ size, strokeWidth, className }: { size: number; strokeWidth: number; className?: string }) {
   return (
@@ -554,28 +555,14 @@ export function Switch({
   disabled?: boolean;
 }) {
   return (
-    <button
-      type="button"
-      role="switch"
-      aria-checked={on}
-      aria-disabled={disabled || undefined}
-      aria-label={label}
-      disabled={disabled}
-      onClick={() => {
+    <RadixSwitch
+      checked={on}
+      onCheckedChange={() => {
         if (!disabled) onToggle();
       }}
-      className={cn(
-        "relative h-[17px] w-[30px] flex-none rounded-full transition-colors disabled:opacity-55 disabled:cursor-not-allowed",
-        on ? "bg-accent" : "bg-accent/20"
-      )}
-    >
-      <span
-        className={cn(
-          "absolute top-[2px] h-[13px] w-[13px] rounded-full bg-[var(--jh-control-knob)] transition-[left] duration-150",
-          on ? "left-[15px]" : "left-[2px]"
-        )}
-      />
-    </button>
+      aria-label={label}
+      disabled={disabled}
+    />
   );
 }
 

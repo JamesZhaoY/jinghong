@@ -148,13 +148,29 @@ export function SiteArchive({ refreshed, sandboxOk }: { refreshed: number; sandb
       </div>
     </div>
     <div className="max-h-[280px] overflow-y-auto pr-0.5 text-xs text-tx3">
-      {failed ? t("站点读取失败，请刷新重试。", "Could not load sites. Refresh to retry.") : !rows ? t("读取中…", "Loading…") : !rows.length ?
-        <p className="py-3">{filter ? t("没有匹配站点", "No matching sites") : t("文档、源码和凭据归档后会按站点显示。", "Saved documents, sources and credentials appear here by site.")}</p> :
+      {failed ? (
+        <p className="py-2 text-[11px] text-danger">{t("站点读取失败，请刷新重试。", "Could not load sites. Refresh to retry.")}</p>
+      ) : !rows ? (
+        <div aria-busy="true" aria-label={t("正在读取站点资产", "Loading site archive")} className="grid gap-2 sm:grid-cols-2 lg:grid-cols-4">
+          {[0, 1, 2, 3].map((idx) => (
+            <div
+              key={idx}
+              className="flex flex-col gap-2 rounded-lg border border-[var(--jh-line)] bg-[var(--jh-canvas)]/70 p-3"
+            >
+              <div className="h-3 w-2/3 animate-pulse rounded bg-[var(--jh-subtle)]" />
+              <div className="h-2.5 w-1/2 animate-pulse rounded bg-[var(--jh-subtle)]/75" />
+            </div>
+          ))}
+        </div>
+      ) : !rows.length ? (
+        <p className="py-3">{filter ? t("没有匹配站点", "No matching sites") : t("文档、源码和凭据归档后会按站点显示。", "Saved documents, sources and credentials appear here by site.")}</p>
+      ) : (
         <div className="grid gap-2 sm:grid-cols-2 lg:grid-cols-4">
           {rows.map((item) => (
             <SiteCard key={item.site} item={item} onOpen={() => setSelected(item)} />
           ))}
-        </div>}
+        </div>
+      )}
     </div>
     {selected && <SiteDialog item={selected} close={() => setSelected(undefined)} />}
   </section>;

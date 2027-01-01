@@ -1,6 +1,7 @@
 import { tr } from "@/i18n";
 import { useLocale } from "@/i18n/locale";
 import { Suspense, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
+import { motion } from "motion/react";
 import { useVirtualizer } from "@tanstack/react-virtual";
 import { apiBlob } from "@/lib/api";
 import { lazyRetry } from "@/lib/lazyRetry";
@@ -70,10 +71,12 @@ function fmtTokens(n: number) {
   return `${(n / 1000).toFixed(1)}k`;
 }
 
-export function ChatInspector({ sheet = false }: { sheet?: boolean }) {
+export function ChatInspector({ sheet = false, docked = false }: { sheet?: boolean; docked?: boolean }) {
   useLocale();
-  const runId = useUi((s) => s.inspectorRunId || s.activeRunId);
+  const stageRunId = useUi((s) => s.stageRunId);
+  const runId = useUi((s) => (docked ? stageRunId || s.inspectorRunId || s.activeRunId : s.inspectorRunId || s.activeRunId));
   const toggleInspector = useUi((s) => s.toggleInspector);
+  const setStageDockMode = useUi((s) => s.setStageDockMode);
   const setMobileInspectorOpen = useUi((s) => s.setMobileInspectorOpen);
   const focusedTool = useUi((s) => s.focusedTool);
   const clearFocusedTool = useUi((s) => s.clearFocusedTool);
@@ -310,8 +313,15 @@ export function ChatInspector({ sheet = false }: { sheet?: boolean }) {
   }, [tab, focusId, focusedInAnyTimeline, hasMoreHistory, loadingOlder, runId]);
 
   return (
-    <aside aria-label={tr("会话执行记录")} className="flex h-full min-h-0 min-w-0 flex-col border-l border-[var(--jh-line)] bg-[var(--jh-sidebar)]">
-      <div className="flex h-12 flex-none items-center gap-1 border-b border-[var(--jh-line)] px-2.5">
+    <aside
+      aria-label={tr("会话执行记录")}
+      data-inspector-docked={docked ? "1" : undefined}
+      className={cn(
+        "flex h-full min-h-0 min-w-0 flex-col bg-[var(--jh-sidebar)]",
+        docked ? "border-l border-t border-line-strong" : "border-l border-[var(--jh-line)]",
+      )}
+    >
+      <div className={cn("flex flex-none items-center gap-1 border-b border-[var(--jh-line)] px-2.5", docked ? "h-10" : "h-12")}>
         <div
           role="tablist"
           aria-label={tr("执行检查器视图")}
@@ -319,22 +329,30 @@ export function ChatInspector({ sheet = false }: { sheet?: boolean }) {
         >
           {TABS.map((t) => {
             const Icon = t.icon;
+            const active = tab === t.id;
             return (
               <button
                 key={t.id}
                 type="button"
                 role="tab"
-                aria-selected={tab === t.id}
+                aria-selected={active}
                 onClick={() => setTab(t.id)}
                 className={cn(
-                  "inline-flex h-7 shrink-0 items-center gap-1 whitespace-nowrap rounded-[6px] px-1 text-[10px] font-medium transition-colors",
-                  tab === t.id
-                    ? "bg-[var(--jh-elevated)] text-[var(--jh-tx-1)] shadow-[inset_0_0_0_1px_var(--jh-line-strong),var(--jh-sheen)]"
+                  "relative inline-flex h-7 shrink-0 items-center gap-1 whitespace-nowrap rounded-[6px] px-1.5 text-[10px] font-medium transition-colors",
+                  active
+                    ? "text-[var(--jh-tx-1)]"
                     : "text-[var(--jh-tx-2)] hover:bg-[var(--jh-hover)] hover:text-[var(--jh-tx-1)]"
                 )}
               >
-                <Icon size={12} strokeWidth={1.7} />
-                {t.label}
+                {active && (
+                  <motion.span
+                    layoutId={docked ? "jh-inspector-dock-tab" : "jh-inspector-tab"}
+                    transition={{ duration: 0.2, ease: [0.22, 1, 0.36, 1] }}
+                    className="pointer-events-none absolute inset-0 rounded-[6px] bg-[var(--jh-elevated)] shadow-[inset_0_0_0_1px_var(--jh-line-strong),var(--jh-sheen)]"
+                  />
+                )}
+                <Icon size={12} strokeWidth={1.7} className="relative z-10" />
+                <span className="relative z-10">{t.label}</span>
               </button>
             );
           })}
@@ -355,7 +373,9 @@ export function ChatInspector({ sheet = false }: { sheet?: boolean }) {
           type="button"
           aria-label={tr("收起检查器")}
           title={tr("收起检查器")}
-          onClick={() => sheet ? setMobileInspectorOpen(false) : toggleInspector()}
+          onClick={() =>
+            docked ? setStageDockMode("browser") : sheet ? setMobileInspectorOpen(false) : toggleInspector()
+          }
           className="grid h-[26px] w-[26px] place-items-center rounded-md text-tx3 hover:bg-accent/10 hover:text-tx"
         >
           <ChevronRight size={14} strokeWidth={1.8} />

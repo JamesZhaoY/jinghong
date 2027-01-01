@@ -9,10 +9,14 @@ from __future__ import annotations
 
 import errno
 import os
+import re
 import shutil
 import stat
 from pathlib import Path
 from typing import Any, Sequence
+
+_SAFE_RUN_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,119}$")
+_SKIP_SOURCE_DIRS = frozenset({".git", "__pycache__", "node_modules", ".venv"})
 
 
 class SandboxPathError(ValueError):
@@ -444,3 +448,153 @@ def walk_zip_entries_nofollow(
             os.close(base_fd)
         except OSError:
             pass
+
+
+def _validate_run_id_segment(run_id: str) -> str:
+    clean = str(run_id or "").strip()
+    if not clean or clean in (".", "..") or not _SAFE_RUN_ID_RE.fullmatch(clean):
+        raise SandboxPathError(f"无效的任务标识: {run_id!r}")
+    return clean
+
+
+def safe_list_run_source_files(
+    root: Path,
+    run_id: str,
+    *,
+    max_files: int = 100,
+    max_depth: int = 12,
+) -> list[dict[str, Any]]:
+    """List regular files strictly inside `<root>/workspace/<run_id>` and `<root>/artifacts/<run_id>` via dir_fd + O_NOFOLLOW."""
+    clean_run_id = _validate_run_id_segment(run_id)
+    results: list[dict[str, Any]] = []
+    limit = max(1, min(int(max_files or 100), 200))
+
+    for scope in ("workspace", "artifacts"):
+        if len(results) >= limit:
+            break
+        try:
+            base_fd = open_sandbox_dir_fd(root, [scope, clean_run_id], create_missing=False)
+        except (FileNotFoundError, NotADirectoryError, SandboxPathError, OSError):
+            continue
+
+        def _scan(cur_fd: int, rel_prefix: str, depth: int) -> None:
+            if depth > max_depth or len(results) >= limit:
+                return
+            try:
+                names = sorted(os.listdir(cur_fd))
+            except OSError:
+                return
+            subdirs: list[tuple[str, str]] = []
+            for name in names:
+                if len(results) >= limit:
+                    return
+                if not name or name in (".", "..") or name in _SKIP_SOURCE_DIRS:
+                    continue
+                try:
+                    st = os.stat(name, dir_fd=cur_fd, follow_symlinks=False)
+                except OSError:
+                    continue
+                if stat.S_ISLNK(st.st_mode):
+                    continue
+                rel = f"{rel_prefix}/{name}" if rel_prefix else name
+                if stat.S_ISDIR(st.st_mode):
+                    if depth < max_depth:
+                        subdirs.append((name, rel))
+                elif stat.S_ISREG(st.st_mode):
+                    results.append(
+                        {
+                            "path": f"/sandbox/{scope}/{clean_run_id}/{rel}",
+                            "rel_path": rel,
+                            "scope": scope,
+                            "name": name,
+                            "size": int(st.st_size),
+                            "mtime": float(st.st_mtime),
+                        }
+                    )
+            for dname, drel in subdirs:
+                if len(results) >= limit:
+                    return
+                try:
+                    sub_fd = os.open(
+                        dname,
+                        os.O_RDONLY | _DIRECTORY_FLAGS | _NOFOLLOW_FLAGS | _CLOEXEC_FLAGS,
+                        dir_fd=cur_fd,
+                    )
+                except OSError:
+                    continue
+                try:
+                    _scan(sub_fd, drel, depth + 1)
+                finally:
+                    try:
+                        os.close(sub_fd)
+                    except OSError:
+                        pass
+
+        try:
+            _scan(base_fd, "", 0)
+        finally:
+            try:
+                os.close(base_fd)
+            except OSError:
+                pass
+
+    results.sort(key=lambda item: (-float(item.get("mtime") or 0.0), str(item.get("path") or "")))
+    return results
+
+
+def safe_read_run_source_file(
+    root: Path,
+    source_run_id: str,
+    raw_path: str,
+    *,
+    max_text_chars: int = 12_000,
+    max_read_bytes: int = 256 * 1024,
+) -> dict[str, Any]:
+    """Read a regular file strictly bound to `<root>/{workspace,artifacts}/<source_run_id>/...` via dir_fd + O_NOFOLLOW."""
+    clean_run_id = _validate_run_id_segment(source_run_id)
+    parts = parse_sandbox_rel_parts(raw_path, allow_root=False)
+    if len(parts) < 3 or parts[0] not in ("workspace", "artifacts") or parts[1] != clean_run_id:
+        raise SandboxPathError("仅允许引用来源任务所属工作空间或产出目录内的文件")
+    fd, st = safe_open_read_fd(root, parts)
+    try:
+        chunks: list[bytes] = []
+        remaining = max(1, int(max_read_bytes)) + 1
+        while remaining > 0:
+            block = os.read(fd, min(65536, remaining))
+            if not block:
+                break
+            chunks.append(block)
+            remaining -= len(block)
+        raw = b"".join(chunks)
+    finally:
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+
+    truncated_bytes = len(raw) > max_read_bytes
+    if truncated_bytes:
+        raw = raw[:max_read_bytes]
+    is_text = b"\x00" not in raw[:8192]
+    content = ""
+    truncated = truncated_bytes
+    if is_text:
+        decoded = raw.decode("utf-8", errors="replace")
+        if len(decoded) > max_text_chars:
+            content = decoded[:max_text_chars]
+            truncated = True
+        else:
+            content = decoded
+
+    scope = parts[0]
+    rel_path = "/".join(parts[2:])
+    return {
+        "path": f"/sandbox/{scope}/{clean_run_id}/{rel_path}",
+        "scope": scope,
+        "rel_path": rel_path,
+        "name": parts[-1],
+        "size": int(st.st_size),
+        "is_text": is_text,
+        "content": content,
+        "truncated": truncated,
+    }

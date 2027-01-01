@@ -682,12 +682,33 @@ export interface ResourceReclaimResult {
   ok: boolean;
   dry_run: boolean;
   preview_id?: string;
+  server_now?: number;
   expires_at?: number;
   targets: string[];
   reclaimed: Record<string, unknown>;
   skipped_state_changed?: Record<string, unknown[]>;
   errors: string[];
   report: ResourceLeakReport;
+}
+
+export interface ResourceReclaimHistoryItem {
+  id: number;
+  ts: number;
+  targets: string[];
+  preview_id: string;
+  reclaimed_counts: Record<string, number>;
+  reclaimed_total: number;
+  skipped_counts: Record<string, number>;
+  skipped_total: number;
+  remaining_leaks: number;
+  error_count: number;
+  errors: string[];
+  ok: boolean;
+}
+
+export interface ResourceReclaimHistoryPayload {
+  items: ResourceReclaimHistoryItem[];
+  total: number;
 }
 
 export function loadResourceLeaks(refresh = false) {
@@ -700,5 +721,9 @@ export function reclaimResources(targets: string[] = ["all"], dryRun = false, pr
     dry_run: dryRun,
     ...(previewId ? { preview_id: previewId } : {}),
   });
+}
+
+export function loadResourceHistory(limit = 20) {
+  return get<ResourceReclaimHistoryPayload>(`/api/system/resources/history?limit=${Math.max(1, Math.min(100, limit))}`);
 }
 

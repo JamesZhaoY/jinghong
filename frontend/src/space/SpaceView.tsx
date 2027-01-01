@@ -1,7 +1,8 @@
 import { tr } from "@/i18n";
-import { useLocaleKey } from "@/i18n/locale";
+import { bilingual, useLocaleKey } from "@/i18n/locale";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
+  AlertTriangle,
   Archive,
   ChevronLeft,
   ChevronRight,
@@ -9,6 +10,11 @@ import {
   Download,
   Eraser,
   File as FileIcon,
+  FileArchive,
+  FileCode2,
+  FileImage,
+  FileJson,
+  FileText,
   Folder,
   FolderOpen,
   RefreshCw,
@@ -18,6 +24,7 @@ import {
   X,
 } from "lucide-react";
 import { Button, EmptyState, IconButton, Input } from "@/components/ui/primitives";
+import { Tooltip } from "@/components/ui/Tooltip";
 import { useConfirm } from "@/components/ui/Dialog";
 import { toast } from "@/stores/toast";
 import { get } from "@/lib/api";
@@ -35,7 +42,7 @@ import {
   type FsListing,
 } from "./spaceApi";
 
-type CleanScope = "tmp" | "workspace" | "both";
+type CleanScope = "tmp" | "artifacts" | "workspace" | "all";
 
 const ROOT_PATH = "/sandbox";
 const ROOTS: Array<{ label: string; path: string }> = [
@@ -44,6 +51,20 @@ const ROOTS: Array<{ label: string; path: string }> = [
   { label: "tmp", path: "/sandbox/tmp" },
 ];
 const PROTECTED_PATHS = new Set<string>([ROOT_PATH, ...ROOTS.map((root) => root.path)]);
+
+export const DIR_SIZE_TRUNCATED_MSG =
+  "目录大小统计不完整，部分内容因层级过深或无法读取而未计入，实际大小可能更大。";
+
+export function isEntrySizeTruncated(entry: Pick<FsEntry, "is_dir" | "size_truncated" | "size_complete">): boolean {
+  return Boolean(entry.is_dir && (entry.size_truncated || entry.size_complete === false));
+}
+
+export function formatEntrySize(entry: Pick<FsEntry, "is_dir" | "size" | "size_truncated" | "size_complete">): string {
+  if (!entry.is_dir) return fmtBytes(entry.size);
+  const truncated = isEntrySizeTruncated(entry);
+  if (truncated) return `≥ ${fmtBytes(entry.size)}`;
+  return entry.size > 0 ? fmtBytes(entry.size) : "—";
+}
 
 function parentDirOf(path: string): string | null {
   if (!path.startsWith(`${ROOT_PATH}/`)) return null;
@@ -98,6 +119,26 @@ const fetchDirApi = (path: string, signal?: AbortSignal) =>
 
 const readFileApi = (path: string, signal?: AbortSignal) =>
   get<FsContent>(`/api/sandbox/fs/read?path=${encodeURIComponent(path)}`, signal);
+
+function FileTypeIcon({ name, size = 14 }: { name: string; size?: number }) {
+  const lower = (name || "").toLowerCase();
+  if (/\.(json|ya?ml|toml|har)$/.test(lower)) {
+    return <FileJson size={size} strokeWidth={1.7} className="flex-none text-amber" />;
+  }
+  if (/\.(py|js|mjs|cjs|ts|tsx|jsx|sh|bash|html|css|sql|go|rs|java|c|cpp)$/.test(lower)) {
+    return <FileCode2 size={size} strokeWidth={1.7} className="flex-none text-teal" />;
+  }
+  if (/\.(md|markdown|txt|log|csv)$/.test(lower)) {
+    return <FileText size={size} strokeWidth={1.7} className="flex-none text-accent" />;
+  }
+  if (/\.(png|jpe?g|webp|gif|svg|ico|bmp)$/.test(lower)) {
+    return <FileImage size={size} strokeWidth={1.7} className="flex-none text-[var(--tag-violet)]" />;
+  }
+  if (/\.(zip|tar|gz|tgz|7z|rar)$/.test(lower)) {
+    return <FileArchive size={size} strokeWidth={1.7} className="flex-none text-tx2" />;
+  }
+  return <FileIcon size={size} strokeWidth={1.7} className="flex-none text-tx3" />;
+}
 
 function langOf(file: FsContent): string {
   if (file.kind === "binary") return "text";
@@ -540,18 +581,28 @@ export function SpaceView() {
     }
   }
 
-  const runCleanup = useCallback(async () => {
+  const runCleanup = useCallback(async (overrideScope?: CleanScope) => {
     userInteractedRef.current = true;
-    const label = cleanScope === "both" ? tr("tmp 与 workspace") : cleanScope;
+    const scope = overrideScope ?? cleanScope;
+    const label =
+      scope === "all"
+        ? bilingual("tmp、artifacts 与 workspace", "tmp, artifacts & workspace")
+        : scope;
     const ok = await confirm({
       title: tr("清理 {0}？", label),
-      text: tr("清理会删除目录内的临时文件；有任务正在运行或等待人工处理时后端会拒绝执行。"),
+      text:
+        scope === "artifacts"
+          ? bilingual(
+              "清理会删除 /sandbox/artifacts 内已归档的抓包（HAR / 网页包 / 截图）等中间产物；有任务正在运行或等待人工处理时后端会拒绝执行。",
+              "Clears captured HARs, bundles, and screenshots inside /sandbox/artifacts; blocked while any task is running or waiting for human input.",
+            )
+          : tr("清理会删除目录内的临时文件；有任务正在运行或等待人工处理时后端会拒绝执行。"),
       okText: tr("开始清理"),
       tone: "danger",
     });
     if (!ok || !aliveRef.current) return;
     try {
-      const res = await cleanup(cleanScope);
+      const res = await cleanup(scope);
       if (!aliveRef.current) return;
       toast(tr("已清理 {0} 项", res.removed));
       await refresh();
@@ -599,7 +650,7 @@ export function SpaceView() {
   const activeProtected = PROTECTED_PATHS.has(activePath);
   const activeRoot = ROOTS.find((root) => activePath === root.path || activePath.startsWith(`${root.path}/`))?.path ?? null;
 
-  const cleanLabel = cleanScope === "both" ? tr("全部") : cleanScope;
+  const cleanLabel = cleanScope === "all" ? tr("全部") : cleanScope;
 
   const topbarStatus = useMemo(
     () => (
@@ -629,8 +680,9 @@ export function SpaceView() {
           className="hidden h-[26px] flex-none rounded-[7px] border border-[var(--jh-line-strong)] bg-[var(--jh-elevated)] px-1.5 text-[10.5px] text-tx2 outline-none hover:border-[var(--jh-brand-line)] sm:block"
         >
           <option value="tmp">tmp</option>
+          <option value="artifacts">artifacts</option>
           <option value="workspace">workspace</option>
-          <option value="both">{tr("全部")}</option>
+          <option value="all">{tr("全部")}</option>
         </select>
         <Button
           size="sm"
@@ -733,8 +785,9 @@ export function SpaceView() {
                 className="h-8 min-w-0 flex-1 rounded-[7px] border border-[var(--jh-line-strong)] bg-[var(--jh-elevated)] px-2 text-[11px] text-tx2 outline-none focus:border-[var(--jh-brand-line)]"
               >
                 <option value="tmp">tmp</option>
+                <option value="artifacts">artifacts</option>
                 <option value="workspace">workspace</option>
-                <option value="both">{tr("全部")}</option>
+                <option value="all">{tr("全部")}</option>
               </select>
             </div>
           </div>
@@ -814,7 +867,7 @@ export function SpaceView() {
                         <Folder size={13} strokeWidth={1.7} className="flex-none text-tx3" />
                       )
                     ) : (
-                      <FileIcon size={13} strokeWidth={1.7} className="flex-none text-tx3" />
+                      <FileTypeIcon name={entry.name} size={13} />
                     )}
                     <span className={`min-w-0 flex-1 truncate ${isActive ? "font-medium" : ""}`}>{entry.name}</span>
                     {isDir ? (
@@ -997,7 +1050,7 @@ export function SpaceView() {
                         <th className="h-9 whitespace-nowrap border-b border-[var(--jh-line)] bg-[var(--jh-sidebar)] px-3 text-[10px] font-semibold tracking-wide text-tx3">
                           {tr("名称")}
                         </th>
-                        <th className="h-9 w-[88px] whitespace-nowrap border-b border-[var(--jh-line)] bg-[var(--jh-sidebar)] px-3 text-[10px] font-semibold tracking-wide text-tx3">
+                        <th className="h-9 w-[116px] whitespace-nowrap border-b border-[var(--jh-line)] bg-[var(--jh-sidebar)] px-3 text-[10px] font-semibold tracking-wide text-tx3">
                           {tr("大小")}
                         </th>
                         <th className="h-9 w-[118px] whitespace-nowrap border-b border-[var(--jh-line)] bg-[var(--jh-sidebar)] px-3 text-[10px] font-semibold tracking-wide text-tx3">
@@ -1020,7 +1073,7 @@ export function SpaceView() {
                               {entry.is_dir ? (
                                 <Folder size={14} strokeWidth={1.7} className="flex-none text-accent" />
                               ) : (
-                                <FileIcon size={14} strokeWidth={1.7} className="flex-none text-tx3" />
+                                <FileTypeIcon name={entry.name} size={14} />
                               )}
                               <span className="truncate text-[11.5px] text-tx" title={entry.name}>
                                 {entry.name}
@@ -1028,7 +1081,25 @@ export function SpaceView() {
                             </span>
                           </td>
                           <td className="whitespace-nowrap px-3 py-2 font-mono text-[10px] tabular-nums text-tx3">
-                            {entry.is_dir ? "—" : fmtBytes(entry.size)}
+                            {isEntrySizeTruncated(entry) ? (
+                              <Tooltip
+                                content={bilingual(
+                                  DIR_SIZE_TRUNCATED_MSG,
+                                  "Directory size is incomplete: some contents were skipped due to nesting depth or read errors; actual size may be larger.",
+                                )}
+                                side="top"
+                              >
+                                <span
+                                  data-dir-size-truncated={entry.path}
+                                  className="inline-flex items-center gap-1 text-amber"
+                                >
+                                  <AlertTriangle size={11} strokeWidth={1.9} className="shrink-0" />
+                                  <span>{formatEntrySize(entry)}</span>
+                                </span>
+                              </Tooltip>
+                            ) : (
+                              formatEntrySize(entry)
+                            )}
                           </td>
                           <td className="whitespace-nowrap px-3 py-2 font-mono text-[10px] tabular-nums text-tx3">
                             {fmtDay(entry.mtime)} {fmtTime(entry.mtime)}
@@ -1058,7 +1129,15 @@ export function SpaceView() {
                               >
                                 <Copy size={13} strokeWidth={1.7} />
                               </IconButton>
-                              {!PROTECTED_PATHS.has(entry.path) && (
+                              {PROTECTED_PATHS.has(entry.path) && (entry.name === "tmp" || entry.name === "artifacts" || entry.name === "workspace") ? (
+                                <IconButton
+                                  label={bilingual(`清空 ${entry.name}`, `Clear ${entry.name}`)}
+                                  className="hover:bg-danger/12 hover:text-danger"
+                                  onClick={() => void runCleanup(entry.name as CleanScope)}
+                                >
+                                  <Eraser size={13} strokeWidth={1.7} />
+                                </IconButton>
+                              ) : !PROTECTED_PATHS.has(entry.path) ? (
                                 <IconButton
                                   label={tr("删除 {0}", entry.name)}
                                   className="hover:bg-danger/12 hover:text-danger"
@@ -1066,7 +1145,7 @@ export function SpaceView() {
                                 >
                                   <Trash2 size={13} strokeWidth={1.7} />
                                 </IconButton>
-                              )}
+                              ) : null}
                             </div>
                           </td>
                         </tr>

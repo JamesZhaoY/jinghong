@@ -1,6 +1,7 @@
 import { tr } from "@/i18n";
 import { bilingual, getLocale, useLocaleKey } from "@/i18n/locale";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { AnimatePresence, motion } from "motion/react";
 import {
   AlertTriangle,
   Check,
@@ -22,6 +23,49 @@ import type { BankCardSecret, Prompt } from "@/lib/types";
 import { fmtRelative } from "@/lib/format";
 import { toast } from "@/stores/toast";
 import { useEvents } from "@/stores/events";
+import { useReviewDrafts, type ProposalDraftSession } from "@/stores/reviewDrafts";
+import { useReviewUndoQueue, type ProposalReconcileDetail } from "@/stores/reviewUndoQueue";
+
+export interface ReviewHotkeyGuardFlags {
+  paletteOpen: boolean;
+  askingSecret: boolean;
+  batchApproveOpen: boolean;
+  batchRejectOpen: boolean;
+  previewModalOpen: boolean;
+  busy: boolean;
+  batchBusy: boolean;
+  editing: boolean;
+  hasOpenModalDialog: boolean;
+}
+
+export function shouldIgnoreReviewHotkey(
+  ev: Pick<KeyboardEvent, "key" | "repeat" | "defaultPrevented" | "isComposing" | "metaKey" | "ctrlKey" | "altKey">,
+  flags: ReviewHotkeyGuardFlags,
+  activeEl?: { tagName?: string; isContentEditable?: boolean } | null,
+): boolean {
+  if (ev.defaultPrevented || ev.isComposing || ev.metaKey || ev.ctrlKey || ev.altKey) return true;
+  if (
+    flags.paletteOpen ||
+    flags.askingSecret ||
+    flags.batchApproveOpen ||
+    flags.batchRejectOpen ||
+    flags.previewModalOpen ||
+    flags.busy ||
+    flags.batchBusy ||
+    flags.editing ||
+    flags.hasOpenModalDialog
+  ) {
+    return true;
+  }
+  const tag = activeEl?.tagName?.toUpperCase() ?? "";
+  if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT" || activeEl?.isContentEditable) {
+    return true;
+  }
+  const key = ev.key.toLowerCase();
+  // Never allow auto-repeat (holding A or R) to trigger consecutive approvals/rejections.
+  if (ev.repeat && (key === "a" || key === "r")) return true;
+  return false;
+}
 import { useUi } from "@/stores/ui";
 import { Button, Checkbox, EmptyState, IconButton, Input, Pill, Segment, Select, Switch, Textarea } from "@/components/ui/primitives";
 import { Dialog } from "@/components/ui/Dialog";
@@ -156,15 +200,6 @@ function parseProposal(p: Prompt | ProposalRow): ProposalRow {
   };
 }
 
-interface ProposalDraftSession {
-  /** Field snapshot when editing began (three-way merge base). */
-  base: Record<string, string>;
-  /** Only fields explicitly edited by this window. */
-  edits: Record<string, string>;
-  /** Explicit operator choice for same-field conflicts (`"server"` or `"local"`). */
-  resolutions: Record<string, "server" | "local">;
-}
-
 interface MergedDraftState {
   effective: Record<string, string>;
   isDirty: boolean;
@@ -255,19 +290,19 @@ function computeThreeWayDraft(
 export function ReviewView() {
   const localeKey = useLocaleKey();
   const [items, setItems] = useState<ProposalRow[]>([]);
-  const [selectedId, setSelectedId] = useState("");
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState("");
-  const [conflictById, setConflictById] = useState<Record<string, string>>({});
-  const [note, setNote] = useState("");
   const [busy, setBusy] = useState(false);
   const [askingSecret, setAskingSecret] = useState(false);
-  // Three-way draft session per proposal ID: tracks merge base, only locally edited fields,
-  // and explicit same-field conflict resolutions so refreshing after a 409 conflict auto-merges
-  // non-overlapping edits from other windows without clobbering them.
-  const [draftsById, setDraftsById] = useState<Record<string, ProposalDraftSession>>({});
-  const [editingById, setEditingById] = useState<Record<string, boolean>>({});
-  const [showDiffById, setShowDiffById] = useState<Record<string, boolean>>({});
+  // App-level in-memory draft/note/conflict state survives view switches during the 5s Undo window
+  // without ever touching browser persistent storage (P2-03).
+  const selectedId = useReviewDrafts((s) => s.selectedProposalId);
+  const setSelectedId = useReviewDrafts((s) => s.setSelectedProposalId);
+  const draftsById = useReviewDrafts((s) => s.draftsById);
+  const editingById = useReviewDrafts((s) => s.editingById);
+  const notesById = useReviewDrafts((s) => s.notesById);
+  const showDiffById = useReviewDrafts((s) => s.showDiffById);
+  const conflictById = useReviewDrafts((s) => s.conflictById);
   const [docTab, setDocTab] = useState<"preview" | "diff" | "fields">("preview");
   const [baselineState, setBaselineState] = useState<{ proposalId: string; data: ProposalBaseline } | null>(null);
   const [previewModalOpen, setPreviewModalOpen] = useState(false);
@@ -278,18 +313,28 @@ export function ReviewView() {
   const [batchApproveOpen, setBatchApproveOpen] = useState(false);
   const [batchRejectOpen, setBatchRejectOpen] = useState(false);
   const [batchRejectNote, setBatchRejectNote] = useState("");
+  const pendingUndo = useReviewUndoQueue((s) => s.pending);
+  const inflightUndo = useReviewUndoQueue((s) => s.inflight);
+  const paletteOpen = useUi((s) => s.paletteOpen);
   const focusedProposalId = useUi((s) => s.focusedProposalId);
   const clearFocusedProposal = useUi((s) => s.clearFocusedProposal);
   const selectedIdRef = useRef("");
   const focusHandledRef = useRef(focusedProposalId);
+  const loadSeqRef = useRef(0);
+  const loadAbortRef = useRef<AbortController | null>(null);
   const secret = useSecretReveal();
   selectedIdRef.current = selectedId;
 
   const load = useCallback(async () => {
+    loadAbortRef.current?.abort();
+    const controller = new AbortController();
+    loadAbortRef.current = controller;
+    const seq = ++loadSeqRef.current;
     setLoading(true);
     setError("");
     try {
-      const data = await get<{ proposals?: Prompt[] }>("/api/proposals?status=pending");
+      const data = await get<{ proposals?: Prompt[] }>("/api/proposals?status=pending", controller.signal);
+      if (seq !== loadSeqRef.current || controller.signal.aborted) return;
       const list = listOf<Prompt>(data, ["proposals", "items"]).map(parseProposal);
       const validIds = new Set(list.map((p) => p.id));
       setItems(list);
@@ -297,7 +342,6 @@ export function ReviewView() {
       if (wantedId) {
         if (validIds.has(wantedId)) {
           setSelectedId(wantedId);
-          setNote("");
           clearFocusedProposal();
         } else {
           if (selectedIdRef.current !== wantedId) {
@@ -309,28 +353,55 @@ export function ReviewView() {
       } else {
         setSelectedId((cur) => (cur && validIds.has(cur) ? cur : list[0]?.id ?? ""));
       }
-      // Drop cached state only for proposals that are no longer pending; preserve drafts for active ones.
-      const prune = <T,>(prev: Record<string, T>) => {
-        const next: Record<string, T> = {};
-        for (const [id, val] of Object.entries(prev)) {
-          if (validIds.has(id)) next[id] = val;
-        }
-        return next;
-      };
-      setDraftsById(prune);
-      setEditingById(prune);
-      setConflictById(prune);
-      setShowDiffById(prune);
+      // Drop cached state only for proposals that are neither pending nor awaiting Undo commit.
+      const undoState = useReviewUndoQueue.getState();
+      const keepIds = new Set<string>([
+        ...Object.keys(undoState.pending),
+        ...Object.keys(undoState.inflight),
+      ]);
+      useReviewDrafts.getState().prune(validIds, keepIds);
       setCheckedIds((prev) => prev.filter((id) => validIds.has(id)));
     } catch (err) {
+      if (
+        seq !== loadSeqRef.current ||
+        controller.signal.aborted ||
+        (err instanceof DOMException && err.name === "AbortError") ||
+        (err instanceof Error && err.name === "AbortError")
+      ) {
+        return;
+      }
       setError(err instanceof ApiError ? err.detail : tr("提案列表读取失败"));
     } finally {
-      setLoading(false);
+      if (seq === loadSeqRef.current) setLoading(false);
     }
-  }, [clearFocusedProposal]);
+  }, [clearFocusedProposal, setSelectedId]);
 
   useEffect(() => {
     void load();
+    return () => {
+      loadSeqRef.current += 1;
+      loadAbortRef.current?.abort();
+    };
+  }, [load]);
+
+  useEffect(() => {
+    const onReconcile = (ev: Event) => {
+      const detail = (ev as CustomEvent<ProposalReconcileDetail> | undefined)?.detail;
+      if (detail?.committed && detail.proposalId) {
+        useReviewDrafts.getState().clearAllForProposal(detail.proposalId);
+      }
+      if (detail?.undone && detail.proposalId) {
+        useReviewDrafts.getState().restoreAfterUndo(detail.proposalId, detail.note);
+        return;
+      }
+      void load().then(() => {
+        if (detail?.proposalId && detail?.conflict) {
+          useReviewDrafts.getState().setConflict(detail.proposalId, detail.conflict);
+        }
+      });
+    };
+    window.addEventListener("jh:proposals-reconcile", onReconcile);
+    return () => window.removeEventListener("jh:proposals-reconcile", onReconcile);
   }, [load]);
 
   useEffect(() => {
@@ -360,11 +431,27 @@ export function ReviewView() {
 
   const filteredItems = useMemo(() => {
     return items.filter((p) => {
+      if (pendingUndo[p.id] || inflightUndo[p.id]) return false;
       if (kindFilter !== "all" && p.kind !== kindFilter) return false;
       if (siteFilter !== "all" && p.site.trim() !== siteFilter) return false;
       return true;
     });
-  }, [items, kindFilter, siteFilter]);
+  }, [items, pendingUndo, inflightUndo, kindFilter, siteFilter]);
+
+  useEffect(() => {
+    if (!filteredItems.length) {
+      if (selectedId && (pendingUndo[selectedId] || inflightUndo[selectedId])) setSelectedId("");
+      return;
+    }
+    if (
+      !selectedId ||
+      pendingUndo[selectedId] ||
+      inflightUndo[selectedId] ||
+      !filteredItems.some((p) => p.id === selectedId)
+    ) {
+      setSelectedId(filteredItems[0].id);
+    }
+  }, [filteredItems, pendingUndo, inflightUndo, selectedId]);
 
   useEffect(() => {
     const visibleIds = new Set(filteredItems.map((p) => p.id));
@@ -414,6 +501,7 @@ export function ReviewView() {
   );
   const payloadDraft = merged.effective;
   const editing = selected ? Boolean(editingById[selected.id]) : false;
+  const note = selected ? notesById[selected.id] ?? "" : "";
   const conflict = selected ? conflictById[selected.id] ?? "" : "";
   const showDiff = selected ? Boolean(showDiffById[selected.id]) : false;
   const isDirty = merged.isDirty;
@@ -422,27 +510,24 @@ export function ReviewView() {
   const unresolvedConflicts = merged.unresolvedConflicts;
   const changedFields = merged.localDiffFields;
 
+  const setNote = (next: string) => {
+    if (!selected) return;
+    useReviewDrafts.getState().setNote(selected.id, next);
+  };
+
   const setEditing = (next: boolean) => {
     if (!selected) return;
-    setEditingById((prev) => ({ ...prev, [selected.id]: next }));
+    useReviewDrafts.getState().setEditing(selected.id, next);
   };
 
   const setConflict = (msg: string) => {
     if (!selected) return;
-    setConflictById((prev) => {
-      if (!msg) {
-        const next = { ...prev };
-        delete next[selected.id];
-        return next;
-      }
-      return { ...prev, [selected.id]: msg };
-    });
+    useReviewDrafts.getState().setConflict(selected.id, msg);
   };
 
   const updateDraftField = (key: string, value: string) => {
     if (!selected) return;
-    setDraftsById((prev) => {
-      const existing = prev[selected.id];
+    useReviewDrafts.getState().updateDraft(selected.id, (existing) => {
       const base = existing ? existing.base : savedDraft;
       const nextEdits = { ...(existing?.edits ?? {}) };
       const nextResolutions = { ...(existing?.resolutions ?? {}) };
@@ -456,57 +541,26 @@ export function ReviewView() {
           nextResolutions[key] = "local";
         }
       }
-      return {
-        ...prev,
-        [selected.id]: { base, edits: nextEdits, resolutions: nextResolutions },
-      };
+      return { base, edits: nextEdits, resolutions: nextResolutions };
     });
   };
 
   const resolveFieldConflict = (key: string, choice: "server" | "local") => {
     if (!selected) return;
-    setDraftsById((prev) => {
-      const existing = prev[selected.id];
-      if (!existing) return prev;
+    useReviewDrafts.getState().updateDraft(selected.id, (existing) => {
+      if (!existing) return existing;
       return {
-        ...prev,
-        [selected.id]: {
-          ...existing,
-          resolutions: { ...existing.resolutions, [key]: choice },
-        },
+        ...existing,
+        resolutions: { ...existing.resolutions, [key]: choice },
       };
     });
   };
 
   const clearProposalDraft = (proposalId: string) => {
-    setDraftsById((prev) => {
-      if (!(proposalId in prev)) return prev;
-      const next = { ...prev };
-      delete next[proposalId];
-      return next;
-    });
-    setEditingById((prev) => {
-      if (!(proposalId in prev)) return prev;
-      const next = { ...prev };
-      delete next[proposalId];
-      return next;
-    });
-    setConflictById((prev) => {
-      if (!(proposalId in prev)) return prev;
-      const next = { ...prev };
-      delete next[proposalId];
-      return next;
-    });
-    setShowDiffById((prev) => {
-      if (!(proposalId in prev)) return prev;
-      const next = { ...prev };
-      delete next[proposalId];
-      return next;
-    });
+    useReviewDrafts.getState().clearDraft(proposalId);
   };
 
   useEffect(() => {
-    setNote("");
     setAskingSecret(false);
     setDocTab("preview");
     setBaselineState(null);
@@ -557,14 +611,9 @@ export function ReviewView() {
     const hadSession = Boolean(pid && draftsById[pid]);
     await load();
     if (pid) {
-      setConflictById((prev) => {
-        if (!(pid in prev)) return prev;
-        const next = { ...prev };
-        delete next[pid];
-        return next;
-      });
+      useReviewDrafts.getState().setConflict(pid, "");
       if (hadSession) {
-        setShowDiffById((prev) => ({ ...prev, [pid]: true }));
+        useReviewDrafts.getState().setShowDiff(pid, true);
         toast(tr("已刷新服务端最新提案，非冲突字段已自动合并，请核对差异后再保存"));
       }
     }
@@ -598,7 +647,7 @@ export function ReviewView() {
   const savePayload = async () => {
     if (!selected) return;
     if (unresolvedConflicts.length > 0) {
-      setShowDiffById((prev) => ({ ...prev, [selected.id]: true }));
+      useReviewDrafts.getState().setShowDiff(selected.id, true);
       toast(tr("仍有 {0} 个同字段冲突未选择保留版本，请先逐项确认后再保存", unresolvedConflicts.length), true);
       return;
     }
@@ -655,7 +704,7 @@ export function ReviewView() {
       const message = err instanceof ApiError ? err.detail : tr("更新失败");
       if (err instanceof ApiError && err.status === 409) {
         setConflict(message);
-        setShowDiffById((prev) => ({ ...prev, [selected.id]: true }));
+        useReviewDrafts.getState().setShowDiff(selected.id, true);
       }
       toast(message, true);
     } finally {
@@ -669,32 +718,21 @@ export function ReviewView() {
       toast(tr("存在未保存的编辑修改，请先保存载荷或放弃修改后再批准"), true);
       return;
     }
-    setBusy(true);
+    const target = selected;
+    const targetNote = note;
+    const queued = useReviewUndoQueue.getState().enqueue({
+      proposalId: target.id,
+      action: "approve",
+      expectedHash: target.content_hash,
+      note: targetNote,
+      kind: target.kind,
+      runId: target.run_id || undefined,
+      title: target.title || target.site || target.id,
+    });
+    if (!queued) return;
     setConflict("");
-    try {
-      await post(`/api/proposals/${encodeURIComponent(selected.id)}/approve`, {
-        expected_hash: selected.content_hash,
-        note,
-      });
-      toast(
-        selected.kind === "credential"
-          ? tr("已批准并写入保险库")
-          : selected.kind === "source_code"
-          ? tr("已批准并存入源码管理")
-          : tr("已批准并归档为文档")
-      );
-      clearProposalDraft(selected.id);
-      secret.hide(selected.id);
-      useEvents.getState().markProposalResolved(selected.id, selected.run_id || undefined);
-      await load();
-      window.dispatchEvent(new Event("jh:proposals-changed"));
-    } catch (err) {
-      const message = err instanceof ApiError ? err.detail : tr("批准失败");
-      if (err instanceof ApiError && err.status === 409) setConflict(message);
-      toast(message, true);
-    } finally {
-      setBusy(false);
-    }
+    // Keep per-proposal draft & note in app-level RAM store until server confirms commit.
+    secret.hide(target.id);
   };
 
   const reject = async () => {
@@ -703,27 +741,77 @@ export function ReviewView() {
       toast(tr("驳回需要填写原因"), true);
       return;
     }
-    setBusy(true);
+    const target = selected;
+    const reason = note.trim();
+    const queued = useReviewUndoQueue.getState().enqueue({
+      proposalId: target.id,
+      action: "reject",
+      expectedHash: target.content_hash,
+      note: reason,
+      kind: target.kind,
+      runId: target.run_id || undefined,
+      title: target.title || target.site || target.id,
+    });
+    if (!queued) return;
     setConflict("");
-    try {
-      await post(`/api/proposals/${encodeURIComponent(selected.id)}/reject`, {
-        note: note.trim(),
-        expected_hash: selected.content_hash,
-      });
-      toast(tr("已驳回， jinghong 会收到原因"));
-      clearProposalDraft(selected.id);
-      secret.hide(selected.id);
-      useEvents.getState().markProposalResolved(selected.id, selected.run_id || undefined);
-      await load();
-      window.dispatchEvent(new Event("jh:proposals-changed"));
-    } catch (err) {
-      const message = err instanceof ApiError ? err.detail : tr("驳回失败");
-      if (err instanceof ApiError && err.status === 409) setConflict(message);
-      toast(message, true);
-    } finally {
-      setBusy(false);
-    }
+    // Keep unsaved edit drafts and reject note intact until server confirms commit (P2-03/P2-06).
+    secret.hide(target.id);
   };
+
+  const approveRef = useRef(approve);
+  approveRef.current = approve;
+  const rejectRef = useRef(reject);
+  rejectRef.current = reject;
+
+  // Keyboard triage flow: J/K (or ArrowDown/ArrowUp) navigate, A approves, R rejects.
+  useEffect(() => {
+    const onKeyDown = (ev: KeyboardEvent) => {
+      const hasOpenModalDialog =
+        typeof document !== "undefined" &&
+        Boolean(document.querySelector('[role="dialog"], [aria-modal="true"]'));
+      const el = typeof document !== "undefined" ? (document.activeElement as HTMLElement | null) : null;
+      if (
+        shouldIgnoreReviewHotkey(
+          ev,
+          {
+            paletteOpen,
+            askingSecret,
+            batchApproveOpen,
+            batchRejectOpen,
+            previewModalOpen,
+            busy,
+            batchBusy,
+            editing,
+            hasOpenModalDialog,
+          },
+          el,
+        )
+      ) {
+        return;
+      }
+      if (!filteredItems.length) return;
+      const key = ev.key.toLowerCase();
+      if (key === "j" || ev.key === "ArrowDown") {
+        ev.preventDefault();
+        const curIdx = filteredItems.findIndex((p) => p.id === selectedIdRef.current);
+        const nextIdx = curIdx < 0 ? 0 : Math.min(filteredItems.length - 1, curIdx + 1);
+        setSelectedId(filteredItems[nextIdx].id);
+      } else if (key === "k" || ev.key === "ArrowUp") {
+        ev.preventDefault();
+        const curIdx = filteredItems.findIndex((p) => p.id === selectedIdRef.current);
+        const prevIdx = curIdx <= 0 ? 0 : curIdx - 1;
+        setSelectedId(filteredItems[prevIdx].id);
+      } else if (key === "a") {
+        ev.preventDefault();
+        void approveRef.current();
+      } else if (key === "r") {
+        ev.preventDefault();
+        void rejectRef.current();
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [filteredItems, paletteOpen, askingSecret, batchApproveOpen, batchRejectOpen, previewModalOpen, busy, batchBusy, editing]);
 
   const runBatchApprove = async () => {
     if (batchBusy || !checkedVisibleItems.length) return;
@@ -755,7 +843,7 @@ export function ReviewView() {
       const failedItems = allResults.filter((r) => !r.ok);
       for (const r of succeeded) {
         const match = targets.find((p) => p.id === r.proposal_id);
-        clearProposalDraft(r.proposal_id);
+        useReviewDrafts.getState().clearAllForProposal(r.proposal_id);
         secret.hide(r.proposal_id);
         useEvents.getState().markProposalResolved(r.proposal_id, match?.run_id || r.proposal?.run_id || undefined);
       }
@@ -812,7 +900,7 @@ export function ReviewView() {
       const failedItems = allResults.filter((r) => !r.ok);
       for (const r of succeeded) {
         const match = targets.find((p) => p.id === r.proposal_id);
-        clearProposalDraft(r.proposal_id);
+        useReviewDrafts.getState().clearAllForProposal(r.proposal_id);
         secret.hide(r.proposal_id);
         useEvents.getState().markProposalResolved(r.proposal_id, match?.run_id || r.proposal?.run_id || undefined);
       }
@@ -946,42 +1034,49 @@ export function ReviewView() {
           {!loading && items.length > 0 && !filteredItems.length && (
             <p className="p-3 text-center text-[11px] text-tx3">{tr("当前筛选条件下没有待审核提案")}</p>
           )}
-          {filteredItems.map((p) => {
-            const hasLocalDraft = computeThreeWayDraft(draftsById[p.id], buildPayloadDraft(p.payload, p.kind)).isDirty;
-            const isChecked = checkedSet.has(p.id);
-            return (
-              <div
-                key={p.id}
-                className={`mb-1.5 flex items-start gap-2 rounded-[9px] border px-2.5 py-2 transition-colors hover:bg-[var(--jh-hover)]/70 ${
-                  selectedId === p.id ? "border-[var(--jh-amber-line)] bg-[var(--jh-elevated)] shadow-[var(--jh-sheen)]" : "border-transparent hover:border-[var(--jh-line)]"
-                }`}
-              >
-                <div className="pt-0.5" onClick={(e) => e.stopPropagation()}>
-                  <Checkbox
-                    checked={isChecked}
-                    onChange={() => toggleChecked(p.id)}
-                    label={tr("选择提案 {0}", p.title || p.id)}
-                  />
-                </div>
-                <button
-                  type="button"
-                  onClick={() => setSelectedId(p.id)}
-                  className="min-w-0 flex-1 text-left"
+          <AnimatePresence initial={false}>
+            {filteredItems.map((p) => {
+              const hasLocalDraft = computeThreeWayDraft(draftsById[p.id], buildPayloadDraft(p.payload, p.kind)).isDirty;
+              const isChecked = checkedSet.has(p.id);
+              return (
+                <motion.div
+                  key={p.id}
+                  layout="position"
+                  initial={{ opacity: 0, y: -4 }}
+                  animate={{ opacity: 1, y: 0 }}
+                  exit={{ opacity: 0, x: -14, height: 0, marginBottom: 0, overflow: "hidden" }}
+                  transition={{ duration: 0.16, ease: [0.22, 1, 0.36, 1] }}
+                  className={`mb-1.5 flex items-start gap-2 rounded-[9px] border px-2.5 py-2 transition-colors hover:bg-[var(--jh-hover)]/70 ${
+                    selectedId === p.id ? "border-[var(--jh-amber-line)] bg-[var(--jh-elevated)] shadow-[var(--jh-sheen)]" : "border-transparent hover:border-[var(--jh-line)]"
+                  }`}
                 >
-                  <span className="flex items-center gap-1.5">
-                    <Pill tone="idle">{KIND_LABEL[p.kind] ?? p.kind}</Pill>
-                    {hasLocalDraft && <Pill tone="warn">{tr("草稿")}</Pill>}
-                    <span className="ml-auto font-mono text-[9.5px] text-tx3">{fmtRelative(p.created_at)}</span>
-                  </span>
-                  <b className="mt-1.5 block truncate text-[11.5px] font-medium text-tx">{p.title}</b>
-                  <span className="block truncate text-[10px] text-tx3">
-                    {p.agent_label}
-                    {p.run_id ? ` · ${p.run_id}` : ""}
-                  </span>
-                </button>
-              </div>
-            );
-          })}
+                  <div className="pt-0.5" onClick={(e) => e.stopPropagation()}>
+                    <Checkbox
+                      checked={isChecked}
+                      onChange={() => toggleChecked(p.id)}
+                      label={tr("选择提案 {0}", p.title || p.id)}
+                    />
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => setSelectedId(p.id)}
+                    className="min-w-0 flex-1 text-left"
+                  >
+                    <span className="flex items-center gap-1.5">
+                      <Pill tone="idle">{KIND_LABEL[p.kind] ?? p.kind}</Pill>
+                      {hasLocalDraft && <Pill tone="warn">{tr("草稿")}</Pill>}
+                      <span className="ml-auto font-mono text-[9.5px] text-tx3">{fmtRelative(p.created_at)}</span>
+                    </span>
+                    <b className="mt-1.5 block truncate text-[11.5px] font-medium text-tx">{p.title}</b>
+                    <span className="block truncate text-[10px] text-tx3">
+                      {p.agent_label}
+                      {p.run_id ? ` · ${p.run_id}` : ""}
+                    </span>
+                  </button>
+                </motion.div>
+              );
+            })}
+          </AnimatePresence>
         </div>
       </aside>
 
@@ -1631,7 +1726,7 @@ export function ReviewView() {
                     </span>
                     <Button
                       size="sm"
-                      onClick={() => setShowDiffById((prev) => ({ ...prev, [selected.id]: !prev[selected.id] }))}
+                      onClick={() => useReviewDrafts.getState().setShowDiff(selected.id, (cur) => !cur)}
                       disabled={busy}
                     >
                       {showDiff ? tr("收起对比") : tr("对比服务端最新")}
@@ -1773,27 +1868,36 @@ export function ReviewView() {
                 />
               </div>
 
-              <div className="flex justify-end gap-2">
-                <Button
-                  size="sm"
-                  onClick={reject}
-                  disabled={busy || !note.trim()}
-                  className="border-[var(--jh-rose-line)] text-[color:var(--jh-rose)] hover:border-[var(--jh-rose-line)] hover:bg-[var(--jh-rose-soft)] hover:text-[color:var(--jh-rose)]"
-                >
-                  <X size={13} strokeWidth={1.7} />
-                  {tr("驳回")}
-                </Button>
-                <Button
-                  size="sm"
-                  variant="outline"
-                  onClick={approve}
-                  disabled={busy || isDirty}
-                  title={isDirty ? tr("请先保存载荷或放弃未保存修改后再批准") : undefined}
-                  className="border-transparent bg-[var(--jh-emerald)] font-semibold text-[color:var(--jh-emerald-fg)] shadow-[var(--jh-btn-shadow)] hover:border-transparent hover:bg-[var(--jh-emerald)] hover:text-[color:var(--jh-emerald-fg)] hover:brightness-105 active:bg-[var(--jh-emerald)]"
-                >
-                  <Check size={13} strokeWidth={1.7} />
-                  {tr("批准写入")}
-                </Button>
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <span className="hidden items-center gap-1.5 text-[10px] text-tx3 md:inline-flex">
+                  <kbd className="rounded border border-[var(--jh-line)] bg-[var(--jh-subtle)] px-1 py-0.5 font-mono text-[9px] text-tx2">J</kbd>
+                  <kbd className="rounded border border-[var(--jh-line)] bg-[var(--jh-subtle)] px-1 py-0.5 font-mono text-[9px] text-tx2">K</kbd>
+                  <span>{bilingual("切换提案", "Navigate")}</span>
+                </span>
+                <div className="ml-auto flex items-center gap-2">
+                  <Button
+                    size="sm"
+                    onClick={reject}
+                    disabled={busy || !note.trim()}
+                    className="border-[var(--jh-rose-line)] text-[color:var(--jh-rose)] hover:border-[var(--jh-rose-line)] hover:bg-[var(--jh-rose-soft)] hover:text-[color:var(--jh-rose)] disabled:border-line-strong disabled:text-tx3 disabled:opacity-65"
+                  >
+                    <X size={13} strokeWidth={1.7} />
+                    <span>{tr("驳回")}</span>
+                    <kbd className="hidden rounded border border-current/25 px-1 font-mono text-[9px] opacity-75 md:inline">R</kbd>
+                  </Button>
+                  <Button
+                    size="sm"
+                    variant="outline"
+                    onClick={approve}
+                    disabled={busy || isDirty}
+                    title={isDirty ? tr("请先保存载荷或放弃未保存修改后再批准") : undefined}
+                    className="border-transparent bg-[var(--jh-emerald)] font-semibold text-[color:var(--jh-emerald-fg)] shadow-[var(--jh-btn-shadow)] hover:border-transparent hover:bg-[var(--jh-emerald)] hover:text-[color:var(--jh-emerald-fg)] hover:brightness-105 active:bg-[var(--jh-emerald)]"
+                  >
+                    <Check size={13} strokeWidth={1.7} />
+                    <span>{tr("批准写入")}</span>
+                    <kbd className="hidden rounded bg-black/15 px-1 font-mono text-[9px] opacity-80 md:inline">A</kbd>
+                  </Button>
+                </div>
               </div>
 
               <div className="mt-2.5 flex items-start gap-2 rounded-md border border-line px-2.5 py-2 text-[9.5px] leading-relaxed text-tx3">

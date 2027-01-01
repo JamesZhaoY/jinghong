@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import csv
 import json
+import re
 import sqlite3
 import time
 import uuid
@@ -38,6 +40,231 @@ from .mail_site_usage import (
 )
 
 
+_MAX_MAIL_IMPORT_FILES = 50
+_MAX_MAIL_IMPORT_TOTAL_BYTES = 30 * 1024 * 1024
+_MAX_CSV_FIELD_CHARS = 16_384
+_JSON_DUP_KEYS_SENTINEL: Any = object()
+
+
+def _json_pairs_capture_duplicates(pairs: list[tuple[str, Any]]) -> dict[Any, Any]:
+    """`json.loads(..., object_pairs_hook=...)` hook that preserves duplicate key detection."""
+    obj: dict[Any, Any] = {}
+    dup_keys: list[str] = []
+    for k, v in pairs:
+        if k in obj and k not in dup_keys:
+            dup_keys.append(str(k))
+        obj[k] = v
+    if dup_keys:
+        obj[_JSON_DUP_KEYS_SENTINEL] = dup_keys
+    return obj
+
+_MAIL_IMPORT_HEADER_ALIASES: dict[str, str] = {
+    # Email / address
+    "email": "email",
+    "mail": "email",
+    "emailaddress": "email",
+    "mailaddress": "email",
+    "address": "email",
+    "account": "email",
+    "username": "email",
+    "user": "email",
+    "alias": "email",
+    # Password (optional / ignored for Microsoft OAuth2)
+    "password": "password",
+    "pwd": "password",
+    "pass": "password",
+    "passwd": "password",
+    # Microsoft OAuth2
+    "clientid": "client_id",
+    "client": "client_id",
+    "appid": "client_id",
+    "applicationid": "client_id",
+    "refreshtoken": "refresh_token",
+    "refresh": "refresh_token",
+    "token": "refresh_token",
+    "rtoken": "refresh_token",
+    "scope": "oauth_scope",
+    "oauthscope": "oauth_scope",
+    # iCloud Pickup / Cloudflare Temp Email
+    "pickupurl": "pickup_url",
+    "pickup": "pickup_url",
+    "pickupendpoint": "pickup_url",
+    "baseurl": "base_url",
+    "workerurl": "base_url",
+    "worker": "base_url",
+    "apiurl": "base_url",
+    "endpoint": "base_url",
+    "url": "base_url",
+    "jwt": "jwt",
+    "cfjwt": "jwt",
+    "addresstoken": "jwt",
+    "sitepassword": "site_password",
+    "sitepwd": "site_password",
+    "accesspassword": "site_password",
+    # iCloud IMAP
+    "masteremail": "master_email",
+    "master": "master_email",
+    "icloudmaster": "master_email",
+    "icloudmasteremail": "master_email",
+    "apppassword": "app_password",
+    "apppwd": "app_password",
+    "imappassword": "app_password",
+    "imappwd": "app_password",
+    # Metadata
+    "label": "label",
+    "remark": "label",
+    "note": "label",
+    "memo": "label",
+    "comment": "label",
+    "kind": "kind",
+    "type": "kind",
+    "provider": "kind",
+    "source": "kind",
+}
+
+_NON_ALIAS_TABLE_HEADERS = frozenset(
+    {"client_id", "refresh_token", "pickup_url", "base_url", "jwt", "app_password"}
+)
+_ICLOUD_APP_PWD_RE = re.compile(r"^[A-Za-z0-9]{4}(?:-[A-Za-z0-9]{4}){3}$")
+_ICLOUD_DOMAINS = ("@icloud.com", "@me.com", "@mac.com")
+_NON_ICLOUD_DOMAINS = ("@outlook.com", "@hotmail.com", "@live.com", "@msn.com", "@gmail.com")
+_HEADER_TOKEN_RE = re.compile(r"^[A-Za-z][A-Za-z0-9_\s\-]{0,48}$")
+
+
+def _canonical_import_header(raw_col: str) -> str:
+    norm = re.sub(r"[\s_\-]+", "", (raw_col or "").lstrip("\ufeff").strip().lower())
+    return _MAIL_IMPORT_HEADER_ALIASES.get(norm, "")
+
+
+def _classify_csv_header(cells: list[str]) -> tuple[str, list[str] | None]:
+    """Classify the first non-empty CSV/TSV row into one of four explicit states:
+    - `("data_row", None)`: clearly data (contains an email address, URL, UUID, or `----`).
+    - `("valid_header", canonical_cols)`: recognized header with `email`, unique canonical fields,
+      and a supported column schema.
+    - `("duplicate_header", duplicated_canon_names)`: multiple header aliases map to the same
+      canonical field (e.g. `refresh_token` + `refreshToken`), which MUST fail closed (R5 P2-01).
+    - `("ambiguous_header", None)`: header-like row (e.g. `email,unrecognized_field` or unknown headers)
+      that MUST fail closed instead of falling back to positional parsing.
+    """
+    if not cells:
+        return "data_row", None
+    stripped_cells = [(c or "").lstrip("\ufeff").strip() for c in cells]
+    non_empty = [c for c in stripped_cells if c]
+    if not non_empty:
+        return "data_row", None
+
+    for cell in non_empty:
+        low = cell.lower()
+        if (
+            _EMAIL_BASIC_RE.match(low)
+            or low.startswith(("http://", "https://"))
+            or _UUID_CLIENT_RE.match(low)
+            or "----" in low
+        ):
+            return "data_row", None
+
+    canonical = [_canonical_import_header(c) for c in stripped_cells]
+    seen_canon: set[str] = set()
+    dup_canon: list[str] = []
+    for name in canonical:
+        if not name:
+            continue
+        if name in seen_canon:
+            if name not in dup_canon:
+                dup_canon.append(name)
+        else:
+            seen_canon.add(name)
+    if dup_canon:
+        return "duplicate_header", dup_canon
+
+    canon_set = seen_canon
+    unrecognized_non_empty = [
+        raw for raw, canon in zip(stripped_cells, canonical) if raw and not canon
+    ]
+
+    if "email" in canon_set:
+        has_supported_schema = (
+            len(non_empty) == 1
+            or ("client_id" in canon_set and "refresh_token" in canon_set)
+            or ("base_url" in canon_set and "jwt" in canon_set)
+            or ("pickup_url" in canon_set)
+            or ("base_url" in canon_set)
+            or ("app_password" in canon_set)
+            or ("master_email" in canon_set)
+            or ("label" in canon_set and len(unrecognized_non_empty) == 0)
+        )
+        if has_supported_schema:
+            return "valid_header", canonical
+        return "ambiguous_header", None
+
+    if canon_set or all(_HEADER_TOKEN_RE.match(c) for c in non_empty):
+        return "ambiguous_header", None
+
+    return "data_row", None
+
+
+class _CsvRowParseError(ValueError):
+    def __init__(self, line_num: int, message: str) -> None:
+        super().__init__(message)
+        self.line_num = line_num
+        self.message = message
+
+
+def _parse_strict_csv_line(
+    raw_line: str,
+    delimiter: str,
+    line_num: int,
+    *,
+    fmt_label: str = "CSV",
+    max_field_chars: int = _MAX_CSV_FIELD_CHARS,
+) -> list[str]:
+    """Parse a single physical CSV/TSV line in strict mode with explicit per-field length limits.
+
+    Parsing line-by-line with `strict=True` guarantees an unclosed quote immediately raises on the
+    offending line instead of silently swallowing subsequent account records, and enforces a clear
+    per-field character ceiling so oversized cells never trigger HTTP 500.
+    """
+    try:
+        rows = list(csv.reader([raw_line], delimiter=delimiter, strict=True))
+    except csv.Error as exc:
+        detail = str(exc).lower()
+        if "field larger than field limit" in detail:
+            raise _CsvRowParseError(
+                line_num,
+                f"{fmt_label} 第 {line_num} 行存在超长字段（单字段上限 {max_field_chars} 字符）",
+            ) from exc
+        if "unexpected end of data" in detail:
+            raise _CsvRowParseError(
+                line_num,
+                f"{fmt_label} 第 {line_num} 行引号未闭合（已中止解析该文件以防吞并后续记录）",
+            ) from exc
+        raise _CsvRowParseError(
+            line_num,
+            f"{fmt_label} 第 {line_num} 行格式错误: {exc}",
+        ) from exc
+
+    if not rows:
+        return []
+    row = rows[0]
+    for cell in row:
+        if len(cell) > max_field_chars:
+            raise _CsvRowParseError(
+                line_num,
+                f"{fmt_label} 第 {line_num} 行存在超长字段（单字段上限 {max_field_chars} 字符）",
+            )
+    return [(c or "").lstrip("\ufeff").strip() for c in row]
+
+
+def _are_mailbox_kinds_compatible(existing_kind: str, incoming_kind: str) -> bool:
+    ex = str(existing_kind or "").strip().lower()
+    inc = str(incoming_kind or "").strip().lower()
+    if not ex or not inc or ex == inc:
+        return True
+    if {ex, inc} <= {"cf_temp_email", "cf_temp_email_jwt"}:
+        return True
+    return False
+
+
 class MailMixin:
     def import_maildesk_accounts_records(self, records: list[dict[str, Any]]) -> dict[str, Any]:
         """Fast atomic import of graph-maildesk `accounts.json` records into indexed 0600 vault + mail_accounts."""
@@ -50,9 +277,15 @@ class MailMixin:
             if not isinstance(row, dict):
                 skipped += 1
                 continue
-            email_addr = str(row.get("email") or "").strip().lower()
-            client_id = str(row.get("client") or row.get("client_id") or "").strip().lower()
-            refresh_tok = str(row.get("refreshToken") or row.get("refresh_token") or "").strip()
+            raw_email = row.get("email")
+            raw_client = row.get("client") if "client" in row else row.get("client_id")
+            raw_rt = row.get("refreshToken") if "refreshToken" in row else row.get("refresh_token")
+            if not (isinstance(raw_email, str) and isinstance(raw_client, str) and isinstance(raw_rt, str)):
+                skipped += 1
+                continue
+            email_addr = raw_email.strip().lower()
+            client_id = raw_client.strip().lower()
+            refresh_tok = raw_rt.strip()
             if not _EMAIL_BASIC_RE.match(email_addr) or not client_id or not refresh_tok:
                 skipped += 1
                 continue
@@ -61,7 +294,8 @@ class MailMixin:
                 "client_id": client_id,
                 "refresh_token": refresh_tok,
             }
-            raw_scope = str(row.get("scope") or row.get("oauth_scope") or "").strip()
+            raw_scope_val = row.get("scope") if "scope" in row else row.get("oauth_scope")
+            raw_scope = raw_scope_val.strip() if isinstance(raw_scope_val, str) else ""
             if raw_scope:
                 ms_cred["oauth_scope"] = raw_scope[:400]
             cred_items.append((email_addr, ms_cred))
@@ -91,239 +325,913 @@ class MailMixin:
         self.log_audit("mail_vault", "import_maildesk_json", {"imported": len(db_rows), "skipped": skipped})
         return {"imported": len(db_rows), "skipped": skipped}
 
+    def _normalize_mapped_import_record(
+        self,
+        record: dict[str, str],
+        *,
+        masters: dict[str, Any],
+        default_kind: str,
+        master_default: str,
+        now: float,
+        allow_non_uuid_client: bool,
+        source_headers: set[str] | None = None,
+    ) -> tuple[tuple[str, dict[str, Any]], tuple[str, str, str, str, str, int, float], dict[str, str] | None] | None:
+        email_addr = (record.get("email") or "").strip().lower()
+        if not _EMAIL_BASIC_RE.match(email_addr) or len(email_addr) > 254:
+            return None
+
+        client_id = (record.get("client_id") or "").strip()
+        refresh_tok = (record.get("refresh_token") or "").strip()
+        oauth_scope = (record.get("oauth_scope") or "").strip()
+        pickup_url = (record.get("pickup_url") or "").strip()
+        base_url = (record.get("base_url") or "").strip()
+        jwt_tok = (record.get("jwt") or "").strip()
+        site_pwd = (record.get("site_password") or "").strip()
+        master_email = (record.get("master_email") or "").strip().lower()
+        app_pwd = (record.get("app_password") or "").strip()
+        password = (record.get("password") or "").strip()
+        label = (record.get("label") or "").strip()[:120]
+        kind_hint = (record.get("kind") or "").strip().lower()
+
+        # 1. Microsoft Graph OAuth2
+        if client_id and refresh_tok and (allow_non_uuid_client or _UUID_CLIENT_RE.match(client_id)):
+            ms_cred: dict[str, Any] = {
+                "kind": "microsoft",
+                "client_id": client_id.lower(),
+                "refresh_token": refresh_tok,
+            }
+            if oauth_scope:
+                ms_cred["oauth_scope"] = oauth_scope[:400]
+            return (
+                (email_addr, ms_cred),
+                (email_addr, "hotmail", "microsoft", "", label, 1, now),
+                None,
+            )
+
+        # 2. Cloudflare Temp Email JWT
+        if base_url.lower().startswith("https://") and jwt_tok:
+            try:
+                norm_cf_base = normalize_cf_email_base_url(base_url)
+            except CfTempEmailError:
+                return None
+            cf_cred: dict[str, Any] = {
+                "kind": "cf_temp_email_jwt",
+                "base_url": norm_cf_base,
+                "jwt_enc": self.encrypt_secret(jwt_tok),
+            }
+            if site_pwd:
+                cf_cred["site_password_enc"] = self.encrypt_secret(site_pwd)
+            return (
+                (email_addr, cf_cred),
+                (
+                    email_addr,
+                    "domain",
+                    "cf_temp_email_jwt",
+                    extract_base_url_host(norm_cf_base),
+                    label or "域名邮箱 JWT",
+                    1,
+                    now,
+                ),
+                None,
+            )
+
+        # 3. iCloud Pickup URL
+        table_expects_jwt = bool(source_headers and "jwt" in source_headers)
+        allow_base_as_pickup = (
+            not jwt_tok
+            and not table_expects_jwt
+            and kind_hint not in ("domain", "cf_temp_email", "cf_temp_email_jwt")
+            and default_kind != "domain"
+        )
+        eff_pickup = pickup_url or (base_url if allow_base_as_pickup else "")
+        if eff_pickup.lower().startswith(("http://", "https://")):
+            return (
+                (email_addr, {"kind": "icloud_pickup", "pickup_url": eff_pickup}),
+                (email_addr, "icloud", "icloud_pickup", "", label or "固定取件链接", 1, now),
+                None,
+            )
+
+        # 4. iCloud Alias + Master + App Password
+        if master_email and _EMAIL_BASIC_RE.match(master_email) and app_pwd:
+            return (
+                (email_addr, {"kind": "icloud_imap", "master_email": master_email}),
+                (email_addr, "icloud", "icloud_imap", master_email, label or "iCloud 隐藏邮箱", 1, now),
+                {"email": master_email, "app_password": app_pwd},
+            )
+
+        # 5. iCloud Master + App Password
+        if app_pwd and (not master_email or master_email == email_addr):
+            return (
+                (email_addr, {"kind": "icloud_imap", "master_email": email_addr}),
+                (email_addr, "icloud", "icloud_imap", email_addr, label or "iCloud 邮箱", 1, now),
+                {"email": email_addr, "app_password": app_pwd},
+            )
+
+        # 6. iCloud Alias bound to an existing saved master
+        has_other_creds = any(
+            (password, client_id, refresh_tok, pickup_url, base_url, jwt_tok, site_pwd, app_pwd)
+        )
+        headers_expect_non_alias = bool(
+            source_headers
+            and (
+                (source_headers & (_NON_ALIAS_TABLE_HEADERS - {"app_password"}))
+                or ("app_password" in source_headers and not master_email)
+            )
+        )
+        kind_blocks_alias = kind_hint in ("microsoft", "hotmail", "outlook", "domain", "cf_temp_email")
+        if not has_other_creds and not headers_expect_non_alias and not kind_blocks_alias:
+            chosen_master = master_email or master_default
+            if not chosen_master and len(masters) == 1 and default_kind != "microsoft":
+                chosen_master = next(iter(masters.keys()))
+            if chosen_master and chosen_master in masters:
+                return (
+                    (email_addr, {"kind": "icloud_imap", "master_email": chosen_master}),
+                    (email_addr, "icloud", "icloud_imap", chosen_master, label or "iCloud 隐藏邮箱", 1, now),
+                    None,
+                )
+
+        return None
+
+    def _normalize_positional_import_parts(
+        self,
+        parts: list[str],
+        *,
+        delimiter: str,
+        masters: dict[str, Any],
+        default_kind: str,
+        master_default: str,
+        now: float,
+    ) -> tuple[tuple[str, dict[str, Any]], tuple[str, str, str, str, str, int, float], dict[str, str] | None] | None:
+        if not parts:
+            return None
+        email_addr = parts[0].strip().lower()
+        if not _EMAIL_BASIC_RE.match(email_addr) or len(email_addr) > 254:
+            return None
+
+        # Case A: Microsoft 4-part (email----pwd----client_id----refresh_token)
+        if len(parts) >= 4 and _UUID_CLIENT_RE.match(parts[2]) and parts[3]:
+            if delimiter in (",", "\t") and len(parts) > 4 and any(p for p in parts[4:]):
+                return None
+            client_id = parts[2].lower()
+            refresh_tok = "----".join(parts[3:]).strip() if delimiter == "----" else parts[3].strip()
+            if refresh_tok:
+                return (
+                    (
+                        email_addr,
+                        {
+                            "kind": "microsoft",
+                            "client_id": client_id,
+                            "refresh_token": refresh_tok,
+                        },
+                    ),
+                    (email_addr, "hotmail", "microsoft", "", "", 1, now),
+                    None,
+                )
+
+        # Case B: Microsoft 3-part (email----client_id----refresh_token)
+        if len(parts) == 3 and _UUID_CLIENT_RE.match(parts[1]) and parts[2]:
+            return (
+                (
+                    email_addr,
+                    {
+                        "kind": "microsoft",
+                        "client_id": parts[1].lower(),
+                        "refresh_token": parts[2],
+                    },
+                ),
+                (email_addr, "hotmail", "microsoft", "", "", 1, now),
+                None,
+            )
+
+        # Case C: iCloud Pickup URL (alias----http(s)://.../api/pickup/...)
+        if len(parts) == 2 and parts[1].startswith(("http://", "https://")):
+            return (
+                (
+                    email_addr,
+                    {
+                        "kind": "icloud_pickup",
+                        "pickup_url": parts[1],
+                    },
+                ),
+                (email_addr, "icloud", "icloud_pickup", "", "固定取件链接", 1, now),
+                None,
+            )
+
+        # Case C2: Cloudflare Temp Email Single-Address JWT
+        # Format: email----https://worker-api.example.com----<jwt>[----<site_password>]
+        if len(parts) in (3, 4) and parts[1].lower().startswith("https://") and parts[2]:
+            try:
+                norm_cf_base = normalize_cf_email_base_url(parts[1])
+            except CfTempEmailError:
+                return None
+            cf_cred: dict[str, Any] = {
+                "kind": "cf_temp_email_jwt",
+                "base_url": norm_cf_base,
+                "jwt_enc": self.encrypt_secret(parts[2]),
+            }
+            if len(parts) == 4 and parts[3]:
+                cf_cred["site_password_enc"] = self.encrypt_secret(parts[3])
+            return (
+                (email_addr, cf_cred),
+                (
+                    email_addr,
+                    "domain",
+                    "cf_temp_email_jwt",
+                    extract_base_url_host(norm_cf_base),
+                    "域名邮箱 JWT",
+                    1,
+                    now,
+                ),
+                None,
+            )
+
+        # Case D: iCloud Alias + Master + App Password (alias----master@icloud.com----xxxx-xxxx-xxxx-xxxx)
+        if len(parts) == 3 and _EMAIL_BASIC_RE.match(parts[1].lower()) and parts[2]:
+            m_addr = parts[1].lower()
+            app_pwd = parts[2]
+            if delimiter in (",", "\t") and not (
+                _ICLOUD_APP_PWD_RE.match(app_pwd)
+                or default_kind == "icloud"
+                or m_addr.endswith(_ICLOUD_DOMAINS)
+            ):
+                return None
+            return (
+                (email_addr, {"kind": "icloud_imap", "master_email": m_addr}),
+                (email_addr, "icloud", "icloud_imap", m_addr, "iCloud 隐藏邮箱", 1, now),
+                {"email": m_addr, "app_password": app_pwd},
+            )
+
+        # Case E: iCloud Master + App Password (master@icloud.com----xxxx-xxxx-xxxx-xxxx)
+        if len(parts) == 2 and parts[1] and not _UUID_CLIENT_RE.match(parts[1]):
+            app_pwd = parts[1]
+            is_strict_app_pwd = bool(_ICLOUD_APP_PWD_RE.match(app_pwd))
+            if delimiter in (",", "\t"):
+                allow_two_col_icloud = is_strict_app_pwd or (
+                    default_kind == "icloud"
+                    and not email_addr.endswith(_NON_ICLOUD_DOMAINS)
+                    and len(app_pwd) >= 8
+                    and " " not in app_pwd
+                )
+                if not allow_two_col_icloud:
+                    return None
+            elif email_addr.endswith(_NON_ICLOUD_DOMAINS) and not is_strict_app_pwd and default_kind != "icloud":
+                return None
+            return (
+                (email_addr, {"kind": "icloud_imap", "master_email": email_addr}),
+                (email_addr, "icloud", "icloud_imap", email_addr, "iCloud 邮箱", 1, now),
+                {"email": email_addr, "app_password": app_pwd},
+            )
+
+        # Case F: Single email address (bind to selected iCloud master if available)
+        if len(parts) == 1:
+            chosen_master = master_default
+            if not chosen_master and len(masters) == 1:
+                chosen_master = next(iter(masters.keys()))
+            if chosen_master and chosen_master in masters:
+                return (
+                    (email_addr, {"kind": "icloud_imap", "master_email": chosen_master}),
+                    (email_addr, "icloud", "icloud_imap", chosen_master, "iCloud 隐藏邮箱", 1, now),
+                    None,
+                )
+            if default_kind == "icloud":
+                return None
+
+        return None
+
+    def _load_existing_mailbox_kinds_locked(self) -> dict[str, str]:
+        with self._connect() as conn:
+            rows = conn.execute("SELECT email, kind FROM mail_accounts").fetchall()
+        return {
+            str(r["email"] or "").strip().lower(): str(r["kind"] or "").strip().lower()
+            for r in rows
+            if str(r["email"] or "").strip()
+        }
+
+    def _parse_single_import_payload(
+        self,
+        raw_text: str,
+        *,
+        filename: str,
+        masters: dict[str, Any],
+        existing_kinds: dict[str, str],
+        default_kind: str,
+        master_default: str,
+        now: float,
+        allow_kind_overwrite: bool = False,
+    ) -> dict[str, Any]:
+        cleaned_raw = (raw_text or "").lstrip("\ufeff")
+        stripped = cleaned_raw.strip()
+        ext = filename.rsplit(".", 1)[-1].lower() if "." in filename else ""
+        cred_items: list[tuple[str, dict[str, Any]]] = []
+        db_rows: list[tuple[str, str, str, str, str, int, float]] = []
+        invalid_lines: list[int] = []
+        conflicts: list[dict[str, Any]] = []
+        staged_masters: dict[str, dict[str, Any]] = {
+            k: dict(v) for k, v in masters.items() if isinstance(v, dict)
+        }
+        staged_kinds = dict(existing_kinds)
+        masters_dirty = False
+
+        def _accept_record(
+            norm: tuple[tuple[str, dict[str, Any]], tuple[str, str, str, str, str, int, float], dict[str, str] | None] | None,
+            line_num: int,
+        ) -> None:
+            nonlocal masters_dirty
+            if norm is None:
+                invalid_lines.append(line_num)
+                return
+            cred_item, db_row, master_upd = norm
+            email_addr = db_row[0]
+            incoming_kind = db_row[2]
+            existing_kind = staged_kinds.get(email_addr, "")
+            if (
+                not allow_kind_overwrite
+                and existing_kind
+                and not _are_mailbox_kinds_compatible(existing_kind, incoming_kind)
+            ):
+                invalid_lines.append(line_num)
+                conflicts.append(
+                    {
+                        "email": email_addr,
+                        "existing_kind": existing_kind,
+                        "incoming_kind": incoming_kind,
+                        "line": line_num,
+                        **({"filename": filename} if filename else {}),
+                    }
+                )
+                return
+            if master_upd is not None:
+                m_addr = master_upd["email"]
+                staged_masters[m_addr] = {
+                    "email": m_addr,
+                    "app_password": master_upd["app_password"],
+                    "imap_host": staged_masters.get(m_addr, {}).get("imap_host", "imap.mail.me.com"),
+                    "imap_port": int(staged_masters.get(m_addr, {}).get("imap_port", 993)),
+                    "updated_at": now,
+                }
+                masters_dirty = True
+            staged_kinds[email_addr] = incoming_kind
+            cred_items.append(cred_item)
+            db_rows.append(db_row)
+
+        def _fail_file(fmt_name: str, err_msg: str, err_lines: list[int] | None = None, inv_cnt: int | None = None) -> dict[str, Any]:
+            lines_out = list(err_lines or [])
+            cnt_out = inv_cnt if inv_cnt is not None else max(1, len(lines_out))
+            return {
+                "filename": filename,
+                "format": fmt_name,
+                "cred_items": [],
+                "db_rows": [],
+                "staged_masters": None,
+                "masters_dirty": False,
+                "imported": 0,
+                "invalid_lines": lines_out,
+                "invalid_count": cnt_out,
+                "conflicts": [],
+                "error": err_msg,
+            }
+
+        if not stripped:
+            fmt = ext if ext in ("json", "csv", "tsv") else "text"
+            return {
+                "filename": filename,
+                "format": fmt,
+                "cred_items": [],
+                "db_rows": [],
+                "staged_masters": None,
+                "masters_dirty": False,
+                "imported": 0,
+                "invalid_lines": [],
+                "invalid_count": 0,
+                "conflicts": [],
+                "error": "文件内容为空" if filename else "",
+            }
+
+        # 1. JSON format (.json file or text starting with '[' / '{')
+        if ext == "json" or stripped.startswith("[") or stripped.startswith("{"):
+            try:
+                parsed = json.loads(stripped, object_pairs_hook=_json_pairs_capture_duplicates)
+            except Exception as exc:
+                msg = getattr(exc, "msg", str(exc))
+                lineno = getattr(exc, "lineno", None)
+                err_text = f"JSON 解析失败: {msg}" + (f" (第 {lineno} 行)" if lineno else "")
+                return _fail_file("json", err_text, [int(lineno)] if lineno else [], 1)
+
+            records: list[Any] | None = None
+            if isinstance(parsed, list):
+                records = parsed
+            elif isinstance(parsed, dict):
+                has_container = isinstance(parsed.get("accounts"), list) or isinstance(parsed.get("items"), list)
+                if has_container:
+                    if _JSON_DUP_KEYS_SENTINEL in parsed:
+                        dups = ", ".join(parsed[_JSON_DUP_KEYS_SENTINEL])
+                        return _fail_file("json", f"JSON 根节点存在重复键（{dups}）", [1], 1)
+                    records = parsed["accounts"] if isinstance(parsed.get("accounts"), list) else parsed["items"]
+                elif any(
+                    isinstance(k, str) and _canonical_import_header(k) == "email"
+                    for k in parsed.keys()
+                ):
+                    records = [parsed]
+
+            if records is None:
+                return _fail_file("json", "JSON 结构不支持：需为账号数组或包含 accounts/items 数组的对象", [], 1)
+            if not records:
+                return _fail_file("json", "JSON 数组中没有账号记录", [], 0)
+
+            for idx, item in enumerate(records, start=1):
+                if not isinstance(item, dict) or _JSON_DUP_KEYS_SENTINEL in item:
+                    invalid_lines.append(idx)
+                    continue
+                mapped: dict[str, str] = {}
+                present_headers: set[str] = set()
+                item_invalid = False
+                for raw_k, raw_v in item.items():
+                    if not isinstance(raw_k, str):
+                        continue
+                    canon = _canonical_import_header(raw_k)
+                    if not canon:
+                        continue
+                    # Reject duplicate canonical aliases within the same JSON object (matches CSV).
+                    if canon in present_headers:
+                        item_invalid = True
+                        break
+                    # Preserve field presence even when the value is None or empty string so
+                    # JSON and CSV/TSV share identical account-type rules (R5 P2-02).
+                    present_headers.add(canon)
+                    if raw_v is None:
+                        continue
+                    # Strictly require string type for recognized credential/account fields;
+                    # booleans (false/true), numbers (0), arrays, and objects are invalid (R6 P2).
+                    if not isinstance(raw_v, str):
+                        item_invalid = True
+                        break
+                    val_str = raw_v.strip()
+                    if not val_str:
+                        continue
+                    if len(val_str) > _MAX_CSV_FIELD_CHARS:
+                        item_invalid = True
+                        break
+                    mapped[canon] = val_str
+                if item_invalid:
+                    invalid_lines.append(idx)
+                    continue
+                norm = self._normalize_mapped_import_record(
+                    mapped,
+                    masters=staged_masters,
+                    default_kind=default_kind,
+                    master_default=master_default,
+                    now=now,
+                    allow_non_uuid_client=True,
+                    source_headers=present_headers,
+                )
+                _accept_record(norm, idx)
+
+            return {
+                "filename": filename,
+                "format": "json",
+                "cred_items": cred_items,
+                "db_rows": db_rows,
+                "staged_masters": staged_masters if masters_dirty else None,
+                "masters_dirty": masters_dirty,
+                "imported": len(db_rows),
+                "invalid_lines": invalid_lines,
+                "invalid_count": len(invalid_lines),
+                "conflicts": conflicts,
+                "error": "",
+            }
+
+        # 2. Detect CSV / TSV (explicit extension or recognized/ambiguous CSV/TSV header)
+        first_non_empty = ""
+        first_non_empty_line_num = 1
+        for ln_idx, raw_ln in enumerate(cleaned_raw.splitlines(), start=1):
+            s = raw_ln.strip()
+            if s and not s.startswith("#"):
+                first_non_empty = raw_ln
+                first_non_empty_line_num = ln_idx
+                break
+
+        table_delimiter: str | None = None
+        table_fmt = "text"
+        if ext == "tsv" and ("----" not in first_non_empty or "\t" in first_non_empty):
+            table_delimiter = "\t"
+            table_fmt = "tsv"
+        elif ext == "csv" and ("----" not in first_non_empty or "," in first_non_empty):
+            table_delimiter = ","
+            table_fmt = "csv"
+        elif first_non_empty and "----" not in first_non_empty:
+            for cand_delim, cand_fmt in (("\t", "tsv"), (",", "csv")):
+                if cand_delim not in first_non_empty:
+                    continue
+                try:
+                    probe = _parse_strict_csv_line(
+                        first_non_empty,
+                        cand_delim,
+                        first_non_empty_line_num,
+                        fmt_label=cand_fmt.upper(),
+                    )
+                except _CsvRowParseError:
+                    continue
+                hdr_state, _ = _classify_csv_header(probe)
+                if hdr_state in ("valid_header", "duplicate_header") or (
+                    hdr_state == "ambiguous_header"
+                    and any(_canonical_import_header(c) == "email" for c in probe)
+                ):
+                    table_delimiter = cand_delim
+                    table_fmt = cand_fmt
+                    break
+
+        if table_delimiter is not None:
+            header_map: list[str] | None = None
+            header_set: set[str] = set()
+            seen_first_row = False
+            fmt_label = table_fmt.upper()
+
+            try:
+                for line_num, raw_line in enumerate(cleaned_raw.splitlines(), start=1):
+                    if not raw_line.strip():
+                        continue
+                    stripped_ln = raw_line.lstrip("\ufeff").strip()
+                    if stripped_ln.startswith("#") and not seen_first_row:
+                        continue
+
+                    cleaned_cells = _parse_strict_csv_line(
+                        raw_line,
+                        table_delimiter,
+                        line_num,
+                        fmt_label=fmt_label,
+                    )
+                    if not any(cleaned_cells):
+                        continue
+                    if cleaned_cells[0].startswith("#") and len(cleaned_cells) == 1:
+                        continue
+
+                    if not seen_first_row:
+                        seen_first_row = True
+                        hdr_state, detected = _classify_csv_header(cleaned_cells)
+                        if hdr_state == "valid_header" and detected is not None:
+                            header_map = detected
+                            header_set = {h for h in detected if h}
+                            continue
+                        if hdr_state == "duplicate_header":
+                            dup_list = ", ".join(detected or [])
+                            return _fail_file(
+                                table_fmt,
+                                f"{fmt_label} 表头存在重复规范字段（{dup_list}），请去重后重试",
+                                [line_num],
+                                1,
+                            )
+                        if hdr_state == "ambiguous_header":
+                            preview_cols = ", ".join(c for c in cleaned_cells[:6] if c)
+                            return _fail_file(
+                                table_fmt,
+                                (
+                                    f"无法识别的 {fmt_label} 表头或缺少有效凭据列（{preview_cols}）；"
+                                    "表头需包含 email 及受支持的凭据列（如 client_id+refresh_token、pickup_url、base_url+jwt 或 app_password）"
+                                ),
+                                [line_num],
+                                1,
+                            )
+
+                    if header_map is not None:
+                        # Reject rows with extra non-empty columns past header length (R5 P2-01).
+                        if len(cleaned_cells) > len(header_map) and any(
+                            c for c in cleaned_cells[len(header_map) :]
+                        ):
+                            invalid_lines.append(line_num)
+                            continue
+                        mapped_row: dict[str, str] = {}
+                        row_conflict = False
+                        for col_idx, cell_val in enumerate(cleaned_cells):
+                            if col_idx >= len(header_map):
+                                break
+                            canon = header_map[col_idx]
+                            if not canon or not cell_val:
+                                continue
+                            prev_val = mapped_row.get(canon)
+                            if prev_val and prev_val != cell_val:
+                                row_conflict = True
+                                break
+                            mapped_row[canon] = cell_val
+                        if row_conflict:
+                            invalid_lines.append(line_num)
+                            continue
+                        norm = self._normalize_mapped_import_record(
+                            mapped_row,
+                            masters=staged_masters,
+                            default_kind=default_kind,
+                            master_default=master_default,
+                            now=now,
+                            allow_non_uuid_client=True,
+                            source_headers=header_set,
+                        )
+                    else:
+                        norm = self._normalize_positional_import_parts(
+                            cleaned_cells,
+                            delimiter=table_delimiter,
+                            masters=staged_masters,
+                            default_kind=default_kind,
+                            master_default=master_default,
+                            now=now,
+                        )
+
+                    _accept_record(norm, line_num)
+            except _CsvRowParseError as exc:
+                # Discard all staged partial rows/masters from this malformed file so sibling valid files remain isolated.
+                return _fail_file(table_fmt, exc.message, [exc.line_num], 1)
+
+            return {
+                "filename": filename,
+                "format": table_fmt,
+                "cred_items": cred_items,
+                "db_rows": db_rows,
+                "staged_masters": staged_masters if masters_dirty else None,
+                "masters_dirty": masters_dirty,
+                "imported": len(db_rows),
+                "invalid_lines": invalid_lines,
+                "invalid_count": len(invalid_lines),
+                "conflicts": conflicts,
+                "error": "",
+            }
+
+        # 3. Delimited text (`----`, or headerless tab/comma lines in plain text)
+        for idx, raw_line in enumerate(cleaned_raw.splitlines(), start=1):
+            line = raw_line.strip()
+            if not line or line.startswith("#"):
+                continue
+
+            if "----" in line:
+                parts = [p.strip() for p in line.split("----")]
+                delim = "----"
+                if any(len(p) > _MAX_CSV_FIELD_CHARS for p in parts):
+                    invalid_lines.append(idx)
+                    continue
+            elif "\t" in line:
+                try:
+                    parts = _parse_strict_csv_line(raw_line, "\t", idx, fmt_label="TSV")
+                except _CsvRowParseError:
+                    invalid_lines.append(idx)
+                    continue
+                delim = "\t"
+            elif "," in line:
+                try:
+                    parts = _parse_strict_csv_line(raw_line, ",", idx, fmt_label="CSV")
+                except _CsvRowParseError:
+                    invalid_lines.append(idx)
+                    continue
+                delim = ","
+            else:
+                if len(line) > _MAX_CSV_FIELD_CHARS:
+                    invalid_lines.append(idx)
+                    continue
+                parts = [line]
+                delim = ""
+
+            norm = self._normalize_positional_import_parts(
+                parts,
+                delimiter=delim,
+                masters=staged_masters,
+                default_kind=default_kind,
+                master_default=master_default,
+                now=now,
+            )
+            _accept_record(norm, idx)
+
+        return {
+            "filename": filename,
+            "format": "text",
+            "cred_items": cred_items,
+            "db_rows": db_rows,
+            "staged_masters": staged_masters if masters_dirty else None,
+            "masters_dirty": masters_dirty,
+            "imported": len(db_rows),
+            "invalid_lines": invalid_lines,
+            "invalid_count": len(invalid_lines),
+            "conflicts": conflicts,
+            "error": "",
+        }
+
+    def _commit_mail_import_locked(
+        self,
+        *,
+        secrets: dict[str, Any],
+        masters_dirty: bool,
+        cred_items: list[tuple[str, dict[str, Any]]],
+        db_rows: list[tuple[str, str, str, str, str, int, float]],
+    ) -> None:
+        if masters_dirty:
+            self._write_secrets(secrets)
+        if cred_items:
+            self.upsert_mailbox_credentials(cred_items)
+        if db_rows:
+            with self._connect() as conn:
+                conn.executemany(
+                    """
+                    INSERT INTO mail_accounts (
+                        email, source, kind, master_email, label, status, last_error, has_token, synced_at
+                    )
+                    VALUES (?, ?, ?, ?, ?, 'ready', '', ?, ?)
+                    ON CONFLICT(email) DO UPDATE SET
+                        source=excluded.source,
+                        kind=excluded.kind,
+                        master_email=excluded.master_email,
+                        label=CASE WHEN excluded.label != '' THEN excluded.label ELSE mail_accounts.label END,
+                        status='ready',
+                        last_error='',
+                        has_token=excluded.has_token,
+                        synced_at=excluded.synced_at
+                    """,
+                    db_rows,
+                )
+
     def import_mailboxes_bulk(
         self,
         raw_text: str,
         *,
         default_kind: str = "auto",
         icloud_master_email: str = "",
+        allow_kind_overwrite: bool = False,
     ) -> dict[str, Any]:
-        """Import Microsoft Graph OAuth2 records and iCloud Hide-My-Email / IMAP / Pickup mailboxes:
-        - Maildesk JSON array: `[{"email", "client", "refreshToken"}, ...]`
-        - Microsoft 4-part: `email----password----client_id----refresh_token`
-        - Microsoft 3-part: `email----client_id----refresh_token`
+        """Import Microsoft Graph OAuth2, Cloudflare Temp Email JWT, and iCloud mailboxes from text, JSON, CSV, or TSV:
+        - Maildesk JSON array / object (`[{"email", "client", "refreshToken"}, ...]` or `{"accounts": [...]}`)
+        - CSV / TSV with headers (`email,password,client_id,refresh_token`, `email,pickup_url`, `email,base_url,jwt[,site_password]`, `email,master_email,app_password`, etc.) or headerless positional columns
+        - Microsoft 4-part / 3-part: `email----[password----]client_id----refresh_token`
         - iCloud Pickup URL: `alias@icloud.com----https://.../api/pickup/<64hex>`
+        - Domain Temp Email JWT: `email----https://worker.example.com----<jwt>[----<site_password>]`
         - iCloud Standalone IMAP: `alias@icloud.com----master@icloud.com----app_password` or `master@icloud.com----app_password`
         - iCloud Alias bound to saved master: `alias@icloud.com` (with `icloud_master_email` selected)
         """
-        stripped = (raw_text or "").strip()
-        if stripped.startswith("["):
-            try:
-                parsed = json.loads(stripped)
-                if isinstance(parsed, list):
-                    res = self.import_maildesk_accounts_records(parsed)
-                    return {"imported": res["imported"], "invalid_lines": []}
-            except Exception:
-                pass
-
-        added_or_updated = 0
-        invalid_lines: list[int] = []
         now = time.time()
         master_default = icloud_master_email.strip().lower()
 
         with self._lock:
             secrets = self._read_secrets()
             masters = secrets["icloud_masters"]
+            existing_kinds = self._load_existing_mailbox_kinds_locked()
+            parsed = self._parse_single_import_payload(
+                raw_text or "",
+                filename="",
+                masters=masters,
+                existing_kinds=existing_kinds,
+                default_kind=default_kind,
+                master_default=master_default,
+                now=now,
+                allow_kind_overwrite=allow_kind_overwrite,
+            )
             masters_dirty = False
-            cred_items: list[tuple[str, dict[str, Any]]] = []
-            db_rows: list[tuple[str, str, str, str, str, int, float]] = []
+            if not parsed["error"] and parsed["masters_dirty"] and parsed.get("staged_masters") is not None:
+                secrets["icloud_masters"] = parsed["staged_masters"]
+                masters_dirty = True
+            self._commit_mail_import_locked(
+                secrets=secrets,
+                masters_dirty=masters_dirty,
+                cred_items=parsed["cred_items"],
+                db_rows=parsed["db_rows"],
+            )
 
-            for idx, raw_line in enumerate((raw_text or "").splitlines(), start=1):
-                line = raw_line.strip()
-                if not line or line.startswith("#"):
-                    continue
+        imported = int(parsed["imported"])
+        invalid_lines: list[int] = list(parsed["invalid_lines"])
+        invalid_count = int(parsed["invalid_count"])
+        conflicts: list[dict[str, Any]] = list(parsed.get("conflicts") or [])
+        file_error = str(parsed["error"] or "")
+        fmt = str(parsed["format"] or "text")
 
-                parts = [p.strip() for p in line.split("----")] if "----" in line else [line]
-                email_addr = parts[0].lower()
-                if not _EMAIL_BASIC_RE.match(email_addr) or len(email_addr) > 254:
-                    invalid_lines.append(idx)
-                    continue
+        self.log_audit(
+            "mail_vault",
+            "import",
+            {
+                "count": imported,
+                "invalid": invalid_count,
+                "conflicts": len(conflicts),
+                "format": fmt,
+            },
+        )
+        return {
+            "imported": imported,
+            "invalid_lines": invalid_lines[:30],
+            "invalid_count": invalid_count,
+            "conflicts": conflicts[:30],
+            "conflict_count": len(conflicts),
+            "format": fmt,
+            "error": file_error,
+        }
 
-                # Case A: Microsoft 4-part (email----pwd----client_id----refresh_token)
-                if len(parts) >= 4 and _UUID_CLIENT_RE.match(parts[2]) and parts[3]:
-                    client_id = parts[2].lower()
-                    refresh_tok = "----".join(parts[3:]).strip()
-                    cred_items.append(
-                        (
-                            email_addr,
-                            {
-                                "kind": "microsoft",
-                                "client_id": client_id,
-                                "refresh_token": refresh_tok,
-                            },
-                        )
-                    )
-                    db_rows.append((email_addr, "hotmail", "microsoft", "", "", 1, now))
-                    added_or_updated += 1
-                    continue
+    def import_mailboxes_files(
+        self,
+        files: list[dict[str, str]],
+        *,
+        default_kind: str = "auto",
+        icloud_master_email: str = "",
+        allow_kind_overwrite: bool = False,
+    ) -> dict[str, Any]:
+        """Parse and import multiple mailbox files independently, normalizing all supported formats."""
+        if not files:
+            raise ValueError("导入文件列表不能为空")
+        if len(files) > _MAX_MAIL_IMPORT_FILES:
+            raise ValueError(f"单次最多导入 {_MAX_MAIL_IMPORT_FILES} 个文件")
+        total_bytes = sum(len((item.get("content") or "").encode("utf-8")) for item in files)
+        if total_bytes > _MAX_MAIL_IMPORT_TOTAL_BYTES:
+            raise ValueError("单次导入文件总大小超过 30 MB 上限")
 
-                # Case B: Microsoft 3-part (email----client_id----refresh_token)
-                if len(parts) == 3 and _UUID_CLIENT_RE.match(parts[1]) and parts[2]:
-                    cred_items.append(
-                        (
-                            email_addr,
-                            {
-                                "kind": "microsoft",
-                                "client_id": parts[1].lower(),
-                                "refresh_token": parts[2],
-                            },
-                        )
-                    )
-                    db_rows.append((email_addr, "hotmail", "microsoft", "", "", 1, now))
-                    added_or_updated += 1
-                    continue
+        now = time.time()
+        master_default = icloud_master_email.strip().lower()
+        all_creds: list[tuple[str, dict[str, Any]]] = []
+        all_rows: list[tuple[str, str, str, str, str, int, float]] = []
+        file_results: list[dict[str, Any]] = []
+        failed_files: list[str] = []
+        combined_invalid_lines: list[str | int] = []
+        all_conflicts: list[dict[str, Any]] = []
+        total_imported = 0
+        total_invalid = 0
+        any_masters_dirty = False
 
-                # Case C: iCloud Pickup URL (alias----http(s)://.../api/pickup/...)
-                if len(parts) == 2 and parts[1].startswith(("http://", "https://")):
-                    cred_items.append(
-                        (
-                            email_addr,
-                            {
-                                "kind": "icloud_pickup",
-                                "pickup_url": parts[1],
-                            },
-                        )
-                    )
-                    db_rows.append((email_addr, "icloud", "icloud_pickup", "", "固定取件链接", 1, now))
-                    added_or_updated += 1
-                    continue
+        with self._lock:
+            secrets = self._read_secrets()
+            masters = secrets["icloud_masters"]
+            existing_kinds = self._load_existing_mailbox_kinds_locked()
 
-                # Case C2: Cloudflare Temp Email Single-Address JWT
-                # Format: email----https://worker-api.example.com----<jwt>[----<site_password>]
-                if (
-                    len(parts) in (3, 4)
-                    and parts[1].lower().startswith("https://")
-                    and parts[2]
-                ):
-                    try:
-                        norm_cf_base = normalize_cf_email_base_url(parts[1])
-                    except CfTempEmailError:
-                        invalid_lines.append(idx)
-                        continue
-                    cf_cred: dict[str, Any] = {
-                        "kind": "cf_temp_email_jwt",
-                        "base_url": norm_cf_base,
-                        "jwt_enc": self.encrypt_secret(parts[2]),
+            for idx, item in enumerate(files, start=1):
+                fname = str(item.get("filename") or f"file_{idx}.txt").strip() or f"file_{idx}.txt"
+                content = str(item.get("content") or "")
+                parsed = self._parse_single_import_payload(
+                    content,
+                    filename=fname,
+                    masters=masters,
+                    existing_kinds=existing_kinds,
+                    default_kind=default_kind,
+                    master_default=master_default,
+                    now=now,
+                    allow_kind_overwrite=allow_kind_overwrite,
+                )
+                f_error = str(parsed["error"] or "")
+                if not f_error:
+                    all_creds.extend(parsed["cred_items"])
+                    all_rows.extend(parsed["db_rows"])
+                    for row in parsed["db_rows"]:
+                        existing_kinds[row[0]] = row[2]
+                    if parsed["masters_dirty"] and parsed.get("staged_masters") is not None:
+                        masters = parsed["staged_masters"]
+                        secrets["icloud_masters"] = masters
+                        any_masters_dirty = True
+
+                f_imported = int(parsed["imported"]) if not f_error else 0
+                f_invalid_lines: list[int] = list(parsed["invalid_lines"])
+                f_invalid_count = int(parsed["invalid_count"])
+                f_conflicts: list[dict[str, Any]] = list(parsed.get("conflicts") or [])
+                total_imported += f_imported
+                total_invalid += f_invalid_count
+                all_conflicts.extend(f_conflicts)
+                if f_error:
+                    failed_files.append(fname)
+
+                file_results.append(
+                    {
+                        "filename": fname,
+                        "format": str(parsed["format"] or "text"),
+                        "imported": f_imported,
+                        "invalid_count": f_invalid_count,
+                        "invalid_lines": f_invalid_lines[:20],
+                        "conflicts": f_conflicts[:20],
+                        "conflict_count": len(f_conflicts),
+                        "error": f_error,
                     }
-                    if len(parts) == 4 and parts[3]:
-                        cf_cred["site_password_enc"] = self.encrypt_secret(parts[3])
-                    cred_items.append((email_addr, cf_cred))
-                    db_rows.append(
-                        (
-                            email_addr,
-                            "domain",
-                            "cf_temp_email_jwt",
-                            extract_base_url_host(norm_cf_base),
-                            "域名邮箱 JWT",
-                            1,
-                            now,
-                        )
-                    )
-                    added_or_updated += 1
-                    continue
+                )
+                if len(files) == 1 and not f_error:
+                    combined_invalid_lines.extend(f_invalid_lines[:30])
+                else:
+                    for ln in f_invalid_lines:
+                        if len(combined_invalid_lines) >= 30:
+                            break
+                        combined_invalid_lines.append(f"{fname}:{ln}")
+                    if f_error and not f_invalid_lines and len(combined_invalid_lines) < 30:
+                        combined_invalid_lines.append(f"{fname}:error")
 
-                # Case D: iCloud Alias + Master + App Password (alias----master@icloud.com----xxxx-xxxx-xxxx-xxxx)
-                if len(parts) == 3 and _EMAIL_BASIC_RE.match(parts[1].lower()) and parts[2]:
-                    m_addr = parts[1].lower()
-                    app_pwd = parts[2]
-                    masters[m_addr] = {
-                        "email": m_addr,
-                        "app_password": app_pwd,
-                        "imap_host": masters.get(m_addr, {}).get("imap_host", "imap.mail.me.com"),
-                        "imap_port": int(masters.get(m_addr, {}).get("imap_port", 993)),
-                        "updated_at": now,
-                    }
-                    masters_dirty = True
-                    cred_items.append(
-                        (
-                            email_addr,
-                            {
-                                "kind": "icloud_imap",
-                                "master_email": m_addr,
-                            },
-                        )
-                    )
-                    db_rows.append((email_addr, "icloud", "icloud_imap", m_addr, "iCloud 隐藏邮箱", 1, now))
-                    added_or_updated += 1
-                    continue
+            self._commit_mail_import_locked(
+                secrets=secrets,
+                masters_dirty=any_masters_dirty,
+                cred_items=all_creds,
+                db_rows=all_rows,
+            )
 
-                # Case E: iCloud Master + App Password (master@icloud.com----xxxx-xxxx-xxxx-xxxx)
-                if len(parts) == 2 and parts[1] and not _UUID_CLIENT_RE.match(parts[1]):
-                    app_pwd = parts[1]
-                    masters[email_addr] = {
-                        "email": email_addr,
-                        "app_password": app_pwd,
-                        "imap_host": masters.get(email_addr, {}).get("imap_host", "imap.mail.me.com"),
-                        "imap_port": int(masters.get(email_addr, {}).get("imap_port", 993)),
-                        "updated_at": now,
-                    }
-                    masters_dirty = True
-                    cred_items.append(
-                        (
-                            email_addr,
-                            {
-                                "kind": "icloud_imap",
-                                "master_email": email_addr,
-                            },
-                        )
-                    )
-                    db_rows.append((email_addr, "icloud", "icloud_imap", email_addr, "iCloud 邮箱", 1, now))
-                    added_or_updated += 1
-                    continue
-
-                # Case F: Single email address (bind to selected iCloud master if available)
-                if len(parts) == 1:
-                    chosen_master = master_default
-                    if not chosen_master and len(masters) == 1:
-                        chosen_master = next(iter(masters.keys()))
-                    if chosen_master and chosen_master in masters:
-                        cred_items.append(
-                            (
-                                email_addr,
-                                {
-                                    "kind": "icloud_imap",
-                                    "master_email": chosen_master,
-                                },
-                            )
-                        )
-                        db_rows.append(
-                            (email_addr, "icloud", "icloud_imap", chosen_master, "iCloud 隐藏邮箱", 1, now)
-                        )
-                        added_or_updated += 1
-                        continue
-                    if default_kind == "icloud":
-                        invalid_lines.append(idx)
-                        continue
-
-                invalid_lines.append(idx)
-
-            if masters_dirty:
-                self._write_secrets(secrets)
-            if cred_items:
-                self.upsert_mailbox_credentials(cred_items)
-            if db_rows:
-                with self._connect() as conn:
-                    conn.executemany(
-                        """
-                        INSERT INTO mail_accounts (
-                            email, source, kind, master_email, label, status, last_error, has_token, synced_at
-                        )
-                        VALUES (?, ?, ?, ?, ?, 'ready', '', ?, ?)
-                        ON CONFLICT(email) DO UPDATE SET
-                            source=excluded.source,
-                            kind=excluded.kind,
-                            master_email=excluded.master_email,
-                            label=CASE WHEN excluded.label != '' THEN excluded.label ELSE mail_accounts.label END,
-                            status='ready',
-                            last_error='',
-                            has_token=excluded.has_token,
-                            synced_at=excluded.synced_at
-                        """,
-                        db_rows,
-                    )
-
-        self.log_audit("mail_vault", "import", {"count": added_or_updated, "invalid": len(invalid_lines)})
-        return {"imported": added_or_updated, "invalid_lines": invalid_lines[:30]}
+        self.log_audit(
+            "mail_vault",
+            "import",
+            {
+                "count": total_imported,
+                "invalid": total_invalid,
+                "conflicts": len(all_conflicts),
+                "files": len(file_results),
+                "failed_files": len(failed_files),
+            },
+        )
+        return {
+            "imported": total_imported,
+            "invalid_lines": combined_invalid_lines[:30],
+            "invalid_count": total_invalid,
+            "conflicts": all_conflicts[:30],
+            "conflict_count": len(all_conflicts),
+            "file_results": file_results,
+            "failed_files": failed_files,
+        }
 
     def get_mailbox_credential(self, email: str) -> tuple[dict[str, Any] | None, dict[str, Any]]:
         addr = email.strip().lower()
