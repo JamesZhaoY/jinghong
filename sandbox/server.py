@@ -10,10 +10,13 @@ import os
 import signal
 import socket
 import sys
+import threading
 import time
+import uuid
+from collections import OrderedDict
 from contextlib import asynccontextmanager
 from pathlib import Path
-from typing import Any, Literal
+from typing import Any, Callable, Literal
 
 from fastapi import Depends, FastAPI, Header, HTTPException, Request, Response, WebSocket
 from fastapi.responses import StreamingResponse
@@ -367,6 +370,7 @@ def _cleanup_stale_artifacts_detailed_sync(
     now: float | None = None,
     target_scopes: set[str] | None = None,
     expected_mtimes: dict[str, float] | None = None,
+    cancel_check: Callable[[], bool] | None = None,
 ) -> dict[str, Any]:
     """Run fail-closed stale artifact reclamation protecting caller + live sandbox active runs."""
     if max_age_sec <= 0:
@@ -376,6 +380,7 @@ def _cleanup_stale_artifacts_detailed_sync(
             "skipped_scopes": [],
             "protected_count": 0,
             "deferred": False,
+            "cancelled": False,
         }
     caller_scopes: set[str] = set()
     for raw_rid in active_run_ids or ():
@@ -394,6 +399,7 @@ def _cleanup_stale_artifacts_detailed_sync(
             "skipped_scopes": sorted(target_scopes) if target_scopes else [],
             "protected_count": len(caller_scopes | initial_sb_rids),
             "deferred": True,
+            "cancelled": False,
         }
 
     def _is_active_scope(scope_name: str) -> bool:
@@ -418,6 +424,7 @@ def _cleanup_stale_artifacts_detailed_sync(
         now=now,
         target_scopes=target_scopes,
         expected_mtimes=expected_mtimes,
+        cancel_check=cancel_check,
     )
     return {
         "removed": int(detail["removed"]),
@@ -425,6 +432,7 @@ def _cleanup_stale_artifacts_detailed_sync(
         "skipped_scopes": list(detail["skipped_scopes"]),
         "protected_count": len(combined_rids),
         "deferred": False,
+        "cancelled": bool(detail.get("cancelled", False)),
     }
 
 
@@ -2007,9 +2015,46 @@ async def fs_stale_artifacts_preview(req: StaleArtifactsPreviewRequest) -> dict[
     }
 
 
+_STALE_CLEANUP_OPS_MAX = 128
+_stale_cleanup_ops_lock = threading.Lock()
+_stale_cleanup_ops: OrderedDict[str, dict[str, Any]] = OrderedDict()
+
+
+def _prune_stale_cleanup_ops_locked() -> None:
+    while len(_stale_cleanup_ops) > _STALE_CLEANUP_OPS_MAX:
+        evicted = False
+        for k, rec in list(_stale_cleanup_ops.items()):
+            if rec.get("status") != "running":
+                _stale_cleanup_ops.pop(k, None)
+                evicted = True
+                break
+        if not evicted:
+            break
+
+
+def _format_stale_cleanup_op(op: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "found": True,
+        "protocol": "two_phase_v1",
+        "operation_id": str(op["operation_id"]),
+        "status": str(op["status"]),
+        "cancel_requested": bool(op["cancel_event"].is_set()),
+        "dry_run": False,
+        "removed": int(op["removed"]),
+        "removed_scopes": list(op["removed_scopes"]),
+        "skipped_scopes": list(op["skipped_scopes"]),
+        "protected_count": int(op["protected_count"]),
+        "deferred_unscoped_activity": bool(op["deferred_unscoped_activity"]),
+        "max_age_sec": float(op["max_age_sec"]),
+        "started_at": float(op["started_at"]),
+        "finished_at": op.get("finished_at"),
+        "error": str(op.get("error") or ""),
+    }
+
+
 @app.post("/fs/stale_artifacts/commit", dependencies=[Depends(verify_token)])
 async def fs_stale_artifacts_commit(req: StaleArtifactsCommitRequest) -> dict[str, Any]:
-    """Phase 2 explicit-scope commit for stale `/sandbox/artifacts/run_*` reclamation."""
+    """Idempotent Phase 2 explicit-scope commit with operation status tracking & cooperative cancellation."""
     clean_active = {str(rid).strip() for rid in (req.active_run_ids or []) if str(rid).strip()}
     clean_targets = {str(sc).strip() for sc in (req.target_scopes or []) if str(sc).strip()}
     clean_mtimes = {
@@ -2017,42 +2062,133 @@ async def fs_stale_artifacts_commit(req: StaleArtifactsCommitRequest) -> dict[st
         for k, v in (req.expected_mtimes or {}).items()
         if str(k).strip()
     }
-    op_id = str(req.operation_id or "").strip()
+    op_id = str(req.operation_id or "").strip() or ("artop_" + uuid.uuid4().hex)
+
+    with _stale_cleanup_ops_lock:
+        existing = _stale_cleanup_ops.get(op_id)
+        if existing is not None:
+            existing_done = existing["done_event"]
+            is_running = existing["status"] == "running"
+            existing_snap = _format_stale_cleanup_op(existing) if not is_running else None
+        else:
+            existing_done = None
+            is_running = False
+            existing_snap = None
+            op_rec: dict[str, Any] = {
+                "operation_id": op_id,
+                "status": "running",
+                "cancel_event": threading.Event(),
+                "done_event": threading.Event(),
+                "target_scopes": sorted(clean_targets),
+                "removed": 0,
+                "removed_scopes": [],
+                "skipped_scopes": [],
+                "protected_count": len(clean_active),
+                "deferred_unscoped_activity": False,
+                "max_age_sec": float(req.max_age_sec),
+                "started_at": time.time(),
+                "finished_at": None,
+                "error": "",
+                "boundary_error": None,
+            }
+            _stale_cleanup_ops[op_id] = op_rec
+            _prune_stale_cleanup_ops_locked()
+
+    if existing is not None:
+        if is_running and existing_done is not None:
+            await asyncio.to_thread(existing_done.wait)
+            with _stale_cleanup_ops_lock:
+                existing_snap = _format_stale_cleanup_op(existing)
+        assert existing_snap is not None
+        return existing_snap
+
     if not clean_targets:
-        return {
-            "protocol": "two_phase_v1",
-            "operation_id": op_id,
-            "status": "completed",
-            "dry_run": False,
-            "removed": 0,
-            "removed_scopes": [],
-            "skipped_scopes": [],
-            "protected_count": len(clean_active),
-            "deferred_unscoped_activity": False,
-            "max_age_sec": float(req.max_age_sec),
-        }
-    try:
-        detail = await asyncio.to_thread(
-            _cleanup_stale_artifacts_detailed_sync,
-            max_age_sec=float(req.max_age_sec),
-            active_run_ids=clean_active,
-            target_scopes=clean_targets,
-            expected_mtimes=clean_mtimes,
-        )
-    except SandboxBoundaryError as exc:
-        raise HTTPException(status_code=403, detail=str(exc)) from exc
-    return {
-        "protocol": "two_phase_v1",
-        "operation_id": op_id,
-        "status": "completed",
-        "dry_run": False,
-        "removed": detail["removed"],
-        "removed_scopes": detail["removed_scopes"],
-        "skipped_scopes": detail["skipped_scopes"],
-        "protected_count": detail["protected_count"],
-        "deferred_unscoped_activity": detail["deferred"],
-        "max_age_sec": float(req.max_age_sec),
-    }
+        with _stale_cleanup_ops_lock:
+            op_rec["status"] = "completed"
+            op_rec["finished_at"] = time.time()
+            op_rec["done_event"].set()
+            return _format_stale_cleanup_op(op_rec)
+
+    cancel_ev: threading.Event = op_rec["cancel_event"]
+
+    def _run_commit_worker() -> None:
+        try:
+            detail = _cleanup_stale_artifacts_detailed_sync(
+                max_age_sec=float(req.max_age_sec),
+                active_run_ids=clean_active,
+                target_scopes=clean_targets,
+                expected_mtimes=clean_mtimes,
+                cancel_check=cancel_ev.is_set,
+            )
+            with _stale_cleanup_ops_lock:
+                op_rec["removed"] = int(detail["removed"])
+                op_rec["removed_scopes"] = list(detail["removed_scopes"])
+                op_rec["skipped_scopes"] = list(detail["skipped_scopes"])
+                op_rec["protected_count"] = int(detail["protected_count"])
+                op_rec["deferred_unscoped_activity"] = bool(detail["deferred"])
+                op_rec["status"] = (
+                    "cancelled"
+                    if (detail.get("cancelled") or cancel_ev.is_set())
+                    else "completed"
+                )
+                op_rec["finished_at"] = time.time()
+        except SandboxBoundaryError as exc:
+            with _stale_cleanup_ops_lock:
+                op_rec["error"] = str(exc)
+                op_rec["boundary_error"] = exc
+                op_rec["status"] = "failed"
+                op_rec["finished_at"] = time.time()
+        except Exception as exc:
+            with _stale_cleanup_ops_lock:
+                op_rec["error"] = str(exc)
+                op_rec["status"] = "failed"
+                op_rec["finished_at"] = time.time()
+        finally:
+            op_rec["done_event"].set()
+            with _stale_cleanup_ops_lock:
+                _prune_stale_cleanup_ops_locked()
+
+    await asyncio.to_thread(_run_commit_worker)
+
+    with _stale_cleanup_ops_lock:
+        b_err = op_rec.get("boundary_error")
+        snap = _format_stale_cleanup_op(op_rec)
+    if b_err is not None:
+        raise HTTPException(status_code=403, detail=str(b_err)) from b_err
+    return snap
+
+
+@app.get("/fs/stale_artifacts/operations/{operation_id}", dependencies=[Depends(verify_token)])
+async def fs_stale_artifacts_operation_status(operation_id: str) -> dict[str, Any]:
+    """Query execution state and final outcome of a stale-artifact commit operation (R5 P1-01)."""
+    op_id = str(operation_id or "").strip()
+    with _stale_cleanup_ops_lock:
+        op = _stale_cleanup_ops.get(op_id)
+        if op is None:
+            return {
+                "found": False,
+                "protocol": "two_phase_v1",
+                "operation_id": op_id,
+                "status": "not_found",
+            }
+        return _format_stale_cleanup_op(op)
+
+
+@app.post("/fs/stale_artifacts/operations/{operation_id}/cancel", dependencies=[Depends(verify_token)])
+async def fs_stale_artifacts_operation_cancel(operation_id: str) -> dict[str, Any]:
+    """Request cooperative cancellation for an in-flight stale-artifact commit operation (R5 P1-01)."""
+    op_id = str(operation_id or "").strip()
+    with _stale_cleanup_ops_lock:
+        op = _stale_cleanup_ops.get(op_id)
+        if op is None:
+            return {
+                "found": False,
+                "protocol": "two_phase_v1",
+                "operation_id": op_id,
+                "status": "not_found",
+            }
+        op["cancel_event"].set()
+        return _format_stale_cleanup_op(op)
 
 
 @app.post("/fs/cleanup_stale_artifacts", dependencies=[Depends(verify_token)])

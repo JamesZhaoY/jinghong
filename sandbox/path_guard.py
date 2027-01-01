@@ -906,16 +906,18 @@ def cleanup_stale_artifact_dirs_detailed(
     max_entries: int = _DEFAULT_ARTIFACT_SCAN_MAX_ENTRIES,
     target_scopes: set[str] | None = None,
     expected_mtimes: dict[str, float] | None = None,
+    cancel_check: Callable[[], bool] | None = None,
 ) -> dict[str, Any]:
     """Remove stale managed task directories (`run_*`) under `/sandbox/artifacts` older than `max_age_sec`.
 
     Strictly skips non-managed directories/files, active runs, symlinks, and any directory whose
     subtree freshness scan cannot complete cleanly within safety budgets. When `target_scopes` /
     `expected_mtimes` are supplied (two-phase Host-coordinated commit), only explicitly approved
-    scopes whose newest mtime has not advanced since scan are eligible for deletion.
+    scopes whose newest mtime has not advanced since scan are eligible for deletion. When
+    `cancel_check` is supplied and returns True, deletion halts cooperatively before `shutil.rmtree`.
     """
     if max_age_sec <= 0:
-        return {"removed": 0, "removed_scopes": [], "skipped_scopes": []}
+        return {"removed": 0, "removed_scopes": [], "skipped_scopes": [], "cancelled": False}
     cutoff = (time.time() if now is None else float(now)) - float(max_age_sec)
     protected_scopes: set[str] = set()
     for raw_rid in active_run_ids or ():
@@ -934,15 +936,16 @@ def cleanup_stale_artifact_dirs_detailed(
             if clean_sc and _is_managed_artifact_scope(clean_sc):
                 allowed_targets.add(clean_sc)
         if not allowed_targets:
-            return {"removed": 0, "removed_scopes": [], "skipped_scopes": []}
+            return {"removed": 0, "removed_scopes": [], "skipped_scopes": [], "cancelled": False}
 
     try:
         bucket_fd = open_sandbox_dir_nofollow(("artifacts",), create_missing=False)
     except (FileNotFoundError, SandboxBoundaryError):
-        return {"removed": 0, "removed_scopes": [], "skipped_scopes": []}
+        return {"removed": 0, "removed_scopes": [], "skipped_scopes": [], "cancelled": False}
 
     removed_scopes: list[str] = []
     skipped_scopes: list[str] = []
+    cancelled = False
     try:
         with os.scandir(bucket_fd) as it:
             for child in it:
@@ -950,6 +953,11 @@ def cleanup_stale_artifact_dirs_detailed(
                     if child.is_symlink() or not _is_managed_artifact_scope(child.name):
                         continue
                     if allowed_targets is not None and child.name not in allowed_targets:
+                        continue
+                    if cancel_check is not None and cancel_check():
+                        cancelled = True
+                        if allowed_targets is not None:
+                            skipped_scopes.append(child.name)
                         continue
                     if child.name in protected_scopes:
                         if allowed_targets is not None:
@@ -976,7 +984,12 @@ def cleanup_stale_artifact_dirs_detailed(
                         if newest > float(expected_mtimes[child.name]) + 1e-6:
                             skipped_scopes.append(child.name)
                             continue
-                    # Re-verify active status right before deletion to close scan-to-delete races.
+                    # Re-verify active status and cancellation right before deletion to close scan-to-delete races.
+                    if cancel_check is not None and cancel_check():
+                        cancelled = True
+                        if allowed_targets is not None:
+                            skipped_scopes.append(child.name)
+                        continue
                     if is_active_scope is not None and is_active_scope(child.name):
                         if allowed_targets is not None:
                             skipped_scopes.append(child.name)
@@ -992,7 +1005,8 @@ def cleanup_stale_artifact_dirs_detailed(
     return {
         "removed": len(removed_scopes),
         "removed_scopes": sorted(removed_scopes),
-        "skipped_scopes": sorted(skipped_scopes),
+        "skipped_scopes": sorted(set(skipped_scopes)),
+        "cancelled": cancelled,
     }
 
 

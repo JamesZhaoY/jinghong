@@ -693,3 +693,203 @@ def test_r5_p1_03_older_sandbox_without_two_phase_preview_route_never_deletes(
             store.reset_connections()
 
     asyncio.run(_run())
+
+
+def test_r5_p1_01_timed_out_commit_keeps_lease_reconciles_and_cancels_background_deletion(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Round 5 P1-01: when Phase 2 commit times out while Sandbox's worker thread is still running:
+    1. Host MUST keep the per-scope reclaim lease HELD (never releasing it in `finally`) so a concurrent
+       resumption on `run_resume2` cannot run while Sandbox might delete its artifacts.
+    2. Host automatically requests cooperative cancellation via `/fs/stale_artifacts/operations/{op_id}/cancel`.
+    3. Once the Sandbox worker observes cancel before `shutil.rmtree` and exits, Host reconciles the terminal
+       state, releases the lease, preserves `run_resume2`, and replaying the same `operation_id` is idempotent.
+    4. If a timed-out op had already deleted `run_gone` before cancel arrived, reconciliation records the real
+       audit entry (`removed_dirs == 1`) and releases the lease."""
+    import asyncio
+    import os
+    import threading
+    from types import SimpleNamespace
+
+    from host.agent_orchestrator import AgentOrchestrator
+    from host.resource_monitor import ResourceLeakMonitor
+    from host.state_db import HostStateStore
+    from tests.test_v194_round3_fixes import _import_sandbox_modules
+
+    _cam_mod, _chr_mod, srv_mod = _import_sandbox_modules(monkeypatch, tmp_path)
+    root = tmp_path.resolve()
+    monkeypatch.setattr(path_guard, "SANDBOX_ROOT", root)
+    monkeypatch.setattr(srv_mod, "SANDBOX_ROOT", root)
+
+    artifacts = root / "artifacts"
+    old_ts = 1_700_000_000.0
+    p_resume2 = artifacts / "run_resume2" / "network.har"
+    p_resume2.parent.mkdir(parents=True, exist_ok=True)
+    p_resume2.write_text("precious-har", encoding="utf-8")
+    os.utime(p_resume2, (old_ts, old_ts))
+    os.utime(p_resume2.parent, (old_ts, old_ts))
+
+    worker_entered = threading.Event()
+    worker_release = threading.Event()
+    orig_detailed = srv_mod._cleanup_stale_artifacts_detailed_sync
+
+    def _pausing_detailed_sync(**kwargs):
+        worker_entered.set()
+        worker_release.wait(timeout=10.0)
+        return orig_detailed(**kwargs)
+
+    monkeypatch.setattr(srv_mod, "_cleanup_stale_artifacts_detailed_sync", _pausing_detailed_sync)
+
+    async def _run() -> None:
+        store = HostStateStore(data_dir=tmp_path / "host_data")
+        try:
+            orch = AgentOrchestrator(
+                store=store,
+                docker_mgr=SimpleNamespace(),
+                mail_gw=SimpleNamespace(),
+                llm_gw=SimpleNamespace(),
+                event_broadcaster=lambda *_a, **_kw: None,
+            )
+
+            bg_commit_tasks: list[asyncio.Task] = []
+
+            async def _timeout_sim_rpc(method: str, path: str, *, json_body=None, timeout=15.0):
+                if path == "fs/stale_artifacts/preview":
+                    req = srv_mod.StaleArtifactsPreviewRequest(**(json_body or {}))
+                    return await srv_mod.fs_stale_artifacts_preview(req)
+                if path == "fs/stale_artifacts/commit":
+                    req = srv_mod.StaleArtifactsCommitRequest(**(json_body or {}))
+                    # Start the REAL Sandbox commit endpoint (spawning its real worker thread)
+                    # and simulate Host HTTP ReadTimeout while the Sandbox thread is STILL running!
+                    t = asyncio.create_task(srv_mod.fs_stale_artifacts_commit(req))
+                    bg_commit_tasks.append(t)
+                    await asyncio.to_thread(worker_entered.wait, 5.0)
+                    raise TimeoutError("simulated Host RPC ReadTimeout while sandbox thread is active")
+                if path.startswith("fs/stale_artifacts/operations/") and path.endswith("/cancel"):
+                    op_id = path.split("/")[3]
+                    return await srv_mod.fs_stale_artifacts_operation_cancel(op_id)
+                if path.startswith("fs/stale_artifacts/operations/"):
+                    op_id = path.split("/")[3]
+                    return await srv_mod.fs_stale_artifacts_operation_status(op_id)
+                raise AssertionError(f"Unexpected RPC: {method} {path}")
+
+            mon = ResourceLeakMonitor(
+                store=store,
+                docker_mgr=SimpleNamespace(sandbox_rpc=_timeout_sim_rpc),
+                orchestrator=orch,
+                llm_gw=None,
+                mail_gw=None,
+                remote_approval=None,
+            )
+
+            # 1. Host Phase 2 times out while Sandbox worker is paused before rmtree
+            res = await mon.cleanup_stale_sandbox_artifacts(max_age_sec=86400.0)
+            op_id = res["operation_id"]
+            assert res["skipped"] is True
+            assert res["outcome_unknown"] is True
+            assert "run_resume2" in res["held_leases"]
+            # Lease MUST still be held!
+            assert "run_resume2" in orch._artifact_reclaim_leases
+            assert op_id in mon._pending_cleanup_ops
+
+            # Sandbox has recorded the op as `running` with `cancel_requested=True`!
+            st_mid = await srv_mod.fs_stale_artifacts_operation_status(op_id)
+            assert st_mid["found"] is True
+            assert st_mid["status"] == "running"
+            assert st_mid["cancel_requested"] is True
+
+            # Concurrent resumption attempt on `run_resume2` is BLOCKED while Sandbox worker is still running!
+            with pytest.raises(RuntimeError, match="历史产物正在清理"):
+                await orch._acquire_run_artifact_protection("run_resume2", timeout_sec=0.2)
+
+            # 2. Unblock Sandbox worker -> observes cancel_check() before shutil.rmtree -> exits cleanly as `cancelled`
+            worker_release.set()
+            worker_res = await asyncio.wait_for(bg_commit_tasks[0], timeout=5.0)
+            assert worker_res["status"] == "cancelled"
+            assert worker_res["removed"] == 0
+            assert p_resume2.exists(), "Cancelled sandbox worker must NOT delete run_resume2!"
+
+            # 3. Reconcile releases lease cleanly and unlocks resumption!
+            rec_res = await mon.reconcile_pending_artifact_cleanups(cancel_if_running=False)
+            assert rec_res["pending"] == 0
+            assert rec_res["resolved"] == 1
+            assert "run_resume2" not in orch._artifact_reclaim_leases
+            assert op_id not in mon._pending_cleanup_ops
+
+            sc = await orch._acquire_run_artifact_protection("run_resume2", timeout_sec=1.0)
+            orch._release_run_artifact_protection(sc)
+            assert p_resume2.exists()
+
+            # 4. Idempotent replay of the same operation_id returns stored final state without deleting!
+            replay = await srv_mod.fs_stale_artifacts_commit(
+                srv_mod.StaleArtifactsCommitRequest(
+                    operation_id=op_id,
+                    max_age_sec=86400.0,
+                    target_scopes=["run_resume2"],
+                )
+            )
+            assert replay["operation_id"] == op_id
+            assert replay["status"] == "cancelled"
+            assert replay["removed"] == 0
+            assert p_resume2.exists()
+
+            # 5. If a timed-out op had ALREADY completed deletion on Sandbox before Host reconciled,
+            # reconciliation releases the lease AND records the real audit log entry.
+            monkeypatch.setattr(srv_mod, "_cleanup_stale_artifacts_detailed_sync", orig_detailed)
+            p_gone = artifacts / "run_gone" / "old.har"
+            p_gone.parent.mkdir(parents=True, exist_ok=True)
+            p_gone.write_text("stale", encoding="utf-8")
+            os.utime(p_gone, (old_ts, old_ts))
+            os.utime(p_gone.parent, (old_ts, old_ts))
+
+            async def _timeout_after_done_rpc(method: str, path: str, *, json_body=None, timeout=15.0):
+                if path == "fs/stale_artifacts/preview":
+                    return {
+                        "protocol": "two_phase_v1",
+                        "dry_run": True,
+                        "removed": 0,
+                        "candidates": [{"scope": "run_gone", "newest_mtime": old_ts}],
+                        "protected_count": 0,
+                    }
+                if path == "fs/stale_artifacts/commit":
+                    # Sandbox finishes deletion, then response drops on the wire!
+                    req = srv_mod.StaleArtifactsCommitRequest(**(json_body or {}))
+                    await srv_mod.fs_stale_artifacts_commit(req)
+                    raise TimeoutError("response lost on the wire after sandbox completed")
+                if path.startswith("fs/stale_artifacts/operations/") and path.endswith("/cancel"):
+                    op2 = path.split("/")[3]
+                    return await srv_mod.fs_stale_artifacts_operation_cancel(op2)
+                if path.startswith("fs/stale_artifacts/operations/"):
+                    op2 = path.split("/")[3]
+                    return await srv_mod.fs_stale_artifacts_operation_status(op2)
+                raise AssertionError(f"Unexpected RPC: {method} {path}")
+
+            mon2 = ResourceLeakMonitor(
+                store=store,
+                docker_mgr=SimpleNamespace(sandbox_rpc=_timeout_after_done_rpc),
+                orchestrator=orch,
+                llm_gw=None,
+                mail_gw=None,
+                remote_approval=None,
+            )
+            res2 = await mon2.cleanup_stale_sandbox_artifacts(max_age_sec=86400.0)
+            assert res2["outcome_unknown"] is False
+            assert res2["removed"] == 1
+            assert not p_gone.exists()
+            assert "run_gone" not in orch._artifact_reclaim_leases
+            audits = store.list_audit_logs(category="sandbox_fs", limit=10)["logs"]
+            assert any(
+                a.get("action") == "auto_cleanup_stale_artifacts"
+                and a.get("detail", {}).get("operation_id") == res2["operation_id"]
+                and a.get("detail", {}).get("reconciled_after_timeout") is True
+                and a.get("detail", {}).get("removed_dirs") == 1
+                for a in audits
+            )
+
+            # Cancel any lingering background reconcile task cleanly
+            if mon._pending_reconcile_task is not None and not mon._pending_reconcile_task.done():
+                mon._pending_reconcile_task.cancel()
+        finally:
+            store.reset_connections()
+
+    asyncio.run(_run())

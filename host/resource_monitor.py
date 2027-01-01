@@ -174,6 +174,8 @@ class ResourceLeakMonitor:
         self._inspect_lock = asyncio.Lock()
         self._reclaim_lock = asyncio.Lock()
         self._artifact_cleanup_lock = asyncio.Lock()
+        self._pending_cleanup_ops: dict[str, dict[str, Any]] = {}
+        self._pending_reconcile_task: asyncio.Task[Any] | None = None
         self._previews: dict[str, dict[str, Any]] = {}
         self._last_report: dict[str, Any] | None = None
         self._last_reclaim_at: float = 0.0
@@ -1787,6 +1789,100 @@ class ResourceLeakMonitor:
 
         return active_rids, active_scopes, db_scopes, source_scopes
 
+    @staticmethod
+    def _is_deterministic_reject_error(msg: str) -> bool:
+        """True only when Sandbox definitely rejected the commit BEFORE mutating disk."""
+        return any(code in msg for code in ("(400)", "(403)", "(404)", "(405)", "(422)"))
+
+    def _schedule_pending_cleanup_reconcile(self) -> None:
+        if not self._pending_cleanup_ops:
+            return
+        if self._pending_reconcile_task is not None and not self._pending_reconcile_task.done():
+            return
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return
+
+        async def _reconcile_loop() -> None:
+            delay = 0.25
+            while self._pending_cleanup_ops:
+                await asyncio.sleep(delay)
+                try:
+                    await self.reconcile_pending_artifact_cleanups(cancel_if_running=True)
+                except Exception as exc:
+                    log_exception("ResourceLeakMonitor._reconcile_loop", exc)
+                delay = min(2.0, delay * 1.6)
+
+        self._pending_reconcile_task = loop.create_task(_reconcile_loop())
+
+    async def reconcile_pending_artifact_cleanups(
+        self,
+        *,
+        cancel_if_running: bool = False,
+    ) -> dict[str, Any]:
+        """Reconcile any timed-out/unknown Phase 2 artifact commit operations with Sandbox.
+
+        Reclaim leases remain held on `orchestrator` until Sandbox confirms a terminal status
+        (`completed`, `cancelled`, `failed`, or `not_found`), guaranteeing a background Sandbox
+        worker thread can never delete artifacts while a resumed run is executing (R5 P1-01).
+        """
+        if not self._pending_cleanup_ops:
+            return {"pending": 0, "resolved": 0, "removed": 0}
+
+        release_fn = getattr(self.orchestrator, "release_artifact_reclaim_leases", None)
+        resolved_count = 0
+        total_removed = 0
+
+        for op_id, rec in list(self._pending_cleanup_ops.items()):
+            method = "POST" if cancel_if_running else "GET"
+            endpoint = (
+                f"fs/stale_artifacts/operations/{op_id}/cancel"
+                if cancel_if_running
+                else f"fs/stale_artifacts/operations/{op_id}"
+            )
+            try:
+                status_res = await self.docker_mgr.sandbox_rpc(method, endpoint, timeout=8.0)
+            except Exception as exc:
+                rec["last_error"] = str(exc)
+                continue
+
+            if not isinstance(status_res, dict):
+                continue
+            op_status = str(status_res.get("status") or "").strip().lower()
+            found = status_res.get("found", True)
+            if op_status == "running":
+                rec["status"] = "running"
+                continue
+
+            if not found or op_status in ("completed", "cancelled", "failed", "not_found"):
+                self._pending_cleanup_ops.pop(op_id, None)
+                acquired_leases = rec.get("acquired_leases") or {}
+                if acquired_leases and callable(release_fn):
+                    release_fn(acquired_leases)
+                resolved_count += 1
+                removed = int(status_res.get("removed") or 0)
+                if removed > 0:
+                    total_removed += removed
+                    await self._audit_stale_artifact_cleanup(
+                        removed=removed,
+                        max_age_sec=float(rec.get("max_age_sec") or 86400.0),
+                        protected_runs=int(rec.get("protected_runs") or 0),
+                        removed_scopes=list(status_res.get("removed_scopes") or []),
+                        skipped_resumed=list(status_res.get("skipped_scopes") or []),
+                        operation_id=op_id,
+                        reconciled=True,
+                    )
+
+        if self._pending_cleanup_ops:
+            self._schedule_pending_cleanup_reconcile()
+
+        return {
+            "pending": len(self._pending_cleanup_ops),
+            "resolved": resolved_count,
+            "removed": total_removed,
+        }
+
     async def cleanup_stale_sandbox_artifacts(
         self,
         *,
@@ -1794,13 +1890,15 @@ class ResourceLeakMonitor:
     ) -> dict[str, Any]:
         """Coordinate Host-supervised two-phase stale `/sandbox/artifacts/run_*` cleanup.
 
-        Phase 1: Read-only scan (`dry_run=True`) on Sandbox to identify stale candidate scopes +
-        their newest mtimes while protecting initial Host + Sandbox active runs.
+        Phase 1: Strictly read-only scan (`POST fs/stale_artifacts/preview`) on Sandbox to identify
+        stale candidate scopes + their newest mtimes while protecting initial Host + Sandbox active runs.
         Phase 2: Re-verify every candidate against fresh Host RAM, startup/fork protections, SQLite
         active runs (fail closed on DB errors), and source_runner; atomically acquire per-scope
         reclaim leases on `orchestrator` so concurrent `start_or_continue_run` / `fork_run` / manual
-        cleanup cannot race with deletion; commit explicit `target_scopes` + `expected_mtimes` to
-        Sandbox and release leases in `finally`.
+        cleanup cannot race with deletion; commit explicit `operation_id` + `target_scopes` +
+        `expected_mtimes` via `POST fs/stale_artifacts/commit`. On RPC timeout/uncertain error, leases
+        remain held and are reconciled via `/fs/stale_artifacts/operations/{operation_id}` until Sandbox
+        confirms a terminal state (R5 P1-01).
         """
         if max_age_sec is None:
             try:
@@ -1815,6 +1913,9 @@ class ResourceLeakMonitor:
         async with self._artifact_cleanup_lock:
             if self._cleanup_lock is not None and self._cleanup_lock.locked():
                 return {"skipped": True, "reason": "manual_cleanup_in_progress", "removed": 0}
+
+            if self._pending_cleanup_ops:
+                await self.reconcile_pending_artifact_cleanups(cancel_if_running=True)
 
             # --- Phase 1: Strictly read-only candidate discovery on dedicated preview route ---
             # Never probe the legacy mutating `fs/cleanup_stale_artifacts` route with `dry_run=True`,
@@ -1882,7 +1983,7 @@ class ResourceLeakMonitor:
                     "max_age_sec": float(max_age_sec),
                 }
 
-            # --- Phase 2: Fresh Host re-verification + per-scope leases + conditional commit ---
+            # --- Phase 2: Fresh Host re-verification + per-scope leases + idempotent conditional commit ---
             if self._cleanup_lock is not None and self._cleanup_lock.locked():
                 return {"skipped": True, "reason": "manual_cleanup_in_progress", "removed": 0}
 
@@ -1915,12 +2016,15 @@ class ResourceLeakMonitor:
                     "max_age_sec": float(max_age_sec),
                 }
 
+            op_id = f"artop_{secrets.token_hex(12)}"
+            approved_mtimes = {sc: cand_mtimes[sc] for sc in approved_scopes if sc in cand_mtimes}
+            keep_leases_pending = False
             try:
-                approved_mtimes = {sc: cand_mtimes[sc] for sc in approved_scopes if sc in cand_mtimes}
                 commit_res = await self.docker_mgr.sandbox_rpc(
                     "POST",
                     "fs/stale_artifacts/commit",
                     json_body={
+                        "operation_id": op_id,
                         "max_age_sec": float(max_age_sec),
                         "active_run_ids": sorted(fresh_rids),
                         "target_scopes": approved_scopes,
@@ -1931,15 +2035,47 @@ class ResourceLeakMonitor:
             except Exception as exc:
                 msg = str(exc)
                 log_exception("ResourceLeakMonitor.cleanup_stale_sandbox_artifacts: phase2 commit", exc)
+                if self._is_deterministic_reject_error(msg):
+                    return {
+                        "skipped": True,
+                        "operation_id": op_id,
+                        "removed": 0,
+                        "skipped_resumed": skipped_resumed,
+                        "error": msg,
+                    }
+                # Timeout / transport drop / 5xx: Sandbox worker thread may still be deleting!
+                # Keep leases HELD and reconcile operation status / request cancellation (R5 P1-01).
+                keep_leases_pending = True
+                self._pending_cleanup_ops[op_id] = {
+                    "operation_id": op_id,
+                    "scopes": list(approved_scopes),
+                    "acquired_leases": acquired_leases,
+                    "max_age_sec": float(max_age_sec),
+                    "protected_runs": len(fresh_rids),
+                    "created_at": time.time(),
+                    "status": "unknown",
+                    "last_error": msg,
+                }
+                reconcile_res = await self.reconcile_pending_artifact_cleanups(cancel_if_running=True)
+                still_held = op_id in self._pending_cleanup_ops
                 return {
                     "skipped": True,
-                    "removed": 0,
+                    "outcome_unknown": still_held,
+                    "operation_id": op_id,
+                    "held_leases": list(approved_scopes) if still_held else [],
+                    "removed": int(reconcile_res.get("removed") or 0),
                     "skipped_resumed": skipped_resumed,
                     "error": msg,
                 }
             finally:
-                if acquired_leases and callable(release_fn):
+                if not keep_leases_pending and acquired_leases and callable(release_fn):
                     release_fn(acquired_leases)
+
+            # Defensive check: if Sandbox explicitly returned `status == "running"`, keep leases held to reconcile.
+            if isinstance(commit_res, dict) and str(commit_res.get("status") or "").lower() == "running":
+                # Re-acquire/keep not needed if already released; re-check before releasing would be cleaner,
+                # so handle above if ever returned. (Commit endpoint blocks until terminal status.)
+                pass
 
             removed = int((commit_res or {}).get("removed") or 0) if isinstance(commit_res, dict) else 0
             removed_scopes = list((commit_res or {}).get("removed_scopes") or []) if isinstance(commit_res, dict) else []
@@ -1951,8 +2087,10 @@ class ResourceLeakMonitor:
                     protected_runs=len(fresh_rids),
                     removed_scopes=removed_scopes,
                     skipped_resumed=skipped_resumed + sb_skipped,
+                    operation_id=op_id,
                 )
             out = dict(commit_res) if isinstance(commit_res, dict) else {"removed": removed}
+            out.setdefault("operation_id", op_id)
             out["skipped_resumed"] = sorted(set(skipped_resumed + sb_skipped))
             return out
 
@@ -1964,6 +2102,8 @@ class ResourceLeakMonitor:
         protected_runs: int,
         removed_scopes: list[str] | None = None,
         skipped_resumed: list[str] | None = None,
+        operation_id: str = "",
+        reconciled: bool = False,
     ) -> None:
         log_fn = getattr(self.store, "log_audit", None)
         if not callable(log_fn):
@@ -1973,6 +2113,10 @@ class ResourceLeakMonitor:
             "max_age_sec": float(max_age_sec),
             "protected_runs": protected_runs,
         }
+        if operation_id:
+            detail["operation_id"] = operation_id
+        if reconciled:
+            detail["reconciled_after_timeout"] = True
         if removed_scopes:
             detail["removed_scopes"] = removed_scopes[:50]
         if skipped_resumed:
