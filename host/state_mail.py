@@ -123,9 +123,12 @@ def _canonical_import_header(raw_col: str) -> str:
 
 
 def _classify_csv_header(cells: list[str]) -> tuple[str, list[str] | None]:
-    """Classify the first non-empty CSV/TSV row into one of three explicit states:
+    """Classify the first non-empty CSV/TSV row into one of four explicit states:
     - `("data_row", None)`: clearly data (contains an email address, URL, UUID, or `----`).
-    - `("valid_header", canonical_cols)`: recognized header with `email` and a supported column schema.
+    - `("valid_header", canonical_cols)`: recognized header with `email`, unique canonical fields,
+      and a supported column schema.
+    - `("duplicate_header", duplicated_canon_names)`: multiple header aliases map to the same
+      canonical field (e.g. `refresh_token` + `refreshToken`), which MUST fail closed (R5 P2-01).
     - `("ambiguous_header", None)`: header-like row (e.g. `email,unrecognized_field` or unknown headers)
       that MUST fail closed instead of falling back to positional parsing.
     """
@@ -147,7 +150,20 @@ def _classify_csv_header(cells: list[str]) -> tuple[str, list[str] | None]:
             return "data_row", None
 
     canonical = [_canonical_import_header(c) for c in stripped_cells]
-    canon_set = {name for name in canonical if name}
+    seen_canon: set[str] = set()
+    dup_canon: list[str] = []
+    for name in canonical:
+        if not name:
+            continue
+        if name in seen_canon:
+            if name not in dup_canon:
+                dup_canon.append(name)
+        else:
+            seen_canon.add(name)
+    if dup_canon:
+        return "duplicate_header", dup_canon
+
+    canon_set = seen_canon
     unrecognized_non_empty = [
         raw for raw, canon in zip(stripped_cells, canonical) if raw and not canon
     ]
@@ -429,6 +445,8 @@ class MailMixin:
 
         # Case A: Microsoft 4-part (email----pwd----client_id----refresh_token)
         if len(parts) >= 4 and _UUID_CLIENT_RE.match(parts[2]) and parts[3]:
+            if delimiter in (",", "\t") and len(parts) > 4 and any(p for p in parts[4:]):
+                return None
             client_id = parts[2].lower()
             refresh_tok = "----".join(parts[3:]).strip() if delimiter == "----" else parts[3].strip()
             if refresh_tok:
@@ -758,7 +776,7 @@ class MailMixin:
                 except _CsvRowParseError:
                     continue
                 hdr_state, _ = _classify_csv_header(probe)
-                if hdr_state == "valid_header" or (
+                if hdr_state in ("valid_header", "duplicate_header") or (
                     hdr_state == "ambiguous_header"
                     and any(_canonical_import_header(c) == "email" for c in probe)
                 ):
@@ -798,6 +816,14 @@ class MailMixin:
                             header_map = detected
                             header_set = {h for h in detected if h}
                             continue
+                        if hdr_state == "duplicate_header":
+                            dup_list = ", ".join(detected or [])
+                            return _fail_file(
+                                table_fmt,
+                                f"{fmt_label} 表头存在重复规范字段（{dup_list}），请去重后重试",
+                                [line_num],
+                                1,
+                            )
                         if hdr_state == "ambiguous_header":
                             preview_cols = ", ".join(c for c in cleaned_cells[:6] if c)
                             return _fail_file(
@@ -811,13 +837,28 @@ class MailMixin:
                             )
 
                     if header_map is not None:
+                        # Reject rows with extra non-empty columns past header length (R5 P2-01).
+                        if len(cleaned_cells) > len(header_map) and any(
+                            c for c in cleaned_cells[len(header_map) :]
+                        ):
+                            invalid_lines.append(line_num)
+                            continue
                         mapped_row: dict[str, str] = {}
+                        row_conflict = False
                         for col_idx, cell_val in enumerate(cleaned_cells):
                             if col_idx >= len(header_map):
                                 break
                             canon = header_map[col_idx]
-                            if canon and cell_val and not mapped_row.get(canon):
-                                mapped_row[canon] = cell_val
+                            if not canon or not cell_val:
+                                continue
+                            prev_val = mapped_row.get(canon)
+                            if prev_val and prev_val != cell_val:
+                                row_conflict = True
+                                break
+                            mapped_row[canon] = cell_val
+                        if row_conflict:
+                            invalid_lines.append(line_num)
+                            continue
                         norm = self._normalize_mapped_import_record(
                             mapped_row,
                             masters=staged_masters,

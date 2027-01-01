@@ -419,3 +419,81 @@ def test_r4_p2_02_malformed_unclosed_quote_and_oversized_csv_isolated_per_file(
     assert r_single_huge.status_code == 200
     assert r_single_huge.json()["imported"] == 0
     assert "超长字段" in r_single_huge.json()["error"]
+
+
+def test_r5_p2_01_csv_extra_columns_and_duplicate_canonical_headers_preserve_existing_account(
+    tmp_path: Path,
+) -> None:
+    """Round 5 P2-01: CSV rows with extra non-empty columns beyond header length and headers with
+    duplicate canonical aliases (e.g. `refresh_token` + `refreshToken`) must be rejected without
+    overwriting existing same-type account credentials."""
+    store = HostStateStore(tmp_path / "data")
+    client = _build_mail_test_app(store)
+
+    seed = (
+        "email,client_id,refresh_token,label\n"
+        f"guard@outlook.com,{_CID_1},rt_original_v1,Original\n"
+    )
+    assert store.import_mailboxes_bulk(seed)["imported"] == 1
+
+    def _assert_original() -> None:
+        meta, cred = store.get_mailbox_credential("guard@outlook.com")
+        assert meta is not None and meta["label"] == "Original"
+        assert cred["client_id"] == _CID_1
+        assert cred["refresh_token"] == "rt_original_v1"
+
+    # 1. 3-column header with 4-column data row (extra non-empty field!)
+    extra_col_csv = (
+        "email,client_id,refresh_token\n"
+        f"guard@outlook.com,{_CID_1},rt_corrupted_shifted,unexpected_extra_col\n"
+    )
+    r_extra = client.post(
+        "/api/mail/import",
+        json={"files": [{"filename": "extra_cols.csv", "content": extra_col_csv}]},
+    )
+    assert r_extra.status_code == 200
+    b_extra = r_extra.json()
+    assert b_extra["imported"] == 0
+    assert b_extra["invalid_count"] == 1
+    assert b_extra["file_results"][0]["invalid_lines"] == [2]
+    _assert_original()
+
+    # 2. Duplicate canonical headers (`refresh_token` AND `refreshToken` with different values)
+    dup_hdr_csv = (
+        "email,client_id,refresh_token,refreshToken\n"
+        f"guard@outlook.com,{_CID_1},rt_first,rt_second\n"
+    )
+    r_dup = client.post(
+        "/api/mail/import",
+        json={"files": [{"filename": "dup_hdr.csv", "content": dup_hdr_csv}]},
+    )
+    assert r_dup.status_code == 200
+    b_dup = r_dup.json()
+    assert b_dup["imported"] == 0
+    assert b_dup["failed_files"] == ["dup_hdr.csv"]
+    assert "重复" in b_dup["file_results"][0]["error"]
+    assert "refresh_token" in b_dup["file_results"][0]["error"]
+    _assert_original()
+
+    # 3. Duplicate canonical headers pasted directly in raw_text (without filename)
+    r_dup_raw = client.post("/api/mail/import", json={"raw_text": dup_hdr_csv})
+    assert r_dup_raw.status_code == 200
+    assert r_dup_raw.json()["imported"] == 0
+    assert "重复" in r_dup_raw.json()["error"]
+    _assert_original()
+
+    # 4. Headerless 5-column CSV (extra non-empty 5th column) must also be rejected
+    r_hl5 = client.post(
+        "/api/mail/import",
+        json={
+            "files": [
+                {
+                    "filename": "hl5.csv",
+                    "content": f"guard@outlook.com,pw,{_CID_1},rt_shifted,extra5\n",
+                }
+            ]
+        },
+    )
+    assert r_hl5.status_code == 200
+    assert r_hl5.json()["imported"] == 0
+    _assert_original()
