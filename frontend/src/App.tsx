@@ -33,7 +33,6 @@ export interface AppLayoutInput {
   view: ViewName;
   standalone: boolean;
   railOpen: boolean;
-  railExpanded: boolean;
   sidebarOpen: boolean;
   sidebarWidth: number;
   inspectorOpen: boolean;
@@ -62,7 +61,7 @@ export function computeAppLayout(input: AppLayoutInput): AppLayoutResult {
   const wide = input.width >= 1440;
 
   const showRail = !narrow && !input.standalone && input.railOpen;
-  const railPx = showRail ? (input.railExpanded ? 184 : 54) : 0;
+  const railPx = showRail ? 54 : 0;
   // On wide desktops (>= 1440px) SessionSidebar can stay open alongside StageDrawer / DualDock.
   // On medium desktops (981–1439px) StageDrawer collapses SessionSidebar to preserve >= 400px chat width.
   const showSidebar = input.view === "chat" && input.sidebarOpen && !narrow && (!input.stageOpen || wide);
@@ -146,7 +145,6 @@ export function App() {
   const motion = useUi((s) => s.motion);
   const sidebarOpen = useUi((s) => s.sidebarOpen);
   const railOpen = useUi((s) => s.railOpen);
-  const railExpanded = useUi((s) => s.railExpanded);
   const mobileSidebarOpen = useUi((s) => s.mobileSidebarOpen);
   const setMobileSidebarOpen = useUi((s) => s.setMobileSidebarOpen);
   const mobileInspectorOpen = useUi((s) => s.mobileInspectorOpen);
@@ -204,7 +202,6 @@ export function App() {
     view,
     standalone,
     railOpen,
-    railExpanded,
     sidebarOpen,
     sidebarWidth,
     inspectorOpen,

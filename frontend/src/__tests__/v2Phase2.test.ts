@@ -42,7 +42,6 @@ describe("v2.0 Phase 2: Dual Dock layout breakpoints, state machine, and Review 
       view: "chat",
       activeRunId: "run_a",
       railOpen: true,
-      railExpanded: false,
       sidebarOpen: true,
       sidebarWidth: 256,
       inspectorOpen: false,
@@ -67,7 +66,6 @@ describe("v2.0 Phase 2: Dual Dock layout breakpoints, state machine, and Review 
       view: "chat" as const,
       standalone: false,
       railOpen: true,
-      railExpanded: false,
       sidebarOpen: true,
       sidebarWidth: 256,
       inspectorOpen: true,
@@ -98,9 +96,9 @@ describe("v2.0 Phase 2: Dual Dock layout breakpoints, state machine, and Review 
     expect(at1440.showSidebar).toBe(true);
     expect(at1440.maxStagePx).toBe(1440 - 54 - 256 - 400);
 
-    const at1440ExpandedRail = computeAppLayout({ ...base, width: 1440, railExpanded: true });
-    expect(at1440ExpandedRail.railPx).toBe(184);
-    expect(at1440ExpandedRail.maxStagePx).toBe(1440 - 184 - 256 - 400);
+    const at1440HiddenRail = computeAppLayout({ ...base, width: 1440, railOpen: false });
+    expect(at1440HiddenRail.railPx).toBe(0);
+    expect(at1440HiddenRail.maxStagePx).toBe(1440 - 256 - 400);
   });
 
   it("keeps StageDrawer open and binds both panes to the same run on inspector/evidence/tool jumps", () => {

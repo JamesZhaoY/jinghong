@@ -15,7 +15,6 @@ import {
   Languages,
   Palette,
   PanelLeft,
-  PanelLeftOpen,
   PanelRight,
   Rows2,
   Settings,
@@ -203,15 +202,6 @@ export function CommandPalette() {
         keywords: "rail sidebar nav navigation 导航栏 侧栏",
         onSelect: () => {
           useUi.getState().toggleRail();
-        },
-      },
-      {
-        id: "toggle-rail-expanded",
-        icon: PanelLeftOpen,
-        label: bilingual("展开/收起导航栏文字", "Expand/collapse rail labels"),
-        keywords: "rail expand labels sidebar 导航栏 展开 文字 菜单",
-        onSelect: () => {
-          useUi.getState().toggleRailExpanded();
         },
       },
       ...THEME_PRESETS.map((preset) => ({

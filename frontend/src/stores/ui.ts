@@ -26,7 +26,6 @@ const STAGE_RATIO_KEY = "jh.stage_ratio";
 const STAGE_DOCK_MODE_KEY = "jh.stage_dock_mode";
 const STAGE_DUAL_RATIO_KEY = "jh.stage_dual_ratio";
 const RAIL_KEY = "jh.rail";
-const RAIL_EXPANDED_KEY = "jh.rail_expanded";
 
 export type StageDockMode = "browser" | "dual";
 export const DEFAULT_DUAL_SPLIT_RATIO = 56;
@@ -79,15 +78,6 @@ function readRailOpen(): boolean {
     return window.localStorage.getItem(RAIL_KEY) !== "0";
   } catch {
     return true;
-  }
-}
-
-function readRailExpanded(): boolean {
-  try {
-    if (typeof window === "undefined" || typeof window.localStorage === "undefined") return false;
-    return window.localStorage.getItem(RAIL_EXPANDED_KEY) === "1";
-  } catch {
-    return false;
   }
 }
 
@@ -161,7 +151,6 @@ interface UiState {
   motion: MotionMode;
   sidebarOpen: boolean;
   railOpen: boolean;
-  railExpanded: boolean;
   mobileSidebarOpen: boolean;
   mobileInspectorOpen: boolean;
   sidebarWidth: number;
@@ -218,8 +207,6 @@ interface UiState {
   setMotion: (m: MotionMode) => void;
   toggleSidebar: () => void;
   toggleRail: () => void;
-  toggleRailExpanded: () => void;
-  setRailExpanded: (expanded: boolean) => void;
   setMobileSidebarOpen: (open: boolean) => void;
   setMobileInspectorOpen: (open: boolean) => void;
   setSidebarWidth: (px: number) => void;
@@ -395,7 +382,6 @@ export const useUi = create<UiState>((set, get) => ({
   motion: readMotion(),
   sidebarOpen: !initialUrlState.standalone,
   railOpen: readRailOpen(),
-  railExpanded: readRailExpanded(),
   mobileSidebarOpen: false,
   mobileInspectorOpen: false,
   sidebarWidth: 256,
@@ -634,25 +620,6 @@ export const useUi = create<UiState>((set, get) => ({
         /* ignore */
       }
       return { railOpen };
-    }),
-  toggleRailExpanded: () =>
-    set((s) => {
-      const railExpanded = !s.railExpanded;
-      try {
-        window.localStorage.setItem(RAIL_EXPANDED_KEY, railExpanded ? "1" : "0");
-      } catch {
-        /* ignore */
-      }
-      return { railExpanded };
-    }),
-  setRailExpanded: (railExpanded) =>
-    set(() => {
-      try {
-        window.localStorage.setItem(RAIL_EXPANDED_KEY, railExpanded ? "1" : "0");
-      } catch {
-        /* ignore */
-      }
-      return { railExpanded };
     }),
   setMobileSidebarOpen: (mobileSidebarOpen) => set({ mobileSidebarOpen }),
   setMobileInspectorOpen: (mobileInspectorOpen) =>

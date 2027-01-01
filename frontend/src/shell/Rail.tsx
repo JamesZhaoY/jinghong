@@ -14,7 +14,6 @@ import {
   Moon,
   Palette,
   PanelLeftClose,
-  PanelLeftOpen,
   Sun,
 } from "lucide-react";
 import { useUi, type ViewName } from "@/stores/ui";
@@ -38,11 +37,6 @@ const RAIL_GROUP_OF: Record<ViewName, number> = {
   mail: 2,
   settings: 2,
 };
-const RAIL_GROUP_LABELS = [
-  () => bilingual("任务", "Tasks"),
-  () => bilingual("资产", "Assets"),
-  () => bilingual("系统", "System"),
-];
 const RAIL_GROUPS: ViewName[][] = [0, 1, 2].map((group) =>
   (Object.keys(RAIL_GROUP_OF) as ViewName[]).filter((name) => RAIL_GROUP_OF[name] === group),
 );
@@ -53,14 +47,12 @@ export function Rail() {
   const settingsTab = useUi((s) => s.settingsTab);
   const theme = useUi((s) => s.theme);
   const themePreset = useUi((s) => s.themePreset);
-  const railExpanded = useUi((s) => s.railExpanded);
   const setView = useUi((s) => s.setView);
   const openResourcesCenter = useUi((s) => s.openResourcesCenter);
   const toggleTheme = useUi((s) => s.toggleTheme);
   const setThemePreset = useUi((s) => s.setThemePreset);
   const setPaletteOpen = useUi((s) => s.setPaletteOpen);
   const toggleRail = useUi((s) => s.toggleRail);
-  const toggleRailExpanded = useUi((s) => s.toggleRailExpanded);
   const [moreOpen, setMoreOpen] = useState(false);
   const [themeOpen, setThemeOpen] = useState(false);
   const pending = useSystemStatusStore((s) => s.pendingProposals);
@@ -207,68 +199,34 @@ export function Rail() {
   return (
     <nav
       aria-label={tr("主导航")}
-      data-rail-expanded={railExpanded ? "1" : "0"}
-      className={`flex min-h-0 select-none flex-col gap-0.5 overflow-y-auto border-r border-[var(--jh-line)] bg-[var(--jh-rail)] py-2.5 [&>*:not(.flex-1)]:shrink-0 ${
-        railExpanded ? "items-stretch px-2" : "items-center"
-      }`}
+      className="flex min-h-0 select-none flex-col items-center gap-0.5 overflow-y-auto border-r border-[var(--jh-line)] bg-[var(--jh-rail)] py-2.5 [&>*:not(.flex-1)]:shrink-0"
     >
       {/* Brand header */}
-      <div className={`mb-2.5 flex items-center ${railExpanded ? "justify-between gap-2 px-1" : "justify-center"}`}>
-        <Tooltip content={tr("翩若惊鸿")} side="right" disabled={railExpanded}>
+      <div className="mb-2.5 flex items-center justify-center">
+        <Tooltip content={tr("翩若惊鸿")} side="right">
           <button
             type="button"
             onClick={() => setView("home")}
-            className={`flex items-center gap-2.5 rounded-[9px] text-left transition-opacity hover:opacity-90 ${
-              railExpanded ? "min-w-0 flex-1" : "grid h-[36px] w-[36px] place-items-center"
-            }`}
+            className="grid h-[36px] w-[36px] place-items-center rounded-[9px] transition-opacity hover:opacity-90"
             aria-label={tr("翩若惊鸿")}
           >
             {/* 品牌图标沿用 public/logo.svg（振翅天鹅），不要改成通用盾牌。 */}
             <img
               src={`${import.meta.env.BASE_URL}logo.svg`}
               alt={tr("翩若惊鸿")}
-              width={railExpanded ? 30 : 36}
-              height={railExpanded ? 30 : 36}
+              width={36}
+              height={36}
               className="shrink-0 rounded-[9px]"
             />
-            {railExpanded && (
-              <span className="min-w-0 truncate text-[12.5px] font-semibold tracking-tight text-tx">
-                {tr("翩若惊鸿")}
-              </span>
-            )}
           </button>
         </Tooltip>
-        {railExpanded && (
-          <Tooltip content={bilingual("收起文字菜单", "Collapse to icons")} side="right">
-            <button
-              type="button"
-              aria-label={bilingual("收起文字菜单", "Collapse to icons")}
-              onClick={toggleRailExpanded}
-              className="grid h-7 w-7 shrink-0 place-items-center rounded-[7px] text-[var(--jh-tx-3)] transition-colors hover:bg-[var(--jh-hover)] hover:text-[var(--jh-tx-1)]"
-            >
-              <PanelLeftClose size={15} strokeWidth={1.7} />
-            </button>
-          </Tooltip>
-        )}
       </div>
 
       {/* Grouped Navigation */}
-      <div
-        className={`mt-0.5 flex w-full flex-1 flex-col gap-2.5 overflow-x-hidden overflow-y-auto [scrollbar-width:none] [&::-webkit-scrollbar]:hidden ${
-          railExpanded ? "items-stretch" : "items-center"
-        }`}
-      >
+      <div className="mt-0.5 flex w-full flex-1 flex-col items-center gap-2.5 overflow-x-hidden overflow-y-auto [scrollbar-width:none] [&::-webkit-scrollbar]:hidden">
         {RAIL_GROUPS.map((group, groupIndex) => (
-          <div
-            key={group[0]}
-            className={`flex w-full shrink-0 flex-col gap-1 ${railExpanded ? "items-stretch" : "items-center"}`}
-          >
-            {groupIndex > 0 && !railExpanded && <span aria-hidden className="mb-0.5 h-px w-5 bg-[var(--jh-line-strong)]" />}
-            {railExpanded && (
-              <div className="px-2 pb-0.5 pt-0.5 text-[10px] font-medium tracking-wide text-[var(--jh-tx-3)]">
-                {RAIL_GROUP_LABELS[groupIndex]()}
-              </div>
-            )}
+          <div key={group[0]} className="flex w-full shrink-0 flex-col items-center gap-1">
+            {groupIndex > 0 && <span aria-hidden className="mb-0.5 h-px w-5 bg-[var(--jh-line-strong)]" />}
             {group.map((name) => (
               <NavButton
                 key={name}
@@ -280,13 +238,11 @@ export function Rail() {
                 }}
                 badge={name === "review" ? pending : 0}
                 dot={name === "settings" && updateAvailable}
-                expanded={railExpanded}
               />
             ))}
             {groupIndex === 2 && (
               <ResourcesRailButton
                 active={resourcesActive}
-                expanded={railExpanded}
                 badge={resourceBadge}
                 onClick={() => openResourcesCenter()}
               />
@@ -295,46 +251,35 @@ export function Rail() {
         ))}
       </div>
 
-      <span aria-hidden className={`my-1 h-px bg-[var(--jh-line-strong)] ${railExpanded ? "w-full" : "w-5"}`} />
+      <span aria-hidden className="my-1 h-px w-5 bg-[var(--jh-line-strong)]" />
 
       {/* Footer Actions */}
-      <div className={`flex flex-col gap-0.5 ${railExpanded ? "w-full items-stretch" : "items-center"}`}>
-        <Tooltip content={tr("命令面板 ⌘K")} side="right" disabled={railExpanded}>
+      <div className="flex flex-col items-center gap-0.5">
+        <Tooltip content={tr("命令面板 ⌘K")} side="right">
           <button
             type="button"
             aria-label={tr("命令面板")}
             onClick={() => setPaletteOpen(true)}
-            className={railFooterBtnCls(railExpanded)}
+            className={RAIL_FOOTER_BTN_CLS}
           >
             <Command size={16} strokeWidth={1.7} className="shrink-0" />
-            {railExpanded && (
-              <>
-                <span className="min-w-0 flex-1 truncate text-left">{tr("命令面板")}</span>
-                <span className="font-mono text-[10px] text-[var(--jh-tx-3)]">⌘K</span>
-              </>
-            )}
           </button>
         </Tooltip>
 
         {/* Live 6-Theme Preset Switcher Popover */}
         <Popover open={themeOpen} onOpenChange={setThemeOpen}>
-          <Tooltip content={bilingual("配色主题 (⌘J)", "Theme presets (⌘J)")} side="right" disabled={railExpanded || themeOpen}>
+          <Tooltip content={bilingual("配色主题 (⌘J)", "Theme presets (⌘J)")} side="right" disabled={themeOpen}>
             <PopoverTrigger asChild>
               <button
                 type="button"
                 aria-label={tr("切换主题 ⌘J")}
                 data-theme-preset-trigger
-                className={railFooterBtnCls(railExpanded)}
+                className={RAIL_FOOTER_BTN_CLS}
               >
                 {theme === "dark" ? (
                   <Sun size={16} strokeWidth={1.7} className="shrink-0" />
                 ) : (
                   <Moon size={16} strokeWidth={1.7} className="shrink-0" />
-                )}
-                {railExpanded && (
-                  <span className="min-w-0 flex-1 truncate text-left">
-                    {bilingual("配色主题", "Theme")}
-                  </span>
                 )}
               </button>
             </PopoverTrigger>
@@ -394,45 +339,27 @@ export function Rail() {
           </PopoverContent>
         </Popover>
 
-        {!railExpanded ? (
-          <>
-            <LanguageToggle variant="rail" />
-            <Tooltip content={bilingual("展开文字菜单", "Expand menu labels")} side="right">
-              <button
-                type="button"
-                aria-label={bilingual("展开文字菜单", "Expand menu labels")}
-                onClick={toggleRailExpanded}
-                className={railFooterBtnCls(false)}
-              >
-                <PanelLeftOpen size={16} strokeWidth={1.7} />
-              </button>
-            </Tooltip>
-          </>
-        ) : (
-          <div className="flex items-center justify-between gap-1 px-1 pt-0.5">
-            <LanguageToggle variant="rail" />
-            <Tooltip content={tr("隐藏导航栏")} side="right">
-              <button
-                type="button"
-                aria-label={tr("隐藏导航栏")}
-                onClick={toggleRail}
-                className="grid h-8 w-8 place-items-center rounded-[8px] text-[var(--jh-tx-3)] transition-colors hover:bg-[var(--jh-hover)] hover:text-[var(--jh-tx-1)]"
-              >
-                <PanelLeftClose size={15} strokeWidth={1.7} />
-              </button>
-            </Tooltip>
-          </div>
-        )}
+        <LanguageToggle variant="rail" />
 
-        <Tooltip content={tr("退出登录")} side="right" disabled={railExpanded}>
+        <Tooltip content={tr("隐藏导航栏")} side="right">
+          <button
+            type="button"
+            aria-label={tr("隐藏导航栏")}
+            onClick={toggleRail}
+            className={RAIL_FOOTER_BTN_CLS}
+          >
+            <PanelLeftClose size={16} strokeWidth={1.7} />
+          </button>
+        </Tooltip>
+
+        <Tooltip content={tr("退出登录")} side="right">
           <button
             type="button"
             aria-label={tr("退出登录")}
             onClick={logout}
-            className={`${railFooterBtnCls(railExpanded)} hover:!bg-[var(--jh-rose-soft)] hover:!text-[var(--jh-rose)]`}
+            className={`${RAIL_FOOTER_BTN_CLS} hover:!bg-[var(--jh-rose-soft)] hover:!text-[var(--jh-rose)]`}
           >
             <LogOut size={16} strokeWidth={1.7} className="shrink-0" />
-            {railExpanded && <span className="min-w-0 flex-1 truncate text-left">{tr("退出登录")}</span>}
           </button>
         </Tooltip>
       </div>
@@ -440,11 +367,8 @@ export function Rail() {
   );
 }
 
-function railFooterBtnCls(expanded: boolean) {
-  return expanded
-    ? "flex h-8 w-full items-center gap-2.5 rounded-[8px] px-2 text-[11.5px] text-[var(--jh-tx-3)] transition-colors hover:bg-[var(--jh-hover)] hover:text-[var(--jh-tx-1)]"
-    : "grid h-8 w-9 place-items-center rounded-[8px] text-[var(--jh-tx-3)] transition-colors hover:bg-[var(--jh-hover)] hover:text-[var(--jh-tx-1)]";
-}
+const RAIL_FOOTER_BTN_CLS =
+  "grid h-8 w-9 place-items-center rounded-[8px] text-[var(--jh-tx-3)] transition-colors hover:bg-[var(--jh-hover)] hover:text-[var(--jh-tx-1)]";
 
 function NavButton({
   name,
@@ -454,7 +378,6 @@ function NavButton({
   dot,
   wide = false,
   bottom = false,
-  expanded = false,
 }: {
   name: ViewName;
   active: boolean;
@@ -463,11 +386,10 @@ function NavButton({
   dot?: boolean;
   wide?: boolean;
   bottom?: boolean;
-  expanded?: boolean;
 }) {
   const Icon = views[name].icon;
   const label = views[name].label();
-  const showDesktopTooltip = !wide && !bottom && !expanded;
+  const showDesktopTooltip = !wide && !bottom;
 
   const btn = (
     <button
@@ -481,9 +403,7 @@ function NavButton({
           ? "flex h-12 min-w-0 flex-1 flex-col items-center justify-center gap-0.5 text-[10px]"
           : wide
             ? "flex h-11 w-full items-center justify-start gap-2 px-3 text-[12px]"
-            : expanded
-              ? "flex h-[34px] w-full items-center justify-start gap-2.5 px-2.5 text-[12px]"
-              : "grid h-9 w-9 place-items-center"
+            : "grid h-9 w-9 place-items-center"
       } rounded-[9px] transition-colors ${
         active
           ? "text-[var(--jh-brand)]"
@@ -505,17 +425,17 @@ function NavButton({
           className={`pointer-events-none absolute z-10 rounded-sm bg-[var(--jh-brand)] ${
             bottom
               ? "inset-x-3 top-0 h-[2px]"
-              : wide || expanded
+              : wide
                 ? "left-0 top-2 h-4 w-[2.5px]"
                 : "-left-[9px] top-2.5 h-4 w-[2.5px]"
           }`}
         />
       )}
       <Icon size={17} strokeWidth={1.7} className="relative z-10 shrink-0" />
-      {(wide || bottom || expanded) && (
+      {(wide || bottom) && (
         <span
           className={
-            wide || expanded
+            wide
               ? "relative z-10 min-w-0 flex-1 truncate text-left font-medium"
               : "relative z-10 max-w-full truncate leading-none"
           }
@@ -526,21 +446,13 @@ function NavButton({
       {dot && (
         <span
           className={`absolute z-10 h-[6px] w-[6px] rounded-full bg-[var(--jh-rose)] ring-2 ${
-            wide
-              ? "right-2 top-2 ring-[var(--jh-popover)]"
-              : expanded
-                ? "right-2 top-2 ring-[var(--jh-rail)]"
-                : "right-1 top-1 ring-[var(--jh-rail)]"
+            wide ? "right-2 top-2 ring-[var(--jh-popover)]" : "right-1 top-1 ring-[var(--jh-rail)]"
           }`}
           aria-label={tr("有新版本")}
         />
       )}
       {badge > 0 && (
-        <span
-          className={`z-10 grid h-4 min-w-4 place-items-center rounded-full bg-[var(--jh-amber)] px-1 font-mono text-[9.5px] font-bold tabular-nums text-[color:var(--jh-amber-fg)] shadow-sm ${
-            expanded ? "relative shrink-0" : "absolute -right-0.5 -top-0.5"
-          }`}
-        >
+        <span className="absolute -right-0.5 -top-0.5 z-10 grid h-4 min-w-4 place-items-center rounded-full bg-[var(--jh-amber)] px-1 font-mono text-[9.5px] font-bold tabular-nums text-[color:var(--jh-amber-fg)] shadow-sm">
           {badge > 99 ? "99+" : badge}
         </span>
       )}
@@ -559,12 +471,10 @@ function NavButton({
 
 function ResourcesRailButton({
   active,
-  expanded,
   badge,
   onClick,
 }: {
   active: boolean;
-  expanded: boolean;
   badge: ReturnType<typeof getResourceRailBadgeState>;
   onClick: () => void;
 }) {
@@ -583,11 +493,7 @@ function ResourcesRailButton({
       aria-label={tooltipText}
       aria-current={active ? "page" : undefined}
       onClick={onClick}
-      className={`relative shrink-0 whitespace-nowrap ${
-        expanded
-          ? "flex h-[34px] w-full items-center justify-start gap-2.5 px-2.5 text-[12px]"
-          : "grid h-9 w-9 place-items-center"
-      } rounded-[9px] transition-colors ${
+      className={`relative grid h-9 w-9 shrink-0 place-items-center whitespace-nowrap rounded-[9px] transition-colors ${
         active
           ? "text-[var(--jh-brand)]"
           : "text-[var(--jh-tx-2)] hover:bg-[var(--jh-hover)] hover:text-[var(--jh-tx-1)]"
@@ -601,42 +507,28 @@ function ResourcesRailButton({
         />
       )}
       {active && (
-        <span
-          className={`pointer-events-none absolute z-10 rounded-sm bg-[var(--jh-brand)] ${
-            expanded ? "left-0 top-2 h-4 w-[2.5px]" : "-left-[9px] top-2.5 h-4 w-[2.5px]"
-          }`}
-        />
+        <span className="pointer-events-none absolute -left-[9px] top-2.5 z-10 h-4 w-[2.5px] rounded-sm bg-[var(--jh-brand)]" />
       )}
       <Activity size={17} strokeWidth={1.7} className="relative z-10 shrink-0" />
-      {expanded && (
-        <span className="relative z-10 min-w-0 flex-1 truncate text-left font-medium">{label}</span>
-      )}
       {badge.state === "error" && (
         <span
           aria-label={bilingual("资源巡检异常", "Resource probe error")}
-          className={`z-10 h-[7px] w-[7px] rounded-full bg-[var(--jh-rose)] ring-2 ring-[var(--jh-rail)] ${
-            expanded ? "relative shrink-0" : "absolute right-1 top-1"
-          }`}
+          className="absolute right-1 top-1 z-10 h-[7px] w-[7px] rounded-full bg-[var(--jh-rose)] ring-2 ring-[var(--jh-rail)]"
         />
       )}
       {badge.state === "leaks" && (
         <span
           aria-label={bilingual(`发现 ${badge.count} 项资源泄漏`, `${badge.count} resource leaks`)}
-          className={`z-10 grid h-4 min-w-4 place-items-center rounded-full bg-[var(--jh-amber)] px-1 font-mono text-[9.5px] font-bold tabular-nums text-[color:var(--jh-amber-fg)] shadow-sm ${
-            expanded ? "relative shrink-0" : "absolute -right-0.5 -top-0.5"
-          }`}
+          className="absolute -right-0.5 -top-0.5 z-10 grid h-4 min-w-4 place-items-center rounded-full bg-[var(--jh-amber)] px-1 font-mono text-[9.5px] font-bold tabular-nums text-[color:var(--jh-amber-fg)] shadow-sm"
         >
           {badge.count > 99 ? "99+" : badge.count}
         </span>
       )}
     </button>
   );
-  if (!expanded) {
-    return (
-      <Tooltip content={tooltipText} side="right">
-        {btn}
-      </Tooltip>
-    );
-  }
-  return btn;
+  return (
+    <Tooltip content={tooltipText} side="right">
+      {btn}
+    </Tooltip>
+  );
 }

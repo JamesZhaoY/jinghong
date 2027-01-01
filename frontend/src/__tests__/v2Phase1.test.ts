@@ -18,22 +18,22 @@ describe("v2.0 Phase 1: Rail, Theme Presets, Quick Launcher, and SpaceView trunc
         clear: () => store.clear(),
       },
     };
-    useUi.setState({ railExpanded: false, view: "home", motion: "auto" });
+    useUi.setState({ railOpen: true, view: "home", motion: "auto" });
   });
 
   afterEach(() => {
     (globalThis as Record<string, unknown>).window = origWindow;
   });
 
-  it("toggles and persists railExpanded independently of railOpen", () => {
-    expect(useUi.getState().railExpanded).toBe(false);
-    useUi.getState().toggleRailExpanded();
-    expect(useUi.getState().railExpanded).toBe(true);
-    expect(store.get("jh.rail_expanded")).toBe("1");
+  it("toggles and persists railOpen cleanly", () => {
+    expect(useUi.getState().railOpen).toBe(true);
+    useUi.getState().toggleRail();
+    expect(useUi.getState().railOpen).toBe(false);
+    expect(store.get("jh.rail")).toBe("0");
 
-    useUi.getState().setRailExpanded(false);
-    expect(useUi.getState().railExpanded).toBe(false);
-    expect(store.get("jh.rail_expanded")).toBe("0");
+    useUi.getState().toggleRail();
+    expect(useUi.getState().railOpen).toBe(true);
+    expect(store.get("jh.rail")).toBe("1");
   });
 
   it("applies every curated theme preset and preserves reduced motion mode", () => {
