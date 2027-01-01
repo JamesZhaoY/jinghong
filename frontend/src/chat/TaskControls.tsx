@@ -1,12 +1,18 @@
 import { useEffect, useState } from "react";
-import { ListChecks, SlidersHorizontal } from "lucide-react";
+import { Check, ListChecks, SlidersHorizontal, Sparkles } from "lucide-react";
 import { Dialog } from "@/components/ui/Dialog";
 import { Button, Input, Select } from "@/components/ui/primitives";
 import { bilingual as t } from "@/i18n/locale";
 import { get } from "@/lib/api";
 import { loadSystemSettings } from "../settings/settingsApi";
 import { TemplateLauncher } from "@/projects/TemplateLauncher";
-import { type TaskOptions, useTaskOptions } from "@/stores/taskOptions";
+import {
+  getNormalizedSkills,
+  MAX_SKILLS_PER_TURN,
+  type TaskOptions,
+  useTaskOptions,
+  withNormalizedSkills,
+} from "@/stores/taskOptions";
 import { RuleEditor } from "@/projects/RuleEditor";
 
 interface Resource { id: string; name: string; version: number }
@@ -69,13 +75,61 @@ function Configure({ composerKey, close }: { composerKey: string; close: () => v
     description={t("执行策略沿用至下次调整。技能、验收和预算仅应用于本轮。", "Policy persists until changed. Skills, checks and budget apply to this turn.")}
     footer={<><Button onClick={close}>{t("取消", "Cancel")}</Button><Button variant="primary" onClick={apply}>{t("应用", "Apply")}</Button></>}>
     <div className="space-y-4 text-[12px] text-tx2">
-      <div className="space-y-1"><span>{t("本轮技能", "Skill for this turn")}</span>
-          <Select className="w-full" ariaLabel={t("本轮技能", "Skill for this turn")} value={draft.skill_id || ""}
-            options={[{ value: "", label: t("不使用技能", "None") }, ...skills.map(({id,name,version}) => ({ value:id, label:name + " · v" + version }))]}
-            onChange={(skill_id) => {
-              const skill = skills.find(item => item.id === skill_id);
-              update({skill_id: skill?.id, skill_name: skill?.name, skill_version: skill?.version});
-            }} />
+      <div className="space-y-1.5">
+        <div className="flex items-center justify-between gap-2">
+          <span>{t(`本轮技能（${getNormalizedSkills(draft).length}/${MAX_SKILLS_PER_TURN}）`, `Skills for this turn (${getNormalizedSkills(draft).length}/${MAX_SKILLS_PER_TURN})`)}</span>
+          {getNormalizedSkills(draft).length > 0 && (
+            <button
+              type="button"
+              className="text-[11px] text-tx3 hover:text-accent"
+              onClick={() => setDraft((prev) => withNormalizedSkills(prev, []) ?? { policy: prev.policy, inherited: prev.inherited })}
+            >
+              {t("清空已选", "Clear")}
+            </button>
+          )}
+        </div>
+        {skills.length === 0 ? (
+          <p className="rounded-lg border border-line bg-panel2/40 px-2.5 py-2 text-[11px] text-tx3">
+            {t("暂无已启用的技能，可在「系统设置 → 技能库」导入。", "No enabled skills yet. Import them in Settings -> Skills.")}
+          </p>
+        ) : (
+          <div className="flex max-h-[132px] flex-wrap gap-1.5 overflow-y-auto rounded-lg border border-line bg-panel2/40 p-2">
+            {skills.map((skill) => {
+              const current = getNormalizedSkills(draft);
+              const selected = current.some((item) => item.id === skill.id);
+              const atLimit = !selected && current.length >= MAX_SKILLS_PER_TURN;
+              return (
+                <button
+                  key={skill.id}
+                  type="button"
+                  disabled={atLimit}
+                  aria-pressed={selected}
+                  onClick={() => {
+                    const nextList = selected
+                      ? current.filter((item) => item.id !== skill.id)
+                      : [...current, { id: skill.id, name: skill.name, version: skill.version }];
+                    setDraft((prev) => withNormalizedSkills(prev, nextList) ?? { policy: prev.policy, inherited: prev.inherited });
+                  }}
+                  className={
+                    "inline-flex items-center gap-1 rounded-md border px-2 py-1 text-[11px] transition-colors " +
+                    (selected
+                      ? "border-teal/50 bg-teal/15 text-teal font-medium"
+                      : atLimit
+                        ? "border-line bg-bg/40 text-tx3 opacity-50 cursor-not-allowed"
+                        : "border-line bg-bg text-tx2 hover:border-teal/35 hover:text-tx")
+                  }
+                >
+                  {selected ? <Check size={11} strokeWidth={2.2} /> : <Sparkles size={11} strokeWidth={1.8} />}
+                  <span className="font-mono">${skill.name}</span>
+                  <span className="font-mono text-[9.5px] opacity-75">v{skill.version}</span>
+                </button>
+              );
+            })}
+          </div>
+        )}
+        <p className="text-[10.5px] text-tx3">
+          {t("单技能正文上限 32,000 字符；组合 2–6 个技能时正文合计上限 24,000 字符。", "Single skill up to 32,000 chars; 2-6 combined skills up to 24,000 chars total.")}
+        </p>
       </div>
       {failed && <p className="text-amber">{t("部分资源不可用，请重新打开设置重试。", "Some resources could not load. Reopen to retry.")}</p>}
       <div className="space-y-1">
@@ -138,13 +192,18 @@ function Configure({ composerKey, close }: { composerKey: string; close: () => v
 export function TaskControls({ composerKey, runId, disabled }: { composerKey:string; runId:string; disabled:boolean }) {
   const [open, setOpen] = useState(false);
   const options = useTaskOptions((state) => state.byKey[composerKey]);
-  const active = options && (options.policy === "readonly" || options.policy === "custom" || options.skill_id || options.rules?.length || options.max_steps || options.max_tokens || options.max_cost_usd || options.browser_engine || options.chrome_os);
+  const mountedSkills = getNormalizedSkills(options);
+  const active = options && (options.policy === "readonly" || options.policy === "custom" || mountedSkills.length > 0 || options.rules?.length || options.max_steps || options.max_tokens || options.max_cost_usd || options.browser_engine || options.chrome_os);
   const engineTag = options?.browser_engine
     ? (options.browser_engine === "chrome"
       ? ("Chrome" + (options.chrome_os ? "·" + chromeOsShort(options.chrome_os) : ""))
       : "Firefox")
     : (options?.chrome_os ? "Chrome·" + chromeOsShort(options.chrome_os) : "");
-  const skillTag = options?.skill_name ? `$${options.skill_name}` : options?.skill_id ? t("技能", "Skill") : "";
+  const skillTag = mountedSkills.length === 0
+    ? ""
+    : mountedSkills.length === 1
+      ? (mountedSkills[0].name ? `$${mountedSkills[0].name}` : t("技能", "Skill"))
+      : `${mountedSkills[0].name ? `$${mountedSkills[0].name}` : t("技能", "Skill")} +${mountedSkills.length - 1}`;
   const activeTags = [skillTag, engineTag, policyLabel(options?.policy)].filter(Boolean).join(" · ");
   return <>
     <button type="button" disabled={disabled} aria-label={t("任务设置", "Task settings")} title={t("任务设置", "Task settings") + " · " + activeTags} onClick={() => setOpen(true)}

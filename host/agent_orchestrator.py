@@ -2845,15 +2845,37 @@ class AgentOrchestrator(BrowserPreviewMixin, CaptchaMixin, SubagentMixin, Watchd
         }
         picked_refs = self._accept_reference_picks(run, reference_targets)
         display_refs: list[dict[str, Any]] = list(picked_refs)
-        if options.get("skill_id"):
+        skill_refs: list[dict[str, Any]] = []
+        opt_skills = options.get("skills") if isinstance(options.get("skills"), list) else []
+        if opt_skills:
+            for item in opt_skills:
+                if not isinstance(item, dict):
+                    continue
+                sid = str(item.get("id") or "").strip()
+                if not sid:
+                    continue
+                sver = int(item.get("version") or 0)
+                sname = str(item.get("name") or sid).strip() or sid
+                skill_refs.append(
+                    {
+                        "id": sid,
+                        "kind": "skill",
+                        "label": sname,
+                        **({"site": f"v{sver}"} if sver > 0 else {}),
+                    }
+                )
+        elif options.get("skill_id"):
             skill_ver = int(options.get("skill_version") or 0)
-            skill_ref: dict[str, Any] = {
-                "id": str(options["skill_id"]),
-                "kind": "skill",
-                "label": str(options.get("skill_name") or options["skill_id"]),
-                **({"site": f"v{skill_ver}"} if skill_ver > 0 else {}),
-            }
-            display_refs = [skill_ref, *display_refs]
+            skill_refs.append(
+                {
+                    "id": str(options["skill_id"]),
+                    "kind": "skill",
+                    "label": str(options.get("skill_name") or options["skill_id"]),
+                    **({"site": f"v{skill_ver}"} if skill_ver > 0 else {}),
+                }
+            )
+        if skill_refs:
+            display_refs = [*skill_refs, *display_refs]
         bound_attachments, attachment_block = bind_and_prepare_chat_attachments(
             self.store.sandbox_root,
             attachment_ids,

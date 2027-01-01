@@ -658,18 +658,34 @@ export function normalizeChatReferences(raw: unknown): ChatReference[] {
 
 export function extractSkillReference(ev: Record<string, any> | null | undefined): ChatReference[] {
   if (!ev || typeof ev !== "object") return [];
+  const extracted: ChatReference[] = [];
+  if (Array.isArray(ev.skills)) {
+    for (const item of ev.skills) {
+      if (!item || typeof item !== "object") continue;
+      const id = typeof item.id === "string" ? item.id.trim() : "";
+      if (!id) continue;
+      const name = typeof item.name === "string" ? item.name.trim() : "";
+      const ver = Number(item.version ?? 0);
+      extracted.push({
+        id,
+        kind: "skill",
+        label: name || id,
+        ...(Number.isFinite(ver) && ver > 0 ? { site: `v${Math.trunc(ver)}` } : {}),
+      });
+    }
+  }
   const id = typeof ev.skill_id === "string" ? ev.skill_id.trim() : "";
-  if (!id) return [];
-  const name = typeof ev.skill_name === "string" ? ev.skill_name.trim() : "";
-  const ver = Number(ev.skill_version ?? 0);
-  return [
-    {
+  if (id) {
+    const name = typeof ev.skill_name === "string" ? ev.skill_name.trim() : "";
+    const ver = Number(ev.skill_version ?? 0);
+    extracted.push({
       id,
       kind: "skill",
       label: name || id,
       ...(Number.isFinite(ver) && ver > 0 ? { site: `v${Math.trunc(ver)}` } : {}),
-    },
-  ];
+    });
+  }
+  return mergeChatReferences(undefined, extracted);
 }
 
 export function parseOperatorReferences(text: string): ChatReference[] {

@@ -10,6 +10,12 @@ from pydantic import BaseModel, ConfigDict, Field
 from .state_common import redact_secret_values
 
 
+class SkillRef(BaseModel):
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
+    id: str = Field(min_length=1, max_length=80)
+    version: int = Field(default=0, ge=0)
+
+
 class TaskOptions(BaseModel):
     model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
     project_id: str = Field(default="", max_length=80)
@@ -17,6 +23,7 @@ class TaskOptions(BaseModel):
     parent_execution_id: str = Field(default="", max_length=120)
     skill_id: str = Field(default="", max_length=80)
     skill_version: int = Field(default=0, ge=0)
+    skills: list[SkillRef] = Field(default_factory=list, max_length=6)
     browser_engine: Literal["", "chrome", "firefox"] = ""
     chrome_os: Literal["", "windows", "linux", "macos"] = ""
     policy: Literal["standard", "readonly", "custom"] | None = None
@@ -72,11 +79,13 @@ def resolve_options(store: Any, options: TaskOptions, previous: dict, references
             ).fetchone():
                 raise ValueError("分支来源已失效。")
     skill = ""
-    skill_name = ""
+    skill_metas: list[dict[str, Any]] = []
+    raw_skill_refs: list[tuple[str, int]] = [(item.id, item.version) for item in (options.skills or [])]
     if options.skill_id:
-        from .skill_library import resolve_skill_with_meta
-        skill, skill_meta = resolve_skill_with_meta(store, options.skill_id, options.skill_version)
-        skill_name = str(skill_meta.get("name") or "")
+        raw_skill_refs.append((options.skill_id, options.skill_version))
+    if raw_skill_refs:
+        from .skill_library import resolve_skills_bundle
+        skill, skill_metas = resolve_skills_bundle(store, raw_skill_refs)
     rules = []
     if options.rules:
         from .executions import validate_rules
@@ -90,9 +99,13 @@ def resolve_options(store: Any, options: TaskOptions, previous: dict, references
         "permissions": permissions,
         "browser_engine": browser_engine,
         "chrome_os": chrome_os,
+        "skills": skill_metas,
     }
-    if skill_name:
-        resolved["skill_name"] = skill_name
+    if skill_metas:
+        first = skill_metas[0]
+        resolved["skill_id"] = first["id"]
+        resolved["skill_name"] = first["name"]
+        resolved["skill_version"] = first["version"]
     return resolved, skill
 
 

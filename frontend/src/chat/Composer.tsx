@@ -41,7 +41,11 @@ import { TaskControls } from "./TaskControls";
 import { useSkillPicker } from "./SkillPicker";
 import { bilingual } from "@/i18n/locale";
 import { SiteHint } from "@/home/SiteArchive";
-import { useTaskOptions, type TaskOptions } from "@/stores/taskOptions";
+import {
+  serializeTaskOptionsPayload,
+  useTaskOptions,
+  type TaskOptions,
+} from "@/stores/taskOptions";
 import type { ChatAttachment, ChatReference, ReferenceRef, Turn } from "@/lib/types";
 
 // Stable empty arrays: zustand v5 compares selector output by reference, and a fresh
@@ -354,12 +358,7 @@ export function Composer({ runId, draftKey, folderId, setText, onStart }: {
         return;
       }
       const options = useTaskOptions.getState().byKey[composerKey];
-      const { max_steps, max_tokens, max_cost_usd, inherited, ...task_options } = options ?? {};
-      delete task_options.skill_name;
-      if (inherited) {
-        delete task_options.policy;
-        delete task_options.permissions;
-      }
+      const { max_steps, max_tokens, max_cost_usd, task_options } = serializeTaskOptionsPayload(options);
       const res = await post<{ run_id: string; task_policy?: Pick<TaskOptions, "policy" | "permissions"> }>("/api/agent/start", {
         max_steps, max_tokens, max_cost_usd, task_options,
         prompt,

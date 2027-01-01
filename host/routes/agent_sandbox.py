@@ -38,6 +38,7 @@ from ..chat_uploads import (
     save_chat_upload,
 )
 from ..state_db import redact_secret_values
+from ..skill_library import SkillValidationError
 from ..sandbox_fs import (
     SandboxPathError,
     parse_sandbox_rel_parts,
@@ -1329,6 +1330,8 @@ def build_agent_sandbox_router(ctx: AppContext) -> APIRouter:
                 reference_targets=payload.reference_targets,
                 attachment_ids=payload.attachment_ids,
             )
+        except SkillValidationError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
         except Exception as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
