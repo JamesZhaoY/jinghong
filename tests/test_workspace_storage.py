@@ -364,3 +364,228 @@ def test_r3_p1_03_stale_artifact_reclamation_protects_all_sandbox_and_host_activ
             store.reset_connections()
 
     asyncio.run(_run_checks())
+
+
+def test_r4_p1_01_two_phase_artifact_cleanup_coordinates_with_run_resumption(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Round 4 P1-01: a run resumed after the Phase 1 Host snapshot must NEVER have its artifacts deleted,
+    and per-scope leases must serialize concurrent resumption + release cleanly on RPC error."""
+    import asyncio
+    import os
+    from types import SimpleNamespace
+
+    from host.agent_orchestrator import AgentOrchestrator
+    from host.resource_monitor import ResourceLeakMonitor
+    from host.state_db import HostStateStore
+    from tests.test_v194_round3_fixes import _import_sandbox_modules
+
+    _cam_mod, _chr_mod, srv_mod = _import_sandbox_modules(monkeypatch, tmp_path)
+    root = tmp_path.resolve()
+    monkeypatch.setattr(path_guard, "SANDBOX_ROOT", root)
+    monkeypatch.setattr(srv_mod, "SANDBOX_ROOT", root)
+
+    artifacts = root / "artifacts"
+    now = 1_800_000_000.0
+    old_ts = now - 90_000.0
+    fresh_ts = now - 10.0
+
+    def _seed_stale(run_dir: str, rel: str = "network.har", mtime: float = old_ts) -> Path:
+        p = artifacts / run_dir / rel
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text("data", encoding="utf-8")
+        os.utime(p, (mtime, mtime))
+        cur = p.parent
+        while cur != artifacts:
+            os.utime(cur, (old_ts, old_ts))
+            cur = cur.parent
+        return p
+
+    _seed_stale("run_stale")
+    _seed_stale("run_resumed")
+    _seed_stale("run_touched")
+    _seed_stale("run_waiting")
+    _seed_stale("run_deep", "browsers/secondary/capture1/network.har", mtime=fresh_ts)
+    (artifacts / "other").mkdir(parents=True, exist_ok=True)
+    (artifacts / "other" / "notes.txt").write_text("keep", encoding="utf-8")
+    os.utime(artifacts / "other" / "notes.txt", (old_ts, old_ts))
+    os.utime(artifacts / "other", (old_ts, old_ts))
+
+    async def _run_scenario() -> None:
+        store = HostStateStore(data_dir=tmp_path / "host_data")
+        try:
+            store.save_agent_run(
+                "run_waiting",
+                title="Waiting",
+                provider_id="p1",
+                status="waiting_for_human",
+                messages=[],
+                events=[],
+                usage={},
+            )
+            store.save_agent_run(
+                "run_resumed",
+                title="Resumed",
+                provider_id="p1",
+                status="completed",
+                messages=[],
+                events=[],
+                usage={},
+            )
+            store.save_agent_run(
+                "run_stale",
+                title="Stale",
+                provider_id="p1",
+                status="completed",
+                messages=[],
+                events=[],
+                usage={},
+            )
+
+            # Build real AgentOrchestrator (to exercise real per-scope lease & protection primitives)
+            orch = AgentOrchestrator(
+                store=store,
+                docker_mgr=SimpleNamespace(),
+                mail_gw=SimpleNamespace(),
+                llm_gw=SimpleNamespace(),
+                event_broadcaster=lambda *_a, **_kw: None,
+            )
+
+            rpc_calls: list[dict] = []
+            commit_gate = asyncio.Event()
+            commit_started = asyncio.Event()
+
+            async def _fake_sandbox_rpc(method: str, path: str, *, json_body=None, timeout=15.0):
+                assert method == "POST" and path == "fs/cleanup_stale_artifacts"
+                body = dict(json_body or {})
+                rpc_calls.append(body)
+                if body.get("dry_run"):
+                    # T0: Phase 1 scan happens while `run_resumed` is STILL completed!
+                    cands, prot, deferred = srv_mod._scan_stale_artifacts_sync(
+                        max_age_sec=86400.0,
+                        active_run_ids=set(body.get("active_run_ids") or []),
+                        now=now,
+                    )
+                    # T1-T2: Immediately after Phase 1 scan (simulating RPC latency),
+                    # `run_resumed` transitions to `running` in Host RAM + SQLite WITHOUT calling sandbox yet!
+                    orch.active_runs["run_resumed"] = SimpleNamespace(status="running", task=None)
+                    store.save_agent_run(
+                        "run_resumed",
+                        title="Resumed",
+                        provider_id="p1",
+                        status="running",
+                        messages=[],
+                        events=[],
+                        usage={},
+                    )
+                    # Also simulate `run_touched` getting a brand-new write after Phase 1 scan!
+                    touched_file = artifacts / "run_touched" / "new_shot.png"
+                    touched_file.write_text("fresh", encoding="utf-8")
+                    os.utime(touched_file, (now - 100_000.0 + 5000.0, now - 100_000.0 + 5000.0))
+                    # Make sure newest_mtime is still < cutoff so ONLY expected_mtimes catches it too:
+                    os.utime(touched_file, (old_ts + 5.0, old_ts + 5.0))
+                    return {
+                        "dry_run": True,
+                        "removed": 0,
+                        "candidates": cands,
+                        "protected_count": prot,
+                        "deferred_unscoped_activity": deferred,
+                    }
+
+                # Phase 2 commit: pause briefly so we can verify concurrent `_acquire_run_artifact_protection`
+                # blocks on the active lease for `run_stale` and releases cleanly once commit finishes.
+                commit_started.set()
+                await commit_gate.wait()
+                detail = srv_mod._cleanup_stale_artifacts_detailed_sync(
+                    max_age_sec=86400.0,
+                    active_run_ids=set(body.get("active_run_ids") or []),
+                    now=now,
+                    target_scopes=set(body.get("target_scopes") or []),
+                    expected_mtimes=dict(body.get("expected_mtimes") or {}),
+                )
+                return {
+                    "dry_run": False,
+                    "removed": detail["removed"],
+                    "removed_scopes": detail["removed_scopes"],
+                    "skipped_scopes": detail["skipped_scopes"],
+                    "protected_count": detail["protected_count"],
+                    "deferred_unscoped_activity": detail["deferred"],
+                }
+
+            mon = ResourceLeakMonitor(
+                store=store,
+                docker_mgr=SimpleNamespace(sandbox_rpc=_fake_sandbox_rpc),
+                orchestrator=orch,
+                llm_gw=None,
+                mail_gw=None,
+                remote_approval=None,
+            )
+
+            cleanup_task = asyncio.create_task(mon.cleanup_stale_sandbox_artifacts(max_age_sec=86400.0))
+            await asyncio.wait_for(commit_started.wait(), timeout=5.0)
+
+            # Verify Phase 2 leased `run_stale` (and NOT `run_resumed`), and concurrent start on `run_stale` waits!
+            assert "run_stale" in orch._artifact_reclaim_leases
+            assert "run_resumed" not in orch._artifact_reclaim_leases
+
+            waiter_done = False
+
+            async def _concurrent_resume_stale() -> None:
+                nonlocal waiter_done
+                sc = await orch._acquire_run_artifact_protection("run_stale", timeout_sec=5.0)
+                waiter_done = True
+                orch._release_run_artifact_protection(sc)
+
+            waiter_task = asyncio.create_task(_concurrent_resume_stale())
+            await asyncio.sleep(0.05)
+            assert waiter_done is False, "Concurrent resumption on leased scope must wait until Phase 2 completes"
+
+            commit_gate.set()
+            res = await cleanup_task
+            await asyncio.wait_for(waiter_task, timeout=5.0)
+            assert waiter_done is True
+            assert orch._artifact_reclaim_leases == {}
+
+            # Assertions: ONLY run_stale was deleted! run_resumed, run_touched, run_waiting, run_deep, other all survive!
+            assert len(rpc_calls) == 2
+            assert rpc_calls[0]["dry_run"] is True
+            assert rpc_calls[1]["dry_run"] is False
+            assert "run_resumed" not in rpc_calls[1]["target_scopes"]
+            assert "run_stale" in rpc_calls[1]["target_scopes"]
+            assert res["removed"] == 1
+            assert res["removed_scopes"] == ["run_stale"]
+            assert "run_resumed" in res["skipped_resumed"]
+            assert "run_touched" in res["skipped_resumed"]
+
+            assert not (artifacts / "run_stale").exists()
+            assert (artifacts / "run_resumed" / "network.har").exists()
+            assert (artifacts / "run_touched" / "network.har").exists()
+            assert (artifacts / "run_waiting" / "network.har").exists()
+            assert (artifacts / "run_deep" / "browsers" / "secondary" / "capture1" / "network.har").exists()
+            assert (artifacts / "other" / "notes.txt").exists()
+
+            # Verify leases are always released even if Phase 2 RPC fails/times out
+            _seed_stale("run_timeout_case")
+
+            async def _failing_phase2_rpc(method: str, path: str, *, json_body=None, timeout=15.0):
+                body = dict(json_body or {})
+                if body.get("dry_run"):
+                    return {"dry_run": True, "removed": 0, "candidates": [{"scope": "run_timeout_case", "newest_mtime": old_ts}]}
+                raise TimeoutError("sandbox rpc timed out")
+
+            mon_err = ResourceLeakMonitor(
+                store=store,
+                docker_mgr=SimpleNamespace(sandbox_rpc=_failing_phase2_rpc),
+                orchestrator=orch,
+                llm_gw=None,
+                mail_gw=None,
+                remote_approval=None,
+            )
+            err_res = await mon_err.cleanup_stale_sandbox_artifacts(max_age_sec=86400.0)
+            assert err_res.get("skipped") is True
+            assert orch._artifact_reclaim_leases == {}
+            assert (artifacts / "run_timeout_case" / "network.har").exists()
+        finally:
+            store.reset_connections()
+
+    asyncio.run(_run_scenario())

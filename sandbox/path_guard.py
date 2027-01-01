@@ -832,7 +832,7 @@ def _subtree_newest_mtime_nofollow(
     return _walk(parent_fd, name, 0)
 
 
-def cleanup_stale_artifact_dirs(
+def scan_stale_artifact_candidates(
     *,
     max_age_sec: float = 86400.0,
     active_run_ids: set[str] | None = None,
@@ -840,14 +840,14 @@ def cleanup_stale_artifact_dirs(
     now: float | None = None,
     max_depth: int = _DEFAULT_ARTIFACT_SCAN_MAX_DEPTH,
     max_entries: int = _DEFAULT_ARTIFACT_SCAN_MAX_ENTRIES,
-) -> int:
-    """Remove stale managed task directories (`run_*`) under `/sandbox/artifacts` older than `max_age_sec`.
+) -> list[dict[str, Any]]:
+    """Read-only scan of stale managed task directories (`run_*`) under `/sandbox/artifacts`.
 
-    Strictly skips non-managed directories/files, active runs, symlinks, and any directory whose
-    subtree freshness scan cannot complete cleanly within safety budgets.
+    Returns candidate dicts `{"scope": str, "newest_mtime": float}` for two-phase Host-coordinated
+    reclamation without deleting anything on disk.
     """
     if max_age_sec <= 0:
-        return 0
+        return []
     cutoff = (time.time() if now is None else float(now)) - float(max_age_sec)
     protected_scopes: set[str] = set()
     for raw_rid in active_run_ids or ():
@@ -861,9 +861,9 @@ def cleanup_stale_artifact_dirs(
     try:
         bucket_fd = open_sandbox_dir_nofollow(("artifacts",), create_missing=False)
     except (FileNotFoundError, SandboxBoundaryError):
-        return 0
+        return []
 
-    removed = 0
+    candidates: list[dict[str, Any]] = []
     try:
         with os.scandir(bucket_fd) as it:
             for child in it:
@@ -885,13 +885,137 @@ def cleanup_stale_artifact_dirs(
                     )
                     if not complete or newest >= cutoff:
                         continue
-                    # Re-verify active status right before deletion to close scan-to-delete races.
                     if is_active_scope is not None and is_active_scope(child.name):
                         continue
-                    shutil.rmtree(child.name, dir_fd=bucket_fd)
-                    removed += 1
+                    candidates.append({"scope": child.name, "newest_mtime": float(newest)})
                 except OSError:
                     continue
     finally:
         os.close(bucket_fd)
-    return removed
+    candidates.sort(key=lambda item: str(item["scope"]))
+    return candidates
+
+
+def cleanup_stale_artifact_dirs_detailed(
+    *,
+    max_age_sec: float = 86400.0,
+    active_run_ids: set[str] | None = None,
+    is_active_scope: Callable[[str], bool] | None = None,
+    now: float | None = None,
+    max_depth: int = _DEFAULT_ARTIFACT_SCAN_MAX_DEPTH,
+    max_entries: int = _DEFAULT_ARTIFACT_SCAN_MAX_ENTRIES,
+    target_scopes: set[str] | None = None,
+    expected_mtimes: dict[str, float] | None = None,
+) -> dict[str, Any]:
+    """Remove stale managed task directories (`run_*`) under `/sandbox/artifacts` older than `max_age_sec`.
+
+    Strictly skips non-managed directories/files, active runs, symlinks, and any directory whose
+    subtree freshness scan cannot complete cleanly within safety budgets. When `target_scopes` /
+    `expected_mtimes` are supplied (two-phase Host-coordinated commit), only explicitly approved
+    scopes whose newest mtime has not advanced since scan are eligible for deletion.
+    """
+    if max_age_sec <= 0:
+        return {"removed": 0, "removed_scopes": [], "skipped_scopes": []}
+    cutoff = (time.time() if now is None else float(now)) - float(max_age_sec)
+    protected_scopes: set[str] = set()
+    for raw_rid in active_run_ids or ():
+        try:
+            sc = run_scope_name(raw_rid)
+            if sc:
+                protected_scopes.add(sc)
+        except Exception:
+            continue
+
+    allowed_targets: set[str] | None = None
+    if target_scopes is not None:
+        allowed_targets = set()
+        for raw_sc in target_scopes:
+            clean_sc = str(raw_sc or "").strip()
+            if clean_sc and _is_managed_artifact_scope(clean_sc):
+                allowed_targets.add(clean_sc)
+        if not allowed_targets:
+            return {"removed": 0, "removed_scopes": [], "skipped_scopes": []}
+
+    try:
+        bucket_fd = open_sandbox_dir_nofollow(("artifacts",), create_missing=False)
+    except (FileNotFoundError, SandboxBoundaryError):
+        return {"removed": 0, "removed_scopes": [], "skipped_scopes": []}
+
+    removed_scopes: list[str] = []
+    skipped_scopes: list[str] = []
+    try:
+        with os.scandir(bucket_fd) as it:
+            for child in it:
+                try:
+                    if child.is_symlink() or not _is_managed_artifact_scope(child.name):
+                        continue
+                    if allowed_targets is not None and child.name not in allowed_targets:
+                        continue
+                    if child.name in protected_scopes:
+                        if allowed_targets is not None:
+                            skipped_scopes.append(child.name)
+                        continue
+                    if is_active_scope is not None and is_active_scope(child.name):
+                        if allowed_targets is not None:
+                            skipped_scopes.append(child.name)
+                        continue
+                    cst = child.stat(follow_symlinks=False)
+                    if not stat.S_ISDIR(cst.st_mode) or stat.S_ISLNK(cst.st_mode):
+                        continue
+                    newest, complete = _subtree_newest_mtime_nofollow(
+                        bucket_fd,
+                        child.name,
+                        max_depth=max_depth,
+                        max_entries=max_entries,
+                    )
+                    if not complete or newest >= cutoff:
+                        if allowed_targets is not None:
+                            skipped_scopes.append(child.name)
+                        continue
+                    if expected_mtimes is not None and child.name in expected_mtimes:
+                        if newest > float(expected_mtimes[child.name]) + 1e-6:
+                            skipped_scopes.append(child.name)
+                            continue
+                    # Re-verify active status right before deletion to close scan-to-delete races.
+                    if is_active_scope is not None and is_active_scope(child.name):
+                        if allowed_targets is not None:
+                            skipped_scopes.append(child.name)
+                        continue
+                    shutil.rmtree(child.name, dir_fd=bucket_fd)
+                    removed_scopes.append(child.name)
+                except OSError:
+                    if allowed_targets is not None:
+                        skipped_scopes.append(child.name)
+                    continue
+    finally:
+        os.close(bucket_fd)
+    return {
+        "removed": len(removed_scopes),
+        "removed_scopes": sorted(removed_scopes),
+        "skipped_scopes": sorted(skipped_scopes),
+    }
+
+
+def cleanup_stale_artifact_dirs(
+    *,
+    max_age_sec: float = 86400.0,
+    active_run_ids: set[str] | None = None,
+    is_active_scope: Callable[[str], bool] | None = None,
+    now: float | None = None,
+    max_depth: int = _DEFAULT_ARTIFACT_SCAN_MAX_DEPTH,
+    max_entries: int = _DEFAULT_ARTIFACT_SCAN_MAX_ENTRIES,
+    target_scopes: set[str] | None = None,
+    expected_mtimes: dict[str, float] | None = None,
+) -> int:
+    """Remove stale managed task directories (`run_*`) under `/sandbox/artifacts` older than `max_age_sec`."""
+    res = cleanup_stale_artifact_dirs_detailed(
+        max_age_sec=max_age_sec,
+        active_run_ids=active_run_ids,
+        is_active_scope=is_active_scope,
+        now=now,
+        max_depth=max_depth,
+        max_entries=max_entries,
+        target_scopes=target_scopes,
+        expected_mtimes=expected_mtimes,
+    )
+    return int(res["removed"])

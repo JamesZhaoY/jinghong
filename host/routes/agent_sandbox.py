@@ -1006,11 +1006,24 @@ def build_agent_sandbox_router(ctx: AppContext) -> APIRouter:
         if cleanup_lock.locked():
             raise HTTPException(status_code=409, detail="工作空间正在清理中")
         async with cleanup_lock:
-            if any(
+            has_ram_active = any(
                 run.status in {"running", "waiting_for_human"} or (run.task and not run.task.done())
                 for run in orchestrator.active_runs.values()
-            ):
+            )
+            protected_scopes = getattr(orchestrator, "list_protected_artifact_scopes", lambda: set())()
+            reclaim_leases = getattr(orchestrator, "_artifact_reclaim_leases", {})
+            if has_ram_active or protected_scopes:
                 raise HTTPException(status_code=409, detail="仍有任务在执行或等待人工处理，请结束任务后再清理")
+            if reclaim_leases:
+                raise HTTPException(status_code=409, detail="后台产物回收正在进行中，请稍候重试")
+            list_db_active = getattr(store, "list_active_agent_run_ids", None)
+            if callable(list_db_active):
+                try:
+                    db_active = await asyncio.to_thread(list_db_active)
+                except Exception as exc:
+                    raise HTTPException(status_code=500, detail="无法核验活跃任务状态，已暂停清理") from exc
+                if db_active:
+                    raise HTTPException(status_code=409, detail="仍有任务在执行或等待人工处理，请结束任务后再清理")
             try:
                 removed = await asyncio.to_thread(_clear_workspace, store, payload.scope)
             except ValueError as exc:

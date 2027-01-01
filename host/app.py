@@ -585,6 +585,7 @@ def create_workbench_app(data_dir: Path | None = None) -> FastAPI:
         remote_approval=remote_approval,
         source_runner=source_runner,
         get_novnc_http_client=lambda: novnc_http_client,
+        cleanup_lock=cleanup_lock,
     )
 
     @asynccontextmanager

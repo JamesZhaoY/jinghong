@@ -38,7 +38,7 @@ from .path_guard import (
     SESSION_KEY_SEP,
     SandboxBoundaryError,
     cleanup_intermediate_dirs,
-    cleanup_stale_artifact_dirs,
+    cleanup_stale_artifact_dirs_detailed,
     normalize_session_key,
     parse_session_key,
     purge_task_dirs,
@@ -49,6 +49,7 @@ from .path_guard import (
     safe_list_sandbox_dir,
     safe_open_sandbox_read,
     safe_write_sandbox_bytes,
+    scan_stale_artifact_candidates,
 )
 from .protocol_client import ProtocolHttpSessionPool
 from .rea_client import ReaMcpClient, resolve_rea_bin
@@ -313,15 +314,15 @@ def _collect_sandbox_active_run_ids() -> tuple[set[str], bool]:
     return active_rids, has_unscoped
 
 
-def _cleanup_stale_artifacts_sync(
+def _scan_stale_artifacts_sync(
     *,
     max_age_sec: float = 86400.0,
     active_run_ids: set[str] | None = None,
     now: float | None = None,
-) -> tuple[int, int, bool]:
-    """Run fail-closed stale artifact reclamation protecting caller + live sandbox active runs."""
+) -> tuple[list[dict[str, Any]], int, bool]:
+    """Read-only Phase 1 scan returning stale managed artifact candidates without deleting."""
     if max_age_sec <= 0:
-        return 0, 0, False
+        return [], 0, False
     caller_scopes: set[str] = set()
     for raw_rid in active_run_ids or ():
         try:
@@ -333,7 +334,7 @@ def _cleanup_stale_artifacts_sync(
 
     initial_sb_rids, initial_unscoped = _collect_sandbox_active_run_ids()
     if initial_unscoped:
-        return 0, len(caller_scopes | initial_sb_rids), True
+        return [], len(caller_scopes | initial_sb_rids), True
 
     def _is_active_scope(scope_name: str) -> bool:
         if scope_name in caller_scopes:
@@ -350,13 +351,100 @@ def _cleanup_stale_artifacts_sync(
         return False
 
     combined_rids = set(active_run_ids or ()) | initial_sb_rids
-    removed = cleanup_stale_artifact_dirs(
+    candidates = scan_stale_artifact_candidates(
         max_age_sec=max_age_sec,
         active_run_ids=combined_rids,
         is_active_scope=_is_active_scope,
         now=now,
     )
-    return removed, len(combined_rids), False
+    return candidates, len(combined_rids), False
+
+
+def _cleanup_stale_artifacts_detailed_sync(
+    *,
+    max_age_sec: float = 86400.0,
+    active_run_ids: set[str] | None = None,
+    now: float | None = None,
+    target_scopes: set[str] | None = None,
+    expected_mtimes: dict[str, float] | None = None,
+) -> dict[str, Any]:
+    """Run fail-closed stale artifact reclamation protecting caller + live sandbox active runs."""
+    if max_age_sec <= 0:
+        return {
+            "removed": 0,
+            "removed_scopes": [],
+            "skipped_scopes": [],
+            "protected_count": 0,
+            "deferred": False,
+        }
+    caller_scopes: set[str] = set()
+    for raw_rid in active_run_ids or ():
+        try:
+            sc = run_scope_name(str(raw_rid))
+            if sc:
+                caller_scopes.add(sc)
+        except Exception:
+            continue
+
+    initial_sb_rids, initial_unscoped = _collect_sandbox_active_run_ids()
+    if initial_unscoped:
+        return {
+            "removed": 0,
+            "removed_scopes": [],
+            "skipped_scopes": sorted(target_scopes) if target_scopes else [],
+            "protected_count": len(caller_scopes | initial_sb_rids),
+            "deferred": True,
+        }
+
+    def _is_active_scope(scope_name: str) -> bool:
+        if scope_name in caller_scopes:
+            return True
+        live_rids, live_unscoped = _collect_sandbox_active_run_ids()
+        if live_unscoped:
+            return True
+        for rid in live_rids:
+            try:
+                if run_scope_name(rid) == scope_name:
+                    return True
+            except Exception:
+                continue
+        return False
+
+    combined_rids = set(active_run_ids or ()) | initial_sb_rids
+    detail = cleanup_stale_artifact_dirs_detailed(
+        max_age_sec=max_age_sec,
+        active_run_ids=combined_rids,
+        is_active_scope=_is_active_scope,
+        now=now,
+        target_scopes=target_scopes,
+        expected_mtimes=expected_mtimes,
+    )
+    return {
+        "removed": int(detail["removed"]),
+        "removed_scopes": list(detail["removed_scopes"]),
+        "skipped_scopes": list(detail["skipped_scopes"]),
+        "protected_count": len(combined_rids),
+        "deferred": False,
+    }
+
+
+def _cleanup_stale_artifacts_sync(
+    *,
+    max_age_sec: float = 86400.0,
+    active_run_ids: set[str] | None = None,
+    now: float | None = None,
+    target_scopes: set[str] | None = None,
+    expected_mtimes: dict[str, float] | None = None,
+) -> tuple[int, int, bool]:
+    """Backwards-compatible wrapper returning `(removed, protected_count, deferred)`."""
+    detail = _cleanup_stale_artifacts_detailed_sync(
+        max_age_sec=max_age_sec,
+        active_run_ids=active_run_ids,
+        now=now,
+        target_scopes=target_scopes,
+        expected_mtimes=expected_mtimes,
+    )
+    return int(detail["removed"]), int(detail["protected_count"]), bool(detail["deferred"])
 
 
 @asynccontextmanager
@@ -1871,23 +1959,56 @@ class IntermediateCleanupRequest(BaseModel):
 class StaleArtifactsCleanupRequest(BaseModel):
     max_age_sec: float = 86400.0
     active_run_ids: list[str] = Field(default_factory=list)
+    dry_run: bool = False
+    target_scopes: list[str] | None = None
+    expected_mtimes: dict[str, float] | None = None
 
 
 @app.post("/fs/cleanup_stale_artifacts", dependencies=[Depends(verify_token)])
 async def fs_cleanup_stale_artifacts(req: StaleArtifactsCleanupRequest) -> dict[str, Any]:
-    """Reclaim stale managed `/sandbox/artifacts/run_*` dirs while protecting Host + Sandbox active runs."""
+    """Two-phase stale `/sandbox/artifacts/run_*` reclamation protecting Host + Sandbox active runs."""
+    clean_active = {str(rid).strip() for rid in (req.active_run_ids or []) if str(rid).strip()}
     try:
-        removed, protected_count, deferred = await asyncio.to_thread(
-            _cleanup_stale_artifacts_sync,
+        if req.dry_run:
+            candidates, protected_count, deferred = await asyncio.to_thread(
+                _scan_stale_artifacts_sync,
+                max_age_sec=float(req.max_age_sec),
+                active_run_ids=clean_active,
+            )
+            return {
+                "dry_run": True,
+                "removed": 0,
+                "candidates": candidates,
+                "protected_count": protected_count,
+                "deferred_unscoped_activity": deferred,
+                "max_age_sec": float(req.max_age_sec),
+            }
+        clean_targets = (
+            {str(sc).strip() for sc in req.target_scopes if str(sc).strip()}
+            if req.target_scopes is not None
+            else None
+        )
+        clean_mtimes = (
+            {str(k).strip(): float(v) for k, v in req.expected_mtimes.items() if str(k).strip()}
+            if req.expected_mtimes is not None
+            else None
+        )
+        detail = await asyncio.to_thread(
+            _cleanup_stale_artifacts_detailed_sync,
             max_age_sec=float(req.max_age_sec),
-            active_run_ids={str(rid).strip() for rid in (req.active_run_ids or []) if str(rid).strip()},
+            active_run_ids=clean_active,
+            target_scopes=clean_targets,
+            expected_mtimes=clean_mtimes,
         )
     except SandboxBoundaryError as exc:
         raise HTTPException(status_code=403, detail=str(exc)) from exc
     return {
-        "removed": removed,
-        "protected_count": protected_count,
-        "deferred_unscoped_activity": deferred,
+        "dry_run": False,
+        "removed": detail["removed"],
+        "removed_scopes": detail["removed_scopes"],
+        "skipped_scopes": detail["skipped_scopes"],
+        "protected_count": detail["protected_count"],
+        "deferred_unscoped_activity": detail["deferred"],
         "max_age_sec": float(req.max_age_sec),
     }
 

@@ -403,6 +403,9 @@ class AgentOrchestrator(BrowserPreviewMixin, CaptchaMixin, SubagentMixin, Watchd
         self._save_run_sig_fn: Any = None
         self._save_run_sig_caps: frozenset[str] = frozenset()
         self._manual_compact_locks: dict[str, asyncio.Lock] = {}
+        self._artifact_reclaim_leases: dict[str, asyncio.Event] = {}
+        self._artifact_protected_scopes: dict[str, int] = {}
+        self._run_resume_seq: int = 0
         self._fixed_prompt_overhead_cache: dict[tuple[str, ...], int] = {}
         self.evidence = EvidenceStore(Path(store.data_dir) / "tool_evidence")
         self.evidence_center = EvidenceCenter(self.evidence, store)
@@ -415,6 +418,87 @@ class AgentOrchestrator(BrowserPreviewMixin, CaptchaMixin, SubagentMixin, Watchd
             config_loader=self._load_notification_config,
             on_result=self._on_notification_result,
         )
+
+    @staticmethod
+    def _normalize_artifact_scope(run_id: str) -> str:
+        raw = str(run_id or "").strip()
+        if not raw:
+            return ""
+        safe = re.sub(r"[^A-Za-z0-9._-]+", "_", raw).strip("._-")[:80]
+        if not safe or safe in (".", ".."):
+            return ""
+        return safe
+
+    async def _acquire_run_artifact_protection(self, run_id: str, *, timeout_sec: float = 15.0) -> str:
+        """Coordinate run start/resume/fork against in-flight stale-artifact reclamation leases."""
+        scope = self._normalize_artifact_scope(run_id)
+        if not scope:
+            return ""
+        deadline = time.monotonic() + max(0.5, float(timeout_sec))
+        while True:
+            lease_ev = self._artifact_reclaim_leases.get(scope)
+            if lease_ev is None:
+                self._artifact_protected_scopes[scope] = self._artifact_protected_scopes.get(scope, 0) + 1
+                self._run_resume_seq += 1
+                return scope
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise RuntimeError("该任务的历史产物正在清理中，请稍候重试。")
+            try:
+                await asyncio.wait_for(lease_ev.wait(), timeout=remaining)
+            except asyncio.TimeoutError as exc:
+                raise RuntimeError("该任务的历史产物正在清理中，请稍候重试。") from exc
+
+    def _release_run_artifact_protection(self, scope: str) -> None:
+        if not scope:
+            return
+        cnt = self._artifact_protected_scopes.get(scope, 0) - 1
+        if cnt > 0:
+            self._artifact_protected_scopes[scope] = cnt
+        else:
+            self._artifact_protected_scopes.pop(scope, None)
+
+    def list_protected_artifact_scopes(self) -> set[str]:
+        """Return all artifact scopes currently active, waiting, or undergoing startup/fork protection."""
+        scopes: set[str] = {sc for sc, cnt in self._artifact_protected_scopes.items() if cnt > 0}
+        for rid, run in list(self.active_runs.items()):
+            status = str(getattr(run, "status", "") or "")
+            task = getattr(run, "task", None)
+            if status in {"running", "waiting_for_human"} or (task is not None and not task.done()):
+                sc = self._normalize_artifact_scope(rid)
+                if sc:
+                    scopes.add(sc)
+        return scopes
+
+    def try_acquire_artifact_reclaim_leases(
+        self,
+        candidate_scopes: list[str],
+        *,
+        extra_active_scopes: set[str] | frozenset[str] = frozenset(),
+    ) -> tuple[list[str], list[str], dict[str, asyncio.Event]]:
+        """Atomically (no awaits) verify & lease inactive candidate scopes for Phase 2 deletion."""
+        protected = self.list_protected_artifact_scopes() | set(extra_active_scopes)
+        approved: list[str] = []
+        skipped: list[str] = []
+        acquired: dict[str, asyncio.Event] = {}
+        for raw_sc in candidate_scopes:
+            sc = self._normalize_artifact_scope(raw_sc)
+            if not sc:
+                continue
+            if sc in protected or sc in self._artifact_reclaim_leases:
+                skipped.append(sc)
+                continue
+            ev = asyncio.Event()
+            self._artifact_reclaim_leases[sc] = ev
+            acquired[sc] = ev
+            approved.append(sc)
+        return approved, skipped, acquired
+
+    def release_artifact_reclaim_leases(self, acquired: dict[str, asyncio.Event]) -> None:
+        for sc, ev in acquired.items():
+            if self._artifact_reclaim_leases.get(sc) is ev:
+                self._artifact_reclaim_leases.pop(sc, None)
+            ev.set()
 
     def _load_notification_config(self) -> dict[str, Any]:
         getter = getattr(self.store, "get_notification_settings", None)
@@ -2704,10 +2788,6 @@ class AgentOrchestrator(BrowserPreviewMixin, CaptchaMixin, SubagentMixin, Watchd
             if live_count >= max_concurrent:
                 raise RuntimeError(f"当前并行运行任务已达上限（{max_concurrent} 个），请等待部分任务完成或停止后再启动。")
 
-        is_new_run = False
-        initial_title = ""
-        saved = None
-        should_resume_checkpoint = False
         # Separate existing-session resumption (including legacy IDs that may contain `__`)
         # from new-session ID validation so resuming a historical session never silently mints
         # a brand-new run behind the operator's back.
@@ -2734,6 +2814,69 @@ class AgentOrchestrator(BrowserPreviewMixin, CaptchaMixin, SubagentMixin, Watchd
         else:
             planned_rid = f"run_{uuid.uuid4().hex[:10]}"
 
+        # Acquire per-scope artifact protection BEFORE mutating state or awaiting DB/IO so background
+        # stale-artifact cleanup can never race with a resuming run (R4 P1-01).
+        protected_artifact_scope = await self._acquire_run_artifact_protection(planned_rid)
+        try:
+            # Re-read live run state after any wait on an in-flight cleanup lease.
+            existing_active = self.active_runs.get(planned_rid) if raw_run_id else None
+            if existing_active is not None:
+                if existing_active.compaction_lock.locked():
+                    raise RuntimeError("该会话正在执行上下文压缩，请稍候片刻再发送。")
+                if existing_active.task and not existing_active.task.done():
+                    raise RuntimeError("该会话正在执行中，请等待当前步骤完成或先点击停止。")
+            return await self._start_or_continue_run_protected(
+                raw_run_id=raw_run_id,
+                planned_rid=planned_rid,
+                effective_prompt=effective_prompt,
+                provider=provider,
+                options=options,
+                skill=skill,
+                prior=existing_active,
+                stored=stored if existing_active is None else None,
+                prior_usage=(
+                    existing_active.usage_totals
+                    if existing_active is not None
+                    else ((stored or {}).get("usage") or {})
+                ),
+                folder_id=folder_id,
+                explicit_effort=explicit_effort,
+                allowed_efforts=allowed_efforts,
+                max_steps=max_steps,
+                max_tokens=max_tokens,
+                max_cost_usd=max_cost_usd,
+                reference_targets=reference_targets,
+                attachment_ids=attachment_ids,
+            )
+        finally:
+            self._release_run_artifact_protection(protected_artifact_scope)
+
+    async def _start_or_continue_run_protected(
+        self,
+        *,
+        raw_run_id: str,
+        planned_rid: str,
+        effective_prompt: str,
+        provider: dict[str, Any],
+        options: dict[str, Any],
+        skill: dict[str, Any] | None,
+        prior: ActiveRunState | None,
+        stored: dict[str, Any] | None,
+        prior_usage: dict[str, Any],
+        folder_id: str,
+        explicit_effort: str | None,
+        allowed_efforts: list[str],
+        max_steps: int,
+        max_tokens: int,
+        max_cost_usd: float,
+        reference_targets: list[dict[str, str]] | None,
+        attachment_ids: list[str] | None,
+    ) -> dict[str, Any]:
+        is_new_run = False
+        initial_title = ""
+        saved = None
+        should_resume_checkpoint = False
+        existing_active = prior
         prior_forked_from = prior_usage.get("forked_from") if isinstance(prior_usage, dict) else None
         pre_resolved_refs = self._resolve_reference_picks(
             reference_targets,
@@ -3520,6 +3663,7 @@ class AgentOrchestrator(BrowserPreviewMixin, CaptchaMixin, SubagentMixin, Watchd
         run.pending_hitl_secret = False
         run.status = "running"
         run.last_event_at = time.time()
+        self._run_resume_seq += 1
         run.human_resume_event.set()
         ev_payload: dict[str, Any] = {
             "note": "***" if (is_secret and clean_note) else clean_note,
@@ -4228,6 +4372,19 @@ class AgentOrchestrator(BrowserPreviewMixin, CaptchaMixin, SubagentMixin, Watchd
         rid = str(source_run_id or "").strip()
         if not rid:
             raise KeyError("Run not found")
+        protected_scope = await self._acquire_run_artifact_protection(rid)
+        try:
+            return await self._fork_run_protected(rid, round_index=round_index, title=title)
+        finally:
+            self._release_run_artifact_protection(protected_scope)
+
+    async def _fork_run_protected(
+        self,
+        rid: str,
+        *,
+        round_index: int,
+        title: str = "",
+    ) -> dict[str, Any]:
         lock = self._manual_compact_locks.setdefault(rid, asyncio.Lock())
         async with lock:
             # Capture a consistent snapshot before slicing (guarding against concurrent resume/compaction/delete).
@@ -5138,6 +5295,16 @@ class AgentOrchestrator(BrowserPreviewMixin, CaptchaMixin, SubagentMixin, Watchd
         if getattr(run, "is_subagent", False):
             # Teammates share the Lead's sandbox scope; never wipe the Lead's tmp/artifacts.
             return
+        scope = self._normalize_artifact_scope(run.run_id)
+        if scope and (
+            scope in self._artifact_reclaim_leases
+            or self._artifact_protected_scopes.get(scope, 0) > 0
+        ):
+            return
+        lease_ev: asyncio.Event | None = None
+        if scope:
+            lease_ev = asyncio.Event()
+            self._artifact_reclaim_leases[scope] = lease_ev
         try:
             purge_res = await self.docker_mgr.sandbox_rpc(
                 "POST",
@@ -5158,6 +5325,9 @@ class AgentOrchestrator(BrowserPreviewMixin, CaptchaMixin, SubagentMixin, Watchd
             if "(404)" in msg or "(405)" in msg:
                 return
             log_exception("AgentOrchestrator._cleanup_intermediate_files", exc)
+        finally:
+            if scope and lease_ev is not None:
+                self.release_artifact_reclaim_leases({scope: lease_ev})
 
     async def _validate_execution(self, run: ActiveRunState) -> None:
         if not run.validation_rules:

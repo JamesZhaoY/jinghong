@@ -16,6 +16,7 @@ import copy
 import inspect
 import json
 import os
+import re
 import secrets
 import time
 from typing import Any, Callable
@@ -99,6 +100,7 @@ class ResourceLeakMonitor:
         remote_approval: Any,
         source_runner: Any = None,
         get_novnc_http_client: Callable[[], Any] | None = None,
+        cleanup_lock: asyncio.Lock | None = None,
         subprocess_max_age_sec: float | None = None,
         rea_idle_ttl_sec: float | None = None,
         orphan_browser_grace_sec: float | None = None,
@@ -117,6 +119,7 @@ class ResourceLeakMonitor:
         self.remote_approval = remote_approval
         self.source_runner = source_runner
         self._get_novnc_http_client = get_novnc_http_client
+        self._cleanup_lock = cleanup_lock
 
         self.subprocess_max_age_sec = (
             max(30.0, float(subprocess_max_age_sec))
@@ -170,6 +173,7 @@ class ResourceLeakMonitor:
 
         self._inspect_lock = asyncio.Lock()
         self._reclaim_lock = asyncio.Lock()
+        self._artifact_cleanup_lock = asyncio.Lock()
         self._previews: dict[str, dict[str, Any]] = {}
         self._last_report: dict[str, Any] | None = None
         self._last_reclaim_at: float = 0.0
@@ -1720,15 +1724,83 @@ class ResourceLeakMonitor:
                 "report": post_report,
             }
 
+    @staticmethod
+    def _normalize_artifact_scope(run_id: str) -> str:
+        raw = str(run_id or "").strip()
+        if not raw:
+            return ""
+        safe = re.sub(r"[^A-Za-z0-9._-]+", "_", raw).strip("._-")[:80]
+        if not safe or safe in (".", ".."):
+            return ""
+        return safe
+
+    async def _collect_host_active_artifact_runs(self) -> tuple[set[str], set[str], set[str], set[str]]:
+        """Collect Host active/waiting/protected runs from RAM, SQLite (fail-closed), and source_runner.
+
+        Returns `(all_active_rids, all_active_scopes, db_active_scopes, source_active_scopes)`.
+        """
+        active_rids: set[str] = set()
+        active_scopes: set[str] = set()
+        db_scopes: set[str] = set()
+        source_scopes: set[str] = set()
+
+        def _add(raw_id: Any, bucket: set[str] | None = None) -> None:
+            clean = str(raw_id or "").strip()
+            if not clean:
+                return
+            active_rids.add(clean)
+            sc = self._normalize_artifact_scope(clean)
+            if sc:
+                active_scopes.add(sc)
+                if bucket is not None:
+                    bucket.add(sc)
+
+        # 1. Host in-memory active/waiting runs + startup/fork-protected scopes
+        if self.orchestrator is not None:
+            for rid, run in list(getattr(self.orchestrator, "active_runs", {}).items()):
+                status = str(getattr(run, "status", "") or "")
+                task = getattr(run, "task", None)
+                if status in {"running", "waiting_for_human"} or (task is not None and not task.done()):
+                    _add(rid)
+            list_prot = getattr(self.orchestrator, "list_protected_artifact_scopes", None)
+            if callable(list_prot):
+                for sc in list_prot() or ():
+                    _add(sc)
+
+        # 2. Authoritative SQLite running / waiting_for_human runs (caller must fail closed on error)
+        list_active_fn = getattr(self.store, "list_active_agent_run_ids", None)
+        if callable(list_active_fn):
+            db_active = await asyncio.to_thread(list_active_fn)
+            for rid in db_active or ():
+                _add(rid, db_scopes)
+
+        # 3. Active source-code runner tasks
+        if self.source_runner is not None:
+            for eid, rec in list(getattr(self.source_runner, "_active", {}).items()):
+                _add(eid, source_scopes)
+                owner_rid = (
+                    getattr(rec, "run_id", "")
+                    or (rec.get("run_id") if isinstance(rec, dict) else "")
+                    or ""
+                )
+                _add(owner_rid, source_scopes)
+
+        return active_rids, active_scopes, db_scopes, source_scopes
+
     async def cleanup_stale_sandbox_artifacts(
         self,
         *,
         max_age_sec: float | None = None,
     ) -> dict[str, Any]:
-        """Ask sandbox to reclaim stale `/sandbox/artifacts/run_*` dirs with the full Host active-run set.
+        """Coordinate Host-supervised two-phase stale `/sandbox/artifacts/run_*` cleanup.
 
-        Fails closed if Host cannot reliably enumerate active DB runs so a running or
-        `waiting_for_human` task can never lose its artifacts.
+        Phase 1: Read-only scan (`dry_run=True`) on Sandbox to identify stale candidate scopes +
+        their newest mtimes while protecting initial Host + Sandbox active runs.
+        Phase 2: Re-verify every candidate against fresh Host RAM, startup/fork protections, SQLite
+        active runs (fail closed on DB errors), and source_runner; atomically acquire per-scope
+        reclaim leases on `orchestrator` so concurrent `start_or_continue_run` / `fork_run` / manual
+        cleanup cannot race with deletion; commit explicit `target_scopes` + `expected_mtimes` to
+        Sandbox and release leases in `finally`.
         """
         if max_age_sec is None:
             try:
@@ -1737,74 +1809,185 @@ class ResourceLeakMonitor:
                 max_age_sec = 86400.0
         if max_age_sec <= 0:
             return {"skipped": True, "removed": 0}
+        if self._cleanup_lock is not None and self._cleanup_lock.locked():
+            return {"skipped": True, "reason": "manual_cleanup_in_progress", "removed": 0}
 
-        active_rids: set[str] = set()
-        # 1. All Host in-memory active/waiting runs (including non-browser tasks & tasks between tool calls)
-        if self.orchestrator is not None:
-            for rid, run in list(getattr(self.orchestrator, "active_runs", {}).items()):
-                status = str(getattr(run, "status", "") or "")
-                task = getattr(run, "task", None)
-                if status in {"running", "waiting_for_human"} or (task is not None and not task.done()):
-                    clean_rid = str(rid or "").strip()
-                    if clean_rid:
-                        active_rids.add(clean_rid)
-        # 2. Authoritative SQLite running / waiting_for_human runs (fail closed on DB errors!)
-        list_active_fn = getattr(self.store, "list_active_agent_run_ids", None)
-        if callable(list_active_fn):
+        async with self._artifact_cleanup_lock:
+            if self._cleanup_lock is not None and self._cleanup_lock.locked():
+                return {"skipped": True, "reason": "manual_cleanup_in_progress", "removed": 0}
+
+            # --- Phase 1: Read-only candidate discovery ---
             try:
-                db_active = await asyncio.to_thread(list_active_fn)
-                for rid in db_active or ():
-                    clean_rid = str(rid or "").strip()
-                    if clean_rid:
-                        active_rids.add(clean_rid)
+                initial_rids, _, _, _ = await self._collect_host_active_artifact_runs()
             except Exception as exc:
-                log_exception("ResourceLeakMonitor.cleanup_stale_sandbox_artifacts: list_active_agent_run_ids", exc)
+                log_exception("ResourceLeakMonitor.cleanup_stale_sandbox_artifacts: phase1 active runs", exc)
                 return {"skipped": True, "removed": 0, "error": str(exc)}
-        # 3. Active source-code runner tasks (if tracked)
-        if self.source_runner is not None:
-            for eid, rec in list(getattr(self.source_runner, "_active", {}).items()):
-                clean_eid = str(eid or "").strip()
-                if clean_eid:
-                    active_rids.add(clean_eid)
-                owner_rid = str(getattr(rec, "run_id", "") or (rec.get("run_id") if isinstance(rec, dict) else "") or "").strip()
-                if owner_rid:
-                    active_rids.add(owner_rid)
 
-        try:
-            res = await self.docker_mgr.sandbox_rpc(
-                "POST",
-                "fs/cleanup_stale_artifacts",
-                json_body={
-                    "max_age_sec": float(max_age_sec),
-                    "active_run_ids": sorted(active_rids),
-                },
-                timeout=15.0,
-            )
-        except Exception as exc:
-            msg = str(exc)
-            if "(404)" in msg or "(405)" in msg:
-                return {"skipped": True, "removed": 0, "unsupported": True}
-            log_exception("ResourceLeakMonitor.cleanup_stale_sandbox_artifacts", exc)
-            return {"skipped": True, "removed": 0, "error": msg}
+            try:
+                scan_res = await self.docker_mgr.sandbox_rpc(
+                    "POST",
+                    "fs/cleanup_stale_artifacts",
+                    json_body={
+                        "max_age_sec": float(max_age_sec),
+                        "active_run_ids": sorted(initial_rids),
+                        "dry_run": True,
+                    },
+                    timeout=15.0,
+                )
+            except Exception as exc:
+                msg = str(exc)
+                if "(404)" in msg or "(405)" in msg:
+                    return {"skipped": True, "removed": 0, "unsupported": True}
+                log_exception("ResourceLeakMonitor.cleanup_stale_sandbox_artifacts: phase1 scan", exc)
+                return {"skipped": True, "removed": 0, "error": msg}
 
-        removed = int((res or {}).get("removed") or 0) if isinstance(res, dict) else 0
-        if removed > 0:
-            log_fn = getattr(self.store, "log_audit", None)
-            if callable(log_fn):
-                try:
-                    await asyncio.to_thread(
-                        log_fn,
-                        "sandbox_fs",
-                        "auto_cleanup_stale_artifacts",
-                        {
-                            "removed_dirs": removed,
-                            "max_age_sec": float(max_age_sec),
-                            "protected_runs": len(active_rids),
-                        },
+            if not isinstance(scan_res, dict):
+                return {"removed": 0}
+
+            # Compatibility with older sandbox containers that do not recognize `dry_run=True`
+            if not scan_res.get("dry_run") and "candidates" not in scan_res:
+                removed_legacy = int(scan_res.get("removed") or 0)
+                if removed_legacy > 0:
+                    await self._audit_stale_artifact_cleanup(
+                        removed=removed_legacy,
+                        max_age_sec=float(max_age_sec),
+                        protected_runs=len(initial_rids),
                     )
-                except Exception as exc:
-                    log_exception("ResourceLeakMonitor.cleanup_stale_sandbox_artifacts: log_audit", exc)
-        return dict(res) if isinstance(res, dict) else {"removed": removed}
+                return dict(scan_res)
+
+            if scan_res.get("deferred_unscoped_activity"):
+                return {
+                    "removed": 0,
+                    "deferred_unscoped_activity": True,
+                    "protected_count": int(scan_res.get("protected_count") or len(initial_rids)),
+                    "max_age_sec": float(max_age_sec),
+                }
+
+            raw_candidates = scan_res.get("candidates") or []
+            cand_mtimes: dict[str, float] = {}
+            cand_scopes: list[str] = []
+            for item in raw_candidates:
+                if not isinstance(item, dict):
+                    continue
+                sc = self._normalize_artifact_scope(str(item.get("scope") or ""))
+                if not sc:
+                    continue
+                cand_scopes.append(sc)
+                if item.get("newest_mtime") is not None:
+                    try:
+                        cand_mtimes[sc] = float(item["newest_mtime"])
+                    except (TypeError, ValueError):
+                        pass
+
+            if not cand_scopes:
+                return {
+                    "removed": 0,
+                    "removed_scopes": [],
+                    "skipped_resumed": [],
+                    "protected_count": int(scan_res.get("protected_count") or len(initial_rids)),
+                    "max_age_sec": float(max_age_sec),
+                }
+
+            # --- Phase 2: Fresh Host re-verification + per-scope leases + conditional commit ---
+            if self._cleanup_lock is not None and self._cleanup_lock.locked():
+                return {"skipped": True, "reason": "manual_cleanup_in_progress", "removed": 0}
+
+            try:
+                fresh_rids, fresh_scopes, db_scopes, source_scopes = await self._collect_host_active_artifact_runs()
+            except Exception as exc:
+                log_exception("ResourceLeakMonitor.cleanup_stale_sandbox_artifacts: phase2 active runs", exc)
+                return {"skipped": True, "removed": 0, "error": str(exc)}
+
+            acquire_fn = getattr(self.orchestrator, "try_acquire_artifact_reclaim_leases", None)
+            release_fn = getattr(self.orchestrator, "release_artifact_reclaim_leases", None)
+            acquired_leases: dict[str, asyncio.Event] = {}
+            if callable(acquire_fn):
+                approved_scopes, skipped_resumed, acquired_leases = acquire_fn(
+                    cand_scopes,
+                    extra_active_scopes=db_scopes | source_scopes | fresh_scopes,
+                )
+            else:
+                approved_scopes = [sc for sc in cand_scopes if sc not in fresh_scopes]
+                skipped_resumed = [sc for sc in cand_scopes if sc in fresh_scopes]
+
+            if not approved_scopes:
+                if acquired_leases and callable(release_fn):
+                    release_fn(acquired_leases)
+                return {
+                    "removed": 0,
+                    "removed_scopes": [],
+                    "skipped_resumed": skipped_resumed,
+                    "protected_count": len(fresh_rids),
+                    "max_age_sec": float(max_age_sec),
+                }
+
+            try:
+                approved_mtimes = {sc: cand_mtimes[sc] for sc in approved_scopes if sc in cand_mtimes}
+                commit_res = await self.docker_mgr.sandbox_rpc(
+                    "POST",
+                    "fs/cleanup_stale_artifacts",
+                    json_body={
+                        "max_age_sec": float(max_age_sec),
+                        "active_run_ids": sorted(fresh_rids),
+                        "dry_run": False,
+                        "target_scopes": approved_scopes,
+                        "expected_mtimes": approved_mtimes,
+                    },
+                    timeout=15.0,
+                )
+            except Exception as exc:
+                msg = str(exc)
+                log_exception("ResourceLeakMonitor.cleanup_stale_sandbox_artifacts: phase2 commit", exc)
+                return {
+                    "skipped": True,
+                    "removed": 0,
+                    "skipped_resumed": skipped_resumed,
+                    "error": msg,
+                }
+            finally:
+                if acquired_leases and callable(release_fn):
+                    release_fn(acquired_leases)
+
+            removed = int((commit_res or {}).get("removed") or 0) if isinstance(commit_res, dict) else 0
+            removed_scopes = list((commit_res or {}).get("removed_scopes") or []) if isinstance(commit_res, dict) else []
+            sb_skipped = list((commit_res or {}).get("skipped_scopes") or []) if isinstance(commit_res, dict) else []
+            if removed > 0:
+                await self._audit_stale_artifact_cleanup(
+                    removed=removed,
+                    max_age_sec=float(max_age_sec),
+                    protected_runs=len(fresh_rids),
+                    removed_scopes=removed_scopes,
+                    skipped_resumed=skipped_resumed + sb_skipped,
+                )
+            out = dict(commit_res) if isinstance(commit_res, dict) else {"removed": removed}
+            out["skipped_resumed"] = sorted(set(skipped_resumed + sb_skipped))
+            return out
+
+    async def _audit_stale_artifact_cleanup(
+        self,
+        *,
+        removed: int,
+        max_age_sec: float,
+        protected_runs: int,
+        removed_scopes: list[str] | None = None,
+        skipped_resumed: list[str] | None = None,
+    ) -> None:
+        log_fn = getattr(self.store, "log_audit", None)
+        if not callable(log_fn):
+            return
+        detail: dict[str, Any] = {
+            "removed_dirs": removed,
+            "max_age_sec": float(max_age_sec),
+            "protected_runs": protected_runs,
+        }
+        if removed_scopes:
+            detail["removed_scopes"] = removed_scopes[:50]
+        if skipped_resumed:
+            detail["skipped_resumed"] = skipped_resumed[:50]
+        try:
+            await asyncio.to_thread(log_fn, "sandbox_fs", "auto_cleanup_stale_artifacts", detail)
+        except Exception as exc:
+            log_exception("ResourceLeakMonitor.cleanup_stale_sandbox_artifacts: log_audit", exc)
 
 
 def _count_int_or_len(val: Any) -> int:
