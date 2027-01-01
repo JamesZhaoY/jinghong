@@ -117,7 +117,40 @@ def test_cleanup_stale_artifact_dirs_and_reaper_skips_flush(tmp_path: Path, monk
     for p in (fresh_har, fresh_dir):
         os.utime(p, (fresh_ts, fresh_ts))
 
-    # Stale symlink must never be followed or deleted
+    # P1-02: Deep nested multi-browser artifact freshly updated while all ancestors are >24h old MUST be preserved!
+    deep_root = artifacts / "run_deep"
+    deep_leaf = deep_root / "browsers" / "secondary" / "capture1"
+    deep_leaf.mkdir(parents=True)
+    deep_har = deep_leaf / "network.har"
+    deep_har.write_text('{"log":{}}', encoding="utf-8")
+    for anc in (deep_leaf, deep_root / "browsers" / "secondary", deep_root / "browsers", deep_root):
+        os.utime(anc, (old_ts, old_ts))
+    os.utime(deep_har, (fresh_ts, fresh_ts))
+
+    # P1-02: Non-managed custom directory & file under artifacts/ must NEVER be auto-deleted!
+    other_dir = artifacts / "other"
+    other_dir.mkdir(parents=True)
+    other_file = other_dir / "notes.txt"
+    other_file.write_text("keep me", encoding="utf-8")
+    for p in (other_file, other_dir):
+        os.utime(p, (old_ts, old_ts))
+
+    # P1-02: Budget overflow (exceeding max_entries) must fail closed and skip deletion!
+    budget_dir = artifacts / "run_huge_stale"
+    budget_dir.mkdir(parents=True)
+    for i in range(6):
+        f = budget_dir / f"f{i}.txt"
+        f.write_text("x", encoding="utf-8")
+        os.utime(f, (old_ts, old_ts))
+    os.utime(budget_dir, (old_ts, old_ts))
+
+    # P1-02: Directory containing an inner symlink must fail closed and skip deletion!
+    inner_sym_dir = artifacts / "run_inner_sym"
+    inner_sym_dir.mkdir(parents=True)
+    (inner_sym_dir / "escape").symlink_to(other_dir)
+    os.utime(inner_sym_dir, (old_ts, old_ts))
+
+    # Stale top-level symlink must never be followed or deleted
     outside = root / "outside_keep"
     outside.mkdir()
     (outside / "keep.txt").write_text("safe", encoding="utf-8")
@@ -127,12 +160,45 @@ def test_cleanup_stale_artifact_dirs_and_reaper_skips_flush(tmp_path: Path, monk
         max_age_sec=86400.0,
         active_run_ids={"run_live_job"},
         now=now,
+        max_entries=4,
     )
     assert removed == 1
     assert not stale_dir.exists()
     assert active_dir.exists()
     assert fresh_dir.exists()
+    assert deep_har.is_file()
+    assert other_file.is_file()
+    assert budget_dir.exists()
+    assert inner_sym_dir.exists()
     assert (outside / "keep.txt").is_file()
+
+    # With normal entry budget, genuinely stale `run_huge_stale` is cleaned while deep/other/symlink stay safe
+    removed2 = path_guard.cleanup_stale_artifact_dirs(
+        max_age_sec=86400.0,
+        active_run_ids={"run_live_job"},
+        now=now,
+    )
+    assert removed2 == 1
+    assert not budget_dir.exists()
+    assert deep_har.is_file()
+    assert other_file.is_file()
+    assert inner_sym_dir.exists()
+
+    # Exceeding max_depth fails closed even when every file is stale!
+    very_deep = artifacts / "run_overdepth" / "a" / "b" / "c" / "d"
+    very_deep.mkdir(parents=True)
+    vd_file = very_deep / "old.txt"
+    vd_file.write_text("old", encoding="utf-8")
+    for p in (vd_file, very_deep, very_deep.parent, very_deep.parent.parent, very_deep.parent.parent.parent, artifacts / "run_overdepth"):
+        os.utime(p, (old_ts, old_ts))
+    assert path_guard.cleanup_stale_artifact_dirs(
+        max_age_sec=86400.0, active_run_ids={"run_live_job"}, now=now, max_depth=2
+    ) == 0
+    assert vd_file.is_file()
+    assert path_guard.cleanup_stale_artifact_dirs(
+        max_age_sec=86400.0, active_run_ids={"run_live_job"}, now=now, max_depth=16
+    ) == 1
+    assert not (artifacts / "run_overdepth").exists()
 
     # Idle session reaper must close with flush_artifacts=False so finished/manual sessions
     # never re-dump HAR files onto disk after cleanup.

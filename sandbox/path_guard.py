@@ -9,6 +9,7 @@ import secrets
 import shutil
 import stat
 import time
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any, Sequence
 
@@ -749,54 +750,102 @@ def purge_task_dirs(session_id: str) -> dict[str, int]:
     return _purge_buckets(session_id, _PURGEABLE_BUCKETS)
 
 
-def _subtree_newest_mtime_nofollow(parent_fd: int, name: str, *, max_depth: int = 2) -> float:
-    """Return newest mtime inside `<parent_fd>/<name>` up to `max_depth` without following symlinks."""
-    try:
-        st = os.stat(name, dir_fd=parent_fd, follow_symlinks=False)
-    except OSError:
-        return 0.0
-    if stat.S_ISLNK(st.st_mode):
-        return 0.0
-    newest = float(st.st_mtime)
-    if not stat.S_ISDIR(st.st_mode) or max_depth <= 0:
-        return newest
-    try:
-        sub_fd = os.open(
-            name,
-            os.O_RDONLY | _DIRECTORY_FLAGS | _NOFOLLOW_FLAGS | _CLOEXEC_FLAGS,
-            dir_fd=parent_fd,
-        )
-    except OSError:
-        return newest
-    try:
-        with os.scandir(sub_fd) as it:
-            for child in it:
-                try:
-                    if child.is_symlink():
-                        continue
-                    cst = child.stat(follow_symlinks=False)
+_DEFAULT_ARTIFACT_SCAN_MAX_DEPTH = 32
+_DEFAULT_ARTIFACT_SCAN_MAX_ENTRIES = 10_000
+
+
+def _is_managed_artifact_scope(name: str) -> bool:
+    """Return True only for managed task artifact scope directories (`run_<id>`)."""
+    return (
+        bool(name)
+        and name.startswith("run_")
+        and len(name) > len("run_")
+        and "/" not in name
+        and name not in {".", ".."}
+    )
+
+
+def _subtree_newest_mtime_nofollow(
+    parent_fd: int,
+    name: str,
+    *,
+    max_depth: int = _DEFAULT_ARTIFACT_SCAN_MAX_DEPTH,
+    max_entries: int = _DEFAULT_ARTIFACT_SCAN_MAX_ENTRIES,
+) -> tuple[float, bool]:
+    """Return `(newest_mtime, complete)` inside `<parent_fd>/<name>` via strict `dir_fd + O_NOFOLLOW`.
+
+    Fails closed (`complete=False`) if traversal hits `max_depth`, exceeds `max_entries`,
+    encounters any unreadable/unstatable entry, or sees any symlink, so callers never
+    auto-delete a directory whose freshness could not be fully verified.
+    """
+    visited = 0
+
+    def _walk(cur_parent_fd: int, entry_name: str, depth: int) -> tuple[float, bool]:
+        nonlocal visited
+        try:
+            st = os.stat(entry_name, dir_fd=cur_parent_fd, follow_symlinks=False)
+        except OSError:
+            return 0.0, False
+        if stat.S_ISLNK(st.st_mode):
+            return 0.0, False
+        newest = float(st.st_mtime)
+        if not stat.S_ISDIR(st.st_mode):
+            return newest, True
+        if depth >= max_depth:
+            return newest, False
+        try:
+            sub_fd = os.open(
+                entry_name,
+                os.O_RDONLY | _DIRECTORY_FLAGS | _NOFOLLOW_FLAGS | _CLOEXEC_FLAGS,
+                dir_fd=cur_parent_fd,
+            )
+        except OSError:
+            return newest, False
+        try:
+            with os.scandir(sub_fd) as it:
+                for child in it:
+                    visited += 1
+                    if visited > max_entries:
+                        return newest, False
+                    try:
+                        if child.is_symlink():
+                            return newest, False
+                        cst = child.stat(follow_symlinks=False)
+                    except OSError:
+                        return newest, False
                     if stat.S_ISLNK(cst.st_mode):
-                        continue
+                        return newest, False
                     if cst.st_mtime > newest:
                         newest = float(cst.st_mtime)
-                    if stat.S_ISDIR(cst.st_mode) and max_depth > 1:
-                        child_newest = _subtree_newest_mtime_nofollow(sub_fd, child.name, max_depth=max_depth - 1)
+                    if stat.S_ISDIR(cst.st_mode):
+                        child_newest, child_ok = _walk(sub_fd, child.name, depth + 1)
                         if child_newest > newest:
                             newest = child_newest
-                except OSError:
-                    continue
-    finally:
-        os.close(sub_fd)
-    return newest
+                        if not child_ok:
+                            return newest, False
+        except OSError:
+            return newest, False
+        finally:
+            os.close(sub_fd)
+        return newest, True
+
+    return _walk(parent_fd, name, 0)
 
 
 def cleanup_stale_artifact_dirs(
     *,
     max_age_sec: float = 86400.0,
     active_run_ids: set[str] | None = None,
+    is_active_scope: Callable[[str], bool] | None = None,
     now: float | None = None,
+    max_depth: int = _DEFAULT_ARTIFACT_SCAN_MAX_DEPTH,
+    max_entries: int = _DEFAULT_ARTIFACT_SCAN_MAX_ENTRIES,
 ) -> int:
-    """Remove stale entries under `/sandbox/artifacts` older than `max_age_sec`, skipping active runs and symlinks."""
+    """Remove stale managed task directories (`run_*`) under `/sandbox/artifacts` older than `max_age_sec`.
+
+    Strictly skips non-managed directories/files, active runs, symlinks, and any directory whose
+    subtree freshness scan cannot complete cleanly within safety budgets.
+    """
     if max_age_sec <= 0:
         return 0
     cutoff = (time.time() if now is None else float(now)) - float(max_age_sec)
@@ -819,18 +868,27 @@ def cleanup_stale_artifact_dirs(
         with os.scandir(bucket_fd) as it:
             for child in it:
                 try:
-                    if child.is_symlink() or child.name in protected_scopes:
+                    if child.is_symlink() or not _is_managed_artifact_scope(child.name):
+                        continue
+                    if child.name in protected_scopes:
+                        continue
+                    if is_active_scope is not None and is_active_scope(child.name):
                         continue
                     cst = child.stat(follow_symlinks=False)
-                    if stat.S_ISLNK(cst.st_mode):
+                    if not stat.S_ISDIR(cst.st_mode) or stat.S_ISLNK(cst.st_mode):
                         continue
-                    newest = _subtree_newest_mtime_nofollow(bucket_fd, child.name, max_depth=2)
-                    if newest >= cutoff:
+                    newest, complete = _subtree_newest_mtime_nofollow(
+                        bucket_fd,
+                        child.name,
+                        max_depth=max_depth,
+                        max_entries=max_entries,
+                    )
+                    if not complete or newest >= cutoff:
                         continue
-                    if stat.S_ISDIR(cst.st_mode):
-                        shutil.rmtree(child.name, dir_fd=bucket_fd, ignore_errors=True)
-                    else:
-                        os.unlink(child.name, dir_fd=bucket_fd)
+                    # Re-verify active status right before deletion to close scan-to-delete races.
+                    if is_active_scope is not None and is_active_scope(child.name):
+                        continue
+                    shutil.rmtree(child.name, dir_fd=bucket_fd)
                     removed += 1
                 except OSError:
                     continue
