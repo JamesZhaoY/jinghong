@@ -159,6 +159,92 @@ async def test_p1_01_failed_startup_never_escalates_readonly_policy_on_settings_
 
 
 @pytest.mark.asyncio
+async def test_r3_p1_01_deferred_event_persistence_prevents_db_policy_leak_after_eviction(
+    r2_workbench, monkeypatch
+):
+    app, engine, store = r2_workbench
+    doc = store.create_document(site="example.com", title="Audit Doc", body_md="sensitive notes")
+
+    async with _client(app) as client:
+        r1 = await client.post(
+            "agent/start",
+            json={
+                "prompt": "Readonly inspection",
+                "task_options": {"policy": "readonly"},
+                "max_steps": 2,
+            },
+        )
+        assert r1.status_code == 200, r1.text
+        rid = r1.json()["run_id"]
+        run = engine.active_runs[rid]
+        await run.task
+        assert (await engine._flush_persist(run))[0]
+        assert run.status == "completed"
+        assert run.policy == "readonly"
+
+        # Simulate persistence debounce window elapsed so an unguarded `reference_picked`
+        # event would trigger an async SQLite write.
+        run.last_persisted_at = 0.0
+        leaked_broadcasts: list[dict] = []
+        orig_broadcast = engine._broadcast
+
+        def spy_broadcast(ev_type, data):
+            if ev_type == "agent_event" and isinstance(data, dict) and data.get("run_id") == rid:
+                leaked_broadcasts.append(dict(data))
+            return orig_broadcast(ev_type, data)
+
+        orig_record = engine._record_event
+
+        def fail_user_message(r_obj, kind, payload):
+            if kind == "user_message":
+                raise RuntimeError("boom on user_message after reference_picked")
+            return orig_record(r_obj, kind, payload)
+
+        monkeypatch.setattr(engine, "_broadcast", spy_broadcast)
+        monkeypatch.setattr(engine, "_record_event", fail_user_message)
+
+        r_fail = await client.post(
+            "agent/start",
+            json={
+                "run_id": rid,
+                "prompt": "Attempt escalated turn with valid doc reference",
+                "task_options": {"policy": "standard"},
+                "reference_targets": [{"kind": "doc", "id": doc["id"]}],
+            },
+        )
+        assert r_fail.status_code == 400
+        monkeypatch.setattr(engine, "_record_event", orig_record)
+        monkeypatch.setattr(engine, "_broadcast", orig_broadcast)
+
+        # Wait for any background persistence threads to drain.
+        await engine._flush_persist(run)
+
+        assert leaked_broadcasts == [], f"Uncommitted events leaked over WS: {leaked_broadcasts}"
+        assert run.status == "completed"
+        assert run.policy == "readonly"
+        assert run.usage_totals["task_policy"]["policy"] == "readonly"
+
+        # Verify SQLite was NOT polluted with running/standard/reference_picked!
+        db_row = store.get_agent_run(rid, include_messages=True)
+        assert db_row is not None
+        assert db_row["status"] == "completed"
+        assert db_row["usage"]["task_policy"]["policy"] == "readonly"
+        assert all(ev.get("kind") != "reference_picked" for ev in (db_row.get("events") or []))
+
+        # Simulate memory eviction and reload from SQLite -> continuation MUST still inherit readonly!
+        engine.active_runs.clear()
+        r_cont = await client.post(
+            "agent/start",
+            json={"run_id": rid, "prompt": "Resume after eviction", "max_steps": 2},
+        )
+        assert r_cont.status_code == 200, r_cont.text
+        reloaded_run = engine.active_runs[rid]
+        await reloaded_run.task
+        assert reloaded_run.policy == "readonly"
+        assert reloaded_run.usage_totals["task_policy"]["policy"] == "readonly"
+
+
+@pytest.mark.asyncio
 async def test_p2_01_batch_attachment_validation_and_rollback_allows_retry_on_new_run(
     r2_workbench, monkeypatch
 ):

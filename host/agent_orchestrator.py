@@ -2272,6 +2272,9 @@ class AgentOrchestrator(BrowserPreviewMixin, CaptchaMixin, SubagentMixin, Watchd
         """
         if run.deleted:
             return
+        if getattr(run, "defer_event_io", False):
+            # Never persist uncommitted startup mutations; commit path persists once ready.
+            return
         if getattr(run, "is_subagent", False):
             # Teammate runs live only in memory and never show up in the session list.
             return
@@ -2563,6 +2566,10 @@ class AgentOrchestrator(BrowserPreviewMixin, CaptchaMixin, SubagentMixin, Watchd
                 entry["pending_proposals"] = self.store.count_pending_proposals()
             except Exception:
                 pass
+        if getattr(run, "defer_event_io", False):
+            if broadcast:
+                run.deferred_broadcasts.append(entry)
+            return entry
         if broadcast:
             self._broadcast("agent_event", entry)
         if not persist:
@@ -2854,6 +2861,9 @@ class AgentOrchestrator(BrowserPreviewMixin, CaptchaMixin, SubagentMixin, Watchd
                 "messages_revision": run.messages_revision,
                 "events_len": len(run.events),
                 "event_seq": run.event_seq,
+                "exec_event_seq": run.exec_event_seq,
+                "last_persisted_at": run.last_persisted_at,
+                "persist_dirty": run.persist_dirty,
                 "validation_attempted": run.validation_attempted,
                 "validation_passed": run.validation_passed,
                 "pre_completion_gate_retried": run.pre_completion_gate_retried,
@@ -2947,6 +2957,8 @@ class AgentOrchestrator(BrowserPreviewMixin, CaptchaMixin, SubagentMixin, Watchd
             self.active_runs[rid] = run
 
         def _rollback_run_state() -> None:
+            run.defer_event_io = False
+            run.deferred_broadcasts.clear()
             if newly_bound_attachments:
                 unbind_chat_attachments(self.store.sandbox_root, newly_bound_attachments, run_id=planned_rid)
             if was_existing_active and rollback_snap is not None:
@@ -2973,8 +2985,14 @@ class AgentOrchestrator(BrowserPreviewMixin, CaptchaMixin, SubagentMixin, Watchd
                 setattr(run, "_turn_run_file_blocks", rollback_snap["turn_run_file_blocks"])
                 del run.messages[rollback_snap["messages_len"] :]
                 run.messages_revision = rollback_snap["messages_revision"]
+                prev_ev_seq = int(rollback_snap["event_seq"])
                 del run.events[rollback_snap["events_len"] :]
-                run.event_seq = rollback_snap["event_seq"]
+                run.event_seq = prev_ev_seq
+                run.exec_event_seq = rollback_snap["exec_event_seq"]
+                run.last_persisted_at = rollback_snap["last_persisted_at"]
+                run.persist_dirty = rollback_snap["persist_dirty"]
+                for cached_seq in [k for k in run.ev_persist_json_cache if k > prev_ev_seq]:
+                    run.ev_persist_json_cache.pop(cached_seq, None)
                 run.validation_attempted = rollback_snap["validation_attempted"]
                 run.validation_passed = rollback_snap["validation_passed"]
                 run.pre_completion_gate_retried = rollback_snap["pre_completion_gate_retried"]
@@ -2998,6 +3016,12 @@ class AgentOrchestrator(BrowserPreviewMixin, CaptchaMixin, SubagentMixin, Watchd
                 if self.active_runs.get(run.run_id) is run:
                     self.active_runs.pop(run.run_id, None)
 
+        # Defer all WS broadcasts and SQLite persistence until startup commits cleanly so a mid-startup
+        # exception (e.g. after `reference_picked`) can never flush uncommitted status/policy to DB (P1-01).
+        run.defer_event_io = True
+        run.deferred_broadcasts.clear()
+        committed = False
+        deferred_mail_restorables: list[str] = []
         try:
             run.execution_id = "exec_" + uuid.uuid4().hex
             if explicit_effort is not None:
@@ -3060,6 +3084,7 @@ class AgentOrchestrator(BrowserPreviewMixin, CaptchaMixin, SubagentMixin, Watchd
                 run,
                 reference_targets,
                 pre_resolved=pre_resolved_refs,
+                defer_mail_restorables=deferred_mail_restorables,
             )
             display_refs: list[dict[str, Any]] = list(picked_refs)
             skill_refs: list[dict[str, Any]] = []
@@ -3159,9 +3184,26 @@ class AgentOrchestrator(BrowserPreviewMixin, CaptchaMixin, SubagentMixin, Watchd
                 user_event["attachments"] = bound_attachments
             self._record_event(run, "user_message", user_event)
             run.task = asyncio.create_task(self._agent_loop(run, max_steps=run.budget_limits.max_steps))
+            committed = True
         except BaseException:
             _rollback_run_state()
             raise
+        finally:
+            staged_broadcasts = list(run.deferred_broadcasts)
+            run.deferred_broadcasts.clear()
+            run.defer_event_io = False
+            if committed:
+                for em_val in deferred_mail_restorables:
+                    run.watchdog_scope.register_restorable(
+                        "EMAIL",
+                        em_val,
+                        kind="email",
+                        source_trust="trusted_operator",
+                        source="trusted_operator",
+                    )
+                for entry in staged_broadcasts:
+                    self._broadcast("agent_event", entry)
+                self._persist_run(run)
         if is_new_run and effective_prompt:
             run.title_task = asyncio.create_task(
                 self._auto_title_new_run(run, provider, effective_prompt, initial_title)
@@ -4498,6 +4540,7 @@ class AgentOrchestrator(BrowserPreviewMixin, CaptchaMixin, SubagentMixin, Watchd
         *,
         merge: bool = False,
         pre_resolved: tuple[list[dict[str, Any]], dict[str, str], dict[str, str], list[str]] | None = None,
+        defer_mail_restorables: list[str] | None = None,
     ) -> list[dict[str, Any]]:
         """Pre-authorize document/vault/mail/source-file ids the operator picked in the composer.
 
@@ -4522,13 +4565,16 @@ class AgentOrchestrator(BrowserPreviewMixin, CaptchaMixin, SubagentMixin, Watchd
             if item.get("kind") == "mail":
                 em_val = str(item.get("id") or "").strip()
                 if em_val and "@" in em_val:
-                    run.watchdog_scope.register_restorable(
-                        "EMAIL",
-                        em_val,
-                        kind="email",
-                        source_trust="trusted_operator",
-                        source="trusted_operator",
-                    )
+                    if defer_mail_restorables is not None:
+                        defer_mail_restorables.append(em_val)
+                    else:
+                        run.watchdog_scope.register_restorable(
+                            "EMAIL",
+                            em_val,
+                            kind="email",
+                            source_trust="trusted_operator",
+                            source="trusted_operator",
+                        )
         if resolved:
             self._record_event(
                 run,
