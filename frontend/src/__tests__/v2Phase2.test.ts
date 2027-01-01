@@ -298,4 +298,63 @@ describe("v2.0 Phase 2: Dual Dock layout breakpoints, state machine, and Review 
     expect(shouldIgnoreReviewHotkey(baseEv, { ...baseFlags, askingSecret: true }, null)).toBe(true);
     expect(shouldIgnoreReviewHotkey(baseEv, { ...baseFlags, hasOpenModalDialog: true }, null)).toBe(true);
   });
+
+  it("P2-04 & F2: toggleStageDualMode toggles dual <-> browser preserving run binding, and medium-screen ⌘B toggles overlay sidebar", () => {
+    // P2-04: Starting in dual mode bound to run_a + browser b2, toggling exits dual without losing binding
+    useUi.getState().openStage("b2", "run_a");
+    useUi.getState().setStageDockMode("dual");
+    expect(useUi.getState().stageOpen).toBe(true);
+    expect(useUi.getState().stageDockMode).toBe("dual");
+    expect(useUi.getState().stageRunId).toBe("run_a");
+    expect(useUi.getState().stageBrowserId).toBe("b2");
+
+    useUi.getState().toggleStageDualMode();
+    expect(useUi.getState().stageOpen).toBe(true);
+    expect(useUi.getState().stageDockMode).toBe("browser");
+    expect(useUi.getState().inspectorOpen).toBe(false);
+    expect(useUi.getState().stageRunId).toBe("run_a");
+    expect(useUi.getState().stageBrowserId).toBe("b2");
+
+    // Calling again re-enters dual mode and binds inspector to run_a
+    useUi.getState().toggleStageDualMode();
+    expect(useUi.getState().stageOpen).toBe(true);
+    expect(useUi.getState().stageDockMode).toBe("dual");
+    expect(useUi.getState().inspectorOpen).toBe(true);
+    expect(useUi.getState().inspectorRunId).toBe("run_a");
+
+    // Calling toggleInspectorAdaptive from another view enters chat with inspector open
+    useUi.getState().setView("settings");
+    useUi.getState().toggleInspectorAdaptive();
+    expect(useUi.getState().view).toBe("chat");
+    expect(useUi.getState().inspectorOpen).toBe(true);
+
+    // F2: Medium desktop (1280px) with Stage open uses temporary overlay sidebar (mobileSidebarOpen)
+    mockViewport(1280);
+    useUi.setState({
+      view: "chat",
+      sidebarOpen: true,
+      mobileSidebarOpen: false,
+      stageOpen: true,
+      stageDockMode: "browser",
+    });
+    useUi.getState().toggleSidebarAdaptive();
+    expect(useUi.getState().mobileSidebarOpen).toBe(true);
+    expect(useUi.getState().sidebarOpen).toBe(true);
+    expect(useUi.getState().stageOpen).toBe(true);
+    useUi.getState().toggleSidebarAdaptive();
+    expect(useUi.getState().mobileSidebarOpen).toBe(false);
+
+    // Medium desktop (1280px) with Stage closed toggles inline sidebarOpen
+    useUi.setState({ stageOpen: false, sidebarOpen: true, mobileSidebarOpen: false });
+    useUi.getState().toggleSidebarAdaptive();
+    expect(useUi.getState().sidebarOpen).toBe(false);
+    expect(useUi.getState().mobileSidebarOpen).toBe(false);
+
+    // Wide desktop (1440px) with Stage open still toggles inline sidebarOpen
+    mockViewport(1440);
+    useUi.setState({ stageOpen: true, sidebarOpen: true, mobileSidebarOpen: false });
+    useUi.getState().toggleSidebarAdaptive();
+    expect(useUi.getState().sidebarOpen).toBe(false);
+    expect(useUi.getState().mobileSidebarOpen).toBe(false);
+  });
 });

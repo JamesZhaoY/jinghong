@@ -221,7 +221,6 @@ export function CommandPalette() {
         hint: "⌘.",
         keywords: "inspector panel evidence diagnostics 检查器 执行记录",
         onSelect: () => {
-          setView("chat");
           useUi.getState().toggleInspectorAdaptive();
         },
       },
@@ -232,7 +231,6 @@ export function CommandPalette() {
         label: bilingual("切换工作台双屏联动（浏览器 + 检查器）", "Toggle dual dock (Browser + Inspector)"),
         keywords: "dual dock split browser inspector 双屏 联动 浏览器 检查器",
         onSelect: () => {
-          setView("chat");
           useUi.getState().toggleStageDualMode();
         },
       },

@@ -1,6 +1,7 @@
 import { tr } from "@/i18n";
 import { bilingual, getLocale, useLocaleKey } from "@/i18n/locale";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { AnimatePresence, motion } from "motion/react";
 import {
   AlertTriangle,
   Check,
@@ -1084,42 +1085,49 @@ export function ReviewView() {
           {!loading && items.length > 0 && !filteredItems.length && (
             <p className="p-3 text-center text-[11px] text-tx3">{tr("当前筛选条件下没有待审核提案")}</p>
           )}
-          {filteredItems.map((p) => {
-            const hasLocalDraft = computeThreeWayDraft(draftsById[p.id], buildPayloadDraft(p.payload, p.kind)).isDirty;
-            const isChecked = checkedSet.has(p.id);
-            return (
-              <div
-                key={p.id}
-                className={`mb-1.5 flex items-start gap-2 rounded-[9px] border px-2.5 py-2 transition-colors hover:bg-[var(--jh-hover)]/70 ${
-                  selectedId === p.id ? "border-[var(--jh-amber-line)] bg-[var(--jh-elevated)] shadow-[var(--jh-sheen)]" : "border-transparent hover:border-[var(--jh-line)]"
-                }`}
-              >
-                <div className="pt-0.5" onClick={(e) => e.stopPropagation()}>
-                  <Checkbox
-                    checked={isChecked}
-                    onChange={() => toggleChecked(p.id)}
-                    label={tr("选择提案 {0}", p.title || p.id)}
-                  />
-                </div>
-                <button
-                  type="button"
-                  onClick={() => setSelectedId(p.id)}
-                  className="min-w-0 flex-1 text-left"
+          <AnimatePresence initial={false}>
+            {filteredItems.map((p) => {
+              const hasLocalDraft = computeThreeWayDraft(draftsById[p.id], buildPayloadDraft(p.payload, p.kind)).isDirty;
+              const isChecked = checkedSet.has(p.id);
+              return (
+                <motion.div
+                  key={p.id}
+                  layout="position"
+                  initial={{ opacity: 0, y: -4 }}
+                  animate={{ opacity: 1, y: 0 }}
+                  exit={{ opacity: 0, x: -14, height: 0, marginBottom: 0, overflow: "hidden" }}
+                  transition={{ duration: 0.16, ease: [0.22, 1, 0.36, 1] }}
+                  className={`mb-1.5 flex items-start gap-2 rounded-[9px] border px-2.5 py-2 transition-colors hover:bg-[var(--jh-hover)]/70 ${
+                    selectedId === p.id ? "border-[var(--jh-amber-line)] bg-[var(--jh-elevated)] shadow-[var(--jh-sheen)]" : "border-transparent hover:border-[var(--jh-line)]"
+                  }`}
                 >
-                  <span className="flex items-center gap-1.5">
-                    <Pill tone="idle">{KIND_LABEL[p.kind] ?? p.kind}</Pill>
-                    {hasLocalDraft && <Pill tone="warn">{tr("草稿")}</Pill>}
-                    <span className="ml-auto font-mono text-[9.5px] text-tx3">{fmtRelative(p.created_at)}</span>
-                  </span>
-                  <b className="mt-1.5 block truncate text-[11.5px] font-medium text-tx">{p.title}</b>
-                  <span className="block truncate text-[10px] text-tx3">
-                    {p.agent_label}
-                    {p.run_id ? ` · ${p.run_id}` : ""}
-                  </span>
-                </button>
-              </div>
-            );
-          })}
+                  <div className="pt-0.5" onClick={(e) => e.stopPropagation()}>
+                    <Checkbox
+                      checked={isChecked}
+                      onChange={() => toggleChecked(p.id)}
+                      label={tr("选择提案 {0}", p.title || p.id)}
+                    />
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => setSelectedId(p.id)}
+                    className="min-w-0 flex-1 text-left"
+                  >
+                    <span className="flex items-center gap-1.5">
+                      <Pill tone="idle">{KIND_LABEL[p.kind] ?? p.kind}</Pill>
+                      {hasLocalDraft && <Pill tone="warn">{tr("草稿")}</Pill>}
+                      <span className="ml-auto font-mono text-[9.5px] text-tx3">{fmtRelative(p.created_at)}</span>
+                    </span>
+                    <b className="mt-1.5 block truncate text-[11.5px] font-medium text-tx">{p.title}</b>
+                    <span className="block truncate text-[10px] text-tx3">
+                      {p.agent_label}
+                      {p.run_id ? ` · ${p.run_id}` : ""}
+                    </span>
+                  </button>
+                </motion.div>
+              );
+            })}
+          </AnimatePresence>
         </div>
       </aside>
 

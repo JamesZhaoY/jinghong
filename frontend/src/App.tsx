@@ -1,7 +1,7 @@
 import { tr } from "@/i18n";
 import { bilingual, useLocale } from "@/i18n/locale";
 import { Component, type ReactNode, Suspense, useCallback, useEffect, useRef } from "react";
-import { MotionConfig } from "motion/react";
+import { AnimatePresence, MotionConfig, motion as Motion } from "motion/react";
 import { lazyRetry } from "@/lib/lazyRetry";
 import { useGlobalHotkeys, useMediaQuery } from "@/shell/useHotkeys";
 import { usePendingProposals, useSystemStatus } from "@/shell/useSystemStatus";
@@ -211,6 +211,14 @@ export function App() {
     stageWidthRatio,
   });
 
+  useEffect(() => {
+    if (layout.showSidebar && mobileSidebarOpen) {
+      setMobileSidebarOpen(false);
+    }
+  }, [layout.showSidebar, mobileSidebarOpen, setMobileSidebarOpen]);
+
+  const showOverlaySidebar = (narrow || (!wide && stageOpen)) && view === "chat" && mobileSidebarOpen;
+
   return (
     <MotionConfig reducedMotion={motion === "reduced" ? "always" : "user"}>
       <TooltipProvider delayDuration={180} skipDelayDuration={120}>
@@ -237,19 +245,36 @@ export function App() {
         >
           {layout.showRail && <Rail />}
           {layout.showSidebar && <SessionSidebar />}
-          {narrow && view === "chat" && mobileSidebarOpen && (
-            <>
-              <button
-                type="button"
-                aria-label={tr("关闭会话列表")}
-                className="fixed inset-0 z-40 bg-[var(--backdrop)]"
-                onClick={() => setMobileSidebarOpen(false)}
-              />
-              <div className="fixed inset-y-0 left-0 z-50 h-[100dvh] w-[min(86vw,360px)] shadow-[var(--shadow-overlay)]">
-                <SessionSidebar />
-              </div>
-            </>
-          )}
+          <AnimatePresence>
+            {showOverlaySidebar && (
+              <>
+                <Motion.button
+                  key="overlay-sidebar-backdrop"
+                  type="button"
+                  aria-label={tr("关闭会话列表")}
+                  initial={{ opacity: 0 }}
+                  animate={{ opacity: 1 }}
+                  exit={{ opacity: 0 }}
+                  transition={{ duration: 0.14 }}
+                  className="fixed inset-0 z-40 bg-[var(--backdrop)]"
+                  style={{ left: narrow ? 0 : `${layout.railPx}px` }}
+                  onClick={() => setMobileSidebarOpen(false)}
+                />
+                <Motion.div
+                  key="overlay-sidebar-panel"
+                  data-overlay-sidebar
+                  initial={{ opacity: 0, x: -18 }}
+                  animate={{ opacity: 1, x: 0 }}
+                  exit={{ opacity: 0, x: -18 }}
+                  transition={{ duration: 0.18, ease: [0.22, 1, 0.36, 1] }}
+                  className={`fixed inset-y-0 z-50 h-[100dvh] shadow-[var(--shadow-overlay)] ${narrow ? "left-0 w-[min(86vw,360px)]" : "w-[280px]"}`}
+                  style={narrow ? undefined : { left: `${layout.railPx}px` }}
+                >
+                  <SessionSidebar />
+                </Motion.div>
+              </>
+            )}
+          </AnimatePresence>
           <main className="flex min-h-0 min-w-0 flex-col bg-[var(--jh-canvas)]">
             <Topbar />
             <LazyErrorBoundary resetKey={view}>

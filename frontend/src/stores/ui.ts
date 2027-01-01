@@ -206,6 +206,7 @@ interface UiState {
   resetFontScale: () => void;
   setMotion: (m: MotionMode) => void;
   toggleSidebar: () => void;
+  toggleSidebarAdaptive: () => void;
   toggleRail: () => void;
   setMobileSidebarOpen: (open: boolean) => void;
   setMobileInspectorOpen: (open: boolean) => void;
@@ -611,7 +612,19 @@ export const useUi = create<UiState>((set, get) => ({
     applyMotion(motion);
     set({ motion });
   },
-  toggleSidebar: () => set((s) => ({ sidebarOpen: !s.sidebarOpen })),
+  toggleSidebar: () => set((s) => ({ sidebarOpen: !s.sidebarOpen, mobileSidebarOpen: false })),
+  toggleSidebarAdaptive: () => {
+    const isNarrow = typeof window !== "undefined" && window.matchMedia("(max-width: 980px)").matches;
+    const isWide = typeof window !== "undefined" && window.matchMedia("(min-width: 1440px)").matches;
+    set((s) => {
+      if (s.view !== "chat") return s;
+      const useOverlay = isNarrow || (!isWide && s.stageOpen);
+      if (useOverlay) {
+        return { mobileSidebarOpen: !s.mobileSidebarOpen };
+      }
+      return { sidebarOpen: !s.sidebarOpen, mobileSidebarOpen: false };
+    });
+  },
   toggleRail: () =>
     set((s) => {
       const railOpen = !s.railOpen;
@@ -641,6 +654,16 @@ export const useUi = create<UiState>((set, get) => ({
   toggleInspectorAdaptive: () => {
     const isCompact = typeof window !== "undefined" && window.matchMedia("(max-width: 1180px)").matches;
     set((s) => {
+      if (s.view !== "chat") {
+        return {
+          view: "chat",
+          mobileSidebarOpen: false,
+          findPane: "",
+          ...(isCompact
+            ? { mobileInspectorOpen: true, stageOpen: false, stageRunId: "", stageBrowserId: "" }
+            : { inspectorOpen: true }),
+        };
+      }
       if (isCompact) {
         const nextOpen = !s.mobileInspectorOpen;
         return {
@@ -743,7 +766,7 @@ export const useUi = create<UiState>((set, get) => ({
     const isCompact = typeof window !== "undefined" && window.matchMedia("(max-width: 1180px)").matches;
     if (isCompact) return;
     set((state) => {
-      const isDualActive = state.stageOpen && state.stageDockMode === "dual";
+      const isDualActive = state.view === "chat" && state.stageOpen && state.stageDockMode === "dual";
       const nextMode: StageDockMode = isDualActive ? "browser" : "dual";
       saveStageDockMode(nextMode);
       const boundRun = (state.stageRunId || state.activeRunId || "").trim();
@@ -751,8 +774,11 @@ export const useUi = create<UiState>((set, get) => ({
         view: "chat",
         stageOpen: true,
         stageDockMode: nextMode,
-        inspectorOpen: nextMode === "dual" ? true : state.inspectorOpen,
-        inspectorRunId: nextMode === "dual" ? boundRun : state.inspectorRunId,
+        inspectorOpen: nextMode === "dual",
+        inspectorRunId: nextMode === "dual" ? boundRun : "",
+        ...(nextMode === "browser"
+          ? { inspectorTabRequest: null, focusedTool: null, focusedEvidence: null }
+          : {}),
         mobileInspectorOpen: false,
         mobileSidebarOpen: false,
         findPane: "",
