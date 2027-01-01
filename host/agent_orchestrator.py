@@ -395,7 +395,9 @@ class AgentOrchestrator(BrowserPreviewMixin, CaptchaMixin, SubagentMixin, Watchd
         self._browser_close_gen: dict[tuple[str, str], int] = {}
         self._browser_open_gen: dict[tuple[str, str], int] = {}
         self._run_delete_gen: dict[str, int] = {}
-        self._deleting_run_ids: set[str] = set()
+        self._run_create_gen: dict[str, int] = {}
+        self._run_delete_locks: dict[str, asyncio.Lock] = {}
+        self._deleting_run_counts: dict[str, int] = {}
         self._browser_clear_all_gen: int = 0
         self._browser_taint_gen: dict[tuple[str, str], int] = {}
         self._browser_preview_inflight: dict[tuple[str, str], int] = {}
@@ -511,6 +513,14 @@ class AgentOrchestrator(BrowserPreviewMixin, CaptchaMixin, SubagentMixin, Watchd
             if self._artifact_reclaim_leases.get(sc) is ev:
                 self._artifact_reclaim_leases.pop(sc, None)
             ev.set()
+
+    def _is_run_deleting(self, run_id: str) -> bool:
+        if not run_id:
+            return False
+        if self._deleting_run_counts.get(run_id, 0) > 0:
+            return True
+        lock = self._run_delete_locks.get(run_id)
+        return lock is not None and lock.locked()
 
     def _load_notification_config(self) -> dict[str, Any]:
         getter = getattr(self.store, "get_notification_settings", None)
@@ -2784,7 +2794,7 @@ class AgentOrchestrator(BrowserPreviewMixin, CaptchaMixin, SubagentMixin, Watchd
         effective_prompt = raw_prompt or "请查看并分析我上传的附件。"
 
         raw_run_id = (run_id or "").strip()
-        if raw_run_id and raw_run_id in self._deleting_run_ids:
+        if raw_run_id and self._is_run_deleting(raw_run_id):
             raise RunLifecycleConflictError("该会话正在删除中，无法继续对话。")
 
         # Determine whether the caller is resuming an existing run vs minting a new run BEFORE
@@ -2812,7 +2822,7 @@ class AgentOrchestrator(BrowserPreviewMixin, CaptchaMixin, SubagentMixin, Watchd
         # anything so background stale-artifact cleanup and concurrent deletions coordinate cleanly.
         protected_artifact_scope = await self._acquire_run_artifact_protection(planned_rid)
         try:
-            if planned_rid in self._deleting_run_ids:
+            if self._is_run_deleting(planned_rid):
                 raise RunLifecycleConflictError("该会话正在删除中，无法继续对话。")
             if self._run_delete_gen.get(planned_rid, 0) != delete_gen_before:
                 raise RunDeletedError("该会话已被删除，无法继续对话。")
@@ -3371,6 +3381,7 @@ class AgentOrchestrator(BrowserPreviewMixin, CaptchaMixin, SubagentMixin, Watchd
             run.deferred_broadcasts.clear()
             run.defer_event_io = False
             if committed:
+                self._run_create_gen[run.run_id] = self._run_create_gen.get(run.run_id, 0) + 1
                 if len(run.events) > 600:
                     del run.events[: len(run.events) - 400]
                 for em_val in deferred_mail_restorables:
@@ -4409,12 +4420,12 @@ class AgentOrchestrator(BrowserPreviewMixin, CaptchaMixin, SubagentMixin, Watchd
         rid = str(source_run_id or "").strip()
         if not rid:
             raise KeyError("Run not found")
-        if rid in self._deleting_run_ids:
+        if self._is_run_deleting(rid):
             raise ForkConflictError("源会话正在删除中，无法创建分支。")
         delete_gen_before = self._run_delete_gen.get(rid, 0)
         protected_scope = await self._acquire_run_artifact_protection(rid)
         try:
-            if rid in self._deleting_run_ids:
+            if self._is_run_deleting(rid):
                 raise ForkConflictError("源会话正在删除中，无法创建分支。")
             if self._run_delete_gen.get(rid, 0) != delete_gen_before:
                 raise KeyError(f"Run not found: {rid}")
@@ -5228,14 +5239,36 @@ class AgentOrchestrator(BrowserPreviewMixin, CaptchaMixin, SubagentMixin, Watchd
         return updated
 
     async def delete_run(self, run_id: str) -> bool:
+        """Serialize per-run deletion and guard every destructive step against newer same-ID incarnations (R6 P1-02)."""
+        target_create_gen = self._run_create_gen.get(run_id, 0)
         self._run_delete_gen[run_id] = self._run_delete_gen.get(run_id, 0) + 1
-        self._deleting_run_ids.add(run_id)
+        self._deleting_run_counts[run_id] = self._deleting_run_counts.get(run_id, 0) + 1
+        lock = self._run_delete_locks.setdefault(run_id, asyncio.Lock())
         try:
-            return await self._delete_run_inner(run_id)
+            async with lock:
+                if self._run_create_gen.get(run_id, 0) != target_create_gen:
+                    return False
+                # If an earlier concurrent delete already removed this run, return False cleanly
+                # without re-running destructive DB/sandbox purges.
+                if run_id not in self.active_runs and self.store.get_agent_run_meta(run_id) is None:
+                    return False
+                return await self._delete_run_inner(run_id, expected_create_gen=target_create_gen)
         finally:
-            self._deleting_run_ids.discard(run_id)
+            remaining = self._deleting_run_counts.get(run_id, 0) - 1
+            if remaining > 0:
+                self._deleting_run_counts[run_id] = remaining
+            else:
+                self._deleting_run_counts.pop(run_id, None)
+                if self._run_delete_locks.get(run_id) is lock and not lock.locked():
+                    self._run_delete_locks.pop(run_id, None)
 
-    async def _delete_run_inner(self, run_id: str) -> bool:
+    async def _delete_run_inner(self, run_id: str, *, expected_create_gen: int) -> bool:
+        if self._run_create_gen.get(run_id, 0) != expected_create_gen:
+            return False
+
+        def _is_stale_incarnation() -> bool:
+            return self._run_create_gen.get(run_id, 0) != expected_create_gen or run_id in self.active_runs
+
         run = self.active_runs.pop(run_id, None)
         was_running = False
         if run:
@@ -5260,7 +5293,7 @@ class AgentOrchestrator(BrowserPreviewMixin, CaptchaMixin, SubagentMixin, Watchd
                     await asyncio.shield(run.persist_future)
                 except Exception as exc:
                     log_exception("AgentOrchestrator.delete_run: await persistence", exc)
-            if was_running:
+            if was_running and not _is_stale_incarnation():
                 try:
                     await self.docker_mgr.sandbox_rpc(
                         "POST",
@@ -5270,6 +5303,8 @@ class AgentOrchestrator(BrowserPreviewMixin, CaptchaMixin, SubagentMixin, Watchd
                     )
                 except Exception as exc:
                     log_exception("AgentOrchestrator.delete_run: sandbox abort", exc)
+        if _is_stale_incarnation():
+            return False
         # Close ALL Camoucat browser processes & virtual displays belonging to this session (including browser_id children)
         closed_sessions: list[str] | None = None
         try:
@@ -5287,6 +5322,8 @@ class AgentOrchestrator(BrowserPreviewMixin, CaptchaMixin, SubagentMixin, Watchd
                 closed_sessions = close_res["closed_sessions"]
         except Exception as exc:
             log_exception("AgentOrchestrator.delete_run: browser/close", exc)
+        if _is_stale_incarnation():
+            return False
         # Synchronously reclaim host frame buffers, slot ownership maps, and proxy-gateway tunnels.
         try:
             await self.release_browser_resources(
@@ -5298,6 +5335,8 @@ class AgentOrchestrator(BrowserPreviewMixin, CaptchaMixin, SubagentMixin, Watchd
             log_exception("AgentOrchestrator.delete_run: release_browser_resources", exc)
             self._release_run_slots(run_id)
             self._clear_browser_frames(run_id)
+        if _is_stale_incarnation():
+            return False
         deleted_db = self.store.delete_agent_run(run_id)
         for key in [k for k in self._browser_page_contexts if k[0] == run_id]:
             self._browser_page_contexts.pop(key, None)
@@ -5306,7 +5345,7 @@ class AgentOrchestrator(BrowserPreviewMixin, CaptchaMixin, SubagentMixin, Watchd
             run.watchdog_runtime_secrets.clear()
             run.leased_email_sites.clear()
         mark_unknown = getattr(self.store, "mark_run_reserved_usages_unknown", None)
-        if callable(mark_unknown):
+        if callable(mark_unknown) and not _is_stale_incarnation():
             try:
                 mark_unknown(
                     run_id,
@@ -5314,6 +5353,8 @@ class AgentOrchestrator(BrowserPreviewMixin, CaptchaMixin, SubagentMixin, Watchd
                 )
             except Exception as exc:
                 log_exception("AgentOrchestrator.delete_run: mark_unknown", exc)
+        if _is_stale_incarnation():
+            return deleted_db or (run is not None)
         for purge in (self.evidence_center.purge_run, self.evidence_memory.clear_run, self.diagnostics.purge_run):
             try:
                 await asyncio.to_thread(purge, run_id)
@@ -5325,10 +5366,14 @@ class AgentOrchestrator(BrowserPreviewMixin, CaptchaMixin, SubagentMixin, Watchd
                     await asyncio.to_thread(purge, child_id)
                 except Exception as exc:
                     log_exception("AgentOrchestrator.delete_run: subagent cleanup", exc)
+        if _is_stale_incarnation():
+            return deleted_db or (run is not None)
         try:
             purge_run_chat_uploads(self.store.sandbox_root, run_id)
         except Exception as exc:
             log_exception("AgentOrchestrator.delete_run: purge_run_chat_uploads", exc)
+        if _is_stale_incarnation():
+            return deleted_db or (run is not None)
         # Drop this task's own tmp/workspace/artifacts folders; shared roots and sibling runs stay untouched.
         try:
             await self.docker_mgr.sandbox_rpc("POST", "fs/purge_task", json_body={"session_id": run_id}, timeout=8.0)

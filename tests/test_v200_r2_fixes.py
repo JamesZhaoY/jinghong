@@ -503,3 +503,81 @@ async def test_r5_p1_02_deleting_run_while_waiting_on_reclaim_lease_returns_404_
         assert r_new.status_code == 200
         assert r_new.json()["run_id"] == "run_fresh1234"
         await engine.active_runs["run_fresh1234"].task
+
+
+@pytest.mark.asyncio
+async def test_r6_p1_02_concurrent_deletes_serialized_and_cannot_wipe_recreated_same_id_run(
+    r2_workbench, monkeypatch
+):
+    """Round 6 P1-02: two concurrent DELETE requests on the same `run_id` MUST be serialized via
+    per-run lock + refcounted deleting state; while deletion is in flight, recreating the same ID
+    returns 409; after both deletes finish cleanly, recreating the same ID persists intact in both
+    RAM and SQLite; and a stale delete with an older create generation can never touch a newer incarnation."""
+    import asyncio
+
+    app, engine, store = r2_workbench
+    rid = "run_recreate99"
+
+    async with _client(app) as client:
+        # 1. Create initial run with explicit ID and flush to SQLite
+        r1 = await client.post("agent/start", json={"run_id": rid, "prompt": "Incarnation 1"})
+        assert r1.status_code == 200
+        await engine.active_runs[rid].task
+        await engine._flush_persist(engine.active_runs[rid])
+
+        # 2. Pause DELETE #1 mid-flight during `browser/close` RPC
+        close_entered = asyncio.Event()
+        close_release = asyncio.Event()
+        purge_calls: list[str] = []
+
+        async def _gated_rpc(method: str, path: str, *, json_body=None, timeout=10.0):
+            if path == "browser/close" and not close_entered.is_set():
+                close_entered.set()
+                await close_release.wait()
+                return {"closed_sessions": []}
+            if path == "fs/purge_task":
+                purge_calls.append(str((json_body or {}).get("session_id") or ""))
+            return {"ok": True}
+
+        monkeypatch.setattr(engine.docker_mgr, "sandbox_rpc", _gated_rpc)
+
+        del1_task = asyncio.create_task(client.delete(f"agent/runs/{rid}"))
+        await asyncio.wait_for(close_entered.wait(), timeout=5.0)
+
+        # 3. Fire DELETE #2 concurrently while DELETE #1 is paused -> DELETE #2 MUST wait on lock (not finish early!)
+        del2_task = asyncio.create_task(client.delete(f"agent/runs/{rid}"))
+        await asyncio.sleep(0.05)
+        assert not del2_task.done(), "DELETE #2 must serialize behind DELETE #1 instead of finishing early!"
+
+        # 4. Attempting to recreate `rid` while DELETE #1/#2 are still in flight MUST fail with 409!
+        r_mid = await client.post("agent/start", json={"run_id": rid, "prompt": "Too early recreate"})
+        assert r_mid.status_code == 409
+
+        # 5. Unblock DELETE #1 -> DELETE #1 completes (200), DELETE #2 sees already deleted (404), only 1 purge!
+        close_release.set()
+        r_del1 = await asyncio.wait_for(del1_task, timeout=5.0)
+        r_del2 = await asyncio.wait_for(del2_task, timeout=5.0)
+        assert r_del1.status_code == 200
+        assert r_del2.status_code == 404
+        assert purge_calls == [rid], f"Expected single fs/purge_task for DELETE #1 only, got {purge_calls}"
+        assert store.get_agent_run(rid) is None
+
+        # 6. Now recreate a brand-new session with the exact same `run_id` -> succeeds & stays intact in SQLite!
+        r_recreate = await client.post("agent/start", json={"run_id": rid, "prompt": "Incarnation 2 fresh"})
+        assert r_recreate.status_code == 200
+        new_run = engine.active_runs[rid]
+        await new_run.task
+        await engine._flush_persist(new_run)
+        saved_inc2 = store.get_agent_run(rid, include_messages=True)
+        assert saved_inc2 is not None
+        assert any("Incarnation 2 fresh" in str(m.get("content") or "") for m in saved_inc2["messages"])
+
+        # 7. Verify direct stale-generation guard: a stale `_delete_run_inner` with older `expected_create_gen`
+        #    cannot delete the newer incarnation's SQLite row or call `fs/purge_task`.
+        stale_gen = engine._run_create_gen[rid] - 1
+        purge_calls.clear()
+        stale_ok = await engine._delete_run_inner(rid, expected_create_gen=stale_gen)
+        assert stale_ok is False
+        assert purge_calls == []
+        assert store.get_agent_run(rid) is not None
+        assert rid in engine.active_runs
