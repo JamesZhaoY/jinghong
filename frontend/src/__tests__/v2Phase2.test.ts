@@ -3,6 +3,7 @@ import { computeAppLayout } from "@/App";
 import { useUi } from "@/stores/ui";
 import { useToast } from "@/stores/toast";
 import { useReviewUndoQueue } from "@/stores/reviewUndoQueue";
+import { shouldIgnoreReviewHotkey } from "@/review/ReviewView";
 import * as api from "@/lib/api";
 
 describe("v2.0 Phase 2: Dual Dock layout breakpoints, state machine, and Review Undo Queue", () => {
@@ -156,14 +157,14 @@ describe("v2.0 Phase 2: Dual Dock layout breakpoints, state machine, and Review 
         title: "signer.py",
       }),
     ).toBe(true);
-    expect(useToast.getState().action?.label).toBeTruthy();
+    expect(useReviewUndoQueue.getState().pending["p_1"]).toBeTruthy();
 
     useUi.getState().setView("chat");
     vi.advanceTimersByTime(2000);
     expect(useReviewUndoQueue.getState().pending["p_1"]).toBeTruthy();
     expect(postSpy).not.toHaveBeenCalled();
 
-    useReviewUndoQueue.getState().cancel("p_1");
+    expect(useReviewUndoQueue.getState().cancel("p_1")).toBe(true);
     vi.advanceTimersByTime(5000);
     expect(postSpy).not.toHaveBeenCalled();
 
@@ -183,8 +184,9 @@ describe("v2.0 Phase 2: Dual Dock layout breakpoints, state machine, and Review 
       note: "verified",
     });
     expect(useReviewUndoQueue.getState().pending["p_2"]).toBeUndefined();
+    expect(useReviewUndoQueue.getState().inflight["p_2"]).toBeUndefined();
 
-    // 409 conflict removes from pending and notifies reconcile instead of resurrecting stale state
+    // 409 conflict removes from inflight and notifies reconcile instead of resurrecting stale state
     postSpy.mockRejectedValueOnce(new api.ApiError(409, "已被其他窗口处理"));
     useReviewUndoQueue.getState().enqueue({
       proposalId: "p_3",
@@ -196,6 +198,104 @@ describe("v2.0 Phase 2: Dual Dock layout breakpoints, state machine, and Review 
     });
     await vi.advanceTimersByTimeAsync(5000);
     expect(useReviewUndoQueue.getState().pending["p_3"]).toBeUndefined();
+    expect(useReviewUndoQueue.getState().inflight["p_3"]).toBeUndefined();
     expect(useToast.getState().error).toBe(true);
+  });
+
+  it("P1-01/P1-02/P2-06: moves pending->inflight atomically on slow network, keeps concurrent undo entries independent, and guards repeat hotkeys", async () => {
+    let resolveSlow!: (val: unknown) => void;
+    const slowPromise = new Promise((res) => {
+      resolveSlow = res;
+    });
+    const postSpy = vi.spyOn(api, "post").mockImplementationOnce(() => slowPromise as Promise<never>);
+
+    const reconcileEvents: Array<Record<string, unknown>> = [];
+    const origDispatch = (globalThis.window as unknown as { dispatchEvent?: (e: Event) => boolean }).dispatchEvent;
+    (globalThis.window as unknown as { dispatchEvent: (e: Event) => boolean }).dispatchEvent = (ev: Event) => {
+      if (ev.type === "jh:proposals-reconcile") {
+        reconcileEvents.push(((ev as CustomEvent).detail ?? {}) as Record<string, unknown>);
+      }
+      return origDispatch ? origDispatch.call(globalThis.window, ev) : true;
+    };
+
+    // P1-01: Slow network commit race — once timer fires, item leaves pending -> inflight and cancel() MUST return false.
+    useReviewUndoQueue.getState().enqueue({
+      proposalId: "p_slow",
+      action: "approve",
+      expectedHash: "h_slow",
+      note: "",
+      kind: "credential",
+      title: "slow.site",
+    });
+    vi.advanceTimersByTime(5000);
+    expect(postSpy).toHaveBeenCalledTimes(1);
+    expect(useReviewUndoQueue.getState().pending["p_slow"]).toBeUndefined();
+    expect(useReviewUndoQueue.getState().inflight["p_slow"]).toBeTruthy();
+    expect(useReviewUndoQueue.getState().cancel("p_slow")).toBe(false);
+
+    resolveSlow({ ok: true });
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(useReviewUndoQueue.getState().inflight["p_slow"]).toBeUndefined();
+    expect(reconcileEvents.some((e) => e.proposalId === "p_slow" && e.committed === true)).toBe(true);
+
+    // P1-02: Concurrent approvals A then B — cancelling B preserves A's independent undo entry.
+    postSpy.mockResolvedValue({ ok: true });
+    useReviewUndoQueue.getState().enqueue({
+      proposalId: "p_a",
+      action: "approve",
+      expectedHash: "h_a",
+      note: "",
+      kind: "document",
+      title: "Doc A",
+    });
+    vi.advanceTimersByTime(1000);
+    useReviewUndoQueue.getState().enqueue({
+      proposalId: "p_b",
+      action: "reject",
+      expectedHash: "h_b",
+      note: "bad draft",
+      kind: "document",
+      title: "Doc B",
+    });
+    expect(Object.keys(useReviewUndoQueue.getState().pending).sort()).toEqual(["p_a", "p_b"]);
+    expect(useReviewUndoQueue.getState().cancel("p_b")).toBe(true);
+    // P2-06: Undone reject emits undone=true (not committed=true) so unsaved edit drafts stay intact.
+    expect(
+      reconcileEvents.some((e) => e.proposalId === "p_b" && e.undone === true && e.note === "bad draft"),
+    ).toBe(true);
+    expect(useReviewUndoQueue.getState().pending["p_a"]).toBeTruthy();
+    expect(useReviewUndoQueue.getState().cancel("p_a")).toBe(true);
+    await vi.advanceTimersByTimeAsync(6000);
+    expect(postSpy).toHaveBeenCalledTimes(1);
+
+    // P1-02: Keyboard guard rejects repeat A/R, defaultPrevented, paletteOpen, askingSecret, and open modal dialogs.
+    const baseFlags = {
+      paletteOpen: false,
+      askingSecret: false,
+      batchApproveOpen: false,
+      batchRejectOpen: false,
+      previewModalOpen: false,
+      busy: false,
+      batchBusy: false,
+      editing: false,
+      hasOpenModalDialog: false,
+    };
+    const baseEv = {
+      key: "a",
+      repeat: false,
+      defaultPrevented: false,
+      isComposing: false,
+      metaKey: false,
+      ctrlKey: false,
+      altKey: false,
+    };
+    expect(shouldIgnoreReviewHotkey(baseEv, baseFlags, null)).toBe(false);
+    expect(shouldIgnoreReviewHotkey({ ...baseEv, repeat: true }, baseFlags, null)).toBe(true);
+    expect(shouldIgnoreReviewHotkey({ ...baseEv, key: "r", repeat: true }, baseFlags, null)).toBe(true);
+    expect(shouldIgnoreReviewHotkey({ ...baseEv, defaultPrevented: true }, baseFlags, null)).toBe(true);
+    expect(shouldIgnoreReviewHotkey(baseEv, { ...baseFlags, paletteOpen: true }, null)).toBe(true);
+    expect(shouldIgnoreReviewHotkey(baseEv, { ...baseFlags, askingSecret: true }, null)).toBe(true);
+    expect(shouldIgnoreReviewHotkey(baseEv, { ...baseFlags, hasOpenModalDialog: true }, null)).toBe(true);
   });
 });

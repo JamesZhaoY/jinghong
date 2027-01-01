@@ -22,7 +22,48 @@ import type { BankCardSecret, Prompt } from "@/lib/types";
 import { fmtRelative } from "@/lib/format";
 import { toast } from "@/stores/toast";
 import { useEvents } from "@/stores/events";
-import { useReviewUndoQueue } from "@/stores/reviewUndoQueue";
+import { useReviewUndoQueue, type ProposalReconcileDetail } from "@/stores/reviewUndoQueue";
+
+export interface ReviewHotkeyGuardFlags {
+  paletteOpen: boolean;
+  askingSecret: boolean;
+  batchApproveOpen: boolean;
+  batchRejectOpen: boolean;
+  previewModalOpen: boolean;
+  busy: boolean;
+  batchBusy: boolean;
+  editing: boolean;
+  hasOpenModalDialog: boolean;
+}
+
+export function shouldIgnoreReviewHotkey(
+  ev: Pick<KeyboardEvent, "key" | "repeat" | "defaultPrevented" | "isComposing" | "metaKey" | "ctrlKey" | "altKey">,
+  flags: ReviewHotkeyGuardFlags,
+  activeEl?: { tagName?: string; isContentEditable?: boolean } | null,
+): boolean {
+  if (ev.defaultPrevented || ev.isComposing || ev.metaKey || ev.ctrlKey || ev.altKey) return true;
+  if (
+    flags.paletteOpen ||
+    flags.askingSecret ||
+    flags.batchApproveOpen ||
+    flags.batchRejectOpen ||
+    flags.previewModalOpen ||
+    flags.busy ||
+    flags.batchBusy ||
+    flags.editing ||
+    flags.hasOpenModalDialog
+  ) {
+    return true;
+  }
+  const tag = activeEl?.tagName?.toUpperCase() ?? "";
+  if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT" || activeEl?.isContentEditable) {
+    return true;
+  }
+  const key = ev.key.toLowerCase();
+  // Never allow auto-repeat (holding A or R) to trigger consecutive approvals/rejections.
+  if (ev.repeat && (key === "a" || key === "r")) return true;
+  return false;
+}
 import { useUi } from "@/stores/ui";
 import { Button, Checkbox, EmptyState, IconButton, Input, Pill, Segment, Select, Switch, Textarea } from "@/components/ui/primitives";
 import { Dialog } from "@/components/ui/Dialog";
@@ -280,6 +321,8 @@ export function ReviewView() {
   const [batchRejectOpen, setBatchRejectOpen] = useState(false);
   const [batchRejectNote, setBatchRejectNote] = useState("");
   const pendingUndo = useReviewUndoQueue((s) => s.pending);
+  const inflightUndo = useReviewUndoQueue((s) => s.inflight);
+  const paletteOpen = useUi((s) => s.paletteOpen);
   const focusedProposalId = useUi((s) => s.focusedProposalId);
   const clearFocusedProposal = useUi((s) => s.clearFocusedProposal);
   const selectedIdRef = useRef("");
@@ -337,7 +380,28 @@ export function ReviewView() {
 
   useEffect(() => {
     const onReconcile = (ev: Event) => {
-      const detail = (ev as CustomEvent<{ proposalId?: string; conflict?: string }> | undefined)?.detail;
+      const detail = (ev as CustomEvent<ProposalReconcileDetail> | undefined)?.detail;
+      if (detail?.committed && detail.proposalId) {
+        setDraftsById((prev) => {
+          if (!prev[detail.proposalId!]) return prev;
+          const next = { ...prev };
+          delete next[detail.proposalId!];
+          return next;
+        });
+        setEditingById((prev) => {
+          if (!prev[detail.proposalId!]) return prev;
+          const next = { ...prev };
+          delete next[detail.proposalId!];
+          return next;
+        });
+      }
+      if (detail?.undone && detail.proposalId) {
+        setSelectedId(detail.proposalId);
+        if (detail.action === "reject" && detail.note) {
+          setNote(detail.note);
+        }
+        return;
+      }
       void load().then(() => {
         if (detail?.proposalId && detail?.conflict) {
           setConflictById((prev) => ({ ...prev, [detail.proposalId!]: detail.conflict! }));
@@ -375,22 +439,27 @@ export function ReviewView() {
 
   const filteredItems = useMemo(() => {
     return items.filter((p) => {
-      if (pendingUndo[p.id]) return false;
+      if (pendingUndo[p.id] || inflightUndo[p.id]) return false;
       if (kindFilter !== "all" && p.kind !== kindFilter) return false;
       if (siteFilter !== "all" && p.site.trim() !== siteFilter) return false;
       return true;
     });
-  }, [items, pendingUndo, kindFilter, siteFilter]);
+  }, [items, pendingUndo, inflightUndo, kindFilter, siteFilter]);
 
   useEffect(() => {
     if (!filteredItems.length) {
-      if (selectedId && pendingUndo[selectedId]) setSelectedId("");
+      if (selectedId && (pendingUndo[selectedId] || inflightUndo[selectedId])) setSelectedId("");
       return;
     }
-    if (!selectedId || pendingUndo[selectedId] || !filteredItems.some((p) => p.id === selectedId)) {
+    if (
+      !selectedId ||
+      pendingUndo[selectedId] ||
+      inflightUndo[selectedId] ||
+      !filteredItems.some((p) => p.id === selectedId)
+    ) {
       setSelectedId(filteredItems[0].id);
     }
-  }, [filteredItems, pendingUndo, selectedId]);
+  }, [filteredItems, pendingUndo, inflightUndo, selectedId]);
 
   useEffect(() => {
     const visibleIds = new Set(filteredItems.map((p) => p.id));
@@ -708,7 +777,7 @@ export function ReviewView() {
     });
     if (!queued) return;
     setConflict("");
-    clearProposalDraft(target.id);
+    // Defer clearing any draft until server confirms commit so Undo / commit failure never loses edits.
     secret.hide(target.id);
     setNote("");
   };
@@ -732,7 +801,7 @@ export function ReviewView() {
     });
     if (!queued) return;
     setConflict("");
-    clearProposalDraft(target.id);
+    // Keep unsaved edit drafts intact until server confirms commit (P2-06).
     secret.hide(target.id);
     setNote("");
   };
@@ -745,15 +814,26 @@ export function ReviewView() {
   // Keyboard triage flow: J/K (or ArrowDown/ArrowUp) navigate, A approves, R rejects.
   useEffect(() => {
     const onKeyDown = (ev: KeyboardEvent) => {
-      if (ev.isComposing || ev.metaKey || ev.ctrlKey || ev.altKey) return;
-      if (batchApproveOpen || batchRejectOpen || previewModalOpen || busy || batchBusy || editing) return;
-      const el = document.activeElement as HTMLElement | null;
+      const hasOpenModalDialog =
+        typeof document !== "undefined" &&
+        Boolean(document.querySelector('[role="dialog"], [aria-modal="true"]'));
+      const el = typeof document !== "undefined" ? (document.activeElement as HTMLElement | null) : null;
       if (
-        el &&
-        (el.tagName === "INPUT" ||
-          el.tagName === "TEXTAREA" ||
-          el.tagName === "SELECT" ||
-          el.isContentEditable)
+        shouldIgnoreReviewHotkey(
+          ev,
+          {
+            paletteOpen,
+            askingSecret,
+            batchApproveOpen,
+            batchRejectOpen,
+            previewModalOpen,
+            busy,
+            batchBusy,
+            editing,
+            hasOpenModalDialog,
+          },
+          el,
+        )
       ) {
         return;
       }
@@ -781,7 +861,7 @@ export function ReviewView() {
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [filteredItems, batchApproveOpen, batchRejectOpen, previewModalOpen, busy, batchBusy, editing]);
+  }, [filteredItems, paletteOpen, askingSecret, batchApproveOpen, batchRejectOpen, previewModalOpen, busy, batchBusy, editing]);
 
   const runBatchApprove = async () => {
     if (batchBusy || !checkedVisibleItems.length) return;

@@ -9,6 +9,7 @@ import { Rail } from "@/shell/Rail";
 import { SessionSidebar } from "@/shell/SessionSidebar";
 import { Topbar } from "@/shell/Topbar";
 import { Toast } from "@/components/Toast";
+import { ReviewUndoTray } from "@/review/ReviewUndoTray";
 import { Button } from "@/components/ui/primitives";
 import { TooltipProvider } from "@/components/ui/Tooltip";
 import { toast } from "@/stores/toast";
@@ -297,6 +298,7 @@ export function App() {
             </LazyErrorBoundary>
           )}
           <Toast />
+          <ReviewUndoTray />
           {stageOpen && (
             <div
               ref={dockRef}

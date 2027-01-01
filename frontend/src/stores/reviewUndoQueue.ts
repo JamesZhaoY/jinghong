@@ -22,9 +22,18 @@ export interface PendingProposalDecision {
   commitAt: number;
 }
 
+export interface ProposalReconcileDetail {
+  proposalId?: string;
+  conflict?: string;
+  committed?: boolean;
+  undone?: boolean;
+  action?: ProposalDecisionAction;
+  note?: string;
+}
+
 interface ReviewUndoQueueState {
   pending: Record<string, PendingProposalDecision>;
-  inflight: Record<string, true>;
+  inflight: Record<string, PendingProposalDecision>;
   enqueue: (
     item: Omit<PendingProposalDecision, "queuedAt" | "commitAt">,
     opts?: { delayMs?: number },
@@ -46,7 +55,7 @@ function clearTimer(id: string) {
   }
 }
 
-function dispatchReconcile(detail?: { proposalId?: string; conflict?: string }) {
+function dispatchReconcile(detail?: ProposalReconcileDetail) {
   if (typeof window === "undefined") return;
   window.dispatchEvent(new CustomEvent("jh:proposals-reconcile", { detail }));
 }
@@ -111,29 +120,21 @@ export const useReviewUndoQueue = create<ReviewUndoQueueState>((set, get) => ({
     }, delayMs);
     timers.set(id, handle);
 
-    const actionText =
-      frozen.action === "approve"
-        ? bilingual(`已标记批准「${frozen.title || id}」（5 秒内可撤销）`, `Approved "${frozen.title || id}" (undo within 5s)`)
-        : bilingual(`已标记驳回「${frozen.title || id}」（5 秒内可撤销）`, `Rejected "${frozen.title || id}" (undo within 5s)`);
-
-    toast(actionText, {
-      durationMs: Math.max(delayMs + 250, 2600),
-      action: {
-        label: bilingual("撤销", "Undo"),
-        onClick: () => {
-          get().cancel(id);
-        },
-      },
-    });
     return true;
   },
 
   cancel: (proposalId) => {
     const id = (proposalId || "").trim();
-    const existing = get().pending[id];
+    const state = get();
+    // Never allow cancelling once commit has started (inflight) or the commit deadline has elapsed.
+    if (state.inflight[id]) return false;
+    const existing = state.pending[id];
     if (!existing) return false;
+    if (Date.now() >= existing.commitAt) return false;
+
     clearTimer(id);
     set((s) => {
+      if (!s.pending[id] || s.inflight[id]) return s;
       const next = { ...s.pending };
       delete next[id];
       return { pending: next };
@@ -141,17 +142,35 @@ export const useReviewUndoQueue = create<ReviewUndoQueueState>((set, get) => ({
     const curCount = useSystemStatusStore.getState().pendingProposals;
     useSystemStatusStore.getState().setPendingProposals(curCount + 1);
     toast(bilingual("已撤销审核操作", "Review action undone"));
-    dispatchReconcile({ proposalId: id });
+    dispatchReconcile({
+      proposalId: id,
+      undone: true,
+      action: existing.action,
+      note: existing.note,
+    });
     return true;
   },
 
   commitNow: async (proposalId) => {
     const id = (proposalId || "").trim();
-    const item = get().pending[id];
-    if (!item || get().inflight[id]) return;
+    const state = get();
+    const item = state.pending[id];
+    if (!item || state.inflight[id]) return;
     clearTimer(id);
 
-    set((s) => ({ inflight: { ...s.inflight, [id]: true } }));
+    // Atomically move from pending -> inflight BEFORE firing the network request so cancel()
+    // immediately returns false and the Undo button disappears synchronously.
+    set((s) => {
+      const cur = s.pending[id];
+      if (!cur || s.inflight[id]) return s;
+      const nextPending = { ...s.pending };
+      delete nextPending[id];
+      return {
+        pending: nextPending,
+        inflight: { ...s.inflight, [id]: cur },
+      };
+    });
+
     try {
       const endpoint =
         item.action === "approve"
@@ -162,23 +181,19 @@ export const useReviewUndoQueue = create<ReviewUndoQueueState>((set, get) => ({
         note: item.note,
       });
       set((s) => {
-        const nextPending = { ...s.pending };
         const nextInflight = { ...s.inflight };
-        delete nextPending[id];
         delete nextInflight[id];
-        return { pending: nextPending, inflight: nextInflight };
+        return { inflight: nextInflight };
       });
       useEvents.getState().markProposalResolved(id, item.runId || undefined);
       toast(successMessage(item));
       dispatchChanged();
-      dispatchReconcile({ proposalId: id });
+      dispatchReconcile({ proposalId: id, committed: true, action: item.action });
     } catch (err) {
       set((s) => {
-        const nextPending = { ...s.pending };
         const nextInflight = { ...s.inflight };
-        delete nextPending[id];
         delete nextInflight[id];
-        return { pending: nextPending, inflight: nextInflight };
+        return { inflight: nextInflight };
       });
       const isConflict = err instanceof ApiError && err.status === 409;
       const detail =
@@ -188,7 +203,7 @@ export const useReviewUndoQueue = create<ReviewUndoQueueState>((set, get) => ({
             ? tr("批准失败")
             : tr("驳回失败");
       toast(detail, true);
-      // On 409 conflict or failure, always reconcile against server truth instead of assuming local state.
+      // On 409 conflict or failure, reconcile against server truth instead of resurrecting stale state.
       void useSystemStatusStore.getState().refreshProposals();
       dispatchReconcile({ proposalId: id, conflict: isConflict ? detail : undefined });
     }
@@ -221,7 +236,7 @@ export const useReviewUndoQueue = create<ReviewUndoQueueState>((set, get) => ({
         /* best-effort on unload; next mount reconciles with server */
       }
     }
-    set({ pending: {}, inflight: {} });
+    set({ pending: {} });
   },
 
   resetForTest: () => {
