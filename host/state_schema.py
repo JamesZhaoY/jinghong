@@ -79,6 +79,9 @@ def init_host_state_db(conn: sqlite3.Connection) -> None:
             last_link TEXT NOT NULL DEFAULT ''
         );
         CREATE INDEX IF NOT EXISTS idx_mail_leases_email_scope ON mail_leases(email, target_scope);
+        CREATE INDEX IF NOT EXISTS idx_mail_leases_active_email_scope
+            ON mail_leases(email, target_scope)
+            WHERE status != 'released';
 
         CREATE TABLE IF NOT EXISTS mail_meta (
             key TEXT PRIMARY KEY,
@@ -123,6 +126,7 @@ def init_host_state_db(conn: sqlite3.Connection) -> None:
         );
         CREATE INDEX IF NOT EXISTS idx_mail_site_usages_email ON mail_site_usages(email, updated_at DESC);
         CREATE INDEX IF NOT EXISTS idx_mail_site_usages_site ON mail_site_usages(site_key, purpose, status);
+        CREATE INDEX IF NOT EXISTS idx_mail_site_usages_updated ON mail_site_usages(updated_at DESC, created_at DESC);
         CREATE INDEX IF NOT EXISTS idx_mail_site_usages_run ON mail_site_usages(run_id, site_key, purpose);
         CREATE UNIQUE INDEX IF NOT EXISTS idx_mail_site_usages_active_unique
             ON mail_site_usages(email, site_key, purpose)
@@ -570,7 +574,24 @@ def init_host_state_db(conn: sqlite3.Connection) -> None:
     conn.execute("CREATE INDEX IF NOT EXISTS idx_agent_runs_created ON agent_runs(created_at DESC)")
     conn.execute("CREATE INDEX IF NOT EXISTS idx_mail_accounts_source_synced ON mail_accounts(source, synced_at DESC, email ASC)")
     conn.execute("CREATE INDEX IF NOT EXISTS idx_mail_accounts_synced ON mail_accounts(synced_at DESC, email ASC)")
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_mail_accounts_source_status_token_synced "
+        "ON mail_accounts(source, status COLLATE NOCASE, has_token, synced_at DESC, email ASC)"
+    )
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_mail_accounts_status_token_synced "
+        "ON mail_accounts(status COLLATE NOCASE, has_token, synced_at DESC, email ASC)"
+    )
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_mail_accounts_kind ON mail_accounts(kind)")
     conn.execute("CREATE INDEX IF NOT EXISTS idx_mail_leases_status_leased ON mail_leases(status, leased_at DESC)")
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_mail_leases_active_email_scope "
+        "ON mail_leases(email, target_scope) WHERE status != 'released'"
+    )
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_mail_site_usages_updated "
+        "ON mail_site_usages(updated_at DESC, created_at DESC)"
+    )
     conn.execute("CREATE INDEX IF NOT EXISTS idx_watchdog_events_run_ts ON watchdog_events(run_id, ts DESC)")
     conn.execute("CREATE INDEX IF NOT EXISTS idx_approval_proposals_status_upd ON approval_proposals(status, updated_at DESC, created_at DESC)")
     conn.execute("CREATE INDEX IF NOT EXISTS idx_approval_proposals_target ON approval_proposals(target_id)")

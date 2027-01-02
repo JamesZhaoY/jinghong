@@ -1193,21 +1193,26 @@ class MaildeskScopedGateway:
     def icloud_prime_url(self) -> str:
         return self._docker_host_url(self._raw_icloud_prime_url)
 
-    def count_by_kind(self) -> dict[str, int]:
-        with self.store._lock, self.store._connect() as conn:
-            rows = conn.execute("SELECT source, COUNT(*) AS cnt FROM mail_accounts GROUP BY source").fetchall()
-        counts = {"total": 0, "microsoft": 0, "icloud": 0, "domain": 0}
-        for r in rows:
-            src = (r["source"] or "").lower()
-            c = int(r["cnt"])
-            counts["total"] += c
-            if src == "icloud":
-                counts["icloud"] += c
-            elif src == "domain":
-                counts["domain"] += c
-            else:
-                counts["microsoft"] += c
-        return counts
+    def count_by_kind(self, *, conn: Any = None) -> dict[str, int]:
+        def _query(c: Any) -> dict[str, int]:
+            rows = c.execute("SELECT source, COUNT(*) AS cnt FROM mail_accounts GROUP BY source").fetchall()
+            counts = {"total": 0, "microsoft": 0, "icloud": 0, "domain": 0}
+            for r in rows:
+                src = (r["source"] or "").lower()
+                c_val = int(r["cnt"])
+                counts["total"] += c_val
+                if src == "icloud":
+                    counts["icloud"] += c_val
+                elif src == "domain":
+                    counts["domain"] += c_val
+                else:
+                    counts["microsoft"] += c_val
+            return counts
+
+        if conn is not None:
+            return _query(conn)
+        with self.store._lock, self.store._connect() as c:
+            return _query(c)
 
     def list_cached_accounts(
         self,
@@ -1242,13 +1247,13 @@ class MaildeskScopedGateway:
         elif src_filter in ("domain", "cf_temp_email", "cloudflare"):
             clauses.append("a.source = 'domain'")
         if st_filter == "ready":
-            clauses.append("LOWER(a.status) = 'ready' AND COALESCE(a.has_token, 1) = 1")
+            clauses.append("a.status = 'ready' COLLATE NOCASE AND a.has_token = 1")
         elif st_filter == "missing_token":
-            clauses.append("COALESCE(a.has_token, 1) = 0")
+            clauses.append("a.has_token = 0")
         elif st_filter == "invalid":
-            clauses.append("(LOWER(a.status) != 'ready' OR COALESCE(a.last_error, '') != '')")
+            clauses.append("(a.status != 'ready' COLLATE NOCASE OR COALESCE(a.last_error, '') != '')")
         elif st_filter:
-            clauses.append("LOWER(a.status) = ?")
+            clauses.append("a.status = ? COLLATE NOCASE")
             params.append(st_filter)
 
         if sk_filter or usage_st_filter:
@@ -1283,6 +1288,7 @@ class MaildeskScopedGateway:
             clauses.append(f"NOT EXISTS (SELECT 1 FROM mail_site_usages xu WHERE {' AND '.join(sub_clauses)})")
             params.extend(sub_params)
 
+        self.store._ensure_system_mail_tags_seeded()
         with self.store._lock, self.store._connect() as conn:
             resolved_inc = self.store.resolve_mail_tag_ids(tag_ids, conn=conn) if tag_ids else []
             resolved_exc = self.store.resolve_mail_tag_ids(exclude_tag_ids, conn=conn) if exclude_tag_ids else []
@@ -1297,16 +1303,29 @@ class MaildeskScopedGateway:
                 )
                 params.append(tid)
             where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
-            total = int(conn.execute(f"SELECT COUNT(*) FROM mail_accounts a {where_sql}", params).fetchone()[0])
+            counts = self.count_by_kind(conn=conn)
+            # Reuse `counts` when unfiltered or source-only so we skip a redundant 30k-row COUNT(*).
+            if not clauses:
+                total = counts["total"]
+            elif len(clauses) == 1 and not params and src_filter in ("hotmail", "microsoft", "icloud", "domain", "cf_temp_email", "cloudflare"):
+                if src_filter == "icloud":
+                    total = counts["icloud"]
+                elif src_filter in ("domain", "cf_temp_email", "cloudflare"):
+                    total = counts["domain"]
+                else:
+                    total = counts["microsoft"]
+            else:
+                total = int(conn.execute(f"SELECT COUNT(*) FROM mail_accounts a {where_sql}", params).fetchone()[0])
             rows = conn.execute(
                 f"SELECT a.* FROM mail_accounts a {where_sql} ORDER BY a.synced_at DESC, a.email ASC LIMIT ? OFFSET ?",
                 [*params, limit, offset],
             ).fetchall()
+            accounts = [dict(r) for r in rows]
+            page_emails = [a["email"] for a in accounts]
+            tags_map = self.store.get_mail_tags_map(page_emails, conn=conn)
+            usage_map = self.store.get_mail_usage_summary_map(page_emails, conn=conn)
+            mail_tags = self.store.list_mail_tags(conn=conn)
 
-        accounts = [dict(r) for r in rows]
-        page_emails = [a["email"] for a in accounts]
-        tags_map = self.store.get_mail_tags_map(page_emails)
-        usage_map = self.store.get_mail_usage_summary_map(page_emails)
         for acc in accounts:
             em = acc["email"]
             acc["tags"] = tags_map.get(em, [])
@@ -1340,10 +1359,10 @@ class MaildeskScopedGateway:
 
         return {
             "total": total,
-            "counts": self.count_by_kind(),
+            "counts": counts,
             "icloud_masters": self.store.list_icloud_masters(),
             "domain_providers": domain_providers,
-            "mail_tags": self.store.list_mail_tags(),
+            "mail_tags": mail_tags,
             "accounts": accounts,
         }
 

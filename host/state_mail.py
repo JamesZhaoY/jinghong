@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import csv
 import json
+import random
 import re
 import sqlite3
 import time
@@ -1483,10 +1484,9 @@ class MailMixin:
             out["account_count"] = int(account_count)
         return out
 
-    def list_mail_tags(self) -> list[dict[str, Any]]:
-        self._ensure_system_mail_tags_seeded()
-        with self._lock, self._connect() as conn:
-            rows = conn.execute(
+    def list_mail_tags(self, *, conn: sqlite3.Connection | None = None) -> list[dict[str, Any]]:
+        def _query(c: sqlite3.Connection) -> list[dict[str, Any]]:
+            rows = c.execute(
                 """
                 SELECT
                     t.*,
@@ -1497,7 +1497,13 @@ class MailMixin:
                 ORDER BY t.sort_order ASC, t.created_at ASC, t.name_norm ASC
                 """
             ).fetchall()
-        return [self._format_mail_tag_row(r, account_count=int(r["account_count"] or 0)) for r in rows]
+            return [self._format_mail_tag_row(r, account_count=int(r["account_count"] or 0)) for r in rows]
+
+        if conn is not None:
+            return _query(conn)
+        self._ensure_system_mail_tags_seeded()
+        with self._lock, self._connect() as c:
+            return _query(c)
 
     def create_mail_tag(self, name: str, *, color: str = "slate", sort_order: int = 0) -> dict[str, Any]:
         self._ensure_system_mail_tags_seeded()
@@ -1626,16 +1632,19 @@ class MailMixin:
         with self._lock, self._connect() as c:
             return _query(c)
 
-    def get_mail_tags_map(self, emails: list[str]) -> dict[str, list[dict[str, Any]]]:
+    def get_mail_tags_map(
+        self, emails: list[str], *, conn: sqlite3.Connection | None = None
+    ) -> dict[str, list[dict[str, Any]]]:
         addrs = [str(e or "").strip().lower() for e in emails if str(e or "").strip()]
         if not addrs:
             return {}
         out: dict[str, list[dict[str, Any]]] = {a: [] for a in addrs}
-        with self._lock, self._connect() as conn:
+
+        def _query(c: sqlite3.Connection) -> dict[str, list[dict[str, Any]]]:
             for idx in range(0, len(addrs), 400):
                 chunk = addrs[idx : idx + 400]
                 placeholders = ",".join("?" for _ in chunk)
-                rows = conn.execute(
+                rows = c.execute(
                     f"""
                     SELECT at.email, t.id, t.name, t.name_norm, t.color, t.sort_order, t.is_system, t.created_at, t.updated_at
                     FROM mail_account_tags at
@@ -1648,7 +1657,12 @@ class MailMixin:
                 for r in rows:
                     em = str(r["email"])
                     out.setdefault(em, []).append(self._format_mail_tag_row(r))
-        return out
+            return out
+
+        if conn is not None:
+            return _query(conn)
+        with self._lock, self._connect() as c:
+            return _query(c)
 
     def set_mail_account_tags(self, email: str, tag_ids: list[str]) -> list[dict[str, Any]]:
         addr = str(email or "").strip().lower()
@@ -1768,7 +1782,9 @@ class MailMixin:
             "updated_at": float(row["updated_at"] or 0.0),
         }
 
-    def get_mail_usage_summary_map(self, emails: list[str]) -> dict[str, dict[str, Any]]:
+    def get_mail_usage_summary_map(
+        self, emails: list[str], *, conn: sqlite3.Connection | None = None
+    ) -> dict[str, dict[str, Any]]:
         addrs = [str(e or "").strip().lower() for e in emails if str(e or "").strip()]
         if not addrs:
             return {}
@@ -1784,11 +1800,12 @@ class MailMixin:
             }
             for a in addrs
         }
-        with self._lock, self._connect() as conn:
+
+        def _query(c: sqlite3.Connection) -> dict[str, dict[str, Any]]:
             for idx in range(0, len(addrs), 400):
                 chunk = addrs[idx : idx + 400]
                 placeholders = ",".join("?" for _ in chunk)
-                rows = conn.execute(
+                rows = c.execute(
                     f"""
                     SELECT email, site_key, purpose, status, updated_at
                     FROM mail_site_usages
@@ -1823,7 +1840,12 @@ class MailMixin:
                             bucket["recent_sites"].append(
                                 {"site_key": sk, "purpose": str(r["purpose"]), "status": st}
                             )
-        return out
+            return out
+
+        if conn is not None:
+            return _query(conn)
+        with self._lock, self._connect() as c:
+            return _query(c)
 
     def get_mail_site_usages_map(
         self, emails: list[str], *, limit_per_email: int = 50
@@ -2317,17 +2339,36 @@ class MailMixin:
                 if req_domain:
                     where_parts.append("a.email LIKE ?")
                     params.append(f"%@{req_domain}")
+                # Pre-resolve system pause/prefer tag IDs once so SQLite hits the
+                # `(email, tag_id)` / `(tag_id, email)` indexes instead of joining `mail_tags`
+                # on every candidate row across 30k+ accounts.
+                pause_tag_ids = [
+                    str(r["id"])
+                    for r in conn.execute(
+                        "SELECT id FROM mail_tags WHERE id = ? OR name_norm = ?",
+                        (SYSTEM_TAG_PAUSE_ID, SYSTEM_TAG_PAUSE_NAME.casefold()),
+                    ).fetchall()
+                ]
+                prefer_tag_ids = [
+                    str(r["id"])
+                    for r in conn.execute(
+                        "SELECT id FROM mail_tags WHERE id = ? OR name_norm = ?",
+                        (SYSTEM_TAG_PREFER_ID, SYSTEM_TAG_PREFER_NAME.casefold()),
+                    ).fetchall()
+                ]
+
                 # System preset tag policy: `暂停使用` strictly excludes (higher priority than `优先使用`).
-                where_parts.append(
-                    """
-                    NOT EXISTS (
-                        SELECT 1 FROM mail_account_tags pat
-                        JOIN mail_tags pt ON pt.id = pat.tag_id
-                        WHERE pat.email = a.email AND (pt.id = ? OR pt.name_norm = ?)
+                if len(pause_tag_ids) == 1:
+                    where_parts.append(
+                        "NOT EXISTS (SELECT 1 FROM mail_account_tags pat WHERE pat.email = a.email AND pat.tag_id = ?)"
                     )
-                    """
-                )
-                params.extend([SYSTEM_TAG_PAUSE_ID, SYSTEM_TAG_PAUSE_NAME.casefold()])
+                    params.append(pause_tag_ids[0])
+                elif pause_tag_ids:
+                    ph = ",".join("?" for _ in pause_tag_ids)
+                    where_parts.append(
+                        f"NOT EXISTS (SELECT 1 FROM mail_account_tags pat WHERE pat.email = a.email AND pat.tag_id IN ({ph}))"
+                    )
+                    params.extend(pause_tag_ids)
                 for tid in inc_ids:
                     where_parts.append(
                         "EXISTS (SELECT 1 FROM mail_account_tags iat WHERE iat.email = a.email AND iat.tag_id = ?)"
@@ -2354,37 +2395,80 @@ class MailMixin:
                     )
                     params.extend([eff_site_key, eff_purpose])
 
+                has_domain_stats = (
+                    conn.execute(
+                        "SELECT 1 FROM site_resource_stats WHERE kind = 'mail_domain' AND LOWER(site) = LOWER(?) LIMIT 1",
+                        (stats_site,),
+                    ).fetchone()
+                    is not None
+                )
+                base_where_sql = " AND ".join(where_parts)
                 order_clause = "RANDOM()" if strategy == "random" else "a.email ASC"
-                row = conn.execute(
-                    f"""
-                    SELECT a.email FROM mail_accounts a
-                    LEFT JOIN site_resource_stats srs
-                      ON srs.kind = 'mail_domain'
-                     AND srs.resource_key = LOWER(SUBSTR(a.email, INSTR(a.email, '@') + 1))
-                     AND LOWER(srs.site) = LOWER(?)
-                    WHERE {' AND '.join(where_parts)}
-                    ORDER BY
-                        CASE WHEN EXISTS (
-                            SELECT 1 FROM mail_account_tags prat
-                            JOIN mail_tags prt ON prt.id = prat.tag_id
-                            WHERE prat.email = a.email AND (prt.id = ? OR prt.name_norm = ?)
-                        ) THEN 0 ELSE 1 END ASC,
-                        CASE WHEN COALESCE(srs.cooldown_until, 0) > ? THEN 1 ELSE 0 END ASC,
-                        COALESCE(srs.consecutive_fails, 0) ASC,
-                        COALESCE(srs.ok_count, 0) DESC,
-                        {order_clause}
-                    LIMIT 1
-                    """,
-                    [
-                        stats_site,
-                        *params,
-                        SYSTEM_TAG_PREFER_ID,
-                        SYSTEM_TAG_PREFER_NAME.casefold(),
-                        now_ts,
-                    ],
-                ).fetchone()
-                if row:
-                    chosen_email = str(row["email"])
+
+                def _pick_from_scope(extra_join: str, extra_params: list[Any], *, use_offset_random: bool) -> str:
+                    if has_domain_stats:
+                        r = conn.execute(
+                            f"""
+                            SELECT a.email FROM mail_accounts a
+                            {extra_join}
+                            LEFT JOIN site_resource_stats srs
+                              ON srs.kind = 'mail_domain'
+                             AND srs.resource_key = LOWER(SUBSTR(a.email, INSTR(a.email, '@') + 1))
+                             AND LOWER(srs.site) = LOWER(?)
+                            WHERE {base_where_sql}
+                            ORDER BY
+                                CASE WHEN COALESCE(srs.cooldown_until, 0) > ? THEN 1 ELSE 0 END ASC,
+                                COALESCE(srs.consecutive_fails, 0) ASC,
+                                COALESCE(srs.ok_count, 0) DESC,
+                                {order_clause}
+                            LIMIT 1
+                            """,
+                            [*extra_params, stats_site, *params, now_ts],
+                        ).fetchone()
+                        return str(r["email"]) if r else ""
+
+                    if strategy == "random" and use_offset_random and not extra_join:
+                        bounds = conn.execute("SELECT MIN(rowid), MAX(rowid) FROM mail_accounts").fetchone()
+                        if not bounds or bounds[0] is None or bounds[1] is None:
+                            return ""
+                        min_rid, max_rid = int(bounds[0]), int(bounds[1])
+                        pivot = random.randint(min_rid, max_rid)
+                        r = conn.execute(
+                            f"SELECT a.email FROM mail_accounts a WHERE a.rowid >= ? AND {base_where_sql} ORDER BY a.rowid ASC LIMIT 1",
+                            [pivot, *params],
+                        ).fetchone()
+                        if r is None and pivot > min_rid:
+                            r = conn.execute(
+                                f"SELECT a.email FROM mail_accounts a WHERE a.rowid < ? AND {base_where_sql} ORDER BY a.rowid ASC LIMIT 1",
+                                [pivot, *params],
+                            ).fetchone()
+                        return str(r["email"]) if r else ""
+
+                    r = conn.execute(
+                        f"SELECT a.email FROM mail_accounts a {extra_join} WHERE {base_where_sql} ORDER BY {order_clause} LIMIT 1",
+                        [*extra_params, *params],
+                    ).fetchone()
+                    return str(r["email"]) if r else ""
+
+                # Phase A: prefer-tagged accounts first (indexed via `idx_mail_account_tags_tag`,
+                # avoiding a full-table correlated subquery over 30k+ accounts).
+                if len(prefer_tag_ids) == 1:
+                    chosen_email = _pick_from_scope(
+                        "JOIN mail_account_tags prat ON prat.email = a.email AND prat.tag_id = ?",
+                        [prefer_tag_ids[0]],
+                        use_offset_random=False,
+                    )
+                elif prefer_tag_ids:
+                    ph = ",".join("?" for _ in prefer_tag_ids)
+                    chosen_email = _pick_from_scope(
+                        f"JOIN (SELECT DISTINCT email FROM mail_account_tags WHERE tag_id IN ({ph})) prat ON prat.email = a.email",
+                        list(prefer_tag_ids),
+                        use_offset_random=False,
+                    )
+
+                # Phase B: fallback to the full eligible pool when no preferred account is available.
+                if not chosen_email:
+                    chosen_email = _pick_from_scope("", [], use_offset_random=True)
 
             if not chosen_email:
                 return {

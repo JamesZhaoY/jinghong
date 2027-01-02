@@ -727,3 +727,61 @@ def test_agent_mail_list_read_and_quick_references(tmp_path: Path) -> None:
     all_schema = get_workbench_tools_schema()
     turn_names = {t["name"] for t in orch._resolve_turn_tools_schema(run2, all_schema)}
     assert {"mail_list_accounts", "mail_list_site_usages", "mail_read_messages", "mail_wait_verification", "mail_lease_address", "mail_report_usage"} <= turn_names
+
+
+def test_large_mailbox_pool_indexes_and_fast_lease_selection(tmp_path: Path) -> None:
+    """Verify covering indexes, single-transaction list_cached_accounts, and fast two-phase lease selection."""
+    store = HostStateStore(tmp_path / "data")
+    now = time.time()
+    # Seed 2,500 accounts across sources + statuses
+    rows = [
+        (f"bulk{i:04d}@hotmail.com", "hotmail", "microsoft", "", "", "ready", "", 1, now - i)
+        for i in range(2400)
+    ] + [
+        (f"bad{i:03d}@hotmail.com", "hotmail", "microsoft", "", "", "invalid", "err", 1, now - 3000 - i)
+        for i in range(50)
+    ] + [
+        (f"dom{i:03d}@example.org", "domain", "cf_temp_email", "", "", "ready", "", 1, now - 4000 - i)
+        for i in range(50)
+    ]
+    with store._connect() as conn:
+        conn.executemany(
+            "INSERT INTO mail_accounts (email, source, kind, master_email, label, status, last_error, has_token, synced_at) VALUES (?,?,?,?,?,?,?,?,?)",
+            rows,
+        )
+        idx_names = {
+            r[1]
+            for r in conn.execute("PRAGMA index_list(mail_accounts)").fetchall()
+        }
+        assert "idx_mail_accounts_source_status_token_synced" in idx_names
+        assert "idx_mail_accounts_status_token_synced" in idx_names
+        assert "idx_mail_accounts_kind" in idx_names
+
+    # Tag one preferred account and one paused account
+    tags = {t["id"]: t for t in store.list_mail_tags()}
+    prefer_id = next(tid for tid, t in tags.items() if t["name"] == "优先使用")
+    pause_id = next(tid for tid, t in tags.items() if t["name"] == "暂停使用")
+    store.set_mail_account_tags("bulk1234@hotmail.com", [prefer_id])
+    store.set_mail_account_tags("bulk0000@hotmail.com", [pause_id])
+
+    gw = MaildeskScopedGateway(store)
+    page_all = gw.list_cached_accounts(limit=25, offset=0)
+    assert page_all["total"] == 2500
+    assert page_all["counts"]["microsoft"] == 2450
+    assert page_all["counts"]["domain"] == 50
+    assert len(page_all["accounts"]) == 25
+
+    page_ready = gw.list_cached_accounts(source="microsoft", status="ready", limit=25, offset=0)
+    assert page_ready["total"] == 2400
+
+    # Phase A picks preferred account first regardless of strategy
+    l1 = store.acquire_mail_lease_atomic(target_scope="scale.example", strategy="random")
+    assert l1["email"] == "bulk1234@hotmail.com"
+
+    # Phase B skips paused account (`bulk0000@hotmail.com`) and picks via fast sequential/random index
+    l2 = store.acquire_mail_lease_atomic(target_scope="scale.example", strategy="sequential")
+    assert l2["email"] == "bulk0001@hotmail.com"
+
+    l3 = store.acquire_mail_lease_atomic(target_scope="scale.example", strategy="random")
+    assert l3["email"] not in ("bulk0000@hotmail.com", "bulk1234@hotmail.com", "bulk0001@hotmail.com")
+    assert l3["email"].endswith(("@hotmail.com", "@example.org"))
