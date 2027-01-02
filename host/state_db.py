@@ -1043,6 +1043,156 @@ class HostStateStore(ProvidersMixin, MailMixin, RunsMixin, VaultMixin, SourcesMi
             if busy_error:
                 metrics["busy_errors"] = int(metrics["busy_errors"]) + 1
 
+    @staticmethod
+    def _inspect_sqlite_storage(db_path: Path) -> dict[str, int]:
+        """Read live file size and SQLite page/freelist stats without mutating connection pool metrics."""
+        stats = {
+            "size_bytes": 0,
+            "page_size": 0,
+            "page_count": 0,
+            "freelist_pages": 0,
+            "freelist_bytes": 0,
+        }
+        try:
+            if not db_path.exists():
+                return stats
+            size_bytes = int(os.stat(db_path).st_size)
+            wal_path = Path(f"{db_path}-wal")
+            try:
+                if wal_path.exists():
+                    size_bytes += int(os.stat(wal_path).st_size)
+            except OSError:
+                pass
+            stats["size_bytes"] = max(0, size_bytes)
+        except OSError:
+            return stats
+
+        conn: sqlite3.Connection | None = None
+        try:
+            conn = sqlite3.connect(str(db_path), timeout=2.0, check_same_thread=False)
+            conn.execute("PRAGMA busy_timeout=2000;")
+            ps_row = conn.execute("PRAGMA page_size;").fetchone()
+            pc_row = conn.execute("PRAGMA page_count;").fetchone()
+            fl_row = conn.execute("PRAGMA freelist_count;").fetchone()
+            page_size = max(0, int(ps_row[0])) if ps_row and ps_row[0] is not None else 0
+            page_count = max(0, int(pc_row[0])) if pc_row and pc_row[0] is not None else 0
+            freelist_pages = max(0, int(fl_row[0])) if fl_row and fl_row[0] is not None else 0
+            stats["page_size"] = page_size
+            stats["page_count"] = page_count
+            stats["freelist_pages"] = freelist_pages
+            stats["freelist_bytes"] = freelist_pages * page_size
+        except Exception:
+            pass
+        finally:
+            if conn is not None:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+        return stats
+
+    @classmethod
+    def _vacuum_sqlite_file(
+        cls,
+        db_path: Path,
+        *,
+        pre_stats: dict[str, int] | None = None,
+    ) -> dict[str, Any]:
+        if not db_path.exists():
+            return {
+                "exists": False,
+                "before_size_bytes": 0,
+                "after_size_bytes": 0,
+                "reclaimed_bytes": 0,
+                "before_page_count": 0,
+                "after_page_count": 0,
+                "before_freelist_pages": 0,
+                "after_freelist_pages": 0,
+                "before_freelist_bytes": 0,
+                "after_freelist_bytes": 0,
+            }
+        drained = cls._inspect_sqlite_storage(db_path)
+        before_size = max(
+            int(pre_stats["size_bytes"]) if pre_stats is not None else 0,
+            drained["size_bytes"],
+        )
+        before_page_count = drained["page_count"]
+        before_freelist_pages = drained["freelist_pages"]
+        before_freelist_bytes = drained["freelist_bytes"]
+
+        conn = sqlite3.connect(
+            str(db_path),
+            timeout=15.0,
+            isolation_level=None,
+            check_same_thread=False,
+        )
+        try:
+            conn.execute(f"PRAGMA busy_timeout={_DEFAULT_BUSY_TIMEOUT_MS};")
+            conn.execute("VACUUM;")
+            conn.execute("PRAGMA optimize;")
+            try:
+                cur_jm = str((conn.execute("PRAGMA journal_mode;").fetchone() or [""])[0]).strip().lower()
+                if cur_jm == "wal":
+                    conn.execute("PRAGMA wal_checkpoint(TRUNCATE);")
+            except sqlite3.OperationalError:
+                pass
+        finally:
+            conn.close()
+
+        after = cls._inspect_sqlite_storage(db_path)
+        return {
+            "exists": True,
+            "before_size_bytes": before_size,
+            "after_size_bytes": after["size_bytes"],
+            "reclaimed_bytes": max(0, before_size - after["size_bytes"]),
+            "before_page_count": before_page_count,
+            "after_page_count": after["page_count"],
+            "before_freelist_pages": before_freelist_pages,
+            "after_freelist_pages": after["freelist_pages"],
+            "before_freelist_bytes": before_freelist_bytes,
+            "after_freelist_bytes": after["freelist_bytes"],
+        }
+
+    def compact_database(self, *, include_mail_vault: bool = True) -> dict[str, Any]:
+        """Run SQLite VACUUM + PRAGMA optimize safely by draining and resetting pooled connections."""
+        if int(getattr(self._tls, "active_depth", 0) or 0) > 0:
+            raise RuntimeError("不能在活动数据库事务中执行 VACUUM 压缩")
+        started = time.perf_counter()
+        with self._lock:
+            main_pre = self._inspect_sqlite_storage(self.db_path)
+            mail_pre = self._inspect_sqlite_storage(self.mail_vault_path) if include_mail_vault else None
+            with self.suspend_connections_for_swap():
+                main_res = self._vacuum_sqlite_file(self.db_path, pre_stats=main_pre)
+                mail_res: dict[str, Any] | None = None
+                if include_mail_vault:
+                    mail_res = self._vacuum_sqlite_file(self.mail_vault_path, pre_stats=mail_pre)
+                    if mail_res["exists"]:
+                        try:
+                            os.chmod(self.mail_vault_path, 0o600)
+                        except OSError:
+                            pass
+        elapsed_ms = round((time.perf_counter() - started) * 1000.0, 2)
+        mail_before_size = int(mail_res["before_size_bytes"]) if mail_res else 0
+        mail_after_size = int(mail_res["after_size_bytes"]) if mail_res else 0
+        mail_reclaimed = int(mail_res["reclaimed_bytes"]) if mail_res else 0
+        mail_before_fl_pages = int(mail_res["before_freelist_pages"]) if mail_res else 0
+        mail_after_fl_pages = int(mail_res["after_freelist_pages"]) if mail_res else 0
+        mail_before_fl_bytes = int(mail_res["before_freelist_bytes"]) if mail_res else 0
+        mail_after_fl_bytes = int(mail_res["after_freelist_bytes"]) if mail_res else 0
+        return {
+            "ok": True,
+            "duration_ms": elapsed_ms,
+            "before_size_bytes": int(main_res["before_size_bytes"]) + mail_before_size,
+            "after_size_bytes": int(main_res["after_size_bytes"]) + mail_after_size,
+            "reclaimed_bytes": int(main_res["reclaimed_bytes"]) + mail_reclaimed,
+            "before_freelist_pages": int(main_res["before_freelist_pages"]) + mail_before_fl_pages,
+            "after_freelist_pages": int(main_res["after_freelist_pages"]) + mail_after_fl_pages,
+            "before_freelist_bytes": int(main_res["before_freelist_bytes"]) + mail_before_fl_bytes,
+            "after_freelist_bytes": int(main_res["after_freelist_bytes"]) + mail_after_fl_bytes,
+            "main": main_res,
+            "mail_vault": mail_res,
+        }
+
     def get_db_metrics(self) -> dict[str, float | int | str]:
         with self._db_metrics_lock:
             metrics: dict[str, float | int | str] = dict(self._db_metrics)
@@ -1053,6 +1203,15 @@ class HostStateStore(ProvidersMixin, MailMixin, RunsMixin, VaultMixin, SourcesMi
         metrics["journal_mode"] = str(getattr(self, "_journal_mode", "delete"))
         if getattr(self, "_db_fs_type", ""):
             metrics["fs_type"] = str(self._db_fs_type)
+        main_stats = self._inspect_sqlite_storage(self.db_path)
+        mail_stats = self._inspect_sqlite_storage(self.mail_vault_path)
+        metrics["db_size_bytes"] = main_stats["size_bytes"]
+        metrics["page_size"] = main_stats["page_size"]
+        metrics["page_count"] = main_stats["page_count"]
+        metrics["freelist_pages"] = main_stats["freelist_pages"]
+        metrics["freelist_bytes"] = main_stats["freelist_bytes"]
+        metrics["mail_vault_size_bytes"] = mail_stats["size_bytes"]
+        metrics["mail_vault_freelist_bytes"] = mail_stats["freelist_bytes"]
         return metrics
 
     def _open_mail_vault_conn(self) -> sqlite3.Connection:

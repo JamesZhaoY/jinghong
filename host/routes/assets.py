@@ -77,44 +77,53 @@ def build_assets_router(ctx: AppContext) -> APIRouter:
     @router.post("/api/vault/entries/batch-delete")
     async def vault_batch_delete(payload: VaultBatchIdsPayload) -> dict[str, Any]:
         ids = list(dict.fromkeys(str(x or "").strip() for x in payload.ids if str(x or "").strip()))[:200]
-        deleted = 0
-        for eid in ids:
-            if store.delete_vault_entry(eid):
-                deleted += 1
-        if deleted > 0:
-            store.log_audit("vault", "batch_delete", {"deleted": deleted, "requested": len(ids)})
-        return {"deleted": deleted, "requested": len(ids)}
+
+        def _do_batch_delete() -> dict[str, Any]:
+            deleted = 0
+            for eid in ids:
+                if store.delete_vault_entry(eid):
+                    deleted += 1
+            if deleted > 0:
+                store.log_audit("vault", "batch_delete", {"deleted": deleted, "requested": len(ids)})
+            return {"deleted": deleted, "requested": len(ids)}
+
+        return await asyncio.to_thread(_do_batch_delete)
 
     @router.post("/api/vault/entries/batch-status")
     async def vault_batch_status(payload: VaultBatchStatusPayload) -> dict[str, Any]:
         ids = list(dict.fromkeys(str(x or "").strip() for x in payload.ids if str(x or "").strip()))[:200]
-        updated = 0
-        errors: list[dict[str, str]] = []
-        for eid in ids:
-            try:
-                if store.update_vault_entry(eid, {"status": payload.status}):
-                    updated += 1
-            except ValueError as exc:
-                errors.append({"id": eid, "error": str(exc)})
-        if updated > 0:
-            store.log_audit("vault", "batch_status", {"updated": updated, "requested": len(ids), "status": payload.status})
-        return {"updated": updated, "requested": len(ids), "status": payload.status, "errors": errors}
+
+        def _do_batch_status() -> dict[str, Any]:
+            updated = 0
+            errors: list[dict[str, str]] = []
+            for eid in ids:
+                try:
+                    if store.update_vault_entry(eid, {"status": payload.status}):
+                        updated += 1
+                except ValueError as exc:
+                    errors.append({"id": eid, "error": str(exc)})
+            if updated > 0:
+                store.log_audit("vault", "batch_status", {"updated": updated, "requested": len(ids), "status": payload.status})
+            return {"updated": updated, "requested": len(ids), "status": payload.status, "errors": errors}
+
+        return await asyncio.to_thread(_do_batch_status)
 
     @router.get("/api/vault/entries/{entry_id}")
     async def vault_get_entry(entry_id: str) -> dict[str, Any]:
-        entry = store.get_vault_entry(entry_id, reveal=False)
+        entry = await asyncio.to_thread(store.get_vault_entry, entry_id, reveal=False)
         if not entry:
             raise HTTPException(status_code=404, detail="凭据条目不存在")
         return {"entry": entry}
 
     @router.get("/api/vault/sites")
     async def vault_list_sites() -> dict[str, Any]:
-        return {"sites": store.list_vault_sites()}
+        return {"sites": await asyncio.to_thread(store.list_vault_sites)}
 
     @router.post("/api/vault/entries")
     async def vault_create_entry(payload: VaultEntryPayload) -> dict[str, Any]:
         try:
-            entry = store.create_vault_entry(
+            entry = await asyncio.to_thread(
+                store.create_vault_entry,
                 site=payload.site,
                 kind=payload.kind,
                 label=payload.label,
@@ -133,7 +142,11 @@ def build_assets_router(ctx: AppContext) -> APIRouter:
     @router.patch("/api/vault/entries/{entry_id}")
     async def vault_update_entry(entry_id: str, payload: VaultEntryPatchPayload) -> dict[str, Any]:
         try:
-            entry = store.update_vault_entry(entry_id, payload.model_dump(exclude_unset=True))
+            entry = await asyncio.to_thread(
+                store.update_vault_entry,
+                entry_id,
+                payload.model_dump(exclude_unset=True),
+            )
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
         if not entry:
@@ -142,7 +155,7 @@ def build_assets_router(ctx: AppContext) -> APIRouter:
 
     @router.delete("/api/vault/entries/{entry_id}")
     async def vault_delete_entry(entry_id: str) -> dict[str, Any]:
-        if not store.delete_vault_entry(entry_id):
+        if not await asyncio.to_thread(store.delete_vault_entry, entry_id):
             raise HTTPException(status_code=404, detail="凭据条目不存在")
         return {"deleted": True, "id": entry_id}
 
@@ -150,122 +163,132 @@ def build_assets_router(ctx: AppContext) -> APIRouter:
     async def vault_reveal_entry(entry_id: str, payload: VaultRevealPayload) -> dict[str, Any]:
         if not payload.confirm:
             raise HTTPException(status_code=400, detail="需要二次确认才能显示敏感值")
-        try:
+
+        def _do_reveal() -> dict[str, Any] | None:
             entry = store.get_vault_entry(entry_id, reveal=True)
+            if not entry:
+                return None
+            action = "copy" if payload.purpose == "copy" else "reveal"
+            audit_detail: dict[str, Any] = {
+                "entry_id": entry_id,
+                "site": entry.get("site", ""),
+                "label": entry.get("label", ""),
+            }
+            resp: dict[str, Any] = {"entry": entry, "revealed_at": time.time()}
+            if str(entry.get("kind") or "") == "bank_card":
+                if not isinstance(entry.get("card_secret"), dict):
+                    raise ValueError("银行卡密文数据损坏，无法解析指定字段")
+                card_sec = dict(entry["card_secret"])
+                audit_detail["field"] = payload.field
+                if payload.field == "card_number":
+                    entry_out = dict(entry)
+                    entry_out.pop("secret", None)
+                    entry_out["card_secret"] = {
+                        "card_number": card_sec.get("card_number", ""),
+                        "card_number_formatted": card_sec.get("card_number_formatted", ""),
+                        "expiry": card_sec.get("expiry", ""),
+                    }
+                    resp["entry"] = entry_out
+                    resp["secret"] = card_sec.get("card_number", "")
+                elif payload.field == "cvv":
+                    entry_out = dict(entry)
+                    entry_out.pop("secret", None)
+                    entry_out["card_secret"] = {"cvv": card_sec.get("cvv", "")}
+                    resp["entry"] = entry_out
+                    resp["secret"] = card_sec.get("cvv", "")
+                else:
+                    entry_out = dict(entry)
+                    entry_out["secret"] = (
+                        f"{card_sec.get('card_number_formatted') or card_sec.get('card_number', '')} "
+                        f"· {card_sec.get('expiry', '')} · CVV {card_sec.get('cvv') or '—'}"
+                    )
+                    resp["entry"] = entry_out
+                    resp["card_secret"] = card_sec
+            store.log_audit("vault", action, audit_detail)
+            return resp
+
+        try:
+            resp = await asyncio.to_thread(_do_reveal)
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
-        if not entry:
+        if resp is None:
             raise HTTPException(status_code=404, detail="凭据条目不存在")
-        action = "copy" if payload.purpose == "copy" else "reveal"
-        audit_detail: dict[str, Any] = {
-            "entry_id": entry_id,
-            "site": entry.get("site", ""),
-            "label": entry.get("label", ""),
-        }
-        resp: dict[str, Any] = {"entry": entry, "revealed_at": time.time()}
-        if str(entry.get("kind") or "") == "bank_card":
-            if not isinstance(entry.get("card_secret"), dict):
-                raise HTTPException(status_code=400, detail="银行卡密文数据损坏，无法解析指定字段")
-            card_sec = dict(entry["card_secret"])
-            audit_detail["field"] = payload.field
-            if payload.field == "card_number":
-                entry_out = dict(entry)
-                entry_out.pop("secret", None)
-                entry_out["card_secret"] = {
-                    "card_number": card_sec.get("card_number", ""),
-                    "card_number_formatted": card_sec.get("card_number_formatted", ""),
-                    "expiry": card_sec.get("expiry", ""),
-                }
-                resp["entry"] = entry_out
-                resp["secret"] = card_sec.get("card_number", "")
-            elif payload.field == "cvv":
-                entry_out = dict(entry)
-                entry_out.pop("secret", None)
-                entry_out["card_secret"] = {"cvv": card_sec.get("cvv", "")}
-                resp["entry"] = entry_out
-                resp["secret"] = card_sec.get("cvv", "")
-            else:
-                entry_out = dict(entry)
-                entry_out["secret"] = (
-                    f"{card_sec.get('card_number_formatted') or card_sec.get('card_number', '')} "
-                    f"· {card_sec.get('expiry', '')} · CVV {card_sec.get('cvv') or '—'}"
-                )
-                resp["entry"] = entry_out
-                resp["card_secret"] = card_sec
-        store.log_audit("vault", action, audit_detail)
         return resp
 
     @router.post("/api/vault/entries/{entry_id}/totp")
     async def vault_totp_entry(entry_id: str, payload: VaultTotpPayload) -> dict[str, Any]:
         if not payload.confirm:
             raise HTTPException(status_code=400, detail="需要确认才能生成动态验证码")
-        # Validate metadata BEFORE calling reveal=True so wrong-kind / expired requests
-        # never decrypt the secret or mutate `last_used_at`.
-        meta = store.get_vault_entry(entry_id, reveal=False)
-        if not meta:
-            raise HTTPException(status_code=404, detail="凭据条目不存在")
-        if str(meta.get("kind") or "") != "totp":
-            raise HTTPException(status_code=400, detail="该条目不是 2FA/TOTP 令牌类型")
-        if str(meta.get("status") or "") == "expired":
-            raise HTTPException(status_code=400, detail="该 2FA 令牌已标记为过期，请先更新或重新启用")
-        try:
+
+        def _do_totp() -> dict[str, Any] | None:
+            # Validate metadata BEFORE calling reveal=True so wrong-kind / expired requests
+            # never decrypt the secret or mutate `last_used_at`.
+            meta = store.get_vault_entry(entry_id, reveal=False)
+            if not meta:
+                return None
+            if str(meta.get("kind") or "") != "totp":
+                raise ValueError("该条目不是 2FA/TOTP 令牌类型")
+            if str(meta.get("status") or "") == "expired":
+                raise ValueError("该 2FA 令牌已标记为过期，请先更新或重新启用")
             entry = store.get_vault_entry(entry_id, reveal=True)
-        except ValueError as exc:
-            raise HTTPException(status_code=400, detail=str(exc)) from exc
-        if not entry:
-            raise HTTPException(status_code=404, detail="凭据条目不存在")
-        raw_secret = str(entry.get("secret") or "").strip()
-        if not raw_secret:
-            raise HTTPException(status_code=400, detail="该条目未保存 TOTP 密钥")
-        try:
+            if not entry:
+                return None
+            raw_secret = str(entry.get("secret") or "").strip()
+            if not raw_secret:
+                raise ValueError("该条目未保存 TOTP 密钥")
             totp_data = generate_totp(raw_secret)
+            store.log_audit(
+                "vault",
+                "totp_code",
+                {"entry_id": entry_id, "site": entry.get("site", ""), "purpose": payload.purpose},
+            )
+            return totp_data
+
+        try:
+            totp_data = await asyncio.to_thread(_do_totp)
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
-        store.log_audit(
-            "vault",
-            "totp_code",
-            {"entry_id": entry_id, "site": entry.get("site", ""), "purpose": payload.purpose},
-        )
+        if totp_data is None:
+            raise HTTPException(status_code=404, detail="凭据条目不存在")
         return totp_data
 
     @router.post("/api/vault/lock")
     async def vault_lock() -> dict[str, Any]:
         locked_at = time.time()
         orchestrator.clear_all_browser_frames()
-        store.log_audit("vault", "lock", {"locked_at": locked_at})
+        await asyncio.to_thread(store.log_audit, "vault", "lock", {"locked_at": locked_at})
         return {"ok": True, "locked_at": locked_at}
 
     # --- Research Documents (列表不含 body_md 全文) ---
     @router.get("/api/documents")
     async def documents_list(site: str = "", q: str = "") -> dict[str, Any]:
-        return {
-            "documents": store.list_documents(site=site, query=q),
-            "sites": store.list_document_sites(),
-        }
+        def _do_list() -> dict[str, Any]:
+            return {
+                "documents": store.list_documents(site=site, query=q),
+                "sites": store.list_document_sites(),
+            }
+
+        return await asyncio.to_thread(_do_list)
 
     # 必须注册在 /api/documents/{doc_id} 之前，否则 "template" / "upload" 会被当成 doc_id 吞掉。
     @router.get("/api/documents/template")
     async def documents_template(lang: str = "") -> dict[str, Any]:
-        return {"template": store.document_template(lang=lang)}
+        return {"template": await asyncio.to_thread(store.document_template, lang=lang)}
 
     @router.post("/api/documents/upload")
     async def documents_upload(payload: DocumentUploadPayload) -> dict[str, Any]:
-        try:
+        def _do_upload() -> dict[str, Any]:
             parsed = parse_builtin_document(payload.content, filename=payload.filename)
-        except ValueError as exc:
-            raise HTTPException(status_code=400, detail=str(exc)) from exc
+            existing_sites = {
+                str(row.get("site") or "").strip().lower(): str(row.get("site") or "").strip()
+                for row in store.list_document_sites()
+                if str(row.get("site") or "").strip()
+            }
+            parsed_site = parsed["site"]
+            matched_site = existing_sites.get(parsed_site.lower(), "")
+            target_site = matched_site or parsed_site
+            site_created = not bool(matched_site)
 
-        existing_sites = {
-            str(row.get("site") or "").strip().lower(): str(row.get("site") or "").strip()
-            for row in store.list_document_sites()
-            if str(row.get("site") or "").strip()
-        }
-        parsed_site = parsed["site"]
-        matched_site = existing_sites.get(parsed_site.lower(), "")
-        target_site = matched_site or parsed_site
-        site_created = not bool(matched_site)
-
-        try:
             doc = store.create_document(
                 site=target_site,
                 title=parsed["title"],
@@ -274,36 +297,38 @@ def build_assets_router(ctx: AppContext) -> APIRouter:
                 tags=parsed["tags"],
                 confidence=parsed["confidence"],
             )
+            store.log_audit(
+                "document",
+                "upload",
+                {
+                    "doc_id": doc["id"],
+                    "site": target_site,
+                    "site_created": site_created,
+                    "filename": (payload.filename or "")[:120],
+                },
+            )
+            return {
+                "document": doc,
+                "site": target_site,
+                "site_created": site_created,
+                "parsed": {
+                    "site": target_site,
+                    "title": parsed["title"],
+                    "summary": parsed["summary"],
+                    "confidence": parsed["confidence"],
+                    "tags": parsed["tags"],
+                    "sections": parsed["sections"],
+                },
+            }
+
+        try:
+            return await asyncio.to_thread(_do_upload)
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
-        store.log_audit(
-            "document",
-            "upload",
-            {
-                "doc_id": doc["id"],
-                "site": target_site,
-                "site_created": site_created,
-                "filename": (payload.filename or "")[:120],
-            },
-        )
-        return {
-            "document": doc,
-            "site": target_site,
-            "site_created": site_created,
-            "parsed": {
-                "site": target_site,
-                "title": parsed["title"],
-                "summary": parsed["summary"],
-                "confidence": parsed["confidence"],
-                "tags": parsed["tags"],
-                "sections": parsed["sections"],
-            },
-        }
-
     @router.get("/api/documents/{doc_id}")
     async def documents_get(doc_id: str) -> dict[str, Any]:
-        doc = store.get_document(doc_id)
+        doc = await asyncio.to_thread(store.get_document, doc_id)
         if not doc:
             raise HTTPException(status_code=404, detail="文档不存在")
         return {"document": doc}
@@ -311,7 +336,8 @@ def build_assets_router(ctx: AppContext) -> APIRouter:
     @router.post("/api/documents")
     async def documents_create(payload: DocumentPayload) -> dict[str, Any]:
         try:
-            doc = store.create_document(
+            doc = await asyncio.to_thread(
+                store.create_document,
                 site=payload.site,
                 title=payload.title,
                 summary=payload.summary,
@@ -328,7 +354,11 @@ def build_assets_router(ctx: AppContext) -> APIRouter:
     @router.patch("/api/documents/{doc_id}")
     async def documents_update(doc_id: str, payload: DocumentPatchPayload) -> dict[str, Any]:
         try:
-            doc = store.update_document(doc_id, payload.model_dump(exclude_unset=True))
+            doc = await asyncio.to_thread(
+                store.update_document,
+                doc_id,
+                payload.model_dump(exclude_unset=True),
+            )
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
         if not doc:
@@ -337,23 +367,31 @@ def build_assets_router(ctx: AppContext) -> APIRouter:
 
     @router.delete("/api/documents/{doc_id}")
     async def documents_delete(doc_id: str) -> dict[str, Any]:
-        if not store.delete_document(doc_id):
+        if not await asyncio.to_thread(store.delete_document, doc_id):
             raise HTTPException(status_code=404, detail="文档不存在")
         return {"deleted": True, "id": doc_id}
 
     # --- Source Code Management (源码管理 & 动态参数一键执行) ---
     @router.get("/api/sources")
     async def sources_list(site: str = "", q: str = "", language: str = "") -> dict[str, Any]:
+        def _do_list() -> tuple[Any, Any]:
+            return (
+                store.list_source_scripts(site=site, query=q, language=language),
+                store.list_source_sites(),
+            )
+
+        sources, sites = await asyncio.to_thread(_do_list)
         return {
-            "sources": store.list_source_scripts(site=site, query=q, language=language),
-            "sites": store.list_source_sites(),
+            "sources": sources,
+            "sites": sites,
             "active_executions": source_runner.list_active_executions(),
         }
 
     @router.post("/api/sources")
     async def sources_create(payload: SourceScriptPayload) -> dict[str, Any]:
         try:
-            src = store.create_source_script(
+            src = await asyncio.to_thread(
+                store.create_source_script,
                 site=payload.site,
                 title=payload.title,
                 filename=payload.filename,
@@ -375,8 +413,10 @@ def build_assets_router(ctx: AppContext) -> APIRouter:
     @router.post("/api/sources/import")
     async def sources_import(payload: SourceImportPayload) -> dict[str, Any]:
         try:
-            return store.import_source_scripts(
-                items=[item.model_dump() for item in payload.items],
+            items_data = [item.model_dump() for item in payload.items]
+            return await asyncio.to_thread(
+                store.import_source_scripts,
+                items=items_data,
                 zip_b64=payload.zip_b64,
                 default_site=payload.default_site,
                 default_tags=payload.default_tags,
@@ -390,16 +430,15 @@ def build_assets_router(ctx: AppContext) -> APIRouter:
 
     @router.post("/api/sources/inspect-params")
     async def sources_inspect_params(payload: SourceInspectPayload) -> dict[str, Any]:
-        return inspect_source_parameters(payload.code, language=payload.language)
+        return await asyncio.to_thread(inspect_source_parameters, payload.code, language=payload.language)
 
     @router.get("/api/sources/executions/{exec_id}")
     async def sources_execution_get(exec_id: str) -> dict[str, Any]:
         live = source_runner.get_live_execution(exec_id)
+        rec = await asyncio.to_thread(store.get_source_execution, exec_id)
         if live is not None:
-            rec = store.get_source_execution(exec_id) or {}
-            merged = {**rec, **live}
+            merged = {**(rec or {}), **live}
             return {"execution": merged}
-        rec = store.get_source_execution(exec_id)
         if not rec:
             raise HTTPException(status_code=404, detail="执行记录不存在")
         return {"execution": rec}
@@ -414,19 +453,30 @@ def build_assets_router(ctx: AppContext) -> APIRouter:
 
     @router.get("/api/sources/{source_id}")
     async def sources_get(source_id: str) -> dict[str, Any]:
-        src = store.get_source_script(source_id)
-        if not src:
+        def _do_get() -> tuple[Any, Any] | None:
+            src = store.get_source_script(source_id)
+            if not src:
+                return None
+            return src, store.list_source_executions(source_id, limit=25)
+
+        loaded = await asyncio.to_thread(_do_get)
+        if not loaded:
             raise HTTPException(status_code=404, detail="源码不存在")
+        src, executions = loaded
         return {
             "source": src,
-            "executions": store.list_source_executions(source_id, limit=25),
+            "executions": executions,
             "active_executions": source_runner.list_active_executions(source_id),
         }
 
     @router.patch("/api/sources/{source_id}")
     async def sources_update(source_id: str, payload: SourceScriptPatchPayload) -> dict[str, Any]:
         try:
-            src = store.update_source_script(source_id, payload.model_dump(exclude_unset=True))
+            src = await asyncio.to_thread(
+                store.update_source_script,
+                source_id,
+                payload.model_dump(exclude_unset=True),
+            )
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
         if not src:
@@ -440,16 +490,22 @@ def build_assets_router(ctx: AppContext) -> APIRouter:
                 await source_runner.stop_execution(str(active["id"]))
             except Exception:
                 pass
-        if not store.delete_source_script(source_id):
+        if not await asyncio.to_thread(store.delete_source_script, source_id):
             raise HTTPException(status_code=404, detail="源码不存在")
         return {"deleted": True, "id": source_id}
 
     @router.get("/api/sources/{source_id}/executions")
     async def sources_executions_list(source_id: str, limit: int = 25) -> dict[str, Any]:
-        if not store.get_source_script(source_id):
+        def _do_list() -> Any:
+            if not store.get_source_script(source_id):
+                return None
+            return store.list_source_executions(source_id, limit=limit)
+
+        executions = await asyncio.to_thread(_do_list)
+        if executions is None:
             raise HTTPException(status_code=404, detail="源码不存在")
         return {
-            "executions": store.list_source_executions(source_id, limit=limit),
+            "executions": executions,
             "active_executions": source_runner.list_active_executions(source_id),
         }
 
@@ -481,13 +537,19 @@ def build_assets_router(ctx: AppContext) -> APIRouter:
 
     @router.get("/api/sources/{source_id}/revisions")
     async def sources_revisions_list(source_id: str, limit: int = 25) -> dict[str, Any]:
-        if not store.get_source_script(source_id):
+        def _do_list() -> Any:
+            if not store.get_source_script(source_id):
+                return None
+            return store.list_source_revisions(source_id, limit=limit)
+
+        revisions = await asyncio.to_thread(_do_list)
+        if revisions is None:
             raise HTTPException(status_code=404, detail="源码不存在")
-        return {"revisions": store.list_source_revisions(source_id, limit=limit)}
+        return {"revisions": revisions}
 
     @router.get("/api/sources/{source_id}/revisions/{rev_id}")
     async def sources_revision_get(source_id: str, rev_id: str) -> dict[str, Any]:
-        rev = store.get_source_revision(source_id, rev_id)
+        rev = await asyncio.to_thread(store.get_source_revision, source_id, rev_id)
         if not rev:
             raise HTTPException(status_code=404, detail="历史版本不存在")
         return {"revision": rev}
@@ -495,7 +557,7 @@ def build_assets_router(ctx: AppContext) -> APIRouter:
     @router.post("/api/sources/{source_id}/revisions/{rev_id}/restore")
     async def sources_revision_restore(source_id: str, rev_id: str) -> dict[str, Any]:
         try:
-            restored = store.restore_source_revision(source_id, rev_id)
+            restored = await asyncio.to_thread(store.restore_source_revision, source_id, rev_id)
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
         if not restored:
@@ -536,14 +598,14 @@ def build_assets_router(ctx: AppContext) -> APIRouter:
     @router.get("/api/proposals")
     async def proposals_list(status: str = "pending") -> dict[str, Any]:
         try:
-            proposals = store.list_proposals(status=status)
+            proposals = await asyncio.to_thread(store.list_proposals, status=status)
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
         return {"proposals": proposals, "count": len(proposals)}
 
     @router.get("/api/proposals/count")
     async def proposals_count() -> dict[str, Any]:
-        return {"pending": store.count_pending_proposals()}
+        return {"pending": await asyncio.to_thread(store.count_pending_proposals)}
 
     @router.post("/api/proposals/batch-approve")
     async def proposals_batch_approve(payload: _ProposalBatchPayload) -> dict[str, Any]:
@@ -713,7 +775,7 @@ def build_assets_router(ctx: AppContext) -> APIRouter:
 
     @router.get("/api/proposals/{proposal_id}")
     async def proposals_get(proposal_id: str) -> dict[str, Any]:
-        proposal = store.get_proposal(proposal_id)
+        proposal = await asyncio.to_thread(store.get_proposal, proposal_id)
         if not proposal:
             raise HTTPException(status_code=404, detail="提案不存在")
         return {"proposal": proposal}
@@ -729,7 +791,8 @@ def build_assets_router(ctx: AppContext) -> APIRouter:
     @router.patch("/api/proposals/{proposal_id}")
     async def proposals_update(proposal_id: str, payload: ProposalPatchPayload) -> dict[str, Any]:
         try:
-            proposal = store.update_proposal(
+            proposal = await asyncio.to_thread(
+                store.update_proposal,
                 proposal_id,
                 payload.payload,
                 summary=payload.summary,
@@ -744,10 +807,15 @@ def build_assets_router(ctx: AppContext) -> APIRouter:
 
     @router.post("/api/proposals/{proposal_id}/approve")
     async def proposals_approve(proposal_id: str, payload: ProposalApprovePayload) -> dict[str, Any]:
-        try:
+        def _do_approve() -> tuple[dict[str, Any], int]:
             proposal = store.approve_proposal(
                 proposal_id, expected_hash=payload.expected_hash, note=payload.note
             )
+            pending_count = store.count_pending_proposals()
+            return proposal, pending_count
+
+        try:
+            proposal, pending_count = await asyncio.to_thread(_do_approve)
         except KeyError as exc:
             raise HTTPException(status_code=404, detail="提案不存在") from exc
         except ValueError as exc:
@@ -762,7 +830,7 @@ def build_assets_router(ctx: AppContext) -> APIRouter:
                 "kind": "proposal_resolved",
                 "proposal_id": str(proposal.get("id") or proposal_id),
                 "status": str(proposal.get("status") or "approved"),
-                "pending_proposals": store.count_pending_proposals(),
+                "pending_proposals": pending_count,
             },
         )
         return {"proposal": proposal}
@@ -772,28 +840,37 @@ def build_assets_router(ctx: AppContext) -> APIRouter:
         """人工核对凭据提案：明文只在本次响应返回，调用方负责隐藏与超时。"""
         if not payload.confirm:
             raise HTTPException(status_code=400, detail="需要二次确认后才能查看密钥值")
-        try:
+
+        def _do_reveal() -> dict[str, Any]:
             data = store.reveal_proposal_secret(proposal_id, field=payload.field)
+            action = "copy" if payload.purpose == "copy" else "reveal"
+            audit_detail: dict[str, Any] = {"proposal_id": proposal_id, "site": data.get("site", "")}
+            if data.pop("cred_kind", None) == "bank_card":
+                audit_detail["field"] = payload.field
+            store.log_audit("approval", action, audit_detail)
+            data["revealed_at"] = time.time()
+            return data
+
+        try:
+            return await asyncio.to_thread(_do_reveal)
         except KeyError as exc:
             raise HTTPException(status_code=404, detail="提案不存在") from exc
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
-        action = "copy" if payload.purpose == "copy" else "reveal"
-        audit_detail: dict[str, Any] = {"proposal_id": proposal_id, "site": data.get("site", "")}
-        if data.pop("cred_kind", None) == "bank_card":
-            audit_detail["field"] = payload.field
-        store.log_audit("approval", action, audit_detail)
-        data["revealed_at"] = time.time()
-        return data
 
     @router.post("/api/proposals/{proposal_id}/reject")
     async def proposals_reject(proposal_id: str, payload: ProposalRejectPayload | None = None) -> dict[str, Any]:
-        try:
+        def _do_reject() -> tuple[dict[str, Any], int]:
             proposal = store.reject_proposal(
                 proposal_id,
                 note=(payload.note if payload else ""),
                 expected_hash=(payload.expected_hash if payload else None),
             )
+            pending_count = store.count_pending_proposals()
+            return proposal, pending_count
+
+        try:
+            proposal, pending_count = await asyncio.to_thread(_do_reject)
         except KeyError as exc:
             raise HTTPException(status_code=404, detail="提案不存在") from exc
         except ValueError as exc:
@@ -807,7 +884,7 @@ def build_assets_router(ctx: AppContext) -> APIRouter:
                 "kind": "proposal_resolved",
                 "proposal_id": str(proposal.get("id") or proposal_id),
                 "status": str(proposal.get("status") or "rejected"),
-                "pending_proposals": store.count_pending_proposals(),
+                "pending_proposals": pending_count,
             },
         )
         return {"proposal": proposal}
