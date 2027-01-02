@@ -48,13 +48,13 @@ _DOC_WRITE_INTENT_RE = re.compile(
     re.IGNORECASE,
 )
 _SOURCE_WRITE_INTENT_RE = re.compile(
-    r"(?:交付源码|保存源码|写入源码|提交源码|存源码|导出源码|源码入库|更新源码"
-    r"|交付代码|保存代码|写入代码|提交代码|存代码|导出代码|代码入库"
-    r"|交付脚本|保存脚本|写入脚本|提交脚本|存脚本|导出脚本|脚本入库|写交付|交付文件|交付物|交付程序"
-    r"|(?:保存|存入|写入|归档|提交|交付|导出|入库|存到|放到|整理成|封装成|输出为|更新).{0,18}(?:源码|源代码|源码管理|源码库|代码库|脚本|代码|程序|\.py|\.sh)"
-    r"|(?:源码|源代码|源码管理|源码库|代码库|脚本|程序).{0,14}(?:保存|存入|写入|归档|提交|交付|导出|入库|存到|放到)"
-    r"|\b(?:save|deliver|submit|archive|export|store|put|persist|write)\b.{0,28}\b(?:source\s*code|source\s*library|source\s*management|script\s*file|deliverable|code\s*library|reusable\s*script)\b"
-    r"|\b(?:save|deliver|submit|archive|export|store|persist)\b.{0,20}\bscript\b)",
+    r"(?:交付源码|保存源码|写入源码|写回源码|覆盖源码|提交源码|存源码|导出源码|源码入库|更新源码"
+    r"|交付代码|保存代码|写入代码|写回代码|覆盖代码|提交代码|存代码|导出代码|代码入库|更新代码"
+    r"|交付脚本|保存脚本|写入脚本|写回脚本|覆盖脚本|提交脚本|存脚本|导出脚本|脚本入库|更新脚本|写交付|交付文件|交付物|交付程序"
+    r"|(?:保存|存入|写入|写回|覆盖|同步|上传|归档|提交|交付|导出|入库|存到|放到|整理成|封装成|输出为|更新).{0,18}(?:源码|源代码|源码管理|源码库|代码库|脚本|代码|程序|\.py|\.sh)"
+    r"|(?:源码|源代码|源码管理|源码库|代码库|脚本|程序).{0,14}(?:保存|存入|写入|写回|覆盖|同步|上传|归档|提交|交付|导出|入库|存到|放到|更新)"
+    r"|\b(?:save|deliver|submit|archive|export|store|put|persist|write|update|overwrite|push)\b.{0,28}\b(?:source\s*code|source\s*library|source\s*management|script\s*file|deliverable|code\s*library|reusable\s*script)\b"
+    r"|\b(?:save|deliver|submit|archive|export|store|persist|update)\b.{0,20}\bscript\b)",
     re.IGNORECASE,
 )
 _ASSISTANT_DOC_OFFER_RE = re.compile(

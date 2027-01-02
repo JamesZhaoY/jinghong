@@ -31,6 +31,10 @@ const KNOWN_CATEGORIES = [
   "watchdog",
   "resource_monitor",
   "browser_profile",
+  "asset_ledger",
+  "llm_routing",
+  "source_schedule",
+  "source_batch",
   "knowledge",
   "execution",
 ] as const;
@@ -103,6 +107,14 @@ function categoryLabel(category: string): string {
       return bilingual("资源监控", "Resources");
     case "browser_profile":
       return bilingual("浏览器配置", "Browser Profile");
+    case "asset_ledger":
+      return bilingual("资产台账", "Asset Ledger");
+    case "llm_routing":
+      return bilingual("模型路由", "LLM Routing");
+    case "source_schedule":
+      return bilingual("源码定时", "Cron Schedule");
+    case "source_batch":
+      return bilingual("批量作业", "Batch Jobs");
     case "knowledge":
       return bilingual("知识与技能", "Knowledge");
     case "execution":

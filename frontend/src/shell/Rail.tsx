@@ -36,6 +36,7 @@ const RAIL_GROUP_OF: Record<ViewName, number> = {
   sources: 1,
   review: 1,
   mail: 2,
+  profiles: 2,
   settings: 2,
 };
 const RAIL_GROUPS: ViewName[][] = [0, 1, 2].map((group) =>

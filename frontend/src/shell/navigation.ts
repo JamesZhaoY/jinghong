@@ -1,5 +1,6 @@
-import { CircleCheck, Code2, FileText, FolderOpen, House, KeyRound, Mail, MessagesSquare, Settings } from "lucide-react";
+import { CircleCheck, Code2, FileText, Fingerprint, FolderOpen, House, KeyRound, Mail, MessagesSquare, Settings } from "lucide-react";
 import { tr } from "@/i18n";
+import { bilingual } from "@/i18n/locale";
 import type { ViewName } from "@/stores/ui";
 
 export const views = {
@@ -11,6 +12,7 @@ export const views = {
   sources: { label: () => tr("源码管理"), icon: Code2 },
   review: { label: () => tr("待审核"), icon: CircleCheck },
   mail: { label: () => tr("邮箱管理"), icon: Mail },
+  profiles: { label: () => bilingual("浏览器环境", "Profiles"), icon: Fingerprint },
   settings: { label: () => tr("系统设置"), icon: Settings },
 } satisfies Record<ViewName, { label: () => string; icon: typeof House }>;
 

@@ -338,6 +338,40 @@ async def test_source_revisions_inplace_proposal_vault_bridge_and_schedule(tmp_p
     assert saved_v["mode"] == "vault"
     assert sess.saved_credentials_count == 1
     assert "NEW_PASS_777777" not in runner._scrub_text(sess, "created pass=NEW_PASS_777777")
+    stored_v = store.get_vault_entry(saved_v["entry_id"], reveal=True)
+    assert stored_v is not None
+    assert stored_v["secret"] == "NEW_PASS_777777"
+    assert stored_v["source"] == "source_exec"
+
+    # kind alias normalization (api-key -> api_key) and failed totp write must NOT inflate saved_credentials_count
+    saved_key = await runner.handle_bridge_action(
+        "vault/save",
+        {"site": "acme.example", "kind": "api-key", "account": "bot", "secret": "ak_live_99887766"},
+        exec_token=sess.exec_token,
+    )
+    assert saved_key["mode"] == "vault"
+    stored_k = store.get_vault_entry(saved_key["entry_id"], reveal=True)
+    assert stored_k is not None and stored_k["kind"] == "api_key"
+    assert sess.saved_credentials_count == 2
+
+    with pytest.raises(ValueError):
+        await runner.handle_bridge_action(
+            "vault/save",
+            {"site": "acme.example", "kind": "totp", "account": "bot", "secret": "not-valid-base32!!!"},
+            exec_token=sess.exec_token,
+        )
+    assert sess.saved_credentials_count == 2
+
+    # auto_save_vault=False routes to pending proposal instead of direct vault write
+    sess.auto_save_vault = False
+    saved_p = await runner.handle_bridge_action(
+        "vault/save",
+        {"site": "acme.example", "kind": "account", "account": "prop@acme.example", "secret": "PROP_PASS_666666"},
+        exec_token=sess.exec_token,
+    )
+    assert saved_p["mode"] == "proposal"
+    assert str(saved_p.get("proposal_id") or "").startswith("prop_")
+    assert sess.saved_credentials_count == 3
 
     # output/emit records structured output and scrubs registered secrets
     emitted = await runner.handle_bridge_action(

@@ -768,6 +768,9 @@ class AgentOrchestrator(BrowserPreviewMixin, CaptchaMixin, ContextCompactionMixi
         *,
         step: int,
         provider: dict[str, Any] | None = None,
+        latency_ms: float = 0.0,
+        fallback_from: str = "",
+        role: str = "",
     ) -> None:
         """Fold one turn's token usage into the run totals and push context/cost metrics to the UI.
 
@@ -854,6 +857,29 @@ class AgentOrchestrator(BrowserPreviewMixin, CaptchaMixin, ContextCompactionMixi
             run.turn_cost_usd = round(run.turn_cost_usd + step_cost, 6)
             run.turn_cost_priced = True
         est_cost = totals.get("estimated_cost_usd")
+        try:
+            from .llm_routing import record_llm_usage
+
+            eff_role = role or ("subagent" if run.is_subagent else "primary")
+            run_site = str(getattr(run, "primary_site", "") or getattr(run, "site", "") or "").strip()
+            record_llm_usage(
+                self.store,
+                run_id=run.run_id,
+                site=run_site,
+                role=eff_role,
+                provider_id=str((provider or {}).get("id") or run.provider_id or ""),
+                provider_name=str((provider or {}).get("name") or ""),
+                model=model_id,
+                prompt_tokens=int(usage["prompt_tokens"] or 0),
+                completion_tokens=int(usage["completion_tokens"] or 0),
+                cached_tokens=int(usage["cached_tokens"] or 0),
+                latency_ms=float(latency_ms or 0.0),
+                fallback_from=str(fallback_from or ""),
+                status="ok",
+                cost_usd=step_cost,
+            )
+        except Exception:
+            pass
         if not run.is_subagent:
             self._broadcast(
                 "agent_event",
@@ -2068,6 +2094,29 @@ class AgentOrchestrator(BrowserPreviewMixin, CaptchaMixin, ContextCompactionMixi
         snippet = (prompt_text or "").strip()[:900]
         if not snippet:
             return ""
+        try:
+            from .llm_routing import get_routing_config
+
+            r_cfg = get_routing_config(self.store)
+            sum_route = (r_cfg.get("role_routes") or {}).get("summary")
+            if isinstance(sum_route, dict) and sum_route.get("provider_id"):
+                sum_prov = self.store.get_provider(str(sum_route["provider_id"]), include_secret=True)
+                if sum_prov:
+                    if sum_route.get("model"):
+                        sum_prov = {**sum_prov, "model": str(sum_route["model"])}
+                    title_sum_prov = self._auxiliary_provider(sum_prov, max_tokens=64)
+                    resp = await self.llm_gw.complete(
+                        title_sum_prov,
+                        system_prompt=TITLE_GEN_SYSTEM_PROMPT,
+                        messages=[{"role": "user", "content": snippet}],
+                        tools=[],
+                        timeout=15.0,
+                    )
+                    cand = sanitize_generated_title(resp.content or "")
+                    if cand:
+                        return cand
+        except Exception:
+            pass
         util_getter = getattr(self.store, "get_utility_provider", None)
         util_prov = util_getter(include_secret=True) if callable(util_getter) else None
         if util_prov and str(util_prov.get("id") or "") != str((provider or {}).get("id") or ""):
@@ -2547,7 +2596,7 @@ class AgentOrchestrator(BrowserPreviewMixin, CaptchaMixin, ContextCompactionMixi
     def resolve_reference_approval(
         self, run_id: str, decision: str, scope: str = "once", *, request_id: str = ""
     ) -> dict[str, Any]:
-        """Answer a `document_reference` / `vault_reference` authorization prompt."""
+        """Answer a `document_reference` / `source_reference` / `vault_reference` authorization prompt."""
         return self._resolve_reference_approval(run_id, decision=decision, scope=scope, request_id=request_id)
 
     async def apply_plan_step_action(
@@ -2980,6 +3029,12 @@ class AgentOrchestrator(BrowserPreviewMixin, CaptchaMixin, ContextCompactionMixi
                 lines.append(
                     f"- mail_tag: {rid} (标签名: {label}{cnt_part}；可用于 mail_list_accounts(include_tags=['{label}']) 或 mail_lease_address(include_tags=['{label}']))"
                 )
+            elif kind == "source":
+                label = str(ref.get("label") or rid).strip()
+                site_part = f" · {ref.get('site')}" if ref.get("site") and ref.get("site") != label else ""
+                lines.append(
+                    f"- source: {rid} (源码库脚本: {label}{site_part}；已预授权本轮直接调用 source_reference(source_id='{rid}') 读取完整代码正文)"
+                )
             elif kind == "run_file":
                 label = str(ref.get("label") or rid).strip()
                 site_part = f" · {ref.get('site')}" if ref.get("site") else ""
@@ -2997,6 +3052,10 @@ class AgentOrchestrator(BrowserPreviewMixin, CaptchaMixin, ContextCompactionMixi
                 lines.append(f"- {kind}: {rid} (bank_card: 卡号/有效期可用 vault_reference，CVV 须单独调用 vault_card_cvv 审批)")
             elif ekind == "totp":
                 lines.append(f"- {kind}: {rid} (totp: 请用 vault_totp_code 获取动态码)")
+            elif kind == "source":
+                lines.append(
+                    f"- source: {rid} (源码库脚本；已预授权本轮直接调用 source_reference(source_id='{rid}') 读取完整代码正文)"
+                )
             else:
                 lines.append(f"- {kind}: {rid}")
         return lines
@@ -3112,6 +3171,22 @@ class AgentOrchestrator(BrowserPreviewMixin, CaptchaMixin, ContextCompactionMixi
                                 "kind": "document",
                                 "label": str(doc.get("title") or rid)[:160],
                                 "site": str(doc.get("site") or "")[:120],
+                            }
+                        )
+                elif kind == "source" or rid.startswith("src_"):
+                    src = self.store.get_source_script(rid)
+                    if src:
+                        grants[rid] = "source"
+                        seen_ids.add(rid)
+                        title = str(src.get("title") or "").strip()
+                        fname = str(src.get("filename") or "").strip()
+                        site_str = str(src.get("site") or "").strip()
+                        resolved.append(
+                            {
+                                "id": rid,
+                                "kind": "source",
+                                "label": (title or fname or rid)[:160],
+                                "site": (site_str or fname)[:120],
                             }
                         )
                 elif kind == "mail" or (not kind and "@" in rid):
@@ -3288,8 +3363,10 @@ class AgentOrchestrator(BrowserPreviewMixin, CaptchaMixin, ContextCompactionMixi
         # A target the operator picked by hand is authorized for this turn, not just one
         # call: a large document may be read in several `offset` pages. Never allow a picked
         # `totp` entry to pre-authorize raw-seed access via `vault_reference`.
-        picked_allowed = (not always_prompt) and target in run.reference_picks and not (
-            tool == "vault_reference" and run.reference_pick_kinds.get(target) == "totp"
+        picked_allowed = (
+            (not always_prompt)
+            and run.reference_picks.get(target) == kind
+            and not (tool == "vault_reference" and run.reference_pick_kinds.get(target) == "totp")
         )
         if picked_allowed:
             return True, "operator-picked"
@@ -3298,8 +3375,10 @@ class AgentOrchestrator(BrowserPreviewMixin, CaptchaMixin, ContextCompactionMixi
         # Parallel DAG branches may both hit a gated tool; serialize the prompt state so
         # one pending request cannot overwrite another.
         async with run.reference_lock:
-            picked_allowed = (not always_prompt) and target in run.reference_picks and not (
-                tool == "vault_reference" and run.reference_pick_kinds.get(target) == "totp"
+            picked_allowed = (
+                (not always_prompt)
+                and run.reference_picks.get(target) == kind
+                and not (tool == "vault_reference" and run.reference_pick_kinds.get(target) == "totp")
             )
             if picked_allowed:
                 return True, "operator-picked"
@@ -3338,7 +3417,7 @@ class AgentOrchestrator(BrowserPreviewMixin, CaptchaMixin, ContextCompactionMixi
                 else (
                     f"看门狗高风险动作确认：{label or target}"
                     if (kind == "watchdog" or tool.startswith("watchdog:"))
-                    else f"申请引用{('保险库密钥' if kind == 'vault' else '归档文档')}：{label or target}"
+                    else f"申请引用{('保险库密钥' if kind == 'vault' else ('源码库脚本' if kind == 'source' else '归档文档'))}：{label or target}"
                 )
             )
             self._notify_safe(
@@ -4244,29 +4323,109 @@ class AgentOrchestrator(BrowserPreviewMixin, CaptchaMixin, ContextCompactionMixi
                 wire_messages, hydrated_images = await self._hydrate_multimodal_messages_async(llm_base_messages)
                 wd_scope = self._prepare_watchdog_scope(run)
                 llm_call_started_at = time.perf_counter()
+                used_provider: dict[str, Any] = call_provider
+                fallback_from_label = ""
+                eff_call_role = "subagent" if run.is_subagent else "primary"
+
+                async def _stream_with_routing(
+                    msgs_to_send: list[dict[str, Any]],
+                    *,
+                    base_prov: dict[str, Any],
+                ) -> tuple[Any, dict[str, Any], str]:
+                    from .llm_routing import execute_with_fallback, resolve_route_candidates
+
+                    try:
+                        cands = resolve_route_candidates(
+                            self.store,
+                            requested_provider_id=str(base_prov.get("id") or run.provider_id or ""),
+                            requested_model=str(base_prov.get("model") or ""),
+                            role=eff_call_role,
+                        )
+                    except Exception:
+                        cands = []
+                    if len(cands) <= 1:
+                        target_prov = base_prov
+                        if cands:
+                            c0 = cands[0]
+                            if (
+                                str(c0.get("provider_id") or "") != str(base_prov.get("id") or "")
+                                or str(c0.get("model") or "") != str(base_prov.get("model") or "")
+                            ):
+                                alt_p = self.store.get_provider(str(c0["provider_id"]), include_secret=True)
+                                if alt_p:
+                                    target_prov = {**alt_p, "model": str(c0.get("model") or alt_p.get("model") or "")}
+                                    if run.reasoning_effort_override:
+                                        target_prov["reasoning_effort"] = run.reasoning_effort
+                        resp_single = await self.llm_gw.stream_complete(
+                            target_prov,
+                            system_prompt=system_prompt,
+                            messages=msgs_to_send,
+                            tools=tools_schema,
+                            on_text_delta=_on_text_chunk,
+                            on_reasoning_delta=_on_reasoning_chunk,
+                        )
+                        return resp_single, target_prov, ""
+
+                    async def _invoke_candidate(cand: dict[str, Any]) -> tuple[Any, dict[str, Any]]:
+                        cid = str(cand.get("provider_id") or "")
+                        cmodel = str(cand.get("model") or "")
+                        if cid == str(base_prov.get("id") or "") and (not cmodel or cmodel == str(base_prov.get("model") or "")):
+                            c_prov = base_prov
+                        else:
+                            fetched = self.store.get_provider(cid, include_secret=True)
+                            if not fetched:
+                                raise RuntimeError(f"Fallback provider unavailable: {cid}")
+                            c_prov = {**fetched, "model": cmodel or str(fetched.get("model") or "")}
+                            if run.reasoning_effort_override:
+                                c_prov["reasoning_effort"] = run.reasoning_effort
+                        resp_c = await self.llm_gw.stream_complete(
+                            c_prov,
+                            system_prompt=system_prompt,
+                            messages=msgs_to_send,
+                            tools=tools_schema,
+                            on_text_delta=_on_text_chunk,
+                            on_reasoning_delta=_on_reasoning_chunk,
+                        )
+                        return resp_c, c_prov
+
+                    def _on_fb(failed_c: dict[str, Any], next_c: dict[str, Any], fb_exc: Exception) -> None:
+                        self._record_event(
+                            run,
+                            "status",
+                            {
+                                "step": step_idx,
+                                "text": (
+                                    f"主模型 {failed_c.get('model') or failed_c.get('provider_id')} 触发故障切换，"
+                                    f"自动切换至 {next_c.get('model') or next_c.get('provider_id')}（{type(fb_exc).__name__}）"
+                                ),
+                            },
+                        )
+
+                    (resp_ok, prov_ok), _used_cand, attempts = await execute_with_fallback(
+                        cands,
+                        _invoke_candidate,
+                        on_fallback=_on_fb,
+                        has_streamed=lambda: ttft_recorded,
+                    )
+                    fb_from = ""
+                    if len(attempts) > 1:
+                        first_a = attempts[0]
+                        fb_from = f"{first_a.get('provider_id') or ''}:{first_a.get('model') or ''}".strip(":")
+                    return resp_ok, prov_ok, fb_from
+
                 with watchdog_scope(wd_scope), self.diagnostics.scope(
                     run.sandbox_scope_id, "subagent_model" if run.is_subagent else "model", step_idx
                 ):
                     try:
                         try:
-                            llm_resp = await self.llm_gw.stream_complete(
-                                call_provider,
-                                system_prompt=system_prompt,
-                                messages=wire_messages,
-                                tools=tools_schema,
-                                on_text_delta=_on_text_chunk,
-                                on_reasoning_delta=_on_reasoning_chunk,
+                            llm_resp, used_provider, fallback_from_label = await _stream_with_routing(
+                                wire_messages, base_prov=call_provider
                             )
                         except Exception as exc:
                             if hydrated_images and self._looks_like_multimodal_unsupported(exc):
                                 fallback_msgs = await self._fallback_multimodal_messages_to_text(llm_base_messages, hydrated_images)
-                                llm_resp = await self.llm_gw.stream_complete(
-                                    provider,
-                                    system_prompt=system_prompt,
-                                    messages=fallback_msgs,
-                                    tools=tools_schema,
-                                    on_text_delta=_on_text_chunk,
-                                    on_reasoning_delta=_on_reasoning_chunk,
+                                llm_resp, used_provider, fallback_from_label = await _stream_with_routing(
+                                    fallback_msgs, base_prov=provider
                                 )
                             elif is_context_overflow_error(exc):
                                 run.last_fit_sig = ()
@@ -4297,26 +4456,16 @@ class AgentOrchestrator(BrowserPreviewMixin, CaptchaMixin, ContextCompactionMixi
                                 )
                                 wire_messages, hydrated_images = await self._hydrate_multimodal_messages_async(llm_base_messages)
                                 try:
-                                    llm_resp = await self.llm_gw.stream_complete(
-                                        provider,
-                                        system_prompt=system_prompt,
-                                        messages=wire_messages,
-                                        tools=tools_schema,
-                                        on_text_delta=_on_text_chunk,
-                                        on_reasoning_delta=_on_reasoning_chunk,
+                                    llm_resp, used_provider, fallback_from_label = await _stream_with_routing(
+                                        wire_messages, base_prov=provider
                                     )
                                 except Exception as retry_exc:
                                     if hydrated_images and self._looks_like_multimodal_unsupported(retry_exc):
                                         fallback_msgs = await self._fallback_multimodal_messages_to_text(
                                             llm_base_messages, hydrated_images
                                         )
-                                        llm_resp = await self.llm_gw.stream_complete(
-                                            provider,
-                                            system_prompt=system_prompt,
-                                            messages=fallback_msgs,
-                                            tools=tools_schema,
-                                            on_text_delta=_on_text_chunk,
-                                            on_reasoning_delta=_on_reasoning_chunk,
+                                        llm_resp, used_provider, fallback_from_label = await _stream_with_routing(
+                                            fallback_msgs, base_prov=provider
                                         )
                                     else:
                                         raise
@@ -4327,7 +4476,16 @@ class AgentOrchestrator(BrowserPreviewMixin, CaptchaMixin, ContextCompactionMixi
                 if run.stop_requested:
                     raise asyncio.CancelledError()
 
-                self._accumulate_usage(run, llm_resp.usage, step=step_idx, provider=provider)
+                llm_latency_ms = max(0.0, (time.perf_counter() - llm_call_started_at) * 1000.0)
+                self._accumulate_usage(
+                    run,
+                    llm_resp.usage,
+                    step=step_idx,
+                    provider=used_provider,
+                    latency_ms=llm_latency_ms,
+                    fallback_from=fallback_from_label,
+                    role=eff_call_role,
+                )
 
                 reasoning_ms = 0
                 if reasoning_started_at is not None:

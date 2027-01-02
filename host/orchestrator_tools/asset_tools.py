@@ -557,10 +557,14 @@ async def _handle_source_search(
     site = str(args.get("site") or "").strip()
     query = str(args.get("query") or "").strip()
     language = str(args.get("language") or "").strip()
-    rows = await asyncio.to_thread(
-        orch.store.list_source_scripts, site=site, query=query, language=language
-    )
+    try:
+        rows = await asyncio.to_thread(
+            orch.store.list_source_scripts, site=site, query=query, language=language
+        )
+    except (ValueError, KeyError) as exc:
+        return {"error": str(exc)}
     return {
+        "ok": True,
         "count": len(rows),
         "sources": [
             {
@@ -571,11 +575,100 @@ async def _handle_source_search(
                 "language": r["language"],
                 "description": r["description"],
                 "tags": r["tags"],
+                "code_lines": int(r.get("code_lines") or 0),
+                "version": int(r.get("version") or 1),
                 "params_count": r["params_count"],
                 "last_run_status": r["last_run_status"],
             }
             for r in rows[:50]
         ],
+        "note": "仅返回元数据；读取完整源码正文请调用 source_reference(source_id)，可能触发人工授权。",
+    }
+
+
+async def _handle_source_reference(
+    orch: AgentOrchestrator, run: ActiveRunState, args: dict[str, Any], ctx: ToolExecContext
+) -> Any:
+    source_id = str(args.get("source_id") or "").strip()
+    if not source_id:
+        return {"error": "source_id 不能为空；请先调用 source_search 检索源码库取得 src_xxx。"}
+    try:
+        src = await asyncio.to_thread(orch.store.get_source_script, source_id)
+    except (ValueError, KeyError) as exc:
+        return {"error": str(exc)}
+    if not src:
+        return {"error": f"源码 {source_id} 不存在。"}
+    title = str(src.get("title") or "").strip()
+    filename = str(src.get("filename") or "").strip()
+    site = str(src.get("site") or "").strip()
+    language = str(src.get("language") or "python").strip()
+    display_label = (
+        f"{title} ({filename})"
+        if title and filename and filename != title
+        else (title or filename or source_id)
+    )
+    allowed, scope = await orch._authorize_reference(
+        run,
+        ctx.name,
+        source_id,
+        display_label,
+        "source",
+        detail={"site": site, "filename": filename, "language": language},
+    )
+    if not allowed:
+        return {
+            "ok": False,
+            "error": "操作员未授权读取该源码。" if scope == "denied" else "等待授权超时，未读取该源码。",
+            "error_kind": "reference_not_authorized",
+            "retryable": False,
+        }
+    code = str(src.get("code") or "")
+    try:
+        offset = max(0, int(args.get("offset") or 0))
+    except (TypeError, ValueError):
+        offset = 0
+    try:
+        raw_limit = int(args.get("limit") or TOOL_RESULT_INLINE_LIMIT)
+    except (TypeError, ValueError):
+        raw_limit = TOOL_RESULT_INLINE_LIMIT
+    limit = max(1, min(TOOL_RESULT_INLINE_LIMIT, raw_limit))
+    chunk = code[offset : offset + limit]
+    orch._record_event(
+        run,
+        "reference_used",
+        {
+            "id": source_id,
+            "ref_kind": "source",
+            "label": (title or filename or source_id)[:160],
+            "site": (site or filename)[:120],
+            "authorization": scope,
+        },
+    )
+    params_schema = src.get("params_schema") if isinstance(src.get("params_schema"), dict) else {}
+    return {
+        "ok": True,
+        "source_id": source_id,
+        "site": site,
+        "title": title,
+        "filename": filename,
+        "language": language,
+        "description": str(src.get("description") or ""),
+        "tags": src.get("tags") or [],
+        "version": int(src.get("version") or 1),
+        "code_lines": int(src.get("code_lines") or len(code.splitlines())),
+        "params": params_schema.get("params") or [],
+        "runtime_hints": src.get("runtime_hints") or {},
+        "default_use_proxy": bool(src.get("default_use_proxy", True)),
+        "default_proxy_region": str(src.get("default_proxy_region") or "any"),
+        "default_use_mail": bool(src.get("default_use_mail", True)),
+        "default_mail_provider": str(src.get("default_mail_provider") or "any"),
+        "default_mail_domain": str(src.get("default_mail_domain") or ""),
+        "last_run_status": str(src.get("last_run_status") or ""),
+        "code": chunk,
+        "offset": offset,
+        "total_chars": len(code),
+        "has_more": offset + len(chunk) < len(code),
+        "authorization": scope,
     }
 
 
@@ -1083,6 +1176,7 @@ HANDLERS: dict[str, ToolHandler] = {
     "document_propose_archive": _handle_document_propose_archive,
     "source_propose_code": _handle_source_propose_code,
     "source_search": _handle_source_search,
+    "source_reference": _handle_source_reference,
     "vault_search": _handle_vault_search,
     "document_search": _handle_document_search,
     "document_reference": _handle_document_reference,

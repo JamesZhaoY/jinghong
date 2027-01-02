@@ -41,6 +41,7 @@ from .rea_provisioner import ReaProvisioner
 from .rea_tools_provisioner import ReaToolsProvisioner
 from .remote_approval import RemoteApprovalManager
 from .resource_monitor import ResourceLeakMonitor
+from .source_batch_jobs import SourceBatchCoordinator
 from .source_runner import SourceExecutionRunner
 from .state_db import PROJECT_ROOT, HostStateStore, RedactionUnavailable
 
@@ -52,11 +53,16 @@ from .regression import build_regression_router, check_due
 from .routes import (
     AppContext,
     build_agent_sandbox_router,
+    build_asset_ledger_router,
     build_assets_router,
     build_auth_system_router,
+    build_llm_analytics_router,
     build_mail_router,
+    build_network_inspector_router,
+    build_profiles_router,
     build_providers_proxies_router,
     build_realtime_router,
+    build_source_jobs_router,
 )
 
 # Hot updates run the app from an overlay code root (`JINGHONG_CODE_ROOT`, exported by
@@ -576,6 +582,8 @@ def create_workbench_app(data_dir: Path | None = None) -> FastAPI:
         lambda rid: hub.emit("diagnostics_updated", {"run_id": rid, "ts": time.time()})
     )
 
+    source_batch = SourceBatchCoordinator(store, source_runner)
+
     resource_monitor = ResourceLeakMonitor(
         store=store,
         docker_mgr=docker_mgr,
@@ -672,6 +680,7 @@ def create_workbench_app(data_dir: Path | None = None) -> FastAPI:
             except (asyncio.CancelledError, Exception):
                 pass
             await feishu_ws.stop()
+            await source_batch.shutdown()
             await source_runner.shutdown()
             try:
                 await rea_tools_provisioner.shutdown()
@@ -708,6 +717,7 @@ def create_workbench_app(data_dir: Path | None = None) -> FastAPI:
     app.state.llm_gw = llm_gw
     app.state.orchestrator = orchestrator
     app.state.source_runner = source_runner
+    app.state.source_batch = source_batch
     app.state.rea_provisioner = rea_provisioner
     app.state.rea_tools_provisioner = rea_tools_provisioner
     app.state.camoucat_provisioner = camoucat_provisioner
@@ -756,16 +766,22 @@ def create_workbench_app(data_dir: Path | None = None) -> FastAPI:
         build_zip_archive_bytes=_build_zip_archive_bytes,
         safe_archive_filename=_safe_archive_filename,
         resource_monitor=resource_monitor,
+        source_batch=source_batch,
     )
     for builder in (
         build_auth_system_router,
+        build_source_jobs_router,
         build_assets_router,
+        build_asset_ledger_router,
         build_project_router,
         build_knowledge_router,
         build_execution_router,
         build_regression_router,
         build_providers_proxies_router,
+        build_llm_analytics_router,
         build_mail_router,
+        build_profiles_router,
+        build_network_inspector_router,
         build_agent_sandbox_router,
         build_realtime_router,
     ):

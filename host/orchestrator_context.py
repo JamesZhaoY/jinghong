@@ -1017,8 +1017,25 @@ class ContextCompactionMixin:
                 return str(sanitized)
 
             wd_scope = self._prepare_watchdog_scope(run)
-            util_getter = getattr(self.store, "get_utility_provider", None)
-            util_prov = util_getter(include_secret=True) if callable(util_getter) else None
+            util_prov = None
+            try:
+                from .llm_routing import get_routing_config
+
+                r_cfg = get_routing_config(self.store)
+                comp_route = (r_cfg.get("role_routes") or {}).get("compact")
+                if isinstance(comp_route, dict) and comp_route.get("provider_id"):
+                    cand_comp = self.store.get_provider(str(comp_route["provider_id"]), include_secret=True)
+                    if cand_comp:
+                        util_prov = (
+                            {**cand_comp, "model": str(comp_route["model"])}
+                            if comp_route.get("model")
+                            else cand_comp
+                        )
+            except Exception:
+                util_prov = None
+            if util_prov is None:
+                util_getter = getattr(self.store, "get_utility_provider", None)
+                util_prov = util_getter(include_secret=True) if callable(util_getter) else None
             summary_prov = provider
             used_utility = False
             summary = ""

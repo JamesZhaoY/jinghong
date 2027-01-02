@@ -12,9 +12,9 @@ import {
 } from "@/styles/themes";
 
 export type ViewName =
-  | "home" | "chat" | "space" | "vault" | "docs" | "sources" | "review" | "mail" | "settings";
+  | "home" | "chat" | "space" | "vault" | "docs" | "sources" | "review" | "mail" | "profiles" | "settings";
 
-export type InspectorTab = "exec" | "plan" | "usage" | "evidence" | "diagnostics";
+export type InspectorTab = "exec" | "plan" | "usage" | "evidence" | "diagnostics" | "network";
 
 const THEME_KEY = "awb.theme";
 const THEME_PRESET_KEY = "jh.theme_preset";
@@ -90,6 +90,7 @@ const VALID_VIEWS = new Set<ViewName>([
   "sources",
   "review",
   "mail",
+  "profiles",
   "settings",
 ]);
 
@@ -196,7 +197,7 @@ interface UiState {
   clearFocusedDoc: () => void;
   clearFocusedSource: () => void;
   clearFocusedVault: () => void;
-  settingsTab: "providers" | "proxies" | "runtimes" | "resources" | "notifications" | "watchdog" | "audit" | "account" | "skills" | "tokens";
+  settingsTab: "providers" | "llm_routing" | "proxies" | "runtimes" | "resources" | "notifications" | "watchdog" | "audit" | "account" | "skills" | "tokens";
   resourceAutoPreviewSeq: number;
   setView: (v: ViewName) => void;
   toggleTheme: () => void;

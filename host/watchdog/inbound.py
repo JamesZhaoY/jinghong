@@ -37,6 +37,7 @@ TOOL_INBOUND_POLICY: dict[str, tuple[str, str, TrustLevel]] = {
     "document_reference": ("archived_document", "document_store", "semi_trusted_local"),
     "document_search": ("local_library", "library_search", "semi_trusted_local"),
     "source_search": ("local_library", "library_search", "semi_trusted_local"),
+    "source_reference": ("archived_source", "source_store", "semi_trusted_local"),
     "sandbox_fs": ("workspace_file", "sandbox_fs", "semi_trusted_local"),
     "sandbox_run_python": ("sandbox_output", "python_exec", "semi_trusted_local"),
     "workflow_run_batch": ("sandbox_output", "python_exec", "semi_trusted_local"),

@@ -2,13 +2,14 @@ import { tr } from "@/i18n";
 import { bilingual } from "@/i18n/locale";
 import { Suspense, useEffect, useMemo } from "react";
 import { motion } from "motion/react";
-import { Activity, Bell, BookOpenCheck, KeyRound, Network, Package, Palette, ScrollText, Shield, ShieldCheck } from "lucide-react";
+import { Activity, Bell, BookOpenCheck, KeyRound, Network, Package, Palette, ScrollText, Shield, ShieldCheck, TrendingUp } from "lucide-react";
 import { lazyRetry } from "@/lib/lazyRetry";
 import { useUi } from "@/stores/ui";
 import { getResourceRailBadgeState, useSystemStatusStore } from "@/stores/systemStatus";
 import { useTopbarSlot } from "@/shell/topbarSlot";
 
 const ProvidersTab = lazyRetry(() => import("./ProvidersTab").then((m) => ({ default: m.ProvidersTab })));
+const LlmRoutingAndCostTab = lazyRetry(() => import("./LlmRoutingAndCostTab").then((m) => ({ default: m.LlmRoutingAndCostTab })));
 const ProxiesTab = lazyRetry(() => import("./ProxiesTab").then((m) => ({ default: m.ProxiesTab })));
 const RuntimesTab = lazyRetry(() => import("./RuntimesTab").then((m) => ({ default: m.RuntimesTab })));
 const ResourcesTab = lazyRetry(() => import("./ResourcesTab").then((m) => ({ default: m.ResourcesTab })));
@@ -29,6 +30,7 @@ const TAB_GROUPS: Array<{ id: string; title: () => string; items: SettingsTabIte
     title: () => bilingual("模型与能力", "Models & Skills"),
     items: [
       { value: "providers", get label() { return tr("模型配置"); }, icon: KeyRound },
+      { value: "llm_routing", get label() { return bilingual("路由与成本", "Routing & Cost"); }, icon: TrendingUp },
       { value: "skills", get label() { return bilingual("技能库", "Skills"); }, icon: BookOpenCheck },
     ],
   },
@@ -143,6 +145,7 @@ export function SettingsView() {
         <div className="mx-auto w-full max-w-[1060px] px-5 py-5 max-[720px]:px-3 max-[720px]:py-4">
           <Suspense fallback={<div className="py-8 text-center text-[11px] text-tx3">{tr("正在加载视图…")}</div>}>
             {tab === "providers" && <ProvidersTab />}
+            {tab === "llm_routing" && <LlmRoutingAndCostTab />}
             {tab === "skills" && <SkillsTab />}
             {tab === "proxies" && <ProxiesTab />}
             {tab === "runtimes" && <RuntimesTab />}

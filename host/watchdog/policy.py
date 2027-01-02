@@ -83,6 +83,7 @@ TOOL_RISK_CLASS: dict[str, str] = {
     "password_generate": "read_only",
     "identity_generate": "read_only",
     "source_search": "read_only",
+    "source_reference": "read_only",
     "vault_search": "read_only",
     "document_search": "read_only",
     "document_reference": "read_only",

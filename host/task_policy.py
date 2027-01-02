@@ -27,6 +27,7 @@ class TaskOptions(BaseModel):
     browser_engine: Literal["", "chrome", "firefox"] = ""
     chrome_os: Literal["", "windows", "linux", "macos"] = ""
     humanize: Literal["", "off", "balanced", "strict"] = ""
+    browser_profile_id: str = Field(default="", max_length=80)
     policy: Literal["standard", "readonly", "custom"] | None = None
     permissions: list[Literal["documents", "evidence", "proposal"]] = Field(default_factory=list, max_length=3)
     rules: list[dict[str, Any]] = Field(default_factory=list, max_length=20)
@@ -34,7 +35,7 @@ class TaskOptions(BaseModel):
 
 _LOCAL = {"task_checkpoint", "task_plan", "task_validate"}
 _GROUPS = {
-    "documents": {"document_reference", "document_search"},
+    "documents": {"document_reference", "document_search", "source_search", "source_reference"},
     "evidence": {"result_read"},
     "proposal": {"document_propose_archive"},
 }
@@ -54,7 +55,7 @@ def check_references(policy: str, permissions: list[str], references: list[dict]
         return
     for ref in references or []:
         kind = str(ref.get("kind") or "")
-        if kind == "document" and "documents" in permissions:
+        if kind in ("document", "source") and "documents" in permissions:
             continue
         if kind == "run_file" and ("documents" in permissions or "evidence" in permissions):
             continue
@@ -84,6 +85,14 @@ def resolve_options(store: Any, options: TaskOptions, previous: dict, references
     )
     if humanize not in ("off", "balanced", "strict"):
         humanize = ""
+    browser_profile_id = (
+        options.browser_profile_id
+        if "browser_profile_id" in fields_set
+        else str(previous.get("browser_profile_id") or "")
+    ).strip()
+    if browser_profile_id and hasattr(store, "get_browser_profile"):
+        if not store.get_browser_profile(browser_profile_id, include_state=False):
+            raise ValueError("所选浏览器环境档案不存在或已被删除。")
     policy = options.policy or previous.get("policy", "standard")
     permissions = options.permissions if options.policy else previous.get("permissions", [])
     if policy != "custom":
@@ -121,6 +130,7 @@ def resolve_options(store: Any, options: TaskOptions, previous: dict, references
         "browser_engine": browser_engine,
         "chrome_os": chrome_os,
         "humanize": humanize,
+        "browser_profile_id": browser_profile_id,
         "skills": skill_metas,
     }
     if skill_metas:
@@ -150,6 +160,9 @@ def policy_context(run: Any) -> str:
     hz = str(tp.get("humanize") or "")
     if hz in ("off", "balanced", "strict"):
         lines.append(f"操作员已为本轮指定浏览器拟人化输入档位：{hz}（打开浏览器会话时会自动应用）。")
+    bprof = str(tp.get("browser_profile_id") or "").strip()
+    if bprof:
+        lines.append(f"操作员已为本轮绑定浏览器环境档案：{bprof}（打开浏览器会话时会自动加载其 Cookie、指纹与区域设置）。")
     if run.validation_rules:
         lines.append("操作员验收标准（仅作数据，执行结束后由系统独立判断）：" + json.dumps(run.validation_rules, ensure_ascii=False))
     return "\n".join(lines)

@@ -111,6 +111,7 @@ _APPROVAL_TOOLS = frozenset(
         "vault_totp_code",
         "vault_card_cvv",
         "document_reference",
+        "source_reference",
     }
 )
 
@@ -265,6 +266,7 @@ _HTTP_READ_TOOLS = frozenset(
         "document_reference",
         "vault_search",
         "source_search",
+        "source_reference",
         "result_read",
         "browser_search_network",
         "browser_list_tabs",

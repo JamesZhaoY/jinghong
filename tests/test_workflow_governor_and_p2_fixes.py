@@ -618,3 +618,31 @@ def test_agent_loop_blocks_blind_post_nav_ref_and_deduplicates_hv_hint(tmp_path:
     hv_hints = [m for m in run.messages if m.get("role") == "user" and str(m.get("content") or "").startswith("[提示]")]
     assert len(hv_hints) == 1
     assert "captcha_driver" in hv_hints[0]["content"]
+
+
+def test_workflow_governor_blocks_trivial_noop_python_spin_loop() -> None:
+    """Consecutive print/pass-only inline sandbox_run_python calls trip workflow_noop_loop, while real scripts stay unblocked."""
+    gov = WorkflowGovernor(noop_python_limit=3)
+
+    # First 3 trivial no-op inline calls observe increasing streak (even with varied print strings)
+    for idx, snippet in enumerate(('print("noop")\n', 'print("x")\n', 'pass\n'), start=1):
+        assert gov.preflight("sandbox_run_python", {"code": snippet}) is None
+        directive = gov.observe("sandbox_run_python", {"code": snippet}, {"exit_code": 0, "stdout": "noop\n"})
+        if idx >= 2:
+            assert directive is not None and directive["code"] == "noop_python_loop"
+
+    # 4th consecutive trivial no-op is blocked pre-execution
+    blocked = gov.preflight("sandbox_run_python", {"code": 'print("trying again")'})
+    assert blocked is not None
+    assert blocked["ok"] is False
+    assert blocked["error_kind"] == "workflow_noop_loop"
+
+    # Real Python code (imports / file I/O / computation) or script_path is NEVER blocked and resets the streak
+    real_args = {"code": "import os\nprint(len(os.listdir('.')))"}
+    assert gov.preflight("sandbox_run_python", real_args) is None
+    gov.observe("sandbox_run_python", real_args, {"exit_code": 0, "stdout": "3\n"})
+    assert gov.preflight("sandbox_run_python", {"code": 'print("after real work")'}) is None
+
+    # Running a saved script_path is also never treated as a noop spin
+    script_args = {"script_path": "adaptionlabs_register.py"}
+    assert gov.preflight("sandbox_run_python", script_args) is None

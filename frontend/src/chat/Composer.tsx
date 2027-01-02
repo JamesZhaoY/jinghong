@@ -8,6 +8,7 @@ import {
   Brain,
   Check,
   ChevronUp,
+  Code2,
   CornerDownRight,
   FileText,
   FolderGit2,
@@ -597,7 +598,7 @@ export function Composer({ runId, draftKey, folderId, setText, onStart }: {
         for (const r of rawRefs) {
           const rid = String(r?.id ?? "").trim();
           const kind =
-            r?.kind === "vault" || r?.kind === "document" || r?.kind === "mail" || r?.kind === "mail_tag" || r?.kind === "run_file"
+            r?.kind === "vault" || r?.kind === "document" || r?.kind === "source" || r?.kind === "mail" || r?.kind === "mail_tag" || r?.kind === "run_file"
               ? r.kind
               : null;
           if (rid && kind) {
@@ -1079,6 +1080,8 @@ export function Composer({ runId, draftKey, folderId, setText, onStart }: {
               >
                 {pick.kind === "vault" ? (
                   <KeyRound size={11} className="flex-none text-amber" strokeWidth={1.7} />
+                ) : pick.kind === "source" ? (
+                  <Code2 size={11} className="flex-none text-teal" strokeWidth={1.8} />
                 ) : pick.kind === "mail" ? (
                   <Mail size={11} className="flex-none text-accent" strokeWidth={1.7} />
                 ) : pick.kind === "mail_tag" ? (

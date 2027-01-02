@@ -3,6 +3,45 @@
 本文件记录 `jinghong` 的版本变更。每次发布同时在 GitHub Releases 打标签，
 应用内的「版本与环境 → 版本更新日志」会读取本文件。
 
+## v1.9.7 · 2027-01-02
+
+**推出五大核心功能模块：可视化浏览器环境管理、源码批量并发作业与真 Cron 定时调度、实时浏览器网络抓包检查器与一键逆向、账号资产统一台账（支持一键脱敏导入导出）以及 LLM 故障切换/按角色路由与成本看板；补齐 Agent 读取源码库正文（`source_reference`）与对话「引用 → 源码」能力，加固首轮工具表稳定性、空跑循环熔断及「产出凭据直存保险库」全链路体验。**
+
+> 本版本未变更 `docker/` 与 `compose.yaml`，已部署实例可直接在「版本与环境」内热更新至 `v1.9.7`，或执行 `docker compose up -d --build workbench` 重建工作台镜像。
+
+### 五大新功能模块
+
+- **可视化浏览器环境管理（[host/browser_profiles_manager.py](host/browser_profiles_manager.py)、[host/routes/browser_profiles.py](host/routes/browser_profiles.py)、[frontend/src/profiles/](frontend/src/profiles/)、[frontend/src/chat/TaskControls.tsx](frontend/src/chat/TaskControls.tsx)）**：
+  - 新增独立「浏览器环境」管理视图，支持创建、编辑、克隆、批量删除浏览器环境档案，支持 JSON / Netscape 格式 Cookie 导入导出，以及关联站点、引擎与代理地区配置。
+  - 在工作台「任务设置」中开放「绑定浏览器环境档案」选择器，Agent 启动浏览器时自动按档案恢复登录态、Cookie 与环境参数。
+- **源码批量并发作业与真 Cron 定时调度（[host/source_batch_jobs.py](host/source_batch_jobs.py)、[host/routes/source_jobs.py](host/routes/source_jobs.py)、[host/source_runner.py](host/source_runner.py)、[frontend/src/sources/SourceBatchPanel.tsx](frontend/src/sources/SourceBatchPanel.tsx)、[frontend/src/sources/SourceCronEditor.tsx](frontend/src/sources/SourceCronEditor.tsx)）**：
+  - 源码管理新增批量并发作业引擎：支持按数量循环或 CSV/JSON 参数矩阵分批执行、并发度控制、单任务状态追踪、失败重试、中止作业与结果汇总。
+  - 新增标准 5 段式 Cron 表达式定时调度器与常用预设（含未来 5 次触发时间实时预览）。
+  - 修正 [host/app.py](host/app.py) 中 `source_jobs` 与 `assets` 路由挂载顺序，避免 `/api/sources/{source_id}` 遮蔽 `/api/sources/batch-jobs`。
+- **实时浏览器网络检查器与一键逆向（[host/network_inspector.py](host/network_inspector.py)、[host/routes/network_inspector.py](host/routes/network_inspector.py)、[frontend/src/chat/NetworkInspectorPanel.tsx](frontend/src/chat/NetworkInspectorPanel.tsx)）**：
+  - 在工作台检查器新增「网络」Tab，支持按关键字/方法/状态码实时筛选活跃浏览器抓包请求、查看请求/响应详情与脱敏载荷，并支持一键生成 `curl` / `curl_cffi` Python 协议复现代码或发送到对话框继续逆向。
+- **账号资产统一台账与一键导入导出（[host/asset_ledger.py](host/asset_ledger.py)、[host/routes/asset_ledger.py](host/routes/asset_ledger.py)、[frontend/src/vault/AssetLedgerView.tsx](frontend/src/vault/AssetLedgerView.tsx)、[frontend/src/vault/LedgerImportDialog.tsx](frontend/src/vault/LedgerImportDialog.tsx)、[frontend/src/vault/LedgerExportDialog.tsx](frontend/src/vault/LedgerExportDialog.tsx)）**：
+  - 在保险库新增「账号资产台账」视图，按站点聚合凭据、关联邮箱、浏览器环境、TOTP 与来源任务，修复历史已删除任务引用导致列表 500 报错的问题。
+  - 支持一键批量导入（多分隔符 / JSON 文本与文件上传、导入前实时脱敏预览与冲突策略）及一键导出（默认脱敏预览、CSV / JSON / TXT 格式导出）。
+- **LLM 故障切换、按角色路由与成本看板（[host/llm_routing.py](host/llm_routing.py)、[host/llm_analytics.py](host/llm_analytics.py)、[host/routes/llm_routing.py](host/routes/llm_routing.py)、[frontend/src/settings/LlmRoutingAndCostTab.tsx](frontend/src/settings/LlmRoutingAndCostTab.tsx)）**：
+  - 在系统设置新增「路由与成本」Tab，支持启用模型故障切换链（遇到 429 / 5xx / 连接超时且尚未流式输出时自动切换备选节点）、为 `compact` / `subagent` / `summary` 角色独立配置模型，以及 7d / 30d / 90d 费用、Token 用量、Prompt Cache 命中率与故障接管统计看板。
+
+### Agent 源码读写闭环、稳定性与产出直存保险库增强
+
+- **Agent 支持读取源码库正文与对话框「引用 → 源码」（[host/orchestrator_tools/asset_tools.py](host/orchestrator_tools/asset_tools.py)、[host/agent_orchestrator.py](host/agent_orchestrator.py)、[host/task_policy.py](host/task_policy.py)、[frontend/src/chat/ReferencePicker.tsx](frontend/src/chat/ReferencePicker.tsx)、[frontend/src/chat/ReferenceCard.tsx](frontend/src/chat/ReferenceCard.tsx)）**：
+  - 新增 `source_reference(source_id, offset, limit)` 工具，支持分页读取源码正文、CLI 参数与元信息（不暴露加密 `schedule_params`），并对齐文档引用的预授权 / 人工授权卡片与只读策略放行；彻底解决 Agent 分析已有源码时因读不到正文而被迫重写的问题。
+  - 对话输入框「引用」新增「源码」Tab，手动点选即预授权本轮直接读取，消息内引用标签点击可直达源码管理对应脚本。
+- **首轮工具表固定下发与空跑循环熔断（[host/orchestrator_tool_schema.py](host/orchestrator_tool_schema.py)、[host/orchestrator_models.py](host/orchestrator_models.py)、[host/workflow_governor.py](host/workflow_governor.py)）**：
+  - 将 `source_propose_code` 与 `document_propose_archive` 固定在首轮核心工具表（25 个工具 / 26KB 以内，仍由服务端 `_operator_requested_write()` 严格拦截未要求时的写入），解决部分上游代理冻结首轮工具表导致后续「提交代码库」时模型看不到写入工具的问题，并避免中途增删工具击穿 Prompt Cache。
+  - 新增 AST 级空跑 Python 循环熔断器（`workflow_noop_loop`），自动拦截连续 3 次以上仅含 `print(...)` / `pass` 的无意义内联 `sandbox_run_python` 空转。
+- **「产出凭据直存保险库」体验与提示补强（[host/source_runner.py](host/source_runner.py)、[host/orchestrator_prompt.py](host/orchestrator_prompt.py)、[frontend/src/sources/SourcesView.tsx](frontend/src/sources/SourcesView.tsx)）**：
+  - 提示词与 `source_propose_code` 描述明确引导 Agent 在产出账号 / API Key / Token 的脚本中调用 `jinghong_runtime.save_credential(...)` 与 `emit_output(...)`。
+  - 加固 `vault/save` 桥接异步落库、常见 `kind` 别名归一化与失败计数保护；源码运行面板新增 `save_credential` 接入徽标，并在开启直存但脚本未调用 `save_credential()` 时展示明确提示与日志提醒。
+
+### 验证
+
+- 全量自动化回归合计 **1,673 项通过**：后端 `pytest` **1,463 passed**（1 skipped，0 failed）、前端 Vitest **177 passed**（32 files）、桌面快捷键 **33 passed**、Ruff（`F,E9`）、Python `compileall`、TypeScript / Vite 生产构建与 `web/` 产物零差异比对、静态 Demo 构建、`git diff --check`，以及本地 Docker 实机全链路浏览器自动化验收（涵盖五大新功能、源码直存保险库与日志脱敏、引用源码 Tab 等）全部通过。
+
 ## v1.9.6 · 2027-01-02
 
 **全面提速 iCloud 邮箱取件与 30,000+ 账号池查询、系统加固 IMAP 协议边界与容错重试；落地 SQLite WAL 自动切换/在线压缩、路由线程池异步化、LLM HTTP/2 多路复用与失效运行缓存自动清理；前端首屏包体积缩减 64% 并引入长对话虚拟滚动与上下文 Token 拆解视图；完善浏览器拟人化档位配置与核心模块结构化重构。**

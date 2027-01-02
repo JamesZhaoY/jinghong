@@ -14,6 +14,7 @@ import {
   withNormalizedSkills,
 } from "@/stores/taskOptions";
 import { RuleEditor } from "@/projects/RuleEditor";
+import { ProfileSelector } from "@/profiles/ProfilesView";
 
 interface Resource { id: string; name: string; version: number }
 
@@ -192,6 +193,15 @@ function Configure({ composerKey, close }: { composerKey: string; close: () => v
           ]}
           onChange={(val) => update({ humanize: val as TaskOptions["humanize"] })} />
       </div>
+      <div className="space-y-1">
+        <span>{t("绑定浏览器环境档案", "Bound browser profile")}</span>
+        <ProfileSelector
+          value={draft.browser_profile_id || ""}
+          onChange={(profileId) => update({ browser_profile_id: profileId })}
+          size="sm"
+          className="w-full"
+        />
+      </div>
       <div className="space-y-2 rounded-lg border border-line bg-panel2/50 p-3">
         <div className="grid grid-cols-3 gap-1 rounded-lg border border-line bg-bg p-1">
           {(["readonly", "standard", "custom"] as const).map((policy) => <button key={policy} type="button" aria-pressed={draft.policy === policy}
@@ -222,7 +232,7 @@ export function TaskControls({ composerKey, runId, disabled }: { composerKey:str
   const [open, setOpen] = useState(false);
   const options = useTaskOptions((state) => state.byKey[composerKey]);
   const mountedSkills = getNormalizedSkills(options);
-  const active = options && (options.policy === "readonly" || options.policy === "custom" || mountedSkills.length > 0 || options.rules?.length || options.max_steps || options.max_tokens || options.max_cost_usd || options.browser_engine || options.chrome_os || options.humanize);
+  const active = options && (options.policy === "readonly" || options.policy === "custom" || mountedSkills.length > 0 || options.rules?.length || options.max_steps || options.max_tokens || options.max_cost_usd || options.browser_engine || options.chrome_os || options.humanize || options.browser_profile_id);
   const engineTag = options?.browser_engine
     ? (options.browser_engine === "chrome"
       ? ("Chrome" + (options.chrome_os ? "·" + chromeOsShort(options.chrome_os) : ""))
@@ -234,7 +244,8 @@ export function TaskControls({ composerKey, runId, disabled }: { composerKey:str
     : mountedSkills.length === 1
       ? (mountedSkills[0].name ? `$${mountedSkills[0].name}` : t("技能", "Skill"))
       : `${mountedSkills[0].name ? `$${mountedSkills[0].name}` : t("技能", "Skill")} +${mountedSkills.length - 1}`;
-  const activeTags = [skillTag, engineTag, hzTag, policyLabel(options?.policy)].filter(Boolean).join(" · ");
+  const profTag = options?.browser_profile_id ? t("环境已绑", "Profile") : "";
+  const activeTags = [skillTag, engineTag, hzTag, profTag, policyLabel(options?.policy)].filter(Boolean).join(" · ");
   return <>
     <button type="button" disabled={disabled} aria-label={t("任务设置", "Task settings")} title={t("任务设置", "Task settings") + " · " + activeTags} onClick={() => setOpen(true)}
       className={"inline-flex h-[26px] items-center gap-1 rounded-md px-1.5 text-[10.5px] hover:bg-panel2 hover:text-accent " + (active ? "bg-accent/10 text-accent" : "text-tx3")}>

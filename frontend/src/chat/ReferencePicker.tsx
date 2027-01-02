@@ -1,13 +1,13 @@
 import { tr } from "@/i18n";
 import { bilingual } from "@/i18n/locale";
 import { useEffect, useMemo, useRef, useState } from "react";
-import { AlertTriangle, FileText, FolderGit2, KeyRound, Mail, Search, Sparkles, Tag } from "lucide-react";
+import { AlertTriangle, Code2, FileText, FolderGit2, KeyRound, Mail, Search, Sparkles, Tag } from "lucide-react";
 import { get } from "@/lib/api";
 import type { AttachmentRef } from "@/stores/attachments";
-import type { DocEntry, VaultEntry } from "@/lib/types";
+import type { DocEntry, SourceScript, VaultEntry } from "@/lib/types";
 import type { Skill } from "@/knowledge/SkillsTab";
 
-export type ReferencePickerTab = "document" | "vault" | "mail" | "skill" | "run_file";
+export type ReferencePickerTab = "document" | "source" | "vault" | "mail" | "skill" | "run_file";
 type Tab = ReferencePickerTab;
 
 interface SourceFileRow {
@@ -92,6 +92,7 @@ export function ReferencePicker({
   const [query, setQuery] = useState(initialQuery);
   const [selectedMailTag, setSelectedMailTag] = useState("");
   const [docs, setDocs] = useState<DocEntry[]>([]);
+  const [sources, setSources] = useState<SourceScript[]>([]);
   const [vault, setVault] = useState<VaultEntry[]>([]);
   const [mailAccounts, setMailAccounts] = useState<MailAccountRow[]>([]);
   const [mailTags, setMailTags] = useState<MailTagRow[]>([]);
@@ -120,6 +121,9 @@ export function ReferencePicker({
       if (tab === "document") {
         path = `/api/documents?q=${encodeURIComponent(query.trim())}`;
         if (site) path += `&site=${encodeURIComponent(site)}`;
+      } else if (tab === "source") {
+        path = `/api/sources?q=${encodeURIComponent(query.trim())}`;
+        if (site) path += `&site=${encodeURIComponent(site)}`;
       } else if (tab === "vault") {
         path = `/api/vault/entries?q=${encodeURIComponent(query.trim())}`;
         if (site) path += `&domain=${encodeURIComponent(site)}`;
@@ -137,6 +141,7 @@ export function ReferencePicker({
         .then((data) => {
           if (current !== seq.current) return;
           if (tab === "document") setDocs(data?.documents ?? []);
+          else if (tab === "source") setSources(Array.isArray(data?.sources) ? data.sources : []);
           else if (tab === "vault") setVault(data?.entries ?? []);
           else if (tab === "skill") setSkills(Array.isArray(data?.skills) ? data.skills : []);
           else if (tab === "run_file") {
@@ -151,6 +156,7 @@ export function ReferencePicker({
         .catch(() => {
           if (current === seq.current) {
             if (tab === "document") setDocs([]);
+            else if (tab === "source") setSources([]);
             else if (tab === "vault") setVault([]);
             else if (tab === "skill") setSkills([]);
             else if (tab === "run_file") {
@@ -179,6 +185,21 @@ export function ReferencePicker({
         kind: "document",
         label: doc.title || doc.id,
         detail: doc.site || doc.id,
+      }));
+    }
+    if (tab === "source") {
+      return sources.slice(0, 25).map((src) => ({
+        id: src.id,
+        kind: "source",
+        label: src.title || src.filename || src.id,
+        detail: [
+          src.filename,
+          src.language,
+          src.site || tr("通用"),
+          src.code_lines ? `${src.code_lines}L` : "",
+        ]
+          .filter(Boolean)
+          .join(" · "),
       }));
     }
     if (tab === "vault") {
@@ -242,7 +263,7 @@ export function ReferencePicker({
       };
     });
     return [...tagRows, ...acctRows];
-  }, [tab, docs, vault, mailAccounts, mailTags, skills, sourceFiles, query, selectedMailTag]);
+  }, [tab, docs, sources, vault, mailAccounts, mailTags, skills, sourceFiles, query, selectedMailTag]);
 
   useEffect(() => {
     setActive(0);
@@ -282,6 +303,7 @@ export function ReferencePicker({
   const renderIcon = (row: PickerRow) => {
     if (row.skillMeta) return <Sparkles size={12} className="flex-none text-teal" strokeWidth={1.8} />;
     if (row.kind === "run_file") return <FolderGit2 size={12} className="flex-none text-teal" strokeWidth={1.8} />;
+    if (row.kind === "source") return <Code2 size={12} className="flex-none text-teal" strokeWidth={1.8} />;
     if (row.kind === "vault") return <KeyRound size={12} className="flex-none text-amber" strokeWidth={1.7} />;
     if (row.kind === "mail") return <Mail size={12} className="flex-none text-accent" strokeWidth={1.7} />;
     if (row.kind === "mail_tag") return <Tag size={12} className="flex-none text-amber" strokeWidth={1.7} />;
@@ -290,6 +312,7 @@ export function ReferencePicker({
 
   const tabs: Tab[] = [
     "document",
+    "source",
     "vault",
     "mail",
     ...(allowSkill ? (["skill"] as const) : []),
@@ -311,6 +334,8 @@ export function ReferencePicker({
           >
             {key === "document" ? (
               <FileText size={11} strokeWidth={1.7} />
+            ) : key === "source" ? (
+              <Code2 size={11} strokeWidth={1.7} />
             ) : key === "vault" ? (
               <KeyRound size={11} strokeWidth={1.7} />
             ) : key === "skill" ? (
@@ -322,7 +347,7 @@ export function ReferencePicker({
             )}
             {key === "run_file"
               ? bilingual("来源文件", "Source files")
-              : tr(key === "document" ? "文档" : key === "vault" ? "密钥" : key === "skill" ? "技能" : "邮箱")}
+              : tr(key === "document" ? "文档" : key === "source" ? "源码" : key === "vault" ? "密钥" : key === "skill" ? "技能" : "邮箱")}
           </button>
         ))}
       </div>
@@ -339,11 +364,13 @@ export function ReferencePicker({
               : tr(
                   tab === "document"
                     ? "搜索归档文档…"
-                    : tab === "vault"
-                      ? "搜索保险库条目…"
-                      : tab === "skill"
-                        ? "搜索已启用技能…"
-                        : "搜索本地邮箱或标签…",
+                    : tab === "source"
+                      ? "搜索源码库脚本…"
+                      : tab === "vault"
+                        ? "搜索保险库条目…"
+                        : tab === "skill"
+                          ? "搜索已启用技能…"
+                          : "搜索本地邮箱或标签…",
                 )
           }
           className="min-h-6 max-sm:min-h-8 min-w-0 flex-1 bg-transparent text-[11.5px] text-tx outline-none placeholder:text-tx3"
@@ -463,11 +490,13 @@ export function ReferencePicker({
                 : tr(
                     tab === "document"
                       ? "没有匹配的文档"
-                      : tab === "vault"
-                        ? "没有匹配的条目"
-                        : tab === "skill"
-                          ? "没有匹配的技能"
-                          : "没有匹配的本地邮箱或标签",
+                      : tab === "source"
+                        ? "没有匹配的源码"
+                        : tab === "vault"
+                          ? "没有匹配的条目"
+                          : tab === "skill"
+                            ? "没有匹配的技能"
+                            : "没有匹配的本地邮箱或标签",
                   )}
             </p>
           )

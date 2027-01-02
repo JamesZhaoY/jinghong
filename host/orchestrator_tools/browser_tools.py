@@ -329,12 +329,25 @@ async def _handle_browser_open_session(
     if raw_engine not in ("chrome", "firefox"):
         raw_engine = "firefox"
 
-    req_profile_id = str(args.get("profile_id") or "").strip()
+    task_pol = (getattr(run, "usage_totals", {}) or {}).get("task_policy") or {}
+    req_profile_id = str(args.get("profile_id") or "").strip() or str(task_pol.get("browser_profile_id") or "").strip()
     loaded_profile: dict[str, Any] | None = None
     if req_profile_id:
         loaded_profile = orch.store.get_browser_profile(req_profile_id, include_state=True)
         if not loaded_profile:
             return {"ok": False, "error": f"未找到浏览器环境档案：{req_profile_id}"}
+        try:
+            from ..browser_profiles_service import mark_profile_used
+
+            mark_profile_used(orch.store, req_profile_id)
+        except Exception:
+            pass
+        if not str(args.get("browser_engine") or "").strip() and not str(task_pol.get("browser_engine") or "").strip():
+            prof_engine = str(loaded_profile.get("engine") or "").strip().lower()
+            if prof_engine in ("chrome", "firefox"):
+                raw_engine = prof_engine
+            elif prof_engine == "camoucat":
+                raw_engine = "firefox"
     if "use_active_proxy" in args:
         use_proxy = bool(args.get("use_active_proxy"))
     elif sid in orch._direct_browser_sids and not reset:

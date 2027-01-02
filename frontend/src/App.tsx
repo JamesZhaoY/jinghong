@@ -40,6 +40,7 @@ const DocsView = lazyRetry(() => import("@/docs/DocsView").then((m) => ({ defaul
 const SourcesView = lazyRetry(() => import("@/sources/SourcesView").then((m) => ({ default: m.SourcesView })));
 const ReviewView = lazyRetry(() => import("@/review/ReviewView").then((m) => ({ default: m.ReviewView })));
 const MailView = lazyRetry(() => import("@/mail/MailView").then((m) => ({ default: m.MailView })));
+const ProfilesView = lazyRetry(() => import("@/profiles/ProfilesView").then((m) => ({ default: m.ProfilesView })));
 const SettingsView = lazyRetry(() => import("@/settings/SettingsView").then((m) => ({ default: m.SettingsView })));
 const StageDrawer = lazyRetry(() => import("@/stage/StageDrawer").then((m) => ({ default: m.StageDrawer })));
 const ChatInspector = lazyRetry(() => import("@/chat/ChatInspector").then((m) => ({ default: m.ChatInspector })));
@@ -313,6 +314,7 @@ export function App() {
                 {view === "sources" && <SourcesView />}
                 {view === "review" && <ReviewView />}
                 {view === "mail" && <MailView />}
+                {view === "profiles" && <ProfilesView />}
                 {view === "settings" && <SettingsView />}
               </Suspense>
             </LazyErrorBoundary>

@@ -1,5 +1,5 @@
 import { tr } from "@/i18n";
-import { useLocaleKey } from "@/i18n/locale";
+import { bilingual, useLocaleKey } from "@/i18n/locale";
 import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useVirtualizer } from "@tanstack/react-virtual";
 import {
@@ -19,6 +19,7 @@ import {
   Globe,
   History,
   KeyRound,
+  Layers,
   Loader2,
   Mail,
   Pencil,
@@ -33,6 +34,10 @@ import {
   Upload,
 } from "lucide-react";
 import { ApiError, del, get, listOf, patch, post } from "@/lib/api";
+import { lazyRetry } from "@/lib/lazyRetry";
+
+const SourceBatchPanel = lazyRetry(() => import("./SourceBatchPanel").then((m) => ({ default: m.SourceBatchPanel })));
+const SourceCronEditor = lazyRetry(() => import("./SourceCronEditor").then((m) => ({ default: m.SourceCronEditor })));
 import { events } from "@/lib/ws";
 import { copyText, fmtDay, fmtDuration, fmtRelative } from "@/lib/format";
 import type {
@@ -489,7 +494,7 @@ export function SourcesView() {
   const [query, setQuery] = useState("");
   const [siteFilter, setSiteFilter] = useState("");
   const [scheduledOnly, setScheduledOnly] = useState(false);
-  const [activeTab, setActiveTab] = useState<"runner" | "code">("runner");
+  const [activeTab, setActiveTab] = useState<"runner" | "batch" | "cron" | "code">("runner");
 
   // Dynamic parameter & runtime controls
   const [paramValues, setParamValues] = useState<Record<string, string | boolean>>({});
@@ -1883,6 +1888,36 @@ export function SourcesView() {
                     <button
                       type="button"
                       role="tab"
+                      aria-selected={activeTab === "batch"}
+                      onClick={() => setActiveTab("batch")}
+                      className={cn(
+                        "inline-flex h-7 items-center gap-1.5 rounded-[7px] border px-2.5 text-[11px] font-medium transition-colors",
+                        activeTab === "batch"
+                          ? "border-[var(--jh-brand-line)] bg-[var(--jh-brand-soft)] text-[var(--jh-brand)]"
+                          : "border-transparent text-tx3 hover:bg-[var(--jh-hover)] hover:text-tx"
+                      )}
+                    >
+                      <Layers size={12} strokeWidth={1.7} />
+                      {bilingual("批量作业", "Batch Jobs")}
+                    </button>
+                    <button
+                      type="button"
+                      role="tab"
+                      aria-selected={activeTab === "cron"}
+                      onClick={() => setActiveTab("cron")}
+                      className={cn(
+                        "inline-flex h-7 items-center gap-1.5 rounded-[7px] border px-2.5 text-[11px] font-medium transition-colors",
+                        activeTab === "cron"
+                          ? "border-[var(--jh-brand-line)] bg-[var(--jh-brand-soft)] text-[var(--jh-brand)]"
+                          : "border-transparent text-tx3 hover:bg-[var(--jh-hover)] hover:text-tx"
+                      )}
+                    >
+                      <Clock size={12} strokeWidth={1.7} />
+                      {bilingual("Cron 定时", "Cron")}
+                    </button>
+                    <button
+                      type="button"
+                      role="tab"
                       aria-selected={activeTab === "code"}
                       onClick={() => setActiveTab("code")}
                       className={cn(
@@ -2056,6 +2091,11 @@ export function SourcesView() {
                         <div className="flex items-center gap-2">
                           <KeyRound size={13} className="shrink-0 text-amber" />
                           <span className="flex-1 text-[11px] font-medium text-tx">{tr("产出凭据直存保险库")}</span>
+                          {detail.runtime_hints?.uses_vault_save && (
+                            <span className="rounded bg-emerald-500/12 px-1.5 py-0.5 font-mono text-[9.5px] text-emerald-400">
+                              save_credential
+                            </span>
+                          )}
                           <Switch
                             on={autoSaveVault}
                             onToggle={() => setAutoSaveVault((v) => !v)}
@@ -2067,6 +2107,11 @@ export function SourcesView() {
                             ? tr("脚本调用 save_credential 时直接加密入库（日志自动脱敏）")
                             : tr("默认生成待审批凭据提案，确认后再入库")}
                         </span>
+                        {autoSaveVault && !detail.runtime_hints?.uses_vault_save && (
+                          <span className="text-[10px] text-amber">
+                            {tr("当前脚本未调用 jinghong_runtime.save_credential()，开启后不会自动入库")}
+                          </span>
+                        )}
                       </div>
 
                       {/* Scoped Vault Read Authorization */}
@@ -2486,6 +2531,21 @@ export function SourcesView() {
                     </div>
                   )}
                 </div>
+              ) : activeTab === "batch" ? (
+                <Suspense fallback={<div className="jh-surface grid place-items-center rounded-[11px] px-4 py-12 text-[11px] text-tx3">{tr("正在加载视图…")}</div>}>
+                  <SourceBatchPanel source={detail} baseParams={paramValues} />
+                </Suspense>
+              ) : activeTab === "cron" ? (
+                <Suspense fallback={<div className="jh-surface grid place-items-center rounded-[11px] px-4 py-12 text-[11px] text-tx3">{tr("正在加载视图…")}</div>}>
+                  <SourceCronEditor
+                    source={detail}
+                    params={paramValues}
+                    onUpdated={() => {
+                      void loadList();
+                      if (detail?.id) void loadDetail(detail.id);
+                    }}
+                  />
+                </Suspense>
               ) : (
                 /* Source Code Preview Tab */
                 <div className="flex min-w-0 flex-col gap-2">

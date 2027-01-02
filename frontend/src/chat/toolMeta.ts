@@ -41,6 +41,7 @@ const META: Record<string, ToolMeta> = {
   vault_search: { glyph: "⌕", get label() { return tr("检索保险库"); } },
   document_search: { glyph: "⌕", get label() { return tr("检索文档库"); } },
   source_search: { glyph: "⌕", get label() { return tr("检索源码库"); } },
+  source_reference: { glyph: "⟨/⟩", get label() { return tr("读取源码库"); } },
   document_reference: { glyph: "▤", get label() { return tr("引用归档文档"); } },
   vault_reference: { glyph: "⛁", get label() { return tr("引用保险库密钥"); } },
   vault_totp_code: { glyph: "⛁", get label() { return tr("获取 2FA 动态码"); } },
@@ -265,6 +266,9 @@ export function describeTool(name: string, rawArgs: unknown): string {
       break;
     case "document_reference":
       target = str(a.doc_id);
+      break;
+    case "source_reference":
+      target = str(a.source_id);
       break;
     case "vault_reference":
     case "vault_totp_code":
