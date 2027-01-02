@@ -34,6 +34,19 @@ function chromeOsShort(os: string | undefined) {
   return "";
 }
 
+function humanizeLabel(hz: string | undefined) {
+  if (hz === "off") return t("关闭（高速直达）", "Off (fast direct)");
+  if (hz === "strict") return t("严格（强风控慢速）", "Strict (slower, high jitter)");
+  return t("均衡（默认推荐）", "Balanced (default)");
+}
+
+function humanizeShort(hz: string | undefined) {
+  if (hz === "off") return t("拟人:关", "Hz:Off");
+  if (hz === "strict") return t("拟人:严", "Hz:Strict");
+  if (hz === "balanced") return t("拟人:均", "Hz:Bal");
+  return "";
+}
+
 function Configure({ composerKey, close }: { composerKey: string; close: () => void }) {
   const [draft, setDraft] = useState<TaskOptions>(() => {
     const saved = useTaskOptions.getState().byKey[composerKey];
@@ -43,6 +56,7 @@ function Configure({ composerKey, close }: { composerKey: string; close: () => v
   const [chromeInstalled, setChromeInstalled] = useState<boolean | null>(null);
   const [defaultEngine, setDefaultEngine] = useState<"chrome" | "firefox">("firefox");
   const [defaultChromeOs, setDefaultChromeOs] = useState<"windows" | "linux" | "macos">("windows");
+  const [defaultHumanize, setDefaultHumanize] = useState<"off" | "balanced" | "strict">("balanced");
   const [failed, setFailed] = useState(false);
   const [invalid, setInvalid] = useState(false);
   const update = (patch: Partial<TaskOptions>) => setDraft((prev) => ({ ...prev, ...patch }));
@@ -55,6 +69,9 @@ function Configure({ composerKey, close }: { composerKey: string; close: () => v
       setDefaultEngine(s.default_browser_engine === "chrome" ? "chrome" : "firefox");
       if (s.default_chrome_os === "windows" || s.default_chrome_os === "linux" || s.default_chrome_os === "macos") {
         setDefaultChromeOs(s.default_chrome_os);
+      }
+      if (s.humanize_default === "off" || s.humanize_default === "balanced" || s.humanize_default === "strict") {
+        setDefaultHumanize(s.humanize_default);
       }
     }).catch(() => {});
     void get<{ runtimes?: { chrome_installed?: boolean } }>("/api/system/status", controller.signal)
@@ -163,6 +180,18 @@ function Configure({ composerKey, close }: { composerKey: string; close: () => v
             onChange={(val) => update({ chrome_os: val as TaskOptions["chrome_os"] })} />
         </div>
       )}
+      <div className="space-y-1">
+        <span>{t("浏览器拟人化输入", "Browser input humanization")}</span>
+        <Select className="w-full" ariaLabel={t("浏览器拟人化输入", "Browser input humanization")}
+          value={draft.humanize || ""}
+          options={[
+            { value: "", label: t("跟随系统默认（当前：" + humanizeLabel(defaultHumanize) + "）", "Follow default (" + humanizeLabel(defaultHumanize) + ")") },
+            { value: "balanced", label: t("均衡（贝塞尔轨迹 + 随机击键，默认推荐）", "Balanced (Bezier paths + varied typing, recommended)") },
+            { value: "strict", label: t("严格（更慢停顿与抖动，适合高风控站点）", "Strict (slower dwell & jitter for strict sites)") },
+            { value: "off", label: t("关闭（极速直达，无轨迹模拟）", "Off (fast direct input)") },
+          ]}
+          onChange={(val) => update({ humanize: val as TaskOptions["humanize"] })} />
+      </div>
       <div className="space-y-2 rounded-lg border border-line bg-panel2/50 p-3">
         <div className="grid grid-cols-3 gap-1 rounded-lg border border-line bg-bg p-1">
           {(["readonly", "standard", "custom"] as const).map((policy) => <button key={policy} type="button" aria-pressed={draft.policy === policy}
@@ -193,18 +222,19 @@ export function TaskControls({ composerKey, runId, disabled }: { composerKey:str
   const [open, setOpen] = useState(false);
   const options = useTaskOptions((state) => state.byKey[composerKey]);
   const mountedSkills = getNormalizedSkills(options);
-  const active = options && (options.policy === "readonly" || options.policy === "custom" || mountedSkills.length > 0 || options.rules?.length || options.max_steps || options.max_tokens || options.max_cost_usd || options.browser_engine || options.chrome_os);
+  const active = options && (options.policy === "readonly" || options.policy === "custom" || mountedSkills.length > 0 || options.rules?.length || options.max_steps || options.max_tokens || options.max_cost_usd || options.browser_engine || options.chrome_os || options.humanize);
   const engineTag = options?.browser_engine
     ? (options.browser_engine === "chrome"
       ? ("Chrome" + (options.chrome_os ? "·" + chromeOsShort(options.chrome_os) : ""))
       : "Firefox")
     : (options?.chrome_os ? "Chrome·" + chromeOsShort(options.chrome_os) : "");
+  const hzTag = humanizeShort(options?.humanize);
   const skillTag = mountedSkills.length === 0
     ? ""
     : mountedSkills.length === 1
       ? (mountedSkills[0].name ? `$${mountedSkills[0].name}` : t("技能", "Skill"))
       : `${mountedSkills[0].name ? `$${mountedSkills[0].name}` : t("技能", "Skill")} +${mountedSkills.length - 1}`;
-  const activeTags = [skillTag, engineTag, policyLabel(options?.policy)].filter(Boolean).join(" · ");
+  const activeTags = [skillTag, engineTag, hzTag, policyLabel(options?.policy)].filter(Boolean).join(" · ");
   return <>
     <button type="button" disabled={disabled} aria-label={t("任务设置", "Task settings")} title={t("任务设置", "Task settings") + " · " + activeTags} onClick={() => setOpen(true)}
       className={"inline-flex h-[26px] items-center gap-1 rounded-md px-1.5 text-[10.5px] hover:bg-panel2 hover:text-accent " + (active ? "bg-accent/10 text-accent" : "text-tx3")}>

@@ -751,3 +751,55 @@ def test_sandbox_captcha_request_models_reject_unknown_humanize() -> None:
         assert model(humanize="").humanize == ""
         with pytest.raises(ValidationError):
             model(humanize="turbo")
+
+
+def test_fingerprint_humanize_accepts_bool_and_level_strings_without_validation_conflict() -> None:
+    from sandbox.camoucat_driver import normalize_browser_launch_overrides
+
+    for raw_val, expected in (
+        (True, True),
+        (False, False),
+        ("off", "off"),
+        ("BALANCED", "balanced"),
+        ("Strict", "strict"),
+    ):
+        res = normalize_browser_launch_overrides(fingerprint={"humanize": raw_val})
+        assert res["fingerprint"]["humanize"] == expected
+
+    for bad_val in ("turbo", 2, ["balanced"]):
+        with pytest.raises(ValueError, match="fingerprint.humanize"):
+            normalize_browser_launch_overrides(fingerprint={"humanize": bad_val})
+
+
+def test_host_settings_and_task_policy_humanize_roundtrip(tmp_path) -> None:
+    from types import SimpleNamespace
+
+    from host.state_db import HostStateStore
+    from host.task_policy import TaskOptions, policy_context, resolve_options
+
+    store = HostStateStore(tmp_path / "data")
+    assert store.get_settings()["humanize_default"] == ""
+
+    store.update_settings({"humanize_default": "strict"})
+    assert store.get_settings()["humanize_default"] == "strict"
+
+    store.update_settings({"humanize_default": ""})
+    assert store.get_settings()["humanize_default"] == ""
+
+    with pytest.raises(ValueError, match="humanize_default"):
+        store.update_settings({"humanize_default": "turbo"})
+
+    resolved, _ = resolve_options(store, TaskOptions(humanize="strict"), {}, [])
+    assert resolved["humanize"] == "strict"
+
+    # Subsequent turn without explicit override inherits previous humanize setting
+    inherited, _ = resolve_options(store, TaskOptions(), resolved, [])
+    assert inherited["humanize"] == "strict"
+
+    fake_run = SimpleNamespace(
+        policy="standard",
+        skill_context="",
+        validation_rules=[],
+        usage_totals={"task_policy": {"humanize": "strict"}},
+    )
+    assert "strict" in policy_context(fake_run)

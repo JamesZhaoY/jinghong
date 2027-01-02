@@ -237,6 +237,7 @@ def build_auth_system_router(ctx: AppContext) -> APIRouter:
                 "chrome_update_available": bool(chrome_st.get("update_available")),
                 "default_browser_engine": str(local_st["settings"].get("default_browser_engine") or "firefox"),
                 "default_chrome_os": str(local_st["settings"].get("default_chrome_os") or "windows"),
+                "humanize_default": str(local_st["settings"].get("humanize_default") or "balanced"),
                 "rea_installed": bool(rea_st.get("installed")),
                 "rea_update_available": bool(rea_st.get("update_available")),
                 "ready_count": (

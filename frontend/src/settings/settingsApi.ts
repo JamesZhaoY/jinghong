@@ -235,6 +235,7 @@ export interface SystemSettings {
   block_heavy_media_default?: boolean;
   default_browser_engine?: "chrome" | "firefox";
   default_chrome_os?: "windows" | "linux" | "macos";
+  humanize_default?: "off" | "balanced" | "strict" | "";
   proxy_direct_downloads?: boolean;
   proxy_direct_static_cdns?: boolean;
   proxy_direct_domains?: string[];

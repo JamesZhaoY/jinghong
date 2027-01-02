@@ -1755,13 +1755,20 @@ def _validate_fingerprint_options(raw: Any) -> dict[str, Any]:
         "disable_coop",
         "canvas_noise",
         "enable_cache",
-        "humanize",
         "fingerprint_preset",
     ):
         if bkey in raw and raw[bkey] is not None:
             if not isinstance(raw[bkey], bool):
                 raise ValueError(f"fingerprint.{bkey} 必须是布尔值")
             cleaned[bkey] = raw[bkey]
+    if "humanize" in raw and raw["humanize"] is not None:
+        raw_hz = raw["humanize"]
+        if isinstance(raw_hz, bool):
+            cleaned["humanize"] = raw_hz
+        elif isinstance(raw_hz, str) and raw_hz.strip().lower() in ("off", "balanced", "strict"):
+            cleaned["humanize"] = raw_hz.strip().lower()
+        else:
+            raise ValueError("fingerprint.humanize 必须是布尔值或 off / balanced / strict")
     if "proxy_dns" in raw and raw["proxy_dns"] is not None:
         pd = str(raw["proxy_dns"]).strip().lower()
         if pd not in {"exit", "doh"}:
@@ -3046,6 +3053,7 @@ class CamoucatManager:
             "run_id": self.run_id,
             "browser_id": self.browser_id,
             "engine": _BROWSER_ENGINE,
+            "humanize": int(getattr(self, "_humanize_level", 1)),
             "running": running,
             "instance_id": str(getattr(self, "instance_id", "") or ""),
             "lifecycle_state": lifecycle_state,
@@ -3111,13 +3119,17 @@ class CamoucatManager:
         humanize: Any = None,
         _reuse_any_running: bool = False,
     ) -> dict[str, Any]:
-        self._humanize_level = normalize_humanize_level(humanize, default=self._humanize_level)
         overrides = normalize_browser_launch_overrides(
             firefox_user_prefs=firefox_user_prefs,
             camou_config=camou_config,
             fingerprint=fingerprint,
         )
         fp = overrides["fingerprint"]
+        eff_humanize = humanize if humanize is not None else fp.get("humanize")
+        if isinstance(eff_humanize, bool):
+            self._humanize_level = 1 if eff_humanize else 0
+        else:
+            self._humanize_level = normalize_humanize_level(eff_humanize, default=self._humanize_level)
         async with self._lock:
             self.touch()
             self._sync_tabs()
@@ -3156,6 +3168,13 @@ class CamoucatManager:
                         self.run_id = normalize_session_id(task_id)
                     if browser_id:
                         self.browser_id = normalize_browser_subdir(browser_id) or "default"
+                    if isinstance(self._current_config, dict):
+                        self._current_config["humanize"] = self._humanize_level
+                    if self._humanize_level and self._page is not None and not self._page.is_closed():
+                        try:
+                            await self._install_pointer_tracker(self._page)
+                        except Exception:
+                            pass
                     await asyncio.to_thread(_snap_browser_window_to_display, self.display.display_str)
                     tabs = await self._collect_tab_summaries()
                     st = self.status()
@@ -3314,11 +3333,14 @@ class CamoucatManager:
             if overrides["camou_config"]:
                 camou_cfg.update(overrides["camou_config"])
 
-            humanize_opt = fp.get("humanize", True)
+            # Disable Camoucat's built-in `myuri` Playwright wrapper unconditionally:
+            # `sandbox/human_input.py` is the single unified input-humanization layer across
+            # Chrome & Camoucat, preventing double-humanization when balanced/strict and ensuring
+            # `humanize="off"` executes direct, zero-overhead input without hidden cursor trails.
             launch_kwargs: dict[str, Any] = {
                 "os": target_os,
                 "headless": False,
-                "humanize": {"seed": profile_seed} if humanize_opt is True else False,
+                "humanize": False,
                 "window": (win_w, win_h),
                 "firefox_user_prefs": ff_prefs,
                 "locale": locale,

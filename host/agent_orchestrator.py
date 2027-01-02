@@ -3232,6 +3232,7 @@ class AgentOrchestrator(BrowserPreviewMixin, CaptchaMixin, SubagentMixin, Watchd
                 "permissions": run.permissions,
                 "browser_engine": options.get("browser_engine") or "",
                 "chrome_os": options.get("chrome_os") or "",
+                "humanize": options.get("humanize") or "",
             }
             has_unfinished_plan = bool(
                 isinstance(run.workflow_plan, dict)
@@ -4526,6 +4527,7 @@ class AgentOrchestrator(BrowserPreviewMixin, CaptchaMixin, SubagentMixin, Watchd
                     "permissions": list(src_tp.get("permissions") or []),
                     "browser_engine": str(src_tp.get("browser_engine") or ""),
                     "chrome_os": str(src_tp.get("chrome_os") or ""),
+                    "humanize": str(src_tp.get("humanize") or ""),
                 }
             if isinstance(snap_usage.get("budget_limits"), dict):
                 fork_usage["budget_limits"] = copy.deepcopy(snap_usage["budget_limits"])
@@ -7945,6 +7947,10 @@ class AgentOrchestrator(BrowserPreviewMixin, CaptchaMixin, SubagentMixin, Watchd
             if merged_fp:
                 start_body["fingerprint"] = merged_fp
             humanize_val = args.get("humanize")
+            if humanize_val is None:
+                task_pol_hz = str(((getattr(run, "usage_totals", {}) or {}).get("task_policy") or {}).get("humanize") or "").strip().lower()
+                if task_pol_hz in ("off", "balanced", "strict"):
+                    humanize_val = task_pol_hz
             if humanize_val is None:
                 merged_humanize = merged_fp.get("humanize") if isinstance(merged_fp, dict) else None
                 if isinstance(merged_humanize, str) and merged_humanize.strip().lower() in ("off", "balanced", "strict"):

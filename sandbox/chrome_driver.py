@@ -1443,7 +1443,6 @@ class ChromeManager(CamoucatManager):
         humanize: Any = None,
         _reuse_any_running: bool = False,
     ) -> dict[str, Any]:
-        self._humanize_level = normalize_humanize_level(humanize, default=self._humanize_level)
         clean_camou = dict(camou_config or {})
         ua_only_camou = (
             {"navigator.userAgent": str(clean_camou["navigator.userAgent"]).strip()}
@@ -1456,6 +1455,11 @@ class ChromeManager(CamoucatManager):
             fingerprint=fingerprint,
         )
         fp = overrides["fingerprint"]
+        eff_humanize = humanize if humanize is not None else fp.get("humanize")
+        if isinstance(eff_humanize, bool):
+            self._humanize_level = 1 if eff_humanize else 0
+        else:
+            self._humanize_level = normalize_humanize_level(eff_humanize, default=self._humanize_level)
         async with self._lock:
             self.touch()
             geo = geo_profile or {}
@@ -1474,7 +1478,12 @@ class ChromeManager(CamoucatManager):
                 )
                 os_compatible = (not want_os) or (want_os == str(cur_cfg.get("os") or ""))
                 chromeless_compatible = chromeless is None or bool(chromeless) == bool(cur_cfg.get("chromeless", True))
-                humanize_compatible = humanize is None or normalize_humanize_level(humanize) == int(
+                want_hz_level = (
+                    (1 if eff_humanize else 0)
+                    if isinstance(eff_humanize, bool)
+                    else (normalize_humanize_level(eff_humanize) if eff_humanize is not None else None)
+                )
+                humanize_compatible = want_hz_level is None or want_hz_level == int(
                     cur_cfg.get("humanize", 1)
                 )
                 cur_locale = str(cur_cfg.get("locale") or "").strip()

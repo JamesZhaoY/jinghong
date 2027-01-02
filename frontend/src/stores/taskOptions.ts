@@ -22,6 +22,7 @@ export interface TaskOptions {
   inherited?: boolean;
   browser_engine?: "chrome" | "firefox" | "";
   chrome_os?: "windows" | "linux" | "macos" | "";
+  humanize?: "off" | "balanced" | "strict" | "";
   policy?: "standard" | "readonly" | "custom";
   permissions?: string[];
   project_id?: string;

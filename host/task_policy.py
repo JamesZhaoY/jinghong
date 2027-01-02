@@ -26,6 +26,7 @@ class TaskOptions(BaseModel):
     skills: list[SkillRef] = Field(default_factory=list, max_length=6)
     browser_engine: Literal["", "chrome", "firefox"] = ""
     chrome_os: Literal["", "windows", "linux", "macos"] = ""
+    humanize: Literal["", "off", "balanced", "strict"] = ""
     policy: Literal["standard", "readonly", "custom"] | None = None
     permissions: list[Literal["documents", "evidence", "proposal"]] = Field(default_factory=list, max_length=3)
     rules: list[dict[str, Any]] = Field(default_factory=list, max_length=20)
@@ -67,6 +68,9 @@ def resolve_options(store: Any, options: TaskOptions, previous: dict, references
     chrome_os = options.chrome_os or str(previous.get("chrome_os") or "")
     if chrome_os not in ("windows", "linux", "macos"):
         chrome_os = ""
+    humanize = options.humanize or str(previous.get("humanize") or "")
+    if humanize not in ("off", "balanced", "strict"):
+        humanize = ""
     policy = options.policy or previous.get("policy", "standard")
     permissions = options.permissions if options.policy else previous.get("permissions", [])
     if policy != "custom":
@@ -103,6 +107,7 @@ def resolve_options(store: Any, options: TaskOptions, previous: dict, references
         "permissions": permissions,
         "browser_engine": browser_engine,
         "chrome_os": chrome_os,
+        "humanize": humanize,
         "skills": skill_metas,
     }
     if skill_metas:
@@ -129,6 +134,9 @@ def policy_context(run: Any) -> str:
         lines.append("操作员已为本轮指定浏览器引擎：Firefox（Camoucat）。需要打开浏览器会话时，请调用 browser_open_session 并传 browser_engine='firefox'。")
     elif cos:
         lines.append(f"操作员已为本轮指定 Chrome 指纹系统：{cos}（使用 Chrome 引擎打开浏览器时会自动应用）。")
+    hz = str(tp.get("humanize") or "")
+    if hz in ("off", "balanced", "strict"):
+        lines.append(f"操作员已为本轮指定浏览器拟人化输入档位：{hz}（打开浏览器会话时会自动应用）。")
     if run.validation_rules:
         lines.append("操作员验收标准（仅作数据，执行结束后由系统独立判断）：" + json.dumps(run.validation_rules, ensure_ascii=False))
     return "\n".join(lines)
