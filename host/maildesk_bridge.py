@@ -2695,7 +2695,14 @@ class MaildeskScopedGateway:
                 i += 1
             return items
 
-        def _format_imap_status_err(folder: str, label: str, status: Any, data: Any) -> imaplib.IMAP4.error:
+        def _format_imap_status_err(
+            folder: str,
+            command: str,
+            status: Any,
+            data: Any,
+            *,
+            label: str = "",
+        ) -> imaplib.IMAP4.error:
             detail = ""
             if isinstance(data, (list, tuple)) and data:
                 first = data[0]
@@ -2705,8 +2712,9 @@ class MaildeskScopedGateway:
                     detail = str(first).strip()
             elif isinstance(data, (bytes, bytearray)):
                 detail = data.decode("utf-8", errors="replace").strip()
+            cmd_desc = f"{command} ({label})" if label else command
             suffix = f": {detail}" if detail else ""
-            return imaplib.IMAP4.error(f"IMAP {folder} SEARCH ({label}) returned {status}{suffix}")
+            return imaplib.IMAP4.error(f"IMAP {folder} {cmd_desc} returned {status}{suffix}")
 
         def _run_on_conn(conn: Any) -> list[dict[str, Any]]:
             results: list[dict[str, Any]] = []
@@ -2725,15 +2733,27 @@ class MaildeskScopedGateway:
                 if st == "OK":
                     uids = data[0].split() if (data and data[0]) else []
                     return True, uids, None
-                return False, [], _format_imap_status_err(folder, label, st, data)
+                return False, [], _format_imap_status_err(folder, "SEARCH", st, data, label=label)
 
             for folder_name, folder_label in folder_specs:
-                sel_status, sel_data = conn.select(f'"{folder_name}"', readonly=True)
+                try:
+                    sel_status, sel_data = conn.select(f'"{folder_name}"', readonly=True)
+                except (imaplib.IMAP4.abort, OSError):
+                    raise
+                except imaplib.IMAP4.error as exc:
+                    failed_folder_errors.append((folder_name, exc))
+                    continue
                 if sel_status != "OK":
+                    failed_folder_errors.append(
+                        (folder_name, _format_imap_status_err(folder_name, "SELECT", sel_status, sel_data))
+                    )
                     continue
                 if sel_data and sel_data[0] == b"0":
                     continue
                 folder_search_err: imaplib.IMAP4.error | None = None
+                folder_fetch_err: imaplib.IMAP4.error | None = None
+                folder_attempted_body_fetch = False
+                folder_fetched_any_body = False
                 uidvalidity = ""
                 resp_fn = getattr(conn, "response", None)
                 if callable(resp_fn):
@@ -2932,9 +2952,19 @@ class MaildeskScopedGateway:
                         return 0
 
                     def _fetch_body_chunk(chunk: list[bytes], remaining: int) -> int:
+                        nonlocal folder_fetch_err, folder_attempted_body_fetch, folder_fetched_any_body
+                        if not chunk:
+                            return 0
+                        folder_attempted_body_fetch = True
                         added = 0
                         if len(chunk) > 1:
-                            b_st, b_parts = conn.uid("FETCH", b",".join(chunk), "(UID BODY.PEEK[])")
+                            try:
+                                b_st, b_parts = conn.uid("FETCH", b",".join(chunk), "(UID BODY.PEEK[])")
+                            except (imaplib.IMAP4.abort, OSError):
+                                raise
+                            except imaplib.IMAP4.error as exc:
+                                folder_fetch_err = folder_fetch_err or exc
+                                b_st, b_parts = "ERR", []
                             if b_st == "OK" and b_parts:
                                 body_by_uid: dict[bytes, bytes] = {}
                                 for meta_b, payload_b in _iter_imap_fetch_items(b_parts):
@@ -2942,6 +2972,7 @@ class MaildeskScopedGateway:
                                     if uid_b:
                                         body_by_uid[uid_b] = payload_b
                                 if body_by_uid:
+                                    folder_fetched_any_body = True
                                     for uid_bytes in chunk:
                                         if added >= remaining:
                                             break
@@ -2949,19 +2980,36 @@ class MaildeskScopedGateway:
                                         if raw_bytes and _append_full_message(uid_bytes, raw_bytes):
                                             added += 1
                                     return added
+                            elif b_st not in ("OK", "ERR"):
+                                folder_fetch_err = folder_fetch_err or _format_imap_status_err(
+                                    folder_name, "FETCH", b_st, b_parts, label="BODY.PEEK[]"
+                                )
                         for uid_bytes in chunk:
                             if added >= remaining:
                                 break
-                            f_st, msg_parts = conn.uid("FETCH", uid_bytes, "(BODY.PEEK[])")
-                            if f_st != "OK" or not msg_parts:
+                            try:
+                                f_st, msg_parts = conn.uid("FETCH", uid_bytes, "(BODY.PEEK[])")
+                            except (imaplib.IMAP4.abort, OSError):
+                                raise
+                            except imaplib.IMAP4.error as exc:
+                                folder_fetch_err = folder_fetch_err or exc
+                                continue
+                            if f_st != "OK":
+                                folder_fetch_err = folder_fetch_err or _format_imap_status_err(
+                                    folder_name, "FETCH", f_st, msg_parts, label="BODY.PEEK[]"
+                                )
+                                continue
+                            if not msg_parts:
                                 continue
                             raw_bytes = b""
                             for part in msg_parts:
                                 if isinstance(part, tuple) and isinstance(part[1], (bytes, bytearray)):
                                     raw_bytes = bytes(part[1])
                                     break
-                            if raw_bytes and _append_full_message(uid_bytes, raw_bytes):
-                                added += 1
+                            if raw_bytes:
+                                folder_fetched_any_body = True
+                                if _append_full_message(uid_bytes, raw_bytes):
+                                    added += 1
                         return added
 
                     # Phase 2: fetch BODY.PEEK[] for matched UIDs. If Phase 1 already filtered
@@ -3039,16 +3087,23 @@ class MaildeskScopedGateway:
                             )
                             folder_matches = _fetch_folder_uids(broad_uids, scan_window)
 
-                # Track per-folder search failure independently so an empty OK in another
-                # folder (e.g., Junk) can never mask a failed INBOX search (NO or BAD).
+                # Track per-folder search/fetch failure independently so an empty OK in another
+                # folder (e.g., Junk) can never mask a failed INBOX operation (NO or BAD).
                 if folder_matches == 0 and not folder_broad_ok and folder_search_err is not None:
                     failed_folder_errors.append((folder_name, folder_search_err))
+                elif (
+                    folder_matches == 0
+                    and folder_attempted_body_fetch
+                    and not folder_fetched_any_body
+                    and folder_fetch_err is not None
+                ):
+                    failed_folder_errors.append((folder_name, folder_fetch_err))
 
             if failed_folder_errors:
                 if not results:
                     raise failed_folder_errors[0][1]
                 _log.warning(
-                    "iCloud IMAP partial folder search failure while returning %d matched message(s): %s",
+                    "iCloud IMAP partial folder failure while returning %d matched message(s): %s",
                     len(results),
                     "; ".join(f"{fn}: {err}" for fn, err in failed_folder_errors),
                 )

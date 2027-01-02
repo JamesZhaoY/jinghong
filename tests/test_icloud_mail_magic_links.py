@@ -1978,5 +1978,222 @@ def test_imap_fetch_protocol_no_on_all_searches_raises_and_retries_pool(
         res_partial = asyncio.run(gw.fetch_messages(alias, top=5))
     assert [m["id"] for m in res_partial] == ["Junk:7002"]
     assert res_partial[0]["primary_code"] == "665544"
-    assert any("partial folder search failure" in rec.message and "INBOX" in rec.message for rec in caplog.records)
+    assert any("partial folder failure" in rec.message and "INBOX" in rec.message for rec in caplog.records)
+
+
+def test_imap_fetch_select_and_body_fetch_no_bad_errors(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+):
+    """P1: SELECT NO/BAD and total BODY.PEEK[] FETCH NO must be treated as folder-level errors,
+    never masked into active+empty, retry pooled connections, and preserve partial-folder hits."""
+    import imaplib
+    import logging
+
+    from host.maildesk_bridge import _ImapConnPool
+
+    alias = "14_select_no@icloud.com"
+    master = "master@icloud.com"
+    raw_inbox = (
+        f"From: auth@example.com\r\n"
+        f"To: {alias}\r\n"
+        f"Subject: Select OK OTP\r\n"
+        f"Date: Thu, 17 Dec 2026 03:00:00 +0000\r\n"
+        f"Message-ID: <sel-8001@example.com>\r\n"
+        f"Content-Type: text/plain; charset=utf-8\r\n\r\n"
+        f"Code 135790\r\n"
+    ).encode("utf-8")
+    raw_junk = (
+        f"From: auth@example.com\r\n"
+        f"To: {alias}\r\n"
+        f"Subject: Junk Survives Select NO\r\n"
+        f"Date: Thu, 17 Dec 2026 03:05:00 +0000\r\n"
+        f"Message-ID: <sel-8002@example.com>\r\n"
+        f"Content-Type: text/plain; charset=utf-8\r\n\r\n"
+        f"Code 246801\r\n"
+    ).encode("utf-8")
+    state: dict[str, Any] = {
+        "inbox_select": "no",
+        "junk_select": "empty_ok",
+        "inbox_body_no": False,
+        "dials": 0,
+        "logouts": 0,
+    }
+
+    class FakeSelectFailIMAP:
+        def __init__(self, host: str, port: int, timeout: int = 20) -> None:
+            state["dials"] += 1
+            self.folder = ""
+
+        def login(self, user: str, pwd: str) -> tuple[str, list[bytes]]:
+            return "OK", [b"ok"]
+
+        def noop(self) -> tuple[str, list[bytes]]:
+            return "OK", [b"noop"]
+
+        def select(self, mailbox: str, readonly: bool = True) -> tuple[str, list[bytes]]:
+            self.folder = mailbox.strip('"')
+            if self.folder == "INBOX":
+                mode = state["inbox_select"]
+                if mode == "no":
+                    return "NO", [b"[UNAVAILABLE] mailbox denied"]
+                if mode == "no_once":
+                    state["inbox_select"] = "ok"
+                    return "NO", [b"[UNAVAILABLE] temp mailbox denied"]
+                if mode == "bad":
+                    raise imaplib.IMAP4.error("SELECT failed: BAD")
+                if mode == "abort_once":
+                    state["inbox_select"] = "ok"
+                    raise imaplib.IMAP4.abort("socket EOF during select")
+                return "OK", [b"1"]
+            if self.folder == "Junk":
+                jmode = state["junk_select"]
+                if jmode == "bad":
+                    raise imaplib.IMAP4.error("SELECT failed: BAD")
+                if jmode == "empty_ok":
+                    return "OK", [b"0"]
+                return "OK", [b"1"]
+            return "OK", [b"0"]
+
+        def uid(self, cmd: str, *args: Any) -> tuple[str, list[Any]]:
+            if cmd == "SEARCH":
+                if self.folder == "INBOX":
+                    if "TO" in args or any(isinstance(a, str) and a.startswith("(SINCE ") for a in args):
+                        return "OK", [b"8001"]
+                    return "OK", [b""]
+                if self.folder == "Junk" and state["junk_select"] == "match":
+                    return "OK", [b"8002"]
+                return "OK", [b""]
+            if cmd == "FETCH":
+                spec = args[0]
+                item = str(args[1])
+                if "HEADER.FIELDS" in item:
+                    return "NO", []
+                if spec == b"8001":
+                    if state["inbox_body_no"]:
+                        return "NO", [b"[UNAVAILABLE] fetch denied"]
+                    return "OK", [(b"1 (UID 8001 BODY[] {100})", raw_inbox)]
+                if spec == b"8002":
+                    return "OK", [(b"1 (UID 8002 BODY[] {100})", raw_junk)]
+            return "NO", []
+
+        def logout(self) -> tuple[str, list[bytes]]:
+            state["logouts"] += 1
+            return "BYE", []
+
+    monkeypatch.setattr(imaplib, "IMAP4_SSL", FakeSelectFailIMAP)
+
+    store = HostStateStore(data_dir=tmp_path)
+    gw = MaildeskScopedGateway(store)
+    store.upsert_mailbox_credentials(
+        [
+            (
+                alias,
+                {
+                    "kind": "icloud_imap",
+                    "master_email": master,
+                    "app_password": "app-password",
+                    "imap_host": "imap.mail.me.com",
+                    "imap_port": 993,
+                },
+            )
+        ]
+    )
+    with store._connect() as conn:
+        conn.execute(
+            """
+            INSERT INTO mail_accounts (email, source, kind, master_email, label, status, has_token, synced_at)
+            VALUES (?, 'icloud', 'icloud_imap', ?, 'imap', 'ready', 1, ?)
+            """,
+            (alias, master, time.time()),
+        )
+
+    # 1. INBOX SELECT returns NO + Junk empty OK -> MUST fail with error status & detail (not active/[])
+    with pytest.raises(RuntimeError, match=r"IMAP INBOX SELECT returned NO: \[UNAVAILABLE\] mailbox denied"):
+        asyncio.run(gw.fetch_messages(alias, top=5))
+    with store._connect() as conn:
+        row = conn.execute("SELECT status, last_error FROM mail_accounts WHERE email = ?", (alias,)).fetchone()
+    assert row[0] == "error"
+    assert "SELECT returned NO" in row[1]
+
+    # 2. Both INBOX and Junk SELECT raise BAD -> MUST fail and mark error
+    state["inbox_select"] = "bad"
+    state["junk_select"] = "bad"
+    with pytest.raises(RuntimeError, match="SELECT failed: BAD"):
+        asyncio.run(gw.fetch_messages(alias, top=5))
+    with store._connect() as conn:
+        row2 = conn.execute("SELECT status, last_error FROM mail_accounts WHERE email = ?", (alias,)).fetchone()
+    assert row2[0] == "error"
+    assert "SELECT failed: BAD" in row2[1]
+
+    # 3. INBOX SELECT returns NO while Junk returns a real match -> preserve Junk mail and log warning
+    state["inbox_select"] = "no"
+    state["junk_select"] = "match"
+    caplog.clear()
+    with caplog.at_level(logging.WARNING, logger="host.maildesk_bridge"):
+        res_junk = asyncio.run(gw.fetch_messages(alias, top=5))
+    assert [m["id"] for m in res_junk] == ["Junk:8002"]
+    assert res_junk[0]["primary_code"] == "246801"
+    assert any(
+        "partial folder failure" in rec.message and "INBOX" in rec.message and "SELECT returned NO" in rec.message
+        for rec in caplog.records
+    )
+
+    # 4. Pooled connection retries on both SELECT NO and SELECT abort
+    state["dials"] = 0
+    state["logouts"] = 0
+    state["inbox_select"] = "ok"
+    state["junk_select"] = "empty_ok"
+    pool = _ImapConnPool(max_idle_per_key=2, idle_ttl_sec=60.0, probe_after_sec=15.0, factory=FakeSelectFailIMAP)
+    r_warm = MaildeskScopedGateway._imap_fetch_sync(
+        target_email=alias,
+        master_email=master,
+        app_password="app-password",
+        imap_host="imap.mail.me.com",
+        imap_port=993,
+        top=5,
+        include_sanitized_body=True,
+        imap_pool=pool,
+    )
+    assert [m["id"] for m in r_warm] == ["INBOX:8001"]
+    assert state["dials"] == 1
+
+    state["inbox_select"] = "no_once"
+    r_retry_no = MaildeskScopedGateway._imap_fetch_sync(
+        target_email=alias,
+        master_email=master,
+        app_password="app-password",
+        imap_host="imap.mail.me.com",
+        imap_port=993,
+        top=5,
+        include_sanitized_body=True,
+        imap_pool=pool,
+    )
+    assert [m["id"] for m in r_retry_no] == ["INBOX:8001"]
+    assert state["dials"] == 2 and state["logouts"] == 1
+
+    state["inbox_select"] = "abort_once"
+    r_retry_abort = MaildeskScopedGateway._imap_fetch_sync(
+        target_email=alias,
+        master_email=master,
+        app_password="app-password",
+        imap_host="imap.mail.me.com",
+        imap_port=993,
+        top=5,
+        include_sanitized_body=True,
+        imap_pool=pool,
+    )
+    assert [m["id"] for m in r_retry_abort] == ["INBOX:8001"]
+    assert state["dials"] == 3 and state["logouts"] == 2
+    pool.close_all()
+
+    # 5. All BODY.PEEK[] fetches returning NO must fail & mark error rather than returning empty active
+    state["inbox_select"] = "ok"
+    state["junk_select"] = "empty_ok"
+    state["inbox_body_no"] = True
+    with pytest.raises(RuntimeError, match=r"IMAP INBOX FETCH \(BODY\.PEEK\[\]\) returned NO"):
+        asyncio.run(gw.fetch_messages(alias, top=5))
+    with store._connect() as conn:
+        row5 = conn.execute("SELECT status, last_error FROM mail_accounts WHERE email = ?", (alias,)).fetchone()
+    assert row5[0] == "error"
+    assert "FETCH (BODY.PEEK[]) returned NO" in row5[1]
 
