@@ -1,5 +1,5 @@
 import { tr } from "@/i18n";
-import { useLocaleKey } from "@/i18n/locale";
+import { bilingual, useLocaleKey } from "@/i18n/locale";
 import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useVirtualizer } from "@tanstack/react-virtual";
 import {
@@ -19,6 +19,7 @@ import {
   Globe,
   History,
   KeyRound,
+  Layers,
   Loader2,
   Mail,
   Pencil,
@@ -33,6 +34,10 @@ import {
   Upload,
 } from "lucide-react";
 import { ApiError, del, get, listOf, patch, post } from "@/lib/api";
+import { lazyRetry } from "@/lib/lazyRetry";
+
+const SourceBatchPanel = lazyRetry(() => import("./SourceBatchPanel").then((m) => ({ default: m.SourceBatchPanel })));
+const SourceCronEditor = lazyRetry(() => import("./SourceCronEditor").then((m) => ({ default: m.SourceCronEditor })));
 import { events } from "@/lib/ws";
 import { copyText, fmtDay, fmtDuration, fmtRelative } from "@/lib/format";
 import type {
@@ -489,7 +494,7 @@ export function SourcesView() {
   const [query, setQuery] = useState("");
   const [siteFilter, setSiteFilter] = useState("");
   const [scheduledOnly, setScheduledOnly] = useState(false);
-  const [activeTab, setActiveTab] = useState<"runner" | "code">("runner");
+  const [activeTab, setActiveTab] = useState<"runner" | "batch" | "cron" | "code">("runner");
 
   // Dynamic parameter & runtime controls
   const [paramValues, setParamValues] = useState<Record<string, string | boolean>>({});
@@ -1883,6 +1888,36 @@ export function SourcesView() {
                     <button
                       type="button"
                       role="tab"
+                      aria-selected={activeTab === "batch"}
+                      onClick={() => setActiveTab("batch")}
+                      className={cn(
+                        "inline-flex h-7 items-center gap-1.5 rounded-[7px] border px-2.5 text-[11px] font-medium transition-colors",
+                        activeTab === "batch"
+                          ? "border-[var(--jh-brand-line)] bg-[var(--jh-brand-soft)] text-[var(--jh-brand)]"
+                          : "border-transparent text-tx3 hover:bg-[var(--jh-hover)] hover:text-tx"
+                      )}
+                    >
+                      <Layers size={12} strokeWidth={1.7} />
+                      {bilingual("批量作业", "Batch Jobs")}
+                    </button>
+                    <button
+                      type="button"
+                      role="tab"
+                      aria-selected={activeTab === "cron"}
+                      onClick={() => setActiveTab("cron")}
+                      className={cn(
+                        "inline-flex h-7 items-center gap-1.5 rounded-[7px] border px-2.5 text-[11px] font-medium transition-colors",
+                        activeTab === "cron"
+                          ? "border-[var(--jh-brand-line)] bg-[var(--jh-brand-soft)] text-[var(--jh-brand)]"
+                          : "border-transparent text-tx3 hover:bg-[var(--jh-hover)] hover:text-tx"
+                      )}
+                    >
+                      <Clock size={12} strokeWidth={1.7} />
+                      {bilingual("Cron 定时", "Cron")}
+                    </button>
+                    <button
+                      type="button"
+                      role="tab"
                       aria-selected={activeTab === "code"}
                       onClick={() => setActiveTab("code")}
                       className={cn(
@@ -2486,6 +2521,21 @@ export function SourcesView() {
                     </div>
                   )}
                 </div>
+              ) : activeTab === "batch" ? (
+                <Suspense fallback={<div className="jh-surface grid place-items-center rounded-[11px] px-4 py-12 text-[11px] text-tx3">{tr("正在加载视图…")}</div>}>
+                  <SourceBatchPanel source={detail} baseParams={paramValues} />
+                </Suspense>
+              ) : activeTab === "cron" ? (
+                <Suspense fallback={<div className="jh-surface grid place-items-center rounded-[11px] px-4 py-12 text-[11px] text-tx3">{tr("正在加载视图…")}</div>}>
+                  <SourceCronEditor
+                    source={detail}
+                    params={paramValues}
+                    onUpdated={() => {
+                      void loadList();
+                      if (detail?.id) void loadDetail(detail.id);
+                    }}
+                  />
+                </Suspense>
               ) : (
                 /* Source Code Preview Tab */
                 <div className="flex min-w-0 flex-col gap-2">

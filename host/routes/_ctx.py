@@ -38,3 +38,4 @@ class AppContext:
     build_zip_archive_bytes: Callable[..., tuple[bytes, dict[str, Any]]]
     safe_archive_filename: Callable[..., str]
     resource_monitor: Any = None
+    source_batch: Any = None

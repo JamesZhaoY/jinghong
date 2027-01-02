@@ -1,5 +1,5 @@
 import { tr } from "@/i18n";
-import { useLocale } from "@/i18n/locale";
+import { bilingual, useLocale } from "@/i18n/locale";
 import { Suspense, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { motion } from "motion/react";
 import { useVirtualizer } from "@tanstack/react-virtual";
@@ -19,6 +19,7 @@ import {
   FileSearch,
   Gauge,
   GitBranch,
+  Globe,
   Layers,
   ListChecks,
   ListTree,
@@ -54,12 +55,14 @@ const EMPTY_USAGE = emptyUsage();
 
 const EvidencePanel = lazyRetry(() => import("./EvidencePanel").then((m) => ({ default: m.EvidencePanel })));
 const DiagnosticsPanel = lazyRetry(() => import("./DiagnosticsPanel").then((m) => ({ default: m.DiagnosticsPanel })));
+const NetworkInspectorPanel = lazyRetry(() => import("./NetworkInspectorPanel").then((m) => ({ default: m.NetworkInspectorPanel })));
 
-type Tab = "exec" | "plan" | "usage" | "evidence" | "diagnostics";
+type Tab = "exec" | "plan" | "usage" | "evidence" | "diagnostics" | "network";
 
 const TABS: Array<{ id: Tab; label: string; icon: typeof ListTree }> = [
   { id: "exec", get label() { return tr("执行"); }, icon: ListTree },
   { id: "plan", get label() { return tr("计划"); }, icon: GitBranch },
+  { id: "network", get label() { return bilingual("网络", "Network"); }, icon: Globe },
   { id: "evidence", get label() { return tr("证据"); }, icon: Search },
   { id: "diagnostics", get label() { return tr("诊断"); }, icon: Activity },
   { id: "usage", get label() { return tr("用量"); }, icon: Gauge },
@@ -689,6 +692,18 @@ export function ChatInspector({ sheet = false, docked = false }: { sheet?: boole
         </>
       )}
 
+      {tab === "network" && (
+        <Suspense fallback={<div className="grid flex-1 place-items-center text-[11px] text-tx3">{tr("正在加载视图…")}</div>}>
+          <NetworkInspectorPanel
+            key={`network-${runId}`}
+            runId={runId}
+            onSendToComposer={(prompt) => {
+              useDrafts.getState().setComposerText(runId || "new", prompt);
+              toast(bilingual("已将接口逆向提示词填入对话框", "Reverse prompt inserted into composer"));
+            }}
+          />
+        </Suspense>
+      )}
       {tab === "evidence" && (
         <Suspense fallback={<div className="grid flex-1 place-items-center text-[11px] text-tx3">{tr("正在加载视图…")}</div>}>
           <EvidencePanel key={`evidence-${runId}`} runId={runId} />

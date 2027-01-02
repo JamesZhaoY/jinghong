@@ -113,10 +113,19 @@ class SourceExecutionRunner:
                     if self._stopping:
                         break
                     due_list = self.store.claim_due_scheduled_sources()
-                    for item in due_list:
+                    try:
+                        from .source_batch_jobs import claim_due_cron_sources
+
+                        cron_due = claim_due_cron_sources(self.store)
+                    except Exception as exc:
+                        log_exception("SourceExecutionRunner.claim_due_cron_sources", exc)
+                        cron_due = []
+                    seen_due_ids: set[str] = set()
+                    for item in [*due_list, *cron_due]:
                         sid = str(item.get("id") or "")
-                        if not sid or self.list_active_executions(source_id=sid):
+                        if not sid or sid in seen_due_ids or self.list_active_executions(source_id=sid):
                             continue
+                        seen_due_ids.add(sid)
                         sched_params = item.get("schedule_params")
                         try:
                             await self.start_execution(

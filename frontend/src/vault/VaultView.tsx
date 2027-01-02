@@ -1,8 +1,9 @@
 import { tr } from "@/i18n";
-import { useLocaleKey } from "@/i18n/locale";
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { bilingual, useLocaleKey } from "@/i18n/locale";
+import { Suspense, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { CreditCard, Eye, EyeOff, FileText, Lock, MessageSquarePlus, Pencil, Plus, RefreshCw, Search, ShieldCheck, Trash2 } from "lucide-react";
 import { ApiError, del, get, listOf, patch, post } from "@/lib/api";
+import { lazyRetry } from "@/lib/lazyRetry";
 import type { BankCardSecret, VaultEntry } from "@/lib/types";
 import { copyAsyncText, copyText, fmtDay } from "@/lib/format";
 import { toast } from "@/stores/toast";
@@ -16,6 +17,8 @@ import { TotpCodeCell } from "@/components/TotpCodeCell";
 import { BankCardCell, type BankCardCopyField } from "@/components/BankCardCell";
 import { KIND_LABEL, STATUS_LABEL, STATUS_TONE, VAULT_KINDS, VAULT_STATUSES, siteInitial } from "./vaultMeta";
 import type { VaultKind, VaultStatus } from "./vaultMeta";
+
+const AssetLedgerView = lazyRetry(() => import("./AssetLedgerView").then((m) => ({ default: m.AssetLedgerView })));
 
 interface SiteRow {
   site: string;
@@ -118,6 +121,7 @@ function formatExpiryInput(next: string, prev: string): string {
 
 export function VaultView() {
   const localeKey = useLocaleKey();
+  const [vaultMode, setVaultMode] = useState<"vault" | "ledger">("vault");
   const [entries, setEntries] = useState<VaultEntry[]>([]);
   const [sites, setSites] = useState<SiteRow[]>([]);
   const [loading, setLoading] = useState(true);
@@ -618,20 +622,43 @@ export function VaultView() {
   const topbarActions = useMemo(
     () => (
       <>
+        <Segment
+          value={vaultMode}
+          onChange={(v) => setVaultMode(v)}
+          options={[
+            { value: "vault" as const, label: bilingual("凭据保险库", "Vault") },
+            { value: "ledger" as const, label: bilingual("账号资产台账", "Asset Ledger") },
+          ]}
+        />
         <Button size="sm" onClick={() => void lock()}>
           <Lock size={13} strokeWidth={1.7} />
           {tr("立即锁定")}
         </Button>
-        <Button size="sm" variant="primary" onClick={() => openEdit()}>
+        <Button size="sm" variant="primary" onClick={() => { setVaultMode("vault"); openEdit(); }}>
           <Plus size={13} strokeWidth={1.7} />
           {tr("新增凭据")}
         </Button>
       </>
     ),
-    [lock, openEdit, localeKey]
+    [lock, openEdit, localeKey, vaultMode]
   );
   const topbarSlot = useMemo(() => ({ actions: topbarActions }), [topbarActions]);
   useTopbarSlot(topbarSlot);
+
+  if (vaultMode === "ledger") {
+    return (
+      <div className="flex min-h-0 flex-1 flex-col overflow-hidden bg-[var(--jh-canvas)]">
+        <Suspense fallback={<div className="grid flex-1 place-items-center text-[11px] text-tx3">{tr("正在加载视图…")}</div>}>
+          <AssetLedgerView
+            initialSite={site}
+            onOpenRun={(rid) => {
+              useUi.getState().openRun(rid);
+            }}
+          />
+        </Suspense>
+      </div>
+    );
+  }
 
   return (
     <div className="grid min-h-0 flex-1 grid-cols-[228px_minmax(0,1fr)] grid-rows-[minmax(0,1fr)] bg-[var(--jh-canvas)] max-[980px]:grid-cols-1 max-[980px]:grid-rows-[auto_minmax(min-content,1fr)] max-[980px]:overflow-y-auto">

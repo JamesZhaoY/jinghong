@@ -23,6 +23,7 @@ export interface TaskOptions {
   browser_engine?: "chrome" | "firefox" | "";
   chrome_os?: "windows" | "linux" | "macos" | "";
   humanize?: "off" | "balanced" | "strict" | "";
+  browser_profile_id?: string;
   policy?: "standard" | "readonly" | "custom";
   permissions?: string[];
   project_id?: string;

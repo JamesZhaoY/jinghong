@@ -603,3 +603,12 @@ def init_host_state_db(conn: sqlite3.Connection) -> None:
     conn.execute("CREATE INDEX IF NOT EXISTS idx_source_scripts_updated ON source_scripts(updated_at DESC)")
     conn.execute("CREATE INDEX IF NOT EXISTS idx_proxy_entries_status_used ON proxy_entries(status, last_used_at ASC)")
     conn.execute("CREATE INDEX IF NOT EXISTS idx_proxy_entries_created ON proxy_entries(created_at DESC)")
+
+    # Feature-module idempotent schema extensions (Browser Profiles, Source Batch/Cron, LLM Analytics)
+    from .browser_profiles_service import ensure_browser_profiles_extra_schema
+    from .llm_routing import ensure_llm_analytics_schema
+    from .source_batch_jobs import ensure_source_batch_schema
+
+    ensure_browser_profiles_extra_schema(conn)
+    ensure_source_batch_schema(conn)
+    ensure_llm_analytics_schema(conn)
