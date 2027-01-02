@@ -14,6 +14,7 @@ import contextlib
 import contextvars
 import html
 import http.cookiejar
+import importlib.util
 import inspect
 import json
 import logging
@@ -238,6 +239,8 @@ async def _post_with_retry(
             resp = await client.post(url, headers=headers, json=body)
         except _RETRYABLE_EXC as exc:
             last_exc = exc
+            if _client_uses_http2(client) and _is_http2_protocol_error(exc):
+                raise
             if attempt >= attempts:
                 raise
             _note_retry()
@@ -304,6 +307,8 @@ async def _stream_with_retry(
                 resp = await stream_cm.__aenter__()
             except _RETRYABLE_EXC as exc:
                 last_exc = exc
+                if _client_uses_http2(client) and _is_http2_protocol_error(exc):
+                    raise
                 if attempt >= attempts:
                     raise
                 _note_retry()
@@ -436,6 +441,93 @@ def _strip_endpoint_suffix(base_url: str) -> str:
 
 
 _ORIG_HTTPX_ASYNC_CLIENT = httpx.AsyncClient
+_HTTP2_DOWNGRADE_TTL_SEC = 1800.0  # 30 minutes
+_HTTP2_DOWNGRADE_MAX_ENTRIES = 128
+_HTTP2_ERROR_MARKERS = (
+    "protocol_error",
+    "stream_reset",
+    "streamreset",
+    "goaway",
+    "connectionterminated",
+    "http_1_1_required",
+    "enhance_your_calm",
+    "refused_stream",
+    "frame_size_error",
+    "flow_control_error",
+    "compression_error",
+    "settings_timeout",
+    "inadequate_security",
+    "errorcodes.",
+    "connectioninputs.",
+    "streaminputs.",
+    "connectionstate.",
+    "streamstate.",
+    "http/2",
+    "http2",
+    "h2error",
+    "h2.",
+)
+_HTTP2_H2_WORD_RE = re.compile(r"\bh2\b")
+
+
+def _http2_available() -> bool:
+    """Return True when HTTP/2 is enabled (`JINGHONG_LLM_HTTP2`, default on) and `h2` is installed."""
+    env_flag = os.environ.get("JINGHONG_LLM_HTTP2", "1").strip().lower()
+    if env_flag in ("0", "false", "no", "off"):
+        return False
+    try:
+        return importlib.util.find_spec("h2") is not None
+    except Exception:
+        return False
+
+
+def _async_client_accepts_http2() -> bool:
+    """Return True if the active `httpx.AsyncClient` callable accepts an `http2=` keyword argument."""
+    if httpx.AsyncClient is _ORIG_HTTPX_ASYNC_CLIENT:
+        return True
+    try:
+        sig = inspect.signature(httpx.AsyncClient)
+    except (TypeError, ValueError):
+        return False
+    for param in sig.parameters.values():
+        if param.kind == inspect.Parameter.VAR_KEYWORD or param.name == "http2":
+            return True
+    return False
+
+
+def _is_http2_protocol_error(exc: BaseException) -> bool:
+    """Return True when `exc` (or its cause/context chain) looks like an HTTP/2 protocol failure."""
+    seen: set[int] = set()
+    cur: BaseException | None = exc
+    depth = 0
+    while cur is not None and id(cur) not in seen and depth < 6:
+        seen.add(id(cur))
+        depth += 1
+        if isinstance(cur, LLMHTTPError):
+            return False
+        if isinstance(cur, httpx.RemoteProtocolError):
+            return True
+        mod = getattr(type(cur), "__module__", "") or ""
+        if mod == "h2" or mod.startswith("h2."):
+            return True
+        msg = str(cur).lower()
+        if any(marker in msg for marker in _HTTP2_ERROR_MARKERS) or _HTTP2_H2_WORD_RE.search(msg):
+            if isinstance(cur, (httpx.ProtocolError, httpx.TransportError, RuntimeError)):
+                return True
+        cur = cur.__cause__ or cur.__context__
+    return False
+
+
+class _ClientPoolDict(dict):
+    """Pool map keyed by `(scope_key, proxy_url, use_http2)` with legacy 2-tuple indexing fallback."""
+
+    def __missing__(self, key: Any) -> Any:
+        if isinstance(key, tuple) and len(key) == 2:
+            for use_h2 in (False, True):
+                candidate = (key[0], key[1], use_h2)
+                if candidate in self:
+                    return self[candidate]
+        raise KeyError(key)
 
 
 class _NoOpCookieJar(http.cookiejar.CookieJar):
@@ -449,23 +541,29 @@ class _NoOpCookieJar(http.cookiejar.CookieJar):
 
 
 class _PooledHttpEntry:
-    __slots__ = ("client", "in_use", "last_used", "pending_close")
+    __slots__ = ("client", "in_use", "last_used", "pending_close", "base_key")
 
-    def __init__(self, client: httpx.AsyncClient) -> None:
+    def __init__(self, client: httpx.AsyncClient, *, base_key: str = "") -> None:
         self.client = client
         self.in_use = 0
         self.last_used = time.monotonic()
         self.pending_close = False
+        self.base_key = base_key
 
 
 class _TimeoutBoundClient:
     """Thin per-request timeout facade over a shared pooled `httpx.AsyncClient`."""
 
-    __slots__ = ("_client", "_timeout")
+    __slots__ = ("_client", "_timeout", "_use_http2")
 
-    def __init__(self, client: httpx.AsyncClient, timeout: float) -> None:
+    def __init__(self, client: httpx.AsyncClient, timeout: float, *, use_http2: bool = False) -> None:
         self._client = client
         self._timeout = timeout
+        self._use_http2 = bool(use_http2)
+
+    @property
+    def use_http2(self) -> bool:
+        return self._use_http2
 
     @property
     def is_closed(self) -> bool:
@@ -493,6 +591,12 @@ class _TimeoutBoundClient:
 
     def __getattr__(self, name: str) -> Any:
         return getattr(self._client, name)
+
+
+def _client_uses_http2(client: Any) -> bool:
+    if isinstance(client, _TimeoutBoundClient):
+        return client._use_http2
+    return bool(getattr(client, "_jh_http2", False))
 
 
 def _wants_stream_usage(provider: dict[str, Any]) -> bool:
@@ -622,10 +726,14 @@ class UnifiedLLMGateway:
         self.key_pool = _KeyRotationPool()
         self.watchdog: SystemWatchdog = watchdog if watchdog is not None else SystemWatchdog()
         self.diagnostics = diagnostics
-        self._http_clients: weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, dict[tuple[str, str], _PooledHttpEntry]] = weakref.WeakKeyDictionary()
+        self._http_clients: weakref.WeakKeyDictionary[
+            asyncio.AbstractEventLoop, dict[tuple[str, str, bool], _PooledHttpEntry]
+        ] = weakref.WeakKeyDictionary()
         self._http_pool_locks: weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, asyncio.Lock] = weakref.WeakKeyDictionary()
         self._closing_clients: set[asyncio.Task[None]] = set()
         self._cache_unsupported_endpoints: set[tuple[str, str]] = set()
+        self._http2_downgraded_bases: dict[str, float] = {}
+        self._http2_downgrade_lock = threading.Lock()
         self._static_cache_lock = threading.Lock()
         self._static_outbound_clean: dict[tuple[Any, ...], _StaticOutboundCacheEntry] = {}
 
@@ -838,22 +946,166 @@ class UnifiedLLMGateway:
         proto = str(provider.get("protocol") or "").strip().lower()
         return f"ep:{proto}|{base}|{name}"
 
+    @staticmethod
+    def _http2_base_key(provider: dict[str, Any] | str) -> str:
+        raw = provider if isinstance(provider, str) else str(provider.get("base_url") or "")
+        base = _strip_endpoint_suffix(raw).strip()
+        if not base:
+            return ""
+        parsed = urllib.parse.urlsplit(base)
+        scheme = parsed.scheme.lower()
+        netloc = parsed.netloc.lower()
+        path = parsed.path.rstrip("/")
+        if not scheme or not netloc:
+            return base.lower().rstrip("/")
+        return f"{scheme}://{netloc}{path}"
+
+    def _is_http2_downgraded(self, provider: dict[str, Any]) -> bool:
+        base_key = self._http2_base_key(provider)
+        if not base_key:
+            return False
+        now = time.monotonic()
+        with self._http2_downgrade_lock:
+            expires_at = self._http2_downgraded_bases.get(base_key)
+            if expires_at is None:
+                return False
+            if now >= expires_at:
+                self._http2_downgraded_bases.pop(base_key, None)
+                return False
+            return True
+
+    def _mark_http2_downgraded(self, provider: dict[str, Any], reason: str = "") -> str:
+        base_key = self._http2_base_key(provider)
+        if not base_key:
+            return ""
+        now = time.monotonic()
+        with self._http2_downgrade_lock:
+            if len(self._http2_downgraded_bases) >= _HTTP2_DOWNGRADE_MAX_ENTRIES:
+                expired = [k for k, exp in self._http2_downgraded_bases.items() if now >= exp]
+                for k in expired:
+                    self._http2_downgraded_bases.pop(k, None)
+            if (
+                len(self._http2_downgraded_bases) >= _HTTP2_DOWNGRADE_MAX_ENTRIES
+                and base_key not in self._http2_downgraded_bases
+            ):
+                oldest_key = min(self._http2_downgraded_bases, key=self._http2_downgraded_bases.__getitem__)
+                self._http2_downgraded_bases.pop(oldest_key, None)
+            self._http2_downgraded_bases[base_key] = now + _HTTP2_DOWNGRADE_TTL_SEC
+        logger.warning(
+            "HTTP/2 protocol error for %s (%s); downgrading to HTTP/1.1 for %ds",
+            base_key,
+            (reason or "protocol_error")[:160],
+            int(_HTTP2_DOWNGRADE_TTL_SEC),
+        )
+        return base_key
+
+    def _should_use_http2(self, provider: dict[str, Any]) -> bool:
+        """Enable HTTP/2 only for non-downgraded `https://` endpoints without SOCKS proxy when `h2` is available."""
+        raw_h2 = provider.get("http2")
+        if raw_h2 is False or (isinstance(raw_h2, str) and raw_h2.strip().lower() in ("0", "false", "no", "off")):
+            return False
+        if not _http2_available():
+            return False
+        base_key = self._http2_base_key(provider)
+        if not base_key or not base_key.startswith("https://"):
+            return False
+        proxy_url = _resolve_docker_host_url(str(provider.get("proxy_url") or "")).strip()
+        if proxy_url:
+            proxy_scheme = urllib.parse.urlsplit(proxy_url).scheme.lower()
+            if proxy_scheme.startswith("socks"):
+                return False
+        if self._is_http2_downgraded(provider):
+            return False
+        return True
+
+    async def _retire_http2_clients(self, provider: dict[str, Any], *, base_key: str = "") -> int:
+        """Remove and cleanly retire pooled HTTP/2 clients matching this provider or base URL."""
+        scope_key = self._provider_pool_scope(provider)
+        proxy_url = _resolve_docker_host_url(str(provider.get("proxy_url") or ""))
+        target_key = (scope_key, proxy_url, True)
+        norm_base = base_key or self._http2_base_key(provider)
+        try:
+            running = asyncio.get_running_loop()
+        except RuntimeError:
+            running = None
+
+        def _matches(k: Any, entry: _PooledHttpEntry) -> bool:
+            if k == target_key:
+                return True
+            return (
+                isinstance(k, tuple)
+                and len(k) == 3
+                and k[2] is True
+                and bool(norm_base)
+                and entry.base_key == norm_base
+            )
+
+        def _pop_matching(loop_pool: dict[Any, _PooledHttpEntry]) -> None:
+            for k in [k for k, entry in list(loop_pool.items()) if _matches(k, entry)]:
+                entry = loop_pool.pop(k, None)
+                if entry is not None:
+                    entry.pending_close = True
+                    if entry.in_use <= 0 and not entry.client.is_closed:
+                        to_retire.append(entry.client)
+
+        to_retire: list[httpx.AsyncClient] = []
+        for loop, loop_pool in list(self._http_clients.items()):
+            if loop is running:
+                pool_lock = self._http_pool_locks.get(loop)
+                if pool_lock is not None:
+                    async with pool_lock:
+                        _pop_matching(loop_pool)
+                else:
+                    _pop_matching(loop_pool)
+            else:
+                for k, entry in list(loop_pool.items()):
+                    if _matches(k, entry):
+                        entry.pending_close = True
+
+        for client in to_retire:
+            await self._retire_client(client)
+        return len(to_retire)
+
+    async def _downgrade_http2_for_provider(self, provider: dict[str, Any], *, reason: str = "") -> None:
+        base_key = self._mark_http2_downgraded(provider, reason=reason)
+        await self._retire_http2_clients(provider, base_key=base_key)
+
     @contextlib.asynccontextmanager
-    async def _acquire_client(self, provider: dict[str, Any], timeout: float):
+    async def _acquire_client(
+        self,
+        provider: dict[str, Any],
+        timeout: float,
+        *,
+        use_http2: bool | None = None,
+    ):
         """Reuse a loop-scoped pooled `httpx.AsyncClient` safely with coroutine locking, refcounting & cookie isolation."""
+        want_http2 = (
+            self._should_use_http2(provider)
+            if use_http2 is None
+            else (bool(use_http2) and _http2_available())
+        )
         if httpx.AsyncClient is not _ORIG_HTTPX_ASYNC_CLIENT:
-            async with httpx.AsyncClient(**self._client_kwargs(provider, timeout)) as ephemeral:
+            effective_h2 = bool(want_http2 and _async_client_accepts_http2())
+            async with httpx.AsyncClient(
+                **self._client_kwargs(provider, timeout, use_http2=effective_h2)
+            ) as ephemeral:
+                if effective_h2:
+                    try:
+                        setattr(ephemeral, "_jh_http2", True)
+                    except Exception:
+                        pass
                 yield ephemeral
             return
         proxy_url = _resolve_docker_host_url(str(provider.get("proxy_url") or ""))
         scope_key = self._provider_pool_scope(provider)
+        base_key = self._http2_base_key(provider)
         loop = asyncio.get_running_loop()
         pool_lock = self._http_pool_locks.get(loop)
         if pool_lock is None:
             pool_lock = asyncio.Lock()
             self._http_pool_locks[loop] = pool_lock
 
-        key = (scope_key, proxy_url)
+        key = (scope_key, proxy_url, bool(want_http2))
         entry: _PooledHttpEntry | None = None
         evicted_to_close: _PooledHttpEntry | None = None
         use_ephemeral = False
@@ -861,7 +1113,7 @@ class UnifiedLLMGateway:
         async with pool_lock:
             loop_pool = self._http_clients.get(loop)
             if loop_pool is None:
-                loop_pool = {}
+                loop_pool = _ClientPoolDict()
                 self._http_clients[loop] = loop_pool
             entry = loop_pool.get(key)
             if entry is not None and (entry.client.is_closed or entry.pending_close):
@@ -876,10 +1128,10 @@ class UnifiedLLMGateway:
                     else:
                         use_ephemeral = True
                 if not use_ephemeral:
-                    kw = self._client_kwargs(provider, 150.0)
+                    kw = self._client_kwargs(provider, 150.0, use_http2=bool(want_http2))
                     kw["cookies"] = _NoOpCookieJar()
                     kw["limits"] = httpx.Limits(max_connections=64, max_keepalive_connections=20, keepalive_expiry=60.0)
-                    entry = _PooledHttpEntry(httpx.AsyncClient(**kw))
+                    entry = _PooledHttpEntry(httpx.AsyncClient(**kw), base_key=base_key)
                     if evicted_to_close is not None:
                         loop_pool.pop(evicted_key, None)
                     loop_pool[key] = entry
@@ -889,16 +1141,16 @@ class UnifiedLLMGateway:
 
         if use_ephemeral or entry is None:
             # All pooled clients are actively in use: never tear down an in-flight client.
-            kw = self._client_kwargs(provider, timeout)
+            kw = self._client_kwargs(provider, timeout, use_http2=bool(want_http2))
             kw["cookies"] = _NoOpCookieJar()
             async with httpx.AsyncClient(**kw) as ephemeral:
-                yield _TimeoutBoundClient(ephemeral, timeout)
+                yield _TimeoutBoundClient(ephemeral, timeout, use_http2=bool(want_http2))
             return
 
         try:
             if evicted_to_close is not None and not evicted_to_close.client.is_closed:
                 await self._retire_client(evicted_to_close.client)
-            yield _TimeoutBoundClient(entry.client, timeout)
+            yield _TimeoutBoundClient(entry.client, timeout, use_http2=bool(want_http2))
         finally:
             should_close = False
             async with pool_lock:
@@ -1247,11 +1499,20 @@ class UnifiedLLMGateway:
             "proxy_url": _resolve_docker_host_url(str(provider.get("proxy_url") or "")),
         }
 
-    def _client_kwargs(self, provider: dict[str, Any], timeout: float) -> dict[str, Any]:
+    def _client_kwargs(
+        self,
+        provider: dict[str, Any],
+        timeout: float,
+        *,
+        use_http2: bool | None = None,
+    ) -> dict[str, Any]:
         kw: dict[str, Any] = {"timeout": timeout}
         proxy_url = _resolve_docker_host_url(str(provider.get("proxy_url") or ""))
         if proxy_url:
             kw["proxy"] = proxy_url
+        want_http2 = self._should_use_http2(provider) if use_http2 is None else bool(use_http2)
+        if want_http2 and _async_client_accepts_http2():
+            kw["http2"] = True
         return kw
 
     async def fetch_models(
@@ -1279,84 +1540,103 @@ class UnifiedLLMGateway:
         can_rotate = len(candidates) > 1
         last_exc: Exception | None = None
 
-        async with self._acquire_client(prov, timeout) as client:
-            for idx, api_key in enumerate(candidates):
-                try:
-                    if protocol == "gemini_native":
-                        models = await self._fetch_gemini_models(client, base, api_key, extra_headers)
-                        self.key_pool.mark_success(prov, api_key, mutate_pool=should_mutate)
-                        return models
+        start_idx = 0
+        for h2_attempt in range(2):
+            use_http2 = self._should_use_http2(prov) if h2_attempt == 0 else False
+            downgrade_exc: Exception | None = None
+            async with self._acquire_client(prov, timeout, use_http2=use_http2) as client:
+                using_http2 = _client_uses_http2(client) or (use_http2 and _async_client_accepts_http2())
+                for idx in range(start_idx, len(candidates)):
+                    api_key = candidates[idx]
+                    try:
+                        if protocol == "gemini_native":
+                            models = await self._fetch_gemini_models(client, base, api_key, extra_headers)
+                            self.key_pool.mark_success(prov, api_key, mutate_pool=should_mutate)
+                            return models
 
-                    headers: dict[str, str] = {"Accept": "application/json"}
-                    if protocol == "anthropic_messages":
-                        headers["anthropic-version"] = "2023-06-01"
-                        if api_key:
-                            headers["x-api-key"] = api_key
-                            headers["Authorization"] = f"Bearer {api_key}"
-                    else:
-                        if api_key:
-                            headers["Authorization"] = f"Bearer {api_key}"
-                    headers.update(extra_headers)
+                        headers: dict[str, str] = {"Accept": "application/json"}
+                        if protocol == "anthropic_messages":
+                            headers["anthropic-version"] = "2023-06-01"
+                            if api_key:
+                                headers["x-api-key"] = api_key
+                                headers["Authorization"] = f"Bearer {api_key}"
+                        else:
+                            if api_key:
+                                headers["Authorization"] = f"Bearer {api_key}"
+                        headers.update(extra_headers)
 
-                    candidate_urls = (
-                        [f"{base}/models"]
-                        if (base.endswith("/v1") or "/v1/" in base)
-                        else [f"{base}/v1/models", f"{base}/models"]
-                    )
+                        candidate_urls = (
+                            [f"{base}/models"]
+                            if (base.endswith("/v1") or "/v1/" in base)
+                            else [f"{base}/v1/models", f"{base}/models"]
+                        )
 
-                    last_err = ""
-                    rotatable_err: Exception | None = None
-                    for url in candidate_urls:
-                        try:
-                            resp = await client.get(url, headers=headers)
-                            if resp.status_code >= 400:
-                                summary = _scrub_keys_from_text(
-                                    _summarize_http_error_body(resp.text, resp.headers.get("content-type", "")),
-                                    candidates,
+                        last_err = ""
+                        rotatable_err: Exception | None = None
+                        for url in candidate_urls:
+                            try:
+                                resp = await client.get(url, headers=headers)
+                                if resp.status_code >= 400:
+                                    summary = _scrub_keys_from_text(
+                                        _summarize_http_error_body(resp.text, resp.headers.get("content-type", "")),
+                                        candidates,
+                                    )
+                                    http_err = LLMHTTPError(
+                                        resp.status_code,
+                                        f"HTTP {resp.status_code}: {summary[:300]}",
+                                        summary[:300],
+                                    )
+                                    if resp.status_code in (401, 402, 403, 429):
+                                        raise http_err
+                                    if resp.status_code in _KEY_ROTATABLE_STATUS and rotatable_err is None:
+                                        rotatable_err = http_err
+                                    last_err = str(http_err)
+                                    continue
+                                payload = resp.json()
+                                models = self._extract_model_items(payload)
+                                if models:
+                                    self.key_pool.mark_success(prov, api_key, mutate_pool=should_mutate)
+                                    return models
+                            except LLMHTTPError:
+                                raise
+                            except _RETRYABLE_EXC as exc:
+                                if h2_attempt == 0 and using_http2 and _is_http2_protocol_error(exc):
+                                    raise
+                                if rotatable_err is None:
+                                    rotatable_err = exc
+                                last_err = _scrub_keys_from_text(str(exc), candidates)
+                            except Exception as exc:
+                                if h2_attempt == 0 and using_http2 and _is_http2_protocol_error(exc):
+                                    raise
+                                last_err = _scrub_keys_from_text(str(exc), candidates)
+
+                        if rotatable_err is not None:
+                            raise rotatable_err
+                        raise RuntimeError(f"无法从目标地址获取模型清单 ({last_err or '返回列表为空'})")
+                    except Exception as exc:
+                        if h2_attempt == 0 and using_http2 and _is_http2_protocol_error(exc):
+                            downgrade_exc = exc
+                            start_idx = idx
+                            break
+                        safe_exc = _scrub_exception_keys(exc, candidates)
+                        last_exc = safe_exc
+                        rotatable, code = _extract_rotatable_error(exc)
+                        if rotatable and has_key_pool:
+                            self.key_pool.mark_failed(prov, api_key, code, str(safe_exc), mutate_pool=should_mutate)
+                            if can_rotate and idx + 1 < len(candidates):
+                                logger.warning(
+                                    "fetch_models key #%d/%d failed (HTTP %s), rotating key",
+                                    idx + 1,
+                                    len(candidates),
+                                    code or type(exc).__name__,
                                 )
-                                http_err = LLMHTTPError(
-                                    resp.status_code,
-                                    f"HTTP {resp.status_code}: {summary[:300]}",
-                                    summary[:300],
-                                )
-                                if resp.status_code in (401, 402, 403, 429):
-                                    raise http_err
-                                if resp.status_code in _KEY_ROTATABLE_STATUS and rotatable_err is None:
-                                    rotatable_err = http_err
-                                last_err = str(http_err)
                                 continue
-                            payload = resp.json()
-                            models = self._extract_model_items(payload)
-                            if models:
-                                self.key_pool.mark_success(prov, api_key, mutate_pool=should_mutate)
-                                return models
-                        except LLMHTTPError:
-                            raise
-                        except _RETRYABLE_EXC as exc:
-                            if rotatable_err is None:
-                                rotatable_err = exc
-                            last_err = _scrub_keys_from_text(str(exc), candidates)
-                        except Exception as exc:
-                            last_err = _scrub_keys_from_text(str(exc), candidates)
-
-                    if rotatable_err is not None:
-                        raise rotatable_err
-                    raise RuntimeError(f"无法从目标地址获取模型清单 ({last_err or '返回列表为空'})")
-                except Exception as exc:
-                    safe_exc = _scrub_exception_keys(exc, candidates)
-                    last_exc = safe_exc
-                    rotatable, code = _extract_rotatable_error(exc)
-                    if rotatable and has_key_pool:
-                        self.key_pool.mark_failed(prov, api_key, code, str(safe_exc), mutate_pool=should_mutate)
-                        if can_rotate and idx + 1 < len(candidates):
-                            logger.warning(
-                                "fetch_models key #%d/%d failed (HTTP %s), rotating key",
-                                idx + 1,
-                                len(candidates),
-                                code or type(exc).__name__,
-                            )
-                            continue
-                    raise safe_exc from None
+                        raise safe_exc from None
+            if downgrade_exc is not None:
+                safe_reason = _scrub_keys_from_text(str(downgrade_exc), candidates)
+                await self._downgrade_http2_for_provider(prov, reason=safe_reason)
+                continue
+            break
         assert last_exc is not None
         raise last_exc
 
@@ -1521,78 +1801,98 @@ class UnifiedLLMGateway:
             target="complete",
         )
         try:
-            async with self._acquire_client(prov, timeout) as client:
-                for idx, key in enumerate(candidates):
-                    is_last = idx + 1 >= len(candidates)
-                    retry_kw = {
-                        "max_attempts": (min(max_attempts, 2) if is_last else 1) if has_key_pool else max_attempts,
-                        "base_delay": base_delay,
-                    }
-                    attempt_prov = {**prov, "api_key": key}
-                    self.key_pool.acquire_slot(prov, key)
-                    try:
-                        if protocol == "openai_chat":
-                            res = await self._call_openai_chat(
-                                client, attempt_prov, safe_sys, safe_msgs, safe_tools, **retry_kw
-                            )
-                        elif protocol == "openai_responses":
-                            res = await self._call_openai_responses(
-                                client, attempt_prov, safe_sys, safe_msgs, safe_tools, **retry_kw
-                            )
-                        elif protocol == "anthropic_messages":
-                            res = await self._call_anthropic(
-                                client, attempt_prov, safe_sys, safe_msgs, safe_tools, **retry_kw
-                            )
-                        elif protocol == "gemini_native":
-                            res = await self._call_gemini(
-                                client, attempt_prov, safe_sys, safe_msgs, safe_tools, **retry_kw
-                            )
-                        else:
-                            raise ValueError(f"Unsupported AI provider protocol: {protocol}")
-                        self.key_pool.mark_success(prov, key)
-                        return res
-                    except Exception as exc:
-                        if _is_cache_param_rejected(exc) and _wants_prompt_cache(attempt_prov):
-                            ep = (_strip_endpoint_suffix(str(prov.get("base_url") or "")), protocol)
-                            self._cache_unsupported_endpoints.add(ep)
-                            no_cache_prov = {**attempt_prov, "prompt_cache": False}
-                            try:
-                                if protocol == "openai_chat":
-                                    res = await self._call_openai_chat(
-                                        client, no_cache_prov, safe_sys, safe_msgs, safe_tools, **retry_kw
-                                    )
-                                elif protocol == "openai_responses":
-                                    res = await self._call_openai_responses(
-                                        client, no_cache_prov, safe_sys, safe_msgs, safe_tools, **retry_kw
-                                    )
-                                elif protocol == "anthropic_messages":
-                                    res = await self._call_anthropic(
-                                        client, no_cache_prov, safe_sys, safe_msgs, safe_tools, **retry_kw
-                                    )
-                                else:
-                                    raise exc
-                                self.key_pool.mark_success(prov, key)
-                                return res
-                            except Exception as fallback_exc:
-                                exc = fallback_exc
-                        safe_exc = self._scrub_exc_with_scope(exc, candidates, active_scope)
-                        last_exc = safe_exc
-                        rotatable, code = _extract_rotatable_error(exc)
-                        if rotatable and has_key_pool:
-                            self.key_pool.mark_failed(prov, key, code, str(safe_exc))
-                            if can_rotate and not is_last:
-                                _note_retry(code)
-                                logger.warning(
-                                    "complete(%s) key #%d/%d failed (HTTP %s), rotating to next key",
-                                    prov.get("name") or protocol,
-                                    idx + 1,
-                                    len(candidates),
-                                    code or type(exc).__name__,
+            start_idx = 0
+            for h2_attempt in range(2):
+                use_http2 = self._should_use_http2(prov) if h2_attempt == 0 else False
+                downgrade_exc: Exception | None = None
+                async with self._acquire_client(prov, timeout, use_http2=use_http2) as client:
+                    using_http2 = _client_uses_http2(client) or (use_http2 and _async_client_accepts_http2())
+                    for idx in range(start_idx, len(candidates)):
+                        key = candidates[idx]
+                        is_last = idx + 1 >= len(candidates)
+                        retry_kw = {
+                            "max_attempts": (min(max_attempts, 2) if is_last else 1) if has_key_pool else max_attempts,
+                            "base_delay": base_delay,
+                        }
+                        attempt_prov = {**prov, "api_key": key}
+                        self.key_pool.acquire_slot(prov, key)
+                        try:
+                            if protocol == "openai_chat":
+                                res = await self._call_openai_chat(
+                                    client, attempt_prov, safe_sys, safe_msgs, safe_tools, **retry_kw
                                 )
-                                continue
-                        raise safe_exc from None
-                    finally:
-                        self.key_pool.release_slot(prov, key)
+                            elif protocol == "openai_responses":
+                                res = await self._call_openai_responses(
+                                    client, attempt_prov, safe_sys, safe_msgs, safe_tools, **retry_kw
+                                )
+                            elif protocol == "anthropic_messages":
+                                res = await self._call_anthropic(
+                                    client, attempt_prov, safe_sys, safe_msgs, safe_tools, **retry_kw
+                                )
+                            elif protocol == "gemini_native":
+                                res = await self._call_gemini(
+                                    client, attempt_prov, safe_sys, safe_msgs, safe_tools, **retry_kw
+                                )
+                            else:
+                                raise ValueError(f"Unsupported AI provider protocol: {protocol}")
+                            self.key_pool.mark_success(prov, key)
+                            return res
+                        except Exception as exc:
+                            if h2_attempt == 0 and using_http2 and _is_http2_protocol_error(exc):
+                                downgrade_exc = exc
+                                start_idx = idx
+                                break
+                            if _is_cache_param_rejected(exc) and _wants_prompt_cache(attempt_prov):
+                                ep = (_strip_endpoint_suffix(str(prov.get("base_url") or "")), protocol)
+                                self._cache_unsupported_endpoints.add(ep)
+                                no_cache_prov = {**attempt_prov, "prompt_cache": False}
+                                try:
+                                    if protocol == "openai_chat":
+                                        res = await self._call_openai_chat(
+                                            client, no_cache_prov, safe_sys, safe_msgs, safe_tools, **retry_kw
+                                        )
+                                    elif protocol == "openai_responses":
+                                        res = await self._call_openai_responses(
+                                            client, no_cache_prov, safe_sys, safe_msgs, safe_tools, **retry_kw
+                                        )
+                                    elif protocol == "anthropic_messages":
+                                        res = await self._call_anthropic(
+                                            client, no_cache_prov, safe_sys, safe_msgs, safe_tools, **retry_kw
+                                        )
+                                    else:
+                                        raise exc
+                                    self.key_pool.mark_success(prov, key)
+                                    return res
+                                except Exception as fallback_exc:
+                                    if h2_attempt == 0 and using_http2 and _is_http2_protocol_error(fallback_exc):
+                                        downgrade_exc = fallback_exc
+                                        start_idx = idx
+                                        break
+                                    exc = fallback_exc
+                            safe_exc = self._scrub_exc_with_scope(exc, candidates, active_scope)
+                            last_exc = safe_exc
+                            rotatable, code = _extract_rotatable_error(exc)
+                            if rotatable and has_key_pool:
+                                self.key_pool.mark_failed(prov, key, code, str(safe_exc))
+                                if can_rotate and not is_last:
+                                    _note_retry(code)
+                                    logger.warning(
+                                        "complete(%s) key #%d/%d failed (HTTP %s), rotating to next key",
+                                        prov.get("name") or protocol,
+                                        idx + 1,
+                                        len(candidates),
+                                        code or type(exc).__name__,
+                                    )
+                                    continue
+                            raise safe_exc from None
+                        finally:
+                            self.key_pool.release_slot(prov, key)
+                if downgrade_exc is not None:
+                    safe_reason = str(self._scrub_exc_with_scope(downgrade_exc, candidates, active_scope))
+                    await self._downgrade_http2_for_provider(prov, reason=safe_reason)
+                    _note_retry()
+                    continue
+                break
             assert last_exc is not None
             raise last_exc
         finally:
@@ -1666,96 +1966,133 @@ class UnifiedLLMGateway:
             target="stream_complete",
         )
         try:
-            async with self._acquire_client(prov, timeout) as client:
-                for idx, key in enumerate(candidates):
-                    is_last = idx + 1 >= len(candidates)
-                    retry_kw = {
-                        "max_attempts": (min(max_attempts, 2) if is_last else 1) if has_key_pool else max_attempts,
-                        "base_delay": base_delay,
-                    }
-                    attempt_prov = {**prov, "api_key": key}
-                    emitted = False
+            start_idx = 0
+            for h2_attempt in range(2):
+                use_http2 = self._should_use_http2(prov) if h2_attempt == 0 else False
+                downgrade_exc: Exception | None = None
+                downgrade_fatal_exc: Exception | None = None
+                downgrade_fatal_reason = ""
+                async with self._acquire_client(prov, timeout, use_http2=use_http2) as client:
+                    using_http2 = _client_uses_http2(client) or (use_http2 and _async_client_accepts_http2())
+                    for idx in range(start_idx, len(candidates)):
+                        key = candidates[idx]
+                        is_last = idx + 1 >= len(candidates)
+                        retry_kw = {
+                            "max_attempts": (min(max_attempts, 2) if is_last else 1) if has_key_pool else max_attempts,
+                            "base_delay": base_delay,
+                        }
+                        attempt_prov = {**prov, "api_key": key}
+                        emitted = False
 
-                    async def _wrap_text(chunk: str) -> None:
-                        nonlocal emitted
-                        if chunk:
-                            emitted = True
-                        await _emit_delta(on_text_delta, chunk)
+                        async def _wrap_text(chunk: str) -> None:
+                            nonlocal emitted
+                            if chunk:
+                                emitted = True
+                            await _emit_delta(on_text_delta, chunk)
 
-                    async def _wrap_reasoning(chunk: str) -> None:
-                        nonlocal emitted
-                        if chunk:
-                            emitted = True
-                        await _emit_delta(on_reasoning_delta, chunk)
+                        async def _wrap_reasoning(chunk: str) -> None:
+                            nonlocal emitted
+                            if chunk:
+                                emitted = True
+                            await _emit_delta(on_reasoning_delta, chunk)
 
-                    text_cb = _wrap_text if (can_rotate and on_text_delta) else on_text_delta
-                    reason_cb = _wrap_reasoning if (can_rotate and on_reasoning_delta) else on_reasoning_delta
-                    self.key_pool.acquire_slot(prov, key)
-                    try:
-                        if protocol == "openai_chat":
-                            res = await self._stream_openai_chat(
-                                client, attempt_prov, safe_sys, safe_msgs, safe_tools, text_cb, reason_cb, **retry_kw
-                            )
-                        elif protocol == "openai_responses":
-                            res = await self._stream_openai_responses(
-                                client, attempt_prov, safe_sys, safe_msgs, safe_tools, text_cb, reason_cb, **retry_kw
-                            )
-                        elif protocol == "anthropic_messages":
-                            res = await self._stream_anthropic(
-                                client, attempt_prov, safe_sys, safe_msgs, safe_tools, text_cb, reason_cb, **retry_kw
-                            )
-                        elif protocol == "gemini_native":
-                            res = await self._stream_gemini(
-                                client, attempt_prov, safe_sys, safe_msgs, safe_tools, text_cb, reason_cb, **retry_kw
-                            )
-                        else:
-                            raise ValueError(f"Unsupported AI provider protocol: {protocol}")
-                        self.key_pool.mark_success(prov, key)
-                        return res
-                    except Exception as exc:
-                        if not emitted and _is_cache_param_rejected(exc) and _wants_prompt_cache(attempt_prov):
-                            ep = (_strip_endpoint_suffix(str(prov.get("base_url") or "")), protocol)
-                            self._cache_unsupported_endpoints.add(ep)
-                            no_cache_prov = {**attempt_prov, "prompt_cache": False}
-                            try:
-                                if protocol == "openai_chat":
-                                    res = await self._stream_openai_chat(
-                                        client, no_cache_prov, safe_sys, safe_msgs, safe_tools, text_cb, reason_cb, **retry_kw
-                                    )
-                                elif protocol == "openai_responses":
-                                    res = await self._stream_openai_responses(
-                                        client, no_cache_prov, safe_sys, safe_msgs, safe_tools, text_cb, reason_cb, **retry_kw
-                                    )
-                                elif protocol == "anthropic_messages":
-                                    res = await self._stream_anthropic(
-                                        client, no_cache_prov, safe_sys, safe_msgs, safe_tools, text_cb, reason_cb, **retry_kw
-                                    )
-                                else:
-                                    raise exc
-                                self.key_pool.mark_success(prov, key)
-                                return res
-                            except Exception as fallback_exc:
-                                exc = fallback_exc
-                        safe_exc = self._scrub_exc_with_scope(exc, candidates, active_scope)
-                        last_exc = safe_exc
-                        if emitted:
-                            raise safe_exc from None
-                        rotatable, code = _extract_rotatable_error(exc)
-                        if rotatable and has_key_pool:
-                            self.key_pool.mark_failed(prov, key, code, str(safe_exc))
-                            if can_rotate and not is_last:
-                                _note_retry(code)
-                                logger.warning(
-                                    "stream_complete(%s) key #%d/%d failed before first delta (HTTP %s), rotating key",
-                                    prov.get("name") or protocol,
-                                    idx + 1,
-                                    len(candidates),
-                                    code or type(exc).__name__,
+                        need_emit_track = bool(can_rotate or using_http2)
+                        text_cb = _wrap_text if (need_emit_track or on_text_delta is not None) else on_text_delta
+                        reason_cb = (
+                            _wrap_reasoning if (need_emit_track or on_reasoning_delta is not None) else on_reasoning_delta
+                        )
+                        self.key_pool.acquire_slot(prov, key)
+                        try:
+                            if protocol == "openai_chat":
+                                res = await self._stream_openai_chat(
+                                    client, attempt_prov, safe_sys, safe_msgs, safe_tools, text_cb, reason_cb, **retry_kw
                                 )
-                                continue
-                        raise safe_exc from None
-                    finally:
-                        self.key_pool.release_slot(prov, key)
+                            elif protocol == "openai_responses":
+                                res = await self._stream_openai_responses(
+                                    client, attempt_prov, safe_sys, safe_msgs, safe_tools, text_cb, reason_cb, **retry_kw
+                                )
+                            elif protocol == "anthropic_messages":
+                                res = await self._stream_anthropic(
+                                    client, attempt_prov, safe_sys, safe_msgs, safe_tools, text_cb, reason_cb, **retry_kw
+                                )
+                            elif protocol == "gemini_native":
+                                res = await self._stream_gemini(
+                                    client, attempt_prov, safe_sys, safe_msgs, safe_tools, text_cb, reason_cb, **retry_kw
+                                )
+                            else:
+                                raise ValueError(f"Unsupported AI provider protocol: {protocol}")
+                            self.key_pool.mark_success(prov, key)
+                            return res
+                        except Exception as exc:
+                            if not emitted and h2_attempt == 0 and using_http2 and _is_http2_protocol_error(exc):
+                                downgrade_exc = exc
+                                start_idx = idx
+                                break
+                            if not emitted and _is_cache_param_rejected(exc) and _wants_prompt_cache(attempt_prov):
+                                ep = (_strip_endpoint_suffix(str(prov.get("base_url") or "")), protocol)
+                                self._cache_unsupported_endpoints.add(ep)
+                                no_cache_prov = {**attempt_prov, "prompt_cache": False}
+                                try:
+                                    if protocol == "openai_chat":
+                                        res = await self._stream_openai_chat(
+                                            client, no_cache_prov, safe_sys, safe_msgs, safe_tools, text_cb, reason_cb, **retry_kw
+                                        )
+                                    elif protocol == "openai_responses":
+                                        res = await self._stream_openai_responses(
+                                            client, no_cache_prov, safe_sys, safe_msgs, safe_tools, text_cb, reason_cb, **retry_kw
+                                        )
+                                    elif protocol == "anthropic_messages":
+                                        res = await self._stream_anthropic(
+                                            client, no_cache_prov, safe_sys, safe_msgs, safe_tools, text_cb, reason_cb, **retry_kw
+                                        )
+                                    else:
+                                        raise exc
+                                    self.key_pool.mark_success(prov, key)
+                                    return res
+                                except Exception as fallback_exc:
+                                    if (
+                                        not emitted
+                                        and h2_attempt == 0
+                                        and using_http2
+                                        and _is_http2_protocol_error(fallback_exc)
+                                    ):
+                                        downgrade_exc = fallback_exc
+                                        start_idx = idx
+                                        break
+                                    exc = fallback_exc
+                            safe_exc = self._scrub_exc_with_scope(exc, candidates, active_scope)
+                            last_exc = safe_exc
+                            if emitted:
+                                if using_http2 and _is_http2_protocol_error(exc):
+                                    downgrade_fatal_exc = safe_exc
+                                    downgrade_fatal_reason = str(safe_exc)
+                                    break
+                                raise safe_exc from None
+                            rotatable, code = _extract_rotatable_error(exc)
+                            if rotatable and has_key_pool:
+                                self.key_pool.mark_failed(prov, key, code, str(safe_exc))
+                                if can_rotate and not is_last:
+                                    _note_retry(code)
+                                    logger.warning(
+                                        "stream_complete(%s) key #%d/%d failed before first delta (HTTP %s), rotating key",
+                                        prov.get("name") or protocol,
+                                        idx + 1,
+                                        len(candidates),
+                                        code or type(exc).__name__,
+                                    )
+                                    continue
+                            raise safe_exc from None
+                        finally:
+                            self.key_pool.release_slot(prov, key)
+                if downgrade_fatal_exc is not None:
+                    await self._downgrade_http2_for_provider(prov, reason=downgrade_fatal_reason)
+                    raise downgrade_fatal_exc from None
+                if downgrade_exc is not None:
+                    safe_reason = str(self._scrub_exc_with_scope(downgrade_exc, candidates, active_scope))
+                    await self._downgrade_http2_for_provider(prov, reason=safe_reason)
+                    _note_retry()
+                    continue
+                break
             assert last_exc is not None
             raise last_exc
         finally:
@@ -1835,18 +2172,48 @@ class UnifiedLLMGateway:
                 image_count=image_count,
                 phase="judge",
             ) as call:
-                async with self._acquire_client(prov, timeout) as client:
-                    res = await judge_client.systemone_complete(
-                        prov,
-                        state=safe_state,
-                        questions=safe_questions,
-                        image_b64=image_b64,
-                        image_mime=image_mime,
-                        timeout=timeout,
-                        client=client,
-                        key_pool=self.key_pool,
-                        mutate_pool=mutate_pool,
-                    )
+                res: dict[str, Any] | None = None
+                for h2_attempt in range(2):
+                    use_http2 = self._should_use_http2(prov) if h2_attempt == 0 else False
+                    downgrade_reason = ""
+                    async with self._acquire_client(prov, timeout, use_http2=use_http2) as client:
+                        using_http2 = _client_uses_http2(client) or (use_http2 and _async_client_accepts_http2())
+                        try:
+                            res = await judge_client.systemone_complete(
+                                prov,
+                                state=safe_state,
+                                questions=safe_questions,
+                                image_b64=image_b64,
+                                image_mime=image_mime,
+                                timeout=timeout,
+                                client=client,
+                                key_pool=self.key_pool,
+                                mutate_pool=mutate_pool,
+                            )
+                            break
+                        except judge_client.JudgeError as exc:
+                            low_err = str(exc).lower()
+                            is_h2_judge_err = (
+                                h2_attempt == 0
+                                and using_http2
+                                and exc.code == "transport_error"
+                                and (
+                                    "remoteprotocolerror" in low_err
+                                    or any(m in low_err for m in _HTTP2_ERROR_MARKERS)
+                                )
+                            )
+                            if is_h2_judge_err:
+                                downgrade_reason = judge_client.scrub_judge_text(
+                                    str(exc), all_keys, proxy_url=raw_proxy
+                                )
+                            else:
+                                raise
+                    if downgrade_reason:
+                        await self._downgrade_http2_for_provider(prov, reason=downgrade_reason)
+                        _note_retry()
+                        continue
+                    break
+                assert res is not None
                 if call is not None:
                     raw_usage = res.get("usage") if isinstance(res.get("usage"), dict) else {}
                     norm_usage = {
@@ -2009,108 +2376,124 @@ class UnifiedLLMGateway:
         )
         safe_user_prompt = str((safe_msgs[0] or {}).get("content") if safe_msgs else user_prompt)
         try:
-            async with self._acquire_client(prov, timeout) as client:
-                for idx, key in enumerate(candidates):
-                    is_last = idx + 1 >= len(candidates)
-                    retry_kw = {
-                        "label": "Vision",
-                        "max_attempts": (min(max_attempts, 2) if is_last else 1) if has_key_pool else max_attempts,
-                        "base_delay": base_delay,
-                    }
-                    attempt_prov = {**prov, "api_key": key, "prompt_cache": False}
-                    try:
-                        if protocol == "openai_chat":
-                            url, headers, body = self._build_openai_chat_request(
-                                attempt_prov, safe_sys, [{"role": "user", "content": safe_user_prompt}], [], stream=False
-                            )
-                            last = next(m for m in body["messages"] if m["role"] == "user")
-                            last["content"] = [
-                                {"type": "text", "text": safe_user_prompt},
-                                {"type": "image_url", "image_url": {"url": f"data:{mime};base64,{b64}"}},
-                            ]
-                            resp = await _post_with_retry(
-                                client, url, headers=headers, body=body, **{**retry_kw, "label": "Vision (OpenAI Chat)"}
-                            )
-                            res = self._parse_openai_chat_json(resp.json(), str(attempt_prov.get("model") or ""))
-                        elif protocol == "openai_responses":
-                            url, headers, body = self._build_openai_responses_request(
-                                attempt_prov, safe_sys, [{"role": "user", "content": safe_user_prompt}], [], stream=False
-                            )
-                            body["input"] = [
-                                {
-                                    "role": "user",
-                                    "content": [
-                                        {"type": "input_text", "text": safe_user_prompt},
-                                        {"type": "input_image", "image_url": f"data:{mime};base64,{b64}"},
-                                    ],
-                                }
-                            ]
-                            resp = await _post_with_retry(
-                                client,
-                                url,
-                                headers=headers,
-                                body=body,
-                                **{**retry_kw, "label": "Vision (OpenAI Responses)"},
-                            )
-                            res = self._parse_openai_responses_json(resp.json(), str(attempt_prov.get("model") or ""))
-                        elif protocol == "anthropic_messages":
-                            url, headers, body = self._build_anthropic_request(
-                                attempt_prov, safe_sys, [{"role": "user", "content": safe_user_prompt}], [], stream=False
-                            )
-                            body["messages"] = [
-                                {
-                                    "role": "user",
-                                    "content": [
-                                        {
-                                            "type": "image",
-                                            "source": {"type": "base64", "media_type": mime, "data": b64},
-                                        },
-                                        {"type": "text", "text": safe_user_prompt},
-                                    ],
-                                }
-                            ]
-                            resp = await _post_with_retry(
-                                client, url, headers=headers, body=body, **{**retry_kw, "label": "Vision (Anthropic)"}
-                            )
-                            res = self._parse_anthropic_json(resp.json(), str(attempt_prov.get("model") or ""))
-                        elif protocol == "gemini_native":
-                            url, headers, body = self._build_gemini_request(
-                                attempt_prov, safe_sys, [{"role": "user", "content": safe_user_prompt}], [], stream=False
-                            )
-                            body["contents"] = [
-                                {
-                                    "role": "user",
-                                    "parts": [
-                                        {"text": safe_user_prompt},
-                                        {"inlineData": {"mimeType": mime, "data": b64}},
-                                    ],
-                                }
-                            ]
-                            resp = await _post_with_retry(
-                                client, url, headers=headers, body=body, **{**retry_kw, "label": "Vision (Gemini)"}
-                            )
-                            res = self._parse_gemini_json(resp.json(), str(attempt_prov.get("model") or ""))
-                        else:
-                            raise ValueError(f"Unsupported AI provider protocol: {protocol}")
-                        self.key_pool.mark_success(prov, key)
-                        return res
-                    except Exception as exc:
-                        safe_exc = self._scrub_exc_with_scope(exc, candidates, active_scope)
-                        last_exc = safe_exc
-                        rotatable, code = _extract_rotatable_error(exc)
-                        if rotatable and has_key_pool:
-                            self.key_pool.mark_failed(prov, key, code, str(safe_exc))
-                            if can_rotate and not is_last:
-                                _note_retry(code)
-                                logger.warning(
-                                    "vision_complete(%s) key #%d/%d failed (HTTP %s), rotating key",
-                                    prov.get("name") or protocol,
-                                    idx + 1,
-                                    len(candidates),
-                                    code or type(exc).__name__,
+            start_idx = 0
+            for h2_attempt in range(2):
+                use_http2 = self._should_use_http2(prov) if h2_attempt == 0 else False
+                downgrade_exc: Exception | None = None
+                async with self._acquire_client(prov, timeout, use_http2=use_http2) as client:
+                    using_http2 = _client_uses_http2(client) or (use_http2 and _async_client_accepts_http2())
+                    for idx in range(start_idx, len(candidates)):
+                        key = candidates[idx]
+                        is_last = idx + 1 >= len(candidates)
+                        retry_kw = {
+                            "label": "Vision",
+                            "max_attempts": (min(max_attempts, 2) if is_last else 1) if has_key_pool else max_attempts,
+                            "base_delay": base_delay,
+                        }
+                        attempt_prov = {**prov, "api_key": key, "prompt_cache": False}
+                        try:
+                            if protocol == "openai_chat":
+                                url, headers, body = self._build_openai_chat_request(
+                                    attempt_prov, safe_sys, [{"role": "user", "content": safe_user_prompt}], [], stream=False
                                 )
-                                continue
-                        raise safe_exc from None
+                                last = next(m for m in body["messages"] if m["role"] == "user")
+                                last["content"] = [
+                                    {"type": "text", "text": safe_user_prompt},
+                                    {"type": "image_url", "image_url": {"url": f"data:{mime};base64,{b64}"}},
+                                ]
+                                resp = await _post_with_retry(
+                                    client, url, headers=headers, body=body, **{**retry_kw, "label": "Vision (OpenAI Chat)"}
+                                )
+                                res = self._parse_openai_chat_json(resp.json(), str(attempt_prov.get("model") or ""))
+                            elif protocol == "openai_responses":
+                                url, headers, body = self._build_openai_responses_request(
+                                    attempt_prov, safe_sys, [{"role": "user", "content": safe_user_prompt}], [], stream=False
+                                )
+                                body["input"] = [
+                                    {
+                                        "role": "user",
+                                        "content": [
+                                            {"type": "input_text", "text": safe_user_prompt},
+                                            {"type": "input_image", "image_url": f"data:{mime};base64,{b64}"},
+                                        ],
+                                    }
+                                ]
+                                resp = await _post_with_retry(
+                                    client,
+                                    url,
+                                    headers=headers,
+                                    body=body,
+                                    **{**retry_kw, "label": "Vision (OpenAI Responses)"},
+                                )
+                                res = self._parse_openai_responses_json(resp.json(), str(attempt_prov.get("model") or ""))
+                            elif protocol == "anthropic_messages":
+                                url, headers, body = self._build_anthropic_request(
+                                    attempt_prov, safe_sys, [{"role": "user", "content": safe_user_prompt}], [], stream=False
+                                )
+                                body["messages"] = [
+                                    {
+                                        "role": "user",
+                                        "content": [
+                                            {
+                                                "type": "image",
+                                                "source": {"type": "base64", "media_type": mime, "data": b64},
+                                            },
+                                            {"type": "text", "text": safe_user_prompt},
+                                        ],
+                                    }
+                                ]
+                                resp = await _post_with_retry(
+                                    client, url, headers=headers, body=body, **{**retry_kw, "label": "Vision (Anthropic)"}
+                                )
+                                res = self._parse_anthropic_json(resp.json(), str(attempt_prov.get("model") or ""))
+                            elif protocol == "gemini_native":
+                                url, headers, body = self._build_gemini_request(
+                                    attempt_prov, safe_sys, [{"role": "user", "content": safe_user_prompt}], [], stream=False
+                                )
+                                body["contents"] = [
+                                    {
+                                        "role": "user",
+                                        "parts": [
+                                            {"text": safe_user_prompt},
+                                            {"inlineData": {"mimeType": mime, "data": b64}},
+                                        ],
+                                    }
+                                ]
+                                resp = await _post_with_retry(
+                                    client, url, headers=headers, body=body, **{**retry_kw, "label": "Vision (Gemini)"}
+                                )
+                                res = self._parse_gemini_json(resp.json(), str(attempt_prov.get("model") or ""))
+                            else:
+                                raise ValueError(f"Unsupported AI provider protocol: {protocol}")
+                            self.key_pool.mark_success(prov, key)
+                            return res
+                        except Exception as exc:
+                            if h2_attempt == 0 and using_http2 and _is_http2_protocol_error(exc):
+                                downgrade_exc = exc
+                                start_idx = idx
+                                break
+                            safe_exc = self._scrub_exc_with_scope(exc, candidates, active_scope)
+                            last_exc = safe_exc
+                            rotatable, code = _extract_rotatable_error(exc)
+                            if rotatable and has_key_pool:
+                                self.key_pool.mark_failed(prov, key, code, str(safe_exc))
+                                if can_rotate and not is_last:
+                                    _note_retry(code)
+                                    logger.warning(
+                                        "vision_complete(%s) key #%d/%d failed (HTTP %s), rotating key",
+                                        prov.get("name") or protocol,
+                                        idx + 1,
+                                        len(candidates),
+                                        code or type(exc).__name__,
+                                    )
+                                    continue
+                            raise safe_exc from None
+                if downgrade_exc is not None:
+                    safe_reason = str(self._scrub_exc_with_scope(downgrade_exc, candidates, active_scope))
+                    await self._downgrade_http2_for_provider(prov, reason=safe_reason)
+                    _note_retry()
+                    continue
+                break
             assert last_exc is not None
             raise last_exc
         finally:
