@@ -2,7 +2,7 @@ import { tr } from "@/i18n";
 import { bilingual, useLocale } from "@/i18n/locale";
 import { memo, useEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
-import { AlertTriangle, Check, Copy, Download, FileText, FolderGit2, GitBranch, KeyRound, Loader2, Mail, Sparkles, Tag, X } from "lucide-react";
+import { AlertTriangle, Check, Code2, Copy, Download, FileText, FolderGit2, GitBranch, KeyRound, Loader2, Mail, Sparkles, Tag, X } from "lucide-react";
 import { post } from "@/lib/api";
 import { copyText, fmtTime } from "@/lib/format";
 import { toast } from "@/stores/toast";
@@ -262,11 +262,13 @@ function AttachmentStrip({ items }: { items: ChatAttachment[] }) {
 
 function ReferenceChip({ item }: { item: ChatReference }) {
   const openDocument = useUi((s) => s.openDocument);
+  const openSource = useUi((s) => s.openSource);
   const openVaultEntry = useUi((s) => s.openVaultEntry);
   const setView = useUi((s) => s.setView);
   const setSettingsTab = useUi((s) => s.setSettingsTab);
   const isSkill = item.kind === "skill";
   const isRunFile = item.kind === "run_file";
+  const isSource = item.kind === "source";
   const isVault = item.kind === "vault";
   const isMail = item.kind === "mail";
   const isMailTag = item.kind === "mail_tag";
@@ -280,7 +282,7 @@ function ReferenceChip({ item }: { item: ChatReference }) {
   const titleParts = [
     isRunFile
       ? bilingual("引用来源任务文件", "Source task file")
-      : tr(isSkill ? "引用技能" : isVault ? "引用密钥" : isMail ? "引用邮箱" : isMailTag ? "引用邮箱标签" : "引用文档"),
+      : tr(isSkill ? "引用技能" : isSource ? "引用源码" : isVault ? "引用密钥" : isMail ? "引用邮箱" : isMailTag ? "引用邮箱标签" : "引用文档"),
     displayLabel,
     subtitle,
     isSkill ? "" : item.id,
@@ -298,6 +300,8 @@ function ReferenceChip({ item }: { item: ChatReference }) {
           setView("settings");
         } else if (isRunFile) {
           setView("space");
+        } else if (isSource) {
+          openSource(item.id);
         } else if (isVault) {
           openVaultEntry({ id: item.id, site: item.site, label: item.label });
         } else if (isMail || isMailTag) {
@@ -307,7 +311,7 @@ function ReferenceChip({ item }: { item: ChatReference }) {
         }
       }}
       className={
-        isSkill || isRunFile
+        isSkill || isRunFile || isSource
           ? "inline-flex h-[24px] max-w-[280px] items-center gap-1.5 rounded-md border border-teal/35 bg-teal/10 px-2 text-[11px] text-tx transition-colors hover:border-teal/60 hover:bg-teal/16"
           : isVault || isMailTag
             ? "inline-flex h-[24px] max-w-[280px] items-center gap-1.5 rounded-md border border-amber/30 bg-amber/8 px-2 text-[11px] text-tx transition-colors hover:border-amber/55 hover:bg-amber/14"
@@ -318,6 +322,8 @@ function ReferenceChip({ item }: { item: ChatReference }) {
         <Sparkles size={11} className="flex-none text-teal" strokeWidth={1.8} />
       ) : isRunFile ? (
         <FolderGit2 size={11} className="flex-none text-teal" strokeWidth={1.8} />
+      ) : isSource ? (
+        <Code2 size={11} className="flex-none text-teal" strokeWidth={1.8} />
       ) : isVault ? (
         <KeyRound size={11} className="flex-none text-amber" strokeWidth={1.8} />
       ) : isMail ? (

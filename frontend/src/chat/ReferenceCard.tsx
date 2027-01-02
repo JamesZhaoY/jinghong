@@ -1,6 +1,6 @@
 import { tr } from "@/i18n";
 import { useState } from "react";
-import { CreditCard, FileText, KeyRound, ShieldAlert, ShieldQuestion } from "lucide-react";
+import { Code2, CreditCard, FileText, KeyRound, ShieldAlert, ShieldQuestion } from "lucide-react";
 import { useEvents } from "@/stores/events";
 import type { ReferenceRef } from "@/lib/types";
 
@@ -16,11 +16,12 @@ export function ReferenceCard({
   const [busy, setBusy] = useState(false);
   if (!reference) return null;
   const vault = reference.kind === "vault";
+  const isSource = reference.kind === "source" || reference.tool === "source_reference";
   const isWatchdog = reference.kind === "watchdog" || reference.tool?.startsWith("watchdog:");
   const isCardCvv = reference.tool === "vault_card_cvv";
   const isHighRisk = isCardCvv || isWatchdog;
   const isBankCard = isCardCvv || reference.detail?.entry_kind === "bank_card";
-  const Icon = isWatchdog ? ShieldAlert : isBankCard ? CreditCard : vault ? KeyRound : FileText;
+  const Icon = isWatchdog ? ShieldAlert : isBankCard ? CreditCard : vault ? KeyRound : isSource ? Code2 : FileText;
 
   const answer = async (decision: "approve" | "deny", scope: "once" | "session") => {
     setBusy(true);
@@ -72,7 +73,9 @@ export function ReferenceCard({
                         ? "申请读取银行卡号与有效期"
                         : vault
                           ? "申请读取保险库密钥"
-                          : "申请引用归档文档"
+                          : isSource
+                            ? "申请读取源码库脚本"
+                            : "申请引用归档文档"
               )}
               ：
               <b className="font-medium text-tx"> {reference.label || reference.target}</b>
@@ -103,6 +106,15 @@ export function ReferenceCard({
                 <span className="text-tx3" data-ref-card-cvv>
                   CVV •••
                 </span>
+              </div>
+            )}
+            {isSource && (reference.detail?.filename || reference.detail?.language || reference.detail?.site) && (
+              <div className="mt-1.5 inline-flex flex-wrap items-center gap-1.5 rounded-md border border-line bg-bg/70 px-2 py-1 font-mono text-[10px] text-tx2">
+                {reference.detail?.filename && <span className="text-tx">{reference.detail.filename}</span>}
+                {reference.detail?.language && (
+                  <span className="rounded bg-elev px-1 py-px text-[9.5px] text-tx2">{reference.detail.language}</span>
+                )}
+                {reference.detail?.site && <span className="text-tx3">{reference.detail.site}</span>}
               </div>
             )}
             <p className="mt-0.5 break-all font-mono text-[10px] text-tx3">

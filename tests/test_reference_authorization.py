@@ -432,3 +432,196 @@ def test_user_and_agent_references_recorded_in_events_and_messages_without_secre
         assert SECRET not in json.dumps(saved, ensure_ascii=False)
 
     asyncio.run(scenario())
+
+
+def test_source_reference_operator_picked_reads_code_paginates_and_allows_readonly(tmp_path: Path) -> None:
+    """Operator-picked source scripts pre-authorize source_reference, omit schedule_params, and work in readonly mode."""
+    from host.task_policy import TaskOptions, check_references, permits, resolve_options
+
+    store = HostStateStore(tmp_path / "data")
+    prov = store.upsert_provider(
+        name="src-ref-llm",
+        protocol="openai_chat",
+        base_url="https://llm.example/v1",
+        model="test-model",
+        api_key="sk-test",
+    )
+    script_code = (
+        "import argparse\n"
+        "p = argparse.ArgumentParser()\n"
+        "p.add_argument('--email', required=True, help='target email')\n"
+        "p.add_argument('--count', type=int, default=1)\n"
+        "print('hello source analysis')\n"
+    )
+    sched_secret = "sched-secret-never-expose-999"
+    src = store.create_source_script(
+        site="northstar.example",
+        title="Northstar 自动注册脚本",
+        filename="northstar_signup.py",
+        language="python",
+        description="协议注册脚本",
+        code=script_code,
+        tags=["signup", "protocol"],
+    )
+    store.update_source_script(src["id"], {"schedule_params": {"api_token": sched_secret}})
+
+    # Readonly policy must permit searching/reading sources and picking source references.
+    policy_meta, _ = resolve_options(
+        store,
+        TaskOptions(policy="readonly"),
+        {},
+        [{"id": src["id"], "kind": "source"}],
+    )
+    assert policy_meta["policy"] == "readonly"
+    check_references("readonly", ["documents", "evidence"], [{"id": src["id"], "kind": "source"}])
+
+    tool_outputs: list[dict[str, Any]] = []
+    turn = 0
+
+    class _FakeSourceLLM:
+        async def stream_complete(self, *_a: Any, **_k: Any) -> NormalizedLLMResponse:
+            nonlocal turn
+            turn += 1
+            if turn == 1:
+                return NormalizedLLMResponse(
+                    content="",
+                    tool_calls=[
+                        NormalizedToolCall(
+                            id="tc_src_1",
+                            name="source_reference",
+                            arguments={"source_id": src["id"], "offset": 0, "limit": 60},
+                        ),
+                        NormalizedToolCall(
+                            id="tc_src_2",
+                            name="source_reference",
+                            arguments={"source_id": src["id"], "offset": 60, "limit": 500},
+                        ),
+                    ],
+                )
+            return NormalizedLLMResponse(content="已完成源码分析。", tool_calls=[])
+
+        async def complete(self, *_a: Any, **_k: Any) -> NormalizedLLMResponse:
+            return NormalizedLLMResponse(content="源码分析", tool_calls=[])
+
+    orch = AgentOrchestrator(
+        store=store,
+        docker_mgr=AsyncMock(),
+        mail_gw=AsyncMock(),
+        llm_gw=_FakeSourceLLM(),  # type: ignore[arg-type]
+        event_broadcaster=lambda *_a, **_k: None,
+    )
+
+    orig_exec = orch._execute_tool
+
+    async def _capture_exec(run_obj: ActiveRunState, name: str, args: dict[str, Any], *a: Any, **kw: Any) -> Any:
+        out = await orig_exec(run_obj, name, args, *a, **kw)
+        if name == "source_reference":
+            tool_outputs.append(out)
+        return out
+
+    orch._execute_tool = _capture_exec  # type: ignore[method-assign]
+
+    async def scenario() -> None:
+        started = await orch.start_or_continue_run(
+            prompt="分析这份脚本的注册流程",
+            provider_id=prov["id"],
+            reference_targets=[{"id": src["id"], "kind": "source"}],
+            task_options=TaskOptions(policy="readonly"),
+        )
+        run = orch.active_runs[started["run_id"]]
+        assert permits(run, "source_search") is True
+        assert permits(run, "source_reference") is True
+        assert run.task is not None
+        await run.task
+        await orch._flush_persist(run, timeout=5.0)
+
+        assert len(tool_outputs) == 2
+        first, second = tool_outputs
+        assert first["ok"] is True
+        assert first["authorization"] == "operator-picked"
+        assert first["source_id"] == src["id"]
+        assert first["filename"] == "northstar_signup.py"
+        assert first["has_more"] is True
+        assert second["ok"] is True
+        assert second["has_more"] is False
+        assert (first["code"] + second["code"]) == script_code
+        assert any(p.get("name") == "email" for p in first["params"])
+        assert "schedule_params" not in first
+        assert sched_secret not in json.dumps(first, ensure_ascii=False)
+
+        user_ev = next(e for e in run.events if e["kind"] == "user_message")
+        assert user_ev["references"][0]["id"] == src["id"]
+        assert user_ev["references"][0]["kind"] == "source"
+        assert user_ev["references"][0]["label"] == "Northstar 自动注册脚本"
+
+        used_evs = [e for e in run.events if e["kind"] == "reference_used"]
+        assert used_evs and all(e["ref_kind"] == "source" for e in used_evs)
+
+    asyncio.run(scenario())
+
+
+def test_source_reference_autonomous_requires_approval_and_supports_session_grant(tmp_path: Path) -> None:
+    """Autonomous source_reference pauses for approval; denying blocks read, session grant unlocks subsequent reads."""
+    store = HostStateStore(tmp_path / "data")
+    src1 = store.create_source_script(
+        site="alpha.example",
+        title="Alpha 协议脚本",
+        filename="alpha.py",
+        language="python",
+        code="print('alpha')\n",
+    )
+    src2 = store.create_source_script(
+        site="beta.example",
+        title="Beta 协议脚本",
+        filename="beta.py",
+        language="python",
+        code="print('beta')\n",
+    )
+    orch = AgentOrchestrator(
+        store=store,
+        docker_mgr=AsyncMock(),
+        mail_gw=AsyncMock(),
+        llm_gw=AsyncMock(),
+        event_broadcaster=lambda *_a, **_k: None,
+    )
+    run = _register(orch, _run())
+
+    async def scenario() -> None:
+        # 1. Autonomous call without operator pick pauses for approval; deny -> error_kind=reference_not_authorized
+        task_deny = asyncio.create_task(
+            orch._execute_tool(run, "source_reference", {"source_id": src1["id"]})
+        )
+        await asyncio.sleep(0.05)
+        req_ev = [e for e in run.events if e["kind"] == "reference_requested"][-1]
+        assert req_ev["tool"] == "source_reference"
+        assert req_ev["target"] == src1["id"]
+        assert req_ev["target_kind"] == "source"
+        assert req_ev["detail"]["filename"] == "alpha.py"
+        assert req_ev["detail"]["site"] == "alpha.example"
+        orch.resolve_reference_approval(run.run_id, "deny", "once", request_id=req_ev["request_id"])
+        denied = await task_deny
+        assert denied["ok"] is False
+        assert denied["error_kind"] == "reference_not_authorized"
+
+        # 2. Approve with scope="session" -> returns code AND unlocks src2 in same session without prompting
+        task_allow = asyncio.create_task(
+            orch._execute_tool(run, "source_reference", {"source_id": src1["id"]})
+        )
+        await asyncio.sleep(0.05)
+        req_ev2 = [e for e in run.events if e["kind"] == "reference_requested"][-1]
+        orch.resolve_reference_approval(run.run_id, "approve", "session", request_id=req_ev2["request_id"])
+        res1 = await task_allow
+        assert res1["ok"] is True
+        assert res1["code"] == "print('alpha')\n"
+        assert res1["authorization"] == "session"
+
+        res2 = await orch._execute_tool(run, "source_reference", {"source_id": src2["id"]})
+        assert res2["ok"] is True
+        assert res2["code"] == "print('beta')\n"
+        assert res2["authorization"] == "session"
+
+        # 3. Missing source returns clean error without prompting
+        missing = await orch._execute_tool(run, "source_reference", {"source_id": "src_does_not_exist"})
+        assert "不存在" in str(missing.get("error") or "")
+
+    asyncio.run(scenario())

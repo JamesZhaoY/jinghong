@@ -167,7 +167,7 @@ export interface TurnStep {
 
 export interface ChatReference {
   id: string;
-  kind: "document" | "vault" | "mail" | "mail_tag" | "skill" | "run_file";
+  kind: "document" | "source" | "vault" | "mail" | "mail_tag" | "skill" | "run_file";
   label: string;
   site?: string;
   entryKind?: string;
@@ -262,6 +262,9 @@ export interface ReferenceRef {
     risk_note?: string;
     target?: string;
     action_tool?: string;
+    site?: string;
+    filename?: string;
+    language?: string;
   };
 }
 

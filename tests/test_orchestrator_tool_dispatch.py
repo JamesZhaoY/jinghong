@@ -182,6 +182,7 @@ def test_domain_registries_cover_expected_core_tools() -> None:
             "document_propose_archive",
             "source_propose_code",
             "source_search",
+            "source_reference",
             "vault_search",
             "document_search",
             "document_reference",

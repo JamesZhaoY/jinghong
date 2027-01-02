@@ -555,7 +555,11 @@ def build_notification_card(
         else:
             header_title = "引用授权确认"
             header_tpl = "blue"
-            kind_lbl = "保险库凭据" if ref_kind == "vault" else "研究文档"
+            kind_lbl = (
+                "保险库凭据"
+                if ref_kind == "vault"
+                else ("源码库脚本" if ref_kind == "source" else "研究文档")
+            )
             desc_text = _md_escape(summary or "AI 请求在当前任务中受控引用该条目。", 400)
 
         elements: list[dict[str, Any]] = [

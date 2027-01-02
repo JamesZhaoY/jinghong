@@ -853,7 +853,11 @@ def render_mobile_approval_html(raw_token: str, state: dict[str, Any] | None) ->
             kind_lbl = (
                 "保险库凭据"
                 if ref_kind_val == "vault"
-                else ("系统看门狗" if ref_kind_val == "watchdog" else "研究文档")
+                else (
+                    "系统看门狗"
+                    if ref_kind_val == "watchdog"
+                    else ("源码库脚本" if ref_kind_val == "source" else "研究文档")
+                )
             )
             target_lbl = esc(str(state.get("target_label") or "-"))
             site_lbl = esc(str(state.get("site") or "通用"))

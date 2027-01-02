@@ -35,7 +35,7 @@ class TaskOptions(BaseModel):
 
 _LOCAL = {"task_checkpoint", "task_plan", "task_validate"}
 _GROUPS = {
-    "documents": {"document_reference", "document_search"},
+    "documents": {"document_reference", "document_search", "source_search", "source_reference"},
     "evidence": {"result_read"},
     "proposal": {"document_propose_archive"},
 }
@@ -55,7 +55,7 @@ def check_references(policy: str, permissions: list[str], references: list[dict]
         return
     for ref in references or []:
         kind = str(ref.get("kind") or "")
-        if kind == "document" and "documents" in permissions:
+        if kind in ("document", "source") and "documents" in permissions:
             continue
         if kind == "run_file" and ("documents" in permissions or "evidence" in permissions):
             continue

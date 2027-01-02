@@ -828,61 +828,73 @@ def get_workbench_tools_schema() -> list[dict[str, Any]]:
         {
             "name": "source_search",
             "description": (
-                "Search saved scripts in Source Code Management (源码管理). Returns metadata only "
-                "(id, site, title, filename, language, description, tags, params_count, last_run_status)."
+                "Search saved scripts in Source Code Management (源码管理); returns metadata only (no code body). "
+                "Call `source_reference(source_id)` to read the actual code."
             ),
             "parameters": {
                 "type": "object",
                 "properties": {
                     "site": {"type": "string", "description": "Optional site filter."},
-                    "query": {"type": "string", "description": "Optional keyword matching title/filename/description/tags."},
-                    "language": {"type": "string", "description": "Optional language filter (python/bash/javascript/typescript/other)."},
+                    "query": {"type": "string", "description": "Keyword matching title/filename/description/tags."},
+                    "language": {"type": "string", "description": "Language filter (python/bash/javascript/typescript/other)."},
                 },
+            },
+        },
+        {
+            "name": "source_reference",
+            "description": (
+                "Read a saved source script (src_xxx) to inspect, debug, or update existing code instead of rewriting it. "
+                "Returns metadata, CLI params, and code (capped at ~18k chars; paginate via offset/limit). "
+                "Autonomous calls pause for approval; operator-picked scripts proceed directly."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "source_id": {"type": "string", "description": "Source script id (src_xxx) from source_search."},
+                    "offset": {"type": "integer", "description": "Char offset into code (default 0)."},
+                    "limit": {"type": "integer", "description": "Max chars (<=18000, default 18000)."},
+                },
+                "required": ["source_id"],
             },
         },
         {
             "name": "vault_search",
             "description": (
-                "Search vault entries to check whether a credential already exists. Returns metadata only "
-                "(site/kind/label/masked account/status); secrets are never returned and cannot be read by the agent."
+                "Search vault entries (metadata only: site/kind/label/masked account/status; secrets are never returned)."
             ),
             "parameters": {
                 "type": "object",
                 "properties": {
                     "site": {"type": "string", "description": "Optional site filter."},
-                    "query": {"type": "string", "description": "Optional keyword over label/account."},
+                    "query": {"type": "string", "description": "Keyword over label/account."},
                 },
             },
         },
         {
             "name": "document_search",
             "description": (
-                "Search archived research documents by site or keyword. Returns metadata only "
-                "(id/site/title/summary/tags/version), never the body. Use it to find a `doc_xxx`, "
-                "then call `document_reference` to read it."
+                "Search archived research docs (metadata only, no body). Call `document_reference(doc_id)` to read."
             ),
             "parameters": {
                 "type": "object",
                 "properties": {
                     "site": {"type": "string", "description": "Optional site filter."},
-                    "query": {"type": "string", "description": "Optional keyword over title/summary."},
+                    "query": {"type": "string", "description": "Keyword over title/summary."},
                 },
             },
         },
         {
             "name": "document_reference",
             "description": (
-                "Read an archived research document by id (doc_xxx) so you can reuse prior findings. "
-                "Returns the Markdown body, capped at ~18k characters; read large documents in sections with "
-                "`offset`/`limit`. When YOU decide to call this, the run pauses for the operator to allow it "
-                "once or for the rest of this session. If the operator named the document, it proceeds directly."
+                "Read an archived doc (doc_xxx) Markdown body (capped at ~18k chars; paginate via offset/limit). "
+                "Autonomous calls pause for approval; operator-picked docs proceed directly."
             ),
             "parameters": {
                 "type": "object",
                 "properties": {
-                    "doc_id": {"type": "string", "description": "Document id returned by docs list (doc_xxx)."},
-                    "offset": {"type": "integer", "description": "Character offset into body_md. Defaults to 0."},
-                    "limit": {"type": "integer", "description": "Max characters to return (<=18000). Defaults to 18000."},
+                    "doc_id": {"type": "string", "description": "Doc id (doc_xxx) from document_search."},
+                    "offset": {"type": "integer", "description": "Char offset into body_md (default 0)."},
+                    "limit": {"type": "integer", "description": "Max chars (<=18000, default 18000)."},
                 },
                 "required": ["doc_id"],
             },
@@ -890,20 +902,15 @@ def get_workbench_tools_schema() -> list[dict[str, Any]]:
         {
             "name": "vault_reference",
             "description": (
-                "Resolve one vault entry (vault_xxx) into a `{{vault:vault_xxx}}` handle. The plaintext never "
-                "enters this conversation: put the handle ONLY in controlled credential-submission tools "
-                "(`browser_type` text or `protocol_http_request` headers/body/json_body), never in "
-                "`sandbox_run_python` scripts. The executor swaps in the real value right before dispatch and "
-                "redacts any echoed secret from responses. A 'once' approval expires after one tool call or "
-                "when the turn ends. When YOU decide to call this, the run pauses for the operator to allow "
-                "it once or for this entry this session; if the operator picked the entry in the composer, "
-                "it proceeds directly for the current turn."
+                "Resolve vault entry (vault_xxx) to an opaque `{{vault:vault_xxx}}` handle (plaintext never enters chat). "
+                "Pass handle ONLY to `browser_type` text or `protocol_http_request` headers/body/json_body, never Python/files. "
+                "Autonomous calls pause for approval; composer picks proceed for this turn."
             ),
             "parameters": {
                 "type": "object",
                 "properties": {
                     "entry_id": {"type": "string", "description": "Vault entry id (vault_xxx) from vault_search."},
-                    "site": {"type": "string", "description": "Optional safety check: must match the entry's site."},
+                    "site": {"type": "string", "description": "Optional site safety check."},
                 },
                 "required": ["entry_id"],
             },
@@ -1013,11 +1020,9 @@ def get_workbench_tools_schema() -> list[dict[str, Any]]:
         {
             "name": "sandbox_fs",
             "description": (
-                "List/read sandbox paths, or write temporary scripts/data into this task's folder "
-                "(/sandbox/tmp/run_<id>/ by default; pass append=true to build a large single script in chunks cleanly; "
-                "persist=true goes to /sandbox/workspace/run_<id>/ for explicitly requested non-doc data exports only). "
-                "NEVER write documentation/report files (.md/.markdown/report.txt) locally; "
-                "for persistent scripts explicitly requested by the operator, test in /sandbox/tmp then submit via source_propose_code(sandbox_path=...)."
+                "List/read/write files in this task's `/sandbox/tmp/run_<id>/` (`append=true` for long scripts; "
+                "`persist=true` writes explicitly requested non-doc exports to `/sandbox/workspace/run_<id>/`). "
+                "Never write doc/report files locally; submit requested scripts via `source_propose_code(sandbox_path=...)`."
             ),
             "parameters": {
                 "type": "object",
@@ -1025,8 +1030,8 @@ def get_workbench_tools_schema() -> list[dict[str, Any]]:
                     "action": {"type": "string", "enum": ["list", "read", "write"]},
                     "path": {"type": "string"},
                     "content": {"type": "string"},
-                    "persist": {"type": "boolean", "description": "Write explicitly requested non-doc data exports into /sandbox/workspace/run_<id>/. Defaults to false."},
-                    "append": {"type": "boolean", "description": "When action='write', append content to the existing file instead of overwriting (ideal for writing a complete long script cleanly into ONE file)."},
+                    "persist": {"type": "boolean", "description": "Write non-doc exports to `/sandbox/workspace/run_<id>/` (default false)."},
+                    "append": {"type": "boolean", "description": "Append to existing file on write."},
                     "browser_id": _bid_prop,
                 },
                 "required": ["action", "path"],

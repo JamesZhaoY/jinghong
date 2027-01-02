@@ -395,7 +395,9 @@ export function readReferenceRequest(ev: Record<string, unknown>): ReferenceRef 
       ev.target_kind ||
         (ev.tool === "vault_reference" || ev.tool === "vault_totp_code" || ev.tool === "vault_card_cvv"
           ? "vault"
-          : "document"),
+          : ev.tool === "source_reference"
+            ? "source"
+            : "document"),
     ),
     ...(rawDetail ? { detail: rawDetail } : {}),
   };
@@ -614,13 +616,15 @@ export function normalizeOneChatReference(raw: unknown): ChatReference | null {
       ? "skill"
       : rawKind === "run_file"
         ? "run_file"
-        : rawKind === "vault" || (!rawKind && /^(?:vault_|cred_)/.test(id))
-          ? "vault"
-          : rawKind === "mail" || (!rawKind && id.includes("@"))
-            ? "mail"
-            : rawKind === "mail_tag" || (!rawKind && id.startsWith("mtag_"))
-              ? "mail_tag"
-              : "document";
+        : rawKind === "source" || (!rawKind && id.startsWith("src_"))
+          ? "source"
+          : rawKind === "vault" || (!rawKind && /^(?:vault_|cred_)/.test(id))
+            ? "vault"
+            : rawKind === "mail" || (!rawKind && id.includes("@"))
+              ? "mail"
+              : rawKind === "mail_tag" || (!rawKind && id.startsWith("mtag_"))
+                ? "mail_tag"
+                : "document";
   const label = (typeof item.label === "string" ? item.label.trim() : "") || id;
   const site = typeof item.site === "string" ? item.site.trim() : "";
   const entryKind =
@@ -697,19 +701,21 @@ export function parseOperatorReferences(text: string): ChatReference[] {
   const block = text.slice(at);
   const refs: ChatReference[] = [];
   for (const line of block.split(/\r?\n/)) {
-    const match = /^\s*-\s*(document|vault|mail_tag|mail|run_file)\s*:\s*([^\s(]+)/i.exec(line);
+    const match = /^\s*-\s*(document|source|vault|mail_tag|mail|run_file)\s*:\s*([^\s(]+)/i.exec(line);
     if (!match) continue;
     const rawKind = match[1].toLowerCase();
     const kind: ChatReference["kind"] =
       rawKind === "vault"
         ? "vault"
-        : rawKind === "mail"
-          ? "mail"
-          : rawKind === "mail_tag"
-            ? "mail_tag"
-            : rawKind === "run_file"
-              ? "run_file"
-              : "document";
+        : rawKind === "source"
+          ? "source"
+          : rawKind === "mail"
+            ? "mail"
+            : rawKind === "mail_tag"
+              ? "mail_tag"
+              : rawKind === "run_file"
+                ? "run_file"
+                : "document";
     const id = match[2].trim();
     if (!id) continue;
     const label = kind === "run_file" ? id.split("/").pop() || id : id;
@@ -751,6 +757,7 @@ export function mergeChatReferences(
 export function extractToolReference(toolName: string, rawResult: string): ChatReference | null {
   if (
     (toolName !== "document_reference" &&
+      toolName !== "source_reference" &&
       toolName !== "vault_reference" &&
       toolName !== "vault_totp_code" &&
       toolName !== "vault_card_cvv") ||
@@ -770,6 +777,20 @@ export function extractToolReference(toolName: string, rawResult: string): ChatR
       return {
         id,
         kind: "document",
+        label,
+        ...(site ? { site } : {}),
+        ...(authorization ? { authorization } : {}),
+      };
+    }
+    if (toolName === "source_reference") {
+      const id = String(parsed.source_id || "").trim();
+      if (!id) return null;
+      const site = String(parsed.site || "").trim() || String(parsed.filename || "").trim();
+      const label = String(parsed.title || "").trim() || String(parsed.filename || "").trim() || id;
+      const authorization = String(parsed.authorization || "").trim();
+      return {
+        id,
+        kind: "source",
         label,
         ...(site ? { site } : {}),
         ...(authorization ? { authorization } : {}),

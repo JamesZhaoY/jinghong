@@ -2596,7 +2596,7 @@ class AgentOrchestrator(BrowserPreviewMixin, CaptchaMixin, ContextCompactionMixi
     def resolve_reference_approval(
         self, run_id: str, decision: str, scope: str = "once", *, request_id: str = ""
     ) -> dict[str, Any]:
-        """Answer a `document_reference` / `vault_reference` authorization prompt."""
+        """Answer a `document_reference` / `source_reference` / `vault_reference` authorization prompt."""
         return self._resolve_reference_approval(run_id, decision=decision, scope=scope, request_id=request_id)
 
     async def apply_plan_step_action(
@@ -3029,6 +3029,12 @@ class AgentOrchestrator(BrowserPreviewMixin, CaptchaMixin, ContextCompactionMixi
                 lines.append(
                     f"- mail_tag: {rid} (标签名: {label}{cnt_part}；可用于 mail_list_accounts(include_tags=['{label}']) 或 mail_lease_address(include_tags=['{label}']))"
                 )
+            elif kind == "source":
+                label = str(ref.get("label") or rid).strip()
+                site_part = f" · {ref.get('site')}" if ref.get("site") and ref.get("site") != label else ""
+                lines.append(
+                    f"- source: {rid} (源码库脚本: {label}{site_part}；已预授权本轮直接调用 source_reference(source_id='{rid}') 读取完整代码正文)"
+                )
             elif kind == "run_file":
                 label = str(ref.get("label") or rid).strip()
                 site_part = f" · {ref.get('site')}" if ref.get("site") else ""
@@ -3046,6 +3052,10 @@ class AgentOrchestrator(BrowserPreviewMixin, CaptchaMixin, ContextCompactionMixi
                 lines.append(f"- {kind}: {rid} (bank_card: 卡号/有效期可用 vault_reference，CVV 须单独调用 vault_card_cvv 审批)")
             elif ekind == "totp":
                 lines.append(f"- {kind}: {rid} (totp: 请用 vault_totp_code 获取动态码)")
+            elif kind == "source":
+                lines.append(
+                    f"- source: {rid} (源码库脚本；已预授权本轮直接调用 source_reference(source_id='{rid}') 读取完整代码正文)"
+                )
             else:
                 lines.append(f"- {kind}: {rid}")
         return lines
@@ -3161,6 +3171,22 @@ class AgentOrchestrator(BrowserPreviewMixin, CaptchaMixin, ContextCompactionMixi
                                 "kind": "document",
                                 "label": str(doc.get("title") or rid)[:160],
                                 "site": str(doc.get("site") or "")[:120],
+                            }
+                        )
+                elif kind == "source" or rid.startswith("src_"):
+                    src = self.store.get_source_script(rid)
+                    if src:
+                        grants[rid] = "source"
+                        seen_ids.add(rid)
+                        title = str(src.get("title") or "").strip()
+                        fname = str(src.get("filename") or "").strip()
+                        site_str = str(src.get("site") or "").strip()
+                        resolved.append(
+                            {
+                                "id": rid,
+                                "kind": "source",
+                                "label": (title or fname or rid)[:160],
+                                "site": (site_str or fname)[:120],
                             }
                         )
                 elif kind == "mail" or (not kind and "@" in rid):
@@ -3337,8 +3363,10 @@ class AgentOrchestrator(BrowserPreviewMixin, CaptchaMixin, ContextCompactionMixi
         # A target the operator picked by hand is authorized for this turn, not just one
         # call: a large document may be read in several `offset` pages. Never allow a picked
         # `totp` entry to pre-authorize raw-seed access via `vault_reference`.
-        picked_allowed = (not always_prompt) and target in run.reference_picks and not (
-            tool == "vault_reference" and run.reference_pick_kinds.get(target) == "totp"
+        picked_allowed = (
+            (not always_prompt)
+            and run.reference_picks.get(target) == kind
+            and not (tool == "vault_reference" and run.reference_pick_kinds.get(target) == "totp")
         )
         if picked_allowed:
             return True, "operator-picked"
@@ -3347,8 +3375,10 @@ class AgentOrchestrator(BrowserPreviewMixin, CaptchaMixin, ContextCompactionMixi
         # Parallel DAG branches may both hit a gated tool; serialize the prompt state so
         # one pending request cannot overwrite another.
         async with run.reference_lock:
-            picked_allowed = (not always_prompt) and target in run.reference_picks and not (
-                tool == "vault_reference" and run.reference_pick_kinds.get(target) == "totp"
+            picked_allowed = (
+                (not always_prompt)
+                and run.reference_picks.get(target) == kind
+                and not (tool == "vault_reference" and run.reference_pick_kinds.get(target) == "totp")
             )
             if picked_allowed:
                 return True, "operator-picked"
@@ -3387,7 +3417,7 @@ class AgentOrchestrator(BrowserPreviewMixin, CaptchaMixin, ContextCompactionMixi
                 else (
                     f"看门狗高风险动作确认：{label or target}"
                     if (kind == "watchdog" or tool.startswith("watchdog:"))
-                    else f"申请引用{('保险库密钥' if kind == 'vault' else '归档文档')}：{label or target}"
+                    else f"申请引用{('保险库密钥' if kind == 'vault' else ('源码库脚本' if kind == 'source' else '归档文档'))}：{label or target}"
                 )
             )
             self._notify_safe(
