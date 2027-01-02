@@ -16,6 +16,7 @@ from html.parser import HTMLParser
 import imaplib
 import ipaddress
 import json
+import logging
 import os
 import re
 import socket
@@ -31,6 +32,7 @@ import httpx
 
 _ORIG_HTTPX_ASYNC_CLIENT = httpx.AsyncClient
 _ORIG_IMAP4_SSL = imaplib.IMAP4_SSL
+_log = logging.getLogger(__name__)
 
 
 class _ImapConnPool:
@@ -2693,10 +2695,38 @@ class MaildeskScopedGateway:
                 i += 1
             return items
 
+        def _format_imap_status_err(folder: str, label: str, status: Any, data: Any) -> imaplib.IMAP4.error:
+            detail = ""
+            if isinstance(data, (list, tuple)) and data:
+                first = data[0]
+                if isinstance(first, (bytes, bytearray)):
+                    detail = first.decode("utf-8", errors="replace").strip()
+                elif first is not None:
+                    detail = str(first).strip()
+            elif isinstance(data, (bytes, bytearray)):
+                detail = data.decode("utf-8", errors="replace").strip()
+            suffix = f": {detail}" if detail else ""
+            return imaplib.IMAP4.error(f"IMAP {folder} SEARCH ({label}) returned {status}{suffix}")
+
         def _run_on_conn(conn: Any) -> list[dict[str, Any]]:
             results: list[dict[str, Any]] = []
             seen_keys: set[str] = set()
             failed_folder_errors: list[tuple[str, imaplib.IMAP4.error]] = []
+
+            def _uid_search(
+                folder: str, label: str, *criteria: Any
+            ) -> tuple[bool, list[bytes], imaplib.IMAP4.error | None]:
+                try:
+                    st, data = conn.uid("SEARCH", None, *criteria)
+                except (imaplib.IMAP4.abort, OSError):
+                    raise
+                except imaplib.IMAP4.error as exc:
+                    return False, [], exc
+                if st == "OK":
+                    uids = data[0].split() if (data and data[0]) else []
+                    return True, uids, None
+                return False, [], _format_imap_status_err(folder, label, st, data)
+
             for folder_name, folder_label in folder_specs:
                 sel_status, sel_data = conn.select(f'"{folder_name}"', readonly=True)
                 if sel_status != "OK":
@@ -2721,44 +2751,32 @@ class MaildeskScopedGateway:
                 to_uids: list[bytes] = []
                 hme_uids: list[bytes] = []
                 if filter_by_alias and target_low and not any(ch in target_low for ch in ('"', "\\", "\r", "\n")):
-                    try:
-                        # Apple IMAP returns NO [UNAVAILABLE] on OR (TO ...) (HEADER X-iCloud-HME ...)
-                        # for large INBOXes and enforces a ~6s tarpit after 5 NOs on a pooled connection.
-                        # Run indexed TO and independent HEADER X-iCloud-HME searches separately (never OR),
-                        # then merge with a bounded recent SINCE scan so older TO/HME hits can never shadow
-                        # a newer HME or forwarded (X-Original-To / Delivered-To / Cc / X-Forwarded-To) mail.
-                        t_st, t_data = conn.uid(
-                            "SEARCH",
-                            None,
-                            "SINCE",
-                            imap_since,
-                            "TO",
-                            f'"{target_low}"',
-                        )
-                        if t_st == "OK" and t_data and t_data[0]:
-                            to_uids = t_data[0].split()
-                    except (imaplib.IMAP4.abort, OSError):
-                        raise
-                    except imaplib.IMAP4.error as exc:
-                        folder_search_err = folder_search_err or exc
-                        to_uids = []
-                    try:
-                        h_st, h_data = conn.uid(
-                            "SEARCH",
-                            None,
-                            "SINCE",
-                            imap_since,
-                            "HEADER",
-                            "X-iCloud-HME",
-                            f'"{target_low}"',
-                        )
-                        if h_st == "OK" and h_data and h_data[0]:
-                            hme_uids = h_data[0].split()
-                    except (imaplib.IMAP4.abort, OSError):
-                        raise
-                    except imaplib.IMAP4.error as exc:
-                        folder_search_err = folder_search_err or exc
-                        hme_uids = []
+                    # Apple IMAP returns NO [UNAVAILABLE] on OR (TO ...) (HEADER X-iCloud-HME ...)
+                    # for large INBOXes and enforces a ~6s tarpit after 5 NOs on a pooled connection.
+                    # Run indexed TO and independent HEADER X-iCloud-HME searches separately (never OR),
+                    # then merge with a bounded recent SINCE scan so older TO/HME hits can never shadow
+                    # a newer HME or forwarded (X-Original-To / Delivered-To / Cc / X-Forwarded-To) mail.
+                    _t_ok, to_uids, t_err = _uid_search(
+                        folder_name,
+                        "TO",
+                        "SINCE",
+                        imap_since,
+                        "TO",
+                        f'"{target_low}"',
+                    )
+                    if t_err is not None:
+                        folder_search_err = folder_search_err or t_err
+                    _h_ok, hme_uids, h_err = _uid_search(
+                        folder_name,
+                        "HEADER X-iCloud-HME",
+                        "SINCE",
+                        imap_since,
+                        "HEADER",
+                        "X-iCloud-HME",
+                        f'"{target_low}"',
+                    )
+                    if h_err is not None:
+                        folder_search_err = folder_search_err or h_err
 
                 def _append_full_message(uid_bytes: bytes, raw_bytes: bytes) -> bool:
                     parsed_msg = py_email.message_from_bytes(raw_bytes)
@@ -2766,15 +2784,6 @@ class MaildeskScopedGateway:
                     if filter_by_alias and not _imap_recipient_matches(parsed_msg, target_low):
                         if seen_nonmatching_uids is not None and uid_str:
                             seen_nonmatching_uids.add((folder_name, uidvalidity, uid_str))
-                        return False
-
-                    subj = _decode_mime_header(parsed_msg.get("Subject"))
-                    if subj_kw_low and subj_kw_low not in subj.lower():
-                        return False
-                    from_raw = _decode_mime_header(parsed_msg.get("From"))
-                    _, from_addr = py_email.utils.parseaddr(from_raw)
-                    from_display = from_addr or from_raw
-                    if sender_kw and not _sender_matches_keyword(from_display, sender_kw):
                         return False
 
                     date_hdr = parsed_msg.get("Date") or ""
@@ -2792,6 +2801,15 @@ class MaildeskScopedGateway:
                     if since_epoch > 0 and recv_ts > 0 and recv_ts < (since_epoch - 15):
                         if seen_nonmatching_uids is not None and uid_str:
                             seen_nonmatching_uids.add((folder_name, uidvalidity, uid_str))
+                        return False
+
+                    subj = _decode_mime_header(parsed_msg.get("Subject"))
+                    if subj_kw_low and subj_kw_low not in subj.lower():
+                        return False
+                    from_raw = _decode_mime_header(parsed_msg.get("From"))
+                    _, from_addr = py_email.utils.parseaddr(from_raw)
+                    from_display = from_addr or from_raw
+                    if sender_kw and not _sender_matches_keyword(from_display, sender_kw):
                         return False
 
                     msg_id = str(parsed_msg.get("Message-ID") or f"{folder_name}:{uid_str}").strip()
@@ -2841,14 +2859,16 @@ class MaildeskScopedGateway:
                     # or truncating to [:top].
                     uids_to_download: list[bytes] | None = None
                     header_filtered = False
+                    header_fallback_reason = ""
                     if filter_by_alias or since_epoch > 0 or has_kw_filter or len(recent) > top:
                         batch_spec = b",".join(recent)
                         try:
                             h_st, h_parts = conn.uid("FETCH", batch_spec, _IMAP_HEADER_FETCH_SPEC)
                         except (imaplib.IMAP4.abort, OSError):
                             raise
-                        except imaplib.IMAP4.error:
-                            h_st, h_parts = "NO", []
+                        except imaplib.IMAP4.error as exc:
+                            h_st, h_parts = "ERR", []
+                            header_fallback_reason = f"error={exc}"
                         if h_st == "OK" and h_parts:
                             matched_set: set[bytes] = set()
                             parsed_any_header = False
@@ -2877,21 +2897,36 @@ class MaildeskScopedGateway:
                             if parsed_any_header:
                                 uids_to_download = [u for u in recent if u in matched_set][:top]
                                 header_filtered = True
+                            else:
+                                header_fallback_reason = "unparseable_headers"
+                        elif not header_fallback_reason:
+                            header_fallback_reason = f"status={h_st}"
 
                     needs_local_body_filter = bool(filter_by_alias or has_kw_filter or since_epoch > 0)
                     if uids_to_download is None:
                         if not needs_local_body_filter:
                             uids_to_download = recent[:top]
                         else:
-                            # When HEADER.FIELDS fails/unavailable, bound the total body fallback
-                            # window and prioritize server-matched TO/HME UIDs if any lie outside
-                            # the newest slice so we never bulk-download 80 full bodies at once.
-                            fallback_max = max(top * 4, 24)
-                            fallback_list = recent[:fallback_max]
-                            if priority_uids and len(recent) > fallback_max:
-                                extra_priority = [u for u in recent[fallback_max:] if u in priority_uids][:fallback_max]
+                            # When HEADER.FIELDS is unavailable (NO / BAD / unparseable), progressively
+                            # scan newest-first in small chunks up to the full bounded scan window
+                            # (matching HEADER.FIELDS coverage, e.g. max(top*6, 80)), plus any server-
+                            # matched TO/HME priority UIDs beyond that cap, stopping as soon as `top`
+                            # matches are found.
+                            fallback_total_cap = max(top * 6, 80)
+                            fallback_list = recent[:fallback_total_cap]
+                            if priority_uids and len(recent) > fallback_total_cap:
+                                extra_priority = [
+                                    u for u in recent[fallback_total_cap:] if u in priority_uids
+                                ][: max(top * 3, 30)]
                                 fallback_list = fallback_list + extra_priority
                             uids_to_download = fallback_list
+                            if header_fallback_reason:
+                                _log.debug(
+                                    "iCloud IMAP %s HEADER.FIELDS unavailable (%s); entering progressive chunked BODY.PEEK[] fallback (%d candidates)",
+                                    folder_name,
+                                    header_fallback_reason,
+                                    len(uids_to_download),
+                                )
 
                     if not uids_to_download:
                         return 0
@@ -2930,8 +2965,8 @@ class MaildeskScopedGateway:
                         return added
 
                     # Phase 2: fetch BODY.PEEK[] for matched UIDs. If Phase 1 already filtered
-                    # headers, fetch all <= top UIDs together; otherwise fetch in small chunks
-                    # and stop immediately once `top` matches are collected.
+                    # headers, fetch all <= top UIDs together; otherwise progressively expand
+                    # in small chunks (4-8 UIDs) and stop immediately once `top` matches arrive.
                     matched_cnt = 0
                     if header_filtered or not needs_local_body_filter:
                         matched_cnt += _fetch_body_chunk(uids_to_download, top)
@@ -2951,27 +2986,18 @@ class MaildeskScopedGateway:
                         return (0, uid_b)
 
                 folder_matches = 0
-                recent_since_ok = False
-                recent_since_uids: list[bytes] = []
                 # Always include a bounded recent SINCE scan alongside indexed TO and
                 # HEADER X-iCloud-HME searches so a newer forwarded message matched only
                 # via X-Original-To / Delivered-To / X-Forwarded-To / Cc can NEVER be
                 # shadowed by an older TO or HME hit.
-                # Guard against server BAD/error responses so already-obtained TO/HME UIDs
-                # are preserved, while letting connection aborts / socket errors propagate
-                # to the pool retry loop.
-                try:
-                    st_r, data_r = conn.uid("SEARCH", None, f"(SINCE {imap_since})")
-                    if st_r == "OK":
-                        recent_since_ok = True
-                        if data_r and data_r[0]:
-                            recent_since_uids = data_r[0].split()
-                except (imaplib.IMAP4.abort, OSError):
-                    raise
-                except imaplib.IMAP4.error as exc:
-                    folder_search_err = folder_search_err or exc
-                    recent_since_ok = False
-                    recent_since_uids = []
+                # Treat both protocol NO and BAD/IMAP4.error uniformly as folder-level
+                # search failures so already-obtained TO/HME UIDs are preserved, while
+                # connection aborts / socket errors still propagate to pool retry.
+                recent_since_ok, recent_since_uids, r_err = _uid_search(
+                    folder_name, "SINCE", f"(SINCE {imap_since})"
+                )
+                if r_err is not None:
+                    folder_search_err = folder_search_err or r_err
 
                 folder_broad_ok = recent_since_ok
 
@@ -2999,31 +3025,33 @@ class MaildeskScopedGateway:
                     folder_matches = _fetch_folder_uids(sorted_recent, recent_window)
 
                 if folder_matches == 0 and not recent_since_ok:
-                    try:
-                        st, search_data = conn.uid("SEARCH", None, "ALL")
-                    except (imaplib.IMAP4.abort, OSError):
-                        raise
-                    except imaplib.IMAP4.error as exc:
-                        folder_search_err = folder_search_err or exc
-                    else:
-                        if st == "OK":
-                            folder_broad_ok = True
-                            if search_data and search_data[0]:
-                                broad_uids = sorted(set(search_data[0].split()), key=_uid_sort_key)
-                                scan_window = (
-                                    max(top * 6, 80)
-                                    if (filter_by_alias or has_kw_filter or since_epoch > 0)
-                                    else top
-                                )
-                                folder_matches = _fetch_folder_uids(broad_uids, scan_window)
+                    all_ok, all_uids, all_err = _uid_search(folder_name, "ALL", "ALL")
+                    if all_err is not None:
+                        folder_search_err = folder_search_err or all_err
+                    if all_ok:
+                        folder_broad_ok = True
+                        if all_uids:
+                            broad_uids = sorted(set(all_uids), key=_uid_sort_key)
+                            scan_window = (
+                                max(top * 6, 80)
+                                if (filter_by_alias or has_kw_filter or since_epoch > 0)
+                                else top
+                            )
+                            folder_matches = _fetch_folder_uids(broad_uids, scan_window)
 
                 # Track per-folder search failure independently so an empty OK in another
-                # folder (e.g., Junk) can never mask a failed INBOX search.
+                # folder (e.g., Junk) can never mask a failed INBOX search (NO or BAD).
                 if folder_matches == 0 and not folder_broad_ok and folder_search_err is not None:
                     failed_folder_errors.append((folder_name, folder_search_err))
 
-            if not results and failed_folder_errors:
-                raise failed_folder_errors[0][1]
+            if failed_folder_errors:
+                if not results:
+                    raise failed_folder_errors[0][1]
+                _log.warning(
+                    "iCloud IMAP partial folder search failure while returning %d matched message(s): %s",
+                    len(results),
+                    "; ".join(f"{fn}: {err}" for fn, err in failed_folder_errors),
+                )
             return results
 
         use_pool = imap_pool is not None and (
