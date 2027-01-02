@@ -376,7 +376,7 @@ def test_imap_fetch_sync_targeted_hme_search_and_fallback(monkeypatch: pytest.Mo
         def uid(self, command: str, *args: Any) -> tuple[str, list[Any]]:
             if command == "SEARCH":
                 search_calls.append((self.folder, args))
-                if self.folder == "INBOX" and "OR" in args:
+                if self.folder == "INBOX" and "TO" in args:
                     return "OK", [b"6833"]
                 return "OK", [b""]
             if command == "FETCH":
@@ -403,10 +403,10 @@ def test_imap_fetch_sync_targeted_hme_search_and_fallback(monkeypatch: pytest.Mo
     )
     assert len(results) == 1
     assert results[0]["primary_link"] == "https://chat.sakana.ai/__/auth/action?mode=signIn&oobCode=IMAP_99"
-    # Verify targeted OR search was issued for INBOX and broad fallback was skipped once matched.
+    # Verify targeted TO search (without Apple-failing OR) was issued for INBOX and broad fallback was skipped once matched.
     inbox_searches = [args for folder, args in search_calls if folder == "INBOX"]
     assert len(inbox_searches) == 1
-    assert "OR" in inbox_searches[0]
+    assert "TO" in inbox_searches[0] and "OR" not in inbox_searches[0]
 
 
 def test_imap_fetch_sync_falls_back_to_broad_scan_when_targeted_empty(monkeypatch: pytest.MonkeyPatch):
@@ -439,7 +439,7 @@ def test_imap_fetch_sync_falls_back_to_broad_scan_when_targeted_empty(monkeypatc
         def uid(self, command: str, *args: Any) -> tuple[str, list[Any]]:
             if command == "SEARCH":
                 search_calls.append((self.folder, args))
-                if self.folder == "INBOX" and "OR" in args:
+                if self.folder == "INBOX" and "TO" in args:
                     return "OK", [b""]
                 if self.folder == "INBOX":
                     return "OK", [b"7001"]
@@ -468,7 +468,7 @@ def test_imap_fetch_sync_falls_back_to_broad_scan_when_targeted_empty(monkeypatc
     assert results[0]["primary_link"] == "https://example.com/login?token=FALLBACK_77"
     inbox_searches = [args for folder, args in search_calls if folder == "INBOX"]
     assert len(inbox_searches) == 2
-    assert "OR" in inbox_searches[0]
+    assert "TO" in inbox_searches[0] and "OR" not in inbox_searches[0]
 
 
 def test_fetch_icloud_prime_inbox_endpoint_consumes_html_and_handles_timeout(
@@ -768,7 +768,7 @@ def test_imap_conn_pool_reuses_probes_and_retries_stale_connection():
 
         def uid(self, cmd: str, *args: Any) -> tuple[str, list[Any]]:
             if cmd == "SEARCH":
-                if self.folder == "INBOX" and "OR" in args:
+                if self.folder == "INBOX" and "TO" in args:
                     return "OK", [b"42"]
                 return "OK", [b""]
             if cmd == "FETCH" and args[0] == b"42":

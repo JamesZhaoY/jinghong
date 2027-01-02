@@ -2702,14 +2702,17 @@ class MaildeskScopedGateway:
                 used_targeted_search = False
                 if filter_by_alias and target_low and not any(ch in target_low for ch in ('"', "\\", "\r", "\n")):
                     try:
+                        # Apple IMAP returns NO [UNAVAILABLE] on OR (TO ...) (HEADER X-iCloud-HME ...)
+                        # for large INBOXes and enforces a ~6s tarpit after 5 NOs on a pooled connection.
+                        # Indexed TO + SINCE always succeeds; masked-To HME mails fall through to the
+                        # header-only broad scan below which checks X-iCloud-HME locally.
                         t_st, t_data = conn.uid(
                             "SEARCH",
                             None,
                             "SINCE",
                             imap_since,
-                            "OR",
-                            f'(TO "{target_low}")',
-                            f'(HEADER X-iCloud-HME "{target_low}")',
+                            "TO",
+                            f'"{target_low}"',
                         )
                         if t_st == "OK" and t_data and t_data[0]:
                             uids = t_data[0].split()
