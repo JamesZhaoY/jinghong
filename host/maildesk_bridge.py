@@ -19,6 +19,7 @@ import json
 import os
 import re
 import socket
+import threading
 import time
 import urllib.parse
 import uuid
@@ -29,6 +30,134 @@ from typing import Any
 import httpx
 
 _ORIG_HTTPX_ASYNC_CLIENT = httpx.AsyncClient
+_ORIG_IMAP4_SSL = imaplib.IMAP4_SSL
+
+
+class _ImapConnPool:
+    """Thread-safe idle IMAP4_SSL connection pool keyed by (host, port, master_email, pwd_hash)."""
+
+    def __init__(
+        self,
+        *,
+        max_idle_per_key: int = 2,
+        idle_ttl_sec: float = 90.0,
+        probe_after_sec: float = 15.0,
+        factory: Any = None,
+    ) -> None:
+        self.max_idle_per_key = max(1, int(max_idle_per_key))
+        self.idle_ttl_sec = max(5.0, float(idle_ttl_sec))
+        self.probe_after_sec = max(1.0, float(probe_after_sec))
+        self._factory = factory
+        self._lock = threading.Lock()
+        self._idle: dict[tuple[str, int, str, str], list[tuple[Any, float]]] = {}
+
+    @staticmethod
+    def _make_key(host: str, port: int, master_low: str, app_password: str) -> tuple[str, int, str, str]:
+        pwd_hash = hashlib.sha256(app_password.encode("utf-8")).hexdigest()
+        return (host.strip().lower(), int(port), master_low.strip().lower(), pwd_hash)
+
+    @staticmethod
+    def discard(conn: Any) -> None:
+        if conn is None:
+            return
+        try:
+            conn.logout()
+        except Exception:
+            try:
+                sock = getattr(conn, "sock", None)
+                if sock is not None:
+                    sock.close()
+            except Exception:
+                pass
+
+    def acquire(
+        self,
+        host: str,
+        port: int,
+        master_low: str,
+        app_password: str,
+        *,
+        timeout: int = 20,
+    ) -> tuple[Any, bool]:
+        key = self._make_key(host, port, master_low, app_password)
+        now = time.monotonic()
+        while True:
+            with self._lock:
+                bucket = self._idle.get(key)
+                if not bucket:
+                    break
+                conn, returned_at = bucket.pop()
+                if not bucket:
+                    self._idle.pop(key, None)
+            idle_age = now - returned_at
+            if idle_age >= self.idle_ttl_sec:
+                self.discard(conn)
+                continue
+            if idle_age >= self.probe_after_sec:
+                try:
+                    typ, _ = conn.noop()
+                    if typ != "OK":
+                        self.discard(conn)
+                        continue
+                except Exception:
+                    self.discard(conn)
+                    continue
+            return conn, True
+
+        dial_cls = self._factory if self._factory is not None else imaplib.IMAP4_SSL
+        conn = dial_cls(host, port, timeout=timeout)
+        try:
+            conn.login(master_low, app_password)
+        except Exception:
+            self.discard(conn)
+            raise
+        return conn, False
+
+    def release(self, host: str, port: int, master_low: str, app_password: str, conn: Any) -> None:
+        if conn is None:
+            return
+        key = self._make_key(host, port, master_low, app_password)
+        now = time.monotonic()
+        overflow: Any = None
+        with self._lock:
+            bucket = self._idle.setdefault(key, [])
+            if len(bucket) >= self.max_idle_per_key:
+                overflow = conn
+            else:
+                bucket.append((conn, now))
+        if overflow is not None:
+            self.discard(overflow)
+
+    def reclaim_idle(self, *, max_idle_sec: float | None = None) -> int:
+        cutoff = self.idle_ttl_sec if max_idle_sec is None else max(0.0, float(max_idle_sec))
+        now = time.monotonic()
+        expired: list[Any] = []
+        with self._lock:
+            for key in list(self._idle.keys()):
+                kept: list[tuple[Any, float]] = []
+                for conn, returned_at in self._idle[key]:
+                    if (now - returned_at) >= cutoff:
+                        expired.append(conn)
+                    else:
+                        kept.append((conn, returned_at))
+                if kept:
+                    self._idle[key] = kept
+                else:
+                    self._idle.pop(key, None)
+        for conn in expired:
+            self.discard(conn)
+        return len(expired)
+
+    def close_all(self) -> int:
+        conns: list[Any] = []
+        with self._lock:
+            for bucket in self._idle.values():
+                for conn, _ in bucket:
+                    conns.append(conn)
+            self._idle.clear()
+        for conn in conns:
+            self.discard(conn)
+        return len(conns)
 
 
 class _NoOpCookieJar(http.cookiejar.CookieJar):
@@ -42,7 +171,7 @@ class _NoOpCookieJar(http.cookiejar.CookieJar):
 class _TimeoutBoundHttpClient:
     __slots__ = ("_client", "_timeout")
 
-    def __init__(self, client: httpx.AsyncClient, timeout: float) -> None:
+    def __init__(self, client: httpx.AsyncClient, timeout: float | httpx.Timeout) -> None:
         self._client = client
         self._timeout = timeout
 
@@ -905,12 +1034,14 @@ class MaildeskScopedGateway:
         self._http_locks: weakref.WeakKeyDictionary[
             asyncio.AbstractEventLoop, asyncio.Lock
         ] = weakref.WeakKeyDictionary()
+        self._imap_pool = _ImapConnPool()
+        self._prime_inbox_cooldown: dict[tuple[str, str, str], float] = {}
 
     @contextlib.asynccontextmanager
     async def _acquire_http_client(
         self,
         *,
-        timeout: float = 25.0,
+        timeout: float | httpx.Timeout = 25.0,
         trust_env: bool = True,
         follow_redirects: bool = False,
     ):
@@ -1119,6 +1250,8 @@ class MaildeskScopedGateway:
             else:
                 cf_reclaimed = await self.cf_client.reclaim_idle_clients(max_idle_sec=threshold)
         skipped_state_changed.extend(list(cf_reclaimed.get("skipped_state_changed") or []))
+        if target_entries is None:
+            self._imap_pool.reclaim_idle(max_idle_sec=min(threshold, self._imap_pool.idle_ttl_sec))
         return {
             "closed": closed + int(cf_reclaimed.get("closed") or 0),
             "pruned": pruned + int(cf_reclaimed.get("pruned") or 0),
@@ -1132,6 +1265,8 @@ class MaildeskScopedGateway:
         self._http_clients.clear()
         self._http_last_used.clear()
         self._http_locks.clear()
+        self._imap_pool.close_all()
+        self._prime_inbox_cooldown.clear()
         for client in clients:
             try:
                 if not client.is_closed:
@@ -2494,6 +2629,8 @@ class MaildeskScopedGateway:
         include_sanitized_body: bool,
         since_epoch: float = 0.0,
         seen_nonmatching_uids: set[tuple[str, str, str]] | None = None,
+        folders: tuple[str, ...] = ("inbox", "junkemail"),
+        imap_pool: _ImapConnPool | None = None,
     ) -> list[dict[str, Any]]:
         target_low = target_email.strip().lower()
         master_low = master_email.strip().lower()
@@ -2505,8 +2642,14 @@ class MaildeskScopedGateway:
             since_dt = datetime.now(timezone.utc) - timedelta(days=14)
         imap_since = f"{since_dt.day:02d}-{_IMAP_MONTHS[since_dt.month - 1]}-{since_dt.year}"
 
-        results: list[dict[str, Any]] = []
-        seen_keys: set[str] = set()
+        req_folders = {str(f or "").strip().lower() for f in (folders or ()) if str(f or "").strip()}
+        folder_specs: list[tuple[str, str]] = []
+        if not req_folders or "inbox" in req_folders:
+            folder_specs.append(("INBOX", "inbox"))
+        if not req_folders or req_folders.intersection({"junkemail", "junk", "spam"}):
+            folder_specs.append(("Junk", "junkemail"))
+        if not folder_specs:
+            folder_specs = [("INBOX", "inbox"), ("Junk", "junkemail")]
 
         def _extract_uid_from_meta(meta: bytes, expected_uids: list[bytes]) -> bytes:
             m = _IMAP_UID_RE.search(meta or b"")
@@ -2532,12 +2675,14 @@ class MaildeskScopedGateway:
                 i += 1
             return items
 
-        conn = imaplib.IMAP4_SSL(imap_host, imap_port, timeout=20)
-        try:
-            conn.login(master_low, app_password)
-            for folder_name, folder_label in (("INBOX", "inbox"), ("Junk", "junkemail")):
-                sel_status, _ = conn.select(f'"{folder_name}"', readonly=True)
+        def _run_on_conn(conn: Any) -> list[dict[str, Any]]:
+            results: list[dict[str, Any]] = []
+            seen_keys: set[str] = set()
+            for folder_name, folder_label in folder_specs:
+                sel_status, sel_data = conn.select(f'"{folder_name}"', readonly=True)
                 if sel_status != "OK":
+                    continue
+                if sel_data and sel_data[0] == b"0":
                     continue
                 uidvalidity = ""
                 resp_fn = getattr(conn, "response", None)
@@ -2713,20 +2858,45 @@ class MaildeskScopedGateway:
 
                 if folder_matches == 0:
                     st, search_data = conn.uid("SEARCH", None, f"(SINCE {imap_since})")
-                    if st != "OK" or not search_data or not search_data[0]:
+                    if st != "OK":
                         st, search_data = conn.uid("SEARCH", None, "ALL")
                     if st != "OK" or not search_data or not search_data[0]:
                         continue
                     broad_uids = search_data[0].split()
                     scan_window = max(top * 6, 80) if filter_by_alias else top
                     _fetch_folder_uids(broad_uids, scan_window)
-        finally:
-            try:
-                conn.logout()
-            except Exception:
-                pass
+            return results
 
-        return results
+        use_pool = imap_pool is not None and (
+            imap_pool._factory is not None or imaplib.IMAP4_SSL is _ORIG_IMAP4_SSL
+        )
+        if not use_pool:
+            conn = imaplib.IMAP4_SSL(imap_host, imap_port, timeout=20)
+            try:
+                conn.login(master_low, app_password)
+                return _run_on_conn(conn)
+            finally:
+                try:
+                    conn.logout()
+                except Exception:
+                    pass
+
+        assert imap_pool is not None
+        for attempt in range(2):
+            conn, reused = imap_pool.acquire(imap_host, imap_port, master_low, app_password, timeout=20)
+            try:
+                out = _run_on_conn(conn)
+            except (imaplib.IMAP4.error, OSError):
+                imap_pool.discard(conn)
+                if reused and attempt == 0:
+                    continue
+                raise
+            except Exception:
+                imap_pool.discard(conn)
+                raise
+            imap_pool.release(imap_host, imap_port, master_low, app_password, conn)
+            return out
+        return []
 
     # --- Engine 2B & 2C: iCloud Fixed Pickup URL & iCloud Prime API ---
     async def _fetch_icloud_pickup_or_prime(
@@ -2736,12 +2906,111 @@ class MaildeskScopedGateway:
         *,
         top: int,
         include_sanitized_body: bool,
+        since_epoch: float = 0.0,
+        folders: tuple[str, ...] = ("inbox", "junkemail"),
     ) -> list[dict[str, Any]]:
+        kind = str(cred.get("kind") or "").strip().lower()
         pickup_url = self._docker_host_url(str(cred.get("pickup_url") or ""))
         prime_acc_id = str(cred.get("prime_account_id") or "").strip()
 
+        if since_epoch > 0:
+            age_days = int(max(0.0, time.time() - since_epoch) // 86400.0) + 1
+            days_window = max(1, min(14, age_days))
+        else:
+            days_window = 7
+
+        norm_folders = {str(f or "").strip().lower() for f in (folders or ()) if str(f or "").strip()}
+        if norm_folders == {"inbox"}:
+            prime_folder = "inbox"
+        elif norm_folders in ({"junkemail"}, {"junk"}, {"spam"}):
+            prime_folder = "junk"
+        else:
+            prime_folder = "all"
+
         raw_messages: list[dict[str, Any]] = []
-        if pickup_url:
+        fetched_via_prime = False
+
+        # For icloud_prime accounts that have both prime_account_id and a public pickup_url,
+        # prefer the directly configured icloud_prime /api/inbox first to skip public proxy hops
+        # and alias-list verification stalls, with automatic fallback + cooldown to pickup_url.
+        prefer_prime_inbox = bool(prime_acc_id) and (not pickup_url or kind == "icloud_prime")
+        if prefer_prime_inbox:
+            if len(self._prime_inbox_cooldown) > 256:
+                now_cd = time.monotonic()
+                self._prime_inbox_cooldown = {
+                    k: v for k, v in self._prime_inbox_cooldown.items() if v > now_cd
+                }
+            raw_base = ""
+            eff_url = ""
+            headers: dict[str, str] = {}
+            prime_prep_err: Exception | None = None
+            try:
+                raw_base = self._raw_icloud_prime_url
+                eff_url = self._docker_host_url(raw_base)
+                headers = self._icloud_prime_headers(base_url=raw_base, target_url=eff_url)
+            except Exception as exc:
+                prime_prep_err = exc
+            auth_fp = hashlib.sha256((headers.get("Authorization") or "").encode("utf-8")).hexdigest()[:8]
+            cooldown_key = (raw_base, prime_acc_id, auth_fp)
+            in_cooldown = bool(pickup_url) and (time.monotonic() < self._prime_inbox_cooldown.get(cooldown_key, 0.0))
+
+            if prime_prep_err is not None:
+                if not pickup_url:
+                    raise prime_prep_err
+                self._prime_inbox_cooldown[cooldown_key] = time.monotonic() + 60.0
+            elif not in_cooldown:
+                prime_timeout: float | httpx.Timeout = (
+                    httpx.Timeout(25.0, connect=3.0) if pickup_url else 30.0
+                )
+                try:
+                    async with self._acquire_http_client(
+                        timeout=prime_timeout, trust_env=False, follow_redirects=False
+                    ) as client:
+                        resp = await client.get(
+                            f"{eff_url}/api/inbox",
+                            params={
+                                "account_id": prime_acc_id,
+                                "alias": email_addr,
+                                "folder": prime_folder,
+                                "limit": str(min(max(top, 1), 30)),
+                                "days": str(days_window),
+                                "body": "1",
+                            },
+                            headers=headers,
+                        )
+                    payload = self._parse_json_dict(resp, context="iCloud Prime 取件失败：")
+                    if resp.status_code == 200 and payload.get("success"):
+                        self._prime_inbox_cooldown.pop(cooldown_key, None)
+                        data_obj = payload.get("data")
+                        raw_messages = (data_obj.get("messages") if isinstance(data_obj, dict) else None) or []
+                        fetched_via_prime = True
+                    else:
+                        err_msg = payload.get("message") or f"iCloud Prime 取件失败 ({resp.status_code})"
+                        if not pickup_url:
+                            raise RuntimeError(err_msg)
+                        if resp.status_code in (401, 403, 404):
+                            self._prime_inbox_cooldown[cooldown_key] = time.monotonic() + 60.0
+                except (httpx.ConnectError, httpx.ConnectTimeout, httpx.RemoteProtocolError) as exc:
+                    if not pickup_url:
+                        if isinstance(exc, httpx.TimeoutException):
+                            raise RuntimeError(
+                                f"iCloud Prime 取件请求超时 ({type(exc).__name__})，请稍后重试"
+                            ) from exc
+                        detail = str(exc).strip() or type(exc).__name__
+                        raise RuntimeError(f"iCloud Prime 取件网络请求失败: {detail}") from exc
+                    self._prime_inbox_cooldown[cooldown_key] = time.monotonic() + 60.0
+                except httpx.TimeoutException as exc:
+                    raise RuntimeError(f"iCloud Prime 取件请求超时 ({type(exc).__name__})，请稍后重试") from exc
+                except httpx.HTTPError as exc:
+                    if not pickup_url:
+                        detail = str(exc).strip() or type(exc).__name__
+                        raise RuntimeError(f"iCloud Prime 取件网络请求失败: {detail}") from exc
+                    self._prime_inbox_cooldown[cooldown_key] = time.monotonic() + 30.0
+                except RuntimeError:
+                    if not pickup_url:
+                        raise
+
+        if not fetched_via_prime and pickup_url:
             if any(ch.isspace() or ord(ch) < 0x20 or ord(ch) == 0x7F for ch in pickup_url):
                 raise RuntimeError("iCloud 取件链接包含非法控制或空白字符")
             parsed_pick = urllib.parse.urlsplit(pickup_url)
@@ -2765,11 +3034,16 @@ class MaildeskScopedGateway:
             prefer_html = fmt_param == "html" or (pick_host == "api.wdmail.top" and fmt_param != "json")
             has_existing_query = bool(parsed_pick.query)
             req_headers = {"Accept": "text/html, application/json;q=0.9"} if prefer_html else {"Accept": "application/json, text/html;q=0.8"}
-            req_params = (
-                None
-                if (prefer_html or has_existing_query or pick_host == "api.wdmail.top")
-                else {"limit": str(min(max(top, 1), 30)), "days": "14", "body": "1", "format": "json"}
-            )
+            req_params: dict[str, str] | None = None
+            if not (prefer_html or has_existing_query or pick_host == "api.wdmail.top"):
+                req_params = {
+                    "limit": str(min(max(top, 1), 30)),
+                    "days": str(days_window),
+                    "body": "1",
+                    "format": "json",
+                }
+                if prime_folder != "all":
+                    req_params["folder"] = prime_folder
             try:
                 async with self._acquire_http_client(
                     timeout=30.0, trust_env=use_trust_env, follow_redirects=False
@@ -2835,35 +3109,7 @@ class MaildeskScopedGateway:
                     )
                 data_obj = payload.get("data") if "data" in payload else payload
                 raw_messages = (data_obj.get("messages") if isinstance(data_obj, dict) else None) or []
-        elif prime_acc_id:
-            raw_base = self._raw_icloud_prime_url
-            eff_url = self._docker_host_url(raw_base)
-            headers = self._icloud_prime_headers(base_url=raw_base, target_url=eff_url)
-            try:
-                async with self._acquire_http_client(timeout=30.0, trust_env=False, follow_redirects=False) as client:
-                    resp = await client.get(
-                        f"{eff_url}/api/inbox",
-                        params={
-                            "account_id": prime_acc_id,
-                            "alias": email_addr,
-                            "folder": "all",
-                            "limit": str(min(max(top, 1), 30)),
-                            "days": "14",
-                            "body": "1",
-                        },
-                        headers=headers,
-                    )
-            except httpx.TimeoutException as exc:
-                raise RuntimeError(f"iCloud Prime 取件请求超时 ({type(exc).__name__})，请稍后重试") from exc
-            except httpx.HTTPError as exc:
-                detail = str(exc).strip() or type(exc).__name__
-                raise RuntimeError(f"iCloud Prime 取件网络请求失败: {detail}") from exc
-            payload = self._parse_json_dict(resp, context="iCloud Prime 取件失败：")
-            if resp.status_code != 200 or not payload.get("success"):
-                raise RuntimeError(payload.get("message") or f"iCloud Prime 取件失败 ({resp.status_code})")
-            data_obj = payload.get("data")
-            raw_messages = (data_obj.get("messages") if isinstance(data_obj, dict) else None) or []
-        else:
+        elif not fetched_via_prime:
             raise RuntimeError(f"iCloud 邮箱 {email_addr} 未配置 IMAP 应用专用密码或取件链接")
 
         if not isinstance(raw_messages, list):
@@ -3031,6 +3277,8 @@ class MaildeskScopedGateway:
                     include_sanitized_body=include_sanitized_body,
                     since_epoch=since_epoch,
                     seen_nonmatching_uids=seen_nonmatching_uids,
+                    folders=folders,
+                    imap_pool=self._imap_pool,
                 )
                 self._update_mailbox_status_if_changed(addr, status="active", last_error="")
             except Exception as exc:
@@ -3043,6 +3291,8 @@ class MaildeskScopedGateway:
                     cred,
                     top=top,
                     include_sanitized_body=include_sanitized_body,
+                    since_epoch=since_epoch,
+                    folders=folders,
                 )
             except Exception as exc:
                 self._update_mailbox_status_if_changed(addr, status="error", last_error=str(exc))
@@ -3111,10 +3361,21 @@ class MaildeskScopedGateway:
         backoff_steps = (2.0, 3.0, 4.0, 6.0)
         attempt = 0
 
+        addr_low = email.strip().lower()
+        acct_meta, acct_cred = self.store.get_mailbox_credential(addr_low)
+        acct_kind = str((acct_cred.get("kind") if acct_cred else None) or (acct_meta.get("kind") if acct_meta else "") or "")
+        is_icloud_acct = acct_kind in ("icloud_prime", "icloud_pickup", "icloud_imap")
+
         while time.time() < deadline:
             try:
+                # For iCloud mailboxes, check INBOX first on even attempts (fast path for 95%+ of OTPs)
+                # and widen to INBOX + Junk on odd attempts so spam-folder OTPs are caught within 1 poll.
+                poll_folders = ("inbox",) if (is_icloud_acct and attempt % 2 == 0) else ("inbox", "junkemail")
+                poll_top = 5 if is_icloud_acct else 10
                 msgs = await self.fetch_messages(
                     email,
+                    folders=poll_folders,
+                    top=poll_top,
                     subject_keyword=subject_keyword,
                     sender_keyword=sender_keyword,
                     since_epoch=since_epoch,

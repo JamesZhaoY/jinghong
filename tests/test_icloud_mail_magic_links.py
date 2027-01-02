@@ -549,3 +549,286 @@ def test_fetch_icloud_prime_inbox_endpoint_consumes_html_and_handles_timeout(
     with pytest.raises(RuntimeError, match="超时"):
         asyncio.run(gw.fetch_messages(addr))
 
+
+def test_icloud_prime_prefers_direct_inbox_with_dynamic_window_and_pickup_fallback(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    store = HostStateStore(data_dir=tmp_path)
+    gw = MaildeskScopedGateway(store)
+    addr = "04_fast_prime@icloud.com"
+    pickup_url = "https://icloud.example.test/api/pickup/abcdef0123456789"
+    _seed_icloud_prime_account(store, addr, pickup_url)
+
+    async def _noop_dns(_host: str) -> None:
+        return None
+
+    from host import maildesk_bridge as mb
+
+    monkeypatch.setattr(mb, "_validate_external_pickup_dns", _noop_dns)
+
+    calls: list[tuple[str, dict[str, Any]]] = []
+    mode = {"fail_prime": False}
+
+    class FakeRoutingClient:
+        def __init__(self, *args: Any, **kwargs: Any) -> None:
+            pass
+
+        async def __aenter__(self) -> FakeRoutingClient:
+            return self
+
+        async def __aexit__(self, *args: Any) -> None:
+            return None
+
+        def stream(self, method: str, url: str, params: dict[str, Any] | None = None, headers: dict[str, str] | None = None):
+            client = self
+
+            class _StreamCtx:
+                async def __aenter__(self) -> httpx.Response:
+                    return await client.get(url, params=params, headers=headers)
+
+                async def __aexit__(self, *args: Any) -> None:
+                    return None
+
+            return _StreamCtx()
+
+        async def get(
+            self,
+            url: str,
+            params: dict[str, Any] | None = None,
+            headers: dict[str, str] | None = None,
+        ) -> httpx.Response:
+            calls.append((url, dict(params or {})))
+            if url.endswith("/api/inbox") and mode["fail_prime"]:
+                raise httpx.ConnectError("connection refused")
+            return httpx.Response(
+                200,
+                json={
+                    "success": True,
+                    "data": {
+                        "messages": [
+                            {
+                                "id": "INBOX:501",
+                                "folder": "INBOX",
+                                "subject": "Verification Code",
+                                "from": "noreply@example.com",
+                                "date": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+                                "preview": "Your verification code is 778899",
+                            }
+                        ]
+                    },
+                },
+            )
+
+    monkeypatch.setattr(httpx, "AsyncClient", FakeRoutingClient)
+
+    # 1. Prefers direct /api/inbox over public pickup_url, shrinks days=1 for recent since_epoch, and honors folders=("inbox",)
+    now = time.time()
+    msgs = asyncio.run(
+        gw.fetch_messages(
+            addr,
+            folders=("inbox",),
+            top=5,
+            since_epoch=now - 300,
+            include_sanitized_body=True,
+        )
+    )
+    assert len(msgs) == 1
+    assert msgs[0]["primary_code"] == "778899"
+    assert len(calls) == 1
+    assert calls[0][0].endswith("/api/inbox")
+    assert calls[0][1]["folder"] == "inbox"
+    assert calls[0][1]["days"] == "1"
+    assert calls[0][1]["limit"] == "5"
+
+    # 2. When local /api/inbox refuses connection, automatically falls back to pickup_url and caches cooldown
+    calls.clear()
+    mode["fail_prime"] = True
+    msgs2 = asyncio.run(gw.fetch_messages(addr, top=5, since_epoch=now - 300))
+    assert len(msgs2) == 1
+    assert len(calls) == 2
+    assert calls[0][0].endswith("/api/inbox")
+    assert calls[1][0] == pickup_url
+    assert calls[1][1]["days"] == "1"
+
+    # 3. During cooldown, subsequent call skips /api/inbox completely and goes straight to pickup_url
+    calls.clear()
+    msgs3 = asyncio.run(gw.fetch_messages(addr, folders=("inbox",), top=5, since_epoch=now - 300))
+    assert len(msgs3) == 1
+    assert len(calls) == 1
+    assert calls[0][0] == pickup_url
+    assert calls[0][1]["folder"] == "inbox"
+
+
+def test_wait_for_verification_icloud_polls_inbox_first_then_widens_to_junk(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    store = HostStateStore(data_dir=tmp_path)
+    gw = MaildeskScopedGateway(store)
+    addr = "05_junk_otp@icloud.com"
+    _seed_icloud_prime_account(store, addr, "")
+
+    seen_polls: list[dict[str, Any]] = []
+
+    class FakeWaitClient:
+        def __init__(self, *args: Any, **kwargs: Any) -> None:
+            pass
+
+        async def __aenter__(self) -> FakeWaitClient:
+            return self
+
+        async def __aexit__(self, *args: Any) -> None:
+            return None
+
+        async def get(
+            self,
+            url: str,
+            params: dict[str, Any] | None = None,
+            headers: dict[str, str] | None = None,
+        ) -> httpx.Response:
+            p = dict(params or {})
+            seen_polls.append(p)
+            if p.get("folder") == "inbox":
+                return httpx.Response(200, json={"success": True, "data": {"messages": []}})
+            return httpx.Response(
+                200,
+                json={
+                    "success": True,
+                    "data": {
+                        "messages": [
+                            {
+                                "id": "Junk:99",
+                                "folder": "Junk",
+                                "subject": "Login code",
+                                "from": "security@example.com",
+                                "date": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+                                "preview": "Code: 314159",
+                            }
+                        ]
+                    },
+                },
+            )
+
+    monkeypatch.setattr(httpx, "AsyncClient", FakeWaitClient)
+
+    res = asyncio.run(
+        gw.wait_for_verification(
+            addr,
+            since_epoch=time.time() - 60,
+            timeout_sec=5.0,
+            poll_interval_sec=0.05,
+        )
+    )
+    assert res["found"] is True
+    assert res["message"]["primary_code"] == "314159"
+    assert len(seen_polls) == 2
+    assert seen_polls[0]["folder"] == "inbox"
+    assert seen_polls[0]["limit"] == "5"
+    assert seen_polls[0]["days"] == "1"
+    assert seen_polls[1]["folder"] == "all"
+
+
+def test_imap_conn_pool_reuses_probes_and_retries_stale_connection():
+    import imaplib
+
+    from host.maildesk_bridge import _ImapConnPool
+
+    alias = "06_pooled@icloud.com"
+    raw_mail = (
+        f"From: noreply@example.com\r\n"
+        f"To: {alias}\r\n"
+        f"Subject: Pooled OTP\r\n"
+        f"Date: {time.strftime('%a, %d %b %Y %H:%M:%S +0000', time.gmtime())}\r\n"
+        f"Message-ID: <pooled-1@example.com>\r\n"
+        f"Content-Type: text/plain; charset=utf-8\r\n\r\n"
+        f"Your code is 246810\r\n"
+    ).encode("utf-8")
+
+    stats = {"dials": 0, "logins": 0, "noops": 0, "logouts": 0, "fail_next_select": False, "folders_seen": []}
+
+    class FakePooledIMAP:
+        def __init__(self, host: str, port: int, timeout: int = 20) -> None:
+            stats["dials"] += 1
+            self.folder = ""
+
+        def login(self, user: str, pwd: str) -> tuple[str, list[bytes]]:
+            stats["logins"] += 1
+            return "OK", [b"ok"]
+
+        def noop(self) -> tuple[str, list[bytes]]:
+            stats["noops"] += 1
+            return "OK", [b"noop"]
+
+        def select(self, mailbox: str, readonly: bool = True) -> tuple[str, list[bytes]]:
+            if stats["fail_next_select"]:
+                stats["fail_next_select"] = False
+                raise imaplib.IMAP4.abort("socket EOF")
+            self.folder = mailbox.strip('"')
+            stats["folders_seen"].append(self.folder)
+            return "OK", [b"1"]
+
+        def uid(self, cmd: str, *args: Any) -> tuple[str, list[Any]]:
+            if cmd == "SEARCH":
+                if self.folder == "INBOX" and "OR" in args:
+                    return "OK", [b"42"]
+                return "OK", [b""]
+            if cmd == "FETCH" and args[0] == b"42":
+                return "OK", [(b"42 (UID 42 BODY[] {100})", raw_mail), b")"]
+            return "NO", []
+
+        def logout(self) -> tuple[str, list[bytes]]:
+            stats["logouts"] += 1
+            return "BYE", []
+
+    pool = _ImapConnPool(max_idle_per_key=2, idle_ttl_sec=60.0, probe_after_sec=15.0, factory=FakePooledIMAP)
+
+    # First fetch dials once and honors folders=("inbox",)
+    r1 = MaildeskScopedGateway._imap_fetch_sync(
+        target_email=alias,
+        master_email="master@icloud.com",
+        app_password="app-password",
+        imap_host="imap.mail.me.com",
+        imap_port=993,
+        top=5,
+        include_sanitized_body=True,
+        folders=("inbox",),
+        imap_pool=pool,
+    )
+    assert len(r1) == 1 and r1[0]["primary_code"] == "246810"
+    assert stats["dials"] == 1 and stats["logins"] == 1 and stats["logouts"] == 0
+    assert stats["folders_seen"] == ["INBOX"]
+
+    # Second fetch reuses the pooled connection without re-dialing
+    r2 = MaildeskScopedGateway._imap_fetch_sync(
+        target_email=alias,
+        master_email="master@icloud.com",
+        app_password="app-password",
+        imap_host="imap.mail.me.com",
+        imap_port=993,
+        top=5,
+        include_sanitized_body=True,
+        folders=("inbox",),
+        imap_pool=pool,
+    )
+    assert len(r2) == 1
+    assert stats["dials"] == 1 and stats["logins"] == 1
+
+    # Simulate stale pooled connection aborting mid-select -> auto-discards and retries with fresh dial
+    stats["fail_next_select"] = True
+    r3 = MaildeskScopedGateway._imap_fetch_sync(
+        target_email=alias,
+        master_email="master@icloud.com",
+        app_password="app-password",
+        imap_host="imap.mail.me.com",
+        imap_port=993,
+        top=5,
+        include_sanitized_body=True,
+        folders=("inbox",),
+        imap_pool=pool,
+    )
+    assert len(r3) == 1
+    assert stats["dials"] == 2 and stats["logouts"] == 1
+
+    # close_all cleans up remaining idle connection
+    closed = pool.close_all()
+    assert closed == 1 and stats["logouts"] == 2
+
