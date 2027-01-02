@@ -2700,14 +2700,13 @@ class MaildeskScopedGateway:
                         uidvalidity = ""
                 to_uids: list[bytes] = []
                 hme_uids: list[bytes] = []
-                hme_search_ok = False
                 if filter_by_alias and target_low and not any(ch in target_low for ch in ('"', "\\", "\r", "\n")):
                     try:
                         # Apple IMAP returns NO [UNAVAILABLE] on OR (TO ...) (HEADER X-iCloud-HME ...)
                         # for large INBOXes and enforces a ~6s tarpit after 5 NOs on a pooled connection.
                         # Run indexed TO and independent HEADER X-iCloud-HME searches separately (never OR),
-                        # then merge & deduplicate so an older regular TO email cannot shadow a newer
-                        # masked-To HME email.
+                        # then merge with a bounded recent SINCE scan so older TO/HME hits can never shadow
+                        # a newer HME or forwarded (X-Original-To / Delivered-To / Cc / X-Forwarded-To) mail.
                         t_st, t_data = conn.uid(
                             "SEARCH",
                             None,
@@ -2730,10 +2729,8 @@ class MaildeskScopedGateway:
                             "X-iCloud-HME",
                             f'"{target_low}"',
                         )
-                        if h_st == "OK":
-                            hme_search_ok = True
-                            if h_data and h_data[0]:
-                                hme_uids = h_data[0].split()
+                        if h_st == "OK" and h_data and h_data[0]:
+                            hme_uids = h_data[0].split()
                     except Exception:
                         hme_uids = []
 
@@ -2879,31 +2876,38 @@ class MaildeskScopedGateway:
                         return (0, uid_b)
 
                 folder_matches = 0
-                broad_scanned = False
-                if filter_by_alias and (to_uids or hme_uids):
+                recent_since_ok = False
+                recent_since_uids: list[bytes] = []
+                # Always include a bounded recent SINCE scan alongside indexed TO and
+                # HEADER X-iCloud-HME searches so a newer forwarded message matched only
+                # via X-Original-To / Delivered-To / X-Forwarded-To / Cc can NEVER be
+                # shadowed by an older TO or HME hit.
+                st_r, data_r = conn.uid("SEARCH", None, f"(SINCE {imap_since})")
+                if st_r == "OK":
+                    recent_since_ok = True
+                    if data_r and data_r[0]:
+                        recent_since_uids = data_r[0].split()
+
+                if filter_by_alias:
                     to_tail = sorted(set(to_uids), key=_uid_sort_key)[-max(top * 3, 30) :] if to_uids else []
                     hme_tail = sorted(set(hme_uids), key=_uid_sort_key)[-max(top * 6, 80) :] if hme_uids else []
-                    fallback_tail: list[bytes] = []
-                    if not hme_search_ok:
-                        # Server rejected HEADER X-iCloud-HME search; merge bounded recent SINCE UIDs
-                        # so an older TO match still cannot hide a newer HME/forwarded message.
-                        st_r, data_r = conn.uid("SEARCH", None, f"(SINCE {imap_since})")
-                        if st_r == "OK" and data_r and data_r[0]:
-                            broad_scanned = True
-                            fallback_tail = sorted(set(data_r[0].split()), key=_uid_sort_key)[
-                                -max(top * 6, 80) :
-                            ]
+                    recent_tail = (
+                        sorted(set(recent_since_uids), key=_uid_sort_key)[-max(top * 6, 80) :]
+                        if recent_since_uids
+                        else []
+                    )
                     merged_uids = sorted(
-                        set(to_tail) | set(hme_tail) | set(fallback_tail),
+                        set(to_tail) | set(hme_tail) | set(recent_tail),
                         key=_uid_sort_key,
                     )
                     if merged_uids:
                         folder_matches = _fetch_folder_uids(merged_uids, len(merged_uids))
+                elif recent_since_uids:
+                    sorted_recent = sorted(set(recent_since_uids), key=_uid_sort_key)
+                    folder_matches = _fetch_folder_uids(sorted_recent, top)
 
-                if folder_matches == 0 and not broad_scanned:
-                    st, search_data = conn.uid("SEARCH", None, f"(SINCE {imap_since})")
-                    if st != "OK":
-                        st, search_data = conn.uid("SEARCH", None, "ALL")
+                if folder_matches == 0 and not recent_since_ok:
+                    st, search_data = conn.uid("SEARCH", None, "ALL")
                     if st != "OK" or not search_data or not search_data[0]:
                         continue
                     broad_uids = sorted(set(search_data[0].split()), key=_uid_sort_key)

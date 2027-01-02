@@ -403,12 +403,13 @@ def test_imap_fetch_sync_targeted_hme_search_and_fallback(monkeypatch: pytest.Mo
     )
     assert len(results) == 1
     assert results[0]["primary_link"] == "https://chat.sakana.ai/__/auth/action?mode=signIn&oobCode=IMAP_99"
-    # Verify targeted TO and independent HEADER X-iCloud-HME searches (without Apple-failing OR)
-    # were issued for INBOX and broad fallback was skipped once matched.
+    # Verify targeted TO, independent HEADER X-iCloud-HME, and bounded SINCE searches (zero OR)
+    # were issued for INBOX so no forwarded/HME message can be shadowed by an older TO hit.
     inbox_searches = [args for folder, args in search_calls if folder == "INBOX"]
-    assert len(inbox_searches) == 2
+    assert len(inbox_searches) == 3
     assert "TO" in inbox_searches[0] and "OR" not in inbox_searches[0]
     assert "HEADER" in inbox_searches[1] and "X-iCloud-HME" in inbox_searches[1] and "OR" not in inbox_searches[1]
+    assert any("SINCE" in str(a) for a in inbox_searches[2]) and "OR" not in inbox_searches[2]
 
 
 def test_imap_fetch_sync_merges_older_to_and_newer_hme_without_missing_hme(monkeypatch: pytest.MonkeyPatch):
@@ -541,6 +542,114 @@ def test_imap_fetch_sync_merges_older_to_and_newer_hme_without_missing_hme(monke
     )
     assert [m["id"] for m in res_fallback] == ["INBOX:5002", "INBOX:5001"]
     assert res_fallback[0]["primary_code"] == "998877"
+
+
+def test_imap_fetch_sync_finds_newest_x_original_to_forwarded_mail_despite_older_to_and_hme(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """Older TO (5001) + older X-iCloud-HME (5002) hits must NOT hide a newer X-Original-To mail (5003)."""
+    alias = "08_forwarded_newest@icloud.com"
+    raw_5001 = (
+        f"From: a@example.com\r\n"
+        f"To: {alias}\r\n"
+        f"Subject: Older regular mail\r\n"
+        f"Date: Thu, 17 Dec 2026 01:00:00 +0000\r\n"
+        f"Message-ID: <m-5001@example.com>\r\n"
+        f"Content-Type: text/plain; charset=utf-8\r\n\r\n"
+        f"Code 111111\r\n"
+    ).encode("utf-8")
+    raw_5002 = (
+        f"From: b@example.com\r\n"
+        f"To: =?UTF-8?B?6ZqQ6JeP6YKu5Lu25Zyw5Z2A?=\r\n"
+        f"X-iCloud-HME: p={alias}; d=example.com\r\n"
+        f"Subject: Older HME mail\r\n"
+        f"Date: Thu, 17 Dec 2026 02:00:00 +0000\r\n"
+        f"Message-ID: <m-5002@example.com>\r\n"
+        f"Content-Type: text/plain; charset=utf-8\r\n\r\n"
+        f"Code 222222\r\n"
+    ).encode("utf-8")
+    raw_5003 = (
+        f"From: auth@example.com\r\n"
+        f"To: master@icloud.com\r\n"
+        f"X-Original-To: {alias}\r\n"
+        f"Subject: Latest forwarded OTP\r\n"
+        f"Date: Thu, 17 Dec 2026 03:00:00 +0000\r\n"
+        f"Message-ID: <m-5003@example.com>\r\n"
+        f"Content-Type: text/plain; charset=utf-8\r\n\r\n"
+        f"Latest OTP code is 333333\r\n"
+    ).encode("utf-8")
+
+    hdrs = {
+        b"5001": raw_5001.split(b"\r\n\r\n", 1)[0] + b"\r\n\r\n",
+        b"5002": raw_5002.split(b"\r\n\r\n", 1)[0] + b"\r\n\r\n",
+        b"5003": raw_5003.split(b"\r\n\r\n", 1)[0] + b"\r\n\r\n",
+    }
+    raws = {b"5001": raw_5001, b"5002": raw_5002, b"5003": raw_5003}
+
+    class FakeThreeWayIMAP:
+        def __init__(self, host: str, port: int, timeout: int = 20) -> None:
+            self.folder = ""
+
+        def login(self, user: str, pwd: str) -> tuple[str, list[bytes]]:
+            return "OK", [b"ok"]
+
+        def select(self, mailbox: str, readonly: bool = True) -> tuple[str, list[bytes]]:
+            self.folder = mailbox.strip('"')
+            return "OK", [b"3"]
+
+        def uid(self, cmd: str, *args: Any) -> tuple[str, list[Any]]:
+            if cmd == "SEARCH":
+                if self.folder != "INBOX":
+                    return "OK", [b""]
+                if "TO" in args:
+                    return "OK", [b"5001"]
+                if "HEADER" in args and "X-iCloud-HME" in args:
+                    return "OK", [b"5002"]
+                return "OK", [b"5001 5002 5003"]
+            if cmd == "FETCH":
+                spec = args[0]
+                item = str(args[1])
+                source = hdrs if "HEADER.FIELDS" in item else raws
+                tag = b"BODY[HEADER.FIELDS]" if "HEADER.FIELDS" in item else b"BODY[]"
+                parts: list[Any] = []
+                for idx, u in enumerate(spec.split(b","), 1):
+                    if u in source:
+                        parts.append((f"{idx} (UID ".encode() + u + b" " + tag + b" {100})", source[u]))
+                return "OK", parts
+            return "NO", []
+
+        def logout(self) -> tuple[str, list[bytes]]:
+            return "BYE", []
+
+    import imaplib
+
+    monkeypatch.setattr(imaplib, "IMAP4_SSL", FakeThreeWayIMAP)
+
+    # With top=1, newest X-Original-To mail (5003) MUST win over older TO (5001) and HME (5002)
+    top1 = MaildeskScopedGateway._imap_fetch_sync(
+        target_email=alias,
+        master_email="master@icloud.com",
+        app_password="app-password",
+        imap_host="imap.mail.me.com",
+        imap_port=993,
+        top=1,
+        include_sanitized_body=True,
+    )
+    assert len(top1) == 1
+    assert top1[0]["id"] == "INBOX:5003"
+    assert top1[0]["primary_code"] == "333333"
+
+    # With top=5, all 3 are returned newest-first with zero duplicates
+    all3 = MaildeskScopedGateway._imap_fetch_sync(
+        target_email=alias,
+        master_email="master@icloud.com",
+        app_password="app-password",
+        imap_host="imap.mail.me.com",
+        imap_port=993,
+        top=5,
+        include_sanitized_body=True,
+    )
+    assert [m["id"] for m in all3] == ["INBOX:5003", "INBOX:5002", "INBOX:5001"]
 
 
 def test_imap_fetch_sync_falls_back_to_broad_scan_when_targeted_empty(monkeypatch: pytest.MonkeyPatch):

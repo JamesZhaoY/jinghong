@@ -803,3 +803,142 @@ def test_host_settings_and_task_policy_humanize_roundtrip(tmp_path) -> None:
         usage_totals={"task_policy": {"humanize": "strict"}},
     )
     assert "strict" in policy_context(fake_run)
+
+
+@pytest.mark.asyncio
+async def test_browser_open_session_clearing_task_humanize_resets_reused_browser(
+    monkeypatch: pytest.MonkeyPatch, tmp_path
+) -> None:
+    """Clearing task_policy.humanize back to '' with empty humanize_default must send 'balanced'
+    and reset an already-open reused browser session from off (0) back to balanced (1)."""
+    from types import SimpleNamespace
+
+    from host.orchestrator_tools.browser_tools import _handle_browser_open_session
+    from host.orchestrator_tools import ToolExecContext
+    from host.state_db import HostStateStore
+    from host.task_policy import TaskOptions, resolve_options
+
+    cd = _import_driver(monkeypatch, tmp_path)
+    store = HostStateStore(tmp_path / "data")
+    assert store.get_settings()["humanize_default"] == ""
+
+    # Prepare a live CamoucatManager whose session is already running with humanize=off (0)
+    mgr = cd.CamoucatManager(session_id="run_hz_reset::default")
+
+    class _FakePage:
+        url = "https://example.com"
+
+        def is_closed(self) -> bool:
+            return False
+
+    mgr._page = _FakePage()  # type: ignore[assignment]
+    mgr._humanize_level = 0
+    mgr._current_config = {
+        "proxy_url": "",
+        "exit_ip": "",
+        "locale": "",
+        "timezone_id": "",
+        "profile_id": "",
+        "overrides_signature": "",
+        "chromeless": True,
+        "humanize": 0,
+    }
+    tracker_installed: list[int] = []
+
+    async def _stub_tracker(_page: Any) -> None:
+        tracker_installed.append(mgr._humanize_level)
+
+    async def _stub_tabs() -> list[dict[str, Any]]:
+        return [{"tab_id": "t1", "url": "https://example.com", "title": "Example", "active": True}]
+
+    monkeypatch.setattr(mgr, "_sync_tabs", lambda: [])
+    monkeypatch.setattr(mgr, "_install_pointer_tracker", _stub_tracker)
+    monkeypatch.setattr(mgr, "_collect_tab_summaries", _stub_tabs)
+    monkeypatch.setattr("sandbox.camoucat_driver._snap_browser_window_to_display", lambda *_a, **_kw: None)
+
+    sent_bodies: list[dict[str, Any]] = []
+
+    class _FakeDockerMgr:
+        async def sandbox_rpc(self, method: str, path: str, json_body: dict[str, Any] | None = None, **_kw: Any):
+            assert method == "POST" and path == "browser/start"
+            body = dict(json_body or {})
+            sent_bodies.append(body)
+            return await mgr.start_or_reset_session(
+                proxy_url=str(body.get("proxy_url") or ""),
+                task_id=str(body.get("task_id") or ""),
+                browser_id=str(body.get("browser_id") or ""),
+                chromeless=body.get("chromeless"),
+                humanize=body.get("humanize"),
+            )
+
+    class _FakeOrch:
+        def __init__(self) -> None:
+            self.store = store
+            self.docker_mgr = _FakeDockerMgr()
+            self._direct_browser_sids: set[str] = set()
+            self._session_slots: dict[str, Any] = {}
+
+        def register_direct_browser(self, sid: str, **_kw: Any) -> None:
+            self._direct_browser_sids.add(sid)
+
+        def _emit_browser_action(self, *args: Any, **kwargs: Any) -> None:
+            return None
+
+        def mark_browser_opened(self, *args: Any, **kwargs: Any) -> None:
+            return None
+
+        def _clear_browser_taint(self, *args: Any, **kwargs: Any) -> None:
+            return None
+
+        def _extract_tab_context(self, _res: Any) -> tuple[str, list[str]]:
+            return "", []
+
+        def _get_all_cvv_scrubbers(self, _key: Any) -> list[str]:
+            return []
+
+        async def _schedule_browser_preview(self, *args: Any, **kwargs: Any) -> None:
+            return None
+
+    orch = _FakeOrch()
+
+    # Step 1: Turn 1 sets humanize="off"
+    pol1, _ = resolve_options(store, TaskOptions.model_validate({"humanize": "off"}), {}, [])
+    run = SimpleNamespace(
+        run_id="run_hz_reset",
+        usage_totals={"task_policy": {"humanize": pol1["humanize"]}},
+        browser_sessions={},
+        active_browser_id="default",
+        proxy_slots={},
+    )
+    ctx = ToolExecContext(
+        name="browser_open_session",
+        bid="default",
+        sid="run_hz_reset::default",
+        sandbox_scope_id="run_hz_reset",
+        sandbox_sid="run_hz_reset::default",
+    )
+    res1 = await _handle_browser_open_session(orch, run, {"use_active_proxy": False}, ctx)
+    assert sent_bodies[-1]["humanize"] == "off"
+    assert res1["reused"] is True
+    assert mgr._humanize_level == 0
+    assert mgr._current_config["humanize"] == 0
+
+    # Step 2: Turn 2 clears humanize back to "Follow system default" ("") while humanize_default is ""
+    pol2, _ = resolve_options(store, TaskOptions.model_validate({"humanize": ""}), pol1, [])
+    assert pol2["humanize"] == ""
+    run.usage_totals["task_policy"]["humanize"] = pol2["humanize"]
+
+    res2 = await _handle_browser_open_session(orch, run, {"use_active_proxy": False}, ctx)
+    assert sent_bodies[-1]["humanize"] == "balanced"
+    assert res2["reused"] is True
+    assert mgr._humanize_level == 1
+    assert mgr._current_config["humanize"] == 1
+    assert 1 in tracker_installed
+
+    # Step 3: When system humanize_default is updated to "strict", cleared task policy applies "strict" (2)
+    store.update_settings({"humanize_default": "strict"})
+    res3 = await _handle_browser_open_session(orch, run, {"use_active_proxy": False}, ctx)
+    assert sent_bodies[-1]["humanize"] == "strict"
+    assert res3["reused"] is True
+    assert mgr._humanize_level == 2
+    assert mgr._current_config["humanize"] == 2

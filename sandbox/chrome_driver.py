@@ -1447,11 +1447,13 @@ class ChromeManager(CamoucatManager):
         )
         fp = overrides["fingerprint"]
         eff_humanize = humanize if humanize is not None else fp.get("humanize")
-        if isinstance(eff_humanize, bool):
-            self._humanize_level = 1 if eff_humanize else 0
-        else:
-            self._humanize_level = normalize_humanize_level(eff_humanize, default=self._humanize_level)
         async with self._lock:
+            if isinstance(eff_humanize, bool):
+                self._humanize_level = 1 if eff_humanize else 0
+            elif isinstance(eff_humanize, str) and not eff_humanize.strip():
+                self._humanize_level = 1
+            else:
+                self._humanize_level = normalize_humanize_level(eff_humanize, default=self._humanize_level)
             self.touch()
             geo = geo_profile or {}
             clean_prof_id = (profile_id or "").strip()
@@ -1472,7 +1474,11 @@ class ChromeManager(CamoucatManager):
                 want_hz_level = (
                     (1 if eff_humanize else 0)
                     if isinstance(eff_humanize, bool)
-                    else (normalize_humanize_level(eff_humanize) if eff_humanize is not None else None)
+                    else (
+                        1
+                        if (isinstance(eff_humanize, str) and not eff_humanize.strip())
+                        else (normalize_humanize_level(eff_humanize) if eff_humanize is not None else None)
+                    )
                 )
                 humanize_compatible = want_hz_level is None or want_hz_level == int(
                     cur_cfg.get("humanize", 1)
@@ -1494,6 +1500,13 @@ class ChromeManager(CamoucatManager):
                         self.run_id = normalize_session_id(task_id)
                     if browser_id:
                         self.browser_id = normalize_browser_subdir(browser_id) or "default"
+                    if isinstance(self._current_config, dict):
+                        self._current_config["humanize"] = self._humanize_level
+                    if self._humanize_level and self._page is not None and not self._page.is_closed():
+                        try:
+                            await self._install_pointer_tracker(self._page)
+                        except Exception:
+                            pass
                     await asyncio.to_thread(_snap_browser_window_to_display, self.display.display_str)
                     tabs = await self._collect_tab_summaries()
                     st = self.status()

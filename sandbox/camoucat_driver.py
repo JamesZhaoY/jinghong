@@ -1566,11 +1566,13 @@ class CamoucatManager(BaseBrowserLifecycleMixin):
         )
         fp = overrides["fingerprint"]
         eff_humanize = humanize if humanize is not None else fp.get("humanize")
-        if isinstance(eff_humanize, bool):
-            self._humanize_level = 1 if eff_humanize else 0
-        else:
-            self._humanize_level = normalize_humanize_level(eff_humanize, default=self._humanize_level)
         async with self._lock:
+            if isinstance(eff_humanize, bool):
+                self._humanize_level = 1 if eff_humanize else 0
+            elif isinstance(eff_humanize, str) and not eff_humanize.strip():
+                self._humanize_level = 1
+            else:
+                self._humanize_level = normalize_humanize_level(eff_humanize, default=self._humanize_level)
             self.touch()
             self._sync_tabs()
             geo = geo_profile or {}

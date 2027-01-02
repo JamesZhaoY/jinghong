@@ -496,26 +496,28 @@ async def _handle_browser_open_session(
         merged_fp["os"] = eff_chrome_os
     if merged_fp:
         start_body["fingerprint"] = merged_fp
-    humanize_val = args.get("humanize")
-    if humanize_val is None:
-        task_pol_hz = str(((getattr(run, "usage_totals", {}) or {}).get("task_policy") or {}).get("humanize") or "").strip().lower()
-        if task_pol_hz in ("off", "balanced", "strict"):
-            humanize_val = task_pol_hz
-    if humanize_val is None:
-        merged_humanize = merged_fp.get("humanize") if isinstance(merged_fp, dict) else None
-        if isinstance(merged_humanize, str) and merged_humanize.strip().lower() in ("off", "balanced", "strict"):
-            humanize_val = merged_humanize.strip().lower()
-        elif isinstance(merged_humanize, bool):
-            humanize_val = "balanced" if merged_humanize else "off"
-        else:
-            humanize_val = str(settings.get("humanize_default") or "").strip().lower() or None
-    # Never forward an unrecognised value: the sandbox validates the enum strictly.
-    if isinstance(humanize_val, str):
-        humanize_val = humanize_val.strip().lower()
-        if humanize_val not in ("off", "balanced", "strict"):
-            humanize_val = None
-    if humanize_val is not None:
-        start_body["humanize"] = humanize_val
+    def _coerce_humanize(raw: Any) -> str | None:
+        if isinstance(raw, bool):
+            return "balanced" if raw else "off"
+        if isinstance(raw, str):
+            val = raw.strip().lower()
+            if val in ("off", "balanced", "strict"):
+                return val
+        return None
+
+    # Resolve final effective humanize level (explicit arg > task policy > profile fp >
+    # system default > product default 'balanced') and ALWAYS forward it explicitly to
+    # the sandbox so clearing a prior task override resets reused sessions back to default.
+    task_pol_hz = ((getattr(run, "usage_totals", {}) or {}).get("task_policy") or {}).get("humanize")
+    merged_hz = merged_fp.get("humanize") if isinstance(merged_fp, dict) else None
+    humanize_val = (
+        _coerce_humanize(args.get("humanize"))
+        or _coerce_humanize(task_pol_hz)
+        or _coerce_humanize(merged_hz)
+        or _coerce_humanize(settings.get("humanize_default"))
+        or "balanced"
+    )
+    start_body["humanize"] = humanize_val
     initial_url = str(args.get("initial_url") or "").strip()
     open_label = "正在打开页面" if initial_url else "正在启动浏览器"
     orch._emit_browser_action(run, bid, "browser_open_session", open_label, active=True, url=initial_url)
