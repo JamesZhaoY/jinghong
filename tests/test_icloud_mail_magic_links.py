@@ -2197,3 +2197,194 @@ def test_imap_fetch_select_and_body_fetch_no_bad_errors(
     assert row5[0] == "error"
     assert "FETCH (BODY.PEEK[]) returned NO" in row5[1]
 
+
+def test_imap_fetch_partial_body_fetch_failure_not_masked_by_nonmatching_uid(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+):
+    """P2: Partial BODY.PEEK[] failure on one candidate UID must not be masked by another
+    successfully fetched non-matching UID; same-folder match preserves result with warning;
+    pooled connection retries on partial fetch failure."""
+    import imaplib
+    import logging
+
+    from host.maildesk_bridge import _ImapConnPool
+
+    alias = "15_partial_fetch@icloud.com"
+    master = "master@icloud.com"
+    raw_nonmatch = (
+        "From: news@other.com\r\n"
+        "To: someone_else@icloud.com\r\n"
+        "Subject: Other alias mail\r\n"
+        "Date: Thu, 17 Dec 2026 03:05:00 +0000\r\n"
+        "Message-ID: <pf-nonmatch@example.com>\r\n"
+        "Content-Type: text/plain; charset=utf-8\r\n\r\n"
+        "Not for target alias\r\n"
+    ).encode("utf-8")
+    raw_match = (
+        f"From: auth@example.com\r\n"
+        f"To: {alias}\r\n"
+        f"Subject: Target OTP\r\n"
+        f"Date: Thu, 17 Dec 2026 03:00:00 +0000\r\n"
+        f"Message-ID: <pf-match@example.com>\r\n"
+        f"Content-Type: text/plain; charset=utf-8\r\n\r\n"
+        f"Your code is 556677\r\n"
+    ).encode("utf-8")
+    state: dict[str, Any] = {
+        "uid_9002_raw": raw_nonmatch,
+        "uid_9001_mode": "bad",
+        "dials": 0,
+        "logouts": 0,
+    }
+
+    class FakePartialBodyFetchIMAP:
+        def __init__(self, host: str, port: int, timeout: int = 20) -> None:
+            state["dials"] += 1
+            self.folder = ""
+
+        def login(self, user: str, pwd: str) -> tuple[str, list[bytes]]:
+            return "OK", [b"ok"]
+
+        def noop(self) -> tuple[str, list[bytes]]:
+            return "OK", [b"noop"]
+
+        def select(self, mailbox: str, readonly: bool = True) -> tuple[str, list[bytes]]:
+            self.folder = mailbox.strip('"')
+            return "OK", [b"2" if self.folder == "INBOX" else b"0"]
+
+        def uid(self, cmd: str, *args: Any) -> tuple[str, list[Any]]:
+            if cmd == "SEARCH":
+                if self.folder != "INBOX":
+                    return "OK", [b""]
+                if "TO" in args or ("HEADER" in args and "X-iCloud-HME" in args):
+                    return "OK", [b""]
+                return "OK", [b"9001 9002"]
+            if cmd == "FETCH":
+                spec = args[0]
+                item = str(args[1])
+                if "HEADER.FIELDS" in item:
+                    return "NO", []
+                # Reject multi-UID batch BODY.PEEK[] to force single-UID fallback loop
+                if b"," in spec:
+                    return "NO", [b"multi-uid fetch unsupported"]
+                if spec == b"9002":
+                    return "OK", [(b"2 (UID 9002 BODY[] {100})", state["uid_9002_raw"])]
+                if spec == b"9001":
+                    mode = state["uid_9001_mode"]
+                    if mode == "bad":
+                        raise imaplib.IMAP4.error("FETCH UID 9001 failed: BAD")
+                    if mode == "bad_once":
+                        state["uid_9001_mode"] = "ok_match"
+                        raise imaplib.IMAP4.error("FETCH UID 9001 transient BAD")
+                    if mode == "no":
+                        return "NO", [b"[UNAVAILABLE] uid 9001 refused"]
+                    if mode == "ok_nonmatch":
+                        return "OK", [(b"1 (UID 9001 BODY[] {100})", raw_nonmatch)]
+                    return "OK", [(b"1 (UID 9001 BODY[] {100})", raw_match)]
+            return "NO", []
+
+        def logout(self) -> tuple[str, list[bytes]]:
+            state["logouts"] += 1
+            return "BYE", []
+
+    monkeypatch.setattr(imaplib, "IMAP4_SSL", FakePartialBodyFetchIMAP)
+
+    store = HostStateStore(data_dir=tmp_path)
+    gw = MaildeskScopedGateway(store)
+    store.upsert_mailbox_credentials(
+        [
+            (
+                alias,
+                {
+                    "kind": "icloud_imap",
+                    "master_email": master,
+                    "app_password": "app-password",
+                    "imap_host": "imap.mail.me.com",
+                    "imap_port": 993,
+                },
+            )
+        ]
+    )
+    with store._connect() as conn:
+        conn.execute(
+            """
+            INSERT INTO mail_accounts (email, source, kind, master_email, label, status, has_token, synced_at)
+            VALUES (?, 'icloud', 'icloud_imap', ?, 'imap', 'ready', 1, ?)
+            """,
+            (alias, master, time.time()),
+        )
+
+    # 1. UID 9002 fetched OK (non-matching) + UID 9001 raises IMAP4.error -> MUST fail & mark error
+    with pytest.raises(RuntimeError, match="FETCH UID 9001 failed: BAD"):
+        asyncio.run(gw.fetch_messages(alias, top=5))
+    with store._connect() as conn:
+        r1 = conn.execute("SELECT status, last_error FROM mail_accounts WHERE email = ?", (alias,)).fetchone()
+    assert r1[0] == "error"
+    assert "FETCH UID 9001 failed: BAD" in r1[1]
+
+    # 2. UID 9002 fetched OK (non-matching) + UID 9001 returns NO -> MUST fail & mark error
+    state["uid_9001_mode"] = "no"
+    with pytest.raises(RuntimeError, match=r"IMAP INBOX FETCH \(BODY\.PEEK\[\]\) returned NO"):
+        asyncio.run(gw.fetch_messages(alias, top=5))
+    with store._connect() as conn:
+        r2 = conn.execute("SELECT status, last_error FROM mail_accounts WHERE email = ?", (alias,)).fetchone()
+    assert r2[0] == "error"
+    assert "FETCH (BODY.PEEK[]) returned NO" in r2[1]
+
+    # 3. Same folder: UID 9002 matches alias + UID 9001 fails BAD -> return match AND log partial failure
+    state["uid_9002_raw"] = raw_match
+    state["uid_9001_mode"] = "bad"
+    caplog.clear()
+    with caplog.at_level(logging.WARNING, logger="host.maildesk_bridge"):
+        res_partial = asyncio.run(gw.fetch_messages(alias, top=5))
+    assert [m["id"] for m in res_partial] == ["INBOX:9002"]
+    assert res_partial[0]["primary_code"] == "556677"
+    assert any(
+        "partial folder failure" in rec.message and "INBOX" in rec.message and "FETCH UID 9001 failed: BAD" in rec.message
+        for rec in caplog.records
+    )
+
+    # 4. Pooled connection retries when reused socket hits partial body fetch failure
+    state["dials"] = 0
+    state["logouts"] = 0
+    state["uid_9002_raw"] = raw_nonmatch
+    state["uid_9001_mode"] = "ok_match"
+    pool = _ImapConnPool(max_idle_per_key=2, idle_ttl_sec=60.0, probe_after_sec=15.0, factory=FakePartialBodyFetchIMAP)
+    r_warm = MaildeskScopedGateway._imap_fetch_sync(
+        target_email=alias,
+        master_email=master,
+        app_password="app-password",
+        imap_host="imap.mail.me.com",
+        imap_port=993,
+        top=5,
+        include_sanitized_body=True,
+        imap_pool=pool,
+    )
+    assert [m["id"] for m in r_warm] == ["INBOX:9001"]
+    assert state["dials"] == 1
+
+    state["uid_9001_mode"] = "bad_once"
+    r_retried = MaildeskScopedGateway._imap_fetch_sync(
+        target_email=alias,
+        master_email=master,
+        app_password="app-password",
+        imap_host="imap.mail.me.com",
+        imap_port=993,
+        top=5,
+        include_sanitized_body=True,
+        imap_pool=pool,
+    )
+    assert [m["id"] for m in r_retried] == ["INBOX:9001"]
+    assert state["dials"] == 2 and state["logouts"] == 1
+    pool.close_all()
+
+    # 5. Negative control: batch BODY.PEEK[] returns NO, but single-UID fallback succeeds for all UIDs (none match)
+    # -> must return [] cleanly and mark status active (no false error from batch fallback).
+    state["uid_9002_raw"] = raw_nonmatch
+    state["uid_9001_mode"] = "ok_nonmatch"
+    res_clean_empty = asyncio.run(gw.fetch_messages(alias, top=5))
+    assert res_clean_empty == []
+    with store._connect() as conn:
+        r5 = conn.execute("SELECT status, last_error FROM mail_accounts WHERE email = ?", (alias,)).fetchone()
+    assert r5[0] == "active"
+    assert r5[1] == ""
+

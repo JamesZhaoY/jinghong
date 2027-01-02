@@ -2752,8 +2752,6 @@ class MaildeskScopedGateway:
                     continue
                 folder_search_err: imaplib.IMAP4.error | None = None
                 folder_fetch_err: imaplib.IMAP4.error | None = None
-                folder_attempted_body_fetch = False
-                folder_fetched_any_body = False
                 uidvalidity = ""
                 resp_fn = getattr(conn, "response", None)
                 if callable(resp_fn):
@@ -2952,18 +2950,16 @@ class MaildeskScopedGateway:
                         return 0
 
                     def _fetch_body_chunk(chunk: list[bytes], remaining: int) -> int:
-                        nonlocal folder_fetch_err, folder_attempted_body_fetch, folder_fetched_any_body
+                        nonlocal folder_fetch_err
                         if not chunk:
                             return 0
-                        folder_attempted_body_fetch = True
                         added = 0
                         if len(chunk) > 1:
                             try:
                                 b_st, b_parts = conn.uid("FETCH", b",".join(chunk), "(UID BODY.PEEK[])")
                             except (imaplib.IMAP4.abort, OSError):
                                 raise
-                            except imaplib.IMAP4.error as exc:
-                                folder_fetch_err = folder_fetch_err or exc
+                            except imaplib.IMAP4.error:
                                 b_st, b_parts = "ERR", []
                             if b_st == "OK" and b_parts:
                                 body_by_uid: dict[bytes, bytes] = {}
@@ -2972,7 +2968,6 @@ class MaildeskScopedGateway:
                                     if uid_b:
                                         body_by_uid[uid_b] = payload_b
                                 if body_by_uid:
-                                    folder_fetched_any_body = True
                                     for uid_bytes in chunk:
                                         if added >= remaining:
                                             break
@@ -2980,10 +2975,6 @@ class MaildeskScopedGateway:
                                         if raw_bytes and _append_full_message(uid_bytes, raw_bytes):
                                             added += 1
                                     return added
-                            elif b_st not in ("OK", "ERR"):
-                                folder_fetch_err = folder_fetch_err or _format_imap_status_err(
-                                    folder_name, "FETCH", b_st, b_parts, label="BODY.PEEK[]"
-                                )
                         for uid_bytes in chunk:
                             if added >= remaining:
                                 break
@@ -3006,10 +2997,8 @@ class MaildeskScopedGateway:
                                 if isinstance(part, tuple) and isinstance(part[1], (bytes, bytearray)):
                                     raw_bytes = bytes(part[1])
                                     break
-                            if raw_bytes:
-                                folder_fetched_any_body = True
-                                if _append_full_message(uid_bytes, raw_bytes):
-                                    added += 1
+                            if raw_bytes and _append_full_message(uid_bytes, raw_bytes):
+                                added += 1
                         return added
 
                     # Phase 2: fetch BODY.PEEK[] for matched UIDs. If Phase 1 already filtered
@@ -3088,15 +3077,11 @@ class MaildeskScopedGateway:
                             folder_matches = _fetch_folder_uids(broad_uids, scan_window)
 
                 # Track per-folder search/fetch failure independently so an empty OK in another
-                # folder (e.g., Junk) can never mask a failed INBOX operation (NO or BAD).
+                # folder (e.g., Junk) or an unrelated successfully fetched UID can never mask
+                # a failed INBOX operation (NO or BAD).
                 if folder_matches == 0 and not folder_broad_ok and folder_search_err is not None:
                     failed_folder_errors.append((folder_name, folder_search_err))
-                elif (
-                    folder_matches == 0
-                    and folder_attempted_body_fetch
-                    and not folder_fetched_any_body
-                    and folder_fetch_err is not None
-                ):
+                elif folder_fetch_err is not None:
                     failed_folder_errors.append((folder_name, folder_fetch_err))
 
             if failed_folder_errors:
