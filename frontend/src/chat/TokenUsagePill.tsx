@@ -1,5 +1,5 @@
 import { tr } from "@/i18n";
-import { useLocale } from "@/i18n/locale";
+import { bilingual, useLocale } from "@/i18n/locale";
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { Check, ExternalLink, Gauge, Loader2, Minimize2, SlidersHorizontal } from "lucide-react";
@@ -145,6 +145,45 @@ export function TokenUsagePill({ runId }: { runId: string }) {
 
   const hasCtx = ctxWindow > 0 && lastPrompt > 0;
   const ctxPct = hasCtx ? Math.round((lastPrompt / ctxWindow) * 1000) / 10 : 0;
+  const breakdown = usage.context_breakdown;
+  const bdTotal = breakdown
+    ? nonNeg(breakdown.system_tokens) +
+      nonNeg(breakdown.skills_tokens) +
+      nonNeg(breakdown.history_tokens) +
+      nonNeg(breakdown.tools_tokens)
+    : 0;
+  const bdSegments = bdTotal > 0 && breakdown
+    ? [
+        {
+          key: "system",
+          label: bilingual("系统提示", "System"),
+          tokens: nonNeg(breakdown.system_tokens),
+          color: "bg-slate-400 dark:bg-slate-500",
+          dot: "bg-slate-400 dark:bg-slate-500",
+        },
+        {
+          key: "skills",
+          label: bilingual("挂载技能", "Skills"),
+          tokens: nonNeg(breakdown.skills_tokens),
+          color: "bg-teal",
+          dot: "bg-teal",
+        },
+        {
+          key: "history",
+          label: bilingual("对话历史", "History"),
+          tokens: nonNeg(breakdown.history_tokens),
+          color: "bg-accent",
+          dot: "bg-accent",
+        },
+        {
+          key: "tools",
+          label: bilingual("工具与证据", "Tools & evidence"),
+          tokens: nonNeg(breakdown.tools_tokens),
+          color: "bg-amber",
+          dot: "bg-amber",
+        },
+      ].filter((seg) => seg.tokens > 0)
+    : [];
   const barWidth = Math.min(100, Math.max(0, ctxPct));
   const toneText = ctxPct >= 90 ? "text-danger" : ctxPct >= 75 ? "text-amber" : "text-tx2";
   const toneBar = ctxPct >= 90 ? "bg-danger" : ctxPct >= 75 ? "bg-amber" : "bg-accent";
@@ -210,6 +249,40 @@ export function TokenUsagePill({ runId }: { runId: string }) {
                   <span>{tr("最近一轮")} {fmtTokens(lastPrompt)}</span>
                   <span>{tr("窗口")} {fmtTokens(ctxWindow)}</span>
                 </div>
+                {bdSegments.length > 0 && (
+                  <div className="mt-2 border-t border-line/70 pt-1.5" data-context-breakdown>
+                    <div className="flex items-center justify-between text-[9.5px] text-tx3">
+                      <span>{bilingual("上下文占比分解", "Context composition")}</span>
+                      <span className="font-mono">{fmtTokens(bdTotal)}</span>
+                    </div>
+                    <div className="mt-1 flex h-1.5 w-full overflow-hidden rounded-full bg-line">
+                      {bdSegments.map((seg) => (
+                        <div
+                          key={seg.key}
+                          className={cn("h-full transition-all duration-300", seg.color)}
+                          style={{ width: `${Math.max(2, (seg.tokens / bdTotal) * 100)}%` }}
+                          title={`${seg.label}: ${fmtTokens(seg.tokens)} (${Math.round((seg.tokens / bdTotal) * 100)}%)`}
+                        />
+                      ))}
+                    </div>
+                    <div className="mt-1.5 grid grid-cols-2 gap-x-2 gap-y-0.5 text-[9.5px]">
+                      {bdSegments.map((seg) => {
+                        const pct = Math.round((seg.tokens / bdTotal) * 100);
+                        return (
+                          <div key={seg.key} className="flex items-center justify-between gap-1 text-tx3">
+                            <span className="inline-flex min-w-0 items-center gap-1 truncate">
+                              <span className={cn("h-1.5 w-1.5 shrink-0 rounded-full", seg.dot)} />
+                              <span className="truncate">{seg.label}</span>
+                            </span>
+                            <span className="shrink-0 font-mono text-tx2">
+                              {fmtTokens(seg.tokens)} · {pct}%
+                            </span>
+                          </div>
+                        );
+                      })}
+                    </div>
+                  </div>
+                )}
               </div>
             )}
 

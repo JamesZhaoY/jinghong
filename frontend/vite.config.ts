@@ -110,8 +110,9 @@ export default defineConfig({
           ) {
             return "markdown";
           }
+          if (/node_modules\/cmdk\//.test(id)) return "ui-cmdk";
           if (
-            /node_modules\/(cmdk|@radix-ui\/|react-remove-scroll|aria-hidden|react-style-singleton|use-callback-ref|use-sidecar|get-nonce)/.test(
+            /node_modules\/(@radix-ui\/|react-remove-scroll|aria-hidden|react-style-singleton|use-callback-ref|use-sidecar|get-nonce)/.test(
               id
             )
           ) {

@@ -663,6 +663,9 @@ export const useEvents = create<EventsState>((set, get) => ({
               ...(u.budget_limits && typeof u.budget_limits === "object"
                 ? { budget_limits: u.budget_limits as typeof cur.usage.budget_limits }
                 : {}),
+              ...(u.context_breakdown && typeof u.context_breakdown === "object"
+                ? { context_breakdown: u.context_breakdown as typeof cur.usage.context_breakdown }
+                : {}),
             };
           })();
           return {

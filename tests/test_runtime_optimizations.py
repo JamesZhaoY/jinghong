@@ -1546,3 +1546,50 @@ def test_sqlite_wal_auto_detection_virtiofs_fallback_and_backup_checkpoint(
     assert store.get_db_metrics()["journal_mode"] == "wal"
     with store._connect() as conn:
         assert str(conn.execute("PRAGMA journal_mode;").fetchone()[0]).lower() == "wal"
+
+
+def test_context_breakdown_computation_and_usage_broadcast(tmp_path: Path) -> None:
+    """Verify `_compute_context_breakdown` splits system/skills/history/tools tokens and flows via `_accumulate_usage`."""
+    from unittest.mock import AsyncMock
+    from host.agent_orchestrator import ActiveRunState, AgentOrchestrator
+    from host.docker_manager import DockerSandboxManager
+    from host.llm_gateway import UnifiedLLMGateway
+
+    emitted: list[dict] = []
+    store = HostStateStore(data_dir=tmp_path / "data")
+    orch = AgentOrchestrator(
+        store=store,
+        docker_mgr=DockerSandboxManager(store=store),
+        mail_gw=AsyncMock(),
+        llm_gw=UnifiedLLMGateway(),
+        event_broadcaster=lambda ev, data: emitted.append({"ev": ev, "data": data}),
+    )
+    run = ActiveRunState(
+        run_id="run_ctx_bd_1",
+        title="ctx",
+        provider_id="p1",
+        skill_context="Detailed skill instructions " * 40,
+        evidence_context="Retained HAR evidence digest " * 30,
+        messages=[
+            {"role": "user", "content": "Analyze this endpoint " * 20},
+            {"role": "assistant", "content": "Calling tool now", "tool_calls": [{"id": "c1", "name": "http", "arguments": "{}"}]},
+            {"role": "tool", "tool_call_id": "c1", "content": '{"body": "' + ("x" * 1200) + '"}'},
+        ],
+    )
+    orch._accumulate_usage(
+        run,
+        {"prompt_tokens": 5000, "completion_tokens": 200, "cached_tokens": 1000},
+        step=1,
+        provider={"model": "gpt-4o", "context_window": 128000},
+    )
+    bd = run.usage_totals.get("context_breakdown")
+    assert isinstance(bd, dict)
+    assert bd["system_tokens"] > 0
+    assert bd["skills_tokens"] > 0
+    assert bd["history_tokens"] > 0
+    assert bd["tools_tokens"] > 0
+    assert bd["total_tokens"] == (
+        bd["system_tokens"] + bd["skills_tokens"] + bd["history_tokens"] + bd["tools_tokens"]
+    )
+    usage_events = [e["data"] for e in emitted if e["ev"] == "agent_event" and e["data"].get("kind") == "usage"]
+    assert usage_events and usage_events[-1]["totals"]["context_breakdown"] == bd

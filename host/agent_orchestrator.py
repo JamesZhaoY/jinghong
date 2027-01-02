@@ -967,6 +967,7 @@ class AgentOrchestrator(BrowserPreviewMixin, CaptchaMixin, SubagentMixin, Watchd
         )
         totals["context_window"] = ctx_window
         totals["context_window_estimated"] = ctx_estimated
+        totals["context_breakdown"] = self._compute_context_breakdown(run)
         totals["budget_limits"] = {
             "max_steps": run.budget_limits.max_steps,
             "max_tokens": run.budget_limits.max_tokens,
@@ -1184,6 +1185,45 @@ class AgentOrchestrator(BrowserPreviewMixin, CaptchaMixin, SubagentMixin, Watchd
             cache.clear()
         cache[key] = overhead
         return overhead
+
+    def _compute_context_breakdown(self, run: ActiveRunState) -> dict[str, int]:
+        """Compute lightweight token breakdown by category for UI context diagnostics."""
+        system_tokens = max(0, int(self._fixed_prompt_overhead(None)))
+        skills_tokens = (
+            max(0, int(estimate_message_tokens({"role": "system", "content": run.skill_context})))
+            if getattr(run, "skill_context", "")
+            else 0
+        )
+        start_idx = 0
+        comp = getattr(run, "context_compaction", None)
+        if isinstance(comp, dict):
+            try:
+                start_idx = max(0, min(int(comp.get("covered_messages") or 0), len(run.messages)))
+            except (TypeError, ValueError):
+                start_idx = 0
+        history_tokens = 0
+        tools_tokens = 0
+        if isinstance(comp, dict) and str(comp.get("summary") or "").strip():
+            history_tokens += max(0, int(estimate_message_tokens({"role": "system", "content": str(comp["summary"])})))
+        for msg in run.messages[start_idx:]:
+            if not isinstance(msg, dict):
+                continue
+            tok = max(0, int(self._estimate_message_tokens_cached(run, msg)))
+            if str(msg.get("role") or "") == "tool":
+                tools_tokens += tok
+            else:
+                history_tokens += tok
+        ev_ctx = str(getattr(run, "evidence_context", "") or "")
+        if ev_ctx:
+            tools_tokens += max(0, int(estimate_message_tokens({"role": "system", "content": ev_ctx})))
+        total_tokens = system_tokens + skills_tokens + history_tokens + tools_tokens
+        return {
+            "system_tokens": system_tokens,
+            "skills_tokens": skills_tokens,
+            "history_tokens": history_tokens,
+            "tools_tokens": tools_tokens,
+            "total_tokens": total_tokens,
+        }
 
     @staticmethod
     def _estimate_message_tokens_cached(
@@ -3113,6 +3153,8 @@ class AgentOrchestrator(BrowserPreviewMixin, CaptchaMixin, SubagentMixin, Watchd
                 if isinstance(saved_usage.get("observed_model_id"), str):
                     run.usage_totals["observed_model_id"] = str(saved_usage["observed_model_id"])
                     run.observed_model_id = str(saved_usage["observed_model_id"])
+                if isinstance(saved_usage.get("context_breakdown"), dict):
+                    run.usage_totals["context_breakdown"] = dict(saved_usage["context_breakdown"])
                 saved_bl = saved_usage.get("budget_limits")
                 if isinstance(saved_bl, dict):
                     run.budget_limits = normalize_budget_limits(

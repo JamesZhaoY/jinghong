@@ -779,6 +779,17 @@ export function buildReplaySlice(input: ReplayInput): RunSlice {
           ? usage.estimated_cost_usd
           : null,
       budget_limits: usage?.budget_limits,
+      ...(usage?.context_breakdown && typeof usage.context_breakdown === "object"
+        ? {
+            context_breakdown: {
+              system_tokens: Math.max(0, Number(usage.context_breakdown.system_tokens ?? 0) || 0),
+              skills_tokens: Math.max(0, Number(usage.context_breakdown.skills_tokens ?? 0) || 0),
+              history_tokens: Math.max(0, Number(usage.context_breakdown.history_tokens ?? 0) || 0),
+              tools_tokens: Math.max(0, Number(usage.context_breakdown.tools_tokens ?? 0) || 0),
+              total_tokens: Math.max(0, Number(usage.context_breakdown.total_tokens ?? 0) || 0),
+            },
+          }
+        : {}),
       ...(forkedFrom ? { forked_from: forkedFrom } : {}),
     },
   };

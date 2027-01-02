@@ -6,16 +6,32 @@ import { lazyRetry } from "@/lib/lazyRetry";
 import { useGlobalHotkeys, useMediaQuery } from "@/shell/useHotkeys";
 import { usePendingProposals, useSystemStatus } from "@/shell/useSystemStatus";
 import { Rail } from "@/shell/Rail";
-import { SessionSidebar } from "@/shell/SessionSidebar";
 import { Topbar } from "@/shell/Topbar";
 import { Toast } from "@/components/Toast";
-import { ReviewUndoTray } from "@/review/ReviewUndoTray";
 import { Button } from "@/components/ui/primitives";
 import { TooltipProvider } from "@/components/ui/Tooltip";
 import { toast } from "@/stores/toast";
+import { useReviewUndoQueue } from "@/stores/reviewUndoQueue";
 import { DEFAULT_DUAL_SPLIT_RATIO, type StageDockMode, type ViewName, useUi } from "@/stores/ui";
 import { useUpdate } from "@/stores/update";
-import { ChatView } from "@/chat/ChatView";
+
+const ChatView = lazyRetry(() => import("@/chat/ChatView").then((m) => ({ default: m.ChatView })));
+const SessionSidebar = lazyRetry(() => import("@/shell/SessionSidebar").then((m) => ({ default: m.SessionSidebar })));
+const ReviewUndoTray = lazyRetry(() => import("@/review/ReviewUndoTray").then((m) => ({ default: m.ReviewUndoTray })));
+
+function LazyReviewUndoTray() {
+  const hasItems = useReviewUndoQueue(
+    (s) => Object.keys(s.pending).length > 0 || Object.keys(s.inflight).length > 0
+  );
+  if (!hasItems) return null;
+  return (
+    <LazyErrorBoundary resetKey="review-undo" silent>
+      <Suspense fallback={null}>
+        <ReviewUndoTray />
+      </Suspense>
+    </LazyErrorBoundary>
+  );
+}
 
 const HomeView = lazyRetry(() => import("@/home/HomeView").then((m) => ({ default: m.HomeView })));
 const SpaceView = lazyRetry(() => import("@/space/SpaceView").then((m) => ({ default: m.SpaceView })));
@@ -244,7 +260,13 @@ export function App() {
           }}
         >
           {layout.showRail && <Rail />}
-          {layout.showSidebar && <SessionSidebar />}
+          {layout.showSidebar && (
+            <LazyErrorBoundary resetKey="sidebar" silent>
+              <Suspense fallback={<div className="border-r border-line bg-[var(--jh-sidebar)]" />}>
+                <SessionSidebar />
+              </Suspense>
+            </LazyErrorBoundary>
+          )}
           <AnimatePresence>
             {showOverlaySidebar && (
               <>
@@ -270,7 +292,11 @@ export function App() {
                   className={`fixed inset-y-0 z-50 h-[100dvh] shadow-[var(--shadow-overlay)] ${narrow ? "left-0 w-[min(86vw,360px)]" : "w-[280px]"}`}
                   style={narrow ? undefined : { left: `${layout.railPx}px` }}
                 >
-                  <SessionSidebar />
+                  <LazyErrorBoundary resetKey="overlay-sidebar" silent>
+                    <Suspense fallback={<div className="h-full bg-[var(--jh-sidebar)]" />}>
+                      <SessionSidebar />
+                    </Suspense>
+                  </LazyErrorBoundary>
                 </Motion.div>
               </>
             )}
@@ -323,7 +349,7 @@ export function App() {
             </LazyErrorBoundary>
           )}
           <Toast />
-          <ReviewUndoTray />
+          <LazyReviewUndoTray />
           {stageOpen && (
             <div
               ref={dockRef}
