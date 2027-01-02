@@ -1076,3 +1076,329 @@ def test_imap_conn_pool_reuses_probes_and_retries_stale_connection():
     closed = pool.close_all()
     assert closed == 1 and stats["logouts"] == 2
 
+
+def test_imap_fetch_keyword_filter_runs_before_top_truncation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    """P2-01: subject_keyword / sender_keyword filtering must happen before [:top] truncation."""
+    import imaplib
+
+    alias = "09_kw_before_top@icloud.com"
+    master = "master@icloud.com"
+    raw_5001 = (
+        f"From: Billing Team <billing@example.com>\r\n"
+        f"To: {alias}\r\n"
+        f"Subject: =?UTF-8?B?T2xkIEludm9pY2UgQ29kZQ==?=\r\n"
+        f"Date: Thu, 17 Dec 2026 01:00:00 +0000\r\n"
+        f"Message-ID: <kw-5001@example.com>\r\n"
+        f"Content-Type: text/plain; charset=utf-8\r\n\r\n"
+        f"Invoice code 111111\r\n"
+    ).encode("utf-8")
+    raw_5003 = (
+        f"From: Weekly News <news@other.com>\r\n"
+        f"To: {master}\r\n"
+        f"X-Original-To: {alias}\r\n"
+        f"Subject: Weekly Newsletter\r\n"
+        f"Date: Thu, 17 Dec 2026 03:00:00 +0000\r\n"
+        f"Message-ID: <kw-5003@example.com>\r\n"
+        f"Content-Type: text/plain; charset=utf-8\r\n\r\n"
+        f"General announcement\r\n"
+    ).encode("utf-8")
+    hdrs = {
+        b"5001": raw_5001.split(b"\r\n\r\n", 1)[0] + b"\r\n\r\n",
+        b"5003": raw_5003.split(b"\r\n\r\n", 1)[0] + b"\r\n\r\n",
+    }
+    raws = {b"5001": raw_5001, b"5003": raw_5003}
+    state: dict[str, Any] = {"reject_headers": False, "body_fetches": []}
+
+    class FakeKwIMAP:
+        def __init__(self, host: str, port: int, timeout: int = 20) -> None:
+            self.folder = ""
+
+        def login(self, user: str, pwd: str) -> tuple[str, list[bytes]]:
+            return "OK", [b"ok"]
+
+        def select(self, mailbox: str, readonly: bool = True) -> tuple[str, list[bytes]]:
+            self.folder = mailbox.strip('"')
+            return "OK", [b"2"]
+
+        def uid(self, cmd: str, *args: Any) -> tuple[str, list[Any]]:
+            if cmd == "SEARCH":
+                if self.folder != "INBOX":
+                    return "OK", [b""]
+                if "TO" in args:
+                    return "OK", [b"5001"]
+                if "HEADER" in args and "X-iCloud-HME" in args:
+                    return "OK", [b""]
+                return "OK", [b"5001 5003"]
+            if cmd == "FETCH":
+                spec = args[0]
+                item = str(args[1])
+                if "HEADER.FIELDS" in item:
+                    if state["reject_headers"]:
+                        return "NO", []
+                    parts = [
+                        (f"{i} (UID ".encode() + u + b" BODY[HEADER.FIELDS] {100})", hdrs[u])
+                        for i, u in enumerate(spec.split(b","), 1)
+                        if u in hdrs
+                    ]
+                    return "OK", parts
+                state["body_fetches"].append(spec)
+                parts = [
+                    (f"{i} (UID ".encode() + u + b" BODY[] {100})", raws[u])
+                    for i, u in enumerate(spec.split(b","), 1)
+                    if u in raws
+                ]
+                return "OK", parts
+            return "NO", []
+
+        def logout(self) -> tuple[str, list[bytes]]:
+            return "BYE", []
+
+    monkeypatch.setattr(imaplib, "IMAP4_SSL", FakeKwIMAP)
+
+    store = HostStateStore(data_dir=tmp_path)
+    gw = MaildeskScopedGateway(store)
+    store.upsert_mailbox_credentials(
+        [
+            (
+                alias,
+                {
+                    "kind": "icloud_imap",
+                    "master_email": master,
+                    "app_password": "app-password",
+                    "imap_host": "imap.mail.me.com",
+                    "imap_port": 993,
+                },
+            ),
+            (
+                master,
+                {
+                    "kind": "icloud_imap",
+                    "master_email": master,
+                    "app_password": "app-password",
+                    "imap_host": "imap.mail.me.com",
+                    "imap_port": 993,
+                },
+            ),
+        ]
+    )
+    with store._connect() as conn:
+        for email_row in (alias, master):
+            conn.execute(
+                """
+                INSERT INTO mail_accounts (email, source, kind, master_email, label, status, has_token, synced_at)
+                VALUES (?, 'icloud', 'icloud_imap', ?, 'imap', 'ready', 1, ?)
+                """,
+                (email_row, master, time.time()),
+            )
+
+    # 1. top=1 without keywords still returns the newest forwarded email (5003)
+    res_plain = asyncio.run(gw.fetch_messages(alias, top=1))
+    assert [m["id"] for m in res_plain] == ["INBOX:5003"]
+
+    # 2. top=1 with subject_keyword targeting older direct TO email (5001) MUST hit 5001
+    #    and only download 5001's body (not 5003's)
+    state["body_fetches"].clear()
+    seen_nonmatching: set[tuple[str, str, str]] = set()
+    res_subj = asyncio.run(
+        gw.fetch_messages(
+            alias,
+            top=1,
+            subject_keyword="Old Invoice",
+            seen_nonmatching_uids=seen_nonmatching,
+        )
+    )
+    assert [m["id"] for m in res_subj] == ["INBOX:5001"]
+    assert res_subj[0]["primary_code"] == "111111"
+    assert state["body_fetches"] == [b"5001"]
+    # Keyword mismatch must NOT pollute seen_nonmatching_uids (5003 is still a valid alias mail)
+    assert all(uid != "5003" for _, _, uid in seen_nonmatching)
+
+    # 3. top=1 with sender_keyword targeting older email MUST also hit 5001
+    res_sender = asyncio.run(gw.fetch_messages(alias, top=1, sender_keyword="billing@example.com"))
+    assert [m["id"] for m in res_sender] == ["INBOX:5001"]
+
+    # 4. Non-alias master mailbox query with top=1 + subject_keyword MUST NOT truncate to newest before filtering
+    res_master = asyncio.run(gw.fetch_messages(master, top=1, subject_keyword="Old Invoice"))
+    assert [m["id"] for m in res_master] == ["INBOX:5001"]
+
+    # 5. Fallback when HEADER.FIELDS returns NO: Phase 2 still filters keywords before counting toward top
+    state["reject_headers"] = True
+    res_fallback = asyncio.run(gw.fetch_messages(alias, top=1, subject_keyword="Old Invoice"))
+    assert [m["id"] for m in res_fallback] == ["INBOX:5001"]
+
+
+def test_imap_fetch_since_bad_preserves_targeted_hits_and_abort_retries(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    """P2-02: SINCE IMAP4.error (BAD) keeps TO/HME results; IMAP4.abort/OSError retries pooled connection."""
+    import imaplib
+
+    from host.maildesk_bridge import _ImapConnPool
+
+    alias = "10_since_bad@icloud.com"
+    master = "master@icloud.com"
+    raw_5001 = (
+        f"From: a@example.com\r\n"
+        f"To: {alias}\r\n"
+        f"Subject: Old TO mail\r\n"
+        f"Date: Thu, 17 Dec 2026 01:00:00 +0000\r\n"
+        f"Message-ID: <sb-5001@example.com>\r\n"
+        f"Content-Type: text/plain; charset=utf-8\r\n\r\n"
+        f"Code 123456\r\n"
+    ).encode("utf-8")
+    raw_5002 = (
+        f"From: b@example.com\r\n"
+        f"To: =?UTF-8?B?6ZqQ6JeP6YKu5Lu25Zyw5Z2A?=\r\n"
+        f"X-iCloud-HME: p={alias}; d=example.com\r\n"
+        f"Subject: Newer HME mail\r\n"
+        f"Date: Thu, 17 Dec 2026 02:00:00 +0000\r\n"
+        f"Message-ID: <sb-5002@example.com>\r\n"
+        f"Content-Type: text/plain; charset=utf-8\r\n\r\n"
+        f"Code 654321\r\n"
+    ).encode("utf-8")
+    hdrs = {
+        b"5001": raw_5001.split(b"\r\n\r\n", 1)[0] + b"\r\n\r\n",
+        b"5002": raw_5002.split(b"\r\n\r\n", 1)[0] + b"\r\n\r\n",
+    }
+    raws = {b"5001": raw_5001, b"5002": raw_5002}
+    stats: dict[str, Any] = {
+        "dials": 0,
+        "logouts": 0,
+        "since_mode": "bad",
+        "to_oserror_once": False,
+    }
+
+    class FakeSinceErrIMAP:
+        def __init__(self, host: str, port: int, timeout: int = 20) -> None:
+            stats["dials"] += 1
+            self.folder = ""
+
+        def login(self, user: str, pwd: str) -> tuple[str, list[bytes]]:
+            return "OK", [b"ok"]
+
+        def noop(self) -> tuple[str, list[bytes]]:
+            return "OK", [b"noop"]
+
+        def select(self, mailbox: str, readonly: bool = True) -> tuple[str, list[bytes]]:
+            self.folder = mailbox.strip('"')
+            return "OK", [b"2"]
+
+        def uid(self, cmd: str, *args: Any) -> tuple[str, list[Any]]:
+            if cmd == "SEARCH":
+                if self.folder != "INBOX":
+                    return "OK", [b""]
+                if "TO" in args:
+                    if stats["to_oserror_once"]:
+                        stats["to_oserror_once"] = False
+                        raise OSError("connection reset by peer")
+                    return "OK", [b"5001"]
+                if "HEADER" in args and "X-iCloud-HME" in args:
+                    return "OK", [b"5002"]
+                if any(isinstance(a, str) and a.startswith("(SINCE ") for a in args):
+                    if stats["since_mode"] == "bad":
+                        raise imaplib.IMAP4.error("SEARCH failed: BAD")
+                    if stats["since_mode"] == "abort_once":
+                        stats["since_mode"] = "ok"
+                        raise imaplib.IMAP4.abort("socket EOF")
+                    return "OK", [b"5001 5002"]
+                return "OK", [b"5001 5002"]
+            if cmd == "FETCH":
+                spec = args[0]
+                item = str(args[1])
+                source = hdrs if "HEADER.FIELDS" in item else raws
+                tag = b"BODY[HEADER.FIELDS]" if "HEADER.FIELDS" in item else b"BODY[]"
+                parts = [
+                    (f"{i} (UID ".encode() + u + b" " + tag + b" {100})", source[u])
+                    for i, u in enumerate(spec.split(b","), 1)
+                    if u in source
+                ]
+                return "OK", parts
+            return "NO", []
+
+        def logout(self) -> tuple[str, list[bytes]]:
+            stats["logouts"] += 1
+            return "BYE", []
+
+    # Subcase A: Full fetch_messages() with SINCE raising IMAP4.error("BAD") preserves TO & HME hits
+    monkeypatch.setattr(imaplib, "IMAP4_SSL", FakeSinceErrIMAP)
+    store = HostStateStore(data_dir=tmp_path)
+    gw = MaildeskScopedGateway(store)
+    store.upsert_mailbox_credentials(
+        [
+            (
+                alias,
+                {
+                    "kind": "icloud_imap",
+                    "master_email": master,
+                    "app_password": "app-password",
+                    "imap_host": "imap.mail.me.com",
+                    "imap_port": 993,
+                },
+            )
+        ]
+    )
+    with store._connect() as conn:
+        conn.execute(
+            """
+            INSERT INTO mail_accounts (email, source, kind, master_email, label, status, has_token, synced_at)
+            VALUES (?, 'icloud', 'icloud_imap', ?, 'imap', 'ready', 1, ?)
+            """,
+            (alias, master, time.time()),
+        )
+    res_bad = asyncio.run(gw.fetch_messages(alias, top=5))
+    assert [m["id"] for m in res_bad] == ["INBOX:5002", "INBOX:5001"]
+    assert res_bad[0]["primary_code"] == "654321"
+
+    # Subcase B: Pooled connection abort on SINCE propagates, discards broken socket, and retries cleanly
+    stats["dials"] = 0
+    stats["logouts"] = 0
+    stats["since_mode"] = "ok"
+    pool = _ImapConnPool(max_idle_per_key=2, idle_ttl_sec=60.0, probe_after_sec=15.0, factory=FakeSinceErrIMAP)
+    r_warm = MaildeskScopedGateway._imap_fetch_sync(
+        target_email=alias,
+        master_email=master,
+        app_password="app-password",
+        imap_host="imap.mail.me.com",
+        imap_port=993,
+        top=5,
+        include_sanitized_body=True,
+        folders=("inbox",),
+        imap_pool=pool,
+    )
+    assert [m["id"] for m in r_warm] == ["INBOX:5002", "INBOX:5001"]
+    assert stats["dials"] == 1
+
+    stats["since_mode"] = "abort_once"
+    r_abort_retry = MaildeskScopedGateway._imap_fetch_sync(
+        target_email=alias,
+        master_email=master,
+        app_password="app-password",
+        imap_host="imap.mail.me.com",
+        imap_port=993,
+        top=5,
+        include_sanitized_body=True,
+        folders=("inbox",),
+        imap_pool=pool,
+    )
+    assert [m["id"] for m in r_abort_retry] == ["INBOX:5002", "INBOX:5001"]
+    assert stats["dials"] == 2 and stats["logouts"] == 1
+
+    # Subcase C: OSError during TO search on pooled socket also propagates and triggers reconnect
+    stats["to_oserror_once"] = True
+    r_oserr_retry = MaildeskScopedGateway._imap_fetch_sync(
+        target_email=alias,
+        master_email=master,
+        app_password="app-password",
+        imap_host="imap.mail.me.com",
+        imap_port=993,
+        top=5,
+        include_sanitized_body=True,
+        folders=("inbox",),
+        imap_pool=pool,
+    )
+    assert [m["id"] for m in r_oserr_retry] == ["INBOX:5002", "INBOX:5001"]
+    assert stats["dials"] == 3 and stats["logouts"] == 2
+    pool.close_all()
+

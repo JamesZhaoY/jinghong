@@ -2631,10 +2631,28 @@ class MaildeskScopedGateway:
         seen_nonmatching_uids: set[tuple[str, str, str]] | None = None,
         folders: tuple[str, ...] = ("inbox", "junkemail"),
         imap_pool: _ImapConnPool | None = None,
+        subject_keyword: str = "",
+        sender_keyword: str = "",
     ) -> list[dict[str, Any]]:
         target_low = target_email.strip().lower()
         master_low = master_email.strip().lower()
         filter_by_alias = target_low != master_low
+        subj_kw_low = (subject_keyword or "").lower()
+        sender_kw = (sender_keyword or "").strip()
+        has_kw_filter = bool(subj_kw_low or sender_kw)
+
+        def _message_matches_keywords(msg_obj: Any) -> bool:
+            if subj_kw_low:
+                subj_val = _decode_mime_header(msg_obj.get("Subject"))
+                if subj_kw_low not in subj_val.lower():
+                    return False
+            if sender_kw:
+                from_raw = _decode_mime_header(msg_obj.get("From"))
+                _, from_addr = py_email.utils.parseaddr(from_raw)
+                from_display = from_addr or from_raw
+                if not _sender_matches_keyword(from_display, sender_kw):
+                    return False
+            return True
 
         if since_epoch > 0:
             since_dt = datetime.fromtimestamp(max(since_epoch - 86400.0, 0.0), tz=timezone.utc)
@@ -2678,6 +2696,8 @@ class MaildeskScopedGateway:
         def _run_on_conn(conn: Any) -> list[dict[str, Any]]:
             results: list[dict[str, Any]] = []
             seen_keys: set[str] = set()
+            any_search_ok = False
+            last_search_err: imaplib.IMAP4.error | None = None
             for folder_name, folder_label in folder_specs:
                 sel_status, sel_data = conn.select(f'"{folder_name}"', readonly=True)
                 if sel_status != "OK":
@@ -2715,9 +2735,14 @@ class MaildeskScopedGateway:
                             "TO",
                             f'"{target_low}"',
                         )
-                        if t_st == "OK" and t_data and t_data[0]:
-                            to_uids = t_data[0].split()
-                    except Exception:
+                        if t_st == "OK":
+                            any_search_ok = True
+                            if t_data and t_data[0]:
+                                to_uids = t_data[0].split()
+                    except (imaplib.IMAP4.abort, OSError):
+                        raise
+                    except imaplib.IMAP4.error as exc:
+                        last_search_err = last_search_err or exc
                         to_uids = []
                     try:
                         h_st, h_data = conn.uid(
@@ -2729,9 +2754,14 @@ class MaildeskScopedGateway:
                             "X-iCloud-HME",
                             f'"{target_low}"',
                         )
-                        if h_st == "OK" and h_data and h_data[0]:
-                            hme_uids = h_data[0].split()
-                    except Exception:
+                        if h_st == "OK":
+                            any_search_ok = True
+                            if h_data and h_data[0]:
+                                hme_uids = h_data[0].split()
+                    except (imaplib.IMAP4.abort, OSError):
+                        raise
+                    except imaplib.IMAP4.error as exc:
+                        last_search_err = last_search_err or exc
                         hme_uids = []
 
                 def _append_full_message(uid_bytes: bytes, raw_bytes: bytes) -> bool:
@@ -2742,15 +2772,14 @@ class MaildeskScopedGateway:
                             seen_nonmatching_uids.add((folder_name, uidvalidity, uid_str))
                         return False
 
-                    msg_id = str(parsed_msg.get("Message-ID") or f"{folder_name}:{uid_str}").strip()
-                    if msg_id in seen_keys:
-                        return False
-                    seen_keys.add(msg_id)
-
                     subj = _decode_mime_header(parsed_msg.get("Subject"))
+                    if subj_kw_low and subj_kw_low not in subj.lower():
+                        return False
                     from_raw = _decode_mime_header(parsed_msg.get("From"))
                     _, from_addr = py_email.utils.parseaddr(from_raw)
                     from_display = from_addr or from_raw
+                    if sender_kw and not _sender_matches_keyword(from_display, sender_kw):
+                        return False
 
                     date_hdr = parsed_msg.get("Date") or ""
                     recv_ts = 0.0
@@ -2764,6 +2793,15 @@ class MaildeskScopedGateway:
                             recv_iso = dt.astimezone(timezone.utc).isoformat().replace("+00:00", "Z")
                         except Exception:
                             recv_ts = 0.0
+                    if since_epoch > 0 and recv_ts > 0 and recv_ts < (since_epoch - 15):
+                        if seen_nonmatching_uids is not None and uid_str:
+                            seen_nonmatching_uids.add((folder_name, uidvalidity, uid_str))
+                        return False
+
+                    msg_id = str(parsed_msg.get("Message-ID") or f"{folder_name}:{uid_str}").strip()
+                    if msg_id in seen_keys:
+                        return False
+                    seen_keys.add(msg_id)
 
                     html_body, text_body, preview = _extract_mime_parts(parsed_msg)
                     raw_content = html_body or text_body
@@ -2798,9 +2836,10 @@ class MaildeskScopedGateway:
                         return 0
 
                     # Phase 1: batch-fetch headers only in ONE UID FETCH command to filter locally
-                    # by recipient alias & timestamp before downloading any full message bodies.
+                    # by recipient alias, timestamp, subject, and sender before downloading bodies
+                    # or truncating to [:top].
                     uids_to_download: list[bytes] | None = None
-                    if filter_by_alias or since_epoch > 0 or len(recent) > top:
+                    if filter_by_alias or since_epoch > 0 or has_kw_filter or len(recent) > top:
                         batch_spec = b",".join(recent)
                         h_st, h_parts = conn.uid("FETCH", batch_spec, _IMAP_HEADER_FETCH_SPEC)
                         if h_st == "OK" and h_parts:
@@ -2825,12 +2864,18 @@ class MaildeskScopedGateway:
                                         if seen_nonmatching_uids is not None and uid_str:
                                             seen_nonmatching_uids.add((folder_name, uidvalidity, uid_str))
                                         continue
+                                if has_kw_filter and not _message_matches_keywords(hdr_msg):
+                                    continue
                                 matched_set.add(uid_b)
                             if parsed_any_header:
                                 uids_to_download = [u for u in recent if u in matched_set][:top]
 
                     if uids_to_download is None:
-                        uids_to_download = recent[:top] if not filter_by_alias else recent
+                        uids_to_download = (
+                            recent[:top]
+                            if not (filter_by_alias or has_kw_filter or since_epoch > 0)
+                            else recent
+                        )
 
                     if not uids_to_download:
                         return 0
@@ -2882,11 +2927,22 @@ class MaildeskScopedGateway:
                 # HEADER X-iCloud-HME searches so a newer forwarded message matched only
                 # via X-Original-To / Delivered-To / X-Forwarded-To / Cc can NEVER be
                 # shadowed by an older TO or HME hit.
-                st_r, data_r = conn.uid("SEARCH", None, f"(SINCE {imap_since})")
-                if st_r == "OK":
-                    recent_since_ok = True
-                    if data_r and data_r[0]:
-                        recent_since_uids = data_r[0].split()
+                # Guard against server BAD/error responses so already-obtained TO/HME UIDs
+                # are preserved, while letting connection aborts / socket errors propagate
+                # to the pool retry loop.
+                try:
+                    st_r, data_r = conn.uid("SEARCH", None, f"(SINCE {imap_since})")
+                    if st_r == "OK":
+                        any_search_ok = True
+                        recent_since_ok = True
+                        if data_r and data_r[0]:
+                            recent_since_uids = data_r[0].split()
+                except (imaplib.IMAP4.abort, OSError):
+                    raise
+                except imaplib.IMAP4.error as exc:
+                    last_search_err = last_search_err or exc
+                    recent_since_ok = False
+                    recent_since_uids = []
 
                 if filter_by_alias:
                     to_tail = sorted(set(to_uids), key=_uid_sort_key)[-max(top * 3, 30) :] if to_uids else []
@@ -2904,15 +2960,27 @@ class MaildeskScopedGateway:
                         folder_matches = _fetch_folder_uids(merged_uids, len(merged_uids))
                 elif recent_since_uids:
                     sorted_recent = sorted(set(recent_since_uids), key=_uid_sort_key)
-                    folder_matches = _fetch_folder_uids(sorted_recent, top)
+                    recent_window = max(top * 6, 80) if (has_kw_filter or since_epoch > 0) else top
+                    folder_matches = _fetch_folder_uids(sorted_recent, recent_window)
 
                 if folder_matches == 0 and not recent_since_ok:
-                    st, search_data = conn.uid("SEARCH", None, "ALL")
-                    if st != "OK" or not search_data or not search_data[0]:
+                    try:
+                        st, search_data = conn.uid("SEARCH", None, "ALL")
+                    except (imaplib.IMAP4.abort, OSError):
+                        raise
+                    except imaplib.IMAP4.error as exc:
+                        last_search_err = last_search_err or exc
+                        continue
+                    if st != "OK":
+                        continue
+                    any_search_ok = True
+                    if not search_data or not search_data[0]:
                         continue
                     broad_uids = sorted(set(search_data[0].split()), key=_uid_sort_key)
-                    scan_window = max(top * 6, 80) if filter_by_alias else top
+                    scan_window = max(top * 6, 80) if (filter_by_alias or has_kw_filter or since_epoch > 0) else top
                     _fetch_folder_uids(broad_uids, scan_window)
+            if not results and not any_search_ok and last_search_err is not None:
+                raise last_search_err
             return results
 
         use_pool = imap_pool is not None and (
@@ -3327,6 +3395,8 @@ class MaildeskScopedGateway:
                     seen_nonmatching_uids=seen_nonmatching_uids,
                     folders=folders,
                     imap_pool=self._imap_pool,
+                    subject_keyword=subject_keyword,
+                    sender_keyword=sender_keyword,
                 )
                 self._update_mailbox_status_if_changed(addr, status="active", last_error="")
             except Exception as exc:

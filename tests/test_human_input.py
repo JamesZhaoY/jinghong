@@ -942,3 +942,92 @@ async def test_browser_open_session_clearing_task_humanize_resets_reused_browser
     assert res3["reused"] is True
     assert mgr._humanize_level == 2
     assert mgr._current_config["humanize"] == 2
+
+
+@pytest.mark.asyncio
+async def test_sandbox_browser_start_preserves_explicit_empty_humanize(
+    monkeypatch: pytest.MonkeyPatch, tmp_path
+) -> None:
+    """P3-01: /browser/start must preserve explicit humanize='' (reset to default balanced=1)
+    distinct from omitted humanize (None, keep existing session level)."""
+    cd = _import_driver(monkeypatch, tmp_path)
+    from sandbox import server as sbx_server
+
+    mgr = cd.CamoucatManager(session_id="run_api_hz::default")
+
+    class _FakePage:
+        url = "https://example.com"
+
+        def is_closed(self) -> bool:
+            return False
+
+    mgr._page = _FakePage()  # type: ignore[assignment]
+    mgr._humanize_level = 0
+    mgr._current_config = {
+        "proxy_url": "",
+        "exit_ip": "",
+        "locale": "",
+        "timezone_id": "",
+        "profile_id": "",
+        "overrides_signature": "",
+        "chromeless": True,
+        "humanize": 0,
+    }
+
+    async def _stub_tracker(_page: Any) -> None:
+        return None
+
+    async def _stub_tabs() -> list[dict[str, Any]]:
+        return [{"tab_id": "t1", "url": "https://example.com", "title": "Example", "active": True}]
+
+    monkeypatch.setattr(mgr, "_sync_tabs", lambda: [])
+    monkeypatch.setattr(mgr, "_install_pointer_tracker", _stub_tracker)
+    monkeypatch.setattr(mgr, "_collect_tab_summaries", _stub_tabs)
+    monkeypatch.setattr("sandbox.camoucat_driver._snap_browser_window_to_display", lambda *_a, **_kw: None)
+
+    async def _fake_run_with_session(_sid: str, action: Any, **_kw: Any) -> Any:
+        return await action(mgr)
+
+    monkeypatch.setattr(sbx_server, "_run_with_browser_session", _fake_run_with_session)
+
+    # 1. Explicit "off" keeps level 0
+    await sbx_server.browser_start(
+        sbx_server.BrowserStartRequest.model_validate({"session_id": "run_api_hz::default", "humanize": "off"})
+    )
+    assert mgr._humanize_level == 0
+    assert mgr._current_config["humanize"] == 0
+
+    # 2. Omitted humanize passes None -> preserves existing level 0
+    await sbx_server.browser_start(
+        sbx_server.BrowserStartRequest.model_validate({"session_id": "run_api_hz::default"})
+    )
+    assert mgr._humanize_level == 0
+    assert mgr._current_config["humanize"] == 0
+
+    # 3. Explicit empty string "" resets back to balanced (1)
+    await sbx_server.browser_start(
+        sbx_server.BrowserStartRequest.model_validate({"session_id": "run_api_hz::default", "humanize": ""})
+    )
+    assert mgr._humanize_level == 1
+    assert mgr._current_config["humanize"] == 1
+
+    # 4. Explicit "off" then "balanced" transitions 0 -> 1
+    await sbx_server.browser_start(
+        sbx_server.BrowserStartRequest.model_validate({"session_id": "run_api_hz::default", "humanize": "off"})
+    )
+    assert mgr._humanize_level == 0
+    await sbx_server.browser_start(
+        sbx_server.BrowserStartRequest.model_validate({"session_id": "run_api_hz::default", "humanize": "balanced"})
+    )
+    assert mgr._humanize_level == 1
+
+    # 5. Omitted top-level humanize still lets fingerprint.humanize apply (reuse path)
+    strict_sig = cd.normalize_browser_launch_overrides(fingerprint={"humanize": "strict"})["signature"]
+    mgr._current_config["overrides_signature"] = strict_sig
+    await sbx_server.browser_start(
+        sbx_server.BrowserStartRequest.model_validate(
+            {"session_id": "run_api_hz::default", "fingerprint": {"humanize": "strict"}}
+        )
+    )
+    assert mgr._humanize_level == 2
+    assert mgr._current_config["humanize"] == 2
