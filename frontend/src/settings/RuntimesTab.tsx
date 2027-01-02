@@ -197,6 +197,7 @@ export function RuntimesTab() {
   const [chromeRt, setChromeRt] = useState<RuntimeStatus | null>(null);
   const [defaultEngine, setDefaultEngine] = useState<"chrome" | "firefox">("firefox");
   const [defaultChromeOs, setDefaultChromeOs] = useState<"windows" | "linux" | "macos">("windows");
+  const [humanizeDefault, setHumanizeDefault] = useState<"off" | "balanced" | "strict">("balanced");
   const [rea, setRea] = useState<RuntimeStatus | null>(null);
   const [reaTools, setReaTools] = useState<ReaToolsStatus | null>(null);
   const sysStatus = useSystemStatusStore((s) => s.status);
@@ -241,6 +242,11 @@ export function RuntimesTab() {
         }
         if (sysSt?.default_chrome_os === "windows" || sysSt?.default_chrome_os === "linux" || sysSt?.default_chrome_os === "macos") {
           setDefaultChromeOs(sysSt.default_chrome_os);
+        }
+        if (sysSt?.humanize_default === "off" || sysSt?.humanize_default === "balanced" || sysSt?.humanize_default === "strict") {
+          setHumanizeDefault(sysSt.humanize_default);
+        } else if (sysSt) {
+          setHumanizeDefault("balanced");
         }
       }
       if (rt) setReaTools(rt);
@@ -848,6 +854,49 @@ export function RuntimesTab() {
                   }
                 }}
                 className={"whitespace-nowrap rounded-md px-3 py-1 text-[11px] font-medium transition-colors " + (defaultChromeOs === osKey ? "bg-accent/15 text-accent" : "text-tx3 hover:text-tx")}
+              >
+                {label}
+              </button>
+            ))}
+          </div>
+        </div>
+
+        <div className="flex flex-wrap items-center gap-3 border-t border-line pt-3">
+          <div className="min-w-[220px] flex-1">
+            <h3 className="text-[12px] font-semibold">{bilingual("浏览器拟人化输入", "Browser input humanization")}</h3>
+            <p className="mt-1 text-[10.5px] leading-relaxed text-tx3">
+              {bilingual(
+                "控制双引擎点击、输入、滚动与验证码点选的轨迹和时序；默认「均衡」走贝塞尔曲线与随机按键节奏，「严格」更慢适合高风控站点，「关闭」为极速直达，可在任务设置中按轮次覆盖。",
+                "Controls pointer trajectory and typing timing for clicks, typing, scrolling & captcha clicks across both engines. Balanced (default) uses Bezier paths; Strict is slower for high-risk sites; Off is fastest. Overridable per turn in Task settings."
+              )}
+            </p>
+          </div>
+          <div className="flex items-center gap-1 rounded-lg border border-line bg-bg p-1">
+            {([
+              ["off", bilingual("关闭", "Off")],
+              ["balanced", bilingual("均衡", "Balanced")],
+              ["strict", bilingual("严格", "Strict")],
+            ] as const).map(([hzKey, label]) => (
+              <button
+                key={hzKey}
+                type="button"
+                disabled={busy === "humanize_default"}
+                onClick={async () => {
+                  const prev = humanizeDefault;
+                  settingsWriteGenRef.current += 1;
+                  setHumanizeDefault(hzKey);
+                  setBusy("humanize_default");
+                  try {
+                    await saveSystemSettings({ humanize_default: hzKey });
+                    toast(bilingual(`默认拟人化档位已切换为「${label}」`, `Default input humanization switched to ${label}`));
+                  } catch (err) {
+                    setHumanizeDefault(prev);
+                    toast(err instanceof Error ? err.message : tr("保存失败"), true);
+                  } finally {
+                    setBusy("");
+                  }
+                }}
+                className={"whitespace-nowrap rounded-md px-3 py-1 text-[11px] font-medium transition-colors " + (humanizeDefault === hzKey ? "bg-accent/15 text-accent" : "text-tx3 hover:text-tx")}
               >
                 {label}
               </button>

@@ -1225,7 +1225,11 @@ async def browser_start(req: BrowserStartRequest) -> dict[str, Any]:
                 camou_config=req.camou_config or None,
                 fingerprint=req.fingerprint or None,
                 chromeless=req.chromeless,
-                humanize=req.humanize or None,
+                humanize=(
+                    req.humanize
+                    if "humanize" in req.model_fields_set
+                    else None
+                ),
             ),
             run_id=task_id,
             browser_id=eff_browser,

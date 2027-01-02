@@ -271,7 +271,7 @@ def build_agent_sandbox_router(ctx: AppContext) -> APIRouter:
     # --- Live Browser Power-On & Sandbox Workspace Explorer ---
     @router.get("/api/browser-profiles")
     async def browser_profiles_list(site: str = "") -> dict[str, Any]:
-        return {"profiles": store.list_browser_profiles(site=site)}
+        return {"profiles": await asyncio.to_thread(store.list_browser_profiles, site=site)}
 
     @router.post("/api/browser-profiles")
     async def browser_profiles_upsert(payload: BrowserProfileUpsertPayload) -> dict[str, Any]:
@@ -302,7 +302,8 @@ def build_agent_sandbox_router(ctx: AppContext) -> APIRouter:
                 except Exception:
                     pass
         try:
-            prof = store.upsert_browser_profile(
+            prof = await asyncio.to_thread(
+                store.upsert_browser_profile,
                 profile_id=payload.id,
                 name=payload.name,
                 site=site,
@@ -319,7 +320,7 @@ def build_agent_sandbox_router(ctx: AppContext) -> APIRouter:
 
     @router.delete("/api/browser-profiles/{profile_id}")
     async def browser_profiles_delete(profile_id: str) -> dict[str, Any]:
-        if not store.delete_browser_profile(profile_id):
+        if not await asyncio.to_thread(store.delete_browser_profile, profile_id):
             raise HTTPException(status_code=404, detail="环境档案不存在")
         return {"deleted": True, "id": profile_id}
 
@@ -434,8 +435,8 @@ def build_agent_sandbox_router(ctx: AppContext) -> APIRouter:
                 merged_fp["os"] = eff_chrome_os if eff_chrome_os in ("windows", "linux", "macos") else "windows"
             if merged_fp:
                 start_body["fingerprint"] = merged_fp
-            # Explicit request > browser profile fingerprint.humanize > system default.
-            # Profile-pinned values may be bool/str, so normalise before comparing.
+            # Explicit request > browser profile fingerprint.humanize > system default > product default ('balanced').
+            # Always forward the resolved effective value so reused sessions never retain a stale prior override.
             eff_humanize = payload.humanize
             if eff_humanize is None:
                 prof_humanize = merged_fp.get("humanize")
@@ -444,11 +445,9 @@ def build_agent_sandbox_router(ctx: AppContext) -> APIRouter:
                 elif isinstance(prof_humanize, bool):
                     eff_humanize = "balanced" if prof_humanize else "off"
                 else:
-                    eff_humanize = str(sys_settings.get("humanize_default") or "").strip().lower() or None
-                    if eff_humanize not in ("off", "balanced", "strict"):
-                        eff_humanize = None
-            if eff_humanize is not None:
-                start_body["humanize"] = eff_humanize
+                    sys_hz = str(sys_settings.get("humanize_default") or "").strip().lower()
+                    eff_humanize = sys_hz if sys_hz in ("off", "balanced", "strict") else "balanced"
+            start_body["humanize"] = eff_humanize
             res = await docker_mgr.sandbox_rpc(
                 "POST",
                 "browser/start",
@@ -1076,12 +1075,12 @@ def build_agent_sandbox_router(ctx: AppContext) -> APIRouter:
     # --- AI Agent Core Endpoints ---
     @router.get("/api/agent/folders")
     async def agent_list_folders() -> dict[str, Any]:
-        return {"folders": store.list_run_folders()}
+        return {"folders": await asyncio.to_thread(store.list_run_folders)}
 
     @router.post("/api/agent/folders")
     async def agent_create_folder(payload: AgentFolderPayload) -> dict[str, Any]:
         try:
-            return {"folder": store.create_run_folder(payload.name)}
+            return {"folder": await asyncio.to_thread(store.create_run_folder, payload.name)}
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
@@ -1097,7 +1096,7 @@ def build_agent_sandbox_router(ctx: AppContext) -> APIRouter:
 
     @router.delete("/api/agent/folders/{folder_id}")
     async def agent_delete_folder(folder_id: str) -> dict[str, Any]:
-        if not store.delete_run_folder(folder_id):
+        if not await asyncio.to_thread(store.delete_run_folder, folder_id):
             raise HTTPException(status_code=404, detail="Folder not found")
         return {"deleted": True, "id": folder_id}
 

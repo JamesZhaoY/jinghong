@@ -38,6 +38,7 @@ import { toast } from "@/stores/toast";
 import { useUi } from "@/stores/ui";
 import { getEmptyEvidenceDraft, useDrafts } from "@/stores/drafts";
 import { useEvents } from "@/stores/events";
+import { events, type ServerMessage } from "@/lib/ws";
 import { fmtDay, fmtTime } from "@/lib/format";
 import { toolMeta } from "./toolMeta";
 import {
@@ -59,6 +60,83 @@ import {
   readSelectedEvidenceIds,
   toggleEvidenceSelection,
 } from "./evidenceModel";
+
+export const EVIDENCE_REFRESH_DEBOUNCE_MS = 1300;
+export const EVIDENCE_FALLBACK_POLL_MS = 30_000;
+
+const EVIDENCE_WS_AGENT_KINDS = new Set([
+  "tool_end",
+  "tool_result",
+  "step_end",
+  "status_change",
+  "run_completed",
+  "evidence_updated",
+  "task_validation",
+  "task_completion",
+]);
+
+export function shouldRefreshEvidenceForWsMessage(
+  msg: ServerMessage,
+  runId: string,
+  running: boolean,
+): boolean {
+  if (!runId) return false;
+  if (msg.event === "evidence_updated") {
+    const evRunId = String(msg.data?.run_id ?? "");
+    return !evRunId || evRunId === runId;
+  }
+  if (msg.event === "ws:reconnected") {
+    return running;
+  }
+  if (msg.event === "agent_event") {
+    const evRunId = String(msg.data?.run_id ?? "");
+    if (evRunId !== runId) return false;
+    const kind = String(msg.data?.kind ?? "");
+    if (!EVIDENCE_WS_AGENT_KINDS.has(kind)) return false;
+    return running || kind === "status_change" || kind === "run_completed" || kind === "evidence_updated";
+  }
+  return false;
+}
+
+export function createEvidenceDebouncedRefresh(
+  onRefresh: () => void,
+  delayMs = EVIDENCE_REFRESH_DEBOUNCE_MS,
+  isHidden: () => boolean = () => typeof document !== "undefined" && document.hidden,
+) {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  let pendingWhileHidden = false;
+  const cancel = () => {
+    if (timer !== undefined) {
+      clearTimeout(timer);
+      timer = undefined;
+    }
+    pendingWhileHidden = false;
+  };
+  const schedule = () => {
+    if (isHidden()) {
+      pendingWhileHidden = true;
+      return;
+    }
+    if (timer !== undefined) {
+      clearTimeout(timer);
+    }
+    timer = setTimeout(() => {
+      timer = undefined;
+      if (isHidden()) {
+        pendingWhileHidden = true;
+        return;
+      }
+      pendingWhileHidden = false;
+      onRefresh();
+    }, delayMs);
+  };
+  const flushIfVisible = () => {
+    if (!pendingWhileHidden || isHidden()) return;
+    pendingWhileHidden = false;
+    schedule();
+  };
+  return { schedule, cancel, flushIfVisible };
+}
 
 interface DetailState {
   id: string;
@@ -327,40 +405,38 @@ export function EvidencePanel({ runId }: { runId: string }) {
   }, [running, runId]);
 
   useEffect(() => {
-    let pendingTimer: number | undefined;
-    let lastFire = 0;
-    const trigger = () => {
-      if (typeof document !== "undefined" && document.hidden) return;
-      lastFire = Date.now();
-      setRefreshTick((tick) => tick + 1);
-    };
+    if (!runId) return;
+    const debouncer = createEvidenceDebouncedRefresh(
+      () => setRefreshTick((tick) => tick + 1),
+      EVIDENCE_REFRESH_DEBOUNCE_MS,
+    );
     const onEvidence = (e: Event) => {
       const detail = (e as CustomEvent<{ run_id?: string }>).detail;
       if (detail?.run_id && detail.run_id !== runId) return;
-      if (typeof document !== "undefined" && document.hidden) return;
-      const elapsed = Date.now() - lastFire;
-      if (elapsed >= 800 && pendingTimer === undefined) {
-        trigger();
-      } else if (pendingTimer === undefined) {
-        pendingTimer = window.setTimeout(() => {
-          pendingTimer = undefined;
-          trigger();
-        }, Math.max(150, 800 - elapsed));
+      debouncer.schedule();
+    };
+    const onVisibility = () => debouncer.flushIfVisible();
+    const unsubWs = events.subscribe((msg) => {
+      if (shouldRefreshEvidenceForWsMessage(msg, runId, running)) {
+        debouncer.schedule();
       }
-    };
+    });
     window.addEventListener("jh:evidence-updated", onEvidence);
+    document.addEventListener("visibilitychange", onVisibility);
     return () => {
+      unsubWs();
       window.removeEventListener("jh:evidence-updated", onEvidence);
-      if (pendingTimer !== undefined) window.clearTimeout(pendingTimer);
+      document.removeEventListener("visibilitychange", onVisibility);
+      debouncer.cancel();
     };
-  }, [runId]);
+  }, [runId, running]);
 
   useEffect(() => {
     if (!running) return;
     const timer = window.setInterval(() => {
       if (typeof document !== "undefined" && document.hidden) return;
       setRefreshTick((tick) => tick + 1);
-    }, 6000);
+    }, EVIDENCE_FALLBACK_POLL_MS);
     return () => window.clearInterval(timer);
   }, [running, runId]);
 

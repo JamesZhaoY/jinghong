@@ -424,9 +424,11 @@ def test_camoucat_driver_screen_geo_proxy_authority_permissions_and_diagnostics(
         assert lk["config"]["screen.width"] == 1200
         assert lk["config"]["screen.height"] == 800
         assert "screen" not in lk
-        # Canvas noise defaults to False; humanize carries deterministic profile seed
+        # Canvas noise defaults to False; Camoucat native `myuri` humanize stays False because
+        # `sandbox/human_input.py` provides the single unified humanization layer across engines.
         assert lk["canvas_noise"] is False
-        assert lk["humanize"] == {"seed": derive_profile_noise_seed("prof_eu_1", "run_diag::default")["seed"]}
+        assert lk["humanize"] is False
+        assert res["humanize"] == 1
         # Geolocation permission granted ONLY for explicitly requested origin
         ctx = launched_browsers[-1].contexts[-1]
         assert ctx.granted_permissions == [(["geolocation"], "https://maps.example.com")]

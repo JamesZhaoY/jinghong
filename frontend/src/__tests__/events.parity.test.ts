@@ -628,4 +628,51 @@ describe("events live vs replay parity", () => {
       { id: "sk_legacy", kind: "skill", label: "sk_legacy", site: "v1" },
     ]);
   });
+
+  it("propagates context_breakdown identically in live usage events and history replay", () => {
+    const bd = {
+      system_tokens: 1800,
+      skills_tokens: 950,
+      history_tokens: 1400,
+      tools_tokens: 2300,
+      total_tokens: 6450,
+    };
+    const live = applyLiveEvent(emptySlice(), {
+      kind: "usage",
+      ts: 100,
+      event_seq: 1,
+      last_turn_prompt_tokens: 6450,
+      context_window: 128000,
+      context_window_estimated: false,
+      totals: {
+        prompt_tokens: 6450,
+        completion_tokens: 320,
+        cached_tokens: 1200,
+        calls: 1,
+        last_turn_prompt_tokens: 6450,
+        context_window: 128000,
+        context_window_estimated: false,
+        context_breakdown: bd,
+      },
+    }).next;
+    expect(live.usage.context_breakdown).toEqual(bd);
+
+    const replayed = buildReplaySlice({
+      runId: "run_ctx_bd",
+      status: "completed",
+      usage: {
+        prompt_tokens: 6450,
+        completion_tokens: 320,
+        cached_tokens: 1200,
+        calls: 1,
+        last_turn_prompt_tokens: 6450,
+        context_window: 128000,
+        context_window_estimated: false,
+        context_breakdown: bd,
+      },
+      messages: [],
+      events: [],
+    });
+    expect(replayed.usage.context_breakdown).toEqual(bd);
+  });
 });

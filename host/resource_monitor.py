@@ -1,12 +1,13 @@
 """Background resource leak detection, health reporting, audit logging, and targeted reclamation.
 
-Inspects six resource domains across the host, proxy-gateway, and sandbox containers:
+Inspects seven resource domains across the host, proxy-gateway, and sandbox containers:
 1. ``subprocesses``: long-running Python, SourceExec, and REA subprocesses
 2. ``browser_sessions``: sandbox browser sessions / VNC displays still held by finished or deleted runs
 3. ``proxy_slots``: active gateway proxy slots left unreleased after runs end or idle past TTL
 4. ``http_pools``: idle/pending-close/closed-loop HTTP client pools across host, gateway, and sandbox
 5. ``remote_approvals``: expired or consumed mobile HITL approval tokens and stale rate-limit windows
 6. ``stalled_runs``: active runs marked ``running`` without events past threshold or with done tasks
+7. ``runtime_caches``: stale/inactive cached versions of Chrome, Camoucat, and REA runtimes
 """
 
 from __future__ import annotations
@@ -19,10 +20,29 @@ import os
 import re
 import secrets
 import time
+from pathlib import Path
 from typing import Any, Callable
 
+from .camoucat_provisioner import (
+    CAMOUCAT_CACHE_DIR_NAME,
+    get_live_camoucat_provisioners,
+    prune_camoucat_stale_versions_sync,
+    scan_camoucat_stale_versions_sync,
+)
+from .chrome_provisioner import (
+    CHROME_CACHE_DIR_NAME,
+    get_live_chrome_provisioners,
+    prune_chrome_stale_versions_sync,
+    scan_chrome_stale_versions_sync,
+)
 from .log_utils import log_exception
 from .orchestrator_models import SESSION_KEY_SEP, parse_browser_session_key
+from .rea_provisioner import (
+    REA_INSTALL_ROOT_NAME,
+    get_live_rea_provisioners,
+    prune_rea_stale_versions_sync,
+    scan_rea_stale_versions_sync,
+)
 from . import yescaptcha
 
 RESOURCE_CATEGORIES: tuple[str, ...] = (
@@ -32,6 +52,7 @@ RESOURCE_CATEGORIES: tuple[str, ...] = (
     "http_pools",
     "remote_approvals",
     "stalled_runs",
+    "runtime_caches",
 )
 VALID_RECLAIM_TARGETS: frozenset[str] = frozenset({"all", *RESOURCE_CATEGORIES})
 _TERMINAL_RUN_STATUSES: frozenset[str] = frozenset(
@@ -99,6 +120,9 @@ class ResourceLeakMonitor:
         mail_gw: Any,
         remote_approval: Any,
         source_runner: Any = None,
+        chrome_provisioner: Any = None,
+        camoucat_provisioner: Any = None,
+        rea_provisioner: Any = None,
         get_novnc_http_client: Callable[[], Any] | None = None,
         cleanup_lock: asyncio.Lock | None = None,
         subprocess_max_age_sec: float | None = None,
@@ -118,6 +142,9 @@ class ResourceLeakMonitor:
         self.mail_gw = mail_gw
         self.remote_approval = remote_approval
         self.source_runner = source_runner
+        self.chrome_provisioner = chrome_provisioner
+        self.camoucat_provisioner = camoucat_provisioner
+        self.rea_provisioner = rea_provisioner
         self._get_novnc_http_client = get_novnc_http_client
         self._cleanup_lock = cleanup_lock
 
@@ -1046,6 +1073,151 @@ class ResourceLeakMonitor:
         }
 
     @staticmethod
+    def _is_provisioner_installing(prov: Any) -> bool:
+        fn = getattr(prov, "is_installing", None)
+        if callable(fn):
+            try:
+                if fn():
+                    return True
+            except Exception:
+                return True
+        task = getattr(prov, "_task", None)
+        if task is not None and hasattr(task, "done"):
+            try:
+                if not task.done():
+                    return True
+            except Exception:
+                return True
+        lock = getattr(prov, "_lock", None)
+        if lock is not None and hasattr(lock, "locked"):
+            try:
+                if lock.locked():
+                    return True
+            except Exception:
+                return True
+        if str(getattr(prov, "phase", "") or "").strip().lower() in ("installing", "verifying"):
+            return True
+        return False
+
+    def _get_store_data_dir(self) -> Path | None:
+        raw = getattr(self.store, "data_dir", None)
+        if raw is None:
+            return None
+        try:
+            return Path(raw).resolve()
+        except Exception:
+            return None
+
+    def _resolve_runtime_handler(self, runtime: str) -> tuple[str, Any, bool]:
+        """Resolve `(mode, target, is_installing)` for a runtime cache domain.
+
+        Returns:
+        - `("provisioner", prov, installing)` when an explicit or live registered provisioner is used.
+        - `("path", cache_dir, False)` when falling back directly to an existing directory under `store.data_dir`.
+        - `("none", None, False)` when no provisioner and no existing cache directory are present.
+        """
+        explicit_map = {
+            "chrome": self.chrome_provisioner,
+            "camoucat": self.camoucat_provisioner,
+            "rea": self.rea_provisioner,
+        }
+        explicit = explicit_map.get(runtime)
+        if explicit is not None:
+            return ("provisioner", explicit, self._is_provisioner_installing(explicit))
+
+        data_dir = self._get_store_data_dir()
+        if data_dir is None:
+            return ("none", None, False)
+
+        live_lookup = {
+            "chrome": get_live_chrome_provisioners,
+            "camoucat": get_live_camoucat_provisioners,
+            "rea": get_live_rea_provisioners,
+        }
+        live_fn = live_lookup.get(runtime)
+        if live_fn is not None:
+            live = live_fn(data_dir)
+            if live:
+                installing = any(self._is_provisioner_installing(p) for p in live)
+                return ("provisioner", live[-1], installing)
+
+        if runtime == "chrome":
+            dir_name = CHROME_CACHE_DIR_NAME
+        elif runtime == "camoucat":
+            dir_name = CAMOUCAT_CACHE_DIR_NAME
+        elif runtime == "rea":
+            dir_name = REA_INSTALL_ROOT_NAME
+        else:
+            return ("none", None, False)
+
+        raw_path = data_dir / dir_name
+        if raw_path.exists() and not raw_path.is_symlink() and raw_path.is_dir():
+            resolved = raw_path.resolve()
+            if resolved == data_dir / dir_name:
+                return ("path", resolved, False)
+        return ("none", None, False)
+
+    async def _inspect_runtime_caches(self) -> dict[str, Any]:
+        """Inspect stale/inactive cached versions across Chrome, Camoucat, and REA runtimes."""
+        path_scanners = {
+            "chrome": scan_chrome_stale_versions_sync,
+            "camoucat": scan_camoucat_stale_versions_sync,
+            "rea": scan_rea_stale_versions_sync,
+        }
+        # Capture handler bindings and live installing state on the event loop thread before scanning.
+        handlers: list[tuple[str, str, Any, bool]] = []
+        for runtime in ("chrome", "camoucat", "rea"):
+            mode, target, installing = self._resolve_runtime_handler(runtime)
+            handlers.append((runtime, mode, target, installing))
+
+        def _scan_all() -> list[dict[str, Any]]:
+            found: list[dict[str, Any]] = []
+            for runtime, mode, target, installing in handlers:
+                if installing or mode == "none" or target is None:
+                    continue
+                entries: list[dict[str, Any]] = []
+                try:
+                    if mode == "provisioner":
+                        scan_fn = getattr(target, "scan_stale_versions", None)
+                        if callable(scan_fn):
+                            raw = scan_fn()
+                            if isinstance(raw, list):
+                                entries = raw
+                    elif mode == "path":
+                        entries = path_scanners[runtime](target)
+                except Exception as exc:
+                    log_exception(f"ResourceLeakMonitor._inspect_runtime_caches({runtime})", exc)
+                    continue
+                for entry in entries:
+                    if not isinstance(entry, dict):
+                        continue
+                    name = str(entry.get("name") or "").strip()
+                    if not name:
+                        continue
+                    found.append(
+                        {
+                            "runtime": str(entry.get("runtime") or runtime),
+                            "name": name,
+                            "path": str(entry.get("path") or ""),
+                            "size_bytes": max(0, int(entry.get("size_bytes") or 0)),
+                            "mtime": float(entry.get("mtime") or 0.0),
+                            "reason": "stale_runtime_version",
+                        }
+                    )
+            return found
+
+        items = await asyncio.to_thread(_scan_all)
+        reclaimable_bytes = sum(int(it.get("size_bytes") or 0) for it in items)
+        return {
+            "status": "warning" if items else "ok",
+            "available": True,
+            "leaked_count": len(items),
+            "total_count": len(items),
+            "reclaimable_bytes": reclaimable_bytes,
+            "items": items,
+        }
+
+    @staticmethod
     def _build_audit_fingerprint(categories: dict[str, dict[str, Any]]) -> str:
         compact: dict[str, Any] = {}
         for name in RESOURCE_CATEGORIES:
@@ -1065,6 +1237,11 @@ class ResourceLeakMonitor:
                     or item.get("pid")
                     or item.get("pool")
                     or item.get("token_prefix")
+                    or (
+                        f"{item.get('runtime')}:{item.get('name')}"
+                        if item.get("runtime") and item.get("name")
+                        else ""
+                    )
                     or ""
                 )
                 ids.append(f"{ident}:{item.get('reason', '')}")
@@ -1086,15 +1263,19 @@ class ResourceLeakMonitor:
         trigger: str = "manual",
         write_audit: bool = True,
     ) -> dict[str, Any]:
-        """Run a full patrol across all 6 resource categories and update cached health/audit state."""
+        """Run a full patrol across all 7 resource categories and update cached health/audit state."""
         async with self._inspect_lock:
             now = time.time()
-            (sandbox_ok, sandbox_data, sandbox_err), (slots_ok, slots_data, slots_err), gateway_health = (
-                await asyncio.gather(
-                    self._fetch_sandbox_inspect(),
-                    self._fetch_gateway_slots(),
-                    self._fetch_gateway_health(),
-                )
+            (
+                (sandbox_ok, sandbox_data, sandbox_err),
+                (slots_ok, slots_data, slots_err),
+                gateway_health,
+                runtime_caches_cat,
+            ) = await asyncio.gather(
+                self._fetch_sandbox_inspect(),
+                self._fetch_gateway_slots(),
+                self._fetch_gateway_health(),
+                self._inspect_runtime_caches(),
             )
             meta_cache: dict[str, Any] = {}
 
@@ -1142,6 +1323,7 @@ class ResourceLeakMonitor:
                 "http_pools": http_cat,
                 "remote_approvals": approval_cat,
                 "stalled_runs": stalled_cat,
+                "runtime_caches": runtime_caches_cat,
             }
             total_leaks = sum(int(c.get("leaked_count") or 0) for c in categories.values())
             unavailable = [
@@ -1702,6 +1884,106 @@ class ResourceLeakMonitor:
                     "skipped_state_changed": skipped_runs,
                 }
 
+            # 7. Stale runtime cache versions (exact (runtime, name) matching with active-pointer & install guards)
+            if "runtime_caches" in selected:
+                cache_items = list((cats.get("runtime_caches") or {}).get("items") or [])
+                if clean_preview_id and not cache_items:
+                    reclaimed["runtime_caches"] = {
+                        "requested": 0,
+                        "removed": [],
+                        "removed_count": 0,
+                        "reclaimed_bytes": 0,
+                        "by_runtime": {},
+                        "skipped_state_changed": [],
+                        "skipped_empty_preview": True,
+                    }
+                else:
+                    path_pruners = {
+                        "chrome": prune_chrome_stale_versions_sync,
+                        "camoucat": prune_camoucat_stale_versions_sync,
+                        "rea": prune_rea_stale_versions_sync,
+                    }
+                    targets_by_runtime: dict[str, list[str]] = {}
+                    seen_pairs: set[tuple[str, str]] = set()
+                    for it in cache_items:
+                        if not isinstance(it, dict):
+                            continue
+                        rt = str(it.get("runtime") or "").strip().lower()
+                        nm = str(it.get("name") or "").strip()
+                        if not rt or not nm or (rt, nm) in seen_pairs:
+                            continue
+                        seen_pairs.add((rt, nm))
+                        targets_by_runtime.setdefault(rt, []).append(nm)
+
+                    removed_entries: list[dict[str, str]] = []
+                    skipped_caches: list[str] = []
+                    by_runtime: dict[str, Any] = {}
+                    total_reclaimed_bytes = 0
+
+                    for rt, rt_names in targets_by_runtime.items():
+                        mode, target, installing = self._resolve_runtime_handler(rt)
+                        if installing or mode == "none" or target is None:
+                            for nm in rt_names:
+                                skipped_caches.append(f"{rt}:{nm}")
+                            by_runtime[rt] = {
+                                "removed": [],
+                                "reclaimed_bytes": 0,
+                                "skipped": list(rt_names),
+                                "errors": [],
+                            }
+                            continue
+                        try:
+                            if mode == "provisioner":
+                                prune_fn = getattr(target, "prune_stale_versions", None)
+                                if not callable(prune_fn):
+                                    for nm in rt_names:
+                                        skipped_caches.append(f"{rt}:{nm}")
+                                    continue
+                                res = await asyncio.to_thread(prune_fn, target_names=rt_names)
+                            elif rt in path_pruners:
+                                res = await asyncio.to_thread(
+                                    path_pruners[rt],
+                                    target,
+                                    target_names=rt_names,
+                                )
+                            else:
+                                for nm in rt_names:
+                                    skipped_caches.append(f"{rt}:{nm}")
+                                continue
+                        except Exception as exc:
+                            errors.append(f"runtime_caches({rt}): {exc}")
+                            by_runtime[rt] = {"error": str(exc)[:240]}
+                            continue
+
+                        rt_removed = list((res or {}).get("removed") or [])
+                        rt_skipped = list((res or {}).get("skipped") or [])
+                        rt_errors = list((res or {}).get("errors") or [])
+                        rt_bytes = max(0, int((res or {}).get("reclaimed_bytes") or 0))
+                        by_runtime[rt] = {
+                            "removed": rt_removed,
+                            "reclaimed_bytes": rt_bytes,
+                            "skipped": rt_skipped,
+                            "errors": rt_errors,
+                        }
+                        total_reclaimed_bytes += rt_bytes
+                        for nm in rt_removed:
+                            removed_entries.append({"runtime": rt, "name": str(nm)})
+                        for nm in rt_skipped:
+                            skipped_caches.append(f"{rt}:{nm}")
+                        for err in rt_errors:
+                            errors.append(f"runtime_caches({rt}): {err}")
+
+                    if skipped_caches:
+                        skipped_state_changed["runtime_caches"] = skipped_caches
+                    reclaimed["runtime_caches"] = {
+                        "requested": len(seen_pairs),
+                        "removed": removed_entries,
+                        "removed_count": len(removed_entries),
+                        "reclaimed_bytes": total_reclaimed_bytes,
+                        "by_runtime": by_runtime,
+                        "skipped_state_changed": skipped_caches,
+                    }
+
             self._last_reclaim_at = time.time()
             post_report = await self.inspect(trigger="reclaim_postcheck", write_audit=False)
             await self._log_audit_safe(
@@ -2166,6 +2448,8 @@ def _extract_category_reclaimed_count(category: str, payload: Any) -> int:
         return max(0, int(payload.get("released_count") or len(payload.get("released") or [])))
     if category == "stalled_runs":
         return max(0, int(payload.get("stopped_count") or len(payload.get("stopped") or [])))
+    if category == "runtime_caches":
+        return max(0, int(payload.get("removed_count") or _count_int_or_len(payload.get("removed"))))
     if category == "remote_approvals":
         records = _count_int_or_len(payload.get("pruned_records"))
         rate_keys = _count_int_or_len(

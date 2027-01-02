@@ -3,8 +3,6 @@
 from __future__ import annotations
 
 import asyncio
-import base64
-import ctypes
 import gc
 import hashlib
 import json
@@ -17,13 +15,10 @@ import signal
 import sys
 import tempfile
 import time
-import uuid
-from collections.abc import Callable, Sequence
-from contextlib import asynccontextmanager
-from datetime import datetime, timezone
+from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
-from urllib.parse import parse_qsl, urlsplit
+from urllib.parse import urlsplit
 
 import httpx
 from camoucat.async_api import AsyncCamoucat
@@ -38,15 +33,22 @@ try:
 except Exception:
     _CAMOU_CONSTRAINTS = None
 _BROWSER_ENGINE = "camoucat"
-from playwright.async_api import Browser, BrowserContext, Page, Request, Response
+from playwright.async_api import Browser, BrowserContext, Page
 
+from .browser_driver_base import (
+    BaseBrowserLifecycleMixin,
+    BaseBrowserSessionPool,
+    _display_in_use as _display_in_use,
+    _encode_jpeg_b64 as _encode_jpeg_b64,
+    _jpeg_size as _jpeg_size,
+    encode_or_resize_jpeg as encode_or_resize_jpeg,
+)
 from .browser_fingerprint import (
     FINGERPRINT_SELF_CHECK_JS,
     check_fonts_for_os,
     derive_profile_noise_seed,
     evaluate_fingerprint_diagnostics,
     extract_pinnable_fingerprint,
-    normalize_geolocation_origins,
     resolve_locale_and_timezone,
 )
 from .human_input import (
@@ -78,37 +80,6 @@ def _mask_proxy_url(raw: str) -> str:
         return f"{parsed.scheme.lower()}://{host}{port}"
     except Exception:
         return "<configured>"
-
-
-def _jpeg_size(raw: bytes) -> tuple[int, int]:
-    """Read width/height from a JPEG's SOF marker without decoding pixel data."""
-    i = 2
-    n = len(raw)
-    while i + 9 < n:
-        if raw[i] != 0xFF:
-            i += 1
-            continue
-        marker = raw[i + 1]
-        if marker in (0xD8, 0xD9):
-            i += 2
-            continue
-        seg_len = int.from_bytes(raw[i + 2 : i + 4], "big")
-        if marker in (0xC0, 0xC1, 0xC2, 0xC3, 0xC5, 0xC6, 0xC7, 0xC9, 0xCA, 0xCB, 0xCD, 0xCE, 0xCF):
-            height = int.from_bytes(raw[i + 5 : i + 7], "big")
-            width = int.from_bytes(raw[i + 7 : i + 9], "big")
-            return width, height
-        i += 2 + seg_len
-    return 0, 0
-
-
-def _encode_jpeg_b64(raw: bytes, max_side: int) -> tuple[str, str, int, int]:
-    """Return base64 JPEG plus dimensions; no resampling because the sandbox image ships no PIL.
-
-    `max_side` is the caller's budget hint and is enforced upstream via the JPEG `quality`
-    argument to Playwright instead of a decoder-based resize.
-    """
-    width, height = _jpeg_size(raw)
-    return base64.b64encode(raw).decode("ascii"), "image/jpeg", width, height
 
 
 _BROWSER_PROC_MARKERS = (
@@ -318,26 +289,6 @@ def _cleanup_orphan_temp_profiles(*, tmp_root: Path | None = None, min_age_sec: 
     return removed, freed_bytes
 
 
-def _display_in_use(display_num: int) -> bool:
-    """Detect an X display owned by any process, including an unlinked-but-listening socket.
-
-    Xvfb binds both a filesystem socket and an abstract socket; a crashed server can leave
-    the abstract name held while the file is gone, so checking the path alone is not enough.
-    """
-    if Path(f"/tmp/.X{display_num}-lock").exists():
-        return True
-    names = {f"/tmp/.X11-unix/X{display_num}", f"@/tmp/.X11-unix/X{display_num}"}
-    try:
-        with open("/proc/net/unix", encoding="utf-8") as fh:
-            for line in fh:
-                parts = line.split()
-                if len(parts) >= 8 and parts[7] in names:
-                    return True
-    except OSError:
-        pass
-    return Path(f"/tmp/.X11-unix/X{display_num}").exists()
-
-
 def get_camoucat_runtime_info() -> dict[str, Any]:
     """Check whether the Camoucat browser binary is present on the mounted cache volume without triggering network fetch."""
     pin = load_pin()
@@ -368,14 +319,13 @@ def get_camoucat_runtime_info() -> dict[str, Any]:
 
 from .path_guard import (
     SANDBOX_ROOT,
-    SESSION_KEY_SEP,
+    SESSION_KEY_SEP as SESSION_KEY_SEP,
     normalize_browser_subdir,
     normalize_session_id,
     normalize_session_key,
     parse_session_key,
     resolve_sandbox_path,
-    session_artifact_dir,
-    session_matches_scope,
+    session_matches_scope as session_matches_scope,
 )
 
 _ANALYTICS_BLOCK_HOSTS = (
@@ -909,942 +859,42 @@ _FLASH_OVERLAY_JS = (
 ).replace("__SENSITIVE_HELPER__", _JS_SENSITIVE_HELPER_SRC)
 
 
-def _iso_now(ts: float | None = None) -> str:
-    dt = datetime.fromtimestamp(ts if ts is not None else time.time(), tz=timezone.utc)
-    return dt.isoformat(timespec="milliseconds").replace("+00:00", "Z")
-
-
-def _safe_rel_asset_path(url: str, content_type: str) -> Path | None:
-    """Determine relative save path under web_bundle/ if response is a reverse-engineerable asset."""
-    try:
-        sp = urlsplit(url)
-    except Exception:
-        return None
-    if sp.scheme not in ("http", "https") or not sp.hostname:
-        return None
-
-    ct = (content_type or "").lower()
-    path_lower = (sp.path or "").lower()
-
-    is_js = (
-        "javascript" in ct
-        or "ecmascript" in ct
-        or path_lower.endswith((".js", ".mjs", ".cjs"))
-    )
-    is_map = "sourcemap" in ct or path_lower.endswith(".map")
-    is_wasm = "application/wasm" in ct or path_lower.endswith(".wasm")
-
-    if not (is_js or is_map or is_wasm):
-        return None
-
-    host_clean = re.sub(r"[^a-zA-Z0-9._-]", "_", sp.hostname)
-    raw_parts = [re.sub(r"[^a-zA-Z0-9._-]", "_", seg) for seg in sp.path.split("/") if seg and seg not in (".", "..")]
-    if not raw_parts:
-        raw_parts = ["index.js" if is_js else ("module.wasm" if is_wasm else "bundle.map")]
-
-    filename = raw_parts[-1]
-    if is_js and not filename.endswith((".js", ".mjs", ".cjs")):
-        filename += ".js"
-    elif is_wasm and not filename.endswith(".wasm"):
-        filename += ".wasm"
-    elif is_map and not filename.endswith(".map"):
-        filename += ".map"
-
-    if sp.query:
-        q_hash = hashlib.sha1(sp.query.encode()).hexdigest()[:8]
-        stem, dot, ext = filename.rpartition(".")
-        filename = f"{stem}_{q_hash}.{ext}" if dot else f"{filename}_{q_hash}"
-
-    raw_parts[-1] = filename[:140]
-    return Path(host_clean, *raw_parts[:8])
-
-
-class LiveArtifactCollector:
-    """Incrementally records valid HAR 1.2 traffic and archives JS/SourceMap/WASM files for REA."""
-
-    DEFAULT_MAX_BODY_BYTES = 64 * 1024 * 1024
-
-    def __init__(
-        self,
-        capture_id: str,
-        session_id: str = "",
-        *,
-        browser_id: str = "",
-        max_body_bytes: int = DEFAULT_MAX_BODY_BYTES,
-    ) -> None:
-        self.capture_id = re.sub(r"[^a-zA-Z0-9._-]", "_", capture_id or f"run_{int(time.time())}")
-        if (session_id or "").strip():
-            parsed_run, parsed_bid = parse_session_key(session_id)
-            self.session_id = parsed_run
-            self.browser_id = (browser_id or "").strip() or ("" if parsed_bid == "default" else parsed_bid)
-        else:
-            self.session_id = ""
-            self.browser_id = (browser_id or "").strip()
-        if self.session_id:
-            # Artifacts live under this task's own folder: /sandbox/artifacts/run_<id>[/browsers/<browser_id>]/<capture_id>/
-            self.base_dir = session_artifact_dir(self.session_id, self.capture_id, browser_id=self.browser_id)
-        else:
-            self.base_dir = resolve_sandbox_path(SANDBOX_ROOT / "artifacts" / self.capture_id)
-        self.bundle_dir = self.base_dir / "web_bundle"
-        self.screenshots_dir = self.base_dir / "screenshots"
-        self.har_path = self.base_dir / "network.har"
-        self.manifest_path = self.base_dir / "manifest.json"
-
-        self.base_dir.mkdir(parents=True, exist_ok=True)
-        self.bundle_dir.mkdir(parents=True, exist_ok=True)
-        self.screenshots_dir.mkdir(parents=True, exist_ok=True)
-
-        self.started_at = time.time()
-        self._req_start: dict[int, float] = {}
-        self.entries: list[dict[str, Any]] = []
-        self.saved_assets: dict[str, dict[str, Any]] = {}
-        self._tasks: set[asyncio.Task[Any]] = set()
-        self._max_body_bytes: int = max(0, int(max_body_bytes))
-        self._body_bytes_used: int = 0
-
-    def attach(self, context: BrowserContext) -> None:
-        context.on("request", self._on_request)
-        context.on("response", self._on_response)
-        try:
-            context.on("requestfailed", self._on_request_failed)
-        except Exception:
-            pass
-
-    def detach(self, context: BrowserContext) -> None:
-        for ev_name, handler in (
-            ("request", self._on_request),
-            ("response", self._on_response),
-            ("requestfailed", self._on_request_failed),
-        ):
-            try:
-                context.remove_listener(ev_name, handler)
-            except Exception:
-                pass
-
-    async def release_memory(self) -> dict[str, int]:
-        """Cancel pending capture tasks and release in-memory HAR entries & asset indices."""
-        pending = [t for t in list(self._tasks) if not t.done()]
-        for t in pending:
-            t.cancel()
-        if pending:
-            try:
-                await asyncio.wait_for(asyncio.gather(*pending, return_exceptions=True), timeout=2.0)
-            except Exception:
-                pass
-        cleared_entries = len(self.entries)
-        cleared_assets = len(self.saved_assets)
-        self._tasks.clear()
-        self._req_start.clear()
-        self.entries.clear()
-        self.saved_assets.clear()
-        self._body_bytes_used = 0
-        return {"cleared_entries": cleared_entries, "cleared_assets": cleared_assets}
-
-    def remove_if_empty(self) -> bool:
-        """Delete empty capture directory when no HAR entries, assets, or screenshots were recorded."""
-        if self.entries or self.saved_assets:
-            return False
-        try:
-            if self.screenshots_dir.is_dir() and any(self.screenshots_dir.iterdir()):
-                return False
-            if self.bundle_dir.is_dir() and any(self.bundle_dir.iterdir()):
-                return False
-            if self.har_path.exists():
-                return False
-            shutil.rmtree(self.base_dir, ignore_errors=True)
-            return not self.base_dir.exists()
-        except OSError:
-            return False
-
-    def _on_request(self, req: Request) -> None:
-        self._req_start[id(req)] = time.time()
-
-    def _on_request_failed(self, req: Request) -> None:
-        self._req_start.pop(id(req), None)
-
-    def _on_response(self, resp: Response) -> None:
-        task = asyncio.create_task(self._capture_response(resp))
-        self._tasks.add(task)
-        task.add_done_callback(self._tasks.discard)
-
-    async def _capture_response(self, resp: Response) -> None:
-        req = resp.request
-        t_start = self._req_start.pop(id(req), time.time())
-        elapsed_ms = max(1.0, round((time.time() - t_start) * 1000, 2))
-
-        try:
-            req_headers = [{"name": k, "value": v} for k, v in (await req.all_headers()).items()]
-        except Exception:
-            req_headers = [{"name": k, "value": v} for k, v in req.headers.items()]
-
-        try:
-            resp_headers_dict = await resp.all_headers()
-        except Exception:
-            resp_headers_dict = resp.headers
-        resp_headers = [{"name": k, "value": v} for k, v in resp_headers_dict.items()]
-        content_type = resp_headers_dict.get("content-type", "")
-
-        sp = urlsplit(req.url)
-        query_list = [{"name": k, "value": v} for k, v in parse_qsl(sp.query, keep_blank_values=True)]
-
-        post_data_obj: dict[str, Any] | None = None
-        try:
-            pd = req.post_data
-            if pd:
-                post_data_obj = {
-                    "mimeType": req.headers.get("content-type", "application/octet-stream"),
-                    "text": pd[:262144],
-                }
-        except Exception:
-            post_data_obj = None
-
-        body_bytes = b""
-        ct_low = content_type.lower().strip()
-        path_low = (sp.path or "").lower()
-        is_css = ct_low.startswith("text/css") or path_low.endswith(".css")
-        skip_heavy_body = is_css or ct_low.startswith(("image/", "font/", "audio/", "video/"))
-        if not skip_heavy_body and resp.status not in (204, 301, 302, 303, 304, 307, 308):
-            try:
-                body_bytes = await asyncio.wait_for(resp.body(), timeout=8.0)
-            except Exception:
-                body_bytes = b""
-
-        declared_size = len(body_bytes)
-        if skip_heavy_body:
-            try:
-                declared_size = max(0, int(resp_headers_dict.get("content-length") or 0))
-            except (TypeError, ValueError):
-                declared_size = 0
-
-        # Persist static JS / SourceMap / WASM artifacts to web_bundle/ first so we never
-        # duplicate them inline inside in-memory HAR entries.
-        persisted_asset_rel = ""
-        if body_bytes and len(body_bytes) <= 15 * 1024 * 1024 and 200 <= resp.status < 300:
-            rel_asset = _safe_rel_asset_path(req.url, content_type)
-            if rel_asset is not None:
-                dest = resolve_sandbox_path(self.bundle_dir / rel_asset)
-
-                def _write_asset() -> str:
-                    dest.parent.mkdir(parents=True, exist_ok=True)
-                    dest.write_bytes(body_bytes)
-                    return hashlib.sha256(body_bytes).hexdigest()
-
-                sha256 = await asyncio.to_thread(_write_asset)
-                persisted_asset_rel = str(dest.relative_to(self.bundle_dir))
-                self.saved_assets[persisted_asset_rel] = {
-                    "relative_path": persisted_asset_rel,
-                    "absolute_path": str(dest),
-                    "url": req.url,
-                    "content_type": content_type,
-                    "size_bytes": len(body_bytes),
-                    "sha256": sha256,
-                }
-
-        content_obj: dict[str, Any] = {
-            "size": declared_size,
-            "mimeType": content_type or "application/octet-stream",
-        }
-        if persisted_asset_rel:
-            content_obj["comment"] = f"persisted:web_bundle/{persisted_asset_rel}"
-        elif (
-            body_bytes
-            and not is_css
-            and len(body_bytes) <= 2 * 1024 * 1024
-            and (self._body_bytes_used + len(body_bytes)) <= self._max_body_bytes
-        ):
-            if any(t in ct_low for t in ("json", "text", "javascript", "xml", "html", "urlencoded", "graphql")):
-                content_obj["text"] = body_bytes.decode("utf-8", errors="replace")
-            else:
-                content_obj["text"] = base64.b64encode(body_bytes).decode("ascii")
-                content_obj["encoding"] = "base64"
-            self._body_bytes_used += len(body_bytes)
-
-        har_req: dict[str, Any] = {
-            "method": req.method,
-            "url": req.url,
-            "httpVersion": "HTTP/1.1",
-            "cookies": [],
-            "headers": req_headers,
-            "queryString": query_list,
-            "headersSize": -1,
-            "bodySize": len(post_data_obj["text"]) if post_data_obj else 0,
-        }
-        if post_data_obj:
-            har_req["postData"] = post_data_obj
-
-        entry = {
-            "startedDateTime": _iso_now(t_start),
-            "time": elapsed_ms,
-            "request": har_req,
-            "response": {
-                "status": resp.status,
-                "statusText": resp.status_text or "",
-                "httpVersion": "HTTP/1.1",
-                "cookies": [],
-                "headers": resp_headers,
-                "content": content_obj,
-                "redirectURL": resp_headers_dict.get("location", ""),
-                "headersSize": -1,
-                "bodySize": len(body_bytes),
-            },
-            "cache": {},
-            "timings": {"send": 0, "wait": elapsed_ms, "receive": 0},
-        }
-        if len(self.entries) < 5000:
-            self.entries.append(entry)
-
-    @staticmethod
-    def _summarize_har_api_endpoints(entries_snap: list[dict[str, Any]]) -> dict[str, Any]:
-        """Build a compact, secret-free API endpoint index so callers can inspect key XHRs without full HAR scans."""
-        static_exts = (
-            ".png", ".jpg", ".jpeg", ".gif", ".webp", ".svg", ".ico",
-            ".woff", ".woff2", ".ttf", ".otf", ".eot", ".css",
-            ".mp4", ".webm", ".mp3", ".wav", ".map",
-        )
-        noise_mimes = ("image/", "font/", "audio/", "video/", "text/css")
-        interesting_hdrs = {
-            "authorization", "x-csrf-token", "x-xsrf-token", "csrf-token",
-            "x-api-key", "x-auth-token", "x-token", "x-request-token",
-        }
-        domain_counts: dict[str, int] = {}
-        auth_signals: set[str] = set()
-        endpoint_map: dict[tuple[str, str], dict[str, Any]] = {}
-        api_count = 0
-
-        for idx, ent in enumerate(entries_snap):
-            req = ent.get("request") or {}
-            resp = ent.get("response") or {}
-            raw_url = str(req.get("url") or "").strip()
-            if not raw_url:
-                continue
-            sp = urlsplit(raw_url)
-            if sp.scheme not in ("http", "https") or not sp.hostname:
-                continue
-            path_low = (sp.path or "/").lower()
-            mime = str(((resp.get("content") or {}).get("mimeType")) or "").lower()
-            if path_low.endswith(static_exts) or mime.startswith(noise_mimes):
-                continue
-            # Skip static JS bundles from API endpoint summary (already listed in `assets`)
-            if ("javascript" in mime or path_low.endswith((".js", ".mjs", ".cjs"))) and str(req.get("method") or "GET").upper() == "GET":
-                continue
-
-            api_count += 1
-            host = sp.hostname.lower()
-            domain_counts[host] = domain_counts.get(host, 0) + 1
-
-            for h in req.get("headers") or []:
-                hname = str(h.get("name") or "").strip()
-                hlow = hname.lower()
-                if hlow in interesting_hdrs or (hlow.startswith("x-") and ("token" in hlow or "sign" in hlow or "auth" in hlow)):
-                    auth_signals.add(f"header:{hname}")
-                elif hlow == "cookie":
-                    hval = str(h.get("value") or "")
-                    for part in hval.split(";")[:12]:
-                        if "=" in part:
-                            ck_name = part.split("=", 1)[0].strip()
-                            if ck_name and any(t in ck_name.lower() for t in ("sess", "token", "csrf", "xsrf", "auth", "jwt", "sid", "cf_")):
-                                auth_signals.add(f"cookie:{ck_name[:40]}")
-
-            method = str(req.get("method") or "GET").upper()
-            clean_url = f"{sp.scheme}://{host}{sp.path or '/'}"[:180]
-            q_keys = sorted({k[:32] for k, _ in parse_qsl(sp.query, keep_blank_values=True)})[:8] if sp.query else []
-            key = (method, clean_url)
-            existing = endpoint_map.get(key)
-            status_code = int(resp.get("status") or 0)
-            has_post = bool((req.get("postData") or {}).get("text"))
-            if existing is None:
-                endpoint_map[key] = {
-                    "method": method,
-                    "url": clean_url,
-                    "calls": 1,
-                    "last_status": status_code,
-                    "mime_type": mime.split(";", 1)[0][:64],
-                    "has_post_body": has_post,
-                    "query_keys": q_keys,
-                    "last_entry_index": idx,
-                }
-            else:
-                existing["calls"] = int(existing["calls"]) + 1
-                existing["last_status"] = status_code
-                existing["has_post_body"] = bool(existing["has_post_body"] or has_post)
-                existing["last_entry_index"] = idx
-
-        # Rank mutating / JSON / auth endpoints ahead of plain HTML document loads.
-        ranked = sorted(
-            endpoint_map.values(),
-            key=lambda item: (
-                0 if item["method"] != "GET" else (1 if "json" in item["mime_type"] else 2),
-                -int(item["last_entry_index"]),
-            ),
-        )[:15]
-        top_domains = [
-            {"domain": d, "requests": c}
-            for d, c in sorted(domain_counts.items(), key=lambda kv: (-kv[1], kv[0]))[:10]
-        ]
-        return {
-            "api_entry_count": api_count,
-            "domains": top_domains,
-            "auth_signals": sorted(auth_signals)[:16],
-            "top_endpoints": ranked,
-        }
-
-    async def flush_to_disk(self) -> dict[str, Any]:
-        """Atomically write network.har and manifest.json so REA can inspect immediately."""
-        if self._tasks:
-            await asyncio.wait(list(self._tasks), timeout=3.0)
-
-        entries_snap = list(self.entries)
-        assets_snap = list(self.saved_assets.values())
-        api_summary = self._summarize_har_api_endpoints(entries_snap)
-        har_doc = {
-            "log": {
-                "version": "1.2",
-                "creator": {"name": "jinghong Camoucat Collector", "version": "1.0.0"},
-                "pages": [
-                    {
-                        "startedDateTime": _iso_now(self.started_at),
-                        "id": "page_1",
-                        "title": self.capture_id,
-                        "pageTimings": {"onContentLoad": -1, "onLoad": -1},
-                    }
-                ],
-                "entries": entries_snap,
-            }
-        }
-        manifest_doc = {
-            "capture_id": self.capture_id,
-            "updated_at": _iso_now(),
-            "har_path": str(self.har_path),
-            "bundle_dir": str(self.bundle_dir),
-            "entry_count": len(entries_snap),
-            "asset_count": len(assets_snap),
-            "assets": assets_snap,
-            "api_summary": api_summary,
-        }
-
-        def _write_files() -> None:
-            # Ensure artifact dirs still exist if an earlier completed turn auto-cleaned intermediates.
-            self.base_dir.mkdir(parents=True, exist_ok=True)
-            self.bundle_dir.mkdir(parents=True, exist_ok=True)
-            har_tmp = self.har_path.with_suffix(".har.tmp")
-            with har_tmp.open("w", encoding="utf-8") as fh:
-                json.dump(har_doc, fh, ensure_ascii=False)
-            har_tmp.replace(self.har_path)
-            m_tmp = self.manifest_path.with_suffix(".json.tmp")
-            with m_tmp.open("w", encoding="utf-8") as fh:
-                json.dump(manifest_doc, fh, ensure_ascii=False, indent=2)
-            m_tmp.replace(self.manifest_path)
-
-        await asyncio.to_thread(_write_files)
-        return manifest_doc
-
-    def search_network(
-        self,
-        *,
-        url_keyword: str = "",
-        method: str = "",
-        status_code: int = 0,
-        body_keyword: str = "",
-        skip_static: bool = True,
-        limit: int = 15,
-        entry_index: int = -1,
-    ) -> dict[str, Any]:
-        """Filter captured XHR/API traffic, trace upstream token/cookie origins, and emit curl_cffi template."""
-        static_exts = (
-            ".png", ".jpg", ".jpeg", ".gif", ".webp", ".svg", ".ico", ".avif",
-            ".woff", ".woff2", ".ttf", ".otf", ".eot", ".css", ".mp4", ".webm", ".mp3", ".map",
-        )
-        noise_mime_prefixes = ("image/", "font/", "audio/", "video/", "text/css")
-        kw_url = (url_keyword or "").strip().lower()
-        kw_method = (method or "").strip().upper()
-        kw_body = (body_keyword or "").strip().lower()
-        capped_limit = max(1, min(int(limit or 15), 50))
-
-        snapshot_entries = list(self.entries)
-        matched: list[tuple[int, dict[str, Any]]] = []
-
-        if entry_index >= 0:
-            if entry_index < len(snapshot_entries):
-                matched.append((entry_index, snapshot_entries[entry_index]))
-        else:
-            for idx in range(len(snapshot_entries) - 1, -1, -1):
-                ent = snapshot_entries[idx]
-                req = ent.get("request") or {}
-                resp = ent.get("response") or {}
-                u = str(req.get("url") or "")
-                m = str(req.get("method") or "GET").upper()
-                st = int(resp.get("status") or 0)
-                content = resp.get("content") or {}
-                mime = str(content.get("mimeType") or "").lower()
-                if skip_static:
-                    path_low = urlsplit(u).path.lower()
-                    if path_low.endswith(static_exts) or mime.startswith(noise_mime_prefixes):
-                        continue
-                if kw_url and kw_url not in u.lower():
-                    continue
-                if kw_method and m != kw_method:
-                    continue
-                if status_code > 0 and st != status_code:
-                    continue
-                if kw_body:
-                    post_txt = str((req.get("postData") or {}).get("text") or "").lower()
-                    resp_txt = str(content.get("text") or "")[:65536].lower()
-                    if kw_body not in post_txt and kw_body not in resp_txt:
-                        continue
-                matched.append((idx, ent))
-                if len(matched) >= capped_limit:
-                    break
-
-        def _trace_token_origins(target_idx: int, req_obj: dict[str, Any]) -> list[dict[str, Any]]:
-            candidates: list[tuple[str, str]] = []
-            interesting_hdrs = {
-                "authorization", "x-csrf-token", "x-xsrf-token", "csrf-token",
-                "x-api-key", "x-auth-token", "x-token", "x-request-token",
-            }
-            for h in req_obj.get("headers") or []:
-                hname = str(h.get("name") or "").strip()
-                hval = str(h.get("value") or "").strip()
-                hlow = hname.lower()
-                if not hval or len(hval) < 8:
-                    continue
-                if hlow in interesting_hdrs or (hlow.startswith("x-") and "token" in hlow):
-                    tok = hval.split(" ", 1)[-1].strip() if hlow == "authorization" and " " in hval else hval
-                    if len(tok) >= 8:
-                        candidates.append((f"header:{hname}", tok[:96]))
-                elif hlow == "cookie":
-                    for part in hval.split(";"):
-                        if "=" not in part:
-                            continue
-                        ck_k, ck_v = part.split("=", 1)
-                        ck_k, ck_v = ck_k.strip(), ck_v.strip()
-                        if len(ck_v) >= 8 and any(t in ck_k.lower() for t in ("sess", "token", "csrf", "xsrf", "auth", "jwt", "sid")):
-                            candidates.append((f"cookie:{ck_k}", ck_v[:96]))
-
-            traces: list[dict[str, Any]] = []
-            seen_labels: set[str] = set()
-            for label, needle in candidates[:8]:
-                if label in seen_labels:
-                    continue
-                for prev_i in range(target_idx - 1, -1, -1):
-                    prev_ent = snapshot_entries[prev_i]
-                    prev_resp = prev_ent.get("response") or {}
-                    prev_url = str((prev_ent.get("request") or {}).get("url") or "")
-                    found_in = ""
-                    for rh in prev_resp.get("headers") or []:
-                        if str(rh.get("name") or "").lower() == "set-cookie" and needle in str(rh.get("value") or ""):
-                            found_in = "response.set-cookie"
-                            break
-                    if not found_in:
-                        prev_body = str((prev_resp.get("content") or {}).get("text") or "")[:131072]
-                        if needle in prev_body:
-                            found_in = "response.body"
-                    if found_in:
-                        seen_labels.add(label)
-                        traces.append(
-                            {
-                                "target": label,
-                                "origin_entry_index": prev_i,
-                                "origin_url": prev_url,
-                                "origin_method": str((prev_ent.get("request") or {}).get("method") or "GET"),
-                                "found_in": found_in,
-                            }
-                        )
-                        break
-            return traces
-
-        def _build_templates(req_obj: dict[str, Any]) -> dict[str, Any]:
-            skip_hdrs = {
-                "host", "content-length", "connection", "accept-encoding",
-                "sec-ch-ua", "sec-ch-ua-mobile", "sec-ch-ua-platform",
-                "sec-fetch-dest", "sec-fetch-mode", "sec-fetch-site", "sec-fetch-user",
-                "upgrade-insecure-requests", "priority", "te",
-            }
-            clean_headers: dict[str, str] = {}
-            cookies_dict: dict[str, str] = {}
-            for h in req_obj.get("headers") or []:
-                hn = str(h.get("name") or "").strip()
-                hv = str(h.get("value") or "").strip()
-                if not hn or hn.startswith(":") or hn.lower() in skip_hdrs:
-                    continue
-                if hn.lower() == "cookie":
-                    for part in hv.split(";"):
-                        if "=" in part:
-                            ck, cv = part.split("=", 1)
-                            cookies_dict[ck.strip()] = cv.strip()
-                    continue
-                clean_headers[hn] = hv
-
-            m = str(req_obj.get("method") or "GET").upper()
-            u = str(req_obj.get("url") or "")
-            pd = (req_obj.get("postData") or {}).get("text")
-            parsed_json: Any = None
-            if isinstance(pd, str) and pd.strip():
-                ct = str((req_obj.get("postData") or {}).get("mimeType") or "").lower()
-                if "json" in ct or pd.lstrip().startswith(("{", "[")):
-                    try:
-                        parsed_json = json.loads(pd)
-                    except Exception:
-                        parsed_json = None
-
-            proto_args: dict[str, Any] = {
-                "method": m,
-                "url": u,
-                "headers": clean_headers,
-            }
-            if cookies_dict:
-                proto_args["cookies"] = cookies_dict
-            if parsed_json is not None:
-                proto_args["json_body"] = parsed_json
-            elif isinstance(pd, str) and pd:
-                proto_args["body"] = pd[:4096]
-
-            py_lines = [
-                "from curl_cffi import requests",
-                "import jinghong_runtime as jh",
-                "",
-                "proxy = jh.get_proxy()",
-                "proxies = {'http': proxy, 'https': proxy} if proxy else None",
-                f"headers = {repr(clean_headers)}",
-            ]
-            if cookies_dict:
-                py_lines.append(f"cookies = {repr(cookies_dict)}")
-            call_kw = ["headers=headers", "impersonate='firefox'", "proxies=proxies", "timeout=30"]
-            if cookies_dict:
-                call_kw.append("cookies=cookies")
-            if parsed_json is not None:
-                py_lines.append(f"payload = {repr(parsed_json)}")
-                call_kw.append("json=payload")
-            elif isinstance(pd, str) and pd:
-                py_lines.append(f"raw_body = {repr(pd[:4096])}")
-                call_kw.append("data=raw_body")
-            py_lines.append(f"resp = requests.request({repr(m)}, {repr(u)}, {', '.join(call_kw)})")
-            py_lines.append("print(resp.status_code, resp.text[:500])")
-            return {
-                "protocol_http_request_args": proto_args,
-                "curl_cffi_python": "\n".join(py_lines),
-            }
-
-        items: list[dict[str, Any]] = []
-        for idx, ent in matched:
-            req = ent.get("request") or {}
-            resp = ent.get("response") or {}
-            content = resp.get("content") or {}
-            resp_text = str(content.get("text") or "")
-            if content.get("encoding") == "base64":
-                resp_preview = f"[binary base64, {content.get('size', 0)} bytes]"
-            else:
-                resp_preview = resp_text[:1200]
-            post_preview = str((req.get("postData") or {}).get("text") or "")[:800]
-            row_item: dict[str, Any] = {
-                "entry_index": idx,
-                "method": str(req.get("method") or "GET"),
-                "url": str(req.get("url") or ""),
-                "status": int(resp.get("status") or 0),
-                "mime_type": str(content.get("mimeType") or ""),
-                "time_ms": ent.get("time", 0),
-                "request_body_preview": post_preview,
-                "response_preview": resp_preview,
-            }
-            if len(items) == 0:
-                row_item["token_origins"] = _trace_token_origins(idx, req)
-                row_item["templates"] = _build_templates(req)
-            items.append(row_item)
-
-        return {
-            "total_captured": len(snapshot_entries),
-            "matched_count": len(items),
-            "matches": items,
-        }
-
+from .artifact_collector import (  # noqa: E402
+    LiveArtifactCollector as LiveArtifactCollector,
+    _iso_now as _iso_now,
+    _safe_rel_asset_path as _safe_rel_asset_path,
+)
+from .browser_overrides import (  # noqa: E402
+    _ALLOWED_FINGERPRINT_KEYS as _ALLOWED_FINGERPRINT_KEYS,
+    _BLOCKED_FIREFOX_PREF_EXACT as _BLOCKED_FIREFOX_PREF_EXACT,
+    _BLOCKED_FIREFOX_PREF_PREFIXES as _BLOCKED_FIREFOX_PREF_PREFIXES,
+    _MAX_OVERRIDE_ENTRIES as _MAX_OVERRIDE_ENTRIES,
+    _MAX_OVERRIDE_STR_LEN as _MAX_OVERRIDE_STR_LEN,
+    _is_finite_scalar as _is_finite_scalar,
+    _validate_camou_config as _validate_camou_config,
+    _validate_fingerprint_options as _validate_fingerprint_options,
+    _validate_firefox_user_prefs as _validate_firefox_user_prefs,
+    normalize_browser_launch_overrides as normalize_browser_launch_overrides,
+)
+from .x11_window_utils import (  # noqa: E402
+    _XClientMessageEvent as _XClientMessageEvent,
+    _XWindowAttributes as _XWindowAttributes,
+    _activate_x11_window as _activate_x11_window,
+    _find_x11_window_for_hint as _find_x11_window_for_hint,
+    _get_libx11 as _get_libx11,
+    _get_x11_active_window as _get_x11_active_window,
+    _has_ewmh_wm as _has_ewmh_wm,
+    _list_x11_client_windows as _list_x11_client_windows,
+    _parse_screen_res as _parse_screen_res,
+    _query_display_resolution as _query_display_resolution,
+    _query_display_workarea as _query_display_workarea,
+    _snap_browser_window_to_display as _snap_browser_window_to_display,
+    _x11_get_string_prop as _x11_get_string_prop,
+    _x11_get_ulongs_prop as _x11_get_ulongs_prop,
+    _x11_get_ulongs_prop_by_atom as _x11_get_ulongs_prop_by_atom,
+)
 
 _XVFB_BOOT_LOCK = asyncio.Lock()
-
-_BLOCKED_FIREFOX_PREF_PREFIXES: tuple[str, ...] = (
-    "network.proxy.",
-    "network.trr.",
-    "security.sandbox.",
-    "security.enterprise_roots.",
-    "security.certerrors.",
-    "browser.shell.",
-    "network.protocol-handler.",
-    "xpinstall.",
-    "extensions.install.",
-    "general.config.",
-    "marionette.",
-    "devtools.debugger.",
-    "remote.",
-)
-_BLOCKED_FIREFOX_PREF_EXACT: frozenset[str] = frozenset({"network.proxy"})
-_SAFE_PREF_KEY_RE = re.compile(r"^[A-Za-z0-9_.-]{1,128}$")
-_SAFE_CAMOU_KEY_RE = re.compile(r"^[A-Za-z0-9_.:-]{1,128}$")
-_SAFE_LOCALE_RE = re.compile(r"^[A-Za-z]{2,3}(?:-[A-Za-z0-9]{2,8}){0,2}$")
-_SAFE_TIMEZONE_RE = re.compile(r"^[A-Za-z0-9_./+-]{1,64}$")
-_ALLOWED_FINGERPRINT_KEYS: frozenset[str] = frozenset(
-    {
-        "os",
-        "window",
-        "locale",
-        "timezone",
-        "webgl_config",
-        "cpu",
-        "fonts",
-        "geolocation_origins",
-        "block_webrtc",
-        "block_webgl",
-        "block_images",
-        "disable_coop",
-        "canvas_noise",
-        "enable_cache",
-        "humanize",
-        "fingerprint_preset",
-        "proxy_dns",
-    }
-)
-_MAX_OVERRIDE_ENTRIES = 64
-_MAX_OVERRIDE_STR_LEN = 512
-
-
-def _is_finite_scalar(val: Any) -> bool:
-    if isinstance(val, bool):
-        return True
-    if isinstance(val, int):
-        return True
-    if isinstance(val, float):
-        return math.isfinite(val)
-    if isinstance(val, str):
-        return len(val) <= _MAX_OVERRIDE_STR_LEN
-    return False
-
-
-def _validate_firefox_user_prefs(raw: Any) -> dict[str, Any]:
-    if not raw:
-        return {}
-    if not isinstance(raw, dict):
-        raise ValueError("firefox_user_prefs 必须是 JSON 对象")
-    if len(raw) > _MAX_OVERRIDE_ENTRIES:
-        raise ValueError(f"firefox_user_prefs 最多支持 {_MAX_OVERRIDE_ENTRIES} 项")
-    cleaned: dict[str, Any] = {}
-    for k, v in raw.items():
-        key = str(k).strip()
-        if not key or not _SAFE_PREF_KEY_RE.match(key):
-            raise ValueError(f"非法的 Firefox preference 键名：{k!r}")
-        low = key.lower()
-        if low in _BLOCKED_FIREFOX_PREF_EXACT or any(low.startswith(p) for p in _BLOCKED_FIREFOX_PREF_PREFIXES):
-            raise ValueError(f"安全策略禁止通过 firefox_user_prefs 修改 {key!r}")
-        if not _is_finite_scalar(v):
-            raise ValueError(f"firefox_user_prefs[{key!r}] 仅支持布尔/有限数字/不超过 {_MAX_OVERRIDE_STR_LEN} 字的字符串")
-        cleaned[key] = v
-    return cleaned
-
-
-def _validate_camou_config(raw: Any) -> dict[str, Any]:
-    if not raw:
-        return {}
-    if not isinstance(raw, dict):
-        raise ValueError("camou_config 必须是 JSON 对象")
-    if len(raw) > _MAX_OVERRIDE_ENTRIES:
-        raise ValueError(f"camou_config 最多支持 {_MAX_OVERRIDE_ENTRIES} 项")
-    cleaned: dict[str, Any] = {}
-    for k, v in raw.items():
-        key = str(k).strip()
-        if not key or not _SAFE_CAMOU_KEY_RE.match(key):
-            raise ValueError(f"非法的 camou_config 键名：{k!r}")
-        if _is_finite_scalar(v):
-            cleaned[key] = v
-        elif isinstance(v, list) and len(v) <= _MAX_OVERRIDE_ENTRIES and all(_is_finite_scalar(item) for item in v):
-            cleaned[key] = list(v)
-        else:
-            raise ValueError(
-                f"camou_config[{key!r}] 仅支持布尔/有限数字/字符串或长度不超过 {_MAX_OVERRIDE_ENTRIES} 的标量数组"
-            )
-    return cleaned
-
-
-def _validate_fingerprint_options(raw: Any) -> dict[str, Any]:
-    if not raw:
-        return {}
-    if not isinstance(raw, dict):
-        raise ValueError("fingerprint 必须是 JSON 对象")
-    unknown = sorted(str(k) for k in raw if str(k) not in _ALLOWED_FINGERPRINT_KEYS)
-    if unknown:
-        raise ValueError(
-            f"不支持的 fingerprint 参数：{', '.join(unknown)}（支持：{', '.join(sorted(_ALLOWED_FINGERPRINT_KEYS))}）"
-        )
-    cleaned: dict[str, Any] = {}
-    if "os" in raw and raw["os"] is not None:
-        os_val = str(raw["os"]).strip().lower()
-        if os_val not in {"windows", "macos", "linux"}:
-            raise ValueError("fingerprint.os 仅支持 windows / macos / linux")
-        cleaned["os"] = os_val
-    if "window" in raw and raw["window"] is not None:
-        win = raw["window"]
-        if (
-            not isinstance(win, (list, tuple))
-            or len(win) != 2
-            or isinstance(win[0], bool)
-            or isinstance(win[1], bool)
-            or not isinstance(win[0], int)
-            or not isinstance(win[1], int)
-        ):
-            raise ValueError("fingerprint.window 必须是 [width, height] 两个整数")
-        w, h = int(win[0]), int(win[1])
-        if not (320 <= w <= 3840 and 320 <= h <= 2160):
-            raise ValueError("fingerprint.window 范围限制为 320..3840 × 320..2160")
-        cleaned["window"] = [w, h]
-    if "locale" in raw and raw["locale"] is not None:
-        loc = str(raw["locale"]).strip()
-        if loc:
-            if not _SAFE_LOCALE_RE.match(loc):
-                raise ValueError(f"非法的 fingerprint.locale：{loc!r}")
-            cleaned["locale"] = loc
-    if "timezone" in raw and raw["timezone"] is not None:
-        tz = str(raw["timezone"]).strip()
-        if tz:
-            if not _SAFE_TIMEZONE_RE.match(tz):
-                raise ValueError(f"非法的 fingerprint.timezone：{tz!r}")
-            cleaned["timezone"] = tz
-    if "webgl_config" in raw and raw["webgl_config"] is not None:
-        wg = raw["webgl_config"]
-        if (
-            not isinstance(wg, (list, tuple))
-            or len(wg) != 2
-            or not all(isinstance(x, str) and 0 < len(x.strip()) <= 256 for x in wg)
-        ):
-            raise ValueError("fingerprint.webgl_config 必须是 [vendor, renderer] 两个非空字符串")
-        cleaned["webgl_config"] = [wg[0].strip(), wg[1].strip()]
-    if "cpu" in raw and raw["cpu"] is not None:
-        cpu = raw["cpu"]
-        if not isinstance(cpu, dict) or not cpu:
-            raise ValueError("fingerprint.cpu 必须是非空对象（支持 arch / manufacturer）")
-        bad_cpu = [k for k in cpu if k not in {"arch", "manufacturer"}]
-        if bad_cpu:
-            raise ValueError(f"fingerprint.cpu 仅支持 arch / manufacturer（收到：{', '.join(map(str, bad_cpu))}）")
-        norm_cpu: dict[str, str] = {}
-        if "arch" in cpu and cpu["arch"] is not None:
-            arch = str(cpu["arch"]).strip().lower()
-            if arch not in {"x86", "arm"}:
-                raise ValueError("fingerprint.cpu.arch 仅支持 x86 / arm")
-            norm_cpu["arch"] = arch
-        if "manufacturer" in cpu and cpu["manufacturer"] is not None:
-            mfr = str(cpu["manufacturer"]).strip().lower()
-            if not mfr or len(mfr) > 32 or not re.match(r"^[a-z0-9_-]+$", mfr):
-                raise ValueError(f"非法的 fingerprint.cpu.manufacturer：{cpu['manufacturer']!r}")
-            norm_cpu["manufacturer"] = mfr
-        if norm_cpu:
-            cleaned["cpu"] = norm_cpu
-    if "fonts" in raw and raw["fonts"] is not None:
-        fonts = raw["fonts"]
-        if (
-            not isinstance(fonts, list)
-            or len(fonts) > _MAX_OVERRIDE_ENTRIES
-            or not all(
-                isinstance(f, str)
-                and 0 < len(f.strip()) <= 128
-                and not re.search(r"[\x00-\x1f\x7f]", f)
-                for f in fonts
-            )
-        ):
-            raise ValueError(f"fingerprint.fonts 必须是最多 {_MAX_OVERRIDE_ENTRIES} 个字体名称的字符串数组")
-        cleaned["fonts"] = [f.strip() for f in fonts]
-    if "geolocation_origins" in raw and raw["geolocation_origins"] is not None:
-        cleaned["geolocation_origins"] = normalize_geolocation_origins(raw["geolocation_origins"])
-    for bkey in (
-        "block_webrtc",
-        "block_webgl",
-        "block_images",
-        "disable_coop",
-        "canvas_noise",
-        "enable_cache",
-        "humanize",
-        "fingerprint_preset",
-    ):
-        if bkey in raw and raw[bkey] is not None:
-            if not isinstance(raw[bkey], bool):
-                raise ValueError(f"fingerprint.{bkey} 必须是布尔值")
-            cleaned[bkey] = raw[bkey]
-    if "proxy_dns" in raw and raw["proxy_dns"] is not None:
-        pd = str(raw["proxy_dns"]).strip().lower()
-        if pd not in {"exit", "doh"}:
-            raise ValueError("fingerprint.proxy_dns 仅支持 exit / doh")
-        cleaned["proxy_dns"] = pd
-    return cleaned
-
-
-def normalize_browser_launch_overrides(
-    *,
-    firefox_user_prefs: dict[str, Any] | None = None,
-    camou_config: dict[str, Any] | None = None,
-    fingerprint: dict[str, Any] | None = None,
-) -> dict[str, Any]:
-    """Validate and canonicalize controlled Camoucat launch overrides."""
-    norm_prefs = _validate_firefox_user_prefs(firefox_user_prefs)
-    norm_camou = _validate_camou_config(camou_config)
-    norm_fp = _validate_fingerprint_options(fingerprint)
-    has_overrides = bool(norm_prefs or norm_camou or norm_fp)
-    sig_payload = {
-        "firefox_user_prefs": norm_prefs,
-        "camou_config": norm_camou,
-        "fingerprint": norm_fp,
-    }
-    signature = hashlib.sha256(
-        json.dumps(sig_payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
-    ).hexdigest()[:24]
-    return {
-        "firefox_user_prefs": norm_prefs,
-        "camou_config": norm_camou,
-        "fingerprint": norm_fp,
-        "has_overrides": has_overrides,
-        "signature": signature if has_overrides else "",
-    }
-
-
-def _parse_screen_res(raw: str) -> tuple[int, int, int]:
-    m = re.match(r"^\s*(\d+)x(\d+)(?:x(\d+))?\s*$", str(raw or ""))
-    if not m:
-        return 1440, 900, 24
-    return int(m.group(1)), int(m.group(2)), int(m.group(3) or 24)
-
-
-class _XWindowAttributes(ctypes.Structure):
-    _fields_ = [
-        ("x", ctypes.c_int),
-        ("y", ctypes.c_int),
-        ("width", ctypes.c_int),
-        ("height", ctypes.c_int),
-        ("border_width", ctypes.c_int),
-        ("depth", ctypes.c_int),
-        ("visual", ctypes.c_void_p),
-        ("root", ctypes.c_ulong),
-        ("c_class", ctypes.c_int),
-        ("bit_gravity", ctypes.c_int),
-        ("win_gravity", ctypes.c_int),
-        ("backing_store", ctypes.c_int),
-        ("backing_planes", ctypes.c_ulong),
-        ("backing_pixel", ctypes.c_ulong),
-        ("save_under", ctypes.c_int),
-        ("colormap", ctypes.c_ulong),
-        ("map_installed", ctypes.c_int),
-        ("map_state", ctypes.c_int),
-        ("all_event_masks", ctypes.c_long),
-        ("your_event_mask", ctypes.c_long),
-        ("do_not_propagate_mask", ctypes.c_long),
-        ("override_redirect", ctypes.c_int),
-        ("screen", ctypes.c_void_p),
-    ]
-
-
-class _XClientMessageEvent(ctypes.Structure):
-    _fields_ = [
-        ("type", ctypes.c_int),
-        ("serial", ctypes.c_ulong),
-        ("send_event", ctypes.c_int),
-        ("display", ctypes.c_void_p),
-        ("window", ctypes.c_ulong),
-        ("message_type", ctypes.c_ulong),
-        ("format", ctypes.c_int),
-        ("data", ctypes.c_long * 5),
-    ]
-
 
 _EXACT_CAMOU_SCREENS: frozenset[tuple[int, int]] = frozenset(
     {
@@ -1857,546 +907,6 @@ _EXACT_CAMOU_SCREENS: frozenset[tuple[int, int]] = frozenset(
         (2560, 1440),
     }
 )
-
-
-_LIBX11_CACHE: Any = None
-_LIBX11_LOADED: bool = False
-_X11_ERROR_HANDLER_TYPE = ctypes.CFUNCTYPE(ctypes.c_int, ctypes.c_void_p, ctypes.c_void_p)
-_X11_ERROR_HANDLER_CB = _X11_ERROR_HANDLER_TYPE(lambda _dpy, _err: 0)
-
-
-def _get_libx11() -> Any:
-    global _LIBX11_CACHE, _LIBX11_LOADED
-    if _LIBX11_LOADED:
-        return _LIBX11_CACHE
-    _LIBX11_LOADED = True
-    try:
-        libx11 = ctypes.CDLL("libX11.so.6")
-        if hasattr(libx11, "XInitThreads"):
-            libx11.XInitThreads.restype = ctypes.c_int
-            libx11.XInitThreads()
-        if hasattr(libx11, "XSetErrorHandler"):
-            libx11.XSetErrorHandler.argtypes = [_X11_ERROR_HANDLER_TYPE]
-            libx11.XSetErrorHandler.restype = ctypes.c_void_p
-            libx11.XSetErrorHandler(_X11_ERROR_HANDLER_CB)
-        libx11.XOpenDisplay.argtypes = [ctypes.c_char_p]
-        libx11.XOpenDisplay.restype = ctypes.c_void_p
-        libx11.XCloseDisplay.argtypes = [ctypes.c_void_p]
-        libx11.XDefaultRootWindow.argtypes = [ctypes.c_void_p]
-        libx11.XDefaultRootWindow.restype = ctypes.c_ulong
-        libx11.XInternAtom.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_int]
-        libx11.XInternAtom.restype = ctypes.c_ulong
-        libx11.XSendEvent.argtypes = [
-            ctypes.c_void_p,
-            ctypes.c_ulong,
-            ctypes.c_int,
-            ctypes.c_long,
-            ctypes.c_void_p,
-        ]
-        libx11.XGetWindowProperty.argtypes = [
-            ctypes.c_void_p,
-            ctypes.c_ulong,
-            ctypes.c_ulong,
-            ctypes.c_long,
-            ctypes.c_long,
-            ctypes.c_int,
-            ctypes.c_ulong,
-            ctypes.POINTER(ctypes.c_ulong),
-            ctypes.POINTER(ctypes.c_int),
-            ctypes.POINTER(ctypes.c_ulong),
-            ctypes.POINTER(ctypes.c_ulong),
-            ctypes.POINTER(ctypes.c_void_p),
-        ]
-        libx11.XGetWindowProperty.restype = ctypes.c_int
-        libx11.XRaiseWindow.argtypes = [ctypes.c_void_p, ctypes.c_ulong]
-        libx11.XGetWindowAttributes.argtypes = [
-            ctypes.c_void_p,
-            ctypes.c_ulong,
-            ctypes.POINTER(_XWindowAttributes),
-        ]
-        libx11.XQueryTree.argtypes = [
-            ctypes.c_void_p,
-            ctypes.c_ulong,
-            ctypes.POINTER(ctypes.c_ulong),
-            ctypes.POINTER(ctypes.c_ulong),
-            ctypes.POINTER(ctypes.POINTER(ctypes.c_ulong)),
-            ctypes.POINTER(ctypes.c_uint),
-        ]
-        libx11.XMoveResizeWindow.argtypes = [
-            ctypes.c_void_p,
-            ctypes.c_ulong,
-            ctypes.c_int,
-            ctypes.c_int,
-            ctypes.c_uint,
-            ctypes.c_uint,
-        ]
-        libx11.XSync.argtypes = [ctypes.c_void_p, ctypes.c_int]
-        libx11.XFree.argtypes = [ctypes.c_void_p]
-        _LIBX11_CACHE = libx11
-    except Exception:
-        _LIBX11_CACHE = None
-    return _LIBX11_CACHE
-
-
-def _query_display_resolution(display_str: str) -> tuple[int, int] | None:
-    """Query actual `(width, height)` of a running X11 display root window, or return None."""
-    if sys.platform != "linux" or not display_str:
-        return None
-    try:
-        libx11 = _get_libx11()
-        if libx11 is None:
-            return None
-        dpy = libx11.XOpenDisplay(display_str.encode("utf-8"))
-        if not dpy:
-            return None
-        try:
-            root = libx11.XDefaultRootWindow(dpy)
-            rattr = _XWindowAttributes()
-            if not libx11.XGetWindowAttributes(dpy, root, ctypes.byref(rattr)):
-                return None
-            w, h = int(rattr.width), int(rattr.height)
-            if w >= 320 and h >= 240:
-                return (w, h)
-            return None
-        finally:
-            libx11.XCloseDisplay(dpy)
-    except Exception:
-        return None
-
-
-def _query_display_workarea(display_str: str) -> tuple[int, int, int, int] | None:
-    """Query EWMH `_NET_WORKAREA` `(x, y, width, height)` on `display_str`, or return None."""
-    if sys.platform != "linux" or not display_str:
-        return None
-    try:
-        libx11 = _get_libx11()
-        if libx11 is None:
-            return None
-        dpy = libx11.XOpenDisplay(display_str.encode("utf-8"))
-        if not dpy:
-            return None
-        try:
-            root = libx11.XDefaultRootWindow(dpy)
-            rattr = _XWindowAttributes()
-            if not libx11.XGetWindowAttributes(dpy, root, ctypes.byref(rattr)):
-                return None
-            root_w, root_h = int(rattr.width), int(rattr.height)
-            if root_w < 320 or root_h < 240:
-                return None
-            wa = _x11_get_ulongs_prop(libx11, dpy, root, b"_NET_WORKAREA")
-            if len(wa) >= 4:
-                wx, wy, ww, wh = int(wa[0]), int(wa[1]), int(wa[2]), int(wa[3])
-                if ww >= 320 and wh >= 240 and wx >= 0 and wy >= 0 and wx + ww <= root_w and wy + wh <= root_h:
-                    return (wx, wy, ww, wh)
-            return None
-        finally:
-            libx11.XCloseDisplay(dpy)
-    except Exception:
-        return None
-
-
-def _snap_browser_window_to_display(display_str: str) -> int:
-    """Ensure mapped top-level browser windows on `display_str` sit flush in the active workarea.
-
-    Honors EWMH `_NET_WORKAREA` when a taskbar strut is present (falling back to `(0, 0, root_w, root_h)`).
-    Sends EWMH `_NET_MOVERESIZE_WINDOW` to the window manager (Fluxbox) for managed client windows
-    and aligns their frame so initial `screenX`/`screenY` or post-map resize can never push borders
-    off the virtual display. Returns count of aligned viewable windows (>0 if snapped or already flush).
-    Best-effort and silent on non-Linux hosts.
-    """
-    if sys.platform != "linux" or not display_str:
-        return 0
-    try:
-        libx11 = _get_libx11()
-        if libx11 is None:
-            return 0
-        dpy = libx11.XOpenDisplay(display_str.encode("utf-8"))
-        if not dpy:
-            return 0
-        snapped = 0
-        aligned = 0
-        try:
-            root = libx11.XDefaultRootWindow(dpy)
-            rattr = _XWindowAttributes()
-            if not libx11.XGetWindowAttributes(dpy, root, ctypes.byref(rattr)):
-                return 0
-            root_w, root_h = int(rattr.width), int(rattr.height)
-            if root_w < 320 or root_h < 240:
-                return 0
-            target_x, target_y, target_w, target_h = 0, 0, root_w, root_h
-            wa = _x11_get_ulongs_prop(libx11, dpy, root, b"_NET_WORKAREA")
-            if len(wa) >= 4:
-                wx, wy, ww, wh = int(wa[0]), int(wa[1]), int(wa[2]), int(wa[3])
-                if ww >= 320 and wh >= 240 and wx >= 0 and wy >= 0 and wx + ww <= root_w and wy + wh <= root_h:
-                    target_x, target_y, target_w, target_h = wx, wy, ww, wh
-            atom_mr = libx11.XInternAtom(dpy, b"_NET_MOVERESIZE_WINDOW", 0)
-            atom_type = libx11.XInternAtom(dpy, b"_NET_WM_WINDOW_TYPE", 0)
-            atom_dock = libx11.XInternAtom(dpy, b"_NET_WM_WINDOW_TYPE_DOCK", 0)
-
-            def _is_dock_window(wid: int) -> bool:
-                if not atom_type or not atom_dock:
-                    return False
-                return atom_dock in _x11_get_ulongs_prop_by_atom(libx11, dpy, wid, atom_type)
-
-            def _send_ewmh_moveresize(client_win: int) -> None:
-                if not atom_mr:
-                    return
-                ev = _XClientMessageEvent()
-                ev.type = 33  # ClientMessage
-                ev.window = client_win
-                ev.message_type = atom_mr
-                ev.format = 32
-                # StaticGravity(10) | X | Y | W | H | Source=2(pager)
-                ev.data[0] = 10 | (1 << 8) | (1 << 9) | (1 << 10) | (1 << 11) | (2 << 12)
-                ev.data[1] = target_x
-                ev.data[2] = target_y
-                ev.data[3] = target_w
-                ev.data[4] = target_h
-                # SubstructureRedirectMask | SubstructureNotifyMask
-                libx11.XSendEvent(dpy, root, 0, (1 << 20) | (1 << 19), ctypes.byref(ev))
-
-            r_out = ctypes.c_ulong()
-            p_out = ctypes.c_ulong()
-            children = ctypes.POINTER(ctypes.c_ulong)()
-            n_children = ctypes.c_uint(0)
-            if not libx11.XQueryTree(
-                dpy, root, ctypes.byref(r_out), ctypes.byref(p_out), ctypes.byref(children), ctypes.byref(n_children)
-            ):
-                return 0
-            try:
-                for i in range(n_children.value):
-                    win = children[i]
-                    attr = _XWindowAttributes()
-                    if not libx11.XGetWindowAttributes(dpy, win, ctypes.byref(attr)):
-                        continue
-                    # IsViewable == 2; skip tiny helper/tooltip/popup/dock-strut windows.
-                    if attr.map_state != 2 or attr.width < 300 or attr.height < 200:
-                        continue
-                    if _is_dock_window(win):
-                        continue
-                    needs_snap = (
-                        attr.x != target_x
-                        or attr.y != target_y
-                        or attr.width != target_w
-                        or attr.height != target_h
-                    )
-                    if attr.override_redirect == 0:
-                        if needs_snap:
-                            _send_ewmh_moveresize(win)
-                            libx11.XMoveResizeWindow(dpy, win, target_x, target_y, target_w, target_h)
-                            snapped += 1
-                        aligned += 1
-                    else:
-                        # Fluxbox reparenting frame carries override_redirect=1; send EWMH
-                        # _NET_MOVERESIZE_WINDOW for managed client children and align the frame.
-                        r2 = ctypes.c_ulong()
-                        p2 = ctypes.c_ulong()
-                        ch2 = ctypes.POINTER(ctypes.c_ulong)()
-                        n2 = ctypes.c_uint(0)
-                        if libx11.XQueryTree(
-                            dpy, win, ctypes.byref(r2), ctypes.byref(p2), ctypes.byref(ch2), ctypes.byref(n2)
-                        ):
-                            try:
-                                child_snapped = False
-                                child_aligned = False
-                                for j in range(n2.value):
-                                    cwin = ch2[j]
-                                    cattr = _XWindowAttributes()
-                                    if not libx11.XGetWindowAttributes(dpy, cwin, ctypes.byref(cattr)):
-                                        continue
-                                    if (
-                                        cattr.map_state == 2
-                                        and cattr.override_redirect == 0
-                                        and cattr.width >= 300
-                                        and cattr.height >= 200
-                                        and not _is_dock_window(cwin)
-                                    ):
-                                        child_aligned = True
-                                        if needs_snap or cattr.width != target_w or cattr.height != target_h:
-                                            _send_ewmh_moveresize(cwin)
-                                            libx11.XMoveResizeWindow(dpy, cwin, 0, 0, target_w, target_h)
-                                            child_snapped = True
-                                if child_aligned and (child_snapped or needs_snap):
-                                    libx11.XMoveResizeWindow(dpy, win, target_x, target_y, target_w, target_h)
-                                    snapped += 1
-                                if child_aligned:
-                                    aligned += 1
-                            finally:
-                                if ch2:
-                                    libx11.XFree(ch2)
-            finally:
-                if children:
-                    libx11.XFree(children)
-            if snapped:
-                libx11.XSync(dpy, 0)
-        finally:
-            libx11.XCloseDisplay(dpy)
-        return aligned
-    except Exception:
-        return 0
-
-
-def _x11_get_ulongs_prop_by_atom(libx11: Any, dpy: Any, wid: int, atom: int) -> list[int]:
-    if not atom:
-        return []
-    atype = ctypes.c_ulong()
-    afmt = ctypes.c_int()
-    nitems = ctypes.c_ulong()
-    bafter = ctypes.c_ulong()
-    data = ctypes.c_void_p()
-    rc = libx11.XGetWindowProperty(
-        dpy,
-        wid,
-        atom,
-        0,
-        1024,
-        0,
-        0,
-        ctypes.byref(atype),
-        ctypes.byref(afmt),
-        ctypes.byref(nitems),
-        ctypes.byref(bafter),
-        ctypes.byref(data),
-    )
-    out: list[int] = []
-    try:
-        if rc == 0 and data.value and afmt.value == 32 and nitems.value > 0:
-            arr = ctypes.cast(data, ctypes.POINTER(ctypes.c_ulong))
-            out = [int(arr[i]) for i in range(nitems.value)]
-    finally:
-        if data.value:
-            libx11.XFree(data)
-    return out
-
-
-def _x11_get_ulongs_prop(libx11: Any, dpy: Any, wid: int, atom_name: bytes) -> list[int]:
-    atom = libx11.XInternAtom(dpy, atom_name, 0)
-    return _x11_get_ulongs_prop_by_atom(libx11, dpy, wid, atom)
-
-
-def _has_ewmh_wm(display_str: str) -> bool:
-    if sys.platform != "linux" or not display_str:
-        return False
-    try:
-        libx11 = _get_libx11()
-        if libx11 is None:
-            return False
-        dpy = libx11.XOpenDisplay(display_str.encode("utf-8"))
-        if not dpy:
-            return False
-        try:
-            root = libx11.XDefaultRootWindow(dpy)
-            return bool(_x11_get_ulongs_prop(libx11, dpy, root, b"_NET_SUPPORTING_WM_CHECK"))
-        finally:
-            libx11.XCloseDisplay(dpy)
-    except Exception:
-        return False
-
-
-def _x11_get_string_prop(libx11: Any, dpy: Any, wid: int, atom_name: bytes) -> str:
-    atom = libx11.XInternAtom(dpy, atom_name, 0)
-    if not atom:
-        return ""
-    atype = ctypes.c_ulong()
-    afmt = ctypes.c_int()
-    nitems = ctypes.c_ulong()
-    bafter = ctypes.c_ulong()
-    data = ctypes.c_void_p()
-    rc = libx11.XGetWindowProperty(
-        dpy,
-        wid,
-        atom,
-        0,
-        1024,
-        0,
-        0,
-        ctypes.byref(atype),
-        ctypes.byref(afmt),
-        ctypes.byref(nitems),
-        ctypes.byref(bafter),
-        ctypes.byref(data),
-    )
-    val = ""
-    try:
-        if rc == 0 and data.value and afmt.value == 8 and nitems.value > 0:
-            val = ctypes.string_at(data, nitems.value).decode("utf-8", "replace")
-    finally:
-        if data.value:
-            libx11.XFree(data)
-    return val
-
-
-def _list_x11_client_windows(display_str: str, *, pids: set[int] | None = None) -> list[int]:
-    """List EWMH-managed top-level client X11 windows on `display_str`, optionally filtered by `_NET_WM_PID`."""
-    if sys.platform != "linux" or not display_str:
-        return []
-    try:
-        libx11 = _get_libx11()
-        if libx11 is None:
-            return []
-        dpy = libx11.XOpenDisplay(display_str.encode("utf-8"))
-        if not dpy:
-            return []
-        try:
-            root = libx11.XDefaultRootWindow(dpy)
-            clients = _x11_get_ulongs_prop(libx11, dpy, root, b"_NET_CLIENT_LIST")
-            if not clients:
-                clients = _x11_get_ulongs_prop(libx11, dpy, root, b"_NET_CLIENT_LIST_STACKING")
-            if not clients:
-                return []
-            if pids:
-                pid_set = {int(p) for p in pids if isinstance(p, int) and p > 0}
-                if pid_set:
-                    filtered: list[int] = []
-                    for wid in clients:
-                        win_pids = _x11_get_ulongs_prop(libx11, dpy, wid, b"_NET_WM_PID")
-                        if any(p in pid_set for p in win_pids):
-                            filtered.append(wid)
-                    return filtered
-            return clients
-        finally:
-            libx11.XCloseDisplay(dpy)
-    except Exception:
-        return []
-
-
-def _get_x11_active_window(display_str: str) -> int | None:
-    """Return the EWMH `_NET_ACTIVE_WINDOW` X11 window ID on `display_str`, or None."""
-    if sys.platform != "linux" or not display_str:
-        return None
-    try:
-        libx11 = _get_libx11()
-        if libx11 is None:
-            return None
-        dpy = libx11.XOpenDisplay(display_str.encode("utf-8"))
-        if not dpy:
-            return None
-        try:
-            root = libx11.XDefaultRootWindow(dpy)
-            vals = _x11_get_ulongs_prop(libx11, dpy, root, b"_NET_ACTIVE_WINDOW")
-            if vals and vals[0] > 0:
-                return int(vals[0])
-            return None
-        finally:
-            libx11.XCloseDisplay(dpy)
-    except Exception:
-        return None
-
-
-def _find_x11_window_for_hint(
-    display_str: str,
-    *,
-    title: str = "",
-    pids: set[int] | None = None,
-    prefer_demands_attention: bool = False,
-    exclude_wids: set[int] | None = None,
-) -> int | None:
-    """Resolve the owning X11 window ID using PID ownership, `_NET_WM_STATE_DEMANDS_ATTENTION`, or title."""
-    if sys.platform != "linux" or not display_str:
-        return None
-    try:
-        libx11 = _get_libx11()
-        if libx11 is None:
-            return None
-        dpy = libx11.XOpenDisplay(display_str.encode("utf-8"))
-        if not dpy:
-            return None
-        try:
-            root = libx11.XDefaultRootWindow(dpy)
-            clients = _x11_get_ulongs_prop(libx11, dpy, root, b"_NET_CLIENT_LIST")
-            if not clients:
-                clients = _x11_get_ulongs_prop(libx11, dpy, root, b"_NET_CLIENT_LIST_STACKING")
-            if pids:
-                pid_set = {int(p) for p in pids if isinstance(p, int) and p > 0}
-                if pid_set:
-                    clients = [
-                        w for w in clients if any(p in pid_set for p in _x11_get_ulongs_prop(libx11, dpy, w, b"_NET_WM_PID"))
-                    ]
-            if not clients:
-                return None
-            if len(clients) == 1:
-                return clients[0]
-
-            excluded = exclude_wids or set()
-            unmapped = [w for w in clients if w not in excluded]
-
-            if prefer_demands_attention:
-                demands_atom = libx11.XInternAtom(dpy, b"_NET_WM_STATE_DEMANDS_ATTENTION", 0)
-                if demands_atom:
-                    demanding = [
-                        w for w in clients if demands_atom in _x11_get_ulongs_prop(libx11, dpy, w, b"_NET_WM_STATE")
-                    ]
-                    demanding_unmapped = [w for w in demanding if w in unmapped]
-                    if len(demanding_unmapped) == 1:
-                        return demanding_unmapped[0]
-                    if len(demanding) == 1:
-                        return demanding[0]
-
-            clean_title = (title or "").strip()
-            if clean_title:
-                title_matches: list[int] = []
-                for wid in clients:
-                    wm_name = (
-                        _x11_get_string_prop(libx11, dpy, wid, b"_NET_WM_NAME")
-                        or _x11_get_string_prop(libx11, dpy, wid, b"WM_NAME")
-                    ).strip()
-                    if wm_name == clean_title or wm_name.startswith(f"{clean_title} — ") or wm_name.startswith(f"{clean_title} - "):
-                        title_matches.append(wid)
-                unmapped_title = [w for w in title_matches if w in unmapped]
-                if len(unmapped_title) == 1:
-                    return unmapped_title[0]
-                if len(title_matches) == 1:
-                    return title_matches[0]
-
-            if len(unmapped) == 1:
-                return unmapped[0]
-            return None
-        finally:
-            libx11.XCloseDisplay(dpy)
-    except Exception:
-        return None
-
-
-def _activate_x11_window(display_str: str, window_id: int) -> bool:
-    """Bring `window_id` to front via EWMH `_NET_ACTIVE_WINDOW` (source=2 pager) + `XRaiseWindow`.
-
-    In Firefox/Camoucat `--kiosk` mode, each Playwright `context.new_page()` opens a separate
-    fullscreen X11 top-level window. Fluxbox elevates the focused fullscreen window into the
-    `_NET_WM_STATE_ABOVE` layer and ignores application-level focus requests (`source=1`, merely
-    marking the other window `_NET_WM_STATE_DEMANDS_ATTENTION`), which kept Tab 1 visually pinned
-    on noVNC. Sending a pager-sourced `_NET_ACTIVE_WINDOW` transfers `_NET_WM_STATE_ABOVE` and
-    focus cleanly to the selected tab's X11 window.
-    """
-    if sys.platform != "linux" or not display_str or not window_id or window_id <= 0:
-        return False
-    try:
-        libx11 = _get_libx11()
-        if libx11 is None:
-            return False
-        dpy = libx11.XOpenDisplay(display_str.encode("utf-8"))
-        if not dpy:
-            return False
-        try:
-            root = libx11.XDefaultRootWindow(dpy)
-            atom_active = libx11.XInternAtom(dpy, b"_NET_ACTIVE_WINDOW", 0)
-            if atom_active:
-                ev = _XClientMessageEvent()
-                ev.type = 33  # ClientMessage
-                ev.window = int(window_id)
-                ev.message_type = atom_active
-                ev.format = 32
-                ev.data[0] = 2  # Source indication: pager / direct user action
-                ev.data[1] = 0
-                ev.data[2] = 0
-                # SubstructureRedirectMask | SubstructureNotifyMask
-                libx11.XSendEvent(dpy, root, 0, (1 << 20) | (1 << 19), ctypes.byref(ev))
-            libx11.XRaiseWindow(dpy, int(window_id))
-            libx11.XSync(dpy, 0)
-            return True
-        finally:
-            libx11.XCloseDisplay(dpy)
-    except Exception:
-        return False
 
 
 class _SessionDisplay:
@@ -2762,7 +1272,7 @@ class _SessionDisplay:
                 log_exception("_SessionDisplay._stop_unlocked: unlink lock", exc)
 
 
-class CamoucatManager:
+class CamoucatManager(BaseBrowserLifecycleMixin):
     """Controls an isolated live Camoucat browser process on its own virtual display with GeoIP alignment."""
 
     def __init__(
@@ -2773,14 +1283,13 @@ class CamoucatManager:
         run_id: str = "",
         browser_id: str = "",
     ) -> None:
+        self._init_lifecycle()
         self.session_id = normalize_session_key(session_id)
         parsed_run, parsed_bid = parse_session_key(self.session_id)
         self.run_id = normalize_session_id(run_id) if (run_id or "").strip() else parsed_run
         self.browser_id = normalize_browser_subdir(browser_id) or (parsed_bid or "default")
         self.display = display or _SessionDisplay(99, 5900, managed=False)
-        self._lock = asyncio.Lock()
         self._tab_lock = asyncio.Lock()
-        self._op_lock = asyncio.Lock()
         self._last_screenshot_cache: dict[str, Any] | None = None
         self._last_screenshot_raw_cache: dict[str, Any] | None = None
         self._post_nav_fp_checked: bool = False
@@ -2807,42 +1316,6 @@ class CamoucatManager:
         self._humanize_level: int = 1
         self._last_title: str = ""
         self._tracked_pids: set[int] = set()
-        self.instance_id: str = uuid.uuid4().hex
-        self._created_at: float = time.time()
-        self.last_active_at: float = self._created_at
-        self._lifecycle_state: str = "created"
-        self._starting_since: float = 0.0
-        self._failed_at: float = 0.0
-        self._last_error: str = ""
-        self._generation: int = 1
-        self._active_ops: int = 0
-
-    def is_busy(self) -> bool:
-        return bool(
-            self._active_ops > 0
-            or self._lock.locked()
-            or self._op_lock.locked()
-            or self._lifecycle_state == "closing"
-            or (self._lifecycle_state == "starting" and self._lock.locked())
-        )
-
-    async def _mark_launch_failed(self, exc: BaseException) -> None:
-        running = self._page is not None and not self._page.is_closed()
-        if not running:
-            self._lifecycle_state = "failed"
-            self._starting_since = 0.0
-            self._failed_at = time.time()
-            self._last_error = str(exc)[:300]
-            self._generation += 1
-            self.touch()
-            if self.display.managed:
-                try:
-                    await self.display.stop()
-                except Exception as stop_exc:
-                    log_exception("CamoucatManager._mark_launch_failed: stop display", stop_exc)
-
-    def touch(self) -> None:
-        self.last_active_at = time.time()
 
     def _find_tab_id_for_page(self, page: Page | None) -> str:
         if page is None:
@@ -3021,19 +1494,6 @@ class CamoucatManager:
     def status(self) -> dict[str, Any]:
         tabs = self._tab_summaries_sync()
         running = self._page is not None and not self._page.is_closed()
-        raw_state = str(getattr(self, "_lifecycle_state", "") or "")
-        if raw_state == "closing":
-            lifecycle_state = "closing"
-        elif raw_state == "failed" and not running:
-            lifecycle_state = "failed"
-        elif raw_state == "starting" and not running:
-            lifecycle_state = "starting"
-        elif raw_state == "created" and not running:
-            lifecycle_state = "created"
-        elif running:
-            lifecycle_state = "running"
-        else:
-            lifecycle_state = "closed"
         cfg = self._current_config or {}
         diag = cfg.get("fingerprint_diagnostics") if isinstance(cfg.get("fingerprint_diagnostics"), dict) else {}
         public_cfg = dict(cfg)
@@ -3046,20 +1506,8 @@ class CamoucatManager:
             "run_id": self.run_id,
             "browser_id": self.browser_id,
             "engine": _BROWSER_ENGINE,
-            "running": running,
-            "instance_id": str(getattr(self, "instance_id", "") or ""),
-            "lifecycle_state": lifecycle_state,
-            "generation": int(getattr(self, "_generation", 1)),
-            "active_ops": int(getattr(self, "_active_ops", 0)),
-            "busy": bool(
-                int(getattr(self, "_active_ops", 0)) > 0
-                or self._lock.locked()
-                or self._op_lock.locked()
-            ),
-            "created_at": float(getattr(self, "_created_at", self.last_active_at)),
-            "starting_since": float(getattr(self, "_starting_since", 0.0)),
-            "failed_at": float(getattr(self, "_failed_at", 0.0)),
-            "last_error": str(getattr(self, "_last_error", "") or ""),
+            "humanize": int(getattr(self, "_humanize_level", 1)),
+            **self._lifecycle_status_fields(running=running),
             "display": self.display.display_str,
             "vnc_port": self.display.vnc_port,
             "current_url": self._page.url if running else "",
@@ -3111,14 +1559,20 @@ class CamoucatManager:
         humanize: Any = None,
         _reuse_any_running: bool = False,
     ) -> dict[str, Any]:
-        self._humanize_level = normalize_humanize_level(humanize, default=self._humanize_level)
         overrides = normalize_browser_launch_overrides(
             firefox_user_prefs=firefox_user_prefs,
             camou_config=camou_config,
             fingerprint=fingerprint,
         )
         fp = overrides["fingerprint"]
+        eff_humanize = humanize if humanize is not None else fp.get("humanize")
         async with self._lock:
+            if isinstance(eff_humanize, bool):
+                self._humanize_level = 1 if eff_humanize else 0
+            elif isinstance(eff_humanize, str) and not eff_humanize.strip():
+                self._humanize_level = 1
+            else:
+                self._humanize_level = normalize_humanize_level(eff_humanize, default=self._humanize_level)
             self.touch()
             self._sync_tabs()
             geo = geo_profile or {}
@@ -3156,6 +1610,13 @@ class CamoucatManager:
                         self.run_id = normalize_session_id(task_id)
                     if browser_id:
                         self.browser_id = normalize_browser_subdir(browser_id) or "default"
+                    if isinstance(self._current_config, dict):
+                        self._current_config["humanize"] = self._humanize_level
+                    if self._humanize_level and self._page is not None and not self._page.is_closed():
+                        try:
+                            await self._install_pointer_tracker(self._page)
+                        except Exception:
+                            pass
                     await asyncio.to_thread(_snap_browser_window_to_display, self.display.display_str)
                     tabs = await self._collect_tab_summaries()
                     st = self.status()
@@ -3167,12 +1628,7 @@ class CamoucatManager:
             rt = get_camoucat_runtime_info()
             if not rt["installed"]:
                 raise RuntimeError("Camoucat 浏览器尚未初始化，请先在「系统设置 → 版本与环境」点击安装或修复。")
-            self._lifecycle_state = "starting"
-            self._starting_since = time.time()
-            self._failed_at = 0.0
-            self._last_error = ""
-            self._generation += 1
-            self.touch()
+            self._mark_launch_starting()
             await self._close_unlocked()
             want_chromeless = True if chromeless is None else bool(chromeless)
             target_os = str(fp.get("os") or "windows")
@@ -3314,11 +1770,14 @@ class CamoucatManager:
             if overrides["camou_config"]:
                 camou_cfg.update(overrides["camou_config"])
 
-            humanize_opt = fp.get("humanize", True)
+            # Disable Camoucat's built-in `myuri` Playwright wrapper unconditionally:
+            # `sandbox/human_input.py` is the single unified input-humanization layer across
+            # Chrome & Camoucat, preventing double-humanization when balanced/strict and ensuring
+            # `humanize="off"` executes direct, zero-overhead input without hidden cursor trails.
             launch_kwargs: dict[str, Any] = {
                 "os": target_os,
                 "headless": False,
-                "humanize": {"seed": profile_seed} if humanize_opt is True else False,
+                "humanize": False,
                 "window": (win_w, win_h),
                 "firefox_user_prefs": ff_prefs,
                 "locale": locale,
@@ -3577,12 +2036,7 @@ class CamoucatManager:
                 self._current_config["camou_config"] = dict(overrides["camou_config"])
             if warnings:
                 self._current_config["warnings"] = warnings
-            self._lifecycle_state = "running"
-            self._starting_since = 0.0
-            self._failed_at = 0.0
-            self._last_error = ""
-            self._generation += 1
-            self.touch()
+            self._mark_launch_running()
             out = {**self.status(), "reused": False}
             if warnings:
                 out["warnings"] = warnings
@@ -4557,6 +3011,10 @@ class CamoucatManager:
             )
             cached_title = self._tab_titles.get(page_tid, "") or getattr(self, "_last_title", "")
             width, height = _jpeg_size(raw)
+            if max_side > 0 and max(width, height) > max_side:
+                raw, width, height = await asyncio.to_thread(
+                    encode_or_resize_jpeg, raw, quality=quality, max_side=max_side
+                )
             etag = hashlib.blake2b(raw, digest_size=16).hexdigest()
             if is_preview and cached_title:
                 title = cached_title
@@ -4605,7 +3063,9 @@ class CamoucatManager:
             )
             cached_title = self._tab_titles.get(page_tid, "") or getattr(self, "_last_title", "")
             if is_preview and cached_title:
-                image_b64, mime, width, height = await asyncio.to_thread(_encode_jpeg_b64, raw, max_side)
+                image_b64, mime, width, height = await asyncio.to_thread(
+                    _encode_jpeg_b64, raw, max_side, quality=quality
+                )
                 title = cached_title
             else:
                 async def _safe_title() -> str:
@@ -4615,7 +3075,7 @@ class CamoucatManager:
                         return cached_title
 
                 (image_b64, mime, width, height), title = await asyncio.gather(
-                    asyncio.to_thread(_encode_jpeg_b64, raw, max_side),
+                    asyncio.to_thread(_encode_jpeg_b64, raw, max_side, quality=quality),
                     _safe_title(),
                 )
             result = {
@@ -5713,193 +4173,30 @@ class CamoucatManager:
             return False
 
 
-class CamoucatSessionPool:
+class CamoucatSessionPool(BaseBrowserSessionPool):
     """Manages one dedicated Camoucat OS process + isolated Xvfb/x11vnc display per conversation session."""
 
-    def __init__(self, *, max_sessions: int | None = None) -> None:
-        self.max_sessions = max(1, min(int(max_sessions or os.environ.get("SANDBOX_MAX_BROWSERS", "8")), 16))
-        self._pool_lock = asyncio.Lock()
-        self.sessions: dict[str, CamoucatManager] = {}
-        self._default_display = _SessionDisplay(99, 5900, managed=False)
-        self._display_pool = list(range(100, 116))  # :100..:115 -> VNC 5901..5916; :99/5900 reserved for 'default'
-        self._used_displays: set[int] = set()
-        self._in_flight_check: Callable[[str], int] | None = None
+    sessions: dict[str, CamoucatManager]
 
-    def set_in_flight_check(self, check: Callable[[str], int] | None) -> None:
-        self._in_flight_check = check
+    def _make_display(self, display_num: int, vnc_port: int, *, managed: bool = True) -> _SessionDisplay:
+        return _SessionDisplay(display_num, vnc_port, managed=managed)
 
-    def _is_session_busy(
+    def _is_display_in_use(self, display_num: int) -> bool:
+        return _display_in_use(display_num)
+
+    def _create_manager(
         self,
         sid: str,
-        mgr: Any,
-        in_flight_check: Callable[[str], int] | None = None,
-    ) -> bool:
-        if int(getattr(mgr, "_active_ops", 0) or 0) > 0:
-            return True
-        lock = getattr(mgr, "_lock", None)
-        op_lock = getattr(mgr, "_op_lock", None)
-        lock_locked = bool(lock is not None and lock.locked())
-        op_lock_locked = bool(op_lock is not None and op_lock.locked())
-        if lock_locked or op_lock_locked:
-            return True
-        lc = str(getattr(mgr, "_lifecycle_state", "") or "")
-        if lc == "closing" or (lc == "starting" and lock_locked):
-            return True
-        chk = in_flight_check if callable(in_flight_check) else self._in_flight_check
-        if callable(chk) and int(chk(sid) or 0) > 0:
-            return True
-        return False
-
-    def _allocate_display_for(self, sid: str) -> _SessionDisplay:
-        if sid in ("default", "default::default"):
-            return self._default_display
-        for d in self._display_pool:
-            # Another process (e.g. a one-off driver script) may already own this display;
-            # its lock file lives on disk even though our in-process bookkeeping is fresh.
-            if d not in self._used_displays and not _display_in_use(d):
-                self._used_displays.add(d)
-                return _SessionDisplay(d, 5900 + (d - 99), managed=True)
-        raise RuntimeError(f"并发浏览器实例已达上限（最多 {len(self._display_pool)} 个独立会话显示槽位）")
-
-    def _release_display(self, disp: _SessionDisplay) -> None:
-        if disp.managed:
-            self._used_displays.discard(disp.display_num)
-
-    async def _get_or_create_unlocked(
-        self, session_id: str = "", *, run_id: str = "", browser_id: str = ""
-    ) -> CamoucatManager:
-        sid = normalize_session_key(session_id)
-        existing = self.sessions.get(sid)
-        if existing is not None:
-            if (run_id or "").strip():
-                existing.run_id = normalize_session_id(run_id)
-            if (browser_id or "").strip():
-                existing.browser_id = normalize_browser_subdir(browser_id) or "default"
-            existing.touch()
-            return existing
-
-        # Evict the oldest IDLE session if we reached max concurrent browser processes; never evict busy sessions.
-        if len(self.sessions) >= self.max_sessions:
-            evictable = [
-                k for k, m in self.sessions.items() if not self._is_session_busy(k, m)
-            ]
-            if not evictable:
-                raise RuntimeError(
-                    f"并发浏览器实例已达上限（{self.max_sessions} 个会话均处于活跃执行中，请稍后重试或关闭空闲会话）"
-                )
-            oldest_sid = min(evictable, key=lambda k: self.sessions[k].last_active_at)
-            victim = self.sessions.pop(oldest_sid, None)
-            if victim is not None:
-                try:
-                    await victim.close(stop_display=True)
-                finally:
-                    self._release_display(victim.display)
-
-        disp = self._allocate_display_for(sid)
-        mgr = CamoucatManager(session_id=sid, display=disp, run_id=run_id, browser_id=browser_id)
-        self.sessions[sid] = mgr
-        return mgr
-
-    async def get_or_create(
-        self, session_id: str = "", *, run_id: str = "", browser_id: str = ""
-    ) -> CamoucatManager:
-        async with self._pool_lock:
-            return await self._get_or_create_unlocked(session_id, run_id=run_id, browser_id=browser_id)
-
-    @asynccontextmanager
-    async def acquire_session(
-        self,
-        session_id: str = "",
         *,
+        display: Any,
         run_id: str = "",
         browser_id: str = "",
-        create: bool = True,
-        require_running: bool = False,
-    ):
-        """Atomically fetch/create a manager and hold an operation lease (`_active_ops`) under `_pool_lock`.
+        browser_engine: str = "",
+    ) -> CamoucatManager:
+        return CamoucatManager(session_id=sid, display=display, run_id=run_id, browser_id=browser_id)
 
-        Prevents reclaim, idle reaper, or max-session eviction from detaching/closing the manager
-        between lookup and action execution.
-        """
-        sid = normalize_session_key(session_id)
-        mgr: Any = None
-        leased = False
-        if create and "get_or_create" in self.__dict__:
-            kw: dict[str, Any] = {}
-            if run_id:
-                kw["run_id"] = run_id
-            if browser_id:
-                kw["browser_id"] = browser_id
-            mgr = await self.get_or_create(sid, **kw)
-            if mgr is not None and hasattr(mgr, "_active_ops"):
-                mgr._active_ops = int(getattr(mgr, "_active_ops", 0) or 0) + 1
-                leased = True
-        elif not create and "get_existing" in self.__dict__:
-            cand = self.get_existing(sid)
-            if cand is not None and (not require_running or bool(cand.status().get("running"))):
-                mgr = cand
-                if hasattr(mgr, "_active_ops"):
-                    mgr._active_ops = int(getattr(mgr, "_active_ops", 0) or 0) + 1
-                    leased = True
-        else:
-            async with self._pool_lock:
-                if create:
-                    mgr = await self._get_or_create_unlocked(sid, run_id=run_id, browser_id=browser_id)
-                else:
-                    cand = self.sessions.get(sid)
-                    if cand is not None and (not require_running or bool(cand.status().get("running"))):
-                        mgr = cand
-                if mgr is not None:
-                    mgr._active_ops = int(getattr(mgr, "_active_ops", 0) or 0) + 1
-                    mgr.touch()
-                    leased = True
-        try:
-            yield mgr
-        finally:
-            if leased and mgr is not None:
-                mgr._active_ops = max(0, int(getattr(mgr, "_active_ops", 1) or 1) - 1)
-                if hasattr(mgr, "touch"):
-                    mgr.touch()
-
-    def get_existing(self, session_id: str = "") -> CamoucatManager | None:
-        sid = normalize_session_key(session_id)
-        return self.sessions.get(sid)
-
-    @asynccontextmanager
-    async def clipboard_display(self, session_id: str, expires_at: float):
-        """Serialize with display startup/teardown, never hold the pool lock for X11 I/O."""
-        manager = self.get_existing(session_id)
-        if not manager:
-            yield None
-            return
-        display = manager.display
-        async with asyncio.timeout(expires_at - time.time()), display._lock:
-            # An uncontended lock may not yield even if the deadline has passed.
-            if time.time() >= expires_at:
-                raise TimeoutError
-            # Closing removes the session before its display can be recycled.
-            if self.get_existing(session_id) is not manager or not display.is_ready:
-                yield None
-                return
-            manager.touch()
-            yield display.display_str
-
-    def get_vnc_port(self, session_id: str = "") -> int:
-        sid = normalize_session_key(session_id)
-        mgr = self.sessions.get(sid)
-        if mgr is not None and mgr.display.is_ready:
-            return mgr.display.vnc_port
-        return 5900
-
-    async def ensure_vnc_started(self, session_id: str = "") -> int:
-        """Ensure x11vnc is running for `session_id`'s virtual display before bridging /websockify."""
-        sid = normalize_session_key(session_id)
-        mgr = self.sessions.get(sid)
-        if mgr is not None and mgr.display.is_ready:
-            port = await mgr.display.ensure_vnc_started()
-            if port:
-                return port
-        return 5900
+    def _cleanup_empty_pool_temp_profiles(self) -> tuple[int, int]:
+        return _cleanup_orphan_temp_profiles()
 
     def status(self, session_id: str = "") -> dict[str, Any]:
         sid = normalize_session_key(session_id)
@@ -5929,9 +4226,6 @@ class CamoucatSessionPool:
             "config": {},
         }
 
-    def all_sessions_status(self) -> dict[str, dict[str, Any]]:
-        return {sid: mgr.status() for sid, mgr in self.sessions.items()}
-
     def summary_status(self) -> dict[str, Any]:
         running_mgrs = [m for m in self.sessions.values() if m.status()["running"]]
         if running_mgrs:
@@ -5941,190 +4235,3 @@ class CamoucatSessionPool:
             base = self.status("default")
         base["active_sessions_count"] = len(running_mgrs)
         return base
-
-    async def close_session(
-        self, session_id: str = "", *, run_id: str = "", include_children: bool = False
-    ) -> list[str]:
-        closed_keys, _ = await self.close_session_detailed(
-            session_id, run_id=run_id, include_children=include_children
-        )
-        return closed_keys
-
-    async def close_session_detailed(
-        self,
-        session_id: str = "",
-        *,
-        run_id: str = "",
-        include_children: bool = False,
-        flush_artifacts: bool = True,
-        expected_instance_id: str | None = None,
-        expected_generation: int | None = None,
-        skip_if_busy: bool = False,
-        in_flight_check: Callable[[str], int] | None = None,
-    ) -> tuple[list[str], dict[str, Any]]:
-        sid = normalize_session_key(session_id)
-        target_run = normalize_session_id(run_id) if (run_id or "").strip() else parse_session_key(sid)[0]
-        skipped_state_changed: list[str] = []
-        async with self._pool_lock:
-            if include_children:
-                target_keys = [
-                    k
-                    for k, mgr in list(self.sessions.items())
-                    if mgr.run_id == target_run or session_matches_scope(k, target_run)
-                ]
-            else:
-                target_keys = [sid] if sid in self.sessions else []
-            mgrs = []
-            for k in target_keys:
-                cand = self.sessions.get(k)
-                if cand is None:
-                    continue
-                if expected_instance_id is not None and str(getattr(cand, "instance_id", "") or "") != str(expected_instance_id):
-                    skipped_state_changed.append(k)
-                    continue
-                if expected_generation is not None and int(getattr(cand, "_generation", 1)) != int(expected_generation):
-                    skipped_state_changed.append(k)
-                    continue
-                if skip_if_busy:
-                    if self._is_session_busy(k, cand, in_flight_check):
-                        skipped_state_changed.append(k)
-                        continue
-                elif callable(in_flight_check) and int(in_flight_check(k) or 0) > 0:
-                    skipped_state_changed.append(k)
-                    continue
-                mgrs.append((k, self.sessions.pop(k)))
-        closed_keys: list[str] = []
-        totals: dict[str, Any] = {
-            "cleared_har_entries": 0,
-            "killed_orphan_pids": 0,
-            "removed_temp_dirs": 0,
-            "freed_tmp_bytes": 0,
-            "removed_empty_capture_dirs": 0,
-            "removed_captcha_tmp_dirs": 0,
-            "skipped_state_changed": skipped_state_changed,
-        }
-        for k, mgr in mgrs:
-            try:
-                has_sibling_for_run = any(m.run_id == mgr.run_id for m in self.sessions.values())
-                if flush_artifacts and not has_sibling_for_run:
-                    st = await mgr.close(stop_display=True)
-                else:
-                    try:
-                        st = await mgr.close(
-                            stop_display=True,
-                            flush_artifacts=flush_artifacts,
-                            clean_run_captcha_tmp=not has_sibling_for_run,
-                        )
-                    except TypeError:
-                        st = await mgr.close(stop_display=True)
-                if isinstance(st, dict):
-                    totals["cleared_har_entries"] += int(st.get("cleared_har_entries") or 0)
-                    totals["killed_orphan_pids"] += int(st.get("killed_orphan_pids") or 0)
-                    totals["removed_temp_dirs"] += int(st.get("removed_temp_dirs") or 0)
-                    totals["freed_tmp_bytes"] += int(st.get("freed_tmp_bytes") or 0)
-                    if st.get("removed_empty_capture_dir"):
-                        totals["removed_empty_capture_dirs"] += 1
-                    if st.get("removed_captcha_tmp"):
-                        totals["removed_captcha_tmp_dirs"] += 1
-            finally:
-                try:
-                    await mgr.display.stop()
-                except Exception:
-                    pass
-                self._release_display(mgr.display)
-            closed_keys.append(k)
-        # Even if session was already evicted, sweep orphaned /tmp browser profiles if pool is empty.
-        if not mgrs and not self.sessions:
-            rem_dirs, freed_b = await asyncio.to_thread(_cleanup_orphan_temp_profiles)
-            totals["removed_temp_dirs"] += rem_dirs
-            totals["freed_tmp_bytes"] += freed_b
-            await asyncio.to_thread(gc.collect)
-        return closed_keys, totals
-
-    async def reap_idle_sessions(
-        self,
-        idle_ttl_sec: float = 900.0,
-        *,
-        in_flight_check: Callable[[str], int] | None = None,
-    ) -> list[str]:
-        """Close idle browser sessions inactive longer than `idle_ttl_sec` to reclaim RAM/displays.
-
-        Sessions with active operation leases, busy locks, or in-flight actions are deferred and
-        touched rather than closed mid-action.
-        """
-        if idle_ttl_sec <= 0:
-            return []
-        cutoff = time.time() - idle_ttl_sec
-        stale: list[tuple[str, CamoucatManager]] = []
-        async with self._pool_lock:
-            for k, mgr in list(self.sessions.items()):
-                if mgr.last_active_at >= cutoff:
-                    continue
-                if self._is_session_busy(k, mgr, in_flight_check):
-                    mgr.touch()
-                    continue
-                popped = self.sessions.pop(k, None)
-                if popped is not None:
-                    stale.append((k, popped))
-        reaped: list[str] = []
-        for k, mgr in stale:
-            try:
-                has_sibling_for_run = any(m.run_id == mgr.run_id for m in self.sessions.values())
-                try:
-                    await mgr.close(
-                        stop_display=True,
-                        flush_artifacts=False,
-                        clean_run_captcha_tmp=not has_sibling_for_run,
-                    )
-                except TypeError:
-                    await mgr.close(stop_display=True)
-            except Exception as exc:
-                log_exception("CamoucatSessionPool.reap_idle_sessions: mgr.close", exc)
-            finally:
-                self._release_display(mgr.display)
-            reaped.append(k)
-        return reaped
-
-    async def close_all(self) -> None:
-        async with self._pool_lock:
-            mgrs = list(self.sessions.values())
-            self.sessions.clear()
-        for mgr in mgrs:
-            try:
-                try:
-                    await mgr.close(stop_display=True, flush_artifacts=False)
-                except TypeError:
-                    await mgr.close(stop_display=True)
-            except Exception as exc:
-                # One stuck browser must not block closing the rest of the pool.
-                log_exception("CamoucatSessionPool.close_all: mgr.close", exc)
-            finally:
-                self._release_display(mgr.display)
-
-    async def abort_inflight_navigation(self, session_id: str = "", *, run_id: str = "") -> bool:
-        raw_run = (run_id or "").strip()
-        raw_sid = (session_id or "").strip()
-        if raw_run:
-            target_run = normalize_session_id(raw_run)
-            stopped = False
-            for k, mgr in list(self.sessions.items()):
-                if mgr.run_id == target_run or session_matches_scope(k, target_run):
-                    if await mgr.abort_inflight_navigation():
-                        stopped = True
-            return stopped
-        if raw_sid:
-            sid_has_browser = SESSION_KEY_SEP in raw_sid
-            target_sid = normalize_session_key(raw_sid)
-            scope_run = normalize_session_id(raw_sid) if not sid_has_browser else ""
-            stopped = False
-            for k, mgr in list(self.sessions.items()):
-                matched = (k == target_sid) if sid_has_browser else (mgr.run_id == scope_run or session_matches_scope(k, scope_run))
-                if matched:
-                    if await mgr.abort_inflight_navigation():
-                        stopped = True
-            return stopped
-        stopped = False
-        for mgr in list(self.sessions.values()):
-            if await mgr.abort_inflight_navigation():
-                stopped = True
-        return stopped

@@ -766,7 +766,7 @@ def test_imap_header_only_batch_fetch_narrow_since_and_seen_nonmatching(
         def uid(self, cmd: str, *args: Any) -> tuple[str, list[Any]]:
             if cmd == "SEARCH":
                 search_args_seen.append(args)
-                if self.folder == "INBOX" and "OR" not in args:
+                if self.folder == "INBOX" and "TO" not in args:
                     return "OK", [b"101 102 103 104"]
                 return "OK", [b""]
             if cmd == "FETCH":
@@ -1640,7 +1640,7 @@ def test_p1_8_imap_trailing_uid_no_seq_fallback_uidvalidity_and_status_cache(
 
         def uid(self, cmd: str, *args: Any) -> tuple[str, list[Any]]:
             if cmd == "SEARCH":
-                if self.folder == "INBOX" and "OR" not in args:
+                if self.folder == "INBOX" and "TO" not in args:
                     return "OK", [b"201 202"]
                 return "OK", [b""]
             if cmd == "FETCH":

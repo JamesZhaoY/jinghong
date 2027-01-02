@@ -1398,6 +1398,7 @@ class ProvidersMixin:
             "block_heavy_media_default": False,
             "default_browser_engine": "firefox",
             "default_chrome_os": "windows",
+            "humanize_default": "",
             "proxy_direct_downloads": True,
             "proxy_direct_static_cdns": True,
             "proxy_direct_domains": [],
@@ -1550,6 +1551,11 @@ class ProvidersMixin:
                 if cos_val not in ("windows", "linux", "macos"):
                     raise ValueError("default_chrome_os 仅支持 windows、linux 或 macos")
                 cur["default_chrome_os"] = cos_val
+            if "humanize_default" in patch:
+                hz_val = str(patch["humanize_default"] or "").strip().lower()
+                if hz_val not in ("", "off", "balanced", "strict"):
+                    raise ValueError("humanize_default 仅支持 off、balanced 或 strict")
+                cur["humanize_default"] = hz_val
             for pk in ("proxy_direct_downloads", "proxy_direct_static_cdns", "proxy_block_trackers"):
                 if pk in patch:
                     pv = patch[pk]

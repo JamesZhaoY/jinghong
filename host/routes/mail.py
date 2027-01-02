@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from typing import Any
 
 from fastapi import APIRouter, HTTPException
@@ -57,7 +58,8 @@ def build_mail_router(ctx: AppContext) -> APIRouter:
         inc_list = [x.strip() for x in f"{tag_id},{tag_ids}".split(",") if x.strip()]
         exc_list = [x.strip() for x in exclude_tag_ids.split(",") if x.strip()]
         try:
-            return mail_gw.list_cached_accounts(
+            return await asyncio.to_thread(
+                mail_gw.list_cached_accounts,
                 search=search,
                 source=source,
                 status=status,
@@ -84,29 +86,39 @@ def build_mail_router(ctx: AppContext) -> APIRouter:
                 emails.append(em)
             if len(emails) >= 200:
                 break
-        deleted = 0
-        preserved_usages = 0
-        for email in emails:
-            report = store.delete_mailbox_with_report(email)
-            if report.get("deleted"):
-                deleted += 1
-                preserved_usages += int(report.get("preserved_usage_count") or 0)
-        if deleted > 0:
-            store.log_audit(
-                "mailbox",
-                "batch_delete",
-                {"deleted": deleted, "requested": len(emails), "preserved_usage_count": preserved_usages},
-            )
-        return {"deleted": deleted, "requested": len(emails), "preserved_usage_count": preserved_usages}
+
+        def _do_batch_delete() -> dict[str, Any]:
+            deleted = 0
+            preserved_usages = 0
+            for email in emails:
+                report = store.delete_mailbox_with_report(email)
+                if report.get("deleted"):
+                    deleted += 1
+                    preserved_usages += int(report.get("preserved_usage_count") or 0)
+            if deleted > 0:
+                store.log_audit(
+                    "mailbox",
+                    "batch_delete",
+                    {"deleted": deleted, "requested": len(emails), "preserved_usage_count": preserved_usages},
+                )
+            return {"deleted": deleted, "requested": len(emails), "preserved_usage_count": preserved_usages}
+
+        return await asyncio.to_thread(_do_batch_delete)
 
     @router.get("/api/mail/tags")
     async def mail_list_tags() -> dict[str, Any]:
-        return {"tags": store.list_mail_tags()}
+        return {"tags": await asyncio.to_thread(store.list_mail_tags)}
 
     @router.post("/api/mail/tags")
     async def mail_create_tag(payload: MailTagCreatePayload) -> dict[str, Any]:
         try:
-            return {"tag": store.create_mail_tag(payload.name, color=payload.color, sort_order=payload.sort_order)}
+            tag = await asyncio.to_thread(
+                store.create_mail_tag,
+                payload.name,
+                color=payload.color,
+                sort_order=payload.sort_order,
+            )
+            return {"tag": tag}
         except ValueError as exc:
             msg = str(exc)
             code = 409 if "已存在" in msg else 400
@@ -115,14 +127,14 @@ def build_mail_router(ctx: AppContext) -> APIRouter:
     @router.put("/api/mail/tags/{tag_id}")
     async def mail_update_tag(tag_id: str, payload: MailTagUpdatePayload) -> dict[str, Any]:
         try:
-            return {
-                "tag": store.update_mail_tag(
-                    tag_id,
-                    name=payload.name,
-                    color=payload.color,
-                    sort_order=payload.sort_order,
-                )
-            }
+            tag = await asyncio.to_thread(
+                store.update_mail_tag,
+                tag_id,
+                name=payload.name,
+                color=payload.color,
+                sort_order=payload.sort_order,
+            )
+            return {"tag": tag}
         except KeyError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
         except ValueError as exc:
@@ -133,7 +145,7 @@ def build_mail_router(ctx: AppContext) -> APIRouter:
     @router.delete("/api/mail/tags/{tag_id}")
     async def mail_delete_tag(tag_id: str) -> dict[str, Any]:
         try:
-            return store.delete_mail_tag(tag_id)
+            return await asyncio.to_thread(store.delete_mail_tag, tag_id)
         except KeyError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
         except ValueError as exc:
@@ -142,7 +154,8 @@ def build_mail_router(ctx: AppContext) -> APIRouter:
     @router.post("/api/mail/accounts/tags/batch")
     async def mail_batch_update_account_tags(payload: MailAccountTagsBatchPayload) -> dict[str, Any]:
         try:
-            return store.batch_update_mail_account_tags(
+            return await asyncio.to_thread(
+                store.batch_update_mail_account_tags,
                 emails=payload.emails,
                 add_tag_ids=payload.add_tag_ids,
                 remove_tag_ids=payload.remove_tag_ids,
@@ -155,7 +168,7 @@ def build_mail_router(ctx: AppContext) -> APIRouter:
     @router.put("/api/mail/accounts/{email:path}/tags")
     async def mail_set_account_tags(email: str, payload: MailAccountTagsSetPayload) -> dict[str, Any]:
         try:
-            tags = store.set_mail_account_tags(email, payload.tag_ids)
+            tags = await asyncio.to_thread(store.set_mail_account_tags, email, payload.tag_ids)
             return {"email": email.strip().lower(), "tags": tags}
         except KeyError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
@@ -173,7 +186,8 @@ def build_mail_router(ctx: AppContext) -> APIRouter:
         offset: int = 0,
     ) -> dict[str, Any]:
         try:
-            return store.list_mail_site_usages(
+            return await asyncio.to_thread(
+                store.list_mail_site_usages,
                 email=email,
                 site_key=site_key,
                 purpose=purpose,
@@ -188,13 +202,18 @@ def build_mail_router(ctx: AppContext) -> APIRouter:
     @router.get("/api/mail/accounts/{email:path}/site-usages")
     async def mail_get_account_site_usages(email: str, limit: int = 60, offset: int = 0) -> dict[str, Any]:
         addr = email.strip().lower()
-        listing = store.list_mail_site_usages(email=addr, limit=limit, offset=offset)
-        return {**listing, "email": addr, "counts": store.count_mail_site_usages(addr)}
+
+        def _do_load() -> dict[str, Any]:
+            listing = store.list_mail_site_usages(email=addr, limit=limit, offset=offset)
+            return {**listing, "email": addr, "counts": store.count_mail_site_usages(addr)}
+
+        return await asyncio.to_thread(_do_load)
 
     @router.post("/api/mail/site-usages/{usage_id}/report")
     async def mail_report_site_usage(usage_id: str, payload: MailSiteUsageReportPayload) -> dict[str, Any]:
         try:
-            return store.report_mail_site_usage(
+            return await asyncio.to_thread(
+                store.report_mail_site_usage,
                 usage_id=usage_id,
                 status=payload.status,
                 run_id=payload.run_id,
@@ -215,7 +234,7 @@ def build_mail_router(ctx: AppContext) -> APIRouter:
     @router.post("/api/mail/leases/{lease_id}/release")
     async def mail_release_temp_lease(lease_id: str) -> dict[str, Any]:
         try:
-            return store.release_mail_lease(lease_id)
+            return await asyncio.to_thread(store.release_mail_lease, lease_id)
         except KeyError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
         except ValueError as exc:
@@ -225,13 +244,16 @@ def build_mail_router(ctx: AppContext) -> APIRouter:
     async def mail_import_accounts(payload: MailImportPayload) -> dict[str, Any]:
         try:
             if payload.files is not None and len(payload.files) > 0:
-                return store.import_mailboxes_files(
-                    [{"filename": item.filename, "content": item.content} for item in payload.files],
+                files_data = [{"filename": item.filename, "content": item.content} for item in payload.files]
+                return await asyncio.to_thread(
+                    store.import_mailboxes_files,
+                    files_data,
                     default_kind=payload.default_kind,
                     icloud_master_email=payload.icloud_master_email,
                     allow_kind_overwrite=bool(payload.allow_kind_overwrite),
                 )
-            return store.import_mailboxes_bulk(
+            return await asyncio.to_thread(
+                store.import_mailboxes_bulk,
                 payload.raw_text,
                 default_kind=payload.default_kind,
                 icloud_master_email=payload.icloud_master_email,
@@ -257,12 +279,13 @@ def build_mail_router(ctx: AppContext) -> APIRouter:
 
     @router.get("/api/mail/domain/providers")
     async def mail_list_domain_providers() -> dict[str, Any]:
-        return {"providers": store.list_cf_temp_email_providers()}
+        return {"providers": await asyncio.to_thread(store.list_cf_temp_email_providers)}
 
     @router.post("/api/mail/domain/providers")
     async def mail_save_domain_provider(payload: DomainMailProviderPayload) -> dict[str, Any]:
         try:
-            provider = store.upsert_cf_temp_email_provider(
+            provider = await asyncio.to_thread(
+                store.upsert_cf_temp_email_provider,
                 provider_id=payload.id,
                 name=payload.name,
                 base_url=payload.base_url,
@@ -288,7 +311,7 @@ def build_mail_router(ctx: AppContext) -> APIRouter:
 
     @router.delete("/api/mail/domain/providers/{provider_id}")
     async def mail_delete_domain_provider(provider_id: str) -> dict[str, Any]:
-        return {"deleted": store.delete_cf_temp_email_provider(provider_id)}
+        return {"deleted": await asyncio.to_thread(store.delete_cf_temp_email_provider, provider_id)}
 
     @router.post("/api/mail/domain/providers/test")
     async def mail_test_domain_provider(payload: DomainMailProviderTestPayload) -> dict[str, Any]:
@@ -372,12 +395,13 @@ def build_mail_router(ctx: AppContext) -> APIRouter:
 
     @router.get("/api/mail/icloud/masters")
     async def mail_list_icloud_masters() -> dict[str, Any]:
-        return {"masters": store.list_icloud_masters()}
+        return {"masters": await asyncio.to_thread(store.list_icloud_masters)}
 
     @router.post("/api/mail/icloud/masters")
     async def mail_save_icloud_master(payload: ICloudMasterPayload) -> dict[str, Any]:
         try:
-            master = store.upsert_icloud_master(
+            master = await asyncio.to_thread(
+                store.upsert_icloud_master,
                 email=payload.email,
                 app_password=payload.app_password,
                 imap_host=payload.imap_host,
@@ -389,7 +413,7 @@ def build_mail_router(ctx: AppContext) -> APIRouter:
 
     @router.delete("/api/mail/icloud/masters/{email:path}")
     async def mail_delete_icloud_master(email: str) -> dict[str, Any]:
-        return {"deleted": store.delete_icloud_master(email)}
+        return {"deleted": await asyncio.to_thread(store.delete_icloud_master, email)}
 
     @router.get("/api/mail/icloud/prime/accounts")
     async def mail_icloud_prime_accounts() -> dict[str, Any]:

@@ -668,6 +668,12 @@ def _sqlite_copy_db(src_path: Path, dst_path: Path) -> None:
     try:
         src_conn.execute("PRAGMA busy_timeout=15000;")
         dst_conn.execute("PRAGMA busy_timeout=15000;")
+        try:
+            src_jm = str((src_conn.execute("PRAGMA journal_mode;").fetchone() or [""])[0]).strip().lower()
+            if src_jm == "wal":
+                src_conn.execute("PRAGMA wal_checkpoint(PASSIVE);")
+        except sqlite3.OperationalError:
+            pass
         src_conn.backup(dst_conn)
         dst_conn.execute("PRAGMA journal_mode=DELETE;")
     finally:
@@ -2667,6 +2673,11 @@ def import_encrypted_backup(
                 os.replace(str(secrets_tmp_path), str(store.secrets_path))
                 secrets_switched = True
                 os.chmod(store.secrets_path, 0o600)
+                if hasattr(store, "_configure_sqlite_journal"):
+                    try:
+                        store._journal_mode = store._configure_sqlite_journal(store.db_path)
+                    except Exception:
+                        pass
                 if hasattr(store, "reset_connections"):
                     store.reset_connections()
                 if ev_center is not None and hasattr(ev_center, "reset_connections"):
@@ -2682,6 +2693,8 @@ def import_encrypted_backup(
                 if db_switched:
                     try:
                         _atomic_replace_sqlite(snap_db_path, store.db_path, keep_src=True)
+                        if hasattr(store, "_configure_sqlite_journal"):
+                            store._journal_mode = store._configure_sqlite_journal(store.db_path)
                     except Exception as rb_db_exc:
                         rollback_errors.append(f"db: {rb_db_exc}")
                 if secrets_switched or not store.secrets_path.exists():

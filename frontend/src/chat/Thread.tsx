@@ -1,6 +1,7 @@
 import { tr } from "@/i18n";
 import { bilingual } from "@/i18n/locale";
 import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { useVirtualizer } from "@tanstack/react-virtual";
 import {
   AlertOctagon,
   AlertTriangle,
@@ -26,7 +27,12 @@ import { useTurnViews } from "./eventsView";
 import { loadOlderHistory } from "./runHistory";
 import { TurnCard } from "./TurnCard";
 
-const CHUNK = 30;
+export const THREAD_VIRTUALIZE_THRESHOLD = 40;
+const THREAD_TURN_GAP_PX = 20;
+
+export function shouldVirtualizeThread(itemCount: number, hasFindQuery = false): boolean {
+  return !hasFindQuery && itemCount > THREAD_VIRTUALIZE_THRESHOLD;
+}
 
 function stopReasonHeading(info: StopReasonInfo): string {
   switch (info.code) {
@@ -252,8 +258,10 @@ export const Thread = memo(function Thread({ runId, findOpen, children }: { runI
   const { turns } = useTurnViews(runId);
   const slice = useRunSlice(runId);
   const scroller = useRef<HTMLDivElement>(null);
+  const topBannersRef = useRef<HTMLDivElement>(null);
+  const virtualListRef = useRef<HTMLDivElement>(null);
   const [stick, setStick] = useState(true);
-  const [expanded, setExpanded] = useState(false);
+  const [scrollMargin, setScrollMargin] = useState(0);
   const setFindPane = useUi((state) => state.setFindPane);
   const [query, setQuery] = useState("");
   const [matchIndex, setMatchIndex] = useState(0);
@@ -286,32 +294,64 @@ export const Thread = memo(function Thread({ runId, findOpen, children }: { runI
     findLoadedRef.current = false;
     touchStartYRef.current = null;
     setStick(true);
-    setExpanded(false);
+    setScrollMargin(0);
   }, [runId]);
 
-  const showAllLoaded = expanded || findOpen;
-  const visible = showAllLoaded ? turns : turns.slice(-CHUNK);
-  const hidden = turns.length - visible.length;
+  const visible = turns;
+  const hasFindQuery = findOpen && query.trim().length > 0;
+  const virtualizeTurns = shouldVirtualizeThread(visible.length, hasFindQuery);
 
-  const expandLocalOlder = useCallback(() => {
-    if (hidden <= 0) return;
-    const el = scroller.current;
-    if (el) {
-      anchorRef.current = {
-        scrollHeight: el.scrollHeight,
-        scrollTop: el.scrollTop,
-        firstId: visible[0]?.id ?? "",
-      };
-    }
-    setStick(false);
-    setExpanded(true);
-  }, [hidden, visible]);
+  const turnVirtualizer = useVirtualizer({
+    count: virtualizeTurns ? visible.length : 0,
+    getScrollElement: () => scroller.current,
+    getItemKey: (index) => visible[index]?.id ?? index,
+    estimateSize: (index) => {
+      const turn = visible[index];
+      if (!turn) return 180;
+      return turn.role === "user" ? 96 : 180 + Math.min(240, turn.tools.length * 44);
+    },
+    overscan: 6,
+    gap: THREAD_TURN_GAP_PX,
+    scrollMargin,
+  });
+
+  const virtualTotalSize = virtualizeTurns ? turnVirtualizer.getTotalSize() : 0;
+
+  const hasTopBanners = Boolean(
+    hasMoreHistory ||
+      slice?.forkedFrom ||
+      slice?.compaction ||
+      (slice?.siteMemories && slice.siteMemories.length > 0),
+  );
+
+  useLayoutEffect(() => {
+    if (!virtualizeTurns) return;
+    const syncMargin = () => {
+      const scrollEl = scroller.current;
+      const listEl = virtualListRef.current;
+      if (!scrollEl || !listEl) return;
+      const next = Math.max(
+        0,
+        Math.round(listEl.getBoundingClientRect().top - scrollEl.getBoundingClientRect().top + scrollEl.scrollTop),
+      );
+      setScrollMargin((prev) => (prev === next ? prev : next));
+    };
+    syncMargin();
+    const bannerEl = topBannersRef.current;
+    if (!bannerEl || typeof ResizeObserver === "undefined") return;
+    const observer = new ResizeObserver(syncMargin);
+    observer.observe(bannerEl);
+    return () => observer.disconnect();
+  }, [
+    virtualizeTurns,
+    hasTopBanners,
+    hasMoreHistory,
+    Boolean(slice?.forkedFrom),
+    Boolean(slice?.compaction),
+    slice?.siteMemories?.length ?? 0,
+  ]);
 
   const triggerLoadOlder = useCallback(() => {
-    if (hidden > 0) {
-      expandLocalOlder();
-      return;
-    }
     if (!runId || !hasMoreHistory || loadingOlder) return;
     const el = scroller.current;
     if (el) {
@@ -321,14 +361,12 @@ export const Thread = memo(function Thread({ runId, findOpen, children }: { runI
         firstId: visible[0]?.id ?? "",
       };
     }
-    setExpanded(true);
     setStick(false);
     void loadOlderHistory(runId, { limitRounds: 2 });
-  }, [hidden, expandLocalOlder, runId, hasMoreHistory, loadingOlder, visible]);
+  }, [runId, hasMoreHistory, loadingOlder, visible]);
 
   useLayoutEffect(() => {
     if (findOpen) {
-      setExpanded(true);
       inputRef.current?.select();
     } else {
       setQuery("");
@@ -407,7 +445,8 @@ export const Thread = memo(function Thread({ runId, findOpen, children }: { runI
       initialSettledRef.current &&
       scrollingUp &&
       curTop <= 80 &&
-      (hidden > 0 || (hasMoreHistory && !loadingOlder))
+      hasMoreHistory &&
+      !loadingOlder
     ) {
       triggerLoadOlder();
     }
@@ -415,7 +454,7 @@ export const Thread = memo(function Thread({ runId, findOpen, children }: { runI
 
   const onWheel = (event: React.WheelEvent<HTMLDivElement>) => {
     const el = scroller.current;
-    if (!el || (hidden <= 0 && (!hasMoreHistory || loadingOlder))) return;
+    if (!el || !hasMoreHistory || loadingOlder) return;
     if (event.deltaY < -10 && el.scrollTop <= 4) {
       triggerLoadOlder();
     }
@@ -433,7 +472,7 @@ export const Thread = memo(function Thread({ runId, findOpen, children }: { runI
   const onTouchMove = (event: React.TouchEvent<HTMLDivElement>) => {
     const startY = touchStartYRef.current;
     const el = scroller.current;
-    if (startY === null || !el || (hidden <= 0 && (!hasMoreHistory || loadingOlder))) return;
+    if (startY === null || !el || !hasMoreHistory || loadingOlder) return;
     const curY = event.touches[0]?.clientY ?? startY;
     if (el.scrollTop <= 2 && curY - startY > 36) {
       touchStartYRef.current = null;
@@ -464,8 +503,18 @@ export const Thread = memo(function Thread({ runId, findOpen, children }: { runI
     if (anchor) {
       const currentFirstId = visible[0]?.id ?? "";
       if (currentFirstId && currentFirstId !== anchor.firstId) {
-        const delta = el.scrollHeight - anchor.scrollHeight;
-        el.scrollTop = Math.max(0, anchor.scrollTop + delta);
+        if (virtualizeTurns) {
+          const anchorIdx = visible.findIndex((item) => item.id === anchor.firstId);
+          if (anchorIdx >= 0) {
+            turnVirtualizer.scrollToIndex(anchorIdx, { align: "start" });
+          } else {
+            const delta = el.scrollHeight - anchor.scrollHeight;
+            el.scrollTop = Math.max(0, anchor.scrollTop + delta);
+          }
+        } else {
+          const delta = el.scrollHeight - anchor.scrollHeight;
+          el.scrollTop = Math.max(0, anchor.scrollTop + delta);
+        }
         lastScrollTopRef.current = el.scrollTop;
         // During multi-page `loadAll`, keep re-anchoring after each intermediate page until all pages finish.
         anchorRef.current = loadingOlder
@@ -480,6 +529,9 @@ export const Thread = memo(function Thread({ runId, findOpen, children }: { runI
     }
     if (!stick || findOpen) return;
     if (!initialSettledRef.current) {
+      if (virtualizeTurns && visible.length > 0) {
+        turnVirtualizer.scrollToIndex(visible.length - 1, { align: "end" });
+      }
       el.scrollTop = el.scrollHeight;
       lastScrollTopRef.current = el.scrollTop;
       if (turns.length > 0) initialSettledRef.current = true;
@@ -490,10 +542,13 @@ export const Thread = memo(function Thread({ runId, findOpen, children }: { runI
       stickScrollRafRef.current = null;
       const cur = scroller.current;
       if (!cur) return;
+      if (virtualizeTurns && visible.length > 0) {
+        turnVirtualizer.scrollToIndex(visible.length - 1, { align: "end" });
+      }
       cur.scrollTop = cur.scrollHeight;
       lastScrollTopRef.current = cur.scrollTop;
     });
-  }, [turns, visible, slice?.stopReason, stick, findOpen, loadingOlder]);
+  }, [turns, visible, slice?.stopReason, stick, findOpen, loadingOlder, virtualizeTurns, virtualTotalSize, turnVirtualizer]);
 
   useEffect(() => () => {
     if (stickScrollRafRef.current !== null) {
@@ -565,68 +620,109 @@ export const Thread = memo(function Thread({ runId, findOpen, children }: { runI
           aria-live="polite"
         >
           <div className="mx-auto flex max-w-[780px] flex-col gap-5 px-3 sm:px-5">
-            {hidden === 0 && hasMoreHistory && (
-              <button
-                type="button"
-                data-load-older-history
-                disabled={loadingOlder}
-                onClick={triggerLoadOlder}
-                className="inline-flex items-center gap-1.5 self-center rounded-full border border-line bg-panel2/80 px-3 py-1 text-[11px] text-tx2 transition-colors hover:border-accent/40 hover:bg-panel hover:text-tx disabled:opacity-65"
-              >
-                {loadingOlder ? (
-                  <>
-                    <Loader2 size={12} className="animate-spin text-accent" aria-hidden="true" />
-                    <span>{tr("正在加载更早会话…")}</span>
-                  </>
-                ) : (
-                  <>
-                    <ArrowUp size={12} strokeWidth={1.8} className="text-tx3" aria-hidden="true" />
-                    <span>{tr("上拉或点击加载更早的 {0} 轮历史会话", remainingRounds)}</span>
-                  </>
+            {hasTopBanners && (
+              <div ref={topBannersRef} className="flex flex-col gap-5">
+                {hasMoreHistory && (
+                  <button
+                    type="button"
+                    data-load-older-history
+                    disabled={loadingOlder}
+                    onClick={triggerLoadOlder}
+                    className="inline-flex items-center gap-1.5 self-center rounded-full border border-line bg-panel2/80 px-3 py-1 text-[11px] text-tx2 transition-colors hover:border-accent/40 hover:bg-panel hover:text-tx disabled:opacity-65"
+                  >
+                    {loadingOlder ? (
+                      <>
+                        <Loader2 size={12} className="animate-spin text-accent" aria-hidden="true" />
+                        <span>{tr("正在加载更早会话…")}</span>
+                      </>
+                    ) : (
+                      <>
+                        <ArrowUp size={12} strokeWidth={1.8} className="text-tx3" aria-hidden="true" />
+                        <span>{tr("上拉或点击加载更早的 {0} 轮历史会话", remainingRounds)}</span>
+                      </>
+                    )}
+                  </button>
                 )}
-              </button>
+                {slice?.forkedFrom && <ForkOriginBanner runId={runId} info={slice.forkedFrom} />}
+                {slice?.compaction && <ContextCompactionBanner info={slice.compaction} />}
+                {slice?.siteMemories && slice.siteMemories.length > 0 && (
+                  <SiteMemoryBanner docs={slice.siteMemories} />
+                )}
+              </div>
             )}
-            {hidden > 0 && (
-              <button
-                type="button"
-                onClick={expandLocalOlder}
-                className="self-center rounded-md border border-line px-2.5 py-1 text-[10.5px] text-tx3 hover:text-tx2"
+            {virtualizeTurns ? (
+              <div
+                ref={virtualListRef}
+                data-thread-virtualized="true"
+                style={{ height: `${virtualTotalSize}px`, position: "relative", width: "100%" }}
               >
-                {tr("显示更早的 {0} 轮", hidden)}
-              </button>
+                {turnVirtualizer.getVirtualItems().map((vRow) => {
+                  const idx = vRow.index;
+                  const turn = visible[idx];
+                  if (!turn) return null;
+                  const isLatestAsst = turn.role === "assistant" && turn.id === lastAssistantId;
+                  const turnRound = roundByTurnId.get(turn.id) ?? 0;
+                  const canForkTurn =
+                    turn.role === "assistant" &&
+                    turnRound > 0 &&
+                    !(runIsOpen && turnRound >= totalRounds);
+                  return (
+                    <div
+                      key={turn.id}
+                      data-index={idx}
+                      ref={turnVirtualizer.measureElement}
+                      style={{
+                        position: "absolute",
+                        top: 0,
+                        left: 0,
+                        width: "100%",
+                        transform: `translateY(${vRow.start - turnVirtualizer.options.scrollMargin}px)`,
+                      }}
+                      className="min-w-0"
+                    >
+                      <TurnCard
+                        turn={turn}
+                        runId={runId}
+                        activity={turn === turns.at(-1) && slice?.status === "running" ? slice.activity : undefined}
+                        waiting={turn === turns.at(-1) && slice?.status === "waiting_for_human"}
+                        isLatestAssistant={isLatestAsst}
+                        allRunTools={isLatestAsst ? allRunTools : undefined}
+                        roundIndex={turnRound}
+                        canFork={canForkTurn}
+                      />
+                    </div>
+                  );
+                })}
+              </div>
+            ) : (
+              visible.map((turn, idx) => {
+                const isLastTurn = idx === visible.length - 1;
+                const isLatestAsst = turn.role === "assistant" && turn.id === lastAssistantId;
+                const deferPaint = !findOpen && !isLastTurn && !isLatestAsst;
+                const turnRound = roundByTurnId.get(turn.id) ?? 0;
+                const canForkTurn =
+                  turn.role === "assistant" &&
+                  turnRound > 0 &&
+                  !(runIsOpen && turnRound >= totalRounds);
+                return (
+                  <div
+                    key={turn.id}
+                    className={deferPaint ? "min-w-0 [content-visibility:auto] [contain-intrinsic-size:auto_180px]" : "min-w-0"}
+                  >
+                    <TurnCard
+                      turn={turn}
+                      runId={runId}
+                      activity={turn === turns.at(-1) && slice?.status === "running" ? slice.activity : undefined}
+                      waiting={turn === turns.at(-1) && slice?.status === "waiting_for_human"}
+                      isLatestAssistant={isLatestAsst}
+                      allRunTools={isLatestAsst ? allRunTools : undefined}
+                      roundIndex={turnRound}
+                      canFork={canForkTurn}
+                    />
+                  </div>
+                );
+              })
             )}
-            {slice?.forkedFrom && <ForkOriginBanner runId={runId} info={slice.forkedFrom} />}
-            {slice?.compaction && <ContextCompactionBanner info={slice.compaction} />}
-            {slice?.siteMemories && slice.siteMemories.length > 0 && (
-              <SiteMemoryBanner docs={slice.siteMemories} />
-            )}
-            {visible.map((turn, idx) => {
-              const isLastTurn = idx === visible.length - 1;
-              const isLatestAsst = turn.role === "assistant" && turn.id === lastAssistantId;
-              const deferPaint = !findOpen && !isLastTurn && !isLatestAsst;
-              const turnRound = roundByTurnId.get(turn.id) ?? 0;
-              const canForkTurn =
-                turn.role === "assistant" &&
-                turnRound > 0 &&
-                !(runIsOpen && turnRound >= totalRounds);
-              return (
-                <div
-                  key={turn.id}
-                  className={deferPaint ? "min-w-0 [content-visibility:auto] [contain-intrinsic-size:auto_180px]" : "min-w-0"}
-                >
-                  <TurnCard
-                    turn={turn}
-                    runId={runId}
-                    activity={turn === turns.at(-1) && slice?.status === "running" ? slice.activity : undefined}
-                    waiting={turn === turns.at(-1) && slice?.status === "waiting_for_human"}
-                    isLatestAssistant={isLatestAsst}
-                    allRunTools={isLatestAsst ? allRunTools : undefined}
-                    roundIndex={turnRound}
-                    canFork={canForkTurn}
-                  />
-                </div>
-              );
-            })}
             {slice?.stopReason &&
               (slice.status === "stopped" ||
                 slice.status === "error" ||
@@ -651,8 +747,14 @@ export const Thread = memo(function Thread({ runId, findOpen, children }: { runI
           type="button"
           onClick={() => {
             setStick(true);
+            if (virtualizeTurns && visible.length > 0) {
+              turnVirtualizer.scrollToIndex(visible.length - 1, { align: "end" });
+            }
             const el = scroller.current;
-            if (el) el.scrollTop = el.scrollHeight;
+            if (el) {
+              el.scrollTop = el.scrollHeight;
+              lastScrollTopRef.current = el.scrollTop;
+            }
           }}
           className="absolute bottom-2.5 right-3 z-[8] flex items-center gap-1 whitespace-nowrap rounded-full border border-line-strong bg-[var(--jh-popover)] px-2.5 py-1 text-[10.5px] text-tx2 shadow-[var(--shadow-overlay)] sm:bottom-2 sm:left-1/2 sm:right-auto sm:-translate-x-1/2"
         >

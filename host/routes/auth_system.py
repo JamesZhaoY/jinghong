@@ -237,6 +237,7 @@ def build_auth_system_router(ctx: AppContext) -> APIRouter:
                 "chrome_update_available": bool(chrome_st.get("update_available")),
                 "default_browser_engine": str(local_st["settings"].get("default_browser_engine") or "firefox"),
                 "default_chrome_os": str(local_st["settings"].get("default_chrome_os") or "windows"),
+                "humanize_default": str(local_st["settings"].get("humanize_default") or "balanced"),
                 "rea_installed": bool(rea_st.get("installed")),
                 "rea_update_available": bool(rea_st.get("update_available")),
                 "ready_count": (
@@ -334,6 +335,32 @@ def build_auth_system_router(ctx: AppContext) -> APIRouter:
             "items": items,
             "total": int((res or {}).get("total") or len(items)),
         }
+
+    @router.post("/api/system/db/compact")
+    async def system_db_compact(include_mail_vault: bool = True) -> dict[str, Any]:
+        def _compact() -> dict[str, Any]:
+            res = store.compact_database(include_mail_vault=include_mail_vault)
+            store.log_audit(
+                "system",
+                "db_compact",
+                {
+                    "include_mail_vault": bool(include_mail_vault),
+                    "before_size_bytes": int(res.get("before_size_bytes") or 0),
+                    "after_size_bytes": int(res.get("after_size_bytes") or 0),
+                    "reclaimed_bytes": int(res.get("reclaimed_bytes") or 0),
+                    "before_freelist_pages": int(res.get("before_freelist_pages") or 0),
+                    "after_freelist_pages": int(res.get("after_freelist_pages") or 0),
+                    "duration_ms": float(res.get("duration_ms") or 0.0),
+                },
+            )
+            return res
+
+        try:
+            return await asyncio.to_thread(_compact)
+        except TimeoutError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        except Exception as exc:
+            raise HTTPException(status_code=500, detail=f"数据库压缩失败：{exc}") from exc
 
     @router.get("/api/system/diagnostics/summary")
     async def system_diagnostics_summary(days: int = 7) -> dict[str, Any]:
@@ -460,7 +487,13 @@ def build_auth_system_router(ctx: AppContext) -> APIRouter:
 
     @router.get("/api/site-health")
     async def site_health_list(site: str = "", kind: str = "", limit: int = 100) -> dict[str, Any]:
-        return {"stats": store.list_site_resource_stats(site=site, kind=kind, limit=limit)}
+        stats = await asyncio.to_thread(
+            store.list_site_resource_stats,
+            site=site,
+            kind=kind,
+            limit=limit,
+        )
+        return {"stats": stats}
 
     @router.get("/remote-action/{token}")
     async def remote_action_page(token: str) -> Response:

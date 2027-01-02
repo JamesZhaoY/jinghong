@@ -863,6 +863,23 @@ export function applyLiveEvent(
       if (limits && typeof limits === "object") {
         usage.budget_limits = limits;
       }
+      const bd = ev.context_breakdown ?? ev.totals?.context_breakdown;
+      if (bd && typeof bd === "object") {
+        const sys = Math.max(0, Number(bd.system_tokens ?? 0) || 0);
+        const sk = Math.max(0, Number(bd.skills_tokens ?? 0) || 0);
+        const hist = Math.max(0, Number(bd.history_tokens ?? 0) || 0);
+        const tools = Math.max(0, Number(bd.tools_tokens ?? 0) || 0);
+        const tot = Math.max(sys + sk + hist + tools, Number(bd.total_tokens ?? 0) || 0);
+        if (tot > 0) {
+          usage.context_breakdown = {
+            system_tokens: sys,
+            skills_tokens: sk,
+            history_tokens: hist,
+            tools_tokens: tools,
+            total_tokens: tot,
+          };
+        }
+      }
       break;
     }
     case "task_checkpoint": {

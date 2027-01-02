@@ -102,6 +102,14 @@ export interface HistoryWindow {
   toolSummary?: RunToolSummary;
 }
 
+export interface ContextBreakdown {
+  system_tokens: number;
+  skills_tokens: number;
+  history_tokens: number;
+  tools_tokens: number;
+  total_tokens: number;
+}
+
 export interface RunUsageState {
   prompt_tokens: number;
   completion_tokens: number;
@@ -112,6 +120,7 @@ export interface RunUsageState {
   context_window_estimated: boolean;
   estimated_cost_usd: number | null;
   budget_limits?: BudgetLimits;
+  context_breakdown?: ContextBreakdown;
   forked_from?: ForkedFromInfo;
 }
 

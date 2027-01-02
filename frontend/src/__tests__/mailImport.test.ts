@@ -125,10 +125,13 @@ describe("Mail import file clear & async read guards (R3 P2-01, P2-02)", () => {
     ).toBe(false);
   });
 
-  it("guards MailView async reads with importReadSeqRef and disables drop/clear/input while importing", () => {
+  it("guards MailImportDialog async reads with importReadSeqRef and disables drop/clear/input while importing", () => {
+    const dialogPath = path.resolve(__dirname, "..", "mail/MailImportDialog.tsx");
     const viewPath = path.resolve(__dirname, "..", "mail/MailView.tsx");
-    const src = fs.readFileSync(viewPath, "utf8");
+    const src = fs.readFileSync(dialogPath, "utf8");
+    const viewSrc = fs.readFileSync(viewPath, "utf8");
 
+    expect(viewSrc).toContain("<MailImportDialog");
     expect(src).toContain("importReadSeqRef");
     expect(src).toContain("const seq = ++importReadSeqRef.current");
     expect(src).toContain("if (seq !== importReadSeqRef.current) return;");
@@ -212,9 +215,9 @@ describe("Mail import format inspection & multi-file separation (R3 P2-03)", () 
     expect(editedReq.rawText).toBe(editedText.trim());
   });
 
-  it("aligns MailView file input accept list with supported formats (.txt/.json/.csv/.tsv)", () => {
-    const viewPath = path.resolve(__dirname, "..", "mail/MailView.tsx");
-    const src = fs.readFileSync(viewPath, "utf8");
+  it("aligns MailImportDialog file input accept list with supported formats (.txt/.json/.csv/.tsv)", () => {
+    const dialogPath = path.resolve(__dirname, "..", "mail/MailImportDialog.tsx");
+    const src = fs.readFileSync(dialogPath, "utf8");
 
     expect(src).toContain('accept=".txt,.json,.csv,.tsv,text/plain,application/json,text/csv,text/tab-separated-values"');
     expect(src).not.toContain(".log");
@@ -258,8 +261,8 @@ describe("Mail import partial failure feedback retention (R4 P2-03)", () => {
     expect(formatInvalidLineList([2, 5, 9])).toBe("2, 5, 9");
     expect(formatInvalidLineList([1, 2, 3, 4, 5], 3)).toBe("1, 2, 3 … (+2)");
 
-    const viewPath = path.resolve(__dirname, "..", "mail/MailView.tsx");
-    const src = fs.readFileSync(viewPath, "utf8");
+    const dialogPath = path.resolve(__dirname, "..", "mail/MailImportDialog.tsx");
+    const src = fs.readFileSync(dialogPath, "utf8");
     expect(src).toContain("hasPartialImportFailure(res)");
     expect(src).toContain("formatInvalidLineList(fr.invalid_lines)");
   });

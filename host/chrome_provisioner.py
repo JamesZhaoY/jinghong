@@ -20,9 +20,11 @@ import shutil
 import stat
 import subprocess
 import tarfile
+import threading
 import time
 import urllib.parse
 import uuid
+import weakref
 from pathlib import Path
 from typing import Any
 
@@ -395,6 +397,225 @@ def _is_newer_patch(candidate: str, current: str) -> bool:
         return bool(candidate and current and candidate != current)
 
 
+_LIVE_CHROME_PROVISIONERS_LOCK = threading.Lock()
+_LIVE_CHROME_PROVISIONERS: weakref.WeakSet[ChromeProvisioner] = weakref.WeakSet()
+
+
+def get_live_chrome_provisioners(data_dir: Path) -> list[ChromeProvisioner]:
+    target = data_dir.resolve()
+    with _LIVE_CHROME_PROVISIONERS_LOCK:
+        return [p for p in list(_LIVE_CHROME_PROVISIONERS) if p.data_dir == target]
+
+
+def _is_unsafe_version_name(name: str) -> bool:
+    if not name or name in (".", "..", "_downloads"):
+        return True
+    if name.startswith(".") or "/" in name or "\\" in name or "\x00" in name:
+        return True
+    return False
+
+
+def _safe_dir_size_bytes(path: Path) -> int:
+    total = 0
+    if path.is_symlink() or not path.is_dir():
+        return 0
+    for root_str, _, files in os.walk(path, followlinks=False):
+        for fn in files:
+            fp = os.path.join(root_str, fn)
+            try:
+                st = os.lstat(fp)
+                if stat.S_ISREG(st.st_mode):
+                    total += st.st_size
+            except OSError:
+                pass
+    return total
+
+
+def _format_reclaimed_bytes(num_bytes: int) -> str:
+    n = max(0, int(num_bytes or 0))
+    if n >= 1024 * 1024:
+        return f"{n / (1024 * 1024):.1f} MB"
+    if n >= 1024:
+        return f"{n / 1024:.1f} KB"
+    return f"{n} B"
+
+
+def _resolve_chrome_active_dir_name_sync(cache_root: Path) -> str | None:
+    """Resolve the active version directory name under `<cache_root>/chrome` from `active.json`.
+
+    Fails closed (returns `None`) if `active.json` is missing/corrupt, traverses symlinks,
+    escapes `<cache_root>/chrome`, or points to a missing binary.
+    """
+    if not cache_root.exists() or cache_root.is_symlink() or not cache_root.is_dir():
+        return None
+    cache_resolved = cache_root.resolve()
+    chrome_dir = cache_root / "chrome"
+    if not chrome_dir.exists() or chrome_dir.is_symlink() or not chrome_dir.is_dir():
+        return None
+    chrome_resolved = chrome_dir.resolve()
+    if chrome_resolved != cache_resolved / "chrome":
+        return None
+
+    active_file = cache_root / "active.json"
+    if not active_file.exists() or active_file.is_symlink() or not active_file.is_file():
+        return None
+    try:
+        data = json.loads(active_file.read_text(encoding="utf-8"))
+    except Exception:
+        return None
+    if not isinstance(data, dict):
+        return None
+    binary_rel = str(data.get("binary_rel") or "").strip()
+    if not binary_rel or binary_rel.startswith("/") or "\\" in binary_rel or "\x00" in binary_rel:
+        return None
+    rel_parts = Path(binary_rel).parts
+    if len(rel_parts) < 2 or ".." in rel_parts or rel_parts[0] != "chrome":
+        return None
+    active_name = rel_parts[1]
+    if _is_unsafe_version_name(active_name):
+        return None
+
+    active_dir = chrome_dir / active_name
+    if not active_dir.exists() or active_dir.is_symlink() or not active_dir.is_dir():
+        return None
+    active_dir_resolved = active_dir.resolve()
+    if active_dir_resolved != chrome_resolved / active_name:
+        return None
+
+    try:
+        binary_path = (cache_root / binary_rel).resolve(strict=True)
+    except OSError:
+        return None
+    if not str(binary_path).startswith(str(active_dir_resolved) + os.sep) or not binary_path.is_file():
+        return None
+    return active_name
+
+
+def scan_chrome_stale_versions_sync(cache_root: Path) -> list[dict[str, Any]]:
+    """Read-only scan for inactive Chrome version directories under `<cache_root>/chrome`."""
+    active_name = _resolve_chrome_active_dir_name_sync(cache_root)
+    if active_name is None:
+        return []
+    chrome_dir = cache_root / "chrome"
+    chrome_resolved = chrome_dir.resolve()
+    stale: list[dict[str, Any]] = []
+    try:
+        children = sorted(chrome_dir.iterdir(), key=lambda p: p.name)
+    except OSError:
+        return []
+    for child in children:
+        name = child.name
+        if name == active_name or _is_unsafe_version_name(name):
+            continue
+        if child.is_symlink() or not child.is_dir():
+            continue
+        try:
+            resolved = child.resolve()
+            if resolved.parent != chrome_resolved:
+                continue
+            mtime = float(child.lstat().st_mtime)
+        except OSError:
+            continue
+        stale.append(
+            {
+                "runtime": "chrome",
+                "name": name,
+                "path": str(resolved),
+                "size_bytes": _safe_dir_size_bytes(child),
+                "mtime": mtime,
+            }
+        )
+    return stale
+
+
+def prune_chrome_stale_versions_sync(
+    cache_root: Path,
+    *,
+    keep_names: set[str] | None = None,
+    target_names: list[str] | None = None,
+) -> dict[str, Any]:
+    """Safely remove verified inactive Chrome version directories under `<cache_root>/chrome`."""
+    removed: list[str] = []
+    reclaimed_bytes = 0
+    skipped: list[str] = []
+    errors: list[str] = []
+
+    keep_set = {str(x).strip() for x in (keep_names or set()) if str(x).strip()}
+    candidates = scan_chrome_stale_versions_sync(cache_root)
+    cand_by_name = {item["name"]: item for item in candidates}
+
+    plan: list[dict[str, Any]] = []
+    if target_names is not None:
+        seen: set[str] = set()
+        for raw_name in target_names:
+            name = str(raw_name or "").strip()
+            if not name or name in seen:
+                continue
+            seen.add(name)
+            if _is_unsafe_version_name(name) or name in keep_set or name not in cand_by_name:
+                skipped.append(name)
+                continue
+            plan.append(cand_by_name[name])
+    else:
+        for cand in candidates:
+            if cand["name"] in keep_set:
+                skipped.append(cand["name"])
+                continue
+            plan.append(cand)
+
+    if not plan:
+        return {
+            "removed": removed,
+            "reclaimed_bytes": reclaimed_bytes,
+            "skipped": skipped,
+            "errors": errors,
+        }
+
+    chrome_dir = cache_root / "chrome"
+    chrome_resolved = chrome_dir.resolve() if chrome_dir.is_dir() and not chrome_dir.is_symlink() else None
+    for cand in plan:
+        name = cand["name"]
+        # Re-check active pointer immediately before deleting so a concurrent switch is never removed.
+        fresh_active = _resolve_chrome_active_dir_name_sync(cache_root)
+        if fresh_active is None or name == fresh_active or chrome_resolved is None:
+            skipped.append(name)
+            continue
+        if chrome_dir.is_symlink() or not chrome_dir.is_dir() or chrome_dir.resolve() != chrome_resolved:
+            skipped.append(name)
+            continue
+        cand_path = chrome_dir / name
+        if not cand_path.exists() and not cand_path.is_symlink():
+            skipped.append(name)
+            continue
+        if cand_path.is_symlink() or not cand_path.is_dir():
+            skipped.append(name)
+            continue
+        try:
+            if cand_path.resolve().parent != chrome_resolved:
+                skipped.append(name)
+                continue
+        except OSError:
+            skipped.append(name)
+            continue
+        sz = _safe_dir_size_bytes(cand_path)
+        try:
+            shutil.rmtree(cand_path)
+        except FileNotFoundError:
+            skipped.append(name)
+        except OSError as exc:
+            errors.append(f"{name}: {exc}")
+        else:
+            removed.append(name)
+            reclaimed_bytes += sz
+
+    return {
+        "removed": removed,
+        "reclaimed_bytes": reclaimed_bytes,
+        "skipped": skipped,
+        "errors": errors,
+    }
+
+
 class ChromeProvisioner:
     """Downloads and verifies official Google Chrome Stable for Chrome + Patchright."""
 
@@ -418,6 +639,43 @@ class ChromeProvisioner:
         self._last_known_installed = bool(init_info["installed"])
         self._last_known_version = str(init_info["version"] or "") if init_info["installed"] else ""
         self._task: asyncio.Task[None] | None = None
+        self._prune_lock = threading.Lock()
+        with _LIVE_CHROME_PROVISIONERS_LOCK:
+            _LIVE_CHROME_PROVISIONERS.add(self)
+
+    def is_installing(self) -> bool:
+        return bool(self._task and not self._task.done())
+
+    def scan_stale_versions(self) -> list[dict[str, Any]]:
+        """Read-only list of inactive Chrome version directories under `chrome/`."""
+        return scan_chrome_stale_versions_sync(self.cache_root)
+
+    def prune_stale_versions(
+        self,
+        *,
+        keep_names: set[str] | None = None,
+        target_names: list[str] | None = None,
+        _allow_while_installing: bool = False,
+    ) -> dict[str, Any]:
+        """Safely remove verified inactive Chrome version directories."""
+        if not _allow_while_installing and self.is_installing():
+            skipped = (
+                [str(x).strip() for x in target_names if str(x).strip()]
+                if target_names is not None
+                else [item["name"] for item in self.scan_stale_versions()]
+            )
+            return {
+                "removed": [],
+                "reclaimed_bytes": 0,
+                "skipped": skipped,
+                "errors": [],
+            }
+        with self._prune_lock:
+            return prune_chrome_stale_versions_sync(
+                self.cache_root,
+                keep_names=keep_names,
+                target_names=target_names,
+            )
 
     def _active_json_path(self) -> Path:
         return self.cache_root / "active.json"
@@ -884,6 +1142,8 @@ class ChromeProvisioner:
             self._say(f"[chrome] 启动自检：{detail}")
             if not launch_ok:
                 self.check_error = detail
+            else:
+                await self._auto_prune_stale_versions_async(allow_while_installing=True)
         except Exception as exc:
             self.phase = "error"
             self.progress = 0
@@ -939,6 +1199,28 @@ class ChromeProvisioner:
             except Exception:
                 pass
 
+    async def _auto_prune_stale_versions_async(self, *, allow_while_installing: bool = False) -> None:
+        try:
+            active_name = await asyncio.to_thread(_resolve_chrome_active_dir_name_sync, self.cache_root)
+            if not active_name:
+                return
+            prune_res = await asyncio.to_thread(
+                self.prune_stale_versions,
+                keep_names={active_name},
+                _allow_while_installing=allow_while_installing,
+            )
+            removed = prune_res.get("removed") or []
+            if removed:
+                reclaimed = int(prune_res.get("reclaimed_bytes") or 0)
+                self._say(
+                    f"[chrome] 已自动清理 {len(removed)} 个旧版本缓存，"
+                    f"释放 {_format_reclaimed_bytes(reclaimed)}"
+                )
+            if prune_res.get("errors"):
+                self._say(f"[chrome] 自动清理旧版本缓存遇到非致命错误：{prune_res['errors'][0]}")
+        except Exception as exc:
+            self._say(f"[chrome] 自动清理旧版本缓存跳过：{exc}")
+
     async def repair_async(self) -> dict[str, Any]:
         if self._task and not self._task.done():
             return await self.status_async()
@@ -958,6 +1240,8 @@ class ChromeProvisioner:
         if ok:
             launch_ok, launch_detail = await self._probe_launch(version=version)
             self._say(f"[chrome] 启动探测：{launch_detail}")
+            if launch_ok:
+                await self._auto_prune_stale_versions_async(allow_while_installing=False)
         st = await self.status_async()
         st["ok"] = ok
         st["repair_message"] = msg

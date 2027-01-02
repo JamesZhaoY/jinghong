@@ -50,7 +50,7 @@ def build_providers_proxies_router(ctx: AppContext) -> APIRouter:
     # --- Custom AI Providers ---
     @router.get("/api/providers")
     async def list_providers() -> dict[str, Any]:
-        items = store.list_providers(include_key_list=True)
+        items = await asyncio.to_thread(store.list_providers, include_key_list=True)
         for item in items:
             keys = item.pop("_keys_internal", [])
             _attach_live_key_state(item, keys)
@@ -58,7 +58,7 @@ def build_providers_proxies_router(ctx: AppContext) -> APIRouter:
 
     @router.post("/api/providers")
     async def save_provider(payload: ProviderPayload) -> dict[str, Any]:
-        try:
+        def _do_save() -> tuple[dict[str, Any], list[str] | None]:
             item = store.upsert_provider(
                 provider_id=payload.id,
                 name=payload.name,
@@ -86,15 +86,24 @@ def build_providers_proxies_router(ctx: AppContext) -> APIRouter:
                 reasoning_effort=payload.reasoning_effort,
                 reasoning_efforts=payload.reasoning_efforts,
             )
+            raw_keys: list[str] | None = None
+            try:
+                _, raw_keys = store.list_provider_keys(str(item.get("id") or ""))
+            except Exception:
+                raw_keys = None
+            return item, raw_keys
+
+        try:
+            item, raw_keys = await asyncio.to_thread(_do_save)
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
         if parse_api_keys([*(payload.api_keys or []), payload.api_key]):
             llm_gw.key_pool.clear_provider(str(item.get("id") or ""))
-        try:
-            _, raw_keys = store.list_provider_keys(str(item.get("id") or ""))
-            _attach_live_key_state(item, raw_keys)
-        except Exception:
-            pass
+        if raw_keys is not None:
+            try:
+                _attach_live_key_state(item, raw_keys)
+            except Exception:
+                pass
         return {"provider": item}
 
     @router.post("/api/providers/fetch-models")
@@ -107,7 +116,7 @@ def build_providers_proxies_router(ctx: AppContext) -> APIRouter:
         effective_proxy = (payload.proxy_url or "").strip()
         effective_headers = dict(payload.extra_headers or {})
         if not using_draft and payload.id:
-            saved = store.get_provider(payload.id, include_secret=True)
+            saved = await asyncio.to_thread(store.get_provider, payload.id, include_secret=True)
             if saved:
                 req_base = (payload.base_url or "").strip().rstrip("/")
                 saved_base = str(saved.get("base_url") or "").strip().rstrip("/")
@@ -150,7 +159,7 @@ def build_providers_proxies_router(ctx: AppContext) -> APIRouter:
     async def test_provider(provider_id: str, payload: ProviderTestPayload | None = None) -> dict[str, Any]:
         req_model = str(payload.model or "").strip() if payload else ""
         ref = f"{provider_id}{PROVIDER_MODEL_SEP}{req_model}" if req_model else provider_id
-        prov = store.get_provider(ref, include_secret=True)
+        prov = await asyncio.to_thread(store.get_provider, ref, include_secret=True)
         if not prov:
             raise HTTPException(status_code=404, detail="Provider not found")
         try:
@@ -163,24 +172,40 @@ def build_providers_proxies_router(ctx: AppContext) -> APIRouter:
             )
             raise HTTPException(status_code=502, detail=safe_detail) from exc
         # Best-effort auto-backfill of `context_window` from upstream `/models` when currently 0 (auto)
+        backfill_ctx = 0
+        target_mid = str(prov.get("model") or "").strip()
         if not is_judge_only_protocol(prov.get("protocol")) and int(prov.get("context_window") or 0) <= 0:
             try:
                 catalog = await llm_gw.fetch_models(prov, timeout=8.0, mutate_pool=False)
-                target_mid = str(prov.get("model") or "").strip()
                 matched_m = next((m for m in catalog if m.get("id") == target_mid), None)
                 if matched_m and int(matched_m.get("context_window") or 0) >= 1024:
+                    backfill_ctx = int(matched_m["context_window"])
+            except Exception:
+                pass
+
+        def _do_post_test() -> tuple[dict[str, Any] | None, list[str] | None]:
+            if backfill_ctx >= 1024:
+                try:
                     store.update_provider_context_window(
                         str(prov["id"]),
-                        int(matched_m["context_window"]),
+                        backfill_ctx,
                         model=target_mid,
                         only_if_unset=True,
                     )
-            except Exception:
-                pass
-        updated_prov = store.get_provider(str(prov["id"]), include_secret=False)
-        if updated_prov:
+                except Exception:
+                    pass
+            updated = store.get_provider(str(prov["id"]), include_secret=False)
+            raw_keys: list[str] | None = None
+            if updated:
+                try:
+                    _, raw_keys = store.list_provider_keys(str(prov["id"]))
+                except Exception:
+                    raw_keys = None
+            return updated, raw_keys
+
+        updated_prov, raw_keys = await asyncio.to_thread(_do_post_test)
+        if updated_prov and raw_keys is not None:
             try:
-                _, raw_keys = store.list_provider_keys(str(prov["id"]))
                 _attach_live_key_state(updated_prov, raw_keys)
             except Exception:
                 pass
@@ -189,7 +214,11 @@ def build_providers_proxies_router(ctx: AppContext) -> APIRouter:
     @router.post("/api/providers/{provider_id}/default")
     async def set_default_provider(provider_id: str, payload: ProviderDefaultPayload | None = None) -> dict[str, Any]:
         try:
-            ok = store.set_default_provider(provider_id, model=(payload.model if payload else ""))
+            ok = await asyncio.to_thread(
+                store.set_default_provider,
+                provider_id,
+                model=(payload.model if payload else ""),
+            )
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
         if not ok:
@@ -198,11 +227,15 @@ def build_providers_proxies_router(ctx: AppContext) -> APIRouter:
 
     @router.get("/api/providers/{provider_id}/keys")
     async def list_provider_keys(provider_id: str) -> dict[str, Any]:
+        def _do_list() -> tuple[list[str], dict[str, Any]]:
+            _, raw_keys = store.list_provider_keys(provider_id)
+            prov = store.get_provider(provider_id, include_secret=False) or {}
+            return raw_keys, prov
+
         try:
-            items, raw_keys = store.list_provider_keys(provider_id)
+            raw_keys, prov = await asyncio.to_thread(_do_list)
         except KeyError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
-        prov = store.get_provider(provider_id, include_secret=False) or {}
         kmeta = prov.get("key_meta") if isinstance(prov.get("key_meta"), dict) else {}
         statuses = llm_gw.key_pool.key_statuses(str(prov.get("id") or provider_id), raw_keys)
         enriched = build_provider_key_items(raw_keys, kmeta, pool_statuses=statuses)
@@ -214,19 +247,28 @@ def build_providers_proxies_router(ctx: AppContext) -> APIRouter:
 
     @router.post("/api/providers/{provider_id}/keys")
     async def add_provider_keys(provider_id: str, payload: ProviderKeysAddPayload) -> dict[str, Any]:
-        try:
+        entries_data = [k.model_dump() for k in payload.keys]
+
+        def _do_add() -> tuple[dict[str, Any], list[str] | None]:
             res = store.add_provider_keys(
                 provider_id,
-                entries=[k.model_dump() for k in payload.keys],
+                entries=entries_data,
                 raw_keys=payload.raw_keys,
             )
+            prov = res.get("provider")
+            raw_keys: list[str] | None = None
+            if isinstance(prov, dict):
+                _, raw_keys = store.list_provider_keys(str(prov["id"]))
+            return res, raw_keys
+
+        try:
+            res, raw_keys = await asyncio.to_thread(_do_add)
         except KeyError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
         prov = res.get("provider")
-        if isinstance(prov, dict):
-            _, raw_keys = store.list_provider_keys(str(prov["id"]))
+        if isinstance(prov, dict) and raw_keys is not None:
             _attach_live_key_state(prov, raw_keys)
         return res
 
@@ -235,8 +277,17 @@ def build_providers_proxies_router(ctx: AppContext) -> APIRouter:
         provider_id: str, key_id: str, payload: ProviderKeyPatchPayload
     ) -> dict[str, Any]:
         patch_dict = payload.model_dump(exclude_unset=True)
-        try:
+
+        def _do_update() -> tuple[dict[str, Any], list[str] | None]:
             res = store.update_provider_key(provider_id, key_id, patch_dict)
+            prov = res.get("provider")
+            raw_keys: list[str] | None = None
+            if isinstance(prov, dict):
+                _, raw_keys = store.list_provider_keys(str(prov["id"]))
+            return res, raw_keys
+
+        try:
+            res, raw_keys = await asyncio.to_thread(_do_update)
         except KeyError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
         except ValueError as exc:
@@ -244,30 +295,43 @@ def build_providers_proxies_router(ctx: AppContext) -> APIRouter:
         if patch_dict.get("api_key"):
             llm_gw.key_pool.reset_key_cooldown(provider_id, key_id)
         prov = res.get("provider")
-        if isinstance(prov, dict):
-            _, raw_keys = store.list_provider_keys(str(prov["id"]))
+        if isinstance(prov, dict) and raw_keys is not None:
             _attach_live_key_state(prov, raw_keys)
         return res
 
     @router.delete("/api/providers/{provider_id}/keys/{key_id}")
     async def delete_provider_key(provider_id: str, key_id: str) -> dict[str, Any]:
-        try:
+        def _do_delete() -> tuple[dict[str, Any], list[str] | None]:
             res = store.delete_provider_key(provider_id, key_id)
+            prov = res.get("provider")
+            raw_keys: list[str] | None = None
+            if isinstance(prov, dict):
+                _, raw_keys = store.list_provider_keys(str(prov["id"]))
+            return res, raw_keys
+
+        try:
+            res, raw_keys = await asyncio.to_thread(_do_delete)
         except KeyError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
         llm_gw.key_pool.reset_key_cooldown(provider_id, key_id)
         prov = res.get("provider")
-        if isinstance(prov, dict):
-            _, raw_keys = store.list_provider_keys(str(prov["id"]))
+        if isinstance(prov, dict) and raw_keys is not None:
             _attach_live_key_state(prov, raw_keys)
         return res
 
     @router.post("/api/providers/{provider_id}/keys/{key_id}/reset-cooldown")
     async def reset_provider_key_cooldown(provider_id: str, key_id: str) -> dict[str, Any]:
         llm_gw.key_pool.reset_key_cooldown(provider_id, key_id)
-        prov = store.get_provider(provider_id, include_secret=False)
-        if prov:
-            _, raw_keys = store.list_provider_keys(str(prov["id"]))
+
+        def _do_load() -> tuple[dict[str, Any] | None, list[str] | None]:
+            prov = store.get_provider(provider_id, include_secret=False)
+            raw_keys: list[str] | None = None
+            if prov:
+                _, raw_keys = store.list_provider_keys(str(prov["id"]))
+            return prov, raw_keys
+
+        prov, raw_keys = await asyncio.to_thread(_do_load)
+        if prov and raw_keys is not None:
             _attach_live_key_state(prov, raw_keys)
         return {"ok": True, "provider": prov}
 
@@ -277,7 +341,12 @@ def build_providers_proxies_router(ctx: AppContext) -> APIRouter:
     ) -> dict[str, Any]:
         req_model = str(payload.model or "").strip() if payload else ""
         try:
-            scoped = store.get_provider_for_single_key(provider_id, key_id, model=req_model)
+            scoped = await asyncio.to_thread(
+                store.get_provider_for_single_key,
+                provider_id,
+                key_id,
+                model=req_model,
+            )
         except KeyError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
         if not scoped:
@@ -293,16 +362,23 @@ def build_providers_proxies_router(ctx: AppContext) -> APIRouter:
                 proxy_url=str(scoped.get("proxy_url") or ""),
             )
             raise HTTPException(status_code=502, detail=safe_detail) from exc
-        prov = store.get_provider(str(scoped["id"]), include_secret=False)
-        if prov:
-            _, raw_keys = store.list_provider_keys(str(scoped["id"]))
+
+        def _do_reload() -> tuple[dict[str, Any] | None, list[str] | None]:
+            prov = store.get_provider(str(scoped["id"]), include_secret=False)
+            raw_keys: list[str] | None = None
+            if prov:
+                _, raw_keys = store.list_provider_keys(str(scoped["id"]))
+            return prov, raw_keys
+
+        prov, raw_keys = await asyncio.to_thread(_do_reload)
+        if prov and raw_keys is not None:
             _attach_live_key_state(prov, raw_keys)
         return {**res, "key_id": key_id, "provider": prov}
 
     @router.delete("/api/providers/{provider_id}")
     async def remove_provider(provider_id: str) -> dict[str, Any]:
         llm_gw.key_pool.clear_provider(provider_id)
-        return {"deleted": store.delete_provider(provider_id)}
+        return {"deleted": await asyncio.to_thread(store.delete_provider, provider_id)}
 
     # --- Multi-Protocol Custom Proxy Pool ---
     @router.get("/api/proxies")
@@ -320,16 +396,21 @@ def build_providers_proxies_router(ctx: AppContext) -> APIRouter:
             log_exception("list_proxies: gateway slots", exc)
             slots = []
             direct_egress = {}
+
+        def _load_local() -> tuple[Any, Any]:
+            return store.list_proxies(), store.get_settings()
+
+        proxies, settings = await asyncio.to_thread(_load_local)
         return {
-            "proxies": store.list_proxies(),
+            "proxies": proxies,
             "slots": slots,
             "direct_egress": direct_egress,
-            "settings": store.get_settings(),
+            "settings": settings,
         }
 
     @router.get("/api/proxies/network")
     async def proxy_network() -> dict[str, Any]:
-        settings = store.get_settings()
+        settings = await asyncio.to_thread(store.get_settings)
         chain_mode = str(settings.get("proxy_chain_mode") or "auto").strip().lower()
         chain_url = str(settings.get("proxy_chain_url") or "").strip()
         params = {"via_proxy_url": to_container_proxy_url(chain_url)} if chain_url else None
@@ -353,7 +434,8 @@ def build_providers_proxies_router(ctx: AppContext) -> APIRouter:
 
     @router.post("/api/proxies/import")
     async def import_proxies(payload: ProxyImportPayload) -> dict[str, Any]:
-        return store.add_proxy_entries_bulk(
+        return await asyncio.to_thread(
+            store.add_proxy_entries_bulk,
             payload.raw_text,
             region_default=payload.region_default,
             default_protocol=payload.default_protocol,
@@ -381,7 +463,7 @@ def build_providers_proxies_router(ctx: AppContext) -> APIRouter:
 
     @router.post("/api/proxies/clear")
     async def clear_proxies(payload: ProxyClearPayload) -> dict[str, Any]:
-        removed = store.clear_proxies(only_failed=payload.only_failed)
+        removed = await asyncio.to_thread(store.clear_proxies, only_failed=payload.only_failed)
         return {"removed": removed}
 
     @router.post("/api/proxies/dedupe-exit-ip")
@@ -429,6 +511,6 @@ def build_providers_proxies_router(ctx: AppContext) -> APIRouter:
 
     @router.delete("/api/proxies/{proxy_id}")
     async def remove_proxy(proxy_id: str) -> dict[str, Any]:
-        return {"deleted": store.delete_proxy(proxy_id)}
+        return {"deleted": await asyncio.to_thread(store.delete_proxy, proxy_id)}
 
     return router

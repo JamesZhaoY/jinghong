@@ -12,6 +12,7 @@ import os
 import re
 import secrets
 import sqlite3
+import sys
 import threading
 import time
 import uuid
@@ -160,7 +161,9 @@ class HostStateStore(ProvidersMixin, MailMixin, RunsMixin, VaultMixin, SourcesMi
         self._last_db_id: tuple[int, int] | None = None
         self._profile_verify_cache: dict[tuple[str, float, int, str, bytes], bool] = {}
         self._db_metrics_lock = threading.Lock()
-        self._db_metrics: dict[str, float | int] = {
+        self._journal_mode = "delete"
+        self._db_fs_type = ""
+        self._db_metrics: dict[str, float | int | str] = {
             "connections": 0,
             "total_ms": 0.0,
             "max_ms": 0.0,
@@ -505,14 +508,128 @@ class HostStateStore(ProvidersMixin, MailMixin, RunsMixin, VaultMixin, SourcesMi
                 self._secrets_own_write_stat = None
         self.bump_secrets_version()
 
-    @staticmethod
-    def _configure_sqlite_journal(db_path: Path) -> None:
-        """Switch to rollback DELETE journal once on init (avoids Docker VirtioFS WAL -shm/mmap disk I/O errors)."""
+    _WAL_UNSAFE_FSTYPES = frozenset(
+        {
+            "fakeowner",
+            "virtiofs",
+            "fuse",
+            "fuse.grpcfuse",
+            "fuse.osxfs",
+            "fuse.sshfs",
+            "9p",
+            "nfs",
+            "nfs4",
+            "cifs",
+            "smb",
+            "smb3",
+            "vboxsf",
+        }
+    )
+
+    @classmethod
+    def _detect_mount_fstype(cls, target_path: Path, *, mountinfo_path: Path | None = None) -> str:
+        """Detect the underlying mount filesystem type on Linux via `/proc/self/mountinfo`."""
+        mi_path = mountinfo_path or Path("/proc/self/mountinfo")
+        if mountinfo_path is None and sys.platform != "linux":
+            return sys.platform
+        try:
+            resolved = str(target_path.resolve())
+        except OSError:
+            resolved = str(target_path)
+        try:
+            lines = mi_path.read_text(encoding="utf-8", errors="replace").splitlines()
+        except OSError:
+            return ""
+        best_len = -1
+        best_fs = ""
+        for line in lines:
+            if " - " not in line:
+                continue
+            left, right = line.split(" - ", 1)
+            lparts = left.split()
+            rparts = right.split()
+            if len(lparts) < 5 or not rparts:
+                continue
+            # Unescape octal sequences in mountinfo paths (e.g. `\040` for space).
+            mp = re.sub(r"\\([0-7]{3})", lambda m: chr(int(m.group(1), 8)), lparts[4])
+            if resolved == mp or (mp == "/" and resolved.startswith("/")) or resolved.startswith(mp.rstrip("/") + "/"):
+                if len(mp) > best_len:
+                    best_len = len(mp)
+                    best_fs = rparts[0].strip().lower()
+        return best_fs
+
+    @classmethod
+    def _is_wal_safe_filesystem(cls, target_path: Path, *, mountinfo_path: Path | None = None) -> tuple[bool, str]:
+        """Return `(wal_safe, fs_type)`. Docker Desktop VirtioFS (`fakeowner`/`virtiofs`/FUSE) and
+        network filesystems stay off WAL to avoid `-shm` mmap `disk I/O error`s."""
+        fstype = cls._detect_mount_fstype(target_path, mountinfo_path=mountinfo_path)
+        if not fstype:
+            return True, ""
+        if fstype in cls._WAL_UNSAFE_FSTYPES or fstype.startswith(("fuse.", "nfs", "smb", "cifs")):
+            return False, fstype
+        return True, fstype
+
+    @classmethod
+    def _configure_sqlite_journal(cls, db_path: Path, *, mountinfo_path: Path | None = None) -> str:
+        """Select optimal SQLite journal mode with VirtioFS/network-FS safety:
+        - Native filesystems (Linux ext4/xfs/btrfs/overlay/tmpfs, macOS APFS): `WAL` (+ `wal_autocheckpoint=1000`)
+          so concurrent reads never block writers.
+        - VirtioFS / FUSE / network mounts (`fakeowner`, `virtiofs`, `9p`, `nfs`, `smb`): `TRUNCATE`
+          (zero `-shm` mmap sidecars while avoiding per-commit journal `unlink()` churn), with `DELETE` fallback.
+        Override with `JINGHONG_SQLITE_JOURNAL_MODE=auto|wal|truncate|delete`.
+        """
+        raw_pref = (os.environ.get("JINGHONG_SQLITE_JOURNAL_MODE") or "auto").strip().lower()
+        if raw_pref not in ("auto", "wal", "truncate", "delete"):
+            raw_pref = "auto"
+
+        if raw_pref == "auto":
+            wal_safe, _ = cls._is_wal_safe_filesystem(db_path, mountinfo_path=mountinfo_path)
+            candidates = ("wal", "truncate", "delete") if wal_safe else ("truncate", "delete")
+        elif raw_pref == "wal":
+            candidates = ("wal", "truncate", "delete")
+        elif raw_pref == "truncate":
+            candidates = ("truncate", "delete")
+        else:
+            candidates = ("delete",)
+
         conn = sqlite3.connect(str(db_path), timeout=15.0, check_same_thread=False)
         try:
             conn.execute("PRAGMA busy_timeout=15000;")
-            conn.execute("PRAGMA journal_mode=DELETE;")
             conn.execute("PRAGMA synchronous=NORMAL;")
+            active_mode = "delete"
+            for mode in candidates:
+                try:
+                    row = conn.execute(f"PRAGMA journal_mode={mode.upper()};").fetchone()
+                    actual = str(row[0] if row else "").strip().lower()
+                    if actual == mode:
+                        if mode == "wal":
+                            conn.execute("PRAGMA wal_autocheckpoint=1000;")
+                        active_mode = actual
+                        break
+                except sqlite3.OperationalError:
+                    continue
+            return active_mode
+        finally:
+            conn.close()
+
+    @staticmethod
+    def checkpoint_sqlite_wal(db_path: Path, *, mode: str = "TRUNCATE") -> bool:
+        """Flush WAL frames back into the main `.db` file before snapshots or atomic swaps."""
+        if not db_path.exists():
+            return False
+        ck_mode = mode.strip().upper()
+        if ck_mode not in ("PASSIVE", "FULL", "RESTART", "TRUNCATE"):
+            ck_mode = "TRUNCATE"
+        conn = sqlite3.connect(str(db_path), timeout=15.0, check_same_thread=False)
+        try:
+            conn.execute("PRAGMA busy_timeout=15000;")
+            cur_jm = str((conn.execute("PRAGMA journal_mode;").fetchone() or [""])[0]).strip().lower()
+            if cur_jm != "wal":
+                return False
+            conn.execute(f"PRAGMA wal_checkpoint({ck_mode});")
+            return True
+        except sqlite3.OperationalError:
+            return False
         finally:
             conn.close()
 
@@ -575,62 +692,75 @@ class HostStateStore(ProvidersMixin, MailMixin, RunsMixin, VaultMixin, SourcesMi
         """
         tid = threading.get_ident()
         nested = False
-        timed_out_active = 0
-        with self._conn_pool_cond:
-            while self._pool_suspended and self._swap_owner_tid != tid:
-                self._conn_pool_cond.wait()
-            if self._pool_suspended and self._swap_owner_tid == tid:
-                nested = True
-            else:
-                self._pool_suspended = True
-                self._swap_owner_tid = tid
-                self._conn_generation += 1
-                own_depth = int(getattr(self._tls, "active_depth", 0) or 0)
-                deadline = time.monotonic() + max(0.01, float(drain_timeout))
-                while self._active_conns > own_depth:
-                    rem = deadline - time.monotonic()
-                    if rem <= 0:
-                        timed_out_active = self._active_conns - own_depth
-                        break
-                    self._conn_pool_cond.wait(timeout=rem)
-                if timed_out_active > 0:
+        suspended_by_us = False
+        try:
+            timed_out_active = 0
+            with self._conn_pool_cond:
+                while self._pool_suspended and self._swap_owner_tid != tid:
+                    self._conn_pool_cond.wait()
+                if self._pool_suspended and self._swap_owner_tid == tid:
+                    nested = True
+                else:
+                    self._pool_suspended = True
+                    self._swap_owner_tid = tid
+                    self._conn_generation += 1
+                    suspended_by_us = True
+                    own_depth = int(getattr(self._tls, "active_depth", 0) or 0)
+                    deadline = time.monotonic() + max(0.01, float(drain_timeout))
+                    while self._active_conns > own_depth:
+                        rem = deadline - time.monotonic()
+                        if rem <= 0:
+                            timed_out_active = self._active_conns - own_depth
+                            break
+                        self._conn_pool_cond.wait(timeout=rem)
+            if timed_out_active > 0:
+                raise TimeoutError(
+                    f"数据库仍有 {timed_out_active} 个活动连接未在 {float(drain_timeout):.2f}s 内释放，已中止切换以保护在途事务"
+                )
+            if nested:
+                yield
+                return
+            self.reset_connections()
+            self.checkpoint_sqlite_wal(self.db_path, mode="TRUNCATE")
+            self.checkpoint_sqlite_wal(self.mail_vault_path, mode="TRUNCATE")
+            yield
+        finally:
+            if suspended_by_us:
+                with self._conn_pool_cond:
+                    self._conn_generation += 1
+                    holders = [h for h in list(self._open_conns) if not h.in_use]
+                    mail_holders = [mh for mh in list(self._open_mail_conns) if not mh.in_use]
+                    for h in holders:
+                        self._open_conns.discard(h)
+                    for mh in mail_holders:
+                        self._open_mail_conns.discard(mh)
                     self._pool_suspended = False
                     self._swap_owner_tid = None
                     self._conn_pool_cond.notify_all()
-        if timed_out_active > 0:
-            raise TimeoutError(
-                f"数据库仍有 {timed_out_active} 个活动连接未在 {float(drain_timeout):.2f}s 内释放，已中止切换以保护在途事务"
-            )
-        if nested:
-            yield
-            return
-        self.reset_connections()
-        try:
-            yield
-        finally:
-            with self._conn_pool_cond:
-                self._conn_generation += 1
-                holders = [h for h in list(self._open_conns) if not h.in_use]
-                mail_holders = [mh for mh in list(self._open_mail_conns) if not mh.in_use]
                 for h in holders:
-                    self._open_conns.discard(h)
+                    try:
+                        h.close()
+                    except Exception:
+                        pass
                 for mh in mail_holders:
-                    self._open_mail_conns.discard(mh)
-                self._pool_suspended = False
-                self._swap_owner_tid = None
-                self._conn_pool_cond.notify_all()
-            for h in holders:
-                h.close()
-            for mh in mail_holders:
-                mh.close()
-            cur_holder = getattr(self._tls, "holder", None)
-            if cur_holder is not None and not cur_holder.in_use:
-                self._tls.holder = None
-                cur_holder.close()
-            cur_mail_holder = getattr(self._tls, "mail_holder", None)
-            if cur_mail_holder is not None and not cur_mail_holder.in_use:
-                self._tls.mail_holder = None
-                cur_mail_holder.close()
+                    try:
+                        mh.close()
+                    except Exception:
+                        pass
+                cur_holder = getattr(self._tls, "holder", None)
+                if cur_holder is not None and not cur_holder.in_use:
+                    self._tls.holder = None
+                    try:
+                        cur_holder.close()
+                    except Exception:
+                        pass
+                cur_mail_holder = getattr(self._tls, "mail_holder", None)
+                if cur_mail_holder is not None and not cur_mail_holder.in_use:
+                    self._tls.mail_holder = None
+                    try:
+                        cur_mail_holder.close()
+                    except Exception:
+                        pass
 
     def _open_configured_conn(self, *, immediate: bool = False) -> sqlite3.Connection:
         conn = sqlite3.connect(
@@ -924,13 +1054,175 @@ class HostStateStore(ProvidersMixin, MailMixin, RunsMixin, VaultMixin, SourcesMi
             if busy_error:
                 metrics["busy_errors"] = int(metrics["busy_errors"]) + 1
 
-    def get_db_metrics(self) -> dict[str, float | int]:
+    @staticmethod
+    def _inspect_sqlite_storage(db_path: Path) -> dict[str, int]:
+        """Read live file size and SQLite page/freelist stats without mutating connection pool metrics."""
+        stats = {
+            "size_bytes": 0,
+            "page_size": 0,
+            "page_count": 0,
+            "freelist_pages": 0,
+            "freelist_bytes": 0,
+        }
+        try:
+            if not db_path.exists():
+                return stats
+            size_bytes = int(os.stat(db_path).st_size)
+            wal_path = Path(f"{db_path}-wal")
+            try:
+                if wal_path.exists():
+                    size_bytes += int(os.stat(wal_path).st_size)
+            except OSError:
+                pass
+            stats["size_bytes"] = max(0, size_bytes)
+        except OSError:
+            return stats
+
+        conn: sqlite3.Connection | None = None
+        try:
+            conn = sqlite3.connect(str(db_path), timeout=2.0, check_same_thread=False)
+            conn.execute("PRAGMA busy_timeout=2000;")
+            ps_row = conn.execute("PRAGMA page_size;").fetchone()
+            pc_row = conn.execute("PRAGMA page_count;").fetchone()
+            fl_row = conn.execute("PRAGMA freelist_count;").fetchone()
+            page_size = max(0, int(ps_row[0])) if ps_row and ps_row[0] is not None else 0
+            page_count = max(0, int(pc_row[0])) if pc_row and pc_row[0] is not None else 0
+            freelist_pages = max(0, int(fl_row[0])) if fl_row and fl_row[0] is not None else 0
+            stats["page_size"] = page_size
+            stats["page_count"] = page_count
+            stats["freelist_pages"] = freelist_pages
+            stats["freelist_bytes"] = freelist_pages * page_size
+        except Exception:
+            pass
+        finally:
+            if conn is not None:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+        return stats
+
+    @classmethod
+    def _vacuum_sqlite_file(
+        cls,
+        db_path: Path,
+        *,
+        pre_stats: dict[str, int] | None = None,
+    ) -> dict[str, Any]:
+        if not db_path.exists():
+            return {
+                "exists": False,
+                "before_size_bytes": 0,
+                "after_size_bytes": 0,
+                "reclaimed_bytes": 0,
+                "before_page_count": 0,
+                "after_page_count": 0,
+                "before_freelist_pages": 0,
+                "after_freelist_pages": 0,
+                "before_freelist_bytes": 0,
+                "after_freelist_bytes": 0,
+            }
+        drained = cls._inspect_sqlite_storage(db_path)
+        before_size = max(
+            int(pre_stats["size_bytes"]) if pre_stats is not None else 0,
+            drained["size_bytes"],
+        )
+        before_page_count = drained["page_count"]
+        before_freelist_pages = drained["freelist_pages"]
+        before_freelist_bytes = drained["freelist_bytes"]
+
+        conn = sqlite3.connect(
+            str(db_path),
+            timeout=15.0,
+            isolation_level=None,
+            check_same_thread=False,
+        )
+        try:
+            conn.execute(f"PRAGMA busy_timeout={_DEFAULT_BUSY_TIMEOUT_MS};")
+            conn.execute("VACUUM;")
+            conn.execute("PRAGMA optimize;")
+            try:
+                cur_jm = str((conn.execute("PRAGMA journal_mode;").fetchone() or [""])[0]).strip().lower()
+                if cur_jm == "wal":
+                    conn.execute("PRAGMA wal_checkpoint(TRUNCATE);")
+            except sqlite3.OperationalError:
+                pass
+        finally:
+            conn.close()
+
+        after = cls._inspect_sqlite_storage(db_path)
+        return {
+            "exists": True,
+            "before_size_bytes": before_size,
+            "after_size_bytes": after["size_bytes"],
+            "reclaimed_bytes": max(0, before_size - after["size_bytes"]),
+            "before_page_count": before_page_count,
+            "after_page_count": after["page_count"],
+            "before_freelist_pages": before_freelist_pages,
+            "after_freelist_pages": after["freelist_pages"],
+            "before_freelist_bytes": before_freelist_bytes,
+            "after_freelist_bytes": after["freelist_bytes"],
+        }
+
+    def compact_database(self, *, include_mail_vault: bool = True) -> dict[str, Any]:
+        """Run SQLite VACUUM + PRAGMA optimize safely by draining and resetting pooled connections."""
+        if int(getattr(self._tls, "active_depth", 0) or 0) > 0:
+            raise RuntimeError("不能在活动数据库事务中执行 VACUUM 压缩")
+        started = time.perf_counter()
+        with self._lock:
+            main_pre = self._inspect_sqlite_storage(self.db_path)
+            mail_pre = self._inspect_sqlite_storage(self.mail_vault_path) if include_mail_vault else None
+            with self.suspend_connections_for_swap():
+                main_res = self._vacuum_sqlite_file(self.db_path, pre_stats=main_pre)
+                mail_res: dict[str, Any] | None = None
+                if include_mail_vault:
+                    mail_res = self._vacuum_sqlite_file(self.mail_vault_path, pre_stats=mail_pre)
+                    if mail_res["exists"]:
+                        try:
+                            os.chmod(self.mail_vault_path, 0o600)
+                        except OSError:
+                            pass
+        elapsed_ms = round((time.perf_counter() - started) * 1000.0, 2)
+        mail_before_size = int(mail_res["before_size_bytes"]) if mail_res else 0
+        mail_after_size = int(mail_res["after_size_bytes"]) if mail_res else 0
+        mail_reclaimed = int(mail_res["reclaimed_bytes"]) if mail_res else 0
+        mail_before_fl_pages = int(mail_res["before_freelist_pages"]) if mail_res else 0
+        mail_after_fl_pages = int(mail_res["after_freelist_pages"]) if mail_res else 0
+        mail_before_fl_bytes = int(mail_res["before_freelist_bytes"]) if mail_res else 0
+        mail_after_fl_bytes = int(mail_res["after_freelist_bytes"]) if mail_res else 0
+        return {
+            "ok": True,
+            "duration_ms": elapsed_ms,
+            "before_size_bytes": int(main_res["before_size_bytes"]) + mail_before_size,
+            "after_size_bytes": int(main_res["after_size_bytes"]) + mail_after_size,
+            "reclaimed_bytes": int(main_res["reclaimed_bytes"]) + mail_reclaimed,
+            "before_freelist_pages": int(main_res["before_freelist_pages"]) + mail_before_fl_pages,
+            "after_freelist_pages": int(main_res["after_freelist_pages"]) + mail_after_fl_pages,
+            "before_freelist_bytes": int(main_res["before_freelist_bytes"]) + mail_before_fl_bytes,
+            "after_freelist_bytes": int(main_res["after_freelist_bytes"]) + mail_after_fl_bytes,
+            "main": main_res,
+            "mail_vault": mail_res,
+        }
+
+    def get_db_metrics(self) -> dict[str, float | int | str]:
         with self._db_metrics_lock:
-            metrics = dict(self._db_metrics)
+            metrics: dict[str, float | int | str] = dict(self._db_metrics)
         connections = int(metrics["connections"])
         metrics["avg_ms"] = round(float(metrics["total_ms"]) / connections, 2) if connections else 0.0
         metrics["total_ms"] = round(float(metrics["total_ms"]), 2)
         metrics["max_ms"] = round(float(metrics["max_ms"]), 2)
+        metrics["journal_mode"] = str(getattr(self, "_journal_mode", "delete"))
+        if getattr(self, "_db_fs_type", ""):
+            metrics["fs_type"] = str(self._db_fs_type)
+        main_stats = self._inspect_sqlite_storage(self.db_path)
+        mail_stats = self._inspect_sqlite_storage(self.mail_vault_path)
+        metrics["db_size_bytes"] = main_stats["size_bytes"]
+        metrics["page_size"] = main_stats["page_size"]
+        metrics["page_count"] = main_stats["page_count"]
+        metrics["freelist_pages"] = main_stats["freelist_pages"]
+        metrics["freelist_bytes"] = main_stats["freelist_bytes"]
+        metrics["mail_vault_size_bytes"] = mail_stats["size_bytes"]
+        metrics["mail_vault_freelist_bytes"] = mail_stats["freelist_bytes"]
         return metrics
 
     def _open_mail_vault_conn(self) -> sqlite3.Connection:
@@ -1086,7 +1378,9 @@ class HostStateStore(ProvidersMixin, MailMixin, RunsMixin, VaultMixin, SourcesMi
         from .project_service import init_project_schema
 
         with self._lock:
-            self._configure_sqlite_journal(self.db_path)
+            _, fs_type = self._is_wal_safe_filesystem(self.db_path)
+            self._db_fs_type = fs_type
+            self._journal_mode = self._configure_sqlite_journal(self.db_path)
         with self._lock, self._connect() as conn:
             if conn.execute("PRAGMA quick_check(1)").fetchone()[0] != "ok":
                 raise sqlite3.DatabaseError("SQLite integrity check failed before startup; restore a verified backup")

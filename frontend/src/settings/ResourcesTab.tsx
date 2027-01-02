@@ -131,6 +131,11 @@ const CATEGORY_LABELS: Record<ResourceLeakCategoryKey, { label: () => string; hi
     hint: () => tr("长时间无事件的运行中会话"),
     action: () => tr("停止"),
   },
+  runtime_caches: {
+    label: () => bilingual("旧运行时缓存", "Stale runtime caches"),
+    hint: () => bilingual("升级后残留的旧版 Chrome / Camoucat / REA", "Inactive Chrome / Camoucat / REA installs"),
+    action: () => tr("清理"),
+  },
 };
 
 const CATEGORY_ORDER: ResourceLeakCategoryKey[] = [
@@ -140,6 +145,7 @@ const CATEGORY_ORDER: ResourceLeakCategoryKey[] = [
   "http_pools",
   "remote_approvals",
   "stalled_runs",
+  "runtime_caches",
 ];
 
 function formatPreviewItem(catKey: ResourceLeakCategoryKey, it: Record<string, unknown>) {
@@ -176,6 +182,15 @@ function formatPreviewItem(catKey: ResourceLeakCategoryKey, it: Record<string, u
       title: `${it.event ?? "token"} (${it.token_prefix ?? ""}…)`,
       owner: String(it.run_id ?? "—"),
       detail: String(it.reason ?? "expired"),
+    };
+  }
+  if (catKey === "runtime_caches") {
+    const sizeBytes = Number(it.size_bytes ?? 0);
+    const sizeMb = sizeBytes > 0 ? `${(sizeBytes / (1024 * 1024)).toFixed(1)} MB` : "0 MB";
+    return {
+      title: `${String(it.runtime ?? "runtime")} · ${String(it.name ?? "")}`,
+      owner: bilingual("旧版本目录", "Inactive version"),
+      detail: sizeMb,
     };
   }
   return {
