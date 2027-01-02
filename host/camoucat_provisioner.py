@@ -20,9 +20,12 @@ import platform
 import re
 import shutil
 import socket
+import stat
+import threading
 import time
 import urllib.parse
 import uuid
+import weakref
 import zipfile
 from pathlib import Path
 from typing import Any
@@ -225,6 +228,261 @@ def _flatten_single_root(extract_dir: Path) -> None:
     inner.rmdir()
 
 
+_LIVE_CAMOUCAT_PROVISIONERS_LOCK = threading.Lock()
+_LIVE_CAMOUCAT_PROVISIONERS: weakref.WeakSet[CamoucatProvisioner] = weakref.WeakSet()
+
+
+def get_live_camoucat_provisioners(data_dir: Path) -> list[CamoucatProvisioner]:
+    target = data_dir.resolve()
+    with _LIVE_CAMOUCAT_PROVISIONERS_LOCK:
+        return [p for p in list(_LIVE_CAMOUCAT_PROVISIONERS) if p.data_dir == target]
+
+
+def _is_unsafe_segment(seg: str) -> bool:
+    if not seg or seg in (".", "..", "_downloads"):
+        return True
+    if seg.startswith(".") or "/" in seg or "\\" in seg or "\x00" in seg:
+        return True
+    return False
+
+
+def _is_unsafe_camoucat_target_name(name: str) -> bool:
+    if not name or "\\" in name or "\x00" in name or name.startswith("/") or name.endswith("/"):
+        return True
+    parts = name.split("/")
+    if len(parts) > 2:
+        return True
+    return any(_is_unsafe_segment(p) for p in parts)
+
+
+def _safe_dir_size_bytes(path: Path) -> int:
+    total = 0
+    if path.is_symlink() or not path.is_dir():
+        return 0
+    for root_str, _, files in os.walk(path, followlinks=False):
+        for fn in files:
+            fp = os.path.join(root_str, fn)
+            try:
+                st = os.lstat(fp)
+                if stat.S_ISREG(st.st_mode):
+                    total += st.st_size
+            except OSError:
+                pass
+    return total
+
+
+def _format_reclaimed_bytes(num_bytes: int) -> str:
+    n = max(0, int(num_bytes or 0))
+    if n >= 1024 * 1024:
+        return f"{n / (1024 * 1024):.1f} MB"
+    if n >= 1024:
+        return f"{n / 1024:.1f} KB"
+    return f"{n} B"
+
+
+def _resolve_camoucat_active_dir_sync(cache_root: Path) -> Path | None:
+    """Resolve the active Camoucat version directory under `<cache_root>/camoucat/browsers/<repo>/<ver>`.
+
+    Fails closed (returns `None`) if `config.json` is missing/corrupt, traverses symlinks,
+    escapes `browsers/`, or points to a directory lacking a Camoucat browser binary.
+    """
+    if not cache_root.exists() or cache_root.is_symlink() or not cache_root.is_dir():
+        return None
+    cache_resolved = cache_root.resolve()
+    camoucat_dir = cache_root / "camoucat"
+    if not camoucat_dir.exists() or camoucat_dir.is_symlink() or not camoucat_dir.is_dir():
+        return None
+    camoucat_resolved = camoucat_dir.resolve()
+    if camoucat_resolved != cache_resolved / "camoucat":
+        return None
+    browsers_root = camoucat_dir / "browsers"
+    if not browsers_root.exists() or browsers_root.is_symlink() or not browsers_root.is_dir():
+        return None
+    browsers_resolved = browsers_root.resolve()
+    if browsers_resolved != camoucat_resolved / "browsers":
+        return None
+
+    cfg_path = camoucat_dir / "config.json"
+    if not cfg_path.exists() or cfg_path.is_symlink() or not cfg_path.is_file():
+        return None
+    try:
+        cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
+    except Exception:
+        return None
+    if not isinstance(cfg, dict):
+        return None
+    active_rel = str(cfg.get("active_version") or "").strip()
+    if not active_rel or active_rel.startswith("/") or "\\" in active_rel or "\x00" in active_rel:
+        return None
+    rel_parts = Path(active_rel).parts
+    if len(rel_parts) != 3 or ".." in rel_parts or rel_parts[0] != "browsers":
+        return None
+    if _is_unsafe_segment(rel_parts[1]) or _is_unsafe_segment(rel_parts[2]):
+        return None
+
+    cur = camoucat_dir
+    for seg in rel_parts:
+        cur = cur / seg
+        if cur.is_symlink():
+            return None
+    if not cur.exists() or not cur.is_dir():
+        return None
+    install_dir = cur.resolve()
+    try:
+        sub_parts = install_dir.relative_to(browsers_resolved).parts
+    except ValueError:
+        return None
+    if len(sub_parts) != 2 or sub_parts[0] != rel_parts[1] or sub_parts[1] != rel_parts[2]:
+        return None
+    if not _has_browser_binary(install_dir):
+        return None
+    return install_dir
+
+
+def scan_camoucat_stale_versions_sync(cache_root: Path) -> list[dict[str, Any]]:
+    """Read-only scan for inactive Camoucat browser version directories under `camoucat/browsers/`."""
+    active_dir = _resolve_camoucat_active_dir_sync(cache_root)
+    if active_dir is None:
+        return []
+    browsers_root = cache_root / "camoucat" / "browsers"
+    browsers_resolved = browsers_root.resolve()
+    active_repo = active_dir.parent.name
+    stale: list[dict[str, Any]] = []
+    try:
+        repo_dirs = sorted(browsers_root.iterdir(), key=lambda p: p.name)
+    except OSError:
+        return []
+    for repo_dir in repo_dirs:
+        if _is_unsafe_segment(repo_dir.name) or repo_dir.is_symlink() or not repo_dir.is_dir():
+            continue
+        try:
+            repo_resolved = repo_dir.resolve()
+            if repo_resolved.parent != browsers_resolved:
+                continue
+            children = sorted(repo_dir.iterdir(), key=lambda p: p.name)
+        except OSError:
+            continue
+        for child in children:
+            if _is_unsafe_segment(child.name) or child.is_symlink() or not child.is_dir():
+                continue
+            try:
+                child_resolved = child.resolve()
+                if child_resolved.parent != repo_resolved:
+                    continue
+                if child_resolved == active_dir:
+                    continue
+                mtime = float(child.lstat().st_mtime)
+            except OSError:
+                continue
+            display_name = child.name if repo_dir.name == active_repo else f"{repo_dir.name}/{child.name}"
+            stale.append(
+                {
+                    "runtime": "camoucat",
+                    "name": display_name,
+                    "path": str(child_resolved),
+                    "size_bytes": _safe_dir_size_bytes(child),
+                    "mtime": mtime,
+                }
+            )
+    return stale
+
+
+def prune_camoucat_stale_versions_sync(
+    cache_root: Path,
+    *,
+    keep_names: set[str] | None = None,
+    target_names: list[str] | None = None,
+) -> dict[str, Any]:
+    """Safely remove verified inactive Camoucat version directories under `camoucat/browsers/`."""
+    removed: list[str] = []
+    reclaimed_bytes = 0
+    skipped: list[str] = []
+    errors: list[str] = []
+
+    keep_set = {str(x).strip() for x in (keep_names or set()) if str(x).strip()}
+    candidates = scan_camoucat_stale_versions_sync(cache_root)
+    cand_by_name = {item["name"]: item for item in candidates}
+
+    plan: list[dict[str, Any]] = []
+    if target_names is not None:
+        seen: set[str] = set()
+        for raw_name in target_names:
+            name = str(raw_name or "").strip()
+            if not name or name in seen:
+                continue
+            seen.add(name)
+            if _is_unsafe_camoucat_target_name(name) or name in keep_set or name not in cand_by_name:
+                skipped.append(name)
+                continue
+            plan.append(cand_by_name[name])
+    else:
+        for cand in candidates:
+            cand_basename = Path(cand["path"]).name
+            if cand["name"] in keep_set or cand_basename in keep_set:
+                skipped.append(cand["name"])
+                continue
+            plan.append(cand)
+
+    if not plan:
+        return {
+            "removed": removed,
+            "reclaimed_bytes": reclaimed_bytes,
+            "skipped": skipped,
+            "errors": errors,
+        }
+
+    browsers_root = cache_root / "camoucat" / "browsers"
+    browsers_resolved = (
+        browsers_root.resolve() if browsers_root.is_dir() and not browsers_root.is_symlink() else None
+    )
+    for cand in plan:
+        name = cand["name"]
+        fresh_active = _resolve_camoucat_active_dir_sync(cache_root)
+        if fresh_active is None or browsers_resolved is None:
+            skipped.append(name)
+            continue
+        if browsers_root.is_symlink() or not browsers_root.is_dir() or browsers_root.resolve() != browsers_resolved:
+            skipped.append(name)
+            continue
+        cand_path = Path(cand["path"])
+        repo_dir = cand_path.parent
+        if not cand_path.exists() and not cand_path.is_symlink():
+            skipped.append(name)
+            continue
+        if repo_dir.is_symlink() or not repo_dir.is_dir() or cand_path.is_symlink() or not cand_path.is_dir():
+            skipped.append(name)
+            continue
+        try:
+            repo_resolved = repo_dir.resolve()
+            cand_resolved = cand_path.resolve()
+            if repo_resolved.parent != browsers_resolved or cand_resolved.parent != repo_resolved:
+                skipped.append(name)
+                continue
+            if cand_resolved == fresh_active:
+                skipped.append(name)
+                continue
+        except OSError:
+            skipped.append(name)
+            continue
+        sz = _safe_dir_size_bytes(cand_path)
+        try:
+            shutil.rmtree(cand_path)
+        except FileNotFoundError:
+            skipped.append(name)
+        except OSError as exc:
+            errors.append(f"{name}: {exc}")
+        else:
+            removed.append(name)
+            reclaimed_bytes += sz
+
+    return {
+        "removed": removed,
+        "reclaimed_bytes": reclaimed_bytes,
+        "skipped": skipped,
+        "errors": errors,
+    }
+
+
 class CamoucatProvisioner:
     """Downloads, prunes, and activates the Camoucat browser bundle inside `data/camoucat_cache`."""
 
@@ -249,7 +507,76 @@ class CamoucatProvisioner:
         self._cached_size_bytes = 0
         self._task: asyncio.Task[None] | None = None
         self._lock = asyncio.Lock()
+        self._prune_lock = threading.Lock()
         self._migrate_legacy_cache_sync()
+        with _LIVE_CAMOUCAT_PROVISIONERS_LOCK:
+            _LIVE_CAMOUCAT_PROVISIONERS.add(self)
+
+    def is_installing(self) -> bool:
+        return bool((self._task and not self._task.done()) or self._lock.locked())
+
+    def scan_stale_versions(self) -> list[dict[str, Any]]:
+        """Read-only list of inactive Camoucat browser version directories."""
+        return scan_camoucat_stale_versions_sync(self.cache_root)
+
+    def prune_stale_versions(
+        self,
+        *,
+        keep_names: set[str] | None = None,
+        target_names: list[str] | None = None,
+        _allow_while_installing: bool = False,
+    ) -> dict[str, Any]:
+        """Safely remove verified inactive Camoucat version directories."""
+        if not _allow_while_installing and self.is_installing():
+            skipped = (
+                [str(x).strip() for x in target_names if str(x).strip()]
+                if target_names is not None
+                else [item["name"] for item in self.scan_stale_versions()]
+            )
+            return {
+                "removed": [],
+                "reclaimed_bytes": 0,
+                "skipped": skipped,
+                "errors": [],
+            }
+        with self._prune_lock:
+            res = prune_camoucat_stale_versions_sync(
+                self.cache_root,
+                keep_names=keep_names,
+                target_names=target_names,
+            )
+            if res.get("removed"):
+                self._cached_size_mtime = -1.0
+            return res
+
+    async def _auto_prune_stale_versions_async(
+        self,
+        *,
+        keep_names: set[str] | None = None,
+        allow_while_installing: bool = False,
+    ) -> None:
+        try:
+            active_dir = await asyncio.to_thread(_resolve_camoucat_active_dir_sync, self.cache_root)
+            if active_dir is None:
+                return
+            keep = set(keep_names or set())
+            keep.add(active_dir.name)
+            prune_res = await asyncio.to_thread(
+                self.prune_stale_versions,
+                keep_names=keep,
+                _allow_while_installing=allow_while_installing,
+            )
+            removed = prune_res.get("removed") or []
+            if removed:
+                reclaimed = int(prune_res.get("reclaimed_bytes") or 0)
+                self._say(
+                    f"[camoucat] 已自动清理 {len(removed)} 个旧版本缓存，"
+                    f"释放 {_format_reclaimed_bytes(reclaimed)}"
+                )
+            if prune_res.get("errors"):
+                self._say(f"[camoucat] 自动清理旧版本缓存遇到非致命错误：{prune_res['errors'][0]}")
+        except Exception as exc:
+            self._say(f"[camoucat] 自动清理旧版本缓存跳过：{exc}")
 
     def _migrate_legacy_cache_sync(self) -> bool:
         """One-time zero-copy migration from any sibling `data/*_cache` dir into `data/camoucat_cache/camoucat`."""
@@ -667,6 +994,8 @@ class CamoucatProvisioner:
         if ok:
             launch_ok, launch_detail = await self._probe_launch()
             self._say(f"[camoucat] 启动探测：{launch_detail}")
+            if launch_ok:
+                await self._auto_prune_stale_versions_async(allow_while_installing=False)
 
         self._cached_size_mtime = -1.0
         st = await self.status_async()
@@ -1127,10 +1456,11 @@ class CamoucatProvisioner:
                 )
                 cfg_tmp.replace(target_root / "config.json")
 
-                # Prune older browser versions to keep volume slim
-                for child in browsers_repo_dir.iterdir():
-                    if child.name != folder_name:
-                        shutil.rmtree(child, ignore_errors=True)
+                # Prune older browser versions safely after active config.json is written & verified
+                await self._auto_prune_stale_versions_async(
+                    keep_names={folder_name},
+                    allow_while_installing=True,
+                )
 
                 self._last_known_version = installed_spec
                 self._cached_size_mtime = -1.0

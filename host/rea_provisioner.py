@@ -17,11 +17,14 @@ import asyncio
 import os
 import platform
 import shutil
+import stat
 import subprocess
 import tarfile
+import threading
 import time
 import urllib.request
 import uuid
+import weakref
 from pathlib import Path
 from typing import Any
 
@@ -41,6 +44,209 @@ def rea_home_for(data_dir: Path) -> Path:
     return (data_dir / REA_INSTALL_ROOT_NAME).resolve()
 
 
+_LIVE_REA_PROVISIONERS_LOCK = threading.Lock()
+_LIVE_REA_PROVISIONERS: weakref.WeakSet[ReaProvisioner] = weakref.WeakSet()
+
+
+def get_live_rea_provisioners(data_dir: Path) -> list[ReaProvisioner]:
+    target = data_dir.resolve()
+    with _LIVE_REA_PROVISIONERS_LOCK:
+        return [p for p in list(_LIVE_REA_PROVISIONERS) if p.data_dir == target]
+
+
+def _is_unsafe_release_name(name: str) -> bool:
+    if not name or name in (".", "..", "_downloads"):
+        return True
+    if name.startswith(".") or "/" in name or "\\" in name or "\x00" in name:
+        return True
+    return False
+
+
+def _safe_dir_size_bytes(path: Path) -> int:
+    total = 0
+    if path.is_symlink() or not path.is_dir():
+        return 0
+    for root_str, _, files in os.walk(path, followlinks=False):
+        for fn in files:
+            fp = os.path.join(root_str, fn)
+            try:
+                st = os.lstat(fp)
+                if stat.S_ISREG(st.st_mode):
+                    total += st.st_size
+            except OSError:
+                pass
+    return total
+
+
+def _format_reclaimed_bytes(num_bytes: int) -> str:
+    n = max(0, int(num_bytes or 0))
+    if n >= 1024 * 1024:
+        return f"{n / (1024 * 1024):.1f} MB"
+    if n >= 1024:
+        return f"{n / 1024:.1f} KB"
+    return f"{n} B"
+
+
+def _resolve_rea_active_release_name_sync(home: Path) -> str | None:
+    """Resolve the active REA release directory name under `<home>/releases` from the `current` symlink.
+
+    Fails closed (returns `None`) if `current` is missing, dangling, not a symlink,
+    escapes `<home>/releases`, or points to a symlinked release entry.
+    """
+    if not home.exists() or home.is_symlink() or not home.is_dir():
+        return None
+    home_resolved = home.resolve()
+    releases_dir = home / "releases"
+    if not releases_dir.exists() or releases_dir.is_symlink() or not releases_dir.is_dir():
+        return None
+    releases_resolved = releases_dir.resolve()
+    if releases_resolved != home_resolved / "releases":
+        return None
+
+    current_link = home / "current"
+    if not current_link.is_symlink():
+        return None
+    try:
+        resolved_target = current_link.resolve(strict=True)
+    except OSError:
+        return None
+    if not resolved_target.is_dir() or resolved_target.parent != releases_resolved:
+        return None
+    active_name = resolved_target.name
+    if _is_unsafe_release_name(active_name):
+        return None
+    active_entry = releases_dir / active_name
+    if active_entry.is_symlink() or not active_entry.is_dir():
+        return None
+    return active_name
+
+
+def scan_rea_stale_versions_sync(home: Path) -> list[dict[str, Any]]:
+    """Read-only scan for inactive REA release directories under `<home>/releases`."""
+    active_name = _resolve_rea_active_release_name_sync(home)
+    if active_name is None:
+        return []
+    releases_dir = home / "releases"
+    releases_resolved = releases_dir.resolve()
+    stale: list[dict[str, Any]] = []
+    try:
+        children = sorted(releases_dir.iterdir(), key=lambda p: p.name)
+    except OSError:
+        return []
+    for child in children:
+        name = child.name
+        if name == active_name or _is_unsafe_release_name(name):
+            continue
+        if child.is_symlink() or not child.is_dir():
+            continue
+        try:
+            resolved = child.resolve()
+            if resolved.parent != releases_resolved:
+                continue
+            mtime = float(child.lstat().st_mtime)
+        except OSError:
+            continue
+        stale.append(
+            {
+                "runtime": "rea",
+                "name": name,
+                "path": str(resolved),
+                "size_bytes": _safe_dir_size_bytes(child),
+                "mtime": mtime,
+            }
+        )
+    return stale
+
+
+def prune_rea_stale_versions_sync(
+    home: Path,
+    *,
+    keep_names: set[str] | None = None,
+    target_names: list[str] | None = None,
+) -> dict[str, Any]:
+    """Safely remove verified inactive REA release directories under `<home>/releases`."""
+    removed: list[str] = []
+    reclaimed_bytes = 0
+    skipped: list[str] = []
+    errors: list[str] = []
+
+    keep_set = {str(x).strip() for x in (keep_names or set()) if str(x).strip()}
+    candidates = scan_rea_stale_versions_sync(home)
+    cand_by_name = {item["name"]: item for item in candidates}
+
+    plan: list[dict[str, Any]] = []
+    if target_names is not None:
+        seen: set[str] = set()
+        for raw_name in target_names:
+            name = str(raw_name or "").strip()
+            if not name or name in seen:
+                continue
+            seen.add(name)
+            if _is_unsafe_release_name(name) or name in keep_set or name not in cand_by_name:
+                skipped.append(name)
+                continue
+            plan.append(cand_by_name[name])
+    else:
+        for cand in candidates:
+            if cand["name"] in keep_set:
+                skipped.append(cand["name"])
+                continue
+            plan.append(cand)
+
+    if not plan:
+        return {
+            "removed": removed,
+            "reclaimed_bytes": reclaimed_bytes,
+            "skipped": skipped,
+            "errors": errors,
+        }
+
+    releases_dir = home / "releases"
+    releases_resolved = (
+        releases_dir.resolve() if releases_dir.is_dir() and not releases_dir.is_symlink() else None
+    )
+    for cand in plan:
+        name = cand["name"]
+        fresh_active = _resolve_rea_active_release_name_sync(home)
+        if fresh_active is None or name == fresh_active or releases_resolved is None:
+            skipped.append(name)
+            continue
+        if releases_dir.is_symlink() or not releases_dir.is_dir() or releases_dir.resolve() != releases_resolved:
+            skipped.append(name)
+            continue
+        cand_path = releases_dir / name
+        if not cand_path.exists() and not cand_path.is_symlink():
+            skipped.append(name)
+            continue
+        if cand_path.is_symlink() or not cand_path.is_dir():
+            skipped.append(name)
+            continue
+        try:
+            if cand_path.resolve().parent != releases_resolved:
+                skipped.append(name)
+                continue
+        except OSError:
+            skipped.append(name)
+            continue
+        sz = _safe_dir_size_bytes(cand_path)
+        try:
+            shutil.rmtree(cand_path)
+        except FileNotFoundError:
+            skipped.append(name)
+        except OSError as exc:
+            errors.append(f"{name}: {exc}")
+        else:
+            removed.append(name)
+            reclaimed_bytes += sz
+
+    return {
+        "removed": removed,
+        "reclaimed_bytes": reclaimed_bytes,
+        "skipped": skipped,
+        "errors": errors,
+    }
+
+
 class ReaProvisioner:
     """Installs pruned Node.js + rea-agents into `data/rea_env` on demand."""
 
@@ -58,11 +264,80 @@ class ReaProvisioner:
         self.check_error = ""
         self._task: asyncio.Task[None] | None = None
         self._lock = asyncio.Lock()
+        self._prune_lock = threading.Lock()
         self._cached_ver_mtime: float = -1.0
         self._cached_version: str = ""
         self._cached_node_version: str = ""
         self._cached_size_mtime: float = -1.0
         self._cached_size_bytes: int = 0
+        with _LIVE_REA_PROVISIONERS_LOCK:
+            _LIVE_REA_PROVISIONERS.add(self)
+
+    def is_installing(self) -> bool:
+        return bool((self._task and not self._task.done()) or self._lock.locked())
+
+    def scan_stale_versions(self) -> list[dict[str, Any]]:
+        """Read-only list of inactive REA release directories under `releases/`."""
+        return scan_rea_stale_versions_sync(self.home)
+
+    def prune_stale_versions(
+        self,
+        *,
+        keep_names: set[str] | None = None,
+        target_names: list[str] | None = None,
+        _allow_while_installing: bool = False,
+    ) -> dict[str, Any]:
+        """Safely remove verified inactive REA release directories."""
+        if not _allow_while_installing and self.is_installing():
+            skipped = (
+                [str(x).strip() for x in target_names if str(x).strip()]
+                if target_names is not None
+                else [item["name"] for item in self.scan_stale_versions()]
+            )
+            return {
+                "removed": [],
+                "reclaimed_bytes": 0,
+                "skipped": skipped,
+                "errors": [],
+            }
+        with self._prune_lock:
+            res = prune_rea_stale_versions_sync(
+                self.home,
+                keep_names=keep_names,
+                target_names=target_names,
+            )
+            if res.get("removed"):
+                self._cached_size_mtime = -1.0
+            return res
+
+    async def _auto_prune_stale_versions_async(
+        self,
+        *,
+        keep_names: set[str] | None = None,
+        allow_while_installing: bool = False,
+    ) -> None:
+        try:
+            active_name = await asyncio.to_thread(_resolve_rea_active_release_name_sync, self.home)
+            if not active_name:
+                return
+            keep = set(keep_names or set())
+            keep.add(active_name)
+            prune_res = await asyncio.to_thread(
+                self.prune_stale_versions,
+                keep_names=keep,
+                _allow_while_installing=allow_while_installing,
+            )
+            removed = prune_res.get("removed") or []
+            if removed:
+                reclaimed = int(prune_res.get("reclaimed_bytes") or 0)
+                self._say(
+                    f"[rea] 已自动清理 {len(removed)} 个旧版本缓存，"
+                    f"释放 {_format_reclaimed_bytes(reclaimed)}"
+                )
+            if prune_res.get("errors"):
+                self._say(f"[rea] 自动清理旧版本缓存遇到非致命错误：{prune_res['errors'][0]}")
+        except Exception as exc:
+            self._say(f"[rea] 自动清理旧版本缓存跳过：{exc}")
 
     def _calc_dir_size_sync(self) -> int:
         if not self.home.exists():
@@ -277,6 +552,8 @@ class ReaProvisioner:
         if ok:
             launch_ok, launch_detail = await self._probe_launch()
             self._say(f"[rea] 启动探测：{launch_detail}")
+            if launch_ok:
+                await self._auto_prune_stale_versions_async(allow_while_installing=False)
 
         self._cached_size_mtime = -1.0
         st = await self.status_async()
@@ -486,10 +763,11 @@ class ReaProvisioner:
                 os.symlink(f"releases/{release_id}", link_tmp)
                 os.replace(link_tmp, self.home / "current")
 
-                # Clean up older releases and any legacy top-level dirs
-                for child in releases_dir.iterdir():
-                    if child.name != release_id:
-                        shutil.rmtree(child, ignore_errors=True)
+                # Clean up older releases safely after current symlink is flipped & verified
+                await self._auto_prune_stale_versions_async(
+                    keep_names={release_id},
+                    allow_while_installing=True,
+                )
                 for legacy in ("node", "node_modules", "VERSION"):
                     lp = self.home / legacy
                     if lp.is_dir() and not lp.is_symlink():
