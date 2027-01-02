@@ -12,6 +12,7 @@ import os
 import re
 import secrets
 import sqlite3
+import sys
 import threading
 import time
 import uuid
@@ -160,7 +161,9 @@ class HostStateStore(ProvidersMixin, MailMixin, RunsMixin, VaultMixin, SourcesMi
         self._last_db_id: tuple[int, int] | None = None
         self._profile_verify_cache: dict[tuple[str, float, int, str, bytes], bool] = {}
         self._db_metrics_lock = threading.Lock()
-        self._db_metrics: dict[str, float | int] = {
+        self._journal_mode = "delete"
+        self._db_fs_type = ""
+        self._db_metrics: dict[str, float | int | str] = {
             "connections": 0,
             "total_ms": 0.0,
             "max_ms": 0.0,
@@ -505,14 +508,128 @@ class HostStateStore(ProvidersMixin, MailMixin, RunsMixin, VaultMixin, SourcesMi
                 self._secrets_own_write_stat = None
         self.bump_secrets_version()
 
-    @staticmethod
-    def _configure_sqlite_journal(db_path: Path) -> None:
-        """Switch to rollback DELETE journal once on init (avoids Docker VirtioFS WAL -shm/mmap disk I/O errors)."""
+    _WAL_UNSAFE_FSTYPES = frozenset(
+        {
+            "fakeowner",
+            "virtiofs",
+            "fuse",
+            "fuse.grpcfuse",
+            "fuse.osxfs",
+            "fuse.sshfs",
+            "9p",
+            "nfs",
+            "nfs4",
+            "cifs",
+            "smb",
+            "smb3",
+            "vboxsf",
+        }
+    )
+
+    @classmethod
+    def _detect_mount_fstype(cls, target_path: Path, *, mountinfo_path: Path | None = None) -> str:
+        """Detect the underlying mount filesystem type on Linux via `/proc/self/mountinfo`."""
+        mi_path = mountinfo_path or Path("/proc/self/mountinfo")
+        if mountinfo_path is None and sys.platform != "linux":
+            return sys.platform
+        try:
+            resolved = str(target_path.resolve())
+        except OSError:
+            resolved = str(target_path)
+        try:
+            lines = mi_path.read_text(encoding="utf-8", errors="replace").splitlines()
+        except OSError:
+            return ""
+        best_len = -1
+        best_fs = ""
+        for line in lines:
+            if " - " not in line:
+                continue
+            left, right = line.split(" - ", 1)
+            lparts = left.split()
+            rparts = right.split()
+            if len(lparts) < 5 or not rparts:
+                continue
+            # Unescape octal sequences in mountinfo paths (e.g. `\040` for space).
+            mp = re.sub(r"\\([0-7]{3})", lambda m: chr(int(m.group(1), 8)), lparts[4])
+            if resolved == mp or (mp == "/" and resolved.startswith("/")) or resolved.startswith(mp.rstrip("/") + "/"):
+                if len(mp) > best_len:
+                    best_len = len(mp)
+                    best_fs = rparts[0].strip().lower()
+        return best_fs
+
+    @classmethod
+    def _is_wal_safe_filesystem(cls, target_path: Path, *, mountinfo_path: Path | None = None) -> tuple[bool, str]:
+        """Return `(wal_safe, fs_type)`. Docker Desktop VirtioFS (`fakeowner`/`virtiofs`/FUSE) and
+        network filesystems stay off WAL to avoid `-shm` mmap `disk I/O error`s."""
+        fstype = cls._detect_mount_fstype(target_path, mountinfo_path=mountinfo_path)
+        if not fstype:
+            return True, ""
+        if fstype in cls._WAL_UNSAFE_FSTYPES or fstype.startswith(("fuse.", "nfs", "smb", "cifs")):
+            return False, fstype
+        return True, fstype
+
+    @classmethod
+    def _configure_sqlite_journal(cls, db_path: Path, *, mountinfo_path: Path | None = None) -> str:
+        """Select optimal SQLite journal mode with VirtioFS/network-FS safety:
+        - Native filesystems (Linux ext4/xfs/btrfs/overlay/tmpfs, macOS APFS): `WAL` (+ `wal_autocheckpoint=1000`)
+          so concurrent reads never block writers.
+        - VirtioFS / FUSE / network mounts (`fakeowner`, `virtiofs`, `9p`, `nfs`, `smb`): `TRUNCATE`
+          (zero `-shm` mmap sidecars while avoiding per-commit journal `unlink()` churn), with `DELETE` fallback.
+        Override with `JINGHONG_SQLITE_JOURNAL_MODE=auto|wal|truncate|delete`.
+        """
+        raw_pref = (os.environ.get("JINGHONG_SQLITE_JOURNAL_MODE") or "auto").strip().lower()
+        if raw_pref not in ("auto", "wal", "truncate", "delete"):
+            raw_pref = "auto"
+
+        if raw_pref == "auto":
+            wal_safe, _ = cls._is_wal_safe_filesystem(db_path, mountinfo_path=mountinfo_path)
+            candidates = ("wal", "truncate", "delete") if wal_safe else ("truncate", "delete")
+        elif raw_pref == "wal":
+            candidates = ("wal", "truncate", "delete")
+        elif raw_pref == "truncate":
+            candidates = ("truncate", "delete")
+        else:
+            candidates = ("delete",)
+
         conn = sqlite3.connect(str(db_path), timeout=15.0, check_same_thread=False)
         try:
             conn.execute("PRAGMA busy_timeout=15000;")
-            conn.execute("PRAGMA journal_mode=DELETE;")
             conn.execute("PRAGMA synchronous=NORMAL;")
+            active_mode = "delete"
+            for mode in candidates:
+                try:
+                    row = conn.execute(f"PRAGMA journal_mode={mode.upper()};").fetchone()
+                    actual = str(row[0] if row else "").strip().lower()
+                    if actual == mode:
+                        if mode == "wal":
+                            conn.execute("PRAGMA wal_autocheckpoint=1000;")
+                        active_mode = actual
+                        break
+                except sqlite3.OperationalError:
+                    continue
+            return active_mode
+        finally:
+            conn.close()
+
+    @staticmethod
+    def checkpoint_sqlite_wal(db_path: Path, *, mode: str = "TRUNCATE") -> bool:
+        """Flush WAL frames back into the main `.db` file before snapshots or atomic swaps."""
+        if not db_path.exists():
+            return False
+        ck_mode = mode.strip().upper()
+        if ck_mode not in ("PASSIVE", "FULL", "RESTART", "TRUNCATE"):
+            ck_mode = "TRUNCATE"
+        conn = sqlite3.connect(str(db_path), timeout=15.0, check_same_thread=False)
+        try:
+            conn.execute("PRAGMA busy_timeout=15000;")
+            cur_jm = str((conn.execute("PRAGMA journal_mode;").fetchone() or [""])[0]).strip().lower()
+            if cur_jm != "wal":
+                return False
+            conn.execute(f"PRAGMA wal_checkpoint({ck_mode});")
+            return True
+        except sqlite3.OperationalError:
+            return False
         finally:
             conn.close()
 
@@ -605,6 +722,8 @@ class HostStateStore(ProvidersMixin, MailMixin, RunsMixin, VaultMixin, SourcesMi
             yield
             return
         self.reset_connections()
+        self.checkpoint_sqlite_wal(self.db_path, mode="TRUNCATE")
+        self.checkpoint_sqlite_wal(self.mail_vault_path, mode="TRUNCATE")
         try:
             yield
         finally:
@@ -924,13 +1043,16 @@ class HostStateStore(ProvidersMixin, MailMixin, RunsMixin, VaultMixin, SourcesMi
             if busy_error:
                 metrics["busy_errors"] = int(metrics["busy_errors"]) + 1
 
-    def get_db_metrics(self) -> dict[str, float | int]:
+    def get_db_metrics(self) -> dict[str, float | int | str]:
         with self._db_metrics_lock:
-            metrics = dict(self._db_metrics)
+            metrics: dict[str, float | int | str] = dict(self._db_metrics)
         connections = int(metrics["connections"])
         metrics["avg_ms"] = round(float(metrics["total_ms"]) / connections, 2) if connections else 0.0
         metrics["total_ms"] = round(float(metrics["total_ms"]), 2)
         metrics["max_ms"] = round(float(metrics["max_ms"]), 2)
+        metrics["journal_mode"] = str(getattr(self, "_journal_mode", "delete"))
+        if getattr(self, "_db_fs_type", ""):
+            metrics["fs_type"] = str(self._db_fs_type)
         return metrics
 
     def _open_mail_vault_conn(self) -> sqlite3.Connection:
@@ -1086,7 +1208,9 @@ class HostStateStore(ProvidersMixin, MailMixin, RunsMixin, VaultMixin, SourcesMi
         from .project_service import init_project_schema
 
         with self._lock:
-            self._configure_sqlite_journal(self.db_path)
+            _, fs_type = self._is_wal_safe_filesystem(self.db_path)
+            self._db_fs_type = fs_type
+            self._journal_mode = self._configure_sqlite_journal(self.db_path)
         with self._lock, self._connect() as conn:
             if conn.execute("PRAGMA quick_check(1)").fetchone()[0] != "ok":
                 raise sqlite3.DatabaseError("SQLite integrity check failed before startup; restore a verified backup")

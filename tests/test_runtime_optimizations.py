@@ -1476,3 +1476,73 @@ async def test_preview_capture_passes_max_side_and_sandbox_route_forwards_it(
     await orch._capture_browser_preview(run, "run_preview_ms::default", "default", action="open")
     assert seen_params and seen_params[0].get("max_side") == 960
     assert seen_params[0].get("quality") == 62
+
+
+def test_sqlite_wal_auto_detection_virtiofs_fallback_and_backup_checkpoint(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify WAL mode on native filesystems, safe TRUNCATE fallback on VirtioFS/network mounts,
+    explicit env override, and WAL checkpoint + portable backup/restore roundtrip."""
+    import sqlite3
+    from host.backup_manager import _sqlite_copy_db, export_encrypted_backup, import_encrypted_backup
+
+    # 1. Mountinfo parsing detects VirtioFS (`fakeowner`, `virtiofs`, `fuse.grpcfuse`) vs native `ext4`
+    fake_mi = tmp_path / "mountinfo"
+    fake_mi.write_text(
+        "29 1 8:1 / / rw,relatime - ext4 /dev/sda1 rw\n"
+        "263 29 0:46 /host/data /app/data rw,nosuid,nodev - fakeowner /run/host_mark/Users rw,fakeowner\n"
+        "264 29 0:47 /host/nfs /mnt/nfs rw - nfs4 10.0.0.1:/export rw\n",
+        encoding="utf-8",
+    )
+    assert HostStateStore._is_wal_safe_filesystem(Path("/app/data/host_state.db"), mountinfo_path=fake_mi) == (
+        False,
+        "fakeowner",
+    )
+    assert HostStateStore._is_wal_safe_filesystem(Path("/mnt/nfs/host_state.db"), mountinfo_path=fake_mi) == (
+        False,
+        "nfs4",
+    )
+    assert HostStateStore._is_wal_safe_filesystem(Path("/var/lib/jinghong/host_state.db"), mountinfo_path=fake_mi) == (
+        True,
+        "ext4",
+    )
+
+    # 2. On native host filesystem, auto mode enables WAL and exposes journal_mode in get_db_metrics()
+    monkeypatch.delenv("JINGHONG_SQLITE_JOURNAL_MODE", raising=False)
+    store = HostStateStore(data_dir=tmp_path / "native_data")
+    assert store.get_db_metrics()["journal_mode"] == "wal"
+    with store._connect() as conn:
+        assert str(conn.execute("PRAGMA journal_mode;").fetchone()[0]).lower() == "wal"
+
+    # 3. Simulated unsafe VirtioFS mount falls back to TRUNCATE (no -shm mmap)
+    virtio_db = tmp_path / "virtio.db"
+    virtio_db.touch()
+    fake_virtio_mi = tmp_path / "mountinfo_virtio"
+    fake_virtio_mi.write_text(
+        f"10 1 0:46 / / rw - ext4 /dev/sda1 rw\n"
+        f"20 10 0:47 / {tmp_path.resolve()} rw - fakeowner /run/host_mark rw\n",
+        encoding="utf-8",
+    )
+    assert HostStateStore._configure_sqlite_journal(virtio_db, mountinfo_path=fake_virtio_mi) == "truncate"
+
+    # 4. Explicit env override `delete` is honored
+    monkeypatch.setenv("JINGHONG_SQLITE_JOURNAL_MODE", "delete")
+    assert HostStateStore._configure_sqlite_journal(virtio_db) == "delete"
+    monkeypatch.delenv("JINGHONG_SQLITE_JOURNAL_MODE", raising=False)
+
+    # 5. Checkpoint + backup export yields portable DELETE snapshot, and restore re-enables WAL cleanly
+    store.log_audit("system", "wal_test_marker", {"ok": True})
+    copied_db = tmp_path / "copied.db"
+    _sqlite_copy_db(store.db_path, copied_db)
+    c_conn = sqlite3.connect(str(copied_db))
+    try:
+        assert str(c_conn.execute("PRAGMA journal_mode;").fetchone()[0]).lower() == "delete"
+    finally:
+        c_conn.close()
+
+    exported = export_encrypted_backup(store, password="WalBackupPassword#2027")
+    res = import_encrypted_backup(store, bundle=exported["bundle"], password="WalBackupPassword#2027", mode="replace")
+    assert res["ok"] is True
+    assert store.get_db_metrics()["journal_mode"] == "wal"
+    with store._connect() as conn:
+        assert str(conn.execute("PRAGMA journal_mode;").fetchone()[0]).lower() == "wal"
