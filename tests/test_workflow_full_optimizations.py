@@ -293,17 +293,18 @@ def test_p1_1_and_p1_2_stage_tool_mounting_and_kv_cache_prefix_stability(tmp_pat
     )
     run.messages.append({"role": "user", "content": "用 HTTP 测试 api.acme.test/v1/ping 连通性"})
 
-    # 1. Pure HTTP prompt mounts lean core toolset (~22 tools instead of all 49), keeping browser_open_session entry
+    # 1. Pure HTTP prompt mounts lean core toolset (<=25 tools instead of all ~50), keeping proposal tools pinned from Turn 1
+    #    so upstream proxies that freeze Turn 1 tool schemas never lose source_propose_code/document_propose_archive on follow-up turns.
     step1_tools = orch._resolve_turn_tools_schema(run, all_tools)
     step1_names = {t["name"] for t in step1_tools}
     assert len(step1_tools) <= 25
     assert "protocol_http_request" in step1_names
     assert "browser_open_session" in step1_names
     assert "workflow_run_batch" in step1_names
+    assert "document_propose_archive" in step1_names
+    assert "source_propose_code" in step1_names
     assert "browser_drag" not in step1_names
     assert "rea_analyze_js_bundle" not in step1_names
-    assert "document_propose_archive" not in step1_names
-    assert "source_propose_code" not in step1_names
 
     # 2. KV-cache invariance: appending synthetic `[提示]` / `[熔断]` user messages mid-run MUST NOT mutate wire[0]!
     wire_before = orch._inject_site_memory_wire(run, list(run.messages))

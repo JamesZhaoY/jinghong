@@ -682,6 +682,20 @@ class SourceExecutionRunner:
         else:
             self._append_log(sess, "system", "[jinghong] 系统邮箱池未启用。\n")
 
+        if sess.auto_save_vault:
+            if lang == "python" and not bool((schema.get("runtime_hints") or {}).get("uses_vault_save")):
+                self._append_log(
+                    sess,
+                    "system",
+                    "[jinghong] 提示：已开启「产出凭据直存保险库」，但当前脚本未检测到 jinghong_runtime.save_credential() 调用，执行产出不会自动入库。\n",
+                )
+            elif lang == "python":
+                self._append_log(
+                    sess,
+                    "system",
+                    "[jinghong] 已开启「产出凭据直存保险库」：脚本调用 jinghong_runtime.save_credential() 时将直接加密入库（日志自动脱敏）。\n",
+                )
+
         arg_preview = " ".join(redacted_argv) if redacted_argv else "(无命令行参数)"
         self._append_log(sess, "system", f"[jinghong] 开始执行 {sess.filename} {arg_preview}\n")
         self._broadcast_status(sess)
@@ -1149,15 +1163,27 @@ class SourceExecutionRunner:
                 raise ValueError("凭据 secret 不能为空")
             self._register_secret(sess, sec_val, min_len=4)
             site_val = str(payload.get("site") or sess.site or "general").strip()[:120] or "general"
-            kind_val = str(payload.get("kind") or "account").strip().lower()
+            raw_kind = str(payload.get("kind") or "account").strip().lower()
+            kind_alias = {
+                "apikey": "api_key",
+                "api-key": "api_key",
+                "key": "api_key",
+                "access_token": "token",
+                "bearer": "token",
+                "jwt": "token",
+                "cookies": "cookie",
+                "2fa": "totp",
+                "otp": "totp",
+            }
+            kind_val = kind_alias.get(raw_kind, raw_kind)
             if kind_val not in ("account", "api_key", "token", "cookie", "totp"):
                 kind_val = "account"
             acct_val = str(payload.get("account") or "").strip()[:200]
             label_val = str(payload.get("label") or acct_val or f"{sess.source_title or sess.filename} 产出").strip()[:160]
             note_val = str(payload.get("note") or f"由源码 {sess.filename} ({sess.exec_id}) 自动产出").strip()[:1000]
-            sess.saved_credentials_count += 1
             if sess.auto_save_vault:
-                entry = self.store.create_vault_entry(
+                entry = await asyncio.to_thread(
+                    self.store.create_vault_entry,
                     site=site_val,
                     kind=kind_val,
                     label=label_val,
@@ -1167,6 +1193,7 @@ class SourceExecutionRunner:
                     status="active",
                     source="source_exec",
                 )
+                sess.saved_credentials_count += 1
                 self._append_log(
                     sess,
                     "system",
@@ -1174,7 +1201,8 @@ class SourceExecutionRunner:
                 )
                 self._broadcast_status(sess)
                 return {"saved": True, "mode": "vault", "entry_id": entry["id"], "site": site_val}
-            prop = self.store.create_proposal(
+            prop = await asyncio.to_thread(
+                self.store.create_proposal,
                 kind="credential",
                 title=label_val,
                 site=site_val,
@@ -1191,6 +1219,7 @@ class SourceExecutionRunner:
                 agent_label=f"Source:{sess.filename}",
                 dedupe_pending=False,
             )
+            sess.saved_credentials_count += 1
             self._broadcast("proposal_created", {"proposal": prop})
             self._append_log(
                 sess,

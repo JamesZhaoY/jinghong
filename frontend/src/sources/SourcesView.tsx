@@ -2091,6 +2091,11 @@ export function SourcesView() {
                         <div className="flex items-center gap-2">
                           <KeyRound size={13} className="shrink-0 text-amber" />
                           <span className="flex-1 text-[11px] font-medium text-tx">{tr("产出凭据直存保险库")}</span>
+                          {detail.runtime_hints?.uses_vault_save && (
+                            <span className="rounded bg-emerald-500/12 px-1.5 py-0.5 font-mono text-[9.5px] text-emerald-400">
+                              save_credential
+                            </span>
+                          )}
                           <Switch
                             on={autoSaveVault}
                             onToggle={() => setAutoSaveVault((v) => !v)}
@@ -2102,6 +2107,11 @@ export function SourcesView() {
                             ? tr("脚本调用 save_credential 时直接加密入库（日志自动脱敏）")
                             : tr("默认生成待审批凭据提案，确认后再入库")}
                         </span>
+                        {autoSaveVault && !detail.runtime_hints?.uses_vault_save && (
+                          <span className="text-[10px] text-amber">
+                            {tr("当前脚本未调用 jinghong_runtime.save_credential()，开启后不会自动入库")}
+                          </span>
+                        )}
                       </div>
 
                       {/* Scoped Vault Read Authorization */}

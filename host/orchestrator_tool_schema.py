@@ -96,12 +96,16 @@ def select_stage_tools_schema(
     *,
     unlocked_groups: set[str] | frozenset[str],
 ) -> list[dict[str, Any]]:
-    """Filter `tools` deterministically using monotonically unlocked capability groups."""
+    """Filter `tools` deterministically using monotonically unlocked capability groups.
+
+    Note: `document_propose_archive` and `source_propose_code` stay pinned in the initial
+    tool schema (still subject to `task_policy.permits()` and runtime `_operator_requested_write()`
+    checks) so upstream proxies/backends that freeze Turn 1 tool schemas per session never lose
+    proposal tools on later follow-up turns, and Prompt KV Cache stays intact.
+    """
     selected: list[dict[str, Any]] = []
     has_browser = "browser" in unlocked_groups
     has_rea = "rea" in unlocked_groups
-    has_doc_prop = "doc_proposal" in unlocked_groups
-    has_src_prop = "source_proposal" in unlocked_groups
     has_vault_ext = "vault_ext" in unlocked_groups
     has_mail_ext = "mail_ext" in unlocked_groups
     has_subagent = "subagent" in unlocked_groups
@@ -111,10 +115,6 @@ def select_stage_tools_schema(
         if name in BROWSER_DETAIL_TOOL_NAMES and not has_browser:
             continue
         if name in REA_DETAIL_TOOL_NAMES and not has_rea:
-            continue
-        if name in DOC_PROPOSAL_TOOL_NAMES and not has_doc_prop:
-            continue
-        if name in SOURCE_PROPOSAL_TOOL_NAMES and not has_src_prop:
             continue
         if name in VAULT_EXT_TOOL_NAMES and not has_vault_ext:
             continue
@@ -176,44 +176,28 @@ def get_workbench_tools_schema() -> list[dict[str, Any]]:
         },
         {
             "name": "browser_open_session",
-            "description": "Launch or reuse a browser session (`browser_id`, `reset=false` reuses instance & tabs). Pass `initial_url` (+ `auto_solve_captcha=true`) to launch and navigate in one call. Prefer tabs over extra `browser_id`s.",
+            "description": "Launch or reuse a browser session (`reset=false` reuses instance & tabs). Pass `initial_url` (+ `auto_solve_captcha=true`) to launch and navigate in one call.",
             "parameters": {
                 "type": "object",
                 "properties": {
                     "browser_id": _bid_prop,
-                    "browser_engine": {
-                        "type": "string",
-                        "enum": ["chrome", "firefox"],
-                        "description": "'chrome' (Chrome 159+Patchright, default os=windows) or 'firefox' (Camoucat). Omit to follow task/default setting.",
-                    },
-                    "profile_id": {"type": "string", "description": "Saved Browser Profile ID (`bprof_...`) to restore state."},
-                    "use_active_proxy": {"type": "boolean", "description": "Bind to active proxy slot (default true)."},
-                    "block_heavy_media": {"type": "boolean", "description": "Block heavy media/fonts/analytics."},
-                    "block_trackers": {"type": "boolean", "description": "Block 3rd-party trackers/ads & autoplay (default true)."},
-                    "humanize": {
-                        "type": "string",
-                        "enum": ["off", "balanced", "strict"],
-                        "description": "Input humanization: 'balanced' (default) curved paths + varied timing; strict slower; off fast.",
-                    },
+                    "browser_engine": {"type": "string", "enum": ["chrome", "firefox"], "description": "'chrome' or 'firefox' (omit for default)."},
+                    "profile_id": {"type": "string", "description": "Browser Profile ID (`bprof_...`) to restore."},
+                    "use_active_proxy": {"type": "boolean", "description": "Bind active proxy slot (default true)."},
+                    "block_heavy_media": {"type": "boolean", "description": "Block media/fonts/analytics."},
+                    "block_trackers": {"type": "boolean", "description": "Block 3rd-party trackers/ads (default true)."},
+                    "humanize": {"type": "string", "enum": ["off", "balanced", "strict"], "description": "Input humanization level."},
                     "capture_id": {"type": "string", "description": "Sub-folder under `/sandbox/artifacts/run_<id>/`."},
-                    "reset": {"type": "boolean", "description": "Force fresh browser process (default false)."},
-                    "initial_url": {"type": "string", "description": "Navigate immediately and return live snapshot."},
-                    "auto_solve_captcha": {"type": "boolean", "description": "Auto-run bounded captcha resolution if `initial_url` hits verification."},
+                    "reset": {"type": "boolean", "description": "Force fresh browser (default false)."},
+                    "initial_url": {"type": "string", "description": "Navigate immediately and return snapshot."},
+                    "auto_solve_captcha": {"type": "boolean", "description": "Auto-solve verification on `initial_url`."},
                     "fingerprint": {
                         "type": "object",
                         "additionalProperties": True,
-                        "description": "Fingerprint overrides (restarts if changed): os ('windows'|'macos'|'linux'), window ([w,h]), locale, timezone, geolocation_origins, webgl_config ([vendor,renderer]), cpu ({arch:'x86'|'arm',manufacturer}), fonts, block_webrtc, block_webgl, block_images, disable_coop, canvas_noise, enable_cache, humanize, fingerprint_preset, proxy_dns ('exit'|'doh').",
+                        "description": "Overrides (restarts if changed): os, window, locale, timezone, geolocation_origins, webgl_config, cpu, fonts, block_webrtc, block_webgl, block_images, disable_coop, canvas_noise, enable_cache, humanize, fingerprint_preset, proxy_dns.",
                     },
-                    "firefox_user_prefs": {
-                        "type": "object",
-                        "additionalProperties": True,
-                        "description": "Scalar Firefox `about:config` overrides (security prefs blocked).",
-                    },
-                    "camou_config": {
-                        "type": "object",
-                        "additionalProperties": True,
-                        "description": "Camoucat native config overrides (e.g. `navigator.userAgent`, `navigator.hardwareConcurrency`, `screen.width`, `window.devicePixelRatio`).",
-                    },
+                    "firefox_user_prefs": {"type": "object", "additionalProperties": True, "description": "Scalar Firefox `about:config` overrides."},
+                    "camou_config": {"type": "object", "additionalProperties": True, "description": "Camoucat native config overrides."},
                 },
             },
         },
@@ -699,31 +683,23 @@ def get_workbench_tools_schema() -> list[dict[str, Any]]:
         {
             "name": "vault_propose_credential",
             "description": (
-                "Submit a verified credential for the user's vault (creates ONE pending proposal for review in 待审核; "
-                "the agent never writes directly to the vault). Verify site, account, and exact secret BEFORE calling — "
-                "NEVER submit placeholders, masked values, or {{vault:...}} handles, and NEVER submit duplicate drafts. "
-                "For `kind='bank_card'`, pass `card_number`, `card_expiry` (MM/YY), and `card_cvv` (3-4 digits), with "
-                "`account` as optional cardholder name. "
-                "Re-submitting for the same (site, kind, account) in the same run updates the existing pending proposal "
-                "in-place; to correct a different field (such as a wrong account or site) on an earlier pending proposal "
-                "from this run, pass `replace_proposal_id`."
+                "Propose ONE verified credential for Vault review (never submit placeholders or {{vault:...}} handles). "
+                "For `kind='bank_card'`, pass `card_number`, `card_expiry` (MM/YY), and `card_cvv`. "
+                "Same (site, kind, account) updates in-place; pass `replace_proposal_id` to fix other fields."
             ),
             "parameters": {
                 "type": "object",
                 "properties": {
-                    "site": {"type": "string", "description": "Target site domain or card issuer, e.g. 'aws.amazon.com' or 'stripe.com'."},
+                    "site": {"type": "string", "description": "Target domain or issuer."},
                     "kind": {"type": "string", "enum": ["account", "api_key", "token", "cookie", "totp", "bank_card"]},
-                    "label": {"type": "string", "description": "Entry name shown to the user, e.g. '管理员账号' or 'Visa 主卡'."},
-                    "account": {"type": "string", "description": "Email/username/key name (or optional cardholder name for bank_card). NOT the secret itself."},
-                    "secret": {"type": "string", "description": "The exact verified secret value (password/token/TOTP seed). Encrypted at rest, never returned."},
-                    "card_number": {"type": "string", "description": "For kind='bank_card': 12-19 digit card number (encrypted at rest, displayed masked)."},
-                    "card_expiry": {"type": "string", "description": "For kind='bank_card': expiry date in MM/YY format (e.g. '08/28', displayed in plaintext)."},
-                    "card_cvv": {"type": "string", "description": "For kind='bank_card': 3-4 digit CVV/CVC security code (encrypted at rest, hidden by default)."},
-                    "note": {"type": "string", "description": "Optional usage note for the reviewer."},
-                    "replace_proposal_id": {
-                        "type": "string",
-                        "description": "Optional pending proposal_id from this run to overwrite in-place when correcting an earlier submission.",
-                    },
+                    "label": {"type": "string", "description": "Entry name."},
+                    "account": {"type": "string", "description": "Email/username/key name (or cardholder)."},
+                    "secret": {"type": "string", "description": "Verified plaintext secret (encrypted at rest)."},
+                    "card_number": {"type": "string", "description": "Bank card number (12-19 digits)."},
+                    "card_expiry": {"type": "string", "description": "Card expiry (MM/YY)."},
+                    "card_cvv": {"type": "string", "description": "Card CVV/CVC (3-4 digits)."},
+                    "note": {"type": "string"},
+                    "replace_proposal_id": {"type": "string", "description": "Pending proposal_id to update in-place."},
                 },
                 "required": ["site", "kind", "label"],
             },
@@ -731,40 +707,23 @@ def get_workbench_tools_schema() -> list[dict[str, Any]]:
         {
             "name": "document_propose_archive",
             "description": (
-                "Propose a research document for the Document Library (the ONLY place documentation may be persisted; "
-                "NEVER write .md/report files to local /sandbox). STRICT OPT-IN: ONLY call this tool when the operator "
-                "explicitly asked to write/save/archive a document or report in this conversation — NEVER call it proactively! "
-                "For runnable source code or delivery scripts, use `source_propose_code` instead (never split a script into multiple docs). "
-                "The document MUST focus strictly on key analysis, verified conclusions, and minimal core code snippets "
-                "(zero plaintext secrets, zero /sandbox/... paths). "
-                "To revise or append to an earlier pending document proposal from this run, pass `replace_proposal_id` (and `append_body=true` when appending) instead of creating duplicates."
+                "Propose a research document for the Document Library (never write .md/report files to /sandbox). "
+                "STRICT OPT-IN: call ONLY when the operator explicitly requested saving/archiving a doc/report. "
+                "Keep concise (zero plaintext secrets, zero /sandbox/... paths). Pass `replace_proposal_id` "
+                "(+ `append_body=true`) to update an existing pending proposal instead of duplicating."
             ),
             "parameters": {
                 "type": "object",
                 "properties": {
-                    "site": {"type": "string", "description": "Target site this document belongs to."},
+                    "site": {"type": "string", "description": "Target site."},
                     "title": {"type": "string"},
-                    "summary": {"type": "string", "description": "One or two sentence abstract of key analysis and conclusions."},
-                    "evidence_ids": {"type": "array", "items": {"type": "string"}, "maxItems": 6,
-                                     "description": "Optional retained evidence IDs from this task supporting the report, separate from its Markdown."},
-                    "body_md": {
-                        "type": "string",
-                        "description": (
-                            "Concise Markdown body containing ONLY key analysis, conclusions, and minimal core code "
-                            "snippets (e.g. ## 关键信息 / ## 核心代码实现 / ## 操作步骤 / ## 风险与备注). "
-                            "No plaintext secrets (use placeholders or vault_xxx IDs) and NO local /sandbox/... evidence paths."
-                        ),
-                    },
+                    "summary": {"type": "string", "description": "1-2 sentence abstract."},
+                    "evidence_ids": {"type": "array", "items": {"type": "string"}, "maxItems": 6},
+                    "body_md": {"type": "string", "description": "Concise Markdown body (no secrets or /sandbox paths)."},
                     "tags": {"type": "array", "items": {"type": "string"}},
                     "confidence": {"type": "string", "enum": ["low", "medium", "high"]},
-                    "replace_proposal_id": {
-                        "type": "string",
-                        "description": "Optional pending proposal_id from this run to overwrite or append in-place.",
-                    },
-                    "append_body": {
-                        "type": "boolean",
-                        "description": "When true alongside replace_proposal_id, appends body_md onto the same pending document proposal instead of creating a second proposal.",
-                    },
+                    "replace_proposal_id": {"type": "string", "description": "Pending proposal_id to update in-place."},
+                    "append_body": {"type": "boolean", "description": "Append body_md to replace_proposal_id."},
                 },
                 "required": ["site", "title", "body_md"],
             },
@@ -772,55 +731,31 @@ def get_workbench_tools_schema() -> list[dict[str, Any]]:
         {
             "name": "source_propose_code",
             "description": (
-                "Propose ONE complete, runnable source code script for Source Code Management (源码管理) pending user approval. "
-                "STRICT OPT-IN: ONLY call this tool when the operator explicitly asked to deliver, save, write, or store source code/scripts — NEVER call it proactively! "
-                "SINGLE-FILE RULE: NEVER split one script into multiple proposals. Best practice: build and test the COMPLETE script inside /sandbox/tmp/run_<id>/ (using sandbox_fs append=true if large) and pass `sandbox_path` so the host ingests the full file directly without max_tokens truncation. "
-                "Write Python scripts using standard `argparse` (for dynamic parameter form discovery) and default to jinghong's built-in system proxy (`HTTP_PROXY`/`HTTPS_PROXY` or `jinghong_runtime.get_proxy()`/`rotate_proxy()`) and built-in system mailbox (`jinghong_runtime.lease_email()`/`wait_verification()`). Zero hardcoded plaintext secrets."
+                "Propose ONE complete script for Source Code Management (源码管理) pending approval. "
+                "STRICT OPT-IN: call ONLY when the operator explicitly asked to deliver/save/update source code. "
+                "Build and test in /sandbox/tmp/run_<id>/ and pass `sandbox_path` (never split one script). "
+                "Use `argparse`, built-in proxy/mail (`jinghong_runtime` `get_proxy`/`rotate_proxy`/`lease_email`/`wait_verification`), "
+                "and call `jinghong_runtime.save_credential(site=..., kind=..., label=..., account=..., secret=...)` for produced credentials. Zero hardcoded secrets."
             ),
             "parameters": {
                 "type": "object",
                 "properties": {
-                    "site": {"type": "string", "description": "Target site domain (e.g. example.com) or empty/general for multi-site scripts."},
-                    "title": {"type": "string", "description": "Concise human-readable title for the script."},
-                    "filename": {"type": "string", "description": "Single-segment filename such as register_bot.py (no slashes or ..)."},
+                    "site": {"type": "string", "description": "Target domain or empty for general."},
+                    "title": {"type": "string", "description": "Concise script title."},
+                    "filename": {"type": "string", "description": "Single-segment filename (e.g. bot.py)."},
                     "language": {"type": "string", "enum": ["python", "bash", "javascript", "typescript", "other"]},
-                    "description": {"type": "string", "description": "Brief summary of what the script does and its key parameters."},
-                    "sandbox_path": {
-                        "type": "string",
-                        "description": "RECOMMENDED: path to the complete tested script inside /sandbox/tmp/run_<id>/ (e.g. 'register_bot.py'). Host reads the full file directly so large scripts never get truncated or split.",
-                    },
-                    "code": {
-                        "type": "string",
-                        "description": "Inline source code (optional when sandbox_path is provided; required when append_code=true).",
-                    },
+                    "description": {"type": "string", "description": "Brief summary."},
+                    "sandbox_path": {"type": "string", "description": "Path inside /sandbox/tmp/run_<id>/ (recommended)."},
+                    "code": {"type": "string", "description": "Inline code (optional if sandbox_path set)."},
                     "tags": {"type": "array", "items": {"type": "string"}},
-                    "default_use_proxy": {
-                        "type": "boolean",
-                        "description": "Whether one-click execution enables jinghong's system proxy pool by default (defaults to true).",
-                    },
-                    "default_proxy_region": {"type": "string", "description": "Default proxy region (e.g. 'any', 'us', 'jp')."},
-                    "default_use_mail": {
-                        "type": "boolean",
-                        "description": "Whether one-click execution enables jinghong's system mailbox pool by default (defaults to true).",
-                    },
-                    "default_mail_provider": {
-                        "type": "string",
-                        "enum": ["any", "microsoft", "icloud", "domain"],
-                        "description": "Default system mailbox provider (defaults to 'any').",
-                    },
-                    "default_mail_domain": {"type": "string", "description": "Optional default domain suffix for domain mailboxes."},
-                    "source_id": {
-                        "type": "string",
-                        "description": "Optional existing source_id (`src_...`) when proposing an upgrade/fix to a saved script; approval snapshots the prior version for rollback and updates the script in-place.",
-                    },
-                    "replace_proposal_id": {
-                        "type": "string",
-                        "description": "Optional pending proposal_id from this run to overwrite or append in-place.",
-                    },
-                    "append_code": {
-                        "type": "boolean",
-                        "description": "When true alongside replace_proposal_id, appends `code` onto the same pending source proposal instead of splitting into a second proposal.",
-                    },
+                    "default_use_proxy": {"type": "boolean"},
+                    "default_proxy_region": {"type": "string"},
+                    "default_use_mail": {"type": "boolean"},
+                    "default_mail_provider": {"type": "string", "enum": ["any", "microsoft", "icloud", "domain"]},
+                    "default_mail_domain": {"type": "string"},
+                    "source_id": {"type": "string", "description": "Existing src_xxx to upgrade in-place."},
+                    "replace_proposal_id": {"type": "string", "description": "Pending proposal_id to update in-place."},
+                    "append_code": {"type": "boolean", "description": "Append code to replace_proposal_id."},
                 },
                 "required": ["title"],
             },
@@ -1057,110 +992,83 @@ def get_workbench_tools_schema() -> list[dict[str, Any]]:
         },
         {
             "name": "workflow_run_batch",
-            "description": "Host-isolated batch runner (`Explore-1 -> Run-N`): execute `count` (1..20) iterations of a verified `/sandbox/tmp/run_<id>/` Python script with per-case proxy slot, optional leased mailbox, identity, and password, returning a compact summary table.",
+            "description": "Run `count` (1..20) iterations of a `/sandbox/tmp/run_<id>/` Python script with per-case proxy, optional mailbox, identity, and password.",
             "parameters": {
                 "type": "object",
                 "properties": {
-                    "script_path": {"type": "string", "description": "Python script in `/sandbox/tmp/run_<id>/`."},
-                    "count": {"type": "integer", "description": "Iterations (1..20, default 2)."},
-                    "concurrency": {"type": "integer", "description": "Max parallel cases (1..4, default 1)."},
-                    "delay_ms": {"type": "integer", "description": "Dispatch pacing in ms (0..15000, default 500)."},
+                    "script_path": {"type": "string", "description": "Script in `/sandbox/tmp/run_<id>/`."},
+                    "count": {"type": "integer", "description": "Iterations (1..20)."},
+                    "concurrency": {"type": "integer", "description": "Parallelism (1..4, default 1)."},
+                    "delay_ms": {"type": "integer", "description": "Pacing ms (0..15000)."},
                     "script_args": {
                         "type": "array",
                         "items": {"type": "string"},
-                        "description": "CLI templates supporting {case}, {email}, {usage_id}, {password}, {username}, {first_name}, {last_name}, {full_name}, {birth_date}, {country_code}, {city}, {postal_code}, {proxy_ip}, {case_file}.",
+                        "description": "Templates: {case},{email},{usage_id},{password},{username},{first_name},{last_name},{full_name},{birth_date},{country_code},{city},{postal_code},{proxy_ip},{case_file}.",
                     },
-                    "write_case_file": {"type": "boolean", "description": "Stage per-case JSON at `{case_file}`."},
-                    "use_proxy": {"type": "boolean", "description": "Isolated proxy slot per case (default true)."},
-                    "proxy_region": {"type": "string", "description": "Proxy region filter (default 'any')."},
-                    "lease_mail": {"type": "boolean", "description": "Lease deduplicated mailbox per case (default false)."},
+                    "write_case_file": {"type": "boolean"},
+                    "use_proxy": {"type": "boolean"},
+                    "proxy_region": {"type": "string"},
+                    "lease_mail": {"type": "boolean"},
                     "mail_provider": {"type": "string", "enum": ["any", "microsoft", "icloud", "domain"]},
-                    "mail_domain": {"type": "string", "description": "Domain suffix filter."},
-                    "site_key": {"type": "string", "description": "Target domain for mail dedupe & reporting."},
-                    "mail_purpose": {"type": "string", "description": "Mail purpose (default 'register')."},
-                    "auto_report_mail": {"type": "boolean", "description": "Auto-report mail status from trailing JSON (default true)."},
-                    "generate_identity": {"type": "boolean", "description": "Generate proxy-region identity per case."},
-                    "generate_password": {"type": "boolean", "description": "Generate distinct password per case."},
+                    "mail_domain": {"type": "string"},
+                    "site_key": {"type": "string"},
+                    "mail_purpose": {"type": "string"},
+                    "auto_report_mail": {"type": "boolean"},
+                    "generate_identity": {"type": "boolean"},
+                    "generate_password": {"type": "boolean"},
                     "password_complexity": {"type": "string", "enum": ["low", "medium", "high", "paranoid", "custom"]},
                     "password_length": {"type": "integer"},
-                    "timeout_sec": {"type": "number", "description": "Per-case timeout in s (5..180, default 90)."},
+                    "timeout_sec": {"type": "number"},
                 },
                 "required": ["script_path", "count"],
             },
         },
         {
             "name": "result_read",
-            "description": (
-                "Read back a large tool result that was replaced by a summary. Every oversized result "
-                "returns an `evidence_id` plus a structural `summary`; call this to fetch the actual "
-                "content at a given path. Prefer reading one field at a time over dumping everything."
-            ),
+            "description": "Read a truncated tool result by `evidence_id` at dotted `path` (paginated via `offset`/`limit`).",
             "parameters": {
                 "type": "object",
                 "properties": {
-                    "evidence_id": {"type": "string", "description": "`ev_...` id from the summary."},
-                    "path": {
-                        "type": "string",
-                        "description": "Dotted path into the payload, e.g. 'network.entries.3'. Empty = root.",
-                    },
-                    "offset": {"type": "integer", "description": "Character offset for long values."},
-                    "limit": {"type": "integer", "description": "Max characters to return (default 8000)."},
+                    "evidence_id": {"type": "string"},
+                    "path": {"type": "string", "description": "Dotted path (e.g. 'network.entries.3'); empty = root."},
+                    "offset": {"type": "integer"},
+                    "limit": {"type": "integer", "description": "Max chars (default 8000)."},
                 },
                 "required": ["evidence_id"],
             },
         },
         {
             "name": "task_plan",
-            "description": (
-                "Create, update, or revise the structured multi-step workflow plan shown in the workbench UI. "
-                "Pass `steps` to declare or revise the ordered plan (with optional `depends_on` step IDs), "
-                "or pass `step_id` + `status` (or `updates`) to advance individual steps as you work. "
-                "Returns progress counts and dependency-ready next steps. Never include passwords, tokens, cookies, OTPs, or secrets."
-            ),
+            "description": "Create/revise the workflow plan (`steps`) or advance steps (`step_id`+`status` or `updates`). No secrets.",
             "parameters": {
                 "type": "object",
                 "properties": {
-                    "goal": {"type": "string", "description": "Concise overall goal for this workflow."},
+                    "goal": {"type": "string"},
                     "steps": {
                         "type": "array",
-                        "description": "Full ordered step list (creates or revises the plan; max 20 steps).",
+                        "description": "Ordered steps (max 20).",
                         "items": {
                             "type": "object",
                             "properties": {
-                                "id": {"type": "string", "description": "Short unique step ID such as 's1', 's2'."},
-                                "title": {"type": "string", "description": "Concise actionable step title."},
-                                "status": {
-                                    "type": "string",
-                                    "enum": ["pending", "in_progress", "completed", "blocked", "skipped"],
-                                },
-                                "depends_on": {
-                                    "type": "array",
-                                    "items": {"type": "string"},
-                                    "description": "Optional prerequisite step IDs.",
-                                },
-                                "note": {"type": "string", "description": "Optional brief progress or blocker note."},
+                                "id": {"type": "string"},
+                                "title": {"type": "string"},
+                                "status": {"type": "string", "enum": ["pending", "in_progress", "completed", "blocked", "skipped"]},
+                                "depends_on": {"type": "array", "items": {"type": "string"}},
+                                "note": {"type": "string"},
                             },
                             "required": ["title"],
                         },
                     },
-                    "step_id": {"type": "string", "description": "Step ID (or 1-based index) to update incrementally."},
-                    "status": {
-                        "type": "string",
-                        "enum": ["pending", "in_progress", "completed", "blocked", "skipped"],
-                        "description": "New status for `step_id`.",
-                    },
-                    "note": {"type": "string", "description": "Optional progress/blocker note for `step_id`."},
+                    "step_id": {"type": "string"},
+                    "status": {"type": "string", "enum": ["pending", "in_progress", "completed", "blocked", "skipped"]},
+                    "note": {"type": "string"},
                     "updates": {
                         "type": "array",
-                        "description": "Optional batch of incremental step updates.",
                         "items": {
                             "type": "object",
                             "properties": {
                                 "step_id": {"type": "string"},
-                                "status": {
-                                    "type": "string",
-                                    "enum": ["pending", "in_progress", "completed", "blocked", "skipped"],
-                                },
+                                "status": {"type": "string", "enum": ["pending", "in_progress", "completed", "blocked", "skipped"]},
                                 "title": {"type": "string"},
                                 "note": {"type": "string"},
                             },
@@ -1172,7 +1080,7 @@ def get_workbench_tools_schema() -> list[dict[str, Any]]:
         },
         {
             "name": "task_checkpoint",
-            "description": "Save a durable recovery checkpoint after a verified milestone. Do not include passwords, tokens, cookies, OTPs, or other secrets.",
+            "description": "Save a durable milestone checkpoint (no secrets).",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -1181,17 +1089,14 @@ def get_workbench_tools_schema() -> list[dict[str, Any]]:
                     "state": {"type": "object"},
                     "next_action": {"type": "string"},
                     "acceptance_criteria": {"type": "array", "items": {"type": "string"}},
-                    "fold_exploration": {
-                        "type": "boolean",
-                        "description": "Fold earlier bulky REA/evidence exploration slices into compact evidence_id pointers upon phase completion (default true).",
-                    },
+                    "fold_exploration": {"type": "boolean", "description": "Fold earlier bulky REA/evidence slices (default true)."},
                 },
                 "required": ["label", "completed", "next_action", "acceptance_criteria"],
             },
         },
         {
             "name": "task_validate",
-            "description": "Record evidence-backed final acceptance checks. Every required check must be explicitly passed and cite concrete observed evidence; missing evidence fails the check.",
+            "description": "Record evidence-backed acceptance checks; each passed check must cite `evidence_tool_call_id`.",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -1204,7 +1109,7 @@ def get_workbench_tools_schema() -> list[dict[str, Any]]:
                                 "name": {"type": "string"},
                                 "passed": {"type": "boolean"},
                                 "evidence": {"type": "string"},
-                                "evidence_tool_call_id": {"type": "string", "description": "ID of the successful tool call whose observed output supports this check."},
+                                "evidence_tool_call_id": {"type": "string"},
                                 "required": {"type": "boolean"},
                             },
                             "required": ["name", "passed", "evidence", "evidence_tool_call_id"],
@@ -1217,33 +1122,18 @@ def get_workbench_tools_schema() -> list[dict[str, Any]]:
         {
             "name": "subagent_spawn",
             "description": (
-                "Spawn a background teammate subagent with its own context (runs concurrently, returns immediately). "
-                "Teammates share this task's sandbox folders (/sandbox/.../run_<id>/) and may only use analysis tools "
-                "(sandbox, REA, search, planning) — no browser/proxy/mail/vault/approval tools. Give a self-contained "
-                "brief with goal, input paths/evidence_ids and expected report; collect results via subagent_wait. "
-                "Use for parallel independent analysis, not for trivial work."
+                "Spawn an analysis-only background teammate sharing `/sandbox/.../run_<id>/` (sandbox, REA, search, planning; "
+                "no browser/proxy/mail/vault/proposals). Collect via `subagent_wait`."
             ),
             "parameters": {
                 "type": "object",
                 "properties": {
-                    "name": {
-                        "type": "string",
-                        "description": "Unique teammate id: lowercase letters/digits/hyphens, e.g. 'js-analyst'.",
-                    },
-                    "task": {
-                        "type": "string",
-                        "description": "Self-contained task brief: goal, inputs (sandbox paths / evidence_ids), deliverable format.",
-                    },
-                    "role": {
-                        "type": "string",
-                        "description": "Optional expert role label, e.g. recon, js-analyst, protocol, verifier.",
-                    },
-                    "description": {"type": "string", "description": "Optional one-line summary for subagent_list."},
-                    "max_steps": {"type": "integer", "description": "Optional step cap (default 24, max 80)."},
-                    "provider_id": {
-                        "type": "string",
-                        "description": "Optional enabled AI provider ID for this teammate (defaults to the Lead's current provider).",
-                    },
+                    "name": {"type": "string", "description": "Unique id (lowercase letters/digits/hyphens)."},
+                    "task": {"type": "string", "description": "Self-contained brief: goal, paths/evidence_ids, deliverable."},
+                    "role": {"type": "string", "description": "Role label (e.g. recon, js-analyst, verifier)."},
+                    "description": {"type": "string"},
+                    "max_steps": {"type": "integer", "description": "Step cap (default 24, max 80)."},
+                    "provider_id": {"type": "string", "description": "Optional provider ID."},
                 },
                 "required": ["name", "task"],
             },

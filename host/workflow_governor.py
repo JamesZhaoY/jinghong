@@ -23,6 +23,7 @@ without relying on prose compliance alone:
 
 from __future__ import annotations
 
+import ast
 import hashlib
 import json
 import os
@@ -100,6 +101,51 @@ _NON_STAGNATION_PRESS_KEYS = frozenset(
 )
 
 _MAX_GOVERNOR_MAP_ENTRIES = 256
+
+
+def _is_constant_expr(node: ast.AST) -> bool:
+    if isinstance(node, ast.Constant):
+        return True
+    if isinstance(node, ast.JoinedStr):
+        return all(_is_constant_expr(v) for v in node.values)
+    if isinstance(node, ast.FormattedValue):
+        return _is_constant_expr(node.value)
+    if isinstance(node, (ast.Tuple, ast.List, ast.Set)):
+        return all(_is_constant_expr(elt) for elt in node.elts)
+    if isinstance(node, ast.UnaryOp) and isinstance(node.op, (ast.UAdd, ast.USub, ast.Not)):
+        return _is_constant_expr(node.operand)
+    return False
+
+
+def _is_trivial_noop_python(raw_code: str) -> bool:
+    """Return True when inline Python code performs zero real work (only pass / literals / constant print)."""
+    code = str(raw_code or "").strip()
+    if not code or len(code) > 600:
+        return False
+    try:
+        tree = ast.parse(code)
+    except SyntaxError:
+        return False
+    body = tree.body
+    if not body or len(body) > 5:
+        return False
+    for stmt in body:
+        if isinstance(stmt, ast.Pass):
+            continue
+        if isinstance(stmt, ast.Expr):
+            val = stmt.value
+            if _is_constant_expr(val):
+                continue
+            if (
+                isinstance(val, ast.Call)
+                and isinstance(val.func, ast.Name)
+                and val.func.id == "print"
+                and all(_is_constant_expr(a) for a in val.args)
+                and all(_is_constant_expr(kw.value) for kw in val.keywords)
+            ):
+                continue
+        return False
+    return True
 
 
 def _is_stagnation_exempt_interaction(tool: str, args: dict[str, Any]) -> bool:
@@ -395,12 +441,14 @@ class WorkflowGovernor:
         no_progress_limit: int = 2,
         redundant_snapshot_limit: int = 2,
         mail_miss_limit: int = 2,
+        noop_python_limit: int = 3,
         artifact_fingerprint_fn: Callable[[str], str] | None = None,
     ) -> None:
         self.protocol_block_limit = max(2, int(protocol_block_limit))
         self.no_progress_limit = max(2, int(no_progress_limit))
         self.redundant_snapshot_limit = max(2, int(redundant_snapshot_limit))
         self.mail_miss_limit = max(2, int(mail_miss_limit))
+        self.noop_python_limit = max(2, int(noop_python_limit))
         self._artifact_fingerprint_fn = artifact_fingerprint_fn
 
         self.stage: str = "idle"
@@ -425,6 +473,8 @@ class WorkflowGovernor:
         self._mail_email_misses: dict[str, int] = {}
         # `browser_id` -> last emitted `(url, verification_reason)` to avoid spamming [提示]
         self._last_hv_hint: dict[str, tuple[str, str]] = {}
+        # Consecutive trivial print/pass-only inline `sandbox_run_python` spin-loop count
+        self._noop_python_streak: int = 0
 
     def set_artifact_fingerprint_fn(self, fn: Callable[..., str] | None) -> None:
         """Attach a host-side filesystem fingerprinter for per-artifact REA cache invalidation."""
@@ -448,6 +498,7 @@ class WorkflowGovernor:
         self._snapshot_streaks.clear()
         self._mail_misses.clear()
         self._mail_email_misses.clear()
+        self._noop_python_streak = 0
         self._last_hv_hint.clear()
         self._protocol_blocks.clear()
 
@@ -620,6 +671,27 @@ class WorkflowGovernor:
                             "如需更换邮箱请重新 mail_lease_address，或调用 browser_wait_for_human(kind='otp' 或 'browser') 请求操作员协助。"
                         ),
                     }
+
+        # 6. Trivial/no-op inline `sandbox_run_python` spin-loop breaker
+        if (
+            tool == "sandbox_run_python"
+            and not str(args.get("script_path") or "").strip()
+            and _is_trivial_noop_python(str(args.get("code") or ""))
+            and self._noop_python_streak >= self.noop_python_limit
+        ):
+            return {
+                "ok": False,
+                "error": (
+                    f"检测到连续 {self._noop_python_streak} 次无实际操作的空跑 Python 调用（仅 print/pass），"
+                    "已中止继续空转以避免浪费上下文与步数。"
+                ),
+                "error_kind": "workflow_noop_loop",
+                "retryable": False,
+                "hint": (
+                    "禁止再调用空跑 print/pass 的 sandbox_run_python。"
+                    "请直接调用目标工具完成操作；若所需工具确实不可用或任务已受阻，请立即停止工具调用并向操作员如实汇报当前状态与解决方案。"
+                ),
+            }
 
         return None
 
@@ -803,6 +875,25 @@ class WorkflowGovernor:
                                 "请停止盲目重发与轮询，核对目标站点是否限流/邮箱被拒，更换邮箱或请求人工协助。"
                             ),
                         }
+
+        # Track trivial/no-op inline `sandbox_run_python` spin-loops
+        if (
+            tool == "sandbox_run_python"
+            and not str(args.get("script_path") or "").strip()
+            and _is_trivial_noop_python(str(args.get("code") or ""))
+        ):
+            self._noop_python_streak += 1
+            if self._noop_python_streak >= max(2, self.noop_python_limit - 1):
+                directive = {
+                    "code": "noop_python_loop",
+                    "streak": self._noop_python_streak,
+                    "action": (
+                        f"已连续 {self._noop_python_streak} 次执行无实际效果的空跑 Python（仅 print/pass）；"
+                        "请立即停止空跑，直接调用真实目标工具，或结束工具调用并向操作员汇报阻塞原因。"
+                    ),
+                }
+        else:
+            self._noop_python_streak = 0
 
         return directive
 

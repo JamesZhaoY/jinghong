@@ -1845,6 +1845,7 @@ export const english = {
   "端到端加密备份与迁移恢复": "End-to-End Encrypted Backup & Restore",
   "纯净临时环境（不挂载档案）": "Clean ephemeral profile (none)",
   "脚本调用 save_credential 时直接加密入库（日志自动脱敏）": "Directly encrypts into Vault when script calls save_credential (logs auto-scrubbed)",
+  "当前脚本未调用 jinghong_runtime.save_credential()，开启后不会自动入库": "This script does not call jinghong_runtime.save_credential(); enabling this will not auto-save credentials",
   "覆盖恢复": "Replace all",
   "覆盖模式将清空当前模型供应商、保险库凭据、研究文档、源码脚本、环境档案与代理池，并用备份包完整替换。": "Replace mode clears current providers, vault entries, documents, source scripts, browser profiles, and proxies before restoring from the backup.",
   "设置备份加密密码（至少 8 位）": "Set backup passphrase (min 8 chars)",
