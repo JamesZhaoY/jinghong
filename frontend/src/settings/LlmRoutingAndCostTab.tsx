@@ -22,10 +22,10 @@ import {
   EmptyState,
   IconButton,
   Input,
-  LabeledSwitch,
   Pill,
   Segment,
   Select,
+  Switch,
   type SelectOption,
 } from "@/components/ui/primitives";
 import { bilingual, useLocaleKey } from "@/i18n/locale";
@@ -697,17 +697,20 @@ export function LlmRoutingAndCostTab() {
 
         {/* Master switch + max fallbacks */}
         <div className="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-line bg-bg/50 px-3 py-2.5">
-          <div className="flex items-center gap-2.5">
-            <LabeledSwitch
+          <div className="flex items-center gap-3">
+            <Switch
               on={routing.fallback_enabled}
               onToggle={() =>
                 updateRouting((prev) => ({ ...prev, fallback_enabled: !prev.fallback_enabled }))
               }
-              label={bilingual("自动故障切换", "Automatic Fallback")}
-              onText={bilingual("开启", "On")}
-              offText={bilingual("关闭", "Off")}
+              label={bilingual("启用模型故障切换链", "Enable Fallback Chain")}
             />
-            <div className="flex flex-col">
+            <div
+              className="flex cursor-pointer flex-col select-none"
+              onClick={() =>
+                updateRouting((prev) => ({ ...prev, fallback_enabled: !prev.fallback_enabled }))
+              }
+            >
               <span className="text-[11.5px] font-medium text-tx">
                 {bilingual("启用模型故障切换链", "Enable Fallback Chain")}
               </span>

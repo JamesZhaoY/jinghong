@@ -654,3 +654,153 @@ def test_preview_enforces_max_10_rows_and_handles_bank_card_and_proposal_run_lin
     assert "SecretPwd_" not in pdata["content"]
 
     store.reset_connections()
+
+
+def test_ledger_handles_deleted_run_id_without_500(tmp_path: Path) -> None:
+    """Regression: an asset referencing a deleted run_id must NOT raise AttributeError (HTTP 500)."""
+    store = HostStateStore(data_dir=tmp_path)
+    v = store.create_vault_entry(
+        site="deleted-run.example.com",
+        kind="account",
+        label="Orphaned Run Cred",
+        account="orphan@example.com",
+        secret="OrphanPass123!",
+    )
+    now = time.time()
+    with store._lock, store._connect() as conn:
+        conn.execute(
+            """
+            INSERT INTO approval_proposals
+                (id, kind, title, site, summary, agent_label, run_id, payload_json, secret_enc, content_hash, status, target_id, review_note, created_at, updated_at)
+            VALUES ('prop_orphan', 'credential', 'Orphan', 'deleted-run.example.com', '', 'Agent', 'run_deleted_999', '{}', '', 'h_orphan', 'approved', ?, '', ?, ?)
+            """,
+            (v["id"], now, now),
+        )
+
+    auth = AuthManager(store)
+    app = _make_ledger_test_app(store, auth)
+    client = TestClient(app)
+
+    resp_assets = client.get("/api/ledger/assets")
+    assert resp_assets.status_code == 200
+    body = resp_assets.json()
+    assert body["total"] == 1
+    assert body["assets"][0]["run_id"] == "run_deleted_999"
+    assert body["assets"][0]["run_info"] == {"id": "run_deleted_999", "title": "", "status": ""}
+
+    resp_sites = client.get("/api/ledger/sites")
+    assert resp_sites.status_code == 200
+    assert len(resp_sites.json()["sites"]) == 1
+    store.reset_connections()
+
+
+def test_ledger_one_click_import_preview_commit_conflicts_and_roundtrip_export(tmp_path: Path) -> None:
+    """One-click import supports auto/template/csv/jsonl, masked preview, skip/overwrite, and audit logging."""
+    store = HostStateStore(data_dir=tmp_path)
+    auth = AuthManager(store)
+    app = _make_ledger_test_app(store, auth)
+    client = TestClient(app)
+
+    # 1. Masked preview of 4-part template lines (must never leak plaintext secrets)
+    raw_lines = (
+        "\ufeffalice@example.com----AliceSecret1!----tok_alice_999----JBSWY3DPEHPK3PXP\n"
+        "bob@example.com----BobSecret2!----tok_bob_888----INVALID_BASE32***\n"
+        "charlie@example.com----CharlieSecret3!\n"
+    )
+    prev = client.post(
+        "/api/ledger/import/preview",
+        json={
+            "content": raw_lines,
+            "format": "template",
+            "template": "{{email}}----{{password}}----{{token}}----{{totp_secret}}",
+            "default_site": "github.com",
+            "on_conflict": "skip",
+        },
+    )
+    assert prev.status_code == 200
+    assert "no-store" in prev.headers.get("cache-control", "")
+    pdata = prev.json()
+    assert pdata["valid_rows"] == 2
+    assert pdata["invalid_rows"] == 1
+    assert pdata["errors"][0]["line"] == 2
+    assert "AliceSecret1!" not in prev.text
+    assert "tok_alice_999" not in prev.text
+    assert "JBSWY3DPEHPK3PXP" not in prev.text
+
+    # 2. Commit import (valid rows succeed, invalid TOTP row isolated)
+    imp = client.post(
+        "/api/ledger/import",
+        json={
+            "content": raw_lines,
+            "format": "template",
+            "template": "{{email}}----{{password}}----{{token}}----{{totp_secret}}",
+            "default_site": "github.com",
+            "on_conflict": "skip",
+        },
+    )
+    assert imp.status_code == 200
+    idata = imp.json()
+    assert idata["rows_imported"] == 2
+    assert idata["created_entries"] == 4  # alice (pwd+tok+totp) + charlie (pwd)
+    assert idata["failed_rows"] == 1
+
+    # 3. Skip vs Overwrite on re-import
+    imp_skip = client.post(
+        "/api/ledger/import",
+        json={
+            "content": "charlie@example.com----CharlieUpdatedPass99!",
+            "format": "auto",
+            "default_site": "github.com",
+            "on_conflict": "skip",
+        },
+    )
+    assert imp_skip.status_code == 200
+    assert imp_skip.json()["skipped_entries"] == 1
+    assert imp_skip.json()["updated_entries"] == 0
+
+    imp_overwrite = client.post(
+        "/api/ledger/import",
+        json={
+            "content": "site,email,password,notes\ngithub.com,charlie@example.com,CharlieUpdatedPass99!,updated via csv\n",
+            "format": "csv",
+            "on_conflict": "overwrite",
+        },
+    )
+    assert imp_overwrite.status_code == 200
+    assert imp_overwrite.json()["updated_entries"] == 1
+
+    # 4. JSONL import + roundtrip export verifies decrypted values match
+    imp_jsonl = client.post(
+        "/api/ledger/import",
+        json={
+            "content": '{"site":"gitlab.com","email":"dana@example.com","password":"DanaPass77!","api_key":"glpat_777"}\n',
+            "format": "jsonl",
+            "on_conflict": "skip",
+        },
+    )
+    assert imp_jsonl.status_code == 200
+    assert imp_jsonl.json()["created_entries"] == 2
+
+    exp = client.post(
+        "/api/ledger/export",
+        json={
+            "site": "github.com",
+            "template": "{{email}}----{{password}}",
+            "format": "text",
+        },
+    )
+    assert exp.status_code == 200
+    assert "alice@example.com----AliceSecret1!" in exp.json()["content"]
+    assert "charlie@example.com----CharlieUpdatedPass99!" in exp.json()["content"]
+
+    # 5. Audit log recorded import without leaking secrets
+    logs = store.list_audit_logs(category="asset_ledger", limit=20)["logs"]
+    import_logs = [row for row in logs if row["action"] == "import"]
+    assert len(import_logs) >= 3
+    for row in import_logs:
+        raw_detail = str(row)
+        assert "AliceSecret1!" not in raw_detail
+        assert "CharlieUpdatedPass99!" not in raw_detail
+        assert "glpat_777" not in raw_detail
+
+    store.reset_connections()

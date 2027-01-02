@@ -25,7 +25,7 @@ from typing import Any, Iterable
 
 from .document_parser import normalize_document_site
 from .state_common import json_load
-from .totp import generate_totp
+from .totp import generate_totp, parse_totp_input
 
 MAX_TEMPLATE_LEN = 500
 MAX_EXPORT_ROWS = 2000
@@ -859,7 +859,7 @@ def _collect_ledger_data(
             {
                 "id": primary_run_id,
                 "title": run_title,
-                "status": str(run_rec.get("status") or ""),
+                "status": str(run_rec.get("status") or "") if run_rec else "",
             }
             if primary_run_id
             else None
@@ -1284,20 +1284,664 @@ def render_ledger_export(
     }
 
 
+# ---------------------------------------------------------------------------
+# One-Click Batch Import Engine (Auto / Custom Template / CSV-TSV / JSON-JSONL)
+# ---------------------------------------------------------------------------
+
+MAX_IMPORT_ROWS = 2000
+MAX_IMPORT_BYTES = 2 * 1024 * 1024
+
+ALLOWED_IMPORT_FIELDS: tuple[str, ...] = (
+    "site",
+    "account",
+    "email",
+    "username",
+    "password",
+    "token",
+    "api_key",
+    "totp_secret",
+    "status",
+    "notes",
+)
+
+DEFAULT_IMPORT_TEMPLATES: list[dict[str, str]] = [
+    {
+        "id": "email_pass",
+        "name": "邮箱----密码",
+        "name_en": "Email ---- Password",
+        "template": "{{email}}----{{password}}",
+    },
+    {
+        "id": "full_4part",
+        "name": "邮箱----密码----Token----TOTP",
+        "name_en": "Email ---- Password ---- Token ---- TOTP",
+        "template": "{{email}}----{{password}}----{{token}}----{{totp_secret}}",
+    },
+    {
+        "id": "site_email_pass",
+        "name": "站点----邮箱----密码",
+        "name_en": "Site ---- Email ---- Password",
+        "template": "{{site}}----{{email}}----{{password}}",
+    },
+    {
+        "id": "account_pass_totp",
+        "name": "账号----密码----TOTP",
+        "name_en": "Account ---- Password ---- TOTP",
+        "template": "{{account}}----{{password}}----{{totp_secret}}",
+    },
+]
+
+_IMPORT_FIELD_ALIASES: dict[str, str] = {
+    "site": "site",
+    "domain": "site",
+    "host": "site",
+    "origin": "site",
+    "website": "site",
+    "url": "site",
+    "account": "account",
+    "login": "account",
+    "user": "account",
+    "email": "email",
+    "mail": "email",
+    "email_address": "email",
+    "username": "username",
+    "password": "password",
+    "pass": "password",
+    "passwd": "password",
+    "pwd": "password",
+    "secret": "password",
+    "token": "token",
+    "access_token": "token",
+    "auth_token": "token",
+    "session_token": "token",
+    "refresh_token": "token",
+    "api_key": "api_key",
+    "apikey": "api_key",
+    "api-key": "api_key",
+    "key": "api_key",
+    "totp_secret": "totp_secret",
+    "totp": "totp_secret",
+    "otp": "totp_secret",
+    "otp_secret": "totp_secret",
+    "2fa": "totp_secret",
+    "mfa": "totp_secret",
+    "status": "status",
+    "notes": "notes",
+    "note": "notes",
+    "remark": "notes",
+    "memo": "notes",
+}
+
+_VALID_IMPORT_STATUSES = frozenset({"active", "review", "expired"})
+_IMPORT_CRED_KIND_MAP: tuple[tuple[str, str, str], ...] = (
+    ("password", "account", "账号密码"),
+    ("token", "token", "Token"),
+    ("api_key", "api_key", "API Key"),
+    ("totp_secret", "totp", "TOTP"),
+)
+
+
+def _normalize_import_key(raw: str) -> str:
+    clean = str(raw or "").strip().lower().replace(" ", "_")
+    return _IMPORT_FIELD_ALIASES.get(clean, "")
+
+
+def _compile_import_template(template: str) -> tuple[list[str], list[str]]:
+    """Validate an import template and return `(fields, literal_separators)`."""
+    if not isinstance(template, str) or not template.strip():
+        raise ValueError("导入模板不能为空")
+    if len(template) > MAX_TEMPLATE_LEN:
+        raise ValueError(f"导入模板长度不能超过 {MAX_TEMPLATE_LEN} 个字符")
+    if "\r" in template or "\n" in template:
+        raise ValueError("导入模板不能包含换行符")
+    fields: list[str] = []
+    seps: list[str] = []
+    pos = 0
+    for m in _TOKEN_RE.finditer(template):
+        sep = template[pos : m.start()]
+        raw_field = m.group(1).strip()
+        norm_field = _IMPORT_FIELD_ALIASES.get(raw_field.lower(), "")
+        if not norm_field or norm_field not in ALLOWED_IMPORT_FIELDS:
+            raise ValueError(f"导入模板不支持占位符 '{{{{{raw_field}}}}}'")
+        if fields and not sep:
+            raise ValueError("导入模板相邻占位符之间必须包含分隔符（例如 ---- 或 ,）")
+        seps.append(sep)
+        fields.append(norm_field)
+        pos = m.end()
+    tail = template[pos:]
+    seps.append(tail)
+    if not fields:
+        raise ValueError("导入模板至少需要包含一个有效字段占位符")
+    return fields, seps
+
+
+def _split_line_by_template(line: str, fields: list[str], seps: list[str]) -> dict[str, str] | None:
+    prefix = seps[0]
+    suffix = seps[-1]
+    s = line
+    if prefix:
+        if not s.startswith(prefix):
+            return None
+        s = s[len(prefix) :]
+    if suffix:
+        if not s.endswith(suffix):
+            return None
+        s = s[: len(s) - len(suffix)]
+
+    out: dict[str, str] = {}
+    cur = s
+    n_fields = len(fields)
+    for idx, field in enumerate(fields):
+        if idx == n_fields - 1:
+            out[field] = cur.strip()
+            break
+        sep = seps[idx + 1]
+        pos = cur.find(sep)
+        if pos == -1:
+            # Allow trailing optional fields to be omitted cleanly
+            out[field] = cur.strip()
+            cur = ""
+        else:
+            out[field] = cur[:pos].strip()
+            cur = cur[pos + len(sep) :]
+    return out
+
+
+def _normalize_import_row(
+    raw: dict[str, Any],
+    *,
+    line_no: int,
+    default_site: str,
+    default_status: str,
+) -> tuple[dict[str, Any] | None, str]:
+    cleaned: dict[str, str] = {}
+    for k, v in raw.items():
+        nk = _normalize_import_key(str(k))
+        if not nk:
+            continue
+        if v is None or isinstance(v, (bool, dict, list)):
+            continue
+        sv = str(v).strip()
+        if sv and not cleaned.get(nk):
+            cleaned[nk] = sv
+
+    site_raw = cleaned.get("site") or default_site
+    norm_site = normalize_ledger_site(site_raw)
+    if not norm_site:
+        return None, "缺少站点（请在每行提供 site 或填写默认站点）"
+
+    email_val = cleaned.get("email", "")
+    account_val = cleaned.get("account", "")
+    username_val = cleaned.get("username", "")
+    if not account_val:
+        account_val = email_val or username_val
+    if not email_val and _is_email(account_val):
+        email_val = account_val.lower()
+    if not account_val:
+        return None, "缺少账号或邮箱"
+
+    password = cleaned.get("password", "")
+    token = cleaned.get("token", "")
+    api_key = cleaned.get("api_key", "")
+    totp_secret = cleaned.get("totp_secret", "")
+
+    if not any((password, token, api_key, totp_secret)):
+        return None, "至少需要提供密码、Token、API Key 或 TOTP 密钥中的一项"
+
+    if totp_secret:
+        try:
+            parse_totp_input(totp_secret)
+        except ValueError as exc:
+            return None, f"TOTP 密钥格式无效：{exc}"
+
+    raw_status = (cleaned.get("status") or default_status or "active").strip().lower()
+    status_val = raw_status if raw_status in _VALID_IMPORT_STATUSES else "active"
+    notes_val = cleaned.get("notes", "")[:500]
+
+    capabilities: list[str] = []
+    if password:
+        capabilities.append("password")
+    if token:
+        capabilities.append("token")
+    if api_key:
+        capabilities.append("api_key")
+    if totp_secret:
+        capabilities.append("totp")
+
+    return (
+        {
+            "line": line_no,
+            "site": norm_site,
+            "account": account_val[:200],
+            "email": email_val.lower()[:200] if email_val else "",
+            "password": password,
+            "token": token,
+            "api_key": api_key,
+            "totp_secret": totp_secret,
+            "status": status_val,
+            "notes": notes_val,
+            "capabilities": capabilities,
+        },
+        "",
+    )
+
+
+def _auto_split_delimited_line(line: str) -> dict[str, str] | None:
+    parts: list[str] = []
+    for delim in ("----", "\t", "|", "｜"):
+        if delim in line:
+            parts = [p.strip() for p in line.split(delim)]
+            break
+    if not parts and ":" in line and "://" not in line:
+        cand = [p.strip() for p in line.split(":")]
+        if len(cand) in (2, 3, 4):
+            parts = cand
+    if not parts and "," in line:
+        try:
+            parsed = next(csv.reader([line]))
+            if len(parsed) >= 2:
+                parts = [p.strip() for p in parsed]
+        except Exception:
+            parts = []
+    if len(parts) < 2:
+        return None
+    if len(parts) == 2:
+        return {"account": parts[0], "password": parts[1]}
+    if len(parts) == 3:
+        first_looks_site = "." in parts[0] and "@" not in parts[0] and " " not in parts[0]
+        if first_looks_site:
+            return {"site": parts[0], "account": parts[1], "password": parts[2]}
+        # Check if 3rd looks like a TOTP secret (Base32 / otpauth)
+        p2 = parts[2]
+        if p2.lower().startswith("otpauth://") or (len(p2) in (16, 26, 32) and re.fullmatch(r"[A-Za-z2-7=]+", p2)):
+            return {"account": parts[0], "password": parts[1], "totp_secret": p2}
+        return {"account": parts[0], "password": parts[1], "token": p2}
+    # 4+ parts
+    first_looks_site = "." in parts[0] and "@" not in parts[0] and " " not in parts[0]
+    if first_looks_site:
+        rec = {"site": parts[0], "account": parts[1], "password": parts[2]}
+        if len(parts) >= 4 and parts[3]:
+            p3 = parts[3]
+            if p3.lower().startswith("otpauth://"):
+                rec["totp_secret"] = p3
+            else:
+                rec["token"] = p3
+        if len(parts) >= 5 and parts[4]:
+            rec["totp_secret"] = parts[4]
+        return rec
+    rec = {"account": parts[0], "password": parts[1], "token": parts[2], "totp_secret": parts[3]}
+    if len(parts) >= 5 and parts[4]:
+        rec["notes"] = parts[4]
+    return rec
+
+
+def parse_ledger_import(
+    content: str,
+    *,
+    fmt: str = "auto",
+    template: str = "",
+    default_site: str = "",
+    default_status: str = "active",
+    max_rows: int = MAX_IMPORT_ROWS,
+) -> dict[str, Any]:
+    """Parse pasted or uploaded text/CSV/TSV/JSON/JSONL into validated asset import records."""
+    if not isinstance(content, str):
+        raise ValueError("导入内容必须为字符串")
+    raw_bytes = content.encode("utf-8", errors="ignore")
+    if len(raw_bytes) > MAX_IMPORT_BYTES:
+        raise ValueError("单次导入内容不能超过 2 MB")
+    text = content.lstrip("\ufeff").strip()
+    if not text:
+        raise ValueError("导入内容不能为空")
+
+    mode = (fmt or "auto").strip().lower()
+    if mode not in ("auto", "template", "csv", "jsonl", "json"):
+        raise ValueError("不支持的导入格式，仅支持 auto / template / csv / jsonl")
+
+    safe_max = max(1, min(int(max_rows or MAX_IMPORT_ROWS), MAX_IMPORT_ROWS))
+    clean_default_site = normalize_ledger_site(default_site)
+    clean_default_status = (default_status or "active").strip().lower()
+    if clean_default_status not in _VALID_IMPORT_STATUSES:
+        clean_default_status = "active"
+
+    detected_format = mode
+    raw_items: list[tuple[int, dict[str, Any] | None, str]] = []
+
+    if mode == "template":
+        fields, seps = _compile_import_template(template)
+        for line_no, raw_line in enumerate(text.splitlines(), 1):
+            stripped = raw_line.strip()
+            if not stripped or stripped.startswith("#"):
+                continue
+            parsed = _split_line_by_template(stripped, fields, seps)
+            if parsed is None:
+                raw_items.append((line_no, None, "该行与所选模板前缀/后缀不匹配"))
+            else:
+                raw_items.append((line_no, parsed, ""))
+    elif mode in ("json", "jsonl") or (mode == "auto" and text[0] in "[{"):
+        detected_format = "jsonl"
+        parsed_json_array = False
+        if text[0] == "[":
+            try:
+                loaded = json.loads(text)
+                if isinstance(loaded, list):
+                    detected_format = "json"
+                    parsed_json_array = True
+                    for idx, item in enumerate(loaded, 1):
+                        if not isinstance(item, dict):
+                            raw_items.append((idx, None, "JSON 数组元素必须为对象"))
+                        else:
+                            raw_items.append((idx, item, ""))
+            except json.JSONDecodeError as exc:
+                if mode in ("json", "jsonl"):
+                    raise ValueError(f"JSON 解析失败：{exc.msg}") from exc
+        if not parsed_json_array:
+            for line_no, raw_line in enumerate(text.splitlines(), 1):
+                stripped = raw_line.strip()
+                if not stripped:
+                    continue
+                try:
+                    obj = json.loads(stripped)
+                except json.JSONDecodeError:
+                    raw_items.append((line_no, None, "JSONL 行格式无效"))
+                    continue
+                if not isinstance(obj, dict):
+                    raw_items.append((line_no, None, "JSONL 每行必须是 JSON 对象"))
+                else:
+                    raw_items.append((line_no, obj, ""))
+    else:
+        # CSV/TSV or delimited text
+        lines_raw = [ln for ln in text.splitlines() if ln.strip() and not ln.strip().startswith("#")]
+        first_line = lines_raw[0] if lines_raw else ""
+        csv_delim = "\t" if ("\t" in first_line and "," not in first_line) else ","
+        use_csv_header = False
+        header_cols: list[str] = []
+        if mode == "csv" or (mode == "auto" and (csv_delim in first_line) and "----" not in first_line):
+            try:
+                cand_hdr = [c.strip() for c in next(csv.reader([first_line], delimiter=csv_delim))]
+                recognized = [_normalize_import_key(c) for c in cand_hdr]
+                if sum(1 for r in recognized if r) >= 2:
+                    use_csv_header = True
+                    header_cols = cand_hdr
+            except Exception:
+                use_csv_header = False
+
+        if use_csv_header:
+            detected_format = "csv"
+            reader = csv.reader(io.StringIO(text), delimiter=csv_delim)
+            first_seen = False
+            for line_no, row in enumerate(reader, 1):
+                if not any(cell.strip() for cell in row):
+                    continue
+                if not first_seen:
+                    first_seen = True
+                    continue
+                obj: dict[str, Any] = {}
+                for col_idx, col_name in enumerate(header_cols):
+                    if col_idx < len(row):
+                        obj[col_name] = row[col_idx]
+                raw_items.append((line_no, obj, ""))
+        elif mode == "csv":
+            raise ValueError("CSV/TSV 首行未识别到有效字段表头（例如 site,email,password,token,totp_secret）")
+        elif template.strip():
+            detected_format = "template"
+            fields, seps = _compile_import_template(template)
+            for line_no, raw_line in enumerate(text.splitlines(), 1):
+                stripped = raw_line.strip()
+                if not stripped or stripped.startswith("#"):
+                    continue
+                parsed = _split_line_by_template(stripped, fields, seps)
+                if parsed is None:
+                    raw_items.append((line_no, None, "该行与模板格式不匹配"))
+                else:
+                    raw_items.append((line_no, parsed, ""))
+        else:
+            detected_format = "text"
+            for line_no, raw_line in enumerate(text.splitlines(), 1):
+                stripped = raw_line.strip()
+                if not stripped or stripped.startswith("#"):
+                    continue
+                parsed = _auto_split_delimited_line(stripped)
+                if parsed is None:
+                    raw_items.append((line_no, None, "无法识别分隔符（支持 ---- / Tab / | / CSV / JSON）"))
+                else:
+                    raw_items.append((line_no, parsed, ""))
+
+    if len(raw_items) > safe_max:
+        raise ValueError(f"单次最多导入 {safe_max} 条记录，当前共 {len(raw_items)} 条")
+
+    records: list[dict[str, Any]] = []
+    errors: list[dict[str, Any]] = []
+    for line_no, raw_obj, pre_err in raw_items:
+        if pre_err or raw_obj is None:
+            errors.append({"line": line_no, "reason": pre_err or "行解析失败"})
+            continue
+        norm_rec, err_msg = _normalize_import_row(
+            raw_obj,
+            line_no=line_no,
+            default_site=clean_default_site,
+            default_status=clean_default_status,
+        )
+        if err_msg or norm_rec is None:
+            errors.append({"line": line_no, "reason": err_msg or "字段校验失败"})
+        else:
+            records.append(norm_rec)
+
+    return {
+        "detected_format": detected_format,
+        "total_rows": len(raw_items),
+        "records": records,
+        "errors": errors,
+    }
+
+
+def _load_existing_vault_index(store: Any) -> dict[tuple[str, str, str], str]:
+    existing: dict[tuple[str, str, str], str] = {}
+    with store._lock, store._connect() as conn:
+        if not _table_exists(conn, "vault_entries"):
+            return existing
+        rows = conn.execute(
+            "SELECT id, site, kind, account FROM vault_entries ORDER BY updated_at DESC"
+        ).fetchall()
+        for r in rows:
+            key = (
+                normalize_ledger_site(str(r["site"] or "")),
+                str(r["account"] or "").strip().lower(),
+                str(r["kind"] or "").strip().lower(),
+            )
+            if key not in existing:
+                existing[key] = str(r["id"])
+    return existing
+
+
+def preview_ledger_import(
+    store: Any,
+    content: str,
+    *,
+    fmt: str = "auto",
+    template: str = "",
+    default_site: str = "",
+    default_status: str = "active",
+    on_conflict: str = "skip",
+) -> dict[str, Any]:
+    """Return a sanitized, secret-free preview of a batch ledger import."""
+    conflict_mode = (on_conflict or "skip").strip().lower()
+    if conflict_mode not in ("skip", "overwrite"):
+        raise ValueError("冲突策略必须是 skip 或 overwrite")
+
+    parsed = parse_ledger_import(
+        content,
+        fmt=fmt,
+        template=template,
+        default_site=default_site,
+        default_status=default_status,
+    )
+    existing_idx = _load_existing_vault_index(store)
+
+    preview_rows: list[dict[str, Any]] = []
+    will_create = 0
+    will_update = 0
+    will_skip = 0
+
+    for rec in parsed["records"]:
+        row_create = 0
+        row_existing = 0
+        for field_name, vault_kind, _label_suffix in _IMPORT_CRED_KIND_MAP:
+            if not rec.get(field_name):
+                continue
+            k = (rec["site"], rec["account"].lower(), vault_kind)
+            if k in existing_idx:
+                row_existing += 1
+            else:
+                row_create += 1
+        will_create += row_create
+        if conflict_mode == "overwrite":
+            will_update += row_existing
+        else:
+            will_skip += row_existing
+
+        if row_create > 0 and row_existing == 0:
+            row_action = "create"
+        elif row_existing > 0 and row_create == 0:
+            row_action = "update" if conflict_mode == "overwrite" else "skip"
+        else:
+            row_action = "merge"
+
+        if len(preview_rows) < 20:
+            preview_rows.append(
+                {
+                    "line": rec["line"],
+                    "site": rec["site"],
+                    "account": rec["account"],
+                    "email": rec["email"],
+                    "capabilities": list(rec["capabilities"]),
+                    "status": rec["status"],
+                    "notes": rec["notes"],
+                    "action": row_action,
+                }
+            )
+
+    return {
+        "detected_format": parsed["detected_format"],
+        "total_rows": parsed["total_rows"],
+        "valid_rows": len(parsed["records"]),
+        "invalid_rows": len(parsed["errors"]),
+        "will_create_entries": will_create,
+        "will_update_entries": will_update,
+        "will_skip_entries": will_skip,
+        "preview": preview_rows,
+        "errors": parsed["errors"][:50],
+    }
+
+
+def import_ledger_assets(
+    store: Any,
+    content: str,
+    *,
+    fmt: str = "auto",
+    template: str = "",
+    default_site: str = "",
+    default_status: str = "active",
+    on_conflict: str = "skip",
+) -> dict[str, Any]:
+    """Batch import account credentials into encrypted vault_entries (and correlate in ledger)."""
+    conflict_mode = (on_conflict or "skip").strip().lower()
+    if conflict_mode not in ("skip", "overwrite"):
+        raise ValueError("冲突策略必须是 skip 或 overwrite")
+
+    parsed = parse_ledger_import(
+        content,
+        fmt=fmt,
+        template=template,
+        default_site=default_site,
+        default_status=default_status,
+    )
+    existing_idx = _load_existing_vault_index(store)
+
+    created_entries = 0
+    updated_entries = 0
+    skipped_entries = 0
+    rows_imported = 0
+    errors: list[dict[str, Any]] = list(parsed["errors"])
+
+    for rec in parsed["records"]:
+        row_touched = False
+        row_failed = False
+        for field_name, vault_kind, label_suffix in _IMPORT_CRED_KIND_MAP:
+            raw_val = str(rec.get(field_name) or "").strip()
+            if not raw_val:
+                continue
+            key = (rec["site"], rec["account"].lower(), vault_kind)
+            existing_id = existing_idx.get(key)
+            try:
+                if existing_id:
+                    if conflict_mode == "overwrite":
+                        patch: dict[str, Any] = {
+                            "secret": raw_val,
+                            "status": rec["status"],
+                        }
+                        if rec["notes"]:
+                            patch["note"] = rec["notes"]
+                        store.update_vault_entry(existing_id, patch)
+                        updated_entries += 1
+                        row_touched = True
+                    else:
+                        skipped_entries += 1
+                else:
+                    label = f"{rec['site']} {label_suffix}"
+                    created = store.create_vault_entry(
+                        site=rec["site"],
+                        kind=vault_kind,
+                        label=label,
+                        account=rec["account"],
+                        secret=raw_val,
+                        note=rec["notes"],
+                        status=rec["status"],
+                        source="manual",
+                    )
+                    existing_idx[key] = str(created["id"])
+                    created_entries += 1
+                    row_touched = True
+            except Exception as exc:
+                row_failed = True
+                errors.append({"line": rec["line"], "reason": str(exc)[:200]})
+        if row_touched and not row_failed:
+            rows_imported += 1
+
+    return {
+        "ok": True,
+        "detected_format": parsed["detected_format"],
+        "total_rows": parsed["total_rows"],
+        "valid_rows": len(parsed["records"]),
+        "rows_imported": rows_imported,
+        "created_entries": created_entries,
+        "updated_entries": updated_entries,
+        "skipped_entries": skipped_entries,
+        "failed_rows": len(errors),
+        "errors": errors[:50],
+    }
+
+
 __all__ = [
     "ALLOWED_EXPORT_FIELDS",
+    "ALLOWED_IMPORT_FIELDS",
     "DEFAULT_EXPORT_TEMPLATES",
+    "DEFAULT_IMPORT_TEMPLATES",
     "EXPORT_FIELD_SPECS",
     "MAX_EXPORT_ROWS",
+    "MAX_IMPORT_ROWS",
     "MAX_PREVIEW_ROWS",
     "MAX_TEMPLATE_LEN",
     "NON_SECRET_EXPORT_FIELDS",
     "SECRET_EXPORT_FIELDS",
+    "import_ledger_assets",
     "list_ledger_assets",
     "list_ledger_sites",
     "neutralize_csv_cell",
     "normalize_ledger_site",
     "normalize_output_format",
+    "parse_ledger_import",
+    "preview_ledger_import",
     "render_ledger_export",
     "template_uses_secrets",
     "validate_export_template",

@@ -15,6 +15,7 @@ import {
   Search,
   ShieldCheck,
   Tag,
+  Upload,
 } from "lucide-react";
 import { bilingual, useLocaleKey } from "@/i18n/locale";
 import { ApiError } from "@/lib/api";
@@ -45,6 +46,7 @@ import {
   type LedgerSiteSummary,
 } from "./assetLedgerApi";
 import { LedgerExportDialog } from "./LedgerExportDialog";
+import { LedgerImportDialog } from "./LedgerImportDialog";
 
 export interface AssetLedgerViewProps {
   initialSite?: string;
@@ -112,6 +114,7 @@ export function AssetLedgerView({ initialSite = "", onOpenRun }: AssetLedgerView
 
   const [exportDialogOpen, setExportDialogOpen] = useState(false);
   const [exportTargetKeys, setExportTargetKeys] = useState<string[] | null>(null);
+  const [importDialogOpen, setImportDialogOpen] = useState(false);
 
   // Live one-click TOTP copy state per asset_key
   const [totpBusyKey, setTotpBusyKey] = useState("");
@@ -441,14 +444,22 @@ export function AssetLedgerView({ initialSite = "", onOpenRun }: AssetLedgerView
 
         <Button
           size="sm"
+          onClick={() => setImportDialogOpen(true)}
+        >
+          <Upload size={13} strokeWidth={1.8} />
+          {bilingual("一键导入", "Import")}
+        </Button>
+
+        <Button
+          size="sm"
           variant="primary"
           disabled={total === 0 && selectedKeys.length === 0}
           onClick={() => openExportDialog()}
         >
           <Download size={13} strokeWidth={1.8} />
           {selectedKeys.length > 0
-            ? bilingual(`批量导出 (${selectedKeys.length})`, `Export Selected (${selectedKeys.length})`)
-            : bilingual("批量导出", "Export Selected")}
+            ? bilingual(`导出所选 (${selectedKeys.length})`, `Export (${selectedKeys.length})`)
+            : bilingual("一键导出", "Export")}
         </Button>
       </div>
 
@@ -490,11 +501,16 @@ export function AssetLedgerView({ initialSite = "", onOpenRun }: AssetLedgerView
               icon={ShieldCheck}
               title={bilingual("暂无关联的账号资产", "No correlated account assets")}
               desc={bilingual(
-                "保存站点凭据、绑定邮箱或创建浏览器环境后，系统会自动按站点与账号聚合展示统一台账。",
-                "Save site credentials, track mailbox usages, or create browser profiles to automatically populate the unified account ledger."
+                "保存站点凭据、绑定邮箱或创建浏览器环境后，系统会自动按站点与账号聚合展示统一台账，也可直接一键导入。",
+                "Save site credentials, track mailbox usages, or create browser profiles to populate the ledger, or import accounts in one click."
               )}
               className="py-12"
-            />
+            >
+              <Button size="sm" variant="primary" onClick={() => setImportDialogOpen(true)}>
+                <Upload size={13} strokeWidth={1.8} />
+                {bilingual("一键导入账号资产", "Import Account Assets")}
+              </Button>
+            </EmptyState>
           ) : (
             <table className="w-full table-fixed border-collapse text-left" style={{ minWidth: 960 }}>
               <colgroup>
@@ -791,6 +807,14 @@ export function AssetLedgerView({ initialSite = "", onOpenRun }: AssetLedgerView
           onPageSizeChange={setPageSize}
         />
       </div>
+
+      {/* Import Dialog */}
+      <LedgerImportDialog
+        open={importDialogOpen}
+        onClose={() => setImportDialogOpen(false)}
+        defaultSite={siteFilter}
+        onImported={() => void load(true)}
+      />
 
       {/* Export Dialog */}
       <LedgerExportDialog

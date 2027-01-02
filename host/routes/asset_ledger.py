@@ -10,13 +10,17 @@ from pydantic import BaseModel, Field
 
 from ..asset_ledger import (
     ALLOWED_EXPORT_FIELDS,
+    ALLOWED_IMPORT_FIELDS,
     DEFAULT_EXPORT_TEMPLATES,
+    DEFAULT_IMPORT_TEMPLATES,
     EXPORT_FIELD_SPECS,
     MAX_PREVIEW_ROWS,
     SECRET_EXPORT_FIELDS,
+    import_ledger_assets,
     list_ledger_assets,
     list_ledger_sites,
     normalize_output_format,
+    preview_ledger_import,
     render_ledger_export,
     template_uses_secrets,
     validate_export_template,
@@ -39,6 +43,15 @@ class LedgerExportPreviewPayload(BaseModel):
 
 class LedgerExportPayload(LedgerExportPreviewPayload):
     password: str = Field(default="", max_length=512)
+
+
+class LedgerImportPayload(BaseModel):
+    content: str = Field(..., min_length=1, max_length=2_200_000)
+    format: str = "auto"
+    template: str = ""
+    default_site: str = ""
+    default_status: str = "active"
+    on_conflict: str = "skip"
 
 
 def _set_no_store_headers(response: Response) -> None:
@@ -110,7 +123,9 @@ def build_asset_ledger_router(ctx: AppContext) -> APIRouter:
             "assets": result["assets"],
             "total": result["total"],
             "templates": DEFAULT_EXPORT_TEMPLATES,
+            "import_templates": DEFAULT_IMPORT_TEMPLATES,
             "allowed_fields": list(ALLOWED_EXPORT_FIELDS),
+            "allowed_import_fields": list(ALLOWED_IMPORT_FIELDS),
             "secret_fields": list(SECRET_EXPORT_FIELDS),
             "field_specs": EXPORT_FIELD_SPECS,
             "requires_password_for_secrets": _requires_password_for_secrets(auth),
@@ -217,6 +232,64 @@ def build_asset_ledger_router(ctx: AppContext) -> APIRouter:
             "fields": result["fields"],
             "uses_secrets": result["uses_secrets"],
         }
+
+    @router.post("/api/ledger/import/preview")
+    async def ledger_import_preview(
+        payload: LedgerImportPayload,
+        response: Response,
+    ) -> dict[str, Any]:
+        _set_no_store_headers(response)
+        try:
+            return await asyncio.to_thread(
+                preview_ledger_import,
+                store,
+                payload.content,
+                fmt=payload.format,
+                template=payload.template,
+                default_site=payload.default_site,
+                default_status=payload.default_status,
+                on_conflict=payload.on_conflict,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @router.post("/api/ledger/import")
+    async def ledger_import(
+        payload: LedgerImportPayload,
+        response: Response,
+    ) -> dict[str, Any]:
+        _set_no_store_headers(response)
+        try:
+            result = await asyncio.to_thread(
+                import_ledger_assets,
+                store,
+                payload.content,
+                fmt=payload.format,
+                template=payload.template,
+                default_site=payload.default_site,
+                default_status=payload.default_status,
+                on_conflict=payload.on_conflict,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+        await asyncio.to_thread(
+            store.log_audit,
+            "asset_ledger",
+            "import",
+            {
+                "format": result["detected_format"],
+                "default_site": payload.default_site,
+                "on_conflict": payload.on_conflict,
+                "total_rows": result["total_rows"],
+                "rows_imported": result["rows_imported"],
+                "created_entries": result["created_entries"],
+                "updated_entries": result["updated_entries"],
+                "skipped_entries": result["skipped_entries"],
+                "failed_rows": result["failed_rows"],
+            },
+        )
+        return result
 
     return router
 

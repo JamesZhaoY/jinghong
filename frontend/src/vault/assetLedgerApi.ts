@@ -524,3 +524,123 @@ export function triggerTextFileDownload(
   anchor.remove();
   window.setTimeout(() => URL.revokeObjectURL(url), 1000);
 }
+
+// ---------------------------------------------------------------------------
+// One-Click Batch Import Types & Helpers
+// ---------------------------------------------------------------------------
+
+export type LedgerImportFormat = "auto" | "template" | "csv" | "jsonl";
+export type LedgerImportConflictMode = "skip" | "overwrite";
+
+export interface LedgerImportTemplatePreset {
+  id: string;
+  name: string;
+  name_en: string;
+  template: string;
+}
+
+export const DEFAULT_IMPORT_TEMPLATES: LedgerImportTemplatePreset[] = [
+  {
+    id: "email_pass",
+    name: "邮箱----密码",
+    name_en: "Email ---- Password",
+    template: "{{email}}----{{password}}",
+  },
+  {
+    id: "full_4part",
+    name: "邮箱----密码----Token----TOTP",
+    name_en: "Email ---- Password ---- Token ---- TOTP",
+    template: "{{email}}----{{password}}----{{token}}----{{totp_secret}}",
+  },
+  {
+    id: "site_email_pass",
+    name: "站点----邮箱----密码",
+    name_en: "Site ---- Email ---- Password",
+    template: "{{site}}----{{email}}----{{password}}",
+  },
+  {
+    id: "account_pass_totp",
+    name: "账号----密码----TOTP",
+    name_en: "Account ---- Password ---- TOTP",
+    template: "{{account}}----{{password}}----{{totp_secret}}",
+  },
+];
+
+export interface LedgerImportRequest {
+  content: string;
+  format?: LedgerImportFormat;
+  template?: string;
+  default_site?: string;
+  default_status?: "active" | "review" | "expired";
+  on_conflict?: LedgerImportConflictMode;
+}
+
+export interface LedgerImportPreviewRow {
+  line: number;
+  site: string;
+  account: string;
+  email: string;
+  capabilities: string[];
+  status: string;
+  notes: string;
+  action: "create" | "update" | "skip" | "merge";
+}
+
+export interface LedgerImportErrorRow {
+  line: number;
+  reason: string;
+}
+
+export interface LedgerImportPreviewResponse {
+  detected_format: string;
+  total_rows: number;
+  valid_rows: number;
+  invalid_rows: number;
+  will_create_entries: number;
+  will_update_entries: number;
+  will_skip_entries: number;
+  preview: LedgerImportPreviewRow[];
+  errors: LedgerImportErrorRow[];
+}
+
+export interface LedgerImportResponse {
+  ok: boolean;
+  detected_format: string;
+  total_rows: number;
+  valid_rows: number;
+  rows_imported: number;
+  created_entries: number;
+  updated_entries: number;
+  skipped_entries: number;
+  failed_rows: number;
+  errors: LedgerImportErrorRow[];
+}
+
+export async function previewLedgerImport(
+  req: LedgerImportRequest,
+  signal?: AbortSignal
+): Promise<LedgerImportPreviewResponse> {
+  return api<LedgerImportPreviewResponse>("/api/ledger/import/preview", {
+    method: "POST",
+    body: {
+      content: req.content,
+      format: req.format ?? "auto",
+      template: req.template ?? "",
+      default_site: (req.default_site ?? "").trim(),
+      default_status: req.default_status ?? "active",
+      on_conflict: req.on_conflict ?? "skip",
+    },
+    signal,
+  });
+}
+
+export async function runLedgerImport(req: LedgerImportRequest): Promise<LedgerImportResponse> {
+  return post<LedgerImportResponse>("/api/ledger/import", {
+    content: req.content,
+    format: req.format ?? "auto",
+    template: req.template ?? "",
+    default_site: (req.default_site ?? "").trim(),
+    default_status: req.default_status ?? "active",
+    on_conflict: req.on_conflict ?? "skip",
+  });
+}
