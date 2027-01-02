@@ -2696,14 +2696,14 @@ class MaildeskScopedGateway:
         def _run_on_conn(conn: Any) -> list[dict[str, Any]]:
             results: list[dict[str, Any]] = []
             seen_keys: set[str] = set()
-            any_search_ok = False
-            last_search_err: imaplib.IMAP4.error | None = None
+            failed_folder_errors: list[tuple[str, imaplib.IMAP4.error]] = []
             for folder_name, folder_label in folder_specs:
                 sel_status, sel_data = conn.select(f'"{folder_name}"', readonly=True)
                 if sel_status != "OK":
                     continue
                 if sel_data and sel_data[0] == b"0":
                     continue
+                folder_search_err: imaplib.IMAP4.error | None = None
                 uidvalidity = ""
                 resp_fn = getattr(conn, "response", None)
                 if callable(resp_fn):
@@ -2735,14 +2735,12 @@ class MaildeskScopedGateway:
                             "TO",
                             f'"{target_low}"',
                         )
-                        if t_st == "OK":
-                            any_search_ok = True
-                            if t_data and t_data[0]:
-                                to_uids = t_data[0].split()
+                        if t_st == "OK" and t_data and t_data[0]:
+                            to_uids = t_data[0].split()
                     except (imaplib.IMAP4.abort, OSError):
                         raise
                     except imaplib.IMAP4.error as exc:
-                        last_search_err = last_search_err or exc
+                        folder_search_err = folder_search_err or exc
                         to_uids = []
                     try:
                         h_st, h_data = conn.uid(
@@ -2754,14 +2752,12 @@ class MaildeskScopedGateway:
                             "X-iCloud-HME",
                             f'"{target_low}"',
                         )
-                        if h_st == "OK":
-                            any_search_ok = True
-                            if h_data and h_data[0]:
-                                hme_uids = h_data[0].split()
+                        if h_st == "OK" and h_data and h_data[0]:
+                            hme_uids = h_data[0].split()
                     except (imaplib.IMAP4.abort, OSError):
                         raise
                     except imaplib.IMAP4.error as exc:
-                        last_search_err = last_search_err or exc
+                        folder_search_err = folder_search_err or exc
                         hme_uids = []
 
                 def _append_full_message(uid_bytes: bytes, raw_bytes: bytes) -> bool:
@@ -2822,7 +2818,12 @@ class MaildeskScopedGateway:
                     )
                     return True
 
-                def _fetch_folder_uids(cand_uids: list[bytes], limit_window: int) -> int:
+                def _fetch_folder_uids(
+                    cand_uids: list[bytes],
+                    limit_window: int,
+                    *,
+                    priority_uids: set[bytes] | None = None,
+                ) -> int:
                     recent_all = list(reversed(cand_uids[-limit_window:]))
                     if seen_nonmatching_uids is not None:
                         recent = [
@@ -2839,9 +2840,15 @@ class MaildeskScopedGateway:
                     # by recipient alias, timestamp, subject, and sender before downloading bodies
                     # or truncating to [:top].
                     uids_to_download: list[bytes] | None = None
+                    header_filtered = False
                     if filter_by_alias or since_epoch > 0 or has_kw_filter or len(recent) > top:
                         batch_spec = b",".join(recent)
-                        h_st, h_parts = conn.uid("FETCH", batch_spec, _IMAP_HEADER_FETCH_SPEC)
+                        try:
+                            h_st, h_parts = conn.uid("FETCH", batch_spec, _IMAP_HEADER_FETCH_SPEC)
+                        except (imaplib.IMAP4.abort, OSError):
+                            raise
+                        except imaplib.IMAP4.error:
+                            h_st, h_parts = "NO", []
                         if h_st == "OK" and h_parts:
                             matched_set: set[bytes] = set()
                             parsed_any_header = False
@@ -2869,49 +2876,72 @@ class MaildeskScopedGateway:
                                 matched_set.add(uid_b)
                             if parsed_any_header:
                                 uids_to_download = [u for u in recent if u in matched_set][:top]
+                                header_filtered = True
 
+                    needs_local_body_filter = bool(filter_by_alias or has_kw_filter or since_epoch > 0)
                     if uids_to_download is None:
-                        uids_to_download = (
-                            recent[:top]
-                            if not (filter_by_alias or has_kw_filter or since_epoch > 0)
-                            else recent
-                        )
+                        if not needs_local_body_filter:
+                            uids_to_download = recent[:top]
+                        else:
+                            # When HEADER.FIELDS fails/unavailable, bound the total body fallback
+                            # window and prioritize server-matched TO/HME UIDs if any lie outside
+                            # the newest slice so we never bulk-download 80 full bodies at once.
+                            fallback_max = max(top * 4, 24)
+                            fallback_list = recent[:fallback_max]
+                            if priority_uids and len(recent) > fallback_max:
+                                extra_priority = [u for u in recent[fallback_max:] if u in priority_uids][:fallback_max]
+                                fallback_list = fallback_list + extra_priority
+                            uids_to_download = fallback_list
 
                     if not uids_to_download:
                         return 0
 
-                    # Phase 2: fetch BODY.PEEK[] only for matched UIDs.
-                    matched_cnt = 0
-                    if len(uids_to_download) > 1:
-                        b_st, b_parts = conn.uid("FETCH", b",".join(uids_to_download), "(UID BODY.PEEK[])")
-                        if b_st == "OK" and b_parts:
-                            body_by_uid: dict[bytes, bytes] = {}
-                            for meta_b, payload_b in _iter_imap_fetch_items(b_parts):
-                                uid_b = _extract_uid_from_meta(meta_b, uids_to_download)
-                                if uid_b:
-                                    body_by_uid[uid_b] = payload_b
-                            if body_by_uid:
-                                for uid_bytes in uids_to_download:
-                                    if matched_cnt >= top:
-                                        break
-                                    raw_bytes = body_by_uid.get(uid_bytes)
-                                    if raw_bytes and _append_full_message(uid_bytes, raw_bytes):
-                                        matched_cnt += 1
-                                return matched_cnt
-
-                    for uid_bytes in uids_to_download:
-                        if matched_cnt >= top:
-                            break
-                        f_st, msg_parts = conn.uid("FETCH", uid_bytes, "(BODY.PEEK[])")
-                        if f_st != "OK" or not msg_parts:
-                            continue
-                        raw_bytes = b""
-                        for part in msg_parts:
-                            if isinstance(part, tuple) and isinstance(part[1], (bytes, bytearray)):
-                                raw_bytes = bytes(part[1])
+                    def _fetch_body_chunk(chunk: list[bytes], remaining: int) -> int:
+                        added = 0
+                        if len(chunk) > 1:
+                            b_st, b_parts = conn.uid("FETCH", b",".join(chunk), "(UID BODY.PEEK[])")
+                            if b_st == "OK" and b_parts:
+                                body_by_uid: dict[bytes, bytes] = {}
+                                for meta_b, payload_b in _iter_imap_fetch_items(b_parts):
+                                    uid_b = _extract_uid_from_meta(meta_b, chunk)
+                                    if uid_b:
+                                        body_by_uid[uid_b] = payload_b
+                                if body_by_uid:
+                                    for uid_bytes in chunk:
+                                        if added >= remaining:
+                                            break
+                                        raw_bytes = body_by_uid.get(uid_bytes)
+                                        if raw_bytes and _append_full_message(uid_bytes, raw_bytes):
+                                            added += 1
+                                    return added
+                        for uid_bytes in chunk:
+                            if added >= remaining:
                                 break
-                        if raw_bytes and _append_full_message(uid_bytes, raw_bytes):
-                            matched_cnt += 1
+                            f_st, msg_parts = conn.uid("FETCH", uid_bytes, "(BODY.PEEK[])")
+                            if f_st != "OK" or not msg_parts:
+                                continue
+                            raw_bytes = b""
+                            for part in msg_parts:
+                                if isinstance(part, tuple) and isinstance(part[1], (bytes, bytearray)):
+                                    raw_bytes = bytes(part[1])
+                                    break
+                            if raw_bytes and _append_full_message(uid_bytes, raw_bytes):
+                                added += 1
+                        return added
+
+                    # Phase 2: fetch BODY.PEEK[] for matched UIDs. If Phase 1 already filtered
+                    # headers, fetch all <= top UIDs together; otherwise fetch in small chunks
+                    # and stop immediately once `top` matches are collected.
+                    matched_cnt = 0
+                    if header_filtered or not needs_local_body_filter:
+                        matched_cnt += _fetch_body_chunk(uids_to_download, top)
+                    else:
+                        chunk_size = min(max(top * 2, 4), 8)
+                        for start in range(0, len(uids_to_download), chunk_size):
+                            if matched_cnt >= top:
+                                break
+                            chunk = uids_to_download[start : start + chunk_size]
+                            matched_cnt += _fetch_body_chunk(chunk, top - matched_cnt)
                     return matched_cnt
 
                 def _uid_sort_key(uid_b: bytes) -> tuple[int, bytes]:
@@ -2933,16 +2963,17 @@ class MaildeskScopedGateway:
                 try:
                     st_r, data_r = conn.uid("SEARCH", None, f"(SINCE {imap_since})")
                     if st_r == "OK":
-                        any_search_ok = True
                         recent_since_ok = True
                         if data_r and data_r[0]:
                             recent_since_uids = data_r[0].split()
                 except (imaplib.IMAP4.abort, OSError):
                     raise
                 except imaplib.IMAP4.error as exc:
-                    last_search_err = last_search_err or exc
+                    folder_search_err = folder_search_err or exc
                     recent_since_ok = False
                     recent_since_uids = []
+
+                folder_broad_ok = recent_since_ok
 
                 if filter_by_alias:
                     to_tail = sorted(set(to_uids), key=_uid_sort_key)[-max(top * 3, 30) :] if to_uids else []
@@ -2957,7 +2988,11 @@ class MaildeskScopedGateway:
                         key=_uid_sort_key,
                     )
                     if merged_uids:
-                        folder_matches = _fetch_folder_uids(merged_uids, len(merged_uids))
+                        folder_matches = _fetch_folder_uids(
+                            merged_uids,
+                            len(merged_uids),
+                            priority_uids=set(to_tail) | set(hme_tail),
+                        )
                 elif recent_since_uids:
                     sorted_recent = sorted(set(recent_since_uids), key=_uid_sort_key)
                     recent_window = max(top * 6, 80) if (has_kw_filter or since_epoch > 0) else top
@@ -2969,18 +3004,26 @@ class MaildeskScopedGateway:
                     except (imaplib.IMAP4.abort, OSError):
                         raise
                     except imaplib.IMAP4.error as exc:
-                        last_search_err = last_search_err or exc
-                        continue
-                    if st != "OK":
-                        continue
-                    any_search_ok = True
-                    if not search_data or not search_data[0]:
-                        continue
-                    broad_uids = sorted(set(search_data[0].split()), key=_uid_sort_key)
-                    scan_window = max(top * 6, 80) if (filter_by_alias or has_kw_filter or since_epoch > 0) else top
-                    _fetch_folder_uids(broad_uids, scan_window)
-            if not results and not any_search_ok and last_search_err is not None:
-                raise last_search_err
+                        folder_search_err = folder_search_err or exc
+                    else:
+                        if st == "OK":
+                            folder_broad_ok = True
+                            if search_data and search_data[0]:
+                                broad_uids = sorted(set(search_data[0].split()), key=_uid_sort_key)
+                                scan_window = (
+                                    max(top * 6, 80)
+                                    if (filter_by_alias or has_kw_filter or since_epoch > 0)
+                                    else top
+                                )
+                                folder_matches = _fetch_folder_uids(broad_uids, scan_window)
+
+                # Track per-folder search failure independently so an empty OK in another
+                # folder (e.g., Junk) can never mask a failed INBOX search.
+                if folder_matches == 0 and not folder_broad_ok and folder_search_err is not None:
+                    failed_folder_errors.append((folder_name, folder_search_err))
+
+            if not results and failed_folder_errors:
+                raise failed_folder_errors[0][1]
             return results
 
         use_pool = imap_pool is not None and (

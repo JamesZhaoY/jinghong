@@ -1402,3 +1402,334 @@ def test_imap_fetch_since_bad_preserves_targeted_hits_and_abort_retries(
     assert stats["dials"] == 3 and stats["logouts"] == 2
     pool.close_all()
 
+
+def test_imap_fetch_inbox_search_failure_not_masked_by_empty_junk(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    """P2-01: INBOX search failure (SINCE+ALL BAD) must not be masked by an empty OK in Junk."""
+    import imaplib
+
+    from host.maildesk_bridge import _ImapConnPool
+
+    alias = "11_folder_err@icloud.com"
+    master = "master@icloud.com"
+    raw_junk = (
+        f"From: auth@example.com\r\n"
+        f"To: {alias}\r\n"
+        f"Subject: Junk OTP\r\n"
+        f"Date: Thu, 17 Dec 2026 02:00:00 +0000\r\n"
+        f"Message-ID: <junk-6001@example.com>\r\n"
+        f"Content-Type: text/plain; charset=utf-8\r\n\r\n"
+        f"Your code is 778899\r\n"
+    ).encode("utf-8")
+    raw_inbox = (
+        f"From: auth@example.com\r\n"
+        f"To: {alias}\r\n"
+        f"Subject: Inbox OTP\r\n"
+        f"Date: Thu, 17 Dec 2026 03:00:00 +0000\r\n"
+        f"Message-ID: <inbox-6002@example.com>\r\n"
+        f"Content-Type: text/plain; charset=utf-8\r\n\r\n"
+        f"Your code is 112233\r\n"
+    ).encode("utf-8")
+    state: dict[str, Any] = {
+        "inbox_fail": True,
+        "inbox_fail_once": False,
+        "junk_has_match": False,
+        "dials": 0,
+        "logouts": 0,
+    }
+
+    class FakePartialFailIMAP:
+        def __init__(self, host: str, port: int, timeout: int = 20) -> None:
+            state["dials"] += 1
+            self.folder = ""
+
+        def login(self, user: str, pwd: str) -> tuple[str, list[bytes]]:
+            return "OK", [b"ok"]
+
+        def noop(self) -> tuple[str, list[bytes]]:
+            return "OK", [b"noop"]
+
+        def select(self, mailbox: str, readonly: bool = True) -> tuple[str, list[bytes]]:
+            self.folder = mailbox.strip('"')
+            return "OK", [b"1"]
+
+        def uid(self, cmd: str, *args: Any) -> tuple[str, list[Any]]:
+            if cmd == "SEARCH":
+                if self.folder == "INBOX":
+                    if "TO" in args or ("HEADER" in args and "X-iCloud-HME" in args):
+                        return "OK", [b""]
+                    if state["inbox_fail"]:
+                        raise imaplib.IMAP4.error("SEARCH failed: BAD")
+                    if state["inbox_fail_once"]:
+                        if "ALL" in args:
+                            state["inbox_fail_once"] = False
+                        raise imaplib.IMAP4.error("SEARCH failed: BAD")
+                    return "OK", [b"6002"]
+                if self.folder == "Junk":
+                    if state["junk_has_match"]:
+                        if "TO" in args:
+                            return "OK", [b"6001"]
+                        return "OK", [b"6001"]
+                    return "OK", [b""]
+            if cmd == "FETCH":
+                spec = args[0]
+                item = str(args[1])
+                if "HEADER.FIELDS" in item:
+                    return "NO", []
+                if spec == b"6001":
+                    return "OK", [(b"1 (UID 6001 BODY[] {100})", raw_junk)]
+                if spec == b"6002":
+                    return "OK", [(b"1 (UID 6002 BODY[] {100})", raw_inbox)]
+            return "NO", []
+
+        def logout(self) -> tuple[str, list[bytes]]:
+            state["logouts"] += 1
+            return "BYE", []
+
+    monkeypatch.setattr(imaplib, "IMAP4_SSL", FakePartialFailIMAP)
+
+    store = HostStateStore(data_dir=tmp_path)
+    gw = MaildeskScopedGateway(store)
+    store.upsert_mailbox_credentials(
+        [
+            (
+                master,
+                {
+                    "kind": "icloud_imap",
+                    "master_email": master,
+                    "app_password": "app-password",
+                    "imap_host": "imap.mail.me.com",
+                    "imap_port": 993,
+                },
+            ),
+            (
+                alias,
+                {
+                    "kind": "icloud_imap",
+                    "master_email": master,
+                    "app_password": "app-password",
+                    "imap_host": "imap.mail.me.com",
+                    "imap_port": 993,
+                },
+            ),
+        ]
+    )
+    with store._connect() as conn:
+        for email_row in (master, alias):
+            conn.execute(
+                """
+                INSERT INTO mail_accounts (email, source, kind, master_email, label, status, has_token, synced_at)
+                VALUES (?, 'icloud', 'icloud_imap', ?, 'imap', 'ready', 1, ?)
+                """,
+                (email_row, master, time.time()),
+            )
+
+    # Subcase A: Master account — INBOX SINCE+ALL fail BAD, Junk returns empty OK -> MUST raise and mark error
+    with pytest.raises(RuntimeError, match="SEARCH failed: BAD"):
+        asyncio.run(gw.fetch_messages(master, top=5))
+    with store._connect() as conn:
+        master_status = conn.execute("SELECT status FROM mail_accounts WHERE email = ?", (master,)).fetchone()[0]
+    assert master_status == "error"
+
+    # Subcase B: Alias account — INBOX TO/HME empty, SINCE+ALL fail BAD, Junk returns empty OK -> MUST raise
+    with pytest.raises(RuntimeError, match="SEARCH failed: BAD"):
+        asyncio.run(gw.fetch_messages(alias, top=5))
+    with store._connect() as conn:
+        alias_status = conn.execute("SELECT status FROM mail_accounts WHERE email = ?", (alias,)).fetchone()[0]
+    assert alias_status == "error"
+
+    # Subcase C: Pooled retry — reused connection fails INBOX BAD while Junk is empty -> discards & retries cleanly
+    state["dials"] = 0
+    state["logouts"] = 0
+    state["inbox_fail"] = False
+    pool = _ImapConnPool(max_idle_per_key=2, idle_ttl_sec=60.0, probe_after_sec=15.0, factory=FakePartialFailIMAP)
+    warm = MaildeskScopedGateway._imap_fetch_sync(
+        target_email=alias,
+        master_email=master,
+        app_password="app-password",
+        imap_host="imap.mail.me.com",
+        imap_port=993,
+        top=5,
+        include_sanitized_body=True,
+        imap_pool=pool,
+    )
+    assert [m["id"] for m in warm] == ["INBOX:6002"]
+    assert state["dials"] == 1
+
+    state["inbox_fail_once"] = True
+    retried = MaildeskScopedGateway._imap_fetch_sync(
+        target_email=alias,
+        master_email=master,
+        app_password="app-password",
+        imap_host="imap.mail.me.com",
+        imap_port=993,
+        top=5,
+        include_sanitized_body=True,
+        imap_pool=pool,
+    )
+    assert [m["id"] for m in retried] == ["INBOX:6002"]
+    assert state["dials"] == 2 and state["logouts"] == 1
+    pool.close_all()
+
+    # Subcase D: INBOX fails BAD, but Junk genuinely returns a matching mail -> preserve Junk result
+    state["inbox_fail"] = True
+    state["junk_has_match"] = True
+    res_junk = asyncio.run(gw.fetch_messages(alias, top=5))
+    assert [m["id"] for m in res_junk] == ["Junk:6001"]
+    assert res_junk[0]["primary_code"] == "778899"
+
+
+def test_imap_fetch_header_fields_failure_chunks_and_bounds_body_downloads(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """P2-02: When HEADER.FIELDS fails (NO/BAD), body fallback must fetch small chunks,
+    stop immediately once `top` matches are found, and never bulk-download 80 bodies at once."""
+    import imaplib
+
+    alias = "12_chunked_fallback@icloud.com"
+    master = "master@icloud.com"
+
+    all_uids = [str(5001 + i).encode("ascii") for i in range(80)]
+    all_uids_line = b" ".join(all_uids)
+    config: dict[str, Any] = {
+        "target_uids": {b"5079"},
+        "to_uids": b"",
+        "header_mode": "no",
+        "body_batches": [],
+    }
+
+    def _build_raw(uid_b: bytes) -> bytes:
+        uid_s = uid_b.decode("ascii")
+        if uid_b in config["target_uids"]:
+            return (
+                f"From: auth@example.com\r\n"
+                f"To: {alias}\r\n"
+                f"Subject: Target OTP {uid_s}\r\n"
+                f"Date: Thu, 17 Dec 2026 03:00:00 +0000\r\n"
+                f"Message-ID: <chunk-{uid_s}@example.com>\r\n"
+                f"Content-Type: text/plain; charset=utf-8\r\n\r\n"
+                f"Verification code {uid_s}99\r\n"
+            ).encode("utf-8")
+        return (
+            f"From: news@other.com\r\n"
+            f"To: someone_else@icloud.com\r\n"
+            f"Subject: Noise mail {uid_s}\r\n"
+            f"Date: Thu, 17 Dec 2026 02:00:00 +0000\r\n"
+            f"Message-ID: <noise-{uid_s}@example.com>\r\n"
+            f"Content-Type: text/plain; charset=utf-8\r\n\r\n"
+            f"Unrelated body\r\n"
+        ).encode("utf-8")
+
+    class FakeBigInboxNoHeadersIMAP:
+        def __init__(self, host: str, port: int, timeout: int = 20) -> None:
+            self.folder = ""
+
+        def login(self, user: str, pwd: str) -> tuple[str, list[bytes]]:
+            return "OK", [b"ok"]
+
+        def select(self, mailbox: str, readonly: bool = True) -> tuple[str, list[bytes]]:
+            self.folder = mailbox.strip('"')
+            return "OK", [b"80" if self.folder == "INBOX" else b"0"]
+
+        def uid(self, cmd: str, *args: Any) -> tuple[str, list[Any]]:
+            if cmd == "SEARCH":
+                if self.folder != "INBOX":
+                    return "OK", [b""]
+                if "TO" in args:
+                    return "OK", [config["to_uids"]]
+                if "HEADER" in args and "X-iCloud-HME" in args:
+                    return "OK", [b""]
+                return "OK", [all_uids_line]
+            if cmd == "FETCH":
+                spec = args[0]
+                item = str(args[1])
+                if "HEADER.FIELDS" in item:
+                    if config["header_mode"] == "bad":
+                        raise imaplib.IMAP4.error("FETCH HEADER.FIELDS BAD")
+                    return "NO", []
+                uids = spec.split(b",")
+                config["body_batches"].append(uids)
+                parts = [
+                    (f"{i} (UID ".encode() + u + b" BODY[] {100})", _build_raw(u))
+                    for i, u in enumerate(uids, 1)
+                ]
+                return "OK", parts
+            return "NO", []
+
+        def logout(self) -> tuple[str, list[bytes]]:
+            return "BYE", []
+
+    monkeypatch.setattr(imaplib, "IMAP4_SSL", FakeBigInboxNoHeadersIMAP)
+
+    # Subcase A: Match in 2nd newest message (5079) -> only 1 chunk of 4 bodies fetched (NOT 80)
+    res_a = MaildeskScopedGateway._imap_fetch_sync(
+        target_email=alias,
+        master_email=master,
+        app_password="app-password",
+        imap_host="imap.mail.me.com",
+        imap_port=993,
+        top=1,
+        include_sanitized_body=True,
+        subject_keyword="Target OTP",
+    )
+    assert [m["id"] for m in res_a] == ["INBOX:5079"]
+    assert len(config["body_batches"]) == 1
+    assert len(config["body_batches"][0]) == 4
+    assert sum(len(b) for b in config["body_batches"]) == 4
+
+    # Subcase B: Match in 6th newest message (5075) -> stops after 2 chunks (8 bodies total, NOT 80)
+    config["target_uids"] = {b"5075"}
+    config["body_batches"].clear()
+    res_b = MaildeskScopedGateway._imap_fetch_sync(
+        target_email=alias,
+        master_email=master,
+        app_password="app-password",
+        imap_host="imap.mail.me.com",
+        imap_port=993,
+        top=1,
+        include_sanitized_body=True,
+        subject_keyword="Target OTP",
+    )
+    assert [m["id"] for m in res_b] == ["INBOX:5075"]
+    assert len(config["body_batches"]) == 2
+    assert all(len(b) <= 4 for b in config["body_batches"])
+    assert sum(len(b) for b in config["body_batches"]) == 8
+
+    # Subcase C: Zero matches across 80 UIDs -> capped at 24 bodies total across 4-UID chunks (NOT 80)
+    config["target_uids"] = set()
+    config["body_batches"].clear()
+    res_c = MaildeskScopedGateway._imap_fetch_sync(
+        target_email=alias,
+        master_email=master,
+        app_password="app-password",
+        imap_host="imap.mail.me.com",
+        imap_port=993,
+        top=1,
+        include_sanitized_body=True,
+        subject_keyword="Target OTP",
+    )
+    assert res_c == []
+    assert sum(len(b) for b in config["body_batches"]) == 24
+    assert all(len(b) <= 4 for b in config["body_batches"])
+
+    # Subcase D: HEADER.FIELDS raises BAD + older server-matched TO UID (5001) behind 79 unrelated mails
+    # -> fallback still locates 5001 via priority_uids without downloading all 80 bodies
+    config["header_mode"] = "bad"
+    config["target_uids"] = {b"5001"}
+    config["to_uids"] = b"5001"
+    config["body_batches"].clear()
+    res_d = MaildeskScopedGateway._imap_fetch_sync(
+        target_email=alias,
+        master_email=master,
+        app_password="app-password",
+        imap_host="imap.mail.me.com",
+        imap_port=993,
+        top=1,
+        include_sanitized_body=True,
+        subject_keyword="Target OTP",
+    )
+    assert [m["id"] for m in res_d] == ["INBOX:5001"]
+    assert sum(len(b) for b in config["body_batches"]) == 25
+    assert all(len(b) <= 4 for b in config["body_batches"])
+
