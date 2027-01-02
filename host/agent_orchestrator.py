@@ -6071,9 +6071,14 @@ class AgentOrchestrator(BrowserPreviewMixin, CaptchaMixin, ContextCompactionMixi
 
     def _get_direct_egress_url(self) -> str:
         fn = getattr(self.docker_mgr, "get_direct_egress_url", None)
-        if callable(fn):
+        if callable(fn) and not inspect.iscoroutinefunction(fn):
             try:
-                return str(fn() or "").strip()
+                res = fn()
+                if inspect.isawaitable(res):
+                    if hasattr(res, "close"):
+                        res.close()
+                    return ""
+                return res.strip() if isinstance(res, str) else ""
             except Exception:
                 return ""
         return ""

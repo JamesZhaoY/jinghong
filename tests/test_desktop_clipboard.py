@@ -59,9 +59,20 @@ class DesktopClipboardTest(TestCase):
             await asyncio.Future()  # Keep the upstream open until the client disconnects.
             yield b""
 
-        upstream = AsyncMock()
-        upstream.__aiter__.side_effect = upstream_messages
-        upstream.send.side_effect = lambda data: sent[data].set()
+        class _FakeUpstream:
+            transport = None
+            socket = None
+
+            def __aiter__(self):
+                return upstream_messages()
+
+            async def send(self, data):
+                sent[data].set()
+
+            async def close(self):
+                return None
+
+        upstream = _FakeUpstream()
         with (
             TemporaryDirectory() as folder,
             patch.object(DockerSandboxManager, "sandbox_rpc", side_effect=copy),
