@@ -770,6 +770,7 @@ def create_workbench_app(data_dir: Path | None = None) -> FastAPI:
     )
     for builder in (
         build_auth_system_router,
+        build_source_jobs_router,
         build_assets_router,
         build_asset_ledger_router,
         build_project_router,
@@ -780,7 +781,6 @@ def create_workbench_app(data_dir: Path | None = None) -> FastAPI:
         build_llm_analytics_router,
         build_mail_router,
         build_profiles_router,
-        build_source_jobs_router,
         build_network_inspector_router,
         build_agent_sandbox_router,
         build_realtime_router,

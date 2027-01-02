@@ -712,3 +712,25 @@ def test_source_jobs_router_endpoints(tmp_path: Path) -> None:
 
         # 8. Cancel endpoint on nonexistent job returns 404
         assert client.post("/api/sources/batch-jobs/bjob_missing/cancel").status_code == 404
+
+
+def test_workbench_app_source_batch_route_not_shadowed_by_source_id(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Regression: in full create_workbench_app(), GET /api/sources/batch-jobs must NOT be
+    shadowed by GET /api/sources/{source_id} from build_assets_router."""
+    monkeypatch.setenv("WORKBENCH_ENV", "test")
+    monkeypatch.setenv("JINGHONG_AUTH_DISABLED", "1")
+    monkeypatch.setenv("WORKBENCH_DATA_DIR", str(tmp_path / "data"))
+    monkeypatch.setenv("SANDBOX_ROOT", str(tmp_path / "sandbox"))
+    from host.app import create_workbench_app
+
+    app = create_workbench_app()
+    client = TestClient(app)
+    resp = client.get("/api/sources/batch-jobs?limit=10")
+    assert resp.status_code == 200
+    assert resp.json() == {"jobs": []}
+
+    resp_prof = client.get("/api/browser-profiles/enriched")
+    assert resp_prof.status_code == 200
+    assert "profiles" in resp_prof.json()
