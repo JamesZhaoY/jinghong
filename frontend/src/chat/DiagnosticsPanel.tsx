@@ -19,6 +19,7 @@ import { ApiError, get } from "@/lib/api";
 import type { DiagnosticItem, DiagnosticsOutcome, DiagnosticsResponse } from "@/lib/types";
 import { cn } from "@/components/ui/cn";
 import { useEvents } from "@/stores/events";
+import { events, type ServerMessage } from "@/lib/ws";
 import { fmtDay, fmtTime } from "@/lib/format";
 import { fmtMs } from "./toolMeta";
 import {
@@ -32,6 +33,84 @@ import {
 } from "./diagnosticsModel";
 
 const DIAG_LIMIT = 100;
+export const DIAGNOSTICS_REFRESH_DEBOUNCE_MS = 1300;
+export const DIAGNOSTICS_FALLBACK_POLL_MS = 30_000;
+
+const DIAGNOSTICS_WS_AGENT_KINDS = new Set([
+  "tool_end",
+  "tool_result",
+  "step_end",
+  "status_change",
+  "run_completed",
+  "diagnostics_updated",
+  "task_validation",
+  "task_completion",
+  "usage",
+  "context_compacted",
+]);
+
+export function shouldRefreshDiagnosticsForWsMessage(
+  msg: ServerMessage,
+  runId: string,
+  active: boolean,
+): boolean {
+  if (!runId) return false;
+  if (msg.event === "diagnostics_updated") {
+    const evRunId = String(msg.data?.run_id ?? "");
+    return !evRunId || evRunId === runId;
+  }
+  if (msg.event === "ws:reconnected") {
+    return active;
+  }
+  if (msg.event === "agent_event") {
+    const evRunId = String(msg.data?.run_id ?? "");
+    if (evRunId !== runId) return false;
+    const kind = String(msg.data?.kind ?? "");
+    if (!DIAGNOSTICS_WS_AGENT_KINDS.has(kind)) return false;
+    return active || kind === "status_change" || kind === "run_completed" || kind === "diagnostics_updated";
+  }
+  return false;
+}
+
+export function createDiagnosticsDebouncedRefresh(
+  onRefresh: () => void,
+  delayMs = DIAGNOSTICS_REFRESH_DEBOUNCE_MS,
+  isHidden: () => boolean = () => typeof document !== "undefined" && document.hidden,
+) {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  let pendingWhileHidden = false;
+  const cancel = () => {
+    if (timer !== undefined) {
+      clearTimeout(timer);
+      timer = undefined;
+    }
+    pendingWhileHidden = false;
+  };
+  const schedule = () => {
+    if (isHidden()) {
+      pendingWhileHidden = true;
+      return;
+    }
+    if (timer !== undefined) {
+      clearTimeout(timer);
+    }
+    timer = setTimeout(() => {
+      timer = undefined;
+      if (isHidden()) {
+        pendingWhileHidden = true;
+        return;
+      }
+      pendingWhileHidden = false;
+      onRefresh();
+    }, delayMs);
+  };
+  const flushIfVisible = () => {
+    if (!pendingWhileHidden || isHidden()) return;
+    pendingWhileHidden = false;
+    schedule();
+  };
+  return { schedule, cancel, flushIfVisible };
+}
 
 function tsLabel(ts: unknown): string {
   const n = Number(ts);
@@ -340,43 +419,43 @@ export function DiagnosticsPanel({ runId }: { runId: string }) {
     return () => controller.abort();
   }, [runId, offset, refreshTick]);
 
+  const shouldWatchDiagnostics = running || pending || outcome?.persisted === null;
+
   useEffect(() => {
-    let pendingTimer: number | undefined;
-    let lastFire = 0;
-    const trigger = () => {
-      if (typeof document !== "undefined" && document.hidden) return;
-      lastFire = Date.now();
-      setRefreshTick((tick) => tick + 1);
-    };
+    if (!runId) return;
+    const debouncer = createDiagnosticsDebouncedRefresh(
+      () => setRefreshTick((tick) => tick + 1),
+      DIAGNOSTICS_REFRESH_DEBOUNCE_MS,
+    );
     const onDiag = (e: Event) => {
       const detail = (e as CustomEvent<{ run_id?: string }>).detail;
       if (detail?.run_id && detail.run_id !== runId) return;
-      if (typeof document !== "undefined" && document.hidden) return;
-      const elapsed = Date.now() - lastFire;
-      if (elapsed >= 800 && pendingTimer === undefined) {
-        trigger();
-      } else if (pendingTimer === undefined) {
-        pendingTimer = window.setTimeout(() => {
-          pendingTimer = undefined;
-          trigger();
-        }, Math.max(150, 800 - elapsed));
+      debouncer.schedule();
+    };
+    const onVisibility = () => debouncer.flushIfVisible();
+    const unsubWs = events.subscribe((msg) => {
+      if (shouldRefreshDiagnosticsForWsMessage(msg, runId, shouldWatchDiagnostics)) {
+        debouncer.schedule();
       }
-    };
+    });
     window.addEventListener("jh:diagnostics-updated", onDiag);
+    document.addEventListener("visibilitychange", onVisibility);
     return () => {
+      unsubWs();
       window.removeEventListener("jh:diagnostics-updated", onDiag);
-      if (pendingTimer !== undefined) window.clearTimeout(pendingTimer);
+      document.removeEventListener("visibilitychange", onVisibility);
+      debouncer.cancel();
     };
-  }, [runId]);
+  }, [runId, shouldWatchDiagnostics]);
 
   useEffect(() => {
-    if (!running && !pending && outcome?.persisted !== null) return;
+    if (!shouldWatchDiagnostics) return;
     const timer = window.setInterval(() => {
       if (typeof document !== "undefined" && document.hidden) return;
       setRefreshTick((tick) => tick + 1);
-    }, 6000);
+    }, DIAGNOSTICS_FALLBACK_POLL_MS);
     return () => window.clearInterval(timer);
-  }, [running, runId, pending, outcome?.persisted]);
+  }, [runId, shouldWatchDiagnostics]);
 
   useEffect(() => {
     const wasRunning = wasRunningRef.current;

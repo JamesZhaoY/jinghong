@@ -1,5 +1,5 @@
 import { tr } from "@/i18n";
-import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { Suspense, memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent as ReactKeyboardEvent, type MutableRefObject } from "react";
 import { createPortal } from "react-dom";
 import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/Popover";
 import {
@@ -19,11 +19,13 @@ import {
   Pencil,
   Play,
   Plus,
+  Sparkles,
   Square,
   Tag,
   X,
 } from "lucide-react";
 import { del, post } from "@/lib/api";
+import { lazyRetry } from "@/lib/lazyRetry";
 import { useRuns } from "@/stores/runs";
 import { toast } from "@/stores/toast";
 import { useDrafts } from "@/stores/drafts";
@@ -35,19 +37,108 @@ import { useUi } from "@/stores/ui";
 import { normalizeServerAttachment, useChatUploads, type PendingChatUpload } from "@/stores/uploads";
 import { useMessageQueue, type QueuedMessage } from "@/stores/messageQueue";
 import { FollowUpChips } from "@/chat/FollowUpChips";
-import { ReferencePicker, type ReferencePickerTab } from "@/chat/ReferencePicker";
+import type { ReferencePickerTab } from "./ReferencePicker";
+import type { Skill } from "@/knowledge/SkillsTab";
 import { appendEvidenceMarker } from "@/chat/evidenceModel";
 import { TokenUsagePill } from "@/chat/TokenUsagePill";
 import { TaskControls } from "./TaskControls";
-import { useSkillPicker } from "./SkillPicker";
 import { bilingual } from "@/i18n/locale";
 import { SiteHint } from "@/home/SiteArchive";
 import {
+  getNormalizedSkills,
+  MAX_SKILLS_PER_TURN,
   serializeTaskOptionsPayload,
   useTaskOptions,
+  withNormalizedSkills,
   type TaskOptions,
 } from "@/stores/taskOptions";
 import type { ChatAttachment, ChatReference, ReferenceRef, Turn } from "@/lib/types";
+
+interface SkillMentionState {
+  start: number;
+  end: number;
+  query: string;
+}
+
+interface SkillPickerBridge {
+  change: (value: string, caret?: number) => void;
+  close: () => void;
+  onKeyDown: (event: ReactKeyboardEvent<HTMLTextAreaElement>) => boolean;
+}
+
+interface SkillPickerHostProps {
+  composerKey: string;
+  text: string;
+  available: boolean;
+  canRemoveChip: boolean;
+  mention: SkillMentionState | null;
+  onReplaceText: (nextText: string, caret: number) => void;
+  onClose: () => void;
+  bridgeRef: MutableRefObject<SkillPickerBridge | null>;
+}
+
+export function detectSkillMention(value: string, caret: number): SkillMentionState | null {
+  const safeCaret = Math.max(0, Math.min(value.length, caret));
+  const before = value.slice(0, safeCaret);
+  const match = /(^|[\s，。；、])\$([a-z0-9-]{0,64})$/i.exec(before);
+  if (!match) return null;
+  const start = safeCaret - match[2].length - 1;
+  return { start, end: safeCaret, query: match[2] };
+}
+
+const LazyReferencePicker = lazyRetry(() =>
+  import("./ReferencePicker").then((m) => ({ default: m.ReferencePicker })),
+);
+
+const LazySkillPicker = lazyRetry(() =>
+  import("./SkillPicker").then((m) => ({
+    default: function LazySkillPickerHost({
+      composerKey,
+      text,
+      available,
+      canRemoveChip,
+      mention,
+      onReplaceText,
+      onClose,
+      bridgeRef,
+    }: SkillPickerHostProps) {
+      const api = m.useSkillPicker(composerKey, text, available, onReplaceText, canRemoveChip);
+      const apiRef = useRef(api);
+      apiRef.current = api;
+      const textRef = useRef(text);
+      textRef.current = text;
+      const wasOpenRef = useRef(false);
+
+      useLayoutEffect(() => {
+        bridgeRef.current = {
+          change: (value, caret) => apiRef.current.change(value, caret),
+          close: () => apiRef.current.close(),
+          onKeyDown: (event) => apiRef.current.onKeyDown(event),
+        };
+        return () => {
+          bridgeRef.current = null;
+        };
+      }, [bridgeRef]);
+
+      useEffect(() => {
+        if (mention && available) {
+          apiRef.current.change(textRef.current, mention.end);
+        } else {
+          apiRef.current.close();
+        }
+      }, [composerKey, available, mention?.start, mention?.end, mention?.query]);
+
+      useEffect(() => {
+        if (wasOpenRef.current && !api.open) {
+          onClose();
+        }
+        wasOpenRef.current = api.open;
+      }, [api.open, onClose]);
+
+      return <>{api.dropdown}</>;
+    },
+  })),
+);
 
 // Stable empty arrays: zustand v5 compares selector output by reference, and a fresh
 // `[]` per snapshot makes React 19 re-render forever (error #185).
@@ -207,11 +298,31 @@ export function Composer({ runId, draftKey, folderId, setText, onStart }: {
   const pendingReference = useEvents((state) => Boolean(lastReference(state.byRun[runId]?.turns)));
   const loadRuns = useRuns((s) => s.load);
   const running = status === "running";
-  const skillPicker = useSkillPicker(
-    composerKey,
-    text,
-    !running && status !== "waiting_for_human" && !pendingReference && !sending && !pickerOpen,
-    (nextText, caret) => {
+  const taskOpt = useTaskOptions((state) => state.byKey[composerKey]);
+  const selectedSkills = useMemo(() => getNormalizedSkills(taskOpt), [taskOpt]);
+  const hasUnresolvedSkillName = selectedSkills.some((item) => !item.name);
+  const skillPickerAvailable = !running && status !== "waiting_for_human" && !pendingReference && !sending && !pickerOpen;
+  const canRemoveSkillChip = !running && status !== "waiting_for_human" && !sending;
+  const [skillMention, setSkillMention] = useState<SkillMentionState | null>(null);
+  const skillPickerBridgeRef = useRef<SkillPickerBridge | null>(null);
+  const skillPickerOpen =
+    skillPickerAvailable &&
+    skillMention !== null &&
+    text.slice(skillMention.start, skillMention.end) === `$${skillMention.query}`;
+  const shouldMountSkillPicker = skillPickerOpen || hasUnresolvedSkillName;
+
+  useEffect(() => {
+    setSkillMention(null);
+  }, [composerKey, skillPickerAvailable]);
+
+  useEffect(() => {
+    if (!skillPickerOpen && skillMention !== null) {
+      setSkillMention(null);
+    }
+  }, [skillPickerOpen, skillMention]);
+
+  const handleReplaceSkillText = useCallback(
+    (nextText: string, caret: number) => {
       setText(nextText);
       requestAnimationFrame(() => {
         const el = ref.current;
@@ -220,7 +331,48 @@ export function Composer({ runId, draftKey, folderId, setText, onStart }: {
         el.setSelectionRange(caret, caret);
       });
     },
-    !running && status !== "waiting_for_human" && !sending,
+    [setText],
+  );
+
+  const closeSkillPicker = useCallback(() => {
+    setSkillMention(null);
+    skillPickerBridgeRef.current?.close();
+  }, []);
+
+  const removeSelectedSkill = useCallback(
+    (skillId: string) => {
+      const store = useTaskOptions.getState();
+      const prev = store.byKey[composerKey];
+      const nextList = getNormalizedSkills(prev).filter((s) => s.id !== skillId);
+      store.put(composerKey, withNormalizedSkills(prev, nextList));
+    },
+    [composerKey],
+  );
+
+  const selectSkillDirect = useCallback(
+    (skill: Pick<Skill, "id" | "name" | "version">) => {
+      const store = useTaskOptions.getState();
+      const prev = store.byKey[composerKey];
+      const current = getNormalizedSkills(prev);
+      const existingIdx = current.findIndex((s) => s.id === skill.id);
+      if (existingIdx >= 0) {
+        const nextList = current.slice();
+        nextList[existingIdx] = { id: skill.id, name: skill.name, version: skill.version };
+        store.put(composerKey, withNormalizedSkills(prev, nextList));
+      } else if (current.length >= MAX_SKILLS_PER_TURN) {
+        toast(
+          bilingual(`单轮最多组合 ${MAX_SKILLS_PER_TURN} 个技能`, `Up to ${MAX_SKILLS_PER_TURN} skills per turn`),
+          true,
+        );
+      } else {
+        store.put(
+          composerKey,
+          withNormalizedSkills(prev, [...current, { id: skill.id, name: skill.name, version: skill.version }]),
+        );
+      }
+      closeSkillPicker();
+    },
+    [composerKey, closeSkillPicker],
   );
   const activeRun = useRuns((s) => s.runs.find((run) => run.id === runId));
 
@@ -281,7 +433,7 @@ export function Composer({ runId, draftKey, folderId, setText, onStart }: {
   const send = async (overridePrompt?: string, modeOverride?: "queue" | "steer") => {
     const prompt = (overridePrompt !== undefined ? overridePrompt : text).trim();
     const clearDraft = overridePrompt === undefined;
-    if (clearDraft && skillPicker.open) return;
+    if (clearDraft && skillPickerOpen) return;
     const readyAttachmentItems = clearDraft
       ? readyUploads.map((item) => item.attachment).filter((att): att is ChatAttachment => Boolean(att))
       : [];
@@ -849,42 +1001,76 @@ export function Composer({ runId, draftKey, folderId, setText, onStart }: {
             style={{ left: pickerPos.left, bottom: pickerPos.bottom, width: pickerPos.width }}
             className="fixed z-[85]"
           >
-            <ReferencePicker
-              onPick={addPick}
-              allowSkill={!running && status !== "waiting_for_human"}
-              allowSourceFiles={hasForkSource}
-              runId={runId}
-              onPickSkill={(skill) => {
-                skillPicker.selectSkill(skill, false);
-                if (mention) {
-                  const cleaned = `${text.slice(0, mention.start)}${text.slice(mention.start + 1 + mention.query.length)}`;
-                  setText(cleaned.replace(/[ \t]+$/, ""));
-                  const caret = mention.start;
+            <Suspense
+              fallback={
+                <div className="flex h-[120px] items-center justify-center rounded-xl border border-line-strong bg-[var(--jh-popover)] text-[11px] text-tx3 shadow-[var(--shadow-overlay)]">
+                  <Loader2 size={14} className="mr-1.5 animate-spin text-accent" />
+                  {tr("加载中…")}
+                </div>
+              }
+            >
+              <LazyReferencePicker
+                onPick={addPick}
+                allowSkill={!running && status !== "waiting_for_human"}
+                allowSourceFiles={hasForkSource}
+                runId={runId}
+                onPickSkill={(skill) => {
+                  selectSkillDirect(skill);
+                  if (mention) {
+                    const cleaned = `${text.slice(0, mention.start)}${text.slice(mention.start + 1 + mention.query.length)}`;
+                    setText(cleaned.replace(/[ \t]+$/, ""));
+                    const caret = mention.start;
+                    setMention(null);
+                    requestAnimationFrame(() => {
+                      const el = ref.current;
+                      if (!el) return;
+                      el.focus();
+                      el.setSelectionRange(caret, caret);
+                    });
+                  }
+                  setPickerOpen(false);
+                }}
+                site={referenceSite?.site}
+                initialTab={referenceSite?.vault ? "vault" : pickerInitialTab}
+                initialQuery={mention?.query ?? ""}
+                onClose={() => {
+                  setPickerOpen(false);
                   setMention(null);
-                  requestAnimationFrame(() => {
-                    const el = ref.current;
-                    if (!el) return;
-                    el.focus();
-                    el.setSelectionRange(caret, caret);
-                  });
-                }
-                setPickerOpen(false);
-              }}
-              site={referenceSite?.site}
-              initialTab={referenceSite?.vault ? "vault" : pickerInitialTab}
-              initialQuery={mention?.query ?? ""}
-              onClose={() => {
-                setPickerOpen(false);
-                setMention(null);
-                requestAnimationFrame(() => ref.current?.focus());
-              }}
-            />
+                  requestAnimationFrame(() => ref.current?.focus());
+                }}
+              />
+            </Suspense>
           </div>,
           document.body
         )}
-        {(picks.length > 0 || uploads.length > 0 || Boolean(skillPicker.chip)) && (
+        {(picks.length > 0 || uploads.length > 0 || selectedSkills.length > 0) && (
           <div className="flex flex-wrap items-center gap-1.5 px-2.5 pt-2">
-            {skillPicker.chip}
+            {selectedSkills.map((item) => {
+              const displayName = item.name || item.id;
+              const ver = Number(item.version ?? 0);
+              return (
+                <span
+                  key={item.id}
+                  data-skill-chip={item.id}
+                  className="inline-flex h-[22px] max-w-[260px] items-center gap-1 rounded-md border border-teal/35 bg-teal/10 px-1.5 text-[10.5px] text-tx"
+                  title={bilingual("已引用技能：", "Referenced skill: ") + `$${displayName}` + (ver > 0 ? ` · v${ver}` : "")}
+                >
+                  <Sparkles size={11} className="flex-none text-teal" strokeWidth={1.8} />
+                  <span className="truncate font-mono font-medium text-teal">${displayName}</span>
+                  {ver > 0 && <span className="flex-none font-mono text-[9.5px] text-tx3">v{ver}</span>}
+                  {canRemoveSkillChip && (
+                    <button
+                      type="button"
+                      aria-label={bilingual("移除技能 ", "Remove skill ") + displayName}
+                      className="grid place-items-center rounded text-tx3 hover:text-tx"
+                      onClick={() => removeSelectedSkill(item.id)}
+                    >
+                      <X size={11} strokeWidth={1.9} />
+                    </button>
+                  )}
+                </span>
+              );
+            })}
             {picks.map((pick) => (
               <span
                 key={`${pick.kind}:${pick.id}`}
@@ -968,7 +1154,31 @@ export function Composer({ runId, draftKey, folderId, setText, onStart }: {
           setReferenceSite({ site, vault });
           setPickerOpen(true);
         }} />}
-        {skillPicker.dropdown}
+        {shouldMountSkillPicker && (
+          <Suspense
+            fallback={
+              skillPickerOpen ? (
+                <div
+                  data-skill-dropdown
+                  className="mx-2 mt-2 rounded-lg border border-line bg-panel p-2 text-xs text-tx3 shadow-sm"
+                >
+                  {bilingual("加载技能…", "Loading skills…")}
+                </div>
+              ) : null
+            }
+          >
+            <LazySkillPicker
+              composerKey={composerKey}
+              text={text}
+              available={skillPickerAvailable}
+              canRemoveChip={canRemoveSkillChip}
+              mention={skillMention}
+              onReplaceText={handleReplaceSkillText}
+              onClose={closeSkillPicker}
+              bridgeRef={skillPickerBridgeRef}
+            />
+          </Suspense>
+        )}
         <textarea
           ref={ref}
           data-composer
@@ -991,12 +1201,12 @@ export function Composer({ runId, draftKey, folderId, setText, onStart }: {
             setText(e.target.value);
             if (!composing.current && !(e.nativeEvent as InputEvent).isComposing) {
               const caret = e.target.selectionStart ?? e.target.value.length;
-              skillPicker.change(e.target.value, caret);
+              setSkillMention(skillPickerAvailable ? detectSkillMention(e.target.value, caret) : null);
               detectMention(e.target.value, caret);
             }
           }}
           onCompositionStart={() => {
-            skillPicker.close();
+            closeSkillPicker();
             composing.current = true;
           }}
           onCompositionEnd={() => {
@@ -1021,7 +1231,17 @@ export function Composer({ runId, draftKey, folderId, setText, onStart }: {
           }}
           onKeyDown={(e) => {
             if (composing.current || e.nativeEvent.isComposing || e.keyCode === 229) return;
-            if (skillPicker.onKeyDown(e)) return;
+            if (skillPickerBridgeRef.current?.onKeyDown(e)) return;
+            if (skillPickerOpen && ["ArrowUp", "ArrowDown", "Tab", "Enter", "Escape"].includes(e.key)) {
+              if (e.key === "Tab") {
+                closeSkillPicker();
+              } else {
+                e.preventDefault();
+                e.stopPropagation();
+                if (e.key === "Escape") closeSkillPicker();
+                return;
+              }
+            }
             if (mention) {
               // The picker owns ↑/↓/Enter/Esc while an @ mention is open; never insert
               // a newline or send the prompt from here.
@@ -1396,7 +1616,7 @@ export function Composer({ runId, draftKey, folderId, setText, onStart }: {
                 type="button"
                 aria-label={tr("发送")}
                 title={tr("发送")}
-                disabled={skillPicker.open || sending || uploadingCount > 0 || resuming || pendingReference || queueDispatching || (!text.trim() && readyUploads.length === 0)}
+                disabled={skillPickerOpen || sending || uploadingCount > 0 || resuming || pendingReference || queueDispatching || (!text.trim() && readyUploads.length === 0)}
                 onClick={() => void send()}
                 className="grid h-7 w-7 shrink-0 place-items-center rounded-[8px] bg-[var(--jh-brand)] text-[color:var(--jh-brand-fg)] shadow-[0_2px_12px_var(--jh-brand-glow)] transition-all duration-150 hover:brightness-110 disabled:opacity-40"
               >

@@ -657,7 +657,8 @@ export type ResourceLeakCategoryKey =
   | "proxy_slots"
   | "http_pools"
   | "remote_approvals"
-  | "stalled_runs";
+  | "stalled_runs"
+  | "runtime_caches";
 
 export interface ResourceLeakCategoryReport {
   status: string;
