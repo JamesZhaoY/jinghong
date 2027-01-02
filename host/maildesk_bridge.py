@@ -2889,12 +2889,12 @@ class MaildeskScopedGateway:
                             header_fallback_reason = f"error={exc}"
                         if h_st == "OK" and h_parts:
                             matched_set: set[bytes] = set()
-                            parsed_any_header = False
+                            parsed_header_uids: set[bytes] = set()
                             for meta_b, hdr_b in _iter_imap_fetch_items(h_parts):
                                 uid_b = _extract_uid_from_meta(meta_b, recent)
                                 if not uid_b:
                                     continue
-                                parsed_any_header = True
+                                parsed_header_uids.add(uid_b)
                                 uid_str = uid_b.decode("ascii", errors="ignore")
                                 hdr_msg = py_email.message_from_bytes(hdr_b)
                                 if filter_by_alias and not _imap_recipient_matches(hdr_msg, target_low):
@@ -2912,9 +2912,35 @@ class MaildeskScopedGateway:
                                 if has_kw_filter and not _message_matches_keywords(hdr_msg):
                                     continue
                                 matched_set.add(uid_b)
-                            if parsed_any_header:
-                                uids_to_download = [u for u in recent if u in matched_set][:top]
-                                header_filtered = True
+                            if parsed_header_uids:
+                                missing_header_uids = [u for u in recent if u not in parsed_header_uids]
+                                if not missing_header_uids:
+                                    uids_to_download = [u for u in recent if u in matched_set][:top]
+                                    header_filtered = True
+                                else:
+                                    # Partial HEADER.FIELDS OK: discard UIDs whose headers were parsed
+                                    # and rejected, while keeping matched UIDs plus unparsed UIDs in
+                                    # newest-first order so Phase 2 verifies missing UIDs locally.
+                                    candidates = [
+                                        u for u in recent if (u in matched_set or u not in parsed_header_uids)
+                                    ]
+                                    if not (filter_by_alias or has_kw_filter or since_epoch > 0):
+                                        uids_to_download = candidates[:top]
+                                    else:
+                                        fallback_total_cap = max(top * 6, 80)
+                                        uids_to_download = candidates[:fallback_total_cap]
+                                        if priority_uids and len(candidates) > fallback_total_cap:
+                                            extra_priority = [
+                                                u for u in candidates[fallback_total_cap:] if u in priority_uids
+                                            ][: max(top * 3, 30)]
+                                            uids_to_download = uids_to_download + extra_priority
+                                    _log.debug(
+                                        "iCloud IMAP %s HEADER.FIELDS returned partial OK (%d/%d parsed); verifying %d candidate(s) in Phase 2",
+                                        folder_name,
+                                        len(parsed_header_uids),
+                                        len(recent),
+                                        len(uids_to_download),
+                                    )
                             else:
                                 header_fallback_reason = "unparseable_headers"
                         elif not header_fallback_reason:
@@ -2954,6 +2980,7 @@ class MaildeskScopedGateway:
                         if not chunk:
                             return 0
                         added = 0
+                        body_by_uid: dict[bytes, bytes] = {}
                         if len(chunk) > 1:
                             try:
                                 b_st, b_parts = conn.uid("FETCH", b",".join(chunk), "(UID BODY.PEEK[])")
@@ -2962,41 +2989,36 @@ class MaildeskScopedGateway:
                             except imaplib.IMAP4.error:
                                 b_st, b_parts = "ERR", []
                             if b_st == "OK" and b_parts:
-                                body_by_uid: dict[bytes, bytes] = {}
                                 for meta_b, payload_b in _iter_imap_fetch_items(b_parts):
                                     uid_b = _extract_uid_from_meta(meta_b, chunk)
-                                    if uid_b:
+                                    if uid_b and payload_b:
                                         body_by_uid[uid_b] = payload_b
-                                if body_by_uid:
-                                    for uid_bytes in chunk:
-                                        if added >= remaining:
-                                            break
-                                        raw_bytes = body_by_uid.get(uid_bytes)
-                                        if raw_bytes and _append_full_message(uid_bytes, raw_bytes):
-                                            added += 1
-                                    return added
+                        # Process chunk in newest-first order: reuse bodies already returned by
+                        # batch FETCH and backfill any UID missing from a partial batch OK response
+                        # via single-UID FETCH so no candidate UID is silently skipped.
                         for uid_bytes in chunk:
                             if added >= remaining:
                                 break
-                            try:
-                                f_st, msg_parts = conn.uid("FETCH", uid_bytes, "(BODY.PEEK[])")
-                            except (imaplib.IMAP4.abort, OSError):
-                                raise
-                            except imaplib.IMAP4.error as exc:
-                                folder_fetch_err = folder_fetch_err or exc
-                                continue
-                            if f_st != "OK":
-                                folder_fetch_err = folder_fetch_err or _format_imap_status_err(
-                                    folder_name, "FETCH", f_st, msg_parts, label="BODY.PEEK[]"
-                                )
-                                continue
-                            if not msg_parts:
-                                continue
-                            raw_bytes = b""
-                            for part in msg_parts:
-                                if isinstance(part, tuple) and isinstance(part[1], (bytes, bytearray)):
-                                    raw_bytes = bytes(part[1])
-                                    break
+                            raw_bytes = body_by_uid.get(uid_bytes, b"")
+                            if not raw_bytes:
+                                try:
+                                    f_st, msg_parts = conn.uid("FETCH", uid_bytes, "(BODY.PEEK[])")
+                                except (imaplib.IMAP4.abort, OSError):
+                                    raise
+                                except imaplib.IMAP4.error as exc:
+                                    folder_fetch_err = folder_fetch_err or exc
+                                    continue
+                                if f_st != "OK":
+                                    folder_fetch_err = folder_fetch_err or _format_imap_status_err(
+                                        folder_name, "FETCH", f_st, msg_parts, label="BODY.PEEK[]"
+                                    )
+                                    continue
+                                if not msg_parts:
+                                    continue
+                                for part in msg_parts:
+                                    if isinstance(part, tuple) and isinstance(part[1], (bytes, bytearray)):
+                                        raw_bytes = bytes(part[1])
+                                        break
                             if raw_bytes and _append_full_message(uid_bytes, raw_bytes):
                                 added += 1
                         return added

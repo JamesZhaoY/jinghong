@@ -2388,3 +2388,176 @@ def test_imap_fetch_partial_body_fetch_failure_not_masked_by_nonmatching_uid(
     assert r5[0] == "active"
     assert r5[1] == ""
 
+
+def test_imap_fetch_partial_batch_ok_backfills_missing_uids(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    """P1: Partial batch OK on BODY.PEEK[] (and HEADER.FIELDS) must backfill missing UIDs
+    in newest-first order, reuse already-returned bodies without re-fetching, and propagate
+    NO/BAD errors on missing UIDs."""
+    import imaplib
+
+    alias = "16_partial_batch_ok@icloud.com"
+    master = "master@icloud.com"
+    raw_nonmatch_9002 = (
+        "From: news@other.com\r\n"
+        "To: someone_else@icloud.com\r\n"
+        "Subject: Unrelated 9002\r\n"
+        "Date: Thu, 17 Dec 2026 03:05:00 +0000\r\n"
+        "Message-ID: <pbo-nonmatch-9002@example.com>\r\n"
+        "Content-Type: text/plain; charset=utf-8\r\n\r\n"
+        "Noise\r\n"
+    ).encode("utf-8")
+    raw_match_9001 = (
+        f"From: auth@example.com\r\n"
+        f"To: {alias}\r\n"
+        f"Subject: Verification mail A\r\n"
+        f"Date: Thu, 17 Dec 2026 03:00:00 +0000\r\n"
+        f"Message-ID: <pbo-match-9001@example.com>\r\n"
+        f"Content-Type: text/plain; charset=utf-8\r\n\r\n"
+        f"Your code is 889900\r\n"
+    ).encode("utf-8")
+    raw_match_9002 = (
+        f"From: auth@example.com\r\n"
+        f"To: {alias}\r\n"
+        f"Subject: Newer verification mail B\r\n"
+        f"Date: Thu, 17 Dec 2026 03:10:00 +0000\r\n"
+        f"Message-ID: <pbo-match-9002@example.com>\r\n"
+        f"Content-Type: text/plain; charset=utf-8\r\n\r\n"
+        f"Your newer code is 112299\r\n"
+    ).encode("utf-8")
+    hdr_nonmatch_9002 = raw_nonmatch_9002.split(b"\r\n\r\n", 1)[0] + b"\r\n\r\n"
+
+    state: dict[str, Any] = {
+        "header_mode": "no",
+        "batch_return_uids": [b"9002"],
+        "raw_by_uid": {b"9001": raw_match_9001, b"9002": raw_nonmatch_9002},
+        "single_9001_mode": "ok",
+        "single_fetches": [],
+        "batch_fetches": [],
+    }
+
+    class FakePartialBatchOkIMAP:
+        def __init__(self, host: str, port: int, timeout: int = 20) -> None:
+            self.folder = ""
+
+        def login(self, user: str, pwd: str) -> tuple[str, list[bytes]]:
+            return "OK", [b"ok"]
+
+        def select(self, mailbox: str, readonly: bool = True) -> tuple[str, list[bytes]]:
+            self.folder = mailbox.strip('"')
+            return "OK", [b"2" if self.folder == "INBOX" else b"0"]
+
+        def uid(self, cmd: str, *args: Any) -> tuple[str, list[Any]]:
+            if cmd == "SEARCH":
+                if self.folder != "INBOX":
+                    return "OK", [b""]
+                if "TO" in args or ("HEADER" in args and "X-iCloud-HME" in args):
+                    return "OK", [b""]
+                return "OK", [b"9001 9002"]
+            if cmd == "FETCH":
+                spec = args[0]
+                item = str(args[1])
+                if "HEADER.FIELDS" in item:
+                    if state["header_mode"] == "partial_9002_only":
+                        return "OK", [(b"2 (UID 9002 BODY[HEADER.FIELDS] {100})", hdr_nonmatch_9002)]
+                    return "NO", []
+                if b"," in spec:
+                    state["batch_fetches"].append(spec)
+                    parts = [
+                        (f"{i} (UID ".encode() + u + b" BODY[] {100})", state["raw_by_uid"][u])
+                        for i, u in enumerate(state["batch_return_uids"], 1)
+                        if u in state["raw_by_uid"]
+                    ]
+                    return "OK", parts
+                state["single_fetches"].append(spec)
+                if spec == b"9001":
+                    if state["single_9001_mode"] == "no":
+                        return "NO", [b"[UNAVAILABLE] missing 9001 fetch denied"]
+                    if state["single_9001_mode"] == "bad":
+                        raise imaplib.IMAP4.error("FETCH 9001 BAD")
+                if spec in state["raw_by_uid"]:
+                    return "OK", [(b"1 (UID " + spec + b" BODY[] {100})", state["raw_by_uid"][spec])]
+            return "NO", []
+
+        def logout(self) -> tuple[str, list[bytes]]:
+            return "BYE", []
+
+    monkeypatch.setattr(imaplib, "IMAP4_SSL", FakePartialBatchOkIMAP)
+
+    store = HostStateStore(data_dir=tmp_path)
+    gw = MaildeskScopedGateway(store)
+    store.upsert_mailbox_credentials(
+        [
+            (
+                alias,
+                {
+                    "kind": "icloud_imap",
+                    "master_email": master,
+                    "app_password": "app-password",
+                    "imap_host": "imap.mail.me.com",
+                    "imap_port": 993,
+                },
+            )
+        ]
+    )
+    with store._connect() as conn:
+        conn.execute(
+            """
+            INSERT INTO mail_accounts (email, source, kind, master_email, label, status, has_token, synced_at)
+            VALUES (?, 'icloud', 'icloud_imap', ?, 'imap', 'ready', 1, ?)
+            """,
+            (alias, master, time.time()),
+        )
+
+    # 1. Batch OK returns only non-matching 9002, omits matching 9001 -> reuses 9002, backfills ONLY 9001
+    res1 = asyncio.run(gw.fetch_messages(alias, top=5))
+    assert [m["id"] for m in res1] == ["INBOX:9001"]
+    assert res1[0]["primary_code"] == "889900"
+    assert state["batch_fetches"] == [b"9002,9001"]
+    assert state["single_fetches"] == [b"9001"]
+
+    # 2. Batch OK returns only older matching 9001, omits newer matching 9002 with top=1 ->
+    #    backfills newer 9002 FIRST and returns 9002 (preserves newest-first order!)
+    state["batch_fetches"].clear()
+    state["single_fetches"].clear()
+    state["batch_return_uids"] = [b"9001"]
+    state["raw_by_uid"] = {b"9001": raw_match_9001, b"9002": raw_match_9002}
+    res2 = asyncio.run(gw.fetch_messages(alias, top=1))
+    assert [m["id"] for m in res2] == ["INBOX:9002"]
+    assert res2[0]["primary_code"] == "112299"
+    assert state["single_fetches"] == [b"9002"]
+
+    # 3. Batch OK returns matching 9002 with top=1, omits 9001 -> satisfies top=1 without fetching 9001
+    state["batch_fetches"].clear()
+    state["single_fetches"].clear()
+    state["batch_return_uids"] = [b"9002"]
+    res3 = asyncio.run(gw.fetch_messages(alias, top=1))
+    assert [m["id"] for m in res3] == ["INBOX:9002"]
+    assert state["single_fetches"] == []
+
+    # 4. Batch OK returns only non-matching 9002, missing 9001 backfill returns NO -> raises & marks error
+    state["batch_fetches"].clear()
+    state["single_fetches"].clear()
+    state["batch_return_uids"] = [b"9002"]
+    state["raw_by_uid"] = {b"9001": raw_match_9001, b"9002": raw_nonmatch_9002}
+    state["single_9001_mode"] = "no"
+    with pytest.raises(RuntimeError, match=r"IMAP INBOX FETCH \(BODY\.PEEK\[\]\) returned NO"):
+        asyncio.run(gw.fetch_messages(alias, top=5))
+    with store._connect() as conn:
+        r4 = conn.execute("SELECT status, last_error FROM mail_accounts WHERE email = ?", (alias,)).fetchone()
+    assert r4[0] == "error"
+    assert "FETCH (BODY.PEEK[]) returned NO" in r4[1]
+
+    # 5. Phase 1 HEADER.FIELDS returns partial OK with only non-matching 9002, omitting 9001 ->
+    #    skips rejected 9002 body and still fetches & returns missing 9001 in Phase 2
+    state["header_mode"] = "partial_9002_only"
+    state["single_9001_mode"] = "ok"
+    state["batch_fetches"].clear()
+    state["single_fetches"].clear()
+    res5 = asyncio.run(gw.fetch_messages(alias, top=1))
+    assert [m["id"] for m in res5] == ["INBOX:9001"]
+    assert res5[0]["primary_code"] == "889900"
+    assert state["batch_fetches"] == []
+    assert state["single_fetches"] == [b"9001"]
+
