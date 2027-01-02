@@ -403,10 +403,144 @@ def test_imap_fetch_sync_targeted_hme_search_and_fallback(monkeypatch: pytest.Mo
     )
     assert len(results) == 1
     assert results[0]["primary_link"] == "https://chat.sakana.ai/__/auth/action?mode=signIn&oobCode=IMAP_99"
-    # Verify targeted TO search (without Apple-failing OR) was issued for INBOX and broad fallback was skipped once matched.
+    # Verify targeted TO and independent HEADER X-iCloud-HME searches (without Apple-failing OR)
+    # were issued for INBOX and broad fallback was skipped once matched.
     inbox_searches = [args for folder, args in search_calls if folder == "INBOX"]
-    assert len(inbox_searches) == 1
+    assert len(inbox_searches) == 2
     assert "TO" in inbox_searches[0] and "OR" not in inbox_searches[0]
+    assert "HEADER" in inbox_searches[1] and "X-iCloud-HME" in inbox_searches[1] and "OR" not in inbox_searches[1]
+
+
+def test_imap_fetch_sync_merges_older_to_and_newer_hme_without_missing_hme(monkeypatch: pytest.MonkeyPatch):
+    """Older TO match must NOT shadow a newer HME-only email (both HEADER-hit and HEADER-rejected paths)."""
+    alias = "07_mixed_alias@icloud.com"
+    raw_old_to = (
+        f"From: billing@example.com\r\n"
+        f"To: {alias}\r\n"
+        f"Subject: Old invoice\r\n"
+        f"Date: Thu, 17 Dec 2026 01:00:00 +0000\r\n"
+        f"Message-ID: <old-to-5001@example.com>\r\n"
+        f"Content-Type: text/plain; charset=utf-8\r\n\r\n"
+        f"Old message body 111111\r\n"
+    ).encode("utf-8")
+    raw_new_hme = (
+        f"From: auth@example.com\r\n"
+        f"To: =?UTF-8?B?6ZqQ6JeP6YKu5Lu25Zyw5Z2A?=\r\n"
+        f"X-iCloud-HME: p={alias}; d=example.com\r\n"
+        f"Subject: New verification code\r\n"
+        f"Date: Thu, 17 Dec 2026 02:30:00 +0000\r\n"
+        f"Message-ID: <new-hme-5002@example.com>\r\n"
+        f"Content-Type: text/plain; charset=utf-8\r\n\r\n"
+        f"Your fresh OTP code is 998877\r\n"
+    ).encode("utf-8")
+
+    hdr_old_to = (
+        f"From: billing@example.com\r\n"
+        f"To: {alias}\r\n"
+        f"Subject: Old invoice\r\n"
+        f"Date: Thu, 17 Dec 2026 01:00:00 +0000\r\n"
+        f"Message-ID: <old-to-5001@example.com>\r\n\r\n"
+    ).encode("utf-8")
+    hdr_new_hme = (
+        f"From: auth@example.com\r\n"
+        f"To: =?UTF-8?B?6ZqQ6JeP6YKu5Lu25Zyw5Z2A?=\r\n"
+        f"X-iCloud-HME: p={alias}; d=example.com\r\n"
+        f"Subject: New verification code\r\n"
+        f"Date: Thu, 17 Dec 2026 02:30:00 +0000\r\n"
+        f"Message-ID: <new-hme-5002@example.com>\r\n\r\n"
+    ).encode("utf-8")
+
+    mode = {"reject_hme_search": False}
+
+    class FakeMixedIMAP:
+        def __init__(self, host: str, port: int, timeout: int = 20) -> None:
+            self.folder = ""
+
+        def login(self, user: str, pwd: str) -> tuple[str, list[bytes]]:
+            return "OK", [b"ok"]
+
+        def select(self, mailbox: str, readonly: bool = True) -> tuple[str, list[bytes]]:
+            self.folder = mailbox.strip('"')
+            return "OK", [b"2"]
+
+        def uid(self, cmd: str, *args: Any) -> tuple[str, list[Any]]:
+            if cmd == "SEARCH":
+                if self.folder != "INBOX":
+                    return "OK", [b""]
+                if "TO" in args:
+                    return "OK", [b"5001"]
+                if "HEADER" in args and "X-iCloud-HME" in args:
+                    if mode["reject_hme_search"]:
+                        return "NO", [b"unsupported"]
+                    return "OK", [b"5001 5002"]  # overlap 5001 verifies dedup
+                return "OK", [b"5001 5002"]
+            if cmd == "FETCH":
+                spec = args[0]
+                item = str(args[1])
+                if "HEADER.FIELDS" in item:
+                    parts: list[Any] = []
+                    for u in spec.split(b","):
+                        if u == b"5001":
+                            parts.append((b"1 (UID 5001 BODY[HEADER.FIELDS] {100})", hdr_old_to))
+                        elif u == b"5002":
+                            parts.append((b"2 (UID 5002 BODY[HEADER.FIELDS] {100})", hdr_new_hme))
+                    return "OK", parts
+                parts = []
+                for u in spec.split(b","):
+                    if u == b"5001":
+                        parts.append((b"1 (UID 5001 BODY[] {100})", raw_old_to))
+                    elif u == b"5002":
+                        parts.append((b"2 (UID 5002 BODY[] {100})", raw_new_hme))
+                return "OK", parts
+            return "NO", []
+
+        def logout(self) -> tuple[str, list[bytes]]:
+            return "BYE", []
+
+    import imaplib
+
+    monkeypatch.setattr(imaplib, "IMAP4_SSL", FakeMixedIMAP)
+
+    # Subcase A: Independent HEADER X-iCloud-HME succeeds and merges with TO (deduplicating 5001)
+    res_both = MaildeskScopedGateway._imap_fetch_sync(
+        target_email=alias,
+        master_email="master@icloud.com",
+        app_password="app-password",
+        imap_host="imap.mail.me.com",
+        imap_port=993,
+        top=5,
+        include_sanitized_body=True,
+    )
+    assert [m["id"] for m in res_both] == ["INBOX:5002", "INBOX:5001"]
+    assert res_both[0]["primary_code"] == "998877"
+
+    # Even with top=1, the newer HME email (UID 5002) wins over older TO email (UID 5001)
+    res_top1 = MaildeskScopedGateway._imap_fetch_sync(
+        target_email=alias,
+        master_email="master@icloud.com",
+        app_password="app-password",
+        imap_host="imap.mail.me.com",
+        imap_port=993,
+        top=1,
+        include_sanitized_body=True,
+    )
+    assert len(res_top1) == 1
+    assert res_top1[0]["id"] == "INBOX:5002"
+    assert res_top1[0]["primary_code"] == "998877"
+
+    # Subcase B: Server rejects HEADER X-iCloud-HME with NO -> bounded SINCE merge still finds newer 5002
+    mode["reject_hme_search"] = True
+    res_fallback = MaildeskScopedGateway._imap_fetch_sync(
+        target_email=alias,
+        master_email="master@icloud.com",
+        app_password="app-password",
+        imap_host="imap.mail.me.com",
+        imap_port=993,
+        top=5,
+        include_sanitized_body=True,
+    )
+    assert [m["id"] for m in res_fallback] == ["INBOX:5002", "INBOX:5001"]
+    assert res_fallback[0]["primary_code"] == "998877"
 
 
 def test_imap_fetch_sync_falls_back_to_broad_scan_when_targeted_empty(monkeypatch: pytest.MonkeyPatch):
@@ -439,7 +573,7 @@ def test_imap_fetch_sync_falls_back_to_broad_scan_when_targeted_empty(monkeypatc
         def uid(self, command: str, *args: Any) -> tuple[str, list[Any]]:
             if command == "SEARCH":
                 search_calls.append((self.folder, args))
-                if self.folder == "INBOX" and "TO" in args:
+                if self.folder == "INBOX" and ("TO" in args or "HEADER" in args):
                     return "OK", [b""]
                 if self.folder == "INBOX":
                     return "OK", [b"7001"]
@@ -467,8 +601,9 @@ def test_imap_fetch_sync_falls_back_to_broad_scan_when_targeted_empty(monkeypatc
     assert len(results) == 1
     assert results[0]["primary_link"] == "https://example.com/login?token=FALLBACK_77"
     inbox_searches = [args for folder, args in search_calls if folder == "INBOX"]
-    assert len(inbox_searches) == 2
+    assert len(inbox_searches) == 3
     assert "TO" in inbox_searches[0] and "OR" not in inbox_searches[0]
+    assert "HEADER" in inbox_searches[1] and "X-iCloud-HME" in inbox_searches[1]
 
 
 def test_fetch_icloud_prime_inbox_endpoint_consumes_html_and_handles_timeout(

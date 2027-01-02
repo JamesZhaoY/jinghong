@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import sqlite3
 import stat
 import threading
 import time
@@ -423,5 +424,165 @@ async def test_key_async_routes_offload_to_thread_and_preserve_contracts(
                 stop_ticks = True
                 await tick_task
             assert ticks >= 3, f"Event loop appeared blocked during slow mail_list_accounts (ticks={ticks})"
+    finally:
+        store.reset_connections()
+
+
+def test_suspend_connections_for_swap_recovers_pool_on_corrupt_mail_vault_and_reset_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Any exception during pre-yield swap setup (e.g. corrupt mail_vault.db) must NEVER leave pool suspended."""
+    store = HostStateStore(data_dir=tmp_path)
+    store.update_settings({"humanize_default": "balanced"})
+    store.reset_connections()
+    for suffix in ("-wal", "-shm"):
+        sidecar = Path(f"{store.mail_vault_path}{suffix}")
+        if sidecar.exists():
+            sidecar.unlink()
+    store.mail_vault_path.write_bytes(b"definitely-not-a-sqlite-database" * 128)
+    gen_before = store._conn_generation
+
+    with pytest.raises(sqlite3.DatabaseError, match="not a database"):
+        store.compact_database(include_mail_vault=True)
+
+    assert store._pool_suspended is False
+    assert store._swap_owner_tid is None
+    assert store._conn_generation > gen_before
+
+    # Another thread must immediately acquire a DB connection without hanging
+    result: dict[str, Any] = {}
+    done = threading.Event()
+
+    def _probe_worker() -> None:
+        try:
+            with store._connect() as conn:
+                result["ok"] = conn.execute("SELECT 1").fetchone()[0]
+        except Exception as exc:  # pragma: no cover
+            result["err"] = repr(exc)
+        finally:
+            done.set()
+
+    t = threading.Thread(target=_probe_worker, daemon=True)
+    t.start()
+    assert done.wait(timeout=2.0), "subsequent thread deadlocked on _pool_suspended after compact failure"
+    assert result == {"ok": 1}
+
+    # Also verify recovery when reset_connections() itself raises before yield
+    gen_before2 = store._conn_generation
+    orig_reset = store.reset_connections
+
+    def _boom_reset() -> None:
+        raise RuntimeError("injected reset failure")
+
+    monkeypatch.setattr(store, "reset_connections", _boom_reset)
+    with pytest.raises(RuntimeError, match="injected reset failure"):
+        with store.suspend_connections_for_swap():
+            pass
+    monkeypatch.setattr(store, "reset_connections", orig_reset)
+
+    assert store._pool_suspended is False
+    assert store._swap_owner_tid is None
+    assert store._conn_generation > gen_before2
+    with store._connect() as conn:
+        assert conn.execute("SELECT 1").fetchone()[0] == 1
+
+
+def test_task_policy_explicit_empty_clears_previous_overrides(tmp_path: Path) -> None:
+    """Explicitly passing empty string ('Follow system default') clears previous humanize/chrome_os/browser_engine."""
+    from host.task_policy import TaskOptions, resolve_options
+
+    store = HostStateStore(data_dir=tmp_path)
+
+    # 1. Explicit non-empty overrides stored
+    r1, _ = resolve_options(
+        store,
+        TaskOptions.model_validate({"humanize": "off", "chrome_os": "linux", "browser_engine": "chrome"}),
+        {},
+        None,
+    )
+    assert r1["humanize"] == "off"
+    assert r1["chrome_os"] == "linux"
+    assert r1["browser_engine"] == "chrome"
+
+    # 2. Omitted fields ({}) continue to inherit previous turn's overrides
+    r2, _ = resolve_options(store, TaskOptions.model_validate({}), r1, None)
+    assert r2["humanize"] == "off"
+    assert r2["chrome_os"] == "linux"
+    assert r2["browser_engine"] == "chrome"
+
+    # 3. Explicit empty string for humanize clears ONLY humanize while preserving chrome_os & browser_engine
+    r3, _ = resolve_options(store, TaskOptions.model_validate({"humanize": ""}), r2, None)
+    assert r3["humanize"] == ""
+    assert r3["chrome_os"] == "linux"
+    assert r3["browser_engine"] == "chrome"
+
+    # 4. Explicit empty strings for chrome_os and browser_engine clear them back to system default
+    r4, _ = resolve_options(
+        store,
+        TaskOptions.model_validate({"chrome_os": "", "browser_engine": ""}),
+        r3,
+        None,
+    )
+    assert r4["humanize"] == ""
+    assert r4["chrome_os"] == ""
+    assert r4["browser_engine"] == ""
+
+    # 5. Re-selecting an explicit value stores the new value cleanly
+    r5, _ = resolve_options(store, TaskOptions.model_validate({"humanize": "balanced"}), r4, None)
+    assert r5["humanize"] == "balanced"
+
+
+@pytest.mark.asyncio
+async def test_api_agent_start_clears_humanize_and_chrome_os_on_explicit_empty(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """End-to-end API flow: /api/agent/start with {'humanize': ''} clears prior 'off' back to system default."""
+    monkeypatch.setenv("JINGHONG_AUTH_DISABLED", "1")
+    monkeypatch.setenv("WORKBENCH_ENV", "development")
+
+    store = HostStateStore(data_dir=tmp_path)
+    prov = store.upsert_provider(
+        name="TaskPolicyMock",
+        protocol="openai_chat",
+        base_url="https://api.example.com/v1",
+        api_key="sk-test-policy-1234",
+        model="gpt-4o-mini",
+        is_default=True,
+    )
+    app = create_workbench_app(data_dir=tmp_path)
+    orch = app.state.orchestrator
+
+    async def _noop_loop(run: Any, *args: Any, **kwargs: Any) -> None:
+        run.status = "completed"
+        run.running_task = None
+        orch._persist_run(run)
+
+    monkeypatch.setattr(orch, "_agent_loop", _noop_loop)
+
+    try:
+        async with _make_async_client(app) as client:
+            run_id = "run_policy_clear_test"
+            for task_opts, exp_hz, exp_os in [
+                ({"humanize": "off", "chrome_os": "linux"}, "off", "linux"),
+                ({}, "off", "linux"),
+                ({"humanize": ""}, "", "linux"),
+                ({"chrome_os": ""}, "", ""),
+                ({"humanize": "balanced"}, "balanced", ""),
+            ]:
+                resp = await client.post(
+                    "agent/start",
+                    json={
+                        "run_id": run_id,
+                        "prompt": "hello",
+                        "provider_id": prov["id"],
+                        "task_options": task_opts,
+                    },
+                )
+                assert resp.status_code == 200, resp.text
+                body = resp.json()
+                assert body["task_policy"]["humanize"] == exp_hz
+                assert body["task_policy"]["chrome_os"] == exp_os
+                # Wait briefly for noop task to settle before next turn
+                await asyncio.sleep(0.02)
     finally:
         store.reset_connections()

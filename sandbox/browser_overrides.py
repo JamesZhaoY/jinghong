@@ -255,4 +255,3 @@ def normalize_browser_launch_overrides(
         "has_overrides": has_overrides,
         "signature": signature if has_overrides else "",
     }
-

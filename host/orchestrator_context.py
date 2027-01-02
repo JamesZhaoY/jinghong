@@ -1274,4 +1274,3 @@ class ContextCompactionMixin:
         finally:
             if self._manual_compact_locks.get(rid) is lock and not lock.locked():
                 self._manual_compact_locks.pop(rid, None)
-

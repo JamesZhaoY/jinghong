@@ -245,4 +245,3 @@ class RunForkMixin:
                 return {"ok": True, "run": redacted_summary}
 
             return await asyncio.to_thread(_persist_fork)
-

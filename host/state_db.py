@@ -692,64 +692,75 @@ class HostStateStore(ProvidersMixin, MailMixin, RunsMixin, VaultMixin, SourcesMi
         """
         tid = threading.get_ident()
         nested = False
-        timed_out_active = 0
-        with self._conn_pool_cond:
-            while self._pool_suspended and self._swap_owner_tid != tid:
-                self._conn_pool_cond.wait()
-            if self._pool_suspended and self._swap_owner_tid == tid:
-                nested = True
-            else:
-                self._pool_suspended = True
-                self._swap_owner_tid = tid
-                self._conn_generation += 1
-                own_depth = int(getattr(self._tls, "active_depth", 0) or 0)
-                deadline = time.monotonic() + max(0.01, float(drain_timeout))
-                while self._active_conns > own_depth:
-                    rem = deadline - time.monotonic()
-                    if rem <= 0:
-                        timed_out_active = self._active_conns - own_depth
-                        break
-                    self._conn_pool_cond.wait(timeout=rem)
-                if timed_out_active > 0:
+        suspended_by_us = False
+        try:
+            timed_out_active = 0
+            with self._conn_pool_cond:
+                while self._pool_suspended and self._swap_owner_tid != tid:
+                    self._conn_pool_cond.wait()
+                if self._pool_suspended and self._swap_owner_tid == tid:
+                    nested = True
+                else:
+                    self._pool_suspended = True
+                    self._swap_owner_tid = tid
+                    self._conn_generation += 1
+                    suspended_by_us = True
+                    own_depth = int(getattr(self._tls, "active_depth", 0) or 0)
+                    deadline = time.monotonic() + max(0.01, float(drain_timeout))
+                    while self._active_conns > own_depth:
+                        rem = deadline - time.monotonic()
+                        if rem <= 0:
+                            timed_out_active = self._active_conns - own_depth
+                            break
+                        self._conn_pool_cond.wait(timeout=rem)
+            if timed_out_active > 0:
+                raise TimeoutError(
+                    f"数据库仍有 {timed_out_active} 个活动连接未在 {float(drain_timeout):.2f}s 内释放，已中止切换以保护在途事务"
+                )
+            if nested:
+                yield
+                return
+            self.reset_connections()
+            self.checkpoint_sqlite_wal(self.db_path, mode="TRUNCATE")
+            self.checkpoint_sqlite_wal(self.mail_vault_path, mode="TRUNCATE")
+            yield
+        finally:
+            if suspended_by_us:
+                with self._conn_pool_cond:
+                    self._conn_generation += 1
+                    holders = [h for h in list(self._open_conns) if not h.in_use]
+                    mail_holders = [mh for mh in list(self._open_mail_conns) if not mh.in_use]
+                    for h in holders:
+                        self._open_conns.discard(h)
+                    for mh in mail_holders:
+                        self._open_mail_conns.discard(mh)
                     self._pool_suspended = False
                     self._swap_owner_tid = None
                     self._conn_pool_cond.notify_all()
-        if timed_out_active > 0:
-            raise TimeoutError(
-                f"数据库仍有 {timed_out_active} 个活动连接未在 {float(drain_timeout):.2f}s 内释放，已中止切换以保护在途事务"
-            )
-        if nested:
-            yield
-            return
-        self.reset_connections()
-        self.checkpoint_sqlite_wal(self.db_path, mode="TRUNCATE")
-        self.checkpoint_sqlite_wal(self.mail_vault_path, mode="TRUNCATE")
-        try:
-            yield
-        finally:
-            with self._conn_pool_cond:
-                self._conn_generation += 1
-                holders = [h for h in list(self._open_conns) if not h.in_use]
-                mail_holders = [mh for mh in list(self._open_mail_conns) if not mh.in_use]
                 for h in holders:
-                    self._open_conns.discard(h)
+                    try:
+                        h.close()
+                    except Exception:
+                        pass
                 for mh in mail_holders:
-                    self._open_mail_conns.discard(mh)
-                self._pool_suspended = False
-                self._swap_owner_tid = None
-                self._conn_pool_cond.notify_all()
-            for h in holders:
-                h.close()
-            for mh in mail_holders:
-                mh.close()
-            cur_holder = getattr(self._tls, "holder", None)
-            if cur_holder is not None and not cur_holder.in_use:
-                self._tls.holder = None
-                cur_holder.close()
-            cur_mail_holder = getattr(self._tls, "mail_holder", None)
-            if cur_mail_holder is not None and not cur_mail_holder.in_use:
-                self._tls.mail_holder = None
-                cur_mail_holder.close()
+                    try:
+                        mh.close()
+                    except Exception:
+                        pass
+                cur_holder = getattr(self._tls, "holder", None)
+                if cur_holder is not None and not cur_holder.in_use:
+                    self._tls.holder = None
+                    try:
+                        cur_holder.close()
+                    except Exception:
+                        pass
+                cur_mail_holder = getattr(self._tls, "mail_holder", None)
+                if cur_mail_holder is not None and not cur_mail_holder.in_use:
+                    self._tls.mail_holder = None
+                    try:
+                        cur_mail_holder.close()
+                    except Exception:
+                        pass
 
     def _open_configured_conn(self, *, immediate: bool = False) -> sqlite3.Connection:
         conn = sqlite3.connect(

@@ -643,4 +643,3 @@ async def test_resource_monitor_empty_preview_never_deletes_later_stale_versions
     assert confirm["reclaimed"]["runtime_caches"]["skipped_empty_preview"] is True
     assert confirm["reclaimed"]["runtime_caches"]["removed_count"] == 0
     assert later_stale.is_dir()
-

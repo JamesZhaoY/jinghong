@@ -666,4 +666,3 @@ class LiveArtifactCollector:
             "matched_count": len(items),
             "matches": items,
         }
-

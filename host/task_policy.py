@@ -62,13 +62,26 @@ def check_references(policy: str, permissions: list[str], references: list[dict]
 
 
 def resolve_options(store: Any, options: TaskOptions, previous: dict, references: list[dict] | None) -> tuple[dict, str]:
-    browser_engine = options.browser_engine or str(previous.get("browser_engine") or "")
+    fields_set = getattr(options, "model_fields_set", set())
+    browser_engine = (
+        options.browser_engine
+        if "browser_engine" in fields_set
+        else str(previous.get("browser_engine") or "")
+    )
     if browser_engine not in ("chrome", "firefox"):
         browser_engine = ""
-    chrome_os = options.chrome_os or str(previous.get("chrome_os") or "")
+    chrome_os = (
+        options.chrome_os
+        if "chrome_os" in fields_set
+        else str(previous.get("chrome_os") or "")
+    )
     if chrome_os not in ("windows", "linux", "macos"):
         chrome_os = ""
-    humanize = options.humanize or str(previous.get("humanize") or "")
+    humanize = (
+        options.humanize
+        if "humanize" in fields_set
+        else str(previous.get("humanize") or "")
+    )
     if humanize not in ("off", "balanced", "strict"):
         humanize = ""
     policy = options.policy or previous.get("policy", "standard")

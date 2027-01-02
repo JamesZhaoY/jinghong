@@ -2698,14 +2698,16 @@ class MaildeskScopedGateway:
                             )
                     except Exception:
                         uidvalidity = ""
-                uids: list[bytes] = []
-                used_targeted_search = False
+                to_uids: list[bytes] = []
+                hme_uids: list[bytes] = []
+                hme_search_ok = False
                 if filter_by_alias and target_low and not any(ch in target_low for ch in ('"', "\\", "\r", "\n")):
                     try:
                         # Apple IMAP returns NO [UNAVAILABLE] on OR (TO ...) (HEADER X-iCloud-HME ...)
                         # for large INBOXes and enforces a ~6s tarpit after 5 NOs on a pooled connection.
-                        # Indexed TO + SINCE always succeeds; masked-To HME mails fall through to the
-                        # header-only broad scan below which checks X-iCloud-HME locally.
+                        # Run indexed TO and independent HEADER X-iCloud-HME searches separately (never OR),
+                        # then merge & deduplicate so an older regular TO email cannot shadow a newer
+                        # masked-To HME email.
                         t_st, t_data = conn.uid(
                             "SEARCH",
                             None,
@@ -2715,10 +2717,25 @@ class MaildeskScopedGateway:
                             f'"{target_low}"',
                         )
                         if t_st == "OK" and t_data and t_data[0]:
-                            uids = t_data[0].split()
-                            used_targeted_search = True
+                            to_uids = t_data[0].split()
                     except Exception:
-                        uids = []
+                        to_uids = []
+                    try:
+                        h_st, h_data = conn.uid(
+                            "SEARCH",
+                            None,
+                            "SINCE",
+                            imap_since,
+                            "HEADER",
+                            "X-iCloud-HME",
+                            f'"{target_low}"',
+                        )
+                        if h_st == "OK":
+                            hme_search_ok = True
+                            if h_data and h_data[0]:
+                                hme_uids = h_data[0].split()
+                    except Exception:
+                        hme_uids = []
 
                 def _append_full_message(uid_bytes: bytes, raw_bytes: bytes) -> bool:
                     parsed_msg = py_email.message_from_bytes(raw_bytes)
@@ -2855,17 +2872,41 @@ class MaildeskScopedGateway:
                             matched_cnt += 1
                     return matched_cnt
 
-                folder_matches = 0
-                if used_targeted_search and uids:
-                    folder_matches = _fetch_folder_uids(uids, max(top * 3, 30))
+                def _uid_sort_key(uid_b: bytes) -> tuple[int, bytes]:
+                    try:
+                        return (int(uid_b), uid_b)
+                    except ValueError:
+                        return (0, uid_b)
 
-                if folder_matches == 0:
+                folder_matches = 0
+                broad_scanned = False
+                if filter_by_alias and (to_uids or hme_uids):
+                    to_tail = sorted(set(to_uids), key=_uid_sort_key)[-max(top * 3, 30) :] if to_uids else []
+                    hme_tail = sorted(set(hme_uids), key=_uid_sort_key)[-max(top * 6, 80) :] if hme_uids else []
+                    fallback_tail: list[bytes] = []
+                    if not hme_search_ok:
+                        # Server rejected HEADER X-iCloud-HME search; merge bounded recent SINCE UIDs
+                        # so an older TO match still cannot hide a newer HME/forwarded message.
+                        st_r, data_r = conn.uid("SEARCH", None, f"(SINCE {imap_since})")
+                        if st_r == "OK" and data_r and data_r[0]:
+                            broad_scanned = True
+                            fallback_tail = sorted(set(data_r[0].split()), key=_uid_sort_key)[
+                                -max(top * 6, 80) :
+                            ]
+                    merged_uids = sorted(
+                        set(to_tail) | set(hme_tail) | set(fallback_tail),
+                        key=_uid_sort_key,
+                    )
+                    if merged_uids:
+                        folder_matches = _fetch_folder_uids(merged_uids, len(merged_uids))
+
+                if folder_matches == 0 and not broad_scanned:
                     st, search_data = conn.uid("SEARCH", None, f"(SINCE {imap_since})")
                     if st != "OK":
                         st, search_data = conn.uid("SEARCH", None, "ALL")
                     if st != "OK" or not search_data or not search_data[0]:
                         continue
-                    broad_uids = search_data[0].split()
+                    broad_uids = sorted(set(search_data[0].split()), key=_uid_sort_key)
                     scan_window = max(top * 6, 80) if filter_by_alias else top
                     _fetch_folder_uids(broad_uids, scan_window)
             return results
