@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import asyncio
-import base64
 import gc
 import hashlib
 import json
@@ -16,9 +15,7 @@ import signal
 import sys
 import tempfile
 import time
-import uuid
-from collections.abc import Callable, Sequence
-from contextlib import asynccontextmanager
+from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
@@ -38,6 +35,14 @@ except Exception:
 _BROWSER_ENGINE = "camoucat"
 from playwright.async_api import Browser, BrowserContext, Page
 
+from .browser_driver_base import (
+    BaseBrowserLifecycleMixin,
+    BaseBrowserSessionPool,
+    _display_in_use as _display_in_use,
+    _encode_jpeg_b64 as _encode_jpeg_b64,
+    _jpeg_size as _jpeg_size,
+    encode_or_resize_jpeg as encode_or_resize_jpeg,
+)
 from .browser_fingerprint import (
     FINGERPRINT_SELF_CHECK_JS,
     check_fonts_for_os,
@@ -75,37 +80,6 @@ def _mask_proxy_url(raw: str) -> str:
         return f"{parsed.scheme.lower()}://{host}{port}"
     except Exception:
         return "<configured>"
-
-
-def _jpeg_size(raw: bytes) -> tuple[int, int]:
-    """Read width/height from a JPEG's SOF marker without decoding pixel data."""
-    i = 2
-    n = len(raw)
-    while i + 9 < n:
-        if raw[i] != 0xFF:
-            i += 1
-            continue
-        marker = raw[i + 1]
-        if marker in (0xD8, 0xD9):
-            i += 2
-            continue
-        seg_len = int.from_bytes(raw[i + 2 : i + 4], "big")
-        if marker in (0xC0, 0xC1, 0xC2, 0xC3, 0xC5, 0xC6, 0xC7, 0xC9, 0xCA, 0xCB, 0xCD, 0xCE, 0xCF):
-            height = int.from_bytes(raw[i + 5 : i + 7], "big")
-            width = int.from_bytes(raw[i + 7 : i + 9], "big")
-            return width, height
-        i += 2 + seg_len
-    return 0, 0
-
-
-def _encode_jpeg_b64(raw: bytes, max_side: int) -> tuple[str, str, int, int]:
-    """Return base64 JPEG plus dimensions; no resampling because the sandbox image ships no PIL.
-
-    `max_side` is the caller's budget hint and is enforced upstream via the JPEG `quality`
-    argument to Playwright instead of a decoder-based resize.
-    """
-    width, height = _jpeg_size(raw)
-    return base64.b64encode(raw).decode("ascii"), "image/jpeg", width, height
 
 
 _BROWSER_PROC_MARKERS = (
@@ -315,26 +289,6 @@ def _cleanup_orphan_temp_profiles(*, tmp_root: Path | None = None, min_age_sec: 
     return removed, freed_bytes
 
 
-def _display_in_use(display_num: int) -> bool:
-    """Detect an X display owned by any process, including an unlinked-but-listening socket.
-
-    Xvfb binds both a filesystem socket and an abstract socket; a crashed server can leave
-    the abstract name held while the file is gone, so checking the path alone is not enough.
-    """
-    if Path(f"/tmp/.X{display_num}-lock").exists():
-        return True
-    names = {f"/tmp/.X11-unix/X{display_num}", f"@/tmp/.X11-unix/X{display_num}"}
-    try:
-        with open("/proc/net/unix", encoding="utf-8") as fh:
-            for line in fh:
-                parts = line.split()
-                if len(parts) >= 8 and parts[7] in names:
-                    return True
-    except OSError:
-        pass
-    return Path(f"/tmp/.X11-unix/X{display_num}").exists()
-
-
 def get_camoucat_runtime_info() -> dict[str, Any]:
     """Check whether the Camoucat browser binary is present on the mounted cache volume without triggering network fetch."""
     pin = load_pin()
@@ -365,13 +319,13 @@ def get_camoucat_runtime_info() -> dict[str, Any]:
 
 from .path_guard import (
     SANDBOX_ROOT,
-    SESSION_KEY_SEP,
+    SESSION_KEY_SEP as SESSION_KEY_SEP,
     normalize_browser_subdir,
     normalize_session_id,
     normalize_session_key,
     parse_session_key,
     resolve_sandbox_path,
-    session_matches_scope,
+    session_matches_scope as session_matches_scope,
 )
 
 _ANALYTICS_BLOCK_HOSTS = (
@@ -1318,7 +1272,7 @@ class _SessionDisplay:
                 log_exception("_SessionDisplay._stop_unlocked: unlink lock", exc)
 
 
-class CamoucatManager:
+class CamoucatManager(BaseBrowserLifecycleMixin):
     """Controls an isolated live Camoucat browser process on its own virtual display with GeoIP alignment."""
 
     def __init__(
@@ -1329,14 +1283,13 @@ class CamoucatManager:
         run_id: str = "",
         browser_id: str = "",
     ) -> None:
+        self._init_lifecycle()
         self.session_id = normalize_session_key(session_id)
         parsed_run, parsed_bid = parse_session_key(self.session_id)
         self.run_id = normalize_session_id(run_id) if (run_id or "").strip() else parsed_run
         self.browser_id = normalize_browser_subdir(browser_id) or (parsed_bid or "default")
         self.display = display or _SessionDisplay(99, 5900, managed=False)
-        self._lock = asyncio.Lock()
         self._tab_lock = asyncio.Lock()
-        self._op_lock = asyncio.Lock()
         self._last_screenshot_cache: dict[str, Any] | None = None
         self._last_screenshot_raw_cache: dict[str, Any] | None = None
         self._post_nav_fp_checked: bool = False
@@ -1363,42 +1316,6 @@ class CamoucatManager:
         self._humanize_level: int = 1
         self._last_title: str = ""
         self._tracked_pids: set[int] = set()
-        self.instance_id: str = uuid.uuid4().hex
-        self._created_at: float = time.time()
-        self.last_active_at: float = self._created_at
-        self._lifecycle_state: str = "created"
-        self._starting_since: float = 0.0
-        self._failed_at: float = 0.0
-        self._last_error: str = ""
-        self._generation: int = 1
-        self._active_ops: int = 0
-
-    def is_busy(self) -> bool:
-        return bool(
-            self._active_ops > 0
-            or self._lock.locked()
-            or self._op_lock.locked()
-            or self._lifecycle_state == "closing"
-            or (self._lifecycle_state == "starting" and self._lock.locked())
-        )
-
-    async def _mark_launch_failed(self, exc: BaseException) -> None:
-        running = self._page is not None and not self._page.is_closed()
-        if not running:
-            self._lifecycle_state = "failed"
-            self._starting_since = 0.0
-            self._failed_at = time.time()
-            self._last_error = str(exc)[:300]
-            self._generation += 1
-            self.touch()
-            if self.display.managed:
-                try:
-                    await self.display.stop()
-                except Exception as stop_exc:
-                    log_exception("CamoucatManager._mark_launch_failed: stop display", stop_exc)
-
-    def touch(self) -> None:
-        self.last_active_at = time.time()
 
     def _find_tab_id_for_page(self, page: Page | None) -> str:
         if page is None:
@@ -1577,19 +1494,6 @@ class CamoucatManager:
     def status(self) -> dict[str, Any]:
         tabs = self._tab_summaries_sync()
         running = self._page is not None and not self._page.is_closed()
-        raw_state = str(getattr(self, "_lifecycle_state", "") or "")
-        if raw_state == "closing":
-            lifecycle_state = "closing"
-        elif raw_state == "failed" and not running:
-            lifecycle_state = "failed"
-        elif raw_state == "starting" and not running:
-            lifecycle_state = "starting"
-        elif raw_state == "created" and not running:
-            lifecycle_state = "created"
-        elif running:
-            lifecycle_state = "running"
-        else:
-            lifecycle_state = "closed"
         cfg = self._current_config or {}
         diag = cfg.get("fingerprint_diagnostics") if isinstance(cfg.get("fingerprint_diagnostics"), dict) else {}
         public_cfg = dict(cfg)
@@ -1603,20 +1507,7 @@ class CamoucatManager:
             "browser_id": self.browser_id,
             "engine": _BROWSER_ENGINE,
             "humanize": int(getattr(self, "_humanize_level", 1)),
-            "running": running,
-            "instance_id": str(getattr(self, "instance_id", "") or ""),
-            "lifecycle_state": lifecycle_state,
-            "generation": int(getattr(self, "_generation", 1)),
-            "active_ops": int(getattr(self, "_active_ops", 0)),
-            "busy": bool(
-                int(getattr(self, "_active_ops", 0)) > 0
-                or self._lock.locked()
-                or self._op_lock.locked()
-            ),
-            "created_at": float(getattr(self, "_created_at", self.last_active_at)),
-            "starting_since": float(getattr(self, "_starting_since", 0.0)),
-            "failed_at": float(getattr(self, "_failed_at", 0.0)),
-            "last_error": str(getattr(self, "_last_error", "") or ""),
+            **self._lifecycle_status_fields(running=running),
             "display": self.display.display_str,
             "vnc_port": self.display.vnc_port,
             "current_url": self._page.url if running else "",
@@ -1735,12 +1626,7 @@ class CamoucatManager:
             rt = get_camoucat_runtime_info()
             if not rt["installed"]:
                 raise RuntimeError("Camoucat 浏览器尚未初始化，请先在「系统设置 → 版本与环境」点击安装或修复。")
-            self._lifecycle_state = "starting"
-            self._starting_since = time.time()
-            self._failed_at = 0.0
-            self._last_error = ""
-            self._generation += 1
-            self.touch()
+            self._mark_launch_starting()
             await self._close_unlocked()
             want_chromeless = True if chromeless is None else bool(chromeless)
             target_os = str(fp.get("os") or "windows")
@@ -2148,12 +2034,7 @@ class CamoucatManager:
                 self._current_config["camou_config"] = dict(overrides["camou_config"])
             if warnings:
                 self._current_config["warnings"] = warnings
-            self._lifecycle_state = "running"
-            self._starting_since = 0.0
-            self._failed_at = 0.0
-            self._last_error = ""
-            self._generation += 1
-            self.touch()
+            self._mark_launch_running()
             out = {**self.status(), "reused": False}
             if warnings:
                 out["warnings"] = warnings
@@ -3128,6 +3009,10 @@ class CamoucatManager:
             )
             cached_title = self._tab_titles.get(page_tid, "") or getattr(self, "_last_title", "")
             width, height = _jpeg_size(raw)
+            if max_side > 0 and max(width, height) > max_side:
+                raw, width, height = await asyncio.to_thread(
+                    encode_or_resize_jpeg, raw, quality=quality, max_side=max_side
+                )
             etag = hashlib.blake2b(raw, digest_size=16).hexdigest()
             if is_preview and cached_title:
                 title = cached_title
@@ -3176,7 +3061,9 @@ class CamoucatManager:
             )
             cached_title = self._tab_titles.get(page_tid, "") or getattr(self, "_last_title", "")
             if is_preview and cached_title:
-                image_b64, mime, width, height = await asyncio.to_thread(_encode_jpeg_b64, raw, max_side)
+                image_b64, mime, width, height = await asyncio.to_thread(
+                    _encode_jpeg_b64, raw, max_side, quality=quality
+                )
                 title = cached_title
             else:
                 async def _safe_title() -> str:
@@ -3186,7 +3073,7 @@ class CamoucatManager:
                         return cached_title
 
                 (image_b64, mime, width, height), title = await asyncio.gather(
-                    asyncio.to_thread(_encode_jpeg_b64, raw, max_side),
+                    asyncio.to_thread(_encode_jpeg_b64, raw, max_side, quality=quality),
                     _safe_title(),
                 )
             result = {
@@ -4284,193 +4171,30 @@ class CamoucatManager:
             return False
 
 
-class CamoucatSessionPool:
+class CamoucatSessionPool(BaseBrowserSessionPool):
     """Manages one dedicated Camoucat OS process + isolated Xvfb/x11vnc display per conversation session."""
 
-    def __init__(self, *, max_sessions: int | None = None) -> None:
-        self.max_sessions = max(1, min(int(max_sessions or os.environ.get("SANDBOX_MAX_BROWSERS", "8")), 16))
-        self._pool_lock = asyncio.Lock()
-        self.sessions: dict[str, CamoucatManager] = {}
-        self._default_display = _SessionDisplay(99, 5900, managed=False)
-        self._display_pool = list(range(100, 116))  # :100..:115 -> VNC 5901..5916; :99/5900 reserved for 'default'
-        self._used_displays: set[int] = set()
-        self._in_flight_check: Callable[[str], int] | None = None
+    sessions: dict[str, CamoucatManager]
 
-    def set_in_flight_check(self, check: Callable[[str], int] | None) -> None:
-        self._in_flight_check = check
+    def _make_display(self, display_num: int, vnc_port: int, *, managed: bool = True) -> _SessionDisplay:
+        return _SessionDisplay(display_num, vnc_port, managed=managed)
 
-    def _is_session_busy(
+    def _is_display_in_use(self, display_num: int) -> bool:
+        return _display_in_use(display_num)
+
+    def _create_manager(
         self,
         sid: str,
-        mgr: Any,
-        in_flight_check: Callable[[str], int] | None = None,
-    ) -> bool:
-        if int(getattr(mgr, "_active_ops", 0) or 0) > 0:
-            return True
-        lock = getattr(mgr, "_lock", None)
-        op_lock = getattr(mgr, "_op_lock", None)
-        lock_locked = bool(lock is not None and lock.locked())
-        op_lock_locked = bool(op_lock is not None and op_lock.locked())
-        if lock_locked or op_lock_locked:
-            return True
-        lc = str(getattr(mgr, "_lifecycle_state", "") or "")
-        if lc == "closing" or (lc == "starting" and lock_locked):
-            return True
-        chk = in_flight_check if callable(in_flight_check) else self._in_flight_check
-        if callable(chk) and int(chk(sid) or 0) > 0:
-            return True
-        return False
-
-    def _allocate_display_for(self, sid: str) -> _SessionDisplay:
-        if sid in ("default", "default::default"):
-            return self._default_display
-        for d in self._display_pool:
-            # Another process (e.g. a one-off driver script) may already own this display;
-            # its lock file lives on disk even though our in-process bookkeeping is fresh.
-            if d not in self._used_displays and not _display_in_use(d):
-                self._used_displays.add(d)
-                return _SessionDisplay(d, 5900 + (d - 99), managed=True)
-        raise RuntimeError(f"并发浏览器实例已达上限（最多 {len(self._display_pool)} 个独立会话显示槽位）")
-
-    def _release_display(self, disp: _SessionDisplay) -> None:
-        if disp.managed:
-            self._used_displays.discard(disp.display_num)
-
-    async def _get_or_create_unlocked(
-        self, session_id: str = "", *, run_id: str = "", browser_id: str = ""
-    ) -> CamoucatManager:
-        sid = normalize_session_key(session_id)
-        existing = self.sessions.get(sid)
-        if existing is not None:
-            if (run_id or "").strip():
-                existing.run_id = normalize_session_id(run_id)
-            if (browser_id or "").strip():
-                existing.browser_id = normalize_browser_subdir(browser_id) or "default"
-            existing.touch()
-            return existing
-
-        # Evict the oldest IDLE session if we reached max concurrent browser processes; never evict busy sessions.
-        if len(self.sessions) >= self.max_sessions:
-            evictable = [
-                k for k, m in self.sessions.items() if not self._is_session_busy(k, m)
-            ]
-            if not evictable:
-                raise RuntimeError(
-                    f"并发浏览器实例已达上限（{self.max_sessions} 个会话均处于活跃执行中，请稍后重试或关闭空闲会话）"
-                )
-            oldest_sid = min(evictable, key=lambda k: self.sessions[k].last_active_at)
-            victim = self.sessions.pop(oldest_sid, None)
-            if victim is not None:
-                try:
-                    await victim.close(stop_display=True)
-                finally:
-                    self._release_display(victim.display)
-
-        disp = self._allocate_display_for(sid)
-        mgr = CamoucatManager(session_id=sid, display=disp, run_id=run_id, browser_id=browser_id)
-        self.sessions[sid] = mgr
-        return mgr
-
-    async def get_or_create(
-        self, session_id: str = "", *, run_id: str = "", browser_id: str = ""
-    ) -> CamoucatManager:
-        async with self._pool_lock:
-            return await self._get_or_create_unlocked(session_id, run_id=run_id, browser_id=browser_id)
-
-    @asynccontextmanager
-    async def acquire_session(
-        self,
-        session_id: str = "",
         *,
+        display: Any,
         run_id: str = "",
         browser_id: str = "",
-        create: bool = True,
-        require_running: bool = False,
-    ):
-        """Atomically fetch/create a manager and hold an operation lease (`_active_ops`) under `_pool_lock`.
+        browser_engine: str = "",
+    ) -> CamoucatManager:
+        return CamoucatManager(session_id=sid, display=display, run_id=run_id, browser_id=browser_id)
 
-        Prevents reclaim, idle reaper, or max-session eviction from detaching/closing the manager
-        between lookup and action execution.
-        """
-        sid = normalize_session_key(session_id)
-        mgr: Any = None
-        leased = False
-        if create and "get_or_create" in self.__dict__:
-            kw: dict[str, Any] = {}
-            if run_id:
-                kw["run_id"] = run_id
-            if browser_id:
-                kw["browser_id"] = browser_id
-            mgr = await self.get_or_create(sid, **kw)
-            if mgr is not None and hasattr(mgr, "_active_ops"):
-                mgr._active_ops = int(getattr(mgr, "_active_ops", 0) or 0) + 1
-                leased = True
-        elif not create and "get_existing" in self.__dict__:
-            cand = self.get_existing(sid)
-            if cand is not None and (not require_running or bool(cand.status().get("running"))):
-                mgr = cand
-                if hasattr(mgr, "_active_ops"):
-                    mgr._active_ops = int(getattr(mgr, "_active_ops", 0) or 0) + 1
-                    leased = True
-        else:
-            async with self._pool_lock:
-                if create:
-                    mgr = await self._get_or_create_unlocked(sid, run_id=run_id, browser_id=browser_id)
-                else:
-                    cand = self.sessions.get(sid)
-                    if cand is not None and (not require_running or bool(cand.status().get("running"))):
-                        mgr = cand
-                if mgr is not None:
-                    mgr._active_ops = int(getattr(mgr, "_active_ops", 0) or 0) + 1
-                    mgr.touch()
-                    leased = True
-        try:
-            yield mgr
-        finally:
-            if leased and mgr is not None:
-                mgr._active_ops = max(0, int(getattr(mgr, "_active_ops", 1) or 1) - 1)
-                if hasattr(mgr, "touch"):
-                    mgr.touch()
-
-    def get_existing(self, session_id: str = "") -> CamoucatManager | None:
-        sid = normalize_session_key(session_id)
-        return self.sessions.get(sid)
-
-    @asynccontextmanager
-    async def clipboard_display(self, session_id: str, expires_at: float):
-        """Serialize with display startup/teardown, never hold the pool lock for X11 I/O."""
-        manager = self.get_existing(session_id)
-        if not manager:
-            yield None
-            return
-        display = manager.display
-        async with asyncio.timeout(expires_at - time.time()), display._lock:
-            # An uncontended lock may not yield even if the deadline has passed.
-            if time.time() >= expires_at:
-                raise TimeoutError
-            # Closing removes the session before its display can be recycled.
-            if self.get_existing(session_id) is not manager or not display.is_ready:
-                yield None
-                return
-            manager.touch()
-            yield display.display_str
-
-    def get_vnc_port(self, session_id: str = "") -> int:
-        sid = normalize_session_key(session_id)
-        mgr = self.sessions.get(sid)
-        if mgr is not None and mgr.display.is_ready:
-            return mgr.display.vnc_port
-        return 5900
-
-    async def ensure_vnc_started(self, session_id: str = "") -> int:
-        """Ensure x11vnc is running for `session_id`'s virtual display before bridging /websockify."""
-        sid = normalize_session_key(session_id)
-        mgr = self.sessions.get(sid)
-        if mgr is not None and mgr.display.is_ready:
-            port = await mgr.display.ensure_vnc_started()
-            if port:
-                return port
-        return 5900
+    def _cleanup_empty_pool_temp_profiles(self) -> tuple[int, int]:
+        return _cleanup_orphan_temp_profiles()
 
     def status(self, session_id: str = "") -> dict[str, Any]:
         sid = normalize_session_key(session_id)
@@ -4500,9 +4224,6 @@ class CamoucatSessionPool:
             "config": {},
         }
 
-    def all_sessions_status(self) -> dict[str, dict[str, Any]]:
-        return {sid: mgr.status() for sid, mgr in self.sessions.items()}
-
     def summary_status(self) -> dict[str, Any]:
         running_mgrs = [m for m in self.sessions.values() if m.status()["running"]]
         if running_mgrs:
@@ -4512,190 +4233,3 @@ class CamoucatSessionPool:
             base = self.status("default")
         base["active_sessions_count"] = len(running_mgrs)
         return base
-
-    async def close_session(
-        self, session_id: str = "", *, run_id: str = "", include_children: bool = False
-    ) -> list[str]:
-        closed_keys, _ = await self.close_session_detailed(
-            session_id, run_id=run_id, include_children=include_children
-        )
-        return closed_keys
-
-    async def close_session_detailed(
-        self,
-        session_id: str = "",
-        *,
-        run_id: str = "",
-        include_children: bool = False,
-        flush_artifacts: bool = True,
-        expected_instance_id: str | None = None,
-        expected_generation: int | None = None,
-        skip_if_busy: bool = False,
-        in_flight_check: Callable[[str], int] | None = None,
-    ) -> tuple[list[str], dict[str, Any]]:
-        sid = normalize_session_key(session_id)
-        target_run = normalize_session_id(run_id) if (run_id or "").strip() else parse_session_key(sid)[0]
-        skipped_state_changed: list[str] = []
-        async with self._pool_lock:
-            if include_children:
-                target_keys = [
-                    k
-                    for k, mgr in list(self.sessions.items())
-                    if mgr.run_id == target_run or session_matches_scope(k, target_run)
-                ]
-            else:
-                target_keys = [sid] if sid in self.sessions else []
-            mgrs = []
-            for k in target_keys:
-                cand = self.sessions.get(k)
-                if cand is None:
-                    continue
-                if expected_instance_id is not None and str(getattr(cand, "instance_id", "") or "") != str(expected_instance_id):
-                    skipped_state_changed.append(k)
-                    continue
-                if expected_generation is not None and int(getattr(cand, "_generation", 1)) != int(expected_generation):
-                    skipped_state_changed.append(k)
-                    continue
-                if skip_if_busy:
-                    if self._is_session_busy(k, cand, in_flight_check):
-                        skipped_state_changed.append(k)
-                        continue
-                elif callable(in_flight_check) and int(in_flight_check(k) or 0) > 0:
-                    skipped_state_changed.append(k)
-                    continue
-                mgrs.append((k, self.sessions.pop(k)))
-        closed_keys: list[str] = []
-        totals: dict[str, Any] = {
-            "cleared_har_entries": 0,
-            "killed_orphan_pids": 0,
-            "removed_temp_dirs": 0,
-            "freed_tmp_bytes": 0,
-            "removed_empty_capture_dirs": 0,
-            "removed_captcha_tmp_dirs": 0,
-            "skipped_state_changed": skipped_state_changed,
-        }
-        for k, mgr in mgrs:
-            try:
-                has_sibling_for_run = any(m.run_id == mgr.run_id for m in self.sessions.values())
-                if flush_artifacts and not has_sibling_for_run:
-                    st = await mgr.close(stop_display=True)
-                else:
-                    try:
-                        st = await mgr.close(
-                            stop_display=True,
-                            flush_artifacts=flush_artifacts,
-                            clean_run_captcha_tmp=not has_sibling_for_run,
-                        )
-                    except TypeError:
-                        st = await mgr.close(stop_display=True)
-                if isinstance(st, dict):
-                    totals["cleared_har_entries"] += int(st.get("cleared_har_entries") or 0)
-                    totals["killed_orphan_pids"] += int(st.get("killed_orphan_pids") or 0)
-                    totals["removed_temp_dirs"] += int(st.get("removed_temp_dirs") or 0)
-                    totals["freed_tmp_bytes"] += int(st.get("freed_tmp_bytes") or 0)
-                    if st.get("removed_empty_capture_dir"):
-                        totals["removed_empty_capture_dirs"] += 1
-                    if st.get("removed_captcha_tmp"):
-                        totals["removed_captcha_tmp_dirs"] += 1
-            finally:
-                try:
-                    await mgr.display.stop()
-                except Exception:
-                    pass
-                self._release_display(mgr.display)
-            closed_keys.append(k)
-        # Even if session was already evicted, sweep orphaned /tmp browser profiles if pool is empty.
-        if not mgrs and not self.sessions:
-            rem_dirs, freed_b = await asyncio.to_thread(_cleanup_orphan_temp_profiles)
-            totals["removed_temp_dirs"] += rem_dirs
-            totals["freed_tmp_bytes"] += freed_b
-            await asyncio.to_thread(gc.collect)
-        return closed_keys, totals
-
-    async def reap_idle_sessions(
-        self,
-        idle_ttl_sec: float = 900.0,
-        *,
-        in_flight_check: Callable[[str], int] | None = None,
-    ) -> list[str]:
-        """Close idle browser sessions inactive longer than `idle_ttl_sec` to reclaim RAM/displays.
-
-        Sessions with active operation leases, busy locks, or in-flight actions are deferred and
-        touched rather than closed mid-action.
-        """
-        if idle_ttl_sec <= 0:
-            return []
-        cutoff = time.time() - idle_ttl_sec
-        stale: list[tuple[str, CamoucatManager]] = []
-        async with self._pool_lock:
-            for k, mgr in list(self.sessions.items()):
-                if mgr.last_active_at >= cutoff:
-                    continue
-                if self._is_session_busy(k, mgr, in_flight_check):
-                    mgr.touch()
-                    continue
-                popped = self.sessions.pop(k, None)
-                if popped is not None:
-                    stale.append((k, popped))
-        reaped: list[str] = []
-        for k, mgr in stale:
-            try:
-                has_sibling_for_run = any(m.run_id == mgr.run_id for m in self.sessions.values())
-                try:
-                    await mgr.close(
-                        stop_display=True,
-                        flush_artifacts=False,
-                        clean_run_captcha_tmp=not has_sibling_for_run,
-                    )
-                except TypeError:
-                    await mgr.close(stop_display=True)
-            except Exception as exc:
-                log_exception("CamoucatSessionPool.reap_idle_sessions: mgr.close", exc)
-            finally:
-                self._release_display(mgr.display)
-            reaped.append(k)
-        return reaped
-
-    async def close_all(self) -> None:
-        async with self._pool_lock:
-            mgrs = list(self.sessions.values())
-            self.sessions.clear()
-        for mgr in mgrs:
-            try:
-                try:
-                    await mgr.close(stop_display=True, flush_artifacts=False)
-                except TypeError:
-                    await mgr.close(stop_display=True)
-            except Exception as exc:
-                # One stuck browser must not block closing the rest of the pool.
-                log_exception("CamoucatSessionPool.close_all: mgr.close", exc)
-            finally:
-                self._release_display(mgr.display)
-
-    async def abort_inflight_navigation(self, session_id: str = "", *, run_id: str = "") -> bool:
-        raw_run = (run_id or "").strip()
-        raw_sid = (session_id or "").strip()
-        if raw_run:
-            target_run = normalize_session_id(raw_run)
-            stopped = False
-            for k, mgr in list(self.sessions.items()):
-                if mgr.run_id == target_run or session_matches_scope(k, target_run):
-                    if await mgr.abort_inflight_navigation():
-                        stopped = True
-            return stopped
-        if raw_sid:
-            sid_has_browser = SESSION_KEY_SEP in raw_sid
-            target_sid = normalize_session_key(raw_sid)
-            scope_run = normalize_session_id(raw_sid) if not sid_has_browser else ""
-            stopped = False
-            for k, mgr in list(self.sessions.items()):
-                matched = (k == target_sid) if sid_has_browser else (mgr.run_id == scope_run or session_matches_scope(k, scope_run))
-                if matched:
-                    if await mgr.abort_inflight_navigation():
-                        stopped = True
-            return stopped
-        stopped = False
-        for mgr in list(self.sessions.values()):
-            if await mgr.abort_inflight_navigation():
-                stopped = True
-        return stopped
