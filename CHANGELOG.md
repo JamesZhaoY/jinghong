@@ -3,6 +3,50 @@
 本文件记录 `jinghong` 的版本变更。每次发布同时在 GitHub Releases 打标签，
 应用内的「版本与环境 → 版本更新日志」会读取本文件。
 
+## v1.9.6 · 2027-01-02
+
+**全面提速 iCloud 邮箱取件与 30,000+ 账号池查询、系统加固 IMAP 协议边界与容错重试；落地 SQLite WAL 自动切换/在线压缩、路由线程池异步化、LLM HTTP/2 多路复用与失效运行缓存自动清理；前端首屏包体积缩减 64% 并引入长对话虚拟滚动与上下文 Token 拆解视图；完善浏览器拟人化档位配置与核心模块结构化重构。**
+
+> 本版本更新了 `docker/requirements-web.txt`（新增 `httpx[socks,http2]` 以启用 LLM 网关 HTTP/2 多路复用，`compose.yaml` 未变更）。推荐升级时执行 `docker compose up -d --build workbench sandbox` 重建工作台与沙盒镜像；若通过「版本与环境」热更新，未安装 `h2` 的旧镜像会自动平滑降级至 HTTP/1.1。
+
+### 邮箱取件提速与 IMAP 协议加固
+
+- **iCloud 取件全链路优化（[host/maildesk_bridge.py](host/maildesk_bridge.py)、[host/state_mail.py](host/state_mail.py)）**：
+  - 优先直连 `icloud_prime` `/api/inbox` 接口并增加失败冷却回退；验证码轮询引入动态 `days`/`folders` 快路径与原生线程安全 `_ImapConnPool` 连接复用及探活机制。
+  - 优化 30,000+ 级邮箱池列表、筛选、覆盖索引与租约分配查询，消除高数据量下的列表卡顿。
+  - 移除 Apple IMAP 易触发 `NO [UNAVAILABLE]` 与 6 秒限速惩罚的 `OR` 搜索，改为独立的索引 `TO`、`HEADER X-iCloud-HME` 与有界近期 `SINCE` 联合去重合并，避免旧直投/HME 邮件遮蔽更新的 HME 或转发邮件（`X-Original-To` / `Delivered-To` / `Cc` / `X-Forwarded-To`）。
+  - 将主题（MIME 解码）与发件人（含 Apple HME 中继解码）关键词过滤前置至 `[:top]` 截断之前，避免最新无关邮件占满 `top=1` 返回名额。
+- **IMAP 文件夹级错误聚合与批量拉取补齐（[host/maildesk_bridge.py](host/maildesk_bridge.py)）**：
+  - 按文件夹独立聚合 `SELECT`、`SEARCH`（`TO`/`HEADER`/`SINCE`/`ALL`）与单封 `BODY.PEEK[]` 的 `NO`/`BAD`/`IMAP4.error` 错误：无匹配结果时直接上抛触发连接池丢弃重连并标记邮箱为 `error`（不再被空 `Junk` 文件夹或同目录其他不匹配邮件掩盖）；跨文件夹或同文件夹已有有效命中时保留结果并输出部分失败诊断日志。
+  - 当批量 `HEADER.FIELDS` 不可用时，采用 4–8 封小批次、命中 `top` 即停的渐进扫描（保持 80 封召回上限并复用 `seen_nonmatching_uids` 避免重复下载）；当批量 `HEADER.FIELDS` 或 `BODY.PEEK[]` 返回不完整 `OK` 响应时，复用已有响应并按最新优先顺序自动补取缺失 UID。
+
+### 性能、存储与运行资源治理
+
+- **数据库与路由异步化（[host/state_db.py](host/state_db.py)、[host/routes/](host/routes/)）**：
+  - 在原生文件系统自动启用 SQLite WAL 模式（VirtioFS 环境自动安全回退），补齐备份 WAL checkpoint；在系统设置新增数据库碎片指标与在线压缩（`POST /api/system/db/compact`），并在连接池换库/压缩路径补齐 `try/finally` 异常恢复，防止损坏库导致连接池永久挂起。
+  - 将 40+ 同步 SQLite 与加解密路由卸载至 `asyncio.to_thread()`，降低高并发下事件循环阻塞。
+- **LLM HTTP/2 与失效运行缓存治理（[host/llm_gateway.py](host/llm_gateway.py)、[host/resource_monitor.py](host/resource_monitor.py)、[sandbox/runtime_cache.py](sandbox/runtime_cache.py)、[frontend/src/settings/ResourcesTab.tsx](frontend/src/settings/ResourcesTab.tsx)）**：
+  - LLM 网关启用 HTTP/2 多路复用并支持协议异常自动降级至 HTTP/1.1。
+  - 新增 `runtime_caches` 资源巡检与 fail-closed 安全清理：在确认活动版本不被并发切换影响的前提下自动回收 Chrome / Camoucat / REA 失效版本缓存目录。
+
+### 前端体验与浏览器拟人化修复
+
+- **首屏减重 64%、虚拟列表与事件驱动刷新（[frontend/src/](frontend/src/)）**：
+  - 优化代码分包使首屏入口体积缩减 64%，并新增对话上下文 Token 分项拆解可视化。
+  - 对话输入区的 `ReferencePicker` / `SkillPicker` 改为按需懒加载，超过 40 轮长对话启用 `@tanstack/react-virtual` 虚拟滚动，证据/诊断面板改为事件驱动防抖刷新。
+- **浏览器拟人化双层叠加修复与配置闭环（[host/task_policy.py](host/task_policy.py)、[host/orchestrator_tools/browser_tools.py](host/orchestrator_tools/browser_tools.py)、[sandbox/camoucat_driver.py](sandbox/camoucat_driver.py)、[sandbox/chrome_driver.py](sandbox/chrome_driver.py)、[sandbox/server.py](sandbox/server.py)、[frontend/src/chat/TaskControls.tsx](frontend/src/chat/TaskControls.tsx)）**：
+  - 移除 Camoucat 原生与自研拟人化输入叠加问题，并在系统设置与任务控制面板开放拟人化档位配置。
+  - 基于 Pydantic `model_fields_set` 区分省略字段与显式清空（选择「跟随系统默认」可正确清除上一轮 `humanize` / `chrome_os` / `browser_engine` 覆盖），在浏览器复用与 `/browser/start` 路由中始终传递明确档位并在驱动锁内更新 `_humanize_level`。
+
+### 架构模块化重构
+
+- 将 3,080 行 `AgentOrchestrator._execute_tool` 拆分为 [host/orchestrator_tools/](host/orchestrator_tools/) 下 5 个领域处理器模块，抽离 [host/orchestrator_context.py](host/orchestrator_context.py) 与 [host/orchestrator_fork.py](host/orchestrator_fork.py)。
+- 抽离共享的 [sandbox/browser_driver_base.py](sandbox/browser_driver_base.py) 统一 Camoucat / Chrome 会话池公共逻辑（净减约 800 行重复代码），模块化拆分 [sandbox/artifact_collector.py](sandbox/artifact_collector.py)、[sandbox/browser_overrides.py](sandbox/browser_overrides.py)、[sandbox/x11_display.py](sandbox/x11_display.py) 及 [frontend/src/mail/MailImportDialog.tsx](frontend/src/mail/MailImportDialog.tsx)，并消除测试中的未等待协程告警。
+
+### 验证
+
+- 全量自动化回归合计 **1,568 项通过**：后端 `pytest` **1,398 passed**（1 skipped，0 failed，含 [tests/test_icloud_mail_magic_links.py](tests/test_icloud_mail_magic_links.py)、[tests/test_runtime_cache_pruning.py](tests/test_runtime_cache_pruning.py)、[tests/test_human_input.py](tests/test_human_input.py)、[tests/test_sandbox_captcha_mail_proxy_perf.py](tests/test_sandbox_captcha_mail_proxy_perf.py) 等全量回归）、前端 Vitest **137 passed**（26 files）、桌面快捷键 **33 passed**、Python `compileall`、Ruff（`F,E9`）、TypeScript / Vite 生产构建与 `web/` 产物零差异比对、静态 Demo 构建、`git diff --check` 及本地容器重建冒烟验证全部通过。
+
 ## v1.9.5 · 2027-01-01
 
 **新增双引擎浏览器拟人化输入体系（贝塞尔曲线轨迹与随机按键/滚轮时序），全面升级工作台交互体验（双屏联动工作坞、首页启动台、Radix 弹层与视觉打磨），推出多技能组合、历史轮次分支（Fork）与跨任务文件引用、独立资源监控与沙盒产物两阶段安全治理，以及应用级审核撤销栈与邮箱多格式文件安全导入。**
